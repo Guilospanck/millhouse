@@ -1,0 +1,509 @@
+<script lang="ts">
+  import { untrack } from 'svelte'
+  import {
+    addComment,
+    deleteAttachment,
+    fetchAttachment,
+    patchTicket,
+    queue,
+    setStatus,
+    unqueue,
+    uploadAttachment,
+  } from './api'
+  import { parseTags, STATUS_LABELS, STATUSES } from './board'
+  import type { Attachment, Context, Priority, Status, Ticket, TicketPatch } from './types'
+
+  let {
+    ticket,
+    problems,
+    onclose,
+    onchange,
+  }: {
+    ticket: Ticket
+    problems: string[]
+    onclose: () => void
+    onchange: () => void
+  } = $props()
+
+  // Formats a browser renders safely in an <img>. SVG is deliberately absent.
+  const PREVIEWABLE = new Set([
+    'image/png',
+    'image/jpeg',
+    'image/gif',
+    'image/webp',
+    'image/avif',
+    'image/bmp',
+  ])
+
+  // Latest server copy: starts from the prop, replaced by each action's response.
+  let current = $state<Ticket>(untrack(() => ticket))
+  let title = $state('')
+  let project = $state('')
+  let context = $state<Context | ''>('')
+  let tags = $state('')
+  let priority = $state<Priority>('normal')
+  let description = $state('')
+  let statusChoice = $state<Status>('backlog')
+  let note = $state('')
+  let comment = $state('')
+  let busy = $state(false)
+  let uploading = $state(false)
+  let dragging = $state(false)
+  let error = $state<string | null>(null)
+  let previews = $state<Record<string, string>>({})
+
+  function fromTicket(t: Ticket) {
+    title = t.title ?? ''
+    project = t.project ?? ''
+    context = t.context ?? ''
+    tags = t.tags.join(', ')
+    priority = t.priority
+    description = t.description
+    statusChoice = t.status
+  }
+
+  const patch = $derived.by(() => {
+    const p: TicketPatch = {}
+    if (title !== (current.title ?? '')) p.title = title
+    if (project !== (current.project ?? '')) p.project = project
+    if (context !== '' && context !== current.context) p.context = context
+    const parsed = parseTags(tags)
+    if (parsed.join('\n') !== current.tags.join('\n')) p.tags = parsed
+    if (priority !== current.priority) p.priority = priority
+    if (description !== current.description) p.description = description
+    return p
+  })
+  const dirty = $derived(Object.keys(patch).length > 0)
+
+  // The list reloaded or another ticket was opened: take the new copy, but keep unsaved edits.
+  let shownId = untrack(() => ticket.id)
+  $effect(() => {
+    const t = ticket
+    const wasDirty = untrack(() => dirty)
+    current = t
+    if (t.id !== shownId || !wasDirty) {
+      fromTicket(t)
+      if (t.id !== shownId) {
+        note = ''
+        comment = ''
+        error = null
+      }
+    }
+    shownId = t.id
+  })
+
+  async function run(action: () => Promise<Ticket | void>) {
+    if (busy) return
+    busy = true
+    error = null
+    try {
+      const t = await action()
+      if (t) {
+        current = t
+        fromTicket(t)
+      }
+      onchange()
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e)
+    } finally {
+      busy = false
+    }
+  }
+
+  const save = () => run(() => patchTicket(current.id, patch))
+
+  const changeStatus = () =>
+    run(async () => {
+      const t = await setStatus(
+        current.id,
+        statusChoice,
+        statusChoice === 'blocked' && note.trim() ? note.trim() : undefined,
+      )
+      note = ''
+      return t
+    })
+
+  const toggleQueue = () =>
+    run(() => (current.status === 'queued' ? unqueue(current.id) : queue(current.id)))
+
+  const sendComment = () =>
+    run(async () => {
+      const t = await addComment(current.id, comment)
+      comment = ''
+      return t
+    })
+
+  async function upload(files: Iterable<File>) {
+    const list = [...files]
+    if (list.length === 0 || uploading) return
+    uploading = true
+    error = null
+    try {
+      for (const f of list) await uploadAttachment(current.id, f)
+      onchange()
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e)
+    } finally {
+      uploading = false
+    }
+  }
+
+  const removeAttachment = (a: Attachment) => run(() => deleteAttachment(current.id, a.name))
+
+  function onpaste(e: ClipboardEvent) {
+    const files = e.clipboardData?.files
+    if (files && files.length > 0) {
+      e.preventDefault()
+      void upload(files)
+    }
+  }
+
+  function ondrop(e: DragEvent) {
+    e.preventDefault()
+    dragging = false
+    if (e.dataTransfer?.files) void upload(e.dataTransfer.files)
+  }
+
+  function onpick(e: Event & { currentTarget: HTMLInputElement }) {
+    const input = e.currentTarget
+    void upload(input.files ?? [])
+    input.value = ''
+  }
+
+  // Image previews: fetch with the token, show through blob: URLs, revoke on cleanup.
+  const previewKey = $derived(
+    current.attachments
+      .filter((a) => PREVIEWABLE.has(a.media_type))
+      .map((a) => `${a.name}\n${a.media_type}\n${a.size}\n${a.added_at}`)
+      .join('\n\n'),
+  )
+  $effect(() => {
+    void previewKey
+    const id = current.id
+    const wanted = untrack(() => current.attachments).filter((a) => PREVIEWABLE.has(a.media_type))
+    const created: string[] = []
+    let cancelled = false
+    previews = {}
+    for (const a of wanted) {
+      fetchAttachment(id, a.name)
+        .then((blob) => {
+          if (cancelled) return
+          const url = URL.createObjectURL(new Blob([blob], { type: a.media_type }))
+          created.push(url)
+          previews[a.name] = url
+        })
+        .catch(() => {
+          // no preview; the download link still works
+        })
+    }
+    return () => {
+      cancelled = true
+      for (const u of created) URL.revokeObjectURL(u)
+    }
+  })
+
+  async function download(a: Attachment) {
+    error = null
+    try {
+      const blob = await fetchAttachment(current.id, a.name)
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = a.name
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(url), 10_000)
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e)
+    }
+  }
+
+  const isQueued = $derived(current.status === 'queued')
+  const flagged = $derived(problems.length > 0)
+  const queueBlocked = $derived(flagged && !isQueued)
+  const fmt = (s: string) => s.replace('T', ' ').replace(/\.\d+/, '').replace('Z', ' UTC')
+</script>
+
+<svelte:window onkeydown={(e) => e.key === 'Escape' && onclose()} />
+
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<aside
+  class="drawer"
+  class:dragging
+  aria-label="Ticket {current.id}"
+  {onpaste}
+  ondragover={(e) => {
+    e.preventDefault()
+    dragging = true
+  }}
+  ondragleave={() => (dragging = false)}
+  {ondrop}
+>
+  <header>
+    <span class="id">{current.id}</span>
+    <button type="button" onclick={onclose} aria-label="Close">Close</button>
+  </header>
+
+  {#if flagged}
+    <p class="warn" role="status">Needs fields: {problems.join(', ')}</p>
+  {/if}
+  {#if error}<p class="error" role="alert">{error}</p>{/if}
+
+  <section>
+    <label>Title <input bind:value={title} /></label>
+    <label>Project <input bind:value={project} /></label>
+    <label>
+      Context
+      <select bind:value={context}>
+        <option value="" disabled>Choose...</option>
+        <option value="personal">personal</option>
+        <option value="work">work</option>
+      </select>
+    </label>
+    <label>Tags (comma separated) <input bind:value={tags} /></label>
+    <label>
+      Priority
+      <select bind:value={priority}>
+        <option value="urgent">urgent</option>
+        <option value="high">high</option>
+        <option value="normal">normal</option>
+        <option value="low">low</option>
+      </select>
+    </label>
+    <label>Description <textarea rows="6" bind:value={description}></textarea></label>
+    <div class="row">
+      <button type="button" class="primary" disabled={!dirty || busy} onclick={save}>Save</button>
+      <button type="button" disabled={!dirty || busy} onclick={() => fromTicket(current)}>
+        Revert
+      </button>
+    </div>
+  </section>
+
+  <section>
+    <h3>Status</h3>
+    <div class="row">
+      <select bind:value={statusChoice} aria-label="Status">
+        {#each STATUSES as s (s)}
+          <option value={s}>{STATUS_LABELS[s]}</option>
+        {/each}
+      </select>
+      {#if statusChoice === 'blocked'}
+        <input bind:value={note} placeholder="Why is it blocked?" aria-label="Blocked note" />
+      {/if}
+      <button
+        type="button"
+        disabled={busy || statusChoice === current.status}
+        onclick={changeStatus}
+      >
+        Set status
+      </button>
+    </div>
+    <div class="row">
+      <button
+        type="button"
+        disabled={busy || queueBlocked}
+        title={queueBlocked ? problems.join(', ') : ''}
+        onclick={toggleQueue}
+      >
+        {isQueued ? 'Unqueue' : 'Queue'}
+      </button>
+      {#if queueBlocked}<span class="warn">Cannot queue: {problems.join(', ')}</span>{/if}
+    </div>
+  </section>
+
+  <section>
+    <h3>Attachments</h3>
+    <ul class="attachments">
+      {#each current.attachments as a (a.name)}
+        <li>
+          {#if previews[a.name]}
+            <img src={previews[a.name]} alt={a.name} />
+          {/if}
+          <div class="att-row">
+            <button type="button" class="link" onclick={() => download(a)}>{a.name}</button>
+            <span class="muted">{a.media_type}, {a.size} bytes</span>
+            <button type="button" disabled={busy} onclick={() => removeAttachment(a)}>
+              Delete
+            </button>
+          </div>
+        </li>
+      {/each}
+    </ul>
+    <label class="picker">
+      Add files, or drop or paste them here
+      <input type="file" multiple onchange={onpick} disabled={uploading} />
+    </label>
+    {#if uploading}<p class="muted" role="status">Uploading...</p>{/if}
+  </section>
+
+  <section>
+    <h3>Comment</h3>
+    <textarea rows="3" bind:value={comment} aria-label="Comment"></textarea>
+    <div class="row">
+      <button
+        type="button"
+        disabled={busy || comment.trim() === ''}
+        onclick={sendComment}
+      >
+        Add comment
+      </button>
+    </div>
+  </section>
+
+  <section>
+    <h3>History</h3>
+    <ol class="history">
+      {#each [...current.history].reverse() as h, i (current.history.length - i)}
+        <li>
+          <span class="muted">{fmt(h.at)} {h.actor}</span>
+          <span class="text">{h.text}</span>
+        </li>
+      {/each}
+    </ol>
+  </section>
+</aside>
+
+<style>
+  .drawer {
+    position: fixed;
+    z-index: 10;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(30rem, 100vw);
+    box-sizing: border-box;
+    overflow-y: auto;
+    padding: 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+    background: var(--card);
+    border-left: 1px solid var(--border);
+    box-shadow: -4px 0 16px rgba(0, 0, 0, 0.15);
+  }
+  .drawer.dragging {
+    outline: 2px dashed var(--accent);
+    outline-offset: -6px;
+  }
+  header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .id {
+    font-family: ui-monospace, monospace;
+    font-weight: 600;
+  }
+  section {
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+  }
+  h3 {
+    margin: 0;
+    font-size: 0.8rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+  }
+  label {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    font-size: 0.82rem;
+    color: var(--muted);
+  }
+  input,
+  select,
+  textarea {
+    font: inherit;
+    color: var(--text);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 0.4rem 0.5rem;
+    min-width: 0;
+  }
+  .row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  button {
+    font: inherit;
+    padding: 0.35rem 0.8rem;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--text);
+    cursor: pointer;
+  }
+  button.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  button.link {
+    border: none;
+    background: none;
+    padding: 0;
+    color: var(--accent);
+    text-decoration: underline;
+    overflow-wrap: anywhere;
+    text-align: left;
+  }
+  button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+  .error {
+    margin: 0;
+    font-size: 0.85rem;
+    color: #b42318;
+  }
+  .warn {
+    margin: 0;
+    font-size: 0.85rem;
+    color: #b54708;
+  }
+  .muted {
+    font-size: 0.78rem;
+    color: var(--muted);
+  }
+  ul,
+  ol {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .attachments li {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    margin-bottom: 0.6rem;
+  }
+  .attachments img {
+    max-width: 100%;
+    max-height: 14rem;
+    object-fit: contain;
+    align-self: flex-start;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+  .att-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  .history li {
+    display: flex;
+    flex-direction: column;
+    padding: 0.35rem 0;
+    border-top: 1px solid var(--border);
+  }
+  .history .text {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+</style>

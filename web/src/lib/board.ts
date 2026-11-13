@@ -35,3 +35,13 @@ export function groupByStatus(entries: TicketEntry[]): Record<Status, Ticket[]> 
 export function brokenEntries(entries: TicketEntry[]): BrokenEntry[] {
   return entries.filter((e): e is BrokenEntry => e.kind === 'broken')
 }
+
+/** Comma-separated tag input to a list: trimmed, empties dropped, duplicates removed, order kept. */
+export function parseTags(input: string): string[] {
+  const out: string[] = []
+  for (const part of input.split(',')) {
+    const tag = part.trim()
+    if (tag && !out.includes(tag)) out.push(tag)
+  }
+  return out
+}

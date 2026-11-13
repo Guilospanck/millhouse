@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { brokenEntries, groupByStatus, STATUSES } from './board'
+import { brokenEntries, groupByStatus, parseTags, STATUSES } from './board'
 import type { Priority, Status, TicketEntry } from './types'
 
 function ok(id: string, status: Status, priority: Priority): TicketEntry {
@@ -54,5 +54,13 @@ describe('board', () => {
       ok('t-2', 'working', 'high'),
     ])
     expect(g.working.map((t) => t.id)).toEqual(['t-1', 't-2', 't-3'])
+  })
+})
+
+describe('parseTags', () => {
+  it('trims, drops empties, dedupes and keeps order', () => {
+    expect(parseTags(' b, a ,,b,  c ,a, ')).toEqual(['b', 'a', 'c'])
+    expect(parseTags('')).toEqual([])
+    expect(parseTags(' , ')).toEqual([])
   })
 })

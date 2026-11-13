@@ -1,0 +1,35 @@
+# millhouse
+
+An agent-first ticketing system: you talk to your own Claude, which manages tickets through an MCP (Model Context Protocol) server, and a local board page shows the same data live. A background runner for queued tickets is planned (see `design.md`).
+
+## Build and run
+
+```sh
+pnpm --dir web install && pnpm --dir web build
+cargo run -- serve --tickets-dir <folder>
+```
+
+Open the printed `board:` URL (it carries the access token in the `#token=` fragment). The folder is saved to the config after the first run. Config lives in `~/.config/millhouse` (override with `MILLHOUSE_HOME`).
+
+## Token and Claude
+
+The access token is in `~/.config/millhouse/token`. Register the MCP server with Claude:
+
+```sh
+claude mcp add --transport http millhouse http://127.0.0.1:7878/mcp --header "Authorization: Bearer <token>"
+```
+
+The server listens on 127.0.0.1 only.
+
+## Ticket files
+
+One file per ticket, `<id>.md`: TOML front matter between `+++` lines (title, project, context `personal` or `work`, tags, priority, status, history, attachment list), then the description as the Markdown body. Attachments are stored in a `<id>.attachments/` folder next to it. You can edit the files by hand: the change is picked up within a second and logged in the history as `edited by hand`. A file missing `title`, `project` or `context` is shown flagged "needs fields" and cannot be queued.
+
+## Development
+
+```sh
+pnpm --dir web dev      # Vite dev server, proxies /api to the Rust server
+cargo run -- serve --tickets-dir <folder>
+pnpm --dir web test     # Vitest
+cargo test
+```

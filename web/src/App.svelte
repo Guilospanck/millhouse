@@ -3,14 +3,20 @@
   import { listTickets } from './lib/api'
   import { subscribe } from './lib/events'
   import Board from './lib/Board.svelte'
+  import NewTicket from './lib/NewTicket.svelte'
+  import TicketDrawer from './lib/TicketDrawer.svelte'
   import type { EventsStatus } from './lib/events'
   import type { TicketEntry } from './lib/types'
 
   let entries = $state<TicketEntry[]>([])
   let error = $state<string | null>(null)
   let stream = $state<EventsStatus>('connected')
-  // Task 9 opens a detail panel for this ticket.
   let selectedId = $state<string | null>(null)
+  let creating = $state(false)
+
+  const selected = $derived(
+    entries.find((e) => e.kind === 'ok' && e.ticket.id === selectedId) ?? null,
+  )
 
   async function load() {
     try {
@@ -30,6 +36,7 @@
 <main>
   <header>
     <h1>millhouse</h1>
+    <button type="button" class="new" onclick={() => (creating = true)}>New ticket</button>
     {#if stream === 'unauthorized'}
       <p class="error" role="status">
         Access token missing or rejected. Open the URL printed by <code>millhouse serve</code>.
@@ -45,6 +52,26 @@
   <Board {entries} {selectedId} onselect={(id) => (selectedId = id)} />
 </main>
 
+{#if selected?.kind === 'ok'}
+  <TicketDrawer
+    ticket={selected.ticket}
+    problems={selected.problems}
+    onclose={() => (selectedId = null)}
+    onchange={() => void load()}
+  />
+{/if}
+
+{#if creating}
+  <NewTicket
+    oncancel={() => (creating = false)}
+    oncreated={(t) => {
+      creating = false
+      selectedId = t.id
+      void load()
+    }}
+  />
+{/if}
+
 <style>
   main {
     padding: 1rem;
@@ -58,6 +85,16 @@
   h1 {
     margin: 0 0 1rem;
     font-size: 1.2rem;
+  }
+  .new {
+    margin: 0 0 1rem;
+    font: inherit;
+    padding: 0.3rem 0.8rem;
+    border-radius: 6px;
+    border: 1px solid var(--accent);
+    background: var(--accent);
+    color: #fff;
+    cursor: pointer;
   }
   .error {
     margin: 0 0 1rem;
