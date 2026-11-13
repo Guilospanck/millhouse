@@ -10,8 +10,18 @@
     unqueue,
     uploadAttachment,
   } from './api'
-  import { confirmDiscard, parseTags, STATUS_LABELS, STATUSES } from './board'
-  import type { Attachment, Context, Priority, Status, Ticket, TicketPatch } from './types'
+  import {
+    confirmDiscard,
+    formFromTicket,
+    formPatch,
+    mergeForm,
+    pastedName,
+    STATUS_LABELS,
+    STATUSES,
+    uploadWithRetry,
+  } from './board'
+  import type { FormFields } from './board'
+  import type { Attachment, Context, Priority, Status, Ticket } from './types'
 
   let {
     ticket,
@@ -57,28 +67,34 @@
   let dragging = $state(false)
   let error = $state<string | null>(null)
   let previews = $state<Record<string, string>>({})
+  // The form fields as last filled from a server copy; only fields that differ from it
+  // are saved, so a save never reverts what someone else changed meanwhile.
+  let baseline = $state<FormFields>(untrack(() => formFromTicket(ticket)))
+
+  function setForm(f: FormFields) {
+    title = f.title
+    project = f.project
+    context = f.context
+    tags = f.tags
+    priority = f.priority
+    description = f.description
+  }
 
   function fromTicket(t: Ticket) {
-    title = t.title ?? ''
-    project = t.project ?? ''
-    context = t.context ?? ''
-    tags = t.tags.join(', ')
-    priority = t.priority
-    description = t.description
+    baseline = formFromTicket(t)
+    setForm(baseline)
     statusChoice = t.status
   }
 
-  const patch = $derived.by(() => {
-    const p: TicketPatch = {}
-    if (title !== (current.title ?? '')) p.title = title
-    if (project !== (current.project ?? '')) p.project = project
-    if (context !== '' && context !== current.context) p.context = context
-    const parsed = parseTags(tags)
-    if (parsed.join('\n') !== current.tags.join('\n')) p.tags = parsed
-    if (priority !== current.priority) p.priority = priority
-    if (description !== current.description) p.description = description
-    return p
-  })
+  /** A newer copy while editing: refresh the fields the user has not touched. */
+  function mergeTicket(t: Ticket) {
+    const m = mergeForm(form, baseline, t)
+    baseline = m.baseline
+    setForm(m.form)
+  }
+
+  const form = $derived<FormFields>({ title, project, context, tags, priority, description })
+  const patch = $derived(formPatch(form, baseline))
   const hasEdits = $derived(Object.keys(patch).length > 0)
   $effect(() => {
     dirty = hasEdits
@@ -98,6 +114,8 @@
         comment = ''
         error = null
       }
+    } else {
+      untrack(() => mergeTicket(t))
     }
     shownId = t.id
   })
@@ -114,7 +132,10 @@
       if (t) {
         current = t
         if (resync || !hadEdits) fromTicket(t)
-        else statusChoice = t.status
+        else {
+          mergeTicket(t)
+          statusChoice = t.status
+        }
       }
       onchange()
     } catch (e) {
@@ -147,13 +168,19 @@
       return t
     })
 
-  async function upload(files: Iterable<File>) {
+  // `pasted`: files from the clipboard, renamed so screenshots do not all share a name.
+  async function upload(files: Iterable<File>, pasted = false) {
     const list = [...files]
     if (list.length === 0 || uploading) return
+    // The whole batch goes to the ticket shown when it started, even if another opens.
+    const id = current.id
     uploading = true
     error = null
     try {
-      for (const f of list) await uploadAttachment(current.id, f)
+      for (const f of list) {
+        const name = pasted ? pastedName(f.type, new Date()) : f.name
+        await uploadWithRetry((n) => uploadAttachment(id, f, n), name)
+      }
       onchange()
     } catch (e) {
       error = e instanceof Error ? e.message : String(e)
@@ -168,7 +195,7 @@
     const files = e.clipboardData?.files
     if (files && files.length > 0) {
       e.preventDefault()
-      void upload(files)
+      void upload(files, true)
     }
   }
 

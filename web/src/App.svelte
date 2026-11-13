@@ -4,6 +4,7 @@
   import { subscribe } from './lib/events'
   import Board from './lib/Board.svelte'
   import { confirmDiscard } from './lib/board'
+  import { latestWins } from './lib/latest'
   import NewTicket from './lib/NewTicket.svelte'
   import TicketDrawer from './lib/TicketDrawer.svelte'
   import type { EventsStatus } from './lib/events'
@@ -25,19 +26,32 @@
     entries.find((e) => e.kind === 'ok' && e.ticket.id === selectedId) ?? null,
   )
 
-  async function load() {
-    try {
-      entries = await listTickets()
+  // Loads may overlap (stream events, drawer actions); only the newest response counts.
+  const fetchList = latestWins(
+    listTickets,
+    (list) => {
+      entries = list
       error = null
-    } catch (e) {
-      error = e instanceof Error ? e.message : String(e)
-    }
+    },
+    (e) => (error = e instanceof Error ? e.message : String(e)),
+  )
+  let loaded = false
+  function load() {
+    loaded = true
+    void fetchList()
   }
 
-  onMount(() => {
-    void load()
-    return subscribe(() => void load(), { onStatus: (s) => (stream = s) })
-  })
+  onMount(() =>
+    // Every (re)connection triggers a load, the first one included. When the stream
+    // never connects (no or bad token, server trouble), load once anyway so the board
+    // and its error message still show.
+    subscribe(load, {
+      onStatus: (s) => {
+        stream = s
+        if (s !== 'connected' && !loaded) load()
+      },
+    }),
+  )
 </script>
 
 <main>
@@ -64,7 +78,7 @@
     ticket={selected.ticket}
     problems={selected.problems}
     onclose={() => (selectedId = null)}
-    onchange={() => void load()}
+    onchange={load}
     bind:dirty={drawerDirty}
     escapeEnabled={!creating}
   />
@@ -76,7 +90,7 @@
     oncreated={(t) => {
       creating = false
       select(t.id)
-      void load()
+      load()
     }}
   />
 {/if}

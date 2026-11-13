@@ -1,4 +1,4 @@
-import type { BrokenEntry, Priority, Status, Ticket, TicketEntry } from './types'
+import type { BrokenEntry, Context, Priority, Status, Ticket, TicketEntry, TicketPatch } from './types'
 
 export const STATUSES: Status[] = ['backlog', 'queued', 'working', 'in_review', 'blocked', 'done']
 
@@ -57,4 +57,118 @@ export function confirmDiscard(
   ask: (message: string) => boolean = (m) => window.confirm(m),
 ): boolean {
   return !shouldConfirmDiscard(dirty) || ask('Discard unsaved changes?')
+}
+
+/** The drawer's editable fields, as the form holds them. */
+export interface FormFields {
+  title: string
+  project: string
+  context: Context | ''
+  tags: string
+  priority: Priority
+  description: string
+}
+
+export function formFromTicket(t: Ticket): FormFields {
+  return {
+    title: t.title ?? '',
+    project: t.project ?? '',
+    context: t.context ?? '',
+    tags: t.tags.join(', '),
+    priority: t.priority,
+    description: t.description,
+  }
+}
+
+/**
+ * The fields where `form` differs from `baseline` (the form as last filled from a server
+ * copy): only those are sent, so a save never reverts a field the user did not touch.
+ */
+export function formPatch(form: FormFields, baseline: FormFields): TicketPatch {
+  const p: TicketPatch = {}
+  if (form.title !== baseline.title) p.title = form.title
+  if (form.project !== baseline.project) p.project = form.project
+  if (form.context !== '' && form.context !== baseline.context) p.context = form.context
+  const tags = parseTags(form.tags)
+  if (tags.join('\n') !== parseTags(baseline.tags).join('\n')) p.tags = tags
+  if (form.priority !== baseline.priority) p.priority = form.priority
+  if (form.description !== baseline.description) p.description = form.description
+  return p
+}
+
+const PATCH_FIELDS: Record<keyof TicketPatch, keyof FormFields> = {
+  title: 'title',
+  project: 'project',
+  context: 'context',
+  tags: 'tags',
+  priority: 'priority',
+  description: 'description',
+}
+
+/**
+ * A newer server copy `t` arrived while the form has edits: fields the user edited keep
+ * the user's value, every other field takes the new value. The new baseline is `t`.
+ */
+export function mergeForm(
+  form: FormFields,
+  baseline: FormFields,
+  t: Ticket,
+): { form: FormFields; baseline: FormFields } {
+  const next = formFromTicket(t)
+  const merged: FormFields = { ...next }
+  for (const k of Object.keys(formPatch(form, baseline)) as (keyof TicketPatch)[]) {
+    const f = PATCH_FIELDS[k]
+    ;(merged as unknown as Record<string, string>)[f] = form[f]
+  }
+  return { form: merged, baseline: next }
+}
+
+const EXTENSIONS: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+  'image/avif': 'avif',
+  'image/bmp': 'bmp',
+  'image/tiff': 'tiff',
+  'image/heic': 'heic',
+  'text/plain': 'txt',
+  'text/html': 'html',
+  'application/pdf': 'pdf',
+  'application/json': 'json',
+}
+
+/** File extension for a media type; `bin` when unknown. */
+export function extensionFor(mediaType: string): string {
+  const essence = mediaType.split(';')[0].trim().toLowerCase()
+  return EXTENSIONS[essence] ?? 'bin'
+}
+
+/** `pasted-YYYYMMDD-HHMMSS-mmm.<ext>` (UTC) for a file pasted from the clipboard. */
+export function pastedName(mediaType: string, at: Date): string {
+  const p = (n: number, w = 2) => String(n).padStart(w, '0')
+  const day = `${at.getUTCFullYear()}${p(at.getUTCMonth() + 1)}${p(at.getUTCDate())}`
+  const time = `${p(at.getUTCHours())}${p(at.getUTCMinutes())}${p(at.getUTCSeconds())}`
+  return `pasted-${day}-${time}-${p(at.getUTCMilliseconds(), 3)}.${extensionFor(mediaType)}`
+}
+
+/** `a.png` → `a-1.png`: the suffix goes before the last extension. */
+export function withSuffix(name: string, n: number): string {
+  const dot = name.lastIndexOf('.')
+  return dot > 0 ? `${name.slice(0, dot)}-${n}${name.slice(dot)}` : `${name}-${n}`
+}
+
+/** The server's 400 for a name the ticket already uses. */
+export function isDuplicateNameError(message: string): boolean {
+  return /already has (an attachment|a file) named/.test(message)
+}
+
+/** Upload under `name`; on a duplicate-name error retry once as `withSuffix(name, 1)`. */
+export async function uploadWithRetry<T>(send: (name: string) => Promise<T>, name: string): Promise<T> {
+  try {
+    return await send(name)
+  } catch (e) {
+    if (!(e instanceof Error) || !isDuplicateNameError(e.message)) throw e
+    return send(withSuffix(name, 1))
+  }
 }

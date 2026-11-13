@@ -51,8 +51,8 @@ export const unqueue = (id: string) => post<Ticket>(`${base(id)}/unqueue`)
 export const addComment = (id: string, text: string) =>
   post<Ticket>(`${base(id)}/comments`, { text })
 
-export const uploadAttachment = (id: string, file: File): Promise<Attachment> =>
-  json<Attachment>(`${base(id)}/attachments?name=${enc(file.name)}`, {
+export const uploadAttachment = (id: string, file: File, name = file.name): Promise<Attachment> =>
+  json<Attachment>(`${base(id)}/attachments?name=${enc(name)}`, {
     method: 'POST',
     headers: { 'Content-Type': file.type || 'application/octet-stream' },
     body: file,

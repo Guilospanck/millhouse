@@ -1,6 +1,21 @@
 import { describe, expect, it } from 'vitest'
-import { brokenEntries, confirmDiscard, groupByStatus, parseTags, shouldConfirmDiscard, STATUSES } from './board'
-import type { Priority, Status, TicketEntry } from './types'
+import {
+  brokenEntries,
+  confirmDiscard,
+  extensionFor,
+  formFromTicket,
+  formPatch,
+  groupByStatus,
+  isDuplicateNameError,
+  mergeForm,
+  parseTags,
+  pastedName,
+  shouldConfirmDiscard,
+  STATUSES,
+  uploadWithRetry,
+  withSuffix,
+} from './board'
+import type { Priority, Status, Ticket, TicketEntry } from './types'
 
 function ok(id: string, status: Status, priority: Priority): TicketEntry {
   return {
@@ -79,5 +94,107 @@ describe('confirmDiscard', () => {
     expect(confirmDiscard(true, no)).toBe(false)
     expect(confirmDiscard(true, yes)).toBe(true)
     expect(asked).toEqual(['Discard unsaved changes?', 'Discard unsaved changes?'])
+  })
+})
+
+function ticket(over: Partial<Ticket> = {}): Ticket {
+  return {
+    id: 'T-0001',
+    title: 'title',
+    project: 'p',
+    context: 'work',
+    tags: ['a'],
+    priority: 'normal',
+    status: 'backlog',
+    created_at: '2026-01-01T00:00:00Z',
+    attachments: [],
+    history: [],
+    description: 'desc',
+    ...over,
+  }
+}
+
+describe('drawer form', () => {
+  it('sends only the fields the user changed from the baseline', () => {
+    const base = formFromTicket(ticket())
+    expect(formPatch(base, base)).toEqual({})
+    const form = { ...base, title: 'new', tags: 'a, b' }
+    expect(formPatch(form, base)).toEqual({ title: 'new', tags: ['a', 'b'] })
+    // Re-spaced tags are no change; an unset context is never sent.
+    expect(formPatch({ ...base, tags: ' a ,' }, base)).toEqual({})
+    const flagged = formFromTicket(ticket({ context: null, title: null }))
+    expect(flagged.context).toBe('')
+    expect(flagged.title).toBe('')
+    expect(formPatch(flagged, flagged)).toEqual({})
+    expect(formPatch({ ...flagged, context: 'personal' }, flagged)).toEqual({ context: 'personal' })
+  })
+
+  it('a reload refreshes untouched fields and keeps edited ones', () => {
+    const base = formFromTicket(ticket())
+    const form = { ...base, title: 'mine' }
+    // The agent changed priority and description meanwhile.
+    const next = ticket({ priority: 'urgent', description: 'agent text' })
+    const m = mergeForm(form, base, next)
+    expect(m.form).toEqual({ ...formFromTicket(next), title: 'mine' })
+    expect(m.baseline).toEqual(formFromTicket(next))
+    // Save now sends only the title: the agent's changes are not reverted.
+    expect(formPatch(m.form, m.baseline)).toEqual({ title: 'mine' })
+  })
+
+  it('an edit equal to the new server value is no longer an edit', () => {
+    const base = formFromTicket(ticket())
+    const m = mergeForm({ ...base, priority: 'high' }, base, ticket({ priority: 'high' }))
+    expect(formPatch(m.form, m.baseline)).toEqual({})
+  })
+})
+
+describe('attachment names', () => {
+  it('names pasted files by time with an extension from the media type', () => {
+    const at = new Date(Date.UTC(2026, 10, 13, 9, 5, 7, 42))
+    expect(pastedName('image/png', at)).toBe('pasted-20261113-090507-042.png')
+    expect(pastedName('image/jpeg', at)).toBe('pasted-20261113-090507-042.jpg')
+    expect(pastedName('', at)).toBe('pasted-20261113-090507-042.bin')
+    expect(pastedName('application/x-weird', at)).toBe('pasted-20261113-090507-042.bin')
+    expect(extensionFor('text/plain')).toBe('txt')
+    expect(extensionFor('IMAGE/PNG; charset=x')).toBe('png')
+  })
+
+  it('puts the numeric suffix before the extension', () => {
+    expect(withSuffix('a.png', 1)).toBe('a-1.png')
+    expect(withSuffix('a.tar.gz', 2)).toBe('a.tar-2.gz')
+    expect(withSuffix('README', 1)).toBe('README-1')
+  })
+
+  it('recognises the duplicate-name error', () => {
+    expect(isDuplicateNameError('T-0001 already has an attachment named "a.png"')).toBe(true)
+    expect(isDuplicateNameError('T-0001 already has a file named "a.png"')).toBe(true)
+    expect(isDuplicateNameError('attachment too large')).toBe(false)
+  })
+
+  it('retries once with a suffix on a duplicate name, otherwise rethrows', async () => {
+    const tried: string[] = []
+    const dupOnce = async (name: string) => {
+      tried.push(name)
+      if (tried.length === 1) throw new Error('T-0001 already has an attachment named "a.png"')
+      return name
+    }
+    expect(await uploadWithRetry(dupOnce, 'a.png')).toBe('a-1.png')
+    expect(tried).toEqual(['a.png', 'a-1.png'])
+
+    const always = async (name: string) => {
+      tried.push(name)
+      throw new Error('T-0001 already has an attachment named "x"')
+    }
+    tried.length = 0
+    await expect(uploadWithRetry(always, 'b.txt')).rejects.toThrow('already has')
+    expect(tried).toEqual(['b.txt', 'b-1.txt'])
+
+    tried.length = 0
+    const other = async (name: string) => {
+      tried.push(name)
+      throw new Error('attachment too large')
+    }
+    await expect(uploadWithRetry(other, 'c')).rejects.toThrow('too large')
+    expect(tried).toEqual(['c'])
   })
 })
