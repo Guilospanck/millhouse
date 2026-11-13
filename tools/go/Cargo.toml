@@ -1,0 +1,17 @@
+# millhouse's terminal menu (`just go`). A developer tool for working on this
+# repository: it is not part of the product (the server and the web client never
+# use tools/), and it is a separate Cargo project on purpose. Unix only (macOS
+# first, Linux second): it uses process groups and kill(2).
+[package]
+name = "millhouse-go"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+libc = "0.2.191"
+ratatui = "0.30"
+toml = "1.2.1"
+
+# Not a member of the root crate: keeps `cargo build` at the repo root unchanged.
+[workspace]
