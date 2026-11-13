@@ -35,7 +35,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     draw_status(f, app, status);
     draw_log(f, app, log);
     f.render_widget(
-        Paragraph::new(" Up/Down j/k move   Enter run   r refresh   PgUp/PgDn scroll log   c clear log   q quit")
+        Paragraph::new(" Up/Down j/k move   Enter run   r refresh   PgUp/PgDn scroll log   c clear log   x cancel   q quit")
             .style(Style::default().fg(Color::DarkGray)),
         footer,
     );
@@ -305,7 +305,32 @@ mod tests {
         assert!(text.contains("server: up (port 9000)"));
         assert!(text.contains("claude not found"));
         assert!(text.contains("/tickets"));
-        assert!(!text.contains("token:"), "the token value is never drawn");
+        // The only place the token could show up is a child's output: it is
+        // hidden before it reaches the log.
+        let tx = a.tx.clone();
+        a.server
+            .start(
+                &tx,
+                &[
+                    "sh".to_string(),
+                    "-c".into(),
+                    "echo 'board: http://x/#token=SECRET123'".into(),
+                ],
+                std::path::Path::new("."),
+            )
+            .unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            a.pump();
+            let text = all_text(&render(&a, 110, 44));
+            if text.contains("board:") {
+                assert!(text.contains("#token=<hidden>"), "{text}");
+                assert!(!text.contains("SECRET123"), "{text}");
+                break;
+            }
+            assert!(std::time::Instant::now() < end, "no board line");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     #[test]

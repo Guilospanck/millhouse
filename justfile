@@ -10,10 +10,12 @@
 # Install just:  brew install just    (https://just.systems)
 
 set shell := ["bash", "-uc"]
+# Recipe arguments reach shebang recipes as "$@", so paths with spaces stay whole.
+set positional-arguments
 
 # Config home: the same rule as src/config.rs (MILLHOUSE_HOME, else ~/.config/millhouse).
-home := env("MILLHOUSE_HOME", env("HOME") + "/.config/millhouse")
-me := just_executable() + " --justfile " + justfile()
+home := if env("MILLHOUSE_HOME", "") == "" { env("HOME") + "/.config/millhouse" } else { env("MILLHOUSE_HOME") }
+me := just_executable() + " --justfile " + quote(justfile())
 
 # List available recipes.
 default:
@@ -34,11 +36,16 @@ web-install:
     pnpm --dir web install
 
 [doc("Build the web client into web/dist")]
-web-build:
+web-build: _web-deps
     pnpm --dir web build
 
+# Dependencies of the web client: installed when web/node_modules is missing.
+[private]
+_web-deps:
+    @[ -d web/node_modules ] || {{ me }} web-install
+
 [doc("Run the Vite dev server (proxies /api to the Rust server)")]
-web-dev:
+web-dev: _web-deps
     pnpm --dir web dev
 
 # ---------------------------------------------------------------------------
@@ -57,7 +64,7 @@ serve *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
     [ -f web/dist/index.html ] || {{ me }} web-build
-    cargo run --release -- serve {{ ARGS }}
+    cargo run --release -- serve "$@"
 
 # ---------------------------------------------------------------------------
 # Test, lint, format
@@ -87,8 +94,14 @@ fmt:
 fmt-check:
     cargo fmt --check
 
-[doc("The full pre-merge gate: fmt-check, lint, test")]
-check: fmt-check lint test
+[doc("Format, clippy and tests of the terminal menu (tools/go)")]
+check-go:
+    cargo fmt --manifest-path tools/go/Cargo.toml --check
+    cargo clippy --manifest-path tools/go/Cargo.toml --all-targets -- -D warnings
+    cargo test --manifest-path tools/go/Cargo.toml
+
+[doc("The full pre-merge gate: fmt-check, lint, test, check-go")]
+check: fmt-check lint test check-go
 
 # ---------------------------------------------------------------------------
 # Board URL and token (the token is read from <home>/token, never stored here)
@@ -118,10 +131,11 @@ token-path:
 open:
     #!/usr/bin/env bash
     set -euo pipefail
-    if command -v open >/dev/null; then opener=open
-    elif command -v xdg-open >/dev/null; then opener=xdg-open
-    else echo "neither open nor xdg-open found" >&2; exit 1; fi
-    "$opener" "$({{ me }} _url)"
+    # Not `command -v open`: on Debian and Ubuntu that is openvt.
+    if [ "$(uname)" = Darwin ]; then opener=open; else opener=xdg-open; fi
+    command -v "$opener" >/dev/null || { echo "$opener not found" >&2; exit 1; }
+    url=$({{ me }} _url)
+    "$opener" "$url" >/dev/null 2>&1
 
 [doc("Copy the board URL (with the token) to the clipboard; prints nothing")]
 copy-url:
@@ -132,7 +146,7 @@ copy-url:
     elif command -v xclip >/dev/null; then clip=(xclip -selection clipboard)
     else echo "no clipboard tool found (pbcopy, wl-copy, xclip)" >&2; exit 1; fi
     url=$({{ me }} _url)
-    printf '%s' "$url" | "${clip[@]}"
+    printf '%s' "$url" | "${clip[@]}" >/dev/null 2>&1
     echo "board URL copied to the clipboard"
 
 # ---------------------------------------------------------------------------
@@ -148,6 +162,8 @@ mcp-add:
     [ -f "$home/token" ] || { echo "no token at $home/token: run \`just serve\` once to create it" >&2; exit 1; }
     url=$({{ me }} _url)
     base=${url%%/#*}
+    # Re-running works: drop an earlier registration first (not found is fine).
+    claude mcp remove millhouse >/dev/null 2>&1 || true
     claude mcp add --transport http millhouse "$base/mcp" --header "Authorization: Bearer $(tr -d '\n\r' < "$home/token")"
 
 [doc("Remove the MCP registration from Claude")]
@@ -162,7 +178,7 @@ mcp-status:
 # Clean
 # ---------------------------------------------------------------------------
 
-[doc("Remove build output (target/, web/dist). Keeps the tickets folder and the config home")]
+[doc("Remove build output (target/, web/dist, tools/go/target). Keeps the tickets folder and the config home")]
 clean:
     cargo clean
-    rm -rf web/dist
+    rm -rf web/dist tools/go/target

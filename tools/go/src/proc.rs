@@ -29,7 +29,33 @@ pub enum Msg {
 pub type Tx = Sender<Msg>;
 
 pub fn say(tx: &Tx, line: impl Into<String>) {
-    let _ = tx.send(Msg::Line(line.into()));
+    let _ = tx.send(Msg::Line(redact(&line.into())));
+}
+
+/// Replace what follows `marker` (case-insensitive) up to the next whitespace.
+fn hide_after(s: &str, marker: &str) -> String {
+    let lower = s.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut pos = 0;
+    while let Some(i) = lower[pos..].find(marker) {
+        let start = pos + i + marker.len();
+        out.push_str(&s[pos..start]);
+        let end = s[start..]
+            .find(char::is_whitespace)
+            .map_or(s.len(), |e| start + e);
+        if end > start {
+            out.push_str("<hidden>");
+        }
+        pos = end;
+    }
+    out.push_str(&s[pos..]);
+    out
+}
+
+/// No line the menu shows may carry the access token: the server prints it in
+/// the board URL, and `claude mcp add` takes it as a Bearer header.
+pub fn redact(line: &str) -> String {
+    hide_after(&hide_after(line, "#token="), "bearer ")
 }
 
 /// Text without terminal colors, and only what a `\r` left on the line.
@@ -56,7 +82,7 @@ pub fn clean(line: &str) -> String {
             c => out.push(c),
         }
     }
-    out
+    redact(&out)
 }
 
 pub fn pump<R: Read + Send + 'static>(r: R, tx: Tx) -> JoinHandle<()> {
@@ -95,6 +121,24 @@ pub fn kill_pgid(pgid: i32) {
     }
 }
 
+/// Stop a finite action: SIGTERM to its group, SIGKILL if members are left after
+/// 3 s. Runs on its own thread, so the UI never waits.
+pub fn cancel_group(pgid: i32) {
+    if pgid <= 0 {
+        return;
+    }
+    thread::spawn(move || {
+        kill_group(pgid, libc::SIGTERM);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while kill_group(pgid, 0) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        if kill_group(pgid, 0) {
+            kill_group(pgid, libc::SIGKILL);
+        }
+    });
+}
+
 /// Run a finite command, streaming its output to the log. `slot` holds the
 /// command's process group while it runs, so the menu can kill it on quit.
 pub fn run_command(tx: &Tx, argv: &[String], cwd: &Path, slot: &AtomicI32) -> Result<(), String> {
@@ -107,8 +151,12 @@ pub fn run_command(tx: &Tx, argv: &[String], cwd: &Path, slot: &AtomicI32) -> Re
     let err = pump(child.stderr.take().expect("piped"), tx.clone());
     let status = child.wait();
     slot.store(0, Ordering::SeqCst);
-    let _ = out.join();
-    let _ = err.join();
+    // A background process may keep the pipes open: wait for the readers a
+    // little, then let them go.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !(out.is_finished() && err.is_finished()) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
     let status = status.map_err(|e| e.to_string())?;
     if status.success() {
         Ok(())
@@ -152,8 +200,8 @@ impl Managed {
         self.child.as_ref().map(Child::id)
     }
 
-    /// `Some(status)` once, when the child ended by itself; the leftover group
-    /// members (a worker the child started) are asked to stop too.
+    /// `Some(status)` once, when the child ended by itself. Members it left in
+    /// the group are asked to stop; `stop`/`Drop` still escalate for them.
     pub fn poll_exit(&mut self) -> Option<ExitStatus> {
         let status = self.child.as_mut()?.try_wait().ok().flatten()?;
         self.child = None;
@@ -162,18 +210,22 @@ impl Managed {
     }
 
     /// SIGTERM to the whole group, up to 3 s of grace, then SIGKILL. A no-op
-    /// (false) when nothing is running.
+    /// (false) when nothing of it is left.
     pub fn stop(&mut self) -> bool {
-        let Some(mut child) = self.child.take() else {
+        let pg = std::mem::take(&mut self.pgid);
+        let mut child = self.child.take();
+        // Signal 0: is any member of the group left?
+        if pg == 0 || (child.is_none() && !kill_group(pg, 0)) {
             return false;
-        };
-        let pg = self.pgid;
+        }
         kill_group(pg, libc::SIGTERM);
         let deadline = Instant::now() + Duration::from_secs(3);
-        let mut reaped = false;
+        let mut reaped = child.is_none();
         loop {
-            reaped = reaped || child.try_wait().ok().flatten().is_some();
-            // Signal 0: is any member of the group left?
+            reaped = reaped
+                || child
+                    .as_mut()
+                    .is_some_and(|c| c.try_wait().ok().flatten().is_some());
             if reaped && !kill_group(pg, 0) {
                 return true;
             }
@@ -183,8 +235,8 @@ impl Managed {
             thread::sleep(Duration::from_millis(20));
         }
         kill_group(pg, libc::SIGKILL);
-        if !reaped {
-            let _ = child.wait();
+        if let Some(c) = child.as_mut().filter(|_| !reaped) {
+            let _ = c.wait();
         }
         true
     }
@@ -378,5 +430,159 @@ mod tests {
                 .is_err()
         );
         assert_eq!(m.pid(), None);
+    }
+
+    #[test]
+    fn secrets_are_redacted_in_every_line() {
+        assert_eq!(
+            clean("board: http://127.0.0.1:7878/#token=abcDEF123\n"),
+            "board: http://127.0.0.1:7878/#token=<hidden>"
+        );
+        assert_eq!(
+            clean("Authorization: Bearer abc.def"),
+            "Authorization: Bearer <hidden>"
+        );
+        assert_eq!(
+            clean("authorization: bEaReR xyz and more"),
+            "authorization: bEaReR <hidden> and more"
+        );
+        assert_eq!(
+            clean("a #token=1 b #token=2"),
+            "a #token=<hidden> b #token=<hidden>"
+        );
+        assert_eq!(clean("nothing here"), "nothing here");
+    }
+
+    #[test]
+    fn a_managed_child_printing_the_board_line_never_leaks_the_token() {
+        let (tx, rx) = channel();
+        let mut m = Managed::new();
+        m.start(
+            &tx,
+            &sv(&[
+                "sh",
+                "-c",
+                "echo 'board: http://127.0.0.1:7878/#token=SECRET123'",
+            ]),
+            Path::new("."),
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(500));
+        let all = lines(&rx).join("\n");
+        assert!(all.contains("#token=<hidden>"), "{all}");
+        assert!(!all.contains("SECRET123"), "{all}");
+    }
+
+    #[test]
+    fn a_finite_action_and_its_echoed_command_never_leak_secrets() {
+        let (tx, rx) = channel();
+        let slot = AtomicI32::new(0);
+        let argv = sv(&[
+            "sh",
+            "-c",
+            "echo \"Authorization: Bearer SECRET456\"; echo '#token=SECRET789' >&2",
+            "x",
+            "Bearer SECRET000",
+        ]);
+        run_command(&tx, &argv, Path::new("."), &slot).unwrap();
+        let all = lines(&rx).join("\n");
+        for s in ["SECRET456", "SECRET789", "SECRET000"] {
+            assert!(!all.contains(s), "{s} leaked: {all}");
+        }
+        assert!(all.contains("Bearer <hidden>") && all.contains("#token=<hidden>"));
+    }
+
+    #[test]
+    fn a_background_process_holding_the_pipes_does_not_hang_a_finite_action() {
+        let (tx, rx) = channel();
+        let slot = AtomicI32::new(0);
+        let t = Instant::now();
+        run_command(
+            &tx,
+            &sv(&["sh", "-c", "sleep 30 & echo gc=$!"]),
+            Path::new("."),
+            &slot,
+        )
+        .unwrap();
+        let took = t.elapsed();
+        // Do not leave the sleep behind.
+        for l in lines(&rx) {
+            if let Some(n) = l.strip_prefix("gc=") {
+                // SAFETY: plain kill(2) of the pid the test just started.
+                unsafe { libc::kill(n.parse().unwrap(), libc::SIGKILL) };
+            }
+        }
+        assert!(took < Duration::from_secs(5), "took {took:?}");
+    }
+
+    #[test]
+    fn cancel_ends_a_running_finite_action() {
+        let (tx, _rx) = channel();
+        let slot = std::sync::Arc::new(AtomicI32::new(0));
+        let s2 = slot.clone();
+        let h = thread::spawn(move || run_command(&tx, &sv(&["sleep", "30"]), Path::new("."), &s2));
+        let end = Instant::now() + Duration::from_secs(3);
+        while slot.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < end);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let pg = slot.load(Ordering::SeqCst);
+        cancel_group(pg);
+        let t = Instant::now();
+        while !h.is_finished() {
+            assert!(
+                t.elapsed() < Duration::from_secs(6),
+                "cancel did not end the action"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(h.join().unwrap().is_err());
+        assert!(wait_dead(pg));
+    }
+
+    /// A leader that ends by itself while a grandchild ignores SIGTERM.
+    fn start_orphaning(m: &mut Managed) -> i32 {
+        let (tx, rx) = channel();
+        m.start(
+            &tx,
+            &sv(&[
+                "sh",
+                "-c",
+                "sh -c 'trap \"\" TERM; echo gc=$$; while :; do sleep 1; done' & sleep 1",
+            ]),
+            Path::new("."),
+        )
+        .unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        let gc = loop {
+            if let Ok(Msg::Line(l)) = rx.recv_timeout(Duration::from_millis(100))
+                && let Some(n) = l.strip_prefix("gc=")
+            {
+                break n.parse::<i32>().unwrap();
+            }
+            assert!(Instant::now() < end, "no grandchild pid");
+        };
+        while m.poll_exit().is_none() {
+            assert!(Instant::now() < end, "leader did not exit");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(alive(gc), "grandchild should outlive the leader");
+        gc
+    }
+
+    #[test]
+    fn stop_kills_a_stubborn_grandchild_after_the_leader_exited() {
+        let mut m = Managed::new();
+        let gc = start_orphaning(&mut m);
+        assert!(m.stop());
+        assert!(wait_dead(gc), "grandchild survived stop");
+    }
+
+    #[test]
+    fn drop_kills_a_stubborn_grandchild_after_the_leader_exited() {
+        let mut m = Managed::new();
+        let gc = start_orphaning(&mut m);
+        drop(m);
+        assert!(wait_dead(gc), "grandchild survived drop");
     }
 }

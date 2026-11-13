@@ -2,14 +2,14 @@
 //! back through one channel; the UI thread only ever drains it.
 
 use crate::actions::{Action, BUILD_RUST, Do, WEB_BUILD, WEB_INSTALL, Which, catalogue};
-use crate::proc::{Managed, Msg, Tx, kill_pgid, run_command, say};
+use crate::proc::{Managed, Msg, Tx, cancel_group, kill_pgid, run_command, say};
 use crate::status::{self, Status};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 
@@ -107,6 +107,7 @@ pub struct App {
     pub tx: Tx,
     rx: Receiver<Msg>,
     finite_pgid: Arc<AtomicI32>,
+    cancel: Arc<AtomicBool>,
     probing: bool,
 }
 
@@ -130,6 +131,7 @@ impl App {
             tx,
             rx,
             finite_pgid: Arc::new(AtomicI32::new(0)),
+            cancel: Arc::new(AtomicBool::new(false)),
             probing: false,
         }
     }
@@ -268,9 +270,21 @@ impl App {
             KeyCode::Char('u') if ctrl => self.log.scroll_up(page / 2),
             KeyCode::Char('d') if ctrl => self.log.scroll_down(page / 2),
             KeyCode::Char('c') if !ctrl => self.log.clear(),
+            KeyCode::Char('x') if !ctrl => self.cancel_running(),
             KeyCode::Char('q') | KeyCode::Esc => self.quit_now(),
             _ => {}
         }
+    }
+
+    /// Stop the running finite action (and the steps after it).
+    fn cancel_running(&mut self) {
+        let Some(b) = self.busy.clone() else {
+            self.say("nothing to cancel");
+            return;
+        };
+        self.cancel.store(true, Ordering::SeqCst);
+        cancel_group(self.finite_pgid.load(Ordering::SeqCst));
+        self.say(format!("cancelling {b}..."));
     }
 
     fn quit_now(&mut self) {
@@ -391,10 +405,16 @@ impl App {
 
     fn start_plan(&mut self, plan: Plan) {
         self.busy = Some(plan.label.clone());
+        self.cancel.store(false, Ordering::SeqCst);
         let (tx, root, slot) = (self.tx.clone(), self.root.clone(), self.finite_pgid.clone());
+        let cancel = self.cancel.clone();
         thread::spawn(move || {
             let mut failure = None;
             for step in &plan.steps {
+                if cancel.load(Ordering::SeqCst) {
+                    failure = Some("cancelled".to_string());
+                    break;
+                }
                 if let Err(e) = run_command(&tx, step, &root, &slot) {
                     failure = Some(e);
                     break;
@@ -565,6 +585,72 @@ mod tests {
     }
 
     #[test]
+    fn x_with_nothing_running_says_so() {
+        let mut a = app();
+        a.handle_key(key(KeyCode::Char('x')));
+        assert!(log_text(&a).contains("nothing to cancel"));
+    }
+
+    #[test]
+    fn x_cancels_a_running_action_and_the_menu_recovers() {
+        let mut a = app();
+        a.root = std::env::current_dir().unwrap();
+        // A plan with a long first step and a second step that must never run.
+        a.start_plan(Plan {
+            label: "Long".into(),
+            steps: vec![sv(&["sleep", "30"]), sv(&["echo", "second-step-ran"])],
+            then: None,
+        });
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while a.finite_pgid.load(Ordering::SeqCst) == 0 {
+            assert!(std::time::Instant::now() < end);
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        a.handle_key(key(KeyCode::Char('x')));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while a.busy.is_some() {
+            a.pump();
+            assert!(
+                std::time::Instant::now() < end,
+                "still busy: {}",
+                log_text(&a)
+            );
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let t = log_text(&a);
+        assert!(t.contains("FAILED"), "{t}");
+        assert!(!t.contains("second-step-ran"), "{t}");
+    }
+
+    #[test]
+    fn the_board_line_of_a_started_server_is_hidden_in_the_log() {
+        let mut a = app();
+        let tx = a.tx.clone();
+        a.server
+            .start(
+                &tx,
+                &sv(&[
+                    "sh",
+                    "-c",
+                    "echo 'board: http://127.0.0.1:7878/#token=SECRET123'",
+                ]),
+                std::path::Path::new("."),
+            )
+            .unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !log_text(&a).contains("board:") {
+            a.pump();
+            assert!(std::time::Instant::now() < end);
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let t = log_text(&a);
+        assert!(
+            t.contains("#token=<hidden>") && !t.contains("SECRET123"),
+            "{t}"
+        );
+    }
+
+    #[test]
     fn folders_are_made_absolute() {
         let a = app();
         assert!(
@@ -572,6 +658,11 @@ mod tests {
                 .ends_with("millhouse-go-test-nonexistent/rel/x")
         );
         assert_eq!(a.expand_dir("/abs/x"), "/abs/x");
+        assert_eq!(
+            a.expand_dir("/tmp/a b"),
+            "/tmp/a b",
+            "spaces stay in one argument"
+        );
     }
 
     #[test]
