@@ -4,9 +4,10 @@ use crate::ticket::{
     Attachment, Context, HistoryEntry, Priority, Status, Ticket, neutralise_fence_lines,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use time::OffsetDateTime;
@@ -108,8 +109,12 @@ pub enum TicketEntry {
     },
 }
 
-/// State guarded by the write lock. Later tasks add fields here.
-struct Locked {}
+/// State guarded by the write lock.
+struct Locked {
+    /// id → text of the ticket file as this store last wrote or saw it. A file whose
+    /// text differs was changed by someone else (a hand edit), see `sync_external`.
+    seen: HashMap<String, String>,
+}
 
 struct Inner {
     dir: PathBuf,
@@ -258,14 +263,126 @@ fn is_real_dir(p: &Path) -> Result<bool> {
 
 const UPLOAD_TMP: &str = ".upload.tmp";
 
+/// History actor for changes made to the folder outside the store.
+pub const HAND_EDIT: &str = "hand edit";
+
+fn media_type(name: &str) -> String {
+    mime_guess::from_path(name)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_string()
+}
+
+/// `(number, id)` of every `T-<digits>.md` name in `dir` (temp files `.T-….tmp` and
+/// other names are skipped). Unsorted; entries of any file type.
+fn ticket_ids(dir: &Path) -> io::Result<Vec<(u64, String)>> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir)? {
+        let name = e?.file_name().to_string_lossy().into_owned();
+        if let Some(n) = ticket_number(&name) {
+            out.push((n, name.trim_end_matches(".md").to_string()));
+        }
+    }
+    Ok(out)
+}
+
+enum FileText {
+    /// No such file, or not a regular file (symlink, folder, FIFO): not a ticket.
+    Gone,
+    /// A regular file that could not be read as UTF-8 text right now.
+    Unreadable,
+    Text(String),
+}
+
+/// Read a ticket file without following a symlink at `path`, and without blocking on
+/// a FIFO swapped in after the check.
+fn read_ticket_file(path: &Path) -> FileText {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return FileText::Gone,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return FileText::Gone,
+        Err(_) => return FileText::Unreadable,
+    }
+    let mut o = fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let Ok(mut f) = o.open(path) else {
+        // Includes ELOOP from a symlink swapped in after the check; the next sync
+        // sees it as `Gone`.
+        return FileText::Unreadable;
+    };
+    match f.metadata() {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return FileText::Gone,
+        Err(_) => return FileText::Unreadable,
+    }
+    let mut text = String::new();
+    match f.read_to_string(&mut text) {
+        Ok(_) => FileText::Text(text),
+        Err(_) => FileText::Unreadable,
+    }
+}
+
+/// What a file with an empty front matter and body parses to.
+fn empty_ticket(id: &str) -> Ticket {
+    Ticket {
+        id: id.to_string(),
+        title: None,
+        project: None,
+        context: None,
+        tags: vec![],
+        priority: Priority::default(),
+        status: Status::default(),
+        created_at: OffsetDateTime::UNIX_EPOCH,
+        attachments: vec![],
+        history: vec![],
+        description: String::new(),
+    }
+}
+
+/// Names of the fields a hand edit may change, in file order. History and
+/// `created_at` are not compared; attachments by name only.
+fn changed_fields(a: &Ticket, b: &Ticket) -> Vec<&'static str> {
+    let names = |t: &Ticket| {
+        t.attachments
+            .iter()
+            .map(|x| x.name.clone())
+            .collect::<Vec<_>>()
+    };
+    [
+        ("title", a.title != b.title),
+        ("project", a.project != b.project),
+        ("context", a.context != b.context),
+        ("tags", a.tags != b.tags),
+        ("priority", a.priority != b.priority),
+        ("status", a.status != b.status),
+        ("description", a.description != b.description),
+        ("attachments", names(a) != names(b)),
+    ]
+    .into_iter()
+    .filter_map(|(n, changed)| changed.then_some(n))
+    .collect()
+}
+
 impl Store {
     pub fn open(dir: PathBuf, max_attachment_bytes: u64) -> io::Result<Store> {
         fs::create_dir_all(&dir)?;
+        // Files present at start are taken as they are: seen, not logged.
+        let mut seen = HashMap::new();
+        for (_, id) in ticket_ids(&dir)? {
+            if let FileText::Text(text) = read_ticket_file(&dir.join(format!("{id}.md"))) {
+                seen.insert(id, text);
+            }
+        }
         Ok(Store {
             inner: Arc::new(Inner {
                 dir,
                 max_attachment_bytes,
-                lock: Mutex::new(Locked {}),
+                lock: Mutex::new(Locked { seen }),
             }),
         })
     }
@@ -322,8 +439,9 @@ impl Store {
         Ticket::parse(id, &text).map_err(|e| StoreError::Invalid(format!("{id}: {e}")))
     }
 
-    /// Caller must hold the write lock.
-    fn write(&self, t: &mut Ticket) -> Result<()> {
+    /// The only path that writes ticket files. Takes the locked state, so the caller
+    /// holds the write lock, and records the written text as seen.
+    fn write(&self, g: &mut Locked, t: &mut Ticket) -> Result<()> {
         if t.created_at == OffsetDateTime::UNIX_EPOCH {
             t.created_at = OffsetDateTime::now_utc();
         }
@@ -333,6 +451,7 @@ impl Store {
             .render()
             .map_err(|e| StoreError::Invalid(format!("{}: {e}", t.id)))?;
         write_atomic(&tmp, &path, |f| f.write_all(text.as_bytes()))?;
+        g.seen.insert(t.id.clone(), text);
         Ok(())
     }
 
@@ -357,7 +476,7 @@ impl Store {
         check_single_line("title", &n.title)?;
         check_single_line("project", &n.project)?;
         check_tags(&n.tags)?;
-        let _g = self.lock();
+        let mut g = self.lock();
         let mut max = 0;
         for e in fs::read_dir(&self.inner.dir)? {
             if let Some(num) = ticket_number(&e?.file_name().to_string_lossy()) {
@@ -378,7 +497,7 @@ impl Store {
             description: n.description,
         };
         Self::note(&mut t, actor, "created".into());
-        self.write(&mut t)?;
+        self.write(&mut g, &mut t)?;
         Ok(t)
     }
 
@@ -424,7 +543,8 @@ impl Store {
     }
 
     pub fn update(&self, id: &str, p: TicketPatch, actor: &str) -> Result<Ticket> {
-        let _g = self.lock();
+        let mut g = self.lock();
+        self.sync_ticket(&mut g, id, false);
         let mut t = self.read(id)?;
         let mut changed: Vec<&str> = Vec::new();
         if let Some(v) = p.title {
@@ -464,7 +584,7 @@ impl Store {
             return Ok(t);
         }
         Self::note(&mut t, actor, format!("updated {}", changed.join(", ")));
-        self.write(&mut t)?;
+        self.write(&mut g, &mut t)?;
         Ok(t)
     }
 
@@ -475,12 +595,14 @@ impl Store {
         note: Option<&str>,
         actor: &str,
     ) -> Result<Ticket> {
-        let _g = self.lock();
-        self.set_status_locked(id, status, note, actor)
+        let mut g = self.lock();
+        self.sync_ticket(&mut g, id, false);
+        self.set_status_locked(&mut g, id, status, note, actor)
     }
 
     fn set_status_locked(
         &self,
+        g: &mut Locked,
         id: &str,
         status: Status,
         note: Option<&str>,
@@ -507,7 +629,7 @@ impl Store {
         }
         t.status = status;
         Self::note(&mut t, actor, text);
-        self.write(&mut t)?;
+        self.write(g, &mut t)?;
         Ok(t)
     }
 
@@ -516,22 +638,24 @@ impl Store {
     }
 
     pub fn unqueue(&self, id: &str, actor: &str) -> Result<Ticket> {
-        let _g = self.lock();
+        let mut g = self.lock();
+        self.sync_ticket(&mut g, id, false);
         let t = self.read(id)?;
         if t.status != Status::Queued {
             return Err(StoreError::Invalid(format!("{id} is not queued")));
         }
-        self.set_status_locked(id, Status::Backlog, None, actor)
+        self.set_status_locked(&mut g, id, Status::Backlog, None, actor)
     }
 
     pub fn comment(&self, id: &str, text: &str, actor: &str) -> Result<Ticket> {
         if text.trim().is_empty() {
             return Err(StoreError::Invalid("comment must not be empty".into()));
         }
-        let _g = self.lock();
+        let mut g = self.lock();
+        self.sync_ticket(&mut g, id, false);
         let mut t = self.read(id)?;
         Self::note(&mut t, actor, format!("comment: {text}"));
-        self.write(&mut t)?;
+        self.write(&mut g, &mut t)?;
         Ok(t)
     }
 
@@ -549,7 +673,8 @@ impl Store {
         if bytes.len() as u64 > self.inner.max_attachment_bytes {
             return Err(StoreError::TooLarge);
         }
-        let _g = self.lock();
+        let mut g = self.lock();
+        self.sync_ticket(&mut g, id, false);
         let mut t = self.read(id)?;
         if t.attachments.iter().any(|a| a.name == name) {
             return Err(StoreError::Invalid(format!(
@@ -573,17 +698,14 @@ impl Store {
         write_atomic(&dir.join(UPLOAD_TMP), &dest, |f| f.write_all(bytes))?;
         let a = Attachment {
             name: name.to_string(),
-            media_type: mime_guess::from_path(name)
-                .first_or_octet_stream()
-                .essence_str()
-                .to_string(),
+            media_type: media_type(name),
             size: bytes.len() as u64,
             added_by: actor.to_string(),
             added_at: OffsetDateTime::now_utc(),
         };
         t.attachments.push(a.clone());
         Self::note(&mut t, actor, format!("attachment added: {name}"));
-        if let Err(e) = self.write(&mut t) {
+        if let Err(e) = self.write(&mut g, &mut t) {
             // Keep the folder in sync with the front matter.
             let _ = fs::remove_file(&dest);
             return Err(e);
@@ -619,7 +741,8 @@ impl Store {
     /// front matter entry. The folder stays, even when empty.
     pub fn remove_attachment(&self, id: &str, name: &str, actor: &str) -> Result<()> {
         Self::check_attachment_args(id, name)?;
-        let _g = self.lock();
+        let mut g = self.lock();
+        self.sync_ticket(&mut g, id, false);
         let mut t = self.read(id)?;
         let Some(i) = t.attachments.iter().position(|a| a.name == name) else {
             return Err(StoreError::NotFound(format!("{id} attachment {name}")));
@@ -634,7 +757,164 @@ impl Store {
         }
         t.attachments.remove(i);
         Self::note(&mut t, actor, format!("attachment removed: {name}"));
-        self.write(&mut t)
+        self.write(&mut g, &mut t)
+    }
+
+    /// Pick up changes made to the folder by anything other than this store (an editor,
+    /// `cp`, `rm`) and append them to the tickets' history as actor [`HAND_EDIT`]. Runs
+    /// under the write lock. Returns the ids whose history it appended to, by number.
+    ///
+    /// Only the store's own write path updates what it has seen, and a ticket it
+    /// rewrites here is recorded as seen, so a second run, or a run triggered by this
+    /// run's own writes, logs nothing.
+    pub fn sync_external(&self) -> Vec<String> {
+        let mut g = self.lock();
+        let Ok(on_disk) = ticket_ids(&self.inner.dir) else {
+            // Cannot list the folder: forget nothing, log nothing.
+            return vec![];
+        };
+        let mut ids: BTreeSet<(u64, String)> = on_disk.into_iter().collect();
+        // Seen ids whose file is gone are visited too, so they are forgotten.
+        ids.extend(
+            g.seen
+                .keys()
+                .filter_map(|id| ticket_number(&format!("{id}.md")).map(|n| (n, id.clone()))),
+        );
+        ids.into_iter()
+            .filter(|(_, id)| self.sync_ticket(&mut g, id, true))
+            .map(|(_, id)| id)
+            .collect()
+    }
+
+    /// Sync one ticket file with what the store has seen; see `sync_external`. True
+    /// when history was appended.
+    ///
+    /// Store mutations call this first with `attachments` false, so a hand edit of the
+    /// file made just before them is logged rather than silently taken over by their
+    /// write. Attachment changes need no such guard: they are worked out afresh from
+    /// the folder on every full sync, so a store write in between loses none of them.
+    ///
+    /// Never fails: a file that cannot be read or parsed, or whose hand-edited values
+    /// the store would reject, is left untouched, as is its seen text, so the edit is
+    /// logged once the file is valid again.
+    fn sync_ticket(&self, g: &mut Locked, id: &str, attachments: bool) -> bool {
+        let Ok(path) = self.path(id) else {
+            return false;
+        };
+        let text = match read_ticket_file(&path) {
+            FileText::Gone => {
+                g.seen.remove(id);
+                return false;
+            }
+            FileText::Unreadable => return false,
+            FileText::Text(text) => text,
+        };
+        let Ok(mut t) = Ticket::parse(id, &text) else {
+            return false;
+        };
+        let mut notes = Vec::new();
+        match g.seen.get(id) {
+            None => notes.push("created by hand".to_string()),
+            Some(old) if *old != text => {
+                // Seen text that never parsed (broken at start) counts as empty.
+                let before = Ticket::parse(id, old).unwrap_or_else(|_| empty_ticket(id));
+                let fields = changed_fields(&before, &t);
+                if !fields.is_empty() {
+                    notes.push(format!("edited by hand: {}", fields.join(", ")));
+                }
+            }
+            Some(_) => {}
+        }
+        if attachments {
+            notes.extend(self.sync_attachments(&mut t));
+        }
+        if notes.is_empty() {
+            // Nothing worth logging (same text, or only history / created_at edited).
+            g.seen.insert(id.to_string(), text);
+            return false;
+        }
+        let valid = t
+            .title
+            .as_deref()
+            .is_none_or(|v| check_single_line("title", v).is_ok())
+            && t.project
+                .as_deref()
+                .is_none_or(|v| check_single_line("project", v).is_ok())
+            && check_tags(&t.tags).is_ok();
+        if !valid {
+            return false;
+        }
+        for n in notes {
+            Self::note(&mut t, HAND_EDIT, n);
+        }
+        // Fails before touching the file when the ticket cannot be rendered (for
+        // example a hand-written history line `+++`); `seen` is then unchanged.
+        self.write(g, &mut t).is_ok()
+    }
+
+    /// Make `t.attachments` match the plain files in its attachments folder and return
+    /// one history note per change. Names failing [`valid_attachment_name`] (dotfiles
+    /// such as `.upload.tmp`), symlinks and other non-regular entries are not
+    /// attachments. A folder that is a symlink or cannot be read leaves the list as is.
+    fn sync_attachments(&self, t: &mut Ticket) -> Vec<String> {
+        let Ok(dir) = self.attachments_dir(&t.id) else {
+            return vec![];
+        };
+        let mut present: BTreeMap<String, u64> = BTreeMap::new();
+        match is_real_dir(&dir) {
+            Ok(true) => {
+                let Ok(rd) = fs::read_dir(&dir) else {
+                    return vec![];
+                };
+                for e in rd {
+                    let Ok(e) = e else { return vec![] };
+                    let Ok(name) = e.file_name().into_string() else {
+                        continue;
+                    };
+                    if !valid_attachment_name(&name) {
+                        continue;
+                    }
+                    // `DirEntry` file type and metadata do not follow symlinks.
+                    match e.metadata() {
+                        Ok(m) if m.file_type().is_file() => {
+                            present.insert(name, m.len());
+                        }
+                        Ok(_) => {}
+                        Err(_) => return vec![],
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(_) => return vec![],
+        }
+        let mut notes = Vec::new();
+        t.attachments.retain_mut(|a| match present.get(&a.name) {
+            None => {
+                notes.push(format!("attachment removed by hand: {}", a.name));
+                false
+            }
+            Some(&size) => {
+                if size != a.size {
+                    a.size = size;
+                    notes.push(format!("attachment changed by hand: {}", a.name));
+                }
+                true
+            }
+        });
+        for (name, size) in present {
+            if t.attachments.iter().any(|a| a.name == name) {
+                continue;
+            }
+            notes.push(format!("attachment added by hand: {name}"));
+            t.attachments.push(Attachment {
+                media_type: media_type(&name),
+                name,
+                size,
+                added_by: HAND_EDIT.to_string(),
+                added_at: OffsetDateTime::now_utc(),
+            });
+        }
+        notes
     }
 }
 
@@ -1285,6 +1565,397 @@ mod tests {
                 Err(StoreError::Invalid(_))
             ));
             assert!(outside.join("a.txt").exists());
+        }
+    }
+
+    mod sync {
+        use super::*;
+
+        fn file(s: &Store, id: &str) -> PathBuf {
+            s.dir().join(format!("{id}.md"))
+        }
+
+        fn folder(s: &Store, id: &str) -> PathBuf {
+            s.dir().join(format!("{id}.attachments"))
+        }
+
+        /// Edit a ticket the way an editor would: rewrite its file without the store.
+        fn hand_edit(s: &Store, id: &str, f: impl FnOnce(&mut Ticket)) {
+            let mut t = s.get(id).unwrap();
+            f(&mut t);
+            fs::write(file(s, id), t.render().unwrap()).unwrap();
+        }
+
+        fn last(s: &Store, id: &str) -> HistoryEntry {
+            s.get(id).unwrap().history.last().unwrap().clone()
+        }
+
+        const VALID: &str = "+++\ntitle = \"t\"\nproject = \"p\"\ncontext = \"work\"\n+++\nbody\n";
+
+        #[test]
+        fn hand_edit_appends_entry_naming_changed_fields() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            hand_edit(&s, &t.id, |t| {
+                t.tags = vec!["x".into()];
+                t.priority = Priority::High;
+            });
+            assert_eq!(s.sync_external(), vec![t.id.clone()]);
+            let got = s.get(&t.id).unwrap();
+            assert_eq!(got.history.len(), 2);
+            let h = got.history.last().unwrap();
+            assert_eq!(h.text, "edited by hand: tags, priority");
+            assert_eq!(h.actor, "hand edit");
+            assert!(h.at >= t.history[0].at);
+            assert_eq!(got.tags, vec!["x"]);
+            assert_eq!(got.priority, Priority::High);
+        }
+
+        #[test]
+        fn every_compared_field_is_named() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            s.add_attachment(&t.id, "a.txt", b"x", "me").unwrap();
+            hand_edit(&s, &t.id, |t| {
+                t.title = Some("b".into());
+                t.project = Some("q".into());
+                t.context = Some(Context::Personal);
+                t.tags = vec!["x".into()];
+                t.priority = Priority::Low;
+                t.status = Status::Done;
+                t.description = "other\n".into();
+                t.attachments[0].name = "b.txt".into();
+            });
+            fs::rename(
+                folder(&s, &t.id).join("a.txt"),
+                folder(&s, &t.id).join("b.txt"),
+            )
+            .unwrap();
+            assert_eq!(s.sync_external(), vec![t.id.clone()]);
+            assert_eq!(
+                last(&s, &t.id).text,
+                "edited by hand: title, project, context, tags, priority, status, description, attachments"
+            );
+        }
+
+        #[test]
+        fn own_writes_are_not_logged_as_hand_edits() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            s.update(
+                &t.id,
+                TicketPatch {
+                    title: Some("b".into()),
+                    ..Default::default()
+                },
+                "me",
+            )
+            .unwrap();
+            s.comment(&t.id, "hi", "me").unwrap();
+            s.set_status(&t.id, Status::Blocked, Some("x\n+++\ny"), "me")
+                .unwrap();
+            let before = s.get(&t.id).unwrap().history.len();
+            assert!(s.sync_external().is_empty());
+            assert_eq!(s.get(&t.id).unwrap().history.len(), before);
+        }
+
+        #[test]
+        fn sync_is_idempotent() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            hand_edit(&s, &t.id, |t| t.title = Some("b".into()));
+            assert_eq!(s.sync_external(), vec![t.id.clone()]);
+            let text = fs::read_to_string(file(&s, &t.id)).unwrap();
+            assert!(s.sync_external().is_empty());
+            assert!(s.sync_external().is_empty());
+            assert_eq!(fs::read_to_string(file(&s, &t.id)).unwrap(), text);
+            assert_eq!(s.get(&t.id).unwrap().history.len(), 2);
+        }
+
+        #[test]
+        fn hand_created_file_logged_as_created_by_hand() {
+            let (_d, s) = store();
+            fs::write(file(&s, "T-0007"), VALID).unwrap();
+            assert_eq!(s.sync_external(), vec!["T-0007".to_string()]);
+            let t = s.get("T-0007").unwrap();
+            assert_eq!(t.history.len(), 1);
+            assert_eq!(t.history[0].text, "created by hand");
+            assert_eq!(t.history[0].actor, "hand edit");
+            assert!(t.created_at > OffsetDateTime::UNIX_EPOCH);
+            assert_eq!(t.description, "body\n");
+            assert!(s.sync_external().is_empty());
+        }
+
+        #[test]
+        fn preexisting_files_not_logged_at_open() {
+            let d = tempfile::tempdir().unwrap();
+            let dir = d.path().join("tickets");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("T-0001.md"), VALID).unwrap();
+            fs::write(dir.join("T-0002.md"), "+++\ngarbage").unwrap();
+            let s = Store::open(dir.clone(), 1000).unwrap();
+            assert!(s.sync_external().is_empty());
+            assert_eq!(fs::read_to_string(dir.join("T-0001.md")).unwrap(), VALID);
+            assert_eq!(
+                fs::read_to_string(dir.join("T-0002.md")).unwrap(),
+                "+++\ngarbage"
+            );
+        }
+
+        #[test]
+        fn broken_edit_logged_after_it_parses_again() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            let good = s.get(&t.id).unwrap();
+            fs::write(file(&s, &t.id), "+++\ngarbage").unwrap();
+            assert!(s.sync_external().is_empty());
+            assert_eq!(fs::read_to_string(file(&s, &t.id)).unwrap(), "+++\ngarbage");
+            assert!(matches!(
+                &s.list(&Filter::default())[0],
+                TicketEntry::Broken { .. }
+            ));
+            let mut fixed = good.clone();
+            fixed.title = Some("b".into());
+            fs::write(file(&s, &t.id), fixed.render().unwrap()).unwrap();
+            assert_eq!(s.sync_external(), vec![t.id.clone()]);
+            let got = s.get(&t.id).unwrap();
+            assert_eq!(got.history.len(), 2);
+            assert_eq!(got.history[1].text, "edited by hand: title");
+            assert!(s.sync_external().is_empty());
+        }
+
+        #[test]
+        fn broken_at_open_then_repaired_is_logged() {
+            let d = tempfile::tempdir().unwrap();
+            let dir = d.path().join("tickets");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("T-0001.md"), "+++\ngarbage").unwrap();
+            let s = Store::open(dir.clone(), 1000).unwrap();
+            fs::write(dir.join("T-0001.md"), VALID).unwrap();
+            assert_eq!(s.sync_external(), vec!["T-0001".to_string()]);
+            assert_eq!(
+                last(&s, "T-0001").text,
+                "edited by hand: title, project, context, description"
+            );
+        }
+
+        #[test]
+        fn editing_only_the_history_section_is_not_logged() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            hand_edit(&s, &t.id, |t| {
+                t.history[0].text = "made up".into();
+                t.created_at = OffsetDateTime::UNIX_EPOCH + time::Duration::days(1);
+            });
+            let text = fs::read_to_string(file(&s, &t.id)).unwrap();
+            assert!(s.sync_external().is_empty());
+            assert!(s.sync_external().is_empty());
+            assert_eq!(fs::read_to_string(file(&s, &t.id)).unwrap(), text);
+            // A later edit is compared against the hand-edited text, not the original.
+            hand_edit(&s, &t.id, |t| t.priority = Priority::Low);
+            assert_eq!(s.sync_external(), vec![t.id.clone()]);
+            assert_eq!(last(&s, &t.id).text, "edited by hand: priority");
+        }
+
+        #[test]
+        fn invalid_hand_edit_is_skipped_and_file_left_untouched() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            // A title with a newline (TOML escape) parses but the store would reject it.
+            let bad_title = fs::read_to_string(file(&s, &t.id))
+                .unwrap()
+                .replace("title = \"a\"", "title = \"a\\nb\"");
+            fs::write(file(&s, &t.id), &bad_title).unwrap();
+            assert!(s.sync_external().is_empty());
+            assert!(s.sync_external().is_empty());
+            assert_eq!(fs::read_to_string(file(&s, &t.id)).unwrap(), bad_title);
+            // History text with a bare fence line cannot be rendered back.
+            let t2 = s.create(new("c"), "me").unwrap();
+            let bad_history = fs::read_to_string(file(&s, &t2.id))
+                .unwrap()
+                .replace("text = \"created\"", "text = \"a\\n+++\\nb\"")
+                .replace("title = \"c\"", "title = \"d\"");
+            fs::write(file(&s, &t2.id), &bad_history).unwrap();
+            assert!(s.sync_external().is_empty());
+            assert_eq!(fs::read_to_string(file(&s, &t2.id)).unwrap(), bad_history);
+            // Once fixed, the net change is logged.
+            hand_edit(&s, &t.id, |t| t.title = Some("z".into()));
+            assert_eq!(s.sync_external(), vec![t.id.clone()]);
+            assert_eq!(last(&s, &t.id).text, "edited by hand: title");
+        }
+
+        #[test]
+        fn hand_edit_before_own_write_is_still_logged() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            hand_edit(&s, &t.id, |t| t.tags = vec!["x".into()]);
+            let c = s.comment(&t.id, "hi", "agent").unwrap();
+            let texts: Vec<_> = c.history.iter().map(|h| h.text.as_str()).collect();
+            assert_eq!(
+                texts,
+                vec!["created", "edited by hand: tags", "comment: hi"]
+            );
+            assert!(s.sync_external().is_empty());
+            // A dropped file survives an own write in between and is logged by the sync.
+            fs::create_dir(folder(&s, &t.id)).unwrap();
+            fs::write(folder(&s, &t.id).join("n.txt"), "n").unwrap();
+            s.comment(&t.id, "again", "agent").unwrap();
+            assert_eq!(s.sync_external(), vec![t.id.clone()]);
+            assert_eq!(last(&s, &t.id).text, "attachment added by hand: n.txt");
+        }
+
+        #[test]
+        fn file_dropped_into_attachments_folder_is_listed_and_logged() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            fs::create_dir(folder(&s, &t.id)).unwrap();
+            fs::write(folder(&s, &t.id).join("shot.png"), "abc").unwrap();
+            assert_eq!(s.sync_external(), vec![t.id.clone()]);
+            let got = s.get(&t.id).unwrap();
+            assert_eq!(got.attachments.len(), 1);
+            let a = &got.attachments[0];
+            assert_eq!(a.name, "shot.png");
+            assert_eq!(a.media_type, "image/png");
+            assert_eq!(a.size, 3);
+            assert_eq!(a.added_by, "hand edit");
+            assert!(a.added_at > OffsetDateTime::UNIX_EPOCH);
+            let h = got.history.last().unwrap();
+            assert_eq!(h.text, "attachment added by hand: shot.png");
+            assert_eq!(h.actor, "hand edit");
+            assert!(s.attachment_path(&t.id, "shot.png").is_ok());
+            assert!(s.sync_external().is_empty());
+        }
+
+        #[test]
+        fn attachment_size_change_is_logged() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            s.add_attachment(&t.id, "a.txt", b"one", "me").unwrap();
+            fs::write(folder(&s, &t.id).join("a.txt"), "longer").unwrap();
+            assert_eq!(s.sync_external(), vec![t.id.clone()]);
+            let got = s.get(&t.id).unwrap();
+            assert_eq!(got.attachments[0].size, 6);
+            assert_eq!(got.attachments[0].added_by, "me");
+            assert_eq!(
+                got.history.last().unwrap().text,
+                "attachment changed by hand: a.txt"
+            );
+            assert!(s.sync_external().is_empty());
+        }
+
+        #[test]
+        fn file_deleted_from_attachments_folder_is_unlisted_and_logged() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            s.add_attachment(&t.id, "a.txt", b"one", "me").unwrap();
+            s.add_attachment(&t.id, "b.txt", b"two", "me").unwrap();
+            fs::remove_file(folder(&s, &t.id).join("a.txt")).unwrap();
+            assert_eq!(s.sync_external(), vec![t.id.clone()]);
+            let got = s.get(&t.id).unwrap();
+            let names: Vec<_> = got.attachments.iter().map(|a| a.name.as_str()).collect();
+            assert_eq!(names, vec!["b.txt"]);
+            let h = got.history.last().unwrap();
+            assert_eq!(h.text, "attachment removed by hand: a.txt");
+            assert_eq!(h.actor, "hand edit");
+            // The whole folder gone drops the rest.
+            fs::remove_dir_all(folder(&s, &t.id)).unwrap();
+            assert_eq!(s.sync_external(), vec![t.id.clone()]);
+            assert!(s.get(&t.id).unwrap().attachments.is_empty());
+            assert!(s.sync_external().is_empty());
+        }
+
+        #[test]
+        fn dotfile_in_attachments_folder_is_ignored() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            let f = folder(&s, &t.id);
+            fs::create_dir(&f).unwrap();
+            fs::write(f.join(".upload.tmp"), "partial").unwrap();
+            fs::write(f.join(".DS_Store"), "x").unwrap();
+            fs::create_dir(f.join("sub")).unwrap();
+            fs::write(s.dir().join(format!(".{}.tmp", t.id)), "partial").unwrap();
+            assert!(s.sync_external().is_empty());
+            assert!(s.get(&t.id).unwrap().attachments.is_empty());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn symlinks_are_not_followed() {
+            let (d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            let outside = d.path().join("outside");
+            fs::write(&outside, VALID).unwrap();
+            // A symlinked attachment is not listed.
+            fs::create_dir(folder(&s, &t.id)).unwrap();
+            std::os::unix::fs::symlink(&outside, folder(&s, &t.id).join("link.txt")).unwrap();
+            // A symlinked ticket file is not a ticket.
+            std::os::unix::fs::symlink(&outside, file(&s, "T-0009")).unwrap();
+            assert!(s.sync_external().is_empty());
+            assert!(s.get(&t.id).unwrap().attachments.is_empty());
+            assert_eq!(fs::read_to_string(&outside).unwrap(), VALID);
+            // A ticket file replaced by a symlink is forgotten, and not logged.
+            fs::remove_file(file(&s, &t.id)).unwrap();
+            std::os::unix::fs::symlink(&outside, file(&s, &t.id)).unwrap();
+            assert!(s.sync_external().is_empty());
+            assert_eq!(fs::read_to_string(&outside).unwrap(), VALID);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn symlinked_attachments_folder_leaves_list_alone() {
+            let (d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            s.add_attachment(&t.id, "a.txt", b"one", "me").unwrap();
+            let outside = d.path().join("elsewhere");
+            fs::rename(folder(&s, &t.id), &outside).unwrap();
+            fs::write(outside.join("b.txt"), "x").unwrap();
+            std::os::unix::fs::symlink(&outside, folder(&s, &t.id)).unwrap();
+            assert!(s.sync_external().is_empty());
+            let names: Vec<_> = s
+                .get(&t.id)
+                .unwrap()
+                .attachments
+                .into_iter()
+                .map(|a| a.name)
+                .collect();
+            assert_eq!(names, vec!["a.txt"]);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn fifo_ticket_file_does_not_hang() {
+            let (_d, s) = store();
+            let p = std::ffi::CString::new(file(&s, "T-0004").to_str().unwrap()).unwrap();
+            // SAFETY: `p` is a valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(p.as_ptr(), 0o600) }, 0);
+            assert!(s.sync_external().is_empty());
+        }
+
+        #[test]
+        fn own_attachment_writes_are_not_logged_as_hand_edits() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            s.add_attachment(&t.id, "a.txt", b"one", "me").unwrap();
+            s.add_attachment(&t.id, "b.txt", b"two", "me").unwrap();
+            s.remove_attachment(&t.id, "a.txt", "me").unwrap();
+            let before = s.get(&t.id).unwrap().history.len();
+            assert!(s.sync_external().is_empty());
+            assert_eq!(s.get(&t.id).unwrap().history.len(), before);
+        }
+
+        #[test]
+        fn deleted_file_is_forgotten_then_recreated_by_hand_is_logged() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            let text = fs::read_to_string(file(&s, &t.id)).unwrap();
+            fs::remove_file(file(&s, &t.id)).unwrap();
+            assert!(s.sync_external().is_empty());
+            fs::write(file(&s, &t.id), &text).unwrap();
+            assert_eq!(s.sync_external(), vec![t.id.clone()]);
+            let got = s.get(&t.id).unwrap();
+            assert_eq!(got.history.len(), 2);
+            assert_eq!(got.history[1].text, "created by hand");
+            assert!(s.sync_external().is_empty());
         }
     }
 }
