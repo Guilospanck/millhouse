@@ -77,7 +77,9 @@ impl Filter {
     }
 
     fn matches(&self, t: &Ticket) -> bool {
-        self.project.as_ref().is_none_or(|p| t.project.as_ref() == Some(p))
+        self.project
+            .as_ref()
+            .is_none_or(|p| t.project.as_ref() == Some(p))
             && self.context.is_none_or(|c| t.context == Some(c))
             && self.tag.as_ref().is_none_or(|g| t.tags.contains(g))
             && self.status.is_none_or(|s| t.status == s)
@@ -88,8 +90,14 @@ impl Filter {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TicketEntry {
-    Ok { ticket: Ticket, problems: Vec<String> },
-    Broken { id: String, error: String },
+    Ok {
+        ticket: Ticket,
+        problems: Vec<String>,
+    },
+    Broken {
+        id: String,
+        error: String,
+    },
 }
 
 /// State guarded by the write lock. Later tasks add fields here.
@@ -130,7 +138,8 @@ fn clean_tags(tags: Vec<String>) -> Vec<String> {
 
 /// True for `T-<digits>`: the only ids that become file names.
 fn valid_id(id: &str) -> bool {
-    id.strip_prefix("T-").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    id.strip_prefix("T-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn ticket_number(file_name: &str) -> Option<u64> {
@@ -155,9 +164,16 @@ pub fn valid_attachment_name(name: &str) -> bool {
 /// over `dest`. The temp file is removed on any failure. A file or symlink already at
 /// `tmp` is removed first and the temp file is created exclusively, so a planted
 /// symlink is never followed.
-fn write_atomic(tmp: &Path, dest: &Path, fill: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
+fn write_atomic(
+    tmp: &Path,
+    dest: &Path,
+    fill: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     let _ = fs::remove_file(tmp);
-    let mut f = fs::OpenOptions::new().write(true).create_new(true).open(tmp)?;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)?;
     let r = fill(&mut f).and_then(|()| f.sync_all()).and_then(|()| {
         drop(f);
         fs::rename(tmp, dest)
@@ -172,7 +188,10 @@ fn write_atomic(tmp: &Path, dest: &Path, fill: impl FnOnce(&mut fs::File) -> io:
 fn is_real_dir(p: &Path) -> Result<bool> {
     match fs::symlink_metadata(p) {
         Ok(m) if m.is_dir() => Ok(true),
-        Ok(_) => Err(StoreError::Invalid(format!("{} is not a plain folder", p.display()))),
+        Ok(_) => Err(StoreError::Invalid(format!(
+            "{} is not a plain folder",
+            p.display()
+        ))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
     }
@@ -184,7 +203,11 @@ impl Store {
     pub fn open(dir: PathBuf, max_attachment_bytes: u64) -> io::Result<Store> {
         fs::create_dir_all(&dir)?;
         Ok(Store {
-            inner: Arc::new(Inner { dir, max_attachment_bytes, lock: Mutex::new(Locked {}) }),
+            inner: Arc::new(Inner {
+                dir,
+                max_attachment_bytes,
+                lock: Mutex::new(Locked {}),
+            }),
         })
     }
 
@@ -221,7 +244,9 @@ impl Store {
             return Err(StoreError::NotFound(id.to_string()));
         }
         if !valid_attachment_name(name) {
-            return Err(StoreError::Invalid(format!("bad attachment name: {name:?}")));
+            return Err(StoreError::Invalid(format!(
+                "bad attachment name: {name:?}"
+            )));
         }
         Ok(())
     }
@@ -250,7 +275,11 @@ impl Store {
     }
 
     fn note(t: &mut Ticket, actor: &str, text: String) {
-        t.history.push(HistoryEntry { at: OffsetDateTime::now_utc(), actor: actor.to_string(), text });
+        t.history.push(HistoryEntry {
+            at: OffsetDateTime::now_utc(),
+            actor: actor.to_string(),
+            text,
+        });
     }
 
     pub fn create(&self, n: NewTicket, actor: &str) -> Result<Ticket> {
@@ -307,12 +336,18 @@ impl Store {
                 Ok(t) => {
                     if f.matches(&t) {
                         let problems = t.problems();
-                        out.push(TicketEntry::Ok { ticket: t, problems });
+                        out.push(TicketEntry::Ok {
+                            ticket: t,
+                            problems,
+                        });
                     }
                 }
                 Err(e) => {
                     if f.is_empty() {
-                        out.push(TicketEntry::Broken { id, error: e.to_string() });
+                        out.push(TicketEntry::Broken {
+                            id,
+                            error: e.to_string(),
+                        });
                     }
                 }
             }
@@ -362,20 +397,39 @@ impl Store {
         Ok(t)
     }
 
-    pub fn set_status(&self, id: &str, status: Status, note: Option<&str>, actor: &str) -> Result<Ticket> {
+    pub fn set_status(
+        &self,
+        id: &str,
+        status: Status,
+        note: Option<&str>,
+        actor: &str,
+    ) -> Result<Ticket> {
         let _g = self.lock();
         self.set_status_locked(id, status, note, actor)
     }
 
-    fn set_status_locked(&self, id: &str, status: Status, note: Option<&str>, actor: &str) -> Result<Ticket> {
+    fn set_status_locked(
+        &self,
+        id: &str,
+        status: Status,
+        note: Option<&str>,
+        actor: &str,
+    ) -> Result<Ticket> {
         let mut t = self.read(id)?;
         if status == Status::Queued {
             let problems = t.problems();
             if !problems.is_empty() {
-                return Err(StoreError::Invalid(format!("cannot queue: {}", problems.join(", "))));
+                return Err(StoreError::Invalid(format!(
+                    "cannot queue: {}",
+                    problems.join(", ")
+                )));
             }
         }
-        let mut text = format!("set status {} → {}", status_name(t.status), status_name(status));
+        let mut text = format!(
+            "set status {} → {}",
+            status_name(t.status),
+            status_name(status)
+        );
         if let Some(n) = note.map(str::trim).filter(|n| !n.is_empty()) {
             text.push_str(": ");
             text.push_str(n);
@@ -413,7 +467,13 @@ impl Store {
     /// Store `bytes` as attachment `name` of ticket `id`. Never overwrites: a name that is
     /// listed or already present in the folder is `Invalid`. Over the size limit is
     /// `TooLarge`, checked before anything is written.
-    pub fn add_attachment(&self, id: &str, name: &str, bytes: &[u8], actor: &str) -> Result<Attachment> {
+    pub fn add_attachment(
+        &self,
+        id: &str,
+        name: &str,
+        bytes: &[u8],
+        actor: &str,
+    ) -> Result<Attachment> {
         Self::check_attachment_args(id, name)?;
         if bytes.len() as u64 > self.inner.max_attachment_bytes {
             return Err(StoreError::TooLarge);
@@ -421,7 +481,9 @@ impl Store {
         let _g = self.lock();
         let mut t = self.read(id)?;
         if t.attachments.iter().any(|a| a.name == name) {
-            return Err(StoreError::Invalid(format!("{id} already has an attachment named {name:?}")));
+            return Err(StoreError::Invalid(format!(
+                "{id} already has an attachment named {name:?}"
+            )));
         }
         let dir = self.attachments_dir(id)?;
         if !is_real_dir(&dir)? {
@@ -430,7 +492,9 @@ impl Store {
         let dest = dir.join(name);
         match fs::symlink_metadata(&dest) {
             Ok(_) => {
-                return Err(StoreError::Invalid(format!("{id} already has a file named {name:?}")));
+                return Err(StoreError::Invalid(format!(
+                    "{id} already has a file named {name:?}"
+                )));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
@@ -438,7 +502,10 @@ impl Store {
         write_atomic(&dir.join(UPLOAD_TMP), &dest, |f| f.write_all(bytes))?;
         let a = Attachment {
             name: name.to_string(),
-            media_type: mime_guess::from_path(name).first_or_octet_stream().essence_str().to_string(),
+            media_type: mime_guess::from_path(name)
+                .first_or_octet_stream()
+                .essence_str()
+                .to_string(),
             size: bytes.len() as u64,
             added_by: actor.to_string(),
             added_at: OffsetDateTime::now_utc(),
@@ -469,7 +536,9 @@ impl Store {
         let p = dir.join(name);
         match fs::symlink_metadata(&p) {
             Ok(m) if m.is_file() => Ok(p),
-            Ok(_) => Err(StoreError::Invalid(format!("{id} attachment {name:?} is not a plain file"))),
+            Ok(_) => Err(StoreError::Invalid(format!(
+                "{id} attachment {name:?} is not a plain file"
+            ))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Err(missing()),
             Err(e) => Err(e.into()),
         }
@@ -539,7 +608,10 @@ mod tests {
     #[test]
     fn create_rejects_empty_title() {
         let (_d, s) = store();
-        assert!(matches!(s.create(new("  "), "me"), Err(StoreError::Invalid(_))));
+        assert!(matches!(
+            s.create(new("  "), "me"),
+            Err(StoreError::Invalid(_))
+        ));
         let mut n = new("x");
         n.project = "".into();
         assert!(matches!(s.create(n, "me"), Err(StoreError::Invalid(_))));
@@ -601,7 +673,10 @@ mod tests {
             "+++\ntitle = \"t\"\ncontext = \"work\"\n+++\nbody\n",
         )
         .unwrap();
-        assert!(matches!(s.queue("T-0005", "me"), Err(StoreError::Invalid(_))));
+        assert!(matches!(
+            s.queue("T-0005", "me"),
+            Err(StoreError::Invalid(_))
+        ));
         assert!(matches!(
             s.set_status("T-0005", Status::Queued, None, "me"),
             Err(StoreError::Invalid(_))
@@ -613,10 +688,16 @@ mod tests {
     fn unqueue_returns_to_backlog() {
         let (_d, s) = store();
         let t = s.create(new("a"), "me").unwrap();
-        assert!(matches!(s.unqueue(&t.id, "me"), Err(StoreError::Invalid(_))));
+        assert!(matches!(
+            s.unqueue(&t.id, "me"),
+            Err(StoreError::Invalid(_))
+        ));
         let q = s.queue(&t.id, "me").unwrap();
         assert_eq!(q.status, Status::Queued);
-        assert_eq!(q.history.last().unwrap().text, "set status backlog → queued");
+        assert_eq!(
+            q.history.last().unwrap().text,
+            "set status backlog → queued"
+        );
         let b = s.unqueue(&t.id, "me").unwrap();
         assert_eq!(b.status, Status::Backlog);
     }
@@ -641,7 +722,10 @@ mod tests {
         let t = s.create(new("a"), "me").unwrap();
         let c = s.comment(&t.id, "hello", "me").unwrap();
         assert_eq!(c.history.last().unwrap().text, "comment: hello");
-        assert!(matches!(s.comment("T-9999", "x", "me"), Err(StoreError::NotFound(_))));
+        assert!(matches!(
+            s.comment("T-9999", "x", "me"),
+            Err(StoreError::NotFound(_))
+        ));
     }
 
     #[test]
@@ -652,7 +736,10 @@ mod tests {
             "+++\ntitle = \"t\"\nproject = \"p\"\ncontext = \"work\"\n+++\n",
         )
         .unwrap();
-        assert_eq!(s.get("T-0003").unwrap().created_at, OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(
+            s.get("T-0003").unwrap().created_at,
+            OffsetDateTime::UNIX_EPOCH
+        );
         let t = s.comment("T-0003", "hi", "me").unwrap();
         assert!(t.created_at > OffsetDateTime::UNIX_EPOCH);
         assert_eq!(s.get("T-0003").unwrap().created_at, t.created_at);
@@ -680,11 +767,41 @@ mod tests {
                 .collect()
         };
         assert_eq!(ids(Filter::default()), vec!["T-0001", "T-0002"]);
-        assert_eq!(ids(Filter { project: Some("api".into()), ..Default::default() }), vec!["T-0002"]);
-        assert_eq!(ids(Filter { context: Some(Context::Work), ..Default::default() }), vec!["T-0001"]);
-        assert_eq!(ids(Filter { tag: Some("bug".into()), ..Default::default() }), vec!["T-0001"]);
-        assert_eq!(ids(Filter { status: Some(Status::Queued), ..Default::default() }), vec!["T-0002"]);
-        assert_eq!(ids(Filter { priority: Some(Priority::High), ..Default::default() }), vec!["T-0001"]);
+        assert_eq!(
+            ids(Filter {
+                project: Some("api".into()),
+                ..Default::default()
+            }),
+            vec!["T-0002"]
+        );
+        assert_eq!(
+            ids(Filter {
+                context: Some(Context::Work),
+                ..Default::default()
+            }),
+            vec!["T-0001"]
+        );
+        assert_eq!(
+            ids(Filter {
+                tag: Some("bug".into()),
+                ..Default::default()
+            }),
+            vec!["T-0001"]
+        );
+        assert_eq!(
+            ids(Filter {
+                status: Some(Status::Queued),
+                ..Default::default()
+            }),
+            vec!["T-0002"]
+        );
+        assert_eq!(
+            ids(Filter {
+                priority: Some(Priority::High),
+                ..Default::default()
+            }),
+            vec!["T-0001"]
+        );
     }
 
     #[test]
@@ -695,7 +812,10 @@ mod tests {
         let l = s.list(&Filter::default());
         assert_eq!(l.len(), 2);
         assert!(matches!(&l[1], TicketEntry::Broken { id, .. } if id == "T-0002"));
-        let l = s.list(&Filter { project: Some("web".into()), ..Default::default() });
+        let l = s.list(&Filter {
+            project: Some("web".into()),
+            ..Default::default()
+        });
         assert_eq!(l.len(), 1);
         let j = serde_json::to_value(&s.list(&Filter::default())[1]).unwrap();
         assert_eq!(j["kind"], "broken");
@@ -815,7 +935,9 @@ mod tests {
         fn add_records_metadata_and_history() {
             let (_d, s) = store();
             let t = s.create(new("a"), "me").unwrap();
-            let a = s.add_attachment(&t.id, "shot.png", b"png", "agent").unwrap();
+            let a = s
+                .add_attachment(&t.id, "shot.png", b"png", "agent")
+                .unwrap();
             assert_eq!(a.name, "shot.png");
             assert_eq!(a.media_type, "image/png");
             assert_eq!(a.size, 3);
@@ -835,7 +957,10 @@ mod tests {
             let t = s.create(new("a"), "me").unwrap();
             for bad in BAD {
                 assert!(
-                    matches!(s.add_attachment(&t.id, bad, b"x", "me"), Err(StoreError::Invalid(_))),
+                    matches!(
+                        s.add_attachment(&t.id, bad, b"x", "me"),
+                        Err(StoreError::Invalid(_))
+                    ),
                     "add {bad:?}"
                 );
                 assert!(
@@ -843,7 +968,10 @@ mod tests {
                     "path {bad:?}"
                 );
                 assert!(
-                    matches!(s.remove_attachment(&t.id, bad, "me"), Err(StoreError::Invalid(_))),
+                    matches!(
+                        s.remove_attachment(&t.id, bad, "me"),
+                        Err(StoreError::Invalid(_))
+                    ),
                     "remove {bad:?}"
                 );
             }
@@ -863,7 +991,10 @@ mod tests {
                 s.add_attachment(&t.id, "a.txt", b"two", "me"),
                 Err(StoreError::Invalid(_))
             ));
-            assert_eq!(fs::read(s.attachment_path(&t.id, "a.txt").unwrap()).unwrap(), b"one");
+            assert_eq!(
+                fs::read(s.attachment_path(&t.id, "a.txt").unwrap()).unwrap(),
+                b"one"
+            );
             assert_eq!(s.get(&t.id).unwrap().attachments.len(), 1);
             // A file present in the folder but not yet listed is not overwritten either.
             fs::write(folder(&s, &t.id).join("b.txt"), "hand").unwrap();
@@ -871,7 +1002,10 @@ mod tests {
                 s.add_attachment(&t.id, "b.txt", b"two", "me"),
                 Err(StoreError::Invalid(_))
             ));
-            assert_eq!(fs::read_to_string(folder(&s, &t.id).join("b.txt")).unwrap(), "hand");
+            assert_eq!(
+                fs::read_to_string(folder(&s, &t.id).join("b.txt")).unwrap(),
+                "hand"
+            );
         }
 
         #[test]
@@ -906,7 +1040,10 @@ mod tests {
             let h = got.history.last().unwrap();
             assert_eq!(h.text, "attachment removed: a.txt");
             assert_eq!(h.actor, "agent");
-            assert!(matches!(s.attachment_path(&t.id, "a.txt"), Err(StoreError::NotFound(_))));
+            assert!(matches!(
+                s.attachment_path(&t.id, "a.txt"),
+                Err(StoreError::NotFound(_))
+            ));
             assert!(matches!(
                 s.remove_attachment(&t.id, "a.txt", "me"),
                 Err(StoreError::NotFound(_))
@@ -921,7 +1058,10 @@ mod tests {
                     s.add_attachment(id, "a.txt", b"x", "me"),
                     Err(StoreError::NotFound(_))
                 ));
-                assert!(matches!(s.attachment_path(id, "a.txt"), Err(StoreError::NotFound(_))));
+                assert!(matches!(
+                    s.attachment_path(id, "a.txt"),
+                    Err(StoreError::NotFound(_))
+                ));
                 assert!(matches!(
                     s.remove_attachment(id, "a.txt", "me"),
                     Err(StoreError::NotFound(_))
@@ -941,7 +1081,10 @@ mod tests {
             let p = folder(&s, &t.id).join("a.txt");
             fs::remove_file(&p).unwrap();
             std::os::unix::fs::symlink(&outside, &p).unwrap();
-            assert!(matches!(s.attachment_path(&t.id, "a.txt"), Err(StoreError::Invalid(_))));
+            assert!(matches!(
+                s.attachment_path(&t.id, "a.txt"),
+                Err(StoreError::Invalid(_))
+            ));
             // Removing it deletes the link, never the target.
             s.remove_attachment(&t.id, "a.txt", "me").unwrap();
             assert_eq!(fs::read_to_string(&outside).unwrap(), "secret");
@@ -956,7 +1099,10 @@ mod tests {
             let outside = d.path().join("elsewhere");
             fs::rename(folder(&s, &t.id), &outside).unwrap();
             std::os::unix::fs::symlink(&outside, folder(&s, &t.id)).unwrap();
-            assert!(matches!(s.attachment_path(&t.id, "a.txt"), Err(StoreError::Invalid(_))));
+            assert!(matches!(
+                s.attachment_path(&t.id, "a.txt"),
+                Err(StoreError::Invalid(_))
+            ));
             assert!(matches!(
                 s.add_attachment(&t.id, "b.txt", b"x", "me"),
                 Err(StoreError::Invalid(_))
