@@ -1,10 +1,10 @@
 //! Folder-backed ticket store: one Markdown file per ticket, written only by this process.
 
-use crate::ticket::{Context, HistoryEntry, Priority, Status, Ticket};
+use crate::ticket::{Attachment, Context, HistoryEntry, Priority, Status, Ticket};
 use serde::Serialize;
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use time::OffsetDateTime;
@@ -20,7 +20,7 @@ pub enum StoreError {
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StoreError::NotFound(id) => write!(f, "ticket not found: {id}"),
+            StoreError::NotFound(what) => write!(f, "not found: {what}"),
             StoreError::Invalid(m) => write!(f, "invalid: {m}"),
             StoreError::TooLarge => write!(f, "attachment too large"),
             StoreError::Io(m) => write!(f, "io error: {m}"),
@@ -128,9 +128,57 @@ fn clean_tags(tags: Vec<String>) -> Vec<String> {
     out
 }
 
-fn ticket_number(file_name: &str) -> Option<u64> {
-    file_name.strip_suffix(".md")?.strip_prefix("T-")?.parse().ok()
+/// True for `T-<digits>`: the only ids that become file names.
+fn valid_id(id: &str) -> bool {
+    id.strip_prefix("T-").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
+
+fn ticket_number(file_name: &str) -> Option<u64> {
+    let id = file_name.strip_suffix(".md")?;
+    if !valid_id(id) {
+        return None;
+    }
+    id[2..].parse().ok()
+}
+
+/// A name that can only ever be a plain file directly inside an attachments folder:
+/// non-empty, at most 255 bytes, no `/`, `\`, NUL or `..`, and not starting with `.`.
+pub fn valid_attachment_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !name.starts_with('.')
+        && !name.contains(['/', '\\', '\0'])
+        && !name.contains("..")
+}
+
+/// Write `dest` atomically: `fill` writes a fresh temp file, which is then renamed
+/// over `dest`. The temp file is removed on any failure. A file or symlink already at
+/// `tmp` is removed first and the temp file is created exclusively, so a planted
+/// symlink is never followed.
+fn write_atomic(tmp: &Path, dest: &Path, fill: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
+    let _ = fs::remove_file(tmp);
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).open(tmp)?;
+    let r = fill(&mut f).and_then(|()| f.sync_all()).and_then(|()| {
+        drop(f);
+        fs::rename(tmp, dest)
+    });
+    if r.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    r
+}
+
+/// Is `p` a real directory (not a symlink)? `Ok(false)` when it does not exist.
+fn is_real_dir(p: &Path) -> Result<bool> {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() => Ok(true),
+        Ok(_) => Err(StoreError::Invalid(format!("{} is not a plain folder", p.display()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+const UPLOAD_TMP: &str = ".upload.tmp";
 
 impl Store {
     pub fn open(dir: PathBuf, max_attachment_bytes: u64) -> io::Result<Store> {
@@ -153,11 +201,29 @@ impl Store {
     }
 
     fn path(&self, id: &str) -> Result<PathBuf> {
-        let ok = id.strip_prefix("T-").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-        if !ok {
+        if !valid_id(id) {
             return Err(StoreError::NotFound(id.to_string()));
         }
         Ok(self.inner.dir.join(format!("{id}.md")))
+    }
+
+    /// The attachments folder of a valid id. Builds a path only; touches nothing.
+    fn attachments_dir(&self, id: &str) -> Result<PathBuf> {
+        if !valid_id(id) {
+            return Err(StoreError::NotFound(id.to_string()));
+        }
+        Ok(self.inner.dir.join(format!("{id}.attachments")))
+    }
+
+    /// Check id and name before any path is built from them.
+    fn check_attachment_args(id: &str, name: &str) -> Result<()> {
+        if !valid_id(id) {
+            return Err(StoreError::NotFound(id.to_string()));
+        }
+        if !valid_attachment_name(name) {
+            return Err(StoreError::Invalid(format!("bad attachment name: {name:?}")));
+        }
+        Ok(())
     }
 
     fn read(&self, id: &str) -> Result<Ticket> {
@@ -179,11 +245,7 @@ impl Store {
         }
         let path = self.path(&t.id)?;
         let tmp = self.inner.dir.join(format!(".{}.tmp", t.id));
-        fs::write(&tmp, t.render())?;
-        if let Err(e) = fs::rename(&tmp, &path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
-        }
+        write_atomic(&tmp, &path, |f| f.write_all(t.render().as_bytes()))?;
         Ok(())
     }
 
@@ -346,6 +408,93 @@ impl Store {
         Self::note(&mut t, actor, format!("comment: {text}"));
         self.write(&mut t)?;
         Ok(t)
+    }
+
+    /// Store `bytes` as attachment `name` of ticket `id`. Never overwrites: a name that is
+    /// listed or already present in the folder is `Invalid`. Over the size limit is
+    /// `TooLarge`, checked before anything is written.
+    pub fn add_attachment(&self, id: &str, name: &str, bytes: &[u8], actor: &str) -> Result<Attachment> {
+        Self::check_attachment_args(id, name)?;
+        if bytes.len() as u64 > self.inner.max_attachment_bytes {
+            return Err(StoreError::TooLarge);
+        }
+        let _g = self.lock();
+        let mut t = self.read(id)?;
+        if t.attachments.iter().any(|a| a.name == name) {
+            return Err(StoreError::Invalid(format!("{id} already has an attachment named {name:?}")));
+        }
+        let dir = self.attachments_dir(id)?;
+        if !is_real_dir(&dir)? {
+            fs::create_dir(&dir)?;
+        }
+        let dest = dir.join(name);
+        match fs::symlink_metadata(&dest) {
+            Ok(_) => {
+                return Err(StoreError::Invalid(format!("{id} already has a file named {name:?}")));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        write_atomic(&dir.join(UPLOAD_TMP), &dest, |f| f.write_all(bytes))?;
+        let a = Attachment {
+            name: name.to_string(),
+            media_type: mime_guess::from_path(name).first_or_octet_stream().essence_str().to_string(),
+            size: bytes.len() as u64,
+            added_by: actor.to_string(),
+            added_at: OffsetDateTime::now_utc(),
+        };
+        t.attachments.push(a.clone());
+        Self::note(&mut t, actor, format!("attachment added: {name}"));
+        if let Err(e) = self.write(&mut t) {
+            // Keep the folder in sync with the front matter.
+            let _ = fs::remove_file(&dest);
+            return Err(e);
+        }
+        Ok(a)
+    }
+
+    /// Path of a listed attachment that exists as a plain file directly inside the
+    /// ticket's attachments folder. A symlinked folder or file is `Invalid`.
+    pub fn attachment_path(&self, id: &str, name: &str) -> Result<PathBuf> {
+        Self::check_attachment_args(id, name)?;
+        let t = self.read(id)?;
+        let missing = || StoreError::NotFound(format!("{id} attachment {name}"));
+        if !t.attachments.iter().any(|a| a.name == name) {
+            return Err(missing());
+        }
+        let dir = self.attachments_dir(id)?;
+        if !is_real_dir(&dir)? {
+            return Err(missing());
+        }
+        let p = dir.join(name);
+        match fs::symlink_metadata(&p) {
+            Ok(m) if m.is_file() => Ok(p),
+            Ok(_) => Err(StoreError::Invalid(format!("{id} attachment {name:?} is not a plain file"))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(missing()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Delete a listed attachment's file (a symlink is unlinked, never followed) and its
+    /// front matter entry. The folder stays, even when empty.
+    pub fn remove_attachment(&self, id: &str, name: &str, actor: &str) -> Result<()> {
+        Self::check_attachment_args(id, name)?;
+        let _g = self.lock();
+        let mut t = self.read(id)?;
+        let Some(i) = t.attachments.iter().position(|a| a.name == name) else {
+            return Err(StoreError::NotFound(format!("{id} attachment {name}")));
+        };
+        let dir = self.attachments_dir(id)?;
+        if is_real_dir(&dir)? {
+            match fs::remove_file(dir.join(name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        t.attachments.remove(i);
+        Self::note(&mut t, actor, format!("attachment removed: {name}"));
+        self.write(&mut t)
     }
 }
 
@@ -562,5 +711,262 @@ mod tests {
         }
         let j = serde_json::to_value(&s.list(&Filter::default())[0]).unwrap();
         assert_eq!(j["kind"], "ok");
+    }
+
+    #[test]
+    fn ticket_number_requires_digits_only() {
+        assert_eq!(ticket_number("T-0007.md"), Some(7));
+        assert_eq!(ticket_number("T-+5.md"), None);
+        assert_eq!(ticket_number("T-.md"), None);
+        assert_eq!(ticket_number("T- 5.md"), None);
+        let (_d, s) = store();
+        fs::write(s.dir().join("T-+5.md"), "+++\n+++\n").unwrap();
+        assert_eq!(s.create(new("a"), "me").unwrap().id, "T-0001");
+    }
+
+    #[test]
+    fn failed_temp_write_leaves_no_temp_file() {
+        let d = tempfile::tempdir().unwrap();
+        let tmp = d.path().join(".x.tmp");
+        let dest = d.path().join("x");
+        let r = write_atomic(&tmp, &dest, |f| {
+            f.write_all(b"partial")?;
+            Err(io::Error::other("disk full"))
+        });
+        assert!(r.is_err());
+        assert!(!tmp.exists());
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn failed_rename_leaves_no_temp_file() {
+        let d = tempfile::tempdir().unwrap();
+        let tmp = d.path().join(".x.tmp");
+        let dest = d.path().join("x");
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("inside"), "keep").unwrap();
+        assert!(write_atomic(&tmp, &dest, |f| f.write_all(b"data")).is_err());
+        assert!(!tmp.exists());
+        assert_eq!(fs::read_to_string(dest.join("inside")).unwrap(), "keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_write_does_not_follow_planted_symlink() {
+        let d = tempfile::tempdir().unwrap();
+        let outside = d.path().join("outside");
+        fs::write(&outside, "secret").unwrap();
+        let tmp = d.path().join(".x.tmp");
+        std::os::unix::fs::symlink(&outside, &tmp).unwrap();
+        write_atomic(&tmp, &d.path().join("x"), |f| f.write_all(b"new")).unwrap();
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "secret");
+        assert_eq!(fs::read_to_string(d.path().join("x")).unwrap(), "new");
+    }
+
+    mod attachments {
+        use super::*;
+
+        const BAD: [&str; 5] = ["../x", "a/b", ".hidden", "", "a\\b"];
+
+        fn small_store() -> (tempfile::TempDir, Store) {
+            let d = tempfile::tempdir().unwrap();
+            let s = Store::open(d.path().join("tickets"), 10).unwrap();
+            (d, s)
+        }
+
+        fn folder(s: &Store, id: &str) -> PathBuf {
+            s.dir().join(format!("{id}.attachments"))
+        }
+
+        #[test]
+        fn valid_attachment_name_rules() {
+            assert!(valid_attachment_name("log.txt"));
+            assert!(valid_attachment_name("a.b.c"));
+            assert!(valid_attachment_name("screen shot (1).png"));
+            assert!(valid_attachment_name(&"a".repeat(255)));
+            for bad in BAD {
+                assert!(!valid_attachment_name(bad), "{bad:?} accepted");
+            }
+            assert!(!valid_attachment_name(".."));
+            assert!(!valid_attachment_name("a..b"));
+            assert!(!valid_attachment_name("a\0b"));
+            assert!(!valid_attachment_name(&"a".repeat(256)));
+            // 255 bytes max, counted in bytes not chars.
+            assert!(!valid_attachment_name(&"é".repeat(128)));
+        }
+
+        #[test]
+        fn add_then_read_back_bytes() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            s.add_attachment(&t.id, "log.txt", b"hello", "me").unwrap();
+            let p = s.attachment_path(&t.id, "log.txt").unwrap();
+            assert_eq!(p, folder(&s, &t.id).join("log.txt"));
+            assert_eq!(fs::read(&p).unwrap(), b"hello");
+            // No temp file is left in the folder.
+            let names: Vec<_> = fs::read_dir(folder(&s, &t.id))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(names, vec!["log.txt"]);
+        }
+
+        #[test]
+        fn add_records_metadata_and_history() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            let a = s.add_attachment(&t.id, "shot.png", b"png", "agent").unwrap();
+            assert_eq!(a.name, "shot.png");
+            assert_eq!(a.media_type, "image/png");
+            assert_eq!(a.size, 3);
+            assert_eq!(a.added_by, "agent");
+            let b = s.add_attachment(&t.id, "blob.zzqq", b"x", "agent").unwrap();
+            assert_eq!(b.media_type, "application/octet-stream");
+            let got = s.get(&t.id).unwrap();
+            assert_eq!(got.attachments, vec![a, b]);
+            let h = &got.history[got.history.len() - 2];
+            assert_eq!(h.text, "attachment added: shot.png");
+            assert_eq!(h.actor, "agent");
+        }
+
+        #[test]
+        fn rejects_traversal_and_bad_names() {
+            let (d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            for bad in BAD {
+                assert!(
+                    matches!(s.add_attachment(&t.id, bad, b"x", "me"), Err(StoreError::Invalid(_))),
+                    "add {bad:?}"
+                );
+                assert!(
+                    matches!(s.attachment_path(&t.id, bad), Err(StoreError::Invalid(_))),
+                    "path {bad:?}"
+                );
+                assert!(
+                    matches!(s.remove_attachment(&t.id, bad, "me"), Err(StoreError::Invalid(_))),
+                    "remove {bad:?}"
+                );
+            }
+            // Nothing touched the file system: no folder, nothing outside the store.
+            assert!(!folder(&s, &t.id).exists());
+            assert!(!d.path().join("x").exists());
+            assert!(!s.dir().join("x").exists());
+            assert!(s.get(&t.id).unwrap().attachments.is_empty());
+        }
+
+        #[test]
+        fn duplicate_name_rejected() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            s.add_attachment(&t.id, "a.txt", b"one", "me").unwrap();
+            assert!(matches!(
+                s.add_attachment(&t.id, "a.txt", b"two", "me"),
+                Err(StoreError::Invalid(_))
+            ));
+            assert_eq!(fs::read(s.attachment_path(&t.id, "a.txt").unwrap()).unwrap(), b"one");
+            assert_eq!(s.get(&t.id).unwrap().attachments.len(), 1);
+            // A file present in the folder but not yet listed is not overwritten either.
+            fs::write(folder(&s, &t.id).join("b.txt"), "hand").unwrap();
+            assert!(matches!(
+                s.add_attachment(&t.id, "b.txt", b"two", "me"),
+                Err(StoreError::Invalid(_))
+            ));
+            assert_eq!(fs::read_to_string(folder(&s, &t.id).join("b.txt")).unwrap(), "hand");
+        }
+
+        #[test]
+        fn oversize_rejected_and_leaves_no_file() {
+            let (_d, s) = small_store();
+            let t = s.create(new("a"), "me").unwrap();
+            assert_eq!(
+                s.add_attachment(&t.id, "big.bin", &[0u8; 11], "me"),
+                Err(StoreError::TooLarge)
+            );
+            let f = folder(&s, &t.id);
+            assert!(!f.exists() || fs::read_dir(&f).unwrap().next().is_none());
+            let got = s.get(&t.id).unwrap();
+            assert!(got.attachments.is_empty());
+            assert_eq!(got.history.len(), 1);
+            // Exactly the limit is fine.
+            s.add_attachment(&t.id, "ok.bin", &[0u8; 10], "me").unwrap();
+        }
+
+        #[test]
+        fn remove_deletes_file_and_entry() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            s.add_attachment(&t.id, "a.txt", b"one", "me").unwrap();
+            let p = s.attachment_path(&t.id, "a.txt").unwrap();
+            s.remove_attachment(&t.id, "a.txt", "agent").unwrap();
+            assert!(!p.exists());
+            // Removing the last file leaves the folder in place.
+            assert!(folder(&s, &t.id).is_dir());
+            let got = s.get(&t.id).unwrap();
+            assert!(got.attachments.is_empty());
+            let h = got.history.last().unwrap();
+            assert_eq!(h.text, "attachment removed: a.txt");
+            assert_eq!(h.actor, "agent");
+            assert!(matches!(s.attachment_path(&t.id, "a.txt"), Err(StoreError::NotFound(_))));
+            assert!(matches!(
+                s.remove_attachment(&t.id, "a.txt", "me"),
+                Err(StoreError::NotFound(_))
+            ));
+        }
+
+        #[test]
+        fn unknown_ticket_is_not_found() {
+            let (_d, s) = store();
+            for id in ["T-9999", "../T-0001", "T-+1", "x"] {
+                assert!(matches!(
+                    s.add_attachment(id, "a.txt", b"x", "me"),
+                    Err(StoreError::NotFound(_))
+                ));
+                assert!(matches!(s.attachment_path(id, "a.txt"), Err(StoreError::NotFound(_))));
+                assert!(matches!(
+                    s.remove_attachment(id, "a.txt", "me"),
+                    Err(StoreError::NotFound(_))
+                ));
+            }
+            assert!(!folder(&s, "T-9999").exists());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn symlinked_attachment_is_not_served() {
+            let (d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            s.add_attachment(&t.id, "a.txt", b"one", "me").unwrap();
+            let outside = d.path().join("secret");
+            fs::write(&outside, "secret").unwrap();
+            let p = folder(&s, &t.id).join("a.txt");
+            fs::remove_file(&p).unwrap();
+            std::os::unix::fs::symlink(&outside, &p).unwrap();
+            assert!(matches!(s.attachment_path(&t.id, "a.txt"), Err(StoreError::Invalid(_))));
+            // Removing it deletes the link, never the target.
+            s.remove_attachment(&t.id, "a.txt", "me").unwrap();
+            assert_eq!(fs::read_to_string(&outside).unwrap(), "secret");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn symlinked_attachments_folder_is_rejected() {
+            let (d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            s.add_attachment(&t.id, "a.txt", b"one", "me").unwrap();
+            let outside = d.path().join("elsewhere");
+            fs::rename(folder(&s, &t.id), &outside).unwrap();
+            std::os::unix::fs::symlink(&outside, folder(&s, &t.id)).unwrap();
+            assert!(matches!(s.attachment_path(&t.id, "a.txt"), Err(StoreError::Invalid(_))));
+            assert!(matches!(
+                s.add_attachment(&t.id, "b.txt", b"x", "me"),
+                Err(StoreError::Invalid(_))
+            ));
+            assert!(!outside.join("b.txt").exists());
+            assert!(matches!(
+                s.remove_attachment(&t.id, "a.txt", "me"),
+                Err(StoreError::Invalid(_))
+            ));
+            assert!(outside.join("a.txt").exists());
+        }
     }
 }
