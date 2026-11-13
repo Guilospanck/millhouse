@@ -60,12 +60,12 @@
   - `Ticket::parse(id: &str, text: &str) -> Result<Ticket, String>`; `Ticket::render(&self) -> String`; `Ticket::problems(&self) -> Vec<String>` (one entry per missing or empty required field, e.g. `"missing title"`).
 - File format: TOML front matter between `+++` lines (all fields except `id` and `description`, history and attachments as `[[history]]` and `[[attachments]]` tables), then the description as the Markdown body. The id comes from the file name, never from the file content.
 
-- [ ] **Step 1: Scaffold.** `cargo init --lib --name millhouse`, add `src/main.rs`, `.gitignore`, `cargo add serde --features derive`, `cargo add toml time --features time/serde,time/formatting,time/parsing`.
+- [ ] **Step 1: Scaffold.** `cargo init --lib --name millhouse`, add `src/main.rs`, `.gitignore`, `cargo add serde --features derive`, `cargo add toml`, then `cargo add time --features serde,formatting,parsing`.
 - [ ] **Step 2: Write failing tests** `render_then_parse_round_trips` (a ticket with tags, one history entry, one attachment and a multi-line description survives), `parse_defaults_priority_normal_and_status_backlog`, `missing_required_fields_are_reported` (`problems()` of a file with only `title` lists project and context), `empty_title_counts_as_missing`, `broken_front_matter_is_an_error`.
 - [ ] **Step 3: Run** `cargo test ticket` — expected: FAIL (items not defined).
 - [ ] **Step 4: Implement** the types and the four functions in `src/ticket.rs`. Lenient parse: required fields are `Option`; only syntactically broken TOML is an `Err`.
 - [ ] **Step 5: Run** `cargo test ticket` — expected: PASS.
-- [ ] **Step 6: Commit** `design.md`, this plan and the scaffold: `git add -A && git commit -m "feat: ticket model with front matter"`.
+- [ ] **Step 6: Commit** the scaffold (`design.md` and this plan are already committed): `git add -A && git commit -m "feat: ticket model with front matter"`.
 
 ### Task 2: Store (create, list, update, status, queue, comment, history)
 
@@ -82,7 +82,7 @@
   - `struct Filter { project: Option<String>, context: Option<Context>, tag: Option<String>, status: Option<Status>, priority: Option<Priority> }` (`Default`)
   - `enum TicketEntry { Ok { ticket: Ticket, problems: Vec<String> }, Broken { id: String, error: String } }` (serializable, tagged by `kind`)
   - `enum StoreError { NotFound(String), Invalid(String), TooLarge, Io(String) }` (`Display`)
-  - Methods, all taking `actor: &str` last when they write: `create(NewTicket, actor) -> Result<Ticket>`, `get(id) -> Result<Ticket>`, `list(&Filter) -> Vec<TicketEntry>` (sorted by id; `Broken` entries match no filter field except an empty filter), `update(id, TicketPatch, actor)`, `set_status(id, Status, note: Option<&str>, actor)`, `queue(id, actor)`, `unqueue(id, actor)`, `comment(id, text, actor)`; each returns the updated `Ticket`.
+  - Methods, all taking `actor: &str` last when they write: `create(NewTicket, actor) -> Result<Ticket>`, `get(id) -> Result<Ticket>`, `list(&Filter) -> Vec<TicketEntry>` (sorted by id; `Broken` entries match no filter field except an empty filter), `update(id, TicketPatch, actor)`, `set_status(id, Status, note: Option<&str>, actor)`, `queue(id, actor)`, `unqueue(id, actor)`, `comment(id, text, actor)`; each returns the updated `Ticket`. Also `dir(&self) -> &Path` and `max_attachment_bytes(&self) -> u64` (used by Tasks 4 and 6).
 - Rules: `create` rejects empty title/project with `Invalid`; tags are trimmed, empty ones dropped, duplicates removed (order kept); writes go to a temp file then `rename`; every write appends a `HistoryEntry` describing the change (`"created"`, `"set status backlog → queued"` plus note, `"updated title, tags"`, comments as `"comment: <text>"`); setting status `Queued` (including via `queue`) fails with `Invalid` if `problems()` is non-empty; `unqueue` only works from `Queued` and sets `Backlog`.
 
 - [ ] **Step 1: Write failing tests:** `create_assigns_sequential_ids_and_writes_file`, `create_rejects_empty_title`, `concurrent_creates_get_distinct_ids` (8 threads, all ids unique), `update_changes_only_given_fields_and_logs_history`, `tags_are_trimmed_and_deduplicated`, `queue_refused_when_required_field_missing` (write a file with no `project` by hand; assert `Invalid` and that status is unchanged), `unqueue_returns_to_backlog`, `set_status_blocked_records_note`, `list_filters_by_each_field`, `list_reports_broken_file_without_failing` (file with `+++` garbage), `hand_edited_file_with_problems_is_listed_with_them`.
@@ -97,7 +97,7 @@
 
 **Interfaces:**
 - Consumes: Task 2 `Store`.
-- Produces: `add_attachment(&self, id: &str, name: &str, bytes: &[u8], actor: &str) -> Result<Attachment, StoreError>`, `attachment_path(&self, id: &str, name: &str) -> Result<PathBuf, StoreError>`, `remove_attachment(&self, id: &str, name: &str, actor: &str) -> Result<(), StoreError>`.
+- Produces: `pub fn valid_attachment_name(name: &str) -> bool` (Task 5 reuses it), `add_attachment(&self, id: &str, name: &str, bytes: &[u8], actor: &str) -> Result<Attachment, StoreError>`, `attachment_path(&self, id: &str, name: &str) -> Result<PathBuf, StoreError>`, `remove_attachment(&self, id: &str, name: &str, actor: &str) -> Result<(), StoreError>`.
 - Rules: a valid name is non-empty, has no `/`, `\`, NUL or `..`, does not start with `.`, is at most 255 bytes; an existing name is `Invalid` (no silent overwrite); more than `max_attachment_bytes` is `TooLarge` and nothing is written; `media_type` from `mime_guess` (fallback `application/octet-stream`); add and remove append history; the front matter list stays in sync with the folder; removing the last file leaves the folder in place.
 
 - [ ] **Step 1: Write failing tests:** `add_then_read_back_bytes`, `add_records_metadata_and_history`, `rejects_traversal_and_bad_names` (cases `../x`, `a/b`, `.hidden`, ``, `a\b`) for add, path and remove, `duplicate_name_rejected`, `oversize_rejected_and_leaves_no_file` (limit 10 bytes, 11 sent; folder has no entries), `remove_deletes_file_and_entry`, `unknown_ticket_is_not_found`.
@@ -207,7 +207,7 @@
 - [ ] **Step 1: Write failing test** in `board.test.ts` for a pure helper `parseTags(input: string): string[]` (trims, drops empties, dedupes) added to `board.ts`.
 - [ ] **Step 2: Run** `pnpm vitest run` — expected: FAIL; implement `parseTags`; re-run — PASS.
 - [ ] **Step 3: Implement** the two components and wire them into `App.svelte`.
-- [ ] **Step 4: Verify end to end.** Run `pnpm --dir web build`, then `timeout -k 5 120 cargo run -- serve --tickets-dir "$(mktemp -d)"` in the background; with the printed token `curl` the REST API to create a ticket, then open the page and confirm: the card appears without reload, the drawer edits and logs history, an image upload previews, a flagged hand-written file shows "needs fields" and refuses queueing, and the MCP client test from Task 7 passes against the same binary. Stop the server afterwards and list leftover processes.
+- [ ] **Step 4: Verify end to end.** Run `pnpm --dir web build`, then `timeout -k 5 120 cargo run -- serve --tickets-dir "$(mktemp -d)"` in the background; with the printed token `curl` the REST API to create a ticket, then open the page and confirm: the card appears without reload, the drawer edits and logs history, an image upload previews, a flagged hand-written file shows "needs fields" and refuses queueing, and the MCP client test from Task 7 passes against the same binary. You cannot open a browser: verify the REST, upload and hand-edit parts with `curl`, `pnpm build`, `pnpm vitest run` and `pnpm exec svelte-check`, and list the visual checks (card appears live, image preview, flag display) as "not verified visually" in your report. Stop the server afterwards and list leftover processes.
 - [ ] **Step 5: Commit** `feat: ticket drawer, create form and README`.
 
 ---
