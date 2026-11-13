@@ -578,8 +578,10 @@ impl Store {
             FileText::Text(t) => t.trim().parse::<u64>().unwrap_or(0),
             _ => 0,
         };
-        let num = max.saturating_add(1).max(mark);
-        let next = num.saturating_add(1).to_string();
+        let exhausted =
+            || StoreError::Invalid("ticket id counter exhausted; fix the .next-id file".into());
+        let num = max.checked_add(1).ok_or_else(exhausted)?.max(mark);
+        let next = num.checked_add(1).ok_or_else(exhausted)?.to_string();
         write_atomic(
             &dir.join(format!("{NEXT_ID}.tmp")),
             &dir.join(NEXT_ID),
@@ -1086,6 +1088,24 @@ mod tests {
         assert_eq!(a.history[0].actor, "me");
         assert_eq!(s.get("T-0002").unwrap(), b);
         assert_eq!(s.max_attachment_bytes(), 1000);
+    }
+
+    #[test]
+    fn create_refuses_an_exhausted_id_counter() {
+        let (_d, s) = store();
+        fs::write(s.dir().join(".next-id"), "18446744073709551615").unwrap();
+        for _ in 0..2 {
+            match s.create(new("a"), "me") {
+                Err(StoreError::Invalid(m)) => assert!(m.contains("counter exhausted"), "{m}"),
+                other => panic!("expected Invalid, got {other:?}"),
+            }
+        }
+        let files: Vec<_> = fs::read_dir(s.dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".md"))
+            .collect();
+        assert!(files.is_empty(), "{files:?}");
     }
 
     #[test]
