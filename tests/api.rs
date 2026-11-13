@@ -1,0 +1,652 @@
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use http_body_util::BodyExt;
+use millhouse::http::{guard_host, router};
+use millhouse::store::Store;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use tempfile::TempDir;
+use tokio::sync::broadcast;
+use tower::ServiceExt;
+
+const TOKEN: &str = "test-token-0123456789abcdef";
+const MIB: u64 = 1024 * 1024;
+
+struct App {
+    _dir: TempDir,
+    store: Store,
+    web: PathBuf,
+    changes: broadcast::Sender<()>,
+    app: Router,
+}
+
+fn app_with_limit(limit: u64) -> App {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("tickets"), limit).unwrap();
+    let web = dir.path().join("web");
+    std::fs::create_dir_all(web.join("assets")).unwrap();
+    std::fs::write(web.join("index.html"), "<!doctype html><p>board</p>").unwrap();
+    std::fs::write(web.join("assets/app.js"), "console.log(1)").unwrap();
+    std::fs::write(dir.path().join("secret.txt"), "top secret").unwrap();
+    let (changes, _) = broadcast::channel(16);
+    let app = router(
+        store.clone(),
+        TOKEN.to_string(),
+        web.clone(),
+        changes.clone(),
+    );
+    App {
+        _dir: dir,
+        store,
+        web,
+        changes,
+        app,
+    }
+}
+
+fn app() -> App {
+    app_with_limit(25 * MIB)
+}
+
+fn req(method: &str, uri: &str, body: Body) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .body(body)
+        .unwrap()
+}
+
+fn json_req(method: &str, uri: &str, v: Value) -> Request<Body> {
+    let mut r = req(method, uri, Body::from(v.to_string()));
+    r.headers_mut()
+        .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    r
+}
+
+async fn send(app: &Router, r: Request<Body>) -> (StatusCode, Vec<u8>) {
+    let res = app.clone().oneshot(r).await.unwrap();
+    let status = res.status();
+    let body = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+    (status, body)
+}
+
+async fn send_json(app: &Router, r: Request<Body>) -> (StatusCode, Value) {
+    let (s, b) = send(app, r).await;
+    let v = serde_json::from_slice(&b)
+        .unwrap_or_else(|_| panic!("not JSON ({s}): {}", String::from_utf8_lossy(&b)));
+    (s, v)
+}
+
+fn new_ticket() -> Value {
+    json!({"title": "Fix login", "project": "web", "context": "work", "tags": ["auth"], "description": "It breaks.\n"})
+}
+
+async fn create(app: &Router) -> String {
+    let (s, v) = send_json(app, json_req("POST", "/api/tickets", new_ticket())).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    v["id"].as_str().unwrap().to_string()
+}
+
+fn assert_error(v: &Value) {
+    assert!(v["error"].is_string(), "expected error shape, got {v}");
+}
+
+#[tokio::test]
+async fn api_requires_bearer_token() {
+    let a = app();
+    let none = Request::get("/api/tickets").body(Body::empty()).unwrap();
+    let (s, v) = send_json(&a.app, none).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_error(&v);
+
+    for bad in [
+        "Bearer wrong",
+        "Bearer test-token-0123456789abcdeX",
+        "Bearer test-token-0123456789abcde",
+        TOKEN,
+        "Basic dGVzdA==",
+        "bearer",
+    ] {
+        let r = Request::get("/api/tickets")
+            .header(header::AUTHORIZATION, bad)
+            .body(Body::empty())
+            .unwrap();
+        let (s, v) = send_json(&a.app, r).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{bad}");
+        assert_error(&v);
+    }
+
+    let (s, v) = send_json(&a.app, req("GET", "/api/tickets", Body::empty())).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v, json!([]));
+}
+
+#[tokio::test]
+async fn unknown_api_path_is_json_404_not_index() {
+    let a = app();
+    let (s, v) = send_json(&a.app, req("GET", "/api/nope", Body::empty())).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_error(&v);
+}
+
+#[tokio::test]
+async fn create_get_list_round_trip() {
+    let a = app();
+    let id = create(&a.app).await;
+    assert_eq!(id, "T-0001");
+
+    let (s, t) = send_json(&a.app, req("GET", "/api/tickets/T-0001", Body::empty())).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(t["id"], "T-0001");
+    assert_eq!(t["title"], "Fix login");
+    assert_eq!(t["description"], "It breaks.\n");
+    assert_eq!(t["status"], "backlog");
+    assert_eq!(t["history"][0]["actor"], "owner");
+
+    let (s, v) = send_json(&a.app, req("GET", "/api/tickets", Body::empty())).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v[0]["kind"], "ok");
+    assert_eq!(v[0]["ticket"]["id"], "T-0001");
+
+    let (_, v) = send_json(
+        &a.app,
+        req("GET", "/api/tickets?project=other", Body::empty()),
+    )
+    .await;
+    assert_eq!(v, json!([]));
+    let (_, v) = send_json(
+        &a.app,
+        req(
+            "GET",
+            "/api/tickets?project=web&context=work&tag=auth&status=backlog&priority=normal",
+            Body::empty(),
+        ),
+    )
+    .await;
+    assert_eq!(v.as_array().unwrap().len(), 1);
+
+    let (s, v) = send_json(
+        &a.app,
+        req("GET", "/api/tickets?status=bogus", Body::empty()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_error(&v);
+
+    let (s, t) = send_json(
+        &a.app,
+        json_req(
+            "PATCH",
+            "/api/tickets/T-0001",
+            json!({"title": "Fix logout", "priority": "high"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{t}");
+    assert_eq!(t["title"], "Fix logout");
+    assert_eq!(t["priority"], "high");
+    assert_eq!(
+        a.store.get("T-0001").unwrap().title.as_deref(),
+        Some("Fix logout")
+    );
+}
+
+#[tokio::test]
+async fn invalid_create_is_400() {
+    let a = app();
+    let mut bad = new_ticket();
+    bad["title"] = json!("  ");
+    let (s, v) = send_json(&a.app, json_req("POST", "/api/tickets", bad)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_error(&v);
+
+    // Malformed JSON and a missing field are also JSON 400s, not axum's plain text.
+    let mut r = req("POST", "/api/tickets", Body::from("{not json"));
+    r.headers_mut()
+        .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    let (s, v) = send_json(&a.app, r).await;
+    assert!(s.is_client_error(), "{s}");
+    assert_error(&v);
+
+    let (s, v) = send_json(
+        &a.app,
+        json_req("POST", "/api/tickets", json!({"title": "x"})),
+    )
+    .await;
+    assert!(s.is_client_error(), "{s}");
+    assert_error(&v);
+    assert!(a.store.list(&Default::default()).is_empty());
+}
+
+#[tokio::test]
+async fn unknown_ticket_is_404() {
+    let a = app();
+    for (m, uri) in [
+        ("GET", "/api/tickets/T-0042"),
+        ("POST", "/api/tickets/T-0042/queue"),
+        ("GET", "/api/tickets/not-an-id"),
+    ] {
+        let (s, v) = send_json(&a.app, req(m, uri, Body::empty())).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{m} {uri}");
+        assert_error(&v);
+    }
+}
+
+#[tokio::test]
+async fn queue_of_flagged_ticket_is_400() {
+    let a = app();
+    std::fs::write(
+        a.store.dir().join("T-0007.md"),
+        "+++\ntitle = \"no project\"\n+++\nbody\n",
+    )
+    .unwrap();
+    let (s, v) = send_json(
+        &a.app,
+        req("POST", "/api/tickets/T-0007/queue", Body::empty()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_error(&v);
+    assert!(
+        v["error"].as_str().unwrap().contains("missing project"),
+        "{v}"
+    );
+
+    let id = create(&a.app).await;
+    let (s, t) = send_json(
+        &a.app,
+        req("POST", &format!("/api/tickets/{id}/queue"), Body::empty()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(t["status"], "queued");
+    let (s, t) = send_json(
+        &a.app,
+        req("POST", &format!("/api/tickets/{id}/unqueue"), Body::empty()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(t["status"], "backlog");
+}
+
+#[tokio::test]
+async fn status_and_comment_endpoints_update_history() {
+    let a = app();
+    let id = create(&a.app).await;
+    let (s, t) = send_json(
+        &a.app,
+        json_req(
+            "POST",
+            &format!("/api/tickets/{id}/status"),
+            json!({"status": "blocked", "note": "waiting on API"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{t}");
+    assert_eq!(t["status"], "blocked");
+    let last = t["history"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["actor"], "owner");
+    assert!(last["text"].as_str().unwrap().contains("waiting on API"));
+
+    let (s, t) = send_json(
+        &a.app,
+        json_req(
+            "POST",
+            &format!("/api/tickets/{id}/comments"),
+            json!({"text": "looked at it"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{t}");
+    let last = t["history"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["text"], "comment: looked at it");
+    assert_eq!(a.store.get(&id).unwrap().history.len(), 3);
+
+    let (s, v) = send_json(
+        &a.app,
+        json_req(
+            "POST",
+            &format!("/api/tickets/{id}/comments"),
+            json!({"text": " "}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_error(&v);
+}
+
+#[tokio::test]
+async fn upload_download_delete_attachment() {
+    let a = app();
+    let id = create(&a.app).await;
+    let uri = format!("/api/tickets/{id}/attachments?name=shot.png");
+    let (s, v) = send_json(&a.app, req("POST", &uri, Body::from(vec![1u8, 2, 3]))).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["name"], "shot.png");
+    assert_eq!(v["size"], 3);
+
+    let res = a
+        .app
+        .clone()
+        .oneshot(req(
+            "GET",
+            &format!("/api/tickets/{id}/attachments/shot.png"),
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[header::CONTENT_TYPE], "image/png");
+    assert_eq!(res.headers()["x-content-type-options"], "nosniff");
+    assert!(
+        res.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment")
+    );
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], &[1u8, 2, 3]);
+
+    let (s, _) = send(
+        &a.app,
+        req(
+            "DELETE",
+            &format!("/api/tickets/{id}/attachments/shot.png"),
+            Body::empty(),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert!(a.store.get(&id).unwrap().attachments.is_empty());
+    let (s, v) = send_json(
+        &a.app,
+        req(
+            "GET",
+            &format!("/api/tickets/{id}/attachments/shot.png"),
+            Body::empty(),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_error(&v);
+}
+
+#[tokio::test]
+async fn download_refuses_symlinked_attachment() {
+    let a = app();
+    let id = create(&a.app).await;
+    let uri = format!("/api/tickets/{id}/attachments?name=a.txt");
+    let (s, _) = send(&a.app, req("POST", &uri, Body::from("ok"))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let file = a.store.dir().join(format!("{id}.attachments/a.txt"));
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(a._dir.path().join("secret.txt"), &file).unwrap();
+    let (s, b) = send(
+        &a.app,
+        req(
+            "GET",
+            &format!("/api/tickets/{id}/attachments/a.txt"),
+            Body::empty(),
+        ),
+    )
+    .await;
+    assert!(s.is_client_error(), "{s}");
+    assert!(!String::from_utf8_lossy(&b).contains("top secret"));
+    let v: Value = serde_json::from_slice(&b).unwrap();
+    assert_error(&v);
+    // No absolute paths in error messages.
+    assert!(
+        !v["error"]
+            .as_str()
+            .unwrap()
+            .contains(a._dir.path().to_str().unwrap())
+    );
+}
+
+#[tokio::test]
+async fn download_refuses_symlinked_attachments_folder() {
+    let a = app();
+    let id = create(&a.app).await;
+    let uri = format!("/api/tickets/{id}/attachments?name=secret.txt");
+    let (s, _) = send(&a.app, req("POST", &uri, Body::from("ok"))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let folder = a.store.dir().join(format!("{id}.attachments"));
+    std::fs::remove_dir_all(&folder).unwrap();
+    std::os::unix::fs::symlink(a._dir.path(), &folder).unwrap();
+    let (s, b) = send(
+        &a.app,
+        req(
+            "GET",
+            &format!("/api/tickets/{id}/attachments/secret.txt"),
+            Body::empty(),
+        ),
+    )
+    .await;
+    assert!(s.is_client_error(), "{s}");
+    let text = String::from_utf8_lossy(&b);
+    assert!(!text.contains("top secret"));
+    assert!(!text.contains(a._dir.path().to_str().unwrap()), "{text}");
+}
+
+#[tokio::test]
+async fn upload_over_limit_is_413_and_not_stored() {
+    let a = app_with_limit(MIB);
+    let id = create(&a.app).await;
+    let uri = format!("/api/tickets/{id}/attachments?name=big.bin");
+
+    let (s, v) = send_json(
+        &a.app,
+        req("POST", &uri, Body::from(vec![0u8; (MIB + 1) as usize])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_error(&v);
+
+    // Far over the limit, sent as a stream without a length: rejected, not buffered.
+    let chunks = (0..8).map(|_| Ok::<_, std::io::Error>(vec![0u8; MIB as usize]));
+    let body = Body::from_stream(tokio_stream::iter(chunks));
+    let (s, v) = send_json(&a.app, req("POST", &uri, body)).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_error(&v);
+
+    assert!(a.store.get(&id).unwrap().attachments.is_empty());
+    let folder = a.store.dir().join(format!("{id}.attachments"));
+    assert!(!folder.join("big.bin").exists());
+
+    // Exactly at the limit is fine.
+    let (s, _) = send(
+        &a.app,
+        req("POST", &uri, Body::from(vec![0u8; MIB as usize])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn upload_larger_than_2mb_works_when_limit_allows() {
+    let a = app_with_limit(25 * MIB);
+    let id = create(&a.app).await;
+    let uri = format!("/api/tickets/{id}/attachments?name=video.bin");
+    let (s, v) = send_json(
+        &a.app,
+        req("POST", &uri, Body::from(vec![7u8; 3 * MIB as usize])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["size"], 3 * MIB);
+}
+
+#[tokio::test]
+async fn json_routes_keep_default_body_limit() {
+    let a = app_with_limit(25 * MIB);
+    let id = create(&a.app).await;
+    let big = "x".repeat(3 * MIB as usize);
+    let (s, v) = send_json(
+        &a.app,
+        json_req(
+            "POST",
+            &format!("/api/tickets/{id}/comments"),
+            json!({ "text": big }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_error(&v);
+}
+
+#[tokio::test]
+async fn traversal_name_is_400_on_all_attachment_routes() {
+    let a = app();
+    let id = create(&a.app).await;
+    for name in ["..%2Fsecret.txt", "%2E%2E", ".hidden", "a%2Fb", "a%5Cb"] {
+        let (s, v) = send_json(
+            &a.app,
+            req(
+                "POST",
+                &format!("/api/tickets/{id}/attachments?name={name}"),
+                Body::from("x"),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "upload {name}");
+        assert_error(&v);
+        for m in ["GET", "DELETE"] {
+            let (s, v) = send_json(
+                &a.app,
+                req(
+                    m,
+                    &format!("/api/tickets/{id}/attachments/{name}"),
+                    Body::empty(),
+                ),
+            )
+            .await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{m} {name}");
+            assert_error(&v);
+        }
+    }
+    let (s, v) = send_json(
+        &a.app,
+        req(
+            "POST",
+            &format!("/api/tickets/{id}/attachments"),
+            Body::from("x"),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "missing name");
+    assert_error(&v);
+}
+
+#[tokio::test]
+async fn static_index_served_without_token() {
+    let a = app();
+    for uri in ["/", "/board/T-0001"] {
+        let (s, b) = send(&a.app, Request::get(uri).body(Body::empty()).unwrap()).await;
+        assert_eq!(s, StatusCode::OK, "{uri}");
+        assert!(String::from_utf8_lossy(&b).contains("board"), "{uri}");
+    }
+    let (s, b) = send(
+        &a.app,
+        Request::get("/assets/app.js").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b, b"console.log(1)");
+    assert!(a.web.join("index.html").exists());
+}
+
+#[tokio::test]
+async fn static_never_serves_outside_web_dir() {
+    let a = app();
+    for uri in [
+        "/../secret.txt",
+        "/%2e%2e/secret.txt",
+        "/assets/../../secret.txt",
+        "/%2e%2e%2fsecret.txt",
+        "/..%5csecret.txt",
+    ] {
+        let (_, b) = send(&a.app, Request::get(uri).body(Body::empty()).unwrap()).await;
+        assert!(
+            !String::from_utf8_lossy(&b).contains("top secret"),
+            "{uri} leaked a file outside web_dir"
+        );
+    }
+}
+
+#[tokio::test]
+async fn events_stream_sends_changed() {
+    let a = app();
+    let res = a
+        .app
+        .clone()
+        .oneshot(req("GET", "/api/events", Body::empty()))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(
+        res.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    a.changes.send(()).unwrap();
+    let mut body = res.into_body();
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame())
+        .await
+        .expect("no event within 2 s")
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
+    assert!(text.contains("event: changed"), "{text}");
+
+    let none = Request::get("/api/events").body(Body::empty()).unwrap();
+    let (s, _) = send(&a.app, none).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+fn with_host(mut r: Request<Body>, host: &str) -> Request<Body> {
+    r.headers_mut().insert(header::HOST, host.parse().unwrap());
+    r
+}
+
+#[tokio::test]
+async fn foreign_host_header_is_403() {
+    let a = app();
+    let guarded = guard_host(a.app.clone(), 7878);
+    for host in ["127.0.0.1:7878", "localhost:7878"] {
+        let (s, _) = send(
+            &guarded,
+            with_host(req("GET", "/api/tickets", Body::empty()), host),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{host}");
+        let (s, _) = send(
+            &guarded,
+            with_host(Request::get("/").body(Body::empty()).unwrap(), host),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{host}");
+    }
+    for host in [
+        "evil.example:7878",
+        "127.0.0.1:9999",
+        "127.0.0.1",
+        "localhost",
+        "127.0.0.1.evil.example:7878",
+        "localhost:7878.evil",
+    ] {
+        for r in [
+            req("GET", "/api/tickets", Body::empty()),
+            Request::get("/").body(Body::empty()).unwrap(),
+        ] {
+            let (s, v) = send_json(&guarded, with_host(r, host)).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{host}");
+            assert_error(&v);
+        }
+    }
+    // No Host at all is refused too.
+    let (s, _) = send(&guarded, req("GET", "/api/tickets", Body::empty())).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+}

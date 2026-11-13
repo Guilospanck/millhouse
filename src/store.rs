@@ -3,7 +3,7 @@
 use crate::ticket::{
     Attachment, Context, HistoryEntry, Priority, Status, Ticket, neutralise_fence_lines,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
@@ -40,17 +40,22 @@ impl From<io::Error> for StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewTicket {
     pub title: String,
     pub project: String,
     pub context: Context,
+    #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
     pub description: String,
+    #[serde(default)]
     pub priority: Option<Priority>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct TicketPatch {
     pub title: Option<String>,
     pub project: Option<String>,
@@ -60,7 +65,8 @@ pub struct TicketPatch {
     pub priority: Option<Priority>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct Filter {
     pub project: Option<String>,
     pub context: Option<Context>,
@@ -240,9 +246,10 @@ fn write_atomic(
 fn is_real_dir(p: &Path) -> Result<bool> {
     match fs::symlink_metadata(p) {
         Ok(m) if m.is_dir() => Ok(true),
+        // File name only: messages reach HTTP clients, absolute paths must not.
         Ok(_) => Err(StoreError::Invalid(format!(
             "{} is not a plain folder",
-            p.display()
+            p.file_name().unwrap_or_default().to_string_lossy()
         ))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),

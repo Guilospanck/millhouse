@@ -1,0 +1,537 @@
+//! HTTP server: the REST API for the board (bearer token required) and the built web
+//! client (no token). Every error body is JSON `{"error": "..."}`.
+
+use crate::store::{Filter, NewTicket, Store, StoreError, TicketPatch};
+use crate::ticket::{Attachment, Status};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Request, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use std::convert::Infallible;
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use subtle::ConstantTimeEq;
+use tokio::sync::broadcast;
+use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
+use tokio_util::io::ReaderStream;
+use tower_http::services::{ServeDir, ServeFile};
+
+/// Every change made through the REST API is recorded as done by the owner.
+const ACTOR: &str = "owner";
+
+#[derive(Debug)]
+pub struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        ApiError {
+            status,
+            message: message.into(),
+        }
+    }
+
+    fn internal() -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let mut res = (
+            self.status,
+            Json(serde_json::json!({ "error": self.message })),
+        )
+            .into_response();
+        if self.status == StatusCode::UNAUTHORIZED {
+            res.headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        res
+    }
+}
+
+impl From<StoreError> for ApiError {
+    fn from(e: StoreError) -> Self {
+        match e {
+            StoreError::NotFound(_) => Self::new(StatusCode::NOT_FOUND, e.to_string()),
+            StoreError::Invalid(m) => Self::new(StatusCode::BAD_REQUEST, m),
+            StoreError::TooLarge => Self::new(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()),
+            // The detail may name files; log it here, never send it.
+            StoreError::Io(m) => {
+                eprintln!("millhouse: io error: {m}");
+                Self::internal()
+            }
+        }
+    }
+}
+
+/// An axum rejection (bad JSON, bad query, body too large, ...) as a JSON error.
+fn rejection(status: StatusCode, text: String) -> ApiError {
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
+        return ApiError::new(status, "request body too large");
+    }
+    ApiError::new(status, text)
+}
+
+/// `Json` with JSON errors.
+struct ApiJson<T>(T);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ApiJson<T> {
+    type Rejection = ApiError;
+    async fn from_request(req: Request, state: &S) -> Result<Self, ApiError> {
+        Json::<T>::from_request(req, state)
+            .await
+            .map(|Json(v)| ApiJson(v))
+            .map_err(|e| rejection(e.status(), e.body_text()))
+    }
+}
+
+/// `Query` with JSON errors.
+struct ApiQuery<T>(T);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for ApiQuery<T> {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
+        axum::extract::Query::<T>::from_request_parts(parts, state)
+            .await
+            .map(|axum::extract::Query(v)| ApiQuery(v))
+            .map_err(|e| rejection(e.status(), e.body_text()))
+    }
+}
+
+/// `Path` with JSON errors.
+struct ApiPath<T>(T);
+
+impl<S: Send + Sync, T: DeserializeOwned + Send> FromRequestParts<S> for ApiPath<T> {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
+        axum::extract::Path::<T>::from_request_parts(parts, state)
+            .await
+            .map(|axum::extract::Path(v)| ApiPath(v))
+            .map_err(|e| rejection(e.status(), e.body_text()))
+    }
+}
+
+/// The raw request body, capped by the route's `DefaultBodyLimit` while it is read.
+struct ApiBytes(Bytes);
+
+impl<S: Send + Sync> FromRequest<S> for ApiBytes {
+    type Rejection = ApiError;
+    async fn from_request(req: Request, state: &S) -> Result<Self, ApiError> {
+        Bytes::from_request(req, state)
+            .await
+            .map(ApiBytes)
+            .map_err(|e| {
+                if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    ApiError::from(StoreError::TooLarge)
+                } else {
+                    rejection(e.status(), e.body_text())
+                }
+            })
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    store: Store,
+    changes: broadcast::Sender<()>,
+}
+
+/// Run blocking store work off the async threads.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| {
+            eprintln!("millhouse: store task failed: {e}");
+            ApiError::internal()
+        })?
+        .map_err(ApiError::from)
+}
+
+/// The board API, the SSE stream and the web client. `/api/**` requires
+/// `Authorization: Bearer <token>`; everything else is served from `web_dir`, with
+/// `index.html` for unknown paths. Wrap the result in [`guard_host`] before serving.
+pub fn router(
+    store: Store,
+    token: String,
+    web_dir: PathBuf,
+    changes: broadcast::Sender<()>,
+) -> Router {
+    // One byte over the store's own limit, so an oversize body is cut off while it is
+    // read and the store's check still sees a body that is too large.
+    let upload_limit =
+        usize::try_from(store.max_attachment_bytes().saturating_add(1)).unwrap_or(usize::MAX);
+    let token: Arc<str> = token.into();
+    let api = Router::new()
+        .route("/tickets", get(list_tickets).post(create_ticket))
+        .route("/tickets/{id}", get(get_ticket).patch(patch_ticket))
+        .route("/tickets/{id}/status", post(set_status))
+        .route("/tickets/{id}/queue", post(queue))
+        .route("/tickets/{id}/unqueue", post(unqueue))
+        .route("/tickets/{id}/comments", post(add_comment))
+        .route(
+            "/tickets/{id}/attachments",
+            post(upload_attachment).layer(DefaultBodyLimit::max(upload_limit)),
+        )
+        .route(
+            "/tickets/{id}/attachments/{name}",
+            get(download_attachment).delete(remove_attachment),
+        )
+        .route("/events", get(events))
+        .fallback(api_not_found)
+        .method_not_allowed_fallback(api_method_not_allowed)
+        .layer(middleware::from_fn_with_state(token, require_token))
+        .with_state(AppState { store, changes });
+    let index = web_dir.join("index.html");
+    Router::new()
+        .nest("/api", api)
+        .fallback_service(ServeDir::new(web_dir).fallback(ServeFile::new(index)))
+}
+
+async fn require_token(State(token): State<Arc<str>>, req: Request, next: Next) -> Response {
+    let ok = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.as_bytes().strip_prefix(b"Bearer "))
+        .is_some_and(|given| bool::from(given.ct_eq(token.as_bytes())));
+    if !ok {
+        return ApiError::new(StatusCode::UNAUTHORIZED, "missing or wrong bearer token")
+            .into_response();
+    }
+    next.run(req).await
+}
+
+/// Refuse any request whose `Host` (or URI authority) is not `127.0.0.1:<port>` or
+/// `localhost:<port>`: a page on another site that re-points its DNS name at
+/// 127.0.0.1 then cannot reach the server, not even its static files.
+pub fn guard_host(app: Router, port: u16) -> Router {
+    let allowed: Arc<[String; 2]> =
+        Arc::new([format!("127.0.0.1:{port}"), format!("localhost:{port}")]);
+    app.layer(middleware::from_fn_with_state(allowed, check_host))
+}
+
+fn host_allowed(headers: &HeaderMap, authority: Option<&str>, allowed: &[String; 2]) -> bool {
+    let is_allowed = |h: &str| allowed.iter().any(|a| a.eq_ignore_ascii_case(h));
+    let hosts: Vec<&HeaderValue> = headers.get_all(header::HOST).iter().collect();
+    if hosts.len() > 1 {
+        return false;
+    }
+    let from_header = hosts.first().map(|v| v.to_str().ok());
+    match (from_header, authority) {
+        (None, None) => false,
+        (Some(None), _) => false,
+        (Some(Some(h)), Some(a)) => is_allowed(h) && is_allowed(a),
+        (Some(Some(h)), None) => is_allowed(h),
+        (None, Some(a)) => is_allowed(a),
+    }
+}
+
+async fn check_host(State(allowed): State<Arc<[String; 2]>>, req: Request, next: Next) -> Response {
+    let authority = req.uri().authority().map(|a| a.as_str());
+    if !host_allowed(req.headers(), authority, &allowed) {
+        return ApiError::new(StatusCode::FORBIDDEN, "unexpected Host header").into_response();
+    }
+    next.run(req).await
+}
+
+async fn api_not_found() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "no such API route")
+}
+
+async fn api_method_not_allowed() -> ApiError {
+    ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+}
+
+async fn list_tickets(
+    State(s): State<AppState>,
+    ApiQuery(f): ApiQuery<Filter>,
+) -> Result<Response, ApiError> {
+    let entries = blocking(move || Ok(s.store.list(&f))).await?;
+    Ok(Json(entries).into_response())
+}
+
+async fn create_ticket(
+    State(s): State<AppState>,
+    ApiJson(n): ApiJson<NewTicket>,
+) -> Result<Response, ApiError> {
+    let t = blocking(move || s.store.create(n, ACTOR)).await?;
+    Ok((StatusCode::CREATED, Json(t)).into_response())
+}
+
+async fn get_ticket(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Response, ApiError> {
+    let t = blocking(move || s.store.get(&id)).await?;
+    Ok(Json(t).into_response())
+}
+
+async fn patch_ticket(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(p): ApiJson<TicketPatch>,
+) -> Result<Response, ApiError> {
+    let t = blocking(move || s.store.update(&id, p, ACTOR)).await?;
+    Ok(Json(t).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatusBody {
+    status: Status,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn set_status(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(b): ApiJson<StatusBody>,
+) -> Result<Response, ApiError> {
+    let t = blocking(move || s.store.set_status(&id, b.status, b.note.as_deref(), ACTOR)).await?;
+    Ok(Json(t).into_response())
+}
+
+async fn queue(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Response, ApiError> {
+    let t = blocking(move || s.store.queue(&id, ACTOR)).await?;
+    Ok(Json(t).into_response())
+}
+
+async fn unqueue(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Response, ApiError> {
+    let t = blocking(move || s.store.unqueue(&id, ACTOR)).await?;
+    Ok(Json(t).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommentBody {
+    text: String,
+}
+
+async fn add_comment(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(b): ApiJson<CommentBody>,
+) -> Result<Response, ApiError> {
+    let t = blocking(move || s.store.comment(&id, &b.text, ACTOR)).await?;
+    Ok(Json(t).into_response())
+}
+
+#[derive(Deserialize)]
+struct UploadQuery {
+    name: String,
+}
+
+async fn upload_attachment(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+    ApiQuery(q): ApiQuery<UploadQuery>,
+    ApiBytes(body): ApiBytes,
+) -> Result<Response, ApiError> {
+    let a = blocking(move || s.store.add_attachment(&id, &q.name, &body, ACTOR)).await?;
+    Ok((StatusCode::CREATED, Json(a)).into_response())
+}
+
+fn not_plain(id: &str, name: &str) -> StoreError {
+    StoreError::Invalid(format!("{id} attachment {name:?} is not a plain file"))
+}
+
+/// Open `dir/name` for reading without following any symlink: `dir` is opened with
+/// `O_NOFOLLOW | O_DIRECTORY`, `name` relative to it with `O_NOFOLLOW` (and
+/// `O_NONBLOCK`, so a planted FIFO cannot hang the request), and `fstat` on the open
+/// descriptor must say "regular file" (`ErrorKind::InvalidInput` otherwise).
+fn open_plain_file(dir: &Path, name: &str) -> io::Result<File> {
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(dir)?;
+    let cname = std::ffi::CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in name"))?;
+    // SAFETY: `dir` stays open for the call and `cname` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            cname.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh descriptor that nothing else owns.
+    let file = unsafe { File::from_raw_fd(fd) };
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Open a listed attachment. [`Store::attachment_path`] validates id and name and
+/// checks the listing; [`open_plain_file`] closes the window between that check and
+/// the open, so a symlink swapped in afterwards is still refused.
+fn open_attachment(store: &Store, id: &str, name: &str) -> Result<(File, Attachment), StoreError> {
+    let path = store.attachment_path(id, name)?;
+    let meta = store
+        .get(id)?
+        .attachments
+        .into_iter()
+        .find(|a| a.name == name)
+        .ok_or_else(|| StoreError::NotFound(format!("{id} attachment {name}")))?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| StoreError::Io("attachment path has no folder".into()))?;
+    let file = open_plain_file(dir, name).map_err(|e| match e.raw_os_error() {
+        Some(libc::ELOOP) | Some(libc::ENOTDIR) => not_plain(id, name),
+        Some(libc::ENOENT) => StoreError::NotFound(format!("{id} attachment {name}")),
+        _ if e.kind() == io::ErrorKind::InvalidInput => not_plain(id, name),
+        _ => StoreError::Io(e.to_string()),
+    })?;
+    Ok((file, meta))
+}
+
+/// RFC 5987 encoding for `filename*=`: everything but unreserved characters as `%XX`.
+fn encode_filename(name: &str) -> String {
+    name.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+async fn download_attachment(
+    State(s): State<AppState>,
+    ApiPath((id, name)): ApiPath<(String, String)>,
+) -> Result<Response, ApiError> {
+    let n = name.clone();
+    let (file, meta) = blocking(move || open_attachment(&s.store, &id, &n)).await?;
+    let len = file.metadata().map(|m| m.len()).ok();
+    let content_type = HeaderValue::from_str(&meta.media_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let disposition = HeaderValue::from_str(&format!(
+        "attachment; filename*=UTF-8''{}",
+        encode_filename(&name)
+    ))
+    .map_err(|_| ApiError::internal())?;
+    let body = Body::from_stream(ReaderStream::new(tokio::fs::File::from_std(file)));
+    let mut res = Response::new(body);
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, content_type);
+    h.insert(header::CONTENT_DISPOSITION, disposition);
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    // Uploaded content is never run as a page on this origin.
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Some(len) = len {
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    }
+    Ok(res)
+}
+
+async fn remove_attachment(
+    State(s): State<AppState>,
+    ApiPath((id, name)): ApiPath<(String, String)>,
+) -> Result<Response, ApiError> {
+    blocking(move || s.store.remove_attachment(&id, &name, ACTOR)).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Server-sent events: one `changed` event per message on the change channel (a
+/// lagging client gets one event for everything it missed).
+async fn events(State(s): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let stream = BroadcastStream::new(s.changes.subscribe())
+        .map(|_| Ok(Event::default().event("changed").data("changed")));
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn open_plain_file_follows_no_symlink_and_refuses_non_files() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("att");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("ok.txt"), "ok").unwrap();
+        std::fs::write(d.path().join("secret"), "s").unwrap();
+        assert!(open_plain_file(&dir, "ok.txt").is_ok());
+
+        symlink(d.path().join("secret"), dir.join("link")).unwrap();
+        let e = open_plain_file(&dir, "link").unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ELOOP), "{e}");
+
+        let linked_dir = d.path().join("linked");
+        symlink(&dir, &linked_dir).unwrap();
+        assert!(open_plain_file(&linked_dir, "ok.txt").is_err());
+
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        let e = open_plain_file(&dir, "sub").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+
+        // A FIFO is refused at once instead of blocking until a writer appears.
+        let fifo = std::ffi::CString::new(dir.join("pipe").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let e = open_plain_file(&dir, "pipe").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn host_check_is_exact() {
+        let allowed = ["127.0.0.1:7878".to_string(), "localhost:7878".to_string()];
+        let h = |v: &str| {
+            let mut m = HeaderMap::new();
+            m.insert(header::HOST, v.parse().unwrap());
+            m
+        };
+        assert!(host_allowed(&h("LOCALHOST:7878"), None, &allowed));
+        assert!(host_allowed(
+            &HeaderMap::new(),
+            Some("127.0.0.1:7878"),
+            &allowed
+        ));
+        assert!(!host_allowed(
+            &h("127.0.0.1:7878"),
+            Some("evil:7878"),
+            &allowed
+        ));
+        let mut two = h("127.0.0.1:7878");
+        two.append(header::HOST, "evil:7878".parse().unwrap());
+        assert!(!host_allowed(&two, None, &allowed));
+    }
+}

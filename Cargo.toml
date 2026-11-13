@@ -4,11 +4,22 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+axum = "0.8.9"
+clap = { version = "4.6.7", features = ["derive"] }
+getrandom = "0.4.3"
+libc = "0.2.191"
 mime_guess = "2.0.5"
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+subtle = "2.6.1"
 time = { version = "0.3.55", features = ["serde", "formatting", "parsing", "serde-well-known", "macros"] }
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+tokio-util = { version = "0.7.20", features = ["io"] }
 toml = "1.2.1"
+tower-http = { version = "0.7.1", features = ["fs", "cors"] }
 
 [dev-dependencies]
-serde_json = "1.0.154"
+http-body-util = "0.1.5"
 tempfile = "3.27.0"
+tower = { version = "0.5.3", features = ["util"] }

@@ -52,8 +52,7 @@ pub struct HistoryEntry {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Ticket {
-    /// Taken from the file name; never stored in the file.
-    #[serde(skip)]
+    /// Taken from the file name; never stored in the file (see `FrontMatter`).
     pub id: String,
     pub title: Option<String>,
     pub project: Option<String>,
@@ -65,8 +64,7 @@ pub struct Ticket {
     pub created_at: OffsetDateTime,
     pub attachments: Vec<Attachment>,
     pub history: Vec<HistoryEntry>,
-    /// Markdown body; not part of the front matter.
-    #[serde(skip)]
+    /// Markdown body; not part of the front matter (see `FrontMatter`).
     pub description: String,
 }
 

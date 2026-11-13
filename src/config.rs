@@ -1,0 +1,288 @@
+//! Config file and bearer token, both kept in the millhouse home folder.
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+const CONFIG_FILE: &str = "config.toml";
+const TOKEN_FILE: &str = "token";
+const TOKEN_BYTES: usize = 32;
+
+fn default_port() -> u16 {
+    7878
+}
+
+fn default_max_attachment_mb() -> u64 {
+    25
+}
+
+fn default_web_dir() -> PathBuf {
+    PathBuf::from("web/dist")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub tickets_dir: PathBuf,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default = "default_max_attachment_mb")]
+    pub max_attachment_mb: u64,
+    #[serde(default = "default_web_dir")]
+    pub web_dir: PathBuf,
+}
+
+/// `$MILLHOUSE_HOME`, else `~/.config/millhouse`.
+pub fn default_home() -> io::Result<PathBuf> {
+    if let Some(h) = std::env::var_os("MILLHOUSE_HOME").filter(|h| !h.is_empty()) {
+        return Ok(PathBuf::from(h));
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| io::Error::other("neither MILLHOUSE_HOME nor HOME is set"))?;
+    Ok(PathBuf::from(home).join(".config").join("millhouse"))
+}
+
+/// Create the home folder (owner-only) if it does not exist yet.
+fn ensure_home(home: &Path) -> io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(home)
+}
+
+impl Config {
+    /// Read `<home>/config.toml`. On first run (no file) `tickets_dir_arg` is required;
+    /// the config is then written with defaults for everything else. When the file
+    /// exists, a given `tickets_dir_arg` overrides its folder for this run only.
+    pub fn load_or_init(home: &Path, tickets_dir_arg: Option<PathBuf>) -> io::Result<Config> {
+        let path = home.join(CONFIG_FILE);
+        let arg = tickets_dir_arg.map(std::path::absolute).transpose()?;
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                let mut c: Config = toml::from_str(&text).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{}: {e}", path.display()),
+                    )
+                })?;
+                if let Some(dir) = arg {
+                    c.tickets_dir = dir;
+                }
+                Ok(c)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let tickets_dir = arg.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!(
+                            "no config at {}; pass --tickets-dir PATH on first run",
+                            path.display()
+                        ),
+                    )
+                })?;
+                let c = Config {
+                    tickets_dir,
+                    port: default_port(),
+                    max_attachment_mb: default_max_attachment_mb(),
+                    web_dir: default_web_dir(),
+                };
+                ensure_home(home)?;
+                let text = toml::to_string(&c).map_err(io::Error::other)?;
+                let mut f = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)?;
+                f.write_all(text.as_bytes())?;
+                f.sync_all()?;
+                Ok(c)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn max_attachment_bytes(&self) -> u64 {
+        self.max_attachment_mb.saturating_mul(1024 * 1024)
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn valid_token(t: &str) -> bool {
+    t.len() == TOKEN_BYTES * 2 && t.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Read an existing token file. It must be a plain file (not a symlink), readable by
+/// the owner only, holding exactly 64 hex characters (a trailing newline is allowed).
+fn read_token(path: &Path) -> io::Result<String> {
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                io::Error::other(format!("{} is a symlink; refusing it", path.display()))
+            } else {
+                e
+            }
+        })?;
+    let m = f.metadata()?;
+    if !m.is_file() {
+        return Err(io::Error::other(format!(
+            "{} is not a plain file",
+            path.display()
+        )));
+    }
+    if m.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::other(format!(
+            "{} is readable by other users; run `chmod 600` on it",
+            path.display()
+        )));
+    }
+    let mut text = String::new();
+    f.take(256).read_to_string(&mut text)?;
+    let t = text.trim_end_matches(['\n', '\r']);
+    if !valid_token(t) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} does not hold a 64-character hex token; delete it to make a new one",
+                path.display()
+            ),
+        ));
+    }
+    Ok(t.to_string())
+}
+
+/// The bearer token in `<home>/token`: 32 random bytes as hex, created on first call
+/// with mode 0600 set at creation, and reused afterwards.
+pub fn load_or_create_token(home: &Path) -> io::Result<String> {
+    let path = home.join(TOKEN_FILE);
+    match read_token(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        other => return other,
+    }
+    ensure_home(home)?;
+    let mut bytes = [0u8; TOKEN_BYTES];
+    getrandom::fill(&mut bytes).map_err(|e| io::Error::other(format!("random: {e}")))?;
+    let token = hex(&bytes);
+    let mut f = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+    {
+        Ok(f) => f,
+        // Another process created it first: use theirs.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return read_token(&path),
+        Err(e) => return Err(e),
+    };
+    if let Err(e) = f.write_all(token.as_bytes()).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn token_is_stable_across_calls_and_0600() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let a = load_or_create_token(&home).unwrap();
+        let b = load_or_create_token(&home).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 64);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        let mode = std::fs::metadata(home.join("token"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let other = tempfile::tempdir().unwrap();
+        assert_ne!(a, load_or_create_token(other.path()).unwrap());
+    }
+
+    #[test]
+    fn token_file_readable_by_others_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        load_or_create_token(d.path()).unwrap();
+        let p = d.path().join("token");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_or_create_token(d.path()).is_err());
+    }
+
+    #[test]
+    fn malformed_token_file_is_refused_not_replaced() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("token");
+        std::fs::write(&p, "short").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(load_or_create_token(d.path()).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "short");
+    }
+
+    #[test]
+    fn symlinked_token_file_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("elsewhere");
+        std::fs::write(&target, "a".repeat(64)).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&target, d.path().join("token")).unwrap();
+        assert!(load_or_create_token(d.path()).is_err());
+    }
+
+    #[test]
+    fn first_run_without_tickets_dir_errors() {
+        let d = tempfile::tempdir().unwrap();
+        let err = Config::load_or_init(d.path(), None).unwrap_err();
+        assert!(err.to_string().contains("--tickets-dir"), "{err}");
+        assert!(!d.path().join("config.toml").exists());
+    }
+
+    #[test]
+    fn config_round_trips() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let tickets = d.path().join("tickets");
+        let c = Config::load_or_init(&home, Some(tickets.clone())).unwrap();
+        assert_eq!(c.tickets_dir, tickets);
+        assert_eq!(c.port, 7878);
+        assert_eq!(c.max_attachment_mb, 25);
+        assert_eq!(c.web_dir, PathBuf::from("web/dist"));
+        assert!(home.join("config.toml").exists());
+        // Second run needs no argument and reads the same values back.
+        assert_eq!(Config::load_or_init(&home, None).unwrap(), c);
+        // Hand-edited values and omitted defaults are honoured.
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "tickets_dir = {:?}\nport = 9000\n",
+                tickets.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let c2 = Config::load_or_init(&home, None).unwrap();
+        assert_eq!(c2.port, 9000);
+        assert_eq!(c2.max_attachment_mb, 25);
+        assert_eq!(c2.max_attachment_bytes(), 25 * 1024 * 1024);
+    }
+
+    #[test]
+    fn relative_tickets_dir_is_stored_absolute() {
+        let d = tempfile::tempdir().unwrap();
+        let c = Config::load_or_init(d.path(), Some(PathBuf::from("rel/tickets"))).unwrap();
+        assert!(c.tickets_dir.is_absolute());
+        assert!(c.tickets_dir.ends_with("rel/tickets"));
+    }
+}
