@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use millhouse::config::{self, Config};
 use millhouse::http;
 use millhouse::store::Store;
+use millhouse::watch;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -32,9 +33,12 @@ async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
     let cfg = Config::load_or_init(&home, tickets_dir)?;
     let token = config::load_or_create_token(&home)?;
     let store = Store::open(cfg.tickets_dir.clone(), cfg.max_attachment_bytes())?;
+    let web_dir = config::resolve_web_dir(&cfg.web_dir)?;
     let (changes, _) = broadcast::channel(64);
+    // Held until the process ends: dropping it would stop the folder watch.
+    let _watcher = watch::watch(store.clone(), changes.clone()).map_err(std::io::Error::other)?;
     let app = http::guard_host(
-        http::router(store, token.clone(), cfg.web_dir.clone(), changes),
+        http::router(store, token.clone(), web_dir, changes),
         cfg.port,
     );
     // Localhost only: never reachable from another machine.

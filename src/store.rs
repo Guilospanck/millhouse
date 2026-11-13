@@ -764,6 +764,10 @@ impl Store {
     /// `cp`, `rm`) and append them to the tickets' history as actor [`HAND_EDIT`]. Runs
     /// under the write lock. Returns the ids whose history it appended to, by number.
     ///
+    /// Inherent race: an editor that writes a file in place can be read half-written.
+    /// The caller guards against it by debouncing (see `watch::watch`); a file that is
+    /// unparsable at that moment is left alone and logged once it is valid again.
+    ///
     /// Only the store's own write path updates what it has seen, and a ticket it
     /// rewrites here is recorded as seen, so a second run, or a run triggered by this
     /// run's own writes, logs nothing.

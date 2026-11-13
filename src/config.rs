@@ -190,9 +190,39 @@ pub fn load_or_create_token(home: &Path) -> io::Result<String> {
     Ok(token)
 }
 
+/// Anchor `web_dir` to the current directory (once, at startup) and require that it
+/// holds the built board.
+pub fn resolve_web_dir(web_dir: &Path) -> io::Result<PathBuf> {
+    let abs = std::path::absolute(web_dir)?;
+    if !abs.join("index.html").is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "{}/index.html not found; build the board with `pnpm --dir web build`",
+                abs.display()
+            ),
+        ));
+    }
+    Ok(abs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_web_dir_requires_index_html_and_is_absolute() {
+        let d = tempfile::tempdir().unwrap();
+        let err = resolve_web_dir(d.path()).unwrap_err();
+        assert!(err.to_string().contains("pnpm --dir web build"), "{err}");
+        fs::write(d.path().join("index.html"), "x").unwrap();
+        assert_eq!(resolve_web_dir(d.path()).unwrap(), d.path());
+        // A relative path becomes absolute, anchored at the current directory.
+        let rel = resolve_web_dir(Path::new("tests/../src/../web/dist"));
+        if let Ok(p) = rel {
+            assert!(p.is_absolute());
+        }
+    }
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
