@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { brokenEntries, groupByStatus, parseTags, STATUSES } from './board'
+import { brokenEntries, confirmDiscard, groupByStatus, parseTags, shouldConfirmDiscard, STATUSES } from './board'
 import type { Priority, Status, TicketEntry } from './types'
 
 function ok(id: string, status: Status, priority: Priority): TicketEntry {
@@ -62,5 +62,22 @@ describe('parseTags', () => {
     expect(parseTags(' b, a ,,b,  c ,a, ')).toEqual(['b', 'a', 'c'])
     expect(parseTags('')).toEqual([])
     expect(parseTags(' , ')).toEqual([])
+  })
+})
+
+describe('confirmDiscard', () => {
+  it('only asks when there are unsaved changes', () => {
+    expect(shouldConfirmDiscard(true)).toBe(true)
+    expect(shouldConfirmDiscard(false)).toBe(false)
+  })
+  it('closes silently when clean, otherwise follows the answer', () => {
+    const asked: string[] = []
+    const yes = (m: string) => (asked.push(m), true)
+    const no = (m: string) => (asked.push(m), false)
+    expect(confirmDiscard(false, no)).toBe(true)
+    expect(asked).toEqual([])
+    expect(confirmDiscard(true, no)).toBe(false)
+    expect(confirmDiscard(true, yes)).toBe(true)
+    expect(asked).toEqual(['Discard unsaved changes?', 'Discard unsaved changes?'])
   })
 })

@@ -45,3 +45,16 @@ export function parseTags(input: string): string[] {
   }
   return out
 }
+
+/** Whether leaving a form needs the user's confirmation: only when it holds unsaved changes. */
+export function shouldConfirmDiscard(dirty: boolean): boolean {
+  return dirty
+}
+
+/** True when it is fine to drop the form: nothing unsaved, or the user agreed. */
+export function confirmDiscard(
+  dirty: boolean,
+  ask: (message: string) => boolean = (m) => window.confirm(m),
+): boolean {
+  return !shouldConfirmDiscard(dirty) || ask('Discard unsaved changes?')
+}

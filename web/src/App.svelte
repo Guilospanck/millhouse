@@ -3,6 +3,7 @@
   import { listTickets } from './lib/api'
   import { subscribe } from './lib/events'
   import Board from './lib/Board.svelte'
+  import { confirmDiscard } from './lib/board'
   import NewTicket from './lib/NewTicket.svelte'
   import TicketDrawer from './lib/TicketDrawer.svelte'
   import type { EventsStatus } from './lib/events'
@@ -13,6 +14,12 @@
   let stream = $state<EventsStatus>('connected')
   let selectedId = $state<string | null>(null)
   let creating = $state(false)
+  let drawerDirty = $state(false)
+
+  function select(id: string) {
+    if (id !== selectedId && !confirmDiscard(drawerDirty)) return
+    selectedId = id
+  }
 
   const selected = $derived(
     entries.find((e) => e.kind === 'ok' && e.ticket.id === selectedId) ?? null,
@@ -49,7 +56,7 @@
       </p>
     {/if}
   </header>
-  <Board {entries} {selectedId} onselect={(id) => (selectedId = id)} />
+  <Board {entries} {selectedId} onselect={select} />
 </main>
 
 {#if selected?.kind === 'ok'}
@@ -58,6 +65,8 @@
     problems={selected.problems}
     onclose={() => (selectedId = null)}
     onchange={() => void load()}
+    bind:dirty={drawerDirty}
+    escapeEnabled={!creating}
   />
 {/if}
 
@@ -66,7 +75,7 @@
     oncancel={() => (creating = false)}
     oncreated={(t) => {
       creating = false
-      selectedId = t.id
+      select(t.id)
       void load()
     }}
   />

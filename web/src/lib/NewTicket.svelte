@@ -1,6 +1,6 @@
 <script lang="ts">
   import { createTicket } from './api'
-  import { parseTags } from './board'
+  import { confirmDiscard, parseTags } from './board'
   import type { Context, Priority, Ticket } from './types'
 
   let { oncreated, oncancel }: { oncreated: (t: Ticket) => void; oncancel: () => void } = $props()
@@ -14,6 +14,12 @@
   let busy = $state(false)
   let error = $state<string | null>(null)
 
+  const dirty = $derived(
+    title !== '' || project !== '' || context !== '' || tags !== '' || description !== '' || priority !== 'normal',
+  )
+  const cancel = () => {
+    if (confirmDiscard(dirty)) oncancel()
+  }
   const ready = $derived(title.trim() !== '' && project.trim() !== '' && context !== '')
 
   async function submit(e: SubmitEvent) {
@@ -39,9 +45,9 @@
   }
 </script>
 
-<svelte:window onkeydown={(e) => e.key === 'Escape' && oncancel()} />
+<svelte:window onkeydown={(e) => e.key === 'Escape' && cancel()} />
 
-<div class="backdrop" role="presentation" onclick={oncancel}></div>
+<div class="backdrop" role="presentation" onclick={cancel}></div>
 <form class="panel" onsubmit={submit} aria-label="New ticket">
   <h2>New ticket</h2>
   <label>Title <input bind:value={title} required /></label>
@@ -67,7 +73,7 @@
   <label>Description <textarea rows="6" bind:value={description}></textarea></label>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   <div class="actions">
-    <button type="button" onclick={oncancel}>Cancel</button>
+    <button type="button" onclick={cancel}>Cancel</button>
     <button type="submit" class="primary" disabled={!ready || busy}>
       {busy ? 'Creating...' : 'Create'}
     </button>

@@ -10,7 +10,7 @@
     unqueue,
     uploadAttachment,
   } from './api'
-  import { parseTags, STATUS_LABELS, STATUSES } from './board'
+  import { confirmDiscard, parseTags, STATUS_LABELS, STATUSES } from './board'
   import type { Attachment, Context, Priority, Status, Ticket, TicketPatch } from './types'
 
   let {
@@ -18,11 +18,17 @@
     problems,
     onclose,
     onchange,
+    dirty = $bindable(false),
+    escapeEnabled = true,
   }: {
     ticket: Ticket
     problems: string[]
     onclose: () => void
     onchange: () => void
+    /** Unsaved edits in the form; the parent asks before switching tickets. */
+    dirty?: boolean
+    /** False while a layer on top (the new-ticket form) owns Escape. */
+    escapeEnabled?: boolean
   } = $props()
 
   // Formats a browser renders safely in an <img>. SVG is deliberately absent.
@@ -73,13 +79,17 @@
     if (description !== current.description) p.description = description
     return p
   })
-  const dirty = $derived(Object.keys(patch).length > 0)
+  const hasEdits = $derived(Object.keys(patch).length > 0)
+  $effect(() => {
+    dirty = hasEdits
+    return () => (dirty = false)
+  })
 
   // The list reloaded or another ticket was opened: take the new copy, but keep unsaved edits.
   let shownId = untrack(() => ticket.id)
   $effect(() => {
     const t = ticket
-    const wasDirty = untrack(() => dirty)
+    const wasDirty = untrack(() => hasEdits)
     current = t
     if (t.id !== shownId || !wasDirty) {
       fromTicket(t)
@@ -92,15 +102,19 @@
     shownId = t.id
   })
 
-  async function run(action: () => Promise<Ticket | void>) {
+  // `resync` replaces the form with the server copy (only after a save). Other actions keep
+  // unsaved edits in the form.
+  async function run(action: () => Promise<Ticket | void>, resync = false) {
     if (busy) return
+    const hadEdits = hasEdits
     busy = true
     error = null
     try {
       const t = await action()
       if (t) {
         current = t
-        fromTicket(t)
+        if (resync || !hadEdits) fromTicket(t)
+        else statusChoice = t.status
       }
       onchange()
     } catch (e) {
@@ -110,7 +124,7 @@
     }
   }
 
-  const save = () => run(() => patchTicket(current.id, patch))
+  const save = () => run(() => patchTicket(current.id, patch), true)
 
   const changeStatus = () =>
     run(async () => {
@@ -171,6 +185,7 @@
   }
 
   // Image previews: fetch with the token, show through blob: URLs, revoke on cleanup.
+  const previewId = $derived(current.id)
   const previewKey = $derived(
     current.attachments
       .filter((a) => PREVIEWABLE.has(a.media_type))
@@ -179,7 +194,7 @@
   )
   $effect(() => {
     void previewKey
-    const id = current.id
+    const id = previewId
     const wanted = untrack(() => current.attachments).filter((a) => PREVIEWABLE.has(a.media_type))
     const created: string[] = []
     let cancelled = false
@@ -217,13 +232,17 @@
     }
   }
 
+  function requestClose() {
+    if (confirmDiscard(hasEdits)) onclose()
+  }
+
   const isQueued = $derived(current.status === 'queued')
   const flagged = $derived(problems.length > 0)
   const queueBlocked = $derived(flagged && !isQueued)
   const fmt = (s: string) => s.replace('T', ' ').replace(/\.\d+/, '').replace('Z', ' UTC')
 </script>
 
-<svelte:window onkeydown={(e) => e.key === 'Escape' && onclose()} />
+<svelte:window onkeydown={(e) => e.key === 'Escape' && escapeEnabled && requestClose()} />
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <aside
@@ -240,7 +259,7 @@
 >
   <header>
     <span class="id">{current.id}</span>
-    <button type="button" onclick={onclose} aria-label="Close">Close</button>
+    <button type="button" onclick={requestClose} aria-label="Close">Close</button>
   </header>
 
   {#if flagged}
@@ -271,8 +290,8 @@
     </label>
     <label>Description <textarea rows="6" bind:value={description}></textarea></label>
     <div class="row">
-      <button type="button" class="primary" disabled={!dirty || busy} onclick={save}>Save</button>
-      <button type="button" disabled={!dirty || busy} onclick={() => fromTicket(current)}>
+      <button type="button" class="primary" disabled={!hasEdits || busy} onclick={save}>Save</button>
+      <button type="button" disabled={!hasEdits || busy} onclick={() => fromTicket(current)}>
         Revert
       </button>
     </div>
