@@ -37,11 +37,12 @@ The MCP tool `add_attachment` takes the file either as `content_base64`, which w
 
 One file per ticket, `<id>.md`: TOML front matter between `+++` lines (title, project, context `personal` or `work`, tags, priority, status, history, attachment list), then the description as the Markdown body. Attachments are stored in a `<id>.attachments/` folder next to it. You can edit the files by hand: the change is picked up within a second and logged in the history as `edited by hand`. A file missing `title`, `project` or `context` is shown flagged "needs fields" and cannot be queued.
 
-## Development
+## Task runner
 
-```sh
-pnpm --dir web dev      # Vite dev server, proxies /api to the Rust server
-cargo run -- serve --tickets-dir <folder>
-pnpm --dir web test     # Vitest
-cargo test
-```
+[`just`](https://just.systems) wraps the commands above (`brew install just`). Run `just` to list the recipes, or `just go` for a terminal menu over them (macOS and Linux; it is a separate developer tool in `tools/go`, not part of the product).
+
+- Run: `serve` builds the board if needed and starts the server (`just serve --tickets-dir <folder>` on the first run); `url`, `open`, `copy-url` and `token-path` find the board and the token.
+- Build: `web-install`, `web-build`, `web-dev`, `build`, `build-rust`.
+- Test and lint: `test`, `test-rust`, `test-web`, `lint`, `fmt`, `fmt-check`, and `check` (format, lint and tests: the gate before merging).
+- Claude: `mcp-add`, `mcp-remove`, `mcp-status` register the MCP server using the token file.
+- `clean` removes the build output only, never the tickets folder or the config.
