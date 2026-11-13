@@ -181,6 +181,17 @@ pub fn router(
     let upload_limit =
         usize::try_from(store.max_attachment_bytes().saturating_add(1)).unwrap_or(usize::MAX);
     let token: Arc<str> = token.into();
+    // A base64 attachment is 4/3 of its size, plus JSON-RPC framing; rmcp's default cap
+    // (4 MiB) would otherwise refuse it before the tool runs.
+    let mcp_body_limit = usize::try_from(
+        store
+            .max_attachment_bytes()
+            .saturating_add(2)
+            .saturating_div(3)
+            .saturating_mul(4)
+            .saturating_add(64 * 1024),
+    )
+    .unwrap_or(usize::MAX);
     let mcp_store = store.clone();
     let api = Router::new()
         .route("/tickets", get(list_tickets).post(create_ticket))
@@ -208,7 +219,8 @@ pub fn router(
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)
-            .with_json_response(true),
+            .with_json_response(true)
+            .with_max_request_body_bytes(mcp_body_limit),
     );
     let mcp = Router::new()
         .nest_service("/mcp", mcp)

@@ -26,8 +26,12 @@ struct Server {
 }
 
 async fn start() -> Server {
+    start_with_limit(LIMIT).await
+}
+
+async fn start_with_limit(limit: u64) -> Server {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path().join("tickets"), LIMIT).unwrap();
+    let store = Store::open(dir.path().join("tickets"), limit).unwrap();
     let web = dir.path().join("web");
     std::fs::create_dir_all(&web).unwrap();
     std::fs::write(web.join("index.html"), "<p>board</p>").unwrap();
@@ -260,7 +264,19 @@ async fn add_attachment_from_base64_and_from_path() {
     std::fs::write(&big, vec![0u8; (LIMIT + 1) as usize]).unwrap();
     let r = call(&c, "add_attachment", json!({"id": id, "path": big})).await;
     assert_eq!(r.is_error, Some(true));
-    let huge = base64::engine::general_purpose::STANDARD.encode(vec![0u8; (LIMIT + 1) as usize]);
+    // Exactly one byte over: refused by the store, after decoding.
+    let one_over =
+        base64::engine::general_purpose::STANDARD.encode(vec![0u8; (LIMIT + 1) as usize]);
+    let r = call(
+        &c,
+        "add_attachment",
+        json!({"id": id, "name": "o", "content_base64": one_over}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("too large"), "{}", text(&r));
+    // Clearly oversize: refused before decoding.
+    let huge = base64::engine::general_purpose::STANDARD.encode(vec![0u8; (LIMIT * 2) as usize]);
     let r = call(
         &c,
         "add_attachment",
@@ -354,4 +370,42 @@ async fn mcp_route_is_behind_bearer_and_host_guard() {
     let ok = st(mk(Some(&format!("bearer {TOKEN}")), "127.0.0.1:4000")).await;
     assert_ne!(ok, StatusCode::UNAUTHORIZED);
     assert_ne!(ok, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn large_base64_attachment_within_a_big_limit_is_accepted_and_beyond_is_rejected() {
+    use base64::Engine;
+    const BIG: u64 = 6 * 1024 * 1024;
+    let s = start_with_limit(BIG).await;
+    let c = connect(&s).await;
+    let t = json_of(&call(&c, "create_ticket", new_ticket("T", "p", "work")).await);
+    let id = t["id"].as_str().unwrap();
+    // Over rmcp's default 4 MiB request cap once encoded, within the attachment limit.
+    let b64 = base64::engine::general_purpose::STANDARD.encode(vec![7u8; BIG as usize]);
+    let a = json_of(
+        &call(
+            &c,
+            "add_attachment",
+            json!({"id": id, "name": "big.bin", "content_base64": b64}),
+        )
+        .await,
+    );
+    assert_eq!(a["size"], BIG);
+    // Far beyond the limit: a clean tool error (pre-decode check) or a 413, never a hang.
+    let over = base64::engine::general_purpose::STANDARD.encode(vec![7u8; (BIG * 2) as usize]);
+    let args = json!({"id": id, "name": "over.bin", "content_base64": over})
+        .as_object()
+        .cloned()
+        .unwrap();
+    let res = tokio::time::timeout(
+        WAIT,
+        c.call_tool(CallToolRequestParams::new("add_attachment").with_arguments(args)),
+    )
+    .await
+    .expect("timed out");
+    // Over the request cap the server answers 413 and may close the connection while
+    // the client is still sending, which surfaces as a send error: also a rejection.
+    if let Ok(r) = res {
+        assert_eq!(r.is_error, Some(true));
+    }
 }
