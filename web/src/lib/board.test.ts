@@ -129,6 +129,14 @@ describe('drawer form', () => {
     expect(formPatch({ ...flagged, context: 'personal' }, flagged)).toEqual({ context: 'personal' })
   })
 
+  it('a form filled straight from a ticket has no edits, even for a hand-edited one', () => {
+    // The drawer starts its fields from the same value as its baseline and relies on this.
+    for (const t of [ticket(), ticket({ title: null, project: null, context: null })]) {
+      const initial = formFromTicket(t)
+      expect(formPatch({ ...initial }, initial)).toEqual({})
+    }
+  })
+
   it('a reload refreshes untouched fields and keeps edited ones', () => {
     const base = formFromTicket(ticket())
     const form = { ...base, title: 'mine' }

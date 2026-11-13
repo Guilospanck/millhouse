@@ -53,13 +53,16 @@
 
   // Latest server copy: starts from the prop, replaced by each action's response.
   let current = $state<Ticket>(untrack(() => ticket))
-  let title = $state('')
-  let project = $state('')
-  let context = $state<Context | ''>('')
-  let tags = $state('')
-  let priority = $state<Priority>('normal')
-  let description = $state('')
-  let statusChoice = $state<Status>('backlog')
+  // Fields start from the same value as `baseline`, so the first run of the reload effect
+  // below sees no edits and does not treat blank fields as the user's changes.
+  const initial = untrack(() => formFromTicket(ticket))
+  let title = $state(initial.title)
+  let project = $state(initial.project)
+  let context = $state<Context | ''>(initial.context)
+  let tags = $state(initial.tags)
+  let priority = $state<Priority>(initial.priority)
+  let description = $state(initial.description)
+  let statusChoice = $state<Status>(untrack(() => ticket.status))
   let note = $state('')
   let comment = $state('')
   let busy = $state(false)
@@ -69,7 +72,7 @@
   let previews = $state<Record<string, string>>({})
   // The form fields as last filled from a server copy; only fields that differ from it
   // are saved, so a save never reverts what someone else changed meanwhile.
-  let baseline = $state<FormFields>(untrack(() => formFromTicket(ticket)))
+  let baseline = $state<FormFields>(initial)
 
   function setForm(f: FormFields) {
     title = f.title
