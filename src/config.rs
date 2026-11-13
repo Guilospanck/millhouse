@@ -217,11 +217,18 @@ mod tests {
         assert!(err.to_string().contains("pnpm --dir web build"), "{err}");
         fs::write(d.path().join("index.html"), "x").unwrap();
         assert_eq!(resolve_web_dir(d.path()).unwrap(), d.path());
-        // A relative path becomes absolute, anchored at the current directory.
-        let rel = resolve_web_dir(Path::new("tests/../src/../web/dist"));
-        if let Ok(p) = rel {
-            assert!(p.is_absolute());
+        // A relative path (built as `../..` up to `/`, then down to the tempdir, so
+        // no `set_current_dir`) becomes absolute, anchored at the current directory.
+        let cwd = std::env::current_dir().unwrap();
+        let mut rel = PathBuf::new();
+        for _ in cwd.components().skip(1) {
+            rel.push("..");
         }
+        rel.push(d.path().strip_prefix("/").unwrap());
+        assert!(rel.is_relative());
+        let got = resolve_web_dir(&rel).unwrap();
+        assert!(got.is_absolute());
+        assert_eq!(got, cwd.join(&rel));
     }
     use std::os::unix::fs::PermissionsExt;
 
