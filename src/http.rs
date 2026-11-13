@@ -1,6 +1,7 @@
 //! HTTP server: the REST API for the board (bearer token required) and the built web
 //! client (no token). Every error body is JSON `{"error": "..."}`.
 
+use crate::mcp::TicketTools;
 use crate::store::{Filter, NewTicket, Store, StoreError, TicketPatch};
 use crate::ticket::{Attachment, Status};
 use axum::body::{Body, Bytes};
@@ -12,6 +13,8 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::convert::Infallible;
@@ -178,6 +181,7 @@ pub fn router(
     let upload_limit =
         usize::try_from(store.max_attachment_bytes().saturating_add(1)).unwrap_or(usize::MAX);
     let token: Arc<str> = token.into();
+    let mcp_store = store.clone();
     let api = Router::new()
         .route("/tickets", get(list_tickets).post(create_ticket))
         .route("/tickets/{id}", get(get_ticket).patch(patch_ticket))
@@ -196,19 +200,41 @@ pub fn router(
         .route("/events", get(events))
         .fallback(api_not_found)
         .method_not_allowed_fallback(api_method_not_allowed)
-        .layer(middleware::from_fn_with_state(token, require_token))
+        .layer(middleware::from_fn_with_state(token.clone(), require_token))
         .with_state(AppState { store, changes });
+    // Stateless: a fresh handler per request, no sessions kept.
+    let mcp = StreamableHttpService::new(
+        move || Ok(TicketTools::new(mcp_store.clone())),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true),
+    );
+    let mcp = Router::new()
+        .nest_service("/mcp", mcp)
+        .layer(middleware::from_fn_with_state(token.clone(), require_token));
     let index = web_dir.join("index.html");
     Router::new()
         .nest("/api", api)
+        .merge(mcp)
         .fallback_service(ServeDir::new(web_dir).fallback(ServeFile::new(index)))
+}
+
+/// The token of an `Authorization: Bearer <token>` value; the scheme is case-insensitive.
+fn bearer_token(value: &[u8]) -> Option<&[u8]> {
+    let (scheme, rest) = value.split_at_checked(7)?;
+    if scheme[..6].eq_ignore_ascii_case(b"bearer") && scheme[6] == b' ' {
+        Some(rest)
+    } else {
+        None
+    }
 }
 
 async fn require_token(State(token): State<Arc<str>>, req: Request, next: Next) -> Response {
     let ok = req
         .headers()
         .get(header::AUTHORIZATION)
-        .and_then(|v| v.as_bytes().strip_prefix(b"Bearer "))
+        .and_then(|v| bearer_token(v.as_bytes()))
         .is_some_and(|given| bool::from(given.ct_eq(token.as_bytes())));
     if !ok {
         return ApiError::new(StatusCode::UNAUTHORIZED, "missing or wrong bearer token")

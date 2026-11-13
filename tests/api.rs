@@ -650,3 +650,24 @@ async fn foreign_host_header_is_403() {
     let (s, _) = send(&guarded, req("GET", "/api/tickets", Body::empty())).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn bearer_scheme_is_case_insensitive() {
+    let a = app();
+    for scheme in ["bearer", "BEARER", "Bearer"] {
+        let r = Request::builder()
+            .uri("/api/tickets")
+            .header(header::AUTHORIZATION, format!("{scheme} {TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let (st, _) = send(&a.app, r).await;
+        assert_eq!(st, StatusCode::OK, "{scheme}");
+    }
+    let r = Request::builder()
+        .uri("/api/tickets")
+        .header(header::AUTHORIZATION, format!("bearer {TOKEN}x"))
+        .body(Body::empty())
+        .unwrap();
+    let (st, _) = send(&a.app, r).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}

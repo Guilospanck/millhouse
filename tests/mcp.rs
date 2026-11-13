@@ -1,0 +1,357 @@
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use millhouse::http::{guard_host, router};
+use millhouse::store::Store;
+use rmcp::ServiceExt;
+use rmcp::model::{CallToolRequestParams, CallToolResult, ClientConfig};
+use rmcp::service::{RoleClient, RunningService};
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use serde_json::{Value, json};
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::sync::broadcast;
+use tower::ServiceExt as _;
+
+const TOKEN: &str = "test-token-0123456789abcdef";
+const LIMIT: u64 = 1024;
+const WAIT: Duration = Duration::from_secs(20);
+
+type Client = RunningService<RoleClient, ClientConfig>;
+
+struct Server {
+    dir: TempDir,
+    store: Store,
+    addr: std::net::SocketAddr,
+}
+
+async fn start() -> Server {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("tickets"), LIMIT).unwrap();
+    let web = dir.path().join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    std::fs::write(web.join("index.html"), "<p>board</p>").unwrap();
+    let (changes, _) = broadcast::channel(16);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = guard_host(
+        router(store.clone(), TOKEN.into(), web, changes),
+        addr.port(),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Server { dir, store, addr }
+}
+
+async fn connect_with(s: &Server, token: Option<&str>) -> Result<Client, String> {
+    let mut cfg = StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", s.addr));
+    if let Some(t) = token {
+        cfg = cfg.auth_header(t);
+    }
+    let transport = StreamableHttpClientTransport::from_config(cfg);
+    tokio::time::timeout(WAIT, ClientConfig::default().serve(transport))
+        .await
+        .map_err(|_| "connect timed out".to_string())?
+        .map_err(|e| e.to_string())
+}
+
+async fn connect(s: &Server) -> Client {
+    connect_with(s, Some(TOKEN)).await.unwrap()
+}
+
+async fn call(c: &Client, name: &'static str, args: Value) -> CallToolResult {
+    let args = args.as_object().cloned().unwrap_or_default();
+    tokio::time::timeout(
+        WAIT,
+        c.call_tool(CallToolRequestParams::new(name).with_arguments(args)),
+    )
+    .await
+    .expect("call timed out")
+    .expect("protocol error")
+}
+
+fn text(r: &CallToolResult) -> String {
+    let v = serde_json::to_value(r).unwrap();
+    v["content"][0]["text"].as_str().unwrap().to_string()
+}
+
+fn json_of(r: &CallToolResult) -> Value {
+    assert_ne!(r.is_error, Some(true), "unexpected tool error: {}", text(r));
+    serde_json::from_str(&text(r)).unwrap()
+}
+
+fn new_ticket(title: &str, project: &str, context: &str) -> Value {
+    json!({"title": title, "project": project, "context": context})
+}
+
+#[tokio::test]
+async fn lists_all_tools() {
+    let s = start().await;
+    let c = connect(&s).await;
+    let tools = tokio::time::timeout(WAIT, c.list_all_tools())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut names: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
+    names.sort();
+    let mut want = vec![
+        "create_ticket",
+        "get_ticket",
+        "list_tickets",
+        "update_ticket",
+        "set_status",
+        "set_priority",
+        "queue_ticket",
+        "unqueue_ticket",
+        "add_comment",
+        "add_attachment",
+        "list_attachments",
+        "remove_attachment",
+        "show_agents",
+        "show_blocked",
+    ];
+    want.sort();
+    assert_eq!(names, want);
+}
+
+#[tokio::test]
+async fn create_then_list_filters() {
+    let s = start().await;
+    let c = connect(&s).await;
+    let a = json_of(
+        &call(
+            &c,
+            "create_ticket",
+            json!({
+                "title": "A", "project": "alpha", "context": "work", "tags": ["x"],
+                "description": "body", "priority": "high"
+            }),
+        )
+        .await,
+    );
+    assert_eq!(a["title"], "A");
+    assert_eq!(a["description"], "body");
+    assert_eq!(a["history"][0]["actor"], "agent");
+    let id = a["id"].as_str().unwrap().to_string();
+    json_of(&call(&c, "create_ticket", new_ticket("B", "beta", "personal")).await);
+
+    let all = json_of(&call(&c, "list_tickets", json!({})).await);
+    assert_eq!(all.as_array().unwrap().len(), 2);
+    assert_eq!(all[0]["kind"], "ok");
+    let f = json_of(&call(&c, "list_tickets", json!({"project": "alpha"})).await);
+    assert_eq!(f.as_array().unwrap().len(), 1);
+    assert_eq!(f[0]["ticket"]["id"], id);
+    let f = json_of(&call(&c, "list_tickets", json!({"context": "personal"})).await);
+    assert_eq!(f[0]["ticket"]["title"], "B");
+    let f = json_of(&call(&c, "list_tickets", json!({"tag": "x", "priority": "high"})).await);
+    assert_eq!(f.as_array().unwrap().len(), 1);
+    let f = json_of(&call(&c, "list_tickets", json!({"status": "done"})).await);
+    assert!(f.as_array().unwrap().is_empty());
+
+    let g = json_of(&call(&c, "get_ticket", json!({"id": id})).await);
+    assert_eq!(g["project"], "alpha");
+    let u = json_of(&call(&c, "update_ticket", json!({"id": id, "title": "A2"})).await);
+    assert_eq!(u["title"], "A2");
+    let p = json_of(&call(&c, "set_priority", json!({"id": id, "priority": "low"})).await);
+    assert_eq!(p["priority"], "low");
+    let cm = json_of(&call(&c, "add_comment", json!({"id": id, "text": "hi"})).await);
+    assert_eq!(
+        cm["history"].as_array().unwrap().last().unwrap()["actor"],
+        "agent"
+    );
+    let q = json_of(&call(&c, "queue_ticket", json!({"id": id})).await);
+    assert_eq!(q["status"], "queued");
+    let q = json_of(&call(&c, "unqueue_ticket", json!({"id": id})).await);
+    assert_eq!(q["status"], "backlog");
+    let missing = call(&c, "get_ticket", json!({"id": "nope"})).await;
+    assert_eq!(missing.is_error, Some(true));
+    assert!(!text(&missing).contains(s.dir.path().to_str().unwrap()));
+}
+
+#[tokio::test]
+async fn queue_flagged_ticket_returns_tool_error() {
+    let s = start().await;
+    let c = connect(&s).await;
+    // A hand-written file without a project is flagged and cannot be queued.
+    let id = "T-0007";
+    std::fs::write(
+        s.store.dir().join(format!("{id}.md")),
+        "+++\ntitle = \"no project\"\n+++\nbody\n",
+    )
+    .unwrap();
+    let r = call(&c, "queue_ticket", json!({"id": id})).await;
+    assert_eq!(r.is_error, Some(true), "{}", text(&r));
+    assert!(text(&r).contains("missing project"), "{}", text(&r));
+    let r = call(&c, "set_status", json!({"id": id, "status": "queued"})).await;
+    assert_eq!(r.is_error, Some(true));
+}
+
+#[tokio::test]
+async fn show_blocked_returns_reason_from_note() {
+    let s = start().await;
+    let c = connect(&s).await;
+    let t = json_of(&call(&c, "create_ticket", new_ticket("T", "p", "work")).await);
+    let id = t["id"].as_str().unwrap();
+    assert!(
+        json_of(&call(&c, "show_blocked", json!({})).await)
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        json_of(&call(&c, "show_agents", json!({})).await)
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    json_of(
+        &call(
+            &c,
+            "set_status",
+            json!({"id": id, "status": "blocked", "note": "waiting on keys"}),
+        )
+        .await,
+    );
+    let b = json_of(&call(&c, "show_blocked", json!({})).await);
+    assert_eq!(b.as_array().unwrap().len(), 1);
+    assert_eq!(b[0]["ticket"]["id"], id);
+    assert!(b[0]["reason"].as_str().unwrap().contains("waiting on keys"));
+    json_of(&call(&c, "set_status", json!({"id": id, "status": "working"})).await);
+    let w = json_of(&call(&c, "show_agents", json!({})).await);
+    assert_eq!(w.as_array().unwrap().len(), 1);
+    assert_eq!(w[0]["id"], id);
+}
+
+#[tokio::test]
+async fn add_attachment_from_base64_and_from_path() {
+    use base64::Engine;
+    let s = start().await;
+    let c = connect(&s).await;
+    let t = json_of(&call(&c, "create_ticket", new_ticket("T", "p", "work")).await);
+    let id = t["id"].as_str().unwrap();
+
+    let b64 = base64::engine::general_purpose::STANDARD.encode(b"hello");
+    let a = json_of(
+        &call(
+            &c,
+            "add_attachment",
+            json!({"id": id, "name": "a.txt", "content_base64": b64}),
+        )
+        .await,
+    );
+    assert_eq!(a["name"], "a.txt");
+    assert_eq!(a["size"], 5);
+    assert_eq!(a["added_by"], "agent");
+
+    let file = s.dir.path().join("note.md");
+    std::fs::write(&file, "from disk").unwrap();
+    let a = json_of(&call(&c, "add_attachment", json!({"id": id, "path": file})).await);
+    assert_eq!(a["name"], "note.md");
+    assert_eq!(a["size"], 9);
+
+    let list = json_of(&call(&c, "list_attachments", json!({"id": id})).await);
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    let bytes = std::fs::read(s.store.attachment_path(id, "note.md").unwrap()).unwrap();
+    assert_eq!(bytes, b"from disk");
+
+    // Too large by path (metadata) and by base64 (estimate).
+    let big = s.dir.path().join("big.bin");
+    std::fs::write(&big, vec![0u8; (LIMIT + 1) as usize]).unwrap();
+    let r = call(&c, "add_attachment", json!({"id": id, "path": big})).await;
+    assert_eq!(r.is_error, Some(true));
+    let huge = base64::engine::general_purpose::STANDARD.encode(vec![0u8; (LIMIT + 1) as usize]);
+    let r = call(
+        &c,
+        "add_attachment",
+        json!({"id": id, "name": "h", "content_base64": huge}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+
+    // Symlink and directory are refused.
+    let link = s.dir.path().join("link.txt");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let r = call(&c, "add_attachment", json!({"id": id, "path": link})).await;
+    assert_eq!(r.is_error, Some(true));
+    let r = call(
+        &c,
+        "add_attachment",
+        json!({"id": id, "name": "d", "path": s.dir.path()}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(!text(&r).contains(s.dir.path().to_str().unwrap()));
+
+    let r = json_of(&call(&c, "remove_attachment", json!({"id": id, "name": "a.txt"})).await);
+    assert!(r.is_object() || r.is_string() || r.is_array());
+    let list = json_of(&call(&c, "list_attachments", json!({"id": id})).await);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn add_attachment_with_both_or_neither_source_is_error() {
+    let s = start().await;
+    let c = connect(&s).await;
+    let t = json_of(&call(&c, "create_ticket", new_ticket("T", "p", "work")).await);
+    let id = t["id"].as_str().unwrap();
+    let r = call(&c, "add_attachment", json!({"id": id, "name": "a"})).await;
+    assert_eq!(r.is_error, Some(true));
+    let r = call(
+        &c,
+        "add_attachment",
+        json!({"id": id, "name": "a", "path": "/etc/hosts", "content_base64": "aGk="}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+}
+
+#[tokio::test]
+async fn unauthenticated_connection_is_rejected() {
+    let s = start().await;
+    assert!(connect_with(&s, None).await.is_err());
+    assert!(connect_with(&s, Some("wrong-token")).await.is_err());
+}
+
+#[tokio::test]
+async fn mcp_route_is_behind_bearer_and_host_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("t"), LIMIT).unwrap();
+    let (changes, _) = broadcast::channel(4);
+    let app = guard_host(
+        router(store, TOKEN.into(), dir.path().into(), changes),
+        4000,
+    );
+    let mk = |auth: Option<&str>, host: &str| {
+        let mut b = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::HOST, host)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream");
+        if let Some(a) = auth {
+            b = b.header(header::AUTHORIZATION, a);
+        }
+        b.body(Body::from("{}")).unwrap()
+    };
+    let st = |r: Request<Body>| {
+        let app = app.clone();
+        async move { app.oneshot(r).await.unwrap().status() }
+    };
+    assert_eq!(
+        st(mk(None, "127.0.0.1:4000")).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        st(mk(Some("Bearer nope"), "127.0.0.1:4000")).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        st(mk(Some(&format!("Bearer {TOKEN}")), "evil.example:4000")).await,
+        StatusCode::FORBIDDEN
+    );
+    // Lower-case scheme passes the bearer check (the body is not a valid request).
+    let ok = st(mk(Some(&format!("bearer {TOKEN}")), "127.0.0.1:4000")).await;
+    assert_ne!(ok, StatusCode::UNAUTHORIZED);
+    assert_ne!(ok, StatusCode::FORBIDDEN);
+}
