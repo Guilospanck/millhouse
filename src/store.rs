@@ -1,6 +1,8 @@
 //! Folder-backed ticket store: one Markdown file per ticket, written only by this process.
 
-use crate::ticket::{Attachment, Context, HistoryEntry, Priority, Status, Ticket};
+use crate::ticket::{
+    Attachment, Context, HistoryEntry, Priority, Status, Ticket, neutralise_fence_lines,
+};
 use serde::Serialize;
 use std::fmt;
 use std::fs;
@@ -150,14 +152,64 @@ fn ticket_number(file_name: &str) -> Option<u64> {
     id[2..].parse().ok()
 }
 
+/// Unicode general category Cf (format: bidi overrides, zero-width characters, BOM, tag
+/// characters, ...), plus the line and paragraph separators U+2028 and U+2029. Std has
+/// no category lookup, so this is the Cf table as of Unicode 16.
+fn is_format_or_separator(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD
+        | 0x0600..=0x0605
+        | 0x061C
+        | 0x06DD
+        | 0x070F
+        | 0x0890..=0x0891
+        | 0x08E2
+        | 0x180E
+        | 0x200B..=0x200F
+        | 0x2028..=0x2029
+        | 0x202A..=0x202E
+        | 0x2060..=0x2064
+        | 0x2066..=0x206F
+        | 0xFEFF
+        | 0xFFF9..=0xFFFB
+        | 0x110BD
+        | 0x110CD
+        | 0x13430..=0x1343F
+        | 0x1BCA0..=0x1BCA3
+        | 0x1D173..=0x1D17A
+        | 0xE0001
+        | 0xE0020..=0xE007F)
+}
+
 /// A name that can only ever be a plain file directly inside an attachments folder:
-/// non-empty, at most 255 bytes, no `/`, `\`, NUL or `..`, and not starting with `.`.
+/// non-empty, at most 255 bytes, no `/`, `\` or `..`, not starting with `.`, no
+/// leading or trailing whitespace, and no control (newline, NUL, ...) or invisible
+/// format characters, so it stays one visible line in the ticket file and in the board.
 pub fn valid_attachment_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 255
         && !name.starts_with('.')
-        && !name.contains(['/', '\\', '\0'])
+        && name.trim() == name
+        && !name.contains(['/', '\\'])
         && !name.contains("..")
+        && !name
+            .chars()
+            .any(|c| c.is_control() || is_format_or_separator(c))
+}
+
+/// Single-line ticket fields (title, project, tags) must not contain control
+/// characters; a newline there could end the front matter early.
+fn check_single_line(field: &str, value: &str) -> Result<()> {
+    if value.chars().any(char::is_control) {
+        return Err(StoreError::Invalid(format!(
+            "{field} must not contain control characters such as newlines"
+        )));
+    }
+    Ok(())
+}
+
+fn check_tags(tags: &[String]) -> Result<()> {
+    tags.iter().try_for_each(|t| check_single_line("tag", t))
 }
 
 /// Write `dest` atomically: `fill` writes a fresh temp file, which is then renamed
@@ -270,15 +322,21 @@ impl Store {
         }
         let path = self.path(&t.id)?;
         let tmp = self.inner.dir.join(format!(".{}.tmp", t.id));
-        write_atomic(&tmp, &path, |f| f.write_all(t.render().as_bytes()))?;
+        let text = t
+            .render()
+            .map_err(|e| StoreError::Invalid(format!("{}: {e}", t.id)))?;
+        write_atomic(&tmp, &path, |f| f.write_all(text.as_bytes()))?;
         Ok(())
     }
 
+    /// History text may be multi-line (comments, status notes). A line equal to `+++`
+    /// would close the front matter early, so such lines get a leading space here,
+    /// before the entry is stored; `Ticket::render` refuses anything that slips past.
     fn note(t: &mut Ticket, actor: &str, text: String) {
         t.history.push(HistoryEntry {
             at: OffsetDateTime::now_utc(),
             actor: actor.to_string(),
-            text,
+            text: neutralise_fence_lines(&text),
         });
     }
 
@@ -289,6 +347,9 @@ impl Store {
         if n.project.trim().is_empty() {
             return Err(StoreError::Invalid("project must not be empty".into()));
         }
+        check_single_line("title", &n.title)?;
+        check_single_line("project", &n.project)?;
+        check_tags(&n.tags)?;
         let _g = self.lock();
         let mut max = 0;
         for e in fs::read_dir(&self.inner.dir)? {
@@ -363,6 +424,7 @@ impl Store {
             if v.trim().is_empty() {
                 return Err(StoreError::Invalid("title must not be empty".into()));
             }
+            check_single_line("title", &v)?;
             t.title = Some(v);
             changed.push("title");
         }
@@ -370,6 +432,7 @@ impl Store {
             if v.trim().is_empty() {
                 return Err(StoreError::Invalid("project must not be empty".into()));
             }
+            check_single_line("project", &v)?;
             t.project = Some(v);
             changed.push("project");
         }
@@ -378,6 +441,7 @@ impl Store {
             changed.push("context");
         }
         if let Some(v) = p.tags {
+            check_tags(&v)?;
             t.tags = clean_tags(v);
             changed.push("tags");
         }
@@ -834,6 +898,84 @@ mod tests {
     }
 
     #[test]
+    fn comment_with_fence_line_round_trips_as_parseable() {
+        let (_d, s) = store();
+        let t = s.create(new("a"), "me").unwrap();
+        let c = s.comment(&t.id, "a\n+++\nb", "me").unwrap();
+        assert_eq!(c.history.last().unwrap().text, "comment: a\n +++\nb");
+        assert_eq!(s.get(&t.id).unwrap(), c);
+        s.update(
+            &t.id,
+            TicketPatch {
+                title: Some("b".into()),
+                ..Default::default()
+            },
+            "me",
+        )
+        .unwrap();
+        s.comment(&t.id, "again", "me").unwrap();
+        s.set_status(&t.id, Status::Blocked, Some("x\n+++\ny"), "me")
+            .unwrap();
+        let l = s.list(&Filter::default());
+        assert!(
+            matches!(&l[0], TicketEntry::Ok { ticket, .. } if ticket.title.as_deref() == Some("b"))
+        );
+    }
+
+    #[test]
+    fn title_with_newline_is_rejected_on_create_and_update() {
+        let (_d, s) = store();
+        for bad in ["a\nb", "a\n+++\nb", "a\rb", "a\0b", "a\tb"] {
+            let mut n = new(bad);
+            assert!(
+                matches!(s.create(n.clone(), "me"), Err(StoreError::Invalid(_))),
+                "{bad:?}"
+            );
+            n.title = "ok".into();
+            n.project = bad.into();
+            assert!(
+                matches!(s.create(n, "me"), Err(StoreError::Invalid(_))),
+                "{bad:?}"
+            );
+        }
+        let t = s.create(new("a"), "me").unwrap();
+        for p in [
+            TicketPatch {
+                title: Some("x\n+++".into()),
+                ..Default::default()
+            },
+            TicketPatch {
+                project: Some("x\ny".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                s.update(&t.id, p, "me"),
+                Err(StoreError::Invalid(_))
+            ));
+        }
+        assert_eq!(s.get(&t.id).unwrap(), t);
+    }
+
+    #[test]
+    fn tag_with_newline_is_rejected() {
+        let (_d, s) = store();
+        let mut n = new("a");
+        n.tags = vec!["ok".into(), "x\n+++\ny".into()];
+        assert!(matches!(s.create(n, "me"), Err(StoreError::Invalid(_))));
+        let t = s.create(new("a"), "me").unwrap();
+        let p = TicketPatch {
+            tags: Some(vec!["a\rb".into()]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            s.update(&t.id, p, "me"),
+            Err(StoreError::Invalid(_))
+        ));
+        assert_eq!(s.get(&t.id).unwrap(), t);
+    }
+
+    #[test]
     fn ticket_number_requires_digits_only() {
         assert_eq!(ticket_number("T-0007.md"), Some(7));
         assert_eq!(ticket_number("T-+5.md"), None);
@@ -886,7 +1028,7 @@ mod tests {
     mod attachments {
         use super::*;
 
-        const BAD: [&str; 5] = ["../x", "a/b", ".hidden", "", "a\\b"];
+        const BAD: [&str; 6] = ["../x", "a/b", ".hidden", "", "a\\b", "a\n+++\nb"];
 
         fn small_store() -> (tempfile::TempDir, Store) {
             let d = tempfile::tempdir().unwrap();
@@ -910,6 +1052,29 @@ mod tests {
             assert!(!valid_attachment_name(".."));
             assert!(!valid_attachment_name("a..b"));
             assert!(!valid_attachment_name("a\0b"));
+            // Control characters, edge whitespace, Unicode format (Cf) and line separators.
+            for bad in [
+                "a\nb",
+                "a\rb",
+                "a\tb",
+                "a\u{7f}b",
+                "a\u{85}b",
+                " a",
+                "a ",
+                "a\u{a0}",
+                "a\u{202e}gpj.exe",
+                "a\u{200b}b",
+                "\u{feff}a",
+                "a\u{2066}b",
+                "a\u{ad}b",
+                "a\u{e0041}b",
+                "a\u{2028}b",
+                "a\u{2029}b",
+            ] {
+                assert!(!valid_attachment_name(bad), "{bad:?} accepted");
+            }
+            assert!(valid_attachment_name("a b"));
+            assert!(valid_attachment_name("résumé.pdf"));
             assert!(!valid_attachment_name(&"a".repeat(256)));
             // 255 bytes max, counted in bytes not chars.
             assert!(!valid_attachment_name(&"é".repeat(128)));
@@ -1017,7 +1182,7 @@ mod tests {
                 Err(StoreError::TooLarge)
             );
             let f = folder(&s, &t.id);
-            assert!(!f.exists() || fs::read_dir(&f).unwrap().next().is_none());
+            assert!(!f.exists());
             let got = s.get(&t.id).unwrap();
             assert!(got.attachments.is_empty());
             assert_eq!(got.history.len(), 1);

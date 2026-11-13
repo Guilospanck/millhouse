@@ -99,6 +99,29 @@ fn epoch() -> OffsetDateTime {
 
 const FENCE: &str = "+++";
 
+/// A line that `parse` would, or nearly would, take as the closing fence. Stricter than
+/// `parse` (which only strips `\r`): any trailing whitespace is ignored.
+fn is_fence_line(line: &str) -> bool {
+    line.trim_end() == FENCE
+}
+
+/// Make multi-line text safe to store in the front matter: every line that is a fence
+/// line gets a single leading space, so it can no longer close the front matter. Other
+/// lines are unchanged. Used for history text (comments and notes are multi-line by
+/// design); `Ticket::render` refuses anything that slips past.
+pub fn neutralise_fence_lines(text: &str) -> String {
+    text.split('\n')
+        .map(|l| {
+            if is_fence_line(l) {
+                format!(" {l}")
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 impl Ticket {
     /// Parse a ticket file. Only syntactically broken front matter is an error;
     /// missing required fields are reported by [`Ticket::problems`].
@@ -134,8 +157,16 @@ impl Ticket {
         })
     }
 
-    /// Render to the file format; `parse(id, &t.render())` returns `t`.
-    pub fn render(&self) -> String {
+    /// Render to the file format; `parse(id, &t.render()?)` returns `t`.
+    ///
+    /// `parse` ends the front matter at the first `+++` line, and TOML writes a string
+    /// containing newlines as a multi-line `"""` string whose lines appear verbatim. A
+    /// value with a `+++` line would therefore cut the front matter short and leave the
+    /// file unparseable. Rather than write such a file, this returns an error. The store
+    /// rejects newlines in single-line fields and neutralises multi-line history text
+    /// with [`neutralise_fence_lines`], so this error only fires on a value built some
+    /// other way (for example a hand-edited actor name).
+    pub fn render(&self) -> Result<String, String> {
         let fm = FrontMatter {
             title: self.title.clone(),
             project: self.project.clone(),
@@ -147,8 +178,13 @@ impl Ticket {
             attachments: self.attachments.clone(),
             history: self.history.clone(),
         };
-        let toml = toml::to_string(&fm).expect("front matter serializes");
-        format!("{FENCE}\n{toml}{FENCE}\n{}", self.description)
+        let toml = toml::to_string(&fm).map_err(|e| format!("front matter: {e}"))?;
+        if toml.lines().any(is_fence_line) {
+            return Err(format!(
+                "a front matter value contains a line equal to {FENCE}"
+            ));
+        }
+        Ok(format!("{FENCE}\n{toml}{FENCE}\n{}", self.description))
     }
 
     /// One entry per missing or empty required field.
@@ -202,8 +238,73 @@ mod tests {
     #[test]
     fn render_then_parse_round_trips() {
         let t = full();
-        let parsed = Ticket::parse("abc", &t.render()).unwrap();
+        let parsed = Ticket::parse("abc", &t.render().unwrap()).unwrap();
         assert_eq!(parsed, t);
+    }
+
+    /// No line between the fences may be a fence line, whatever the field contents.
+    fn front_matter_has_bare_fence(text: &str) -> bool {
+        let inner = &text[FENCE.len() + 1..];
+        let end = inner.rfind(&format!("\n{FENCE}\n")).unwrap();
+        inner[..end].lines().any(|l| l.trim_end() == FENCE)
+    }
+
+    #[test]
+    fn render_never_writes_a_bare_fence_line_in_front_matter() {
+        let values = [
+            "a\n+++\nb",
+            "+++",
+            "+++\n",
+            "\n+++",
+            "a\n+++\r\nb",
+            "a\n+++  \nb",
+            "a\r\n+++\r\nb",
+            "a\n+++\tb",
+            "'''\n+++\n'''",
+            "\"\"\"\n+++\n\"\"\"",
+        ];
+        let setters: [fn(&mut Ticket, &str); 5] = [
+            |t, v| t.history[0].text = v.into(),
+            |t, v| t.history[0].actor = v.into(),
+            |t, v| t.title = Some(v.into()),
+            |t, v| t.tags = vec![v.into()],
+            |t, v| t.attachments[0].added_by = v.into(),
+        ];
+        for v in values {
+            for (i, set) in setters.iter().enumerate() {
+                let mut t = full();
+                set(&mut t, v);
+                if let Ok(text) = t.render() {
+                    assert!(
+                        !front_matter_has_bare_fence(&text),
+                        "field {i} {v:?}: {text}"
+                    );
+                    assert_eq!(Ticket::parse("abc", &text).unwrap(), t, "field {i} {v:?}");
+                }
+            }
+        }
+        // The reviewer's case is refused outright.
+        let mut t = full();
+        t.history[0].text = "a\n+++\nb".into();
+        assert!(t.render().is_err());
+        // A neutralised value renders, has no bare fence and round-trips.
+        let mut t = full();
+        t.history[0].text = neutralise_fence_lines("a\n+++\nb");
+        let text = t.render().unwrap();
+        assert!(!front_matter_has_bare_fence(&text));
+        assert_eq!(Ticket::parse("abc", &text).unwrap(), t);
+        // The description body may contain fence lines; it is outside the front matter.
+        let mut t = full();
+        t.description = "x\n+++\ny\n".into();
+        assert_eq!(Ticket::parse("abc", &t.render().unwrap()).unwrap(), t);
+    }
+
+    #[test]
+    fn neutralise_prefixes_only_fence_lines() {
+        assert_eq!(neutralise_fence_lines("a\n+++\nb"), "a\n +++\nb");
+        assert_eq!(neutralise_fence_lines("+++"), " +++");
+        assert_eq!(neutralise_fence_lines("+++ \r\nx"), " +++ \r\nx");
+        assert_eq!(neutralise_fence_lines("a +++\n++++\n"), "a +++\n++++\n");
     }
 
     #[test]
