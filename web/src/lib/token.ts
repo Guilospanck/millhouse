@@ -8,7 +8,12 @@ let memory: string | null = null
 export function getToken(): string | null {
   const m = /(?:^#|&)token=([^&]*)/.exec(location.hash)
   if (m) {
-    const token = decodeURIComponent(m[1])
+    let token = m[1]
+    try {
+      token = decodeURIComponent(token)
+    } catch {
+      // malformed escape: use the raw value
+    }
     try {
       sessionStorage.setItem(KEY, token)
     } catch {

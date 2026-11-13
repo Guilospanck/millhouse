@@ -3,10 +3,12 @@
   import { listTickets } from './lib/api'
   import { subscribe } from './lib/events'
   import Board from './lib/Board.svelte'
+  import type { EventsStatus } from './lib/events'
   import type { TicketEntry } from './lib/types'
 
   let entries = $state<TicketEntry[]>([])
   let error = $state<string | null>(null)
+  let stream = $state<EventsStatus>('connected')
   // Task 9 opens a detail panel for this ticket.
   let selectedId = $state<string | null>(null)
 
@@ -21,14 +23,20 @@
 
   onMount(() => {
     void load()
-    return subscribe(() => void load())
+    return subscribe(() => void load(), { onStatus: (s) => (stream = s) })
   })
 </script>
 
 <main>
   <header>
     <h1>millhouse</h1>
-    {#if error}
+    {#if stream === 'unauthorized'}
+      <p class="error" role="status">
+        Access token missing or rejected. Open the URL printed by <code>millhouse serve</code>.
+      </p>
+    {:else if stream === 'reconnecting'}
+      <p class="error" role="status">Connection lost, retrying...</p>
+    {:else if error}
       <p class="error" role="status">
         {error} If this persists, open the URL printed by <code>millhouse serve</code>.
       </p>
