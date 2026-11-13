@@ -1,0 +1,114 @@
+<script lang="ts">
+  import type { Ticket } from './types'
+
+  let {
+    ticket,
+    problems,
+    selected = false,
+    onselect,
+  }: { ticket: Ticket; problems: string[]; selected?: boolean; onselect: (id: string) => void } =
+    $props()
+</script>
+
+<button class="card" class:selected onclick={() => onselect(ticket.id)} type="button">
+  <span class="head">
+    <span class="prio {ticket.priority}" title="Priority: {ticket.priority}"></span>
+    <span class="title" class:untitled={!ticket.title}>{ticket.title || '(untitled)'}</span>
+  </span>
+  <span class="meta">
+    <span class="id">{ticket.id}</span>
+    {#if ticket.project}<span>{ticket.project}</span>{/if}
+    {#if ticket.context}<span class="badge {ticket.context}">{ticket.context}</span>{/if}
+    {#if problems.length > 0}
+      <span class="badge warn" title={problems.join(', ')}>needs fields</span>
+    {/if}
+  </span>
+  {#if ticket.tags.length > 0}
+    <span class="tags">
+      {#each ticket.tags as tag (tag)}<span class="tag">{tag}</span>{/each}
+    </span>
+  {/if}
+</button>
+
+<style>
+  .card {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    width: 100%;
+    text-align: left;
+    padding: 0.6rem 0.7rem;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--card);
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+  .card:hover,
+  .card.selected {
+    border-color: var(--accent);
+  }
+  .head {
+    display: flex;
+    gap: 0.5rem;
+    align-items: baseline;
+  }
+  .title {
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+  .untitled {
+    font-style: italic;
+    color: var(--muted);
+  }
+  .prio {
+    flex: none;
+    width: 0.6rem;
+    height: 0.6rem;
+    border-radius: 50%;
+    background: var(--muted);
+  }
+  .prio.urgent {
+    background: #d92d20;
+  }
+  .prio.high {
+    background: #f79009;
+  }
+  .prio.normal {
+    background: #2e90fa;
+  }
+  .prio.low {
+    background: #98a2b3;
+  }
+  .meta,
+  .tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    font-size: 0.78rem;
+    color: var(--muted);
+  }
+  .id {
+    font-family: ui-monospace, monospace;
+  }
+  .badge,
+  .tag {
+    padding: 0 0.4rem;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+  }
+  .badge.work {
+    color: #2e90fa;
+    border-color: #2e90fa;
+  }
+  .badge.personal {
+    color: #7a5af8;
+    border-color: #7a5af8;
+  }
+  .badge.warn {
+    color: #b54708;
+    border-color: #f79009;
+    background: rgba(247, 144, 9, 0.12);
+  }
+</style>

@@ -1,0 +1,67 @@
+import { getToken } from './token'
+import type { Attachment, NewTicket, Status, Ticket, TicketEntry, TicketPatch } from './types'
+
+async function request(path: string, init: RequestInit = {}): Promise<Response> {
+  const token = getToken()
+  if (!token) throw new Error('No access token. Open the URL printed by `millhouse serve`.')
+  const headers = new Headers(init.headers)
+  headers.set('Authorization', `Bearer ${token}`)
+  const res = await fetch(path, { ...init, headers })
+  if (!res.ok) {
+    let message = `${res.status} ${res.statusText}`.trim()
+    try {
+      const body = await res.json()
+      if (body && typeof body.error === 'string') message = body.error
+    } catch {
+      // body was not JSON; keep the status line
+    }
+    throw new Error(message)
+  }
+  return res
+}
+
+async function json<T>(path: string, init: RequestInit = {}): Promise<T> {
+  return (await request(path, init)).json() as Promise<T>
+}
+
+function post<T>(path: string, body?: unknown): Promise<T> {
+  return json<T>(path, {
+    method: 'POST',
+    headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+}
+
+const enc = encodeURIComponent
+const base = (id: string) => `/api/tickets/${enc(id)}`
+
+export const listTickets = () => json<TicketEntry[]>('/api/tickets')
+export const getTicket = (id: string) => json<Ticket>(base(id))
+export const createTicket = (t: NewTicket) => post<Ticket>('/api/tickets', t)
+export const patchTicket = (id: string, p: TicketPatch) =>
+  json<Ticket>(base(id), {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(p),
+  })
+export const setStatus = (id: string, status: Status, note?: string) =>
+  post<Ticket>(`${base(id)}/status`, note === undefined ? { status } : { status, note })
+export const queue = (id: string) => post<Ticket>(`${base(id)}/queue`)
+export const unqueue = (id: string) => post<Ticket>(`${base(id)}/unqueue`)
+export const addComment = (id: string, text: string) =>
+  post<Ticket>(`${base(id)}/comments`, { text })
+
+export const uploadAttachment = (id: string, file: File): Promise<Attachment> =>
+  json<Attachment>(`${base(id)}/attachments?name=${enc(file.name)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': file.type || 'application/octet-stream' },
+    body: file,
+  })
+
+export async function deleteAttachment(id: string, name: string): Promise<void> {
+  await request(`${base(id)}/attachments/${enc(name)}`, { method: 'DELETE' })
+}
+
+export async function fetchAttachment(id: string, name: string): Promise<Blob> {
+  return (await request(`${base(id)}/attachments/${enc(name)}`)).blob()
+}

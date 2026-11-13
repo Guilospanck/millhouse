@@ -1,0 +1,30 @@
+:root {
+  color-scheme: light dark;
+  --bg: #f6f7f9;
+  --column: #eceef2;
+  --card: #fff;
+  --border: #d5d9e0;
+  --text: #1d2330;
+  --muted: #667085;
+  --accent: #2e6bf0;
+  font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+  line-height: 1.4;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14171f;
+    --column: #1c212c;
+    --card: #252b38;
+    --border: #3a4152;
+    --text: #e6e9ef;
+    --muted: #98a2b3;
+    --accent: #6c9bff;
+  }
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+}
