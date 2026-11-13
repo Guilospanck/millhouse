@@ -70,6 +70,10 @@ pub struct Ticket {
     pub history: Vec<HistoryEntry>,
     /// Markdown body; not part of the front matter (see `FrontMatter`).
     pub description: String,
+    /// Front matter keys this version does not know (an owner's own key, a typo). Kept
+    /// so a store write never drops them; not part of the API JSON.
+    #[serde(skip)]
+    pub extra: toml::Table,
 }
 
 /// Front matter as written in the file. Lenient: everything may be absent.
@@ -93,6 +97,9 @@ struct FrontMatter {
     attachments: Vec<Attachment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     history: Vec<HistoryEntry>,
+    /// Every other key, written back unchanged.
+    #[serde(flatten)]
+    extra: toml::Table,
 }
 
 fn epoch() -> OffsetDateTime {
@@ -156,6 +163,7 @@ impl Ticket {
             attachments: fm.attachments,
             history: fm.history,
             description: rest[body_start..].to_string(),
+            extra: fm.extra,
         })
     }
 
@@ -179,6 +187,7 @@ impl Ticket {
             created_at: self.created_at,
             attachments: self.attachments.clone(),
             history: self.history.clone(),
+            extra: self.extra.clone(),
         };
         let toml = toml::to_string(&fm).map_err(|e| format!("front matter: {e}"))?;
         if toml.lines().any(is_fence_line) {
@@ -234,6 +243,7 @@ mod tests {
                 text: "started".into(),
             }],
             description: "line one\n\nline three\n".into(),
+            extra: toml::Table::new(),
         }
     }
 
@@ -331,6 +341,21 @@ mod tests {
         let text = "+++\ntitle = \"  \"\nproject = \"p\"\ncontext = \"work\"\ncreated_at = \"2026-11-13T10:00:00Z\"\n+++\n";
         let t = Ticket::parse("x", text).unwrap();
         assert_eq!(t.problems(), vec!["missing title"]);
+    }
+
+    #[test]
+    fn unknown_front_matter_keys_round_trip() {
+        let text = "+++\ntitle = \"T\"\nnotes = \"keep me\"\npriorty = \"high\"\n[extra_table]\nk = 1\n+++\nbody\n";
+        let t = Ticket::parse("x", text).unwrap();
+        let out = t.render().unwrap();
+        assert!(out.contains("notes = \"keep me\""), "{out}");
+        assert!(out.contains("priorty = \"high\""), "{out}");
+        assert!(out.contains("[extra_table]"), "{out}");
+        assert_eq!(Ticket::parse("x", &out).unwrap(), t);
+        // Unknown keys never count as problems.
+        assert_eq!(t.problems(), vec!["missing project", "missing context"]);
+        // A known key keeps its meaning.
+        assert_eq!(t.priority, Priority::Normal);
     }
 
     #[test]

@@ -155,12 +155,17 @@ fn valid_id(id: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn ticket_number(file_name: &str) -> Option<u64> {
-    let id = file_name.strip_suffix(".md")?;
+/// The number of `<id><suffix>` for a valid id.
+fn number_with_suffix(name: &str, suffix: &str) -> Option<u64> {
+    let id = name.strip_suffix(suffix)?;
     if !valid_id(id) {
         return None;
     }
     id[2..].parse().ok()
+}
+
+fn ticket_number(file_name: &str) -> Option<u64> {
+    number_with_suffix(file_name, ".md")
 }
 
 /// Unicode general category Cf (format: bidi overrides, zero-width characters, BOM, tag
@@ -263,6 +268,11 @@ fn is_real_dir(p: &Path) -> Result<bool> {
 
 const UPLOAD_TMP: &str = ".upload.tmp";
 
+/// High-water mark of ticket ids: the next number to allocate. A dot-file, so no scan
+/// takes it for a ticket. Written whenever an id is allocated and never decreases, so
+/// the id of a deleted ticket (and its leftover attachments folder) is never reused.
+const NEXT_ID: &str = ".next-id";
+
 /// History actor for changes made to the folder outside the store.
 pub const HAND_EDIT: &str = "hand edit";
 
@@ -341,7 +351,60 @@ fn empty_ticket(id: &str) -> Ticket {
         attachments: vec![],
         history: vec![],
         description: String::new(),
+        extra: toml::Table::new(),
     }
+}
+
+/// History is store-owned: every entry the store has seen stays, in order, and the
+/// file's entries that are not among them (keyed by time, actor and text) follow. So a
+/// file saved from a stale editor buffer cannot erase entries (comments among them)
+/// appended after the editor loaded it. True when this changed `t.history`.
+fn merge_history(t: &mut Ticket, seen: &[HistoryEntry]) -> bool {
+    let mut merged = seen.to_vec();
+    merged.extend(t.history.iter().filter(|h| !seen.contains(h)).cloned());
+    let changed = merged != t.history;
+    t.history = merged;
+    changed
+}
+
+/// `"; unknown front matter key(s): a, b"` for the unknown keys of `t`, sorted.
+fn unknown_keys_note(t: &Ticket) -> String {
+    if t.extra.is_empty() {
+        return "; unknown front matter keys removed".into();
+    }
+    let mut keys: Vec<&str> = t.extra.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    format!("; unknown front matter key(s): {}", keys.join(", "))
+}
+
+/// The history note for a hand edit from `before` to `t`, if anything worth logging
+/// changed: the changed fields, then the unknown front matter keys when they changed.
+fn hand_edit_note(before: &Ticket, t: &Ticket) -> Option<String> {
+    let fields = changed_fields(before, t);
+    let extra_changed = before.extra != t.extra;
+    if fields.is_empty() && !extra_changed {
+        return None;
+    }
+    let mut note = "edited by hand".to_string();
+    if !fields.is_empty() {
+        note.push_str(": ");
+        note.push_str(&fields.join(", "));
+    }
+    if extra_changed {
+        note.push_str(&unknown_keys_note(t));
+    }
+    Some(note)
+}
+
+/// Hand-edited values the store itself would reject.
+fn check_hand_edit(t: &Ticket) -> Result<()> {
+    if let Some(v) = &t.title {
+        check_single_line("title", v)?;
+    }
+    if let Some(v) = &t.project {
+        check_single_line("project", v)?;
+    }
+    check_tags(&t.tags)
 }
 
 /// Names of the fields a hand edit may change, in file order. History and
@@ -477,14 +540,9 @@ impl Store {
         check_single_line("project", &n.project)?;
         check_tags(&n.tags)?;
         let mut g = self.lock();
-        let mut max = 0;
-        for e in fs::read_dir(&self.inner.dir)? {
-            if let Some(num) = ticket_number(&e?.file_name().to_string_lossy()) {
-                max = max.max(num);
-            }
-        }
+        let num = self.allocate_number()?;
         let mut t = Ticket {
-            id: format!("T-{:04}", max + 1),
+            id: format!("T-{num:04}"),
             title: Some(n.title),
             project: Some(n.project),
             context: Some(n.context),
@@ -495,10 +553,39 @@ impl Store {
             attachments: vec![],
             history: vec![],
             description: n.description,
+            extra: toml::Table::new(),
         };
         Self::note(&mut t, actor, "created".into());
         self.write(&mut g, &mut t)?;
         Ok(t)
+    }
+
+    /// The next ticket number: above every `T-<n>.md` file, every `T-<n>.attachments`
+    /// folder and the [`NEXT_ID`] mark, which is then moved past it (atomically, before
+    /// the ticket is written). The caller holds the write lock.
+    fn allocate_number(&self) -> Result<u64> {
+        let dir = &self.inner.dir;
+        let mut max = 0;
+        for e in fs::read_dir(dir)? {
+            let name = e?.file_name().to_string_lossy().into_owned();
+            if let Some(n) =
+                ticket_number(&name).or_else(|| number_with_suffix(&name, ".attachments"))
+            {
+                max = max.max(n);
+            }
+        }
+        let mark = match read_ticket_file(&dir.join(NEXT_ID)) {
+            FileText::Text(t) => t.trim().parse::<u64>().unwrap_or(0),
+            _ => 0,
+        };
+        let num = max.saturating_add(1).max(mark);
+        let next = num.saturating_add(1).to_string();
+        write_atomic(
+            &dir.join(format!("{NEXT_ID}.tmp")),
+            &dir.join(NEXT_ID),
+            |f| f.write_all(next.as_bytes()),
+        )?;
+        Ok(num)
     }
 
     pub fn get(&self, id: &str) -> Result<Ticket> {
@@ -544,7 +631,7 @@ impl Store {
 
     pub fn update(&self, id: &str, p: TicketPatch, actor: &str) -> Result<Ticket> {
         let mut g = self.lock();
-        self.sync_ticket(&mut g, id, false);
+        self.sync_before_write(&mut g, id)?;
         let mut t = self.read(id)?;
         let mut changed: Vec<&str> = Vec::new();
         if let Some(v) = p.title {
@@ -596,7 +683,7 @@ impl Store {
         actor: &str,
     ) -> Result<Ticket> {
         let mut g = self.lock();
-        self.sync_ticket(&mut g, id, false);
+        self.sync_before_write(&mut g, id)?;
         self.set_status_locked(&mut g, id, status, note, actor)
     }
 
@@ -639,7 +726,7 @@ impl Store {
 
     pub fn unqueue(&self, id: &str, actor: &str) -> Result<Ticket> {
         let mut g = self.lock();
-        self.sync_ticket(&mut g, id, false);
+        self.sync_before_write(&mut g, id)?;
         let t = self.read(id)?;
         if t.status != Status::Queued {
             return Err(StoreError::Invalid(format!("{id} is not queued")));
@@ -652,7 +739,7 @@ impl Store {
             return Err(StoreError::Invalid("comment must not be empty".into()));
         }
         let mut g = self.lock();
-        self.sync_ticket(&mut g, id, false);
+        self.sync_before_write(&mut g, id)?;
         let mut t = self.read(id)?;
         Self::note(&mut t, actor, format!("comment: {text}"));
         self.write(&mut g, &mut t)?;
@@ -674,7 +761,7 @@ impl Store {
             return Err(StoreError::TooLarge);
         }
         let mut g = self.lock();
-        self.sync_ticket(&mut g, id, false);
+        self.sync_before_write(&mut g, id)?;
         let mut t = self.read(id)?;
         if t.attachments.iter().any(|a| a.name == name) {
             return Err(StoreError::Invalid(format!(
@@ -742,7 +829,7 @@ impl Store {
     pub fn remove_attachment(&self, id: &str, name: &str, actor: &str) -> Result<()> {
         Self::check_attachment_args(id, name)?;
         let mut g = self.lock();
-        self.sync_ticket(&mut g, id, false);
+        self.sync_before_write(&mut g, id)?;
         let mut t = self.read(id)?;
         let Some(i) = t.attachments.iter().position(|a| a.name == name) else {
             return Err(StoreError::NotFound(format!("{id} attachment {name}")));
@@ -785,75 +872,116 @@ impl Store {
                 .filter_map(|id| ticket_number(&format!("{id}.md")).map(|n| (n, id.clone()))),
         );
         ids.into_iter()
-            .filter(|(_, id)| self.sync_ticket(&mut g, id, true))
+            // An invalid hand edit is left for the owner to fix; nothing to log yet.
+            .filter(|(_, id)| self.sync_ticket(&mut g, id, true).unwrap_or(false))
             .map(|(_, id)| id)
             .collect()
     }
 
-    /// Sync one ticket file with what the store has seen; see `sync_external`. True
+    /// Run by every store mutation before it reads the ticket: a hand edit made just
+    /// before is logged, and one the store would reject refuses the mutation, so the
+    /// mutation's write never takes such an edit over unlogged.
+    fn sync_before_write(&self, g: &mut Locked, id: &str) -> Result<()> {
+        self.sync_ticket(g, id, false).map(drop).map_err(|what| {
+            StoreError::Invalid(format!(
+                "the ticket file has an invalid hand edit: {what}; fix the file first"
+            ))
+        })
+    }
+
+    /// Sync one ticket file with what the store has seen; see `sync_external`. `Ok(true)`
     /// when history was appended.
     ///
-    /// Store mutations call this first with `attachments` false, so a hand edit of the
-    /// file made just before them is logged rather than silently taken over by their
-    /// write. Attachment changes need no such guard: they are worked out afresh from
-    /// the folder on every full sync, so a store write in between loses none of them.
+    /// Store mutations call this first with `attachments` false (see
+    /// `sync_before_write`), so a hand edit of the file made just before them is logged
+    /// rather than silently taken over by their write. Attachment changes need no such
+    /// guard: they are worked out afresh from the folder on every full sync, so a store
+    /// write in between loses none of them.
     ///
-    /// Never fails: a file that cannot be read or parsed, or whose hand-edited values
-    /// the store would reject, is left untouched, as is its seen text, so the edit is
-    /// logged once the file is valid again.
-    fn sync_ticket(&self, g: &mut Locked, id: &str, attachments: bool) -> bool {
+    /// History is store-owned (see `merge_history`): entries missing from a hand-edited
+    /// file are put back, even when nothing else changed. A hand edit that queues a
+    /// flagged ticket, or flags a queued one, sends it back to the backlog.
+    ///
+    /// A file that cannot be read or parsed is left untouched, as is its seen text, so
+    /// the edit is logged once the file is valid again. So is a file whose hand-edited
+    /// values the store would reject; that case is `Err` with what is wrong.
+    fn sync_ticket(
+        &self,
+        g: &mut Locked,
+        id: &str,
+        attachments: bool,
+    ) -> std::result::Result<bool, String> {
         let Ok(path) = self.path(id) else {
-            return false;
+            return Ok(false);
         };
         let text = match read_ticket_file(&path) {
             FileText::Gone => {
                 g.seen.remove(id);
-                return false;
+                return Ok(false);
             }
-            FileText::Unreadable => return false,
+            FileText::Unreadable => return Ok(false),
             FileText::Text(text) => text,
         };
         let Ok(mut t) = Ticket::parse(id, &text) else {
-            return false;
+            return Ok(false);
         };
         let mut notes = Vec::new();
-        match g.seen.get(id) {
-            None => notes.push("created by hand".to_string()),
-            Some(old) if *old != text => {
-                // Seen text that never parsed (broken at start) counts as empty.
-                let before = Ticket::parse(id, old).unwrap_or_else(|_| empty_ticket(id));
-                let fields = changed_fields(&before, &t);
-                if !fields.is_empty() {
-                    notes.push(format!("edited by hand: {}", fields.join(", ")));
+        let mut restored = false;
+        let edited = match g.seen.get(id) {
+            None => {
+                let mut note = "created by hand".to_string();
+                if !t.extra.is_empty() {
+                    note.push_str(&unknown_keys_note(&t));
                 }
+                notes.push(note);
+                true
             }
-            Some(_) => {}
+            Some(old) if *old != text => {
+                // Seen text that never parsed (broken at start) counts as empty, and
+                // has no history to keep.
+                let before = match Ticket::parse(id, old) {
+                    Ok(b) => {
+                        restored = merge_history(&mut t, &b.history);
+                        b
+                    }
+                    Err(_) => empty_ticket(id),
+                };
+                notes.extend(hand_edit_note(&before, &t));
+                true
+            }
+            Some(_) => false,
+        };
+        if edited && t.status == Status::Queued {
+            let problems = t.problems();
+            if !problems.is_empty() {
+                t.status = Status::Backlog;
+                notes.push(format!("queue refused: {}", problems.join(", ")));
+            }
         }
         if attachments {
             notes.extend(self.sync_attachments(&mut t));
         }
-        if notes.is_empty() {
-            // Nothing worth logging (same text, or only history / created_at edited).
+        if notes.is_empty() && !restored {
+            // Nothing worth logging (same text, or only history entries added or
+            // created_at edited).
             g.seen.insert(id.to_string(), text);
-            return false;
+            return Ok(false);
         }
-        let valid = t
-            .title
-            .as_deref()
-            .is_none_or(|v| check_single_line("title", v).is_ok())
-            && t.project
-                .as_deref()
-                .is_none_or(|v| check_single_line("project", v).is_ok())
-            && check_tags(&t.tags).is_ok();
-        if !valid {
-            return false;
-        }
+        check_hand_edit(&t).map_err(|e| match e {
+            StoreError::Invalid(m) => m,
+            e => e.to_string(),
+        })?;
+        let logged = !notes.is_empty();
         for n in notes {
             Self::note(&mut t, HAND_EDIT, n);
         }
         // Fails before touching the file when the ticket cannot be rendered (for
         // example a hand-written history line `+++`); `seen` is then unchanged.
-        self.write(g, &mut t).is_ok()
+        match self.write(g, &mut t) {
+            Ok(()) => Ok(logged),
+            Err(StoreError::Invalid(m)) => Err(m),
+            Err(_) => Ok(false),
+        }
     }
 
     /// Make `t.attachments` match the plain files in its attachments folder and return
@@ -1751,10 +1879,19 @@ mod tests {
                 t.history[0].text = "made up".into();
                 t.created_at = OffsetDateTime::UNIX_EPOCH + time::Duration::days(1);
             });
+            assert!(s.sync_external().is_empty());
             let text = fs::read_to_string(file(&s, &t.id)).unwrap();
             assert!(s.sync_external().is_empty());
-            assert!(s.sync_external().is_empty());
             assert_eq!(fs::read_to_string(file(&s, &t.id)).unwrap(), text);
+            // History is store-owned: the original entry is put back, the hand-written
+            // one follows it, and nothing is logged.
+            let got = s.get(&t.id).unwrap();
+            let texts: Vec<_> = got.history.iter().map(|h| h.text.as_str()).collect();
+            assert_eq!(texts, vec!["created", "made up"]);
+            assert_eq!(
+                got.created_at,
+                OffsetDateTime::UNIX_EPOCH + time::Duration::days(1)
+            );
             // A later edit is compared against the hand-edited text, not the original.
             hand_edit(&s, &t.id, |t| t.priority = Priority::Low);
             assert_eq!(s.sync_external(), vec![t.id.clone()]);
@@ -1961,5 +2098,216 @@ mod tests {
             assert_eq!(got.history[1].text, "created by hand");
             assert!(s.sync_external().is_empty());
         }
+
+        fn texts(s: &Store, id: &str) -> Vec<String> {
+            s.get(id)
+                .unwrap()
+                .history
+                .into_iter()
+                .map(|h| h.text)
+                .collect()
+        }
+
+        #[test]
+        fn stale_hand_edit_keeps_history_the_store_appended() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            // The owner's editor loads the file ...
+            let stale = s.get(&t.id).unwrap();
+            // ... the agent writes ...
+            s.comment(&t.id, "agent note", "agent").unwrap();
+            s.set_status(&t.id, Status::Working, None, "agent").unwrap();
+            // ... and the owner saves the stale buffer with a changed title.
+            let mut edited = stale.clone();
+            edited.title = Some("b".into());
+            fs::write(file(&s, &t.id), edited.render().unwrap()).unwrap();
+            assert_eq!(s.sync_external(), vec![t.id.clone()]);
+            assert_eq!(
+                texts(&s, &t.id),
+                vec![
+                    "created",
+                    "comment: agent note",
+                    "set status backlog → working",
+                    "edited by hand: title, status",
+                ]
+            );
+            assert_eq!(last(&s, &t.id).actor, "hand edit");
+            assert_eq!(s.get(&t.id).unwrap().title.as_deref(), Some("b"));
+            assert!(s.sync_external().is_empty());
+        }
+
+        #[test]
+        fn stale_hand_edit_without_field_change_restores_history() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            let stale = fs::read_to_string(file(&s, &t.id)).unwrap();
+            s.comment(&t.id, "agent note", "agent").unwrap();
+            fs::write(file(&s, &t.id), &stale).unwrap();
+            s.sync_external();
+            assert_eq!(texts(&s, &t.id), vec!["created", "comment: agent note"]);
+            // A store write after it keeps the comment too.
+            fs::write(file(&s, &t.id), &stale).unwrap();
+            s.comment(&t.id, "again", "agent").unwrap();
+            assert_eq!(
+                texts(&s, &t.id),
+                vec!["created", "comment: agent note", "comment: again"]
+            );
+        }
+
+        #[test]
+        fn history_entries_added_by_hand_are_kept_after_store_entries() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            let mut stale = s.get(&t.id).unwrap();
+            s.comment(&t.id, "agent note", "agent").unwrap();
+            stale.history.push(HistoryEntry {
+                at: OffsetDateTime::now_utc(),
+                actor: "me".into(),
+                text: "written by hand".into(),
+            });
+            stale.priority = Priority::High;
+            fs::write(file(&s, &t.id), stale.render().unwrap()).unwrap();
+            assert_eq!(s.sync_external(), vec![t.id.clone()]);
+            assert_eq!(
+                texts(&s, &t.id),
+                vec![
+                    "created",
+                    "comment: agent note",
+                    "written by hand",
+                    "edited by hand: priority",
+                ]
+            );
+        }
+
+        #[test]
+        fn hand_edit_to_queued_with_problems_is_sent_back_to_backlog() {
+            let (_d, s) = store();
+            fs::write(
+                file(&s, "T-0003"),
+                "+++\ntitle = \"t\"\ncontext = \"work\"\nstatus = \"queued\"\n+++\n",
+            )
+            .unwrap();
+            assert_eq!(s.sync_external(), vec!["T-0003".to_string()]);
+            let got = s.get("T-0003").unwrap();
+            assert_eq!(got.status, Status::Backlog);
+            assert_eq!(
+                texts(&s, "T-0003"),
+                vec!["created by hand", "queue refused: missing project"]
+            );
+            assert!(s.sync_external().is_empty());
+        }
+
+        #[test]
+        fn removing_project_of_queued_ticket_by_hand_unqueues_it() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            s.queue(&t.id, "me").unwrap();
+            hand_edit(&s, &t.id, |t| t.project = None);
+            assert_eq!(s.sync_external(), vec![t.id.clone()]);
+            let got = s.get(&t.id).unwrap();
+            assert_eq!(got.status, Status::Backlog);
+            let n = got.history.len();
+            assert_eq!(got.history[n - 2].text, "edited by hand: project");
+            assert_eq!(got.history[n - 1].text, "queue refused: missing project");
+            assert_eq!(got.history[n - 1].actor, "hand edit");
+        }
+
+        #[test]
+        fn store_write_over_an_invalid_hand_edit_is_refused() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            s.add_attachment(&t.id, "a.txt", b"x", "me").unwrap();
+            let bad = fs::read_to_string(file(&s, &t.id))
+                .unwrap()
+                .replace("title = \"a\"", "title = \"a\\tb\"");
+            fs::write(file(&s, &t.id), &bad).unwrap();
+            let refused = |r: Result<()>| match r {
+                Err(StoreError::Invalid(m)) => {
+                    assert!(
+                        m.starts_with("the ticket file has an invalid hand edit: title"),
+                        "{m}"
+                    );
+                    assert!(m.ends_with("; fix the file first"), "{m}");
+                }
+                other => panic!("expected Invalid, got {other:?}"),
+            };
+            refused(s.comment(&t.id, "hi", "agent").map(drop));
+            refused(s.set_status(&t.id, Status::Done, None, "agent").map(drop));
+            refused(s.queue(&t.id, "agent").map(drop));
+            refused(s.unqueue(&t.id, "agent").map(drop));
+            refused(
+                s.update(
+                    &t.id,
+                    TicketPatch {
+                        priority: Some(Priority::Low),
+                        ..Default::default()
+                    },
+                    "agent",
+                )
+                .map(drop),
+            );
+            refused(s.add_attachment(&t.id, "b.txt", b"x", "agent").map(drop));
+            refused(s.remove_attachment(&t.id, "a.txt", "agent"));
+            assert_eq!(fs::read_to_string(file(&s, &t.id)).unwrap(), bad);
+            assert!(folder(&s, &t.id).join("a.txt").exists());
+            assert!(!folder(&s, &t.id).join("b.txt").exists());
+        }
+
+        #[test]
+        fn unknown_front_matter_keys_survive_writes_and_are_logged() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            let text = fs::read_to_string(file(&s, &t.id)).unwrap();
+            let edited = text.replacen("+++\n", "+++\npriorty = \"high\"\nnotes = \"n\"\n", 1);
+            fs::write(file(&s, &t.id), edited).unwrap();
+            assert_eq!(s.sync_external(), vec![t.id.clone()]);
+            assert_eq!(
+                last(&s, &t.id).text,
+                "edited by hand; unknown front matter key(s): notes, priorty"
+            );
+            s.comment(&t.id, "hi", "agent").unwrap();
+            let after = fs::read_to_string(file(&s, &t.id)).unwrap();
+            assert!(after.contains("priorty = \"high\""), "{after}");
+            assert!(after.contains("notes = \"n\""), "{after}");
+            // Together with a field change, in the same note.
+            hand_edit(&s, &t.id, |t| t.title = Some("b".into()));
+            let text = fs::read_to_string(file(&s, &t.id)).unwrap();
+            fs::write(
+                file(&s, &t.id),
+                text.replace("notes = \"n\"", "notes = \"m\""),
+            )
+            .unwrap();
+            assert_eq!(s.sync_external(), vec![t.id.clone()]);
+            assert_eq!(
+                last(&s, &t.id).text,
+                "edited by hand: title; unknown front matter key(s): notes, priorty"
+            );
+            // An unknown key does not flag the ticket.
+            assert!(s.queue(&t.id, "me").is_ok());
+        }
+    }
+
+    #[test]
+    fn ids_of_deleted_tickets_are_not_reused() {
+        let (_d, s) = store();
+        s.create(new("a"), "me").unwrap();
+        let b = s.create(new("b"), "me").unwrap();
+        s.add_attachment(&b.id, "x.txt", b"x", "me").unwrap();
+        // The file is gone but its attachments folder stays.
+        fs::remove_file(s.dir().join("T-0002.md")).unwrap();
+        let c = s.create(new("c"), "me").unwrap();
+        assert_eq!(c.id, "T-0003");
+        assert!(c.attachments.is_empty());
+        // File and folder gone: the high-water mark still holds.
+        fs::remove_file(s.dir().join("T-0003.md")).unwrap();
+        fs::remove_dir_all(s.dir().join("T-0002.attachments")).unwrap();
+        assert_eq!(s.create(new("d"), "me").unwrap().id, "T-0004");
+        // Also across a restart.
+        fs::remove_file(s.dir().join("T-0004.md")).unwrap();
+        let s2 = Store::open(s.dir().to_path_buf(), 1000).unwrap();
+        assert_eq!(s2.create(new("e"), "me").unwrap().id, "T-0005");
+        // The mark is not a ticket.
+        assert_eq!(s2.list(&Filter::default()).len(), 2);
+        assert!(s2.sync_external().is_empty());
     }
 }
