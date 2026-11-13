@@ -1,0 +1,168 @@
+# millhouse: task runner.
+#   just              list recipes
+#   just go           open the terminal menu (tools/go)
+#   just serve        build the board if needed and run the server
+#   just build        web client + release binary
+#   just check        fmt-check + lint + tests: the pre-merge gate
+#   just url          print the board URL (contains the token)
+#   just mcp-add      register the MCP server with Claude
+#
+# Install just:  brew install just    (https://just.systems)
+
+set shell := ["bash", "-uc"]
+
+# Config home: the same rule as src/config.rs (MILLHOUSE_HOME, else ~/.config/millhouse).
+home := env("MILLHOUSE_HOME", env("HOME") + "/.config/millhouse")
+me := just_executable() + " --justfile " + justfile()
+
+# List available recipes.
+default:
+    @just --list
+
+# Open the terminal menu (tools/go, a separate developer tool).
+[doc("Open the terminal menu: start/stop the server, build, test, register with Claude")]
+[no-exit-message]
+go:
+    cargo run --release --quiet --manifest-path tools/go/Cargo.toml
+
+# ---------------------------------------------------------------------------
+# Web client (web/)
+# ---------------------------------------------------------------------------
+
+[doc("Install the web client's dependencies (pnpm)")]
+web-install:
+    pnpm --dir web install
+
+[doc("Build the web client into web/dist")]
+web-build:
+    pnpm --dir web build
+
+[doc("Run the Vite dev server (proxies /api to the Rust server)")]
+web-dev:
+    pnpm --dir web dev
+
+# ---------------------------------------------------------------------------
+# Build and run
+# ---------------------------------------------------------------------------
+
+[doc("Build the web client, then the release binary")]
+build: web-build build-rust
+
+[doc("Build the release binary only")]
+build-rust:
+    cargo build --release
+
+[doc("Run the server (builds the web client first if web/dist is missing). Extra args go to `millhouse serve`, e.g. --tickets-dir PATH")]
+serve *ARGS:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [ -f web/dist/index.html ] || {{ me }} web-build
+    cargo run --release -- serve {{ ARGS }}
+
+# ---------------------------------------------------------------------------
+# Test, lint, format
+# ---------------------------------------------------------------------------
+
+[doc("Run the Rust and web tests")]
+test: test-rust test-web
+
+[doc("Run the Rust tests")]
+test-rust:
+    cargo test
+
+[doc("Run the web tests (Vitest)")]
+test-web:
+    pnpm --dir web test
+
+[doc("Clippy (warnings are errors) and svelte-check")]
+lint:
+    cargo clippy --all-targets -- -D warnings
+    pnpm --dir web check
+
+[doc("Format the Rust code")]
+fmt:
+    cargo fmt
+
+[doc("Fail if the Rust code is not formatted")]
+fmt-check:
+    cargo fmt --check
+
+[doc("The full pre-merge gate: fmt-check, lint, test")]
+check: fmt-check lint test
+
+# ---------------------------------------------------------------------------
+# Board URL and token (the token is read from <home>/token, never stored here)
+# ---------------------------------------------------------------------------
+
+# The board URL with the token. Private: other recipes pipe it, none echo it.
+[no-exit-message]
+[private]
+_url:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    home={{ quote(home) }}
+    [ -f "$home/token" ] || { echo "no token at $home/token: run \`just serve\` once to create it" >&2; exit 1; }
+    port=$(sed -n 's/^port[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$home/config.toml" 2>/dev/null | head -n1)
+    printf 'http://127.0.0.1:%s/#token=%s\n' "${port:-7878}" "$(tr -d '\n\r' < "$home/token")"
+
+[doc("Print the board URL (contains the token)")]
+[no-exit-message]
+url:
+    @{{ me }} _url
+
+[doc("Print where the token file lives")]
+token-path:
+    @echo {{ quote(home) }}/token
+
+[doc("Open the board in the browser")]
+open:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if command -v open >/dev/null; then opener=open
+    elif command -v xdg-open >/dev/null; then opener=xdg-open
+    else echo "neither open nor xdg-open found" >&2; exit 1; fi
+    "$opener" "$({{ me }} _url)"
+
+[doc("Copy the board URL (with the token) to the clipboard; prints nothing")]
+copy-url:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if command -v pbcopy >/dev/null; then clip=(pbcopy)
+    elif command -v wl-copy >/dev/null; then clip=(wl-copy)
+    elif command -v xclip >/dev/null; then clip=(xclip -selection clipboard)
+    else echo "no clipboard tool found (pbcopy, wl-copy, xclip)" >&2; exit 1; fi
+    url=$({{ me }} _url)
+    printf '%s' "$url" | "${clip[@]}"
+    echo "board URL copied to the clipboard"
+
+# ---------------------------------------------------------------------------
+# Claude (MCP registration)
+# ---------------------------------------------------------------------------
+
+[doc("Register the MCP server with Claude (reads the token from the token file)")]
+[no-exit-message]
+mcp-add:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    home={{ quote(home) }}
+    [ -f "$home/token" ] || { echo "no token at $home/token: run \`just serve\` once to create it" >&2; exit 1; }
+    url=$({{ me }} _url)
+    base=${url%%/#*}
+    claude mcp add --transport http millhouse "$base/mcp" --header "Authorization: Bearer $(tr -d '\n\r' < "$home/token")"
+
+[doc("Remove the MCP registration from Claude")]
+mcp-remove:
+    claude mcp remove millhouse
+
+[doc("Show Claude's MCP registration for millhouse")]
+mcp-status:
+    claude mcp get millhouse
+
+# ---------------------------------------------------------------------------
+# Clean
+# ---------------------------------------------------------------------------
+
+[doc("Remove build output (target/, web/dist). Keeps the tickets folder and the config home")]
+clean:
+    cargo clean
+    rm -rf web/dist
