@@ -1,6 +1,7 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use millhouse::http::{guard_host, router};
+use millhouse::mcp::HostPaths;
 use millhouse::store::Store;
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ClientConfig};
@@ -30,7 +31,9 @@ async fn start() -> Server {
 }
 
 async fn start_with_limit(limit: u64) -> Server {
-    let dir = tempfile::tempdir().unwrap();
+    // No dot in the path (tempfile's default prefix is `.tmp`): `path` mode refuses
+    // hidden components.
+    let dir = tempfile::Builder::new().prefix("mh-").tempdir().unwrap();
     let store = Store::open(dir.path().join("tickets"), limit).unwrap();
     let web = dir.path().join("web");
     std::fs::create_dir_all(&web).unwrap();
@@ -39,7 +42,13 @@ async fn start_with_limit(limit: u64) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = guard_host(
-        router(store.clone(), TOKEN.into(), web, changes),
+        router(
+            store.clone(),
+            TOKEN.into(),
+            web,
+            changes,
+            HostPaths::new(&[dir.path().to_path_buf()], &[]),
+        ),
         addr.port(),
     );
     tokio::spawn(async move {
@@ -221,6 +230,13 @@ async fn show_blocked_returns_reason_from_note() {
     assert_eq!(b.as_array().unwrap().len(), 1);
     assert_eq!(b[0]["ticket"]["id"], id);
     assert!(b[0]["reason"].as_str().unwrap().contains("waiting on keys"));
+    // A later comment does not replace the reason.
+    json_of(&call(&c, "add_comment", json!({"id": id, "text": "any news?"})).await);
+    let b = json_of(&call(&c, "show_blocked", json!({})).await);
+    assert_eq!(
+        b[0]["reason"],
+        "set status backlog → blocked: waiting on keys"
+    );
     json_of(&call(&c, "set_status", json!({"id": id, "status": "working"})).await);
     let w = json_of(&call(&c, "show_agents", json!({})).await);
     assert_eq!(w.as_array().unwrap().len(), 1);
@@ -306,6 +322,33 @@ async fn add_attachment_from_base64_and_from_path() {
 }
 
 #[tokio::test]
+async fn add_attachment_path_in_the_tickets_folder_is_refused() {
+    let s = start().await;
+    let c = connect(&s).await;
+    let t = json_of(&call(&c, "create_ticket", new_ticket("T", "p", "work")).await);
+    let id = t["id"].as_str().unwrap();
+    // The tickets folder lies inside the root, yet is never readable through `path`.
+    let file = s.store.dir().join(format!("{id}.md"));
+    let r = call(
+        &c,
+        "add_attachment",
+        json!({"id": id, "name": "x", "path": file}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("refused"), "{}", text(&r));
+    assert!(!text(&r).contains(s.dir.path().to_str().unwrap()));
+    let r = call(
+        &c,
+        "add_attachment",
+        json!({"id": id, "name": "x", "path": "note.md"}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("absolute"), "{}", text(&r));
+}
+
+#[tokio::test]
 async fn add_attachment_with_both_or_neither_source_is_error() {
     let s = start().await;
     let c = connect(&s).await;
@@ -335,7 +378,13 @@ async fn mcp_route_is_behind_bearer_and_host_guard() {
     let store = Store::open(dir.path().join("t"), LIMIT).unwrap();
     let (changes, _) = broadcast::channel(4);
     let app = guard_host(
-        router(store, TOKEN.into(), dir.path().into(), changes),
+        router(
+            store,
+            TOKEN.into(),
+            dir.path().into(),
+            changes,
+            HostPaths::default(),
+        ),
         4000,
     );
     let mk = |auth: Option<&str>, host: &str| {

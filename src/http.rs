@@ -1,7 +1,7 @@
 //! HTTP server: the REST API for the board (bearer token required) and the built web
 //! client (no token). Every error body is JSON `{"error": "..."}`.
 
-use crate::mcp::TicketTools;
+use crate::mcp::{HostPaths, TicketTools};
 use crate::store::{Filter, NewTicket, Store, StoreError, TicketPatch};
 use crate::ticket::{Attachment, Status};
 use axum::body::{Body, Bytes};
@@ -175,6 +175,7 @@ pub fn router(
     token: String,
     web_dir: PathBuf,
     changes: broadcast::Sender<()>,
+    host_paths: HostPaths,
 ) -> Router {
     // One byte over the store's own limit, so an oversize body is cut off while it is
     // read and the store's check still sees a body that is too large.
@@ -215,7 +216,7 @@ pub fn router(
         .with_state(AppState { store, changes });
     // Stateless: a fresh handler per request, no sessions kept.
     let mcp = StreamableHttpService::new(
-        move || Ok(TicketTools::new(mcp_store.clone())),
+        move || Ok(TicketTools::new(mcp_store.clone(), host_paths.clone())),
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)

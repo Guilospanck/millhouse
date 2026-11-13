@@ -2,7 +2,7 @@
 //! recorded as done by `agent`. Tool results are the same JSON as the REST API; every
 //! failure is a tool error (`is_error`) carrying the store's message, never a path.
 
-use crate::store::{Filter, NewTicket, Store, StoreError, TicketEntry, TicketPatch};
+use crate::store::{Filter, HAND_EDIT, NewTicket, Store, StoreError, TicketEntry, TicketPatch};
 use crate::ticket::{Context, Priority, Status};
 use base64::Engine;
 use rmcp::handler::server::wrapper::Parameters;
@@ -12,8 +12,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 
 /// Every change made through MCP is recorded as done by the agent.
 const ACTOR: &str = "agent";
@@ -21,11 +21,41 @@ const ACTOR: &str = "agent";
 #[derive(Clone)]
 pub struct TicketTools {
     store: Store,
+    host_paths: HostPaths,
 }
 
 impl TicketTools {
-    pub fn new(store: Store) -> Self {
-        TicketTools { store }
+    /// The tickets folder is always added to `host_paths`' refused folders.
+    pub fn new(store: Store, mut host_paths: HostPaths) -> Self {
+        host_paths
+            .forbidden
+            .push(canonical_or_absolute(store.dir()));
+        TicketTools { store, host_paths }
+    }
+}
+
+/// Where `add_attachment` may read a `path` from: inside one of `roots`, never inside
+/// one of `forbidden` (the tickets folder, the millhouse home). All canonical.
+#[derive(Clone, Debug, Default)]
+pub struct HostPaths {
+    roots: Vec<PathBuf>,
+    forbidden: Vec<PathBuf>,
+}
+
+fn canonical_or_absolute(p: &Path) -> PathBuf {
+    p.canonicalize()
+        .or_else(|_| std::path::absolute(p))
+        .unwrap_or_else(|_| p.to_path_buf())
+}
+
+impl HostPaths {
+    /// Canonicalise `roots`, dropping those that do not exist, and `forbidden`, kept as
+    /// absolute paths when they do not exist (yet).
+    pub fn new(roots: &[PathBuf], forbidden: &[PathBuf]) -> HostPaths {
+        HostPaths {
+            roots: roots.iter().filter_map(|r| r.canonicalize().ok()).collect(),
+            forbidden: forbidden.iter().map(|f| canonical_or_absolute(f)).collect(),
+        }
     }
 }
 
@@ -92,8 +122,9 @@ pub struct AddAttachmentParams {
     pub id: String,
     /// File name to store it under. Defaults to the file name of `path`.
     pub name: Option<String>,
-    /// Path of a regular file on this machine (symlinks are refused). Give exactly one
-    /// of `path` and `content_base64`.
+    /// Absolute path of a regular file on this machine, inside the configured
+    /// `attachment_roots` (symlinks, hidden files and the tickets folder are refused).
+    /// Give exactly one of `path` and `content_base64`; base64 works for any file.
     pub path: Option<String>,
     /// The content, base64 encoded. Give exactly one of `path` and `content_base64`.
     pub content_base64: Option<String>,
@@ -162,24 +193,90 @@ fn entries_with_status(store: &Store, status: Status) -> Vec<crate::ticket::Tick
         .collect()
 }
 
+/// The history entry that blocked `t`: the latest status change to blocked, or the
+/// latest hand edit that changed the status; else the latest entry.
+fn blocked_reason(t: &crate::ticket::Ticket) -> String {
+    let blocks = |h: &&crate::ticket::HistoryEntry| {
+        let set = h.text.starts_with("set status ")
+            && h.text
+                .lines()
+                .next()
+                .is_some_and(|l| l.contains("→ blocked"));
+        let by_hand = h.actor == HAND_EDIT
+            && h.text.strip_prefix("edited by hand: ").is_some_and(|rest| {
+                let fields = rest.split(';').next().unwrap_or_default();
+                fields.split(", ").any(|f| f == "status")
+            });
+        set || by_hand
+    };
+    t.history
+        .iter()
+        .rev()
+        .find(blocks)
+        .or(t.history.last())
+        .map(|h| h.text.clone())
+        .unwrap_or_default()
+}
+
 /// Largest decoded size of `b64` that is certainly reached: padding removes at most
 /// two bytes. Lets an oversize string be refused before any decoding.
 fn min_decoded_len(b64_len: usize) -> u64 {
     ((b64_len / 4) as u64 * 3).saturating_sub(2)
 }
 
-/// Read the regular file at `path`, at most `max` bytes. The file is opened without
-/// following a symlink (and without blocking on a FIFO), its type and size are checked
-/// on the open descriptor before reading, and at most `max + 1` bytes are read.
-fn read_host_file(path: &str, max: u64) -> Result<Vec<u8>, StoreError> {
-    let refuse =
-        || StoreError::Invalid("path must be a readable regular file (not a symlink)".into());
+/// Read the regular file at `path`, at most `max` bytes, if `paths` allows it. `path`
+/// must be absolute and not itself a symlink; its canonical form must have no hidden
+/// (dot) component, lie in one of the roots and outside every refused folder. The
+/// canonical path is opened without following a symlink (and without blocking on a
+/// FIFO), and the open file must be the one that was checked (same device and inode).
+/// Its type and size are checked on the descriptor; at most `max + 1` bytes are read.
+/// Messages never name a path.
+fn read_host_file(paths: &HostPaths, path: &str, max: u64) -> Result<Vec<u8>, StoreError> {
+    let invalid = |m: &str| StoreError::Invalid(m.into());
+    let refuse = || invalid("path must be a readable regular file (not a symlink)");
+    if paths.roots.is_empty() {
+        return Err(invalid(
+            "reading attachments from a path is turned off (attachment_roots is empty); send content_base64",
+        ));
+    }
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return Err(invalid("path must be absolute"));
+    }
+    if std::fs::symlink_metadata(path)
+        .map_err(|_| refuse())?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(refuse());
+    }
+    let canon = path.canonicalize().map_err(|_| refuse())?;
+    if paths.forbidden.iter().any(|f| canon.starts_with(f)) {
+        return Err(invalid(
+            "path is inside the tickets folder or the millhouse home; refused",
+        ));
+    }
+    let hidden = canon
+        .components()
+        .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."));
+    if hidden {
+        return Err(invalid("path has a hidden (dot) component; refused"));
+    }
+    if !paths.roots.iter().any(|r| canon.starts_with(r)) {
+        return Err(invalid(
+            "path is outside the allowed attachment_roots; send content_base64 instead",
+        ));
+    }
+    let checked = std::fs::metadata(&canon).map_err(|_| refuse())?;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)
+        .open(&canon)
         .map_err(|_| refuse())?;
     let meta = file.metadata().map_err(|_| refuse())?;
+    if meta.dev() != checked.dev() || meta.ino() != checked.ino() {
+        return Err(invalid("path changed while it was opened; refused"));
+    }
     if !meta.is_file() {
         return Err(refuse());
     }
@@ -311,13 +408,14 @@ impl TicketTools {
     }
 
     #[tool(
-        description = "Attach a file to a ticket. Give exactly one of `path` (a regular file on this machine) or `content_base64`. `name` defaults to the file name of `path`. Size is limited."
+        description = "Attach a file to a ticket. Give exactly one of `content_base64` (works for any file) or `path` (an absolute path to a regular file inside the owner's configured attachment folders, by default Downloads, Desktop, Documents and the temp folder). `name` defaults to the file name of `path`. Size is limited."
     )]
     async fn add_attachment(
         &self,
         Parameters(p): Parameters<AddAttachmentParams>,
     ) -> CallToolResult {
         let s = self.store.clone();
+        let host_paths = self.host_paths.clone();
         run(move || {
             let max = s.max_attachment_bytes();
             let (name, bytes) = match (p.path, p.content_base64) {
@@ -334,7 +432,7 @@ impl TicketTools {
                                 )
                             })?,
                     };
-                    (name, read_host_file(&path, max)?)
+                    (name, read_host_file(&host_paths, &path, max)?)
                 }
                 (None, Some(b64)) => {
                     let name = p.name.ok_or_else(|| {
@@ -387,23 +485,186 @@ impl TicketTools {
     }
 
     #[tool(
-        description = "Blocked tickets, each with the reason (text of its latest history entry)."
+        description = "Blocked tickets, each with the reason (the history entry that blocked it, with its note)."
     )]
     async fn show_blocked(&self) -> CallToolResult {
         let s = self.store.clone();
         run(move || {
             Ok(entries_with_status(&s, Status::Blocked)
                 .into_iter()
-                .map(|ticket| {
-                    let reason = ticket
-                        .history
-                        .last()
-                        .map(|h| h.text.clone())
-                        .unwrap_or_default();
-                    Blocked { ticket, reason }
+                .map(|ticket| Blocked {
+                    reason: blocked_reason(&ticket),
+                    ticket,
                 })
                 .collect::<Vec<_>>())
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ticket::{HistoryEntry, Ticket};
+    use std::path::Path;
+    use time::OffsetDateTime;
+
+    fn ticket(entries: &[(&str, &str)]) -> Ticket {
+        let mut t = Ticket::parse("T-0001", "+++\n+++\n").unwrap();
+        t.status = Status::Blocked;
+        t.history = entries
+            .iter()
+            .map(|(actor, text)| HistoryEntry {
+                at: OffsetDateTime::UNIX_EPOCH,
+                actor: actor.to_string(),
+                text: text.to_string(),
+            })
+            .collect();
+        t
+    }
+
+    #[test]
+    fn blocked_reason_is_the_latest_block_not_a_later_comment() {
+        let t = ticket(&[
+            ("agent", "set status working → blocked: old"),
+            ("agent", "set status blocked → working"),
+            ("agent", "set status working → blocked: need key"),
+            ("me", "comment: any news?"),
+        ]);
+        assert_eq!(blocked_reason(&t), "set status working → blocked: need key");
+        let t = ticket(&[
+            ("me", "created"),
+            (
+                HAND_EDIT,
+                "edited by hand: title, status; unknown front matter key(s): x",
+            ),
+            ("me", "comment: hi"),
+            (HAND_EDIT, "edited by hand: statusy"),
+        ]);
+        assert_eq!(
+            blocked_reason(&t),
+            "edited by hand: title, status; unknown front matter key(s): x"
+        );
+        // Nothing matches: the latest entry.
+        let t = ticket(&[("me", "created"), ("me", "comment: hi")]);
+        assert_eq!(blocked_reason(&t), "comment: hi");
+        assert_eq!(blocked_reason(&ticket(&[])), "");
+    }
+
+    /// A temp folder whose path has no dot component (tempfile's default prefix is
+    /// `.tmp`), canonicalised.
+    fn dir() -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::Builder::new().prefix("mh-").tempdir().unwrap();
+        let p = d.path().canonicalize().unwrap();
+        (d, p)
+    }
+
+    fn read(paths: &HostPaths, p: &Path) -> Result<Vec<u8>, StoreError> {
+        read_host_file(paths, p.to_str().unwrap(), 100)
+    }
+
+    fn refused(r: Result<Vec<u8>, StoreError>, want: &str, root: &Path) {
+        match r {
+            Err(StoreError::Invalid(m)) => {
+                assert!(m.contains(want), "{m:?} lacks {want:?}");
+                assert!(!m.contains(root.to_str().unwrap()), "{m:?} leaks a path");
+                assert!(!m.contains('/'), "{m:?} leaks a path");
+            }
+            other => panic!("expected Invalid({want}), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn host_path_inside_a_root_is_read() {
+        let (_d, root) = dir();
+        std::fs::write(root.join("a.txt"), "hi").unwrap();
+        let paths = HostPaths::new(std::slice::from_ref(&root), &[]);
+        assert_eq!(read(&paths, &root.join("a.txt")).unwrap(), b"hi");
+        // A root given through a symlinked path (macOS /var → /private/var) still counts.
+        let paths = HostPaths::new(&[std::env::temp_dir()], &[]);
+        assert_eq!(read(&paths, &root.join("a.txt")).unwrap(), b"hi");
+    }
+
+    #[test]
+    fn relative_host_path_is_refused() {
+        let (_d, root) = dir();
+        let paths = HostPaths::new(std::slice::from_ref(&root), &[]);
+        refused(read_host_file(&paths, "a.txt", 100), "absolute", &root);
+        refused(read_host_file(&paths, "../a.txt", 100), "absolute", &root);
+    }
+
+    #[test]
+    fn host_path_under_tickets_or_home_is_refused() {
+        let (_d, root) = dir();
+        let tickets = root.join("tickets");
+        let home = root.join("home");
+        for d in [&tickets, &home] {
+            std::fs::create_dir(d).unwrap();
+            std::fs::write(d.join("f.txt"), "secret").unwrap();
+        }
+        let paths = HostPaths::new(
+            std::slice::from_ref(&root),
+            &[tickets.clone(), home.clone()],
+        );
+        refused(read(&paths, &tickets.join("f.txt")), "refused", &root);
+        refused(read(&paths, &home.join("f.txt")), "refused", &root);
+        // Also when reached through `..`.
+        refused(
+            read(&paths, &root.join("home/../tickets/f.txt")),
+            "refused",
+            &root,
+        );
+    }
+
+    #[test]
+    fn host_path_with_a_dot_component_is_refused() {
+        let (_d, root) = dir();
+        std::fs::create_dir(root.join(".ssh")).unwrap();
+        std::fs::write(root.join(".ssh/id"), "key").unwrap();
+        std::fs::write(root.join(".env"), "x").unwrap();
+        let paths = HostPaths::new(std::slice::from_ref(&root), &[]);
+        refused(read(&paths, &root.join(".ssh/id")), "hidden", &root);
+        refused(read(&paths, &root.join(".env")), "hidden", &root);
+    }
+
+    #[test]
+    fn host_path_outside_every_root_is_refused() {
+        let (_d, root) = dir();
+        let (_o, outside) = dir();
+        std::fs::write(outside.join("f.txt"), "x").unwrap();
+        let paths = HostPaths::new(std::slice::from_ref(&root), &[]);
+        refused(
+            read(&paths, &outside.join("f.txt")),
+            "attachment_roots",
+            &outside,
+        );
+        // A root that does not exist is dropped, not matched by prefix.
+        let paths = HostPaths::new(&[root.join("missing")], &[]);
+        std::fs::write(root.join("g.txt"), "x").unwrap();
+        refused(read(&paths, &root.join("g.txt")), "attachment_roots", &root);
+    }
+
+    #[test]
+    fn empty_roots_turn_path_mode_off() {
+        let (_d, root) = dir();
+        std::fs::write(root.join("f.txt"), "x").unwrap();
+        let paths = HostPaths::new(&[], &[]);
+        refused(read(&paths, &root.join("f.txt")), "turned off", &root);
+    }
+
+    #[test]
+    fn symlink_resolving_outside_the_roots_is_refused() {
+        let (_d, root) = dir();
+        let (_o, outside) = dir();
+        std::fs::write(outside.join("secret"), "secret").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), root.join("link.txt")).unwrap();
+        let paths = HostPaths::new(std::slice::from_ref(&root), &[]);
+        refused(
+            read(&paths, &root.join("linked/secret")),
+            "attachment_roots",
+            &root,
+        );
+        refused(read(&paths, &root.join("link.txt")), "symlink", &root);
     }
 }

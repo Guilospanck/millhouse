@@ -35,6 +35,7 @@ fn app_with_limit(limit: u64) -> App {
         TOKEN.to_string(),
         web.clone(),
         changes.clone(),
+        millhouse::mcp::HostPaths::default(),
     );
     App {
         _dir: dir,

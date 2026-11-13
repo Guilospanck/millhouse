@@ -22,6 +22,26 @@ fn default_web_dir() -> PathBuf {
     PathBuf::from("web/dist")
 }
 
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+/// `~/Downloads`, `~/Desktop`, `~/Documents` and the system temp folder.
+fn default_attachment_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = home_dir()
+        .map(|h| {
+            ["Downloads", "Desktop", "Documents"]
+                .iter()
+                .map(|d| h.join(d))
+                .collect()
+        })
+        .unwrap_or_default();
+    roots.push(std::env::temp_dir());
+    roots
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -32,6 +52,10 @@ pub struct Config {
     pub max_attachment_mb: u64,
     #[serde(default = "default_web_dir")]
     pub web_dir: PathBuf,
+    /// Folders the MCP `add_attachment` tool may read a `path` from; empty turns that
+    /// mode off. A leading `~/` means the home folder.
+    #[serde(default = "default_attachment_roots")]
+    pub attachment_roots: Vec<PathBuf>,
 }
 
 /// `$MILLHOUSE_HOME`, else `~/.config/millhouse`.
@@ -88,6 +112,7 @@ impl Config {
                     port: default_port(),
                     max_attachment_mb: default_max_attachment_mb(),
                     web_dir: default_web_dir(),
+                    attachment_roots: default_attachment_roots(),
                 };
                 ensure_home(home)?;
                 let text = toml::to_string(&c).map_err(io::Error::other)?;
@@ -106,6 +131,18 @@ impl Config {
 
     pub fn max_attachment_bytes(&self) -> u64 {
         self.max_attachment_mb.saturating_mul(1024 * 1024)
+    }
+
+    /// `attachment_roots` with a leading `~` replaced by the home folder (kept as
+    /// written when `HOME` is unset).
+    pub fn attachment_roots(&self) -> Vec<PathBuf> {
+        self.attachment_roots
+            .iter()
+            .map(|p| match (p.strip_prefix("~"), home_dir()) {
+                (Ok(rest), Some(h)) => h.join(rest),
+                _ => p.clone(),
+            })
+            .collect()
     }
 }
 
@@ -313,6 +350,35 @@ mod tests {
         assert_eq!(c2.port, 9000);
         assert_eq!(c2.max_attachment_mb, 25);
         assert_eq!(c2.max_attachment_bytes(), 25 * 1024 * 1024);
+    }
+
+    #[test]
+    fn attachment_roots_default_empty_and_tilde() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let c = Config::load_or_init(&home, Some(d.path().join("t"))).unwrap();
+        assert!(c.attachment_roots.contains(&std::env::temp_dir()));
+        let text = std::fs::read_to_string(home.join("config.toml")).unwrap();
+        assert!(text.contains("attachment_roots"), "{text}");
+        std::fs::write(
+            home.join("config.toml"),
+            "tickets_dir = \"/t\"\nattachment_roots = []\n",
+        )
+        .unwrap();
+        let c = Config::load_or_init(&home, None).unwrap();
+        assert!(c.attachment_roots.is_empty());
+        assert!(c.attachment_roots().is_empty());
+        std::fs::write(
+            home.join("config.toml"),
+            "tickets_dir = \"/t\"\nattachment_roots = [\"~/inbox\", \"/abs\"]\n",
+        )
+        .unwrap();
+        let c = Config::load_or_init(&home, None).unwrap();
+        let h = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert_eq!(
+            c.attachment_roots(),
+            vec![h.join("inbox"), PathBuf::from("/abs")]
+        );
     }
 
     #[test]

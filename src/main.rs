@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use millhouse::config::{self, Config};
 use millhouse::http;
+use millhouse::mcp::HostPaths;
 use millhouse::store::Store;
 use millhouse::watch;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -37,8 +38,10 @@ async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
     let (changes, _) = broadcast::channel(64);
     // Held until the process ends: dropping it would stop the folder watch.
     let _watcher = watch::watch(store.clone(), changes.clone()).map_err(std::io::Error::other)?;
+    // The tickets folder is refused by the MCP tools themselves.
+    let host_paths = HostPaths::new(&cfg.attachment_roots(), std::slice::from_ref(&home));
     let app = http::guard_host(
-        http::router(store, token.clone(), web_dir, changes),
+        http::router(store, token.clone(), web_dir, changes, host_paths),
         cfg.port,
     );
     // Localhost only: never reachable from another machine.
