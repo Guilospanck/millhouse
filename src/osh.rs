@@ -2,14 +2,14 @@
 
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, ClientConfig};
-use rmcp::service::{RoleClient, RunningService};
+use rmcp::service::{RoleClient, RunningService, ServiceError};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -46,7 +46,8 @@ type Client = RunningService<RoleClient, ClientConfig>;
 pub struct HttpTransport {
     url: String,
     token: String,
-    client: tokio::sync::Mutex<Option<Client>>,
+    client: tokio::sync::Mutex<Option<Arc<Client>>>,
+    connects: std::sync::atomic::AtomicUsize,
 }
 
 impl HttpTransport {
@@ -61,6 +62,7 @@ impl HttpTransport {
             url: url.to_string(),
             token: token.to_string(),
             client: tokio::sync::Mutex::new(None),
+            connects: Default::default(),
         })
     }
 
@@ -75,23 +77,63 @@ impl HttpTransport {
     }
 }
 
+/// A reply from osh that is a JSON-RPC fault means the server answered: the request was bad,
+/// not the connection, so the connection is kept. Anything else is a transport failure.
+fn map_service_error(e: ServiceError) -> (OshError, bool) {
+    match e {
+        ServiceError::McpError(m) => (
+            OshError::Bad(format!("protocol error: {}", m.message)),
+            false,
+        ),
+        other => (OshError::Unreachable(other.to_string()), true),
+    }
+}
+
+impl HttpTransport {
+    /// How many times a connection was opened (test support).
+    #[doc(hidden)]
+    pub fn connects(&self) -> usize {
+        self.connects.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Clone the live client out of the lock so a slow call never blocks another one.
+    async fn live(&self) -> Result<Arc<Client>, OshError> {
+        let mut guard = self.client.lock().await;
+        if let Some(c) = guard.as_ref() {
+            return Ok(c.clone());
+        }
+        let c = Arc::new(self.open().await?);
+        self.connects
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *guard = Some(c.clone());
+        Ok(c)
+    }
+
+    /// Forget `failed` (if it is still the current client) so the next call reconnects.
+    async fn drop_client(&self, failed: &Arc<Client>) {
+        let mut guard = self.client.lock().await;
+        if guard.as_ref().is_some_and(|c| Arc::ptr_eq(c, failed)) {
+            *guard = None;
+        }
+    }
+}
+
 impl OshTransport for HttpTransport {
     async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
-        let mut guard = self.client.lock().await;
-        if guard.is_none() {
-            *guard = Some(self.open().await?);
-        }
-        let client = guard.as_ref().expect("just connected");
+        let client = self.live().await?;
         let params = CallToolRequestParams::new(tool.to_string())
             .with_arguments(args.as_object().cloned().unwrap_or_default());
         let result = match tokio::time::timeout(CALL_TIMEOUT, client.call_tool(params)).await {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
-                *guard = None; // reconnect on the next call
-                return Err(OshError::Unreachable(e.to_string()));
+                let (err, drop) = map_service_error(e);
+                if drop {
+                    self.drop_client(&client).await;
+                }
+                return Err(err);
             }
             Err(_) => {
-                *guard = None;
+                self.drop_client(&client).await;
                 return Err(OshError::Unreachable("call timed out".into()));
             }
         };
