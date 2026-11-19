@@ -1,5 +1,5 @@
 use millhouse::config::Config;
-use millhouse::osh::{FakeTransport, OshClient, OshError};
+use millhouse::osh::{FakeTransport, OshClient, OshError, OshTransport};
 use millhouse::playbook::before_stages;
 use millhouse::runner::Runner;
 use millhouse::runner_state::RunnerState;
@@ -15,15 +15,24 @@ const OSH_SECRET: &str = "osh-secret-token-value-5f3a9c";
 const PERSONAL: &str =
     "[contexts.personal]\nrepo_url_template = \"https://example.com/{project}.git\"\n";
 
-struct Env {
+struct Env<T: OshTransport = Arc<FakeTransport>> {
     dir: TempDir,
     store: Store,
     fake: Arc<FakeTransport>,
     state: RunnerState,
-    runner: Runner<Arc<FakeTransport>>,
+    runner: Runner<T>,
 }
 
 fn setup_with(max_concurrent: usize, contexts: &str) -> Env {
+    setup_transport(max_concurrent, contexts, |f| f)
+}
+
+/// `wrap` builds the runner's transport around the scripted fake.
+fn setup_transport<T: OshTransport>(
+    max_concurrent: usize,
+    contexts: &str,
+    wrap: impl FnOnce(Arc<FakeTransport>) -> T,
+) -> Env<T> {
     let dir = tempfile::tempdir().unwrap();
     let tickets = dir.path().join("tickets");
     let token_file = dir.path().join("osh-token");
@@ -39,7 +48,7 @@ fn setup_with(max_concurrent: usize, contexts: &str) -> Env {
     let state = RunnerState::open(dir.path().join("runner-state.json")).unwrap();
     let runner = Runner::new(
         store.clone(),
-        OshClient::new(fake.clone()),
+        OshClient::new(wrap(fake.clone())),
         cfg,
         state.clone(),
         POLL,
@@ -57,7 +66,7 @@ fn setup(max_concurrent: usize) -> Env {
     setup_with(max_concurrent, PERSONAL)
 }
 
-fn queued(env: &Env, priority: Priority, context: Context) -> String {
+fn queued<T: OshTransport>(env: &Env<T>, priority: Priority, context: Context) -> String {
     let t = env
         .store
         .create(
@@ -116,12 +125,12 @@ async fn eventually(f: impl Fn() -> bool) {
     }
 }
 
-async fn run_once(env: &Env) {
+async fn run_once<T: OshTransport>(env: &Env<T>) {
     env.runner.tick().await;
     env.runner.wait_idle().await;
 }
 
-fn ticket(env: &Env, id: &str) -> Ticket {
+fn ticket<T: OshTransport>(env: &Env<T>, id: &str) -> Ticket {
     env.store.get(id).unwrap()
 }
 
@@ -459,7 +468,122 @@ async fn missing_context_section_blocks() {
     run_once(&env).await;
     let r = blocked_reason(&ticket(&env, &id));
     assert_eq!(r, "no [contexts.work] in config");
-    assert!(env.fake.calls().is_empty(), "{:#?}", env.fake.calls());
+    // Only the wake's reachability check; nothing about this ticket reached osh.
+    let tools: Vec<String> = env.fake.calls().into_iter().map(|(t, _)| t).collect();
+    assert_eq!(tools, ["sandbox_list"]);
+}
+
+#[tokio::test]
+async fn osh_down_leaves_tickets_queued_with_no_history_entries() {
+    let env = setup(2);
+    let a = queued(&env, Priority::Normal, Context::Personal);
+    let b = queued(&env, Priority::Urgent, Context::Personal);
+    script_run(&env.fake, result_file(DONE));
+    env.fake.script(
+        "sandbox_list",
+        vec![Err(OshError::Unreachable("connection refused".into()))],
+    );
+    let before: Vec<usize> = [&a, &b]
+        .iter()
+        .map(|id| ticket(&env, id).history.len())
+        .collect();
+    run_once(&env).await;
+    for (id, n) in [&a, &b].iter().zip(before) {
+        let t = ticket(&env, id);
+        assert_eq!(t.status, Status::Queued);
+        assert_eq!(t.history.len(), n, "{:#?}", t.history);
+    }
+    // One ping per wake, not per ticket, and nothing else.
+    let tools: Vec<String> = env.fake.calls().into_iter().map(|(t, _)| t).collect();
+    assert_eq!(tools, ["sandbox_list"]);
+    assert!(env.state.all().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn backoff_skips_wakes_then_recovers() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_run(&env.fake, result_file(DONE));
+    let down = || Err(OshError::Unreachable("down".into()));
+    env.fake
+        .script("sandbox_list", vec![down(), down(), Ok(json!({}))]);
+    let pings = || calls_of(&env.fake, "sandbox_list").len();
+    let ms = Duration::from_millis;
+
+    env.runner.tick().await;
+    assert_eq!(pings(), 1);
+    // Backoff starts at the poll interval (10 ms): wakes inside it are skipped.
+    env.runner.tick().await;
+    tokio::time::advance(ms(9)).await;
+    env.runner.tick().await;
+    assert_eq!(pings(), 1);
+    tokio::time::advance(ms(2)).await;
+    env.runner.tick().await;
+    assert_eq!(pings(), 2);
+    // Doubled to 20 ms.
+    tokio::time::advance(ms(19)).await;
+    env.runner.tick().await;
+    assert_eq!(pings(), 2);
+    assert_eq!(ticket(&env, &id).status, Status::Queued);
+    tokio::time::advance(ms(2)).await;
+    env.runner.tick().await;
+    assert_eq!(pings(), 3);
+    env.runner.wait_idle().await;
+    assert_eq!(ticket(&env, &id).status, Status::InReview);
+
+    // A good ping reset the backoff: the next outage waits the poll interval again.
+    let id2 = queued(&env, Priority::Normal, Context::Personal);
+    env.fake.script("sandbox_list", vec![down()]);
+    env.runner.tick().await;
+    assert_eq!(pings(), 4);
+    tokio::time::advance(ms(11)).await;
+    env.runner.tick().await;
+    assert_eq!(pings(), 5);
+    assert_eq!(ticket(&env, &id2).status, Status::Queued);
+}
+
+/// Panics on the first call of `tool`, otherwise passes calls to the fake.
+struct PanicOnce {
+    fake: Arc<FakeTransport>,
+    tool: &'static str,
+    done: std::sync::atomic::AtomicBool,
+}
+
+impl OshTransport for PanicOnce {
+    async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+        if tool == self.tool && !self.done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            panic!("injected {}", "p".repeat(1000));
+        }
+        self.fake.call(tool, args).await
+    }
+}
+
+#[tokio::test]
+async fn panicking_run_blocks_ticket_and_frees_slot() {
+    let env = setup_transport(1, PERSONAL, |fake| PanicOnce {
+        fake,
+        tool: "job_status",
+        done: Default::default(),
+    });
+    let a = queued(&env, Priority::Urgent, Context::Personal);
+    let b = queued(&env, Priority::Normal, Context::Personal);
+    env.fake.script("sandbox_apply", vec![Ok(json!({}))]);
+    env.fake.script(
+        "sandbox_exec",
+        vec![job("j-a"), job("j-b1"), job("j-b2"), result_file(DONE)],
+    );
+    env.fake.script("job_status", vec![exited(0)]);
+    run_once(&env).await;
+    let t = ticket(&env, &a);
+    let r = blocked_reason(&t);
+    assert!(r.starts_with("runner crashed"), "{r}");
+    assert!(r.chars().count() <= "runner crashed: ".len() + 200, "{r}");
+    assert!(env.state.get(&a).is_none(), "record removed");
+    assert_eq!(ticket(&env, &b).status, Status::Queued);
+    // The slot is free again.
+    run_once(&env).await;
+    assert_eq!(ticket(&env, &b).status, Status::InReview);
+    assert!(env.state.all().is_empty());
 }
 
 #[tokio::test]

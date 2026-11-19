@@ -18,7 +18,8 @@ use std::collections::HashSet;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle};
+use tokio::time::Instant;
 
 pub const ACTOR: &str = "runner";
 pub const RESULT_FILE: &str = "/sandbox/result.json";
@@ -31,6 +32,54 @@ const TAIL_BYTES: usize = REASON_MAX_CHARS * 4;
 const MAX_BACKOFF_STEPS: u32 = 4;
 /// Bad replies in a row before a run gives up: one is transient, this many are not.
 const MAX_BAD_IN_A_ROW: u32 = 10;
+/// Longest runner-wide pause after failed reachability checks.
+const MAX_OSH_BACKOFF: Duration = Duration::from_secs(300);
+/// Most chars of a panic message kept in a `runner crashed` reason.
+const PANIC_TEXT_CHARS: usize = 200;
+
+/// Runner-wide pause while osh cannot be reached: wakes before `until` are skipped.
+struct OshBackoff {
+    until: Option<Instant>,
+    /// The pause the next failed check sets: the poll interval, doubling up to
+    /// `MAX_OSH_BACKOFF`.
+    next: Duration,
+}
+
+impl OshBackoff {
+    fn new(poll: Duration) -> Self {
+        OshBackoff {
+            until: None,
+            next: poll,
+        }
+    }
+
+    fn active(&self, now: Instant) -> bool {
+        self.until.is_some_and(|u| now < u)
+    }
+
+    fn failed(&mut self, now: Instant) {
+        self.until = Some(now + self.next);
+        self.next = (self.next * 2).min(MAX_OSH_BACKOFF);
+    }
+
+    fn reset(&mut self, poll: Duration) {
+        *self = OshBackoff::new(poll);
+    }
+}
+
+/// The text of a panic payload, at most `PANIC_TEXT_CHARS` chars.
+fn panic_text(e: JoinError) -> String {
+    if !e.is_panic() {
+        return "run was cancelled".into();
+    }
+    let p = e.into_panic();
+    let s = p
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_default();
+    s.chars().take(PANIC_TEXT_CHARS).collect()
+}
 
 /// The sandbox of a ticket: `millhouse-` plus the lower-cased ticket id.
 pub fn sandbox_name(ticket_id: &str) -> String {
@@ -142,6 +191,7 @@ struct Inner<T: OshTransport> {
     /// spawned and removed when the run ends, so a ticket is never started twice at once.
     running: Arc<Mutex<HashSet<String>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    backoff: Mutex<OshBackoff>,
 }
 
 pub struct Runner<T: OshTransport> {
@@ -174,13 +224,21 @@ impl<T: OshTransport> Runner<T> {
                 poll: poll_interval,
                 running: Default::default(),
                 tasks: Default::default(),
+                backoff: Mutex::new(OshBackoff::new(poll_interval)),
             }),
         }
     }
 
     /// Start runs for `queued` tickets, most urgent first and then oldest id first, until
     /// `max_concurrent` are running. Returns without waiting for them.
+    ///
+    /// Before claiming anything, osh is pinged once. If it cannot be reached, every ticket
+    /// stays `queued` with no history written, and wakes are skipped for a pause that
+    /// starts at the poll interval and doubles up to five minutes until a ping succeeds.
     pub async fn tick(&self) {
+        if lock(&self.inner.backoff).active(Instant::now()) {
+            return;
+        }
         let entries = self
             .with_store(|s| {
                 Ok(s.list(&Filter {
@@ -200,6 +258,17 @@ impl<T: OshTransport> Runner<T> {
             .collect();
         queued.sort_by_key(|t| rank(t.priority));
         let max = self.inner.cfg.runner.max_concurrent;
+        {
+            let running = lock(&self.inner.running);
+            if running.len() >= max || queued.iter().all(|t| running.contains(&t.id)) {
+                return;
+            }
+        }
+        if self.inner.osh.ping().await.is_err() {
+            lock(&self.inner.backoff).failed(Instant::now());
+            return;
+        }
+        lock(&self.inner.backoff).reset(self.inner.poll);
         for t in queued {
             {
                 let mut running = lock(&self.inner.running);
@@ -216,8 +285,16 @@ impl<T: OshTransport> Runner<T> {
             };
             let me = self.clone();
             let h = tokio::spawn(async move {
+                // Dropped last, so the slot frees only after a crash is written down.
                 let _guard = guard;
-                me.run_ticket(&t.id).await;
+                let id = t.id;
+                let run = {
+                    let (me, id) = (me.clone(), id.clone());
+                    tokio::spawn(async move { me.run_ticket(&id).await })
+                };
+                if let Err(e) = run.await {
+                    me.crashed(&id, e).await;
+                }
             });
             let mut tasks = lock(&self.inner.tasks);
             tasks.retain(|h| !h.is_finished());
@@ -445,6 +522,23 @@ impl<T: OshTransport> Runner<T> {
         judge_result(&out)
     }
 
+    /// A run ended by a panic: block the ticket and drop its record, so the slot can go to
+    /// other tickets. The panic message is cut to `PANIC_TEXT_CHARS`.
+    async fn crashed(&self, id: &str, e: JoinError) {
+        eprintln!("millhouse: runner: {id}: run crashed");
+        let text = panic_text(e);
+        let r = if text.trim().is_empty() {
+            "runner crashed".to_string()
+        } else {
+            format!("runner crashed: {}", text.trim())
+        };
+        self.set_status(id, Status::Blocked, Some(r)).await;
+        let id2 = id.to_string();
+        if let Err(e) = self.with_state(move |s| s.remove(&id2)).await {
+            eprintln!("millhouse: runner: {id}: cannot clear runner state: {e}");
+        }
+    }
+
     async fn finish(&self, id: &str, end: End) {
         match end {
             End::Review(url) => {
@@ -592,6 +686,23 @@ mod tests {
                 .on_error(OshError::Refused("x".into()))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn osh_backoff_doubles_to_five_minutes_and_resets() {
+        let poll = Duration::from_secs(3);
+        let now = Instant::now();
+        let mut b = OshBackoff::new(poll);
+        assert!(!b.active(now));
+        b.failed(now);
+        assert!(b.active(now) && !b.active(now + poll));
+        for _ in 0..20 {
+            b.failed(now);
+        }
+        assert_eq!(b.until, Some(now + MAX_OSH_BACKOFF));
+        b.reset(poll);
+        assert!(!b.active(now));
+        assert_eq!(b.next, poll);
     }
 
     #[test]

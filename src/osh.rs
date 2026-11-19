@@ -209,6 +209,15 @@ impl<T: OshTransport> OshClient<T> {
         Self { transport }
     }
 
+    /// Cheap read-only reachability check (`sandbox_list`). Any reply, a refusal or a bad
+    /// one included, means osh answered; only `Unreachable` is an error.
+    pub async fn ping(&self) -> Result<(), OshError> {
+        match self.transport.call("sandbox_list", json!({})).await {
+            Err(e @ OshError::Unreachable(_)) => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     pub async fn create_sandbox(&self, spec: Value) -> Result<(), OshError> {
         self.transport
             .call("sandbox_apply", json!({ "spec": spec }))
@@ -369,6 +378,26 @@ mod tests {
             c.transport.calls(),
             vec![("sandbox_apply".into(), json!({"spec": {"name": "s1"}}))]
         );
+    }
+
+    #[tokio::test]
+    async fn ping_fails_only_when_unreachable() {
+        let t = FakeTransport::new();
+        t.script(
+            "sandbox_list",
+            vec![
+                Ok(json!({"sandboxes": []})),
+                Err(OshError::Refused("no".into())),
+                Err(OshError::Bad("x".into())),
+                Err(OshError::Unreachable("down".into())),
+            ],
+        );
+        let c = client(t);
+        assert!(c.ping().await.is_ok());
+        assert!(c.ping().await.is_ok());
+        assert!(c.ping().await.is_ok());
+        assert!(matches!(c.ping().await, Err(OshError::Unreachable(_))));
+        assert_eq!(c.transport.calls()[0], ("sandbox_list".into(), json!({})));
     }
 
     #[tokio::test]
