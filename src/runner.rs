@@ -36,6 +36,26 @@ const MAX_BAD_IN_A_ROW: u32 = 10;
 const MAX_OSH_BACKOFF: Duration = Duration::from_secs(300);
 /// Most chars of a panic message kept in a `runner crashed` reason.
 const PANIC_TEXT_CHARS: usize = 200;
+/// A ticket with this tag runs without its attachments (no osh share is asked for).
+pub const NO_ATTACHMENTS_TAG: &str = "no-attachments";
+/// First line of the reason when osh refuses the attachments share; osh's steps follow.
+pub const SHARE_HINT: &str = "attachments need osh shares; run the commands below, or add the tag no-attachments and queue again";
+/// Reason for a `working` ticket whose run a restart cannot pick up again.
+pub const LOST_RUN: &str = "runner restarted and lost the run";
+/// History note when the owner moved a ticket out of `working` mid-run.
+pub const CANCELLED_NOTE: &str = "runner: cancelled, ticket left working";
+
+/// Reason when a stage's start request got no reply: the stage may or may not be running.
+fn lost_contact(stage: &str) -> String {
+    format!("lost contact with osh while starting {stage}; check the sandbox and queue again")
+}
+
+fn status_text(s: Status) -> String {
+    serde_json::to_value(s)
+        .ok()
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_else(|| format!("{s:?}"))
+}
 
 /// Runner-wide pause while osh cannot be reached: wakes before `until` are skipped.
 struct OshBackoff {
@@ -124,6 +144,34 @@ enum End {
     /// osh could not be reached before the work got going: back to `queued` for the next
     /// wake.
     Requeue,
+    /// The owner moved the ticket out of `working`; its job was cancelled.
+    Cancelled,
+}
+
+/// How following a job ended. `seen`: a `running` reply came first.
+enum Followed {
+    Ended(JobInfo, bool),
+    Failed(OshError, bool),
+    /// The ticket left `working`.
+    Moved,
+}
+
+/// The result of a guarded status write.
+#[derive(Debug, PartialEq)]
+enum Wrote {
+    Done,
+    /// The ticket's status was no longer the expected one; nothing was written.
+    Moved(Status),
+    Failed,
+}
+
+/// A ticket's sandbox and stages.
+struct Plan {
+    sandbox: String,
+    stages: Vec<Stage>,
+    max_secs: Option<u64>,
+    /// The attachments share for the sandbox spec, if any.
+    share: Option<Value>,
 }
 
 /// Wait between polls, growing with consecutive transient errors. Never below `poll`, so
@@ -237,7 +285,8 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// Start runs for `queued` tickets, most urgent first and then oldest id first, until
-    /// `max_concurrent` are running. Returns without waiting for them.
+    /// `max_concurrent` are running. Returns without waiting for them. A ticket already in
+    /// the running set (started by an earlier wake, or resumed) is skipped.
     ///
     /// Before claiming anything, osh is pinged once. If it cannot be reached, every ticket
     /// stays `queued` with no history written, and wakes are skipped for a pause that
@@ -246,23 +295,8 @@ impl<T: OshTransport> Runner<T> {
         if lock(&self.inner.backoff).active(Instant::now()) {
             return;
         }
-        let entries = self
-            .with_store(|s| {
-                Ok(s.list(&Filter {
-                    status: Some(Status::Queued),
-                    ..Filter::default()
-                }))
-            })
-            .await
-            .unwrap_or_default();
+        let mut queued = self.tickets_in(Status::Queued).await;
         // `list` is in id order and the sort is stable, so equal priorities stay oldest first.
-        let mut queued: Vec<Ticket> = entries
-            .into_iter()
-            .filter_map(|e| match e {
-                TicketEntry::Ok { ticket, .. } => Some(ticket),
-                TicketEntry::Broken { .. } => None,
-            })
-            .collect();
         queued.sort_by_key(|t| rank(t.priority));
         let max = self.inner.cfg.runner.max_concurrent;
         {
@@ -286,27 +320,89 @@ impl<T: OshTransport> Runner<T> {
                     continue;
                 }
             }
-            let guard = RunningGuard {
-                running: self.inner.running.clone(),
-                id: t.id.clone(),
-            };
-            let me = self.clone();
-            let h = tokio::spawn(async move {
-                // Dropped last, so the slot frees only after a crash is written down.
-                let _guard = guard;
-                let id = t.id;
-                let run = {
-                    let (me, id) = (me.clone(), id.clone());
-                    tokio::spawn(async move { me.run_ticket(&id).await })
-                };
-                if let Err(e) = run.await {
-                    me.crashed(&id, e).await;
-                }
-            });
-            let mut tasks = lock(&self.inner.tasks);
-            tasks.retain(|h| !h.is_finished());
-            tasks.push(h);
+            self.spawn_run(t.id, |me, id| async move { me.run_ticket(&id).await });
         }
+    }
+
+    /// Pick up after a restart; call once at start, before the first `tick`.
+    ///
+    /// For each record in the state file: a ticket that is no longer `working` (or is gone)
+    /// loses its record. A record without a job may or may not have a stage running in osh,
+    /// which osh cannot tell, so its ticket is `blocked`. A record with a job is resumed:
+    /// it takes a slot in the running set (counted against `max_concurrent`) and follows
+    /// that job, then the stages after it. A `working` ticket that no record explains is
+    /// `blocked` with `runner restarted and lost the run`.
+    pub async fn resume(&self) {
+        let mut live = Vec::new();
+        for rec in self.inner.state.all() {
+            if lock(&self.inner.running).contains(&rec.ticket) {
+                continue;
+            }
+            let id = rec.ticket.clone();
+            match self.with_store(move |s| s.get(&id)).await {
+                Ok(t) if t.status == Status::Working => live.push(rec),
+                // Unreadable for now: keep the record for the next start.
+                Err(StoreError::Io(e)) => {
+                    eprintln!("millhouse: runner: {}: cannot resume: {e}", rec.ticket);
+                }
+                _ => self.forget(&rec.ticket).await,
+            }
+        }
+        for t in self.tickets_in(Status::Working).await {
+            let explained =
+                self.inner.state.get(&t.id).is_some() || lock(&self.inner.running).contains(&t.id);
+            if !explained {
+                let r = LOST_RUN.to_string();
+                self.guarded(&t.id, Status::Working, move |s, id| {
+                    s.set_status(id, Status::Blocked, Some(&r), ACTOR).map(drop)
+                })
+                .await;
+            }
+        }
+        for rec in live {
+            let id = rec.ticket.clone();
+            let Some(job) = rec.job.clone() else {
+                let r = lost_contact(&rec.stage);
+                self.guarded(&id, Status::Working, move |s, id| {
+                    s.set_status(id, Status::Blocked, Some(&r), ACTOR).map(drop)
+                })
+                .await;
+                self.forget(&id).await;
+                continue;
+            };
+            if !lock(&self.inner.running).insert(id.clone()) {
+                continue;
+            }
+            self.spawn_run(
+                id,
+                move |me, _| async move { me.resume_ticket(rec, job).await },
+            );
+        }
+    }
+
+    /// Run `work` for ticket `id`, whose slot in the running set the caller has taken. A
+    /// panic in `work` blocks the ticket; the slot frees only after that is written.
+    fn spawn_run<F, Fut>(&self, id: String, work: F)
+    where
+        F: FnOnce(Self, String) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let guard = RunningGuard {
+            running: self.inner.running.clone(),
+            id: id.clone(),
+        };
+        let me = self.clone();
+        let h = tokio::spawn(async move {
+            // Dropped last, so the slot frees only after a crash is written down.
+            let _guard = guard;
+            let run = tokio::spawn(work(me.clone(), id.clone()));
+            if let Err(e) = run.await {
+                me.crashed(&id, e).await;
+            }
+        });
+        let mut tasks = lock(&self.inner.tasks);
+        tasks.retain(|h| !h.is_finished());
+        tasks.push(h);
     }
 
     /// Wait until every run started so far has ended (test support).
@@ -318,15 +414,33 @@ impl<T: OshTransport> Runner<T> {
             }
             for h in hs {
                 if let Err(e) = h.await {
-                    eprintln!("millhouse: runner task failed: {e}");
+                    eprintln!("millhouse: runner: task failed: {e}");
                 }
             }
         }
     }
 
+    /// The readable tickets with status `status`, in id order.
+    async fn tickets_in(&self, status: Status) -> Vec<Ticket> {
+        self.with_store(move |s| {
+            Ok(s.list(&Filter {
+                status: Some(status),
+                ..Filter::default()
+            }))
+        })
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|e| match e {
+            TicketEntry::Ok { ticket, .. } => Some(ticket),
+            TicketEntry::Broken { .. } => None,
+        })
+        .collect()
+    }
+
     /// Run ticket `id` from `queued` to `in_review` or `blocked` (or back to `queued`
-    /// when osh cannot be reached). A ticket that is no longer `queued` is left alone.
-    /// Private: runs start only through `tick`, which holds the running set.
+    /// when osh cannot be reached at the start). A ticket that is no longer `queued` is
+    /// left alone. Private: runs start only through `tick`, which holds the running set.
     async fn run_ticket(&self, id: &str) {
         let t = {
             let id2 = id.to_string();
@@ -344,22 +458,60 @@ impl<T: OshTransport> Runner<T> {
         let (ctx, project) = match self.settings(&t) {
             Ok(v) => v,
             Err(r) => {
-                self.set_status(id, Status::Blocked, Some(r)).await;
+                self.guarded(id, Status::Queued, move |s, id| {
+                    s.set_status(id, Status::Blocked, Some(&r), ACTOR).map(drop)
+                })
+                .await;
                 return;
             }
         };
-        if !self
-            .set_status(id, Status::Working, Some("runner: started".into()))
-            .await
-        {
+        let claimed = self
+            .guarded(id, Status::Queued, |s, id| {
+                s.set_status(id, Status::Working, Some("runner: started"), ACTOR)
+                    .map(drop)
+            })
+            .await;
+        if claimed != Wrote::Done {
             return;
         }
         let end = self.drive(&t, &ctx, &project).await;
         self.finish(id, end).await;
-        let id2 = id.to_string();
-        if let Err(e) = self.with_state(move |s| s.remove(&id2)).await {
-            eprintln!("millhouse: runner: {id}: cannot clear runner state: {e}");
+        self.forget(id).await;
+    }
+
+    /// Carry on with a run an earlier runner process started: follow `job` (the record's
+    /// stage), then the stages after it.
+    async fn resume_ticket(&self, rec: RunRecord, job: String) {
+        let id = rec.ticket.clone();
+        let end = self.resumed(&rec, &job).await;
+        self.finish(&id, end).await;
+        self.forget(&id).await;
+    }
+
+    async fn resumed(&self, rec: &RunRecord, job: &str) -> End {
+        let id = rec.ticket.clone();
+        let t = match self.with_store(move |s| s.get(&id)).await {
+            Ok(t) => t,
+            Err(e) => return End::Blocked(reason(&format!("{LOST_RUN}: "), &e.to_string())),
+        };
+        let (ctx, project) = match self.settings(&t) {
+            Ok(v) => v,
+            Err(r) => return End::Blocked(r),
+        };
+        let plan = self.plan(&t, &ctx, &project, rec.sandbox.clone());
+        let Some(i) = plan.stages.iter().position(|s| s.name == rec.stage) else {
+            return End::Blocked(reason(
+                &format!("{LOST_RUN}: "),
+                &format!("its stage {} is not in this runner's playbook", rec.stage),
+            ));
+        };
+        if let Err(end) = self
+            .follow_stage(&t.id, plan.stages[i].name, job, true)
+            .await
+        {
+            return end;
         }
+        self.run_from(&t.id, &plan, i + 1).await
     }
 
     /// The ticket's context section and project, or why the ticket cannot run.
@@ -394,49 +546,100 @@ impl<T: OshTransport> Runner<T> {
         spec
     }
 
-    /// Everything between the claim and the final status.
-    async fn drive(&self, t: &Ticket, ctx: &ContextConfig, project: &str) -> End {
-        let sandbox = sandbox_name(&t.id);
-        let repo_url = ctx.repo_url(project);
-        match self
-            .inner
-            .osh
-            .create_sandbox(Self::sandbox_spec(&sandbox, ctx, &repo_url))
-            .await
-        {
-            Ok(()) => {}
-            Err(OshError::Unreachable(_)) => return End::Requeue,
-            Err(OshError::Refused(m)) => return End::Blocked(reason("", &m)),
-            Err(e @ OshError::Bad(_)) => {
-                return End::Blocked(reason("cannot create sandbox: ", &e.to_string()));
-            }
+    /// The read-only share of the ticket's attachments folder, and what the agent is told.
+    /// The tag `no-attachments` skips the share; the prompt then says files were left out.
+    fn attachments(&self, t: &Ticket) -> (Option<Value>, AttachmentNote) {
+        if t.attachments.is_empty() {
+            return (None, AttachmentNote::None);
         }
-        let prompt = agent_prompt(t, &format!("/sandbox/{project}"), &AttachmentNote::None);
-        let mut stages = before_stages(&repo_url, project, &t.id);
+        if t.tags.iter().any(|g| g == NO_ATTACHMENTS_TAG) {
+            return (None, AttachmentNote::Skipped);
+        }
+        // osh mounts a share at /sandbox/<folder name>.
+        let folder = format!("{}.attachments", t.id);
+        let path = self.inner.store.dir().join(&folder);
+        (
+            Some(json!({ "path": path.to_string_lossy(), "rw": false })),
+            AttachmentNote::Provided {
+                dir: format!("/sandbox/{folder}"),
+            },
+        )
+    }
+
+    fn plan(&self, t: &Ticket, ctx: &ContextConfig, project: &str, sandbox: String) -> Plan {
+        let (share, note) = self.attachments(t);
+        let prompt = agent_prompt(t, &format!("/sandbox/{project}"), &note);
+        let mut stages = before_stages(&ctx.repo_url(project), project, &t.id);
         stages.push(Stage {
             name: "agent",
             argv: agent_argv(&prompt),
         });
         stages.extend(after_stages());
-        for stage in &stages {
-            if let Err(end) = self
-                .run_stage(&t.id, &sandbox, stage, ctx.stage_max_secs)
+        Plan {
+            sandbox,
+            stages,
+            max_secs: ctx.stage_max_secs,
+            share,
+        }
+    }
+
+    /// Everything between the claim and the final status.
+    async fn drive(&self, t: &Ticket, ctx: &ContextConfig, project: &str) -> End {
+        let plan = self.plan(t, ctx, project, sandbox_name(&t.id));
+        let mut spec = Self::sandbox_spec(&plan.sandbox, ctx, &ctx.repo_url(project));
+        if let Some(share) = &plan.share {
+            spec["share"] = share.clone();
+        }
+        match self.inner.osh.create_sandbox(spec).await {
+            Ok(reply) => {
+                // A share is fixed when a sandbox is made; osh leaves an existing one as is.
+                if reply["action"] == "unchanged" && !t.attachments.is_empty() {
+                    let note = format!(
+                        "runner: reused sandbox {}; it keeps the share it was created with",
+                        plan.sandbox
+                    );
+                    self.comment(&t.id, &note).await;
+                }
+            }
+            // Nothing has started in the sandbox yet, so the next wake can safely retry.
+            Err(OshError::Unreachable(_)) => return End::Requeue,
+            Err(OshError::Refused(m)) if plan.share.is_some() => {
+                return End::Blocked(reason(&format!("{SHARE_HINT}\n"), &m));
+            }
+            Err(OshError::Refused(m)) => return End::Blocked(reason("", &m)),
+            Err(e @ OshError::Bad(_)) => {
+                return End::Blocked(reason("cannot create sandbox: ", &e.to_string()));
+            }
+        }
+        self.run_from(&t.id, &plan, 0).await
+    }
+
+    /// Run `plan`'s stages from index `from`, then read the result.
+    async fn run_from(&self, id: &str, plan: &Plan, from: usize) -> End {
+        for stage in &plan.stages[from..] {
+            let job = match self
+                .start_stage(id, &plan.sandbox, stage, plan.max_secs)
                 .await
             {
+                Ok(j) => j,
+                Err(end) => return end,
+            };
+            if let Err(end) = self.follow_stage(id, stage.name, &job, false).await {
                 return end;
             }
         }
-        self.read_result(&sandbox).await
+        self.read_result(&plan.sandbox).await
     }
 
-    /// One stage as an osh job: record it, start it, poll it to its end.
-    async fn run_stage(
+    /// Record the stage, then start it as an osh job. The record (with no job yet) is saved
+    /// first, so a crash between the request and its reply is seen after a restart.
+    async fn start_stage(
         &self,
         id: &str,
         sandbox: &str,
         stage: &Stage,
         max_secs: Option<u64>,
-    ) -> Result<(), End> {
+    ) -> Result<String, End> {
         let name = stage.name;
         let mut rec = RunRecord {
             ticket: id.to_string(),
@@ -452,7 +655,9 @@ impl<T: OshTransport> Runner<T> {
             .await
         {
             Ok(j) => j,
-            Err(OshError::Unreachable(_)) => return Err(End::Requeue),
+            // The request may have reached osh and started the job; osh cannot list jobs
+            // by stage, so starting it again could run a second copy. Leave it to the owner.
+            Err(OshError::Unreachable(_)) => return Err(End::Blocked(lost_contact(name))),
             Err(e) => {
                 return Err(End::Blocked(reason(
                     &format!("stage {name} could not start: "),
@@ -461,14 +666,44 @@ impl<T: OshTransport> Runner<T> {
             }
         };
         rec.job = Some(job.clone());
-        self.save(rec).await?;
-        let info = match self.wait_job(&job).await {
-            Ok(i) => i,
-            Err(e) => {
+        if let Err(end) = self.save(rec).await {
+            // Nobody could find this job again: stop it.
+            self.cancel(&job).await;
+            return Err(end);
+        }
+        Ok(job)
+    }
+
+    /// Follow a stage's job to its end. `resumed`: the job was started before a restart,
+    /// so a job osh does not know (or lost) before any good reply means the run was lost.
+    async fn follow_stage(
+        &self,
+        id: &str,
+        name: &str,
+        job: &str,
+        resumed: bool,
+    ) -> Result<(), End> {
+        let lost =
+            |detail: &str| End::Blocked(reason(&format!("{LOST_RUN} (stage {name}): "), detail));
+        let info = match self.wait_job(id, job).await {
+            Followed::Moved => {
+                self.cancel(job).await;
+                return Err(End::Cancelled);
+            }
+            Followed::Failed(e, seen) => {
+                if resumed && !seen {
+                    return Err(lost(&e.to_string()));
+                }
                 return Err(End::Blocked(reason(
                     &format!("stage {name}: cannot follow job: "),
                     &e.to_string(),
                 )));
+            }
+            Followed::Ended(info, seen) => {
+                if resumed && !seen && info.state == JobState::Lost {
+                    return Err(lost("its job was lost"));
+                }
+                info
             }
         };
         let what = match (info.state, info.exit_code) {
@@ -479,7 +714,7 @@ impl<T: OshTransport> Runner<T> {
             (JobState::Lost, _) => "was lost".to_string(),
             (JobState::Running, _) => "is still running".to_string(),
         };
-        let tail = match self.inner.osh.job_tail(&job, TAIL_BYTES).await {
+        let tail = match self.inner.osh.job_tail(job, TAIL_BYTES).await {
             Ok(t) => t,
             Err(e) => format!("(no output: {e})"),
         };
@@ -495,17 +730,67 @@ impl<T: OshTransport> Runner<T> {
             .map_err(|e| End::Blocked(reason("cannot save runner state: ", &e.to_string())))
     }
 
-    /// Poll `job` every poll interval until it is no longer running. Transient errors are
-    /// retried with a growing wait; only a refusal or a run of bad replies gives up.
-    async fn wait_job(&self, job: &str) -> Result<JobInfo, OshError> {
+    /// Drop ticket `id`'s record; logs on failure.
+    async fn forget(&self, id: &str) {
+        let id2 = id.to_string();
+        if let Err(e) = self.with_state(move |s| s.remove(&id2)).await {
+            eprintln!("millhouse: runner: {id}: cannot clear runner state: {e}");
+        }
+    }
+
+    /// Poll `job` every poll interval until it is no longer running, re-reading ticket `id`
+    /// before each poll: once the owner moves it out of `working`, stop with `Moved`.
+    /// Transient errors are retried with a growing wait; only a refusal or a run of bad
+    /// replies gives up.
+    async fn wait_job(&self, id: &str, job: &str) -> Followed {
         let mut retry = Retry::default();
+        let mut seen = false;
         loop {
             tokio::time::sleep(retry.wait(self.inner.poll)).await;
-            match self.inner.osh.job_status(job).await {
-                Ok(i) if i.state == JobState::Running => retry.ok(),
-                Ok(i) => return Ok(i),
-                Err(e) => retry.on_error(e)?,
+            if self.left_working(id).await {
+                return Followed::Moved;
             }
+            match self.inner.osh.job_status(job).await {
+                Ok(i) if i.state == JobState::Running => {
+                    retry.ok();
+                    seen = true;
+                }
+                Ok(i) => return Followed::Ended(i, seen),
+                Err(e) => {
+                    if let Err(e) = retry.on_error(e) {
+                        return Followed::Failed(e, seen);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether ticket `id` is gone or no longer `working`. A store IO error is not taken
+    /// as an owner change.
+    async fn left_working(&self, id: &str) -> bool {
+        let id2 = id.to_string();
+        match self.with_store(move |s| s.get(&id2)).await {
+            Ok(t) => t.status != Status::Working,
+            Err(StoreError::Io(_)) => false,
+            Err(_) => true,
+        }
+    }
+
+    /// Cancel `job`, with the same retry rule as polling. A refusal (job unknown or already
+    /// ended) ends the attempt.
+    async fn cancel(&self, job: &str) {
+        let mut retry = Retry::default();
+        loop {
+            match self.inner.osh.job_cancel(job).await {
+                Ok(()) => return,
+                Err(e) => {
+                    if let Err(e) = retry.on_error(e) {
+                        eprintln!("millhouse: runner: cannot cancel job {job}: {e}");
+                        return;
+                    }
+                }
+            }
+            tokio::time::sleep(retry.wait(self.inner.poll)).await;
         }
     }
 
@@ -530,8 +815,8 @@ impl<T: OshTransport> Runner<T> {
         judge_result(&out)
     }
 
-    /// A run ended by a panic: block the ticket and drop its record, so the slot can go to
-    /// other tickets. The panic message is cut to `PANIC_TEXT_CHARS`.
+    /// A run ended by a panic: block the ticket (if still `working`) and drop its record, so
+    /// the slot can go to other tickets. The panic message is cut to `PANIC_TEXT_CHARS`.
     async fn crashed(&self, id: &str, e: JoinError) {
         eprintln!("millhouse: runner: {id}: run crashed");
         let text = panic_text(e);
@@ -540,56 +825,107 @@ impl<T: OshTransport> Runner<T> {
         } else {
             format!("runner crashed: {}", text.trim())
         };
-        self.set_status(id, Status::Blocked, Some(r)).await;
-        let id2 = id.to_string();
-        if let Err(e) = self.with_state(move |s| s.remove(&id2)).await {
-            eprintln!("millhouse: runner: {id}: cannot clear runner state: {e}");
-        }
+        self.guarded(id, Status::Working, move |s, id| {
+            s.set_status(id, Status::Blocked, Some(&r), ACTOR).map(drop)
+        })
+        .await;
+        self.forget(id).await;
     }
 
+    /// Write a run's outcome, but only while the ticket is still `working`. If the owner
+    /// moved it meanwhile, its status is left alone and one history note says how the run
+    /// ended.
     async fn finish(&self, id: &str, end: End) {
-        match end {
+        let (wrote, outcome) = match end {
+            End::Cancelled => {
+                self.comment(id, CANCELLED_NOTE).await;
+                return;
+            }
             End::Review(url) => {
-                let (id2, url2) = (id.to_string(), url.clone());
-                match self
-                    .with_store(move |s| s.set_pr_url(&id2, &url2, ACTOR))
-                    .await
-                {
-                    Ok(_) => {
-                        self.set_status(id, Status::InReview, None).await;
-                    }
-                    Err(e) => {
-                        let r = reason("cannot save pr_url: ", &e.to_string());
-                        self.set_status(id, Status::Blocked, Some(r)).await;
-                    }
-                }
+                let outcome = format!("pull request {url}");
+                let wrote = self
+                    .guarded(id, Status::Working, move |s, id| {
+                        match s.set_pr_url(id, &url, ACTOR) {
+                            Ok(_) => s.set_status(id, Status::InReview, None, ACTOR),
+                            Err(e) => {
+                                let r = reason("cannot save pr_url: ", &e.to_string());
+                                s.set_status(id, Status::Blocked, Some(&r), ACTOR)
+                            }
+                        }
+                        .map(drop)
+                    })
+                    .await;
+                (wrote, outcome)
             }
             End::Blocked(r) => {
-                self.set_status(id, Status::Blocked, Some(r)).await;
+                let outcome = format!("would have blocked: {r}");
+                let wrote = self
+                    .guarded(id, Status::Working, move |s, id| {
+                        s.set_status(id, Status::Blocked, Some(&r), ACTOR).map(drop)
+                    })
+                    .await;
+                (wrote, outcome)
             }
             End::Requeue => {
-                self.set_status(
-                    id,
-                    Status::Queued,
-                    Some("osh unreachable, will retry".into()),
-                )
-                .await;
+                let wrote = self
+                    .guarded(id, Status::Working, |s, id| {
+                        s.set_status(
+                            id,
+                            Status::Queued,
+                            Some("osh unreachable, will retry"),
+                            ACTOR,
+                        )
+                        .map(drop)
+                    })
+                    .await;
+                (wrote, "osh could not be reached".to_string())
             }
+        };
+        if let Wrote::Moved(now) = wrote {
+            let note = reason(
+                &format!(
+                    "runner: run ended after the ticket left working (now {}); status left as is: ",
+                    status_text(now)
+                ),
+                &outcome,
+            );
+            self.comment(id, &note).await;
         }
     }
 
-    /// Set a status as the runner; logs and returns false on failure.
-    async fn set_status(&self, id: &str, status: Status, note: Option<String>) -> bool {
+    /// Re-read ticket `id` and run `write` only if its status is still `expect`, all in one
+    /// store task so the window for an owner's write in between is as small as the store
+    /// allows. Logs a store error.
+    async fn guarded(
+        &self,
+        id: &str,
+        expect: Status,
+        write: impl FnOnce(&Store, &str) -> store::Result<()> + Send + 'static,
+    ) -> Wrote {
         let id2 = id.to_string();
-        match self
-            .with_store(move |s| s.set_status(&id2, status, note.as_deref(), ACTOR))
+        let r = self
+            .with_store(move |s| {
+                let t = s.get(&id2)?;
+                if t.status != expect {
+                    return Ok(Wrote::Moved(t.status));
+                }
+                write(s, &id2).map(|()| Wrote::Done)
+            })
+            .await;
+        r.unwrap_or_else(|e| {
+            eprintln!("millhouse: runner: {id}: {e}");
+            Wrote::Failed
+        })
+    }
+
+    /// Add a history note as the runner; logs on failure.
+    async fn comment(&self, id: &str, text: &str) {
+        let (id2, text2) = (id.to_string(), text.to_string());
+        if let Err(e) = self
+            .with_store(move |s| s.comment(&id2, &text2, ACTOR))
             .await
         {
-            Ok(_) => true,
-            Err(e) => {
-                eprintln!("millhouse: runner: {id}: {e}");
-                false
-            }
+            eprintln!("millhouse: runner: {id}: {e}");
         }
     }
 

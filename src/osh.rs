@@ -218,11 +218,12 @@ impl<T: OshTransport> OshClient<T> {
         }
     }
 
-    pub async fn create_sandbox(&self, spec: Value) -> Result<(), OshError> {
+    /// `sandbox_apply`: osh's reply, whose `action` is `created`, or `unchanged` for an
+    /// existing sandbox (left as it is, its share included).
+    pub async fn create_sandbox(&self, spec: Value) -> Result<Value, OshError> {
         self.transport
             .call("sandbox_apply", json!({ "spec": spec }))
             .await
-            .map(|_| ())
     }
 
     pub async fn exec_start(

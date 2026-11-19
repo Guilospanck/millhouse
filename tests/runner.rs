@@ -1,12 +1,13 @@
 use millhouse::config::Config;
 use millhouse::osh::{FakeTransport, OshClient, OshError, OshTransport};
-use millhouse::playbook::before_stages;
+use millhouse::playbook::{NOTE_SKIPPED, before_stages};
 use millhouse::runner::Runner;
-use millhouse::runner_state::RunnerState;
-use millhouse::store::{NewTicket, Store};
+use millhouse::runner_state::{RunRecord, RunnerState};
+use millhouse::store::{Filter, NewTicket, Store, TicketEntry};
 use millhouse::ticket::{Context, Priority, Status, Ticket};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tempfile::TempDir;
 
@@ -24,14 +25,14 @@ struct Env<T: OshTransport = Arc<FakeTransport>> {
 }
 
 fn setup_with(max_concurrent: usize, contexts: &str) -> Env {
-    setup_transport(max_concurrent, contexts, |f| f)
+    setup_transport(max_concurrent, contexts, |f, _| f)
 }
 
 /// `wrap` builds the runner's transport around the scripted fake.
 fn setup_transport<T: OshTransport>(
     max_concurrent: usize,
     contexts: &str,
-    wrap: impl FnOnce(Arc<FakeTransport>) -> T,
+    wrap: impl FnOnce(Arc<FakeTransport>, &Store) -> T,
 ) -> Env<T> {
     let dir = tempfile::tempdir().unwrap();
     let tickets = dir.path().join("tickets");
@@ -48,7 +49,7 @@ fn setup_transport<T: OshTransport>(
     let state = RunnerState::open(dir.path().join("runner-state.json")).unwrap();
     let runner = Runner::new(
         store.clone(),
-        OshClient::new(wrap(fake.clone())),
+        OshClient::new(wrap(fake.clone(), &store)),
         cfg,
         state.clone(),
         POLL,
@@ -560,7 +561,7 @@ impl OshTransport for PanicOnce {
 
 #[tokio::test]
 async fn panicking_run_blocks_ticket_and_frees_slot() {
-    let env = setup_transport(1, PERSONAL, |fake| PanicOnce {
+    let env = setup_transport(1, PERSONAL, |fake, _| PanicOnce {
         fake,
         tool: "job_status",
         done: Default::default(),
@@ -837,4 +838,548 @@ fn script_output(fake: &FakeTransport, text: &str) {
         "job_output",
         vec![Ok(json!({"stdout": text, "stderr": "", "more": false}))],
     );
+}
+
+// ---- Task 7: attachments, owner changes, overlap, restart ----
+
+const SHARE_HINT: &str = "attachments need osh shares; run the commands below, or add the tag no-attachments and queue again";
+const LOST_RUN: &str = "runner restarted and lost the run";
+
+fn lost_contact(stage: &str) -> String {
+    format!("lost contact with osh while starting {stage}; check the sandbox and queue again")
+}
+
+fn sandbox_of(id: &str) -> String {
+    format!("millhouse-{}", id.to_lowercase())
+}
+
+/// A queued ticket with `tags`, plus one attachment when `attach`.
+fn queued_with<T: OshTransport>(env: &Env<T>, tags: &[&str], attach: bool) -> String {
+    let t = env
+        .store
+        .create(
+            NewTicket {
+                title: "Fix login".into(),
+                project: "app".into(),
+                context: Context::Personal,
+                tags: tags.iter().map(|s| s.to_string()).collect(),
+                description: "Users cannot log in.".into(),
+                priority: Some(Priority::Normal),
+            },
+            "owner",
+        )
+        .unwrap();
+    if attach {
+        env.store
+            .add_attachment(&t.id, "log.txt", b"stack trace", "owner")
+            .unwrap();
+    }
+    env.store.queue(&t.id, "owner").unwrap();
+    t.id
+}
+
+/// A ticket left `working` by an earlier runner process, with its record if `stage` is
+/// given.
+fn working_with_record<T: OshTransport>(
+    env: &Env<T>,
+    stage: Option<&str>,
+    job: Option<&str>,
+) -> String {
+    let id = queued(env, Priority::Normal, Context::Personal);
+    env.store
+        .set_status(&id, Status::Working, Some("runner: started"), "runner")
+        .unwrap();
+    if let Some(stage) = stage {
+        env.state
+            .put(RunRecord {
+                ticket: id.clone(),
+                sandbox: sandbox_of(&id),
+                stage: stage.into(),
+                job: job.map(String::from),
+            })
+            .unwrap();
+    }
+    id
+}
+
+type HookFn = Box<dyn Fn(&Store, &str, &Value) + Send + Sync>;
+
+/// Runs `f` (with the store) before each call, then passes the call to the fake.
+struct Hook {
+    fake: Arc<FakeTransport>,
+    store: Store,
+    f: HookFn,
+}
+
+impl OshTransport for Hook {
+    async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+        (self.f)(&self.store, tool, &args);
+        self.fake.call(tool, args).await
+    }
+}
+
+fn hooked(f: impl Fn(&Store, &str, &Value) + Send + Sync + 'static) -> Env<Hook> {
+    setup_transport(1, PERSONAL, move |fake, store| Hook {
+        fake,
+        store: store.clone(),
+        f: Box::new(f),
+    })
+}
+
+/// The owner moves every `working` ticket to `to`.
+fn owner_moves_working(store: &Store, to: Status) {
+    for e in store.list(&Filter {
+        status: Some(Status::Working),
+        ..Filter::default()
+    }) {
+        if let TicketEntry::Ok { ticket, .. } = e {
+            store.set_status(&ticket.id, to, None, "owner").unwrap();
+        }
+    }
+}
+
+/// History entries written after the owner's `→ <to>` entry.
+fn entries_after_owner_move(t: &Ticket, to: &str) -> Vec<(String, String)> {
+    let at = t
+        .history
+        .iter()
+        .rposition(|h| h.actor == "owner" && h.text.ends_with(&format!("→ {to}")))
+        .expect("owner's move");
+    t.history[at + 1..]
+        .iter()
+        .map(|h| (h.actor.clone(), h.text.clone()))
+        .collect()
+}
+
+fn agent_prompt_sent(fake: &FakeTransport) -> String {
+    calls_of(fake, "sandbox_exec")
+        .into_iter()
+        .find(|a| a["argv"][0] == "claude")
+        .expect("agent started")["argv"][2]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test(start_paused = true)]
+async fn ticket_with_attachments_requests_a_read_only_share() {
+    let env = setup(1);
+    let id = queued_with(&env, &["bug"], true);
+    script_run(&env.fake, result_file(DONE));
+    run_once(&env).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    let spec = &calls_of(&env.fake, "sandbox_apply")[0]["spec"];
+    let path = env.store.dir().join(format!("{id}.attachments"));
+    assert_eq!(
+        spec["share"],
+        json!({"path": path.to_str().unwrap(), "rw": false})
+    );
+    let prompt = agent_prompt_sent(&env.fake);
+    assert!(
+        prompt.contains(&format!("/sandbox/{id}.attachments")),
+        "{prompt}"
+    );
+    assert!(!prompt.contains(NOTE_SKIPPED));
+
+    // Without attachments, no share is asked for and the prompt names no folder.
+    let env = setup(1);
+    queued(&env, Priority::Normal, Context::Personal);
+    script_run(&env.fake, result_file(DONE));
+    run_once(&env).await;
+    let spec = &calls_of(&env.fake, "sandbox_apply")[0]["spec"];
+    assert!(spec.get("share").is_none(), "{spec}");
+    let prompt = agent_prompt_sent(&env.fake);
+    assert!(!prompt.contains(".attachments") && !prompt.contains(NOTE_SKIPPED));
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_share_blocks_with_steps_and_tag_hint() {
+    let steps = "shares are off. Run:\n  osh config set mcp.allow_share true\n  osh config set mcp.share_roots /tickets";
+    // Short: the hint line, then osh's whole message.
+    let env = setup(1);
+    let id = queued_with(&env, &[], true);
+    env.fake
+        .script("sandbox_apply", vec![Err(OshError::Refused(steps.into()))]);
+    run_once(&env).await;
+    assert_eq!(
+        blocked_reason(&ticket(&env, &id)),
+        format!("{SHARE_HINT}\n{steps}")
+    );
+    assert!(calls_of(&env.fake, "sandbox_exec").is_empty());
+    assert!(env.state.all().is_empty());
+
+    // Long: the hint line stays whole, osh's message is cut from its start.
+    let env = setup(1);
+    let id = queued_with(&env, &[], true);
+    let msg = format!("{}{steps}", "z".repeat(1000));
+    env.fake
+        .script("sandbox_apply", vec![Err(OshError::Refused(msg))]);
+    run_once(&env).await;
+    let r = blocked_reason(&ticket(&env, &id));
+    assert_eq!(r.lines().next(), Some(SHARE_HINT), "{r}");
+    assert_eq!(r.chars().count(), 500);
+    assert!(r.ends_with(steps), "{r}");
+    assert!(calls_of(&env.fake, "sandbox_exec").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_attachments_tag_skips_share_and_prompt_says_so() {
+    let env = setup(1);
+    let id = queued_with(&env, &["bug", "no-attachments"], true);
+    script_run(&env.fake, result_file(DONE));
+    run_once(&env).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    let spec = &calls_of(&env.fake, "sandbox_apply")[0]["spec"];
+    assert!(spec.get("share").is_none(), "{spec}");
+    let prompt = agent_prompt_sent(&env.fake);
+    assert!(prompt.contains(NOTE_SKIPPED), "{prompt}");
+    assert!(!prompt.contains(".attachments"), "{prompt}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn unqueue_during_run_cancels_job_and_keeps_status() {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let p = polls.clone();
+    let env = hooked(move |s, tool, _| {
+        if tool == "job_status" && p.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+            owner_moves_working(s, Status::Backlog);
+        }
+    });
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_run(&env.fake, result_file(DONE));
+    env.fake.script("job_status", vec![running()]);
+    env.fake.script(
+        "job_cancel",
+        vec![Ok(json!({"job": "j-prepare", "state": "cancelled"}))],
+    );
+    run_once(&env).await;
+
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::Backlog, "{:#?}", t.history);
+    assert_eq!(calls_of(&env.fake, "job_status").len(), 2);
+    assert_eq!(
+        calls_of(&env.fake, "job_cancel"),
+        vec![json!({"job": "j-prepare"})]
+    );
+    // The agent never started, and the sandbox is kept.
+    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 1);
+    assert!(calls_of(&env.fake, "sandbox_delete").is_empty());
+    let after = entries_after_owner_move(&t, "backlog");
+    assert_eq!(after.len(), 1, "{after:#?}");
+    assert_eq!(after[0].0, "runner");
+    assert!(
+        after[0]
+            .1
+            .contains("runner: cancelled, ticket left working"),
+        "{after:#?}"
+    );
+    assert!(env.state.all().is_empty(), "record removed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_overlapping_ticks_start_one_run() {
+    let env = setup(2);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_run(&env.fake, result_file(DONE));
+    tokio::join!(env.runner.tick(), env.runner.tick());
+    env.runner.wait_idle().await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert_eq!(calls_of(&env.fake, "sandbox_apply").len(), 1);
+    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 3);
+    let starts = t
+        .history
+        .iter()
+        .filter(|h| h.text.contains("runner: started"))
+        .count();
+    assert_eq!(starts, 1, "{:#?}", t.history);
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_continues_a_running_job() {
+    let env = setup(1);
+    let id = working_with_record(&env, Some("prepare"), Some("j-prepare"));
+    env.fake.script("job_status", vec![running(), exited(0)]);
+    env.fake
+        .script("sandbox_exec", vec![job("j-agent"), result_file(DONE)]);
+    env.runner.resume().await;
+    env.runner.wait_idle().await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert_eq!(t.pr_url.as_deref(), Some("https://github.com/o/app/pull/7"));
+    // The sandbox is not created again and prepare does not run again.
+    assert!(calls_of(&env.fake, "sandbox_apply").is_empty());
+    let execs = calls_of(&env.fake, "sandbox_exec");
+    assert_eq!(execs.len(), 2, "{execs:#?}");
+    assert_eq!(execs[0]["argv"][0], "claude");
+    assert_eq!(execs[0]["name"], json!(sandbox_of(&id)));
+    let polled: Vec<Value> = calls_of(&env.fake, "job_status")
+        .into_iter()
+        .map(|a| a["job"].clone())
+        .collect();
+    assert_eq!(
+        polled,
+        vec![json!("j-prepare"), json!("j-prepare"), json!("j-agent")]
+    );
+    assert!(env.state.all().is_empty());
+
+    // A job that ended while the runner was down: carry on from the next stage.
+    let env = setup(1);
+    let id = working_with_record(&env, Some("agent"), Some("j-agent"));
+    env.fake.script("job_status", vec![exited(0)]);
+    env.fake.script("sandbox_exec", vec![result_file(DONE)]);
+    env.runner.resume().await;
+    env.runner.wait_idle().await;
+    assert_eq!(ticket(&env, &id).status, Status::InReview);
+    let execs = calls_of(&env.fake, "sandbox_exec");
+    assert_eq!(execs.len(), 1);
+    assert_eq!(execs[0]["argv"], json!(["cat", "/sandbox/result.json"]));
+    assert_eq!(calls_of(&env.fake, "job_status").len(), 1);
+
+    // A job that failed while the runner was down blocks with the stage and its tail.
+    let env = setup(1);
+    let id = working_with_record(&env, Some("prepare"), Some("j-prepare"));
+    env.fake.script("job_status", vec![exited(2)]);
+    script_output(&env.fake, "fatal: no network");
+    env.runner.resume().await;
+    env.runner.wait_idle().await;
+    let r = blocked_reason(&ticket(&env, &id));
+    assert!(
+        r.contains("prepare") && r.contains("fatal: no network"),
+        "{r}"
+    );
+    assert!(calls_of(&env.fake, "sandbox_exec").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_with_gone_job_blocks_with_lost_run_reason() {
+    for (reply, word) in [
+        (
+            Err(OshError::Refused(
+                "unknown job \"j-prepare\": it was never started here, or it has been forgotten"
+                    .into(),
+            )),
+            "unknown job",
+        ),
+        (Ok(json!({"job": "j-prepare", "state": "lost"})), "lost"),
+    ] {
+        let env = setup(1);
+        let id = working_with_record(&env, Some("prepare"), Some("j-prepare"));
+        env.fake.script("job_status", vec![reply, exited(0)]);
+        script_output(&env.fake, "out");
+        env.runner.resume().await;
+        env.runner.wait_idle().await;
+        let r = blocked_reason(&ticket(&env, &id));
+        assert!(r.starts_with(LOST_RUN), "{r}");
+        assert!(r.contains("prepare") && r.contains(word), "{r}");
+        assert_eq!(calls_of(&env.fake, "job_status").len(), 1);
+        assert!(calls_of(&env.fake, "sandbox_exec").is_empty());
+        assert!(env.state.all().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_removes_records_of_tickets_no_longer_working() {
+    let env = setup(1);
+    let a = queued(&env, Priority::Normal, Context::Personal);
+    let b = queued(&env, Priority::Normal, Context::Personal);
+    env.store
+        .set_status(&b, Status::Blocked, Some("by hand"), "owner")
+        .unwrap();
+    for t in [&a, &b, &"T-9999".to_string()] {
+        env.state
+            .put(RunRecord {
+                ticket: t.clone(),
+                sandbox: sandbox_of(t),
+                stage: "agent".into(),
+                job: Some("j".into()),
+            })
+            .unwrap();
+    }
+    let before: Vec<usize> = [&a, &b]
+        .iter()
+        .map(|id| ticket(&env, id).history.len())
+        .collect();
+    env.runner.resume().await;
+    env.runner.wait_idle().await;
+    assert!(env.state.all().is_empty(), "{:?}", env.state.all());
+    assert_eq!(ticket(&env, &a).status, Status::Queued);
+    assert_eq!(ticket(&env, &b).status, Status::Blocked);
+    for (id, n) in [&a, &b].iter().zip(before) {
+        assert_eq!(ticket(&env, id).history.len(), n);
+    }
+    assert!(env.fake.calls().is_empty(), "{:?}", env.fake.calls());
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_of_blocked_ticket_reuses_sandbox_name() {
+    let env = setup(1);
+    let id = queued_with(&env, &[], true);
+    script_failed_prepare(&env.fake, exited(1), "boom");
+    run_once(&env).await;
+    assert_eq!(ticket(&env, &id).status, Status::Blocked);
+
+    env.store.queue(&id, "owner").unwrap();
+    env.fake.script(
+        "sandbox_apply",
+        vec![Ok(json!({"action": "unchanged", "name": sandbox_of(&id)}))],
+    );
+    env.fake.script(
+        "sandbox_exec",
+        vec![job("j-prepare-2"), job("j-agent"), result_file(DONE)],
+    );
+    env.fake.script("job_status", vec![exited(0)]);
+    run_once(&env).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+
+    let applies = calls_of(&env.fake, "sandbox_apply");
+    assert_eq!(applies.len(), 2);
+    for a in &applies {
+        assert_eq!(a["spec"]["name"], json!(sandbox_of(&id)));
+        assert!(a["spec"].get("share").is_some());
+    }
+    let execs = calls_of(&env.fake, "sandbox_exec");
+    assert_eq!(
+        execs[0]["argv"], execs[1]["argv"],
+        "same prepare, same branch"
+    );
+    for e in &execs {
+        assert_eq!(e["name"], json!(sandbox_of(&id)));
+    }
+    // The reused sandbox keeps the share it was made with; the history says so, once.
+    let notes: Vec<&str> = t
+        .history
+        .iter()
+        .filter(|h| h.actor == "runner" && h.text.contains("keeps the share"))
+        .map(|h| h.text.as_str())
+        .collect();
+    assert_eq!(notes.len(), 1, "{:#?}", t.history);
+    assert!(notes[0].contains(&sandbox_of(&id)), "{}", notes[0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_reply_at_exec_start_blocks_and_never_starts_a_second_copy() {
+    for (execs, stage, n) in [
+        (vec![unreachable(), job("j-again")], "prepare", 1),
+        (
+            vec![job("j-prepare"), unreachable(), job("j-again")],
+            "agent",
+            2,
+        ),
+    ] {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        env.fake.script("sandbox_apply", vec![Ok(json!({}))]);
+        env.fake.script("sandbox_exec", execs);
+        env.fake.script("job_status", vec![exited(0)]);
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(blocked_reason(&t), lost_contact(stage));
+        assert!(!t.history.iter().any(|h| h.text.contains("→ queued: osh")));
+        assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), n);
+        assert!(env.state.all().is_empty());
+        // Later wakes do not pick it up again.
+        run_once(&env).await;
+        run_once(&env).await;
+        assert_eq!(ticket(&env, &id).status, Status::Blocked);
+        assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), n);
+        assert_eq!(calls_of(&env.fake, "sandbox_apply").len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_with_jobless_record_blocks() {
+    let env = setup(1);
+    let id = working_with_record(&env, Some("agent"), None);
+    env.fake.script("sandbox_exec", vec![job("j-agent")]);
+    env.fake.script("job_status", vec![exited(0)]);
+    env.runner.resume().await;
+    env.runner.wait_idle().await;
+    assert_eq!(blocked_reason(&ticket(&env, &id)), lost_contact("agent"));
+    assert!(env.fake.calls().is_empty(), "{:?}", env.fake.calls());
+    assert!(env.state.all().is_empty());
+    // And no later wake starts it.
+    run_once(&env).await;
+    assert!(calls_of(&env.fake, "sandbox_exec").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn finish_does_not_overwrite_a_status_the_owner_changed() {
+    for (result, to, word) in [
+        (DONE, Status::Backlog, "https://github.com/o/app/pull/7"),
+        (
+            r#"{"status":"stuck","reason":"needs a database"}"#,
+            Status::Done,
+            "needs a database",
+        ),
+    ] {
+        let env = hooked(move |s, tool, args| {
+            if tool == "sandbox_exec" && args["argv"][0] == "cat" {
+                owner_moves_working(s, to);
+            }
+        });
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, result_file(result));
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, to, "{:#?}", t.history);
+        assert_eq!(t.pr_url, None);
+        let to_name = serde_json::to_value(to).unwrap();
+        let after = entries_after_owner_move(&t, to_name.as_str().unwrap());
+        assert_eq!(after.len(), 1, "{after:#?}");
+        assert_eq!(after[0].0, "runner");
+        assert!(!after[0].1.contains("set status"), "{after:#?}");
+        assert!(after[0].1.contains(word), "{after:#?}");
+        assert!(env.state.all().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn working_ticket_without_record_is_blocked_on_resume() {
+    let env = setup(1);
+    let id = working_with_record(&env, None, None);
+    let other = queued(&env, Priority::Normal, Context::Personal);
+    let n = ticket(&env, &other).history.len();
+    env.runner.resume().await;
+    env.runner.wait_idle().await;
+    assert_eq!(blocked_reason(&ticket(&env, &id)), LOST_RUN);
+    assert_eq!(ticket(&env, &other).status, Status::Queued);
+    assert_eq!(ticket(&env, &other).history.len(), n);
+    assert!(env.fake.calls().is_empty(), "{:?}", env.fake.calls());
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_counts_resumed_tickets_against_max_concurrent() {
+    let env = setup(1);
+    let a = working_with_record(&env, Some("agent"), Some("j-agent"));
+    let b = queued(&env, Priority::Urgent, Context::Personal);
+    env.fake.script("sandbox_list", vec![Ok(json!({}))]);
+    env.fake.script("job_status", vec![running()]);
+    env.runner.resume().await;
+    env.runner.tick().await;
+    env.runner.tick().await;
+    // The resumed run holds the only slot: nothing new is pinged for or started.
+    assert!(calls_of(&env.fake, "sandbox_apply").is_empty());
+    assert!(calls_of(&env.fake, "sandbox_list").is_empty());
+    assert_eq!(ticket(&env, &b).status, Status::Queued);
+
+    env.fake.script("job_status", vec![exited(0)]);
+    env.fake.script(
+        "sandbox_exec",
+        vec![
+            result_file(DONE),
+            job("j-b1"),
+            job("j-b2"),
+            result_file(DONE),
+        ],
+    );
+    env.fake.script("sandbox_apply", vec![Ok(json!({}))]);
+    env.runner.wait_idle().await;
+    assert_eq!(ticket(&env, &a).status, Status::InReview);
+    run_once(&env).await;
+    assert_eq!(ticket(&env, &b).status, Status::InReview);
+    assert_eq!(calls_of(&env.fake, "sandbox_apply").len(), 1);
 }
