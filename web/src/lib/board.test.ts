@@ -10,6 +10,8 @@ import {
   mergeForm,
   parseTags,
   pastedName,
+  runnerBanner,
+  safePrUrl,
   shouldConfirmDiscard,
   STATUSES,
   uploadWithRetry,
@@ -204,5 +206,29 @@ describe('attachment names', () => {
     }
     await expect(uploadWithRetry(other, 'c')).rejects.toThrow('too large')
     expect(tried).toEqual(['c'])
+  })
+})
+
+describe('runner banner', () => {
+  it('runner_banner_text', () => {
+    expect(runnerBanner({ running: false, reason: 'osh is down' })).toBe(
+      'Runner off: osh is down — run: millhouse setup',
+    )
+    expect(runnerBanner({ running: false, reason: null })).toBe(
+      'Runner off: unknown — run: millhouse setup',
+    )
+    expect(runnerBanner({ running: true, reason: null })).toBeNull()
+    expect(runnerBanner(null)).toBeNull()
+  })
+})
+
+describe('safePrUrl', () => {
+  it('keeps https links only', () => {
+    expect(safePrUrl('https://github.com/a/b/pull/1')).toBe('https://github.com/a/b/pull/1')
+    expect(safePrUrl('javascript:alert(1)')).toBeNull()
+    expect(safePrUrl('http://x.test')).toBeNull()
+    expect(safePrUrl(' https://x.test')).toBeNull()
+    expect(safePrUrl('')).toBeNull()
+    expect(safePrUrl(undefined)).toBeNull()
   })
 })

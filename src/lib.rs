@@ -5,6 +5,7 @@ pub mod osh;
 pub mod playbook;
 pub mod runner;
 pub mod runner_state;
+pub mod setup;
 pub mod store;
 pub mod ticket;
 pub mod watch;

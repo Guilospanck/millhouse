@@ -16,6 +16,7 @@
     formPatch,
     mergeForm,
     pastedName,
+    safePrUrl,
     STATUS_LABELS,
     STATUSES,
     uploadWithRetry,
@@ -398,10 +399,10 @@
     </div>
   </section>
 
-  {#if current.pr_url}
+  {#if safePrUrl(current.pr_url)}
     <section>
       <h3>Pull request</h3>
-      <a href={current.pr_url} target="_blank" rel="noopener noreferrer">{current.pr_url}</a>
+      <a href={safePrUrl(current.pr_url)} target="_blank" rel="noopener noreferrer">{current.pr_url}</a>
     </section>
   {/if}
 

@@ -2,6 +2,7 @@
 //! client (no token). Every error body is JSON `{"error": "..."}`.
 
 use crate::mcp::{HostPaths, TicketTools};
+use crate::runner_state::RunnerStatus;
 use crate::store::{Filter, NewTicket, Store, StoreError, TicketPatch};
 use crate::ticket::{Attachment, Status};
 use axum::body::{Body, Bytes};
@@ -152,6 +153,7 @@ impl<S: Send + Sync> FromRequest<S> for ApiBytes {
 struct AppState {
     store: Store,
     changes: broadcast::Sender<()>,
+    runner: RunnerStatus,
 }
 
 /// Run blocking store work off the async threads.
@@ -176,6 +178,25 @@ pub fn router(
     web_dir: PathBuf,
     changes: broadcast::Sender<()>,
     host_paths: HostPaths,
+) -> Router {
+    router_with_status(
+        store,
+        token,
+        web_dir,
+        changes,
+        host_paths,
+        RunnerStatus::default(),
+    )
+}
+
+/// [`router`] with the runner status that `GET /api/runner` reports.
+pub fn router_with_status(
+    store: Store,
+    token: String,
+    web_dir: PathBuf,
+    changes: broadcast::Sender<()>,
+    host_paths: HostPaths,
+    runner: RunnerStatus,
 ) -> Router {
     // One byte over the store's own limit, so an oversize body is cut off while it is
     // read and the store's check still sees a body that is too large.
@@ -210,10 +231,15 @@ pub fn router(
             get(download_attachment).delete(remove_attachment),
         )
         .route("/events", get(events))
+        .route("/runner", get(runner_status))
         .fallback(api_not_found)
         .method_not_allowed_fallback(api_method_not_allowed)
         .layer(middleware::from_fn_with_state(token.clone(), require_token))
-        .with_state(AppState { store, changes });
+        .with_state(AppState {
+            store,
+            changes,
+            runner,
+        });
     // Stateless: a fresh handler per request, no sessions kept.
     let mcp = StreamableHttpService::new(
         move || Ok(TicketTools::new(mcp_store.clone(), host_paths.clone())),
@@ -511,6 +537,11 @@ async fn remove_attachment(
 
 /// Server-sent events: one `changed` event per message on the change channel (a
 /// lagging client gets one event for everything it missed).
+async fn runner_status(State(s): State<AppState>) -> Json<serde_json::Value> {
+    let (running, reason) = s.runner.snapshot();
+    Json(serde_json::json!({ "running": running, "reason": reason }))
+}
+
 async fn events(State(s): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let stream = BroadcastStream::new(s.changes.subscribe())
         .map(|_| Ok(Event::default().event("changed").data("changed")));

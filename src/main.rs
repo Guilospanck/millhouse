@@ -2,8 +2,11 @@ use clap::{Parser, Subcommand};
 use millhouse::config::{self, Config};
 use millhouse::http;
 use millhouse::mcp::HostPaths;
+use millhouse::runner_state::RunnerStatus;
+use millhouse::setup::{RealOptions, RealShell, SetupOpts, all_clear, render, run_setup};
 use millhouse::store::Store;
 use millhouse::watch;
+use std::io::{IsTerminal, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -27,6 +30,54 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         tickets_dir: Option<PathBuf>,
     },
+    /// Check the prerequisites (osh, tokens, providers) and fix what can be fixed.
+    Setup {
+        /// Do not ask before starting osh's MCP server or changing osh settings.
+        #[arg(long)]
+        yes: bool,
+        /// Also let osh share the tickets folder with sandboxes (for attachments).
+        #[arg(long)]
+        attachments: bool,
+        /// Folder holding the ticket files (required on first run, then saved).
+        #[arg(long, value_name = "PATH")]
+        tickets_dir: Option<PathBuf>,
+    },
+}
+
+/// Ask y/N on the terminal; "no" when stdin is not one.
+fn ask(question: &str) -> bool {
+    if !std::io::stdin().is_terminal() {
+        return false;
+    }
+    print!("{question} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).is_ok() && matches!(line.trim(), "y" | "Y" | "yes")
+}
+
+async fn setup(
+    yes: bool,
+    attachments: bool,
+    tickets_dir: Option<PathBuf>,
+) -> std::io::Result<ExitCode> {
+    let home = config::default_home()?;
+    let cfg = Config::load_or_init(&home, tickets_dir)?;
+    let opts = SetupOpts {
+        yes,
+        attachments,
+        confirm: Box::new(ask),
+    };
+    let options = RealOptions {
+        url: cfg.osh.url.clone(),
+        token_file: home.join(&cfg.osh.token_file),
+    };
+    let checks = run_setup(&cfg, &home, &RealShell, &opts, &options).await;
+    print!("{}", render(&checks));
+    Ok(if all_clear(&checks) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
@@ -41,7 +92,14 @@ async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
     // The tickets folder is refused by the MCP tools themselves.
     let host_paths = HostPaths::new(&cfg.attachment_roots(), std::slice::from_ref(&home));
     let app = http::guard_host(
-        http::router(store, token.clone(), web_dir, changes, host_paths),
+        http::router_with_status(
+            store,
+            token.clone(),
+            web_dir,
+            changes,
+            host_paths,
+            RunnerStatus::default(),
+        ),
         cfg.port,
     );
     // Localhost only: never reachable from another machine.
@@ -57,10 +115,15 @@ async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     let r = match cli.command {
-        Command::Serve { tickets_dir } => serve(tickets_dir).await,
+        Command::Serve { tickets_dir } => serve(tickets_dir).await.map(|()| ExitCode::SUCCESS),
+        Command::Setup {
+            yes,
+            attachments,
+            tickets_dir,
+        } => setup(yes, attachments, tickets_dir).await,
     };
     match r {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("millhouse: {e}");
             ExitCode::FAILURE

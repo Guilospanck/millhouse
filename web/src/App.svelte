@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { listTickets } from './lib/api'
+  import { getRunnerStatus, listTickets } from './lib/api'
   import { subscribe } from './lib/events'
   import Board from './lib/Board.svelte'
   import { confirmDiscard } from './lib/board'
@@ -8,9 +8,10 @@
   import NewTicket from './lib/NewTicket.svelte'
   import TicketDrawer from './lib/TicketDrawer.svelte'
   import type { EventsStatus } from './lib/events'
-  import type { TicketEntry } from './lib/types'
+  import type { RunnerStatus, TicketEntry } from './lib/types'
 
   let entries = $state<TicketEntry[]>([])
+  let runner = $state<RunnerStatus | null>(null)
   let error = $state<string | null>(null)
   let stream = $state<EventsStatus>('connected')
   let selectedId = $state<string | null>(null)
@@ -35,10 +36,17 @@
     },
     (e) => (error = e instanceof Error ? e.message : String(e)),
   )
+  // The runner banner is secondary: a failed fetch keeps the last known status.
+  const fetchRunner = latestWins(
+    getRunnerStatus,
+    (s) => (runner = s),
+    () => {},
+  )
   let loaded = false
   function load() {
     loaded = true
     void fetchList()
+    void fetchRunner()
   }
 
   onMount(() =>
@@ -70,7 +78,7 @@
       </p>
     {/if}
   </header>
-  <Board {entries} {selectedId} onselect={select} />
+  <Board {entries} {runner} {selectedId} onselect={select} />
 </main>
 
 {#if selected?.kind === 'ok'}

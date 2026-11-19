@@ -2,7 +2,8 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
-use millhouse::http::{guard_host, router};
+use millhouse::http::{guard_host, router, router_with_status};
+use millhouse::runner_state::RunnerStatus;
 use millhouse::store::Store;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -671,4 +672,34 @@ async fn bearer_scheme_is_case_insensitive() {
         .unwrap();
     let (st, _) = send(&a.app, r).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn runner_status_requires_token_and_reports_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("tickets"), 1024).unwrap();
+    let web = dir.path().join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    std::fs::write(web.join("index.html"), "x").unwrap();
+    let (changes, _) = broadcast::channel(16);
+    let status = RunnerStatus::default();
+    let app = router_with_status(
+        store,
+        TOKEN.to_string(),
+        web,
+        changes,
+        millhouse::mcp::HostPaths::default(),
+        status.clone(),
+    );
+    let no_auth = Request::builder()
+        .uri("/api/runner")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, no_auth).await.0, StatusCode::UNAUTHORIZED);
+    let (s, v) = send_json(&app, req("GET", "/api/runner", Body::empty())).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v, json!({"running": false, "reason": "not started"}));
+    status.set_running();
+    let (_, v) = send_json(&app, req("GET", "/api/runner", Body::empty())).await;
+    assert_eq!(v, json!({"running": true, "reason": null}));
 }

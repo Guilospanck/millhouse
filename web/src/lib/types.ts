@@ -63,3 +63,8 @@ export interface TicketPatch {
   description?: string
   priority?: Priority
 }
+
+export interface RunnerStatus {
+  running: boolean
+  reason: string | null
+}

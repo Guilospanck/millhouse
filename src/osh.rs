@@ -218,6 +218,11 @@ impl<T: OshTransport> OshClient<T> {
         }
     }
 
+    /// `sandbox_options`: the images, providers and toolchains a sandbox spec may name.
+    pub async fn sandbox_options(&self) -> Result<Value, OshError> {
+        self.transport.call("sandbox_options", json!({})).await
+    }
+
     /// `sandbox_apply`: osh's reply, whose `action` is `created`, or `unchanged` for an
     /// existing sandbox (left as it is, its share included).
     pub async fn create_sandbox(&self, spec: Value) -> Result<Value, OshError> {
@@ -367,6 +372,24 @@ mod tests {
     }
     fn argv(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn sandbox_options_calls_the_tool_and_returns_its_json() {
+        let t = FakeTransport::new();
+        t.script(
+            "sandbox_options",
+            vec![Ok(json!({"providers_existing": []}))],
+        );
+        let c = client(t);
+        assert_eq!(
+            c.sandbox_options().await.unwrap(),
+            json!({"providers_existing": []})
+        );
+        assert_eq!(
+            c.transport.calls(),
+            vec![("sandbox_options".into(), json!({}))]
+        );
     }
 
     #[tokio::test]

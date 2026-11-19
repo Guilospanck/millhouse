@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safePrUrl } from './board'
   import type { Ticket } from './types'
 
   let {
@@ -19,11 +20,11 @@
     <span class="id">{ticket.id}</span>
     {#if ticket.project}<span>{ticket.project}</span>{/if}
     {#if ticket.context}<span class="badge {ticket.context}">{ticket.context}</span>{/if}
-    {#if ticket.pr_url}
+    {#if safePrUrl(ticket.pr_url)}
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <a
         class="badge pr"
-        href={ticket.pr_url}
+        href={safePrUrl(ticket.pr_url)}
         target="_blank"
         rel="noopener noreferrer"
         onclick={(e) => e.stopPropagation()}>PR</a

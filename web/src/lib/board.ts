@@ -1,4 +1,13 @@
-import type { BrokenEntry, Context, Priority, Status, Ticket, TicketEntry, TicketPatch } from './types'
+import type {
+  BrokenEntry,
+  Context,
+  Priority,
+  RunnerStatus,
+  Status,
+  Ticket,
+  TicketEntry,
+  TicketPatch,
+} from './types'
 
 export const STATUSES: Status[] = ['backlog', 'queued', 'working', 'in_review', 'blocked', 'done']
 
@@ -171,4 +180,15 @@ export async function uploadWithRetry<T>(send: (name: string) => Promise<T>, nam
     if (!(e instanceof Error) || !isDuplicateNameError(e.message)) throw e
     return send(withSuffix(name, 1))
   }
+}
+
+/** The banner shown while the runner is off; null when it runs or its status is not known yet. */
+export function runnerBanner(status: RunnerStatus | null): string | null {
+  if (!status || status.running) return null
+  return `Runner off: ${status.reason ?? 'unknown'} — run: millhouse setup`
+}
+
+/** The pull request link, only when it is an https URL (a hand-edited file could hold `javascript:`). */
+export function safePrUrl(url?: string): string | null {
+  return url && url.startsWith('https://') ? url : null
 }

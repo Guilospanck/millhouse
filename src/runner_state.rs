@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -194,5 +194,47 @@ mod tests {
         }
         assert_eq!(s.all().len(), 16);
         assert_eq!(RunnerState::open(p).unwrap().all().len(), 16);
+    }
+}
+
+/// Whether the ticket runner is working, and if not, why. Shared between the runner
+/// (which sets it) and the board API (which reports it).
+#[derive(Clone)]
+pub struct RunnerStatus(Arc<RwLock<(bool, Option<String>)>>);
+
+impl Default for RunnerStatus {
+    fn default() -> Self {
+        RunnerStatus(Arc::new(RwLock::new((false, Some("not started".into())))))
+    }
+}
+
+impl RunnerStatus {
+    pub fn set_running(&self) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = (true, None);
+    }
+
+    pub fn set_stopped(&self, reason: impl Into<String>) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = (false, Some(reason.into()));
+    }
+
+    /// `(running, reason)`; the reason is set exactly when not running.
+    pub fn snapshot(&self) -> (bool, Option<String>) {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn default_is_off_with_reason_and_clones_share_state() {
+        let s = RunnerStatus::default();
+        assert_eq!(s.snapshot(), (false, Some("not started".into())));
+        let c = s.clone();
+        c.set_running();
+        assert_eq!(s.snapshot(), (true, None));
+        c.set_stopped("osh is down");
+        assert_eq!(s.snapshot(), (false, Some("osh is down".into())));
     }
 }

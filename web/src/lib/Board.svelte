@@ -1,21 +1,31 @@
 <script lang="ts">
   import Card from './Card.svelte'
-  import { brokenEntries, groupByStatus, STATUS_LABELS, STATUSES } from './board'
-  import type { TicketEntry } from './types'
+  import { brokenEntries, groupByStatus, runnerBanner, STATUS_LABELS, STATUSES } from './board'
+  import type { RunnerStatus, TicketEntry } from './types'
 
   let {
     entries,
+    runner = null,
     selectedId = null,
     onselect,
-  }: { entries: TicketEntry[]; selectedId?: string | null; onselect: (id: string) => void } =
-    $props()
+  }: {
+    entries: TicketEntry[]
+    runner?: RunnerStatus | null
+    selectedId?: string | null
+    onselect: (id: string) => void
+  } = $props()
 
   const groups = $derived(groupByStatus(entries))
   const broken = $derived(brokenEntries(entries))
+  const runnerText = $derived(runnerBanner(runner))
   const problemsById = $derived(
     new Map(entries.flatMap((e) => (e.kind === 'ok' ? [[e.ticket.id, e.problems] as const] : []))),
   )
 </script>
+
+{#if runnerText}
+  <div class="banner notice" role="status">{runnerText}</div>
+{/if}
 
 {#if broken.length > 0}
   <div class="banner" role="alert">
@@ -53,6 +63,10 @@
     border: 1px solid #d92d20;
     border-radius: 6px;
     background: rgba(217, 45, 32, 0.1);
+  }
+  .banner.notice {
+    border-color: #b54708;
+    background: rgba(181, 71, 8, 0.1);
   }
   .banner ul {
     margin: 0.3rem 0 0;
