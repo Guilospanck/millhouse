@@ -28,7 +28,8 @@ pub const NOTE_SKIPPED: &str = "Attachments exist for this ticket but were not p
 
 // Positional arguments: $1 project, $2 repository URL, $3 branch. Ticket-derived values
 // are never part of this text. A kept sandbox may hold an earlier run's result file; it is
-// removed first, so only this run's agent can write the one the runner reads.
+// removed first, so only this run's agent can write the one the runner reads. A fresh
+// sandbox has no git identity: one is set in the clone (never globally) unless any is set.
 const PREPARE_SCRIPT: &str = r#"set -eu
 rm -f -- /sandbox/result.json
 case "$1" in ""|.*|*/*) echo "bad project name" >&2; exit 2;; esac
@@ -39,6 +40,8 @@ else
   git clone -- "$2" "$dir"
 fi
 cd "$dir"
+git config user.name >/dev/null || git config --local user.name 'millhouse runner'
+git config user.email >/dev/null || git config --local user.email 'runner@millhouse.invalid'
 if git rev-parse --verify --quiet "refs/heads/$3" >/dev/null; then
   git checkout "$3"
 elif git rev-parse --verify --quiet "refs/remotes/origin/$3" >/dev/null; then
@@ -166,6 +169,39 @@ mod tests {
         // Before anything that can fail on the ticket's values.
         let clone = lines.iter().position(|l| l.contains("case \"$1\"")).unwrap();
         assert!(at < clone, "{script}");
+    }
+
+    #[test]
+    fn prepare_sets_a_local_git_identity_only_when_unset() {
+        let lines: Vec<&str> = PREPARE_SCRIPT.lines().collect();
+        let cd = lines.iter().position(|l| *l == "cd \"$dir\"").unwrap();
+        for (key, value) in [
+            ("user.name", "'millhouse runner'"),
+            ("user.email", "'runner@millhouse.invalid'"),
+        ] {
+            let want =
+                format!("git config {key} >/dev/null || git config --local {key} {value}");
+            let at = lines
+                .iter()
+                .position(|l| *l == want)
+                .unwrap_or_else(|| panic!("no line `{want}` in\n{PREPARE_SCRIPT}"));
+            // Inside the clone, so `--local` is the clone's own config.
+            assert!(at > cd, "{PREPARE_SCRIPT}");
+        }
+        assert!(!PREPARE_SCRIPT.contains("--global"));
+    }
+
+    #[test]
+    fn prepare_script_is_valid_sh() {
+        let out = std::process::Command::new("sh")
+            .args(["-n", "-c", PREPARE_SCRIPT])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     #[test]
