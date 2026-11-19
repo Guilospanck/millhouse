@@ -398,6 +398,13 @@
     </div>
   </section>
 
+  {#if current.pr_url}
+    <section>
+      <h3>Pull request</h3>
+      <a href={current.pr_url} target="_blank" rel="noopener noreferrer">{current.pr_url}</a>
+    </section>
+  {/if}
+
   <section>
     <h3>History</h3>
     <ol class="history">

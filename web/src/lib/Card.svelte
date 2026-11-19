@@ -19,6 +19,16 @@
     <span class="id">{ticket.id}</span>
     {#if ticket.project}<span>{ticket.project}</span>{/if}
     {#if ticket.context}<span class="badge {ticket.context}">{ticket.context}</span>{/if}
+    {#if ticket.pr_url}
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <a
+        class="badge pr"
+        href={ticket.pr_url}
+        target="_blank"
+        rel="noopener noreferrer"
+        onclick={(e) => e.stopPropagation()}>PR</a
+      >
+    {/if}
     {#if problems.length > 0}
       <span class="badge warn" title={problems.join(', ')}>needs fields</span>
     {/if}
@@ -105,6 +115,11 @@
   .badge.personal {
     color: #7a5af8;
     border-color: #7a5af8;
+  }
+  .badge.pr {
+    color: var(--accent);
+    border-color: var(--accent);
+    text-decoration: none;
   }
   .badge.warn {
     color: #b54708;

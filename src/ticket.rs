@@ -70,6 +70,9 @@ pub struct Ticket {
     pub history: Vec<HistoryEntry>,
     /// Markdown body; not part of the front matter (see `FrontMatter`).
     pub description: String,
+    /// Pull request opened for this ticket; omitted from the file and JSON when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
     /// Front matter keys this version does not know (an owner's own key, a typo). Kept
     /// so a store write never drops them; not part of the API JSON.
     #[serde(skip)]
@@ -97,6 +100,8 @@ struct FrontMatter {
     attachments: Vec<Attachment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     history: Vec<HistoryEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pr_url: Option<String>,
     /// Every other key, written back unchanged.
     #[serde(flatten)]
     extra: toml::Table,
@@ -163,6 +168,7 @@ impl Ticket {
             attachments: fm.attachments,
             history: fm.history,
             description: rest[body_start..].to_string(),
+            pr_url: fm.pr_url,
             extra: fm.extra,
         })
     }
@@ -187,6 +193,7 @@ impl Ticket {
             created_at: self.created_at,
             attachments: self.attachments.clone(),
             history: self.history.clone(),
+            pr_url: self.pr_url.clone(),
             extra: self.extra.clone(),
         };
         let toml = toml::to_string(&fm).map_err(|e| format!("front matter: {e}"))?;
@@ -243,8 +250,24 @@ mod tests {
                 text: "started".into(),
             }],
             description: "line one\n\nline three\n".into(),
+            pr_url: None,
             extra: toml::Table::new(),
         }
+    }
+
+    #[test]
+    fn pr_url_round_trips_and_is_omitted_when_none() {
+        let mut t = full();
+        let out = t.render().unwrap();
+        assert!(!out.contains("pr_url"), "{out}");
+        t.pr_url = Some("https://github.com/o/r/pull/1".into());
+        let out = t.render().unwrap();
+        assert!(
+            out.contains("pr_url = \"https://github.com/o/r/pull/1\""),
+            "{out}"
+        );
+        assert_eq!(Ticket::parse("abc", &out).unwrap(), t);
+        assert!(t.extra.is_empty());
     }
 
     #[test]

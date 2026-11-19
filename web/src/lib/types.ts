@@ -29,6 +29,7 @@ export interface Ticket {
   attachments: Attachment[]
   history: HistoryEntry[]
   description: string
+  pr_url?: string
 }
 
 export interface OkEntry {

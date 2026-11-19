@@ -351,6 +351,7 @@ fn empty_ticket(id: &str) -> Ticket {
         attachments: vec![],
         history: vec![],
         description: String::new(),
+        pr_url: None,
         extra: toml::Table::new(),
     }
 }
@@ -424,6 +425,7 @@ fn changed_fields(a: &Ticket, b: &Ticket) -> Vec<&'static str> {
         ("priority", a.priority != b.priority),
         ("status", a.status != b.status),
         ("description", a.description != b.description),
+        ("pr_url", a.pr_url != b.pr_url),
         ("attachments", names(a) != names(b)),
     ]
     .into_iter()
@@ -553,6 +555,7 @@ impl Store {
             attachments: vec![],
             history: vec![],
             description: n.description,
+            pr_url: None,
             extra: toml::Table::new(),
         };
         Self::note(&mut t, actor, "created".into());
@@ -734,6 +737,27 @@ impl Store {
             return Err(StoreError::Invalid(format!("{id} is not queued")));
         }
         self.set_status_locked(&mut g, id, Status::Backlog, None, actor)
+    }
+
+    /// Record the pull request opened for ticket `id`. Only `https://` urls on one line.
+    pub fn set_pr_url(&self, id: &str, url: &str, actor: &str) -> Result<Ticket> {
+        let url = url.trim();
+        if url.is_empty() {
+            return Err(StoreError::Invalid("pr_url must not be empty".into()));
+        }
+        if !url.starts_with("https://") {
+            return Err(StoreError::Invalid(
+                "pr_url must start with https://".into(),
+            ));
+        }
+        check_single_line("pr_url", url)?;
+        let mut g = self.lock();
+        self.sync_before_write(&mut g, id)?;
+        let mut t = self.read(id)?;
+        t.pr_url = Some(url.to_string());
+        Self::note(&mut t, actor, format!("set pr_url {url}"));
+        self.write(&mut g, &mut t)?;
+        Ok(t)
     }
 
     pub fn comment(&self, id: &str, text: &str, actor: &str) -> Result<Ticket> {
@@ -1072,6 +1096,51 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let s = Store::open(d.path().join("tickets"), 1000).unwrap();
         (d, s)
+    }
+
+    #[test]
+    fn set_pr_url_stores_and_logs() {
+        let (_d, s) = store();
+        let t = s.create(new("a"), "me").unwrap();
+        let u = "https://github.com/o/r/pull/7";
+        let t = s.set_pr_url(&t.id, u, "agent").unwrap();
+        assert_eq!(t.pr_url.as_deref(), Some(u));
+        let last = t.history.last().unwrap();
+        assert_eq!(last.actor, "agent");
+        assert_eq!(last.text, format!("set pr_url {u}"));
+        assert_eq!(s.get(&t.id).unwrap().pr_url.as_deref(), Some(u));
+    }
+
+    #[test]
+    fn set_pr_url_rejects_non_https_and_empty() {
+        let (_d, s) = store();
+        let t = s.create(new("a"), "me").unwrap();
+        for bad in [
+            "",
+            "  ",
+            "http://x/y",
+            "ftp://x",
+            "github.com/x",
+            "https://a\nb",
+        ] {
+            assert!(
+                matches!(
+                    s.set_pr_url(&t.id, bad, "agent"),
+                    Err(StoreError::Invalid(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(s.get(&t.id).unwrap().pr_url, None);
+    }
+
+    #[test]
+    fn own_pr_url_write_is_not_logged_as_hand_edit() {
+        let (_d, s) = store();
+        let t = s.create(new("a"), "me").unwrap();
+        s.set_pr_url(&t.id, "https://github.com/o/r/pull/7", "agent")
+            .unwrap();
+        assert!(s.sync_external().is_empty());
     }
 
     #[test]
