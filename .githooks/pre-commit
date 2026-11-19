@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Git runs this before every commit (once `just hooks-install` has pointed
+# core.hooksPath here). It scans what is staged for secrets with gitleaks and
+# refuses the commit on a finding.
+#
+# A finding is fixed by removing the secret from the change (and rotating it if
+# it was real), not by skipping the check. A false positive is allowlisted in
+# .gitleaksignore (its fingerprint) or .gitleaks.toml, with the reason, in a
+# reviewed change.
+set -euo pipefail
+
+command -v gitleaks >/dev/null || {
+    echo "pre-commit: gitleaks is not installed, so the commit is refused (brew install gitleaks)" >&2
+    exit 1
+}
+
+top="$(git rev-parse --show-toplevel)"
+# Git exports its own view of the repository to a hook (GIT_DIR and the like);
+# gitleaks runs git itself and must find the repository from the directory.
+# shellcheck disable=SC2046 # one word per variable name is the point
+unset $(git rev-parse --local-env-vars)
+cd "$top"
+exec gitleaks git --staged --redact --no-banner --verbose

@@ -6,6 +6,7 @@
 #   just check        fmt-check + lint + tests: the pre-merge gate
 #   just url          print the board URL (contains the token)
 #   just mcp-add      register the MCP server with Claude
+#   just hooks-install  scan every commit for secrets (gitleaks)
 #
 # Install just:  brew install just    (https://just.systems)
 
@@ -173,6 +174,25 @@ mcp-remove:
 [doc("Show Claude's MCP registration for millhouse")]
 mcp-status:
     claude mcp get millhouse
+
+# ---------------------------------------------------------------------------
+# Secrets (gitleaks)
+# ---------------------------------------------------------------------------
+
+[doc("One-time: point git at .githooks, so every commit's staged changes are scanned for secrets with gitleaks")]
+hooks-install:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    command -v gitleaks >/dev/null || { echo "hooks-install: gitleaks is not installed (brew install gitleaks)" >&2; exit 1; }
+    root="$(git rev-parse --show-toplevel)"
+    chmod +x "$root/.githooks/pre-commit"
+    git config core.hooksPath "$root/.githooks"
+    echo ">> git runs $root/.githooks/pre-commit before every commit (gitleaks, staged changes)"
+
+[doc("Scan the whole git history and the working tree for secrets (read-only)")]
+secrets-scan:
+    gitleaks git --redact --no-banner .
+    gitleaks dir --redact --no-banner .
 
 # ---------------------------------------------------------------------------
 # Clean
