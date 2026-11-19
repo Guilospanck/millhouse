@@ -615,6 +615,87 @@ async fn osh_unreachable_at_start_leaves_ticket_queued() {
     assert_eq!(calls_of(&env.fake, "sandbox_apply").len(), 2);
 }
 
+const CREATE_TIMED_OUT: &str =
+    "osh did not answer sandbox creation in time; check the sandbox and queue again";
+
+fn timed_out() -> Result<Value, OshError> {
+    Err(OshError::TimedOut("call timed out".into()))
+}
+
+/// A create that got no answer in time may still be running in osh: a second create
+/// would collide with it, so the ticket is blocked, not requeued.
+#[tokio::test(start_paused = true)]
+async fn create_timeout_blocks_and_never_creates_again() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_run(&env.fake, result_file(DONE));
+    env.fake
+        .script("sandbox_apply", vec![timed_out(), Ok(json!({}))]);
+    run_once(&env).await;
+    let t = ticket(&env, &id);
+    assert_eq!(blocked_reason(&t), CREATE_TIMED_OUT);
+    assert!(!t.history.iter().any(|h| h.text.contains("→ queued: osh")));
+    assert!(calls_of(&env.fake, "sandbox_exec").is_empty());
+    assert!(env.state.all().is_empty());
+    run_once(&env).await;
+    run_once(&env).await;
+    assert_eq!(ticket(&env, &id).status, Status::Blocked);
+    assert_eq!(calls_of(&env.fake, "sandbox_apply").len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeouts_while_polling_and_reading_the_result_are_retried() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_run(&env.fake, result_file(DONE));
+    env.fake.script(
+        "job_status",
+        vec![timed_out(), running(), timed_out(), exited(0)],
+    );
+    env.fake.script(
+        "sandbox_exec",
+        vec![
+            job("j-prepare"),
+            job("j-agent"),
+            timed_out(),
+            result_file(DONE),
+        ],
+    );
+    run_once(&env).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeout_at_exec_start_blocks_as_lost_contact() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    env.fake.script("sandbox_apply", vec![Ok(json!({}))]);
+    env.fake.script(
+        "sandbox_exec",
+        vec![job("j-prepare"), timed_out(), job("j-again")],
+    );
+    env.fake.script("job_status", vec![exited(0)]);
+    run_once(&env).await;
+    assert_eq!(blocked_reason(&ticket(&env, &id)), lost_contact("agent"));
+    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ping_timeout_leaves_tickets_queued() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    let n = ticket(&env, &id).history.len();
+    env.fake.script("sandbox_list", vec![timed_out()]);
+    run_once(&env).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::Queued);
+    assert_eq!(t.history.len(), n);
+    let tools: Vec<String> = env.fake.calls().into_iter().map(|(t, _)| t).collect();
+    assert_eq!(tools, ["sandbox_list"]);
+}
+
 #[tokio::test]
 async fn transient_poll_errors_do_not_block() {
     let env = setup(1);
@@ -1346,8 +1427,7 @@ async fn stale_result_file_in_a_reused_sandbox_never_counts() {
     );
 }
 
-const WORK: &str =
-    "[contexts.work]\nrepo_url_template = \"https://work.example.com/{project}.git\"\nproviders = [\"claude-work\"]\n";
+const WORK: &str = "[contexts.work]\nrepo_url_template = \"https://work.example.com/{project}.git\"\nproviders = [\"claude-work\"]\n";
 
 /// A ticket moved to another context gets another sandbox: osh leaves an existing one as
 /// it is, credentials included, so a reused name would carry the old context's grants.

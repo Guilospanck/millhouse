@@ -69,6 +69,11 @@ where
     }
 }
 
+/// Reason when a sandbox create got no answer in time: osh may still be creating it, and a
+/// second create would collide with it.
+pub const CREATE_TIMED_OUT: &str =
+    "osh did not answer sandbox creation in time; check the sandbox and queue again";
+
 /// Reason when a stage's start request got no reply: the stage may or may not be running.
 fn lost_contact(stage: &str) -> String {
     format!("lost contact with osh while starting {stage}; check the sandbox and queue again")
@@ -221,15 +226,15 @@ struct Retry {
 impl Retry {
     /// `Ok` to try again (after `wait`), `Err` to give up with this error.
     ///
-    /// The rule: `Unreachable` is transient (osh down or restarting) and is retried
-    /// without limit. `Bad` and `Refused` mean osh answered, so they are permanent faults:
+    /// The rule: `Unreachable` and `TimedOut` are transient (osh down, restarting or slow)
+    /// and are retried without limit. `Bad` and `Refused` mean osh answered, so they are permanent faults:
     /// `Refused` gives up at once, and `Bad` gives up at the `MAX_BAD_IN_A_ROW`-th (10th)
     /// `Bad` since the last good reply (`ok` resets the count; an `Unreachable` in between
     /// does not), so one garbled reply is tolerated but a broken osh does not hold a
     /// `max_concurrent` slot forever.
     fn on_error(&mut self, e: OshError) -> Result<(), OshError> {
         match e {
-            OshError::Unreachable(_) => {}
+            OshError::Unreachable(_) | OshError::TimedOut(_) => {}
             OshError::Bad(_) => {
                 self.bad += 1;
                 if self.bad >= MAX_BAD_IN_A_ROW {
@@ -650,8 +655,10 @@ impl<T: OshTransport> Runner<T> {
                     self.comment(&t.id, &note).await;
                 }
             }
-            // Nothing has started in the sandbox yet, so the next wake can safely retry.
+            // osh was not reached, so nothing has started: the next wake can safely retry.
             Err(OshError::Unreachable(_)) => return End::Requeue,
+            // The create was sent and may still be going on: never create a second time.
+            Err(OshError::TimedOut(_)) => return End::Blocked(CREATE_TIMED_OUT.into()),
             Err(OshError::Refused(m)) if plan.share.is_some() => {
                 return End::Blocked(reason(&format!("{SHARE_HINT}\n"), &m));
             }
@@ -706,7 +713,9 @@ impl<T: OshTransport> Runner<T> {
             Ok(j) => j,
             // The request may have reached osh and started the job; osh cannot list jobs
             // by stage, so starting it again could run a second copy. Leave it to the owner.
-            Err(OshError::Unreachable(_)) => return Err(End::Blocked(lost_contact(name))),
+            Err(OshError::Unreachable(_) | OshError::TimedOut(_)) => {
+                return Err(End::Blocked(lost_contact(name)));
+            }
             Err(e) => {
                 return Err(End::Blocked(reason(
                     &format!("stage {name} could not start: "),
@@ -1130,7 +1139,10 @@ mod tests {
             sandbox_name(Context::Personal, "T-0007"),
             "millhouse-personal-t-0007"
         );
-        assert_eq!(sandbox_name(Context::Work, "T-0007"), "millhouse-work-t-0007");
+        assert_eq!(
+            sandbox_name(Context::Work, "T-0007"),
+            "millhouse-work-t-0007"
+        );
     }
 
     #[test]
@@ -1146,6 +1158,10 @@ mod tests {
         let mut r = Retry::default();
         for _ in 0..1000 {
             assert!(r.on_error(OshError::Unreachable("x".into())).is_ok());
+        }
+        let mut r = Retry::default();
+        for _ in 0..1000 {
+            assert!(r.on_error(OshError::TimedOut("x".into())).is_ok());
         }
         let mut r = Retry::default();
         for _ in 0..MAX_BAD_IN_A_ROW - 1 {

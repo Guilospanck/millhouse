@@ -14,12 +14,17 @@ use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// `sandbox_apply` may build the image first (osh: "can take minutes"), then create the
+/// sandbox and set up git, so it gets far longer than other calls.
+const CREATE_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const EXEC_WAIT_SECS: u64 = 30;
 
 /// Errors never carry the bearer token.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OshError {
     Unreachable(String),
+    /// The request was sent but no answer came in time: osh may still be doing it.
+    TimedOut(String),
     Refused(String),
     Bad(String),
 }
@@ -28,6 +33,7 @@ impl fmt::Display for OshError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             OshError::Unreachable(m) => write!(f, "osh unreachable: {m}"),
+            OshError::TimedOut(m) => write!(f, "osh did not answer in time: {m}"),
             OshError::Refused(m) => write!(f, "osh refused: {m}"),
             OshError::Bad(m) => write!(f, "osh bad reply: {m}"),
         }
@@ -59,6 +65,8 @@ pub struct HttpTransport {
     token: String,
     client: tokio::sync::Mutex<Option<Arc<Client>>>,
     connects: std::sync::atomic::AtomicUsize,
+    call_timeout: Duration,
+    create_timeout: Duration,
 }
 
 impl HttpTransport {
@@ -74,7 +82,26 @@ impl HttpTransport {
             token: token.to_string(),
             client: tokio::sync::Mutex::new(None),
             connects: Default::default(),
+            call_timeout: CALL_TIMEOUT,
+            create_timeout: CREATE_TIMEOUT,
         })
+    }
+
+    /// Other call limits (test support).
+    #[doc(hidden)]
+    pub fn with_call_timeouts(mut self, call: Duration, create: Duration) -> Self {
+        self.call_timeout = call;
+        self.create_timeout = create;
+        self
+    }
+
+    /// How long a call of `tool` may wait for its answer.
+    fn call_timeout(&self, tool: &str) -> Duration {
+        if tool == "sandbox_apply" {
+            self.create_timeout
+        } else {
+            self.call_timeout
+        }
     }
 
     async fn open(&self) -> Result<Client, OshError> {
@@ -134,7 +161,8 @@ impl OshTransport for HttpTransport {
         let client = self.live().await?;
         let params = CallToolRequestParams::new(tool.to_string())
             .with_arguments(args.as_object().cloned().unwrap_or_default());
-        let result = match tokio::time::timeout(CALL_TIMEOUT, client.call_tool(params)).await {
+        let limit = self.call_timeout(tool);
+        let result = match tokio::time::timeout(limit, client.call_tool(params)).await {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
                 let (err, drop) = map_service_error(e);
@@ -145,7 +173,10 @@ impl OshTransport for HttpTransport {
             }
             Err(_) => {
                 self.drop_client(&client).await;
-                return Err(OshError::Unreachable("call timed out".into()));
+                return Err(OshError::TimedOut(format!(
+                    "no answer to {tool} in {} s",
+                    limit.as_secs()
+                )));
             }
         };
         let v = serde_json::to_value(&result).map_err(|e| OshError::Bad(e.to_string()))?;
@@ -210,10 +241,10 @@ impl<T: OshTransport> OshClient<T> {
     }
 
     /// Cheap read-only reachability check (`sandbox_list`). Any reply, a refusal or a bad
-    /// one included, means osh answered; only `Unreachable` is an error.
+    /// one included, means osh answered; only `Unreachable` and `TimedOut` are errors.
     pub async fn ping(&self) -> Result<(), OshError> {
         match self.transport.call("sandbox_list", json!({})).await {
-            Err(e @ OshError::Unreachable(_)) => Err(e),
+            Err(e @ (OshError::Unreachable(_) | OshError::TimedOut(_))) => Err(e),
             _ => Ok(()),
         }
     }
@@ -422,6 +453,41 @@ mod tests {
         assert!(c.ping().await.is_ok());
         assert!(matches!(c.ping().await, Err(OshError::Unreachable(_))));
         assert_eq!(c.transport.calls()[0], ("sandbox_list".into(), json!({})));
+    }
+
+    #[tokio::test]
+    async fn ping_fails_when_osh_does_not_answer_in_time() {
+        let t = FakeTransport::new();
+        t.script(
+            "sandbox_list",
+            vec![Err(OshError::TimedOut("call timed out".into()))],
+        );
+        assert!(matches!(client(t).ping().await, Err(OshError::TimedOut(_))));
+    }
+
+    #[test]
+    fn sandbox_creation_gets_twenty_minutes_other_calls_two() {
+        let t = HttpTransport::connect("http://127.0.0.1:1/mcp", "tok").unwrap();
+        assert_eq!(
+            t.call_timeout("sandbox_apply"),
+            Duration::from_secs(20 * 60)
+        );
+        for tool in [
+            "sandbox_exec",
+            "job_status",
+            "job_output",
+            "job_cancel",
+            "sandbox_list",
+        ] {
+            assert_eq!(t.call_timeout(tool), Duration::from_secs(120), "{tool}");
+        }
+    }
+
+    #[test]
+    fn timed_out_is_its_own_error_and_says_so() {
+        let e = OshError::TimedOut("call timed out".into());
+        assert_ne!(e, OshError::Unreachable("call timed out".into()));
+        assert!(e.to_string().contains("did not answer in time"), "{e}");
     }
 
     #[tokio::test]
