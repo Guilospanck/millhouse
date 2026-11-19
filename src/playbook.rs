@@ -183,7 +183,10 @@ mod tests {
             .position(|l| *l == "rm -f -- /sandbox/result.json")
             .expect("removal line");
         // Before anything that can fail on the ticket's values.
-        let clone = lines.iter().position(|l| l.contains("case \"$1\"")).unwrap();
+        let clone = lines
+            .iter()
+            .position(|l| l.contains("case \"$1\""))
+            .unwrap();
         assert!(at < clone, "{script}");
     }
 
@@ -195,8 +198,7 @@ mod tests {
             ("user.name", "'millhouse runner'"),
             ("user.email", "'runner@millhouse.invalid'"),
         ] {
-            let want =
-                format!("git config {key} >/dev/null || git config --local {key} {value}");
+            let want = format!("git config {key} >/dev/null || git config --local {key} {value}");
             let at = lines
                 .iter()
                 .position(|l| *l == want)
