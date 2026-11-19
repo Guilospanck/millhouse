@@ -235,6 +235,9 @@ pub struct SetupOpts {
     pub attachments: bool,
     /// Asks the owner y/N. Must answer `false` when there is nobody to ask.
     pub confirm: Box<dyn Fn(&str) -> bool>,
+    /// Whether stdin is a terminal. osh's hidden prompt would otherwise read the token
+    /// from piped input, so `osh mcp secret set` is only run when this is true.
+    pub interactive: bool,
 }
 
 impl SetupOpts {
@@ -270,7 +273,7 @@ fn check_server(cfg: &Config, shell: &dyn Shell, opts: &SetupOpts) -> Check {
     if !opts.allowed("osh's MCP server is off. Install and start it (`osh mcp start`)?") {
         return Check::needs_you(N, "run: osh mcp start");
     }
-    match shell.run(&cfg.osh.program, &["mcp", "start"], false) {
+    match shell.run(&cfg.osh.program, &["mcp", "start", "--yes"], false) {
         Err(e) => return Check::failed(N, format!("could not run osh: {e}")),
         Ok(o) if o.code != 0 => {
             return Check::failed(N, format!("`osh mcp start` exited with {}", o.code));
@@ -321,9 +324,7 @@ fn write_secret_file(path: &Path, text: &str) -> io::Result<()> {
 fn check_token(cfg: &Config, home: &Path, shell: &dyn Shell) -> Check {
     const N: &str = "osh_token";
     let path = home.join(&cfg.osh.token_file);
-    if token_file_good(&path) {
-        return Check::ok(N);
-    }
+    let good = token_file_good(&path);
     let o = match shell.run(&cfg.osh.program, &["mcp", "token"], false) {
         Ok(o) => o,
         Err(e) => return Check::failed(N, format!("could not run osh: {e}")),
@@ -335,31 +336,51 @@ fn check_token(cfg: &Config, home: &Path, shell: &dyn Shell) -> Check {
             format!("`osh mcp token` gave no token (exit {})", o.code),
         );
     }
+    // A rotated osh token must not leave a stale file behind.
+    if good && fs::read_to_string(&path).is_ok_and(|t| t.trim() == token) {
+        return Check::ok(N);
+    }
     match write_secret_file(&path, &format!("{token}\n")) {
         Ok(()) => Check::fixed(N),
         Err(e) => Check::failed(N, format!("could not write {}: {e}", path.display())),
     }
 }
 
-fn check_secrets(cfg: &Config, shell: &dyn Shell) -> Check {
+fn secret_names(cfg: &Config, shell: &dyn Shell) -> Result<BTreeSet<String>, String> {
+    match shell.run(&cfg.osh.program, &["mcp", "secret", "list"], false) {
+        Ok(o) if o.code == 0 => Ok(o.stdout.lines().map(|l| l.trim().to_string()).collect()),
+        Ok(o) => Err(format!("`osh mcp secret list` exited with {}", o.code)),
+        Err(e) => Err(format!("could not run osh: {e}")),
+    }
+}
+
+fn check_secrets(cfg: &Config, shell: &dyn Shell, opts: &SetupOpts) -> Check {
     const N: &str = "repo_secret";
     let needed: BTreeSet<&str> = cfg
         .contexts
         .values()
         .map(|c| c.token_env_var.as_str())
         .collect();
-    let listed = match shell.run(&cfg.osh.program, &["mcp", "secret", "list"], false) {
-        Ok(o) if o.code == 0 => o.stdout,
-        Ok(o) => return Check::failed(N, format!("`osh mcp secret list` exited with {}", o.code)),
-        Err(e) => return Check::failed(N, format!("could not run osh: {e}")),
+    let have = match secret_names(cfg, shell) {
+        Ok(h) => h,
+        Err(e) => return Check::failed(N, e),
     };
-    let have: BTreeSet<&str> = listed.lines().map(str::trim).collect();
     let mut set_any = false;
-    for name in needed.difference(&have) {
+    for name in needed.iter().filter(|n| !have.contains(**n)) {
+        let manual = format!("run: osh mcp secret set {name}");
+        if !opts.interactive {
+            return Check::needs_you(N, manual);
+        }
         match shell.run(&cfg.osh.program, &["mcp", "secret", "set", name], true) {
-            Ok(o) if o.code == 0 => set_any = true,
-            Ok(_) => return Check::needs_you(N, format!("run: osh mcp secret set {name}")),
+            Ok(o) if o.code == 0 => {}
+            Ok(_) => return Check::needs_you(N, manual),
             Err(e) => return Check::failed(N, format!("could not run osh: {e}")),
+        }
+        // An aborted prompt can still exit 0: trust the list, not the exit code.
+        match secret_names(cfg, shell) {
+            Ok(h) if h.contains(*name) => set_any = true,
+            Ok(_) => return Check::needs_you(N, manual),
+            Err(e) => return Check::failed(N, e),
         }
     }
     if set_any {
@@ -369,11 +390,11 @@ fn check_secrets(cfg: &Config, shell: &dyn Shell) -> Check {
     }
 }
 
-/// The provider names osh can use as they are: ones that exist, and profiles that need no
-/// credential (osh creates those itself). `sandbox_options` lists them as
-/// `providers_existing[].provider` and `providers_to_name[]{provider, needs_credential}`.
-fn check_providers(options: &Value, cfg: &Config) -> Check {
-    const N: &str = "provider";
+/// Wanted providers that osh cannot use yet: `(needs a credential, unknown to osh)`.
+/// `sandbox_options` lists them as `providers_existing[].provider` and
+/// `providers_to_name[]{provider, needs_credential}`; a provider is usable if it exists or
+/// is a profile that needs no credential (osh creates those itself).
+fn missing_providers(options: &Value, cfg: &Config) -> (Vec<String>, Vec<String>) {
     let names = |key: &str, only_free: bool| -> BTreeSet<String> {
         options[key]
             .as_array()
@@ -391,38 +412,136 @@ fn check_providers(options: &Value, cfg: &Config) -> Check {
         .values()
         .flat_map(|c| c.providers.iter().map(String::as_str))
         .collect();
-    let mut steps = Vec::new();
+    let (mut need, mut unknown) = (Vec::new(), Vec::new());
     for p in wanted {
         if existing.contains(p) || free.contains(p) {
             continue;
         }
-        steps.push(if known.contains(p) {
-            format!(
-                "provider {p} needs a credential: run `osh`, open the dashboard, add provider {p} (osh runs `claude setup-token` there)"
-            )
+        if known.contains(p) {
+            need.push(p.to_string());
         } else {
-            format!("osh has no provider or profile named {p}: fix `providers` in the millhouse config or add it in the osh dashboard")
-        });
+            unknown.push(p.to_string());
+        }
     }
-    if steps.is_empty() {
-        Check::ok(N)
-    } else {
-        Check::needs_you(N, steps.join("; "))
+    (need, unknown)
+}
+
+fn provider_fix(need: &[String], unknown: &[String]) -> String {
+    let mut steps = Vec::new();
+    for p in need {
+        let get = if p == "claude-code" {
+            "run `claude setup-token` in a terminal, then "
+        } else {
+            ""
+        };
+        steps.push(format!("{get}run: osh mcp provider add {p}"));
+    }
+    for p in unknown {
+        steps.push(format!(
+            "osh has no provider or profile named {p}: fix `providers` in the millhouse config"
+        ));
+    }
+    steps.join("; ")
+}
+
+async fn check_providers<O: OptionsSource>(
+    cfg: &Config,
+    shell: &dyn Shell,
+    opts: &SetupOpts,
+    options: &O,
+) -> Check {
+    const N: &str = "provider";
+    let v = match options.sandbox_options().await {
+        Ok(v) => v,
+        Err(e) => return Check::failed(N, e.to_string()),
+    };
+    let (need, unknown) = missing_providers(&v, cfg);
+    if need.is_empty() && unknown.is_empty() {
+        return Check::ok(N);
+    }
+    if need.is_empty()
+        || !opts.interactive
+        || !opts.allowed(&format!(
+            "Provider(s) {} need a credential. Add them now (osh asks for it, hidden)?",
+            need.join(", ")
+        ))
+    {
+        return Check::needs_you(N, provider_fix(&need, &unknown));
+    }
+    for p in &need {
+        if p == "claude-code" {
+            eprintln!(
+                "osh will ask for the claude-code credential: run `claude setup-token` in another terminal and paste the token it prints."
+            );
+        }
+        match shell.run(&cfg.osh.program, &["mcp", "provider", "add", p], true) {
+            Ok(o) if o.code == 0 => {}
+            Ok(_) => return Check::needs_you(N, provider_fix(&need, &unknown)),
+            Err(e) => return Check::failed(N, format!("could not run osh: {e}")),
+        }
+    }
+    // An aborted prompt can still exit 0: trust osh's own list, not the exit code.
+    match options.sandbox_options().await {
+        Ok(v) => {
+            let (need, unknown) = missing_providers(&v, cfg);
+            if need.is_empty() && unknown.is_empty() {
+                Check::fixed(N)
+            } else {
+                Check::needs_you(N, provider_fix(&need, &unknown))
+            }
+        }
+        Err(e) => Check::failed(N, e.to_string()),
     }
 }
 
 fn check_shares(cfg: &Config, shell: &dyn Shell, opts: &SetupOpts) -> Check {
     const N: &str = "shares";
     let dir = cfg.tickets_dir.display().to_string();
-    let manual =
-        format!("run: osh config set mcp.allow_share true && osh config set mcp.share_roots {dir}");
+    if dir.contains(':') {
+        // osh reads mcp.share_roots as a PATH-style list, so ':' would split the folder.
+        return Check::needs_you(
+            N,
+            format!(
+                "the tickets folder {dir} has a ':' in its path, which osh cannot hold in mcp.share_roots; move it"
+            ),
+        );
+    }
+    let manual = format!(
+        "run: osh config set mcp.allow_share true && osh config set mcp.share_roots <your current roots>:{dir}"
+    );
     if !opts.allowed("Let osh share the tickets folder with sandboxes (osh config set mcp.allow_share, mcp.share_roots)?") {
         return Check::needs_you(N, manual);
     }
-    for args in [
-        ["config", "set", "mcp.allow_share", "true"],
-        ["config", "set", "mcp.share_roots", dir.as_str()],
-    ] {
+    let current = match shell.run(
+        &cfg.osh.program,
+        &["config", "get", "mcp.share_roots"],
+        false,
+    ) {
+        Ok(o) if o.code == 0 => o.stdout,
+        Ok(_) => return Check::needs_you(N, manual),
+        Err(e) => return Check::failed(N, format!("could not run osh: {e}")),
+    };
+    let mut roots: Vec<&str> = current
+        .trim()
+        .split(':')
+        .filter(|r| !r.is_empty())
+        .collect();
+    let mut steps: Vec<Vec<String>> = vec![
+        ["config", "set", "mcp.allow_share", "true"]
+            .map(String::from)
+            .to_vec(),
+    ];
+    if !roots.contains(&dir.as_str()) {
+        roots.push(&dir);
+        steps.push(vec![
+            "config".into(),
+            "set".into(),
+            "mcp.share_roots".into(),
+            roots.join(":"),
+        ]);
+    }
+    for step in &steps {
+        let args: Vec<&str> = step.iter().map(String::as_str).collect();
         match shell.run(&cfg.osh.program, &args, false) {
             Ok(o) if o.code == 0 => {}
             Ok(_) => return Check::needs_you(N, manual),
@@ -432,8 +551,9 @@ fn check_shares(cfg: &Config, shell: &dyn Shell, opts: &SetupOpts) -> Check {
     Check::fixed(N)
 }
 
-/// Run every check in order; stop at the first `Failed`, or at a server that is off and
-/// not allowed to start (everything after it needs the server).
+/// Run every check in order and stop at the first `Failed`. A server that is off and not
+/// allowed to start does not stop the checks that work without it (token, secrets), so the
+/// owner sees everything to fix in one run; only `provider` (needs MCP) is skipped.
 pub async fn run_setup<O: OptionsSource>(
     cfg: &Config,
     home: &Path,
@@ -441,32 +561,35 @@ pub async fn run_setup<O: OptionsSource>(
     opts: &SetupOpts,
     options: &O,
 ) -> Vec<Check> {
+    let failed = |c: &Check| matches!(c.state, CheckState::Failed(_));
     let mut out = Vec::new();
-    let stop = |c: &Check| matches!(c.state, CheckState::Failed(_));
-    let c = check_server(cfg, shell, opts);
-    let halt = stop(&c) || c.state == CheckState::NeedsYou;
-    out.push(c);
-    if halt {
+    let server = check_server(cfg, shell, opts);
+    let server_up = server.state != CheckState::NeedsYou;
+    let stop = failed(&server);
+    out.push(server);
+    if stop {
         return out;
     }
-    let steps: [&dyn Fn() -> Check; 2] = [&|| check_token(cfg, home, shell), &|| {
-        check_secrets(cfg, shell)
-    }];
-    for step in steps {
-        let c = step();
-        let failed = stop(&c);
-        out.push(c);
-        if failed {
-            return out;
-        }
-    }
-    let c = match options.sandbox_options().await {
-        Ok(v) => check_providers(&v, cfg),
-        Err(e) => Check::failed("provider", e.to_string()),
-    };
-    let failed = stop(&c);
+    let c = check_token(cfg, home, shell);
+    let stop = failed(&c);
     out.push(c);
-    if failed {
+    if stop {
+        return out;
+    }
+    let c = check_secrets(cfg, shell, opts);
+    let stop = failed(&c);
+    out.push(c);
+    if stop {
+        return out;
+    }
+    let c = if server_up {
+        check_providers(cfg, shell, opts, options).await
+    } else {
+        Check::needs_you("provider", "start the server first")
+    };
+    let stop = failed(&c);
+    out.push(c);
+    if stop {
         return out;
     }
     if opts.attachments {
@@ -518,6 +641,7 @@ mod tests {
             yes,
             attachments,
             confirm: Box::new(move |_| answer),
+            interactive: true,
         }
     }
     /// A shell where everything is already fine.
@@ -529,7 +653,7 @@ mod tests {
         s
     }
     fn write_token(c: &Config, mode: u32) {
-        std::fs::write(&c.osh.token_file, "existing\n").unwrap();
+        std::fs::write(&c.osh.token_file, format!("{TOKEN}\n")).unwrap();
         std::fs::set_permissions(&c.osh.token_file, std::fs::Permissions::from_mode(mode)).unwrap();
     }
     fn state<'a>(cs: &'a [Check], name: &str) -> &'a CheckState {
@@ -545,7 +669,7 @@ mod tests {
         let c = cfg(d.path());
         let sh = healthy();
         sh.script("mcp status", vec![off(), on()]);
-        sh.script("mcp start", vec![out("")]);
+        sh.script("mcp start --yes", vec![out("")]);
         let cs = run_setup(
             &c,
             d.path(),
@@ -555,7 +679,26 @@ mod tests {
         )
         .await;
         assert_eq!(state(&cs, "osh_server"), &CheckState::Fixed);
-        assert!(sh.calls().iter().any(|(a, _)| a == "mcp start"));
+        assert!(sh.calls().iter().any(|(a, _)| a == "mcp start --yes"));
+    }
+
+    #[tokio::test]
+    async fn starts_osh_with_yes_flag_after_consent() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let sh = healthy();
+        sh.script("mcp status", vec![off(), on()]);
+        sh.script("mcp start --yes", vec![out("")]);
+        run_setup(
+            &c,
+            d.path(),
+            &sh,
+            &opts(false, false, true),
+            &good_options(),
+        )
+        .await;
+        assert!(sh.calls().contains(&("mcp start --yes".to_string(), false)));
+        assert!(!sh.calls().iter().any(|(a, _)| a == "mcp start"));
     }
 
     #[tokio::test]
@@ -564,7 +707,7 @@ mod tests {
         let c = cfg(d.path());
         let sh = healthy();
         sh.script("mcp status", vec![off(), on()]);
-        sh.script("mcp start", vec![out("")]);
+        sh.script("mcp start --yes", vec![out("")]);
         let cs = run_setup(
             &c,
             d.path(),
@@ -592,7 +735,7 @@ mod tests {
         .await;
         assert_eq!(state(&cs, "osh_server"), &CheckState::NeedsYou);
         assert!(cs[0].fix.contains("osh mcp start"), "{}", cs[0].fix);
-        assert!(!sh.calls().iter().any(|(a, _)| a == "mcp start"));
+        assert!(!sh.calls().iter().any(|(a, _)| a == "mcp start --yes"));
         assert!(!all_clear(&cs));
     }
 
@@ -645,6 +788,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let c = cfg(d.path());
         write_token(&c, 0o600);
+        let before = std::fs::metadata(&c.osh.token_file)
+            .unwrap()
+            .modified()
+            .unwrap();
         let sh = healthy();
         let cs = run_setup(
             &c,
@@ -657,9 +804,76 @@ mod tests {
         assert_eq!(state(&cs, "osh_token"), &CheckState::Ok);
         assert_eq!(
             std::fs::read_to_string(&c.osh.token_file).unwrap(),
-            "existing\n"
+            format!("{TOKEN}\n")
         );
-        assert!(!sh.calls().iter().any(|(a, _)| a == "mcp token"));
+        assert_eq!(
+            std::fs::metadata(&c.osh.token_file)
+                .unwrap()
+                .modified()
+                .unwrap(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn rotated_token_rewrites_file_and_never_prints_either_token() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        write_token(&c, 0o600);
+        let sh = healthy();
+        let new = "rotated-token-value-xyz";
+        sh.script("mcp token", vec![out(&format!("{new}\n"))]);
+        let cs = run_setup(
+            &c,
+            d.path(),
+            &sh,
+            &opts(false, false, true),
+            &good_options(),
+        )
+        .await;
+        assert_eq!(state(&cs, "osh_token"), &CheckState::Fixed);
+        assert_eq!(
+            std::fs::read_to_string(&c.osh.token_file).unwrap().trim(),
+            new
+        );
+        let m = std::fs::metadata(&c.osh.token_file).unwrap();
+        assert_eq!(m.permissions().mode() & 0o777, 0o600);
+        for text in [render(&cs), format!("{cs:?}")] {
+            assert!(!text.contains(new) && !text.contains(TOKEN), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn server_off_still_reports_token_and_secrets_and_skips_provider() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let sh = healthy();
+        sh.script("mcp status", vec![off()]);
+        sh.script(
+            "mcp secret list",
+            vec![out(""), out("MILLHOUSE_GITHUB_TOKEN\n")],
+        );
+        sh.script("mcp secret set MILLHOUSE_GITHUB_TOKEN", vec![out("")]);
+        let cs = run_setup(
+            &c,
+            d.path(),
+            &sh,
+            &opts(false, false, false),
+            &good_options(),
+        )
+        .await;
+        let names: Vec<_> = cs.iter().map(|x| x.name).collect();
+        assert_eq!(
+            names,
+            ["osh_server", "osh_token", "repo_secret", "provider"]
+        );
+        assert_eq!(state(&cs, "osh_server"), &CheckState::NeedsYou);
+        assert_eq!(state(&cs, "osh_token"), &CheckState::Fixed);
+        let p = cs.iter().find(|x| x.name == "provider").unwrap();
+        assert_eq!(
+            (&p.state, p.fix.as_str()),
+            (&CheckState::NeedsYou, "start the server first")
+        );
     }
 
     #[tokio::test]
@@ -668,7 +882,10 @@ mod tests {
         let c = cfg(d.path());
         write_token(&c, 0o600);
         let sh = healthy();
-        sh.script("mcp secret list", vec![out("")]);
+        sh.script(
+            "mcp secret list",
+            vec![out(""), out("MILLHOUSE_GITHUB_TOKEN\n")],
+        );
         sh.script("mcp secret set MILLHOUSE_GITHUB_TOKEN", vec![out("")]);
         let cs = run_setup(
             &c,
@@ -686,19 +903,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn secret_set_aborted_needs_you() {
+    async fn secret_set_aborted_reports_needs_you() {
         let d = tempfile::tempdir().unwrap();
         let c = cfg(d.path());
         write_token(&c, 0o600);
         let sh = healthy();
+        // The prompt exits 0 but the list still lacks the name.
         sh.script("mcp secret list", vec![out("")]);
-        sh.script(
-            "mcp secret set MILLHOUSE_GITHUB_TOKEN",
-            vec![Output {
-                code: 1,
-                stdout: String::new(),
-            }],
-        );
+        sh.script("mcp secret set MILLHOUSE_GITHUB_TOKEN", vec![out("")]);
         let cs = run_setup(
             &c,
             d.path(),
@@ -712,6 +924,24 @@ mod tests {
         assert!(
             fix.contains("osh mcp secret set MILLHOUSE_GITHUB_TOKEN"),
             "{fix}"
+        );
+    }
+
+    #[tokio::test]
+    async fn secret_set_not_run_without_a_terminal() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        write_token(&c, 0o600);
+        let sh = healthy();
+        sh.script("mcp secret list", vec![out("")]);
+        let mut o = opts(true, false, true);
+        o.interactive = false;
+        let cs = run_setup(&c, d.path(), &sh, &o, &good_options()).await;
+        assert_eq!(state(&cs, "repo_secret"), &CheckState::NeedsYou);
+        assert!(
+            !sh.calls()
+                .iter()
+                .any(|(a, _)| a.starts_with("mcp secret set"))
         );
     }
 
@@ -743,18 +973,64 @@ mod tests {
         let c = cfg(d.path());
         write_token(&c, 0o600);
         let sh = healthy();
-        let opt = FakeOptions(Ok(json!({
-            "providers_to_name": [{"provider": "claude-code", "needs_credential": true}],
-            "providers_existing": [],
-        })));
-        let cs = run_setup(&c, d.path(), &sh, &opts(false, false, true), &opt).await;
+        let mut o = opts(true, false, true);
+        o.interactive = false;
+        let cs = run_setup(&c, d.path(), &sh, &o, &missing_options()).await;
         assert_eq!(state(&cs, "provider"), &CheckState::NeedsYou);
         let fix = &cs.iter().find(|x| x.name == "provider").unwrap().fix;
         assert!(
-            fix.contains("claude-code") && fix.contains("dashboard"),
+            fix.contains("osh mcp provider add claude-code") && fix.contains("claude setup-token"),
             "{fix}"
         );
+        assert!(
+            !sh.calls()
+                .iter()
+                .any(|(a, _)| a.starts_with("mcp provider"))
+        );
         assert!(!all_clear(&cs));
+    }
+
+    fn missing_options() -> FakeOptions {
+        FakeOptions(Ok(json!({
+            "providers_to_name": [{"provider": "claude-code", "needs_credential": true}],
+            "providers_existing": [],
+        })))
+    }
+
+    struct SeqOptions(Mutex<Vec<Value>>);
+    impl OptionsSource for SeqOptions {
+        async fn sandbox_options(&self) -> Result<Value, OshError> {
+            let mut q = self.0.lock().unwrap();
+            Ok(if q.len() > 1 {
+                q.remove(0)
+            } else {
+                q[0].clone()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_added_interactively_then_rechecked() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        write_token(&c, 0o600);
+        let sh = healthy();
+        sh.script("mcp provider add claude-code", vec![out("")]);
+        let before = missing_options().0.unwrap();
+        let after = good_options().0.unwrap();
+        let src = SeqOptions(Mutex::new(vec![before.clone(), after]));
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, false, true), &src).await;
+        assert_eq!(state(&cs, "provider"), &CheckState::Fixed);
+        assert!(
+            sh.calls()
+                .contains(&("mcp provider add claude-code".to_string(), true))
+        );
+        // An aborted prompt (exit 0, still missing) is NeedsYou.
+        let sh = healthy();
+        sh.script("mcp provider add claude-code", vec![out("")]);
+        let src = SeqOptions(Mutex::new(vec![before]));
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, false, true), &src).await;
+        assert_eq!(state(&cs, "provider"), &CheckState::NeedsYou);
     }
 
     #[tokio::test]
@@ -789,15 +1065,70 @@ mod tests {
         )
         .await;
         assert!(cs.iter().all(|x| x.name != "shares"));
-        assert!(!sh.calls().iter().any(|(a, _)| a.starts_with("config set")));
+        assert!(!sh.calls().iter().any(|(a, _)| a.starts_with("config ")));
+    }
 
+    #[tokio::test]
+    async fn share_roots_sets_list_when_empty() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        write_token(&c, 0o600);
+        let dir = c.tickets_dir.display().to_string();
         let sh = healthy();
+        sh.script("config get mcp.share_roots", vec![out("\n")]);
         sh.script("config set mcp.allow_share true", vec![out("")]);
-        let roots = format!("config set mcp.share_roots {}", c.tickets_dir.display());
-        sh.script(&roots, vec![out("")]);
+        sh.script(&format!("config set mcp.share_roots {dir}"), vec![out("")]);
         let cs = run_setup(&c, d.path(), &sh, &opts(false, true, true), &good_options()).await;
         assert_eq!(state(&cs, "shares"), &CheckState::Fixed);
-        assert!(sh.calls().iter().any(|(a, _)| a == &roots));
+    }
+
+    #[tokio::test]
+    async fn share_roots_appends_to_existing_list_and_keeps_others() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        write_token(&c, 0o600);
+        let dir = c.tickets_dir.display().to_string();
+        let sh = healthy();
+        sh.script("config get mcp.share_roots", vec![out("/a:/b\n")]);
+        sh.script("config set mcp.allow_share true", vec![out("")]);
+        let want = format!("config set mcp.share_roots /a:/b:{dir}");
+        sh.script(&want, vec![out("")]);
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, true, true), &good_options()).await;
+        assert_eq!(state(&cs, "shares"), &CheckState::Fixed);
+        assert!(sh.calls().iter().any(|(a, _)| a == &want));
+    }
+
+    #[tokio::test]
+    async fn share_roots_skipped_when_already_listed() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        write_token(&c, 0o600);
+        let dir = c.tickets_dir.display().to_string();
+        let sh = healthy();
+        sh.script(
+            "config get mcp.share_roots",
+            vec![out(&format!("/a:{dir}\n"))],
+        );
+        sh.script("config set mcp.allow_share true", vec![out("")]);
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, true, true), &good_options()).await;
+        assert_eq!(state(&cs, "shares"), &CheckState::Fixed);
+        assert!(
+            !sh.calls()
+                .iter()
+                .any(|(a, _)| a.starts_with("config set mcp.share_roots"))
+        );
+    }
+
+    #[tokio::test]
+    async fn share_roots_refuses_path_with_colon() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = cfg(d.path());
+        write_token(&c, 0o600);
+        c.tickets_dir = "/x/a:b".into();
+        let sh = healthy();
+        let cs = run_setup(&c, d.path(), &sh, &opts(true, true, true), &good_options()).await;
+        assert_eq!(state(&cs, "shares"), &CheckState::NeedsYou);
+        assert!(!sh.calls().iter().any(|(a, _)| a.starts_with("config ")));
     }
 
     #[tokio::test]

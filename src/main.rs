@@ -66,6 +66,7 @@ async fn setup(
         yes,
         attachments,
         confirm: Box::new(ask),
+        interactive: std::io::stdin().is_terminal(),
     };
     let options = RealOptions {
         url: cfg.osh.url.clone(),

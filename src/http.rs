@@ -535,13 +535,13 @@ async fn remove_attachment(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// Server-sent events: one `changed` event per message on the change channel (a
-/// lagging client gets one event for everything it missed).
 async fn runner_status(State(s): State<AppState>) -> Json<serde_json::Value> {
     let (running, reason) = s.runner.snapshot();
     Json(serde_json::json!({ "running": running, "reason": reason }))
 }
 
+/// Server-sent events: one `changed` event per message on the change channel (a
+/// lagging client gets one event for everything it missed).
 async fn events(State(s): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let stream = BroadcastStream::new(s.changes.subscribe())
         .map(|_| Ok(Event::default().event("changed").data("changed")));
