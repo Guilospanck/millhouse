@@ -32,13 +32,27 @@ pub fn say(tx: &Tx, line: impl Into<String>) {
     let _ = tx.send(Msg::Line(redact(&line.into())));
 }
 
-/// Replace what follows `marker` (case-insensitive) up to the next whitespace.
-fn hide_after(s: &str, marker: &str) -> String {
+/// Replace what follows `marker` (ASCII case-insensitive, lowercase `marker`) up
+/// to the next whitespace. With `gap`, the marker must be followed by at least
+/// one whitespace character, and the whole run of them is skipped first.
+fn hide_after(s: &str, marker: &str, gap: bool) -> String {
     let lower = s.to_ascii_lowercase();
     let mut out = String::new();
     let mut pos = 0;
     while let Some(i) = lower[pos..].find(marker) {
-        let start = pos + i + marker.len();
+        let mut start = pos + i + marker.len();
+        if gap {
+            let ws = s[start..]
+                .find(|c: char| !c.is_whitespace())
+                .unwrap_or(s.len() - start);
+            if ws == 0 {
+                // `bearerish`: not the scheme.
+                out.push_str(&s[pos..start]);
+                pos = start;
+                continue;
+            }
+            start += ws;
+        }
         out.push_str(&s[pos..start]);
         let end = s[start..]
             .find(char::is_whitespace)
@@ -53,9 +67,11 @@ fn hide_after(s: &str, marker: &str) -> String {
 }
 
 /// No line the menu shows may carry the access token: the server prints it in
-/// the board URL, and `claude mcp add` takes it as a Bearer header.
+/// the board URL, and a Bearer header carries it. The scheme is matched in any
+/// case (as the server reads it) and with any run of whitespace after it: the
+/// server sends one space, but a line written by anything else may differ.
 pub fn redact(line: &str) -> String {
-    hide_after(&hide_after(line, "#token="), "bearer ")
+    hide_after(&hide_after(line, "#token=", false), "bearer", true)
 }
 
 /// Text without terminal colors, and only what a `\r` left on the line.
@@ -451,6 +467,24 @@ mod tests {
             "a #token=<hidden> b #token=<hidden>"
         );
         assert_eq!(clean("nothing here"), "nothing here");
+    }
+
+    #[test]
+    fn bearer_is_redacted_after_any_run_of_whitespace() {
+        assert_eq!(
+            redact("Authorization: Bearer  two.spaces"),
+            "Authorization: Bearer  <hidden>"
+        );
+        assert_eq!(redact("BEARER \t mixed rest"), "BEARER \t <hidden> rest");
+        assert_eq!(redact("x bearer\tTAB"), "x bearer\t<hidden>");
+        assert_eq!(
+            redact("a Bearer s1 b Bearer   s2"),
+            "a Bearer <hidden> b Bearer   <hidden>"
+        );
+        // Not the scheme, and nothing to hide at the end of a line.
+        assert_eq!(redact("bearerish word"), "bearerish word");
+        assert_eq!(redact("ends with Bearer   "), "ends with Bearer   ");
+        assert_eq!(redact("Bearer"), "Bearer");
     }
 
     #[test]
