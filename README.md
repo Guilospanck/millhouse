@@ -48,7 +48,7 @@ cargo run -- setup --yes --tickets-dir <folder>   # add --attachments to share t
 cargo run -- serve
 ```
 
-`setup` checks the prerequisites and fixes what it can: it starts osh's MCP server, writes the osh token file (`osh-token` in the config folder, mode 600), saves osh settings, and prints what remains. Without `--yes` it asks before each change. What stays with you:
+`setup` checks the prerequisites and fixes what it can: it starts osh's MCP server, writes the osh token file (`osh-token` in the config folder, mode 600), saves osh settings, checks that each context's image is one osh has (an image not built yet is built by osh on the first run, which then takes several minutes), and prints what remains. Without `--yes` it asks before each change. What stays with you:
 
 1. Paste the GitHub fine-grained token for `MILLHOUSE_GITHUB_TOKEN` at osh's hidden `secret set` prompt (setup prints the command).
 2. Run `claude setup-token`, then `osh mcp provider add claude-code`.

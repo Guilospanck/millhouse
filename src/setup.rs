@@ -7,7 +7,7 @@
 use crate::config::{self, Config};
 use crate::osh::{HttpTransport, OshClient, OshError};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::future::Future;
 use std::io::{self, Read, Write};
@@ -141,7 +141,7 @@ pub enum CheckState {
 pub struct Check {
     pub name: &'static str,
     pub state: CheckState,
-    /// What the owner must do, when `state` is `NeedsYou`.
+    /// What the owner must do, when `state` is `NeedsYou`; a note, when `Ok`.
     pub fix: String,
 }
 
@@ -158,6 +158,14 @@ impl Check {
             name,
             state: CheckState::Fixed,
             fix: String::new(),
+        }
+    }
+    /// Nothing to do, but worth knowing: rendered as `ok (<note>)`.
+    fn ok_note(name: &'static str, note: impl Into<String>) -> Self {
+        Check {
+            name,
+            state: CheckState::Ok,
+            fix: note.into(),
         }
     }
     fn needs_you(name: &'static str, fix: impl Into<String>) -> Self {
@@ -188,7 +196,8 @@ pub fn render(checks: &[Check]) -> String {
     let mut out = String::new();
     for c in checks {
         let what = match &c.state {
-            CheckState::Ok => "ok".to_string(),
+            CheckState::Ok if c.fix.is_empty() => "ok".to_string(),
+            CheckState::Ok => format!("ok ({})", c.fix),
             CheckState::Fixed => "fixed".to_string(),
             CheckState::NeedsYou => format!("you: {}", c.fix),
             CheckState::Failed(why) => format!("failed: {why}"),
@@ -494,6 +503,72 @@ async fn check_providers<O: OptionsSource>(
     }
 }
 
+/// `image` as osh tags it: a name without a tag means `:latest`.
+fn image_tag(image: &str) -> String {
+    let name_part = image.rsplit('/').next().unwrap_or(image);
+    if name_part.contains(':') {
+        image.to_string()
+    } else {
+        format!("{image}:latest")
+    }
+}
+
+/// The contexts' images osh does not list, and the listed ones not built yet, from
+/// `sandbox_options`' `images[]{image, built}`: `(context, image)` pairs, then tags.
+fn image_problems(options: &Value, cfg: &Config) -> (Vec<(String, String)>, Vec<String>) {
+    let listed: BTreeMap<&str, bool> = options["images"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| Some((i["image"].as_str()?, i["built"] == true)))
+        .collect();
+    let (mut unknown, mut unbuilt) = (Vec::new(), BTreeSet::new());
+    for (name, ctx) in &cfg.contexts {
+        let tag = image_tag(&ctx.image);
+        match listed.get(tag.as_str()) {
+            None => unknown.push((name.clone(), ctx.image.clone())),
+            Some(false) => {
+                unbuilt.insert(tag);
+            }
+            Some(true) => {}
+        }
+    }
+    (unknown, unbuilt.into_iter().collect())
+}
+
+/// Each context's image must be one of osh's images. One that is listed but not built is
+/// fine: osh builds it when the first sandbox is made from it, which the runner waits for.
+async fn check_images<O: OptionsSource>(cfg: &Config, options: &O) -> Check {
+    const N: &str = "image";
+    let v = match options.sandbox_options().await {
+        Ok(v) => v,
+        Err(e) => return Check::failed(N, e.to_string()),
+    };
+    let (unknown, unbuilt) = image_problems(&v, cfg);
+    if !unknown.is_empty() {
+        let steps: Vec<String> = unknown
+            .iter()
+            .map(|(ctx, image)| {
+                format!(
+                    "osh has no image {image}: set `image` in [contexts.{ctx}] to one that `osh` lists (the dashboard's Images tab), or have an agent build it with osh's image_build"
+                )
+            })
+            .collect();
+        return Check::needs_you(N, steps.join("; "));
+    }
+    if unbuilt.is_empty() {
+        Check::ok(N)
+    } else {
+        Check::ok_note(
+            N,
+            format!(
+                "{} not built yet; osh builds it on the first run, which then takes several minutes",
+                unbuilt.join(", ")
+            ),
+        )
+    }
+}
+
 fn check_shares(cfg: &Config, shell: &dyn Shell, opts: &SetupOpts) -> Check {
     const N: &str = "shares";
     let dir = cfg.tickets_dir.display().to_string();
@@ -592,6 +667,16 @@ pub async fn run_setup<O: OptionsSource>(
     if stop {
         return out;
     }
+    let c = if server_up {
+        check_images(cfg, options).await
+    } else {
+        Check::needs_you("image", "start the server first")
+    };
+    let stop = failed(&c);
+    out.push(c);
+    if stop {
+        return out;
+    }
     if opts.attachments {
         out.push(check_shares(cfg, shell, opts));
     }
@@ -634,7 +719,80 @@ mod tests {
         FakeOptions(Ok(json!({
             "providers_to_name": [{"provider": "claude-code", "needs_credential": true}],
             "providers_existing": [{"provider": "claude-code", "type": "claude"}],
+            "images": [{"image": "claude-code:latest", "built": true}],
         })))
+    }
+
+    fn options_with_images(images: Value) -> FakeOptions {
+        let mut v = good_options().0.unwrap();
+        v["images"] = images;
+        FakeOptions(Ok(v))
+    }
+
+    #[tokio::test]
+    async fn image_built_is_ok() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        write_token(&c, 0o600);
+        let cs = run_setup(
+            &c,
+            d.path(),
+            &healthy(),
+            &opts(false, false, true),
+            &good_options(),
+        )
+        .await;
+        assert_eq!(state(&cs, "image"), &CheckState::Ok);
+        assert!(render(&cs).contains("image: ok\n"), "{}", render(&cs));
+        assert!(all_clear(&cs));
+    }
+
+    #[tokio::test]
+    async fn image_not_built_is_ok_with_a_note() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        write_token(&c, 0o600);
+        let o = options_with_images(json!([{"image": "claude-code:latest", "built": false}]));
+        let cs = run_setup(&c, d.path(), &healthy(), &opts(false, false, true), &o).await;
+        assert_eq!(state(&cs, "image"), &CheckState::Ok);
+        assert!(
+            render(&cs).contains(
+                "image: ok (claude-code:latest not built yet; osh builds it on the first run"
+            ),
+            "{}",
+            render(&cs)
+        );
+        assert!(all_clear(&cs));
+    }
+
+    #[tokio::test]
+    async fn image_osh_does_not_list_needs_you_and_names_the_context() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = cfg(d.path());
+        for ctx in c.contexts.values_mut() {
+            ctx.image = "my-own".into();
+        }
+        write_token(&c, 0o600);
+        let cs = run_setup(
+            &c,
+            d.path(),
+            &healthy(),
+            &opts(false, false, true),
+            &good_options(),
+        )
+        .await;
+        assert_eq!(state(&cs, "image"), &CheckState::NeedsYou);
+        let text = render(&cs);
+        assert!(text.contains("osh has no image my-own"), "{text}");
+        assert!(text.contains("[contexts.personal]"), "{text}");
+        assert!(!all_clear(&cs));
+    }
+
+    #[test]
+    fn image_tag_adds_latest_only_when_untagged() {
+        assert_eq!(image_tag("claude-code"), "claude-code:latest");
+        assert_eq!(image_tag("claude-code:v2"), "claude-code:v2");
+        assert_eq!(image_tag("localhost:5000/img"), "localhost:5000/img:latest");
     }
     fn opts(yes: bool, attachments: bool, answer: bool) -> SetupOpts {
         SetupOpts {
@@ -865,7 +1023,13 @@ mod tests {
         let names: Vec<_> = cs.iter().map(|x| x.name).collect();
         assert_eq!(
             names,
-            ["osh_server", "osh_token", "repo_secret", "provider"]
+            [
+                "osh_server",
+                "osh_token",
+                "repo_secret",
+                "provider",
+                "image"
+            ]
         );
         assert_eq!(state(&cs, "osh_server"), &CheckState::NeedsYou);
         assert_eq!(state(&cs, "osh_token"), &CheckState::Fixed);
