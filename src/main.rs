@@ -84,6 +84,9 @@ async fn setup(
 
 async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
     let home = config::default_home()?;
+    // One instance only, held until the process ends: a second one would block or cancel
+    // the first one's runs. Taken before the tickets or the runner are touched.
+    let _lock = config::lock_serve(&home)?;
     let cfg = Config::load_or_init(&home, tickets_dir)?;
     let token = config::load_or_create_token(&home)?;
     let store = Store::open(cfg.tickets_dir.clone(), cfg.max_attachment_bytes())?;
@@ -106,6 +109,10 @@ async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
         ),
         cfg.port,
     );
+    // Localhost only: never reachable from another machine. Bound before the runner
+    // starts, so a port in use stops the process before it claims any ticket.
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, cfg.port));
+    let listener = tokio::net::TcpListener::bind(addr).await?;
     // Keep the handle alive for the whole process; a runner that cannot start leaves
     // the board and MCP running.
     let _runner = match runner::start(store, &cfg, &home, changes, status.clone()).await {
@@ -116,9 +123,6 @@ async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
             None
         }
     };
-    // Localhost only: never reachable from another machine.
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, cfg.port));
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     println!("millhouse serving {}", cfg.tickets_dir.display());
     println!("board: http://127.0.0.1:{}/#token={token}", cfg.port);
     println!("MCP:   http://127.0.0.1:{}/mcp", cfg.port);

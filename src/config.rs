@@ -12,6 +12,7 @@ const CONFIG_FILE: &str = "config.toml";
 const TOKEN_FILE: &str = "token";
 const TOKEN_BYTES: usize = 32;
 const OSH_TOKEN_FILE: &str = "osh-token";
+const SERVE_LOCK_FILE: &str = "serve.lock";
 
 fn default_port() -> u16 {
     7878
@@ -373,6 +374,45 @@ pub fn read_osh_token(path: &Path) -> io::Result<String> {
     Ok(t.to_string())
 }
 
+/// An exclusive lock on `<home>/serve.lock`, held while this value lives (for `serve`, the
+/// whole process). The kernel drops it when the process ends, however it ends.
+#[derive(Debug)]
+pub struct ServeLock {
+    _file: fs::File,
+}
+
+/// Take the `serve` lock, so that only one instance runs tickets and writes the runner
+/// state. Fails at once, never waits, when another process holds it.
+pub fn lock_serve(home: &Path) -> io::Result<ServeLock> {
+    use std::os::fd::AsRawFd;
+    ensure_home(home)?;
+    let path = home.join(SERVE_LOCK_FILE);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+    // SAFETY: `file` owns a valid open descriptor for the whole call.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() == io::ErrorKind::WouldBlock {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "another instance is already serving (lock {})",
+                    path.display()
+                ),
+            ));
+        }
+        return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display())));
+    }
+    Ok(ServeLock { _file: file })
+}
+
 /// Anchor `web_dir` to the current directory (once, at startup) and require that it
 /// holds the built board.
 pub fn resolve_web_dir(web_dir: &Path) -> io::Result<PathBuf> {
@@ -602,6 +642,26 @@ mod tests {
         let text = std::fs::read_to_string(d.path().join("config.toml")).unwrap();
         assert!(text.contains("[contexts.personal]"), "{text}");
         assert_eq!(Config::load_or_init(d.path(), None).unwrap(), c);
+    }
+
+    #[test]
+    fn serve_lock_is_exclusive_until_dropped() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let first = lock_serve(&home).unwrap();
+        let path = home.join("serve.lock");
+        assert!(path.is_file());
+        let err = lock_serve(&home).expect_err("second lock must fail");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "another instance is already serving (lock {})",
+                path.display()
+            )
+        );
+        drop(first);
+        let again = lock_serve(&home).unwrap();
+        drop(again);
     }
 
     #[test]
