@@ -37,7 +37,8 @@ fn install_signals(flag: &Arc<AtomicBool>) -> io::Result<()> {
 }
 
 /// Run `step` until the app quits, a signal arrives or a step fails; then always
-/// stop the children, whichever way the loop ended.
+/// start stopping the children, whichever way the loop ended (without waiting:
+/// `main` waits for them once the terminal is restored).
 fn run_app(
     app: &mut App,
     stop: &AtomicBool,
@@ -50,7 +51,7 @@ fn run_app(
             break;
         }
     }
-    app.shutdown();
+    app.begin_shutdown();
     result
 }
 
@@ -83,6 +84,11 @@ fn main() -> io::Result<()> {
     let mut terminal = ratatui::init();
     let result = run_app(&mut app, &stop, |app| step(&mut terminal, app));
     ratatui::restore();
+    // The terminal is back; now wait (bounded) until no child is left.
+    if app.still_stopping() {
+        eprintln!("millhouse go: stopping children...");
+    }
+    app.shutdown();
     result
 }
 

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub const LOG_CAP: usize = 5000;
@@ -114,6 +114,8 @@ pub struct App {
     finite: Arc<Finite>,
     cancel: Arc<AtomicBool>,
     probing: bool,
+    /// Background stops of managed children (see `Managed::stop_in_background`).
+    stopping: Vec<JoinHandle<()>>,
 }
 
 impl App {
@@ -138,6 +140,7 @@ impl App {
             finite: Arc::default(),
             cancel: Arc::new(AtomicBool::new(false)),
             probing: false,
+            stopping: Vec::new(),
         }
     }
 
@@ -183,9 +186,24 @@ impl App {
                     Which::Server => ("server", &mut self.server),
                     Which::Web => ("web dev server", &mut self.web),
                 };
+                // An earlier run that exited by itself: stop what it left
+                // without waiting for it here.
+                if m.pid().is_none()
+                    && let Some(h) = m.stop_in_background(|_| {})
+                {
+                    self.stopping.push(h);
+                }
                 match m.start(&self.tx, &argv, &self.root) {
                     Ok(pid) => self.log.push(format!("== {name} started (pid {pid})")),
                     Err(e) => self.log.push(format!("== {name} did not start: {e}")),
+                }
+                self.refresh(false);
+            }
+            Msg::Stopped { name, any } => {
+                if any {
+                    self.say(format!("== {name} stopped"));
+                } else {
+                    self.say(format!("{name} is not running (from this menu)"));
                 }
                 self.refresh(false);
             }
@@ -205,27 +223,60 @@ impl App {
                 exited = true;
             }
         }
+        self.stopping.retain(|h| !h.is_finished());
         let running = self.server.pid().is_some() || self.web.pid().is_some();
         if exited || (running && self.tick_n.is_multiple_of(30)) {
             self.refresh(false);
         }
     }
 
-    /// Stop every child. Safe to call twice.
-    pub fn shutdown(&mut self) {
-        if self.server.stop() {
-            self.say("== server stopped");
-        }
-        if self.web.stop() {
-            self.say("== web dev server stopped");
-        }
-        // The running finite action: SIGTERM, then SIGKILL after the grace (sent
-        // by its runner thread), and no later step starts.
+    /// Start stopping every child and return at once: the UI thread never waits
+    /// for a stubborn one. Each gets SIGTERM, then SIGKILL after the grace (the
+    /// finite action's from its runner thread), and no later step starts. Safe
+    /// to call twice.
+    pub fn begin_shutdown(&mut self) {
         self.cancel.store(true, Ordering::SeqCst);
         self.finite.close();
+        for m in [&mut self.server, &mut self.web] {
+            if let Some(h) = m.stop_in_background(|_| {}) {
+                self.stopping.push(h);
+            }
+        }
+    }
+
+    /// Whether a child is still being stopped.
+    pub fn still_stopping(&self) -> bool {
+        self.finite.running() || self.stopping.iter().any(|h| !h.is_finished())
+    }
+
+    /// Stop every child and wait until they are gone (bounded by the grace).
+    /// Called after the terminal is restored. Safe to call twice.
+    pub fn shutdown(&mut self) {
+        self.begin_shutdown();
+        for h in self.stopping.drain(..) {
+            let _ = h.join();
+        }
         let end = Instant::now() + FINITE_STOP_WAIT;
         while self.finite.running() && Instant::now() < end {
             thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Stop a managed child on a background thread; `Msg::Stopped` reports it.
+    fn stop_managed(&mut self, which: Which) {
+        let (name, m) = match which {
+            Which::Server => ("server", &mut self.server),
+            Which::Web => ("web dev server", &mut self.web),
+        };
+        let tx = self.tx.clone();
+        match m.stop_in_background(move |any| {
+            let _ = tx.send(Msg::Stopped { name, any });
+        }) {
+            Some(h) => {
+                self.stopping.push(h);
+                self.say(format!("stopping the {name}..."));
+            }
+            None => self.say(format!("{name} is not running (from this menu)")),
         }
     }
 
@@ -300,7 +351,7 @@ impl App {
     }
 
     fn quit_now(&mut self) {
-        self.shutdown();
+        self.begin_shutdown();
         self.quit = true;
     }
 
@@ -347,14 +398,7 @@ impl App {
                     self.mode = Mode::Input(String::new());
                 }
             }
-            Do::StopServer => {
-                if !self.server.stop() {
-                    self.say("server is not running (from this menu)");
-                } else {
-                    self.say("== server stopped");
-                    self.refresh(false);
-                }
-            }
+            Do::StopServer => self.stop_managed(Which::Server),
             Do::StartWeb => {
                 if let Some(pid) = self.web.pid() {
                     self.say(format!("web dev server already running (pid {pid})"));
@@ -370,14 +414,7 @@ impl App {
                     then: Some((Which::Web, sv(&["pnpm", "--dir", "web", "dev"]))),
                 });
             }
-            Do::StopWeb => {
-                if !self.web.stop() {
-                    self.say("web dev server is not running (from this menu)");
-                } else {
-                    self.say("== web dev server stopped");
-                    self.refresh(false);
-                }
-            }
+            Do::StopWeb => self.stop_managed(Which::Web),
         }
     }
 
@@ -783,6 +820,61 @@ mod tests {
     #[test]
     fn ctrl_c_stops_children_and_quits() {
         quit_stops_children_with(ctrl('c'));
+    }
+
+    #[test]
+    fn quit_returns_at_once_and_shutdown_still_stops_a_stubborn_child() {
+        let mut a = app();
+        let tx = a.tx.clone();
+        let pid = a
+            .server
+            .start(
+                &tx,
+                &sv(&[
+                    "sh",
+                    "-c",
+                    "trap '' TERM; echo ready; while :; do sleep 1; done",
+                ]),
+                std::path::Path::new("."),
+            )
+            .unwrap() as i32;
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !log_text(&a).contains("ready") {
+            a.pump();
+            assert!(std::time::Instant::now() < end, "{}", log_text(&a));
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let t = std::time::Instant::now();
+        a.handle_key(key(KeyCode::Char('q')));
+        let took = t.elapsed();
+        assert!(a.quit);
+        assert!(
+            took < std::time::Duration::from_millis(500),
+            "quit froze the menu for {took:?}"
+        );
+        a.shutdown();
+        // SAFETY: signal 0 only checks that the process exists.
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "stubborn child survived");
+    }
+
+    #[test]
+    fn stop_server_does_not_wait_and_reports_when_done() {
+        let mut a = app();
+        let tx = a.tx.clone();
+        a.server
+            .start(&tx, &sv(&["sleep", "30"]), std::path::Path::new("."))
+            .unwrap();
+        select(&mut a, "Stop server");
+        a.handle_key(key(KeyCode::Enter));
+        assert_eq!(a.server.pid(), None);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !log_text(&a).contains("== server stopped") {
+            a.pump();
+            assert!(std::time::Instant::now() < end, "{}", log_text(&a));
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        a.handle_key(key(KeyCode::Enter));
+        assert!(log_text(&a).contains("server is not running (from this menu)"));
     }
 
     #[test]

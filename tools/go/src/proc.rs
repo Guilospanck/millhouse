@@ -24,6 +24,12 @@ pub enum Msg {
     },
     /// A finite action's steps all passed: start this child.
     StartManaged(Which, Vec<String>),
+    /// A background stop of a managed child ended; `any`: something was left
+    /// to stop.
+    Stopped {
+        name: &'static str,
+        any: bool,
+    },
 }
 
 pub type Tx = Sender<Msg>;
@@ -391,12 +397,24 @@ impl Managed {
     }
 
     /// SIGTERM to the whole group, up to 3 s of grace, then SIGKILL. A no-op
-    /// (false) when nothing of it is left.
+    /// (false) when nothing of it is left. Blocks for up to the grace.
     pub fn stop(&mut self) -> bool {
         let exited = std::mem::take(&mut self.exited);
         self.leader
             .take()
             .is_some_and(|leader| stop_group(leader, exited))
+    }
+
+    /// `stop` on a thread of its own, so the caller does not wait: `pid` is
+    /// `None` at once, and `done` gets what `stop` would return. `None` (and no
+    /// thread) when there was never a child or it was already stopped.
+    pub fn stop_in_background(
+        &mut self,
+        done: impl FnOnce(bool) + Send + 'static,
+    ) -> Option<JoinHandle<()>> {
+        let exited = std::mem::take(&mut self.exited);
+        let leader = self.leader.take()?;
+        Some(thread::spawn(move || done(stop_group(leader, exited))))
     }
 }
 
@@ -577,6 +595,39 @@ mod tests {
         assert!(!m.stop());
         assert!(!m.stop());
         assert!(m.poll_exit().is_none());
+    }
+
+    #[test]
+    fn stop_in_background_returns_at_once_and_still_kills_a_stubborn_child() {
+        let (tx, rx) = channel();
+        let mut m = Managed::new();
+        let pid = m
+            .start(
+                &tx,
+                &sv(&[
+                    "sh",
+                    "-c",
+                    "trap '' TERM; echo ready; while :; do sleep 1; done",
+                ]),
+                Path::new("."),
+            )
+            .unwrap() as i32;
+        let end = Instant::now() + Duration::from_secs(5);
+        while !lines(&rx).iter().any(|l| l == "ready") {
+            assert!(Instant::now() < end);
+            thread::sleep(Duration::from_millis(20));
+        }
+        let (dtx, drx) = channel();
+        let t = Instant::now();
+        let h = m
+            .stop_in_background(move |any| dtx.send(any).unwrap())
+            .unwrap();
+        assert!(t.elapsed() < Duration::from_millis(500), "stop waited");
+        assert_eq!(m.pid(), None);
+        assert!(m.stop_in_background(|_| {}).is_none());
+        h.join().unwrap();
+        assert!(drx.recv().unwrap());
+        assert!(!alive(pid));
     }
 
     #[test]
