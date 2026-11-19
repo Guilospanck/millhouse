@@ -2,14 +2,14 @@
 //! back through one channel; the UI thread only ever drains it.
 
 use crate::actions::{Action, BUILD_RUST, Do, WEB_BUILD, WEB_INSTALL, Which, catalogue};
-use crate::proc::{Managed, Msg, Tx, cancel_group, kill_pgid, run_command, say};
+use crate::proc::{Finite, Managed, Msg, Tx, run_command, say};
 use crate::status::{self, Status};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 
@@ -106,7 +106,7 @@ pub struct App {
     pub log_h: Cell<usize>,
     pub tx: Tx,
     rx: Receiver<Msg>,
-    finite_pgid: Arc<AtomicI32>,
+    finite: Arc<Finite>,
     cancel: Arc<AtomicBool>,
     probing: bool,
 }
@@ -130,7 +130,7 @@ impl App {
             log_h: Cell::new(10),
             tx,
             rx,
-            finite_pgid: Arc::new(AtomicI32::new(0)),
+            finite: Arc::default(),
             cancel: Arc::new(AtomicBool::new(false)),
             probing: false,
         }
@@ -214,7 +214,7 @@ impl App {
         if self.web.stop() {
             self.say("== web dev server stopped");
         }
-        kill_pgid(self.finite_pgid.load(Ordering::SeqCst));
+        self.finite.term();
     }
 
     pub fn handle_key(&mut self, k: KeyEvent) {
@@ -283,7 +283,7 @@ impl App {
             return;
         };
         self.cancel.store(true, Ordering::SeqCst);
-        cancel_group(self.finite_pgid.load(Ordering::SeqCst));
+        self.finite.cancel();
         self.say(format!("cancelling {b}..."));
     }
 
@@ -406,7 +406,7 @@ impl App {
     fn start_plan(&mut self, plan: Plan) {
         self.busy = Some(plan.label.clone());
         self.cancel.store(false, Ordering::SeqCst);
-        let (tx, root, slot) = (self.tx.clone(), self.root.clone(), self.finite_pgid.clone());
+        let (tx, root, slot) = (self.tx.clone(), self.root.clone(), self.finite.clone());
         let cancel = self.cancel.clone();
         thread::spawn(move || {
             let mut failure = None;
@@ -602,7 +602,7 @@ mod tests {
             then: None,
         });
         let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while a.finite_pgid.load(Ordering::SeqCst) == 0 {
+        while !a.finite.running() {
             assert!(std::time::Instant::now() < end);
             thread::sleep(std::time::Duration::from_millis(10));
         }
