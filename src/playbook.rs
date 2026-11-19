@@ -65,11 +65,27 @@ pub fn after_stages() -> Vec<Stage> {
     Vec::new()
 }
 
-/// The sandbox is the security boundary, so the agent runs without permission prompts.
-pub fn agent_argv(prompt: &str) -> Vec<String> {
-    ["claude", "-p", prompt, "--dangerously-skip-permissions"]
-        .map(String::from)
-        .to_vec()
+/// Positional arguments: $1 the folder to start in, then the command and its arguments.
+/// No value is ever part of this text.
+pub const AGENT_SCRIPT: &str = r#"cd "$1" && shift && exec "$@""#;
+
+/// The agent starts in `project_dir`, so Claude Code anchors its project (its CLAUDE.md,
+/// the folder its shell calls return to) there. The sandbox is the security boundary, so
+/// the agent runs without permission prompts.
+pub fn agent_argv(project_dir: &str, prompt: &str) -> Vec<String> {
+    [
+        "sh",
+        "-c",
+        AGENT_SCRIPT,
+        "sh",
+        project_dir,
+        "claude",
+        "-p",
+        prompt,
+        "--dangerously-skip-permissions",
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 pub fn agent_prompt(ticket: &Ticket, project_dir: &str, attachments: &AttachmentNote) -> String {
@@ -235,10 +251,53 @@ mod tests {
         ] {
             assert!(p.contains(c), "{c}");
         }
-        let argv = agent_argv(&p);
-        assert_eq!(argv[..2], ["claude", "-p"]);
-        assert_eq!(argv[2], p);
-        assert_eq!(argv[3], "--dangerously-skip-permissions");
+        let argv = agent_argv("/sandbox/app", &p);
+        assert_eq!(argv[..3], ["sh", "-c", AGENT_SCRIPT]);
+        assert_eq!(
+            argv[3..],
+            [
+                "sh",
+                "/sandbox/app",
+                "claude",
+                "-p",
+                p.as_str(),
+                "--dangerously-skip-permissions"
+            ]
+        );
+    }
+
+    #[test]
+    fn agent_starts_in_the_project_dir_and_hostile_values_stay_arguments() {
+        let dir = "/sandbox/a\"; rm -rf / #";
+        let argv = agent_argv(dir, "p $(id) `id`");
+        assert_eq!(argv[2], AGENT_SCRIPT);
+        assert!(!AGENT_SCRIPT.contains("claude") && !AGENT_SCRIPT.contains("sandbox"));
+        assert_eq!(argv[4], dir);
+        assert_eq!(argv[7], "p $(id) `id`");
+
+        // The script itself: cd into $1, then run the rest of the arguments unchanged.
+        let tmp = tempfile::tempdir().unwrap();
+        let odd = tmp.path().join("a b; $(touch pwned)");
+        std::fs::create_dir(&odd).unwrap();
+        let out = std::process::Command::new("sh")
+            .args(["-c", AGENT_SCRIPT, "sh"])
+            .arg(&odd)
+            .args(["sh", "-c", "pwd -P; printf '%s' \"$1\"", "x", "a; echo no"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        let want = odd.canonicalize().unwrap();
+        assert_eq!(text, format!("{}\na; echo no", want.display()));
+        assert!(!tmp.path().join("pwned").exists());
+
+        // A missing folder stops it before the command runs.
+        let out = std::process::Command::new("sh")
+            .args(["-c", AGENT_SCRIPT, "sh", "/no/such/dir", "echo", "ran"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("ran"));
     }
 
     #[test]

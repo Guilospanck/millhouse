@@ -605,11 +605,12 @@ impl<T: OshTransport> Runner<T> {
 
     fn plan(&self, t: &Ticket, ctx: &ContextConfig, project: &str, sandbox: String) -> Plan {
         let (share, note) = self.attachments(t);
-        let prompt = agent_prompt(t, &format!("/sandbox/{project}"), &note);
+        let project_dir = format!("/sandbox/{project}");
+        let prompt = agent_prompt(t, &project_dir, &note);
         let mut stages = before_stages(&ctx.repo_url(project), project, &t.id);
         stages.push(Stage {
             name: "agent",
-            argv: agent_argv(&prompt),
+            argv: agent_argv(&project_dir, &prompt),
         });
         stages.extend(after_stages());
         Plan {

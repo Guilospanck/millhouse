@@ -196,10 +196,13 @@ async fn queued_ticket_runs_all_stages_in_order_and_ends_in_review_with_pr_url()
     let prepare = &before_stages("https://example.com/app.git", "app", &id)[0];
     assert_eq!(execs[0]["argv"], json!(prepare.argv));
     assert_eq!(execs[0]["wait_secs"], 0);
-    assert_eq!(execs[1]["argv"][0], "claude");
-    assert_eq!(execs[1]["argv"][1], "-p");
+    // The agent starts in the project's folder: `sh -c <cd script> sh <dir> claude -p ...`.
+    assert_eq!(execs[1]["argv"][0], "sh");
+    assert_eq!(execs[1]["argv"][4], "/sandbox/app");
+    assert_eq!(execs[1]["argv"][5], "claude");
+    assert_eq!(execs[1]["argv"][6], "-p");
     assert!(
-        execs[1]["argv"][2]
+        execs[1]["argv"][7]
             .as_str()
             .unwrap()
             .contains("Users cannot log in.")
@@ -954,8 +957,8 @@ fn entries_after_owner_move(t: &Ticket, to: &str) -> Vec<(String, String)> {
 fn agent_prompt_sent(fake: &FakeTransport) -> String {
     calls_of(fake, "sandbox_exec")
         .into_iter()
-        .find(|a| a["argv"][0] == "claude")
-        .expect("agent started")["argv"][2]
+        .find(|a| a["argv"][5] == "claude")
+        .expect("agent started")["argv"][7]
         .as_str()
         .unwrap()
         .to_string()
@@ -1113,7 +1116,7 @@ async fn resume_continues_a_running_job() {
     assert!(calls_of(&env.fake, "sandbox_apply").is_empty());
     let execs = calls_of(&env.fake, "sandbox_exec");
     assert_eq!(execs.len(), 2, "{execs:#?}");
-    assert_eq!(execs[0]["argv"][0], "claude");
+    assert_eq!(execs[0]["argv"][5], "claude");
     assert_eq!(execs[0]["name"], json!(sandbox_of(&id)));
     let polled: Vec<Value> = calls_of(&env.fake, "job_status")
         .into_iter()
