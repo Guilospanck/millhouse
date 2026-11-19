@@ -1383,3 +1383,89 @@ async fn resume_counts_resumed_tickets_against_max_concurrent() {
     assert_eq!(ticket(&env, &b).status, Status::InReview);
     assert_eq!(calls_of(&env.fake, "sandbox_apply").len(), 1);
 }
+
+/// A `working` ticket of `context` with a record for `stage` and job `j-agent`.
+fn working_record_for<T: OshTransport>(env: &Env<T>, context: Context, stage: &str) -> String {
+    let id = queued(env, Priority::Normal, context);
+    env.store
+        .set_status(&id, Status::Working, Some("runner: started"), "runner")
+        .unwrap();
+    env.state
+        .put(RunRecord {
+            ticket: id.clone(),
+            sandbox: sandbox_of(&id),
+            stage: stage.into(),
+            job: Some("j-agent".into()),
+        })
+        .unwrap();
+    id
+}
+
+fn script_cancel(fake: &FakeTransport) {
+    fake.script(
+        "job_cancel",
+        vec![Ok(json!({"job": "j-agent", "state": "cancelled"}))],
+    );
+    fake.script("job_status", vec![running()]);
+}
+
+/// The recorded job was cancelled before anything else touched it; the sandbox is kept.
+fn assert_only_cancelled(fake: &FakeTransport) {
+    let tools: Vec<String> = fake.calls().into_iter().map(|(t, _)| t).collect();
+    assert_eq!(tools, ["job_cancel"], "{tools:?}");
+    assert_eq!(
+        calls_of(fake, "job_cancel"),
+        vec![json!({"job": "j-agent"})]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_with_unknown_stage_cancels_the_recorded_job() {
+    let env = setup(1);
+    let id = working_record_for(&env, Context::Personal, "lint-from-an-old-playbook");
+    script_cancel(&env.fake);
+    env.runner.resume().await;
+    env.runner.wait_idle().await;
+    let r = blocked_reason(&ticket(&env, &id));
+    assert!(r.starts_with(LOST_RUN), "{r}");
+    assert!(r.contains("lint-from-an-old-playbook"), "{r}");
+    assert_only_cancelled(&env.fake);
+    assert!(env.state.all().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_with_missing_context_section_cancels_the_recorded_job() {
+    let env = setup(1);
+    let id = working_record_for(&env, Context::Work, "agent");
+    script_cancel(&env.fake);
+    env.runner.resume().await;
+    env.runner.wait_idle().await;
+    assert_eq!(
+        blocked_reason(&ticket(&env, &id)),
+        "no [contexts.work] in config"
+    );
+    assert_only_cancelled(&env.fake);
+    assert!(env.state.all().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_store_read_failure_is_retried_then_cancels() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = setup(1);
+    let id = working_record_for(&env, Context::Personal, "agent");
+    script_cancel(&env.fake);
+    let file = env.dir.path().join(format!("tickets/{id}.md"));
+    let mode = |m| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(m)).unwrap();
+    // `resume` has checked the ticket and spawned its run, which has not polled yet:
+    // from here every read of the ticket file fails with an IO error.
+    env.runner.resume().await;
+    mode(0o000);
+    let start = tokio::time::Instant::now();
+    env.runner.wait_idle().await;
+    let waited = start.elapsed();
+    mode(0o600);
+    // Three tries, a poll interval apart, before giving up.
+    assert!(waited >= POLL * 2, "{waited:?}");
+    assert_only_cancelled(&env.fake);
+    assert!(env.state.all().is_empty());
+}

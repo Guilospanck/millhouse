@@ -45,6 +45,28 @@ pub const LOST_RUN: &str = "runner restarted and lost the run";
 /// History note when the owner moved a ticket out of `working` mid-run.
 pub const CANCELLED_NOTE: &str = "runner: cancelled, ticket left working";
 
+/// Tries of a resumed run's first ticket read before a store IO error counts as a failure.
+const STORE_READ_TRIES: u32 = 3;
+
+/// `f` until it succeeds or fails with a non-IO error, at most `tries` times, waiting
+/// `wait` between tries. A store IO error may be transient; the others are not.
+async fn retry_io<R, F, Fut>(tries: u32, wait: Duration, mut f: F) -> store::Result<R>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = store::Result<R>>,
+{
+    let mut n = 1;
+    loop {
+        match f().await {
+            Err(StoreError::Io(_)) if n < tries => {
+                n += 1;
+                tokio::time::sleep(wait).await;
+            }
+            r => return r,
+        }
+    }
+}
+
 /// Reason when a stage's start request got no reply: the stage may or may not be running.
 fn lost_contact(stage: &str) -> String {
     format!("lost contact with osh while starting {stage}; check the sandbox and queue again")
@@ -488,18 +510,31 @@ impl<T: OshTransport> Runner<T> {
         self.forget(&id).await;
     }
 
+    /// Every path that gives up before following `job` cancels it first: it may still be
+    /// running in the kept sandbox, and a later run there would work beside it.
     async fn resumed(&self, rec: &RunRecord, job: &str) -> End {
-        let id = rec.ticket.clone();
-        let t = match self.with_store(move |s| s.get(&id)).await {
+        let read = retry_io(STORE_READ_TRIES, self.inner.poll, || {
+            let id = rec.ticket.clone();
+            self.with_store(move |s| s.get(&id))
+        })
+        .await;
+        let t = match read {
             Ok(t) => t,
-            Err(e) => return End::Blocked(reason(&format!("{LOST_RUN}: "), &e.to_string())),
+            Err(e) => {
+                self.cancel(job).await;
+                return End::Blocked(reason(&format!("{LOST_RUN}: "), &e.to_string()));
+            }
         };
         let (ctx, project) = match self.settings(&t) {
             Ok(v) => v,
-            Err(r) => return End::Blocked(r),
+            Err(r) => {
+                self.cancel(job).await;
+                return End::Blocked(r);
+            }
         };
         let plan = self.plan(&t, &ctx, &project, rec.sandbox.clone());
         let Some(i) = plan.stages.iter().position(|s| s.name == rec.stage) else {
+            self.cancel(job).await;
             return End::Blocked(reason(
                 &format!("{LOST_RUN}: "),
                 &format!("its stage {} is not in this runner's playbook", rec.stage),
@@ -1047,6 +1082,42 @@ mod tests {
         b.reset(poll);
         assert!(!b.active(now));
         assert_eq!(b.next, poll);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn store_io_errors_are_retried_a_bounded_number_of_times() {
+        let wait = Duration::from_millis(10);
+        let counter = std::cell::Cell::new(0);
+        let calls = &counter;
+        let flaky = |fails: u32| {
+            calls.set(0);
+            move || {
+                calls.set(calls.get() + 1);
+                let n = calls.get();
+                async move {
+                    if n <= fails {
+                        Err(StoreError::Io("busy".into()))
+                    } else {
+                        Ok(n)
+                    }
+                }
+            }
+        };
+        let start = Instant::now();
+        assert_eq!(retry_io(3, wait, flaky(2)).await, Ok(3));
+        assert_eq!(start.elapsed(), wait * 2);
+        assert_eq!(
+            retry_io(3, wait, flaky(5)).await,
+            Err(StoreError::Io("busy".into()))
+        );
+        assert_eq!(calls.get(), 3);
+        let not_io = || {
+            calls.set(calls.get() + 1);
+            async { Err::<(), _>(StoreError::NotFound("T-1".into())) }
+        };
+        calls.set(0);
+        assert!(retry_io(3, wait, not_io).await.is_err());
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
