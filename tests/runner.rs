@@ -397,8 +397,10 @@ async fn failed_stage_blocks_with_stage_name_and_output_tail() {
     }
 }
 
+/// A failed stage's output keeps its end (the error comes last); an osh refusal keeps its
+/// start (osh's steps come first).
 #[tokio::test]
-async fn reason_is_cut_to_the_last_500_chars() {
+async fn reason_keeps_the_last_500_chars_of_output_and_the_first_500_of_a_refusal() {
     let env = setup(1);
     let id = queued(&env, Priority::Normal, Context::Personal);
     let long = format!("{}é-END", "x".repeat(2000));
@@ -417,8 +419,8 @@ async fn reason_is_cut_to_the_last_500_chars() {
         .script("sandbox_apply", vec![Err(OshError::Refused(msg.clone()))]);
     run_once(&env).await;
     let r = blocked_reason(&ticket(&env, &id));
-    let last: String = msg.chars().skip(msg.chars().count() - 500).collect();
-    assert_eq!(r, last);
+    let first: String = msg.chars().take(500).collect();
+    assert_eq!(r, first);
 }
 
 #[tokio::test]
@@ -718,6 +720,69 @@ async fn transient_poll_errors_do_not_block() {
     // Never spins: every poll waits at least the poll interval.
     let polls = calls_of(&env.fake, "job_status").len() as u32;
     assert!(started.elapsed() >= POLL * polls, "{polls} polls");
+}
+
+/// osh's `token_guidance` (ops.rs) for a repo token that is not stored, with the values
+/// osh fills in for this repo and sandbox.
+fn osh_token_guidance(sandbox: &str) -> String {
+    let var = "MILLHOUSE_GITHUB_TOKEN";
+    let why = format!(
+        "environment variable {var} (repo.env_var) is unset or empty and no token is stored under that name; to allow {var}, the user runs `osh mcp secret set {var}` in a terminal of their own, outside this chat (it asks for the token with a hidden prompt)"
+    );
+    let url = format!(
+        "https://github.com/settings/personal-access-tokens/new?name=osh-{sandbox}&description=osh%20sandbox%20access%20to%20Guilospanck%2Fmillhouse&target_name=Guilospanck&expires_in=30&contents=write&pull_requests=write&workflows=write"
+    );
+    let steps = format!(
+        "Create a fine-grained token for Guilospanck/millhouse:\n\
+         1. Open {url}\n\
+         2. Resource owner: Guilospanck. Repository access: Only select repositories, then Guilospanck/millhouse.\n\
+         3. Keep Contents, Pull requests and Workflows at Read and write (GitHub rejects a push that touches .github/workflows without Workflows).\n\
+         4. Expiration: the page pre-fills 30 days; any expiry you like works (osh reads the real one from GitHub). Generate the token and copy it.\n\
+         An organization may need to approve the token before it works."
+    )
+    .replace('\n', "\n   ");
+    format!(
+        "Access to Guilospanck/millhouse needs a token that only the user can create ({why}). Tell the user, in this order:\n\
+         A. {steps}\n\
+         B. When they have it, in a terminal of their own (outside this chat) they run `osh mcp secret set {var}`; it asks for the token with a hidden prompt, so it never appears in this session or in their shell history. {var} is only a suggestion: any name that suits the user works, as long as you then use that same name as env_var.\n\
+         C. They tell you it is done, and you create the sandbox again with env_var \"{var}\"; for a sandbox that already exists, call sandbox_repo_grant instead, which adds the access to the running sandbox with no recreation.\n\
+         D. Removing the stored token does NOT revoke access: when a grant is made, the OpenShell gateway keeps its own copy in a provider attached to the sandbox, and the token stays valid on the forge until it expires or is deleted there. To cut access fully: 1) call sandbox_repo_revoke (or delete the sandbox), which detaches and deletes the provider; 2) the user deletes the token at https://github.com/settings/personal-access-tokens; 3) the user runs `osh mcp secret remove {var}`."
+    )
+}
+
+/// osh's `share_guidance` (ops.rs) for a refused share of `path`.
+fn osh_share_guidance(path: &str) -> String {
+    format!(
+        "Sharing {path} is refused: sharing host folders is off. Only the user can change that, and never you. Tell the user, in this order:\n\
+         A. In a terminal of their own they run: `osh config set mcp.allow_share true` and `osh config set mcp.share_roots {path}` (several folders are separated by `:`; the share must lie inside one of them; the folder itself works too).\n\
+         B. No restart is needed when osh runs as the MCP server service (`osh mcp start`): the settings apply to the next request. An osh started by the agent itself (stdio) reads them when it starts, so the agent client must be restarted.\n\
+         C. They tell you it is done and you create the sandbox again.\n\
+         Or skip the share: create the sandbox without it and let the code reach the host only through git (the repo grant)."
+    )
+}
+
+/// osh's real refusal for a missing repo token: its start, which names the step the
+/// owner takes, reaches the ticket.
+#[tokio::test]
+async fn refused_create_keeps_the_start_of_osh_token_steps() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    let msg = osh_token_guidance(&sandbox_of(&id));
+    assert!(msg.chars().count() > 1500, "osh's text is long");
+    env.fake
+        .script("sandbox_apply", vec![Err(OshError::Refused(msg.clone()))]);
+    run_once(&env).await;
+    let r = blocked_reason(&ticket(&env, &id));
+    assert_eq!(r, msg.chars().take(500).collect::<String>());
+    assert!(
+        r.starts_with("Access to Guilospanck/millhouse needs a token"),
+        "{r}"
+    );
+    assert!(
+        r.contains("`osh mcp secret set MILLHOUSE_GITHUB_TOKEN`"),
+        "{r}"
+    );
+    assert!(!r.contains("\\n") && !r.contains("\"ok\""), "{r}");
 }
 
 #[tokio::test]
@@ -1095,17 +1160,26 @@ async fn refused_share_blocks_with_steps_and_tag_hint() {
     assert!(calls_of(&env.fake, "sandbox_exec").is_empty());
     assert!(env.state.all().is_empty());
 
-    // Long: the hint line stays whole, osh's message is cut from its start.
+    // osh's real, long message: the hint line stays whole, then osh's message is cut at
+    // its end, so its first step (the two commands) stays.
     let env = setup(1);
     let id = queued_with(&env, &[], true);
-    let msg = format!("{}{steps}", "z".repeat(1000));
+    let path = "/Users/o/tickets/T-0001.attachments";
+    let msg = osh_share_guidance(path);
+    assert!(msg.chars().count() > 500);
     env.fake
-        .script("sandbox_apply", vec![Err(OshError::Refused(msg))]);
+        .script("sandbox_apply", vec![Err(OshError::Refused(msg.clone()))]);
     run_once(&env).await;
     let r = blocked_reason(&ticket(&env, &id));
     assert_eq!(r.lines().next(), Some(SHARE_HINT), "{r}");
-    assert_eq!(r.chars().count(), 500);
-    assert!(r.ends_with(steps), "{r}");
+    // The store trims the note, so a cut that ends on a space loses it.
+    let head: String = msg.chars().take(500 - SHARE_HINT.len() - 1).collect();
+    assert_eq!(r, format!("{SHARE_HINT}\n{head}").trim_end());
+    assert!(r.contains("`osh config set mcp.allow_share true`"), "{r}");
+    assert!(
+        r.contains(&format!("`osh config set mcp.share_roots {path}`")),
+        "{r}"
+    );
     assert!(calls_of(&env.fake, "sandbox_exec").is_empty());
 }
 

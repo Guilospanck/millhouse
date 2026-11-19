@@ -142,8 +142,23 @@ pub fn sandbox_name(context: Context, ticket_id: &str) -> String {
     )
 }
 
-/// `prefix` followed by the end of `detail`, at most `REASON_MAX_CHARS` chars in all.
-/// The prefix (a stage name, a short label) is kept whole when it fits.
+/// `prefix` followed by the start of `detail`, at most `REASON_MAX_CHARS` chars in all:
+/// for osh's messages, whose steps come first. The prefix is kept whole when it fits.
+fn reason_head(prefix: &str, detail: &str) -> String {
+    let all = format!("{prefix}{detail}");
+    let n = all.chars().count();
+    if n <= REASON_MAX_CHARS {
+        return all;
+    }
+    if prefix.chars().count() >= REASON_MAX_CHARS {
+        return reason(prefix, "");
+    }
+    all.chars().take(REASON_MAX_CHARS).collect()
+}
+
+/// `prefix` followed by the end of `detail`, at most `REASON_MAX_CHARS` chars in all:
+/// for job output and other text whose last part matters most. The prefix (a stage
+/// name, a short label) is kept whole when it fits.
 fn reason(prefix: &str, detail: &str) -> String {
     let room = REASON_MAX_CHARS.saturating_sub(prefix.chars().count());
     let n = detail.chars().count();
@@ -660,11 +675,11 @@ impl<T: OshTransport> Runner<T> {
             // The create was sent and may still be going on: never create a second time.
             Err(OshError::TimedOut(_)) => return End::Blocked(CREATE_TIMED_OUT.into()),
             Err(OshError::Refused(m)) if plan.share.is_some() => {
-                return End::Blocked(reason(&format!("{SHARE_HINT}\n"), &m));
+                return End::Blocked(reason_head(&format!("{SHARE_HINT}\n"), &m));
             }
-            Err(OshError::Refused(m)) => return End::Blocked(reason("", &m)),
+            Err(OshError::Refused(m)) => return End::Blocked(reason_head("", &m)),
             Err(e @ OshError::Bad(_)) => {
-                return End::Blocked(reason("cannot create sandbox: ", &e.to_string()));
+                return End::Blocked(reason_head("cannot create sandbox: ", &e.to_string()));
             }
         }
         self.run_from(&t.id, &plan, 0).await
@@ -717,7 +732,7 @@ impl<T: OshTransport> Runner<T> {
                 return Err(End::Blocked(lost_contact(name)));
             }
             Err(e) => {
-                return Err(End::Blocked(reason(
+                return Err(End::Blocked(reason_head(
                     &format!("stage {name} could not start: "),
                     &e.to_string(),
                 )));
@@ -741,8 +756,9 @@ impl<T: OshTransport> Runner<T> {
         job: &str,
         resumed: bool,
     ) -> Result<(), End> {
-        let lost =
-            |detail: &str| End::Blocked(reason(&format!("{LOST_RUN} (stage {name}): "), detail));
+        let lost = |detail: &str| {
+            End::Blocked(reason_head(&format!("{LOST_RUN} (stage {name}): "), detail))
+        };
         let info = match self.wait_job(id, job).await {
             Followed::Moved => {
                 self.cancel(job).await;
@@ -752,7 +768,7 @@ impl<T: OshTransport> Runner<T> {
                 if resumed && !seen {
                     return Err(lost(&e.to_string()));
                 }
-                return Err(End::Blocked(reason(
+                return Err(End::Blocked(reason_head(
                     &format!("stage {name}: cannot follow job: "),
                     &e.to_string(),
                 )));
@@ -861,7 +877,7 @@ impl<T: OshTransport> Runner<T> {
                 Ok(r) => break r,
                 Err(e) => {
                     if let Err(e) = retry.on_error(e) {
-                        return End::Blocked(reason(
+                        return End::Blocked(reason_head(
                             &format!("cannot read {RESULT_FILE}: "),
                             &e.to_string(),
                         ));
@@ -1142,6 +1158,19 @@ mod tests {
         assert_eq!(
             sandbox_name(Context::Work, "T-0007"),
             "millhouse-work-t-0007"
+        );
+    }
+
+    #[test]
+    fn reason_head_keeps_prefix_and_first_chars() {
+        let r = reason_head("hint\n", &format!("é!{}", "a".repeat(1000)));
+        assert_eq!(r.chars().count(), REASON_MAX_CHARS);
+        assert!(r.starts_with("hint\né!"), "{r}");
+        assert_eq!(reason_head("p: ", "short"), "p: short");
+        let long_prefix = "p".repeat(600);
+        assert_eq!(
+            reason_head(&long_prefix, "d").chars().count(),
+            REASON_MAX_CHARS
         );
     }
 

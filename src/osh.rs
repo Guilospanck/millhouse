@@ -185,9 +185,21 @@ impl OshTransport for HttpTransport {
             .ok_or_else(|| OshError::Bad("reply has no text block".into()))?
             .to_string();
         if result.is_error == Some(true) {
-            return Err(OshError::Refused(text));
+            return Err(OshError::Refused(refusal_text(text)));
         }
         serde_json::from_str(&text).map_err(|e| OshError::Bad(format!("reply is not JSON: {e}")))
+    }
+}
+
+/// osh sends a failed tool call as the text `{"ok":false,"error":"<message>"}`
+/// (`ops::envelope`); the message is what the owner needs. Any other text is kept whole.
+fn refusal_text(text: String) -> String {
+    match serde_json::from_str::<Value>(&text) {
+        Ok(v) if v["ok"] == false => match v["error"].as_str() {
+            Some(m) => m.to_string(),
+            None => text,
+        },
+        _ => text,
     }
 }
 
@@ -583,6 +595,27 @@ mod tests {
         let e = client(t).job_cancel("j").await.unwrap_err();
         assert_eq!(e, OshError::Refused("no such job".into()));
         assert!(e.to_string().contains("no such job"));
+    }
+
+    #[test]
+    fn osh_error_envelope_becomes_its_message() {
+        // osh's `ops::envelope` for an error, as the text of an `isError` result.
+        let msg = "Sharing /t is refused: sharing host folders is off.\nA. run `osh config set mcp.allow_share true`";
+        let text = json!({"ok": false, "error": msg}).to_string();
+        assert!(
+            text.contains("\\n"),
+            "the envelope escapes newlines: {text}"
+        );
+        assert_eq!(refusal_text(text), msg);
+        // Anything else is kept as it came.
+        for other in [
+            "plain words",
+            r#"{"ok":false,"error":42}"#,
+            r#"{"error":"no ok field"}"#,
+            r#"["ok"]"#,
+        ] {
+            assert_eq!(refusal_text(other.to_string()), other);
+        }
     }
 
     #[tokio::test]

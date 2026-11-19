@@ -139,3 +139,12 @@ async fn a_call_with_no_answer_in_time_is_timed_out_and_create_waits_longer() {
     let r = t.call("sandbox_apply", json!({})).await.unwrap();
     assert_eq!(r, json!({"action": "created"}));
 }
+
+#[tokio::test]
+async fn osh_error_envelope_is_unwrapped_to_its_message() {
+    let msg = osh_share_guidance("/Users/o/tickets/T-0001.attachments");
+    let url = fake_osh::serve(msg.clone()).await;
+    let t = HttpTransport::connect(&url, TOKEN).unwrap();
+    let e = t.call("sandbox_exec", json!({})).await.unwrap_err();
+    assert_eq!(e, OshError::Refused(msg));
+}
