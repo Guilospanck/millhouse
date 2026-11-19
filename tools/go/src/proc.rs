@@ -236,6 +236,8 @@ struct Running {
     pgid: i32,
     /// When a stop was asked for.
     stop_at: Option<Instant>,
+    /// The menu is quitting: start no new command.
+    closed: bool,
 }
 
 /// The finite action that is running, shared by its runner thread and the UI.
@@ -250,7 +252,6 @@ impl Finite {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[cfg(test)]
     pub fn running(&self) -> bool {
         self.lock().pgid > 0
     }
@@ -274,12 +275,11 @@ impl Finite {
         true
     }
 
-    /// One SIGTERM to the running action's group, nothing after.
-    pub fn term(&self) {
-        let r = self.lock();
-        if r.pgid > 0 {
-            kill_group(r.pgid, libc::SIGTERM);
-        }
+    /// For quitting: stop the running command as `cancel` does, and refuse to
+    /// start any later one.
+    pub fn close(&self) {
+        self.lock().closed = true;
+        self.cancel();
     }
 }
 
@@ -287,14 +287,19 @@ impl Finite {
 /// command's process group while it runs, so the menu can stop it.
 pub fn run_command(tx: &Tx, argv: &[String], cwd: &Path, slot: &Finite) -> Result<(), String> {
     say(tx, format!("$ {}", argv.join(" ")));
+    // Spawned under the lock, so `close` either sees this command or stops it
+    // from starting.
+    let mut r = slot.lock();
+    if r.closed {
+        return Err("cancelled: the menu is quitting".into());
+    }
     let mut child = command(argv, cwd)
         .spawn()
         .map_err(|e| format!("{}: {e}", argv[0]))?;
     let pg = child.id() as i32;
-    *slot.lock() = Running {
-        pgid: pg,
-        stop_at: None,
-    };
+    r.pgid = pg;
+    r.stop_at = None;
+    drop(r);
     let out = pump(child.stdout.take().expect("piped"), tx.clone());
     let err = pump(child.stderr.take().expect("piped"), tx.clone());
     // Leader and, once a stop was asked for, the rest of the group.
@@ -314,7 +319,8 @@ pub fn run_command(tx: &Tx, argv: &[String], cwd: &Path, slot: &Finite) -> Resul
         };
         if done {
             // The last signal is sent: let go of the group id, then reap.
-            *r = Running::default();
+            r.pgid = 0;
+            r.stop_at = None;
             break;
         }
         drop(r);

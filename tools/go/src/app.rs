@@ -12,8 +12,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
+use std::time::{Duration, Instant};
 
 pub const LOG_CAP: usize = 5000;
+
+/// How long quitting waits for a finite action to end: its runner's grace
+/// before SIGKILL, plus a margin.
+const FINITE_STOP_WAIT: Duration = Duration::from_secs(5);
 
 /// Output ring buffer. `scrolled` counts lines above the bottom; 0 follows it.
 #[derive(Default)]
@@ -214,7 +219,14 @@ impl App {
         if self.web.stop() {
             self.say("== web dev server stopped");
         }
-        self.finite.term();
+        // The running finite action: SIGTERM, then SIGKILL after the grace (sent
+        // by its runner thread), and no later step starts.
+        self.cancel.store(true, Ordering::SeqCst);
+        self.finite.close();
+        let end = Instant::now() + FINITE_STOP_WAIT;
+        while self.finite.running() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     pub fn handle_key(&mut self, k: KeyEvent) {
@@ -620,6 +632,52 @@ mod tests {
         let t = log_text(&a);
         assert!(t.contains("FAILED"), "{t}");
         assert!(!t.contains("second-step-ran"), "{t}");
+    }
+
+    #[test]
+    fn quit_kills_a_finite_action_that_ignores_sigterm() {
+        let mut a = app();
+        a.root = std::env::current_dir().unwrap();
+        a.start_plan(Plan {
+            label: "Stubborn".into(),
+            steps: vec![
+                sv(&[
+                    "sh",
+                    "-c",
+                    "trap '' TERM; echo ready; while :; do sleep 1; done",
+                ]),
+                sv(&["sh", "-c", "echo second-step-ran; sleep 30"]),
+            ],
+            then: None,
+        });
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !log_text(&a).contains("ready") {
+            a.pump();
+            assert!(std::time::Instant::now() < end, "{}", log_text(&a));
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let pid = a.finite.pgid();
+        a.handle_key(key(KeyCode::Char('q')));
+        assert!(a.quit);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // SAFETY: signal 0 only checks that the process exists.
+        while unsafe { libc::kill(pid, 0) } == 0 && std::time::Instant::now() < end {
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let survived = unsafe { libc::kill(pid, 0) } == 0;
+        if survived {
+            // Do not leave it behind (the test failed anyway).
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+        assert!(!survived, "a SIGTERM-proof action outlived quit");
+        thread::sleep(std::time::Duration::from_millis(300));
+        a.pump();
+        assert!(
+            !log_text(&a).contains("second-step-ran"),
+            "{}",
+            log_text(&a)
+        );
+        assert!(!a.finite.running());
     }
 
     #[test]
