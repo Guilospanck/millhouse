@@ -177,7 +177,8 @@ async fn queued_ticket_runs_all_stages_in_order_and_ends_in_review_with_pr_url()
         t.history
     );
 
-    let sandbox = format!("millhouse-{}", id.to_lowercase());
+    let sandbox = sandbox_of(&id);
+    assert_eq!(sandbox, "millhouse-personal-t-0001");
     let applies = calls_of(&env.fake, "sandbox_apply");
     assert_eq!(applies.len(), 1);
     let spec = &applies[0]["spec"];
@@ -261,7 +262,7 @@ async fn tickets_are_picked_by_priority_then_id() {
         .collect();
     let expect: Vec<String> = [urgent1, urgent2, high, normal, low]
         .iter()
-        .map(|id| format!("millhouse-{}", id.to_lowercase()))
+        .map(|id| sandbox_of(id))
         .collect();
     assert_eq!(order, expect);
 }
@@ -299,7 +300,7 @@ async fn max_concurrent_one_runs_one_at_a_time() {
     let rec = env.state.get(&a).expect("record while running");
     assert_eq!(rec.stage, "prepare");
     assert_eq!(rec.job.as_deref(), Some("j-a1"));
-    assert_eq!(rec.sandbox, format!("millhouse-{}", a.to_lowercase()));
+    assert_eq!(rec.sandbox, sandbox_of(&a));
 
     env.fake.script("job_status", vec![exited(0)]);
     env.runner.wait_idle().await;
@@ -852,8 +853,9 @@ fn lost_contact(stage: &str) -> String {
     format!("lost contact with osh while starting {stage}; check the sandbox and queue again")
 }
 
+/// The sandbox of a `personal` ticket.
 fn sandbox_of(id: &str) -> String {
-    format!("millhouse-{}", id.to_lowercase())
+    format!("millhouse-personal-{}", id.to_lowercase())
 }
 
 /// A queued ticket with `tags`, plus one attachment when `attach`.
@@ -1342,6 +1344,47 @@ async fn stale_result_file_in_a_reused_sandbox_never_counts() {
             .any(|l| l == "rm -f -- /sandbox/result.json"),
         "{prepare}"
     );
+}
+
+const WORK: &str =
+    "[contexts.work]\nrepo_url_template = \"https://work.example.com/{project}.git\"\nproviders = [\"claude-work\"]\n";
+
+/// A ticket moved to another context gets another sandbox: osh leaves an existing one as
+/// it is, credentials included, so a reused name would carry the old context's grants.
+#[tokio::test(start_paused = true)]
+async fn context_is_part_of_the_sandbox_name() {
+    let env = setup_with(1, &format!("{PERSONAL}{WORK}"));
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_failed_prepare(&env.fake, exited(1), "boom");
+    run_once(&env).await;
+    assert_eq!(ticket(&env, &id).status, Status::Blocked);
+
+    env.store
+        .update(
+            &id,
+            millhouse::store::TicketPatch {
+                context: Some(Context::Work),
+                ..Default::default()
+            },
+            "owner",
+        )
+        .unwrap();
+    env.store.queue(&id, "owner").unwrap();
+    script_run(&env.fake, result_file(DONE));
+    run_once(&env).await;
+    assert_eq!(ticket(&env, &id).status, Status::InReview);
+
+    let names: Vec<Value> = calls_of(&env.fake, "sandbox_apply")
+        .into_iter()
+        .map(|a| a["spec"]["name"].clone())
+        .collect();
+    let work = format!("millhouse-work-{}", id.to_lowercase());
+    assert_eq!(names, vec![json!(sandbox_of(&id)), json!(work)]);
+    let execs = calls_of(&env.fake, "sandbox_exec");
+    assert_eq!(execs[0]["name"], json!(sandbox_of(&id)));
+    for e in &execs[1..] {
+        assert_eq!(e["name"], json!(work));
+    }
 }
 
 #[tokio::test(start_paused = true)]

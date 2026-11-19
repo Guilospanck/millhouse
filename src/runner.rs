@@ -125,9 +125,16 @@ fn panic_text(e: JoinError) -> String {
     s.chars().take(PANIC_TEXT_CHARS).collect()
 }
 
-/// The sandbox of a ticket: `millhouse-` plus the lower-cased ticket id.
-pub fn sandbox_name(ticket_id: &str) -> String {
-    format!("millhouse-{}", ticket_id.to_lowercase())
+/// The sandbox of a ticket: `millhouse-<context>-` plus the lower-cased ticket id. osh
+/// leaves an existing sandbox as it is (providers and repo grant included), so the context
+/// is part of the name: a ticket moved to another context never reuses the old one's
+/// credentials.
+pub fn sandbox_name(context: Context, ticket_id: &str) -> String {
+    format!(
+        "millhouse-{}-{}",
+        context_name(context),
+        ticket_id.to_lowercase()
+    )
 }
 
 /// `prefix` followed by the end of `detail`, at most `REASON_MAX_CHARS` chars in all.
@@ -623,7 +630,11 @@ impl<T: OshTransport> Runner<T> {
 
     /// Everything between the claim and the final status.
     async fn drive(&self, t: &Ticket, ctx: &ContextConfig, project: &str) -> End {
-        let plan = self.plan(t, ctx, project, sandbox_name(&t.id));
+        // `settings` has checked the context; this only avoids a panic.
+        let Some(context) = t.context else {
+            return End::Blocked("ticket has no context".into());
+        };
+        let plan = self.plan(t, ctx, project, sandbox_name(context, &t.id));
         let mut spec = Self::sandbox_spec(&plan.sandbox, ctx, &ctx.repo_url(project));
         if let Some(share) = &plan.share {
             spec["share"] = share.clone();
@@ -1111,6 +1122,15 @@ mod tests {
         assert_eq!(reason("p: ", "short"), "p: short");
         let long_prefix = "p".repeat(600);
         assert_eq!(reason(&long_prefix, "d").chars().count(), REASON_MAX_CHARS);
+    }
+
+    #[test]
+    fn sandbox_name_holds_context_and_lowercased_id() {
+        assert_eq!(
+            sandbox_name(Context::Personal, "T-0007"),
+            "millhouse-personal-t-0007"
+        );
+        assert_eq!(sandbox_name(Context::Work, "T-0007"), "millhouse-work-t-0007");
     }
 
     #[test]
