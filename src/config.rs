@@ -1,6 +1,8 @@
 //! Config file and bearer token, both kept in the millhouse home folder.
 
+use crate::ticket::Context;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -9,6 +11,7 @@ use std::path::{Path, PathBuf};
 const CONFIG_FILE: &str = "config.toml";
 const TOKEN_FILE: &str = "token";
 const TOKEN_BYTES: usize = 32;
+const OSH_TOKEN_FILE: &str = "osh-token";
 
 fn default_port() -> u16 {
     7878
@@ -56,6 +59,96 @@ pub struct Config {
     /// mode off. A leading `~/` means the home folder.
     #[serde(default = "default_attachment_roots")]
     pub attachment_roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub osh: OshConfig,
+    #[serde(default)]
+    pub runner: RunnerConfig,
+    /// Per ticket context (`personal`, `work`) settings for the runner.
+    #[serde(default)]
+    pub contexts: BTreeMap<String, ContextConfig>,
+}
+
+/// How the runner reaches the osh (openshell) service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct OshConfig {
+    pub url: String,
+    /// Empty (the default) means `<home>/osh-token`; `load_or_init` fills it in.
+    pub token_file: PathBuf,
+    /// The `osh` program, looked up on `PATH` unless it has a folder part.
+    pub program: PathBuf,
+}
+
+impl Default for OshConfig {
+    fn default() -> Self {
+        OshConfig {
+            url: "http://127.0.0.1:17800/mcp".into(),
+            token_file: PathBuf::new(),
+            program: PathBuf::from("osh"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RunnerConfig {
+    pub max_concurrent: usize,
+    pub poll_secs: u64,
+}
+
+impl Default for RunnerConfig {
+    fn default() -> Self {
+        RunnerConfig {
+            max_concurrent: 1,
+            poll_secs: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextConfig {
+    /// Clone URL with a `{project}` placeholder.
+    pub repo_url_template: String,
+    #[serde(default = "default_token_env_var")]
+    pub token_env_var: String,
+    #[serde(default = "default_image")]
+    pub image: String,
+    #[serde(default = "default_providers")]
+    pub providers: Vec<String>,
+    #[serde(default)]
+    pub toolchains: Vec<String>,
+    #[serde(default)]
+    pub stage_max_secs: Option<u64>,
+}
+
+fn default_token_env_var() -> String {
+    "MILLHOUSE_GITHUB_TOKEN".into()
+}
+
+fn default_image() -> String {
+    "claude-code:latest".into()
+}
+
+fn default_providers() -> Vec<String> {
+    vec!["claude-code".into()]
+}
+
+impl ContextConfig {
+    fn personal_default() -> Self {
+        ContextConfig {
+            repo_url_template: "https://github.com/Guilospanck/{project}.git".into(),
+            token_env_var: default_token_env_var(),
+            image: default_image(),
+            providers: default_providers(),
+            toolchains: Vec::new(),
+            stage_max_secs: None,
+        }
+    }
+
+    pub fn repo_url(&self, project: &str) -> String {
+        self.repo_url_template.replace("{project}", project)
+    }
 }
 
 /// `$MILLHOUSE_HOME`, else `~/.config/millhouse`.
@@ -95,6 +188,9 @@ impl Config {
                 if let Some(dir) = arg {
                     c.tickets_dir = dir;
                 }
+                if c.osh.token_file.as_os_str().is_empty() {
+                    c.osh.token_file = home.join(OSH_TOKEN_FILE);
+                }
                 Ok(c)
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -113,6 +209,15 @@ impl Config {
                     max_attachment_mb: default_max_attachment_mb(),
                     web_dir: default_web_dir(),
                     attachment_roots: default_attachment_roots(),
+                    osh: OshConfig {
+                        token_file: home.join(OSH_TOKEN_FILE),
+                        ..OshConfig::default()
+                    },
+                    runner: RunnerConfig::default(),
+                    contexts: BTreeMap::from([(
+                        "personal".to_string(),
+                        ContextConfig::personal_default(),
+                    )]),
                 };
                 ensure_home(home)?;
                 let text = toml::to_string(&c).map_err(io::Error::other)?;
@@ -131,6 +236,15 @@ impl Config {
 
     pub fn max_attachment_bytes(&self) -> u64 {
         self.max_attachment_mb.saturating_mul(1024 * 1024)
+    }
+
+    /// The settings for a ticket's context, if configured.
+    pub fn context(&self, c: Context) -> Option<&ContextConfig> {
+        let key = match c {
+            Context::Personal => "personal",
+            Context::Work => "work",
+        };
+        self.contexts.get(key)
     }
 
     /// `attachment_roots` with a leading `~` replaced by the home folder (kept as
@@ -225,6 +339,35 @@ pub fn load_or_create_token(home: &Path) -> io::Result<String> {
         return Err(e);
     }
     Ok(token)
+}
+
+/// The osh bearer token: a plain-text file readable by the owner only. Surrounding
+/// whitespace is trimmed; a missing or empty file is an error.
+pub fn read_osh_token(path: &Path) -> io::Result<String> {
+    let f = fs::File::open(path)?;
+    let m = f.metadata()?;
+    if !m.is_file() {
+        return Err(io::Error::other(format!(
+            "{} is not a plain file",
+            path.display()
+        )));
+    }
+    if m.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::other(format!(
+            "{} is readable by other users; run `chmod 600` on it",
+            path.display()
+        )));
+    }
+    let mut text = String::new();
+    f.take(4096).read_to_string(&mut text)?;
+    let t = text.trim();
+    if t.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is empty", path.display()),
+        ));
+    }
+    Ok(t.to_string())
 }
 
 /// Anchor `web_dir` to the current directory (once, at startup) and require that it
@@ -387,5 +530,93 @@ mod tests {
         let c = Config::load_or_init(d.path(), Some(PathBuf::from("rel/tickets"))).unwrap();
         assert!(c.tickets_dir.is_absolute());
         assert!(c.tickets_dir.ends_with("rel/tickets"));
+    }
+
+    fn ctx(template: &str) -> ContextConfig {
+        toml::from_str(&format!("repo_url_template = {template:?}")).unwrap()
+    }
+
+    #[test]
+    fn old_config_without_new_sections_loads_with_defaults() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("config.toml"), "tickets_dir = \"/t\"\n").unwrap();
+        let c = Config::load_or_init(d.path(), None).unwrap();
+        assert_eq!(c.runner.max_concurrent, 1);
+        assert_eq!(c.runner.poll_secs, 30);
+        assert_eq!(c.osh.url, "http://127.0.0.1:17800/mcp");
+        assert_eq!(c.osh.program, PathBuf::from("osh"));
+        assert_eq!(c.osh.token_file, d.path().join("osh-token"));
+        assert!(c.contexts.is_empty());
+    }
+
+    #[test]
+    fn context_lookup_by_ticket_context() {
+        let d = tempfile::tempdir().unwrap();
+        let c = Config::load_or_init(d.path(), Some(d.path().join("t"))).unwrap();
+        assert!(c.context(Context::Personal).is_some());
+        assert!(c.context(Context::Work).is_none());
+        std::fs::write(
+            d.path().join("config.toml"),
+            "tickets_dir = \"/t\"\n[contexts.work]\nrepo_url_template = \"x/{project}\"\nimage = \"w:1\"\nstage_max_secs = 60\n",
+        )
+        .unwrap();
+        let c = Config::load_or_init(d.path(), None).unwrap();
+        let w = c.context(Context::Work).unwrap();
+        assert_eq!(w.image, "w:1");
+        assert_eq!(w.stage_max_secs, Some(60));
+        assert!(c.context(Context::Personal).is_none());
+    }
+
+    #[test]
+    fn repo_url_replaces_project() {
+        assert_eq!(
+            ctx("https://h/{project}.git").repo_url("foo"),
+            "https://h/foo.git"
+        );
+    }
+
+    #[test]
+    fn new_config_contains_personal_context() {
+        let d = tempfile::tempdir().unwrap();
+        let c = Config::load_or_init(d.path(), Some(d.path().join("t"))).unwrap();
+        let p = c.context(Context::Personal).unwrap();
+        assert_eq!(
+            p.repo_url_template,
+            "https://github.com/Guilospanck/{project}.git"
+        );
+        assert_eq!(p.token_env_var, "MILLHOUSE_GITHUB_TOKEN");
+        assert_eq!(p.image, "claude-code:latest");
+        assert_eq!(p.providers, vec!["claude-code".to_string()]);
+        assert!(p.toolchains.is_empty());
+        assert_eq!(p.stage_max_secs, None);
+        let text = std::fs::read_to_string(d.path().join("config.toml")).unwrap();
+        assert!(text.contains("[contexts.personal]"), "{text}");
+        assert_eq!(Config::load_or_init(d.path(), None).unwrap(), c);
+    }
+
+    #[test]
+    fn osh_token_must_be_owner_only() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("osh-token");
+        assert_eq!(
+            read_osh_token(&p).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        std::fs::write(&p, "abc\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_osh_token(&p).is_err());
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_osh_token(&p).unwrap(), "abc");
+    }
+
+    #[test]
+    fn osh_token_is_trimmed_and_empty_is_error() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("osh-token");
+        std::fs::write(&p, "  tok \r\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_osh_token(&p).unwrap(), "tok");
+        std::fs::write(&p, " \n").unwrap();
+        assert!(read_osh_token(&p).is_err());
     }
 }
