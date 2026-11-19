@@ -1,7 +1,7 @@
 use millhouse::config::Config;
 use millhouse::osh::{FakeTransport, OshClient, OshError, OshTransport};
 use millhouse::playbook::{NOTE_SKIPPED, before_stages};
-use millhouse::runner::Runner;
+use millhouse::runner::{CANCELLED_NOTE, Runner};
 use millhouse::runner_state::{RunRecord, RunnerState};
 use millhouse::store::{Filter, NewTicket, Store, TicketEntry};
 use millhouse::ticket::{Context, Priority, Status, Ticket};
@@ -1666,6 +1666,82 @@ async fn resume_counts_resumed_tickets_against_max_concurrent() {
     run_once(&env).await;
     assert_eq!(ticket(&env, &b).status, Status::InReview);
     assert_eq!(calls_of(&env.fake, "sandbox_apply").len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_past_a_lowered_limit_follows_every_job_but_waits_to_start_stages() {
+    // Two runs were left going by a runner with a higher limit; this one allows one.
+    let env = setup(1);
+    let a = working_with_record(&env, Some("prepare"), Some("j-pa"));
+    let b = working_with_record(&env, Some("prepare"), Some("j-pb"));
+    env.fake.script(
+        "job_status",
+        vec![exited(0), exited(0), running(), exited(0), exited(0)],
+    );
+    env.fake.script(
+        "sandbox_exec",
+        vec![
+            job("j-a-agent"),
+            result_file(DONE),
+            job("j-b-agent"),
+            result_file(DONE),
+        ],
+    );
+    env.runner.resume().await;
+    env.runner.wait_idle().await;
+    assert_eq!(ticket(&env, &a).status, Status::InReview);
+    assert_eq!(ticket(&env, &b).status, Status::InReview);
+    // Both prepare jobs were followed at once, but b's agent started only after a's run.
+    let polled: Vec<Value> = calls_of(&env.fake, "job_status")
+        .into_iter()
+        .map(|a| a["job"].clone())
+        .collect();
+    assert!(polled[..2].contains(&json!("j-pa")), "{polled:?}");
+    assert!(polled[..2].contains(&json!("j-pb")), "{polled:?}");
+    let names: Vec<Value> = calls_of(&env.fake, "sandbox_exec")
+        .into_iter()
+        .map(|e| e["name"].clone())
+        .collect();
+    let (sa, sb) = (json!(sandbox_of(&a)), json!(sandbox_of(&b)));
+    assert_eq!(names, [sa.clone(), sa, sb.clone(), sb]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn resumed_run_waiting_for_a_slot_stops_when_the_owner_moves_it() {
+    let env = setup(1);
+    let a = working_with_record(&env, Some("prepare"), Some("j-pa"));
+    let b = working_with_record(&env, Some("prepare"), Some("j-pb"));
+    // a's agent stays running, so b keeps waiting for the slot.
+    env.fake
+        .script("job_status", vec![exited(0), exited(0), running()]);
+    env.fake.script("sandbox_exec", vec![job("j-a-agent")]);
+    env.runner.resume().await;
+    // a's agent has been polled, so both prepare jobs are done and b is waiting.
+    eventually(|| {
+        calls_of(&env.fake, "job_status")
+            .iter()
+            .any(|c| c["job"] == "j-a-agent")
+    })
+    .await;
+    env.store
+        .set_status(&b, Status::Backlog, None, "owner")
+        .unwrap();
+    env.fake.script("job_status", vec![exited(0)]);
+    env.fake.script("sandbox_exec", vec![result_file(DONE)]);
+    env.runner.wait_idle().await;
+    let tb = ticket(&env, &b);
+    assert_eq!(tb.status, Status::Backlog);
+    assert_eq!(
+        tb.history.last().unwrap().text,
+        format!("comment: {CANCELLED_NOTE}")
+    );
+    assert_eq!(ticket(&env, &a).status, Status::InReview);
+    let names: Vec<Value> = calls_of(&env.fake, "sandbox_exec")
+        .into_iter()
+        .map(|e| e["name"].clone())
+        .collect();
+    assert!(!names.contains(&json!(sandbox_of(&b))), "{names:?}");
+    assert!(env.state.all().is_empty());
 }
 
 /// A `working` ticket of `context` with a record for `stage` and job `j-agent`.

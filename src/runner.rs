@@ -270,14 +270,17 @@ impl Retry {
     }
 }
 
-/// Removes a ticket id from the running set when its run ends, even by a panic.
+/// Removes a ticket id from the running and admitted sets when its run ends, even by a
+/// panic.
 struct RunningGuard {
     running: Arc<Mutex<HashSet<String>>>,
+    admitted: Arc<Mutex<HashSet<String>>>,
     id: String,
 }
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
+        lock(&self.admitted).remove(&self.id);
         lock(&self.running).remove(&self.id);
     }
 }
@@ -295,6 +298,11 @@ struct Inner<T: OshTransport> {
     /// Tickets with a run in progress. An id is inserted under the lock before its run is
     /// spawned and removed when the run ends, so a ticket is never started twice at once.
     running: Arc<Mutex<HashSet<String>>>,
+    /// The runs that hold one of the `max_concurrent` slots: a subset of `running`. A run
+    /// resumed while more than `max_concurrent` were left running (the limit was lowered
+    /// between starts) is in `running` but not here; it follows its job in flight, then
+    /// waits for a slot before it starts another stage (see `wait_slot`).
+    admitted: Arc<Mutex<HashSet<String>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     backoff: Mutex<OshBackoff>,
 }
@@ -328,6 +336,7 @@ impl<T: OshTransport> Runner<T> {
                 state,
                 poll: poll_interval,
                 running: Default::default(),
+                admitted: Default::default(),
                 tasks: Default::default(),
                 backoff: Mutex::new(OshBackoff::new(poll_interval)),
             }),
@@ -369,6 +378,8 @@ impl<T: OshTransport> Runner<T> {
                 if !running.insert(t.id.clone()) {
                     continue;
                 }
+                // `running` holds every admitted run, so a slot is free here too.
+                lock(&self.inner.admitted).insert(t.id.clone());
             }
             self.spawn_run(t.id, |me, id| async move { me.run_ticket(&id).await });
         }
@@ -379,9 +390,11 @@ impl<T: OshTransport> Runner<T> {
     /// For each record in the state file: a ticket that is no longer `working` (or is gone)
     /// loses its record. A record without a job may or may not have a stage running in osh,
     /// which osh cannot tell, so its ticket is `blocked`. A record with a job is resumed:
-    /// it takes a slot in the running set (counted against `max_concurrent`) and follows
-    /// that job, then the stages after it. A `working` ticket that no record explains is
-    /// `blocked` with `runner restarted and lost the run`.
+    /// it joins the running set (counted against `max_concurrent`) and follows that job,
+    /// then the stages after it. Its job is already running in osh, so it is followed even
+    /// past `max_concurrent`; the runs past the limit (least urgent, then newest) wait for
+    /// a free slot before they start another stage. A `working` ticket that no record
+    /// explains is `blocked` with `runner restarted and lost the run`.
     pub async fn resume(&self) {
         let mut live = Vec::new();
         for rec in self.inner.state.all() {
@@ -390,7 +403,7 @@ impl<T: OshTransport> Runner<T> {
             }
             let id = rec.ticket.clone();
             match self.with_store(move |s| s.get(&id)).await {
-                Ok(t) if t.status == Status::Working => live.push(rec),
+                Ok(t) if t.status == Status::Working => live.push((rank(t.priority), rec)),
                 // Unreadable for now: keep the record for the next start.
                 Err(StoreError::Io(e)) => {
                     eprintln!("millhouse: runner: {}: cannot resume: {e}", rec.ticket);
@@ -409,7 +422,10 @@ impl<T: OshTransport> Runner<T> {
                 .await;
             }
         }
-        for rec in live {
+        // Most urgent first, then oldest id, as `tick` picks.
+        live.sort_by(|(ra, a), (rb, b)| ra.cmp(rb).then_with(|| a.ticket.cmp(&b.ticket)));
+        let max = self.inner.cfg.runner.max_concurrent;
+        for (_, rec) in live {
             let id = rec.ticket.clone();
             let Some(job) = rec.job.clone() else {
                 let r = lost_contact(&rec.stage);
@@ -422,6 +438,12 @@ impl<T: OshTransport> Runner<T> {
             };
             if !lock(&self.inner.running).insert(id.clone()) {
                 continue;
+            }
+            {
+                let mut admitted = lock(&self.inner.admitted);
+                if admitted.len() < max {
+                    admitted.insert(id.clone());
+                }
             }
             self.spawn_run(
                 id,
@@ -439,6 +461,7 @@ impl<T: OshTransport> Runner<T> {
     {
         let guard = RunningGuard {
             running: self.inner.running.clone(),
+            admitted: self.inner.admitted.clone(),
             id: id.clone(),
         };
         let me = self.clone();
@@ -686,6 +709,9 @@ impl<T: OshTransport> Runner<T> {
     /// Run `plan`'s stages from index `from`, then read the result.
     async fn run_from(&self, id: &str, plan: &Plan, from: usize) -> End {
         for stage in &plan.stages[from..] {
+            if let Err(end) = self.wait_slot(id).await {
+                return end;
+            }
             let job = match self
                 .start_stage(id, &plan.sandbox, stage, plan.max_secs)
                 .await
@@ -837,6 +863,28 @@ impl<T: OshTransport> Runner<T> {
         }
     }
 
+    /// Return once run `id` holds a `max_concurrent` slot, taking a free one if it has
+    /// none (only a resumed run past the limit lacks one). While it waits, the owner moving
+    /// the ticket out of `working` ends the run as cancelled; there is no job to cancel.
+    async fn wait_slot(&self, id: &str) -> Result<(), End> {
+        loop {
+            {
+                let mut admitted = lock(&self.inner.admitted);
+                if admitted.contains(id) {
+                    return Ok(());
+                }
+                if admitted.len() < self.inner.cfg.runner.max_concurrent {
+                    admitted.insert(id.to_string());
+                    return Ok(());
+                }
+            }
+            if self.left_working(id).await {
+                return Err(End::Cancelled);
+            }
+            tokio::time::sleep(self.inner.poll).await;
+        }
+    }
+
     /// Whether ticket `id` is gone or no longer `working`. A store IO error is not taken
     /// as an owner change.
     async fn left_working(&self, id: &str) -> bool {
@@ -916,12 +964,14 @@ impl<T: OshTransport> Runner<T> {
             End::Review(url) => {
                 let outcome = format!("pull request {url}");
                 let wrote = self
-                    .guarded(id, Status::Working, move |s, id, expect| match s.set_review_if(id, expect, &url, ACTOR) {
-                        Err(StoreError::Invalid(e)) => {
-                            let r = reason("cannot save pr_url: ", &e);
-                            s.set_status_if(id, expect, Status::Blocked, Some(&r), ACTOR)
+                    .guarded(id, Status::Working, move |s, id, expect| {
+                        match s.set_review_if(id, expect, &url, ACTOR) {
+                            Err(StoreError::Invalid(e)) => {
+                                let r = reason("cannot save pr_url: ", &e);
+                                s.set_status_if(id, expect, Status::Blocked, Some(&r), ACTOR)
+                            }
+                            other => other,
                         }
-                        other => other,
                     })
                     .await;
                 (wrote, outcome)

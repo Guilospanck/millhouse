@@ -1387,7 +1387,9 @@ mod tests {
         let t = s.create(new("a"), "me").unwrap();
         let n = t.history.len();
         let url = "https://github.com/o/r/pull/1";
-        let r = s.set_review_if(&t.id, Status::Working, url, "runner").unwrap();
+        let r = s
+            .set_review_if(&t.id, Status::Working, url, "runner")
+            .unwrap();
         assert!(matches!(r, IfStatus::Moved(Status::Backlog)), "{r:?}");
         let same = s.get(&t.id).unwrap();
         assert_eq!(same.pr_url, None);
