@@ -13,11 +13,13 @@ Open the printed `board:` URL (it carries the access token in the `#token=` frag
 
 ## Token and Claude
 
-The access token is in `~/.config/millhouse/token`. Register the MCP server with Claude:
+The access token is in `~/.config/millhouse/token`. Register the MCP server with Claude, for every project (user scope):
 
 ```sh
-claude mcp add --transport http millhouse http://127.0.0.1:7878/mcp --header "Authorization: Bearer <token>"
+just mcp-add
 ```
+
+It runs `claude mcp add-json --scope user millhouse` with the server URL and a `headersHelper`: Claude runs `scripts/mcp-headers.sh` on each connection, and the script prints the `Authorization: Bearer` header from the token file. So the token is never in a command line or in Claude's config (`~/.claude.json`). The helper is called by its absolute path in this clone: run `just mcp-add` again after moving the clone or changing `MILLHOUSE_HOME` or the port. Without `just`, register it by hand the same way, or with a static header (`claude mcp add --scope user --transport http millhouse http://127.0.0.1:7878/mcp --header "Authorization: Bearer <token>"`), which puts the token in the command line and in `~/.claude.json`.
 
 The server listens on 127.0.0.1 only.
 
@@ -76,6 +78,6 @@ A `blocked` ticket is retried by queueing it again (`queue` in the board or MCP)
 - Run: `serve` builds the board if needed and starts the server (`just serve --tickets-dir <folder>` on the first run); `url`, `open`, `copy-url` and `token-path` find the board and the token.
 - Build: `web-install`, `web-build`, `web-dev`, `build`, `build-rust`.
 - Test and lint: `test`, `test-rust`, `test-web`, `lint`, `fmt`, `fmt-check`, and `check` (format, lint and tests: the gate before merging).
-- Claude: `mcp-add`, `mcp-remove`, `mcp-status` register the MCP server using the token file. `mcp-add` registers at Claude's default `local` scope (replacing an earlier `millhouse` registration), and the token is briefly visible in the process list while it runs, because it is in `claude`'s arguments.
+- Claude: `mcp-add`, `mcp-remove`, `mcp-status` manage the MCP registration. `mcp-add` registers at `user` scope (every project), replacing an earlier `millhouse` registration at user scope and a `local` one in this repository from an older `mcp-add`; Claude reads the token through `scripts/mcp-headers.sh` (see "Token and Claude"), so it never appears in a process list. `mcp-remove` removes the user-scope registration; `mcp-status` runs `claude mcp get millhouse`.
 - Secrets: `hooks-install` (once per clone; needs `brew install gitleaks`) makes git scan each commit's staged changes with gitleaks and refuse the commit on a finding. `secrets-scan` scans the whole history and the working tree. Remove a flagged secret (and rotate it if real); a false positive goes in `.gitleaksignore` with the reason.
 - `check-go` tests the menu itself. `clean` removes the build output only, never the tickets folder or the config.

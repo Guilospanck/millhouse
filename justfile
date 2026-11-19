@@ -154,7 +154,7 @@ copy-url:
 # Claude (MCP registration)
 # ---------------------------------------------------------------------------
 
-[doc("Register the MCP server with Claude (reads the token from the token file)")]
+[doc("Register the MCP server with Claude at user scope (every project); Claude reads the token through scripts/mcp-headers.sh")]
 [no-exit-message]
 mcp-add:
     #!/usr/bin/env bash
@@ -163,13 +163,23 @@ mcp-add:
     [ -f "$home/token" ] || { echo "no token at $home/token: run \`just serve\` once to create it" >&2; exit 1; }
     url=$({{ me }} _url)
     base=${url%%/#*}
-    # Re-running works: drop an earlier registration first (not found is fine).
-    claude mcp remove millhouse >/dev/null 2>&1 || true
-    claude mcp add --transport http millhouse "$base/mcp" --header "Authorization: Bearer $(tr -d '\n\r' < "$home/token")"
+    # No token in the registration: Claude runs this helper on each connection
+    # and it prints the Authorization header from the token file. Claude runs
+    # it in a shell from ~/.claude, so absolute paths, single-quoted.
+    q() { local s=${1//\'/\'\\\'\'}; printf "'%s'" "$s"; }
+    helper="bash $(q {{ quote(justfile_directory() / "scripts/mcp-headers.sh") }}) $(q "$home")"
+    helper=${helper//\\/\\\\}
+    helper=${helper//\"/\\\"}
+    json=$(printf '{"type":"http","url":"%s/mcp","headersHelper":"%s"}' "$base" "$helper")
+    # Re-running works: drop an earlier registration first (not found is fine),
+    # including a `local` one in this repository from an older mcp-add.
+    claude mcp remove --scope user millhouse >/dev/null 2>&1 || true
+    claude mcp remove --scope local millhouse >/dev/null 2>&1 || true
+    claude mcp add-json --scope user millhouse "$json"
 
-[doc("Remove the MCP registration from Claude")]
+[doc("Remove the MCP registration (user scope) from Claude")]
 mcp-remove:
-    claude mcp remove millhouse
+    claude mcp remove --scope user millhouse
 
 [doc("Show Claude's MCP registration for millhouse")]
 mcp-status:

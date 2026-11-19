@@ -135,13 +135,13 @@ pub fn catalogue() -> Vec<Action> {
             "Claude",
             "Register MCP with Claude",
             Do::Run("mcp-add"),
-            "just mcp-add: claude mcp add millhouse, with the token read from the token file.",
+            "just mcp-add: claude mcp add-json millhouse at user scope; Claude reads the token through scripts/mcp-headers.sh.",
         ),
         a(
             "Claude",
             "Unregister",
             Do::Run("mcp-remove"),
-            "just mcp-remove: claude mcp remove millhouse.",
+            "just mcp-remove: claude mcp remove --scope user millhouse.",
         ),
         a(
             "Claude",
