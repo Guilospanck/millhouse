@@ -63,8 +63,10 @@ pub struct Config {
     pub osh: OshConfig,
     #[serde(default)]
     pub runner: RunnerConfig,
-    /// Per ticket context (`personal`, `work`) settings for the runner.
-    #[serde(default)]
+    /// Per ticket context (`personal`, `work`) settings for the runner. A file with no
+    /// `contexts` table (one written before contexts existed) gets the same `personal`
+    /// context a new file gets; `work` is never added on its own.
+    #[serde(default = "default_contexts")]
     pub contexts: BTreeMap<String, ContextConfig>,
 }
 
@@ -120,6 +122,10 @@ pub struct ContextConfig {
     pub toolchains: Vec<String>,
     #[serde(default)]
     pub stage_max_secs: Option<u64>,
+}
+
+fn default_contexts() -> BTreeMap<String, ContextConfig> {
+    BTreeMap::from([("personal".to_string(), ContextConfig::personal_default())])
 }
 
 fn default_token_env_var() -> String {
@@ -214,10 +220,7 @@ impl Config {
                         ..OshConfig::default()
                     },
                     runner: RunnerConfig::default(),
-                    contexts: BTreeMap::from([(
-                        "personal".to_string(),
-                        ContextConfig::personal_default(),
-                    )]),
+                    contexts: default_contexts(),
                 };
                 ensure_home(home)?;
                 let text = toml::to_string(&c).map_err(io::Error::other)?;
@@ -546,7 +549,14 @@ mod tests {
         assert_eq!(c.osh.url, "http://127.0.0.1:17800/mcp");
         assert_eq!(c.osh.program, PathBuf::from("osh"));
         assert_eq!(c.osh.token_file, d.path().join("osh-token"));
-        assert!(c.contexts.is_empty());
+        // A file written before contexts existed gets the same `personal` as a new file;
+        // `work` must still be configured on purpose.
+        assert_eq!(
+            c.context(Context::Personal),
+            Some(&ContextConfig::personal_default())
+        );
+        assert!(c.context(Context::Work).is_none());
+        assert_eq!(c.contexts.len(), 1);
     }
 
     #[test]

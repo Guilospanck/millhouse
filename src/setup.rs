@@ -1050,6 +1050,37 @@ mod tests {
         assert_eq!(state(&cs, "provider"), &CheckState::Ok);
     }
 
+    /// A config written before contexts existed (no `contexts` table at all) still makes
+    /// setup check the `personal` context's repo secret and provider.
+    #[tokio::test]
+    async fn old_config_without_contexts_checks_personal_secret_and_provider() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("config.toml"),
+            format!(
+                "tickets_dir = {:?}\nport = 7878\n",
+                d.path().join("tickets").to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let mut c = Config::load_or_init(d.path(), None).unwrap();
+        c.osh.program = "osh".into();
+        write_token(&c, 0o600);
+        let sh = healthy();
+        sh.script("mcp secret list", vec![out("")]);
+        let mut o = opts(true, false, true);
+        o.interactive = false;
+        let cs = run_setup(&c, d.path(), &sh, &o, &missing_options()).await;
+        assert_eq!(state(&cs, "repo_secret"), &CheckState::NeedsYou);
+        let fix = &cs.iter().find(|x| x.name == "repo_secret").unwrap().fix;
+        assert!(
+            fix.contains("osh mcp secret set MILLHOUSE_GITHUB_TOKEN"),
+            "{fix}"
+        );
+        assert_eq!(state(&cs, "provider"), &CheckState::NeedsYou);
+        assert!(!all_clear(&cs));
+    }
+
     #[tokio::test]
     async fn shares_only_with_flag() {
         let d = tempfile::tempdir().unwrap();
