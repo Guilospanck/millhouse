@@ -1260,6 +1260,87 @@ async fn retry_of_blocked_ticket_reuses_sandbox_name() {
     assert!(notes[0].contains(&sandbox_of(&id)), "{}", notes[0]);
 }
 
+/// A reused sandbox holding an earlier run's `/sandbox/result.json`: the `cat` reads that
+/// stale file unless a stage removed it first. Records whether the removal came before
+/// the agent started.
+struct StaleResultFile {
+    fake: Arc<FakeTransport>,
+    removed: std::sync::atomic::AtomicBool,
+    removed_before_agent: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl OshTransport for StaleResultFile {
+    async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+        if tool == "sandbox_exec" {
+            let argv: Vec<String> = args["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap().to_string())
+                .collect();
+            let removes = argv
+                .iter()
+                .any(|a| a.lines().any(|l| l == "rm -f -- /sandbox/result.json"));
+            if removes {
+                self.removed.store(true, Ordering::SeqCst);
+            }
+            if argv.iter().any(|a| a == "claude") {
+                self.removed_before_agent
+                    .store(self.removed.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+            if argv == ["cat", "/sandbox/result.json"] {
+                self.fake.call(tool, args).await?;
+                return Ok(if self.removed.load(Ordering::SeqCst) {
+                    json!({"exit_code": 1, "stdout": "", "stderr": "cat: /sandbox/result.json: No such file or directory"})
+                } else {
+                    json!({"exit_code": 0, "stdout": DONE, "stderr": ""})
+                });
+            }
+        }
+        self.fake.call(tool, args).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_result_file_in_a_reused_sandbox_never_counts() {
+    let before_agent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = before_agent.clone();
+    let env = setup_transport(1, PERSONAL, move |fake, _| StaleResultFile {
+        fake,
+        removed: Default::default(),
+        removed_before_agent: flag,
+    });
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    // The sandbox is reused, and the agent exits 0 without writing a result.
+    env.fake.script(
+        "sandbox_apply",
+        vec![Ok(json!({"action": "unchanged", "name": sandbox_of(&id)}))],
+    );
+    env.fake.script(
+        "sandbox_exec",
+        vec![job("j-prepare"), job("j-agent"), result_file("unused")],
+    );
+    env.fake.script("job_status", vec![exited(0)]);
+    run_once(&env).await;
+    let t = ticket(&env, &id);
+    let r = blocked_reason(&t);
+    assert!(r.contains("missing"), "{r}");
+    assert_eq!(t.pr_url, None);
+    assert!(
+        before_agent.load(Ordering::SeqCst),
+        "the removal must run before the agent stage"
+    );
+    let execs = calls_of(&env.fake, "sandbox_exec");
+    assert_eq!(execs.len(), 3, "{execs:#?}");
+    let prepare = execs[0]["argv"][2].as_str().unwrap();
+    assert!(
+        prepare
+            .lines()
+            .any(|l| l == "rm -f -- /sandbox/result.json"),
+        "{prepare}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn lost_reply_at_exec_start_blocks_and_never_starts_a_second_copy() {
     for (execs, stage, n) in [
