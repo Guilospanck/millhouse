@@ -141,6 +141,13 @@ struct Retry {
 
 impl Retry {
     /// `Ok` to try again (after `wait`), `Err` to give up with this error.
+    ///
+    /// The rule: `Unreachable` is transient (osh down or restarting) and is retried
+    /// without limit. `Bad` and `Refused` mean osh answered, so they are permanent faults:
+    /// `Refused` gives up at once, and `Bad` gives up at the `MAX_BAD_IN_A_ROW`-th (10th)
+    /// `Bad` since the last good reply (`ok` resets the count; an `Unreachable` in between
+    /// does not), so one garbled reply is tolerated but a broken osh does not hold a
+    /// `max_concurrent` slot forever.
     fn on_error(&mut self, e: OshError) -> Result<(), OshError> {
         match e {
             OshError::Unreachable(_) => {}
@@ -319,7 +326,8 @@ impl<T: OshTransport> Runner<T> {
 
     /// Run ticket `id` from `queued` to `in_review` or `blocked` (or back to `queued`
     /// when osh cannot be reached). A ticket that is no longer `queued` is left alone.
-    pub async fn run_ticket(&self, id: &str) {
+    /// Private: runs start only through `tick`, which holds the running set.
+    async fn run_ticket(&self, id: &str) {
         let t = {
             let id2 = id.to_string();
             match self.with_store(move |s| s.get(&id2)).await {

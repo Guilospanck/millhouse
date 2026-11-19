@@ -701,3 +701,140 @@ async fn sandbox_is_never_deleted() {
     assert!(!tools.iter().any(|t| t == "sandbox_delete"), "{tools:?}");
     assert_eq!(calls_of(&env.fake, "sandbox_apply").len(), 3);
 }
+
+fn bad() -> Result<Value, OshError> {
+    Err(OshError::Bad("protocol error: garbled reply".into()))
+}
+
+fn unreachable() -> Result<Value, OshError> {
+    Err(OshError::Unreachable("connection refused".into()))
+}
+
+#[tokio::test(start_paused = true)]
+async fn ten_bad_poll_replies_in_a_row_block_with_stage_and_osh_error() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_run(&env.fake, result_file(DONE));
+    let mut polls = vec![bad(); 10];
+    polls.push(exited(0));
+    env.fake.script("job_status", polls);
+    script_output(&env.fake, "never read");
+    run_once(&env).await;
+    let r = blocked_reason(&ticket(&env, &id));
+    assert!(r.contains("prepare"), "{r}");
+    assert!(r.contains("protocol error: garbled reply"), "{r}");
+    assert_eq!(calls_of(&env.fake, "job_status").len(), 10);
+    // The agent never started.
+    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 1);
+    assert!(env.state.all().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn nine_bad_poll_replies_then_a_good_one_reset_the_count() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_run(&env.fake, result_file(DONE));
+    // 18 Bad in all, but never 10 without a good reply between them.
+    let mut polls = vec![bad(); 9];
+    polls.push(running());
+    polls.extend(vec![bad(); 9]);
+    polls.push(exited(0));
+    env.fake.script("job_status", polls);
+    run_once(&env).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    // 20 polls for prepare, 1 for the agent (the last reply repeats).
+    assert_eq!(calls_of(&env.fake, "job_status").len(), 21);
+    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_poll_blocks_at_once_with_osh_message() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_run(&env.fake, result_file(DONE));
+    env.fake.script(
+        "job_status",
+        vec![
+            Err(OshError::Refused("no such job j-prepare".into())),
+            exited(0),
+        ],
+    );
+    run_once(&env).await;
+    let r = blocked_reason(&ticket(&env, &id));
+    assert!(r.contains("prepare"), "{r}");
+    assert!(r.contains("no such job j-prepare"), "{r}");
+    assert_eq!(calls_of(&env.fake, "job_status").len(), 1);
+    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 1);
+    assert!(env.state.all().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_result_read_blocks_at_once_with_osh_message() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_run(
+        &env.fake,
+        Err(OshError::Refused("sandbox millhouse-x is stopped".into())),
+    );
+    // A retry would get a good result; there must be none.
+    env.fake.script(
+        "sandbox_exec",
+        vec![
+            job("j-prepare"),
+            job("j-agent"),
+            Err(OshError::Refused("sandbox millhouse-x is stopped".into())),
+            result_file(DONE),
+        ],
+    );
+    run_once(&env).await;
+    let t = ticket(&env, &id);
+    let r = blocked_reason(&t);
+    assert!(r.contains("result.json"), "{r}");
+    assert!(r.contains("sandbox millhouse-x is stopped"), "{r}");
+    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 3);
+    assert_eq!(t.pr_url, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unreachable_for_many_polls_never_blocks() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_run(&env.fake, result_file(DONE));
+    let mut polls = vec![unreachable(); 50];
+    polls.push(exited(0));
+    env.fake.script("job_status", polls);
+    // The result read also rides out an outage.
+    env.fake.script(
+        "sandbox_exec",
+        vec![
+            job("j-prepare"),
+            job("j-agent"),
+            unreachable(),
+            unreachable(),
+            unreachable(),
+            unreachable(),
+            unreachable(),
+            unreachable(),
+            unreachable(),
+            unreachable(),
+            unreachable(),
+            unreachable(),
+            unreachable(),
+            unreachable(),
+            result_file(DONE),
+        ],
+    );
+    run_once(&env).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert_eq!(calls_of(&env.fake, "job_status").len(), 52);
+    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 15);
+}
+
+fn script_output(fake: &FakeTransport, text: &str) {
+    fake.script(
+        "job_output",
+        vec![Ok(json!({"stdout": text, "stderr": "", "more": false}))],
+    );
+}
