@@ -11,7 +11,7 @@ use crate::playbook::{
     AttachmentNote, Stage, after_stages, agent_argv, agent_prompt, before_stages,
 };
 use crate::runner_state::{RunRecord, RunnerState, RunnerStatus};
-use crate::store::{self, Filter, Store, StoreError, TicketEntry};
+use crate::store::{self, Filter, IfStatus, Store, StoreError, TicketEntry};
 use crate::ticket::{Context, Priority, Status, Ticket};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -403,8 +403,8 @@ impl<T: OshTransport> Runner<T> {
                 self.inner.state.get(&t.id).is_some() || lock(&self.inner.running).contains(&t.id);
             if !explained {
                 let r = LOST_RUN.to_string();
-                self.guarded(&t.id, Status::Working, move |s, id| {
-                    s.set_status(id, Status::Blocked, Some(&r), ACTOR).map(drop)
+                self.guarded(&t.id, Status::Working, move |s, id, expect| {
+                    s.set_status_if(id, expect, Status::Blocked, Some(&r), ACTOR)
                 })
                 .await;
             }
@@ -413,8 +413,8 @@ impl<T: OshTransport> Runner<T> {
             let id = rec.ticket.clone();
             let Some(job) = rec.job.clone() else {
                 let r = lost_contact(&rec.stage);
-                self.guarded(&id, Status::Working, move |s, id| {
-                    s.set_status(id, Status::Blocked, Some(&r), ACTOR).map(drop)
+                self.guarded(&id, Status::Working, move |s, id, expect| {
+                    s.set_status_if(id, expect, Status::Blocked, Some(&r), ACTOR)
                 })
                 .await;
                 self.forget(&id).await;
@@ -508,17 +508,16 @@ impl<T: OshTransport> Runner<T> {
         let (ctx, project) = match self.settings(&t) {
             Ok(v) => v,
             Err(r) => {
-                self.guarded(id, Status::Queued, move |s, id| {
-                    s.set_status(id, Status::Blocked, Some(&r), ACTOR).map(drop)
+                self.guarded(id, Status::Queued, move |s, id, expect| {
+                    s.set_status_if(id, expect, Status::Blocked, Some(&r), ACTOR)
                 })
                 .await;
                 return;
             }
         };
         let claimed = self
-            .guarded(id, Status::Queued, |s, id| {
-                s.set_status(id, Status::Working, Some("runner: started"), ACTOR)
-                    .map(drop)
+            .guarded(id, Status::Queued, |s, id, expect| {
+                s.set_status_if(id, expect, Status::Working, Some("runner: started"), ACTOR)
             })
             .await;
         if claimed != Wrote::Done {
@@ -898,8 +897,8 @@ impl<T: OshTransport> Runner<T> {
         } else {
             format!("runner crashed: {}", text.trim())
         };
-        self.guarded(id, Status::Working, move |s, id| {
-            s.set_status(id, Status::Blocked, Some(&r), ACTOR).map(drop)
+        self.guarded(id, Status::Working, move |s, id, expect| {
+            s.set_status_if(id, expect, Status::Blocked, Some(&r), ACTOR)
         })
         .await;
         self.forget(id).await;
@@ -917,15 +916,12 @@ impl<T: OshTransport> Runner<T> {
             End::Review(url) => {
                 let outcome = format!("pull request {url}");
                 let wrote = self
-                    .guarded(id, Status::Working, move |s, id| {
-                        match s.set_pr_url(id, &url, ACTOR) {
-                            Ok(_) => s.set_status(id, Status::InReview, None, ACTOR),
-                            Err(e) => {
-                                let r = reason("cannot save pr_url: ", &e.to_string());
-                                s.set_status(id, Status::Blocked, Some(&r), ACTOR)
-                            }
+                    .guarded(id, Status::Working, move |s, id, expect| match s.set_review_if(id, expect, &url, ACTOR) {
+                        Err(StoreError::Invalid(e)) => {
+                            let r = reason("cannot save pr_url: ", &e);
+                            s.set_status_if(id, expect, Status::Blocked, Some(&r), ACTOR)
                         }
-                        .map(drop)
+                        other => other,
                     })
                     .await;
                 (wrote, outcome)
@@ -933,22 +929,22 @@ impl<T: OshTransport> Runner<T> {
             End::Blocked(r) => {
                 let outcome = format!("would have blocked: {r}");
                 let wrote = self
-                    .guarded(id, Status::Working, move |s, id| {
-                        s.set_status(id, Status::Blocked, Some(&r), ACTOR).map(drop)
+                    .guarded(id, Status::Working, move |s, id, expect| {
+                        s.set_status_if(id, expect, Status::Blocked, Some(&r), ACTOR)
                     })
                     .await;
                 (wrote, outcome)
             }
             End::Requeue => {
                 let wrote = self
-                    .guarded(id, Status::Working, |s, id| {
-                        s.set_status(
+                    .guarded(id, Status::Working, |s, id, expect| {
+                        s.set_status_if(
                             id,
+                            expect,
                             Status::Queued,
                             Some("osh unreachable, will retry"),
                             ACTOR,
                         )
-                        .map(drop)
                     })
                     .await;
                 (wrote, "osh could not be reached".to_string())
@@ -966,23 +962,22 @@ impl<T: OshTransport> Runner<T> {
         }
     }
 
-    /// Re-read ticket `id` and run `write` only if its status is still `expect`, all in one
-    /// store task so the window for an owner's write in between is as small as the store
-    /// allows. Logs a store error.
+    /// Run `write`, a store write conditional on ticket `id` still being `expect`
+    /// (`Store::set_status_if` and kin, which check and write under one store lock, so an
+    /// owner's write can never land in between). Logs a store error.
     async fn guarded(
         &self,
         id: &str,
         expect: Status,
-        write: impl FnOnce(&Store, &str) -> store::Result<()> + Send + 'static,
+        write: impl FnOnce(&Store, &str, Status) -> store::Result<IfStatus> + Send + 'static,
     ) -> Wrote {
         let id2 = id.to_string();
         let r = self
             .with_store(move |s| {
-                let t = s.get(&id2)?;
-                if t.status != expect {
-                    return Ok(Wrote::Moved(t.status));
-                }
-                write(s, &id2).map(|()| Wrote::Done)
+                write(s, &id2, expect).map(|w| match w {
+                    IfStatus::Done(_) => Wrote::Done,
+                    IfStatus::Moved(now) => Wrote::Moved(now),
+                })
             })
             .await;
         r.unwrap_or_else(|e| {

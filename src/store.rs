@@ -111,6 +111,15 @@ pub enum TicketEntry {
     },
 }
 
+/// What a conditional write did: wrote the ticket, or found it in another status and
+/// wrote nothing.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum IfStatus {
+    Done(Ticket),
+    Moved(Status),
+}
+
 /// State guarded by the write lock.
 struct Locked {
     /// id → text of the ticket file as this store last wrote or saw it. A file whose
@@ -224,6 +233,21 @@ fn check_single_line(field: &str, value: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// A pull request url the store keeps: trimmed, non-empty, `https://`, one line.
+fn check_pr_url(url: &str) -> Result<&str> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err(StoreError::Invalid("pr_url must not be empty".into()));
+    }
+    if !url.starts_with("https://") {
+        return Err(StoreError::Invalid(
+            "pr_url must start with https://".into(),
+        ));
+    }
+    check_single_line("pr_url", url)?;
+    Ok(url)
 }
 
 fn check_tags(tags: &[String]) -> Result<()> {
@@ -727,6 +751,56 @@ impl Store {
         Ok(t)
     }
 
+    /// Set the status of ticket `id` only if it is still `expect`, checked and written under
+    /// one lock, so no other store write can land in between.
+    pub fn set_status_if(
+        &self,
+        id: &str,
+        expect: Status,
+        status: Status,
+        note: Option<&str>,
+        actor: &str,
+    ) -> Result<IfStatus> {
+        let mut g = self.lock();
+        self.sync_before_write(&mut g, id)?;
+        let now = self.read(id)?.status;
+        if now != expect {
+            return Ok(IfStatus::Moved(now));
+        }
+        self.set_status_locked(&mut g, id, status, note, actor)
+            .map(IfStatus::Done)
+    }
+
+    /// Record pull request `url` and set status `in_review`, in one write, only if ticket
+    /// `id` is still `expect`. A `url` that `set_pr_url` would refuse is `Invalid` and
+    /// nothing is written.
+    pub fn set_review_if(
+        &self,
+        id: &str,
+        expect: Status,
+        url: &str,
+        actor: &str,
+    ) -> Result<IfStatus> {
+        let url = check_pr_url(url)?;
+        let mut g = self.lock();
+        self.sync_before_write(&mut g, id)?;
+        let mut t = self.read(id)?;
+        if t.status != expect {
+            return Ok(IfStatus::Moved(t.status));
+        }
+        t.pr_url = Some(url.to_string());
+        Self::note(&mut t, actor, format!("set pr_url {url}"));
+        let text = format!(
+            "set status {} → {}",
+            status_name(t.status),
+            status_name(Status::InReview)
+        );
+        Self::note(&mut t, actor, text);
+        t.status = Status::InReview;
+        self.write(&mut g, &mut t)?;
+        Ok(IfStatus::Done(t))
+    }
+
     pub fn queue(&self, id: &str, actor: &str) -> Result<Ticket> {
         self.set_status(id, Status::Queued, None, actor)
     }
@@ -743,16 +817,7 @@ impl Store {
 
     /// Record the pull request opened for ticket `id`. Only `https://` urls on one line.
     pub fn set_pr_url(&self, id: &str, url: &str, actor: &str) -> Result<Ticket> {
-        let url = url.trim();
-        if url.is_empty() {
-            return Err(StoreError::Invalid("pr_url must not be empty".into()));
-        }
-        if !url.starts_with("https://") {
-            return Err(StoreError::Invalid(
-                "pr_url must start with https://".into(),
-            ));
-        }
-        check_single_line("pr_url", url)?;
+        let url = check_pr_url(url)?;
         let mut g = self.lock();
         self.sync_before_write(&mut g, id)?;
         let mut t = self.read(id)?;
@@ -1288,6 +1353,69 @@ mod tests {
             b.history.last().unwrap().text,
             "set status backlog → blocked: need key"
         );
+    }
+
+    #[test]
+    fn set_status_if_writes_only_from_the_expected_status() {
+        let (_d, s) = store();
+        let t = s.create(new("a"), "me").unwrap();
+        let n = t.history.len();
+        let r = s
+            .set_status_if(&t.id, Status::Queued, Status::Blocked, Some("x"), "runner")
+            .unwrap();
+        assert!(matches!(r, IfStatus::Moved(Status::Backlog)), "{r:?}");
+        let same = s.get(&t.id).unwrap();
+        assert_eq!(same.status, Status::Backlog);
+        assert_eq!(same.history.len(), n);
+
+        let r = s
+            .set_status_if(&t.id, Status::Backlog, Status::Blocked, Some("x"), "runner")
+            .unwrap();
+        let IfStatus::Done(b) = r else {
+            panic!("{r:?}")
+        };
+        assert_eq!(b.status, Status::Blocked);
+        assert_eq!(
+            b.history.last().unwrap().text,
+            "set status backlog → blocked: x"
+        );
+    }
+
+    #[test]
+    fn set_review_if_saves_url_and_status_together_or_nothing() {
+        let (_d, s) = store();
+        let t = s.create(new("a"), "me").unwrap();
+        let n = t.history.len();
+        let url = "https://github.com/o/r/pull/1";
+        let r = s.set_review_if(&t.id, Status::Working, url, "runner").unwrap();
+        assert!(matches!(r, IfStatus::Moved(Status::Backlog)), "{r:?}");
+        let same = s.get(&t.id).unwrap();
+        assert_eq!(same.pr_url, None);
+        assert_eq!(same.history.len(), n);
+
+        assert!(matches!(
+            s.set_review_if(&t.id, Status::Backlog, "http://x", "runner"),
+            Err(StoreError::Invalid(_))
+        ));
+        assert_eq!(s.get(&t.id).unwrap().history.len(), n);
+
+        let IfStatus::Done(d) = s
+            .set_review_if(&t.id, Status::Backlog, url, "runner")
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(d.status, Status::InReview);
+        assert_eq!(d.pr_url.as_deref(), Some(url));
+        let texts: Vec<&str> = d.history[n..].iter().map(|h| h.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                format!("set pr_url {url}").as_str(),
+                "set status backlog → in_review"
+            ]
+        );
+        assert_eq!(s.get(&t.id).unwrap().status, Status::InReview);
     }
 
     #[test]
