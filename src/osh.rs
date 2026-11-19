@@ -1,0 +1,448 @@
+//! Client for osh's MCP server (sandbox lifecycle and job control).
+
+use rmcp::ServiceExt;
+use rmcp::model::{CallToolRequestParams, ClientConfig};
+use rmcp::service::{RoleClient, RunningService};
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::fmt;
+use std::future::Future;
+use std::sync::Mutex;
+use std::time::Duration;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+const EXEC_WAIT_SECS: u64 = 30;
+
+/// Errors never carry the bearer token.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OshError {
+    Unreachable(String),
+    Refused(String),
+    Bad(String),
+}
+
+impl fmt::Display for OshError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OshError::Unreachable(m) => write!(f, "osh unreachable: {m}"),
+            OshError::Refused(m) => write!(f, "osh refused: {m}"),
+            OshError::Bad(m) => write!(f, "osh bad reply: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for OshError {}
+
+pub trait OshTransport: Send + Sync + 'static {
+    fn call(&self, tool: &str, args: Value)
+    -> impl Future<Output = Result<Value, OshError>> + Send;
+}
+
+type Client = RunningService<RoleClient, ClientConfig>;
+
+pub struct HttpTransport {
+    url: String,
+    token: String,
+    client: tokio::sync::Mutex<Option<Client>>,
+}
+
+impl HttpTransport {
+    pub fn connect(url: &str, token: &str) -> Result<Self, OshError> {
+        if url.is_empty() {
+            return Err(OshError::Bad("empty osh url".into()));
+        }
+        if token.is_empty() {
+            return Err(OshError::Bad("empty osh token".into()));
+        }
+        Ok(Self {
+            url: url.to_string(),
+            token: token.to_string(),
+            client: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    async fn open(&self) -> Result<Client, OshError> {
+        let cfg = StreamableHttpClientTransportConfig::with_uri(self.url.clone())
+            .auth_header(self.token.clone());
+        let transport = StreamableHttpClientTransport::from_config(cfg);
+        tokio::time::timeout(CONNECT_TIMEOUT, ClientConfig::default().serve(transport))
+            .await
+            .map_err(|_| OshError::Unreachable("connect timed out".into()))?
+            .map_err(|e| OshError::Unreachable(e.to_string()))
+    }
+}
+
+impl OshTransport for HttpTransport {
+    async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+        let mut guard = self.client.lock().await;
+        if guard.is_none() {
+            *guard = Some(self.open().await?);
+        }
+        let client = guard.as_ref().expect("just connected");
+        let params = CallToolRequestParams::new(tool.to_string())
+            .with_arguments(args.as_object().cloned().unwrap_or_default());
+        let result = match tokio::time::timeout(CALL_TIMEOUT, client.call_tool(params)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                *guard = None; // reconnect on the next call
+                return Err(OshError::Unreachable(e.to_string()));
+            }
+            Err(_) => {
+                *guard = None;
+                return Err(OshError::Unreachable("call timed out".into()));
+            }
+        };
+        let v = serde_json::to_value(&result).map_err(|e| OshError::Bad(e.to_string()))?;
+        let text = v["content"][0]["text"]
+            .as_str()
+            .ok_or_else(|| OshError::Bad("reply has no text block".into()))?
+            .to_string();
+        if result.is_error == Some(true) {
+            return Err(OshError::Refused(text));
+        }
+        serde_json::from_str(&text).map_err(|e| OshError::Bad(format!("reply is not JSON: {e}")))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExecResult {
+    pub exit_code: i64,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobState {
+    Running,
+    Exited,
+    Cancelled,
+    Lost,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobInfo {
+    pub state: JobState,
+    pub exit_code: Option<i64>,
+}
+
+pub struct OshClient<T: OshTransport> {
+    transport: T,
+}
+
+fn str_field(v: &Value, key: &str) -> Result<String, OshError> {
+    v[key]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| OshError::Bad(format!("missing `{key}` in reply")))
+}
+
+/// Keep the last `max` bytes of `s`, on a char boundary.
+fn tail_of(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut start = s.len() - max;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+impl<T: OshTransport> OshClient<T> {
+    pub fn new(transport: T) -> Self {
+        Self { transport }
+    }
+
+    pub async fn create_sandbox(&self, spec: Value) -> Result<(), OshError> {
+        self.transport
+            .call("sandbox_apply", json!({ "spec": spec }))
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn exec_start(
+        &self,
+        sandbox: &str,
+        argv: &[String],
+        max_secs: Option<u64>,
+    ) -> Result<String, OshError> {
+        let mut args = json!({ "name": sandbox, "argv": argv, "wait_secs": 0 });
+        if let Some(m) = max_secs {
+            args["max_secs"] = json!(m);
+        }
+        let r = self.transport.call("sandbox_exec", args).await?;
+        str_field(&r, "job")
+    }
+
+    pub async fn exec_wait(&self, sandbox: &str, argv: &[String]) -> Result<ExecResult, OshError> {
+        let args = json!({ "name": sandbox, "argv": argv, "wait_secs": EXEC_WAIT_SECS });
+        let r = self.transport.call("sandbox_exec", args).await?;
+        let exit_code = r["exit_code"]
+            .as_i64()
+            .ok_or_else(|| OshError::Bad("no exit_code (command still running?)".into()))?;
+        Ok(ExecResult {
+            exit_code,
+            stdout: str_field(&r, "stdout")?,
+            stderr: str_field(&r, "stderr")?,
+        })
+    }
+
+    pub async fn job_status(&self, job: &str) -> Result<JobInfo, OshError> {
+        let r = self
+            .transport
+            .call("job_status", json!({ "job": job }))
+            .await?;
+        let state = match str_field(&r, "state")?.as_str() {
+            "running" => JobState::Running,
+            "exited" => JobState::Exited,
+            "cancelled" => JobState::Cancelled,
+            "lost" => JobState::Lost,
+            other => return Err(OshError::Bad(format!("unknown job state `{other}`"))),
+        };
+        Ok(JobInfo {
+            state,
+            exit_code: r["exit_code"].as_i64(),
+        })
+    }
+
+    /// The last `max_bytes` of stdout and stderr combined (stdout first).
+    pub async fn job_tail(&self, job: &str, max_bytes: usize) -> Result<String, OshError> {
+        let (mut out, mut err) = (String::new(), String::new());
+        let (mut out_off, mut err_off) = (0u64, 0u64);
+        loop {
+            let r = self
+                .transport
+                .call(
+                    "job_output",
+                    json!({ "job": job, "stdout_offset": out_off, "stderr_offset": err_off }),
+                )
+                .await?;
+            out.push_str(&str_field(&r, "stdout")?);
+            err.push_str(&str_field(&r, "stderr")?);
+            let (no, ne) = (
+                r["stdout_offset"].as_u64().unwrap_or(out_off),
+                r["stderr_offset"].as_u64().unwrap_or(err_off),
+            );
+            let more = r["more"].as_bool().unwrap_or(false);
+            if !more || (no == out_off && ne == err_off) {
+                break;
+            }
+            (out_off, err_off) = (no, ne);
+            // Bound memory: only the last `max_bytes` of each stream can matter.
+            for s in [&mut out, &mut err] {
+                if s.len() > max_bytes {
+                    *s = tail_of(s, max_bytes).to_string();
+                }
+            }
+        }
+        let mut all = out;
+        all.push_str(&err);
+        Ok(tail_of(&all, max_bytes).to_string())
+    }
+
+    pub async fn job_cancel(&self, job: &str) -> Result<(), OshError> {
+        self.transport
+            .call("job_cancel", json!({ "job": job }))
+            .await
+            .map(|_| ())
+    }
+}
+
+/// Scripted transport for tests (also used by `tests/`).
+#[doc(hidden)]
+#[derive(Default)]
+pub struct FakeTransport {
+    scripts: Mutex<HashMap<String, Vec<Result<Value, OshError>>>>,
+    calls: Mutex<Vec<(String, Value)>>,
+}
+
+#[doc(hidden)]
+impl FakeTransport {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replies for `tool`, consumed in order; the last one repeats.
+    pub fn script(&self, tool: &str, replies: Vec<Result<Value, OshError>>) {
+        self.scripts
+            .lock()
+            .unwrap()
+            .insert(tool.to_string(), replies);
+    }
+
+    pub fn calls(&self) -> Vec<(String, Value)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl OshTransport for FakeTransport {
+    async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+        self.calls.lock().unwrap().push((tool.to_string(), args));
+        let mut scripts = self.scripts.lock().unwrap();
+        let q = scripts
+            .get_mut(tool)
+            .ok_or_else(|| OshError::Bad(format!("no script for {tool}")))?;
+        if q.len() > 1 {
+            Ok(q.remove(0)).and_then(|r| r)
+        } else {
+            q.first()
+                .cloned()
+                .unwrap_or_else(|| Err(OshError::Bad(format!("empty script for {tool}"))))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client(t: FakeTransport) -> OshClient<FakeTransport> {
+        OshClient::new(t)
+    }
+    fn argv(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn create_sandbox_calls_sandbox_apply_with_spec() {
+        let t = FakeTransport::new();
+        t.script("sandbox_apply", vec![Ok(json!({"ok": true}))]);
+        let c = client(t);
+        c.create_sandbox(json!({"name": "s1"})).await.unwrap();
+        assert_eq!(
+            c.transport.calls(),
+            vec![("sandbox_apply".into(), json!({"spec": {"name": "s1"}}))]
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_start_returns_job_id_and_passes_wait_secs_zero() {
+        let t = FakeTransport::new();
+        t.script(
+            "sandbox_exec",
+            vec![Ok(json!({"job": "j1", "status": "running"}))],
+        );
+        let c = client(t);
+        let id = c
+            .exec_start("s1", &argv(&["ls", "-l"]), Some(99))
+            .await
+            .unwrap();
+        assert_eq!(id, "j1");
+        let (tool, args) = &c.transport.calls()[0];
+        assert_eq!(tool, "sandbox_exec");
+        assert_eq!(args["wait_secs"], 0);
+        assert_eq!(args["max_secs"], 99);
+        assert_eq!(args["name"], "s1");
+        assert_eq!(args["argv"], json!(["ls", "-l"]));
+    }
+
+    #[tokio::test]
+    async fn exec_wait_parses_exit_code_and_output() {
+        let t = FakeTransport::new();
+        t.script(
+            "sandbox_exec",
+            vec![Ok(json!({"exit_code": 3, "stdout": "o", "stderr": "e"}))],
+        );
+        let c = client(t);
+        let r = c.exec_wait("s1", &argv(&["x"])).await.unwrap();
+        assert_eq!(
+            r,
+            ExecResult {
+                exit_code: 3,
+                stdout: "o".into(),
+                stderr: "e".into()
+            }
+        );
+        assert_eq!(c.transport.calls()[0].1["wait_secs"], 30);
+    }
+
+    #[tokio::test]
+    async fn exec_wait_rejects_a_job_reply() {
+        let t = FakeTransport::new();
+        t.script(
+            "sandbox_exec",
+            vec![Ok(json!({"job": "j1", "status": "running"}))],
+        );
+        let e = client(t).exec_wait("s1", &argv(&["x"])).await.unwrap_err();
+        assert!(matches!(e, OshError::Bad(_)), "{e}");
+    }
+
+    #[tokio::test]
+    async fn job_status_maps_states() {
+        let t = FakeTransport::new();
+        t.script(
+            "job_status",
+            vec![
+                Ok(json!({"state": "running"})),
+                Ok(json!({"state": "exited", "exit_code": 0})),
+                Ok(json!({"state": "cancelled"})),
+                Ok(json!({"state": "lost"})),
+                Ok(json!({"state": "weird"})),
+            ],
+        );
+        let c = client(t);
+        let s = |i: JobInfo| (i.state, i.exit_code);
+        assert_eq!(
+            s(c.job_status("j").await.unwrap()),
+            (JobState::Running, None)
+        );
+        assert_eq!(
+            s(c.job_status("j").await.unwrap()),
+            (JobState::Exited, Some(0))
+        );
+        assert_eq!(
+            s(c.job_status("j").await.unwrap()),
+            (JobState::Cancelled, None)
+        );
+        assert_eq!(s(c.job_status("j").await.unwrap()), (JobState::Lost, None));
+        assert!(matches!(c.job_status("j").await, Err(OshError::Bad(_))));
+    }
+
+    #[tokio::test]
+    async fn refused_result_becomes_refused_error() {
+        let t = FakeTransport::new();
+        t.script(
+            "job_cancel",
+            vec![Err(OshError::Refused("no such job".into()))],
+        );
+        let e = client(t).job_cancel("j").await.unwrap_err();
+        assert_eq!(e, OshError::Refused("no such job".into()));
+        assert!(e.to_string().contains("no such job"));
+    }
+
+    #[tokio::test]
+    async fn job_tail_joins_stdout_and_stderr_tails() {
+        let t = FakeTransport::new();
+        t.script(
+            "job_output",
+            vec![
+                Ok(json!({"stdout": "aaaa", "stderr": "11", "stdout_offset": 4, "stderr_offset": 2, "more": true})),
+                Ok(json!({"stdout": "bbbb", "stderr": "22", "stdout_offset": 8, "stderr_offset": 4, "more": false})),
+            ],
+        );
+        let c = client(t);
+        assert_eq!(c.job_tail("j", 6).await.unwrap(), "bb1122");
+        let calls = c.transport.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].1["stdout_offset"], 0);
+        assert_eq!(calls[1].1["stdout_offset"], 4);
+        assert_eq!(calls[1].1["stderr_offset"], 2);
+    }
+
+    /// Read-only; needs osh's MCP server running. `MILLHOUSE_OSH_TOKEN_FILE` names the token file.
+    #[tokio::test]
+    #[ignore]
+    async fn live_sandbox_list() {
+        let path = std::env::var("MILLHOUSE_OSH_TOKEN_FILE").expect("MILLHOUSE_OSH_TOKEN_FILE");
+        let token = std::fs::read_to_string(path).unwrap();
+        let t = HttpTransport::connect("http://127.0.0.1:17800/mcp", token.trim()).unwrap();
+        match t.call("sandbox_list", json!({})).await {
+            Ok(v) => println!("sandbox_list: {v}"),
+            Err(e @ OshError::Unreachable(_)) => panic!("osh unreachable: {e}"),
+            Err(e) => panic!("{e}"),
+        }
+    }
+}

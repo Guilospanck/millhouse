@@ -11,7 +11,7 @@ getrandom = "0.4.3"
 libc = "0.2.191"
 mime_guess = "2.0.5"
 notify = "8.2.2"
-rmcp = { version = "3.10.0", features = ["server", "macros", "transport-streamable-http-server"] }
+rmcp = { version = "3.10.0", features = ["server", "macros", "transport-streamable-http-server", "client", "transport-streamable-http-client-reqwest"] }
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -25,6 +25,5 @@ tower-http = { version = "0.7.1", features = ["fs"] }
 
 [dev-dependencies]
 http-body-util = "0.1.5"
-rmcp = { version = "3.10.0", features = ["client", "transport-streamable-http-client-reqwest"] }
 tempfile = "3.27.0"
 tower = { version = "0.5.3", features = ["util"] }
