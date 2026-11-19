@@ -9,7 +9,9 @@
 # pick up a run again after this script stopped. It then polls every 10 seconds (at most 30
 # minutes) and prints each status change. Exit 0 with the pull request URL on `in_review`;
 # exit 1 with the last history entry on `blocked`; exit 2 on a timeout or an API error.
-# Each API call is tried up to 3 times, 2 seconds apart, before it counts as an error.
+# Each read is tried up to 3 times, 2 seconds apart, before it counts as an error. A write
+# is sent again only after a read shows it did not land, so a lost reply never makes a
+# second ticket or queues a ticket the runner has already picked up.
 # It starts and stops nothing, and never prints the bearer token.
 set -euo pipefail
 
@@ -61,24 +63,76 @@ if [ -r "$CONFIG" ]; then
 fi
 BASE="http://127.0.0.1:$PORT/api"
 
-# One API call, tried up to $TRIES times; exit 2 when every try fails. The token goes to
-# curl on standard input, so it never shows in the process list.
+# One API call, tried up to $TRIES times; exit 2 when every try fails. Only for reads.
 api() {
-  local method="$1" path="$2" try out
-  shift 2
-  for ((try = 1; try <= TRIES; try++)); do
+  api_n "$TRIES" "$@"
+}
+
+# One API call, tried up to $1 times; exit 2 when every try fails. The token goes to
+# curl on standard input, so it never shows in the process list.
+api_n() {
+  local tries="$1" method="$2" path="$3" try out
+  shift 3
+  for ((try = 1; try <= tries; try++)); do
     if out=$({ printf 'header = "Authorization: Bearer %s"\n' "$(tr -d '[:space:]' <"$TOKEN_FILE")"; } |
       curl --silent --show-error --fail-with-body --max-time 30 -K - \
         -X "$method" "$@" "$BASE$path"); then
       printf '%s\n' "$out"
       return 0
     fi
-    if [ "$try" -lt "$TRIES" ]; then
-      echo "$method $path failed (try $try of $TRIES); retrying in ${RETRY_SECS}s" >&2
+    if [ "$try" -lt "$tries" ]; then
+      echo "$method $path failed (try $try of $tries); retrying in ${RETRY_SECS}s" >&2
       sleep "$RETRY_SECS"
     fi
   done
-  echo "$method $path failed $TRIES times; giving up" >&2
+  if [ "$tries" -eq 1 ]; then
+    echo "$method $path failed; checking whether it went through" >&2
+  else
+    echo "$method $path failed $tries times; giving up" >&2
+  fi
+  exit 2
+}
+
+# Queue ticket $1 if it is in backlog. Each try reads the status first, so a queue whose
+# reply was lost is not sent again (the runner may have moved the ticket on already).
+queue_if_backlog() {
+  local id="$1" try status
+  for ((try = 1; try <= TRIES; try++)); do
+    status=$(api GET "/tickets/$id" | jq -r '.status')
+    if [ "$status" != "backlog" ]; then
+      [ "$try" -gt 1 ] && echo "queued $id"
+      return 0
+    fi
+    if (api_n 1 POST "/tickets/$id/queue" >/dev/null); then
+      echo "queued $id"
+      return 0
+    fi
+    [ "$try" -lt "$TRIES" ] && sleep "$RETRY_SECS"
+  done
+  echo "could not queue $id; giving up" >&2
+  exit 2
+}
+
+# Create this run's ticket and print its id. A create is never sent twice blind: before a
+# retry, the ticket is looked up by this run's own tag, in case the lost reply hid it.
+create_ticket() {
+  local body="$1" tag="$2" try id created
+  for ((try = 1; try <= TRIES; try++)); do
+    if [ "$try" -gt 1 ]; then
+      id=$(api GET "/tickets?tag=$tag" |
+        jq -r '[.[] | select(.kind == "ok") | .ticket.id] | first // empty')
+      if [ -n "$id" ]; then
+        printf '%s\n' "$id"
+        return 0
+      fi
+      sleep "$RETRY_SECS"
+    fi
+    if created=$(api_n 1 POST /tickets -H 'Content-Type: application/json' --data "$body"); then
+      jq -r '.id' <<<"$created"
+      return 0
+    fi
+  done
+  echo "could not create the ticket; giving up" >&2
   exit 2
 }
 
@@ -110,24 +164,21 @@ if [ -n "$EXISTING" ]; then
   t=$(api GET "/tickets/$id")
   status=$(jq -r '.status' <<<"$t")
   echo "following $id ($status)"
-  if [ "$status" = "backlog" ]; then
-    api POST "/tickets/$id/queue" >/dev/null
-    echo "queued $id"
-  fi
+  queue_if_backlog "$id"
 else
-  body=$(jq -n '{
+  # Unique to this run, so a create whose reply was lost can be found again.
+  run_tag="real-run-$(date +%Y%m%d%H%M%S)-$$"
+  body=$(jq -n --arg tag "$run_tag" '{
     title: "Add a runner note to the README",
     project: "millhouse",
     context: "personal",
-    tags: ["no-attachments"],
+    tags: ["no-attachments", $tag],
     priority: "low",
     description: "Add one sentence to the end of README.md saying that tickets can be queued and handled by the runner. Change nothing else."
   }')
-  created=$(api POST /tickets -H 'Content-Type: application/json' --data "$body")
-  id=$(jq -r '.id' <<<"$created")
+  id=$(create_ticket "$body" "$run_tag")
   echo "created $id (pass it as the argument to follow this ticket again)"
-  api POST "/tickets/$id/queue" >/dev/null
-  echo "queued $id"
+  queue_if_backlog "$id"
 fi
 echo "polling $id every ${POLL_SECS}s (limit ${LIMIT_SECS}s)"
 
