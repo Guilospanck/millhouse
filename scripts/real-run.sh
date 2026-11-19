@@ -1,17 +1,30 @@
 #!/usr/bin/env bash
 # Real end-to-end run of the runner against a RUNNING `millhouse serve`.
 #
-# Creates a ticket (project millhouse, context personal, a trivial README change),
-# queues it, then polls every 10 seconds (at most 30 minutes) and prints each status
-# change. Exit 0 with the pull request URL on `in_review`; exit 1 with the last history
-# entry on `blocked`; exit 2 on a timeout or an API error.
+# Usage: real-run.sh [TICKET_ID]
+#
+# Without an argument it creates a ticket (project millhouse, context personal, a trivial
+# README change), prints its id, and queues it. With TICKET_ID (such as T-0007) it creates
+# nothing and follows that ticket instead, queueing it only if it is in `backlog`; use it to
+# pick up a run again after this script stopped. It then polls every 10 seconds (at most 30
+# minutes) and prints each status change. Exit 0 with the pull request URL on `in_review`;
+# exit 1 with the last history entry on `blocked`; exit 2 on a timeout or an API error.
+# Each API call is tried up to 3 times, 2 seconds apart, before it counts as an error.
 # It starts and stops nothing, and never prints the bearer token.
 set -euo pipefail
 
 # Re-run this script under `timeout -k 5 1800`, so that nothing can hang for longer.
 if [ -z "${REAL_RUN_INNER:-}" ]; then
+  if command -v timeout >/dev/null; then
+    TIMEOUT_BIN=timeout
+  elif command -v gtimeout >/dev/null; then
+    TIMEOUT_BIN=gtimeout
+  else
+    echo "timeout (or gtimeout from coreutils) is required" >&2
+    exit 2
+  fi
   rc=0
-  REAL_RUN_INNER=1 timeout -k 5 1800 bash "$0" "$@" || rc=$?
+  REAL_RUN_INNER=1 "$TIMEOUT_BIN" -k 5 1800 bash "$0" "$@" || rc=$?
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
     echo "timed out after 1800s" >&2
     exit 2
@@ -24,6 +37,18 @@ TOKEN_FILE="$HOME_DIR/token"
 CONFIG="$HOME_DIR/config.toml"
 LIMIT_SECS=1800 # enforced by the timeout above
 POLL_SECS=10
+TRIES=3
+RETRY_SECS=2
+
+if [ "$#" -gt 1 ]; then
+  echo "usage: $0 [TICKET_ID]" >&2
+  exit 2
+fi
+EXISTING="${1:-}"
+if [ -n "$EXISTING" ] && ! [[ "$EXISTING" =~ ^T-[0-9]+$ ]]; then
+  echo "not a ticket id: $EXISTING (expected T-0007 or similar)" >&2
+  exit 2
+fi
 
 command -v curl >/dev/null || { echo "curl is required" >&2; exit 2; }
 command -v jq >/dev/null || { echo "jq is required" >&2; exit 2; }
@@ -36,13 +61,25 @@ if [ -r "$CONFIG" ]; then
 fi
 BASE="http://127.0.0.1:$PORT/api"
 
-# The token goes to curl on standard input, so it never shows in the process list.
+# One API call, tried up to $TRIES times; exit 2 when every try fails. The token goes to
+# curl on standard input, so it never shows in the process list.
 api() {
-  local method="$1" path="$2"
+  local method="$1" path="$2" try out
   shift 2
-  { printf 'header = "Authorization: Bearer %s"\n' "$(tr -d '[:space:]' <"$TOKEN_FILE")"; } |
-    curl --silent --show-error --fail-with-body --max-time 30 -K - \
-      -X "$method" "$@" "$BASE$path"
+  for ((try = 1; try <= TRIES; try++)); do
+    if out=$({ printf 'header = "Authorization: Bearer %s"\n' "$(tr -d '[:space:]' <"$TOKEN_FILE")"; } |
+      curl --silent --show-error --fail-with-body --max-time 30 -K - \
+        -X "$method" "$@" "$BASE$path"); then
+      printf '%s\n' "$out"
+      return 0
+    fi
+    if [ "$try" -lt "$TRIES" ]; then
+      echo "$method $path failed (try $try of $TRIES); retrying in ${RETRY_SECS}s" >&2
+      sleep "$RETRY_SECS"
+    fi
+  done
+  echo "$method $path failed $TRIES times; giving up" >&2
+  exit 2
 }
 
 poll_loop() {
@@ -68,18 +105,30 @@ poll_loop() {
   done
 }
 
-body=$(jq -n '{
-  title: "Add a runner note to the README",
-  project: "millhouse",
-  context: "personal",
-  tags: ["no-attachments"],
-  priority: "low",
-  description: "Add one sentence to the end of README.md saying that tickets can be queued and handled by the runner. Change nothing else."
-}')
-created=$(api POST /tickets -H 'Content-Type: application/json' --data "$body")
-id=$(jq -r '.id' <<<"$created")
-echo "created $id"
-api POST "/tickets/$id/queue" >/dev/null
-echo "queued $id; polling every ${POLL_SECS}s (limit ${LIMIT_SECS}s)"
+if [ -n "$EXISTING" ]; then
+  id="$EXISTING"
+  t=$(api GET "/tickets/$id")
+  status=$(jq -r '.status' <<<"$t")
+  echo "following $id ($status)"
+  if [ "$status" = "backlog" ]; then
+    api POST "/tickets/$id/queue" >/dev/null
+    echo "queued $id"
+  fi
+else
+  body=$(jq -n '{
+    title: "Add a runner note to the README",
+    project: "millhouse",
+    context: "personal",
+    tags: ["no-attachments"],
+    priority: "low",
+    description: "Add one sentence to the end of README.md saying that tickets can be queued and handled by the runner. Change nothing else."
+  }')
+  created=$(api POST /tickets -H 'Content-Type: application/json' --data "$body")
+  id=$(jq -r '.id' <<<"$created")
+  echo "created $id (pass it as the argument to follow this ticket again)"
+  api POST "/tickets/$id/queue" >/dev/null
+  echo "queued $id"
+fi
+echo "polling $id every ${POLL_SECS}s (limit ${LIMIT_SECS}s)"
 
 poll_loop "$id"
