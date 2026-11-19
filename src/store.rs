@@ -96,6 +96,8 @@ impl Filter {
     }
 }
 
+// Short-lived list item serialized as-is; the size gap between variants is intentional.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TicketEntry {
