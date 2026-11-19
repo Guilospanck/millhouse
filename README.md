@@ -1,6 +1,6 @@
 # millhouse
 
-An agent-first ticketing system: you talk to your own Claude, which manages tickets through an MCP (Model Context Protocol) server, and a local board page shows the same data live. A background runner for queued tickets is planned (see `design.md`).
+An agent-first ticketing system: you talk to your own Claude, which manages tickets through an MCP (Model Context Protocol) server, and a local board page shows the same data live. A runner hands queued tickets to a sandboxed agent (see "Runner" below).
 
 ## Build and run
 
@@ -36,6 +36,38 @@ The MCP tool `add_attachment` takes the file either as `content_base64`, which w
 ## Ticket files
 
 One file per ticket, `<id>.md`: TOML front matter between `+++` lines (title, project, context `personal` or `work`, tags, priority, status, history, attachment list), then the description as the Markdown body. Attachments are stored in a `<id>.attachments/` folder next to it. You can edit the files by hand: the change is picked up within a second and logged in the history as `edited by hand`. A file missing `title`, `project` or `context` is shown flagged "needs fields" and cannot be queued.
+
+## Runner
+
+The runner takes `queued` tickets, one at a time by default, and works on each inside an [osh](https://github.com/Guilospanck/oh-my-openshell) (OpenShell) sandbox. A ticket ends as `in_review` with a `pr_url`, or as `blocked` with the reason in its history. The runner needs the osh service; it never sees your tokens, only osh does.
+
+Run `millhouse setup` first, then `serve`:
+
+```sh
+cargo run -- setup --yes --tickets-dir <folder>   # add --attachments to share the tickets folder with sandboxes
+cargo run -- serve
+```
+
+`setup` checks the prerequisites and fixes what it can: it starts osh's MCP server, writes the osh token file (`osh-token` in the config folder, mode 600), saves osh settings, and prints what remains. Without `--yes` it asks before each change. What stays with you:
+
+1. Paste the GitHub fine-grained token for `MILLHOUSE_GITHUB_TOKEN` at osh's hidden `secret set` prompt (setup prints the command).
+2. Run `claude setup-token`, then `osh mcp provider add claude-code`.
+
+If the runner cannot start (no osh, missing token file), `serve` prints `runner off: <reason>`, the board shows the same reason, and the board and MCP keep working. The runner state is kept in `runner-state.json` in the config folder.
+
+Config sections in `config.toml`:
+
+- `[osh]`: `url` (default `http://127.0.0.1:17800/mcp`), `token_file` (default `osh-token` in the config folder), `program` (default `osh`, looked up on `PATH`).
+- `[runner]`: `max_concurrent` (default `1`), `poll_secs` (default `30`; the runner also wakes at once on every ticket change).
+- `[contexts.personal]` (and `[contexts.work]`): `repo_url_template` (default `https://github.com/Guilospanck/{project}.git`), `token_env_var` (`MILLHOUSE_GITHUB_TOKEN`), `image` (`claude-code:latest`), `providers` (`["claude-code"]`), `toolchains` (none), `stage_max_secs` (unset: no limit). A ticket whose context has no section is blocked with that reason.
+
+Each run goes through three stages: prepare (clone the repository into `/sandbox/<project>` and check out the branch `millhouse/<id>`), agent (Claude Code works on the ticket, commits, pushes, opens the pull request with `gh` and writes `/sandbox/result.json` with the `pr_url`), and after (extra commands to run once the agent is done; none today). Sandboxes are kept after a run, so you can inspect them; the runner never deletes one.
+
+Attachments: osh must share the tickets folder (`setup --attachments`). If it does not, the ticket is blocked with the exact `osh` commands to run; either run them and queue the ticket again, or add the tag `no-attachments` and queue again to run without the files.
+
+A `blocked` ticket is retried by queueing it again (`queue` in the board or MCP). Moving a ticket out of `working` by hand cancels its run and keeps your change. Stopping `serve` leaves running jobs alone; on the next start they are picked up again.
+
+`scripts/real-run.sh` is an end-to-end check against a running `serve`: it creates a ticket for project `millhouse` (context `personal`, a one-line README change), queues it and polls every 10 seconds for up to 30 minutes. It exits 0 and prints the pull request URL on `in_review`, 1 with the last history entry on `blocked`, 2 on a timeout or API error. It needs `curl` and `jq`, reads the token from `${MILLHOUSE_HOME:-~/.config/millhouse}/token`, and starts and stops nothing.
 
 ## Task runner
 

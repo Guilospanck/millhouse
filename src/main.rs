@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use millhouse::config::{self, Config};
 use millhouse::http;
 use millhouse::mcp::HostPaths;
+use millhouse::runner;
 use millhouse::runner_state::RunnerStatus;
 use millhouse::setup::{RealOptions, RealShell, SetupOpts, all_clear, render, run_setup};
 use millhouse::store::Store;
@@ -92,17 +93,29 @@ async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
     let _watcher = watch::watch(store.clone(), changes.clone()).map_err(std::io::Error::other)?;
     // The tickets folder is refused by the MCP tools themselves.
     let host_paths = HostPaths::new(&cfg.attachment_roots(), std::slice::from_ref(&home));
+    // One status shared by the board (`/api/runner`) and the runner that sets it.
+    let status = RunnerStatus::default();
     let app = http::guard_host(
         http::router_with_status(
-            store,
+            store.clone(),
             token.clone(),
             web_dir,
-            changes,
+            changes.clone(),
             host_paths,
-            RunnerStatus::default(),
+            status.clone(),
         ),
         cfg.port,
     );
+    // Keep the handle alive for the whole process; a runner that cannot start leaves
+    // the board and MCP running.
+    let _runner = match runner::start(store, &cfg, &home, changes, status.clone()).await {
+        Ok(h) => Some(h),
+        Err(reason) => {
+            eprintln!("runner off: {reason}");
+            status.set_stopped(reason);
+            None
+        }
+    };
     // Localhost only: never reachable from another machine.
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, cfg.port));
     let listener = tokio::net::TcpListener::bind(addr).await?;

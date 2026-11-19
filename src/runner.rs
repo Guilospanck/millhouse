@@ -5,19 +5,21 @@
 //! deletes a sandbox and never handles a token: the repository token is named by its
 //! environment variable only, and osh's bearer token lives inside the transport.
 
-use crate::config::{Config, ContextConfig};
-use crate::osh::{ExecResult, JobInfo, JobState, OshClient, OshError, OshTransport};
+use crate::config::{Config, ContextConfig, read_osh_token};
+use crate::osh::{ExecResult, HttpTransport, JobInfo, JobState, OshClient, OshError, OshTransport};
 use crate::playbook::{
     AttachmentNote, Stage, after_stages, agent_argv, agent_prompt, before_stages,
 };
-use crate::runner_state::{RunRecord, RunnerState};
+use crate::runner_state::{RunRecord, RunnerState, RunnerStatus};
 use crate::store::{self, Filter, Store, StoreError, TicketEntry};
 use crate::ticket::{Context, Priority, Status, Ticket};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 
@@ -1025,6 +1027,75 @@ fn judge_result(out: &ExecResult) -> End {
         )),
         None => End::Blocked(format!("result file {RESULT_FILE} has no status")),
     }
+}
+
+/// Start the runner for `serve`: connect to osh with the token file named in the config,
+/// open `<home>/runner-state.json`, resume recorded runs once, then tick on every change
+/// message and every `poll_secs`. `Err` is a reason fit to show the owner (it never
+/// holds the token); the caller keeps serving without a runner. `status` is set to
+/// running here and to stopped, with a reason, if the loop ever ends.
+pub async fn start(
+    store: Store,
+    cfg: &Config,
+    home: &Path,
+    changes: broadcast::Sender<()>,
+    status: RunnerStatus,
+) -> Result<JoinHandle<()>, String> {
+    let token_path = home.join(&cfg.osh.token_file);
+    let token = read_osh_token(&token_path).map_err(|e| match e.kind() {
+        // Only these two errors lack the path; the others already name it.
+        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
+            format!("osh token file {}: {e}", token_path.display())
+        }
+        _ => format!("osh token: {e}"),
+    })?;
+    let transport = HttpTransport::connect(&cfg.osh.url, &token).map_err(|e| e.to_string())?;
+    create_private_dir(home).map_err(|e| format!("{}: {e}", home.display()))?;
+    let state_path = home.join("runner-state.json");
+    let state = RunnerState::open(state_path.clone())
+        .map_err(|e| format!("{}: {e}", state_path.display()))?;
+    let poll = Duration::from_secs(cfg.runner.poll_secs.max(1));
+    let runner = Runner::new(store, OshClient::new(transport), cfg.clone(), state, poll);
+    Ok(start_with(runner, poll, changes, status).await)
+}
+
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
+/// The part of [`start`] that does not touch the network: resume, mark running, spawn
+/// the loop.
+pub async fn start_with<T: OshTransport>(
+    runner: Runner<T>,
+    poll: Duration,
+    changes: broadcast::Sender<()>,
+    status: RunnerStatus,
+) -> JoinHandle<()> {
+    let mut rx = changes.subscribe();
+    drop(changes);
+    runner.resume().await;
+    status.set_running();
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(poll);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let reason = loop {
+            tokio::select! {
+                _ = timer.tick() => {}
+                m = rx.recv() => match m {
+                    // A lagged receiver only missed messages: one tick covers them all.
+                    Ok(()) | Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => break "the change feed closed",
+                },
+            }
+            runner.tick().await;
+        };
+        eprintln!("millhouse: runner stopped: {reason}");
+        status.set_stopped(reason);
+    })
 }
 
 #[cfg(test)]

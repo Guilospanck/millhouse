@@ -1469,3 +1469,172 @@ async fn resume_store_read_failure_is_retried_then_cancels() {
     assert_only_cancelled(&env.fake);
     assert!(env.state.all().is_empty());
 }
+
+// ---- start ----
+
+mod start {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, header};
+    use http_body_util::BodyExt;
+    use millhouse::http::router_with_status;
+    use millhouse::mcp::HostPaths;
+    use millhouse::runner::{start, start_with};
+    use millhouse::runner_state::RunnerStatus;
+    use tokio::sync::broadcast;
+    use tower::ServiceExt;
+
+    const BOARD_TOKEN: &str = "board-token-0123456789abcdef";
+
+    fn config(home: &std::path::Path, extra: &str) -> Config {
+        toml::from_str(&format!(
+            "tickets_dir = {:?}\n[osh]\ntoken_file = \"osh-token\"\n{extra}",
+            home.join("tickets").to_str().unwrap()
+        ))
+        .unwrap()
+    }
+
+    async fn api_runner(app: &axum::Router) -> Value {
+        let r = Request::builder()
+            .uri("/api/runner")
+            .header(header::AUTHORIZATION, format!("Bearer {BOARD_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(r).await.unwrap();
+        let b = res.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&b).unwrap()
+    }
+
+    fn board(store: Store, changes: &broadcast::Sender<()>, status: &RunnerStatus) -> axum::Router {
+        router_with_status(
+            store,
+            BOARD_TOKEN.into(),
+            std::env::temp_dir(),
+            changes.clone(),
+            HostPaths::default(),
+            status.clone(),
+        )
+    }
+
+    #[tokio::test]
+    async fn start_returns_off_reason_for_missing_token_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(dir.path(), "");
+        let store = Store::open(dir.path().join("tickets"), 1024).unwrap();
+        let (changes, _) = broadcast::channel(8);
+        let status = RunnerStatus::default();
+        let app = board(store.clone(), &changes, &status);
+        let err = start(store, &cfg, dir.path(), changes, status.clone())
+            .await
+            .unwrap_err();
+        assert!(err.contains("osh-token"), "{err}");
+        // main reports the reason on the same status the board serves.
+        status.set_stopped(err.clone());
+        let v = api_runner(&app).await;
+        assert_eq!(v["running"], false);
+        assert_eq!(v["reason"], err);
+    }
+
+    #[tokio::test]
+    async fn start_error_never_holds_the_token() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(dir.path(), "");
+        let p = dir.path().join("osh-token");
+        std::fs::write(&p, OSH_SECRET).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let store = Store::open(dir.path().join("tickets"), 1024).unwrap();
+        let (changes, _) = broadcast::channel(8);
+        let err = start(store, &cfg, dir.path(), changes, RunnerStatus::default())
+            .await
+            .unwrap_err();
+        assert!(!err.contains(OSH_SECRET), "{err}");
+    }
+
+    #[tokio::test]
+    async fn start_creates_home_dir_for_state_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("fresh").join("home");
+        let cfg = config(dir.path(), "[runner]\npoll_secs = 3600\n");
+        // The token file is named by an absolute path outside the not-yet-created home.
+        let tok = dir.path().join("tok");
+        std::fs::write(&tok, OSH_SECRET).unwrap();
+        std::fs::set_permissions(&tok, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let cfg = Config {
+            osh: millhouse::config::OshConfig {
+                token_file: tok,
+                ..cfg.osh.clone()
+            },
+            ..cfg
+        };
+        let store = Store::open(dir.path().join("tickets"), 1024).unwrap();
+        let (changes, _) = broadcast::channel(8);
+        let status = RunnerStatus::default();
+        let h = start(store, &cfg, &home, changes, status.clone())
+            .await
+            .unwrap();
+        let mode = std::fs::metadata(&home).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "home must be private: {mode:o}");
+        assert!(home.is_dir());
+        assert_eq!(status.snapshot(), (true, None));
+        h.abort();
+    }
+
+    #[tokio::test]
+    async fn start_with_sets_running_on_the_boards_status_and_ticks_on_changes() {
+        let env = setup(1);
+        let status = RunnerStatus::default();
+        let (changes, _keep) = broadcast::channel(8);
+        let app = board(env.store.clone(), &changes, &status);
+        assert_eq!(api_runner(&app).await["running"], false);
+
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        env.fake.script(
+            "sandbox_create",
+            vec![Err(OshError::Refused("stop here".into()))],
+        );
+        let h = start_with(
+            env.runner.clone(),
+            Duration::from_secs(3600),
+            changes.clone(),
+            status,
+        )
+        .await;
+        let v = api_runner(&app).await;
+        assert_eq!(v["running"], true);
+        assert!(v["reason"].is_null());
+
+        // The first interval tick is immediate; a change message ticks again.
+        changes.send(()).unwrap();
+        let mut n = 0;
+        while env.fake.calls().is_empty() && n < 200 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            n += 1;
+        }
+        assert!(
+            !env.fake.calls().is_empty(),
+            "runner never touched osh for {id}"
+        );
+        h.abort();
+    }
+
+    #[tokio::test]
+    async fn loop_end_marks_the_status_stopped() {
+        let env = setup(1);
+        let status = RunnerStatus::default();
+        let (changes, _) = broadcast::channel(8);
+        let h = start_with(
+            env.runner.clone(),
+            Duration::from_secs(3600),
+            changes,
+            status.clone(),
+        )
+        .await;
+        // `start_with` drops its sender copy and the only other one is gone: the feed closes.
+        h.await.unwrap();
+        let (running, reason) = status.snapshot();
+        assert!(!running);
+        assert!(reason.unwrap().contains("closed"));
+    }
+}
