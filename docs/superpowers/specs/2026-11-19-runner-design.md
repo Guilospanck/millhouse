@@ -24,7 +24,7 @@ The owner wants the server to keep watching the board and start an agent by itse
 
 ## Constraints
 
-- osh is reached over HTTP at `http://127.0.0.1:17800/mcp` with `Authorization: Bearer <osh mcp token>`. For the first test the osh program is `/Users/guilospanck/repos/MyRepositories/oh-my-openshell/osh` (version 0.6.0; its MCP server was running on that port when checked). The runner reads the osh token from a file with mode 0600 and never takes it from a command line.
+- osh is reached over HTTP at `http://127.0.0.1:17800/mcp` with `Authorization: Bearer <osh mcp token>`. The osh program is the installed `osh` on `PATH` (version 0.7.1 or later, which holds the commits below). The runner reads the osh token from a file with mode 0600 and never takes it from a command line.
 - osh's tools used: `sandbox_options`, `sandbox_create` (`spec.repo` with `{url, env_var}`, `spec.share`), `sandbox_exec` with `wait_secs 0`, `job_status`, `job_output`, `job_cancel`, `sandbox_delete`, `sandbox_list`. A job survives an osh restart and is found again by id.
 - osh gives the sandbox a repository-scoped token and a profile that lets the sandbox open and update a pull request on that repository only (osh commits a246464, 2b7e201). The agent opens the pull request with `gh pr create` inside the sandbox.
 - The repository token is stored by the owner with `osh mcp secret set MILLHOUSE_GITHUB_TOKEN` in their own terminal. The runner never asks for or handles its value. If osh refuses `sandbox_create` for a missing token, the runner puts the ticket in `blocked` with osh's steps as the reason.
