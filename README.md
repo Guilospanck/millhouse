@@ -78,3 +78,5 @@ A `blocked` ticket is retried by queueing it again (`queue` in the board or MCP)
 - Test and lint: `test`, `test-rust`, `test-web`, `lint`, `fmt`, `fmt-check`, and `check` (format, lint and tests: the gate before merging).
 - Claude: `mcp-add`, `mcp-remove`, `mcp-status` register the MCP server using the token file. `mcp-add` registers at Claude's default `local` scope (replacing an earlier `millhouse` registration), and the token is briefly visible in the process list while it runs, because it is in `claude`'s arguments.
 - `check-go` tests the menu itself. `clean` removes the build output only, never the tickets folder or the config.
+
+Tickets can be queued and handled by the runner.
