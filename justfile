@@ -116,7 +116,12 @@ _url:
     set -euo pipefail
     home={{ quote(home) }}
     [ -f "$home/token" ] || { echo "no token at $home/token: run \`just serve\` once to create it" >&2; exit 1; }
-    port=$(sed -n 's/^port[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$home/config.toml" 2>/dev/null | head -n1)
+    # No config.toml means the server's defaults, so port 7878.
+    port=
+    if [ -e "$home/config.toml" ]; then
+        [ -r "$home/config.toml" ] || { echo "cannot read $home/config.toml" >&2; exit 1; }
+        port=$(sed -n 's/^port[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$home/config.toml" | head -n1)
+    fi
     printf 'http://127.0.0.1:%s/#token=%s\n' "${port:-7878}" "$(tr -d '\n\r' < "$home/token")"
 
 [doc("Print the board URL (contains the token)")]
