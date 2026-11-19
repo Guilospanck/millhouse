@@ -25,8 +25,11 @@ use tokio::time::Instant;
 
 pub const ACTOR: &str = "runner";
 pub const RESULT_FILE: &str = "/sandbox/result.json";
-/// Longest reason (in chars) written to a ticket's history.
+/// Longest job-output reason (in chars) written to a ticket's history; keeps the end.
 pub const REASON_MAX_CHARS: usize = 500;
+/// Longest osh error or refusal (in chars) written to a ticket's history; keeps the start,
+/// where osh's steps are.
+pub const REFUSAL_MAX_CHARS: usize = 2000;
 /// Job output fetched for a failure reason; at least `REASON_MAX_CHARS` chars of UTF-8.
 const TAIL_BYTES: usize = REASON_MAX_CHARS * 4;
 /// Consecutive transient errors double the wait between polls up to `2^MAX_BACKOFF_STEPS`
@@ -142,18 +145,14 @@ pub fn sandbox_name(context: Context, ticket_id: &str) -> String {
     )
 }
 
-/// `prefix` followed by the start of `detail`, at most `REASON_MAX_CHARS` chars in all:
+/// `prefix` followed by the start of `detail`, at most `REFUSAL_MAX_CHARS` chars in all:
 /// for osh's messages, whose steps come first. The prefix is kept whole when it fits.
 fn reason_head(prefix: &str, detail: &str) -> String {
     let all = format!("{prefix}{detail}");
-    let n = all.chars().count();
-    if n <= REASON_MAX_CHARS {
+    if all.chars().count() <= REFUSAL_MAX_CHARS {
         return all;
     }
-    if prefix.chars().count() >= REASON_MAX_CHARS {
-        return reason(prefix, "");
-    }
-    all.chars().take(REASON_MAX_CHARS).collect()
+    all.chars().take(REFUSAL_MAX_CHARS).collect()
 }
 
 /// `prefix` followed by the end of `detail`, at most `REASON_MAX_CHARS` chars in all:
@@ -1163,14 +1162,14 @@ mod tests {
 
     #[test]
     fn reason_head_keeps_prefix_and_first_chars() {
-        let r = reason_head("hint\n", &format!("é!{}", "a".repeat(1000)));
-        assert_eq!(r.chars().count(), REASON_MAX_CHARS);
+        let r = reason_head("hint\n", &format!("é!{}", "a".repeat(2500)));
+        assert_eq!(r.chars().count(), REFUSAL_MAX_CHARS);
         assert!(r.starts_with("hint\né!"), "{r}");
         assert_eq!(reason_head("p: ", "short"), "p: short");
-        let long_prefix = "p".repeat(600);
+        let long_prefix = "p".repeat(2100);
         assert_eq!(
             reason_head(&long_prefix, "d").chars().count(),
-            REASON_MAX_CHARS
+            REFUSAL_MAX_CHARS
         );
     }
 

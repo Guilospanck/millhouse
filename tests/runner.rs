@@ -400,7 +400,7 @@ async fn failed_stage_blocks_with_stage_name_and_output_tail() {
 /// A failed stage's output keeps its end (the error comes last); an osh refusal keeps its
 /// start (osh's steps come first).
 #[tokio::test]
-async fn reason_keeps_the_last_500_chars_of_output_and_the_first_500_of_a_refusal() {
+async fn reason_keeps_the_last_500_chars_of_output_and_the_first_2000_of_a_refusal() {
     let env = setup(1);
     let id = queued(&env, Priority::Normal, Context::Personal);
     let long = format!("{}é-END", "x".repeat(2000));
@@ -414,12 +414,12 @@ async fn reason_keeps_the_last_500_chars_of_output_and_the_first_500_of_a_refusa
 
     let env = setup(1);
     let id = queued(&env, Priority::Normal, Context::Personal);
-    let msg = format!("{}TAIL", "y".repeat(1000));
+    let msg = format!("{}TAIL", "y".repeat(2500));
     env.fake
         .script("sandbox_apply", vec![Err(OshError::Refused(msg.clone()))]);
     run_once(&env).await;
     let r = blocked_reason(&ticket(&env, &id));
-    let first: String = msg.chars().take(500).collect();
+    let first: String = msg.chars().take(2000).collect();
     assert_eq!(r, first);
 }
 
@@ -768,12 +768,14 @@ async fn refused_create_keeps_the_start_of_osh_token_steps() {
     let env = setup(1);
     let id = queued(&env, Priority::Normal, Context::Personal);
     let msg = osh_token_guidance(&sandbox_of(&id));
-    assert!(msg.chars().count() > 1500, "osh's text is long");
+    let msg = format!("{msg}\n{}", "z".repeat(2000));
+    assert!(msg.chars().count() > 2000, "osh's text is long");
     env.fake
         .script("sandbox_apply", vec![Err(OshError::Refused(msg.clone()))]);
     run_once(&env).await;
     let r = blocked_reason(&ticket(&env, &id));
-    assert_eq!(r, msg.chars().take(500).collect::<String>());
+    // The store trims the note, so a cut that ends on a space loses it.
+    assert_eq!(r, msg.chars().take(2000).collect::<String>().trim_end());
     assert!(
         r.starts_with("Access to Guilospanck/millhouse needs a token"),
         "{r}"
@@ -1165,15 +1167,16 @@ async fn refused_share_blocks_with_steps_and_tag_hint() {
     let env = setup(1);
     let id = queued_with(&env, &[], true);
     let path = "/Users/o/tickets/T-0001.attachments";
-    let msg = osh_share_guidance(path);
-    assert!(msg.chars().count() > 500);
+    // osh's guidance, then more of its output past the cut.
+    let msg = format!("{}\n{}", osh_share_guidance(path), "z".repeat(2000));
+    assert!(msg.chars().count() > 2000);
     env.fake
         .script("sandbox_apply", vec![Err(OshError::Refused(msg.clone()))]);
     run_once(&env).await;
     let r = blocked_reason(&ticket(&env, &id));
     assert_eq!(r.lines().next(), Some(SHARE_HINT), "{r}");
     // The store trims the note, so a cut that ends on a space loses it.
-    let head: String = msg.chars().take(500 - SHARE_HINT.len() - 1).collect();
+    let head: String = msg.chars().take(2000 - SHARE_HINT.len() - 1).collect();
     assert_eq!(r, format!("{SHARE_HINT}\n{head}").trim_end());
     assert!(r.contains("`osh config set mcp.allow_share true`"), "{r}");
     assert!(
