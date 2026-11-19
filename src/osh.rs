@@ -41,6 +41,17 @@ pub trait OshTransport: Send + Sync + 'static {
     -> impl Future<Output = Result<Value, OshError>> + Send;
 }
 
+/// A shared transport, so a caller (a test) can keep a handle to it.
+impl<T: OshTransport> OshTransport for Arc<T> {
+    fn call(
+        &self,
+        tool: &str,
+        args: Value,
+    ) -> impl Future<Output = Result<Value, OshError>> + Send {
+        (**self).call(tool, args)
+    }
+}
+
 type Client = RunningService<RoleClient, ClientConfig>;
 
 pub struct HttpTransport {
