@@ -178,7 +178,7 @@ async fn queued_ticket_runs_all_stages_in_order_and_ends_in_review_with_pr_url()
     );
 
     let sandbox = sandbox_of(&id);
-    assert_eq!(sandbox, "millhouse-personal-t-0001");
+    assert_eq!(sandbox, "mh-p-t-0001");
     let applies = calls_of(&env.fake, "sandbox_apply");
     assert_eq!(applies.len(), 1);
     let spec = &applies[0]["spec"];
@@ -1003,7 +1003,7 @@ fn lost_contact(stage: &str) -> String {
 
 /// The sandbox of a `personal` ticket.
 fn sandbox_of(id: &str) -> String {
-    format!("millhouse-personal-{}", id.to_lowercase())
+    format!("mh-p-{}", id.to_lowercase())
 }
 
 /// A queued ticket with `tags`, plus one attachment when `attach`.
@@ -1535,7 +1535,7 @@ async fn context_is_part_of_the_sandbox_name() {
         .into_iter()
         .map(|a| a["spec"]["name"].clone())
         .collect();
-    let work = format!("millhouse-work-{}", id.to_lowercase());
+    let work = format!("mh-w-{}", id.to_lowercase());
     assert_eq!(names, vec![json!(sandbox_of(&id)), json!(work)]);
     let execs = calls_of(&env.fake, "sandbox_exec");
     assert_eq!(execs[0]["name"], json!(sandbox_of(&id)));

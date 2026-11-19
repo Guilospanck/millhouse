@@ -133,17 +133,22 @@ fn panic_text(e: JoinError) -> String {
     s.chars().take(PANIC_TEXT_CHARS).collect()
 }
 
-/// The sandbox of a ticket: `millhouse-<context>-` plus the lower-cased ticket id. osh
-/// leaves an existing sandbox as it is (providers and repo grant included), so the context
-/// is part of the name: a ticket moved to another context never reuses the old one's
-/// credentials.
+/// The sandbox of a ticket: `mh-`, the context's initial (`p` or `w`), `-`, and the
+/// lower-cased ticket id, such as `mh-p-t-0007`. osh leaves an existing sandbox as it is
+/// (providers and repo grant included), so the context is part of the name: a ticket moved
+/// to another context never reuses the old one's credentials. The OpenShell gateway refuses
+/// names over `SANDBOX_NAME_MAX` characters; this form stays under it for any id up to
+/// `T-` and ten digits.
 pub fn sandbox_name(context: Context, ticket_id: &str) -> String {
-    format!(
-        "millhouse-{}-{}",
-        context_name(context),
-        ticket_id.to_lowercase()
-    )
+    let c = match context {
+        Context::Personal => 'p',
+        Context::Work => 'w',
+    };
+    format!("mh-{c}-{}", ticket_id.to_lowercase())
 }
+
+/// The longest sandbox name the OpenShell gateway accepts.
+pub const SANDBOX_NAME_MAX: usize = 19;
 
 /// `prefix` followed by the start of `detail`, at most `REFUSAL_MAX_CHARS` chars in all:
 /// for osh's messages, whose steps come first. The prefix is kept whole when it fits.
@@ -1195,14 +1200,9 @@ mod tests {
 
     #[test]
     fn sandbox_name_holds_context_and_lowercased_id() {
-        assert_eq!(
-            sandbox_name(Context::Personal, "T-0007"),
-            "millhouse-personal-t-0007"
-        );
-        assert_eq!(
-            sandbox_name(Context::Work, "T-0007"),
-            "millhouse-work-t-0007"
-        );
+        assert_eq!(sandbox_name(Context::Personal, "T-0007"), "mh-p-t-0007");
+        assert_eq!(sandbox_name(Context::Work, "T-0007"), "mh-w-t-0007");
+        assert!(sandbox_name(Context::Personal, "T-4294967295").len() <= SANDBOX_NAME_MAX);
     }
 
     #[test]
