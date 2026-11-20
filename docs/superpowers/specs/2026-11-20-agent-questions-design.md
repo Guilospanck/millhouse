@@ -18,7 +18,7 @@ The owner wants to "know exactly when an agent needs me: either a question, a bl
 - In `claude -p`, the `AskUserQuestion` tool is not available and the `Notification` hook does not fire. Claude writes its question into the final text and ends with `subtype: "success"`.
 - The `Stop` hook fires in `claude -p`. A hook that exits 2 with a message on stderr sends Claude back to work. With a hook that demanded `result.json` or `question.json`, Claude wrote `question.json` (`{"question": "...", "choices": [...]}`) and stopped.
 - The JSON report has `session_id`. `claude -p "<answer>" --resume <session_id>` continued that session and finished the task.
-- Not yet checked: the same three facts inside an osh sandbox (the session files must survive between two jobs in one sandbox), and whether `total_cost_usd` of a resumed call counts only that call. The builder checks both first; see "What is left to the builder".
+- Checked the same day inside an osh sandbox (`mh-p-t-0002`, two separate `exec` calls): the hook fires with `--settings`, the second call resumes the first one's session, and a subagent's usage is in the report. A resumed call's `total_cost_usd` is the whole session's total (its `modelUsage` token counts were the sum of both calls), so the runner adds only the difference to the run total. Not checked: whether `claude -p` can end while a background subagent still runs (the main agent waited for its subagent in the test); and whether `--max-budget-usd` on a resumed call counts the earlier calls. If it does, a resumed call's budget is effectively smaller; the roadblock reason stays correct.
 
 ## Goals
 
