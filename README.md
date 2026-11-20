@@ -109,6 +109,34 @@ attempts = 2                               # retries after the first try
 - Screenshots: files the agent saves in `/sandbox/screenshots/` (png, jpg, jpeg, webp; at most 20, each within `max_attachment_mb`) are saved as ticket attachments named `screenshot-<run start UTC YYYYMMDDTHHMMSS>-<file name>`. For visual work the sandbox image needs a browser (for example headless Chromium for Playwright); the default image has none, and you build one with osh's image tools.
 - `millhouse playbook show T-0007` (or `just playbook-show T-0007`) prints the files that fit that ticket, the numbered steps the runner would run and the retries, without running or changing anything. It exits 1 on a broken file or an unknown ticket. It reads `config.toml` if present; without one it needs `--tickets-dir`.
 
+### Budgets
+
+A playbook can limit how much Claude one ticket uses, and the history shows what each call used. Put a `[budget]` table in any playbook file:
+
+```toml
+[budget]
+model = "sonnet"       # --model
+effort = "medium"      # --effort: low | medium | high | xhigh | max
+max_turns = 80         # --max-turns, per Claude call
+max_usd = 3.00         # --max-budget-usd, per Claude call (estimate)
+run_max_usd = 10.00    # the whole run, all retries together (estimate)
+
+[[after]]
+instruction = "Check the README."
+max_turns = 20         # a step may override model, effort, max_turns, max_usd
+model = "haiku"
+```
+
+- Every key is optional. Per key, the most specific file that sets it wins, so `base.toml` can set `run_max_usd` and `work.toml` only `model`. A step's own value beats the `[budget]` value. `run_max_usd` is only allowed in `[budget]`.
+- Limits: `model` uses only `A-Z a-z 0-9 . _ : -`; `effort` is one of the five names; `max_turns` is 1 to 1000; `max_usd` and `run_max_usd` are above 0 and at most 1000. A bad value is a playbook error and blocks the ticket.
+- Budget keys apply only to Claude steps: `agent` (and its retries), `instruction` and `skill`. Not to `run` steps.
+- Every Claude call now runs with `--output-format json`, so usage is recorded even with no budget. History gets one usage line per Claude call: turns and `~$` cost. Working cards on the board show `· ~$X.XX`, the run total so far.
+- The dollar figures are Claude Code's own estimate from list prices, not billing, and a call can overshoot its limit. After a restart, a Claude call that was in flight may be counted twice, because its report is read again.
+- A call that hits `max_turns` or `max_usd` is a roadblock in `agent` and `after` steps (a retry, with the reason in history). In a `before` step it blocks the ticket at once, like any other step failure.
+- `run_max_usd` is checked only when a retry would start. If the run has spent that much, there is no retry and the ticket is `blocked` with the reason. A step already running is never cut off by it.
+- Subscription limit: when Claude says you hit your session or weekly limit, the ticket stays `working` and does not use a retry. It gives up its run slot, so other tickets can run meanwhile. After the pause it runs again the step that hit the limit. Finished steps, spend and retries carry over. The pause is per context (`work` and `personal` may use different logins): no new ticket of that context is claimed and its Claude steps wait; `run` steps go on. It lasts 15 minutes, then doubles on further hits up to 60, and goes back to 15 after a Claude step ends without a hit. The board shows a banner for each paused context. Moving the ticket out of `working` cancels the wait.
+- `millhouse playbook show` prints the resolved budget of each Claude step, and `run budget: $X` when set.
+
 ## Task runner
 
 [`just`](https://just.systems) wraps the commands above (`brew install just`). Run `just` to list the recipes, or `just go` for a terminal menu over them (macOS and Linux; it is a separate developer tool in `tools/go`, not part of the product).
