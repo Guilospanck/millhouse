@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte'
+  import Live from './Live.svelte'
   import {
     addComment,
     deleteAttachment,
@@ -409,6 +410,8 @@
       <a href={safePrUrl(current.pr_url)} target="_blank" rel="noopener noreferrer">{current.pr_url}</a>
     </section>
   {/if}
+
+  <Live id={current.id} status={current.status} />
 
   <section>
     <h3>History</h3>

@@ -282,13 +282,14 @@ async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
     // One status shared by the board (`/api/runner`) and the runner that sets it.
     let status = RunnerStatus::default();
     let app = http::guard_host(
-        http::router_with_status(
+        http::router_with_transcripts(
             store.clone(),
             token.clone(),
             web_dir,
             changes.clone(),
             host_paths,
             status.clone(),
+            Some(millhouse::transcripts::Transcripts::new(&home)),
         ),
         cfg.port,
     );

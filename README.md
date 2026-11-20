@@ -87,6 +87,19 @@ An agent can stop and ask you a question instead of guessing. Any Claude step ca
 - An answer sets the ticket back to `working`. The same Claude session continues at the same step, in the same sandbox; steps that already passed are not run again.
 - Moving the ticket out of `needs_you` by hand cancels the run and keeps your change. Moving it to `working` by hand is the exception: the run does not end, it asks the same question again.
 
+## Live view
+
+The ticket drawer on the board has a "Live" section. It shows what the agent is doing, as plain text.
+
+- For a `working` or `needs_you` ticket it follows the current step. It shows each tool the agent calls with its result on the next line, the agent's own text, and the end of the step. A subagent's lines are indented once. A `run` step (a shell command) shows its output lines. When the ticket waits (for your answer, for the usage limit, for a free run slot) it says so. When a step ends it goes on with the next one.
+- It reads from the sandbox only while the drawer is open on a running ticket. With nobody watching, millhouse makes no extra calls into the sandbox.
+- For any other ticket it lists the saved steps of its runs, newest first. Press one to read it. Long steps load 500 events at a time, with a "Load more" button.
+- It is read-only. You cannot type to the agent here; answer its questions as described in Questions.
+- Saved transcripts: when a Claude step ends, millhouse saves what Claude printed in `<millhouse home>/runs/<ticket id>/<run start>/<NN>-<job id>.jsonl`, with a `run.json` beside it that lists the steps. Folders are private to you (mode 0700) and files too (0600). At most 32 MB is saved per step. `run` steps are not saved.
+- `[runner] keep_transcripts_days` in `config.toml` sets how long they are kept. The default is `30`; `0` keeps them for ever. Older runs are removed when `millhouse serve` starts and once a day.
+- A transcript can hold anything the agent printed, including secrets it read. It never goes into a ticket file, the ticket history, a pull request or a log. Treat the `runs` folder like your other private files.
+- The API: `GET /api/tickets/<id>/live` (server-sent events), `GET /api/tickets/<id>/runs` and `GET /api/tickets/<id>/runs/<run start>/<file>` (`?after=<seq>&limit=<n>`). All need the token.
+
 ## Playbooks
 
 A playbook says which extra steps the runner must follow for a kind of ticket. Playbooks are files you write: `<config folder>/playbooks/*.toml` (`~/.config/millhouse/playbooks`, or under `MILLHOUSE_HOME`). They are read when a ticket is claimed, so an edit applies to the next ticket without a restart; a run already started keeps the steps it began with, also across a restart. No folder or no files means the runner does only `prepare`, `agent` and the result check, with no retries. Other files in the folder are ignored.

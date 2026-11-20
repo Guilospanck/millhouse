@@ -89,3 +89,37 @@ export interface RunnerStatus {
   tickets?: RunnerStep[]
   paused?: { context: string; until: string }[]
 }
+
+/** One event of a step, as the server sends it (see src/live.rs). All text is untrusted. */
+export type LiveEvent =
+  | { kind: 'tool'; seq: number; id: string; parent: string | null; tool: string; summary: string }
+  | { kind: 'tool_result'; seq: number; for: string; parent: string | null; ok: boolean; head: string }
+  | { kind: 'text'; seq: number; parent: string | null; text: string }
+  | { kind: 'output'; seq: number; stream: string; text: string }
+  | { kind: 'end'; seq: number; turns: number | null; cost_usd: number | null; outcome: string }
+  | { kind: 'note'; seq: number; text: string }
+  | { kind: 'step'; index: number; total: number; name: string; attempt: number; job: string | null }
+  | { kind: 'waiting'; why: string }
+
+/** One saved step in a run (a run's `run.json`). */
+export interface SavedStep {
+  index: number
+  name: string
+  attempt: number
+  job: string
+  file: string
+  bytes: number
+  turns: number | null
+  cost_usd: number | null
+  outcome: string | null
+}
+
+export interface SavedRun {
+  started: string
+  steps: SavedStep[]
+}
+
+export interface SavedEvents {
+  events: LiveEvent[]
+  next: number | null
+}

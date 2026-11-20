@@ -8,6 +8,7 @@ use crate::runner::AnswerError;
 use crate::runner_state::{LiveSource, RunnerStatus, WaitReason};
 use crate::store::{Filter, NewTicket, Store, StoreError, TicketPatch};
 use crate::ticket::{Attachment, Status};
+use crate::transcripts::{RunInfo, Transcripts};
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Request, State};
 use axum::http::request::Parts;
@@ -160,6 +161,8 @@ struct AppState {
     store: Store,
     changes: broadcast::Sender<()>,
     runner: RunnerStatus,
+    /// Where saved steps are read back from; none when the server has no home for them.
+    transcripts: Option<Transcripts>,
 }
 
 /// Run blocking store work off the async threads.
@@ -204,6 +207,19 @@ pub fn router_with_status(
     host_paths: HostPaths,
     runner: RunnerStatus,
 ) -> Router {
+    router_with_transcripts(store, token, web_dir, changes, host_paths, runner, None)
+}
+
+/// [`router_with_status`] that can also read saved step transcripts back.
+pub fn router_with_transcripts(
+    store: Store,
+    token: String,
+    web_dir: PathBuf,
+    changes: broadcast::Sender<()>,
+    host_paths: HostPaths,
+    runner: RunnerStatus,
+    transcripts: Option<Transcripts>,
+) -> Router {
     // One byte over the store's own limit, so an oversize body is cut off while it is
     // read and the store's check still sees a body that is too large.
     let upload_limit =
@@ -230,6 +246,8 @@ pub fn router_with_status(
         .route("/tickets/{id}/comments", post(add_comment))
         .route("/tickets/{id}/answer", post(answer_ticket))
         .route("/tickets/{id}/live", get(live_ticket))
+        .route("/tickets/{id}/runs", get(list_runs))
+        .route("/tickets/{id}/runs/{started}/{file}", get(read_saved_step))
         .route(
             "/tickets/{id}/attachments",
             post(upload_attachment).layer(DefaultBodyLimit::max(upload_limit)),
@@ -247,6 +265,7 @@ pub fn router_with_status(
             store,
             changes,
             runner: runner.clone(),
+            transcripts,
         });
     // Stateless: a fresh handler per request, no sessions kept.
     let mcp = StreamableHttpService::new(
@@ -733,6 +752,64 @@ async fn live_ticket(
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response())
+}
+
+/// The runs of ticket `id` that have saved steps, newest first.
+async fn list_runs(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Json<Vec<RunInfo>>, ApiError> {
+    let id2 = id.clone();
+    let store = s.store.clone();
+    blocking(move || store.get(&id2)).await?;
+    let Some(t) = s.transcripts else {
+        return Ok(Json(Vec::new()));
+    };
+    let runs = tokio::task::spawn_blocking(move || t.runs(&id))
+        .await
+        .map_err(|_| ApiError::internal())?;
+    Ok(Json(runs))
+}
+
+/// Most events one read-back call returns (and the default).
+const READ_PAGE_MAX: usize = 500;
+
+#[derive(Deserialize)]
+struct PageQuery {
+    after: Option<u64>,
+    limit: Option<usize>,
+}
+
+/// The one answer for every refused read-back: no path, no name, no file text in it.
+fn no_such_step() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "no such saved step")
+}
+
+/// A saved step's events, `limit` at a time after `after`. `next` is the last `seq`
+/// returned when more remain, else null.
+async fn read_saved_step(
+    State(s): State<AppState>,
+    ApiPath((id, started, file)): ApiPath<(String, String, String)>,
+    ApiQuery(q): ApiQuery<PageQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let t = s.transcripts.ok_or_else(no_such_step)?;
+    let after = q.after.unwrap_or(0);
+    let limit = q.limit.unwrap_or(READ_PAGE_MAX).clamp(1, READ_PAGE_MAX);
+    let page = tokio::task::spawn_blocking(move || {
+        let text = t.read(&id, &started, &file).ok()?;
+        let mut rest = crate::live::events_of(&text)
+            .into_iter()
+            .filter(|e| seq_of(e).is_some_and(|n| n > after));
+        let events: Vec<LiveEvent> = rest.by_ref().take(limit).collect();
+        let next = rest.next().and(events.last()).and_then(seq_of);
+        Some((events, next))
+    })
+    .await
+    .map_err(|_| ApiError::internal())?
+    .ok_or_else(no_such_step)?;
+    Ok(Json(
+        serde_json::json!({ "events": page.0, "next": page.1 }),
+    ))
 }
 
 /// The client has gone.

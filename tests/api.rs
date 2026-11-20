@@ -1303,3 +1303,176 @@ mod live {
         assert_error(&v);
     }
 }
+
+// ---- reading saved steps back ----
+
+mod read_back {
+    use super::*;
+    use millhouse::transcripts::{StepMeta, Transcripts};
+
+    const RUN: &str = "20261120T100000";
+
+    /// A saved Claude step: tool call, its result, then `n` text lines and the report.
+    fn transcript(texts: usize) -> String {
+        let mut lines = vec![
+            json!({"type":"assistant","parent_tool_use_id":null,"message":{"content":[
+                {"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo test"}}]}}),
+            json!({"type":"user","parent_tool_use_id":null,"message":{"content":[
+                {"type":"tool_result","tool_use_id":"t1","content":"ok","is_error":false}]}}),
+        ];
+        for i in 0..texts {
+            lines.push(
+                json!({"type":"assistant","parent_tool_use_id":null,"message":{"content":[
+                {"type":"text","text":format!("line {i}")}]}}),
+            );
+        }
+        lines.push(json!({"type":"result","subtype":"success","is_error":false,
+            "num_turns":3,"total_cost_usd":0.5}));
+        lines.iter().map(|l| format!("{l}\n")).collect()
+    }
+
+    fn save(home: &std::path::Path, ticket: &str, run: &str, index: usize, text: &str) -> String {
+        let t = Transcripts::new(home);
+        let mut w = t.writer(ticket, run, index, "job1").unwrap();
+        w.write(text).unwrap();
+        w.finish(StepMeta {
+            index,
+            name: "agent".into(),
+            attempt: 1,
+            job: "job1".into(),
+            file: String::new(),
+            bytes: 0,
+            turns: Some(3),
+            cost_usd: Some(0.5),
+            outcome: Some("success".into()),
+        })
+        .unwrap();
+        format!("{index:02}-job1.jsonl")
+    }
+
+    fn with_home() -> (App, std::path::PathBuf) {
+        let a = app();
+        let home = a._dir.path().join("home");
+        let app = millhouse::http::router_with_transcripts(
+            a.store.clone(),
+            TOKEN.to_string(),
+            a.web.clone(),
+            a.changes.clone(),
+            millhouse::mcp::HostPaths::default(),
+            RunnerStatus::default(),
+            Some(Transcripts::new(&home)),
+        );
+        (App { app, ..a }, home)
+    }
+
+    #[tokio::test]
+    async fn runs_lists_saved_steps_newest_first() {
+        let (a, home) = with_home();
+        let id = mk_ticket(&a);
+        save(&home, &id, "20261119T090000", 0, &transcript(0));
+        save(&home, &id, RUN, 1, &transcript(0));
+        let (s, v) = send_json(
+            &a.app,
+            req("GET", &format!("/api/tickets/{id}/runs"), Body::empty()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let runs = v.as_array().unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0]["started"], RUN);
+        assert_eq!(runs[1]["started"], "20261119T090000");
+        assert_eq!(runs[0]["steps"][0]["file"], "01-job1.jsonl");
+        assert_eq!(runs[0]["steps"][0]["name"], "agent");
+        // No ticket, no runs.
+        let (s, _) = send_json(
+            &a.app,
+            req("GET", "/api/tickets/T-9999/runs", Body::empty()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_saved_step_reads_back_as_events_in_pages() {
+        let (a, home) = with_home();
+        let id = mk_ticket(&a);
+        let file = save(&home, &id, RUN, 0, &transcript(4));
+        let uri = format!("/api/tickets/{id}/runs/{RUN}/{file}");
+        let (s, v) = send_json(&a.app, req("GET", &uri, Body::empty())).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let kinds: Vec<&str> = v["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["tool", "tool_result", "text", "text", "text", "text", "end"]
+        );
+        assert_eq!(v["next"], Value::Null);
+        // Pages of three: `next` is the last seq returned while more remain.
+        let (_, p1) = send_json(&a.app, req("GET", &format!("{uri}?limit=3"), Body::empty())).await;
+        assert_eq!(p1["events"].as_array().unwrap().len(), 3);
+        assert_eq!(p1["next"], 3);
+        let (_, p2) = send_json(
+            &a.app,
+            req("GET", &format!("{uri}?after=3&limit=3"), Body::empty()),
+        )
+        .await;
+        assert_eq!(p2["events"][0]["seq"], 4);
+        assert_eq!(p2["next"], 6);
+        let (_, p3) = send_json(
+            &a.app,
+            req("GET", &format!("{uri}?after=6&limit=3"), Body::empty()),
+        )
+        .await;
+        assert_eq!(p3["events"].as_array().unwrap().len(), 1);
+        assert_eq!(p3["next"], Value::Null);
+        // A limit above the most is cut to it, not refused.
+        let (s, _) = send_json(
+            &a.app,
+            req("GET", &format!("{uri}?limit=100000"), Body::empty()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn read_back_refuses_names_outside_the_run() {
+        let (a, home) = with_home();
+        let id = mk_ticket(&a);
+        let other = mk_ticket(&a);
+        let file = save(&home, &id, RUN, 0, &transcript(0));
+        std::fs::write(
+            home.join("runs").join(&id).join(RUN).join("loose.jsonl"),
+            "SECRETTEXT",
+        )
+        .unwrap();
+        let bad = [
+            format!("/api/tickets/{id}/runs/{RUN}/..%2F{file}"),
+            format!("/api/tickets/{id}/runs/..%2F{id}/{file}"),
+            format!("/api/tickets/{id}/runs/{RUN}/%2e%2e"),
+            format!("/api/tickets/{other}/runs/{RUN}/{file}"),
+            format!("/api/tickets/{id}/runs/{RUN}/loose.jsonl"),
+            format!("/api/tickets/{id}/runs/{RUN}/run.json"),
+            format!("/api/tickets/{id}/runs/20000101T000000/{file}"),
+            format!("/api/tickets/T-9999/runs/{RUN}/{file}"),
+        ];
+        let mut bodies = Vec::new();
+        for uri in bad {
+            let (s, b) = send(&a.app, req("GET", &uri, Body::empty())).await;
+            assert_eq!(s, StatusCode::NOT_FOUND, "{uri}");
+            let text = String::from_utf8(b).unwrap();
+            assert!(
+                !text.contains("SECRETTEXT") && !text.contains("loose") && !text.contains(RUN),
+                "{text}"
+            );
+            bodies.push(text);
+        }
+        assert!(
+            bodies.windows(2).all(|w| w[0] == w[1]),
+            "bodies differ: {bodies:?}"
+        );
+    }
+}

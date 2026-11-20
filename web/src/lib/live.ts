@@ -1,0 +1,140 @@
+import { createSseParser } from './sse'
+import { getToken } from './token'
+import type { LiveEvent } from './types'
+
+/** The most rows kept; older ones are dropped. */
+export const MAX_ROWS = 2000
+
+type ToolResult = Extract<LiveEvent, { kind: 'tool_result' }>
+type StepEvent = Extract<LiveEvent, { kind: 'step' }>
+
+export interface LiveRow {
+  event: LiveEvent
+  /** 1 for a subagent's event, else 0. */
+  depth: 0 | 1
+  /** The result of a `tool` row, once it arrives. */
+  result?: ToolResult
+}
+
+export interface LiveState {
+  rows: LiveRow[]
+  /** The highest `seq` seen in this step; the `after` of a reconnect. */
+  lastSeq: number
+  /** The latest `step` event: which step the rows belong to. */
+  step: StepEvent | null
+  /** Why the ticket is waiting, until the next event. */
+  waiting: string | null
+}
+
+export const emptyLive = (): LiveState => ({ rows: [], lastSeq: 0, step: null, waiting: null })
+
+/**
+ * Add one event. Pure. A `step` event starts over; a `seq` already seen is ignored (a
+ * `seq` of 0 comes from a note the server makes itself: it is always shown and never
+ * moves the cursor).
+ */
+export function applyEvent(state: LiveState, e: LiveEvent): LiveState {
+  if (e.kind === 'step') return { rows: [], lastSeq: 0, step: e, waiting: null }
+  if (e.kind === 'waiting') return { ...state, waiting: e.why }
+  if (e.seq > 0 && e.seq <= state.lastSeq) return state
+  const lastSeq = Math.max(state.lastSeq, e.seq)
+  const depth = 'parent' in e && e.parent ? 1 : 0
+  let rows: LiveRow[]
+  const at = e.kind === 'tool_result' ? state.rows.findLastIndex((r) => r.event.kind === 'tool' && r.event.id === e.for && !r.result) : -1
+  if (e.kind === 'tool_result' && at >= 0) {
+    rows = state.rows.slice()
+    rows[at] = { ...rows[at], result: e }
+  } else {
+    rows = [...state.rows, { event: e, depth }]
+    if (rows.length > MAX_ROWS) rows = rows.slice(rows.length - MAX_ROWS)
+  }
+  return { ...state, rows, lastSeq, waiting: null }
+}
+
+const MIN_BACKOFF_MS = 1000
+const MAX_BACKOFF_MS = 30000
+
+export interface FollowOptions {
+  /** Called once with the reason when following stops for good (not for a retry). */
+  onStop?: (why: 'unauthorized' | 'not_found' | 'not_running') => void
+  /** Called on a connection change. */
+  onConnection?: (connected: boolean) => void
+  // Injection points for tests.
+  fetch?: typeof fetch
+  delay?: (ms: number, signal: AbortSignal) => Promise<void>
+  token?: () => string | null
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms)
+    signal.addEventListener('abort', () => (clearTimeout(t), resolve()), { once: true })
+  })
+}
+
+/**
+ * Follow ticket `id`'s live events, calling `onEvent` for each. EventSource cannot send
+ * the Authorization header, so the stream is read with fetch. After an error it
+ * reconnects with `job` and `after` from what it has seen, waiting 1 s, doubling to 30 s
+ * (reset by a good connection). It stops on 401, 404 and 409. Returns a function that
+ * stops it.
+ */
+export function followLive(id: string, onEvent: (e: LiveEvent) => void, opts: FollowOptions = {}): () => void {
+  const ctrl = new AbortController()
+  const doFetch = opts.fetch ?? ((...a: Parameters<typeof fetch>) => fetch(...a))
+  const delay = opts.delay ?? sleep
+  const tokenOf = opts.token ?? getToken
+  let job: string | null = null
+  let after = 0
+
+  async function run(): Promise<void> {
+    let backoff = MIN_BACKOFF_MS
+    while (!ctrl.signal.aborted) {
+      const token = tokenOf()
+      if (!token) return opts.onStop?.('unauthorized')
+      try {
+        const query = job ? `?job=${encodeURIComponent(job)}&after=${after}` : ''
+        const res = await doFetch(`/api/tickets/${encodeURIComponent(id)}/live${query}`, {
+          headers: { Authorization: `Bearer ${token}`, Accept: 'text/event-stream' },
+          signal: ctrl.signal,
+        })
+        if (res.status === 401) return opts.onStop?.('unauthorized')
+        if (res.status === 404) return opts.onStop?.('not_found')
+        if (res.status === 409) return opts.onStop?.('not_running')
+        if (!res.ok || !res.body) throw new Error(`live: ${res.status}`)
+        backoff = MIN_BACKOFF_MS
+        opts.onConnection?.(true)
+        const feed = createSseParser((_name, data) => {
+          let e: LiveEvent
+          try {
+            e = JSON.parse(data) as LiveEvent
+          } catch {
+            return
+          }
+          if (e.kind === 'step') {
+            job = e.job
+            after = 0
+          } else if ('seq' in e && e.seq > after) {
+            after = e.seq
+          }
+          onEvent(e)
+        })
+        const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
+        for (;;) {
+          const { value, done } = await reader.read()
+          if (done) break
+          feed(value)
+        }
+      } catch {
+        // aborted or failed: retry below
+      }
+      if (ctrl.signal.aborted) return
+      opts.onConnection?.(false)
+      await delay(backoff, ctrl.signal)
+      backoff = Math.min(backoff * 2, MAX_BACKOFF_MS)
+    }
+  }
+
+  void run()
+  return () => ctrl.abort()
+}

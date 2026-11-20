@@ -1,5 +1,5 @@
 import { getToken } from './token'
-import type { Attachment, NewTicket, RunnerStatus, Status, Ticket, TicketEntry, TicketPatch } from './types'
+import type { Attachment, NewTicket, RunnerStatus, SavedEvents, SavedRun, Status, Ticket, TicketEntry, TicketPatch } from './types'
 
 async function request(path: string, init: RequestInit = {}): Promise<Response> {
   const token = getToken()
@@ -68,3 +68,7 @@ export async function deleteAttachment(id: string, name: string): Promise<void> 
 export async function fetchAttachment(id: string, name: string): Promise<Blob> {
   return (await request(`${base(id)}/attachments/${enc(name)}`)).blob()
 }
+
+export const listRuns = (id: string) => json<SavedRun[]>(`${base(id)}/runs`)
+export const readSavedStep = (id: string, started: string, file: string, after = 0) =>
+  json<SavedEvents>(`${base(id)}/runs/${enc(started)}/${enc(file)}?after=${after}`)
