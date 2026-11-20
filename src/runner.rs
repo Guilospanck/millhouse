@@ -7,14 +7,18 @@
 
 use crate::config::{Config, ContextConfig, read_osh_token};
 use crate::osh::{ExecResult, HttpTransport, JobInfo, JobState, OshClient, OshError, OshTransport};
-use crate::playbook::{Action, AttachmentNote, PlanStep, legacy_plan};
-use crate::runner_state::{RunRecord, RunnerState, RunnerStatus};
+use crate::playbook::{
+    Action, AttachmentNote, Phase, PlanStep, STEP_RESULT_FILE, SavedPlan, build_plan,
+    judge_verdict, legacy_plan,
+};
+use crate::playbooks::{self, PlaybookFile};
+use crate::runner_state::{RunRecord, RunnerState, RunnerStatus, StepProgress};
 use crate::store::{self, Filter, IfStatus, Store, StoreError, TicketEntry};
 use crate::ticket::{Context, Priority, Status, Ticket};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::broadcast::{self, error::RecvError};
@@ -218,12 +222,45 @@ enum Wrote {
     Failed,
 }
 
-/// A ticket's sandbox and stages.
-struct Plan {
-    sandbox: String,
-    stages: Vec<PlanStep>,
-    /// The attachments share for the sandbox spec, if any.
-    share: Option<Value>,
+/// Why a step did not pass.
+enum StepFail {
+    /// A fresh agent may get past it: a retry starts if any remain. The reason is cut to
+    /// length already.
+    Roadblock(String),
+    /// The run ends here.
+    Fatal(End),
+}
+
+/// How a failed step counts: a failed `prepare` or `before` step blocks at once (a fresh
+/// agent cannot fix a failed clone); any other is a roadblock.
+fn failed(step: &PlanStep, why: String) -> StepFail {
+    match step.phase {
+        Phase::Prepare | Phase::Before => StepFail::Fatal(End::Blocked(why)),
+        Phase::Agent | Phase::After | Phase::OnRoadblock => StepFail::Roadblock(why),
+    }
+}
+
+/// Now, UTC, as `YYYYMMDDTHHMMSS`.
+fn utc_stamp() -> String {
+    let f = time::macros::format_description!("[year][month][day]T[hour][minute][second]");
+    time::OffsetDateTime::now_utc()
+        .format(f)
+        .unwrap_or_default()
+}
+
+/// The record of `plan` at its current step.
+fn record(id: &str, sandbox: &str, plan: &SavedPlan, job: Option<String>) -> RunRecord {
+    RunRecord {
+        ticket: id.to_string(),
+        sandbox: sandbox.to_string(),
+        stage: plan
+            .steps
+            .get(plan.index)
+            .map_or("end", |s| s.name.as_str())
+            .to_string(),
+        job,
+        plan: Some(plan.clone()),
+    }
 }
 
 /// Wait between polls, growing with consecutive transient errors. Never below `poll`, so
@@ -307,10 +344,24 @@ struct Inner<T: OshTransport> {
     admitted: Arc<Mutex<HashSet<String>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     backoff: Mutex<OshBackoff>,
+    status: RunnerStatus,
+    playbooks_dir: Option<PathBuf>,
 }
 
 pub struct Runner<T: OshTransport> {
     inner: Arc<Inner<T>>,
+}
+
+/// The playbook folder under the millhouse home.
+pub const PLAYBOOKS_DIR: &str = "playbooks";
+
+/// What a runner needs beyond its store, osh and config.
+#[derive(Clone, Default)]
+pub struct RunnerExtras {
+    /// Where per-ticket step progress is reported.
+    pub status: RunnerStatus,
+    /// The playbook folder; `None` runs without playbooks.
+    pub playbooks_dir: Option<PathBuf>,
 }
 
 impl<T: OshTransport> Clone for Runner<T> {
@@ -330,6 +381,24 @@ impl<T: OshTransport> Runner<T> {
         state: RunnerState,
         poll_interval: Duration,
     ) -> Self {
+        Self::new_with(
+            store,
+            osh,
+            cfg,
+            state,
+            poll_interval,
+            RunnerExtras::default(),
+        )
+    }
+
+    pub fn new_with(
+        store: Store,
+        osh: OshClient<T>,
+        cfg: Config,
+        state: RunnerState,
+        poll_interval: Duration,
+        extras: RunnerExtras,
+    ) -> Self {
         Runner {
             inner: Arc::new(Inner {
                 store,
@@ -341,6 +410,8 @@ impl<T: OshTransport> Runner<T> {
                 admitted: Default::default(),
                 tasks: Default::default(),
                 backoff: Mutex::new(OshBackoff::new(poll_interval)),
+                status: extras.status,
+                playbooks_dir: extras.playbooks_dir,
             }),
         }
     }
@@ -390,10 +461,11 @@ impl<T: OshTransport> Runner<T> {
     /// Pick up after a restart; call once at start, before the first `tick`.
     ///
     /// For each record in the state file: a ticket that is no longer `working` (or is gone)
-    /// loses its record. A record without a job may or may not have a stage running in osh,
-    /// which osh cannot tell, so its ticket is `blocked`. A record with a job is resumed:
-    /// it joins the running set (counted against `max_concurrent`) and follows that job,
-    /// then the stages after it. Its job is already running in osh, so it is followed even
+    /// loses its record. A record without a job at an exec step may or may not have that
+    /// step running in osh, which osh cannot tell, so its ticket is `blocked`; one at a
+    /// result check reads the result again. A record with a job is resumed: it joins the
+    /// running set (counted against `max_concurrent`) and follows that job as the step at
+    /// its saved index, then the steps after it. Its job is already running in osh, so it is followed even
     /// past `max_concurrent`; the runs past the limit (least urgent, then newest) wait for
     /// a free slot before they start another stage. A `working` ticket that no record
     /// explains is `blocked` with `runner restarted and lost the run`.
@@ -429,7 +501,14 @@ impl<T: OshTransport> Runner<T> {
         let max = self.inner.cfg.runner.max_concurrent;
         for (_, rec) in live {
             let id = rec.ticket.clone();
-            let Some(job) = rec.job.clone() else {
+            // Without a job, only a step that starts no job can be picked up again: a
+            // result check (a read is safe to repeat), or the end of the list.
+            let rereadable = rec.plan.as_ref().is_some_and(|p| {
+                p.steps
+                    .get(p.index)
+                    .is_none_or(|s| s.action == Action::CheckResult)
+            });
+            if rec.job.is_none() && !rereadable {
                 let r = lost_contact(&rec.stage);
                 self.guarded(&id, Status::Working, move |s, id, expect| {
                     s.set_status_if(id, expect, Status::Blocked, Some(&r), ACTOR)
@@ -437,7 +516,7 @@ impl<T: OshTransport> Runner<T> {
                 .await;
                 self.forget(&id).await;
                 continue;
-            };
+            }
             if !lock(&self.inner.running).insert(id.clone()) {
                 continue;
             }
@@ -447,10 +526,7 @@ impl<T: OshTransport> Runner<T> {
                     admitted.insert(id.clone());
                 }
             }
-            self.spawn_run(
-                id,
-                move |me, _| async move { me.resume_ticket(rec, job).await },
-            );
+            self.spawn_run(id, move |me, _| async move { me.resume_ticket(rec).await });
         }
     }
 
@@ -516,6 +592,10 @@ impl<T: OshTransport> Runner<T> {
     /// Run ticket `id` from `queued` to `in_review` or `blocked` (or back to `queued`
     /// when osh cannot be reached at the start). A ticket that is no longer `queued` is
     /// left alone. Private: runs start only through `tick`, which holds the running set.
+    ///
+    /// The playbook files are read here, before the claim, and only here: the list built
+    /// from them at the claim is saved and followed to the end, so an edit applies to the
+    /// next ticket. A file that fails to parse blocks the ticket.
     async fn run_ticket(&self, id: &str) {
         let t = {
             let id2 = id.to_string();
@@ -530,7 +610,11 @@ impl<T: OshTransport> Runner<T> {
         if t.status != Status::Queued {
             return;
         }
-        let (ctx, project) = match self.settings(&t) {
+        let loaded = match self.settings(&t) {
+            Ok(v) => self.load_playbooks().await.map(|files| (v, files)),
+            Err(r) => Err(r),
+        };
+        let ((ctx, project), files) = match loaded {
             Ok(v) => v,
             Err(r) => {
                 self.guarded(id, Status::Queued, move |s, id, expect| {
@@ -548,57 +632,97 @@ impl<T: OshTransport> Runner<T> {
         if claimed != Wrote::Done {
             return;
         }
-        let end = self.drive(&t, &ctx, &project).await;
+        let end = self.drive(&t, &ctx, &project, &files, utc_stamp()).await;
         self.finish(id, end).await;
         self.forget(id).await;
     }
 
-    /// Carry on with a run an earlier runner process started: follow `job` (the record's
-    /// stage), then the stages after it.
-    async fn resume_ticket(&self, rec: RunRecord, job: String) {
+    /// The playbook files, or why they cannot be used (`playbook <file>: <error>`). No
+    /// folder configured, or none on disk, is no playbooks.
+    async fn load_playbooks(&self) -> Result<Vec<PlaybookFile>, String> {
+        let Some(dir) = self.inner.playbooks_dir.clone() else {
+            return Ok(Vec::new());
+        };
+        tokio::task::spawn_blocking(move || playbooks::load_dir(&dir))
+            .await
+            .unwrap_or_else(|e| Err(format!("playbooks: cannot read: {e}")))
+            .map_err(|e| reason_head("", &e))
+    }
+
+    /// Carry on with a run an earlier runner process started, from its record.
+    async fn resume_ticket(&self, rec: RunRecord) {
         let id = rec.ticket.clone();
-        let end = self.resumed(&rec, &job).await;
+        let end = self.resumed(&rec).await;
         self.finish(&id, end).await;
         self.forget(&id).await;
     }
 
-    /// Every path that gives up before following `job` cancels it first: it may still be
-    /// running in the kept sandbox, and a later run there would work beside it.
-    async fn resumed(&self, rec: &RunRecord, job: &str) -> End {
+    /// Follow the record's job (if any) as the step at the saved index, then run the
+    /// steps after it. The saved list is used as it is; a record from before playbooks
+    /// gets today's list rebuilt. Every path that gives up before following the job
+    /// cancels it first: it may still be running in the kept sandbox, and a later run
+    /// there would work beside it.
+    async fn resumed(&self, rec: &RunRecord) -> End {
+        let id = rec.ticket.as_str();
+        let mut plan = match &rec.plan {
+            Some(p) => p.clone(),
+            None => match self.legacy_resume(rec).await {
+                Ok(p) => p,
+                Err(end) => {
+                    if let Some(job) = &rec.job {
+                        self.cancel(job).await;
+                    }
+                    return end;
+                }
+            },
+        };
+        // A job belongs to the exec step at the saved index; a result check (or the end
+        // of the list) has none and is simply run again.
+        let step = plan.steps.get(plan.index).cloned();
+        if let (Some(job), Some(step)) = (&rec.job, step)
+            && let Action::Exec { verdict, .. } = &step.action
+        {
+            self.show_step(id, &plan);
+            let r = self
+                .end_exec(id, &rec.sandbox, &step, job, *verdict, true)
+                .await;
+            if let Err(end) = self.settle(id, &mut plan, r).await {
+                return end;
+            }
+        }
+        self.run_from(id, &rec.sandbox, &mut plan).await
+    }
+
+    /// Today's list for a record written before playbooks, at the record's stage (found
+    /// by name: such a list has each name once).
+    async fn legacy_resume(&self, rec: &RunRecord) -> Result<SavedPlan, End> {
         let read = retry_io(STORE_READ_TRIES, self.inner.poll, || {
             let id = rec.ticket.clone();
             self.with_store(move |s| s.get(&id))
         })
         .await;
-        let t = match read {
-            Ok(t) => t,
-            Err(e) => {
-                self.cancel(job).await;
-                return End::Blocked(reason(&format!("{LOST_RUN}: "), &e.to_string()));
-            }
-        };
-        let (ctx, project) = match self.settings(&t) {
-            Ok(v) => v,
-            Err(r) => {
-                self.cancel(job).await;
-                return End::Blocked(r);
-            }
-        };
-        let plan = self.plan(&t, &ctx, &project, rec.sandbox.clone());
-        let Some(i) = plan.stages.iter().position(|s| s.name == rec.stage) else {
-            self.cancel(job).await;
-            return End::Blocked(reason(
-                &format!("{LOST_RUN}: "),
-                &format!("its stage {} is not in this runner's playbook", rec.stage),
-            ));
-        };
-        if let Err(end) = self
-            .follow_stage(&t.id, &plan.stages[i].name, job, true)
-            .await
-        {
-            return end;
-        }
-        self.run_from(&t.id, &plan, i + 1).await
+        let t = read.map_err(|e| End::Blocked(reason(&format!("{LOST_RUN}: "), &e.to_string())))?;
+        let (ctx, project) = self.settings(&t).map_err(End::Blocked)?;
+        let (_, note) = self.attachments(&t);
+        let mut plan = legacy_plan(
+            &t,
+            &ctx.repo_url(&project),
+            &project,
+            &note,
+            ctx.stage_max_secs,
+        );
+        plan.started = utc_stamp();
+        plan.index = plan
+            .steps
+            .iter()
+            .position(|s| s.name == rec.stage)
+            .ok_or_else(|| {
+                End::Blocked(reason(
+                    &format!("{LOST_RUN}: "),
+                    &format!("its stage {} is not in this runner's playbook", rec.stage),
+                ))
+            })?;
+        Ok(plan)
     }
 
     /// The ticket's context section and project, or why the ticket cannot run.
@@ -653,32 +777,38 @@ impl<T: OshTransport> Runner<T> {
         )
     }
 
-    fn plan(&self, t: &Ticket, ctx: &ContextConfig, project: &str, sandbox: String) -> Plan {
-        let (share, note) = self.attachments(t);
-        let stages = legacy_plan(
-            t,
-            &ctx.repo_url(project),
-            project,
-            &note,
-            ctx.stage_max_secs,
-        )
-        .steps;
-        Plan {
-            sandbox,
-            stages,
-            share,
-        }
-    }
-
-    /// Everything between the claim and the final status.
-    async fn drive(&self, t: &Ticket, ctx: &ContextConfig, project: &str) -> End {
+    /// Everything between the claim and the final status. `started`: the claim time.
+    async fn drive(
+        &self,
+        t: &Ticket,
+        ctx: &ContextConfig,
+        project: &str,
+        files: &[PlaybookFile],
+        started: String,
+    ) -> End {
         // `settings` has checked the context; this only avoids a panic.
         let Some(context) = t.context else {
             return End::Blocked("ticket has no context".into());
         };
-        let plan = self.plan(t, ctx, project, sandbox_name(context, &t.id));
-        let mut spec = Self::sandbox_spec(&plan.sandbox, ctx, &ctx.repo_url(project));
-        if let Some(share) = &plan.share {
+        let sandbox = sandbox_name(context, &t.id);
+        let repo_url = ctx.repo_url(project);
+        let (share, note) = self.attachments(t);
+        let mut sel = playbooks::select(files, t);
+        // No playbook fits: today's run, which never retries.
+        if sel.files.is_empty() {
+            sel.attempts = 0;
+        }
+        let mut plan = build_plan(
+            &sel,
+            t,
+            &repo_url,
+            project,
+            &note,
+            ctx.stage_max_secs,
+            started,
+        );
+        let mut spec = Self::sandbox_spec(&sandbox, ctx, &repo_url);
+        if let Some(share) = &share {
             spec["share"] = share.clone();
         }
         match self.inner.osh.create_sandbox(spec).await {
@@ -686,8 +816,7 @@ impl<T: OshTransport> Runner<T> {
                 // A share is fixed when a sandbox is made; osh leaves an existing one as is.
                 if reply["action"] == "unchanged" && !t.attachments.is_empty() {
                     let note = format!(
-                        "runner: reused sandbox {}; it keeps the share it was created with",
-                        plan.sandbox
+                        "runner: reused sandbox {sandbox}; it keeps the share it was created with"
                     );
                     self.comment(&t.id, &note).await;
                 }
@@ -696,7 +825,7 @@ impl<T: OshTransport> Runner<T> {
             Err(OshError::Unreachable(_)) => return End::Requeue,
             // The create was sent and may still be going on: never create a second time.
             Err(OshError::TimedOut(_)) => return End::Blocked(CREATE_TIMED_OUT.into()),
-            Err(OshError::Refused(m)) if plan.share.is_some() => {
+            Err(OshError::Refused(m)) if share.is_some() => {
                 return End::Blocked(reason_head(&format!("{SHARE_HINT}\n"), &m));
             }
             Err(OshError::Refused(m)) => return End::Blocked(reason_head("", &m)),
@@ -704,58 +833,164 @@ impl<T: OshTransport> Runner<T> {
                 return End::Blocked(reason_head("cannot create sandbox: ", &e.to_string()));
             }
         }
-        self.run_from(&t.id, &plan, 0).await
+        self.run_from(&t.id, &sandbox, &mut plan).await
     }
 
-    /// Run `plan`'s stages from index `from`; a `check-result` step reads the result.
-    async fn run_from(&self, id: &str, plan: &Plan, from: usize) -> End {
-        let mut last = None;
-        for stage in &plan.stages[from..] {
-            let argv = match &stage.action {
-                Action::Exec { argv, .. } => argv,
-                Action::CheckResult => {
-                    match self.read_result(&plan.sandbox).await {
-                        End::Review(url) => last = Some(End::Review(url)),
-                        end => return end,
-                    }
-                    continue;
-                }
-            };
+    /// Run `plan`'s steps from its index to the end of the list (which grows on a
+    /// roadblock), then end with the last result check's pull request.
+    ///
+    /// The record is saved before each step, once its slot is held: with the plan as it
+    /// stands (the index advanced, a retry appended, the last pull request) and no job.
+    /// A step that passed is thus on record until the next one starts; a restart then
+    /// follows its ended job again, which is safe.
+    async fn run_from(&self, id: &str, sandbox: &str, plan: &mut SavedPlan) -> End {
+        while plan.index < plan.steps.len() {
             if let Err(end) = self.wait_slot(id).await {
                 return end;
             }
-            let job = match self
-                .start_stage(id, &plan.sandbox, &stage.name, argv, stage.max_secs)
-                .await
-            {
-                Ok(j) => j,
-                Err(end) => return end,
-            };
-            if let Err(end) = self.follow_stage(id, &stage.name, &job, false).await {
+            // Never start a step once the owner has moved the ticket.
+            if self.left_working(id).await {
+                return End::Cancelled;
+            }
+            if let Err(end) = self.save(record(id, sandbox, plan, None)).await {
+                return end;
+            }
+            self.show_step(id, plan);
+            let r = self.run_step(id, sandbox, plan).await;
+            if let Err(end) = self.settle(id, plan, r).await {
                 return end;
             }
         }
-        last.unwrap_or_else(|| End::Blocked("the run has no result check".into()))
+        match plan.pr_url.clone() {
+            Some(url) => End::Review(url),
+            // Only a hand-edited record gets here.
+            None => End::Blocked("no pull request URL".into()),
+        }
     }
 
-    /// Record the stage, then start it as an osh job. The record (with no job yet) is saved
-    /// first, so a crash between the request and its reply is seen after a restart.
+    /// Report the step at `plan.index` on the runner status.
+    fn show_step(&self, id: &str, plan: &SavedPlan) {
+        if let Some(s) = plan.steps.get(plan.index) {
+            self.inner.status.set_step(
+                id,
+                StepProgress {
+                    step: s.name.clone(),
+                    index: plan.index + 1,
+                    total: plan.steps.len(),
+                    attempt: plan.attempt,
+                },
+            );
+        }
+    }
+
+    /// Run the step at `plan.index`. A passed result check keeps its pull request URL.
+    async fn run_step(
+        &self,
+        id: &str,
+        sandbox: &str,
+        plan: &mut SavedPlan,
+    ) -> Result<(), StepFail> {
+        let step = plan.steps[plan.index].clone();
+        match &step.action {
+            Action::CheckResult => match self.read_result(sandbox).await {
+                End::Review(url) => {
+                    plan.pr_url = Some(url);
+                    Ok(())
+                }
+                End::Blocked(why) => Err(StepFail::Roadblock(why)),
+                end => Err(StepFail::Fatal(end)),
+            },
+            Action::Exec { argv, verdict } => {
+                let job = self
+                    .start_stage(id, sandbox, plan, argv, step.max_secs)
+                    .await
+                    .map_err(StepFail::Fatal)?;
+                self.end_exec(id, sandbox, &step, &job, *verdict, false)
+                    .await
+            }
+        }
+    }
+
+    /// Follow an exec step's job to its end, then judge its verdict file if it has one.
+    async fn end_exec(
+        &self,
+        id: &str,
+        sandbox: &str,
+        step: &PlanStep,
+        job: &str,
+        verdict: bool,
+        resumed: bool,
+    ) -> Result<(), StepFail> {
+        self.follow_stage(id, step, job, resumed).await?;
+        if !verdict {
+            return Ok(());
+        }
+        let prefix = format!("stage {}: ", step.name);
+        let out = self
+            .read_file(sandbox, STEP_RESULT_FILE)
+            .await
+            .map_err(StepFail::Roadblock)?;
+        judge_verdict(&out).map_err(|why| failed(step, reason(&prefix, &why)))
+    }
+
+    /// Move `plan` on after a step: past it when it passed; on a roadblock, to a freshly
+    /// appended retry while any remain. `Err` ends the run.
+    async fn settle(
+        &self,
+        id: &str,
+        plan: &mut SavedPlan,
+        r: Result<(), StepFail>,
+    ) -> Result<(), End> {
+        let why = match r {
+            Ok(()) => {
+                plan.index += 1;
+                return Ok(());
+            }
+            Err(StepFail::Fatal(end)) => return Err(end),
+            Err(StepFail::Roadblock(why)) => why,
+        };
+        let step = plan.steps[plan.index].name.clone();
+        if plan.steps[plan.index].phase == Phase::OnRoadblock {
+            let note = reason(&format!("runner: on_roadblock step {step} failed: "), &why);
+            self.comment(id, &note).await;
+            plan.index += 1;
+            return Ok(());
+        }
+        // No retries at all: today's run, blocked with the reason alone.
+        if plan.attempts == 0 {
+            return Err(End::Blocked(why));
+        }
+        let note = reason(
+            &format!("runner: try {} hit a roadblock: ", plan.attempt),
+            &why,
+        );
+        self.comment(id, &note).await;
+        let tried = plan.attempt;
+        // The retry starts right after the list as it is; what is left of this try (its
+        // later `after` steps) is skipped.
+        let next = plan.steps.len();
+        if !plan.roadblock(&step, &why) {
+            return Err(End::Blocked(reason(
+                &format!("gave up after {tried} tries: "),
+                &why,
+            )));
+        }
+        plan.index = next;
+        Ok(())
+    }
+
+    /// Start the step at `plan.index` as an osh job and record its job id. The caller has
+    /// saved the record without a job first, so a crash between the request and its reply
+    /// is seen after a restart.
     async fn start_stage(
         &self,
         id: &str,
         sandbox: &str,
-        name: &str,
+        plan: &SavedPlan,
         argv: &[String],
         max_secs: Option<u64>,
     ) -> Result<String, End> {
-        let mut rec = RunRecord {
-            ticket: id.to_string(),
-            sandbox: sandbox.to_string(),
-            stage: name.to_string(),
-            job: None,
-            plan: None,
-        };
-        self.save(rec.clone()).await?;
+        let name = plan.steps[plan.index].name.as_str();
         let job = match self.inner.osh.exec_start(sandbox, argv, max_secs).await {
             Ok(j) => j,
             // The request may have reached osh and started the job; osh cannot list jobs
@@ -770,8 +1005,10 @@ impl<T: OshTransport> Runner<T> {
                 )));
             }
         };
-        rec.job = Some(job.clone());
-        if let Err(end) = self.save(rec).await {
+        if let Err(end) = self
+            .save(record(id, sandbox, plan, Some(job.clone())))
+            .await
+        {
             // Nobody could find this job again: stop it.
             self.cancel(&job).await;
             return Err(end);
@@ -779,28 +1016,29 @@ impl<T: OshTransport> Runner<T> {
         Ok(job)
     }
 
-    /// Follow a stage's job to its end. `resumed`: the job was started before a restart,
+    /// Follow a step's job to its end. `resumed`: the job was started before a restart,
     /// so a job osh does not know (or lost) before any good reply means the run was lost.
     async fn follow_stage(
         &self,
         id: &str,
-        name: &str,
+        step: &PlanStep,
         job: &str,
         resumed: bool,
-    ) -> Result<(), End> {
-        let lost = |detail: &str| {
-            End::Blocked(reason_head(&format!("{LOST_RUN} (stage {name}): "), detail))
-        };
+    ) -> Result<(), StepFail> {
+        let name = step.name.as_str();
+        let fatal = |r: String| StepFail::Fatal(End::Blocked(r));
+        let lost =
+            |detail: &str| fatal(reason_head(&format!("{LOST_RUN} (stage {name}): "), detail));
         let info = match self.wait_job(id, job).await {
             Followed::Moved => {
                 self.cancel(job).await;
-                return Err(End::Cancelled);
+                return Err(StepFail::Fatal(End::Cancelled));
             }
             Followed::Failed(e, seen) => {
                 if resumed && !seen {
                     return Err(lost(&e.to_string()));
                 }
-                return Err(End::Blocked(reason_head(
+                return Err(fatal(reason_head(
                     &format!("stage {name}: cannot follow job: "),
                     &e.to_string(),
                 )));
@@ -812,22 +1050,30 @@ impl<T: OshTransport> Runner<T> {
                 info
             }
         };
-        let what = match (info.state, info.exit_code) {
+        // An exit code is the step's own verdict (a roadblock or a block by its phase); any
+        // other end is osh's and blocks.
+        let (what, exited) = match (info.state, info.exit_code) {
             (JobState::Exited, Some(0)) => return Ok(()),
-            (JobState::Exited, Some(c)) => format!("failed with exit code {c}"),
-            (JobState::Exited, None) => "ended without an exit code".to_string(),
-            (JobState::Cancelled, _) => "was cancelled".to_string(),
-            (JobState::Lost, _) => "was lost".to_string(),
-            (JobState::Running, _) => "is still running".to_string(),
+            (JobState::Exited, Some(124)) if step.max_secs.is_some() => (
+                format!("ran out of time ({} s)", step.max_secs.unwrap_or_default()),
+                true,
+            ),
+            (JobState::Exited, Some(c)) => (format!("failed with exit code {c}"), true),
+            (JobState::Exited, None) => ("ended without an exit code".to_string(), false),
+            (JobState::Cancelled, _) => ("was cancelled".to_string(), false),
+            (JobState::Lost, _) => ("was lost".to_string(), false),
+            (JobState::Running, _) => ("is still running".to_string(), false),
         };
         let tail = match self.inner.osh.job_tail(job, TAIL_BYTES).await {
             Ok(t) => t,
             Err(e) => format!("(no output: {e})"),
         };
-        Err(End::Blocked(reason(
-            &format!("stage {name} {what}: "),
-            tail.trim_end(),
-        )))
+        let why = reason(&format!("stage {name} {what}: "), tail.trim_end());
+        Err(if exited {
+            failed(step, why)
+        } else {
+            fatal(why)
+        })
     }
 
     async fn save(&self, rec: RunRecord) -> Result<(), End> {
@@ -924,29 +1170,37 @@ impl<T: OshTransport> Runner<T> {
 
     /// Read and judge the agent's result file.
     async fn read_result(&self, sandbox: &str) -> End {
-        let argv = ["cat", RESULT_FILE].map(String::from);
+        match self.read_file(sandbox, RESULT_FILE).await {
+            Ok(out) => judge_result(&out),
+            Err(r) => End::Blocked(r),
+        }
+    }
+
+    /// `cat path` in the sandbox, riding out transient osh errors; `Err` is a reason.
+    async fn read_file(&self, sandbox: &str, path: &str) -> Result<ExecResult, String> {
+        let argv = ["cat", path].map(String::from);
         let mut retry = Retry::default();
-        let out = loop {
+        loop {
             match self.inner.osh.exec_wait(sandbox, &argv).await {
-                Ok(r) => break r,
+                Ok(r) => return Ok(r),
                 Err(e) => {
                     if let Err(e) = retry.on_error(e) {
-                        return End::Blocked(reason_head(
-                            &format!("cannot read {RESULT_FILE}: "),
+                        return Err(reason_head(
+                            &format!("cannot read {path}: "),
                             &e.to_string(),
                         ));
                     }
                     tokio::time::sleep(retry.wait(self.inner.poll)).await;
                 }
             }
-        };
-        judge_result(&out)
+        }
     }
 
     /// A run ended by a panic: block the ticket (if still `working`) and drop its record, so
     /// the slot can go to other tickets. The panic message is cut to `PANIC_TEXT_CHARS`.
     async fn crashed(&self, id: &str, e: JoinError) {
         eprintln!("millhouse: runner: {id}: run crashed");
+        self.inner.status.clear_step(id);
         let text = panic_text(e);
         let r = if text.trim().is_empty() {
             "runner crashed".to_string()
@@ -964,6 +1218,7 @@ impl<T: OshTransport> Runner<T> {
     /// moved it meanwhile, its status is left alone and one history note says how the run
     /// ended.
     async fn finish(&self, id: &str, end: End) {
+        self.inner.status.clear_step(id);
         let (wrote, outcome) = match end {
             End::Cancelled => {
                 self.comment(id, CANCELLED_NOTE).await;
@@ -1144,7 +1399,18 @@ pub async fn start(
     let state = RunnerState::open(state_path.clone())
         .map_err(|e| format!("{}: {e}", state_path.display()))?;
     let poll = Duration::from_secs(cfg.runner.poll_secs.max(1));
-    let runner = Runner::new(store, OshClient::new(transport), cfg.clone(), state, poll);
+    let extras = RunnerExtras {
+        status: status.clone(),
+        playbooks_dir: Some(home.join(PLAYBOOKS_DIR)),
+    };
+    let runner = Runner::new_with(
+        store,
+        OshClient::new(transport),
+        cfg.clone(),
+        state,
+        poll,
+        extras,
+    );
     Ok(start_with(runner, poll, changes, status).await)
 }
 
