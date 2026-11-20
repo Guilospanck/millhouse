@@ -514,6 +514,7 @@ mod tests {
             name: name.into(),
             kind,
             max_secs: None,
+            budget: Default::default(),
         }
     }
 
@@ -752,6 +753,7 @@ mod tests {
             ],
             on_roadblock: vec![def("r1", StepKind::Run("git reset --hard".into()))],
             attempts: 1,
+            ..Selection::default()
         }
     }
 

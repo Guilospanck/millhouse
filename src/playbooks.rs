@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::ticket::{Context, Ticket};
 
@@ -14,6 +14,10 @@ pub const DEFAULT_ATTEMPTS: u32 = 2;
 pub const MAX_ATTEMPTS: u32 = 10;
 /// Longest default step name taken from a `run` command.
 const NAME_LEN: usize = 40;
+/// Largest `max_turns` a file may set.
+const MAX_TURNS: i64 = 1000;
+/// Largest `max_usd` / `run_max_usd` a file may set.
+const MAX_USD: f64 = 1000.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepKind {
@@ -25,11 +29,51 @@ pub enum StepKind {
     Skill(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Claude call limits; every key is optional. Dollar amounts are estimates.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Budget {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub max_turns: Option<u32>,
+    pub max_usd: Option<f64>,
+}
+
+impl Budget {
+    /// `self`'s keys win; missing ones come from `base`.
+    pub fn or(&self, base: &Budget) -> Budget {
+        Budget {
+            model: self.model.clone().or_else(|| base.model.clone()),
+            effort: self.effort.clone().or_else(|| base.effort.clone()),
+            max_turns: self.max_turns.or(base.max_turns),
+            max_usd: self.max_usd.or(base.max_usd),
+        }
+    }
+
+    /// The set keys as `model=… effort=… max_turns=… max_usd=$…`; empty when none.
+    fn summary(&self) -> String {
+        let mut v = Vec::new();
+        if let Some(m) = &self.model {
+            v.push(format!("model={m}"));
+        }
+        if let Some(e) = &self.effort {
+            v.push(format!("effort={e}"));
+        }
+        if let Some(t) = self.max_turns {
+            v.push(format!("max_turns={t}"));
+        }
+        if let Some(u) = self.max_usd {
+            v.push(format!("max_usd=${u}"));
+        }
+        v.join(" ")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct StepDef {
     pub name: String,
     pub kind: StepKind,
     pub max_secs: Option<u64>,
+    pub budget: Budget,
 }
 
 /// Which tickets a file applies to; every key given must fit, none given fits all.
@@ -66,7 +110,7 @@ impl Match {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlaybookFile {
     /// File name, e.g. `millhouse.toml`.
     pub file: String,
@@ -75,10 +119,12 @@ pub struct PlaybookFile {
     pub after: Vec<StepDef>,
     pub on_roadblock: Vec<StepDef>,
     pub attempts: Option<u32>,
+    pub budget: Budget,
+    pub run_max_usd: Option<f64>,
 }
 
 /// The merged result of every file that fits a ticket.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Selection {
     /// Names of the files used, in merge order.
     pub files: Vec<String>,
@@ -86,6 +132,9 @@ pub struct Selection {
     pub after: Vec<StepDef>,
     pub on_roadblock: Vec<StepDef>,
     pub attempts: u32,
+    /// The merged `[budget]` keys, applied to every Claude step.
+    pub budget: Budget,
+    pub run_max_usd: Option<f64>,
 }
 
 impl Default for Selection {
@@ -96,6 +145,8 @@ impl Default for Selection {
             after: Vec::new(),
             on_roadblock: Vec::new(),
             attempts: DEFAULT_ATTEMPTS,
+            budget: Budget::default(),
+            run_max_usd: None,
         }
     }
 }
@@ -112,6 +163,34 @@ struct RawFile {
     #[serde(default)]
     on_roadblock: Vec<RawStep>,
     roadblock: Option<RawRoadblock>,
+    budget: Option<RawBudget>,
+}
+
+/// A TOML number; integers are fine where a dollar amount is wanted.
+#[derive(Deserialize, Clone, Copy)]
+#[serde(untagged)]
+enum Num {
+    Int(i64),
+    Float(f64),
+}
+
+impl Num {
+    fn f64(self) -> f64 {
+        match self {
+            Num::Int(i) => i as f64,
+            Num::Float(f) => f,
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawBudget {
+    model: Option<String>,
+    effort: Option<String>,
+    max_turns: Option<i64>,
+    max_usd: Option<Num>,
+    run_max_usd: Option<Num>,
 }
 
 #[derive(Deserialize, Default)]
@@ -130,6 +209,10 @@ struct RawStep {
     instruction: Option<String>,
     skill: Option<String>,
     max_secs: Option<u64>,
+    model: Option<String>,
+    effort: Option<String>,
+    max_turns: Option<i64>,
+    max_usd: Option<Num>,
 }
 
 #[derive(Deserialize)]
@@ -142,6 +225,54 @@ fn non_blank(what: &str, v: Option<String>) -> Result<Option<String>, String> {
     match v {
         Some(s) if s.trim().is_empty() => Err(format!("{what} must not be empty")),
         v => Ok(v),
+    }
+}
+
+/// Validate the four budget keys; `at` prefixes errors (`[budget]`, `[[before]]`).
+fn budget(
+    at: &str,
+    model: Option<String>,
+    effort: Option<String>,
+    max_turns: Option<i64>,
+    max_usd: Option<Num>,
+) -> Result<Budget, String> {
+    let err = |m: &str| format!("{at}: {m}");
+    if let Some(m) = &model
+        && (m.is_empty()
+            || !m
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-')))
+    {
+        return Err(err(
+            "model must be non-empty and only contain letters, digits, '.', '_', ':' and '-'",
+        ));
+    }
+    if let Some(e) = &effort
+        && !matches!(e.as_str(), "low" | "medium" | "high" | "xhigh" | "max")
+    {
+        return Err(err("effort must be one of low, medium, high, xhigh, max"));
+    }
+    let max_turns = match max_turns {
+        Some(t) if !(1..=MAX_TURNS).contains(&t) => {
+            return Err(err(&format!("max_turns must be between 1 and {MAX_TURNS}")));
+        }
+        t => t.map(|t| t as u32),
+    };
+    let max_usd = usd(at, "max_usd", max_usd)?;
+    Ok(Budget {
+        model,
+        effort,
+        max_turns,
+        max_usd,
+    })
+}
+
+fn usd(at: &str, key: &str, v: Option<Num>) -> Result<Option<f64>, String> {
+    match v.map(Num::f64) {
+        Some(u) if !(u > 0.0 && u <= MAX_USD) => Err(format!(
+            "{at}: {key} must be greater than 0 and at most {MAX_USD}"
+        )),
+        u => Ok(u),
     }
 }
 
@@ -186,10 +317,18 @@ fn step(raw: RawStep, section: &str) -> Result<StepDef, String> {
             StepKind::Skill(s) => format!("skill {s}"),
         },
     };
+    let budget = budget(
+        &format!("[[{section}]]"),
+        raw.model,
+        raw.effort,
+        raw.max_turns,
+        raw.max_usd,
+    )?;
     Ok(StepDef {
         name,
         kind,
         max_secs: raw.max_secs,
+        budget,
     })
 }
 
@@ -204,6 +343,9 @@ pub fn parse(file: &str, text: &str) -> Result<PlaybookFile, String> {
     if attempts.is_some_and(|a| a > MAX_ATTEMPTS) {
         return Err(format!("roadblock.attempts must be at most {MAX_ATTEMPTS}"));
     }
+    let rb = raw.budget.unwrap_or_default();
+    let run_max_usd = usd("[budget]", "run_max_usd", rb.run_max_usd)?;
+    let budget = budget("[budget]", rb.model, rb.effort, rb.max_turns, rb.max_usd)?;
     let m = raw.matcher;
     Ok(PlaybookFile {
         file: file.to_string(),
@@ -216,6 +358,8 @@ pub fn parse(file: &str, text: &str) -> Result<PlaybookFile, String> {
         after: steps(raw.after, "after")?,
         on_roadblock: steps(raw.on_roadblock, "on_roadblock")?,
         attempts,
+        budget,
+        run_max_usd,
     })
 }
 
@@ -269,6 +413,10 @@ pub fn select(files: &[PlaybookFile], t: &Ticket) -> Selection {
         if let Some(a) = f.attempts {
             s.attempts = a;
         }
+        s.budget = f.budget.or(&s.budget);
+        if f.run_max_usd.is_some() {
+            s.run_max_usd = f.run_max_usd;
+        }
     }
     s
 }
@@ -277,21 +425,35 @@ pub fn select(files: &[PlaybookFile], t: &Ticket) -> Selection {
 /// phase and the retries. No fitting file means the built-in steps and no retries.
 pub fn describe(sel: &Selection) -> String {
     use std::fmt::Write;
-    fn line(out: &mut String, n: &mut usize, row: (&str, &str, &str), text: Option<&str>) {
+    fn line(
+        out: &mut String,
+        n: &mut usize,
+        row: (&str, &str, &str),
+        text: Option<&str>,
+        budget: &Budget,
+    ) {
         *n += 1;
         let _ = writeln!(out, "{n}. {}  {}  ({})", row.0, row.1, row.2);
+        let b = budget.summary();
+        if !b.is_empty() {
+            let _ = writeln!(out, "      budget: {b}");
+        }
         for l in text.into_iter().flat_map(str::lines) {
             let _ = writeln!(out, "      {l}");
         }
     }
-    fn defs(out: &mut String, n: &mut usize, phase: &str, steps: &[StepDef]) {
+    fn defs(out: &mut String, n: &mut usize, phase: &str, steps: &[StepDef], base: &Budget) {
         for s in steps {
             let (kind, text) = match &s.kind {
                 StepKind::Run(t) => ("run", t.as_str()),
                 StepKind::Instruction(t) => ("instruction", t.as_str()),
                 StepKind::Skill(t) => ("skill", t.as_str()),
             };
-            line(out, n, (phase, &s.name, kind), Some(text));
+            let b = match s.kind {
+                StepKind::Run(_) => Budget::default(),
+                _ => s.budget.or(base),
+            };
+            line(out, n, (phase, &s.name, kind), Some(text), &b);
         }
     }
     let mut out = String::new();
@@ -301,14 +463,27 @@ pub fn describe(sel: &Selection) -> String {
         let _ = writeln!(out, "files: {}", sel.files.join(", "));
     }
     let n = &mut 0;
-    line(&mut out, n, ("prepare", "prepare", "built-in"), None);
-    defs(&mut out, n, "before", &sel.before);
-    line(&mut out, n, ("agent", "agent", "built-in"), None);
-    line(&mut out, n, ("check", "check-result", "built-in"), None);
-    defs(&mut out, n, "after", &sel.after);
+    let none = Budget::default();
+    line(&mut out, n, ("prepare", "prepare", "built-in"), None, &none);
+    defs(&mut out, n, "before", &sel.before, &sel.budget);
+    line(
+        &mut out,
+        n,
+        ("agent", "agent", "built-in"),
+        None,
+        &sel.budget,
+    );
+    line(
+        &mut out,
+        n,
+        ("check", "check-result", "built-in"),
+        None,
+        &none,
+    );
+    defs(&mut out, n, "after", &sel.after, &sel.budget);
     if !sel.on_roadblock.is_empty() {
         out.push_str("on a retry, first:\n");
-        defs(&mut out, n, "on_roadblock", &sel.on_roadblock);
+        defs(&mut out, n, "on_roadblock", &sel.on_roadblock, &sel.budget);
     }
     let attempts = if sel.files.is_empty() {
         0
@@ -316,6 +491,9 @@ pub fn describe(sel: &Selection) -> String {
         sel.attempts
     };
     let _ = writeln!(out, "retries: {attempts}");
+    if let Some(u) = sel.run_max_usd {
+        let _ = writeln!(out, "run budget: ${u} (estimate)");
+    }
     out
 }
 
@@ -524,6 +702,132 @@ attempts = 3
         let e = load_dir(&d).unwrap_err();
         assert!(e.starts_with("playbook bad.toml: "), "{e}");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn parses_budget_section_and_step_overrides() {
+        let p = parse(
+            "b.toml",
+            "[budget]\nmodel = \"claude-sonnet-4.5:x_1\"\neffort = \"high\"\nmax_turns = 40\nmax_usd = 2.5\nrun_max_usd = 10\n[[after]]\ninstruction = \"Review.\"\nmodel = \"haiku\"\nmax_usd = 1\n[[before]]\nrun = \"make\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            p.budget,
+            Budget {
+                model: Some("claude-sonnet-4.5:x_1".into()),
+                effort: Some("high".into()),
+                max_turns: Some(40),
+                max_usd: Some(2.5),
+            }
+        );
+        assert_eq!(p.run_max_usd, Some(10.0));
+        assert_eq!(
+            p.after[0].budget,
+            Budget {
+                model: Some("haiku".into()),
+                max_usd: Some(1.0),
+                ..Budget::default()
+            }
+        );
+        assert_eq!(p.before[0].budget, Budget::default());
+        let none = parse("n.toml", "").unwrap();
+        assert_eq!((none.budget, none.run_max_usd), (Budget::default(), None));
+    }
+
+    #[test]
+    fn budget_values_are_validated() {
+        let bad = [
+            ("[budget]\nmodel = \"\"", "model"),
+            ("[budget]\nmodel = \"a b\"", "model"),
+            ("[budget]\nmodel = \"a;b\"", "model"),
+            ("[budget]\neffort = \"extreme\"", "effort"),
+            ("[budget]\nmax_turns = 0", "max_turns"),
+            ("[budget]\nmax_turns = 1001", "max_turns"),
+            ("[budget]\nmax_turns = -3", "max_turns"),
+            ("[budget]\nmax_usd = 0", "max_usd"),
+            ("[budget]\nmax_usd = -1.5", "max_usd"),
+            ("[budget]\nmax_usd = 1000.5", "max_usd"),
+            ("[budget]\nrun_max_usd = 0", "run_max_usd"),
+            ("[budget]\nrun_max_usd = 1001", "run_max_usd"),
+            ("[[before]]\ninstruction = \"x\"\nmodel = \"\"", "model"),
+            ("[[before]]\ninstruction = \"x\"\neffort = \"no\"", "effort"),
+            ("[[after]]\nskill = \"x\"\nmax_turns = 0", "max_turns"),
+            ("[[after]]\nskill = \"x\"\nmax_usd = 0", "max_usd"),
+        ];
+        for (toml, key) in bad {
+            let e = parse("b.toml", toml).unwrap_err();
+            assert!(e.contains(key), "{toml}: {e}");
+        }
+        for ok in [
+            "effort = \"max\"",
+            "max_turns = 1000",
+            "max_usd = 1000",
+            "run_max_usd = 1000",
+        ] {
+            parse("b.toml", &format!("[budget]\n{ok}")).unwrap();
+        }
+    }
+
+    #[test]
+    fn run_max_usd_on_a_step_is_an_error() {
+        let e = parse("b.toml", "[[before]]\nrun = \"x\"\nrun_max_usd = 5").unwrap_err();
+        assert!(e.contains("run_max_usd"), "{e}");
+    }
+
+    #[test]
+    fn budget_merges_per_key_most_specific_wins() {
+        let base = file(
+            "base.toml",
+            "[budget]\nrun_max_usd = 10\nmodel = \"sonnet\"\nmax_turns = 9",
+        );
+        let work = file(
+            "work.toml",
+            "match = { context = \"work\" }\n[budget]\nmodel = \"haiku\"",
+        );
+        let t = ticket(None, Some(Context::Work), &[]);
+        let s = select(&[work.clone(), base.clone()], &t);
+        assert_eq!(s.budget.model.as_deref(), Some("haiku"));
+        assert_eq!(s.budget.max_turns, Some(9));
+        assert_eq!(s.run_max_usd, Some(10.0));
+        let s = select(&[base], &t);
+        assert_eq!(s.budget.model.as_deref(), Some("sonnet"));
+        assert_eq!(select(&[work], &t).run_max_usd, None);
+        assert_eq!(Selection::default().budget, Budget::default());
+    }
+
+    #[test]
+    fn describe_shows_budgets() {
+        let p = parse(
+            "m.toml",
+            "[budget]\nmodel = \"sonnet\"\nmax_turns = 30\nrun_max_usd = 12.5\n[[before]]\nrun = \"make\"\n[[after]]\ninstruction = \"Review.\"\neffort = \"low\"\nmax_usd = 1.5\n[[after]]\nskill = \"pre-pr\"\n",
+        )
+        .unwrap();
+        let out = describe(&select(&[p], &ticket(None, None, &[])));
+        assert!(
+            out.contains("(agent)")
+                || out.contains(
+                    "agent  agent  (built-in)\n      budget: model=sonnet max_turns=30\n"
+                ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "(instruction)\n      budget: model=sonnet effort=low max_turns=30 max_usd=$1.5\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("(skill)\n      budget: model=sonnet max_turns=30\n"),
+            "{out}"
+        );
+        assert!(out.contains("(run)\n      make\n"), "{out}");
+        assert!(!out.contains("prepare  (built-in)\n      budget"), "{out}");
+        assert!(
+            out.ends_with("retries: 2\nrun budget: $12.5 (estimate)\n"),
+            "{out}"
+        );
+        let plain = describe(&select(&[file("p.toml", "")], &ticket(None, None, &[])));
+        assert!(!plain.contains("budget"), "{plain}");
     }
 
     #[test]
