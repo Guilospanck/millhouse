@@ -1,0 +1,774 @@
+//! Turn the output of a job into millhouse's own small event type.
+//!
+//! The parsers here are pure: they take text in arbitrary chunks (as read from a
+//! growing file) and return events. No input or output happens here. All of the text
+//! is untrusted; control characters are removed and lengths are capped.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// One input line may be at most this long; a longer one is skipped with a note.
+pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+const SUMMARY_CHARS: usize = 200;
+const HEAD_LINES: usize = 20;
+const HEAD_CHARS: usize = 2000;
+const TEXT_CHARS: usize = 4000;
+const OUTPUT_CHARS: usize = 2000;
+const LONG_LINE_NOTE: &str = "one long line was skipped";
+
+/// What a client sees. `Step` and `Waiting` are made by the HTTP layer, never by a parser.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Event {
+    Tool {
+        seq: u64,
+        id: String,
+        parent: Option<String>,
+        tool: String,
+        summary: String,
+    },
+    ToolResult {
+        seq: u64,
+        #[serde(rename = "for")]
+        r#for: String,
+        parent: Option<String>,
+        ok: bool,
+        head: String,
+    },
+    Text {
+        seq: u64,
+        parent: Option<String>,
+        text: String,
+    },
+    Output {
+        seq: u64,
+        stream: String,
+        text: String,
+    },
+    End {
+        seq: u64,
+        turns: Option<u32>,
+        cost_usd: Option<f64>,
+        outcome: String,
+    },
+    Note {
+        seq: u64,
+        text: String,
+    },
+    Step {
+        index: u32,
+        total: u32,
+        name: String,
+        attempt: u32,
+    },
+    Waiting {
+        why: String,
+    },
+}
+
+/// Cut `s` to at most `n` characters, never inside a character.
+fn cut_chars(s: &str, n: usize) -> &str {
+    match s.char_indices().nth(n) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
+
+/// Remove control characters; keep `\n` and `\t` only when `keep_layout` is set.
+fn clean(s: &str, keep_layout: bool) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() || (keep_layout && (*c == '\n' || *c == '\t')))
+        .collect()
+}
+
+/// The first `HEAD_LINES` lines, then at most `HEAD_CHARS` characters.
+fn head_of(s: &str) -> String {
+    let cleaned = clean(s, true);
+    let lines: Vec<&str> = cleaned.split('\n').take(HEAD_LINES).collect();
+    cut_chars(&lines.join("\n"), HEAD_CHARS).to_string()
+}
+
+/// A short description of a tool call, from its input.
+fn summarize(input: &Value, tool: &str) -> String {
+    let Some(obj) = input.as_object() else {
+        return String::new();
+    };
+    let str_of = |k: &str| obj.get(k).and_then(Value::as_str);
+    let picked = if tool == "Bash" && str_of("command").is_some() {
+        str_of("command")
+    } else {
+        ["file_path", "path", "notebook_path", "description"]
+            .iter()
+            .find_map(|k| str_of(k))
+            .or_else(|| obj.values().find_map(Value::as_str))
+    };
+    let cleaned = clean(picked.unwrap_or(""), true);
+    let first = cleaned.split('\n').next().unwrap_or("");
+    cut_chars(&clean(first, false), SUMMARY_CHARS).to_string()
+}
+
+/// What the line splitter hands back.
+enum Piece {
+    Line(String),
+    TooLong,
+}
+
+/// Cuts a stream of chunks into lines, keeping a partial last line, and drops a line
+/// that grows past `MAX_LINE_BYTES` without ever holding more than that.
+#[derive(Default)]
+struct LineSplitter {
+    pending: String,
+    skipping: bool,
+}
+
+impl LineSplitter {
+    fn push(&mut self, mut chunk: &str) -> Vec<Piece> {
+        let mut out = Vec::new();
+        while !chunk.is_empty() {
+            let nl = chunk.find('\n');
+            if self.skipping {
+                match nl {
+                    Some(i) => {
+                        self.skipping = false;
+                        chunk = &chunk[i + 1..];
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            let part = &chunk[..nl.unwrap_or(chunk.len())];
+            if self.pending.len() + part.len() > MAX_LINE_BYTES {
+                self.pending = String::new();
+                out.push(Piece::TooLong);
+                match nl {
+                    Some(i) => chunk = &chunk[i + 1..],
+                    None => {
+                        self.skipping = true;
+                        break;
+                    }
+                }
+                continue;
+            }
+            self.pending.push_str(part);
+            match nl {
+                Some(i) => {
+                    out.push(Piece::Line(std::mem::take(&mut self.pending)));
+                    chunk = &chunk[i + 1..];
+                }
+                None => break,
+            }
+        }
+        out
+    }
+
+    /// The partial last line, if any.
+    fn finish(&mut self) -> Option<String> {
+        self.skipping = false;
+        let rest = std::mem::take(&mut self.pending);
+        (!rest.is_empty()).then_some(rest)
+    }
+}
+
+/// Parses `claude -p --output-format stream-json --verbose` output.
+#[derive(Default)]
+pub struct ClaudeParser {
+    lines: LineSplitter,
+    seq: u64,
+}
+
+impl ClaudeParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add a chunk of output; get the events of every line it completes.
+    pub fn feed(&mut self, chunk: &str) -> Vec<Event> {
+        let mut events = Vec::new();
+        for piece in self.lines.push(chunk) {
+            match piece {
+                Piece::Line(line) => self.parse_line(&line, &mut events),
+                Piece::TooLong => {
+                    let seq = self.next_seq();
+                    events.push(Event::Note {
+                        seq,
+                        text: LONG_LINE_NOTE.into(),
+                    });
+                }
+            }
+        }
+        events
+    }
+
+    /// A last line that has no newline.
+    pub fn finish(&mut self) -> Vec<Event> {
+        let mut events = Vec::new();
+        if let Some(line) = self.lines.finish() {
+            self.parse_line(&line, &mut events);
+        }
+        events
+    }
+
+    #[cfg(test)]
+    fn pending_len(&self) -> usize {
+        self.lines.pending.len()
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+
+    fn parse_line(&mut self, line: &str, out: &mut Vec<Event>) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let parent = v
+            .get("parent_tool_use_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        match v.get("type").and_then(Value::as_str) {
+            Some("assistant") => {
+                for block in content_blocks(&v) {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            let text = block.get("text").and_then(Value::as_str).unwrap_or("");
+                            let text = cut_chars(&clean(text, true), TEXT_CHARS).to_string();
+                            let seq = self.next_seq();
+                            out.push(Event::Text {
+                                seq,
+                                parent: parent.clone(),
+                                text,
+                            });
+                        }
+                        Some("tool_use") => {
+                            let tool = block.get("name").and_then(Value::as_str).unwrap_or("");
+                            let summary =
+                                summarize(block.get("input").unwrap_or(&Value::Null), tool);
+                            let seq = self.next_seq();
+                            out.push(Event::Tool {
+                                seq,
+                                id: clean(
+                                    block.get("id").and_then(Value::as_str).unwrap_or(""),
+                                    false,
+                                ),
+                                parent: parent.clone(),
+                                tool: clean(tool, false),
+                                summary,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some("user") => {
+                for block in content_blocks(&v) {
+                    if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                        continue;
+                    }
+                    let content = match block.get("content") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(Value::Array(items)) => items
+                            .iter()
+                            .filter_map(|i| i.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        _ => String::new(),
+                    };
+                    let ok = block.get("is_error").and_then(Value::as_bool) != Some(true);
+                    let seq = self.next_seq();
+                    out.push(Event::ToolResult {
+                        seq,
+                        r#for: clean(
+                            block
+                                .get("tool_use_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or(""),
+                            false,
+                        ),
+                        parent: parent.clone(),
+                        ok,
+                        head: head_of(&content),
+                    });
+                }
+            }
+            Some("result") => {
+                let subtype = v
+                    .get("subtype")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let is_error = v.get("is_error").and_then(Value::as_bool) == Some(true);
+                let outcome = if is_error && subtype == "success" {
+                    "error".to_string()
+                } else {
+                    clean(subtype, false)
+                };
+                let seq = self.next_seq();
+                out.push(Event::End {
+                    seq,
+                    turns: v
+                        .get("num_turns")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok()),
+                    cost_usd: v.get("total_cost_usd").and_then(Value::as_f64),
+                    outcome,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn content_blocks(line: &Value) -> impl Iterator<Item = &Value> {
+    line.pointer("/message/content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+/// Parses the plain output of a `run` step: one event per line.
+pub struct OutputParser {
+    stream: String,
+    lines: LineSplitter,
+    seq: u64,
+}
+
+impl OutputParser {
+    pub fn new(stream: &str) -> Self {
+        Self {
+            stream: stream.to_string(),
+            lines: LineSplitter::default(),
+            seq: 0,
+        }
+    }
+
+    /// Add a chunk of output; get the events of every line it completes.
+    pub fn feed(&mut self, chunk: &str) -> Vec<Event> {
+        let mut events = Vec::new();
+        for piece in self.lines.push(chunk) {
+            match piece {
+                Piece::Line(line) => events.push(self.output(&line)),
+                Piece::TooLong => {
+                    self.seq += 1;
+                    events.push(Event::Note {
+                        seq: self.seq,
+                        text: LONG_LINE_NOTE.into(),
+                    });
+                }
+            }
+        }
+        events
+    }
+
+    /// A last line that has no newline.
+    pub fn finish(&mut self) -> Vec<Event> {
+        match self.lines.finish() {
+            Some(line) => vec![self.output(&line)],
+            None => Vec::new(),
+        }
+    }
+
+    fn output(&mut self, line: &str) -> Event {
+        self.seq += 1;
+        Event::Output {
+            seq: self.seq,
+            stream: self.stream.clone(),
+            text: cut_chars(&clean(line, false), OUTPUT_CHARS).to_string(),
+        }
+    }
+}
+
+/// The events of a whole saved Claude transcript.
+pub fn events_of(jsonl: &str) -> Vec<Event> {
+    let mut parser = ClaudeParser::new();
+    let mut events = parser.feed(jsonl);
+    events.extend(parser.finish());
+    events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn assistant(blocks: Value, parent: Value) -> String {
+        json!({"type":"assistant","parent_tool_use_id":parent,"message":{"content":blocks}})
+            .to_string()
+    }
+    fn user(blocks: Value) -> String {
+        json!({"type":"user","parent_tool_use_id":null,"message":{"content":blocks}}).to_string()
+    }
+    fn tool_use(id: &str, name: &str, input: Value) -> Value {
+        json!({"type":"tool_use","id":id,"name":name,"input":input})
+    }
+    fn parse(line: &str) -> Vec<Event> {
+        events_of(&format!("{line}\n"))
+    }
+
+    #[test]
+    fn a_tool_use_block_becomes_a_tool_event_with_a_summary() {
+        let cases = [
+            (
+                "Bash",
+                json!({"command":"cargo test\nsecond","description":"d"}),
+                "cargo test",
+            ),
+            ("Read", json!({"file_path":"/a/b.rs","limit":5}), "/a/b.rs"),
+            (
+                "Edit",
+                json!({"file_path":"/a/c.rs","old_string":"x","new_string":"y"}),
+                "/a/c.rs",
+            ),
+            ("Glob", json!({"path":"/src","pattern":"*.rs"}), "/src"),
+            (
+                "NotebookEdit",
+                json!({"notebook_path":"/n.ipynb","new_source":"z"}),
+                "/n.ipynb",
+            ),
+            (
+                "Task",
+                json!({"description":"find the bug","prompt":"long"}),
+                "find the bug",
+            ),
+            (
+                "Weird",
+                json!({"count":3,"zeta":"last","alpha":"first"}),
+                "first",
+            ),
+            ("Empty", json!({"count":3}), ""),
+        ];
+        for (name, input, want) in cases {
+            let ev = parse(&assistant(
+                json!([tool_use("t1", name, input)]),
+                Value::Null,
+            ));
+            assert_eq!(
+                ev,
+                vec![Event::Tool {
+                    seq: 1,
+                    id: "t1".into(),
+                    parent: None,
+                    tool: name.into(),
+                    summary: want.into()
+                }],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_summary_is_cut_to_200_characters() {
+        let long = "é".repeat(300);
+        let ev = parse(&assistant(
+            json!([tool_use("t", "Bash", json!({"command": long}))]),
+            Value::Null,
+        ));
+        match &ev[0] {
+            Event::Tool { summary, .. } => assert_eq!(summary.chars().count(), 200),
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn two_tool_uses_in_one_line_give_two_events() {
+        let ev = parse(&assistant(
+            json!([
+                tool_use("a", "Bash", json!({"command":"ls"})),
+                {"type":"text","text":"hi"},
+                tool_use("b", "Read", json!({"file_path":"/x"}))
+            ]),
+            Value::Null,
+        ));
+        let seqs: Vec<u64> = ev
+            .iter()
+            .map(|e| match e {
+                Event::Tool { seq, .. } | Event::Text { seq, .. } => *seq,
+                e => panic!("{e:?}"),
+            })
+            .collect();
+        assert_eq!(seqs, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn a_tool_result_is_cut_to_20_lines_and_2000_characters() {
+        let many: String = (1..=30).map(|i| format!("l{i}\n")).collect();
+        let ev = parse(&user(
+            json!([{"type":"tool_result","tool_use_id":"t","content":many}]),
+        ));
+        match &ev[0] {
+            Event::ToolResult {
+                head, ok, r#for, ..
+            } => {
+                assert_eq!(head.lines().count(), 20);
+                assert!(head.starts_with("l1\n") && head.ends_with("l20"));
+                assert!(*ok);
+                assert_eq!(r#for, "t");
+            }
+            e => panic!("{e:?}"),
+        }
+        // List form, joined; long text cut by characters.
+        let ev = parse(&user(json!([{"type":"tool_result","tool_use_id":"t",
+            "content":[{"type":"text","text":"ü".repeat(3000)}]}])));
+        match &ev[0] {
+            Event::ToolResult { head, .. } => assert_eq!(head.chars().count(), 2000),
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn an_error_tool_result_is_not_ok() {
+        let ev = parse(&user(
+            json!([{"type":"tool_result","tool_use_id":"t","content":"boom","is_error":true}]),
+        ));
+        assert!(matches!(&ev[0], Event::ToolResult { ok: false, head, .. } if head == "boom"));
+    }
+
+    #[test]
+    fn text_is_cut_to_4000_characters() {
+        let ev = parse(&assistant(
+            json!([{"type":"text","text":"x".repeat(5000)}]),
+            Value::Null,
+        ));
+        assert!(matches!(&ev[0], Event::Text { text, .. } if text.chars().count() == 4000));
+    }
+
+    #[test]
+    fn thinking_system_rate_limit_and_unknown_lines_give_nothing() {
+        let lines = [
+            json!({"type":"system","subtype":"init"}).to_string(),
+            json!({"type":"rate_limit_event"}).to_string(),
+            json!({"type":"mystery"}).to_string(),
+            json!({"nothing":1}).to_string(),
+            assistant(json!([{"type":"thinking","thinking":"hmm"}]), Value::Null),
+            user(json!("injected context")),
+            user(json!([{"type":"text","text":"injected"}])),
+        ];
+        assert!(events_of(&(lines.join("\n") + "\n")).is_empty());
+        // Other blocks of a line with thinking still count.
+        let ev = parse(&assistant(
+            json!([{"type":"thinking","thinking":"hmm"},{"type":"text","text":"ok"}]),
+            Value::Null,
+        ));
+        assert_eq!(ev.len(), 1);
+    }
+
+    #[test]
+    fn a_line_that_is_not_json_gives_nothing() {
+        assert!(events_of("not json\n{broken\n\n").is_empty());
+    }
+
+    #[test]
+    fn a_line_split_across_two_feeds_is_parsed_once() {
+        let line = assistant(json!([{"type":"text","text":"hello"}]), Value::Null);
+        let (a, b) = line.split_at(line.len() / 2);
+        let mut p = ClaudeParser::new();
+        assert!(p.feed(a).is_empty());
+        assert_eq!(p.feed(&format!("{b}\n")).len(), 1);
+        assert!(p.finish().is_empty());
+        // A last line with no newline comes out at finish.
+        let mut p = ClaudeParser::new();
+        assert!(p.feed(&line).is_empty());
+        assert_eq!(p.finish().len(), 1);
+    }
+
+    #[test]
+    fn a_multibyte_character_survives_any_split() {
+        let line = assistant(
+            json!([{"type":"text","text":"héllo → 日本語 😀"}]),
+            Value::Null,
+        ) + "\n";
+        for i in (0..=line.len()).filter(|i| line.is_char_boundary(*i)) {
+            let mut p = ClaudeParser::new();
+            let mut ev = p.feed(&line[..i]);
+            ev.extend(p.feed(&line[i..]));
+            ev.extend(p.finish());
+            assert_eq!(ev.len(), 1, "split at {i}");
+            assert!(matches!(&ev[0], Event::Text { text, .. } if text == "héllo → 日本語 😀"));
+        }
+    }
+
+    #[test]
+    fn seq_is_the_same_for_one_feed_and_for_many() {
+        let text = [
+            assistant(
+                json!([tool_use("a", "Bash", json!({"command":"ls"})), {"type":"text","text":"t"}]),
+                Value::Null,
+            ),
+            user(json!([{"type":"tool_result","tool_use_id":"a","content":"x"}])),
+            json!({"type":"result","subtype":"success","num_turns":2,"total_cost_usd":0.5})
+                .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        let whole = events_of(&text);
+        assert_eq!(whole.len(), 4);
+        // Feed in chunks of about 7 bytes, moved on to the next character boundary.
+        let mut p2 = ClaudeParser::new();
+        let mut many2 = Vec::new();
+        let mut start = 0;
+        while start < text.len() {
+            let mut end = (start + 7).min(text.len());
+            while !text.is_char_boundary(end) {
+                end += 1;
+            }
+            many2.extend(p2.feed(&text[start..end]));
+            start = end;
+        }
+        assert_eq!(whole, many2);
+    }
+
+    #[test]
+    fn a_subagent_event_carries_its_parent() {
+        let ev = parse(&assistant(
+            json!([{"type":"text","text":"x"}]),
+            json!("toolu_p"),
+        ));
+        assert!(matches!(&ev[0], Event::Text { parent: Some(p), .. } if p == "toolu_p"));
+    }
+
+    #[test]
+    fn control_characters_are_removed() {
+        let ev = parse(&assistant(
+            json!([{"type":"text","text":"a\u{1b}[31mb\u{7}\tc\nd"},
+                   tool_use("t","Bash",json!({"command":"x\u{1b}y\tz"}))]),
+            Value::Null,
+        ));
+        assert!(matches!(&ev[0], Event::Text { text, .. } if text == "a[31mb\tc\nd"));
+        assert!(matches!(&ev[1], Event::Tool { summary, .. } if summary == "xyz"));
+        let out = OutputParser::new("stdout").feed("a\u{1b}b\tc\r\n");
+        assert!(matches!(&out[0], Event::Output { text, .. } if text == "abc"));
+    }
+
+    #[test]
+    fn a_line_over_4_mb_is_skipped_with_a_note() {
+        let ok = assistant(json!([{"type":"text","text":"after"}]), Value::Null);
+        let big = "x".repeat(MAX_LINE_BYTES + 10);
+        // Chunked: the long line never ends inside the first feeds.
+        let mut p = ClaudeParser::new();
+        let mut ev = Vec::new();
+        for c in big.as_bytes().chunks(1 << 20) {
+            ev.extend(p.feed(std::str::from_utf8(c).unwrap()));
+            assert!(p.pending_len() <= MAX_LINE_BYTES + (1 << 20));
+        }
+        ev.extend(p.feed(&format!("more\n{ok}\n")));
+        assert_eq!(ev.len(), 2);
+        assert!(
+            matches!(&ev[0], Event::Note { seq: 1, text } if text == "one long line was skipped")
+        );
+        assert!(matches!(&ev[1], Event::Text { seq: 2, .. }));
+        // The whole long line in one feed also gives one note.
+        let ev = events_of(&format!("{big}\n{ok}\n"));
+        assert_eq!(ev.len(), 2);
+        assert!(matches!(&ev[0], Event::Note { .. }));
+    }
+
+    #[test]
+    fn the_result_line_becomes_an_end_event() {
+        let ev = parse(
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":34,"total_cost_usd":1.2}"#,
+        );
+        assert_eq!(
+            ev,
+            vec![Event::End {
+                seq: 1,
+                turns: Some(34),
+                cost_usd: Some(1.2),
+                outcome: "success".into()
+            }]
+        );
+        let ev = parse(r#"{"type":"result","subtype":"success","is_error":true}"#);
+        assert!(
+            matches!(&ev[0], Event::End { outcome, turns: None, cost_usd: None, .. } if outcome == "error")
+        );
+        let ev = parse(r#"{"type":"result","subtype":"error_max_turns","is_error":true}"#);
+        assert!(matches!(&ev[0], Event::End { outcome, .. } if outcome == "error_max_turns"));
+    }
+
+    #[test]
+    fn output_lines_become_output_events_cut_to_2000() {
+        let mut p = OutputParser::new("stderr");
+        let ev = p.feed(&format!("one\n{}\npart", "é".repeat(2500)));
+        assert_eq!(ev.len(), 2);
+        assert!(
+            matches!(&ev[0], Event::Output { seq: 1, stream, text } if stream == "stderr" && text == "one")
+        );
+        assert!(
+            matches!(&ev[1], Event::Output { seq: 2, text, .. } if text.chars().count() == 2000)
+        );
+        let ev = p.finish();
+        assert!(matches!(&ev[0], Event::Output { seq: 3, text, .. } if text == "part"));
+    }
+
+    #[test]
+    fn events_serialize_with_the_spec_field_names() {
+        let cases: Vec<(Event, Value)> = vec![
+            (
+                Event::Tool {
+                    seq: 1,
+                    id: "t".into(),
+                    parent: None,
+                    tool: "Bash".into(),
+                    summary: "ls".into(),
+                },
+                json!({"seq":1,"kind":"tool","id":"t","parent":null,"tool":"Bash","summary":"ls"}),
+            ),
+            (
+                Event::ToolResult {
+                    seq: 2,
+                    r#for: "t".into(),
+                    parent: Some("p".into()),
+                    ok: true,
+                    head: "h".into(),
+                },
+                json!({"seq":2,"kind":"tool_result","for":"t","parent":"p","ok":true,"head":"h"}),
+            ),
+            (
+                Event::Text {
+                    seq: 3,
+                    parent: None,
+                    text: "x".into(),
+                },
+                json!({"seq":3,"kind":"text","parent":null,"text":"x"}),
+            ),
+            (
+                Event::Output {
+                    seq: 4,
+                    stream: "stdout".into(),
+                    text: "o".into(),
+                },
+                json!({"seq":4,"kind":"output","stream":"stdout","text":"o"}),
+            ),
+            (
+                Event::End {
+                    seq: 5,
+                    turns: Some(3),
+                    cost_usd: Some(1.5),
+                    outcome: "success".into(),
+                },
+                json!({"seq":5,"kind":"end","turns":3,"cost_usd":1.5,"outcome":"success"}),
+            ),
+            (
+                Event::Note {
+                    seq: 6,
+                    text: "n".into(),
+                },
+                json!({"seq":6,"kind":"note","text":"n"}),
+            ),
+            (
+                Event::Step {
+                    index: 1,
+                    total: 4,
+                    name: "build".into(),
+                    attempt: 2,
+                },
+                json!({"kind":"step","index":1,"total":4,"name":"build","attempt":2}),
+            ),
+            (
+                Event::Waiting { why: "q".into() },
+                json!({"kind":"waiting","why":"q"}),
+            ),
+        ];
+        for (ev, want) in cases {
+            assert_eq!(serde_json::to_value(&ev).unwrap(), want);
+        }
+    }
+}

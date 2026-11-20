@@ -1,5 +1,6 @@
 pub mod config;
 pub mod http;
+pub mod live;
 pub mod mcp;
 pub mod osh;
 pub mod playbook;
