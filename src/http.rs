@@ -537,7 +537,17 @@ async fn remove_attachment(
 
 async fn runner_status(State(s): State<AppState>) -> Json<serde_json::Value> {
     let (running, reason) = s.runner.snapshot();
-    Json(serde_json::json!({ "running": running, "reason": reason }))
+    let tickets: Vec<_> = s
+        .runner
+        .steps()
+        .into_iter()
+        .map(|(id, p)| {
+            serde_json::json!({
+                "id": id, "step": p.step, "index": p.index, "total": p.total, "attempt": p.attempt
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "running": running, "reason": reason, "tickets": tickets }))
 }
 
 /// Server-sent events: one `changed` event per message on the change channel (a

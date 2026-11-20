@@ -42,6 +42,13 @@
     (s) => (runner = s),
     () => {},
   )
+  // While any ticket is working, poll the runner status so the step line stays fresh.
+  const anyWorking = $derived(entries.some((e) => e.kind === 'ok' && e.ticket.status === 'working'))
+  $effect(() => {
+    if (!anyWorking) return
+    const timer = setInterval(() => void fetchRunner(), 5000)
+    return () => clearInterval(timer)
+  })
   let loaded = false
   function load() {
     loaded = true

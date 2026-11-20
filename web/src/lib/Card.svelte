@@ -6,9 +6,15 @@
     ticket,
     problems,
     selected = false,
+    step = null,
     onselect,
-  }: { ticket: Ticket; problems: string[]; selected?: boolean; onselect: (id: string) => void } =
-    $props()
+  }: {
+    ticket: Ticket
+    problems: string[]
+    selected?: boolean
+    step?: string | null
+    onselect: (id: string) => void
+  } = $props()
 </script>
 
 <button class="card" class:selected onclick={() => onselect(ticket.id)} type="button">
@@ -34,6 +40,9 @@
       <span class="badge warn" title={problems.join(', ')}>needs fields</span>
     {/if}
   </span>
+  {#if ticket.status === 'working' && step}
+    <span class="step">{step}</span>
+  {/if}
   {#if ticket.tags.length > 0}
     <span class="tags">
       {#each ticket.tags as tag (tag)}<span class="tag">{tag}</span>{/each}
@@ -42,6 +51,11 @@
 </button>
 
 <style>
+  .step {
+    font-size: 0.75rem;
+    color: var(--muted, inherit);
+    font-family: ui-monospace, monospace;
+  }
   .card {
     display: flex;
     flex-direction: column;

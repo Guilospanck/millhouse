@@ -64,7 +64,16 @@ export interface TicketPatch {
   priority?: Priority
 }
 
+export interface RunnerStep {
+  id: string
+  step: string
+  index: number
+  total: number
+  attempt: number
+}
+
 export interface RunnerStatus {
   running: boolean
   reason: string | null
+  tickets?: RunnerStep[]
 }

@@ -698,8 +698,47 @@ async fn runner_status_requires_token_and_reports_reason() {
     assert_eq!(send(&app, no_auth).await.0, StatusCode::UNAUTHORIZED);
     let (s, v) = send_json(&app, req("GET", "/api/runner", Body::empty())).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(v, json!({"running": false, "reason": "not started"}));
+    assert_eq!(
+        v,
+        json!({"running": false, "reason": "not started", "tickets": []})
+    );
     status.set_running();
     let (_, v) = send_json(&app, req("GET", "/api/runner", Body::empty())).await;
-    assert_eq!(v, json!({"running": true, "reason": null}));
+    assert_eq!(v, json!({"running": true, "reason": null, "tickets": []}));
+}
+
+#[tokio::test]
+async fn runner_status_lists_ticket_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("tickets"), 1024).unwrap();
+    let web = dir.path().join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    std::fs::write(web.join("index.html"), "x").unwrap();
+    let (changes, _) = broadcast::channel(16);
+    let status = RunnerStatus::default();
+    let app = router_with_status(
+        store,
+        TOKEN.to_string(),
+        web,
+        changes,
+        millhouse::mcp::HostPaths::default(),
+        status.clone(),
+    );
+    status.set_running();
+    status.set_step(
+        "b-2",
+        millhouse::runner_state::StepProgress {
+            step: "cargo test".into(),
+            index: 6,
+            total: 7,
+            attempt: 2,
+        },
+    );
+    let (_, v) = send_json(&app, req("GET", "/api/runner", Body::empty())).await;
+    assert_eq!(
+        v,
+        json!({"running": true, "reason": null, "tickets": [
+            {"id": "b-2", "step": "cargo test", "index": 6, "total": 7, "attempt": 2}
+        ]})
+    );
 }

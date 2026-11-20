@@ -188,6 +188,13 @@ export function runnerBanner(status: RunnerStatus | null): string | null {
   return `Runner off: ${status.reason ?? 'unknown'} — run: millhouse setup`
 }
 
+/** The current playbook step of a ticket, e.g. `cargo test · 6/7 · try 2`; null when not listed. */
+export function stepLine(status: RunnerStatus | null, id: string): string | null {
+  const t = status?.tickets?.find((x) => x.id === id)
+  if (!t) return null
+  return `${t.step} · ${t.index}/${t.total}${t.attempt > 1 ? ` · try ${t.attempt}` : ''}`
+}
+
 /** The pull request link, only when it is an https URL (a hand-edited file could hold `javascript:`). */
 export function safePrUrl(url?: string): string | null {
   return url && url.startsWith('https://') ? url : null

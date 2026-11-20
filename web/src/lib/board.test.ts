@@ -11,6 +11,7 @@ import {
   parseTags,
   pastedName,
   runnerBanner,
+  stepLine,
   safePrUrl,
   shouldConfirmDiscard,
   STATUSES,
@@ -230,5 +231,27 @@ describe('safePrUrl', () => {
     expect(safePrUrl(' https://x.test')).toBeNull()
     expect(safePrUrl('')).toBeNull()
     expect(safePrUrl(undefined)).toBeNull()
+  })
+})
+
+describe('stepLine', () => {
+  const status = {
+    running: true,
+    reason: null,
+    tickets: [
+      { id: 'a', step: 'cargo test', index: 6, total: 7, attempt: 2 },
+      { id: 'b', step: 'agent', index: 2, total: 3, attempt: 1 },
+    ],
+  }
+  it('stepLine formats index, total and try', () => {
+    expect(stepLine(status, 'a')).toBe('cargo test · 6/7 · try 2')
+  })
+  it('stepLine hides try 1', () => {
+    expect(stepLine(status, 'b')).toBe('agent · 2/3')
+  })
+  it('stepLine null when absent', () => {
+    expect(stepLine(status, 'zzz')).toBeNull()
+    expect(stepLine(null, 'a')).toBeNull()
+    expect(stepLine({ running: true, reason: null }, 'a')).toBeNull()
   })
 })

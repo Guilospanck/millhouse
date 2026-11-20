@@ -1,6 +1,6 @@
 <script lang="ts">
   import Card from './Card.svelte'
-  import { brokenEntries, groupByStatus, runnerBanner, STATUS_LABELS, STATUSES } from './board'
+  import { brokenEntries, groupByStatus, runnerBanner, stepLine, STATUS_LABELS, STATUSES } from './board'
   import type { RunnerStatus, TicketEntry } from './types'
 
   let {
@@ -48,6 +48,7 @@
             {ticket}
             problems={problemsById.get(ticket.id) ?? []}
             selected={ticket.id === selectedId}
+            step={stepLine(runner, ticket.id)}
             {onselect}
           />
         {/each}
