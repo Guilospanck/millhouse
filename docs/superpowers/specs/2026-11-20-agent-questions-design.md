@@ -1,6 +1,6 @@
 # Agents can ask the owner (cockpit item 1): design
 
-Status: for the owner's approval. Date: 2026-11-20. Parents: `2026-11-19-playbooks-design.md` and `2026-11-20-budgets-design.md` (both built). Items marked **(my call)** are choices I made, not ones the owner made.
+Status: approved by the owner on 2026-11-20. Parents: `2026-11-19-playbooks-design.md` and `2026-11-20-budgets-design.md` (both built). Items marked **(my call)** are choices I made, not ones the owner made.
 
 ## Intent and why
 
@@ -46,7 +46,7 @@ The owner wants to "know exactly when an agent needs me: either a question, a bl
 
 ### How an agent asks
 
-- The prompt of every Claude step gains a rule: if you cannot go on without the owner's decision, write `/sandbox/question.json` as `{"question":"...","choices":["...","..."]}` (`choices` optional) and stop; do not write the result file in that case. Ask only what you cannot find out yourself.
+- The prompt of every Claude step gains a rule: if you cannot go on without the owner's decision, write `/sandbox/question.json` as `{"question":"...","choices":["...","..."]}` (`choices` optional) and stop; do not write the result file in that case. Ask only what you cannot find out yourself. Only the main agent asks: a subagent that needs a decision reports back to the main agent, which writes the file.
 - A `Stop` hook runs in every Claude step. It lets Claude stop when the step's result file (`result.json`, or `step-result.json` for `instruction`/`skill`) or `question.json` exists. Otherwise it sends Claude back once with the message "write the result file, or `question.json` if you need the owner". On the second stop of the same turn (`stop_hook_active` is true) it lets Claude stop, so it can never loop **(my call)**. A step that still wrote nothing is judged as today (a roadblock).
 - The hook script and its settings file are written by `prepare` into `/sandbox/.millhouse/`, outside the project folder, and passed with `--settings`. They hold no ticket data. This is a guard against a forgetful agent, not a security boundary: the agent could edit the file, and the worst result is today's behaviour.
 - The step script removes `question.json` before each Claude step, as it does the result file.
@@ -86,7 +86,7 @@ The question lives in the ticket file and the run record; a waiting run has no j
 
 ## What is left to the builder
 
-First, before anything else, check in a real osh sandbox: the `Stop` hook fires there with `--settings`; a second job in the same sandbox can `--resume` the first job's session; and what `total_cost_usd` means on a resumed call (if it is the session total, the runner adds only the difference). If the resume fails in a sandbox, stop and report: the design depends on it.
+First, before anything else, check in a real osh sandbox: the `Stop` hook fires there with `--settings`; a second job in the same sandbox can `--resume` the first job's session; and what `total_cost_usd` means on a resumed call (if it is the session total, the runner adds only the difference). If the resume fails in a sandbox, stop and report: the design depends on it. Also check subagents: that the report's cost includes their usage, and whether `claude -p` can end while a background subagent is still running. If it can, the `Stop` hook also refuses to stop while one runs (the hook input or the transcript must show it; if neither does, report back).
 
 Then: the record's shape for the waiting state, the hook script's wording, the exact prompt rule, how the board card is laid out, tests (the fake osh in `tests/runner.rs` extended with a question and an answer, a restart while waiting, both files present, a lost session).
 
