@@ -8,13 +8,14 @@
 use crate::config::{Config, ContextConfig, read_osh_token};
 use crate::osh::{ExecResult, HttpTransport, JobInfo, JobState, OshClient, OshError, OshTransport};
 use crate::playbook::{
-    Action, AttachmentNote, ClaudeReport, Phase, PlanStep, SCREENSHOT_DIR, STEP_RESULT_FILE,
-    SavedPlan, Usage, build_plan, classify, judge_verdict, legacy_plan, parse_report, usage_line,
+    Action, AttachmentNote, ClaudeReport, Phase, PlanStep, QUESTION_FILE, SCREENSHOT_DIR,
+    STEP_RESULT_FILE, SavedPlan, Usage, answer_argv, build_plan, classify, judge_verdict,
+    legacy_plan, parse_question, parse_report, usage_line,
 };
 use crate::playbooks::{self, PlaybookFile};
-use crate::runner_state::{RunRecord, RunnerState, RunnerStatus, StepProgress};
+use crate::runner_state::{Asked, RunRecord, RunnerState, RunnerStatus, StepProgress};
 use crate::store::{self, Filter, IfStatus, Store, StoreError, TicketEntry};
-use crate::ticket::{Context, Priority, Status, Ticket};
+use crate::ticket::{Context, Priority, Question, Status, Ticket};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -58,6 +59,21 @@ pub const SHARE_HINT: &str = "attachments need osh shares; run the commands belo
 pub const LOST_RUN: &str = "runner restarted and lost the run";
 /// History note when the owner moved a ticket out of `working` mid-run.
 pub const CANCELLED_NOTE: &str = "runner: cancelled, ticket left working";
+
+/// Roadblock reason when a step's question file cannot be used.
+pub const QUESTION_UNREADABLE: &str = "asked a question the runner could not read";
+/// Roadblock reason when a step asked but its report names no session to resume.
+pub const QUESTION_NO_SESSION: &str = "asked a question, but its report has no session id";
+/// Roadblock reason when the step resumed with the owner's answer did not get going.
+pub const SESSION_LOST: &str = "could not continue the session after the answer";
+/// Longest answer the owner may give, in characters.
+pub const ANSWER_MAX_CHARS: usize = 4000;
+/// Characters of a question quoted in a history line.
+const QUOTE_CHARS: usize = 200;
+/// Characters each of the question and the answer keep in a retry's failure detail.
+const DETAIL_PART_CHARS: usize = 900;
+/// The actor of an answer.
+const OWNER: &str = "owner";
 
 /// Tries of a resumed run's first ticket read before a store IO error counts as a failure.
 const STORE_READ_TRIES: u32 = 3;
@@ -270,6 +286,31 @@ fn context_name(c: Context) -> &'static str {
     }
 }
 
+/// Why [`Runner::answer`] did not take an answer.
+#[derive(Debug, PartialEq)]
+pub enum AnswerError {
+    /// The ticket is not `needs_you`.
+    NotWaiting,
+    /// No run of this runner waits for an answer on the ticket.
+    NoRun,
+    /// Over `ANSWER_MAX_CHARS` characters.
+    TooLong,
+    Empty,
+    Store(String),
+}
+
+impl std::fmt::Display for AnswerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AnswerError::NotWaiting => write!(f, "the ticket is not waiting for an answer"),
+            AnswerError::NoRun => write!(f, "no run waits for an answer on this ticket"),
+            AnswerError::TooLong => write!(f, "an answer is at most {ANSWER_MAX_CHARS} characters"),
+            AnswerError::Empty => write!(f, "the answer is empty"),
+            AnswerError::Store(e) => write!(f, "{e}"),
+        }
+    }
+}
+
 /// How a ticket's run ends.
 #[derive(Debug, PartialEq)]
 enum End {
@@ -311,6 +352,27 @@ enum StepFail {
     Again,
     /// The step did not start: its context was paused just before.
     Paused,
+    /// The step asked the owner this question; the ticket is `needs_you` and the record
+    /// holds it. The same step runs again, resumed, once the owner answers.
+    Asked(Box<Asked>),
+    /// The step resumed after an answer did not get going: a roadblock with reason
+    /// `SESSION_LOST`, whose retry is told this (the question and the answer).
+    SessionLost(String),
+}
+
+/// What a retry is told after `SESSION_LOST`: the question and the answer.
+fn session_detail(a: &Asked) -> String {
+    let head = |t: &str| t.chars().take(DETAIL_PART_CHARS).collect::<String>();
+    format!(
+        "question: {} / answer: {}",
+        head(&a.text),
+        head(a.answer.as_deref().unwrap_or(""))
+    )
+}
+
+/// `a` when it holds an answer: the step at the saved index then resumes its session.
+fn answered(a: Option<&Asked>) -> Option<&Asked> {
+    a.filter(|a| a.answer.is_some())
 }
 
 /// How a failed step counts: a failed `prepare` or `before` step blocks at once (a fresh
@@ -319,6 +381,15 @@ fn failed(step: &PlanStep, why: String) -> StepFail {
     match step.phase {
         Phase::Prepare | Phase::Before => StepFail::Fatal(End::Blocked(why)),
         Phase::Agent | Phase::After | Phase::OnRoadblock => StepFail::Roadblock(why),
+    }
+}
+
+/// The result file a step's job writes: `STEP_RESULT_FILE` for a step with a verdict,
+/// else the agent's `RESULT_FILE`.
+fn step_result_file(step: &PlanStep) -> &'static str {
+    match step.action {
+        Action::Exec { verdict: true, .. } => STEP_RESULT_FILE,
+        _ => RESULT_FILE,
     }
 }
 
@@ -343,8 +414,14 @@ fn utc_stamp() -> String {
         .unwrap_or_default()
 }
 
-/// The record of `plan` at its current step.
-fn record(id: &str, sandbox: &str, plan: &SavedPlan, job: Option<String>) -> RunRecord {
+/// The record of `plan` at its current step, with the question that step asked, if any.
+fn record(
+    id: &str,
+    sandbox: &str,
+    plan: &SavedPlan,
+    job: Option<String>,
+    asked: Option<&Asked>,
+) -> RunRecord {
     RunRecord {
         ticket: id.to_string(),
         sandbox: sandbox.to_string(),
@@ -355,7 +432,15 @@ fn record(id: &str, sandbox: &str, plan: &SavedPlan, job: Option<String>) -> Run
             .to_string(),
         job,
         plan: Some(plan.clone()),
+        asked: asked.cloned(),
     }
+}
+
+/// Whether `rec` waits for the answer to its question: its job is the one that asked.
+fn waits_for_answer(rec: &RunRecord) -> bool {
+    rec.asked
+        .as_ref()
+        .is_some_and(|a| rec.job.as_deref() == Some(a.job.as_str()))
 }
 
 /// Wait between polls, growing with consecutive transient errors. Never below `poll`, so
@@ -445,12 +530,16 @@ struct Inner<T: OshTransport> {
     playbooks_dir: Option<PathBuf>,
     /// Claude usage-limit pauses per context.
     pauses: Mutex<HashMap<Context, ClaudePause>>,
-    /// Runs waiting for a usage-limit pause to end: a subset of `running` holding no slot,
-    /// and not counted against `max_concurrent` when `tick` claims tickets.
+    /// Runs waiting for a usage-limit pause to end or for the owner's answer: a subset of
+    /// `running` holding no slot, and not counted against `max_concurrent` when `tick`
+    /// claims tickets.
     waiting: Arc<Mutex<HashSet<String>>>,
     /// When this runner was made: the start taken, for the pause rules, of a job started
     /// before it (one followed again after a restart).
     born: Instant,
+    /// Held while an answer is saved to a record and the ticket, so nothing reads the
+    /// record in between.
+    answering: tokio::sync::Mutex<()>,
 }
 
 pub struct Runner<T: OshTransport> {
@@ -520,6 +609,7 @@ impl<T: OshTransport> Runner<T> {
                 pauses: Default::default(),
                 waiting: Default::default(),
                 born: Instant::now(),
+                answering: Default::default(),
             }),
         }
     }
@@ -569,7 +659,7 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// The runs in `running` that count against `max_concurrent`: all but those waiting
-    /// for a usage-limit pause.
+    /// for a usage-limit pause or an answer.
     fn busy(&self, running: &HashSet<String>) -> usize {
         let waiting = lock(&self.inner.waiting);
         running.iter().filter(|id| !waiting.contains(*id)).count()
@@ -584,8 +674,12 @@ impl<T: OshTransport> Runner<T> {
     /// running set (counted against `max_concurrent`) and follows that job as the step at
     /// its saved index, then the steps after it. Its job is already running in osh, so it is followed even
     /// past `max_concurrent`; the runs past the limit (least urgent, then newest) wait for
-    /// a free slot before they start another stage. A `working` ticket that no record
-    /// explains is `blocked` with `runner restarted and lost the run`.
+    /// a free slot before they start another stage. A `working` (or `needs_you`) ticket
+    /// that no record explains is `blocked` with `runner restarted and lost the run`.
+    ///
+    /// A record whose job is the one that asked its question waits for the answer again
+    /// (its ticket `needs_you`, or `working` once answered): no job is followed and no slot
+    /// is taken. A record with a question and another job follows that job, the resumed one.
     pub async fn resume(&self) {
         let mut live = Vec::new();
         for rec in self.inner.state.all() {
@@ -594,7 +688,10 @@ impl<T: OshTransport> Runner<T> {
             }
             let id = rec.ticket.clone();
             match self.with_store(move |s| s.get(&id)).await {
-                Ok(t) if t.status == Status::Working => {
+                Ok(t)
+                    if t.status == Status::Working
+                        || (t.status == Status::NeedsYou && waits_for_answer(&rec)) =>
+                {
                     live.push((rank(t.priority), t.context, rec));
                 }
                 // Unreadable for now: keep the record for the next start.
@@ -604,15 +701,17 @@ impl<T: OshTransport> Runner<T> {
                 _ => self.forget(&rec.ticket).await,
             }
         }
-        for t in self.tickets_in(Status::Working).await {
-            let explained =
-                self.inner.state.get(&t.id).is_some() || lock(&self.inner.running).contains(&t.id);
-            if !explained {
-                let r = LOST_RUN.to_string();
-                self.guarded(&t.id, Status::Working, move |s, id, expect| {
-                    s.set_status_if(id, expect, Status::Blocked, Some(&r), ACTOR)
-                })
-                .await;
+        for status in [Status::Working, Status::NeedsYou] {
+            for t in self.tickets_in(status).await {
+                let explained = self.inner.state.get(&t.id).is_some()
+                    || lock(&self.inner.running).contains(&t.id);
+                if !explained {
+                    let r = LOST_RUN.to_string();
+                    self.guarded(&t.id, status, move |s, id, expect| {
+                        s.set_status_if(id, expect, Status::Blocked, Some(&r), ACTOR)
+                    })
+                    .await;
+                }
             }
         }
         // Most urgent first, then oldest id, as `tick` picks.
@@ -639,7 +738,9 @@ impl<T: OshTransport> Runner<T> {
             if !lock(&self.inner.running).insert(id.clone()) {
                 continue;
             }
-            {
+            if waits_for_answer(&rec) {
+                lock(&self.inner.waiting).insert(id.clone());
+            } else {
                 let mut admitted = lock(&self.inner.admitted);
                 if admitted.len() < max {
                     admitted.insert(id.clone());
@@ -676,6 +777,57 @@ impl<T: OshTransport> Runner<T> {
         let mut tasks = lock(&self.inner.tasks);
         tasks.retain(|h| !h.is_finished());
         tasks.push(h);
+    }
+
+    /// The owner's answer to the question ticket `id` waits on: 1 to `ANSWER_MAX_CHARS`
+    /// characters, not only blanks. It is saved on the run's record first, then the
+    /// ticket is set `working` (history `answered: …`); the waiting run sees both on its
+    /// next poll and resumes the step's session with it.
+    pub async fn answer(&self, id: &str, text: &str) -> Result<Ticket, AnswerError> {
+        if text.trim().is_empty() {
+            return Err(AnswerError::Empty);
+        }
+        if text.chars().count() > ANSWER_MAX_CHARS {
+            return Err(AnswerError::TooLong);
+        }
+        let store_err = |e: StoreError| AnswerError::Store(e.to_string());
+        let _g = self.inner.answering.lock().await;
+        let id2 = id.to_string();
+        let t = self
+            .with_store(move |s| s.get(&id2))
+            .await
+            .map_err(store_err)?;
+        if t.status != Status::NeedsYou {
+            return Err(AnswerError::NotWaiting);
+        }
+        let before = self
+            .inner
+            .state
+            .get(id)
+            .filter(|r| waits_for_answer(r) && r.asked.as_ref().is_some_and(|a| a.answer.is_none()))
+            .ok_or(AnswerError::NoRun)?;
+        let mut rec = before.clone();
+        if let Some(a) = rec.asked.as_mut() {
+            a.answer = Some(text.to_string());
+        }
+        self.with_state(move |s| s.put(rec))
+            .await
+            .map_err(|e| AnswerError::Store(e.to_string()))?;
+        let (id2, text2) = (id.to_string(), text.to_string());
+        let r = self
+            .with_store(move |s| s.answer_if(&id2, &text2, OWNER))
+            .await;
+        if let Ok(IfStatus::Done(t)) = r {
+            return Ok(t);
+        }
+        // The answer did not reach the ticket: take it off the record again.
+        if let Err(e) = self.with_state(move |s| s.put(before)).await {
+            eprintln!("millhouse: runner: {id}: cannot clear an unused answer: {e}");
+        }
+        match r {
+            Ok(_) => Err(AnswerError::NotWaiting),
+            Err(e) => Err(store_err(e)),
+        }
     }
 
     /// Wait until every run started so far has ended (test support).
@@ -805,21 +957,32 @@ impl<T: OshTransport> Runner<T> {
             .steps
             .get(plan.index)
             .is_some_and(|s| matches!(s.action, Action::Exec { .. }));
-        if let Some(job) = &rec.job
+        let mut asked = rec.asked.clone();
+        if let Some(a) = asked.clone()
+            && waits_for_answer(rec)
+        {
+            // Its job asked and has been judged: wait for the answer again.
+            match self.wait_answer(id, &plan, a).await {
+                Ok(a) => asked = Some(a),
+                Err(end) => return end,
+            }
+        } else if let Some(job) = &rec.job
             && exec
         {
-            self.show_step(id, &plan, None);
+            self.show_step(id, &plan, None, None);
             // Started before this process: its start is taken as the runner's own.
             let r = self
-                .end_exec(id, &rec.sandbox, context, &mut plan, job, None)
+                .end_exec(id, &rec.sandbox, context, &mut plan, job, None, &mut asked)
                 .await;
-            if let Err(end) = self.settle(id, &mut plan, r).await {
+            if let Err(end) = self.settle(id, &mut plan, r, &mut asked).await {
                 self.collect_for(id, &rec.sandbox, &plan.started, &end)
                     .await;
                 return end;
             }
         }
-        let end = self.run_from(id, &rec.sandbox, context, &mut plan).await;
+        let end = self
+            .run_from(id, &rec.sandbox, context, &mut plan, asked)
+            .await;
         self.collect_for(id, &rec.sandbox, &plan.started, &end)
             .await;
         end
@@ -966,7 +1129,7 @@ impl<T: OshTransport> Runner<T> {
             }
         }
         let end = self
-            .run_from(&t.id, &sandbox, Some(context), &mut plan)
+            .run_from(&t.id, &sandbox, Some(context), &mut plan, None)
             .await;
         self.collect_for(&t.id, &sandbox, &plan.started, &end).await;
         end
@@ -982,12 +1145,16 @@ impl<T: OshTransport> Runner<T> {
     ///
     /// A Claude step first waits while the ticket's `context` is paused by Claude's usage
     /// limit, without a slot, then takes a slot again; a `run` step does not wait.
+    ///
+    /// `asked`: the answered question of the step at the index, which then resumes its
+    /// session; it is kept on the record until that step has been judged.
     async fn run_from(
         &self,
         id: &str,
         sandbox: &str,
         context: Option<Context>,
         plan: &mut SavedPlan,
+        mut asked: Option<Asked>,
     ) -> End {
         while plan.index < plan.steps.len() {
             loop {
@@ -1006,11 +1173,14 @@ impl<T: OshTransport> Runner<T> {
                 return End::Cancelled;
             }
             let before = self.inner.state.get(id);
-            if let Err(end) = self.save(record(id, sandbox, plan, None)).await {
+            if let Err(end) = self
+                .save(record(id, sandbox, plan, None, asked.as_ref()))
+                .await
+            {
                 return end;
             }
-            self.show_step(id, plan, None);
-            let r = self.run_step(id, sandbox, context, plan).await;
+            self.show_step(id, plan, None, None);
+            let r = self.run_step(id, sandbox, context, plan, &mut asked).await;
             if let Err(StepFail::Paused) = r {
                 // Not started: put back the record from before, so a restart follows the
                 // job it followed then instead of finding a step with no job.
@@ -1021,7 +1191,7 @@ impl<T: OshTransport> Runner<T> {
                 }
                 continue;
             }
-            if let Err(end) = self.settle(id, plan, r).await {
+            if let Err(end) = self.settle(id, plan, r, &mut asked).await {
                 return end;
             }
         }
@@ -1033,8 +1203,14 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// Report the step at `plan.index` on the runner status; `waiting_until`: it waits for
-    /// Claude's usage limit until then.
-    fn show_step(&self, id: &str, plan: &SavedPlan, waiting_until: Option<OffsetDateTime>) {
+    /// Claude's usage limit until then; `question`: it waits for the owner's answer to it.
+    fn show_step(
+        &self,
+        id: &str,
+        plan: &SavedPlan,
+        waiting_until: Option<OffsetDateTime>,
+        question: Option<String>,
+    ) {
         if let Some(s) = plan.steps.get(plan.index) {
             self.inner.status.set_step(
                 id,
@@ -1045,18 +1221,21 @@ impl<T: OshTransport> Runner<T> {
                     attempt: plan.attempt,
                     spent_usd: plan.spent_usd,
                     waiting_until,
+                    question,
                 },
             );
         }
     }
 
-    /// Run the step at `plan.index`. A passed result check keeps its pull request URL.
+    /// Run the step at `plan.index`. A passed result check keeps its pull request URL. With
+    /// an answer in `asked`, a Claude step resumes its session with it.
     async fn run_step(
         &self,
         id: &str,
         sandbox: &str,
         context: Option<Context>,
         plan: &mut SavedPlan,
+        asked: &mut Option<Asked>,
     ) -> Result<(), StepFail> {
         let step = plan.steps[plan.index].clone();
         match &step.action {
@@ -1076,12 +1255,20 @@ impl<T: OshTransport> Runner<T> {
                 {
                     return Err(StepFail::Paused);
                 }
+                // Always from the saved argv, so `--resume` is added once.
+                let argv = match answered(asked.as_ref()) {
+                    None => argv.clone(),
+                    Some(a) => {
+                        let answer = a.answer.as_deref().unwrap_or_default();
+                        answer_argv(argv, &a.session_id, answer)
+                            .ok_or_else(|| StepFail::SessionLost(session_detail(a)))?
+                    }
+                };
                 let started = Instant::now();
                 let job = self
-                    .start_stage(id, sandbox, plan, argv, step.max_secs)
-                    .await
-                    .map_err(StepFail::Fatal)?;
-                self.end_exec(id, sandbox, context, plan, &job, Some(started))
+                    .start_stage(id, sandbox, plan, &argv, step.max_secs, asked.as_ref())
+                    .await?;
+                self.end_exec(id, sandbox, context, plan, &job, Some(started), asked)
                     .await
             }
         }
@@ -1091,6 +1278,12 @@ impl<T: OshTransport> Runner<T> {
     /// usage report, then judge the exit code and the verdict file if it has one.
     /// `started`: when the job was started in this process; `None` for a job followed
     /// again after a restart (its start is then taken as the runner's own, `born`).
+    ///
+    /// After a Claude step's job: a usage-limit hit wins; then a question it left without
+    /// its result file; then the step is judged. `asked` holds an answer when this job
+    /// resumed a session: only what it adds to the session's cost is counted, and a job that
+    /// did not get going is `SessionLost`.
+    #[allow(clippy::too_many_arguments)]
     async fn end_exec(
         &self,
         id: &str,
@@ -1099,37 +1292,70 @@ impl<T: OshTransport> Runner<T> {
         plan: &mut SavedPlan,
         job: &str,
         started: Option<Instant>,
+        asked: &mut Option<Asked>,
     ) -> Result<(), StepFail> {
         let step = plan.steps[plan.index].clone();
         let verdict = matches!(step.action, Action::Exec { verdict: true, .. });
         let info = self.follow_stage(id, &step, job, started.is_none()).await?;
         let started = started.unwrap_or(self.inner.born);
+        let resumed = answered(asked.as_ref()).cloned();
         let mut said = None;
-        if step.claude
-            && info.state == JobState::Exited
-            && let Some((report, usage)) = self.read_report(id, &step.name, job).await
-        {
-            plan.spent_usd += report.cost_usd;
-            if usage == Usage::LimitHit {
-                return Err(self
-                    .limit_hit(id, sandbox, context, plan, job, started)
-                    .await);
-            }
-            if let Some(c) = context {
-                self.pause_clean(c, started);
-            }
-            match usage {
-                Usage::MaxTurns(n) => {
-                    let why = format!("{} hit its turn limit ({n} turns)", step.name);
-                    return Err(failed(&step, reason("", &why)));
+        if step.claude && info.state == JobState::Exited {
+            let base = resumed.as_ref().map_or(0.0, |a| a.session_cost_usd);
+            let report = self.read_report(id, &step.name, job, base).await;
+            if let Some((report, usage, own)) = &report {
+                plan.spent_usd += own;
+                if let Some(a) = asked.as_mut()
+                    && resumed.is_some()
+                {
+                    a.session_cost_usd = a.session_cost_usd.max(report.cost_usd);
                 }
-                Usage::MaxBudget(x) => {
-                    let why = format!("{} hit its budget (~${x:.2}, estimate)", step.name);
-                    return Err(failed(&step, reason("", &why)));
+                if *usage == Usage::LimitHit {
+                    return Err(self
+                        .limit_hit(id, sandbox, context, plan, job, started, asked.as_ref())
+                        .await);
                 }
-                Usage::Ok | Usage::LimitHit => {}
+                if let Some(c) = context {
+                    self.pause_clean(c, started);
+                }
             }
-            said = report.result.filter(|r| !r.trim().is_empty());
+            let report_only = report.as_ref().map(|(r, _, _)| r);
+            self.check_question(id, sandbox, plan, job, report_only)
+                .await?;
+            if let Some((report, usage, _)) = &report {
+                match usage {
+                    Usage::MaxTurns(n) => {
+                        let why = format!("{} hit its turn limit ({n} turns)", step.name);
+                        return Err(failed(&step, reason("", &why)));
+                    }
+                    Usage::MaxBudget(x) => {
+                        let why = format!("{} hit its budget (~${x:.2}, estimate)", step.name);
+                        return Err(failed(&step, reason("", &why)));
+                    }
+                    Usage::Ok | Usage::LimitHit => {}
+                }
+                if let Some(a) = &resumed
+                    && report.is_error
+                {
+                    return Err(StepFail::SessionLost(session_detail(a)));
+                }
+                said = report.result.clone().filter(|r| !r.trim().is_empty());
+            }
+            // A resumed job that failed and left neither a result nor a question did not
+            // get going (no such session, say). A timeout is judged as one.
+            let timed_out = info.exit_code == Some(124) && step.max_secs.is_some();
+            if let Some(a) = &resumed
+                && info.exit_code != Some(0)
+                && !timed_out
+            {
+                let out = self
+                    .read_file(sandbox, step_result_file(&step))
+                    .await
+                    .map_err(|why| failed(&step, why))?;
+                if out.exit_code != 0 {
+                    return Err(StepFail::SessionLost(session_detail(a)));
+                }
+            }
         }
         self.judge_job(&step, job, &info, said.as_deref()).await?;
         if !verdict {
@@ -1143,9 +1369,148 @@ impl<T: OshTransport> Runner<T> {
         judge_verdict(&out).map_err(|why| failed(&step, reason(&prefix, &why)))
     }
 
-    /// The usage report on `job`'s stdout and what it says, after a history line with its
-    /// turns and cost. None, after a history note, when there is no readable report.
-    async fn read_report(&self, id: &str, step: &str, job: &str) -> Option<(ClaudeReport, Usage)> {
+    /// After a Claude step's job exited: did it leave a question in `QUESTION_FILE`? Not
+    /// when its result file exists too: then a history line says the question was
+    /// ignored, and the step is judged as usual. A question is saved on the record (with
+    /// `job`, the job that asked) and then on the ticket, which goes to `needs_you`:
+    /// `Err(StepFail::Asked)`. The question file is read now, before any other job in the
+    /// sandbox, since the next step's job removes it.
+    async fn check_question(
+        &self,
+        id: &str,
+        sandbox: &str,
+        plan: &SavedPlan,
+        job: &str,
+        report: Option<&ClaudeReport>,
+    ) -> Result<(), StepFail> {
+        let step = &plan.steps[plan.index];
+        let q = self
+            .read_file(sandbox, QUESTION_FILE)
+            .await
+            .map_err(|why| failed(step, why))?;
+        if q.exit_code != 0 {
+            return Ok(());
+        }
+        let result = self
+            .read_file(sandbox, step_result_file(step))
+            .await
+            .map_err(|why| failed(step, why))?;
+        let parsed = parse_question(q.stdout.as_bytes());
+        if result.exit_code == 0 {
+            let text = parsed.map_or_else(|_| "(unreadable)".to_string(), |(t, _)| t);
+            let quote: String = text.chars().take(QUOTE_CHARS).collect();
+            let note = format!(
+                "runner: {} left a question but finished; question ignored: {quote}",
+                step.name
+            );
+            self.comment(id, &note).await;
+            return Ok(());
+        }
+        let (text, choices) = parsed.map_err(|_| failed(step, QUESTION_UNREADABLE.into()))?;
+        let session_id = report
+            .and_then(|r| r.session_id.clone())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| failed(step, QUESTION_NO_SESSION.into()))?;
+        let asked = Asked {
+            job: job.to_string(),
+            session_id,
+            text,
+            choices,
+            answer: None,
+            session_cost_usd: report.map_or(0.0, |r| r.cost_usd),
+        };
+        let rec = record(id, sandbox, plan, Some(job.to_string()), Some(&asked));
+        self.save(rec).await.map_err(StepFail::Fatal)?;
+        Err(match self.ask(id, &step.name, &asked).await {
+            Wrote::Done => StepFail::Asked(Box::new(asked)),
+            Wrote::Moved(_) => StepFail::Fatal(End::Cancelled),
+            Wrote::Failed => StepFail::Fatal(End::Blocked(
+                "cannot save the question on the ticket".into(),
+            )),
+        })
+    }
+
+    /// Put question `a` of step `step` on ticket `id` and set it `needs_you`, if it is
+    /// still `working`.
+    async fn ask(&self, id: &str, step: &str, a: &Asked) -> Wrote {
+        let q = Question {
+            text: a.text.clone(),
+            choices: a.choices.clone(),
+            step: step.to_string(),
+            asked_at: OffsetDateTime::now_utc(),
+        };
+        self.guarded(id, Status::Working, move |s, id, expect| {
+            s.ask_if(id, expect, q, ACTOR)
+        })
+        .await
+    }
+
+    /// Wait, without a slot, for the owner's answer to question `a` of the step at
+    /// `plan.index`, checking the ticket every poll interval. `Ok`: the question with its
+    /// answer, read from the record (`Runner::answer` saves it there before it sets the
+    /// ticket `working`). The owner moving the ticket out of `needs_you` (other than to
+    /// `working` by answering) ends the run as cancelled.
+    async fn wait_answer(&self, id: &str, plan: &SavedPlan, a: Asked) -> Result<Asked, End> {
+        lock(&self.inner.admitted).remove(id);
+        lock(&self.inner.waiting).insert(id.to_string());
+        let r = self.wait_answer_inner(id, plan, a).await;
+        lock(&self.inner.waiting).remove(id);
+        r
+    }
+
+    async fn wait_answer_inner(&self, id: &str, plan: &SavedPlan, a: Asked) -> Result<Asked, End> {
+        let step = plan.steps[plan.index].name.clone();
+        {
+            // An answer saved before a restart that never reached the ticket did not take
+            // effect: drop it, so the owner can answer again.
+            let _g = self.inner.answering.lock().await;
+            let id2 = id.to_string();
+            let needs_you = matches!(
+                self.with_store(move |s| s.get(&id2)).await,
+                Ok(t) if t.status == Status::NeedsYou
+            );
+            if needs_you
+                && let Some(mut rec) = self.inner.state.get(id)
+                && let Some(x) = rec.asked.as_mut()
+                && x.answer.take().is_some()
+            {
+                self.save(rec).await?;
+            }
+        }
+        loop {
+            self.show_step(id, plan, None, Some(a.text.clone()));
+            let id2 = id.to_string();
+            match self.with_store(move |s| s.get(&id2)).await {
+                Ok(t) if t.status == Status::NeedsYou => {}
+                Ok(t) if t.status == Status::Working => {
+                    // Read after the ticket: an answer is saved before the ticket moves.
+                    let saved = self.inner.state.get(id).and_then(|r| r.asked);
+                    if let Some(x) = saved.filter(|x| x.answer.is_some()) {
+                        return Ok(x);
+                    }
+                    // Working with no answer: a restart came between saving the question
+                    // and putting it on the ticket, or the owner moved the ticket back.
+                    // Ask again.
+                    self.ask(id, &step, &a).await;
+                }
+                Err(StoreError::Io(_)) => {}
+                Ok(_) | Err(_) => return Err(End::Cancelled),
+            }
+            tokio::time::sleep(self.inner.poll).await;
+        }
+    }
+
+    /// The usage report on `job`'s stdout and what it says, and the cost to count: the
+    /// report's cost less `base`, what the session had cost before (never below zero).
+    /// That cost is in the history line with its turns. None, after a history note, when
+    /// there is no readable report.
+    async fn read_report(
+        &self,
+        id: &str,
+        step: &str,
+        job: &str,
+        base: f64,
+    ) -> Option<(ClaudeReport, Usage, f64)> {
         let mut retry = Retry::default();
         let out = loop {
             match self.inner.osh.job_stdout(job, REPORT_MAX_BYTES).await {
@@ -1160,9 +1525,14 @@ impl<T: OshTransport> Runner<T> {
         };
         let why = match out.map(|o| parse_report(&o)) {
             Ok(Some((report, raw))) => {
-                self.comment(id, &usage_line(step, &report)).await;
                 let usage = classify(&report, &raw);
-                return Some((report, usage));
+                let own = (report.cost_usd - base).max(0.0);
+                let shown = ClaudeReport {
+                    cost_usd: own,
+                    ..report.clone()
+                };
+                self.comment(id, &usage_line(step, &shown)).await;
+                return Some((report, usage, own));
             }
             Ok(None) => "no JSON report in its output".to_string(),
             Err(e) => e.to_string(),
@@ -1173,8 +1543,9 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// Claude's usage limit stopped the step at `plan.index`, which `started` then. Save
-    /// the record with its ended job (a restart follows it again, sees the hit and waits),
-    /// pause the context, and say until when.
+    /// the record with its ended job and `asked` (a restart follows it again, sees the hit
+    /// and waits), pause the context, and say until when.
+    #[allow(clippy::too_many_arguments)]
     async fn limit_hit(
         &self,
         id: &str,
@@ -1183,6 +1554,7 @@ impl<T: OshTransport> Runner<T> {
         plan: &SavedPlan,
         job: &str,
         started: Instant,
+        asked: Option<&Asked>,
     ) -> StepFail {
         let step = &plan.steps[plan.index].name;
         let Some(c) = context else {
@@ -1191,7 +1563,7 @@ impl<T: OshTransport> Runner<T> {
             )));
         };
         if let Err(end) = self
-            .save(record(id, sandbox, plan, Some(job.to_string())))
+            .save(record(id, sandbox, plan, Some(job.to_string()), asked))
             .await
         {
             return StepFail::Fatal(end);
@@ -1267,7 +1639,7 @@ impl<T: OshTransport> Runner<T> {
                 lock(&self.inner.admitted).remove(id);
                 lock(&self.inner.waiting).insert(id.to_string());
             }
-            self.show_step(id, plan, Some(until));
+            self.show_step(id, plan, Some(until), None);
             if self.left_working(id).await {
                 lock(&self.inner.waiting).remove(id);
                 return Err(End::Cancelled);
@@ -1281,23 +1653,34 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// Move `plan` on after a step: past it when it passed; on a roadblock, to a freshly
-    /// appended retry while any remain. `Err` ends the run.
+    /// appended retry while any remain; after a question, nowhere once the owner answers
+    /// (the same step then resumes). `asked` is the question of the step at the index: set
+    /// by a question, kept while the same step runs again, and cleared once it is judged.
+    /// `Err` ends the run.
     async fn settle(
         &self,
         id: &str,
         plan: &mut SavedPlan,
         r: Result<(), StepFail>,
+        asked: &mut Option<Asked>,
     ) -> Result<(), End> {
-        let why = match r {
+        let (why, detail) = match r {
+            // The same step runs again, after the pause.
+            Err(StepFail::Again | StepFail::Paused) => return Ok(()),
+            Err(StepFail::Asked(a)) => {
+                *asked = Some(self.wait_answer(id, plan, *a).await?);
+                return Ok(());
+            }
             Ok(()) => {
+                *asked = None;
                 plan.index += 1;
                 return Ok(());
             }
             Err(StepFail::Fatal(end)) => return Err(end),
-            // The same step runs again, after the pause.
-            Err(StepFail::Again | StepFail::Paused) => return Ok(()),
-            Err(StepFail::Roadblock(why)) => why,
+            Err(StepFail::Roadblock(why)) => (why.clone(), why),
+            Err(StepFail::SessionLost(detail)) => (SESSION_LOST.to_string(), detail),
         };
+        *asked = None;
         let step = plan.steps[plan.index].name.clone();
         if plan.steps[plan.index].phase == Phase::OnRoadblock {
             let note = reason(&format!("runner: on_roadblock step {step} failed: "), &why);
@@ -1328,7 +1711,7 @@ impl<T: OshTransport> Runner<T> {
         // The retry starts right after the list as it is; what is left of this try (its
         // later `after` steps) is skipped.
         let next = plan.steps.len();
-        if !plan.roadblock(&step, &why) {
+        if !plan.roadblock(&step, &detail) {
             return Err(End::Blocked(reason(
                 &format!("gave up after {tried} tries: "),
                 &why,
@@ -1338,9 +1721,10 @@ impl<T: OshTransport> Runner<T> {
         Ok(())
     }
 
-    /// Start the step at `plan.index` as an osh job and record its job id. The caller has
-    /// saved the record without a job first, so a crash between the request and its reply
-    /// is seen after a restart.
+    /// Start the step at `plan.index` as an osh job and record its job id (with `asked`).
+    /// The caller has saved the record without a job first, so a crash between the
+    /// request and its reply is seen after a restart. A resumed step (`asked` holds an
+    /// answer) that osh refuses to start is `SessionLost`.
     async fn start_stage(
         &self,
         id: &str,
@@ -1348,29 +1732,34 @@ impl<T: OshTransport> Runner<T> {
         plan: &SavedPlan,
         argv: &[String],
         max_secs: Option<u64>,
-    ) -> Result<String, End> {
+        asked: Option<&Asked>,
+    ) -> Result<String, StepFail> {
         let name = plan.steps[plan.index].name.as_str();
+        let blocked = |r: String| StepFail::Fatal(End::Blocked(r));
         let job = match self.inner.osh.exec_start(sandbox, argv, max_secs).await {
             Ok(j) => j,
             // The request may have reached osh and started the job; osh cannot list jobs
             // by stage, so starting it again could run a second copy. Leave it to the owner.
             Err(OshError::Unreachable(_) | OshError::TimedOut(_)) => {
-                return Err(End::Blocked(lost_contact(name)));
+                return Err(blocked(lost_contact(name)));
+            }
+            Err(_) if let Some(a) = answered(asked) => {
+                return Err(StepFail::SessionLost(session_detail(a)));
             }
             Err(e) => {
-                return Err(End::Blocked(reason_head(
+                return Err(blocked(reason_head(
                     &format!("stage {name} could not start: "),
                     &e.to_string(),
                 )));
             }
         };
         if let Err(end) = self
-            .save(record(id, sandbox, plan, Some(job.clone())))
+            .save(record(id, sandbox, plan, Some(job.clone()), asked))
             .await
         {
             // Nobody could find this job again: stop it.
             self.cancel(&job).await;
-            return Err(end);
+            return Err(StepFail::Fatal(end));
         }
         Ok(job)
     }

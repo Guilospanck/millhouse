@@ -22,6 +22,30 @@ pub struct RunRecord {
     /// The saved step list; absent in records written before playbooks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<SavedPlan>,
+    /// The question the step at the saved index asked. Kept while the run waits for the
+    /// answer, and with the resumed job's id until that job has been judged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<Asked>,
+}
+
+/// A question a Claude step asked, and the owner's answer once given.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Asked {
+    /// The job that asked. A record whose job is this one waits for the answer; a record
+    /// with another job follows that job, the resumed one.
+    #[serde(default)]
+    pub job: String,
+    /// The Claude session to resume.
+    pub session_id: String,
+    pub text: String,
+    #[serde(default)]
+    pub choices: Vec<String>,
+    #[serde(default)]
+    pub answer: Option<String>,
+    /// The session's total estimated cost so far: a resumed call reports the whole
+    /// session's total, so only what it adds to this is counted.
+    #[serde(default)]
+    pub session_cost_usd: f64,
 }
 
 /// Shared, cheaply cloneable state file.
@@ -141,6 +165,7 @@ mod tests {
             stage: "build".into(),
             job: Some("j1".into()),
             plan: None,
+            asked: None,
         }
     }
 
@@ -200,6 +225,31 @@ mod tests {
             .put(r.clone())
             .unwrap();
         assert_eq!(RunnerState::open(p).unwrap().get("a"), Some(r));
+    }
+
+    #[test]
+    fn records_with_a_question_round_trip_and_older_ones_load_without() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("state.json");
+        let mut r = rec("a");
+        r.asked = Some(Asked {
+            job: "j1".into(),
+            session_id: "s-1".into(),
+            text: "Which database?".into(),
+            choices: vec!["sqlite".into()],
+            answer: Some("sqlite".into()),
+            session_cost_usd: 0.4,
+        });
+        RunnerState::open(p.clone())
+            .unwrap()
+            .put(r.clone())
+            .unwrap();
+        assert_eq!(RunnerState::open(p.clone()).unwrap().get("a"), Some(r));
+        let mut plain = rec("b");
+        plain.asked = None;
+        RunnerState::open(p.clone()).unwrap().put(plain).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(text.matches("\"asked\"").count(), 1, "{text}");
     }
 
     #[test]
@@ -278,6 +328,8 @@ pub struct StepProgress {
     /// Set while the ticket waits for its context's Claude usage limit to lift.
     #[serde(with = "time::serde::rfc3339::option")]
     pub waiting_until: Option<OffsetDateTime>,
+    /// Set while the ticket waits for the owner to answer this question.
+    pub question: Option<String>,
 }
 
 impl RunnerStatus {
@@ -361,6 +413,7 @@ mod status_tests {
             attempt: 1,
             spent_usd: 0.0,
             waiting_until: None,
+            question: None,
         };
         s.set_step("T-2", p("agent", 2));
         s.set_step("T-1", p("prepare", 1));
@@ -410,6 +463,7 @@ mod status_tests {
             attempt: 1,
             spent_usd: 1.25,
             waiting_until: Some(OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()),
+            question: None,
         };
         let v = serde_json::to_value(&p).unwrap();
         assert_eq!(v["waiting_until"], "2027-01-15T08:00:00Z");

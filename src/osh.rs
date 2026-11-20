@@ -398,6 +398,7 @@ pub struct FakeTransport {
     scripts: Mutex<HashMap<String, Vec<Result<Value, OshError>>>>,
     calls: Mutex<Vec<(String, Value)>>,
     no_screenshots: std::sync::atomic::AtomicBool,
+    no_question: std::sync::atomic::AtomicBool,
 }
 
 #[doc(hidden)]
@@ -422,6 +423,14 @@ impl FakeTransport {
             .store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Answer the runner's read of the question file (`cat /sandbox/question.json`) with
+    /// "no such file" without recording it or using up a scripted reply, so tests that
+    /// are not about questions keep their scripts and call counts.
+    pub fn answer_no_question(&self, on: bool) {
+        self.no_question
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn calls(&self) -> Vec<(String, Value)> {
         self.calls.lock().unwrap().clone()
     }
@@ -438,6 +447,16 @@ impl OshTransport for FakeTransport {
                 .load(std::sync::atomic::Ordering::SeqCst)
         {
             return Ok(json!({"exit_code": 0, "stdout": "", "stderr": ""}));
+        }
+        if tool == "sandbox_exec"
+            && *argv == json!(["cat", crate::playbook::QUESTION_FILE])
+            && self.no_question.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let e = format!(
+                "cat: {}: No such file or directory",
+                crate::playbook::QUESTION_FILE
+            );
+            return Ok(json!({"exit_code": 1, "stdout": "", "stderr": e}));
         }
         self.calls.lock().unwrap().push((tool.to_string(), args));
         let mut scripts = self.scripts.lock().unwrap();
