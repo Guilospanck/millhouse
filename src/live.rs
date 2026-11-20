@@ -10,6 +10,7 @@ use serde_json::Value;
 /// One input line may be at most this long; a longer one is skipped with a note.
 pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const SUMMARY_CHARS: usize = 200;
+const IDENT_CHARS: usize = 200;
 const HEAD_LINES: usize = 20;
 const HEAD_CHARS: usize = 2000;
 const TEXT_CHARS: usize = 4000;
@@ -81,6 +82,11 @@ fn clean(s: &str, keep_layout: bool) -> String {
         .collect()
 }
 
+/// An identifier or name from untrusted input: no control characters, at most 200 characters.
+fn ident(s: &str) -> String {
+    cut_chars(&clean(s, false), IDENT_CHARS).to_string()
+}
+
 /// The first `HEAD_LINES` lines, then at most `HEAD_CHARS` characters.
 fn head_of(s: &str) -> String {
     let cleaned = clean(s, true);
@@ -93,14 +99,18 @@ fn summarize(input: &Value, tool: &str) -> String {
     let Some(obj) = input.as_object() else {
         return String::new();
     };
-    let str_of = |k: &str| obj.get(k).and_then(Value::as_str);
+    let str_of = |k: &str| obj.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
     let picked = if tool == "Bash" && str_of("command").is_some() {
         str_of("command")
     } else {
         ["file_path", "path", "notebook_path", "description"]
             .iter()
             .find_map(|k| str_of(k))
-            .or_else(|| obj.values().find_map(Value::as_str))
+            .or_else(|| {
+                obj.values()
+                    .filter_map(Value::as_str)
+                    .find(|s| !s.is_empty())
+            })
     };
     let cleaned = clean(picked.unwrap_or(""), true);
     let first = cleaned.split('\n').next().unwrap_or("");
@@ -225,7 +235,7 @@ impl ClaudeParser {
         let parent = v
             .get("parent_tool_use_id")
             .and_then(Value::as_str)
-            .map(str::to_string);
+            .map(ident);
         match v.get("type").and_then(Value::as_str) {
             Some("assistant") => {
                 for block in content_blocks(&v) {
@@ -233,6 +243,9 @@ impl ClaudeParser {
                         Some("text") => {
                             let text = block.get("text").and_then(Value::as_str).unwrap_or("");
                             let text = cut_chars(&clean(text, true), TEXT_CHARS).to_string();
+                            if text.is_empty() {
+                                continue;
+                            }
                             let seq = self.next_seq();
                             out.push(Event::Text {
                                 seq,
@@ -247,12 +260,9 @@ impl ClaudeParser {
                             let seq = self.next_seq();
                             out.push(Event::Tool {
                                 seq,
-                                id: clean(
-                                    block.get("id").and_then(Value::as_str).unwrap_or(""),
-                                    false,
-                                ),
+                                id: ident(block.get("id").and_then(Value::as_str).unwrap_or("")),
                                 parent: parent.clone(),
-                                tool: clean(tool, false),
+                                tool: ident(tool),
                                 summary,
                             });
                         }
@@ -278,12 +288,11 @@ impl ClaudeParser {
                     let seq = self.next_seq();
                     out.push(Event::ToolResult {
                         seq,
-                        r#for: clean(
+                        r#for: ident(
                             block
                                 .get("tool_use_id")
                                 .and_then(Value::as_str)
                                 .unwrap_or(""),
-                            false,
                         ),
                         parent: parent.clone(),
                         ok,
@@ -300,7 +309,7 @@ impl ClaudeParser {
                 let outcome = if is_error && subtype == "success" {
                     "error".to_string()
                 } else {
-                    clean(subtype, false)
+                    ident(subtype)
                 };
                 let seq = self.next_seq();
                 out.push(Event::End {
@@ -636,6 +645,49 @@ mod tests {
         assert!(matches!(&ev[1], Event::Tool { summary, .. } if summary == "xyz"));
         let out = OutputParser::new("stdout").feed("a\u{1b}b\tc\r\n");
         assert!(matches!(&out[0], Event::Output { text, .. } if text == "abc"));
+    }
+
+    #[test]
+    fn identifiers_are_cleaned_and_cut_to_200() {
+        let long = format!("a\u{1b}{}", "b".repeat(500));
+        let ev = parse(&assistant(
+            json!([tool_use(&long, &long, json!({"command":"x"}))]),
+            json!(long),
+        ));
+        let want = format!("a{}", "b".repeat(199));
+        assert!(
+            matches!(&ev[0], Event::Tool { id, parent: Some(p), tool, .. }
+            if *id == want && *p == want && *tool == want)
+        );
+        let ev = parse(&user(
+            json!([{"type":"tool_result","tool_use_id":long,"content":"x"}]),
+        ));
+        assert!(matches!(&ev[0], Event::ToolResult { r#for, .. } if *r#for == want));
+        let ev = parse(&json!({"type":"result","subtype":long}).to_string());
+        assert!(matches!(&ev[0], Event::End { outcome, .. } if *outcome == want));
+    }
+
+    #[test]
+    fn an_empty_string_does_not_win_the_summary() {
+        let ev = parse(&assistant(
+            json!([
+                tool_use("t", "Read", json!({"file_path":"","path":"/p"})),
+                tool_use("u", "Odd", json!({"a":"","b":"second"}))
+            ]),
+            Value::Null,
+        ));
+        assert!(matches!(&ev[0], Event::Tool { summary, .. } if summary == "/p"));
+        assert!(matches!(&ev[1], Event::Tool { summary, .. } if summary == "second"));
+    }
+
+    #[test]
+    fn a_missing_non_string_or_empty_text_block_gives_no_event() {
+        let ev = parse(&assistant(
+            json!([{"type":"text"},{"type":"text","text":5},{"type":"text","text":""},
+                   {"type":"text","text":"\u{7}"}]),
+            Value::Null,
+        ));
+        assert!(ev.is_empty());
     }
 
     #[test]
