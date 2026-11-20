@@ -753,6 +753,7 @@ impl<T: OshTransport> Runner<T> {
             sandbox: sandbox.to_string(),
             stage: name.to_string(),
             job: None,
+            plan: None,
         };
         self.save(rec.clone()).await?;
         let job = match self.inner.osh.exec_start(sandbox, argv, max_secs).await {

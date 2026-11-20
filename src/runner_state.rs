@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 
+use crate::playbook::SavedPlan;
+
 /// One running ticket: where its sandbox is and how far it got.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRecord {
@@ -16,6 +18,9 @@ pub struct RunRecord {
     pub sandbox: String,
     pub stage: String,
     pub job: Option<String>,
+    /// The saved step list; absent in records written before playbooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<SavedPlan>,
 }
 
 /// Shared, cheaply cloneable state file.
@@ -134,6 +139,7 @@ mod tests {
             sandbox: format!("sb-{t}"),
             stage: "build".into(),
             job: Some("j1".into()),
+            plan: None,
         }
     }
 
@@ -151,6 +157,45 @@ mod tests {
         let s3 = RunnerState::open(p).unwrap();
         assert_eq!(s3.get("a"), None);
         assert_eq!(s3.get("b"), Some(rec("b")));
+    }
+
+    #[test]
+    fn step_2_records_still_load() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("state.json");
+        std::fs::write(
+            &p,
+            r#"[{"ticket":"T-1","sandbox":"mh-p-t-1","stage":"agent","job":"j1"}]"#,
+        )
+        .unwrap();
+        let r = RunnerState::open(p).unwrap().get("T-1").unwrap();
+        assert_eq!(r.plan, None);
+        assert_eq!(r.stage, "agent");
+    }
+
+    #[test]
+    fn records_with_a_plan_round_trip_across_reopen() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("state.json");
+        let mut r = rec("a");
+        r.plan = Some(SavedPlan {
+            steps: vec![],
+            index: 1,
+            attempt: 2,
+            attempts: 3,
+            project_dir: "/sandbox/p".into(),
+            agent_prompt: "do it".into(),
+            after: vec![],
+            on_roadblock: vec![],
+            pr_url: Some("https://x/pr/1".into()),
+            started: "20261120T101010".into(),
+            files: vec!["a.toml".into()],
+        });
+        RunnerState::open(p.clone())
+            .unwrap()
+            .put(r.clone())
+            .unwrap();
+        assert_eq!(RunnerState::open(p).unwrap().get("a"), Some(r));
     }
 
     #[test]
@@ -200,15 +245,54 @@ mod tests {
 /// Whether the ticket runner is working, and if not, why. Shared between the runner
 /// (which sets it) and the board API (which reports it).
 #[derive(Clone)]
-pub struct RunnerStatus(Arc<RwLock<(bool, Option<String>)>>);
+pub struct RunnerStatus(
+    Arc<RwLock<(bool, Option<String>)>>,
+    Arc<RwLock<BTreeMap<String, StepProgress>>>,
+);
 
 impl Default for RunnerStatus {
     fn default() -> Self {
-        RunnerStatus(Arc::new(RwLock::new((false, Some("not started".into())))))
+        RunnerStatus(
+            Arc::new(RwLock::new((false, Some("not started".into())))),
+            Arc::default(),
+        )
     }
 }
 
+/// Where a ticket is in its step list (`index` is 1-based).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StepProgress {
+    pub step: String,
+    pub index: usize,
+    pub total: usize,
+    pub attempt: u32,
+}
+
 impl RunnerStatus {
+    pub fn set_step(&self, ticket: &str, p: StepProgress) {
+        self.1
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(ticket.to_string(), p);
+    }
+
+    pub fn clear_step(&self, ticket: &str) {
+        self.1
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(ticket);
+    }
+
+    /// Step progress per ticket, sorted by ticket id.
+    pub fn steps(&self) -> Vec<(String, StepProgress)> {
+        self.1
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
     pub fn set_running(&self) {
         *self.0.write().unwrap_or_else(|e| e.into_inner()) = (true, None);
     }
@@ -226,6 +310,29 @@ impl RunnerStatus {
 #[cfg(test)]
 mod status_tests {
     use super::*;
+
+    #[test]
+    fn status_steps_set_clear_and_sort() {
+        let s = RunnerStatus::default();
+        let p = |step: &str, index| StepProgress {
+            step: step.into(),
+            index,
+            total: 3,
+            attempt: 1,
+        };
+        s.set_step("T-2", p("agent", 2));
+        s.set_step("T-1", p("prepare", 1));
+        s.set_step("T-2", p("check", 3));
+        let v = s.steps();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].0, "T-1");
+        assert_eq!(v[1].0, "T-2");
+        assert_eq!(v[1].1.step, "check");
+        s.clear_step("T-1");
+        s.clear_step("nope");
+        assert_eq!(s.steps().len(), 1);
+        assert_eq!(s.snapshot(), (false, Some("not started".into())));
+    }
 
     #[test]
     fn default_is_off_with_reason_and_clones_share_state() {

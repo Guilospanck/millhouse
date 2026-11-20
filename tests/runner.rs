@@ -1060,6 +1060,7 @@ fn working_with_record<T: OshTransport>(
                 sandbox: sandbox_of(&id),
                 stage: stage.into(),
                 job: job.map(String::from),
+                plan: None,
             })
             .unwrap();
     }
@@ -1369,6 +1370,7 @@ async fn resume_removes_records_of_tickets_no_longer_working() {
                 sandbox: sandbox_of(t),
                 stage: "agent".into(),
                 job: Some("j".into()),
+                plan: None,
             })
             .unwrap();
     }
@@ -1767,6 +1769,7 @@ fn working_record_for<T: OshTransport>(env: &Env<T>, context: Context, stage: &s
             sandbox: sandbox_of(&id),
             stage: stage.into(),
             job: Some("j-agent".into()),
+            plan: None,
         })
         .unwrap();
     id
