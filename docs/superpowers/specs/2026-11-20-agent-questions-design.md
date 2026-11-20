@@ -10,6 +10,7 @@ The owner wants to "know exactly when an agent needs me: either a question, a bl
 
 - Agents stay headless and step-by-step (option C): questions are cards, not a live terminal to type into.
 - A `Stop` hook makes sure an agent that wants to ask does so through the file.
+- No limit on how many questions a run may ask (2026-11-20).
 - millhouse grows its own cockpit; Herdr and Shepherdr are references only.
 
 ## Facts this rests on (checked 2026-11-20, Claude Code 2.1.329, on the host)
@@ -32,7 +33,6 @@ The owner wants to "know exactly when an agent needs me: either a question, a bl
 - No typing into a running agent, and no live view of it (item 2).
 - No permission prompts: agents in the sandbox already run with permissions skipped.
 - No new cockpit screens: only the smallest change to today's board (item 5 redoes it).
-- Anti-goal: an agent asks without end. There is a cap per run.
 - Anti-goal: question text, which the agent may have copied from untrusted ticket data, becomes shell text or changes what the runner does. It is only stored and shown.
 - Anti-goal: a restart of `millhouse serve` loses a question, asks it twice, or runs a step twice.
 
@@ -53,12 +53,14 @@ The owner wants to "know exactly when an agent needs me: either a question, a bl
 
 ### What the runner does with a question
 
-After a Claude step's job ends, in this order: a usage-limit hit (as built) wins; then, if the step's result file exists, the step is judged as today and a stray `question.json` is ignored **(my call: a finished step beats a question)**; then, if `question.json` exists, it is a question.
+After a Claude step's job ends, in this order: a usage-limit hit (as built) wins; then, if `question.json` exists and the step's result file does not, it is a question; otherwise the step is judged as today.
+
+A correct agent never leaves both files: the prompt rule says to write one or the other, and to delete `question.json` if it decides to go on after all. Both can exist only by an agent's mistake (it wrote the question, kept working and finished). In that case the step is judged by its result file, the question is dropped, and history gets `runner: <step> left a question but finished; question ignored: <first 200 characters>` **(my call: the work is done, so waiting for an answer would hold a finished ticket)**.
 
 - Limits **(my call)**: the file at most 16 KB; `question` 1 to 2000 characters after control characters are removed; at most 6 choices of at most 200 characters each. An invalid file is a roadblock with reason `asked a question the runner could not read`.
 - The report must have a `session_id`; without one the question cannot be answered, so it is a roadblock.
 - The run is paused: the ticket gets status `needs_you` (new), the question is saved on the ticket and in the run record, history gets `runner: <step> asks: <first 200 characters>`, and the run gives up its slot. The step is not advanced. `spent_usd`, `attempt` and the saved plan carry on.
-- Cap: `[questions] max` in a playbook, default 5 per run, 0 turns questions off (most specific file wins, as for `[roadblock]`) **(my call)**. With questions off the prompt rule and the hook's mention of `question.json` are left out. A question past the cap is a roadblock with reason `asked more than <max> questions`.
+- There is no limit on the number of questions (decided by the owner). Each one waits for the owner, so a run cannot ask in a loop without the owner seeing it; the owner ends such a run by moving the ticket out of `needs_you`.
 
 ### The ticket while it waits
 
@@ -81,15 +83,13 @@ The question lives in the ticket file and the run record; a waiting run has no j
 
 - `GET /api/runner` `tickets[]` and the ticket itself carry the question.
 - Today's board gains a `needs you` column; a card there shows the question, the choices as buttons and a text box. Nothing else changes on the board.
-- `millhouse playbook show` prints `questions: up to <max>` or `questions: off`.
 
 ## What is left to the builder
 
 First, before anything else, check in a real osh sandbox: the `Stop` hook fires there with `--settings`; a second job in the same sandbox can `--resume` the first job's session; and what `total_cost_usd` means on a resumed call (if it is the session total, the runner adds only the difference). If the resume fails in a sandbox, stop and report: the design depends on it.
 
-Then: the record's shape for the waiting state, the hook script's wording, the exact prompt rule, how the board card is laid out, tests (the fake osh in `tests/runner.rs` extended with a question and an answer, a restart while waiting, the cap, a lost session).
+Then: the record's shape for the waiting state, the hook script's wording, the exact prompt rule, how the board card is laid out, tests (the fake osh in `tests/runner.rs` extended with a question and an answer, a restart while waiting, both files present, a lost session).
 
 ## Open points for the owner
 
-- The default cap of 5 questions per run.
 - Whether `needs_you` should be its own status (my call: yes, so every view and your own Claude over MCP see it without new rules).
