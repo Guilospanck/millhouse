@@ -268,6 +268,52 @@ pub fn select(files: &[PlaybookFile], t: &Ticket) -> Selection {
     s
 }
 
+/// What the runner would run for a ticket: the files that fit, the numbered steps by
+/// phase and the retries. No fitting file means the built-in steps and no retries.
+pub fn describe(sel: &Selection) -> String {
+    use std::fmt::Write;
+    fn line(out: &mut String, n: &mut usize, row: (&str, &str, &str), text: Option<&str>) {
+        *n += 1;
+        let _ = writeln!(out, "{n}. {}  {}  ({})", row.0, row.1, row.2);
+        for l in text.into_iter().flat_map(str::lines) {
+            let _ = writeln!(out, "      {l}");
+        }
+    }
+    fn defs(out: &mut String, n: &mut usize, phase: &str, steps: &[StepDef]) {
+        for s in steps {
+            let (kind, text) = match &s.kind {
+                StepKind::Run(t) => ("run", t.as_str()),
+                StepKind::Instruction(t) => ("instruction", t.as_str()),
+                StepKind::Skill(t) => ("skill", t.as_str()),
+            };
+            line(out, n, (phase, &s.name, kind), Some(text));
+        }
+    }
+    let mut out = String::new();
+    if sel.files.is_empty() {
+        out.push_str("no playbook files fit; the runner uses its built-in steps\n");
+    } else {
+        let _ = writeln!(out, "files: {}", sel.files.join(", "));
+    }
+    let n = &mut 0;
+    line(&mut out, n, ("prepare", "prepare", "built-in"), None);
+    defs(&mut out, n, "before", &sel.before);
+    line(&mut out, n, ("agent", "agent", "built-in"), None);
+    line(&mut out, n, ("check", "check-result", "built-in"), None);
+    defs(&mut out, n, "after", &sel.after);
+    if !sel.on_roadblock.is_empty() {
+        out.push_str("on a retry, first:\n");
+        defs(&mut out, n, "on_roadblock", &sel.on_roadblock);
+    }
+    let attempts = if sel.files.is_empty() {
+        0
+    } else {
+        sel.attempts
+    };
+    let _ = writeln!(out, "retries: {attempts}");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,5 +502,29 @@ attempts = 3
         let e = load_dir(&d).unwrap_err();
         assert!(e.starts_with("playbook bad.toml: "), "{e}");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn describe_lists_files_steps_and_retries() {
+        let none = describe(&Selection::default());
+        assert!(none.starts_with("no playbook files fit; the runner uses its built-in steps\n"));
+        assert!(none.contains("retries: 0\n"));
+
+        let p = parse(
+            "m.toml",
+            "[[before]]\nrun = \"cargo fetch\"\n[[after]]\ninstruction = \"Check the README.\"\n[[after]]\nskill = \"pre-pr\"\n[[on_roadblock]]\nrun = \"git clean -fd\"\n[roadblock]\nattempts = 3\n",
+        )
+        .unwrap();
+        let t = ticket(Some("x"), None, &[]);
+        let out = describe(&select(&[p], &t));
+        assert!(out.contains("files: m.toml\n"));
+        assert!(out.contains("1. prepare  prepare  (built-in)\n"));
+        assert!(out.contains("2. before  cargo fetch  (run)\n      cargo fetch\n"));
+        assert!(out.contains("3. agent  agent  (built-in)\n"));
+        assert!(out.contains("4. check  check-result  (built-in)\n"));
+        assert!(out.contains("(instruction)\n      Check the README.\n"));
+        assert!(out.contains("(skill)\n      pre-pr\n"));
+        assert!(out.contains("on_roadblock"));
+        assert!(out.ends_with("retries: 3\n"));
     }
 }

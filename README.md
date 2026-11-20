@@ -71,6 +71,44 @@ A `blocked` ticket is retried by queueing it again (`queue` in the board or MCP)
 
 `scripts/real-run.sh` is an end-to-end check against a running `serve`: it creates a ticket for project `millhouse` (context `personal`, a one-line README change), prints its id, queues it and polls every 10 seconds for up to 30 minutes. `scripts/real-run.sh T-0007` follows an existing ticket instead (it creates nothing, and queues the ticket only if it is in `backlog`). Each API call is tried 3 times, 2 seconds apart. It exits 0 and prints the pull request URL on `in_review`, 1 with the last history entry on `blocked`, 2 on a timeout or API error. It needs `curl`, `jq` and `timeout` (or `gtimeout`), reads the token from `${MILLHOUSE_HOME:-~/.config/millhouse}/token`, and starts and stops nothing.
 
+## Playbooks
+
+A playbook says which extra steps the runner must follow for a kind of ticket. Playbooks are files you write: `<config folder>/playbooks/*.toml` (`~/.config/millhouse/playbooks`, or under `MILLHOUSE_HOME`). They are read when a ticket is claimed, so an edit applies to the next ticket without a restart; a run already started keeps the steps it began with, also across a restart. No folder or no files means the runner does only `prepare`, `agent` and the result check, with no retries. Other files in the folder are ignored.
+
+```toml
+# ~/.config/millhouse/playbooks/millhouse.toml
+match = { project = "millhouse" }          # keys: context, project, tag; omitted = every ticket
+
+[[before]]
+run = "cargo fetch"
+
+[[after]]
+run = "cargo test"
+max_secs = 1200                            # optional; default is the context's stage_max_secs
+
+[[after]]
+instruction = "Check that README.md still describes the change. If not, fix it, commit and push."
+
+[[after]]
+skill = "pre-pr"
+
+[[on_roadblock]]
+run = "git checkout -- . && git clean -fd"   # put the tree back before a retry
+
+[roadblock]
+attempts = 2                               # retries after the first try
+```
+
+- Match: every key given must fit. `context` is `personal` or `work`, `project` is compared exactly, `tag` fits when the ticket has that tag. Unknown keys are an error.
+- Order: all files that fit are joined phase by phase, most general first: fewer match keys first, then `context` before `project` before `tag`, then by file name. `roadblock.attempts` comes from the most specific file that sets it; the default is 2 retries. If no file fits, there are no retries.
+- A broken file (it does not parse) blocks every ticket claimed meanwhile, with the reason `playbook <file>: <error>`; the runner never runs a ticket with fewer steps than you wrote.
+- Phases: `before` (after the clone, before the agent), `after` (once the agent is done and its result is accepted), `on_roadblock` (before each retry).
+- Step kinds, exactly one per step, plus optional `name` and `max_secs`: `run` is a shell command in `/sandbox/<project>` (your text, never ticket text); `instruction` is a separate Claude call given your text; `skill` is a Claude call told to run that skill.
+- Verdict file: an `instruction` or `skill` step must write `/sandbox/step-result.json` as `{"status":"pass"}` or `{"status":"fail","reason":"..."}`. A missing or invalid file counts as `fail`.
+- Roadblocks: a failing `after` step, a failing agent, a `fail` verdict, a timeout (exit 124) or a bad result file starts a retry: the `on_roadblock` steps, then a fresh agent in the same sandbox told what failed, then the result check and the `after` steps again. After the last retry the ticket is `blocked` and its history says what each try hit. A failing `before` step blocks at once, without a retry. The board shows the current step on working cards.
+- Screenshots: files the agent saves in `/sandbox/screenshots/` (png, jpg, jpeg, webp; at most 20, each within `max_attachment_mb`) are saved as ticket attachments named `screenshot-<run start UTC YYYYMMDDTHHMMSS>-<file name>`. For visual work the sandbox image needs a browser (for example headless Chromium for Playwright); the default image has none, and you build one with osh's image tools.
+- `millhouse playbook show T-0007` (or `just playbook-show T-0007`) prints the files that fit that ticket, the numbered steps the runner would run and the retries, without running or changing anything. It exits 1 on a broken file or an unknown ticket. It reads `config.toml` if present; without one it needs `--tickets-dir`.
+
 ## Task runner
 
 [`just`](https://just.systems) wraps the commands above (`brew install just`). Run `just` to list the recipes, or `just go` for a terminal menu over them (macOS and Linux; it is a separate developer tool in `tools/go`, not part of the product).

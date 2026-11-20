@@ -67,6 +67,10 @@ serve *ARGS:
     [ -f web/dist/index.html ] || {{ me }} web-build
     cargo run --release -- serve "$@"
 
+[doc("Print the playbook files that fit a ticket and the steps the runner would run, e.g. just playbook-show T-0007")]
+playbook-show ID:
+    cargo run --release --quiet -- playbook show "$1"
+
 # ---------------------------------------------------------------------------
 # Test, lint, format
 # ---------------------------------------------------------------------------

@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use millhouse::config::{self, Config};
 use millhouse::http;
 use millhouse::mcp::HostPaths;
+use millhouse::playbooks;
 use millhouse::runner;
 use millhouse::runner_state::RunnerStatus;
 use millhouse::setup::{RealOptions, RealShell, SetupOpts, all_clear, render, run_setup};
@@ -43,6 +44,23 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         tickets_dir: Option<PathBuf>,
     },
+    /// Inspect playbooks.
+    Playbook {
+        #[command(subcommand)]
+        command: PlaybookCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum PlaybookCmd {
+    /// Print the playbook files that fit a ticket and the steps the runner would run.
+    Show {
+        /// Ticket id, e.g. T-0007.
+        ticket_id: String,
+        /// Folder holding the ticket files (only needed when there is no config yet).
+        #[arg(long, value_name = "PATH")]
+        tickets_dir: Option<PathBuf>,
+    },
 }
 
 /// Ask y/N on the terminal; "no" when stdin is not one.
@@ -80,6 +98,43 @@ async fn setup(
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// Read-only: writes nothing, creates nothing. Reads `config.toml` when there is one
+/// (`load_or_init` only writes when it is missing); without it, defaults apply and the
+/// tickets folder must be given.
+fn playbook_show(id: &str, tickets_dir: Option<PathBuf>) -> std::io::Result<ExitCode> {
+    let home = config::default_home()?;
+    let (dir, max_bytes) = if home.join("config.toml").exists() {
+        let cfg = Config::load_or_init(&home, tickets_dir)?;
+        (cfg.tickets_dir.clone(), cfg.max_attachment_bytes())
+    } else {
+        let dir = tickets_dir.ok_or_else(|| {
+            std::io::Error::other(format!(
+                "no config at {}; pass --tickets-dir PATH",
+                home.join("config.toml").display()
+            ))
+        })?;
+        (std::path::absolute(dir)?, 25 * 1024 * 1024)
+    };
+    // `Store::open` creates a missing folder; showing must not.
+    if !dir.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "tickets folder {} does not exist",
+            dir.display()
+        )));
+    }
+    let store = Store::open(dir, max_bytes)?;
+    let ticket = store
+        .get(id)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let files =
+        playbooks::load_dir(&home.join(runner::PLAYBOOKS_DIR)).map_err(std::io::Error::other)?;
+    print!(
+        "{}",
+        playbooks::describe(&playbooks::select(&files, &ticket))
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
@@ -139,6 +194,13 @@ async fn main() -> ExitCode {
             attachments,
             tickets_dir,
         } => setup(yes, attachments, tickets_dir).await,
+        Command::Playbook {
+            command:
+                PlaybookCmd::Show {
+                    ticket_id,
+                    tickets_dir,
+                },
+        } => playbook_show(&ticket_id, tickets_dir),
     };
     match r {
         Ok(code) => code,
