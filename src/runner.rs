@@ -2343,6 +2343,11 @@ pub async fn start_with<T: OshTransport>(
     let mut rx = changes.subscribe();
     drop(changes);
     runner.resume().await;
+    let answering = runner.clone();
+    status.set_answerer(Some(Arc::new(move |id, text| {
+        let r = answering.clone();
+        Box::pin(async move { r.answer(&id, &text).await })
+    })));
     status.set_running();
     tokio::spawn(async move {
         let mut timer = tokio::time::interval(poll);

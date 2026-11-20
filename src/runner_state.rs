@@ -2,15 +2,19 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::future::Future;
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::playbook::SavedPlan;
+use crate::runner::AnswerError;
+use crate::ticket::Ticket;
 
 /// One running ticket: where its sandbox is and how far it got.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -304,12 +308,19 @@ pub struct RunnerStatus(
     Arc<RwLock<BTreeMap<String, StepProgress>>>,
     /// Claude usage-limit pauses: context name to the pause's end.
     Arc<RwLock<BTreeMap<String, OffsetDateTime>>>,
+    /// How to hand the owner's answer to the running runner; unset while it is not running.
+    Arc<RwLock<Option<Answerer>>>,
 );
+
+/// What a running runner does with an answer: `(ticket id, answer text)`.
+pub type AnswerFuture = Pin<Box<dyn Future<Output = Result<Ticket, AnswerError>> + Send>>;
+pub type Answerer = Arc<dyn Fn(String, String) -> AnswerFuture + Send + Sync>;
 
 impl Default for RunnerStatus {
     fn default() -> Self {
         RunnerStatus(
             Arc::new(RwLock::new((false, Some("not started".into())))),
+            Arc::default(),
             Arc::default(),
             Arc::default(),
         )
@@ -390,7 +401,19 @@ impl RunnerStatus {
     }
 
     pub fn set_stopped(&self, reason: impl Into<String>) {
+        // A stopped runner takes no answers; this also drops the runner it holds.
+        self.set_answerer(None);
         *self.0.write().unwrap_or_else(|e| e.into_inner()) = (false, Some(reason.into()));
+    }
+
+    /// Set (or clear) the function that hands an answer to the runner.
+    pub fn set_answerer(&self, a: Option<Answerer>) {
+        *self.3.write().unwrap_or_else(|e| e.into_inner()) = a;
+    }
+
+    /// The function that hands an answer to the runner; `None` while it is not running.
+    pub fn answerer(&self) -> Option<Answerer> {
+        self.3.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// `(running, reason)`; the reason is set exactly when not running.

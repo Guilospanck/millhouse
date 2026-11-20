@@ -2,6 +2,7 @@
 //! recorded as done by `agent`. Tool results are the same JSON as the REST API; every
 //! failure is a tool error (`is_error`) carrying the store's message, never a path.
 
+use crate::runner_state::RunnerStatus;
 use crate::store::{Filter, HAND_EDIT, NewTicket, Store, StoreError, TicketEntry, TicketPatch};
 use crate::ticket::{Context, Priority, Status};
 use base64::Engine;
@@ -22,15 +23,21 @@ const ACTOR: &str = "agent";
 pub struct TicketTools {
     store: Store,
     host_paths: HostPaths,
+    /// Where `answer_ticket` finds the running runner.
+    runner: RunnerStatus,
 }
 
 impl TicketTools {
     /// The tickets folder is always added to `host_paths`' refused folders.
-    pub fn new(store: Store, mut host_paths: HostPaths) -> Self {
+    pub fn new(store: Store, mut host_paths: HostPaths, runner: RunnerStatus) -> Self {
         host_paths
             .forbidden
             .push(canonical_or_absolute(store.dir()));
-        TicketTools { store, host_paths }
+        TicketTools {
+            store,
+            host_paths,
+            runner,
+        }
     }
 }
 
@@ -74,6 +81,12 @@ pub struct CreateParams {
 #[derive(Deserialize, JsonSchema)]
 pub struct IdParams {
     pub id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct AnswerParams {
+    pub id: String,
+    pub text: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -476,6 +489,31 @@ impl TicketTools {
             Ok(serde_json::json!({ "removed": p.name }))
         })
         .await
+    }
+
+    #[tool(
+        description = "Answer the question of a ticket in status needs_you. The agent that asked resumes with the answer (1 to 4000 characters). Returns the ticket."
+    )]
+    async fn answer_ticket(&self, Parameters(p): Parameters<AnswerParams>) -> CallToolResult {
+        let Some(answer) = self.runner.answerer() else {
+            return fail("the runner is not running");
+        };
+        // An unknown ticket gets the store's own message.
+        let (s, id) = (self.store.clone(), p.id.clone());
+        match tokio::task::spawn_blocking(move || s.get(&id)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return store_fail(e),
+            Err(_) => return fail("internal error"),
+        }
+        match answer(p.id, p.text).await {
+            Ok(t) => ok_json(&t),
+            Err(crate::runner::AnswerError::Store(m)) => {
+                // The detail may name files; log it here, never send it.
+                eprintln!("millhouse: answer failed: {m}");
+                fail("internal error")
+            }
+            Err(e) => fail(e.to_string()),
+        }
     }
 
     #[tool(description = "Tickets an agent is working on (status working).")]

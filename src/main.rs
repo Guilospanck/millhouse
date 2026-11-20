@@ -44,6 +44,13 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         tickets_dir: Option<PathBuf>,
     },
+    /// Answer the question of a ticket that waits in needs_you (asks the running server).
+    Answer {
+        /// Ticket id, e.g. T-0007.
+        ticket_id: String,
+        /// The answer, 1 to 4000 characters.
+        text: String,
+    },
     /// Inspect playbooks.
     Playbook {
         #[command(subcommand)]
@@ -137,6 +144,91 @@ fn playbook_show(id: &str, tickets_dir: Option<PathBuf>) -> std::io::Result<Exit
     Ok(ExitCode::SUCCESS)
 }
 
+/// The port `serve` listens on: `port` in `<home>/config.toml`, else the default. Reads
+/// only; a missing file is the default.
+fn server_port(home: &std::path::Path) -> std::io::Result<u16> {
+    let text = match std::fs::read_to_string(home.join("config.toml")) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(7878),
+        Err(e) => return Err(e),
+    };
+    let table: toml::Table = text.parse().map_err(std::io::Error::other)?;
+    match table.get("port") {
+        None => Ok(7878),
+        Some(v) => v
+            .as_integer()
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(|| std::io::Error::other("config.toml: port is not a valid port")),
+    }
+}
+
+/// One `POST /api/tickets/<id>/answer` over plain HTTP to the local server. The token
+/// goes in a header, never in the command line. Returns the status code and the body.
+async fn post_answer(
+    port: u16,
+    token: &str,
+    id: &str,
+    text: &str,
+) -> std::io::Result<(u16, String)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let body = serde_json::json!({ "text": text }).to_string();
+    let request = format!(
+        "POST /api/tickets/{id}/answer HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+         Authorization: Bearer {token}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+    stream.write_all(request.as_bytes()).await?;
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).await?;
+    let reply = String::from_utf8_lossy(&reply);
+    let (head, body) = reply.split_once("\r\n\r\n").unwrap_or((&reply, ""));
+    let code = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .ok_or_else(|| std::io::Error::other("the server sent no HTTP status"))?;
+    Ok((code, body.to_string()))
+}
+
+async fn answer(id: &str, text: &str) -> std::io::Result<ExitCode> {
+    // The id goes into the request path: only the characters a ticket id has.
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(std::io::Error::other(format!("not a ticket id: {id}")));
+    }
+    let home = config::default_home()?;
+    let port = server_port(&home)?;
+    let token = std::fs::read_to_string(home.join("token")).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("no token at {}: {e}", home.join("token").display()),
+        )
+    })?;
+    let token = token.trim();
+    if token.is_empty() || token.chars().any(char::is_control) {
+        return Err(std::io::Error::other(
+            "the token file is empty or malformed",
+        ));
+    }
+    let (code, body) = post_answer(port, token, id, text).await.map_err(|e| {
+        std::io::Error::other(format!("cannot reach the server on port {port}: {e}"))
+    })?;
+    if code == 200 {
+        println!("answered {id}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let message = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("HTTP {code}"));
+    Err(std::io::Error::other(message))
+}
+
 async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
     let home = config::default_home()?;
     // One instance only, held until the process ends: a second one would block or cancel
@@ -194,6 +286,7 @@ async fn main() -> ExitCode {
             attachments,
             tickets_dir,
         } => setup(yes, attachments, tickets_dir).await,
+        Command::Answer { ticket_id, text } => answer(&ticket_id, &text).await,
         Command::Playbook {
             command:
                 PlaybookCmd::Show {

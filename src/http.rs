@@ -2,6 +2,7 @@
 //! client (no token). Every error body is JSON `{"error": "..."}`.
 
 use crate::mcp::{HostPaths, TicketTools};
+use crate::runner::AnswerError;
 use crate::runner_state::RunnerStatus;
 use crate::store::{Filter, NewTicket, Store, StoreError, TicketPatch};
 use crate::ticket::{Attachment, Status};
@@ -222,6 +223,7 @@ pub fn router_with_status(
         .route("/tickets/{id}/queue", post(queue))
         .route("/tickets/{id}/unqueue", post(unqueue))
         .route("/tickets/{id}/comments", post(add_comment))
+        .route("/tickets/{id}/answer", post(answer_ticket))
         .route(
             "/tickets/{id}/attachments",
             post(upload_attachment).layer(DefaultBodyLimit::max(upload_limit)),
@@ -238,11 +240,17 @@ pub fn router_with_status(
         .with_state(AppState {
             store,
             changes,
-            runner,
+            runner: runner.clone(),
         });
     // Stateless: a fresh handler per request, no sessions kept.
     let mcp = StreamableHttpService::new(
-        move || Ok(TicketTools::new(mcp_store.clone(), host_paths.clone())),
+        move || {
+            Ok(TicketTools::new(
+                mcp_store.clone(),
+                host_paths.clone(),
+                runner.clone(),
+            ))
+        },
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)
@@ -535,6 +543,43 @@ async fn remove_attachment(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+#[derive(Deserialize)]
+struct AnswerBody {
+    text: String,
+}
+
+/// Hand the owner's answer to the running runner, which checks and writes everything.
+async fn answer_ticket(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(body): ApiJson<AnswerBody>,
+) -> Result<Json<crate::ticket::Ticket>, ApiError> {
+    // An unknown ticket is a 404, as on the other routes.
+    let id2 = id.clone();
+    let store = s.store.clone();
+    blocking(move || store.get(&id2)).await?;
+    let answer = s
+        .runner
+        .answerer()
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "the runner is not running"))?;
+    match answer(id, body.text).await {
+        Ok(t) => Ok(Json(t)),
+        Err(e) => Err(match e {
+            AnswerError::NotWaiting | AnswerError::NoRun => {
+                ApiError::new(StatusCode::CONFLICT, e.to_string())
+            }
+            AnswerError::Empty | AnswerError::TooLong => {
+                ApiError::new(StatusCode::BAD_REQUEST, e.to_string())
+            }
+            // The detail may name files; log it here, never send it.
+            AnswerError::Store(m) => {
+                eprintln!("millhouse: answer failed: {m}");
+                ApiError::internal()
+            }
+        }),
+    }
+}
+
 fn rfc3339(t: time::OffsetDateTime) -> Option<String> {
     t.format(&time::format_description::well_known::Rfc3339)
         .ok()
@@ -547,10 +592,15 @@ async fn runner_status(State(s): State<AppState>) -> Json<serde_json::Value> {
         .steps()
         .into_iter()
         .map(|(id, p)| {
-            serde_json::json!({
+            let mut v = serde_json::json!({
                 "id": id, "step": p.step, "index": p.index, "total": p.total, "attempt": p.attempt,
                 "spent_usd": p.spent_usd, "waiting_until": p.waiting_until.and_then(rfc3339)
-            })
+            });
+            // Only while the ticket waits for the owner.
+            if let Some(q) = p.question {
+                v["question"] = q.into();
+            }
+            v
         })
         .collect();
     let paused: Vec<_> = s

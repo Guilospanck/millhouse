@@ -791,3 +791,128 @@ async fn runner_status_lists_pauses_and_spend() {
                 "spent_usd": 1.5, "waiting_until": "2099-11-20T15:30:00Z"}]})
     );
 }
+
+/// A fake runner: answers `ticket` for any text; refuses like the real one for the rest.
+fn fake_answerer(store: Store) -> millhouse::runner_state::Answerer {
+    use millhouse::runner::AnswerError;
+    std::sync::Arc::new(move |id: String, text: String| {
+        let store = store.clone();
+        Box::pin(async move {
+            if text.trim().is_empty() {
+                return Err(AnswerError::Empty);
+            }
+            if text.chars().count() > 4000 {
+                return Err(AnswerError::TooLong);
+            }
+            let t = store
+                .get(&id)
+                .map_err(|e| AnswerError::Store(e.to_string()))?;
+            match t.status {
+                millhouse::ticket::Status::Backlog => Err(AnswerError::NotWaiting),
+                _ => Ok(t),
+            }
+        })
+    })
+}
+
+fn app_with_runner() -> (App, RunnerStatus) {
+    let a = app();
+    let status = RunnerStatus::default();
+    status.set_running();
+    status.set_answerer(Some(fake_answerer(a.store.clone())));
+    let app = router_with_status(
+        a.store.clone(),
+        TOKEN.to_string(),
+        a.web.clone(),
+        a.changes.clone(),
+        millhouse::mcp::HostPaths::default(),
+        status.clone(),
+    );
+    (App { app, ..a }, status)
+}
+
+fn mk_ticket(app: &App) -> String {
+    app.store
+        .create(
+            millhouse::store::NewTicket {
+                title: "t".into(),
+                project: "p".into(),
+                context: millhouse::ticket::Context::Personal,
+                tags: vec![],
+                description: String::new(),
+                priority: None,
+            },
+            "owner",
+        )
+        .unwrap()
+        .id
+}
+
+#[tokio::test]
+async fn answer_route_resumes_a_waiting_ticket() {
+    let (a, _) = app_with_runner();
+    let id = mk_ticket(&a);
+    a.store
+        .set_status(&id, millhouse::ticket::Status::Working, None, "owner")
+        .unwrap();
+    let (s, v) = send_json(
+        &a.app,
+        json_req(
+            "POST",
+            &format!("/api/tickets/{id}/answer"),
+            json!({"text": "yes"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["id"], id);
+}
+
+#[tokio::test]
+async fn answer_route_refuses_a_ticket_not_waiting_with_409() {
+    let (a, status) = app_with_runner();
+    let id = mk_ticket(&a);
+    let uri = format!("/api/tickets/{id}/answer");
+    let (s, v) = send_json(&a.app, json_req("POST", &uri, json!({"text": "yes"}))).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(v["error"].as_str().unwrap().contains("not waiting"), "{v}");
+    // No runner running: also 409, with its own message.
+    status.set_stopped("off");
+    let (s, v) = send_json(&a.app, json_req("POST", &uri, json!({"text": "yes"}))).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(v["error"].as_str().unwrap().contains("not running"), "{v}");
+}
+
+#[tokio::test]
+async fn answer_route_refuses_empty_and_over_long_text() {
+    let (a, _) = app_with_runner();
+    let id = mk_ticket(&a);
+    a.store
+        .set_status(&id, millhouse::ticket::Status::Working, None, "owner")
+        .unwrap();
+    let uri = format!("/api/tickets/{id}/answer");
+    for text in ["  ".to_string(), "x".repeat(4001)] {
+        let (s, v) = send_json(&a.app, json_req("POST", &uri, json!({"text": text}))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].is_string());
+    }
+}
+
+#[tokio::test]
+async fn runner_status_shows_the_question() {
+    let (a, status) = app_with_runner();
+    status.set_step(
+        "b-4",
+        millhouse::runner_state::StepProgress {
+            step: "agent".into(),
+            index: 1,
+            total: 2,
+            attempt: 1,
+            spent_usd: 0.0,
+            waiting_until: None,
+            question: Some("which database?".into()),
+        },
+    );
+    let (_, v) = send_json(&a.app, req("GET", "/api/runner", Body::empty())).await;
+    assert_eq!(v["tickets"][0]["question"], "which database?");
+}

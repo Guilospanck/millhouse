@@ -1,7 +1,8 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use millhouse::http::{guard_host, router};
+use millhouse::http::{guard_host, router, router_with_status};
 use millhouse::mcp::HostPaths;
+use millhouse::runner_state::RunnerStatus;
 use millhouse::store::Store;
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ClientConfig};
@@ -123,6 +124,7 @@ async fn lists_all_tools() {
         "remove_attachment",
         "show_agents",
         "show_blocked",
+        "answer_ticket",
     ];
     want.sort();
     assert_eq!(names, want);
@@ -457,4 +459,73 @@ async fn large_base64_attachment_within_a_big_limit_is_accepted_and_beyond_is_re
     if let Ok(r) = res {
         assert_eq!(r.is_error, Some(true));
     }
+}
+
+#[tokio::test]
+async fn mcp_lists_answer_ticket() {
+    let s = start().await;
+    let c = connect(&s).await;
+    let tools = tokio::time::timeout(WAIT, c.list_all_tools())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(tools.iter().any(|t| t.name == "answer_ticket"));
+}
+
+/// A server whose runner status holds a fake answerer that echoes the ticket.
+async fn start_with_answerer() -> Server {
+    let dir = tempfile::Builder::new().prefix("mh-").tempdir().unwrap();
+    let store = Store::open(dir.path().join("tickets"), LIMIT).unwrap();
+    let (changes, _) = broadcast::channel(16);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let status = RunnerStatus::default();
+    status.set_running();
+    let st = store.clone();
+    status.set_answerer(Some(std::sync::Arc::new(
+        move |id: String, text: String| {
+            let st = st.clone();
+            Box::pin(async move {
+                use millhouse::runner::AnswerError;
+                if text.trim().is_empty() {
+                    return Err(AnswerError::Empty);
+                }
+                st.get(&id).map_err(|e| AnswerError::Store(e.to_string()))
+            })
+        },
+    )));
+    let app = guard_host(
+        router_with_status(
+            store.clone(),
+            TOKEN.into(),
+            dir.path().to_path_buf(),
+            changes,
+            HostPaths::default(),
+            status,
+        ),
+        addr.port(),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Server { dir, store, addr }
+}
+
+#[tokio::test]
+async fn mcp_answer_ticket_answers() {
+    let s = start_with_answerer().await;
+    let c = connect(&s).await;
+    let t = json_of(&call(&c, "create_ticket", new_ticket("a", "p", "personal")).await);
+    let id = t["id"].as_str().unwrap();
+    let r = call(&c, "answer_ticket", json!({"id": id, "text": "yes"})).await;
+    assert_eq!(json_of(&r)["id"], id);
+    let r = call(&c, "answer_ticket", json!({"id": id, "text": " "})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("empty"), "{}", text(&r));
+    // Without a running runner the tool says so.
+    let s2 = start().await;
+    let c2 = connect(&s2).await;
+    let r = call(&c2, "answer_ticket", json!({"id": "T-0001", "text": "yes"})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("not running"), "{}", text(&r));
 }
