@@ -535,6 +535,11 @@ async fn remove_attachment(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+fn rfc3339(t: time::OffsetDateTime) -> Option<String> {
+    t.format(&time::format_description::well_known::Rfc3339)
+        .ok()
+}
+
 async fn runner_status(State(s): State<AppState>) -> Json<serde_json::Value> {
     let (running, reason) = s.runner.snapshot();
     let tickets: Vec<_> = s
@@ -543,11 +548,20 @@ async fn runner_status(State(s): State<AppState>) -> Json<serde_json::Value> {
         .into_iter()
         .map(|(id, p)| {
             serde_json::json!({
-                "id": id, "step": p.step, "index": p.index, "total": p.total, "attempt": p.attempt
+                "id": id, "step": p.step, "index": p.index, "total": p.total, "attempt": p.attempt,
+                "spent_usd": p.spent_usd, "waiting_until": p.waiting_until.and_then(rfc3339)
             })
         })
         .collect();
-    Json(serde_json::json!({ "running": running, "reason": reason, "tickets": tickets }))
+    let paused: Vec<_> = s
+        .runner
+        .pauses()
+        .into_iter()
+        .map(|(context, until)| serde_json::json!({ "context": context, "until": rfc3339(until) }))
+        .collect();
+    Json(serde_json::json!({
+        "running": running, "reason": reason, "tickets": tickets, "paused": paused
+    }))
 }
 
 /// Server-sent events: one `changed` event per message on the change channel (a

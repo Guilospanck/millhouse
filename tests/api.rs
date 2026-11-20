@@ -700,11 +700,14 @@ async fn runner_status_requires_token_and_reports_reason() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
         v,
-        json!({"running": false, "reason": "not started", "tickets": []})
+        json!({"running": false, "reason": "not started", "tickets": [], "paused": []})
     );
     status.set_running();
     let (_, v) = send_json(&app, req("GET", "/api/runner", Body::empty())).await;
-    assert_eq!(v, json!({"running": true, "reason": null, "tickets": []}));
+    assert_eq!(
+        v,
+        json!({"running": true, "reason": null, "tickets": [], "paused": []})
+    );
 }
 
 #[tokio::test]
@@ -739,8 +742,50 @@ async fn runner_status_lists_ticket_steps() {
     let (_, v) = send_json(&app, req("GET", "/api/runner", Body::empty())).await;
     assert_eq!(
         v,
-        json!({"running": true, "reason": null, "tickets": [
-            {"id": "b-2", "step": "cargo test", "index": 6, "total": 7, "attempt": 2}
+        json!({"running": true, "reason": null, "paused": [], "tickets": [
+            {"id": "b-2", "step": "cargo test", "index": 6, "total": 7, "attempt": 2,
+             "spent_usd": 0.0, "waiting_until": null}
         ]})
+    );
+}
+
+#[tokio::test]
+async fn runner_status_lists_pauses_and_spend() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("tickets"), 1024).unwrap();
+    let web = dir.path().join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    std::fs::write(web.join("index.html"), "x").unwrap();
+    let (changes, _) = broadcast::channel(16);
+    let status = RunnerStatus::default();
+    let app = router_with_status(
+        store,
+        TOKEN.to_string(),
+        web,
+        changes,
+        millhouse::mcp::HostPaths::default(),
+        status.clone(),
+    );
+    status.set_running();
+    let until = time::macros::datetime!(2026-11-20 15:30:00 UTC);
+    status.set_pause("ctx-a", until);
+    status.set_step(
+        "b-3",
+        millhouse::runner_state::StepProgress {
+            step: "agent".into(),
+            index: 1,
+            total: 3,
+            attempt: 1,
+            spent_usd: 1.5,
+            waiting_until: Some(until),
+        },
+    );
+    let (_, v) = send_json(&app, req("GET", "/api/runner", Body::empty())).await;
+    assert_eq!(
+        v,
+        json!({"running": true, "reason": null,
+            "paused": [{"context": "ctx-a", "until": "2026-11-20T15:30:00Z"}],
+            "tickets": [{"id": "b-3", "step": "agent", "index": 1, "total": 3, "attempt": 1,
+                "spent_usd": 1.5, "waiting_until": "2026-11-20T15:30:00Z"}]})
     );
 }

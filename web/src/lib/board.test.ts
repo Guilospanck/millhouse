@@ -234,6 +234,25 @@ describe('safePrUrl', () => {
   })
 })
 
+describe('runnerBanner pauses', () => {
+  it('runnerBanner shows pauses', () => {
+    const a = new Date(2026, 10, 20, 9, 30)
+    const b = new Date(2026, 10, 20, 23, 0)
+    expect(
+      runnerBanner({
+        running: true,
+        reason: null,
+        paused: [
+          { context: 'work', until: a.toISOString() },
+          { context: 'home', until: b.toISOString() },
+        ],
+      }),
+    ).toBe(
+      'Claude usage limit reached (work); paused until 09:30; Claude usage limit reached (home); paused until 23:00',
+    )
+  })
+})
+
 describe('stepLine', () => {
   const status = {
     running: true,
@@ -248,6 +267,33 @@ describe('stepLine', () => {
   })
   it('stepLine hides try 1', () => {
     expect(stepLine(status, 'b')).toBe('agent · 2/3')
+  })
+  it('stepLine shows spend', () => {
+    const st = {
+      running: true,
+      reason: null,
+      tickets: [{ id: 'a', step: 'agent', index: 2, total: 3, attempt: 1, spent_usd: 1.234 }],
+    }
+    expect(stepLine(st, 'a')).toBe('agent · 2/3 · ~$1.23')
+  })
+  it('stepLine shows waiting', () => {
+    const until = new Date(2026, 10, 20, 7, 5)
+    const st = {
+      running: true,
+      reason: null,
+      tickets: [
+        {
+          id: 'a',
+          step: 'agent',
+          index: 2,
+          total: 3,
+          attempt: 1,
+          spent_usd: 1,
+          waiting_until: until.toISOString(),
+        },
+      ],
+    }
+    expect(stepLine(st, 'a')).toBe('waiting for Claude limit until 07:05')
   })
   it('stepLine null when absent', () => {
     expect(stepLine(status, 'zzz')).toBeNull()

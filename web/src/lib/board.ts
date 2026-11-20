@@ -184,15 +184,28 @@ export async function uploadWithRetry<T>(send: (name: string) => Promise<T>, nam
 
 /** The banner shown while the runner is off; null when it runs or its status is not known yet. */
 export function runnerBanner(status: RunnerStatus | null): string | null {
-  if (!status || status.running) return null
-  return `Runner off: ${status.reason ?? 'unknown'} — run: millhouse setup`
+  if (!status) return null
+  const parts: string[] = []
+  if (!status.running) parts.push(`Runner off: ${status.reason ?? 'unknown'} — run: millhouse setup`)
+  for (const p of status.paused ?? []) {
+    parts.push(`Claude usage limit reached (${p.context}); paused until ${clock(p.until)}`)
+  }
+  return parts.length ? parts.join('; ') : null
+}
+
+/** Local `HH:MM` (24 h) of an RFC 3339 timestamp. */
+function clock(iso: string): string {
+  const d = new Date(iso)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
 /** The current playbook step of a ticket, e.g. `cargo test · 6/7 · try 2`; null when not listed. */
 export function stepLine(status: RunnerStatus | null, id: string): string | null {
   const t = status?.tickets?.find((x) => x.id === id)
   if (!t) return null
-  return `${t.step} · ${t.index}/${t.total}${t.attempt > 1 ? ` · try ${t.attempt}` : ''}`
+  if (t.waiting_until) return `waiting for Claude limit until ${clock(t.waiting_until)}`
+  const spend = t.spent_usd && t.spent_usd > 0 ? ` · ~$${t.spent_usd.toFixed(2)}` : ''
+  return `${t.step} · ${t.index}/${t.total}${t.attempt > 1 ? ` · try ${t.attempt}` : ''}${spend}`
 }
 
 /** The pull request link, only when it is an https URL (a hand-edited file could hold `javascript:`). */

@@ -70,10 +70,13 @@ export interface RunnerStep {
   index: number
   total: number
   attempt: number
+  spent_usd?: number
+  waiting_until?: string | null
 }
 
 export interface RunnerStatus {
   running: boolean
   reason: string | null
   tickets?: RunnerStep[]
+  paused?: { context: string; until: string }[]
 }
