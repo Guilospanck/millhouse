@@ -320,12 +320,15 @@ impl RunnerStatus {
             .remove(context);
     }
 
-    /// The paused contexts and their ends, sorted by context name.
+    /// The paused contexts and their ends, sorted by context name. A pause whose end has
+    /// passed is left out, even if the runner has not cleared it yet.
     pub fn pauses(&self) -> Vec<(String, OffsetDateTime)> {
+        let now = OffsetDateTime::now_utc();
         self.2
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
+            .filter(|(_, v)| **v > now)
             .map(|(k, v)| (k.clone(), *v))
             .collect()
     }
@@ -376,7 +379,7 @@ mod status_tests {
     #[test]
     fn pauses_set_clear_and_sort() {
         let s = RunnerStatus::default();
-        let at = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let at = OffsetDateTime::now_utc() + time::Duration::hours(1);
         s.set_pause("work", at);
         s.set_pause("personal", at);
         assert_eq!(
@@ -386,6 +389,16 @@ mod status_tests {
         s.clear_pause("work");
         s.clear_pause("nope");
         assert_eq!(s.pauses(), [("personal".to_string(), at)]);
+    }
+
+    #[test]
+    fn pauses_leave_out_a_pause_whose_end_has_passed() {
+        let s = RunnerStatus::default();
+        let now = OffsetDateTime::now_utc();
+        let later = now + time::Duration::minutes(10);
+        s.set_pause("work", now - time::Duration::minutes(1));
+        s.set_pause("personal", later);
+        assert_eq!(s.pauses(), [("personal".to_string(), later)]);
     }
 
     #[test]

@@ -12,6 +12,7 @@ import {
   pastedName,
   runnerBanner,
   stepLine,
+  stepTitle,
   safePrUrl,
   shouldConfirmDiscard,
   STATUSES,
@@ -250,6 +251,17 @@ describe('runnerBanner pauses', () => {
     ).toBe(
       'Claude usage limit reached (work); paused until 09:30; Claude usage limit reached (home); paused until 23:00',
     )
+  })
+})
+
+describe('stepTitle', () => {
+  it('notes the estimate when the line shows spend', () => {
+    expect(stepTitle('agent · 2/3 · ~$1.23')).toBe('Claude usage is an estimate')
+  })
+  it('has no tooltip without spend', () => {
+    expect(stepTitle('agent · 2/3')).toBeUndefined()
+    expect(stepTitle('waiting for Claude limit until 07:05')).toBeUndefined()
+    expect(stepTitle(null)).toBeUndefined()
   })
 })
 

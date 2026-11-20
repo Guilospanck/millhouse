@@ -583,17 +583,25 @@ pub fn parse_report(stdout: &str) -> Option<(ClaudeReport, Value)> {
     (r.cost_usd >= 0.0).then_some((r, raw))
 }
 
-/// Which limit, if any, ended the call. A usage limit counts only on a failed call (so text
-/// a successful run writes, which may echo untrusted ticket text, never triggers it):
-/// `is_error`, a subtype other than success or the two budget stops, and the error text
-/// (`result` or `errors[]`) saying `hit your` … `limit`, or HTTP 429, or a blocking limit.
+/// Which limit, if any, ended the call. Claude Code reports an API error that ends the
+/// call as subtype `success` with `is_error`, the HTTP status in `api_error_status` and a
+/// machine code in `api_error`. A usage limit is: not a turn or budget stop, and
+/// `api_error` is `usage_limit_reached`, or a failed call with status 429, or a failed
+/// call with a status whose error text (`result` or `errors[]`) says `hit your` … `limit`.
+/// Text alone never counts, since a run's text may echo untrusted ticket text.
+/// (`terminal_reason: blocking_limit` is the context-window limit, not a usage limit.)
 pub fn classify(r: &ClaudeReport, raw: &Value) -> Usage {
     match r.subtype.as_str() {
         "error_max_turns" => return Usage::MaxTurns(r.num_turns),
         "error_max_budget_usd" => return Usage::MaxBudget(r.cost_usd),
-        "success" => return Usage::Ok,
-        _ if !r.is_error => return Usage::Ok,
         _ => {}
+    }
+    if raw.get("api_error").and_then(Value::as_str) == Some("usage_limit_reached") {
+        return Usage::LimitHit;
+    }
+    let status = raw.get("api_error_status").filter(|v| !v.is_null());
+    if !r.is_error || status.is_none() {
+        return Usage::Ok;
     }
     let says_limit = |t: &str| {
         let t = t.to_lowercase();
@@ -604,14 +612,12 @@ pub fn classify(r: &ClaudeReport, raw: &Value) -> Usage {
         e.as_str()
             .or_else(|| e.get("message").and_then(Value::as_str))
     });
-    let hit = r
-        .result
-        .as_deref()
-        .into_iter()
-        .chain(error_texts)
-        .any(says_limit)
-        || raw.get("api_error_status").and_then(Value::as_u64) == Some(429)
-        || raw.get("terminal_reason").and_then(Value::as_str) == Some("blocking_limit");
+    let hit = status.and_then(Value::as_u64) == Some(429)
+        || r.result
+            .as_deref()
+            .into_iter()
+            .chain(error_texts)
+            .any(says_limit);
     if hit { Usage::LimitHit } else { Usage::Ok }
 }
 
@@ -1518,64 +1524,88 @@ mod tests {
         assert_eq!(classify(&r, &raw), Usage::Ok);
     }
 
+    /// The shape Claude Code 2.1.329 prints for an API error: subtype success, is_error.
     fn failed(extra: &str) -> (ClaudeReport, Value) {
         report(&format!(
-            r#"{{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"total_cost_usd":0{extra}}}"#
+            r#"{{"type":"result","subtype":"success","is_error":true,"num_turns":1,"total_cost_usd":0{extra}}}"#
         ))
     }
 
     #[test]
-    fn limit_hit_on_failed_call_by_text_by_429_and_by_terminal_reason() {
+    fn real_usage_limit_report_is_a_limit_hit() {
+        let (r, raw) = report(
+            r#"{"type":"result","subtype":"success","is_error":true,"api_error":"usage_limit_reached","api_error_status":429,"num_turns":1,"total_cost_usd":0,"result":"You've hit your session limit · resets 3:45pm"}"#,
+        );
+        assert_eq!(classify(&r, &raw), Usage::LimitHit);
+    }
+
+    #[test]
+    fn limit_hit_by_api_error_by_429_and_by_text_with_status() {
         for extra in [
-            r#","result":"You've hit your session limit · resets 3:45pm""#,
-            r#","result":"YOU'VE HIT YOUR WEEKLY LIMIT""#,
-            r#","errors":["You've hit your usage limit"]"#,
-            r#","errors":[{"message":"You've hit your session Limit"}]"#,
-            r#","errors":[7, "other", "you hit your limit"]"#,
+            r#","api_error":"usage_limit_reached""#,
+            r#","api_error":"usage_limit_reached","is_error":false"#,
             r#","api_error_status":429"#,
-            r#","terminal_reason":"blocking_limit""#,
+            r#","api_error_status":400,"result":"You've hit your session limit · resets 3:45pm""#,
+            r#","api_error_status":400,"result":"YOU'VE HIT YOUR WEEKLY LIMIT""#,
+            r#","api_error_status":400,"errors":["You've hit your usage limit"]"#,
+            r#","api_error_status":400,"errors":[{"message":"You've hit your session Limit"}]"#,
+            r#","api_error_status":400,"errors":[7, "other", "you hit your limit"]"#,
         ] {
             let (r, raw) = failed(extra);
             assert_eq!(classify(&r, &raw), Usage::LimitHit, "{extra}");
         }
         for extra in [
-            r#","result":"rate limit exceeded""#,
-            r#","result":"you hit your head""#,
-            r#","errors":["hit your", "limit"]"#,
+            r#","api_error_status":400,"result":"rate limit exceeded""#,
+            r#","api_error_status":400,"result":"you hit your head""#,
+            r#","api_error_status":400,"errors":["hit your", "limit"]"#,
             r#","api_error_status":500"#,
             r#","api_error_status":"429""#,
-            r#","terminal_reason":"budget_exhausted""#,
+            r#","api_error":"rate_limit""#,
+            r#","terminal_reason":"blocking_limit""#,
+            r#","terminal_reason":"blocking_limit","api_error_status":400"#,
             r#","other":"You've hit your session limit""#,
+            // No status and no api_error: the text could be the model's, never a hit.
+            r#","result":"You've hit your session limit""#,
+            r#","errors":["You've hit your session limit"]"#,
+            r#","api_error_status":null,"result":"You've hit your session limit""#,
         ] {
             let (r, raw) = failed(extra);
             assert_eq!(classify(&r, &raw), Usage::Ok, "{extra}");
         }
-        // Not a failed call: is_error false, whatever the other fields say.
+    }
+
+    #[test]
+    fn success_text_mentioning_a_limit_is_not_a_limit_hit() {
+        // A successful run's text may echo untrusted ticket text. Without is_error and
+        // without api_error, no field makes it a hit.
         let (r, raw) = report(
-            r#"{"type":"result","subtype":"error_during_execution","is_error":false,"num_turns":1,"total_cost_usd":0,"result":"You've hit your session limit","api_error_status":429,"terminal_reason":"blocking_limit"}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":2,"total_cost_usd":0.1,"result":"Ticket says: you hit your limit","errors":["You've hit your session limit"],"api_error_status":429,"terminal_reason":"blocking_limit"}"#,
+        );
+        assert_eq!(classify(&r, &raw), Usage::Ok);
+        let (r, raw) = report(
+            r#"{"type":"result","subtype":"error_during_execution","is_error":false,"num_turns":1,"total_cost_usd":0,"result":"You've hit your session limit","api_error_status":429}"#,
         );
         assert_eq!(classify(&r, &raw), Usage::Ok);
     }
 
     #[test]
-    fn success_text_mentioning_a_limit_is_not_a_limit_hit() {
-        // A successful run's text may echo untrusted ticket text.
-        for is_error in ["false", "true"] {
+    fn context_window_blocking_limit_is_not_a_limit_hit() {
+        for subtype in ["success", "error_during_execution"] {
             let (r, raw) = report(&format!(
-                r#"{{"type":"result","subtype":"success","is_error":{is_error},"num_turns":2,"total_cost_usd":0.1,"result":"Ticket says: You've hit your session limit","errors":["You've hit your session limit"],"api_error_status":429,"terminal_reason":"blocking_limit"}}"#
+                r#"{{"type":"result","subtype":"{subtype}","is_error":true,"num_turns":9,"total_cost_usd":0.4,"result":"Prompt is too long","terminal_reason":"blocking_limit"}}"#
             ));
-            assert_eq!(classify(&r, &raw), Usage::Ok, "{is_error}");
+            assert_eq!(classify(&r, &raw), Usage::Ok, "{subtype}");
         }
     }
 
     #[test]
     fn max_turns_text_mentioning_limit_is_max_turns() {
         let (r, raw) = report(
-            r#"{"type":"result","subtype":"error_max_turns","is_error":true,"num_turns":5,"total_cost_usd":0.3,"result":"You've hit your session limit","api_error_status":429,"terminal_reason":"blocking_limit"}"#,
+            r#"{"type":"result","subtype":"error_max_turns","is_error":true,"num_turns":5,"total_cost_usd":0.3,"result":"You've hit your session limit","api_error":"usage_limit_reached","api_error_status":429}"#,
         );
         assert_eq!(classify(&r, &raw), Usage::MaxTurns(5));
         let (r, raw) = report(
-            r#"{"type":"result","subtype":"error_max_budget_usd","is_error":true,"num_turns":5,"total_cost_usd":1.5,"result":"You've hit your session limit","terminal_reason":"blocking_limit"}"#,
+            r#"{"type":"result","subtype":"error_max_budget_usd","is_error":true,"num_turns":5,"total_cost_usd":1.5,"result":"You've hit your session limit","api_error":"usage_limit_reached","api_error_status":429}"#,
         );
         assert_eq!(classify(&r, &raw), Usage::MaxBudget(1.5));
     }

@@ -767,7 +767,7 @@ async fn runner_status_lists_pauses_and_spend() {
         status.clone(),
     );
     status.set_running();
-    let until = time::macros::datetime!(2026-11-20 15:30:00 UTC);
+    let until = time::macros::datetime!(2099-11-20 15:30:00 UTC);
     status.set_pause("ctx-a", until);
     status.set_step(
         "b-3",
@@ -784,8 +784,8 @@ async fn runner_status_lists_pauses_and_spend() {
     assert_eq!(
         v,
         json!({"running": true, "reason": null,
-            "paused": [{"context": "ctx-a", "until": "2026-11-20T15:30:00Z"}],
+            "paused": [{"context": "ctx-a", "until": "2099-11-20T15:30:00Z"}],
             "tickets": [{"id": "b-3", "step": "agent", "index": 1, "total": 3, "attempt": 1,
-                "spent_usd": 1.5, "waiting_until": "2026-11-20T15:30:00Z"}]})
+                "spent_usd": 1.5, "waiting_until": "2099-11-20T15:30:00Z"}]})
     );
 }

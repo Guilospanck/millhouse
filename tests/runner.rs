@@ -2930,9 +2930,13 @@ mod playbooks {
             .to_string()
         }
 
+        /// What Claude Code 2.1.329 prints when the subscription limit refuses the call.
         fn limit_hit() -> (i64, String) {
             let r = "You've hit your session limit · resets 3pm (Europe/Berlin)";
-            (1, failed_report("error_during_execution", 1, 0.0, r))
+            let v = json!({"type": "result", "subtype": "success", "is_error": true,
+                "api_error": "usage_limit_reached", "api_error_status": 429,
+                "num_turns": 1, "total_cost_usd": 0.0, "result": r});
+            (1, v.to_string())
         }
 
         fn ok_run() -> (i64, String) {

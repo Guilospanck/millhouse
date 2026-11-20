@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { safePrUrl } from './board'
+  import { safePrUrl, stepTitle } from './board'
   import type { Ticket } from './types'
 
   let {
@@ -41,7 +41,7 @@
     {/if}
   </span>
   {#if ticket.status === 'working' && step}
-    <span class="step">{step}</span>
+    <span class="step" title={stepTitle(step)}>{step}</span>
   {/if}
   {#if ticket.tags.length > 0}
     <span class="tags">

@@ -208,6 +208,11 @@ export function stepLine(status: RunnerStatus | null, id: string): string | null
   return `${t.step} · ${t.index}/${t.total}${t.attempt > 1 ? ` · try ${t.attempt}` : ''}${spend}`
 }
 
+/** The step line's tooltip: a line with a spend amount gets the R9 estimate note. */
+export function stepTitle(line: string | null): string | undefined {
+  return line?.includes('~$') ? 'Claude usage is an estimate' : undefined
+}
+
 /** The pull request link, only when it is an https URL (a hand-edited file could hold `javascript:`). */
 export function safePrUrl(url?: string): string | null {
   return url && url.startsWith('https://') ? url : null
