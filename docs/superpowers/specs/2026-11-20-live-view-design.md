@@ -1,6 +1,6 @@
 # Live view of a working agent (cockpit item 2): design
 
-Status: for the owner's approval. Date: 2026-11-20. Parents: `2026-11-20-agent-questions-design.md` (built) and the cockpit direction agreed the same day. Items marked **(my call)** are choices I made, not ones the owner made.
+Status: approved by the owner on 2026-11-20. Parents: `2026-11-20-agent-questions-design.md` (built) and the cockpit direction agreed the same day. Items marked **(my call)** are choices I made, not ones the owner made.
 
 ## Intent and why
 
@@ -16,7 +16,7 @@ The owner wants "an easy way to see my autonomous agents working on sandboxes en
 - `claude -p ... --output-format stream-json --verbose` prints one JSON object per line: `system` lines (init, hooks), `assistant` lines (content blocks `text`, `tool_use` with `id`, `name`, `input`), `user` lines (`tool_result` blocks with `tool_use_id`), `rate_limit_event`, and a last `result` line with the same fields as today's JSON report (`subtype`, `is_error`, `num_turns`, `total_cost_usd`, `session_id`, `result`). `assistant` and `user` lines carry `parent_tool_use_id` (set for a subagent's events).
 - `parse_report` (`src/playbook.rs`) already takes the last line that is an object with `"type":"result"`, so it reads this format unchanged.
 - osh keeps a job's stdout as a file in the sandbox. `job_output` returns it from any byte offset, at most 65536 bytes per call, with the next offset and `more`; each call is one command run in the sandbox. It works while the job runs and for 7 days after.
-- Not yet checked: the same flags inside a sandbox, and how large one line can get (a tool result is one line). The builder checks both first.
+- Checked the same day in an osh sandbox: the flags work together with `--settings` and the `Stop` hook, the last line is the `result` object, and a 4 MB tool result arrived as one line of about 33 KB (Claude cuts it), so the line limit below is only a guard.
 
 ## Goals
 
