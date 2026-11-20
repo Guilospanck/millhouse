@@ -2014,6 +2014,7 @@ mod start {
             Duration::from_secs(3600),
             changes.clone(),
             status,
+            OshClient::new(FakeTransport::new()),
         )
         .await;
         let v = api_runner(&app).await;
@@ -2044,6 +2045,7 @@ mod start {
             Duration::from_secs(3600),
             changes,
             status.clone(),
+            OshClient::new(FakeTransport::new()),
         )
         .await;
         // `start_with` drops its sender copy and the only other one is gone: the feed closes.
@@ -2631,10 +2633,11 @@ mod playbooks {
         let subs: Subs = Default::default();
         let (st, sb) = (status.clone(), subs.clone());
         let pass = passing(Count::default());
+        let jobs = Jobs::default();
         let env = sim_full(
             &[("base.toml", CARGO_TEST)],
             status.clone(),
-            Jobs::default(),
+            jobs.clone(),
             move |c| match c {
                 Cmd::Run(t) if t == "cargo test" => (0, "test result: ok\n".into()),
                 c => pass(c),
@@ -2658,12 +2661,21 @@ mod playbooks {
             },
         );
         let id = queued(&env, Priority::Normal, Context::Personal);
+        // The followers' own osh: the same jobs, its own record of calls.
+        let follow_osh = OshClient::new(Sim {
+            fake: Arc::new(FakeTransport::new()),
+            store: env.store.clone(),
+            jobs,
+            exec: Box::new(|_| (0, String::new())),
+            before: Box::new(|_, _, _| false),
+        });
         let (changes, _keep) = broadcast::channel(8);
         let h = start_with(
             env.runner.clone(),
             Duration::from_secs(3600),
             changes.clone(),
             status.clone(),
+            follow_osh,
         )
         .await;
         assert!(status.live().is_some());

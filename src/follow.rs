@@ -220,6 +220,12 @@ enum Reader {
     Run(OutputParser, OutputParser),
 }
 
+/// Numbers a job's events with one counter.
+///
+/// For a Claude step (stdout only) the numbers depend only on the output, so they are
+/// the same on every read: a client can resume after a `seq`. For a `run` step the
+/// events of a read are stdout's then stderr's, so the numbers depend on where the reads
+/// fell; such a job is always sent again from its start (see the live route).
 struct Numbered {
     reader: Reader,
     seq: u64,
@@ -298,6 +304,13 @@ struct Offsets {
 /// The follower of `job`: a look now, then one every interval, until the job has ended
 /// or nobody is subscribed.
 async fn follow<T: OshTransport>(inner: Arc<Inner<T>>, job: String, claude: bool, j: Arc<Job>) {
+    // However the task ends, a panic included, the job leaves the map, so its channel
+    // closes and a later subscriber starts a new follower instead of joining a dead one.
+    let _leave = Leave {
+        inner: inner.clone(),
+        job: job.clone(),
+        j: j.clone(),
+    };
     let mut numbered = Numbered::new(claude);
     let mut at = Offsets::default();
     loop {
@@ -305,10 +318,7 @@ async fn follow<T: OshTransport>(inner: Arc<Inner<T>>, job: String, claude: bool
             return;
         }
         match look(&inner.osh, &job, &j, &mut numbered, &mut at).await {
-            Ok(true) => {
-                inner.leave(&job, &j, false);
-                return;
-            }
+            Ok(true) => return,
             Ok(false) => {}
             Err(_) => j.tell(Event::Note {
                 seq: 0,
@@ -316,6 +326,20 @@ async fn follow<T: OshTransport>(inner: Arc<Inner<T>>, job: String, claude: bool
             }),
         }
         tokio::time::sleep(inner.every).await;
+    }
+}
+
+/// Takes a follower's job out of the map when the follower's task ends.
+struct Leave<T: OshTransport> {
+    inner: Arc<Inner<T>>,
+    job: String,
+    j: Arc<Job>,
+}
+
+impl<T: OshTransport> Drop for Leave<T> {
+    fn drop(&mut self) {
+        // Only this follower's own entry: a new one for the same job may be there.
+        self.inner.leave(&self.job, &self.j, false);
     }
 }
 
@@ -360,6 +384,7 @@ mod tests {
         out: Mutex<(String, String)>,
         ended: Mutex<Option<i64>>,
         failing: AtomicBool,
+        panics: AtomicBool,
         outputs: AtomicUsize,
         statuses: AtomicUsize,
         chunk: Mutex<Option<usize>>,
@@ -387,6 +412,9 @@ mod tests {
 
     impl OshTransport for Grow {
         async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+            if self.panics.swap(false, Ordering::SeqCst) {
+                panic!("the transport broke");
+            }
             if self.failing.load(Ordering::SeqCst) {
                 return Err(OshError::Unreachable("down".into()));
             }
@@ -552,6 +580,22 @@ mod tests {
         // Notes are passing: a new subscriber does not get them.
         let late = f.subscribe("j1", true);
         assert_eq!(late.past.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_follower_that_panics_leaves_and_a_new_one_starts() {
+        let (g, f) = setup();
+        g.write(&text_line("a"), "");
+        g.panics.store(true, Ordering::SeqCst);
+        let mut sub = f.subscribe("j1", true);
+        let r = recv(&mut sub.rx).await;
+        assert!(
+            matches!(r, Err(broadcast::error::RecvError::Closed)),
+            "{r:?}"
+        );
+        assert_eq!(f.followed(), 0);
+        let mut again = f.subscribe("j1", true);
+        assert_eq!(text_of(&next(&mut again.rx).await), (1, "a".into()));
     }
 
     #[tokio::test(start_paused = true)]

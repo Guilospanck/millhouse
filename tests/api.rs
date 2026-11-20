@@ -1063,7 +1063,8 @@ mod live {
         let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live")).await;
         assert_eq!(
             s.next().await.unwrap(),
-            json!({"kind": "step", "index": 1, "total": 3, "name": "agent", "attempt": 1})
+            json!({"kind": "step", "index": 1, "total": 3, "name": "agent", "attempt": 1,
+                "job": "j1"})
         );
         assert_eq!(
             s.next().await.unwrap(),
@@ -1087,7 +1088,8 @@ mod live {
         assert_eq!(s.kind().await, "text:3");
         assert_eq!(
             s.next().await.unwrap(),
-            json!({"kind": "step", "index": 2, "total": 3, "name": "cargo test", "attempt": 1})
+            json!({"kind": "step", "index": 2, "total": 3, "name": "cargo test", "attempt": 1,
+                "job": "j2"})
         );
         assert_eq!(s.kind().await, "output:1");
         assert_eq!(
@@ -1101,16 +1103,16 @@ mod live {
         let (a, status, f, id) = live_app();
         f.job("j1", vec![text(1, "a"), text(2, "b"), text(3, "c")], 16);
         status.set_step(&id, step(2, "agent", Some("j1"), true));
-        // The step the client saw: no step event, only what it has not seen.
-        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live?step=2&after=2")).await;
+        // The job the client saw: no step event, only what it has not seen.
+        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live?job=j1&after=2")).await;
         assert_eq!(s.kind().await, "text:3");
         // A follower started again re-sends from 1: only the new reaches the client.
         f.send("j1", text(2, "b"));
         f.send("j1", text(4, "d"));
         assert_eq!(s.kind().await, "text:4");
         drop(s);
-        // Another step than the one being followed: that step from its start.
-        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live?step=1&after=2")).await;
+        // Another job than the one being followed: the step from its start.
+        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live?job=j0&after=2")).await;
         assert_eq!(s.kind().await, "step:null");
         assert_eq!(s.kind().await, "text:1");
         drop(s);
@@ -1121,13 +1123,50 @@ mod live {
         };
         f.job("j2", vec![note, text(11, "k"), text(12, "l")], 16);
         status.set_step(&id, step(3, "agent", Some("j2"), true));
-        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live?step=3&after=5")).await;
+        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live?job=j2&after=5")).await;
         let v = s.next().await.unwrap();
         assert_eq!(v, json!({"kind": "note", "seq": 0, "text": DROPPED_NOTE}));
         assert_eq!(s.kind().await, "text:11");
         drop(s);
-        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live?step=3&after=11")).await;
+        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live?job=j2&after=11")).await;
         assert_eq!(s.kind().await, "text:12");
+    }
+
+    #[tokio::test]
+    async fn live_sends_a_run_step_from_its_start_even_after_a_seq() {
+        let (a, status, f, id) = live_app();
+        let out = |seq, t: &str| Event::Output {
+            seq,
+            stream: "stdout".into(),
+            text: t.into(),
+        };
+        f.job("r1", vec![out(1, "a"), out(2, "b"), out(3, "c")], 16);
+        status.set_step(&id, step(2, "cargo test", Some("r1"), false));
+        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live?job=r1&after=2")).await;
+        let v = s.next().await.unwrap();
+        assert_eq!(
+            (v["kind"].clone(), v["job"].clone()),
+            (json!("step"), json!("r1"))
+        );
+        assert_eq!(s.kind().await, "output:1");
+        assert_eq!(s.kind().await, "output:2");
+        assert_eq!(s.kind().await, "output:3");
+    }
+
+    #[tokio::test]
+    async fn live_does_not_skip_a_new_job_at_the_same_step() {
+        let (a, status, f, id) = live_app();
+        // The client saw job j1 of step 1 up to seq 5; step 1 now runs j2 (after an answer).
+        f.job("j2", vec![text(1, "new"), text(2, "more")], 16);
+        status.set_step(&id, step(1, "agent", Some("j2"), true));
+        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live?job=j1&after=5")).await;
+        let v = s.next().await.unwrap();
+        assert_eq!(
+            (v["kind"].clone(), v["job"].clone()),
+            (json!("step"), json!("j2"))
+        );
+        assert_eq!(s.kind().await, "text:1");
+        assert_eq!(s.kind().await, "text:2");
     }
 
     #[tokio::test]
@@ -1143,10 +1182,15 @@ mod live {
             s.next().await.unwrap(),
             json!({"kind": "waiting", "why": "question"})
         );
-        // Answered: the resumed job starts and is followed.
+        // Answered: the resumed job starts; a step event names it, then its events.
         f.job("j9", vec![text(1, "resumed")], 16);
         status.set_step(&id, step(1, "agent", None, true));
         status.set_job(&id, "j9");
+        let v = s.next().await.unwrap();
+        assert_eq!(
+            (v["kind"].clone(), v["job"].clone()),
+            (json!("step"), json!("j9"))
+        );
         assert_eq!(s.kind().await, "text:1");
         // Waiting for a slot, after the job.
         f.end("j9");
@@ -1155,6 +1199,37 @@ mod live {
             s.next().await.unwrap(),
             json!({"kind": "waiting", "why": "slot"})
         );
+    }
+
+    #[tokio::test]
+    async fn live_waits_while_a_run_is_starting() {
+        let (a, status, f, id) = live_app();
+        a.store
+            .set_status(&id, millhouse::ticket::Status::Working, None, "owner")
+            .unwrap();
+        // Working with no step yet (the sandbox is being made): open, and says so.
+        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live")).await;
+        assert_eq!(
+            s.next().await.unwrap(),
+            json!({"kind": "waiting", "why": "starting"})
+        );
+        f.job("j1", vec![text(1, "a")], 16);
+        status.set_step(&id, step(1, "prepare", Some("j1"), false));
+        assert_eq!(s.kind().await, "step:null");
+        assert_eq!(s.kind().await, "text:1");
+        // The run ends: no step, and once the ticket has left `working` the stream ends.
+        f.end("j1");
+        status.clear_step(&id);
+        a.store
+            .set_status(
+                &id,
+                millhouse::ticket::Status::Blocked,
+                Some("stop"),
+                "owner",
+            )
+            .unwrap();
+        a.changes.send(()).unwrap();
+        assert_eq!(s.next().await, None);
     }
 
     #[tokio::test]

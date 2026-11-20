@@ -61,6 +61,8 @@ pub enum Event {
         total: u32,
         name: String,
         attempt: u32,
+        /// The job whose events follow, once known: what a client resumes by.
+        job: Option<String>,
     },
     Waiting {
         why: String,
@@ -811,8 +813,9 @@ mod tests {
                     total: 4,
                     name: "build".into(),
                     attempt: 2,
+                    job: Some("j7".into()),
                 },
-                json!({"kind":"step","index":1,"total":4,"name":"build","attempt":2}),
+                json!({"kind":"step","index":1,"total":4,"name":"build","attempt":2,"job":"j7"}),
             ),
             (
                 Event::Waiting { why: "q".into() },

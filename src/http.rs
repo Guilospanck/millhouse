@@ -695,11 +695,15 @@ const LIVE_DRAIN_MAX: Duration = Duration::from_secs(10);
 /// never the follower or other clients.
 const LIVE_BUFFER: usize = 64;
 
+/// `?job=<id>&after=<seq>`: what a reconnecting client has seen.
 #[derive(Deserialize)]
 struct LiveQuery {
-    step: Option<usize>,
+    job: Option<String>,
     after: Option<u64>,
 }
+
+/// What a client is told while its ticket's run has no step to show yet.
+const STARTING: &str = "starting";
 
 /// Server-sent events of ticket `id`'s run, step by step (see [`live_feed`]).
 async fn live_ticket(
@@ -715,7 +719,14 @@ async fn live_ticket(
         .live()
         .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "the runner is not running"))?;
     let (tx, rx) = mpsc::channel(LIVE_BUFFER);
-    tokio::spawn(live_feed(s.runner.clone(), source, id, q, tx));
+    let feed = Feed {
+        status: s.runner.clone(),
+        source,
+        store: s.store.clone(),
+        store_changes: s.changes.subscribe(),
+        id,
+    };
+    tokio::spawn(feed.run(q, tx));
     let stream = ReceiverStream::new(rx).map(|e: LiveEvent| {
         Ok::<_, Infallible>(Event::default().json_data(&e).unwrap_or_default())
     });
@@ -782,117 +793,174 @@ fn step_event(p: &crate::runner_state::StepProgress) -> LiveEvent {
         total: u32::try_from(p.total).unwrap_or(u32::MAX),
         name: p.step.clone(),
         attempt: p.attempt,
+        job: p.job.clone(),
     }
 }
 
-/// Feed one live client until its ticket has no run (or the client leaves).
-async fn live_feed(
+/// What one live client's feed reads from.
+struct Feed {
     status: RunnerStatus,
     source: LiveSource,
+    store: Store,
+    /// The board's change feed: the ticket's status is looked at again on each message.
+    store_changes: broadcast::Receiver<()>,
     id: String,
-    q: LiveQuery,
-    tx: mpsc::Sender<LiveEvent>,
-) {
-    let _ = follow_ticket(&status, &source, &id, q, &tx).await;
 }
 
-/// The events of the ticket's current step's job (only those after `q.after` when
-/// `q.step` is the step being followed at connect time and it has a job), then for each
-/// later step a `step` event and its job's events. While the ticket waits with no job,
-/// a `waiting` event. A new job for the same step (after a pause or an answer) gets a
-/// `step` event again, since its events count from 1. Ends once the ticket has no run.
-///
-/// Only reads the runner status and the job's events; it changes nothing.
-async fn follow_ticket(
-    status: &RunnerStatus,
-    source: &LiveSource,
-    id: &str,
-    q: LiveQuery,
-    tx: &mpsc::Sender<LiveEvent>,
-) -> Result<(), Gone> {
-    let mut changes = status.step_changes();
-    let mut changes_open = true;
-    let mut look = tokio::time::interval(LIVE_LOOK_EVERY);
-    look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // The step the client was last told of: (index, attempt, name).
-    let mut shown: Option<(usize, u32, String)> = None;
-    // The job last followed for that step, and its events while they still come.
-    let mut followed: Option<String> = None;
-    let mut rx: Option<broadcast::Receiver<LiveEvent>> = None;
-    // Events of the followed job up to this seq are not sent (the client has them).
-    let mut skip = 0u64;
-    let mut told_wait: Option<WaitReason> = None;
-    let mut resume = None;
-    if let Some(p) = status.step_of(id)
-        && p.job.is_some()
-        && q.step == Some(p.index)
-    {
-        resume = Some(q.after.unwrap_or(0));
-        shown = Some((p.index, p.attempt, p.step.clone()));
+impl Feed {
+    /// Feed one live client until its ticket has no run (or the client leaves).
+    async fn run(mut self, q: LiveQuery, tx: mpsc::Sender<LiveEvent>) {
+        let _ = self.follow(q, &tx).await;
     }
-    loop {
-        let p = status.step_of(id);
-        let key = p.as_ref().map(|p| (p.index, p.attempt, p.step.clone()));
-        let job = p.as_ref().and_then(|p| p.job.clone());
-        // The followed job is no longer the step's: send the rest of its events first.
-        if rx.is_some() && (key != shown || job != followed) {
-            if let Some(old) = rx.take() {
-                drain(old, tx, skip).await?;
-            }
-            continue;
+
+    /// Whether the ticket still has a run that may show a step: `working` or `needs_you`
+    /// (an unreadable store counts as yes, and is looked at again).
+    async fn ticket_runs(&self) -> bool {
+        let (store, id) = (self.store.clone(), self.id.clone());
+        match tokio::task::spawn_blocking(move || store.get(&id)).await {
+            Ok(Ok(t)) => matches!(t.status, Status::Working | Status::NeedsYou),
+            Ok(Err(StoreError::Io(_))) => true,
+            Ok(Err(_)) | Err(_) => false,
         }
-        let Some(p) = p else {
-            return Ok(());
-        };
-        if key != shown {
-            put(tx, step_event(&p)).await?;
-            shown = key;
-            followed = None;
-            told_wait = None;
-        }
-        match &p.job {
-            Some(j) if followed.as_ref() != Some(j) => {
-                if followed.is_some() {
-                    put(tx, step_event(&p)).await?;
+    }
+
+    /// The ticket's run, step by step. Each step starts with a `step` event naming its
+    /// job once known, then that job's events from the first; a new job for the same
+    /// step (after an answer, a usage-limit pause or a retry) gets a `step` event again,
+    /// since its events count from 1. While the ticket waits with no job, a `waiting`
+    /// event; before its run shows a first step, `waiting` with why `starting`. Ends
+    /// once the ticket has no step progress and is neither `working` nor `needs_you`.
+    ///
+    /// A reconnecting client passes `job` and `after`: when `job` is the job being
+    /// followed at connect time and its step is a Claude step, no `step` event is sent
+    /// and only that job's events after `after` are. A `run` step's job is always sent
+    /// from its start: its numbers depend on where the follower's reads fell, so they
+    /// may differ after its follower restarts.
+    ///
+    /// Only reads the runner status, the ticket and the job's events; it changes nothing.
+    async fn follow(&mut self, q: LiveQuery, tx: &mpsc::Sender<LiveEvent>) -> Result<(), Gone> {
+        let mut changes = self.status.step_changes();
+        let (mut changes_open, mut store_open) = (true, true);
+        let mut look = tokio::time::interval(LIVE_LOOK_EVERY);
+        look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut w = Shown::default();
+        let mut resume = Some((q.job, q.after.unwrap_or(0)));
+        let mut seen_step = false;
+        let mut told_starting = false;
+        loop {
+            // One snapshot for this whole look.
+            let p = self.status.step_of(&self.id);
+            let key = p.as_ref().map(|p| (p.index, p.attempt, p.step.clone()));
+            let job = p.as_ref().and_then(|p| p.job.clone());
+            // The followed job is no longer the step's: send the rest of its events first.
+            if w.rx.is_some() && (key != w.step || job != w.followed) {
+                if let Some(old) = w.rx.take() {
+                    drain(old, tx, w.skip).await?;
                 }
-                skip = resume.take().unwrap_or(0);
-                let sub = source(j.clone(), p.claude).since(skip);
+                continue;
+            }
+            match &p {
+                // Before the first step: the sandbox is being made, or a slot awaited.
+                None if !self.ticket_runs().await => return Ok(()),
+                None => {
+                    if !seen_step && !told_starting {
+                        let why = STARTING.into();
+                        put(tx, LiveEvent::Waiting { why }).await?;
+                        told_starting = true;
+                    }
+                }
+                Some(p) => {
+                    seen_step = true;
+                    // Only at connect: the client already has this Claude job up to `after`.
+                    if let Some((Some(qj), after)) = resume.take()
+                        && p.claude
+                        && p.job.as_ref() == Some(&qj)
+                    {
+                        w.step = key.clone();
+                        w.announced = Some(qj);
+                        w.skip_next = Some(after);
+                    }
+                    if key != w.step {
+                        put(tx, step_event(p)).await?;
+                        w.step = key;
+                        w.announced = p.job.clone();
+                        w.followed = None;
+                        w.told_wait = None;
+                    }
+                    self.show_job(&mut w, p, tx).await?;
+                }
+            }
+            resume = None;
+            tokio::select! {
+                r = recv_from(&mut w.rx) => match r {
+                    Ok(e) if unseen(&e, w.skip) => put(tx, e).await?,
+                    Ok(_) => {}
+                    Err(RecvError::Lagged(n)) => put(tx, lag_note(n)).await?,
+                    // The job has ended and its follower with it; the step moves on soon.
+                    Err(RecvError::Closed) => w.rx = None,
+                },
+                r = changes.changed(), if changes_open => changes_open = r.is_ok(),
+                r = self.store_changes.recv(), if store_open => {
+                    store_open = !matches!(r, Err(RecvError::Closed));
+                }
+                _ = look.tick() => {}
+                _ = tx.closed() => return Err(Gone),
+            }
+        }
+    }
+
+    /// Follow the step's job if it is a new one, or tell the client why it waits.
+    async fn show_job(
+        &self,
+        w: &mut Shown,
+        p: &crate::runner_state::StepProgress,
+        tx: &mpsc::Sender<LiveEvent>,
+    ) -> Result<(), Gone> {
+        match &p.job {
+            Some(j) if w.followed.as_ref() != Some(j) => {
+                if w.announced.as_ref() != Some(j) {
+                    put(tx, step_event(p)).await?;
+                    w.announced = Some(j.clone());
+                }
+                w.skip = w.skip_next.take().unwrap_or(0);
+                let sub = (self.source)(j.clone(), p.claude).since(w.skip);
                 for e in sub.past {
-                    if unseen(&e, skip) {
+                    if unseen(&e, w.skip) {
                         put(tx, e).await?;
                     }
                 }
-                rx = Some(sub.rx);
-                followed = Some(j.clone());
-                told_wait = None;
+                w.rx = Some(sub.rx);
+                w.followed = Some(j.clone());
+                w.told_wait = None;
             }
             Some(_) => {}
             None => match p.waiting {
-                Some(w) if told_wait != Some(w) => {
-                    put(
-                        tx,
-                        LiveEvent::Waiting {
-                            why: w.as_str().into(),
-                        },
-                    )
-                    .await?;
-                    told_wait = Some(w);
+                Some(why) if w.told_wait != Some(why) => {
+                    let text = why.as_str().into();
+                    put(tx, LiveEvent::Waiting { why: text }).await?;
+                    w.told_wait = Some(why);
                 }
                 Some(_) => {}
-                None => told_wait = None,
+                None => w.told_wait = None,
             },
         }
-        tokio::select! {
-            r = recv_from(&mut rx) => match r {
-                Ok(e) if unseen(&e, skip) => put(tx, e).await?,
-                Ok(_) => {}
-                Err(RecvError::Lagged(n)) => put(tx, lag_note(n)).await?,
-                // The job has ended and its follower with it; the step moves on soon.
-                Err(RecvError::Closed) => rx = None,
-            },
-            r = changes.changed(), if changes_open => changes_open = r.is_ok(),
-            _ = look.tick() => {}
-            _ = tx.closed() => return Err(Gone),
-        }
+        Ok(())
     }
+}
+
+/// What one live client has been told so far.
+#[derive(Default)]
+struct Shown {
+    /// The step it was last told of: (index, attempt, name).
+    step: Option<(usize, u32, String)>,
+    /// The job the last `step` event named.
+    announced: Option<String>,
+    /// The job last followed for that step, and its events while they still come.
+    followed: Option<String>,
+    rx: Option<broadcast::Receiver<LiveEvent>>,
+    /// Events of the followed job up to this seq are not sent (the client has them).
+    skip: u64,
+    /// `skip` for the next job followed (set once, by a resuming client).
+    skip_next: Option<u64>,
+    told_wait: Option<WaitReason>,
 }

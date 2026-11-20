@@ -581,8 +581,7 @@ fn lock<V>(m: &Mutex<V>) -> MutexGuard<'_, V> {
 
 struct Inner<T: OshTransport> {
     store: Store,
-    /// Shared with the followers of watched jobs, which only read.
-    osh: Arc<OshClient<T>>,
+    osh: OshClient<T>,
     cfg: Config,
     state: RunnerState,
     poll: Duration,
@@ -669,7 +668,7 @@ impl<T: OshTransport> Runner<T> {
         Runner {
             inner: Arc::new(Inner {
                 store,
-                osh: Arc::new(osh),
+                osh,
                 cfg,
                 state,
                 poll: poll_interval,
@@ -2471,6 +2470,10 @@ pub async fn start(
         _ => format!("osh token: {e}"),
     })?;
     let transport = HttpTransport::connect(&cfg.osh.url, &token).map_err(|e| e.to_string())?;
+    // The followers of watched jobs get a connection of their own, so nothing they do
+    // (a timeout, a reconnect) can touch the runner's.
+    let follow_transport =
+        HttpTransport::connect(&cfg.osh.url, &token).map_err(|e| e.to_string())?;
     create_private_dir(home).map_err(|e| format!("{}: {e}", home.display()))?;
     let state_path = home.join("runner-state.json");
     let state = RunnerState::open(state_path.clone())
@@ -2489,7 +2492,8 @@ pub async fn start(
         poll,
         extras,
     );
-    Ok(start_with(runner, poll, changes, status).await)
+    let follow_osh = OshClient::new(follow_transport);
+    Ok(start_with(runner, poll, changes, status, follow_osh).await)
 }
 
 fn create_private_dir(dir: &Path) -> io::Result<()> {
@@ -2502,12 +2506,14 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
 
 /// The part of [`start`] that does not touch the network: resume, mark running, spawn
 /// the loop. The board can then hand answers to the runner and follow its jobs' events
-/// (every `FOLLOW_EVERY`, only while someone watches).
-pub async fn start_with<T: OshTransport>(
+/// (every `FOLLOW_EVERY`, only while someone watches) through `follow_osh`, a client of
+/// their own, never the runner's.
+pub async fn start_with<T: OshTransport, F: OshTransport>(
     runner: Runner<T>,
     poll: Duration,
     changes: broadcast::Sender<()>,
     status: RunnerStatus,
+    follow_osh: OshClient<F>,
 ) -> JoinHandle<()> {
     let mut rx = changes.subscribe();
     drop(changes);
@@ -2517,7 +2523,7 @@ pub async fn start_with<T: OshTransport>(
         let r = answering.clone();
         Box::pin(async move { r.answer(&id, &text).await })
     })));
-    let followers = Followers::new(runner.inner.osh.clone(), FOLLOW_EVERY);
+    let followers = Followers::new(Arc::new(follow_osh), FOLLOW_EVERY);
     status.set_live(Some(Arc::new(move |job, claude| {
         followers.subscribe(&job, claude)
     })));
