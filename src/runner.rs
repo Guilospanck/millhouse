@@ -309,6 +309,8 @@ enum StepFail {
     Fatal(End),
     /// Claude's usage limit stopped the step: run it again once its context's pause ends.
     Again,
+    /// The step did not start: its context was paused just before.
+    Paused,
 }
 
 /// How a failed step counts: a failed `prepare` or `before` step blocks at once (a fresh
@@ -402,16 +404,18 @@ impl Retry {
     }
 }
 
-/// Removes a ticket id from the running and admitted sets when its run ends, even by a
-/// panic.
+/// Removes a ticket id from the running, admitted and waiting sets when its run ends,
+/// even by a panic.
 struct RunningGuard {
     running: Arc<Mutex<HashSet<String>>>,
     admitted: Arc<Mutex<HashSet<String>>>,
+    waiting: Arc<Mutex<HashSet<String>>>,
     id: String,
 }
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
+        lock(&self.waiting).remove(&self.id);
         lock(&self.admitted).remove(&self.id);
         lock(&self.running).remove(&self.id);
     }
@@ -441,6 +445,12 @@ struct Inner<T: OshTransport> {
     playbooks_dir: Option<PathBuf>,
     /// Claude usage-limit pauses per context.
     pauses: Mutex<HashMap<Context, ClaudePause>>,
+    /// Runs waiting for a usage-limit pause to end: a subset of `running` holding no slot,
+    /// and not counted against `max_concurrent` when `tick` claims tickets.
+    waiting: Arc<Mutex<HashSet<String>>>,
+    /// When this runner was made: the start taken, for the pause rules, of a job started
+    /// before it (one followed again after a restart).
+    born: Instant,
 }
 
 pub struct Runner<T: OshTransport> {
@@ -508,6 +518,8 @@ impl<T: OshTransport> Runner<T> {
                 status: extras.status,
                 playbooks_dir: extras.playbooks_dir,
                 pauses: Default::default(),
+                waiting: Default::default(),
+                born: Instant::now(),
             }),
         }
     }
@@ -531,7 +543,7 @@ impl<T: OshTransport> Runner<T> {
         let max = self.inner.cfg.runner.max_concurrent;
         {
             let running = lock(&self.inner.running);
-            if running.len() >= max || queued.iter().all(|t| running.contains(&t.id)) {
+            if self.busy(&running) >= max || queued.iter().all(|t| running.contains(&t.id)) {
                 return;
             }
         }
@@ -543,7 +555,7 @@ impl<T: OshTransport> Runner<T> {
         for t in queued {
             {
                 let mut running = lock(&self.inner.running);
-                if running.len() >= max {
+                if self.busy(&running) >= max {
                     break;
                 }
                 if !running.insert(t.id.clone()) {
@@ -554,6 +566,13 @@ impl<T: OshTransport> Runner<T> {
             }
             self.spawn_run(t.id, |me, id| async move { me.run_ticket(&id).await });
         }
+    }
+
+    /// The runs in `running` that count against `max_concurrent`: all but those waiting
+    /// for a usage-limit pause.
+    fn busy(&self, running: &HashSet<String>) -> usize {
+        let waiting = lock(&self.inner.waiting);
+        running.iter().filter(|id| !waiting.contains(*id)).count()
     }
 
     /// Pick up after a restart; call once at start, before the first `tick`.
@@ -642,6 +661,7 @@ impl<T: OshTransport> Runner<T> {
         let guard = RunningGuard {
             running: self.inner.running.clone(),
             admitted: self.inner.admitted.clone(),
+            waiting: self.inner.waiting.clone(),
             id: id.clone(),
         };
         let me = self.clone();
@@ -789,7 +809,7 @@ impl<T: OshTransport> Runner<T> {
             && exec
         {
             self.show_step(id, &plan, None);
-            // Its start is unknown: taken as now for the pause rules.
+            // Started before this process: its start is taken as the runner's own.
             let r = self
                 .end_exec(id, &rec.sandbox, context, &mut plan, job, None)
                 .await;
@@ -961,7 +981,7 @@ impl<T: OshTransport> Runner<T> {
     /// follows its ended job again, which is safe.
     ///
     /// A Claude step first waits while the ticket's `context` is paused by Claude's usage
-    /// limit; a `run` step does not.
+    /// limit, without a slot, then takes a slot again; a `run` step does not wait.
     async fn run_from(
         &self,
         id: &str,
@@ -970,21 +990,37 @@ impl<T: OshTransport> Runner<T> {
         plan: &mut SavedPlan,
     ) -> End {
         while plan.index < plan.steps.len() {
-            if let Err(end) = self.wait_slot(id).await {
-                return end;
-            }
-            if let Err(end) = self.wait_pause(id, context, plan).await {
-                return end;
+            loop {
+                if let Err(end) = self.wait_slot(id).await {
+                    return end;
+                }
+                match self.wait_pause(id, context, plan).await {
+                    Err(end) => return end,
+                    // It gave up its slot while it waited: take one again, and look again.
+                    Ok(true) => {}
+                    Ok(false) => break,
+                }
             }
             // Never start a step once the owner has moved the ticket.
             if self.left_working(id).await {
                 return End::Cancelled;
             }
+            let before = self.inner.state.get(id);
             if let Err(end) = self.save(record(id, sandbox, plan, None)).await {
                 return end;
             }
             self.show_step(id, plan, None);
             let r = self.run_step(id, sandbox, context, plan).await;
+            if let Err(StepFail::Paused) = r {
+                // Not started: put back the record from before, so a restart follows the
+                // job it followed then instead of finding a step with no job.
+                if let Some(rec) = before
+                    && let Err(end) = self.save(rec).await
+                {
+                    return end;
+                }
+                continue;
+            }
             if let Err(end) = self.settle(id, plan, r).await {
                 return end;
             }
@@ -1033,6 +1069,13 @@ impl<T: OshTransport> Runner<T> {
                 end => Err(StepFail::Fatal(end)),
             },
             Action::Exec { argv, .. } => {
+                // A hit by another ticket since `wait_pause` looked: do not start.
+                if step.claude
+                    && let Some(c) = context
+                    && self.pause_until(c).is_some()
+                {
+                    return Err(StepFail::Paused);
+                }
                 let started = Instant::now();
                 let job = self
                     .start_stage(id, sandbox, plan, argv, step.max_secs)
@@ -1047,7 +1090,7 @@ impl<T: OshTransport> Runner<T> {
     /// Follow the job of the exec step at `plan.index` to its end, read a Claude step's
     /// usage report, then judge the exit code and the verdict file if it has one.
     /// `started`: when the job was started in this process; `None` for a job followed
-    /// again after a restart (its start is then taken as now).
+    /// again after a restart (its start is then taken as the runner's own, `born`).
     async fn end_exec(
         &self,
         id: &str,
@@ -1060,7 +1103,7 @@ impl<T: OshTransport> Runner<T> {
         let step = plan.steps[plan.index].clone();
         let verdict = matches!(step.action, Action::Exec { verdict: true, .. });
         let info = self.follow_stage(id, &step, job, started.is_none()).await?;
-        let started = started.unwrap_or_else(Instant::now);
+        let started = started.unwrap_or(self.inner.born);
         let mut said = None;
         if step.claude
             && info.state == JobState::Exited
@@ -1081,7 +1124,7 @@ impl<T: OshTransport> Runner<T> {
                     return Err(failed(&step, reason("", &why)));
                 }
                 Usage::MaxBudget(x) => {
-                    let why = format!("{} hit its budget (~${x:.2} estimate)", step.name);
+                    let why = format!("{} hit its budget (~${x:.2}, estimate)", step.name);
                     return Err(failed(&step, reason("", &why)));
                 }
                 Usage::Ok | Usage::LimitHit => {}
@@ -1202,27 +1245,39 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// Before a Claude step: wait while `context` is paused, checking the ticket every poll
-    /// interval; the owner moving it out of `working` ends the run as cancelled.
+    /// interval; the owner moving it out of `working` ends the run as cancelled. While it
+    /// waits, the run gives up its `max_concurrent` slot; `Ok(true)`: it waited, so the
+    /// caller takes a slot again.
     async fn wait_pause(
         &self,
         id: &str,
         context: Option<Context>,
         plan: &SavedPlan,
-    ) -> Result<(), End> {
+    ) -> Result<bool, End> {
         let Some(c) = context else {
-            return Ok(());
+            return Ok(false);
         };
         if !plan.steps.get(plan.index).is_some_and(|s| s.claude) {
-            return Ok(());
+            return Ok(false);
         }
+        let mut waited = false;
         while let Some(until) = self.pause_until(c) {
+            if !waited {
+                waited = true;
+                lock(&self.inner.admitted).remove(id);
+                lock(&self.inner.waiting).insert(id.to_string());
+            }
             self.show_step(id, plan, Some(until));
             if self.left_working(id).await {
+                lock(&self.inner.waiting).remove(id);
                 return Err(End::Cancelled);
             }
             tokio::time::sleep(self.inner.poll).await;
         }
-        Ok(())
+        if waited {
+            lock(&self.inner.waiting).remove(id);
+        }
+        Ok(waited)
     }
 
     /// Move `plan` on after a step: past it when it passed; on a roadblock, to a freshly
@@ -1240,7 +1295,7 @@ impl<T: OshTransport> Runner<T> {
             }
             Err(StepFail::Fatal(end)) => return Err(end),
             // The same step runs again, after the pause.
-            Err(StepFail::Again) => return Ok(()),
+            Err(StepFail::Again | StepFail::Paused) => return Ok(()),
             Err(StepFail::Roadblock(why)) => why,
         };
         let step = plan.steps[plan.index].name.clone();

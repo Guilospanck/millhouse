@@ -2148,10 +2148,23 @@ mod playbooks {
                 }
                 "job_status" => {
                     let j = args["job"].as_str().unwrap();
-                    match self.jobs.lock().unwrap().get(j) {
-                        Some((c, _)) => Ok(json!({"job": j, "state": "exited", "exit_code": c})),
-                        None => Err(OshError::Refused(format!("unknown job {j}"))),
+                    let mut jobs = self.jobs.lock().unwrap();
+                    let Some((c, out)) = jobs.get(j).cloned() else {
+                        return Err(OshError::Refused(format!("unknown job {j}")));
+                    };
+                    // Output starting `slow:<n>` keeps the job running for `n` polls (the
+                    // count is kept under `polls:<job>`).
+                    let slow = out.strip_prefix("slow:").and_then(|r| r.lines().next());
+                    if let Some(n) = slow.and_then(|n| n.parse::<i64>().ok()) {
+                        let left = jobs
+                            .entry(format!("polls:{j}"))
+                            .or_insert((n, String::new()));
+                        if left.0 > 0 {
+                            left.0 -= 1;
+                            return Ok(json!({"job": j, "state": "running"}));
+                        }
                     }
+                    Ok(json!({"job": j, "state": "exited", "exit_code": c}))
                 }
                 "job_output" => {
                     let j = args["job"].as_str().unwrap();
@@ -3086,7 +3099,7 @@ mod playbooks {
             assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
             assert_eq!(
                 notes(&t, ROADBLOCK),
-                ["comment: runner: try 1 hit a roadblock: agent hit its budget (~$2.00 estimate)"]
+                ["comment: runner: try 1 hit a roadblock: agent hit its budget (~$2.00, estimate)"]
             );
             assert_eq!(agents(&cmds(&env)).len(), 2);
         }
@@ -3161,8 +3174,9 @@ mod playbooks {
 
         #[tokio::test(start_paused = true)]
         async fn limit_hit_pauses_only_that_context() {
+            // One slot: the waiting ticket gives it up.
             let env = budget_sim(
-                3,
+                1,
                 &format!("{PERSONAL}{WORK}"),
                 &[],
                 RunnerStatus::default(),
@@ -3243,6 +3257,123 @@ mod playbooks {
                 .start_paused(true)
                 .build()
                 .unwrap()
+        }
+
+        /// Make every `slow:` job of `jobs` run its full count of polls again: the jobs
+        /// are still running when a restarted runner first looks.
+        fn rearm(jobs: &Jobs) {
+            let mut j = jobs.lock().unwrap();
+            let slow: Vec<(String, i64)> = j
+                .iter()
+                .filter_map(|(k, (_, out))| {
+                    let n = out.strip_prefix("slow:")?.lines().next()?.parse().ok()?;
+                    Some((format!("polls:{k}"), n))
+                })
+                .collect();
+            for (k, n) in slow {
+                j.insert(k, (n, String::new()));
+            }
+        }
+
+        /// Two personal tickets with these agent outputs, run by a first process that goes
+        /// away once both have a limit note or `until` holds; then a second process.
+        fn two_then_restart(outs: Vec<(i64, String)>, notes_before: usize) -> (Env<Sim>, Jobs) {
+            let jobs = Jobs::default();
+            let env = budget_sim(
+                2,
+                PERSONAL,
+                &[],
+                RunnerStatus::default(),
+                jobs.clone(),
+                claude_calls(outs, Starts::default()),
+                |_, _, _| false,
+            );
+            queued(&env, Priority::Normal, Context::Personal);
+            queued(&env, Priority::Normal, Context::Personal);
+            let first = paused_runtime();
+            first.block_on(async {
+                env.runner.tick().await;
+                let count = || -> usize {
+                    env.store
+                        .list(&Filter::default())
+                        .into_iter()
+                        .filter_map(|e| match e {
+                            TicketEntry::Ok { ticket, .. } => {
+                                Some(notes(&ticket, LIMIT_NOTE).len())
+                            }
+                            TicketEntry::Broken { .. } => None,
+                        })
+                        .sum()
+                };
+                for _ in 0..60 {
+                    if count() >= notes_before {
+                        break;
+                    }
+                    sleep(SLOW).await;
+                }
+                assert_eq!(count(), notes_before);
+                sleep(3 * SLOW).await;
+            });
+            first.shutdown_background();
+            assert_eq!(env.state.all().len(), 2);
+            rearm(&jobs);
+            (env, jobs)
+        }
+
+        fn ids(env: &Env<Sim>) -> Vec<String> {
+            env.state.all().into_iter().map(|r| r.ticket).collect()
+        }
+
+        #[test]
+        fn restart_with_two_tickets_waiting_pauses_once() {
+            // One hit job ends later than the other after the restart.
+            let late = (1, format!("slow:5\n{}", limit_hit().1));
+            let (env, jobs) = two_then_restart(vec![limit_hit(), late], 2);
+            let tickets = ids(&env);
+            paused_runtime().block_on(async {
+                let starts = Starts::default();
+                let env2 = restarted_with(&env, jobs, SLOW, claude_calls(vec![], starts.clone()));
+                let t0 = Instant::now();
+                env2.runner.resume().await;
+                env2.runner.wait_idle().await;
+                for id in &tickets {
+                    let t = ticket(&env2, id);
+                    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+                }
+                // Both hits come from jobs started before this process: one 15-minute pause.
+                let s = times(&starts, true);
+                assert_eq!(s.len(), 2);
+                for at in s {
+                    let gap = at - t0;
+                    assert!(gap >= PAUSE && gap < PAUSE + SLACK, "{gap:?}");
+                }
+            });
+        }
+
+        #[test]
+        fn resumed_clean_step_keeps_a_pause_made_after_the_restart() {
+            // One agent hits the limit; the other is still running at the restart and
+            // ends clean after the restarted runner has seen the hit again.
+            let clean = (0, format!("slow:30\n{}", report(3, 0.1, "done")));
+            let (env, jobs) = two_then_restart(vec![limit_hit(), clean], 1);
+            let tickets = ids(&env);
+            paused_runtime().block_on(async {
+                let env2 =
+                    restarted_with(&env, jobs, SLOW, claude_calls(vec![], Starts::default()));
+                env2.runner.resume().await;
+                sleep(2 * MIN).await;
+                let done: Vec<&String> = tickets
+                    .iter()
+                    .filter(|id| ticket(&env2, id).status == Status::InReview)
+                    .collect();
+                assert_eq!(done.len(), 1, "the clean one ended");
+                assert!(notes(&ticket(&env2, done[0]), LIMIT_NOTE).is_empty());
+                assert_eq!(env2.status.pauses().len(), 1, "the pause is still on");
+                env2.runner.wait_idle().await;
+                for id in &tickets {
+                    assert_eq!(ticket(&env2, id).status, Status::InReview);
+                }
+            });
         }
 
         #[test]
