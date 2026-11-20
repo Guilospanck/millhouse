@@ -738,6 +738,7 @@ async fn runner_status_lists_ticket_steps() {
             spent_usd: 0.0,
             waiting_until: None,
             question: None,
+            ..Default::default()
         },
     );
     let (_, v) = send_json(&app, req("GET", "/api/runner", Body::empty())).await;
@@ -780,6 +781,7 @@ async fn runner_status_lists_pauses_and_spend() {
             spent_usd: 1.5,
             waiting_until: Some(until),
             question: None,
+            ..Default::default()
         },
     );
     let (_, v) = send_json(&app, req("GET", "/api/runner", Body::empty())).await;
@@ -911,8 +913,318 @@ async fn runner_status_shows_the_question() {
             spent_usd: 0.0,
             waiting_until: None,
             question: Some("which database?".into()),
+            ..Default::default()
         },
     );
     let (_, v) = send_json(&a.app, req("GET", "/api/runner", Body::empty())).await;
     assert_eq!(v["tickets"][0]["question"], "which database?");
+}
+
+// ---- the live route ----
+
+mod live {
+    use super::*;
+    use millhouse::follow::{DROPPED_NOTE, Subscription};
+    use millhouse::live::Event;
+    use millhouse::runner_state::{LiveSource, StepProgress, WaitReason};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// A live source the test drives: each job has its past and a channel the test sends
+    /// on. `subscribed` records `(job, claude)` per subscription.
+    /// A job's past events and the channel for its new ones.
+    type FakeJob = (Vec<Event>, broadcast::Sender<Event>);
+
+    #[derive(Default)]
+    struct FakeLive {
+        jobs: Mutex<HashMap<String, FakeJob>>,
+        subscribed: Mutex<Vec<(String, bool)>>,
+    }
+
+    impl FakeLive {
+        fn job(&self, job: &str, past: Vec<Event>, capacity: usize) {
+            let tx = broadcast::channel(capacity).0;
+            self.jobs.lock().unwrap().insert(job.into(), (past, tx));
+        }
+        fn send(&self, job: &str, e: Event) {
+            let _ = self.jobs.lock().unwrap()[job].1.send(e);
+        }
+        /// The job's follower ends: its channel closes.
+        fn end(&self, job: &str) {
+            self.jobs.lock().unwrap().remove(job);
+        }
+        fn subscribed(&self) -> Vec<(String, bool)> {
+            self.subscribed.lock().unwrap().clone()
+        }
+    }
+
+    fn source(f: Arc<FakeLive>) -> LiveSource {
+        Arc::new(move |job: String, claude: bool| {
+            f.subscribed.lock().unwrap().push((job.clone(), claude));
+            let jobs = f.jobs.lock().unwrap();
+            let (past, tx) = &jobs[&job];
+            Subscription {
+                past: past.clone(),
+                rx: tx.subscribe(),
+            }
+        })
+    }
+
+    fn live_app() -> (App, RunnerStatus, Arc<FakeLive>, String) {
+        let (a, status) = app_with_runner();
+        let f = Arc::new(FakeLive::default());
+        status.set_live(Some(source(f.clone())));
+        let id = mk_ticket(&a);
+        (a, status, f, id)
+    }
+
+    fn step(index: usize, name: &str, job: Option<&str>, claude: bool) -> StepProgress {
+        StepProgress {
+            step: name.into(),
+            index,
+            total: 3,
+            attempt: 1,
+            job: job.map(String::from),
+            claude,
+            ..Default::default()
+        }
+    }
+
+    fn text(seq: u64, t: &str) -> Event {
+        Event::Text {
+            seq,
+            parent: None,
+            text: t.into(),
+        }
+    }
+
+    /// A server-sent event stream, read one event at a time.
+    struct Stream {
+        body: Body,
+        buf: String,
+    }
+
+    impl Stream {
+        async fn open(a: &App, uri: &str) -> Stream {
+            let res = a.app.clone().oneshot(req("GET", uri, Body::empty())).await;
+            let res = res.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert!(
+                res.headers()[header::CONTENT_TYPE]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("text/event-stream")
+            );
+            Stream {
+                body: res.into_body(),
+                buf: String::new(),
+            }
+        }
+
+        /// The next event's data as JSON; `None` once the stream has ended.
+        async fn next(&mut self) -> Option<Value> {
+            loop {
+                if let Some(i) = self.buf.find("\n\n") {
+                    let block: String = self.buf.drain(..i + 2).collect();
+                    let data: Vec<&str> = block
+                        .lines()
+                        .filter_map(|l| l.strip_prefix("data: "))
+                        .collect();
+                    if data.is_empty() {
+                        continue;
+                    }
+                    return Some(serde_json::from_str(&data.join("\n")).unwrap());
+                }
+                let frame = tokio::time::timeout(Duration::from_secs(5), self.body.frame())
+                    .await
+                    .expect("no event within 5 s");
+                match frame {
+                    None => return None,
+                    Some(f) => {
+                        let bytes = f.unwrap().into_data().unwrap();
+                        self.buf.push_str(std::str::from_utf8(&bytes).unwrap());
+                    }
+                }
+            }
+        }
+
+        async fn kind(&mut self) -> String {
+            let v = self.next().await.expect("stream ended");
+            format!("{}:{}", v["kind"].as_str().unwrap(), v["seq"])
+        }
+    }
+
+    #[tokio::test]
+    async fn live_streams_the_current_step_and_moves_to_the_next() {
+        let (a, status, f, id) = live_app();
+        f.job("j1", vec![text(1, "one")], 16);
+        status.set_step(&id, step(1, "agent", Some("j1"), true));
+        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live")).await;
+        assert_eq!(
+            s.next().await.unwrap(),
+            json!({"kind": "step", "index": 1, "total": 3, "name": "agent", "attempt": 1})
+        );
+        assert_eq!(
+            s.next().await.unwrap(),
+            json!({"kind": "text", "seq": 1, "parent": null, "text": "one"})
+        );
+        f.send("j1", text(2, "two"));
+        assert_eq!(s.kind().await, "text:2");
+        // The step moves on; what the old job still sends comes first, then the next step.
+        f.job(
+            "j2",
+            vec![Event::Output {
+                seq: 1,
+                stream: "stdout".into(),
+                text: "ok".into(),
+            }],
+            16,
+        );
+        status.set_step(&id, step(2, "cargo test", Some("j2"), false));
+        f.send("j1", text(3, "last"));
+        f.end("j1");
+        assert_eq!(s.kind().await, "text:3");
+        assert_eq!(
+            s.next().await.unwrap(),
+            json!({"kind": "step", "index": 2, "total": 3, "name": "cargo test", "attempt": 1})
+        );
+        assert_eq!(s.kind().await, "output:1");
+        assert_eq!(
+            f.subscribed(),
+            vec![("j1".to_string(), true), ("j2".to_string(), false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn live_resumes_after_a_seq() {
+        let (a, status, f, id) = live_app();
+        f.job("j1", vec![text(1, "a"), text(2, "b"), text(3, "c")], 16);
+        status.set_step(&id, step(2, "agent", Some("j1"), true));
+        // The step the client saw: no step event, only what it has not seen.
+        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live?step=2&after=2")).await;
+        assert_eq!(s.kind().await, "text:3");
+        // A follower started again re-sends from 1: only the new reaches the client.
+        f.send("j1", text(2, "b"));
+        f.send("j1", text(4, "d"));
+        assert_eq!(s.kind().await, "text:4");
+        drop(s);
+        // Another step than the one being followed: that step from its start.
+        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live?step=1&after=2")).await;
+        assert_eq!(s.kind().await, "step:null");
+        assert_eq!(s.kind().await, "text:1");
+        drop(s);
+        // Events after the seq were dropped from memory: a note says so, then what is kept.
+        let note = Event::Note {
+            seq: 0,
+            text: DROPPED_NOTE.into(),
+        };
+        f.job("j2", vec![note, text(11, "k"), text(12, "l")], 16);
+        status.set_step(&id, step(3, "agent", Some("j2"), true));
+        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live?step=3&after=5")).await;
+        let v = s.next().await.unwrap();
+        assert_eq!(v, json!({"kind": "note", "seq": 0, "text": DROPPED_NOTE}));
+        assert_eq!(s.kind().await, "text:11");
+        drop(s);
+        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live?step=3&after=11")).await;
+        assert_eq!(s.kind().await, "text:12");
+    }
+
+    #[tokio::test]
+    async fn live_says_waiting_while_a_ticket_waits() {
+        let (a, status, f, id) = live_app();
+        let mut p = step(1, "agent", None, true);
+        p.question = Some("which database?".into());
+        p.waiting = Some(WaitReason::Question);
+        status.set_step(&id, p);
+        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live")).await;
+        assert_eq!(s.kind().await, "step:null");
+        assert_eq!(
+            s.next().await.unwrap(),
+            json!({"kind": "waiting", "why": "question"})
+        );
+        // Answered: the resumed job starts and is followed.
+        f.job("j9", vec![text(1, "resumed")], 16);
+        status.set_step(&id, step(1, "agent", None, true));
+        status.set_job(&id, "j9");
+        assert_eq!(s.kind().await, "text:1");
+        // Waiting for a slot, after the job.
+        f.end("j9");
+        status.set_waiting(&id, WaitReason::Slot);
+        assert_eq!(
+            s.next().await.unwrap(),
+            json!({"kind": "waiting", "why": "slot"})
+        );
+    }
+
+    #[tokio::test]
+    async fn live_ends_when_the_run_ends() {
+        let (a, status, f, id) = live_app();
+        // No run at all: the stream ends at once.
+        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live")).await;
+        assert_eq!(s.next().await, None);
+        f.job("j1", vec![text(1, "a")], 16);
+        status.set_step(&id, step(1, "agent", Some("j1"), true));
+        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live")).await;
+        assert_eq!(s.kind().await, "step:null");
+        assert_eq!(s.kind().await, "text:1");
+        f.send("j1", text(2, "b"));
+        f.end("j1");
+        status.clear_step(&id);
+        assert_eq!(s.kind().await, "text:2");
+        assert_eq!(s.next().await, None);
+    }
+
+    #[tokio::test]
+    async fn live_tells_a_slow_viewer_it_fell_behind() {
+        let (a, status, f, id) = live_app();
+        f.job("j1", vec![], 4);
+        status.set_step(&id, step(1, "agent", Some("j1"), true));
+        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live")).await;
+        assert_eq!(s.kind().await, "step:null");
+        // Far more than the channel holds, while the client reads nothing.
+        for n in 1..=500 {
+            f.send("j1", text(n, "x"));
+            if n % 50 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        let mut seen = Vec::new();
+        loop {
+            let v = s.next().await.unwrap();
+            seen.push(v.clone());
+            if v["seq"] == 500 {
+                break;
+            }
+        }
+        assert!(
+            seen.iter().any(|v| v["kind"] == "note" && v["seq"] == 0),
+            "no note among {} events",
+            seen.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn live_without_a_runner_is_409() {
+        let (a, status, _f, id) = live_app();
+        let uri = format!("/api/tickets/{id}/live");
+        let none = Request::get(&uri).body(Body::empty()).unwrap();
+        assert_eq!(send(&a.app, none).await.0, StatusCode::UNAUTHORIZED);
+        status.set_stopped("off");
+        let (s, v) = send_json(&a.app, req("GET", &uri, Body::empty())).await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        assert_eq!(v["error"], "the runner is not running");
+    }
+
+    #[tokio::test]
+    async fn live_for_an_unknown_ticket_is_404() {
+        let (a, _status, _f, _id) = live_app();
+        let (s, v) = send_json(
+            &a.app,
+            req("GET", "/api/tickets/T-9999/live", Body::empty()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        assert_error(&v);
+    }
 }

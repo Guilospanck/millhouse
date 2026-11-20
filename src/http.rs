@@ -1,9 +1,11 @@
 //! HTTP server: the REST API for the board (bearer token required) and the built web
 //! client (no token). Every error body is JSON `{"error": "..."}`.
 
+use crate::follow::seq_of;
+use crate::live::Event as LiveEvent;
 use crate::mcp::{HostPaths, TicketTools};
 use crate::runner::AnswerError;
-use crate::runner_state::RunnerStatus;
+use crate::runner_state::{LiveSource, RunnerStatus, WaitReason};
 use crate::store::{Filter, NewTicket, Store, StoreError, TicketPatch};
 use crate::ticket::{Attachment, Status};
 use axum::body::{Body, Bytes};
@@ -26,9 +28,12 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use subtle::ConstantTimeEq;
-use tokio::sync::broadcast;
-use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, mpsc};
+use tokio_stream::wrappers::{BroadcastStream, ReceiverStream};
+use tokio_stream::{Stream, StreamExt};
 use tokio_util::io::ReaderStream;
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -224,6 +229,7 @@ pub fn router_with_status(
         .route("/tickets/{id}/unqueue", post(unqueue))
         .route("/tickets/{id}/comments", post(add_comment))
         .route("/tickets/{id}/answer", post(answer_ticket))
+        .route("/tickets/{id}/live", get(live_ticket))
         .route(
             "/tickets/{id}/attachments",
             post(upload_attachment).layer(DefaultBodyLimit::max(upload_limit)),
@@ -677,5 +683,216 @@ mod tests {
         let mut two = h("127.0.0.1:7878");
         two.append(header::HOST, "evil:7878".parse().unwrap());
         assert!(!host_allowed(&two, None, &allowed));
+    }
+}
+
+/// The live route looks at the runner status at least this often, even untold.
+const LIVE_LOOK_EVERY: Duration = Duration::from_secs(1);
+/// Once a step has moved on, how long the live route waits for the rest of its job's
+/// events (the follower sends them within one read interval of the job's end).
+const LIVE_DRAIN_MAX: Duration = Duration::from_secs(10);
+/// Events waiting to go out to one client; a slower client makes its own receiver lag,
+/// never the follower or other clients.
+const LIVE_BUFFER: usize = 64;
+
+#[derive(Deserialize)]
+struct LiveQuery {
+    step: Option<usize>,
+    after: Option<u64>,
+}
+
+/// Server-sent events of ticket `id`'s run, step by step (see [`live_feed`]).
+async fn live_ticket(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+    ApiQuery(q): ApiQuery<LiveQuery>,
+) -> Result<Response, ApiError> {
+    let id2 = id.clone();
+    let store = s.store.clone();
+    blocking(move || store.get(&id2)).await?;
+    let source = s
+        .runner
+        .live()
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "the runner is not running"))?;
+    let (tx, rx) = mpsc::channel(LIVE_BUFFER);
+    tokio::spawn(live_feed(s.runner.clone(), source, id, q, tx));
+    let stream = ReceiverStream::new(rx).map(|e: LiveEvent| {
+        Ok::<_, Infallible>(Event::default().json_data(&e).unwrap_or_default())
+    });
+    Ok(Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response())
+}
+
+/// The client has gone.
+struct Gone;
+
+async fn put(tx: &mpsc::Sender<LiveEvent>, e: LiveEvent) -> Result<(), Gone> {
+    tx.send(e).await.map_err(|_| Gone)
+}
+
+/// An event of the followed job the client has not seen: after `skip` (notes the
+/// follower makes itself have seq 0 and always go).
+fn unseen(e: &LiveEvent, skip: u64) -> bool {
+    seq_of(e).is_none_or(|s| s == 0 || s > skip)
+}
+
+/// What a lagging receiver sends in place of what it missed.
+fn lag_note(n: u64) -> LiveEvent {
+    LiveEvent::Note {
+        seq: 0,
+        text: format!("this viewer fell behind: {n} events were skipped"),
+    }
+}
+
+/// Send what `rx` still has (until its follower ends, at most `LIVE_DRAIN_MAX`).
+async fn drain(
+    mut rx: broadcast::Receiver<LiveEvent>,
+    tx: &mpsc::Sender<LiveEvent>,
+    skip: u64,
+) -> Result<(), Gone> {
+    let deadline = tokio::time::sleep(LIVE_DRAIN_MAX);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            r = rx.recv() => match r {
+                Ok(e) if unseen(&e, skip) => put(tx, e).await?,
+                Ok(_) => {}
+                Err(RecvError::Lagged(n)) => put(tx, lag_note(n)).await?,
+                Err(RecvError::Closed) => return Ok(()),
+            },
+            _ = &mut deadline => return Ok(()),
+            _ = tx.closed() => return Err(Gone),
+        }
+    }
+}
+
+async fn recv_from(
+    rx: &mut Option<broadcast::Receiver<LiveEvent>>,
+) -> Result<LiveEvent, RecvError> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn step_event(p: &crate::runner_state::StepProgress) -> LiveEvent {
+    LiveEvent::Step {
+        index: u32::try_from(p.index).unwrap_or(u32::MAX),
+        total: u32::try_from(p.total).unwrap_or(u32::MAX),
+        name: p.step.clone(),
+        attempt: p.attempt,
+    }
+}
+
+/// Feed one live client until its ticket has no run (or the client leaves).
+async fn live_feed(
+    status: RunnerStatus,
+    source: LiveSource,
+    id: String,
+    q: LiveQuery,
+    tx: mpsc::Sender<LiveEvent>,
+) {
+    let _ = follow_ticket(&status, &source, &id, q, &tx).await;
+}
+
+/// The events of the ticket's current step's job (only those after `q.after` when
+/// `q.step` is the step being followed at connect time and it has a job), then for each
+/// later step a `step` event and its job's events. While the ticket waits with no job,
+/// a `waiting` event. A new job for the same step (after a pause or an answer) gets a
+/// `step` event again, since its events count from 1. Ends once the ticket has no run.
+///
+/// Only reads the runner status and the job's events; it changes nothing.
+async fn follow_ticket(
+    status: &RunnerStatus,
+    source: &LiveSource,
+    id: &str,
+    q: LiveQuery,
+    tx: &mpsc::Sender<LiveEvent>,
+) -> Result<(), Gone> {
+    let mut changes = status.step_changes();
+    let mut changes_open = true;
+    let mut look = tokio::time::interval(LIVE_LOOK_EVERY);
+    look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The step the client was last told of: (index, attempt, name).
+    let mut shown: Option<(usize, u32, String)> = None;
+    // The job last followed for that step, and its events while they still come.
+    let mut followed: Option<String> = None;
+    let mut rx: Option<broadcast::Receiver<LiveEvent>> = None;
+    // Events of the followed job up to this seq are not sent (the client has them).
+    let mut skip = 0u64;
+    let mut told_wait: Option<WaitReason> = None;
+    let mut resume = None;
+    if let Some(p) = status.step_of(id)
+        && p.job.is_some()
+        && q.step == Some(p.index)
+    {
+        resume = Some(q.after.unwrap_or(0));
+        shown = Some((p.index, p.attempt, p.step.clone()));
+    }
+    loop {
+        let p = status.step_of(id);
+        let key = p.as_ref().map(|p| (p.index, p.attempt, p.step.clone()));
+        let job = p.as_ref().and_then(|p| p.job.clone());
+        // The followed job is no longer the step's: send the rest of its events first.
+        if rx.is_some() && (key != shown || job != followed) {
+            if let Some(old) = rx.take() {
+                drain(old, tx, skip).await?;
+            }
+            continue;
+        }
+        let Some(p) = p else {
+            return Ok(());
+        };
+        if key != shown {
+            put(tx, step_event(&p)).await?;
+            shown = key;
+            followed = None;
+            told_wait = None;
+        }
+        match &p.job {
+            Some(j) if followed.as_ref() != Some(j) => {
+                if followed.is_some() {
+                    put(tx, step_event(&p)).await?;
+                }
+                skip = resume.take().unwrap_or(0);
+                let sub = source(j.clone(), p.claude).since(skip);
+                for e in sub.past {
+                    if unseen(&e, skip) {
+                        put(tx, e).await?;
+                    }
+                }
+                rx = Some(sub.rx);
+                followed = Some(j.clone());
+                told_wait = None;
+            }
+            Some(_) => {}
+            None => match p.waiting {
+                Some(w) if told_wait != Some(w) => {
+                    put(
+                        tx,
+                        LiveEvent::Waiting {
+                            why: w.as_str().into(),
+                        },
+                    )
+                    .await?;
+                    told_wait = Some(w);
+                }
+                Some(_) => {}
+                None => told_wait = None,
+            },
+        }
+        tokio::select! {
+            r = recv_from(&mut rx) => match r {
+                Ok(e) if unseen(&e, skip) => put(tx, e).await?,
+                Ok(_) => {}
+                Err(RecvError::Lagged(n)) => put(tx, lag_note(n)).await?,
+                // The job has ended and its follower with it; the step moves on soon.
+                Err(RecvError::Closed) => rx = None,
+            },
+            r = changes.changed(), if changes_open => changes_open = r.is_ok(),
+            _ = look.tick() => {}
+            _ = tx.closed() => return Err(Gone),
+        }
     }
 }

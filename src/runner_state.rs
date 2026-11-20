@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
+use tokio::sync::watch;
 
+use crate::follow::Subscription;
 use crate::playbook::SavedPlan;
 use crate::runner::AnswerError;
 use crate::ticket::Ticket;
@@ -311,11 +313,17 @@ pub struct RunnerStatus(
     Arc<RwLock<BTreeMap<String, OffsetDateTime>>>,
     /// How to hand the owner's answer to the running runner; unset while it is not running.
     Arc<RwLock<Option<Answerer>>>,
+    /// How to follow a job's events; unset while the runner is not running.
+    Arc<RwLock<Option<LiveSource>>>,
+    /// Told each time a ticket's step progress is set or cleared.
+    Arc<watch::Sender<()>>,
 );
 
 /// What a running runner does with an answer: `(ticket id, answer text)`.
 pub type AnswerFuture = Pin<Box<dyn Future<Output = Result<Ticket, AnswerError>> + Send>>;
 pub type Answerer = Arc<dyn Fn(String, String) -> AnswerFuture + Send + Sync>;
+/// Follow a job's events: `(job id, whether it is a Claude step's job)`.
+pub type LiveSource = Arc<dyn Fn(String, bool) -> Subscription + Send + Sync>;
 
 impl Default for RunnerStatus {
     fn default() -> Self {
@@ -324,12 +332,36 @@ impl Default for RunnerStatus {
             Arc::default(),
             Arc::default(),
             Arc::default(),
+            Arc::default(),
+            Arc::new(watch::Sender::new(())),
         )
     }
 }
 
+/// Why a ticket waits with no job running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitReason {
+    /// For the owner's answer to a question.
+    Question,
+    /// For its context's Claude usage limit to lift.
+    UsageLimit,
+    /// For a free `max_concurrent` slot.
+    Slot,
+}
+
+impl WaitReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WaitReason::Question => "question",
+            WaitReason::UsageLimit => "usage_limit",
+            WaitReason::Slot => "slot",
+        }
+    }
+}
+
 /// Where a ticket is in its step list (`index` is 1-based).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct StepProgress {
     pub step: String,
     pub index: usize,
@@ -342,6 +374,12 @@ pub struct StepProgress {
     pub waiting_until: Option<OffsetDateTime>,
     /// Set while the ticket waits for the owner to answer this question.
     pub question: Option<String>,
+    /// The step's osh job, once it is known; `None` while no job runs for it.
+    pub job: Option<String>,
+    /// The step is a Claude call (its job's stdout is Claude's event stream).
+    pub claude: bool,
+    /// Set while the ticket waits with no job running.
+    pub waiting: Option<WaitReason>,
 }
 
 impl RunnerStatus {
@@ -350,6 +388,7 @@ impl RunnerStatus {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(ticket.to_string(), p);
+        self.5.send_replace(());
     }
 
     pub fn clear_step(&self, ticket: &str) {
@@ -357,6 +396,50 @@ impl RunnerStatus {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(ticket);
+        self.5.send_replace(());
+    }
+
+    /// Change ticket `ticket`'s step progress, if it has one.
+    fn change_step(&self, ticket: &str, f: impl FnOnce(&mut StepProgress)) {
+        if let Some(p) = self
+            .1
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(ticket)
+        {
+            f(p);
+        }
+        self.5.send_replace(());
+    }
+
+    /// Record the job of ticket `ticket`'s current step; it no longer waits.
+    pub fn set_job(&self, ticket: &str, job: &str) {
+        self.change_step(ticket, |p| {
+            p.job = Some(job.to_string());
+            p.waiting = None;
+        });
+    }
+
+    /// Record that ticket `ticket` waits, with no job running, for `why`.
+    pub fn set_waiting(&self, ticket: &str, why: WaitReason) {
+        self.change_step(ticket, |p| {
+            p.job = None;
+            p.waiting = Some(why);
+        });
+    }
+
+    /// Ticket `ticket`'s step progress; `None` while it has no run.
+    pub fn step_of(&self, ticket: &str) -> Option<StepProgress> {
+        self.1
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(ticket)
+            .cloned()
+    }
+
+    /// Changes once each time any ticket's step progress is set or cleared.
+    pub fn step_changes(&self) -> watch::Receiver<()> {
+        self.5.subscribe()
     }
 
     /// Step progress per ticket, sorted by ticket id.
@@ -402,8 +485,10 @@ impl RunnerStatus {
     }
 
     pub fn set_stopped(&self, reason: impl Into<String>) {
-        // A stopped runner takes no answers; this also drops the runner it holds.
+        // A stopped runner takes no answers and follows no jobs; this also drops the
+        // runner they hold.
         self.set_answerer(None);
+        self.set_live(None);
         *self.0.write().unwrap_or_else(|e| e.into_inner()) = (false, Some(reason.into()));
     }
 
@@ -415,6 +500,16 @@ impl RunnerStatus {
     /// The function that hands an answer to the runner; `None` while it is not running.
     pub fn answerer(&self) -> Option<Answerer> {
         self.3.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Set (or clear) the function that follows a job's events.
+    pub fn set_live(&self, l: Option<LiveSource>) {
+        *self.4.write().unwrap_or_else(|e| e.into_inner()) = l;
+    }
+
+    /// The function that follows a job's events; `None` while the runner is not running.
+    pub fn live(&self) -> Option<LiveSource> {
+        self.4.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// `(running, reason)`; the reason is set exactly when not running.
@@ -438,6 +533,7 @@ mod status_tests {
             spent_usd: 0.0,
             waiting_until: None,
             question: None,
+            ..Default::default()
         };
         s.set_step("T-2", p("agent", 2));
         s.set_step("T-1", p("prepare", 1));
@@ -451,6 +547,47 @@ mod status_tests {
         s.clear_step("nope");
         assert_eq!(s.steps().len(), 1);
         assert_eq!(s.snapshot(), (false, Some("not started".into())));
+    }
+
+    #[test]
+    fn job_and_waiting_change_the_current_step_and_tell_watchers() {
+        let s = RunnerStatus::default();
+        let mut changes = s.step_changes();
+        // No step yet: nothing to change.
+        s.set_job("T-1", "j1");
+        assert_eq!(s.step_of("T-1"), None);
+        s.set_step(
+            "T-1",
+            StepProgress {
+                step: "agent".into(),
+                index: 1,
+                total: 2,
+                claude: true,
+                ..Default::default()
+            },
+        );
+        changes.mark_unchanged();
+        s.set_job("T-1", "j1");
+        assert!(changes.has_changed().unwrap());
+        let p = s.step_of("T-1").unwrap();
+        assert_eq!((p.job.as_deref(), p.waiting), (Some("j1"), None));
+        s.set_waiting("T-1", WaitReason::Slot);
+        let p = s.step_of("T-1").unwrap();
+        assert_eq!((p.job, p.waiting), (None, Some(WaitReason::Slot)));
+        assert_eq!(WaitReason::UsageLimit.as_str(), "usage_limit");
+    }
+
+    #[tokio::test]
+    async fn set_stopped_clears_the_live_source() {
+        let s = RunnerStatus::default();
+        s.set_live(Some(Arc::new(|_, _| {
+            let (tx, rx) = tokio::sync::broadcast::channel(1);
+            drop(tx);
+            Subscription { past: vec![], rx }
+        })));
+        assert!(s.live().is_some());
+        s.set_stopped("off");
+        assert!(s.live().is_none());
     }
 
     #[test]
@@ -488,6 +625,7 @@ mod status_tests {
             spent_usd: 1.25,
             waiting_until: Some(OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()),
             question: None,
+            ..Default::default()
         };
         let v = serde_json::to_value(&p).unwrap();
         assert_eq!(v["waiting_until"], "2027-01-15T08:00:00Z");

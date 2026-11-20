@@ -2585,6 +2585,128 @@ mod playbooks {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn the_status_names_each_steps_job_while_it_runs() {
+        let status = RunnerStatus::default();
+        // At each poll of a job: the step shown then, its job and whether it is Claude's.
+        type Seen = Arc<Mutex<Vec<(String, bool, Option<String>, String)>>>;
+        let seen: Seen = Default::default();
+        let (st, sn) = (status.clone(), seen.clone());
+        let env = sim_full(
+            &[("base.toml", CARGO_TEST)],
+            status.clone(),
+            Jobs::default(),
+            passing(Count::default()),
+            move |_, tool, args| {
+                if tool == "job_status" {
+                    for (_, p) in st.steps() {
+                        let polled = args["job"].as_str().unwrap().to_string();
+                        sn.lock().unwrap().push((p.step, p.claude, p.job, polled));
+                    }
+                }
+                false
+            },
+        );
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        run_once(&env).await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        let seen = seen.lock().unwrap().clone();
+        assert!(!seen.is_empty());
+        for (step, _, job, polled) in &seen {
+            assert_eq!(job.as_deref(), Some(polled.as_str()), "{step}");
+        }
+        let kinds: Vec<(String, bool)> = seen.iter().map(|s| (s.0.clone(), s.1)).collect();
+        assert!(kinds.contains(&("cargo test".into(), false)), "{kinds:?}");
+        assert!(kinds.iter().any(|(_, claude)| *claude), "{kinds:?}");
+        assert!(status.steps().is_empty());
+    }
+
+    /// One run through `start_with`; `watch`: a viewer follows every job the status names.
+    /// The ticket's history and status, the commands sent, and what the viewer saw.
+    async fn run_watched(watch: bool) -> (Vec<(String, String)>, Status, Vec<Cmd>, Vec<Value>) {
+        use millhouse::follow::Subscription;
+        use millhouse::runner::start_with;
+        use tokio::sync::broadcast;
+        let status = RunnerStatus::default();
+        type Subs = Arc<Mutex<Vec<(String, Subscription)>>>;
+        let subs: Subs = Default::default();
+        let (st, sb) = (status.clone(), subs.clone());
+        let pass = passing(Count::default());
+        let env = sim_full(
+            &[("base.toml", CARGO_TEST)],
+            status.clone(),
+            Jobs::default(),
+            move |c| match c {
+                Cmd::Run(t) if t == "cargo test" => (0, "test result: ok\n".into()),
+                c => pass(c),
+            },
+            move |_, tool, _| {
+                if watch
+                    && tool == "job_status"
+                    && let Some(live) = st.live()
+                {
+                    let mut sb = sb.lock().unwrap();
+                    for (_, p) in st.steps() {
+                        if let Some(job) = p.job
+                            && !sb.iter().any(|(j, _)| *j == job)
+                        {
+                            let sub = live(job.clone(), p.claude);
+                            sb.push((job, sub));
+                        }
+                    }
+                }
+                false
+            },
+        );
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        let (changes, _keep) = broadcast::channel(8);
+        let h = start_with(
+            env.runner.clone(),
+            Duration::from_secs(3600),
+            changes.clone(),
+            status.clone(),
+        )
+        .await;
+        assert!(status.live().is_some());
+        eventually(|| !matches!(ticket(&env, &id).status, Status::Queued | Status::Working)).await;
+        env.runner.wait_idle().await;
+        h.abort();
+        let mut saw = Vec::new();
+        let subs = std::mem::take(&mut *subs.lock().unwrap());
+        for (_, mut sub) in subs {
+            saw.extend(sub.past.drain(..).map(|e| serde_json::to_value(e).unwrap()));
+            while let Ok(Ok(e)) = tokio::time::timeout(Duration::from_secs(60), sub.rx.recv()).await
+            {
+                saw.push(serde_json::to_value(e).unwrap());
+            }
+        }
+        let t = ticket(&env, &id);
+        let history = t.history.into_iter().map(|h| (h.actor, h.text)).collect();
+        (history, t.status, cmds(&env), saw)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watching_a_run_never_changes_it() {
+        let (history, status, sent, saw) = run_watched(false).await;
+        assert!(saw.is_empty());
+        assert_eq!(status, Status::InReview, "{history:#?}");
+        let watched = run_watched(true).await;
+        assert_eq!((watched.0, watched.1, watched.2), (history, status, sent));
+        // The viewer saw the `run` step's output and its end.
+        let saw = watched.3;
+        assert!(
+            saw.contains(
+                &json!({"seq": 1, "kind": "output", "stream": "stdout", "text": "test result: ok"})
+            ),
+            "{saw:#?}"
+        );
+        assert!(
+            saw.iter()
+                .any(|e| e["kind"] == "end" && e["outcome"] == "success"),
+            "{saw:#?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn timeout_exit_124_is_a_roadblock_named_out_of_time() {
         let runs = Count::default();
         let pass = passing(Count::default());

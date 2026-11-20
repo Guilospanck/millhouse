@@ -6,6 +6,7 @@
 //! environment variable only, and osh's bearer token lives inside the transport.
 
 use crate::config::{Config, ContextConfig, read_osh_token};
+use crate::follow::{FOLLOW_EVERY, Followers};
 use crate::osh::{ExecResult, HttpTransport, JobInfo, JobState, OshClient, OshError, OshTransport};
 use crate::playbook::{
     Action, AttachmentNote, ClaudeReport, Phase, PlanStep, QUESTION_FILE, SCREENSHOT_DIR,
@@ -13,7 +14,7 @@ use crate::playbook::{
     legacy_plan, parse_question, parse_report, usage_line,
 };
 use crate::playbooks::{self, PlaybookFile};
-use crate::runner_state::{Asked, RunRecord, RunnerState, RunnerStatus, StepProgress};
+use crate::runner_state::{Asked, RunRecord, RunnerState, RunnerStatus, StepProgress, WaitReason};
 use crate::store::{self, Filter, IfStatus, Store, StoreError, TicketEntry};
 use crate::ticket::{Context, Priority, Question, Status, Ticket};
 use crate::transcripts::{StepMeta, Transcripts};
@@ -580,7 +581,8 @@ fn lock<V>(m: &Mutex<V>) -> MutexGuard<'_, V> {
 
 struct Inner<T: OshTransport> {
     store: Store,
-    osh: OshClient<T>,
+    /// Shared with the followers of watched jobs, which only read.
+    osh: Arc<OshClient<T>>,
     cfg: Config,
     state: RunnerState,
     poll: Duration,
@@ -667,7 +669,7 @@ impl<T: OshTransport> Runner<T> {
         Runner {
             inner: Arc::new(Inner {
                 store,
-                osh,
+                osh: Arc::new(osh),
                 cfg,
                 state,
                 poll: poll_interval,
@@ -1292,6 +1294,11 @@ impl<T: OshTransport> Runner<T> {
         question: Option<String>,
     ) {
         if let Some(s) = plan.steps.get(plan.index) {
+            let waiting = if question.is_some() {
+                Some(WaitReason::Question)
+            } else {
+                waiting_until.map(|_| WaitReason::UsageLimit)
+            };
             self.inner.status.set_step(
                 id,
                 StepProgress {
@@ -1302,6 +1309,9 @@ impl<T: OshTransport> Runner<T> {
                     spent_usd: plan.spent_usd,
                     waiting_until,
                     question,
+                    job: None,
+                    claude: s.claude,
+                    waiting,
                 },
             );
         }
@@ -1376,6 +1386,8 @@ impl<T: OshTransport> Runner<T> {
     ) -> Result<(), StepFail> {
         let step = plan.steps[plan.index].clone();
         let verdict = matches!(step.action, Action::Exec { verdict: true, .. });
+        // Known now, after a start or a restart: a viewer can follow it.
+        self.inner.status.set_job(id, job);
         let info = self.follow_stage(id, &step, job, started.is_none()).await?;
         let started = started.unwrap_or(self.inner.born);
         let resumed = answered(asked.as_ref()).cloned();
@@ -2067,6 +2079,7 @@ impl<T: OshTransport> Runner<T> {
                     return Ok(());
                 }
             }
+            self.inner.status.set_waiting(id, WaitReason::Slot);
             if self.left_working(id).await {
                 return Err(End::Cancelled);
             }
@@ -2488,7 +2501,8 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
 }
 
 /// The part of [`start`] that does not touch the network: resume, mark running, spawn
-/// the loop.
+/// the loop. The board can then hand answers to the runner and follow its jobs' events
+/// (every `FOLLOW_EVERY`, only while someone watches).
 pub async fn start_with<T: OshTransport>(
     runner: Runner<T>,
     poll: Duration,
@@ -2502,6 +2516,10 @@ pub async fn start_with<T: OshTransport>(
     status.set_answerer(Some(Arc::new(move |id, text| {
         let r = answering.clone();
         Box::pin(async move { r.answer(&id, &text).await })
+    })));
+    let followers = Followers::new(runner.inner.osh.clone(), FOLLOW_EVERY);
+    status.set_live(Some(Arc::new(move |job, claude| {
+        followers.subscribe(&job, claude)
     })));
     status.set_running();
     tokio::spawn(async move {
