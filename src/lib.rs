@@ -3,6 +3,7 @@ pub mod http;
 pub mod mcp;
 pub mod osh;
 pub mod playbook;
+pub mod playbooks;
 pub mod runner;
 pub mod runner_state;
 pub mod setup;
