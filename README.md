@@ -119,3 +119,5 @@ attempts = 2                               # retries after the first try
 - Claude: `mcp-add`, `mcp-remove`, `mcp-status` manage the MCP registration. `mcp-add` registers at `user` scope (every project), replacing an earlier `millhouse` registration at user scope and a `local` one in this repository from an older `mcp-add`; Claude reads the token through `scripts/mcp-headers.sh` (see "Token and Claude"), so it never appears in a process list. `mcp-remove` removes the user-scope registration; `mcp-status` runs `claude mcp get millhouse`.
 - Secrets: `hooks-install` (once per clone; needs `brew install gitleaks`) makes git scan each commit's staged changes with gitleaks and refuse the commit on a finding. `secrets-scan` scans the whole history and the working tree. Remove a flagged secret (and rotate it if real); a false positive goes in `.gitleaksignore` with the reason.
 - `check-go` tests the menu itself. `clean` removes the build output only, never the tickets folder or the config.
+
+Tickets can be queued and handled by the runner.
