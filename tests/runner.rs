@@ -5,6 +5,7 @@ use millhouse::runner::{CANCELLED_NOTE, Runner, RunnerExtras};
 use millhouse::runner_state::{RunRecord, RunnerState, RunnerStatus};
 use millhouse::store::{Filter, NewTicket, Store, TicketEntry};
 use millhouse::ticket::{Context, Priority, Status, Ticket};
+use millhouse::transcripts::Transcripts;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -76,6 +77,7 @@ fn setup_full<T: OshTransport>(
     let extras = RunnerExtras {
         status: status.clone(),
         playbooks_dir: playbooks.then(|| dir.path().join("playbooks")),
+        transcripts: Some(Transcripts::new(&dir.path().join(TRANSCRIPTS_HOME))),
     };
     let runner = Runner::new_with(
         store.clone(),
@@ -95,6 +97,9 @@ fn setup_full<T: OshTransport>(
         status,
     }
 }
+
+/// Where a test runner saves transcripts, under the test's folder.
+const TRANSCRIPTS_HOME: &str = "transcripts-home";
 
 fn setup(max_concurrent: usize) -> Env {
     setup_with(max_concurrent, PERSONAL)
@@ -2199,7 +2204,14 @@ mod playbooks {
                 "job_output" => {
                     let j = args["job"].as_str().unwrap();
                     let out = self.jobs.lock().unwrap()[j].1.clone();
-                    Ok(json!({"stdout": out, "stderr": "", "more": false}))
+                    // Like osh: at most 64 KB a reply, from the offset asked for.
+                    let from = args["stdout_offset"].as_u64().unwrap_or(0) as usize;
+                    let mut to = out.len().min(from + 65536);
+                    while !out.is_char_boundary(to) {
+                        to -= 1;
+                    }
+                    Ok(json!({"stdout": &out[from..to], "stderr": "",
+                        "stdout_offset": to, "stderr_offset": 0, "more": to < out.len()}))
                 }
                 "sandbox_apply" => Ok(json!({"name": "x", "action": "created"})),
                 _ => Ok(json!({})),
@@ -2684,6 +2696,7 @@ mod playbooks {
             RunnerExtras {
                 status: status.clone(),
                 playbooks_dir: Some(env.dir.path().join("playbooks")),
+                ..RunnerExtras::default()
             },
         );
         Env {
@@ -3494,10 +3507,9 @@ mod playbooks {
 
         #[tokio::test(start_paused = true)]
         async fn missing_report_is_noted_and_judged_as_before() {
-            let cases = [
-                (0, "plain text, no report".to_string(), "no JSON report"),
-                (0, "x".repeat(1_048_577), "1048576"),
-            ];
+            // (Output over the 128 MB reading limit gives the same note with the limit as
+            // its reason; a test of it would need that much output.)
+            let cases = [(0, "plain text, no report".to_string(), "no JSON report")];
             for (code, out, why) in cases {
                 let env = bsim(&[], claude_calls(vec![(code, out)], Starts::default()));
                 let id = queued(&env, Priority::Normal, Context::Personal);
@@ -3550,6 +3562,146 @@ mod playbooks {
         }
 
         // ---- Agent questions ----
+
+        mod transcripts {
+            use super::*;
+            use millhouse::transcripts::StepMeta;
+
+            fn home<T: OshTransport>(env: &Env<T>) -> std::path::PathBuf {
+                env.dir.path().join(TRANSCRIPTS_HOME)
+            }
+
+            /// The saved steps of the ticket's one run.
+            fn saved<T: OshTransport>(env: &Env<T>, id: &str) -> (String, Vec<StepMeta>) {
+                let runs = Transcripts::new(&home(env)).runs(id);
+                assert_eq!(runs.len(), 1, "{runs:?}");
+                (runs[0].started.clone(), runs[0].steps.clone())
+            }
+
+            fn agent_out(out: String) -> impl Fn(&Cmd) -> (i64, String) + Send + Sync + 'static {
+                let pass = passing(Count::default());
+                move |c| match c {
+                    Cmd::Agent(_) => (0, out.clone()),
+                    c => pass(c),
+                }
+            }
+
+            async fn run_to_end(env: &Env<Sim>) -> String {
+                let id = queued(env, Priority::Normal, Context::Personal);
+                env.runner.tick().await;
+                env.runner.wait_idle().await;
+                id
+            }
+
+            const STREAM_HEAD: &str = concat!(
+                r#"{"type":"system","subtype":"init"}"#,
+                "\n",
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}"#,
+                "\n"
+            );
+
+            #[tokio::test(start_paused = true)]
+            async fn a_claude_step_saves_its_transcript_and_reads_the_report_from_the_last_line() {
+                let out = format!("{STREAM_HEAD}{}\n", report(3, 0.5, "done"));
+                let env = bsim(&[], agent_out(out.clone()));
+                let id = run_to_end(&env).await;
+                let t = ticket(&env, &id);
+                assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+                assert!(
+                    !notes(&t, "agent: 3 turns, ~$0.5").is_empty(),
+                    "{:#?}",
+                    t.history
+                );
+                assert!(notes(&t, "transcript not saved").is_empty());
+                let (started, steps) = saved(&env, &id);
+                let agent: Vec<_> = steps.iter().filter(|s| s.name == "agent").collect();
+                assert_eq!(agent.len(), 1, "{steps:?}");
+                let s = agent[0];
+                assert_eq!((s.turns, s.cost_usd), (Some(3), Some(0.5)));
+                assert_eq!(s.outcome.as_deref(), Some("success"));
+                assert_eq!(s.attempt, 1);
+                assert_eq!(s.bytes, out.len() as u64);
+                let tr = Transcripts::new(&home(&env));
+                assert_eq!(tr.read(&id, &started, &s.file).unwrap(), out);
+                // Run steps are not saved.
+                assert!(steps.iter().all(|s| s.name != "prepare"), "{steps:?}");
+            }
+
+            #[tokio::test(start_paused = true)]
+            async fn a_report_is_found_after_many_chunks() {
+                // About 200 KB in lines of 100 characters: lines cross the 64 KB replies.
+                let line = format!(
+                    "{{\"type\":\"assistant\",\"pad\":\"{}\"}}\n",
+                    "x".repeat(70)
+                );
+                let mut out = line.repeat(2200);
+                out.push_str(&report(4, 1.25, "done"));
+                out.push('\n');
+                assert!(out.len() > 3 * 65536);
+                let env = bsim(&[], agent_out(out.clone()));
+                let id = run_to_end(&env).await;
+                let t = ticket(&env, &id);
+                assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+                assert!(
+                    !notes(&t, "agent: 4 turns, ~$1.25").is_empty(),
+                    "{:#?}",
+                    t.history
+                );
+                let (started, steps) = saved(&env, &id);
+                let s = steps.iter().find(|s| s.name == "agent").unwrap();
+                assert_eq!(s.bytes, out.len() as u64);
+                let back = Transcripts::new(&home(&env))
+                    .read(&id, &started, &s.file)
+                    .unwrap();
+                assert!(back == out, "saved text differs");
+            }
+
+            #[tokio::test(start_paused = true)]
+            async fn a_transcript_write_error_is_a_note_and_the_run_goes_on() {
+                use std::os::unix::fs::PermissionsExt;
+                let out = format!("{STREAM_HEAD}{}\n", report(3, 0.5, "done"));
+                let env = bsim(&[], agent_out(out));
+                std::fs::create_dir(home(&env)).unwrap();
+                std::fs::set_permissions(home(&env), std::fs::Permissions::from_mode(0o500))
+                    .unwrap();
+                let id = run_to_end(&env).await;
+                std::fs::set_permissions(home(&env), std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+                let t = ticket(&env, &id);
+                assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+                let n = notes(&t, "transcript not saved");
+                assert_eq!(
+                    n,
+                    ["comment: runner: agent: transcript not saved (permission denied)"]
+                );
+                // The report was still read.
+                assert!(
+                    !notes(&t, "agent: 3 turns, ~$0.5").is_empty(),
+                    "{:#?}",
+                    t.history
+                );
+                assert!(Transcripts::new(&home(&env)).runs(&id).is_empty());
+            }
+
+            #[tokio::test(start_paused = true)]
+            async fn a_saved_plan_with_json_output_still_reads_its_report() {
+                // `--output-format json` prints the report alone, with no final newline.
+                let env = bsim(&[], agent_out(report(2, 0.25, "done")));
+                let id = run_to_end(&env).await;
+                let t = ticket(&env, &id);
+                assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+                assert!(
+                    !notes(&t, "agent: 2 turns, ~$0.25").is_empty(),
+                    "{:#?}",
+                    t.history
+                );
+                let (_, steps) = saved(&env, &id);
+                assert_eq!(
+                    steps.iter().find(|s| s.name == "agent").unwrap().turns,
+                    Some(2)
+                );
+            }
+        }
 
         mod questions {
             use super::*;
@@ -3665,6 +3817,23 @@ mod playbooks {
 
             fn cost_note(turns: u32, cost: &str) -> String {
                 format!("comment: runner: agent: {turns} turns, ~${cost} (estimate)")
+            }
+
+            #[tokio::test(start_paused = true)]
+            async fn a_step_run_again_after_an_answer_saves_a_second_file() {
+                let env = qenv(1, &[], vec![asks(Q, 0.4, Some("s-1"))], Jobs::default());
+                let id = queued(&env, Priority::Normal, Context::Personal);
+                env.runner.tick().await;
+                asked(&env, &id, "Which database?").await;
+                env.runner.answer(&id, "sqlite").await.unwrap();
+                env.runner.wait_idle().await;
+                let home = env.dir.path().join(TRANSCRIPTS_HOME);
+                let runs = Transcripts::new(&home).runs(&id);
+                assert_eq!(runs.len(), 1, "{runs:?}");
+                let agent: Vec<_> = runs[0].steps.iter().filter(|s| s.name == "agent").collect();
+                assert_eq!(agent.len(), 2, "{:?}", runs[0].steps);
+                assert_ne!(agent[0].file, agent[1].file);
+                assert_ne!(agent[0].job, agent[1].job);
             }
 
             #[tokio::test(start_paused = true)]

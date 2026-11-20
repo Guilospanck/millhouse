@@ -16,6 +16,7 @@ use crate::playbooks::{self, PlaybookFile};
 use crate::runner_state::{Asked, RunRecord, RunnerState, RunnerStatus, StepProgress};
 use crate::store::{self, Filter, IfStatus, Store, StoreError, TicketEntry};
 use crate::ticket::{Context, Priority, Question, Status, Ticket};
+use crate::transcripts::{StepMeta, Transcripts};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -47,8 +48,10 @@ const MAX_OSH_BACKOFF: Duration = Duration::from_secs(300);
 const PAUSE_FIRST: Duration = Duration::from_secs(15 * 60);
 /// The longest such pause; further hits double it up to this.
 const PAUSE_MAX: Duration = Duration::from_secs(60 * 60);
-/// Most bytes of a Claude step's stdout (its JSON usage report) read.
-const REPORT_MAX_BYTES: usize = 1_048_576;
+/// Most bytes of a Claude step's stdout read (the rest is not looked at).
+const REPORT_MAX_BYTES: usize = 128 * 1024 * 1024;
+/// Most bytes kept of a line still open (no newline yet) while reading stdout.
+const LINE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Most chars of a panic message kept in a `runner crashed` reason.
 const PANIC_TEXT_CHARS: usize = 200;
 /// A ticket with this tag runs without its attachments (no osh share is asked for).
@@ -459,6 +462,61 @@ fn delay(poll: Duration, errors: u32) -> Duration {
     poll * (1u32 << errors.min(MAX_BACKOFF_STEPS))
 }
 
+/// Reads a stdout in pieces and keeps only the text since the last newline and the last
+/// complete line that is a `result` object. A line that grows past `LINE_MAX_BYTES`
+/// without a newline is dropped up to the next newline.
+#[derive(Default)]
+struct ReportScan {
+    open: String,
+    skipping: bool,
+    report: Option<String>,
+}
+
+impl ReportScan {
+    fn feed(&mut self, chunk: &str) {
+        let mut rest = chunk;
+        if self.skipping {
+            match rest.find('\n') {
+                Some(i) => {
+                    rest = &rest[i + 1..];
+                    self.skipping = false;
+                }
+                None => return,
+            }
+        }
+        self.open.push_str(rest);
+        if let Some(last) = self.open.rfind('\n') {
+            for line in self.open[..last].split('\n') {
+                Self::keep(&mut self.report, line);
+            }
+            self.open.drain(..=last);
+        }
+        if self.open.len() > LINE_MAX_BYTES {
+            self.open = String::new();
+            self.skipping = true;
+        }
+    }
+
+    fn keep(report: &mut Option<String>, line: &str) {
+        let line = line.trim();
+        // Cheap test first: most lines are not the report.
+        if line.contains("\"result\"")
+            && serde_json::from_str::<Value>(line)
+                .is_ok_and(|v| v.get("type").and_then(Value::as_str) == Some("result"))
+        {
+            *report = Some(line.to_string());
+        }
+    }
+
+    /// The last `result` line, the open one (the output may end without a newline) included.
+    fn finish(mut self) -> Option<String> {
+        if !self.skipping {
+            Self::keep(&mut self.report, &self.open);
+        }
+        self.report
+    }
+}
+
 /// Counts transient osh errors for one retried call.
 #[derive(Default)]
 struct Retry {
@@ -538,6 +596,7 @@ struct Inner<T: OshTransport> {
     backoff: Mutex<OshBackoff>,
     status: RunnerStatus,
     playbooks_dir: Option<PathBuf>,
+    transcripts: Option<Transcripts>,
     /// Claude usage-limit pauses per context.
     pauses: Mutex<HashMap<Context, ClaudePause>>,
     /// Runs waiting for a usage-limit pause to end or for the owner's answer: a subset of
@@ -566,6 +625,8 @@ pub struct RunnerExtras {
     pub status: RunnerStatus,
     /// The playbook folder; `None` runs without playbooks.
     pub playbooks_dir: Option<PathBuf>,
+    /// Where a Claude step's output is saved; `None` saves nothing.
+    pub transcripts: Option<Transcripts>,
 }
 
 impl<T: OshTransport> Clone for Runner<T> {
@@ -616,6 +677,7 @@ impl<T: OshTransport> Runner<T> {
                 backoff: Mutex::new(OshBackoff::new(poll_interval)),
                 status: extras.status,
                 playbooks_dir: extras.playbooks_dir,
+                transcripts: extras.transcripts,
                 pauses: Default::default(),
                 waiting: Default::default(),
                 born: Instant::now(),
@@ -1320,7 +1382,7 @@ impl<T: OshTransport> Runner<T> {
         let mut said = None;
         if step.claude && info.state == JobState::Exited {
             let base = resumed.as_ref().map_or(0.0, |a| a.session_cost_usd);
-            let report = self.read_report(id, &step.name, job, base).await;
+            let report = self.read_report(id, plan, job, base).await;
             if let Some((report, usage, own)) = &report {
                 plan.spent_usd += own;
                 if let Some(a) = asked.as_mut()
@@ -1542,18 +1604,52 @@ impl<T: OshTransport> Runner<T> {
     /// report's cost less `base`, what the session had cost before (never below zero).
     /// That cost is in the history line with its turns. None, after a history note, when
     /// there is no readable report.
+    ///
+    /// The whole stdout is read once, in order, and saved as the step's transcript (a
+    /// failure to save is a history note and the reading goes on). Only the open line and
+    /// the last `result` line are kept in memory.
     async fn read_report(
         &self,
         id: &str,
-        step: &str,
+        plan: &SavedPlan,
         job: &str,
         base: f64,
     ) -> Option<(ClaudeReport, Usage, f64)> {
+        let step = plan.steps[plan.index].name.as_str();
+        let mut writer = match &self.inner.transcripts {
+            Some(t) => match t.writer(id, &plan.started, plan.index, job) {
+                Ok(w) => Some(w),
+                Err(e) => {
+                    self.transcript_failed(id, step, &e).await;
+                    None
+                }
+            },
+            None => None,
+        };
+        let mut scan = ReportScan::default();
         let mut retry = Retry::default();
-        let out = loop {
-            match self.inner.osh.job_stdout(job, REPORT_MAX_BYTES).await {
-                Ok(out) => break Ok(out),
-                // A bad reply (an over-size report among them) is not tried again.
+        let (mut out_off, mut err_off, mut total) = (0u64, 0u64, 0usize);
+        let read = loop {
+            match self.inner.osh.job_output_from(job, out_off, err_off).await {
+                Ok(c) => {
+                    retry.ok();
+                    total += c.stdout.len();
+                    if total > REPORT_MAX_BYTES {
+                        break Err(OshError::Bad(format!(
+                            "output over {REPORT_MAX_BYTES} bytes"
+                        )));
+                    }
+                    if let Some(Err(e)) = writer.as_mut().map(|w| w.write(&c.stdout)) {
+                        writer = None;
+                        self.transcript_failed(id, step, &e).await;
+                    }
+                    scan.feed(&c.stdout);
+                    if !c.more || (c.stdout_offset == out_off && c.stderr_offset == err_off) {
+                        break Ok(());
+                    }
+                    (out_off, err_off) = (c.stdout_offset, c.stderr_offset);
+                }
+                // A bad reply is not tried again.
                 Err(e @ OshError::Bad(_)) => break Err(e),
                 Err(e) => match retry.on_error(e) {
                     Ok(()) => tokio::time::sleep(retry.wait(self.inner.poll)).await,
@@ -1561,10 +1657,33 @@ impl<T: OshTransport> Runner<T> {
                 },
             }
         };
-        let why = match out.map(|o| parse_report(&o)) {
+        let parsed = read.map(|()| scan.finish().and_then(|line| parse_report(&line)));
+        let own = |r: &ClaudeReport| (r.cost_usd - base).max(0.0);
+        if let Some(w) = writer {
+            let report = parsed
+                .as_ref()
+                .ok()
+                .and_then(|p| p.as_ref())
+                .map(|(r, _)| r);
+            let meta = StepMeta {
+                index: plan.index,
+                name: step.to_string(),
+                attempt: plan.attempt,
+                job: job.to_string(),
+                file: String::new(),
+                bytes: 0,
+                turns: report.map(|r| r.num_turns),
+                cost_usd: report.map(own),
+                outcome: report.map(|r| r.subtype.clone()),
+            };
+            if let Err(e) = w.finish(meta) {
+                self.transcript_failed(id, step, &e).await;
+            }
+        }
+        let why = match parsed {
             Ok(Some((report, raw))) => {
                 let usage = classify(&report, &raw);
-                let own = (report.cost_usd - base).max(0.0);
+                let own = own(&report);
                 let shown = ClaudeReport {
                     cost_usd: own,
                     ..report.clone()
@@ -1578,6 +1697,13 @@ impl<T: OshTransport> Runner<T> {
         let note = reason_head(&format!("runner: {step}: no usage report ("), &why);
         self.comment(id, &format!("{note})")).await;
         None
+    }
+
+    /// The history note for a transcript that could not be saved. The reason is the kind
+    /// of the I/O error only: no path and no text of the transcript.
+    async fn transcript_failed(&self, id: &str, step: &str, e: &io::Error) {
+        let note = format!("runner: {step}: transcript not saved ({})", e.kind());
+        self.comment(id, &note).await;
     }
 
     /// Claude's usage limit stopped the step at `plan.index`, which `started` then. Save
@@ -2340,6 +2466,7 @@ pub async fn start(
     let extras = RunnerExtras {
         status: status.clone(),
         playbooks_dir: Some(home.join(PLAYBOOKS_DIR)),
+        transcripts: Some(Transcripts::new(home)),
     };
     let runner = Runner::new_with(
         store,

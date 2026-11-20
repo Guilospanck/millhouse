@@ -210,8 +210,9 @@ pub fn answer_argv(argv: &[String], session_id: &str, answer: &str) -> Option<Ve
     Some(a)
 }
 
-/// [`plain_claude_argv`] with a JSON usage report on stdout and the budget's limits, each
-/// flag and each value its own argument.
+/// [`plain_claude_argv`] with Claude's output as one JSON line per event (`stream-json`,
+/// which needs `--verbose`; the usage report is the last line) and the budget's limits,
+/// each flag and each value its own argument.
 fn claude_argv(
     result_file: &str,
     project_dir: &str,
@@ -220,8 +221,8 @@ fn claude_argv(
     hooks: bool,
 ) -> Vec<String> {
     let mut a = plain_claude_argv(result_file, project_dir, prompt, hooks);
+    a.extend(["--output-format", "stream-json", "--verbose"].map(String::from));
     let mut flag = |f: &str, v: String| a.extend([f.to_string(), v]);
-    flag("--output-format", "json".into());
     if let Some(m) = &budget.model {
         flag("--model", m.clone());
     }
@@ -1132,6 +1133,16 @@ mod tests {
     }
 
     #[test]
+    fn answer_argv_keeps_the_stream_flags() {
+        let p = full();
+        let r = answer_argv(argv(&p.steps[2]), "s", "ok").unwrap();
+        let at = r.iter().position(|x| x == "--output-format").unwrap();
+        assert_eq!(r[at + 1], "stream-json");
+        assert_eq!(r[at + 2], "--verbose");
+        assert_eq!(r[r.len() - 2..], ["--resume", "s"]);
+    }
+
+    #[test]
     fn answer_argv_keeps_budget_flags() {
         let p = budgeted();
         let a = argv(&p.steps[2]);
@@ -1865,14 +1876,15 @@ mod tests {
     }
 
     #[test]
-    fn claude_steps_carry_output_json_and_budget_flags() {
+    fn claude_steps_ask_for_stream_json_and_verbose() {
         let mut p = budgeted();
         assert_eq!(p.run_max_usd, Some(10.0));
         assert_eq!(p.agent_budget, budget("sonnet", "high", 40, 2.5));
         assert_eq!(p.spent_usd, 0.0);
         let agent_tail = [
             "--output-format",
-            "json",
+            "stream-json",
+            "--verbose",
             "--model",
             "sonnet",
             "--effort",
@@ -1888,7 +1900,8 @@ mod tests {
             tail(&p.steps[5]),
             [
                 "--output-format",
-                "json",
+                "stream-json",
+                "--verbose",
                 "--model",
                 "haiku",
                 "--effort",
@@ -1933,7 +1946,10 @@ mod tests {
         );
         // No budget: only the JSON output flags.
         let p = full();
-        assert_eq!(tail(&p.steps[2]), ["--output-format", "json"]);
+        assert_eq!(
+            tail(&p.steps[2]),
+            ["--output-format", "stream-json", "--verbose"]
+        );
         assert_eq!(p.agent_budget, Budget::default());
         assert_eq!(p.run_max_usd, None);
         // A plan for a run from before playbooks keeps the old agent call.
@@ -1968,7 +1984,8 @@ mod tests {
             tail(&p.steps[1]),
             [
                 "--output-format",
-                "json",
+                "stream-json",
+                "--verbose",
                 "--model",
                 "x --y",
                 "--effort",

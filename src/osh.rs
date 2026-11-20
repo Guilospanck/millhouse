@@ -218,6 +218,16 @@ pub enum JobState {
     Lost,
 }
 
+/// One reply of `job_output`: the text since the offsets asked for and where to go on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputChunk {
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_offset: u64,
+    pub stderr_offset: u64,
+    pub more: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct JobInfo {
     pub state: JobState,
@@ -319,29 +329,42 @@ impl<T: OshTransport> OshClient<T> {
         })
     }
 
+    /// One `job_output` call, from the given offsets. The offsets in the chunk are where
+    /// to read next (the given ones when the reply names none).
+    pub async fn job_output_from(
+        &self,
+        job: &str,
+        stdout_offset: u64,
+        stderr_offset: u64,
+    ) -> Result<OutputChunk, OshError> {
+        let r = self
+            .transport
+            .call(
+                "job_output",
+                json!({ "job": job, "stdout_offset": stdout_offset, "stderr_offset": stderr_offset }),
+            )
+            .await?;
+        Ok(OutputChunk {
+            stdout: str_field(&r, "stdout")?,
+            stderr: str_field(&r, "stderr")?,
+            stdout_offset: r["stdout_offset"].as_u64().unwrap_or(stdout_offset),
+            stderr_offset: r["stderr_offset"].as_u64().unwrap_or(stderr_offset),
+            more: r["more"].as_bool().unwrap_or(false),
+        })
+    }
+
     /// The last `max_bytes` of stdout and stderr combined (stdout first).
     pub async fn job_tail(&self, job: &str, max_bytes: usize) -> Result<String, OshError> {
         let (mut out, mut err) = (String::new(), String::new());
         let (mut out_off, mut err_off) = (0u64, 0u64);
         loop {
-            let r = self
-                .transport
-                .call(
-                    "job_output",
-                    json!({ "job": job, "stdout_offset": out_off, "stderr_offset": err_off }),
-                )
-                .await?;
-            out.push_str(&str_field(&r, "stdout")?);
-            err.push_str(&str_field(&r, "stderr")?);
-            let (no, ne) = (
-                r["stdout_offset"].as_u64().unwrap_or(out_off),
-                r["stderr_offset"].as_u64().unwrap_or(err_off),
-            );
-            let more = r["more"].as_bool().unwrap_or(false);
-            if !more || (no == out_off && ne == err_off) {
+            let c = self.job_output_from(job, out_off, err_off).await?;
+            out.push_str(&c.stdout);
+            err.push_str(&c.stderr);
+            if !c.more || (c.stdout_offset == out_off && c.stderr_offset == err_off) {
                 break;
             }
-            (out_off, err_off) = (no, ne);
+            (out_off, err_off) = (c.stdout_offset, c.stderr_offset);
             // Bound memory: only the last `max_bytes` of each stream can matter.
             for s in [&mut out, &mut err] {
                 if s.len() > max_bytes {
@@ -360,26 +383,15 @@ impl<T: OshTransport> OshClient<T> {
         let mut out = String::new();
         let (mut out_off, mut err_off) = (0u64, 0u64);
         loop {
-            let r = self
-                .transport
-                .call(
-                    "job_output",
-                    json!({ "job": job, "stdout_offset": out_off, "stderr_offset": err_off }),
-                )
-                .await?;
-            out.push_str(&str_field(&r, "stdout")?);
+            let c = self.job_output_from(job, out_off, err_off).await?;
+            out.push_str(&c.stdout);
             if out.len() > limit {
                 return Err(OshError::Bad(format!("output over {limit} bytes")));
             }
-            let (no, ne) = (
-                r["stdout_offset"].as_u64().unwrap_or(out_off),
-                r["stderr_offset"].as_u64().unwrap_or(err_off),
-            );
-            let more = r["more"].as_bool().unwrap_or(false);
-            if !more || (no == out_off && ne == err_off) {
+            if !c.more || (c.stdout_offset == out_off && c.stderr_offset == err_off) {
                 return Ok(out);
             }
-            (out_off, err_off) = (no, ne);
+            (out_off, err_off) = (c.stdout_offset, c.stderr_offset);
         }
     }
 

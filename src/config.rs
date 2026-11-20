@@ -97,6 +97,8 @@ impl Default for OshConfig {
 pub struct RunnerConfig {
     pub max_concurrent: usize,
     pub poll_secs: u64,
+    /// Saved transcripts older than this many days are removed; `0` keeps them for ever.
+    pub keep_transcripts_days: u64,
 }
 
 impl Default for RunnerConfig {
@@ -104,6 +106,7 @@ impl Default for RunnerConfig {
         RunnerConfig {
             max_concurrent: 1,
             poll_secs: 30,
+            keep_transcripts_days: 30,
         }
     }
 }
@@ -586,6 +589,7 @@ mod tests {
         let c = Config::load_or_init(d.path(), None).unwrap();
         assert_eq!(c.runner.max_concurrent, 1);
         assert_eq!(c.runner.poll_secs, 30);
+        assert_eq!(c.runner.keep_transcripts_days, 30);
         assert_eq!(c.osh.url, "http://127.0.0.1:17800/mcp");
         assert_eq!(c.osh.program, PathBuf::from("osh"));
         assert_eq!(c.osh.token_file, d.path().join("osh-token"));

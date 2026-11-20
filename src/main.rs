@@ -12,6 +12,7 @@ use std::io::{IsTerminal, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 use tokio::sync::broadcast;
 
 #[derive(Parser)]
@@ -305,6 +306,12 @@ async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
             None
         }
     };
+    // Old saved transcripts: removed at start, then once a day.
+    let _cleanup = tokio::spawn(millhouse::transcripts::prune_every(
+        millhouse::transcripts::Transcripts::new(&home),
+        cfg.runner.keep_transcripts_days,
+        Duration::from_secs(24 * 3600),
+    ));
     println!("millhouse serving {}", cfg.tickets_dir.display());
     println!("board: http://127.0.0.1:{}/#token={token}", cfg.port);
     println!("MCP:   http://127.0.0.1:{}/mcp", cfg.port);

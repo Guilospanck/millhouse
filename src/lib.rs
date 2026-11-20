@@ -10,4 +10,5 @@ pub mod runner_state;
 pub mod setup;
 pub mod store;
 pub mod ticket;
+pub mod transcripts;
 pub mod watch;
