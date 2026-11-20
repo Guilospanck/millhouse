@@ -85,7 +85,7 @@ An agent can stop and ask you a question instead of guessing. Any Claude step ca
   - MCP (Model Context Protocol): the tool `answer_ticket(id, text)`.
   - Command line: `millhouse answer T-0007 "text"`. It talks to the running `millhouse serve` and gives up after 30 seconds.
 - An answer sets the ticket back to `working`. The same Claude session continues at the same step, in the same sandbox; steps that already passed are not run again.
-- Moving the ticket out of `needs_you` by hand cancels the run and keeps your change.
+- Moving the ticket out of `needs_you` by hand cancels the run and keeps your change. Moving it to `working` by hand is the exception: the run does not end, it asks the same question again.
 
 ## Playbooks
 

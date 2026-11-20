@@ -268,6 +268,10 @@
   }
 
   const isQueued = $derived(current.status === 'queued')
+  // Only the runner sets `needs_you`: offer it only as the status the ticket has now.
+  const statusOptions = $derived(
+    STATUSES.filter((s) => s !== 'needs_you' || s === current.status),
+  )
   const flagged = $derived(problems.length > 0)
   const queueBlocked = $derived(flagged && !isQueued)
   const fmt = (s: string) => s.replace('T', ' ').replace(/\.\d+/, '').replace('Z', ' UTC')
@@ -332,7 +336,7 @@
     <h3>Status</h3>
     <div class="row">
       <select bind:value={statusChoice} aria-label="Status">
-        {#each STATUSES as s (s)}
+        {#each statusOptions as s (s)}
           <option value={s}>{STATUS_LABELS[s]}</option>
         {/each}
       </select>

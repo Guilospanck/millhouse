@@ -346,6 +346,8 @@ enum StepFail {
     /// A fresh agent may get past it: a retry starts if any remain. The reason is cut to
     /// length already.
     Roadblock(String),
+    /// A roadblock whose retry is told more than its reason: (reason, detail).
+    RoadblockTold(String, String),
     /// The run ends here.
     Fatal(End),
     /// Claude's usage limit stopped the step: run it again once its context's pause ends.
@@ -381,6 +383,14 @@ fn failed(step: &PlanStep, why: String) -> StepFail {
     match step.phase {
         Phase::Prepare | Phase::Before => StepFail::Fatal(End::Blocked(why)),
         Phase::Agent | Phase::After | Phase::OnRoadblock => StepFail::Roadblock(why),
+    }
+}
+
+/// As [`failed`], but a retry is told `detail` instead of the reason `why`.
+fn failed_told(step: &PlanStep, why: &str, detail: String) -> StepFail {
+    match failed(step, why.to_string()) {
+        StepFail::Roadblock(why) => StepFail::RoadblockTold(why, detail),
+        fatal => fatal,
     }
 }
 
@@ -1327,9 +1337,13 @@ impl<T: OshTransport> Runner<T> {
                     self.pause_clean(c, started);
                 }
             }
-            let report_only = report.as_ref().map(|(r, _, _)| r);
-            self.check_question(id, sandbox, plan, job, report_only)
-                .await?;
+            // A plan saved before questions existed has no hook files and no question
+            // rule: a question file there is not read.
+            if plan.hooks {
+                let report_only = report.as_ref().map(|(r, _, _)| r);
+                self.check_question(id, sandbox, plan, job, report_only)
+                    .await?;
+            }
             if let Some((report, usage, _)) = &report {
                 match usage {
                     Usage::MaxTurns(n) => {
@@ -1414,7 +1428,14 @@ impl<T: OshTransport> Runner<T> {
             self.comment(id, &note).await;
             return Ok(());
         }
-        let (text, choices) = parsed.map_err(|_| failed(step, QUESTION_UNREADABLE.into()))?;
+        // The parse errors name the limit broken, never the file's text.
+        let (text, choices) = parsed.map_err(|e| {
+            failed_told(
+                step,
+                QUESTION_UNREADABLE,
+                format!("{QUESTION_UNREADABLE}: {e}"),
+            )
+        })?;
         let session_id = report
             .and_then(|r| r.session_id.clone())
             .filter(|s| !s.trim().is_empty())
@@ -1695,6 +1716,13 @@ impl<T: OshTransport> Runner<T> {
             }
             Err(StepFail::Fatal(end)) => return Err(end),
             Err(StepFail::Roadblock(why)) => (why.clone(), why),
+            Err(StepFail::RoadblockTold(why, detail)) => (why, detail),
+            // As any failed `prepare` or `before` step, it blocks at once.
+            Err(StepFail::SessionLost(_))
+                if matches!(plan.steps[plan.index].phase, Phase::Prepare | Phase::Before) =>
+            {
+                return Err(End::Blocked(SESSION_LOST.into()));
+            }
             Err(StepFail::SessionLost(detail)) => (SESSION_LOST.to_string(), detail),
         };
         *asked = None;

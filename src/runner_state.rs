@@ -223,6 +223,7 @@ mod tests {
             spent_usd: 1.5,
             run_max_usd: Some(10.0),
             agent_budget: Default::default(),
+            hooks: true,
         });
         RunnerState::open(p.clone())
             .unwrap()

@@ -3605,13 +3605,10 @@ mod playbooks {
                         result.store(o.result, Ordering::SeqCst);
                         (o.code, o.out)
                     }
-                    Cmd::Cat(f) if f == RESULT_FILE => {
-                        if result.load(Ordering::SeqCst) {
-                            (0, done(7))
-                        } else {
-                            (1, "cat: no such file".into())
-                        }
+                    Cmd::Cat(_) if !result.load(Ordering::SeqCst) => {
+                        (1, "cat: no such file".into())
                     }
+                    Cmd::Cat(f) if f == RESULT_FILE => (0, done(7)),
                     Cmd::Cat(_) => (0, r#"{"status":"pass"}"#.into()),
                     _ => (0, String::new()),
                 }
@@ -3894,6 +3891,35 @@ mod playbooks {
             }
 
             #[tokio::test(start_paused = true)]
+            async fn the_retry_after_an_unreadable_question_is_told_why() {
+                let bad = Out {
+                    code: 0,
+                    out: format!("question:not json\n{}", report(3, 0.2, "?")),
+                    result: false,
+                };
+                let env = qenv(1, &[("base.toml", CARGO_TEST)], vec![bad], Jobs::default());
+                let id = queued(&env, Priority::Normal, Context::Personal);
+                run_once(&env).await;
+                let t = ticket(&env, &id);
+                assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+                assert_eq!(
+                    notes(&t, ROADBLOCK),
+                    [
+                        "comment: runner: try 1 hit a roadblock: asked a question the runner could not read"
+                    ]
+                );
+                let a = agents(&cmds(&env));
+                assert_eq!(a.len(), 2, "{a:?}");
+                assert!(
+                    a[1].contains(
+                        "asked a question the runner could not read: question file is not valid JSON"
+                    ),
+                    "{}",
+                    a[1]
+                );
+            }
+
+            #[tokio::test(start_paused = true)]
             async fn a_question_without_session_id_is_a_roadblock() {
                 let env = qenv(1, &[], vec![asks(Q, 0.4, None)], Jobs::default());
                 let id = queued(&env, Priority::Normal, Context::Personal);
@@ -4060,6 +4086,137 @@ mod playbooks {
                     );
                     assert!(!a[2].contains("--resume"));
                 }
+            }
+
+            #[tokio::test(start_paused = true)]
+            async fn a_lost_session_in_a_before_step_blocks_at_once() {
+                let gone = failed_report("error_during_execution", 0, 0.0, "No conversation");
+                let outs = vec![
+                    asks(Q, 0.4, Some("s-1")),
+                    Out {
+                        code: 1,
+                        out: gone,
+                        result: false,
+                    },
+                ];
+                let files = [(
+                    "base.toml",
+                    "[[before]]\ninstruction = \"Check the setup.\"\n[roadblock]\nattempts = 2\n",
+                )];
+                let env = qenv(1, &files, outs, Jobs::default());
+                let id = queued(&env, Priority::Normal, Context::Personal);
+                env.runner.tick().await;
+                asked(&env, &id, "Which database?").await;
+                env.runner.answer(&id, "sqlite").await.unwrap();
+                env.runner.wait_idle().await;
+                let t = ticket(&env, &id);
+                assert_eq!(blocked_reason(&t), LOST, "{:#?}", t.history);
+                assert!(agents(&cmds(&env)).is_empty());
+                assert!(notes(&t, ROADBLOCK).is_empty(), "{:#?}", t.history);
+                assert!(env.state.all().is_empty());
+            }
+
+            #[test]
+            fn a_question_from_a_plan_saved_before_questions_is_ignored() {
+                let jobs = Jobs::default();
+                let mut slow = asks(Q, 0.4, Some("s-1"));
+                slow.out = slow.out.replacen('\n', "\nslow:30\n", 1);
+                let env = qenv(1, &[("base.toml", CARGO_TEST)], vec![slow], jobs.clone());
+                let id = queued(&env, Priority::Normal, Context::Personal);
+                let first = paused_runtime();
+                first.block_on(async {
+                    env.runner.tick().await;
+                    until("the agent job", || {
+                        env.state
+                            .get(&id)
+                            .is_some_and(|r| r.stage == "agent" && r.job.is_some())
+                    })
+                    .await;
+                    sleep(3 * SLOW).await;
+                });
+                first.shutdown_background();
+                rearm(&jobs);
+                // The record as a runner from before questions saved it.
+                let mut rec = env.state.get(&id).unwrap();
+                rec.plan.as_mut().unwrap().hooks = false;
+                env.state.put(rec).unwrap();
+                paused_runtime().block_on(async {
+                    let env2 = restarted_with(&env, jobs, SLOW, ask_calls(vec![]));
+                    env2.runner.resume().await;
+                    let idle = tokio::time::timeout(10 * MIN, env2.runner.wait_idle()).await;
+                    let t = ticket(&env2, &id);
+                    assert!(idle.is_ok(), "{:#?}", t.history);
+                    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+                    assert!(notes(&t, "asks:").is_empty(), "{:#?}", t.history);
+                    let r = notes(&t, ROADBLOCK);
+                    assert_eq!(r.len(), 1, "{:#?}", t.history);
+                    assert!(!r[0].contains("question"), "{}", r[0]);
+                    let a = agent_argvs(&env2);
+                    assert_eq!(a.len(), 1, "{a:?}");
+                    assert!(!a[0].iter().any(|x| x == "--settings"), "{:?}", a[0]);
+                    assert!(!a[0][8].contains("/sandbox/question.json"));
+                });
+            }
+
+            #[test]
+            fn a_restart_before_the_question_reaches_the_ticket_asks_it() {
+                let jobs = Jobs::default();
+                let env = qenv(1, &[], vec![asks(Q, 0.4, Some("s-1"))], jobs.clone());
+                let a = queued(&env, Priority::Normal, Context::Personal);
+                ask_then_stop(&env, &a);
+                // Ticket `b` as a restart leaves it between saving the asking record and
+                // putting the question on the ticket: `working`, with a waiting record.
+                let b = working_with_record(&env, None, None);
+                let mut rec = env.state.get(&a).unwrap();
+                env.state.remove(&a).unwrap();
+                env.store
+                    .set_status(&a, Status::Backlog, None, "owner")
+                    .unwrap();
+                rec.ticket = b.clone();
+                rec.sandbox = sandbox_of(&b);
+                env.state.put(rec).unwrap();
+                paused_runtime().block_on(async {
+                    let env2 = restarted_with(&env, jobs, SLOW, ask_calls(vec![]));
+                    env2.runner.resume().await;
+                    asked(&env2, &b, "Which database?").await;
+                    sleep(3 * SLOW).await;
+                    let t = ticket(&env2, &b);
+                    assert_eq!(t.status, Status::NeedsYou);
+                    assert_eq!(t.question.as_ref().unwrap().choices, ["sqlite", "postgres"]);
+                    assert_eq!(notes(&t, "asks:"), ["agent asks: Which database?"]);
+                    assert!(env2.fake.calls().is_empty(), "{:?}", env2.fake.calls());
+                    end_wait(&env2, &b).await;
+                });
+            }
+
+            #[test]
+            fn an_answer_lost_before_a_restart_is_dropped_and_can_be_given_again() {
+                let jobs = Jobs::default();
+                let env = qenv(1, &[], vec![asks(Q, 0.4, Some("s-1"))], jobs.clone());
+                let id = queued(&env, Priority::Normal, Context::Personal);
+                ask_then_stop(&env, &id);
+                let first = agent_argvs(&env);
+                // The answer reached the record but not the ticket.
+                let mut rec = env.state.get(&id).unwrap();
+                rec.asked.as_mut().unwrap().answer = Some("sqlite".into());
+                env.state.put(rec).unwrap();
+                paused_runtime().block_on(async {
+                    let env2 = restarted_with(&env, jobs, SLOW, ask_calls(vec![]));
+                    env2.runner.resume().await;
+                    sleep(3 * SLOW).await;
+                    assert_eq!(ticket(&env2, &id).status, Status::NeedsYou);
+                    let rec = env2.state.get(&id).unwrap();
+                    assert_eq!(rec.asked.as_ref().unwrap().answer, None);
+                    assert!(env2.fake.calls().is_empty(), "{:?}", env2.fake.calls());
+                    env2.runner.answer(&id, "postgres").await.unwrap();
+                    env2.runner.wait_idle().await;
+                    let t = ticket(&env2, &id);
+                    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+                    assert_eq!(
+                        agent_argvs(&env2),
+                        [answer_argv(&first[0], "s-1", "postgres").unwrap()]
+                    );
+                });
             }
 
             #[tokio::test(start_paused = true)]

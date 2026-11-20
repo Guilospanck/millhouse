@@ -155,6 +155,10 @@ pub struct SavedPlan {
     /// The agent step's budget, given to each retry agent.
     #[serde(default)]
     pub agent_budget: Budget,
+    /// Its `prepare` wrote the `Stop` hook files, so its Claude calls take `--settings`
+    /// and may ask the owner. False for a plan saved before questions existed.
+    #[serde(default)]
+    pub hooks: bool,
 }
 
 const AGENT: &str = "agent";
@@ -170,20 +174,25 @@ fn step_argv(result_file: &str, project_dir: &str, cmd: &[&str]) -> Vec<String> 
 
 /// `claude -p <prompt>`, started in `project_dir`, so Claude Code anchors its project (its
 /// CLAUDE.md, the folder its shell calls return to) there. The sandbox is the security
-/// boundary, so it runs without permission prompts.
-fn plain_claude_argv(result_file: &str, project_dir: &str, prompt: &str) -> Vec<String> {
-    step_argv(
-        result_file,
-        project_dir,
-        &[
-            "claude",
-            "-p",
-            prompt,
-            "--dangerously-skip-permissions",
-            "--settings",
-            "/sandbox/.millhouse/settings.json",
-        ],
-    )
+/// boundary, so it runs without permission prompts. `hooks`: the sandbox has the `Stop`
+/// hook files, so the call loads them with `--settings` (Claude Code exits at once when
+/// that file is missing).
+fn plain_claude_argv(
+    result_file: &str,
+    project_dir: &str,
+    prompt: &str,
+    hooks: bool,
+) -> Vec<String> {
+    let mut cmd = vec!["claude", "-p", prompt, "--dangerously-skip-permissions"];
+    if hooks {
+        cmd.extend(["--settings", "/sandbox/.millhouse/settings.json"]);
+    }
+    step_argv(result_file, project_dir, &cmd)
+}
+
+/// `prompt` without the rule on asking the owner, for a run without the hook files.
+fn without_question_rule(prompt: &str) -> String {
+    prompt.replace(&format!("- {RULE_QUESTION}\n"), "")
 }
 
 /// A Claude step's saved argv turned into the call that resumes its session with the
@@ -203,8 +212,14 @@ pub fn answer_argv(argv: &[String], session_id: &str, answer: &str) -> Option<Ve
 
 /// [`plain_claude_argv`] with a JSON usage report on stdout and the budget's limits, each
 /// flag and each value its own argument.
-fn claude_argv(result_file: &str, project_dir: &str, prompt: &str, budget: &Budget) -> Vec<String> {
-    let mut a = plain_claude_argv(result_file, project_dir, prompt);
+fn claude_argv(
+    result_file: &str,
+    project_dir: &str,
+    prompt: &str,
+    budget: &Budget,
+    hooks: bool,
+) -> Vec<String> {
+    let mut a = plain_claude_argv(result_file, project_dir, prompt, hooks);
     let mut flag = |f: &str, v: String| a.extend([f.to_string(), v]);
     flag("--output-format", "json".into());
     if let Some(m) = &budget.model {
@@ -229,13 +244,14 @@ fn agent_steps(
     prompt: &str,
     max_secs: Option<u64>,
     budget: &Budget,
+    hooks: bool,
 ) -> [PlanStep; 2] {
     [
         PlanStep {
             name,
             phase: Phase::Agent,
             action: Action::Exec {
-                argv: claude_argv(RESULT_FILE, project_dir, prompt, budget),
+                argv: claude_argv(RESULT_FILE, project_dir, prompt, budget, hooks),
                 verdict: false,
             },
             max_secs,
@@ -288,7 +304,7 @@ impl Resolver<'_> {
             name: d.name.clone(),
             phase,
             action: Action::Exec {
-                argv: claude_argv(STEP_RESULT_FILE, self.project_dir, &prompt, &budget),
+                argv: claude_argv(STEP_RESULT_FILE, self.project_dir, &prompt, &budget, true),
                 verdict: true,
             },
             max_secs: d.max_secs.or(self.default_max_secs),
@@ -342,6 +358,7 @@ pub fn build_plan(
         &prompt,
         default_max_secs,
         &sel.budget,
+        true,
     ));
     let after = r.steps(&sel.after, Phase::After);
     steps.extend(after.iter().cloned());
@@ -360,12 +377,14 @@ pub fn build_plan(
         spent_usd: 0.0,
         run_max_usd: sel.run_max_usd,
         agent_budget: sel.budget.clone(),
+        hooks: true,
     }
 }
 
 /// Today's list (`prepare`, `agent`, `check-result`) with no retries, for a run recorded
 /// before playbooks existed. `started` is left empty for the caller to set. Its agent call
-/// is the one such a run started (no JSON report), so it is not marked `claude`.
+/// is the one such a run started (no JSON report, no hook files, no question rule), so it
+/// is not marked `claude`.
 pub fn legacy_plan(
     t: &Ticket,
     repo_url: &str,
@@ -386,9 +405,11 @@ pub fn legacy_plan(
         default_max_secs,
         String::new(),
     );
+    p.hooks = false;
+    p.agent_prompt = without_question_rule(&p.agent_prompt);
     for s in p.steps.iter_mut().filter(|s| s.claude) {
         s.action = Action::Exec {
-            argv: plain_claude_argv(RESULT_FILE, &p.project_dir, &p.agent_prompt),
+            argv: plain_claude_argv(RESULT_FILE, &p.project_dir, &p.agent_prompt, false),
             verdict: false,
         };
         s.claude = false;
@@ -400,6 +421,7 @@ impl SavedPlan {
     /// `step` failed with `detail` (already cut to length by the caller). If a retry
     /// remains, append it whole (the `on_roadblock` steps, `agent (try N)`, `check-result`,
     /// the `after` steps) and return true; otherwise change nothing and return false.
+    /// Without `hooks`, the retry agent gets neither `--settings` nor the question rule.
     pub fn roadblock(&mut self, step: &str, detail: &str) -> bool {
         if self.attempt > self.attempts {
             return false;
@@ -410,7 +432,12 @@ impl SavedPlan {
             .iter()
             .find(|s| s.phase == Phase::Agent && matches!(s.action, Action::Exec { .. }))
             .and_then(|s| s.max_secs);
-        let prompt = retry_prompt(&self.agent_prompt, step, detail);
+        let base = if self.hooks {
+            self.agent_prompt.clone()
+        } else {
+            without_question_rule(&self.agent_prompt)
+        };
+        let prompt = retry_prompt(&base, step, detail);
         self.steps.extend(self.on_roadblock.iter().cloned());
         self.steps.extend(agent_steps(
             format!("{AGENT} (try {})", self.attempt),
@@ -418,6 +445,7 @@ impl SavedPlan {
             &prompt,
             max_secs,
             &self.agent_budget,
+            self.hooks,
         ));
         self.steps.extend(self.after.iter().cloned());
         self.pr_url = None;
@@ -633,7 +661,7 @@ fn clean_text(t: &str) -> String {
 
 /// The question file an agent left: `{"question":"...","choices":["..."]}`. The text is
 /// untrusted, so it is cleaned and bounded; a too-long question or choice list is an
-/// error, never cut.
+/// error, never cut. A choice that is blank once cleaned is dropped.
 pub fn parse_question(bytes: &[u8]) -> Result<(String, Vec<String>), String> {
     if bytes.len() > QUESTION_MAX_BYTES {
         return Err(format!("question file is over {QUESTION_MAX_BYTES} bytes"));
@@ -656,19 +684,24 @@ pub fn parse_question(bytes: &[u8]) -> Result<(String, Vec<String>), String> {
         Some(Value::Array(a)) => a.clone(),
         Some(_) => return Err("\"choices\" must be a list".into()),
     };
-    if raw.len() > CHOICES_MAX {
-        return Err(format!("at most {CHOICES_MAX} choices, not {}", raw.len()));
-    }
     let mut choices = Vec::new();
     for c in &raw {
         let c = clean_text(c.as_str().ok_or("a choice must be text")?);
         let n = c.chars().count();
-        if n == 0 || n > CHOICE_MAX_CHARS {
+        if n > CHOICE_MAX_CHARS {
             return Err(format!(
-                "a choice must be 1 to {CHOICE_MAX_CHARS} characters, not {n}"
+                "a choice must be at most {CHOICE_MAX_CHARS} characters, not {n}"
             ));
         }
-        choices.push(c);
+        if n > 0 {
+            choices.push(c);
+        }
+    }
+    if choices.len() > CHOICES_MAX {
+        return Err(format!(
+            "at most {CHOICES_MAX} choices, not {}",
+            choices.len()
+        ));
     }
     Ok((question, choices))
 }
@@ -1048,6 +1081,32 @@ mod tests {
     }
 
     #[test]
+    fn legacy_plan_keeps_the_old_agent_call() {
+        let p = legacy();
+        assert!(!p.hooks);
+        assert!(!p.agent_prompt.contains(RULE_QUESTION));
+        let a = argv(&p.steps[1]);
+        assert_eq!(a.len(), 10);
+        assert!(!a.iter().any(|x| x == "--settings"), "{a:?}");
+        assert!(!a[8].contains(RULE_QUESTION));
+    }
+
+    #[test]
+    fn a_plan_saved_before_hooks_retries_without_settings() {
+        assert!(full().hooks);
+        let mut v = serde_json::to_value(full()).unwrap();
+        v.as_object_mut().unwrap().remove("hooks");
+        let mut p: SavedPlan = serde_json::from_value(v).unwrap();
+        assert!(!p.hooks);
+        assert!(p.roadblock("a1", "boom"));
+        let retry = p.steps.iter().find(|s| s.name == "agent (try 2)").unwrap();
+        let a = argv(retry);
+        assert!(!a.iter().any(|x| x == "--settings"), "{a:?}");
+        assert!(!a[8].contains(RULE_QUESTION));
+        assert!(a.iter().any(|x| x == "--output-format"));
+    }
+
+    #[test]
     fn answer_argv_swaps_the_prompt_and_resumes() {
         let p = full();
         let a = argv(&p.steps[2]);
@@ -1125,7 +1184,28 @@ mod tests {
         assert!(q(r#"{"question":5}"#).is_err());
         assert!(q(r#"{"question":"x","choices":"a"}"#).is_err());
         assert!(q(r#"{"question":"x","choices":[1]}"#).is_err());
-        assert!(q(r#"{"question":"x","choices":[""]}"#).is_err());
+        assert!(q(r#"{"question":"x","choices":["a",2]}"#).is_err());
+    }
+
+    #[test]
+    fn parse_question_drops_blank_choices() {
+        assert_eq!(
+            q(r#"{"question":"x","choices":["", " a ", "\u0007 \n", "b"]}"#),
+            Ok(("x".into(), vec!["a".into(), "b".into()]))
+        );
+        assert_eq!(
+            q(r#"{"question":"x","choices":[""]}"#),
+            Ok(("x".into(), vec![]))
+        );
+        // Six choices that remain, plus blank ones: within the limit.
+        let six = r#"["1","","2","3"," ","4","5","6"]"#;
+        assert_eq!(
+            q(&format!(r#"{{"question":"x","choices":{six}}}"#))
+                .unwrap()
+                .1
+                .len(),
+            6
+        );
     }
 
     #[test]
@@ -1226,7 +1306,10 @@ mod tests {
             assert!(p.contains(c), "{c}");
         }
         let plan = legacy();
-        assert_eq!(plan.agent_prompt, p);
+        assert_eq!(
+            plan.agent_prompt,
+            p.replace(&format!("- {RULE_QUESTION}\n"), "")
+        );
         let agent = &plan.steps[1];
         assert_eq!(
             (agent.name.as_str(), &agent.phase),
@@ -1242,10 +1325,8 @@ mod tests {
                 "/sandbox/app",
                 "claude",
                 "-p",
-                p.as_str(),
-                "--dangerously-skip-permissions",
-                "--settings",
-                "/sandbox/.millhouse/settings.json"
+                plan.agent_prompt.as_str(),
+                "--dangerously-skip-permissions"
             ]
         );
     }
@@ -1857,7 +1938,7 @@ mod tests {
         assert_eq!(p.run_max_usd, None);
         // A plan for a run from before playbooks keeps the old agent call.
         let l = legacy();
-        assert_eq!(argv(&l.steps[1]).len(), 12);
+        assert_eq!(argv(&l.steps[1]).len(), 10);
         assert!(l.steps.iter().all(|s| !s.claude));
     }
 

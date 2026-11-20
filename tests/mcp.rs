@@ -529,3 +529,36 @@ async fn mcp_answer_ticket_answers() {
     assert_eq!(r.is_error, Some(true));
     assert!(text(&r).contains("not running"), "{}", text(&r));
 }
+
+#[tokio::test]
+async fn show_blocked_lists_tickets_that_need_you_with_their_question() {
+    use millhouse::ticket::{Question, Status};
+    let s = start().await;
+    let c = connect(&s).await;
+    let tools = tokio::time::timeout(WAIT, c.list_all_tools())
+        .await
+        .unwrap()
+        .unwrap();
+    let tool = tools.iter().find(|t| t.name == "show_blocked").unwrap();
+    let about = tool.description.as_deref().unwrap_or("");
+    assert!(
+        about.contains("needs_you") && about.contains("question"),
+        "{about}"
+    );
+    let t = json_of(&call(&c, "create_ticket", new_ticket("T", "p", "work")).await);
+    let id = t["id"].as_str().unwrap();
+    s.store
+        .set_status(id, Status::Working, None, "runner")
+        .unwrap();
+    let q = Question {
+        text: "Which database?".into(),
+        choices: vec!["sqlite".into()],
+        step: "agent".into(),
+        asked_at: time::OffsetDateTime::UNIX_EPOCH,
+    };
+    s.store.ask_if(id, Status::Working, q, "runner").unwrap();
+    let b = json_of(&call(&c, "show_blocked", json!({})).await);
+    assert_eq!(b.as_array().unwrap().len(), 1, "{b}");
+    assert_eq!(b[0]["ticket"]["id"], id);
+    assert_eq!(b[0]["question"], "Which database?");
+}

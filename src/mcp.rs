@@ -153,6 +153,9 @@ pub struct AttachmentParams {
 struct Blocked {
     ticket: crate::ticket::Ticket,
     reason: String,
+    /// The question a `needs_you` ticket waits on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    question: Option<String>,
 }
 
 fn ok_json<T: Serialize>(v: &T) -> CallToolResult {
@@ -523,18 +526,26 @@ impl TicketTools {
     }
 
     #[tool(
-        description = "Blocked tickets, each with the reason (the history entry that blocked it, with its note)."
+        description = "Tickets that need you: blocked tickets, each with the reason (the history entry that blocked it, with its note), then needs_you tickets, each with the question its agent asked (answer it with answer_ticket)."
     )]
     async fn show_blocked(&self) -> CallToolResult {
         let s = self.store.clone();
         run(move || {
-            Ok(entries_with_status(&s, Status::Blocked)
+            let blocked = entries_with_status(&s, Status::Blocked)
                 .into_iter()
                 .map(|ticket| Blocked {
                     reason: blocked_reason(&ticket),
                     ticket,
-                })
-                .collect::<Vec<_>>())
+                    question: None,
+                });
+            let asking = entries_with_status(&s, Status::NeedsYou)
+                .into_iter()
+                .map(|ticket| Blocked {
+                    reason: "waits for your answer".into(),
+                    question: ticket.question.as_ref().map(|q| q.text.clone()),
+                    ticket,
+                });
+            Ok(blocked.chain(asking).collect::<Vec<_>>())
         })
         .await
     }
