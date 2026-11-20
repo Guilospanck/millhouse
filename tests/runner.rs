@@ -41,16 +41,19 @@ fn setup_transport<T: OshTransport>(
         contexts,
         false,
         RunnerStatus::default(),
+        POLL,
         wrap,
     )
 }
 
-/// As `setup_transport`; `playbooks`: the runner reads playbooks from `<dir>/playbooks`.
+/// As `setup_transport`; `playbooks`: the runner reads playbooks from `<dir>/playbooks`;
+/// `poll`: the runner's poll interval.
 fn setup_full<T: OshTransport>(
     max_concurrent: usize,
     contexts: &str,
     playbooks: bool,
     status: RunnerStatus,
+    poll: Duration,
     wrap: impl FnOnce(Arc<FakeTransport>, &Store) -> T,
 ) -> Env<T> {
     let dir = tempfile::tempdir().unwrap();
@@ -77,7 +80,7 @@ fn setup_full<T: OshTransport>(
         OshClient::new(wrap(fake.clone(), &store)),
         cfg.clone(),
         state.clone(),
-        POLL,
+        poll,
         extras,
     );
     Env {
@@ -2168,7 +2171,7 @@ mod playbooks {
         exec: impl Fn(&Cmd) -> (i64, String) + Send + Sync + 'static,
         before: impl Fn(&Sim, &str, &Value) -> bool + Send + Sync + 'static,
     ) -> Env<Sim> {
-        let env = setup_full(1, PERSONAL, true, status, move |fake, store| Sim {
+        let env = setup_full(1, PERSONAL, true, status, POLL, move |fake, store| Sim {
             fake,
             store: store.clone(),
             jobs,
@@ -2600,21 +2603,31 @@ mod playbooks {
 
     /// A second runner over the same store, state file and osh jobs: a restarted process.
     fn restarted(env: &Env<Sim>, jobs: Jobs, results: Count, tests: Count) -> Env<Sim> {
+        let pass = passing(results);
+        restarted_with(env, jobs, POLL, move |c| match c {
+            Cmd::Run(_) => {
+                tests.n();
+                (0, String::new())
+            }
+            c => pass(c),
+        })
+    }
+
+    /// As `restarted`, with the second runner's own commands and poll interval.
+    fn restarted_with(
+        env: &Env<Sim>,
+        jobs: Jobs,
+        poll: Duration,
+        exec: impl Fn(&Cmd) -> (i64, String) + Send + Sync + 'static,
+    ) -> Env<Sim> {
         let fake = Arc::new(FakeTransport::new());
         fake.answer_no_screenshots(true);
         let state = RunnerState::open(env.dir.path().join("runner-state.json")).unwrap();
-        let pass = passing(results);
         let sim = Sim {
             fake: fake.clone(),
             store: env.store.clone(),
             jobs,
-            exec: Box::new(move |c| match c {
-                Cmd::Run(_) => {
-                    tests.n();
-                    (0, String::new())
-                }
-                c => pass(c),
-            }),
+            exec: Box::new(exec),
             before: Box::new(|_, _, _| false),
         };
         let status = RunnerStatus::default();
@@ -2623,7 +2636,7 @@ mod playbooks {
             OshClient::new(sim),
             env.cfg.clone(),
             state.clone(),
-            POLL,
+            poll,
             RunnerExtras {
                 status: status.clone(),
                 playbooks_dir: Some(env.dir.path().join("playbooks")),
@@ -2875,6 +2888,500 @@ mod playbooks {
         .collect();
         assert_eq!(got, want);
         assert!(env.status.steps().is_empty(), "cleared at the end");
+    }
+
+    // ---- Claude usage budgets ----
+
+    mod budgets {
+        use super::*;
+        use std::collections::VecDeque;
+        use tokio::time::{Instant, sleep};
+
+        /// Poll interval of these runners: a usage-limit wait is 15 minutes or more.
+        const SLOW: Duration = Duration::from_secs(1);
+        const MIN: Duration = Duration::from_secs(60);
+        const PAUSE: Duration = Duration::from_secs(15 * 60);
+        /// How late a wait may end: a few poll intervals.
+        const SLACK: Duration = Duration::from_secs(10);
+        const LIMIT_NOTE: &str = "Claude usage limit reached";
+
+        fn report(turns: u32, cost: f64, result: &str) -> String {
+            json!({"type": "result", "subtype": "success", "is_error": false,
+                "num_turns": turns, "total_cost_usd": cost, "result": result})
+            .to_string()
+        }
+
+        fn failed_report(subtype: &str, turns: u32, cost: f64, result: &str) -> String {
+            json!({"type": "result", "subtype": subtype, "is_error": true,
+                "num_turns": turns, "total_cost_usd": cost, "result": result})
+            .to_string()
+        }
+
+        fn limit_hit() -> (i64, String) {
+            let r = "You've hit your session limit · resets 3pm (Europe/Berlin)";
+            (1, failed_report("error_during_execution", 1, 0.0, r))
+        }
+
+        fn ok_run() -> (i64, String) {
+            (0, report(3, 0.1, "done"))
+        }
+
+        type Starts = Arc<Mutex<Vec<(Cmd, Instant)>>>;
+
+        /// Claude steps (agent and instruction) answer in turn from `outs`, then with
+        /// `ok_run()`; each start is recorded. Other commands pass.
+        fn claude_calls(
+            outs: Vec<(i64, String)>,
+            starts: Starts,
+        ) -> impl Fn(&Cmd) -> (i64, String) + Send + Sync + 'static {
+            let outs = Mutex::new(VecDeque::from(outs));
+            let pass = passing(Count::default());
+            move |c| match c {
+                Cmd::Agent(_) | Cmd::Claude(_) => {
+                    starts.lock().unwrap().push((c.clone(), Instant::now()));
+                    outs.lock().unwrap().pop_front().unwrap_or_else(ok_run)
+                }
+                c => pass(c),
+            }
+        }
+
+        /// The job a call starts, if it starts one of the run's steps.
+        fn started(tool: &str, args: &Value) -> Option<Cmd> {
+            (tool == "sandbox_exec"
+                && args["wait_secs"] == 0
+                && args["argv"][4] != "/sandbox/screenshots")
+                .then(|| cmd(&strs(&args["argv"])))
+        }
+
+        #[allow(clippy::type_complexity)]
+        fn budget_sim(
+            max: usize,
+            contexts: &str,
+            files: &[(&str, &str)],
+            status: RunnerStatus,
+            jobs: Jobs,
+            exec: impl Fn(&Cmd) -> (i64, String) + Send + Sync + 'static,
+            before: impl Fn(&Sim, &str, &Value) -> bool + Send + Sync + 'static,
+        ) -> Env<Sim> {
+            let env = setup_full(max, contexts, true, status, SLOW, move |fake, store| Sim {
+                fake,
+                store: store.clone(),
+                jobs,
+                exec: Box::new(exec),
+                before: Box::new(before),
+            });
+            write_playbooks(&env, files);
+            env
+        }
+
+        fn bsim(
+            files: &[(&str, &str)],
+            exec: impl Fn(&Cmd) -> (i64, String) + Send + Sync + 'static,
+        ) -> Env<Sim> {
+            budget_sim(
+                1,
+                PERSONAL,
+                files,
+                RunnerStatus::default(),
+                Jobs::default(),
+                exec,
+                |_, _, _| false,
+            )
+        }
+
+        /// The start times of the agent runs (`agent`) or of every Claude step.
+        fn times(starts: &Starts, agents_only: bool) -> Vec<Instant> {
+            starts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(c, _)| !agents_only || matches!(c, Cmd::Agent(_)))
+                .map(|(_, t)| *t)
+                .collect()
+        }
+
+        fn assert_gap(a: Instant, b: Instant, want: Duration) {
+            let gap = b - a;
+            assert!(gap >= want && gap < want + SLACK, "{gap:?}, want {want:?}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn usage_is_recorded_per_claude_step_and_summed() {
+            let status = RunnerStatus::default();
+            let slot: Arc<Mutex<Option<RunnerState>>> = Arc::default();
+            let seen: Arc<Mutex<Vec<(f64, f64)>>> = Arc::default();
+            let (st, sl, se) = (status.clone(), slot.clone(), seen.clone());
+            let outs = vec![
+                (0, report(3, 0.5, "opened the pull request")),
+                (0, report(2, 0.25, "looks fine")),
+            ];
+            let env = budget_sim(
+                1,
+                PERSONAL,
+                &[("base.toml", &format!("{REVIEW}{CARGO_TEST}"))],
+                status,
+                Jobs::default(),
+                claude_calls(outs, Starts::default()),
+                move |_, tool, args| {
+                    if let Some(Cmd::Run(_)) = started(tool, args) {
+                        let state = sl.lock().unwrap().clone().unwrap();
+                        let rec = state.all()[0].plan.clone().unwrap().spent_usd;
+                        let shown = st.steps()[0].1.spent_usd;
+                        se.lock().unwrap().push((rec, shown));
+                    }
+                    false
+                },
+            );
+            *slot.lock().unwrap() = Some(env.state.clone());
+            let id = queued(&env, Priority::Normal, Context::Personal);
+            run_once(&env).await;
+            let t = ticket(&env, &id);
+            assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+            assert_eq!(
+                notes(&t, " turns, ~$"),
+                [
+                    "comment: runner: agent: 3 turns, ~$0.50 (estimate)",
+                    "comment: runner: review: 2 turns, ~$0.25 (estimate)",
+                ]
+            );
+            // Saved with the record and shown on the status before the `run` step.
+            assert_eq!(*seen.lock().unwrap(), [(0.75, 0.75)]);
+            assert!(notes(&t, "no usage report").is_empty(), "{:#?}", t.history);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn max_turns_report_is_a_roadblock_named_turn_limit() {
+            let out = failed_report("error_max_turns", 30, 0.4, "");
+            let env = bsim(
+                &[("base.toml", CARGO_TEST)],
+                claude_calls(vec![(1, out)], Starts::default()),
+            );
+            let id = queued(&env, Priority::Normal, Context::Personal);
+            run_once(&env).await;
+            let t = ticket(&env, &id);
+            assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+            assert_eq!(
+                notes(&t, ROADBLOCK),
+                ["comment: runner: try 1 hit a roadblock: agent hit its turn limit (30 turns)"]
+            );
+            let a = agents(&cmds(&env));
+            assert_eq!(a.len(), 2);
+            assert!(
+                a[1].contains("agent hit its turn limit (30 turns)"),
+                "{}",
+                a[1]
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn max_budget_report_is_a_roadblock_named_budget() {
+            let out = failed_report("error_max_budget_usd", 12, 2.0, "");
+            let env = bsim(
+                &[("base.toml", CARGO_TEST)],
+                claude_calls(vec![(1, out)], Starts::default()),
+            );
+            let id = queued(&env, Priority::Normal, Context::Personal);
+            run_once(&env).await;
+            let t = ticket(&env, &id);
+            assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+            assert_eq!(
+                notes(&t, ROADBLOCK),
+                ["comment: runner: try 1 hit a roadblock: agent hit its budget (~$2.00 estimate)"]
+            );
+            assert_eq!(agents(&cmds(&env)).len(), 2);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn run_budget_used_blocks_instead_of_retrying() {
+            let claude = claude_calls(vec![(0, report(3, 1.5, "done"))], Starts::default());
+            let env = bsim(
+                &[(
+                    "base.toml",
+                    &format!("[budget]\nrun_max_usd = 1.0\n{CARGO_TEST}"),
+                )],
+                move |c| match c {
+                    Cmd::Run(_) => (1, "boom".into()),
+                    c => claude(c),
+                },
+            );
+            let id = queued(&env, Priority::Normal, Context::Personal);
+            run_once(&env).await;
+            let t = ticket(&env, &id);
+            assert_eq!(
+                blocked_reason(&t),
+                "run budget used (~$1.50 of $1.00, estimate): stage cargo test failed with exit code 1: boom"
+            );
+            assert_eq!(agents(&cmds(&env)).len(), 1);
+            assert!(env.state.all().is_empty());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn limit_hit_waits_then_reruns_the_same_step() {
+            let starts = Starts::default();
+            // No playbook: no retries, so a hit taken as a roadblock would block.
+            let env = bsim(&[], claude_calls(vec![limit_hit()], starts.clone()));
+            let id = queued(&env, Priority::Normal, Context::Personal);
+            env.runner.tick().await;
+            sleep(5 * MIN).await;
+            let t = ticket(&env, &id);
+            assert_eq!(t.status, Status::Working, "{:#?}", t.history);
+            let n = notes(&t, LIMIT_NOTE);
+            assert_eq!(n.len(), 1, "{:#?}", t.history);
+            let paused = env.status.pauses();
+            assert_eq!(paused.len(), 1);
+            assert_eq!(paused[0].0, "personal");
+            let until = paused[0].1;
+            assert_eq!(
+                n[0],
+                format!(
+                    "comment: runner: agent: {LIMIT_NOTE}; waiting until {:02}:{:02} UTC",
+                    until.hour(),
+                    until.minute()
+                )
+            );
+            let steps = env.status.steps();
+            assert_eq!(steps[0].1.step, "agent");
+            assert_eq!(steps[0].1.waiting_until, Some(until));
+            assert_eq!(times(&starts, true).len(), 1);
+
+            env.runner.wait_idle().await;
+            let t = ticket(&env, &id);
+            assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+            let s = times(&starts, true);
+            assert_eq!(s.len(), 2);
+            assert_gap(s[0], s[1], PAUSE);
+            let c = cmds(&env);
+            assert_eq!(c.iter().filter(|c| **c == Cmd::Prepare).count(), 1);
+            assert!(notes(&t, ROADBLOCK).is_empty(), "{:#?}", t.history);
+            assert_eq!(notes(&t, " turns, ~$").len(), 2);
+            // The clean rerun started after the hit: the pause is over.
+            assert!(env.status.pauses().is_empty());
+            assert!(env.state.all().is_empty());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn limit_hit_pauses_only_that_context() {
+            let env = budget_sim(
+                3,
+                &format!("{PERSONAL}{WORK}"),
+                &[],
+                RunnerStatus::default(),
+                Jobs::default(),
+                claude_calls(vec![limit_hit()], Starts::default()),
+                |_, _, _| false,
+            );
+            let a = queued(&env, Priority::Normal, Context::Personal);
+            env.runner.tick().await;
+            sleep(MIN).await;
+            assert_eq!(notes(&ticket(&env, &a), LIMIT_NOTE).len(), 1);
+            let w = queued(&env, Priority::Normal, Context::Work);
+            let b = queued(&env, Priority::Urgent, Context::Personal);
+            env.runner.tick().await;
+            sleep(MIN).await;
+            assert_eq!(ticket(&env, &w).status, Status::InReview);
+            assert_eq!(ticket(&env, &b).status, Status::Queued);
+            assert_eq!(ticket(&env, &a).status, Status::Working);
+            env.runner.wait_idle().await;
+            assert_eq!(ticket(&env, &a).status, Status::InReview);
+            assert_eq!(ticket(&env, &b).status, Status::Queued);
+            run_once(&env).await;
+            assert_eq!(ticket(&env, &b).status, Status::InReview);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn simultaneous_hits_double_once() {
+            let starts = Starts::default();
+            let env = budget_sim(
+                2,
+                PERSONAL,
+                &[],
+                RunnerStatus::default(),
+                Jobs::default(),
+                claude_calls(vec![limit_hit(); 4], starts.clone()),
+                |_, _, _| false,
+            );
+            let a = queued(&env, Priority::Normal, Context::Personal);
+            let b = queued(&env, Priority::Normal, Context::Personal);
+            run_once(&env).await;
+            for id in [&a, &b] {
+                let t = ticket(&env, id);
+                assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+                assert_eq!(notes(&t, LIMIT_NOTE).len(), 2, "{:#?}", t.history);
+            }
+            let s = times(&starts, true);
+            assert_eq!(s.len(), 6);
+            assert_gap(s[0], s[1], Duration::ZERO);
+            // Two hits at once: one 15-minute pause.
+            assert_gap(s[1], s[2], PAUSE);
+            assert_gap(s[2], s[3], Duration::ZERO);
+            // Two more at once: doubled once, to 30 minutes.
+            assert_gap(s[3], s[4], 2 * PAUSE);
+            assert_gap(s[4], s[5], Duration::ZERO);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn pause_resets_after_a_clean_step_started_after_the_hit() {
+            let starts = Starts::default();
+            // agent: hit, then clean; review: hit, then clean.
+            let outs = vec![limit_hit(), ok_run(), limit_hit()];
+            let env = bsim(&[("base.toml", REVIEW)], claude_calls(outs, starts.clone()));
+            let id = queued(&env, Priority::Normal, Context::Personal);
+            run_once(&env).await;
+            let t = ticket(&env, &id);
+            assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+            let s = times(&starts, false);
+            assert_eq!(s.len(), 4);
+            assert_gap(s[0], s[1], PAUSE);
+            // The clean agent run reset the pause: 15 minutes again, not 30.
+            assert_gap(s[2], s[3], PAUSE);
+            assert!(env.status.pauses().is_empty());
+        }
+
+        fn paused_runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap()
+        }
+
+        #[test]
+        fn restart_while_waiting_for_the_limit_reruns_the_step_once() {
+            let jobs = Jobs::default();
+            let env = budget_sim(
+                1,
+                PERSONAL,
+                &[],
+                RunnerStatus::default(),
+                jobs.clone(),
+                claude_calls(vec![(1, limit_hit().1)], Starts::default()),
+                |_, _, _| false,
+            );
+            let id = queued(&env, Priority::Normal, Context::Personal);
+            // The first process hits the limit and goes away while it waits.
+            let first = paused_runtime();
+            first.block_on(async {
+                env.runner.tick().await;
+                for _ in 0..60 {
+                    if !notes(&ticket(&env, &id), LIMIT_NOTE).is_empty() {
+                        break;
+                    }
+                    sleep(SLOW).await;
+                }
+                let t = ticket(&env, &id);
+                assert_eq!(notes(&t, LIMIT_NOTE).len(), 1, "{:#?}", t.history);
+                sleep(MIN).await;
+            });
+            first.shutdown_background();
+            let rec = env.state.get(&id).expect("record while waiting");
+            let plan = rec.plan.clone().unwrap();
+            assert_eq!(plan.steps[plan.index].name, "agent");
+            assert_eq!(rec.stage, "agent");
+            assert!(rec.job.is_some(), "{rec:?}");
+            assert_eq!(ticket(&env, &id).status, Status::Working);
+
+            let second = paused_runtime();
+            second.block_on(async {
+                let starts = Starts::default();
+                let env2 = restarted_with(&env, jobs, SLOW, claude_calls(vec![], starts.clone()));
+                let t0 = Instant::now();
+                env2.runner.resume().await;
+                env2.runner.wait_idle().await;
+                let t = ticket(&env2, &id);
+                assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+                // It followed the ended job, saw the hit again, waited, then ran it once.
+                assert_eq!(
+                    calls_of(&env2.fake, "job_status")[0]["job"],
+                    json!(rec.job.clone().unwrap())
+                );
+                assert_eq!(agents(&cmds(&env2)).len(), 1);
+                assert_eq!(notes(&t, LIMIT_NOTE).len(), 2, "{:#?}", t.history);
+                assert_gap(t0, times(&starts, true)[0], PAUSE);
+                assert!(env2.state.all().is_empty());
+            });
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn owner_moving_a_waiting_ticket_cancels() {
+            let starts = Starts::default();
+            let env = bsim(&[], claude_calls(vec![limit_hit()], starts.clone()));
+            let id = queued(&env, Priority::Normal, Context::Personal);
+            env.runner.tick().await;
+            sleep(MIN).await;
+            assert_eq!(notes(&ticket(&env, &id), LIMIT_NOTE).len(), 1);
+            owner_moves_working(&env.store, Status::Backlog);
+            let t0 = Instant::now();
+            env.runner.wait_idle().await;
+            assert!(t0.elapsed() < SLACK, "{:?}", t0.elapsed());
+            let t = ticket(&env, &id);
+            assert_eq!(t.status, Status::Backlog, "{:#?}", t.history);
+            assert_eq!(
+                t.history.last().unwrap().text,
+                format!("comment: {CANCELLED_NOTE}")
+            );
+            assert_eq!(times(&starts, true).len(), 1);
+            // The job had ended: nothing to cancel.
+            assert!(calls_of(&env.fake, "job_cancel").is_empty());
+            assert!(env.state.all().is_empty());
+            assert!(env.status.steps().is_empty());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn missing_report_is_noted_and_judged_as_before() {
+            let cases = [
+                (0, "plain text, no report".to_string(), "no JSON report"),
+                (0, "x".repeat(1_048_577), "1048576"),
+            ];
+            for (code, out, why) in cases {
+                let env = bsim(&[], claude_calls(vec![(code, out)], Starts::default()));
+                let id = queued(&env, Priority::Normal, Context::Personal);
+                run_once(&env).await;
+                let t = ticket(&env, &id);
+                assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+                let n = notes(&t, "no usage report");
+                assert_eq!(n.len(), 1, "{:#?}", t.history);
+                assert!(n[0].starts_with("comment: runner: agent: no usage report ("));
+                assert!(n[0].contains(why), "{}", n[0]);
+            }
+            // A failed step without a report: today's reason, from the job's output.
+            let env = bsim(
+                &[],
+                claude_calls(vec![(1, "plain crash text".into())], Starts::default()),
+            );
+            let id = queued(&env, Priority::Normal, Context::Personal);
+            run_once(&env).await;
+            assert_eq!(
+                blocked_reason(&ticket(&env, &id)),
+                "stage agent failed with exit code 1: plain crash text"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn failure_reason_uses_report_result_text() {
+            let out = || {
+                let r = "cannot reach the database";
+                (1, failed_report("error_during_execution", 4, 0.2, r))
+            };
+            let env = bsim(&[], claude_calls(vec![out()], Starts::default()));
+            let id = queued(&env, Priority::Normal, Context::Personal);
+            run_once(&env).await;
+            assert_eq!(
+                blocked_reason(&ticket(&env, &id)),
+                "stage agent failed with exit code 1: cannot reach the database"
+            );
+            // The retry agent is told the same text, not the raw report.
+            let env = bsim(
+                &[("base.toml", CARGO_TEST)],
+                claude_calls(vec![out()], Starts::default()),
+            );
+            let id = queued(&env, Priority::Normal, Context::Personal);
+            run_once(&env).await;
+            assert_eq!(ticket(&env, &id).status, Status::InReview);
+            let a = agents(&cmds(&env));
+            assert_eq!(a.len(), 2);
+            assert!(a[1].contains("cannot reach the database"), "{}", a[1]);
+            assert!(!a[1].contains("total_cost_usd"), "{}", a[1]);
+        }
     }
 }
 

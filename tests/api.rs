@@ -732,6 +732,8 @@ async fn runner_status_lists_ticket_steps() {
             index: 6,
             total: 7,
             attempt: 2,
+            spent_usd: 0.0,
+            waiting_until: None,
         },
     );
     let (_, v) = send_json(&app, req("GET", "/api/runner", Body::empty())).await;

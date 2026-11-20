@@ -8,19 +8,20 @@
 use crate::config::{Config, ContextConfig, read_osh_token};
 use crate::osh::{ExecResult, HttpTransport, JobInfo, JobState, OshClient, OshError, OshTransport};
 use crate::playbook::{
-    Action, AttachmentNote, Phase, PlanStep, SCREENSHOT_DIR, STEP_RESULT_FILE, SavedPlan,
-    build_plan, judge_verdict, legacy_plan,
+    Action, AttachmentNote, ClaudeReport, Phase, PlanStep, SCREENSHOT_DIR, STEP_RESULT_FILE,
+    SavedPlan, Usage, build_plan, classify, judge_verdict, legacy_plan, parse_report, usage_line,
 };
 use crate::playbooks::{self, PlaybookFile};
 use crate::runner_state::{RunRecord, RunnerState, RunnerStatus, StepProgress};
 use crate::store::{self, Filter, IfStatus, Store, StoreError, TicketEntry};
 use crate::ticket::{Context, Priority, Status, Ticket};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+use time::OffsetDateTime;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
@@ -41,6 +42,12 @@ const MAX_BACKOFF_STEPS: u32 = 4;
 const MAX_BAD_IN_A_ROW: u32 = 10;
 /// Longest runner-wide pause after failed reachability checks.
 const MAX_OSH_BACKOFF: Duration = Duration::from_secs(300);
+/// The first pause of a context after a Claude usage-limit hit.
+const PAUSE_FIRST: Duration = Duration::from_secs(15 * 60);
+/// The longest such pause; further hits double it up to this.
+const PAUSE_MAX: Duration = Duration::from_secs(60 * 60);
+/// Most bytes of a Claude step's stdout (its JSON usage report) read.
+const REPORT_MAX_BYTES: usize = 1_048_576;
 /// Most chars of a panic message kept in a `runner crashed` reason.
 const PANIC_TEXT_CHARS: usize = 200;
 /// A ticket with this tag runs without its attachments (no osh share is asked for).
@@ -136,6 +143,60 @@ impl OshBackoff {
     fn reset(&mut self, poll: Duration) {
         *self = OshBackoff::new(poll);
     }
+}
+
+/// A context's pause after a Claude usage-limit hit, in memory only. Its Claude steps
+/// wait, and none of its tickets is claimed, until `until`.
+struct ClaudePause {
+    until: Instant,
+    /// `until` on the wall clock, for the owner.
+    wall_until: OffsetDateTime,
+    /// When the current pause began.
+    began: Instant,
+    /// The length the next doubling hit sets.
+    next: Duration,
+    last_hit: Instant,
+}
+
+impl ClaudePause {
+    fn new(now: Instant, wall: OffsetDateTime) -> Self {
+        ClaudePause {
+            until: now + PAUSE_FIRST,
+            wall_until: wall + PAUSE_FIRST,
+            began: now,
+            next: (PAUSE_FIRST * 2).min(PAUSE_MAX),
+            last_hit: now,
+        }
+    }
+
+    fn active(&self, now: Instant) -> bool {
+        now < self.until
+    }
+
+    /// A further hit, from a step that started at `started`. Only a step that started
+    /// after the current pause began doubles it; hits at about the same time count once.
+    /// A pause already over is begun again at its length.
+    fn hit(&mut self, started: Instant, now: Instant, wall: OffsetDateTime) {
+        self.last_hit = now;
+        let len = if started > self.began {
+            let len = self.next;
+            self.next = (len * 2).min(PAUSE_MAX);
+            len
+        } else if !self.active(now) {
+            self.until - self.began
+        } else {
+            return;
+        };
+        self.until = now + len;
+        self.wall_until = wall + len;
+        self.began = now;
+    }
+}
+
+/// `t` as `HH:MM` (UTC).
+fn hh_mm(t: OffsetDateTime) -> String {
+    let t = t.to_offset(time::UtcOffset::UTC);
+    format!("{:02}:{:02}", t.hour(), t.minute())
 }
 
 /// The text of a panic payload, at most `PANIC_TEXT_CHARS` chars.
@@ -246,6 +307,8 @@ enum StepFail {
     Roadblock(String),
     /// The run ends here.
     Fatal(End),
+    /// Claude's usage limit stopped the step: run it again once its context's pause ends.
+    Again,
 }
 
 /// How a failed step counts: a failed `prepare` or `before` step blocks at once (a fresh
@@ -376,6 +439,8 @@ struct Inner<T: OshTransport> {
     backoff: Mutex<OshBackoff>,
     status: RunnerStatus,
     playbooks_dir: Option<PathBuf>,
+    /// Claude usage-limit pauses per context.
+    pauses: Mutex<HashMap<Context, ClaudePause>>,
 }
 
 pub struct Runner<T: OshTransport> {
@@ -442,6 +507,7 @@ impl<T: OshTransport> Runner<T> {
                 backoff: Mutex::new(OshBackoff::new(poll_interval)),
                 status: extras.status,
                 playbooks_dir: extras.playbooks_dir,
+                pauses: Default::default(),
             }),
         }
     }
@@ -458,6 +524,8 @@ impl<T: OshTransport> Runner<T> {
             return;
         }
         let mut queued = self.tickets_in(Status::Queued).await;
+        // A context paused by Claude's usage limit gets no new tickets.
+        queued.retain(|t| t.context.is_none_or(|c| self.pause_until(c).is_none()));
         // `list` is in id order and the sort is stable, so equal priorities stay oldest first.
         queued.sort_by_key(|t| rank(t.priority));
         let max = self.inner.cfg.runner.max_concurrent;
@@ -507,7 +575,9 @@ impl<T: OshTransport> Runner<T> {
             }
             let id = rec.ticket.clone();
             match self.with_store(move |s| s.get(&id)).await {
-                Ok(t) if t.status == Status::Working => live.push((rank(t.priority), rec)),
+                Ok(t) if t.status == Status::Working => {
+                    live.push((rank(t.priority), t.context, rec));
+                }
                 // Unreadable for now: keep the record for the next start.
                 Err(StoreError::Io(e)) => {
                     eprintln!("millhouse: runner: {}: cannot resume: {e}", rec.ticket);
@@ -527,9 +597,9 @@ impl<T: OshTransport> Runner<T> {
             }
         }
         // Most urgent first, then oldest id, as `tick` picks.
-        live.sort_by(|(ra, a), (rb, b)| ra.cmp(rb).then_with(|| a.ticket.cmp(&b.ticket)));
+        live.sort_by(|(ra, _, a), (rb, _, b)| ra.cmp(rb).then_with(|| a.ticket.cmp(&b.ticket)));
         let max = self.inner.cfg.runner.max_concurrent;
-        for (_, rec) in live {
+        for (_, context, rec) in live {
             let id = rec.ticket.clone();
             // Without a job, only a step that starts no job can be picked up again: a
             // result check (a read is safe to repeat), or the end of the list.
@@ -556,7 +626,9 @@ impl<T: OshTransport> Runner<T> {
                     admitted.insert(id.clone());
                 }
             }
-            self.spawn_run(id, move |me, _| async move { me.resume_ticket(rec).await });
+            self.spawn_run(id, move |me, _| async move {
+                me.resume_ticket(rec, context).await
+            });
         }
     }
 
@@ -679,10 +751,11 @@ impl<T: OshTransport> Runner<T> {
             .map_err(|e| reason_head("", &e))
     }
 
-    /// Carry on with a run an earlier runner process started, from its record.
-    async fn resume_ticket(&self, rec: RunRecord) {
+    /// Carry on with a run an earlier runner process started, from its record. `context`:
+    /// the ticket's, as read at the restart.
+    async fn resume_ticket(&self, rec: RunRecord, context: Option<Context>) {
         let id = rec.ticket.clone();
-        let end = self.resumed(&rec).await;
+        let end = self.resumed(&rec, context).await;
         self.finish(&id, end).await;
         self.forget(&id).await;
     }
@@ -692,7 +765,7 @@ impl<T: OshTransport> Runner<T> {
     /// gets today's list rebuilt. Every path that gives up before following the job
     /// cancels it first: it may still be running in the kept sandbox, and a later run
     /// there would work beside it.
-    async fn resumed(&self, rec: &RunRecord) -> End {
+    async fn resumed(&self, rec: &RunRecord, context: Option<Context>) -> End {
         let id = rec.ticket.as_str();
         let mut plan = match &rec.plan {
             Some(p) => p.clone(),
@@ -708,13 +781,17 @@ impl<T: OshTransport> Runner<T> {
         };
         // A job belongs to the exec step at the saved index; a result check (or the end
         // of the list) has none and is simply run again.
-        let step = plan.steps.get(plan.index).cloned();
-        if let (Some(job), Some(step)) = (&rec.job, step)
-            && let Action::Exec { verdict, .. } = &step.action
+        let exec = plan
+            .steps
+            .get(plan.index)
+            .is_some_and(|s| matches!(s.action, Action::Exec { .. }));
+        if let Some(job) = &rec.job
+            && exec
         {
-            self.show_step(id, &plan);
+            self.show_step(id, &plan, None);
+            // Its start is unknown: taken as now for the pause rules.
             let r = self
-                .end_exec(id, &rec.sandbox, &step, job, *verdict, true)
+                .end_exec(id, &rec.sandbox, context, &mut plan, job, None)
                 .await;
             if let Err(end) = self.settle(id, &mut plan, r).await {
                 self.collect_for(id, &rec.sandbox, &plan.started, &end)
@@ -722,7 +799,7 @@ impl<T: OshTransport> Runner<T> {
                 return end;
             }
         }
-        let end = self.run_from(id, &rec.sandbox, &mut plan).await;
+        let end = self.run_from(id, &rec.sandbox, context, &mut plan).await;
         self.collect_for(id, &rec.sandbox, &plan.started, &end)
             .await;
         end
@@ -868,7 +945,9 @@ impl<T: OshTransport> Runner<T> {
                 return End::Blocked(reason_head("cannot create sandbox: ", &e.to_string()));
             }
         }
-        let end = self.run_from(&t.id, &sandbox, &mut plan).await;
+        let end = self
+            .run_from(&t.id, &sandbox, Some(context), &mut plan)
+            .await;
         self.collect_for(&t.id, &sandbox, &plan.started, &end).await;
         end
     }
@@ -880,9 +959,21 @@ impl<T: OshTransport> Runner<T> {
     /// stands (the index advanced, a retry appended, the last pull request) and no job.
     /// A step that passed is thus on record until the next one starts; a restart then
     /// follows its ended job again, which is safe.
-    async fn run_from(&self, id: &str, sandbox: &str, plan: &mut SavedPlan) -> End {
+    ///
+    /// A Claude step first waits while the ticket's `context` is paused by Claude's usage
+    /// limit; a `run` step does not.
+    async fn run_from(
+        &self,
+        id: &str,
+        sandbox: &str,
+        context: Option<Context>,
+        plan: &mut SavedPlan,
+    ) -> End {
         while plan.index < plan.steps.len() {
             if let Err(end) = self.wait_slot(id).await {
+                return end;
+            }
+            if let Err(end) = self.wait_pause(id, context, plan).await {
                 return end;
             }
             // Never start a step once the owner has moved the ticket.
@@ -892,8 +983,8 @@ impl<T: OshTransport> Runner<T> {
             if let Err(end) = self.save(record(id, sandbox, plan, None)).await {
                 return end;
             }
-            self.show_step(id, plan);
-            let r = self.run_step(id, sandbox, plan).await;
+            self.show_step(id, plan, None);
+            let r = self.run_step(id, sandbox, context, plan).await;
             if let Err(end) = self.settle(id, plan, r).await {
                 return end;
             }
@@ -905,8 +996,9 @@ impl<T: OshTransport> Runner<T> {
         }
     }
 
-    /// Report the step at `plan.index` on the runner status.
-    fn show_step(&self, id: &str, plan: &SavedPlan) {
+    /// Report the step at `plan.index` on the runner status; `waiting_until`: it waits for
+    /// Claude's usage limit until then.
+    fn show_step(&self, id: &str, plan: &SavedPlan, waiting_until: Option<OffsetDateTime>) {
         if let Some(s) = plan.steps.get(plan.index) {
             self.inner.status.set_step(
                 id,
@@ -915,6 +1007,8 @@ impl<T: OshTransport> Runner<T> {
                     index: plan.index + 1,
                     total: plan.steps.len(),
                     attempt: plan.attempt,
+                    spent_usd: plan.spent_usd,
+                    waiting_until,
                 },
             );
         }
@@ -925,6 +1019,7 @@ impl<T: OshTransport> Runner<T> {
         &self,
         id: &str,
         sandbox: &str,
+        context: Option<Context>,
         plan: &mut SavedPlan,
     ) -> Result<(), StepFail> {
         let step = plan.steps[plan.index].clone();
@@ -937,28 +1032,63 @@ impl<T: OshTransport> Runner<T> {
                 End::Blocked(why) => Err(StepFail::Roadblock(why)),
                 end => Err(StepFail::Fatal(end)),
             },
-            Action::Exec { argv, verdict } => {
+            Action::Exec { argv, .. } => {
+                let started = Instant::now();
                 let job = self
                     .start_stage(id, sandbox, plan, argv, step.max_secs)
                     .await
                     .map_err(StepFail::Fatal)?;
-                self.end_exec(id, sandbox, &step, &job, *verdict, false)
+                self.end_exec(id, sandbox, context, plan, &job, Some(started))
                     .await
             }
         }
     }
 
-    /// Follow an exec step's job to its end, then judge its verdict file if it has one.
+    /// Follow the job of the exec step at `plan.index` to its end, read a Claude step's
+    /// usage report, then judge the exit code and the verdict file if it has one.
+    /// `started`: when the job was started in this process; `None` for a job followed
+    /// again after a restart (its start is then taken as now).
     async fn end_exec(
         &self,
         id: &str,
         sandbox: &str,
-        step: &PlanStep,
+        context: Option<Context>,
+        plan: &mut SavedPlan,
         job: &str,
-        verdict: bool,
-        resumed: bool,
+        started: Option<Instant>,
     ) -> Result<(), StepFail> {
-        self.follow_stage(id, step, job, resumed).await?;
+        let step = plan.steps[plan.index].clone();
+        let verdict = matches!(step.action, Action::Exec { verdict: true, .. });
+        let info = self.follow_stage(id, &step, job, started.is_none()).await?;
+        let started = started.unwrap_or_else(Instant::now);
+        let mut said = None;
+        if step.claude
+            && info.state == JobState::Exited
+            && let Some((report, usage)) = self.read_report(id, &step.name, job).await
+        {
+            plan.spent_usd += report.cost_usd;
+            if usage == Usage::LimitHit {
+                return Err(self
+                    .limit_hit(id, sandbox, context, plan, job, started)
+                    .await);
+            }
+            if let Some(c) = context {
+                self.pause_clean(c, started);
+            }
+            match usage {
+                Usage::MaxTurns(n) => {
+                    let why = format!("{} hit its turn limit ({n} turns)", step.name);
+                    return Err(failed(&step, reason("", &why)));
+                }
+                Usage::MaxBudget(x) => {
+                    let why = format!("{} hit its budget (~${x:.2} estimate)", step.name);
+                    return Err(failed(&step, reason("", &why)));
+                }
+                Usage::Ok | Usage::LimitHit => {}
+            }
+            said = report.result.filter(|r| !r.trim().is_empty());
+        }
+        self.judge_job(&step, job, &info, said.as_deref()).await?;
         if !verdict {
             return Ok(());
         }
@@ -966,8 +1096,133 @@ impl<T: OshTransport> Runner<T> {
         let out = self
             .read_file(sandbox, STEP_RESULT_FILE)
             .await
-            .map_err(|why| failed(step, why))?;
-        judge_verdict(&out).map_err(|why| failed(step, reason(&prefix, &why)))
+            .map_err(|why| failed(&step, why))?;
+        judge_verdict(&out).map_err(|why| failed(&step, reason(&prefix, &why)))
+    }
+
+    /// The usage report on `job`'s stdout and what it says, after a history line with its
+    /// turns and cost. None, after a history note, when there is no readable report.
+    async fn read_report(&self, id: &str, step: &str, job: &str) -> Option<(ClaudeReport, Usage)> {
+        let mut retry = Retry::default();
+        let out = loop {
+            match self.inner.osh.job_stdout(job, REPORT_MAX_BYTES).await {
+                Ok(out) => break Ok(out),
+                // A bad reply (an over-size report among them) is not tried again.
+                Err(e @ OshError::Bad(_)) => break Err(e),
+                Err(e) => match retry.on_error(e) {
+                    Ok(()) => tokio::time::sleep(retry.wait(self.inner.poll)).await,
+                    Err(e) => break Err(e),
+                },
+            }
+        };
+        let why = match out.map(|o| parse_report(&o)) {
+            Ok(Some((report, raw))) => {
+                self.comment(id, &usage_line(step, &report)).await;
+                let usage = classify(&report, &raw);
+                return Some((report, usage));
+            }
+            Ok(None) => "no JSON report in its output".to_string(),
+            Err(e) => e.to_string(),
+        };
+        let note = reason_head(&format!("runner: {step}: no usage report ("), &why);
+        self.comment(id, &format!("{note})")).await;
+        None
+    }
+
+    /// Claude's usage limit stopped the step at `plan.index`, which `started` then. Save
+    /// the record with its ended job (a restart follows it again, sees the hit and waits),
+    /// pause the context, and say until when.
+    async fn limit_hit(
+        &self,
+        id: &str,
+        sandbox: &str,
+        context: Option<Context>,
+        plan: &SavedPlan,
+        job: &str,
+        started: Instant,
+    ) -> StepFail {
+        let step = &plan.steps[plan.index].name;
+        let Some(c) = context else {
+            return StepFail::Fatal(End::Blocked(format!(
+                "stage {step}: Claude usage limit reached, and the ticket has no context"
+            )));
+        };
+        if let Err(end) = self
+            .save(record(id, sandbox, plan, Some(job.to_string())))
+            .await
+        {
+            return StepFail::Fatal(end);
+        }
+        let until = self.pause_hit(c, started);
+        let note = format!(
+            "runner: {step}: Claude usage limit reached; waiting until {} UTC",
+            hh_mm(until)
+        );
+        self.comment(id, &note).await;
+        StepFail::Again
+    }
+
+    /// Count a usage-limit hit for context `c` by a step that started at `started`; the
+    /// pause's end on the wall clock.
+    fn pause_hit(&self, c: Context, started: Instant) -> OffsetDateTime {
+        let (now, wall) = (Instant::now(), OffsetDateTime::now_utc());
+        let mut pauses = lock(&self.inner.pauses);
+        let p = match pauses.entry(c) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                let p = e.into_mut();
+                p.hit(started, now, wall);
+                p
+            }
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(ClaudePause::new(now, wall)),
+        };
+        self.inner.status.set_pause(context_name(c), p.wall_until);
+        p.wall_until
+    }
+
+    /// A Claude step of context `c` that started at `started` ended without a limit hit:
+    /// if it started after the latest hit, the pause is over and its length resets.
+    fn pause_clean(&self, c: Context, started: Instant) {
+        let mut pauses = lock(&self.inner.pauses);
+        if pauses.get(&c).is_some_and(|p| started > p.last_hit) {
+            pauses.remove(&c);
+            self.inner.status.clear_pause(context_name(c));
+        }
+    }
+
+    /// The wall-clock end of context `c`'s pause while one is on; once it is over, the
+    /// status stops showing it.
+    fn pause_until(&self, c: Context) -> Option<OffsetDateTime> {
+        let pauses = lock(&self.inner.pauses);
+        let p = pauses.get(&c)?;
+        if p.active(Instant::now()) {
+            return Some(p.wall_until);
+        }
+        self.inner.status.clear_pause(context_name(c));
+        None
+    }
+
+    /// Before a Claude step: wait while `context` is paused, checking the ticket every poll
+    /// interval; the owner moving it out of `working` ends the run as cancelled.
+    async fn wait_pause(
+        &self,
+        id: &str,
+        context: Option<Context>,
+        plan: &SavedPlan,
+    ) -> Result<(), End> {
+        let Some(c) = context else {
+            return Ok(());
+        };
+        if !plan.steps.get(plan.index).is_some_and(|s| s.claude) {
+            return Ok(());
+        }
+        while let Some(until) = self.pause_until(c) {
+            self.show_step(id, plan, Some(until));
+            if self.left_working(id).await {
+                return Err(End::Cancelled);
+            }
+            tokio::time::sleep(self.inner.poll).await;
+        }
+        Ok(())
     }
 
     /// Move `plan` on after a step: past it when it passed; on a roadblock, to a freshly
@@ -984,6 +1239,8 @@ impl<T: OshTransport> Runner<T> {
                 return Ok(());
             }
             Err(StepFail::Fatal(end)) => return Err(end),
+            // The same step runs again, after the pause.
+            Err(StepFail::Again) => return Ok(()),
             Err(StepFail::Roadblock(why)) => why,
         };
         let step = plan.steps[plan.index].name.clone();
@@ -1003,6 +1260,16 @@ impl<T: OshTransport> Runner<T> {
         );
         self.comment(id, &note).await;
         let tried = plan.attempt;
+        if plan.attempt <= plan.attempts
+            && let Some(max) = plan.run_max_usd
+            && plan.spent_usd >= max
+        {
+            let spent = plan.spent_usd;
+            return Err(End::Blocked(reason(
+                &format!("run budget used (~${spent:.2} of ${max:.2}, estimate): "),
+                &why,
+            )));
+        }
         // The retry starts right after the list as it is; what is left of this try (its
         // later `after` steps) is skipped.
         let next = plan.steps.len();
@@ -1061,7 +1328,7 @@ impl<T: OshTransport> Runner<T> {
         step: &PlanStep,
         job: &str,
         resumed: bool,
-    ) -> Result<(), StepFail> {
+    ) -> Result<JobInfo, StepFail> {
         let name = step.name.as_str();
         let fatal = |r: String| StepFail::Fatal(End::Blocked(r));
         let lost =
@@ -1087,6 +1354,19 @@ impl<T: OshTransport> Runner<T> {
                 info
             }
         };
+        Ok(info)
+    }
+
+    /// Judge how a step's job ended. A failure's reason ends with `said` (a Claude step's
+    /// report text) or else the end of the job's output.
+    async fn judge_job(
+        &self,
+        step: &PlanStep,
+        job: &str,
+        info: &JobInfo,
+        said: Option<&str>,
+    ) -> Result<(), StepFail> {
+        let name = step.name.as_str();
         // An exit code is the step's own verdict (a roadblock or a block by its phase); any
         // other end is osh's and blocks.
         let (what, exited) = match (info.state, info.exit_code) {
@@ -1101,15 +1381,18 @@ impl<T: OshTransport> Runner<T> {
             (JobState::Lost, _) => ("was lost".to_string(), false),
             (JobState::Running, _) => ("is still running".to_string(), false),
         };
-        let tail = match self.inner.osh.job_tail(job, TAIL_BYTES).await {
-            Ok(t) => t,
-            Err(e) => format!("(no output: {e})"),
+        let tail = match said {
+            Some(s) => s.to_string(),
+            None => match self.inner.osh.job_tail(job, TAIL_BYTES).await {
+                Ok(t) => t,
+                Err(e) => format!("(no output: {e})"),
+            },
         };
         let why = reason(&format!("stage {name} {what}: "), tail.trim_end());
         Err(if exited {
             failed(step, why)
         } else {
-            fatal(why)
+            StepFail::Fatal(End::Blocked(why))
         })
     }
 
@@ -1707,6 +1990,45 @@ mod tests {
         b.reset(poll);
         assert!(!b.active(now));
         assert_eq!(b.next, poll);
+    }
+
+    #[test]
+    fn claude_pause_doubles_once_per_pause_up_to_an_hour() {
+        let t0 = Instant::now();
+        let wall = OffsetDateTime::UNIX_EPOCH;
+        let s = Duration::from_secs(1);
+        let mut p = ClaudePause::new(t0, wall);
+        assert_eq!(
+            (p.until, p.wall_until),
+            (t0 + PAUSE_FIRST, wall + PAUSE_FIRST)
+        );
+        // A step that started before the pause began: the same pause.
+        p.hit(t0 - s, t0 + s, wall);
+        assert_eq!(
+            (p.until, p.began, p.last_hit),
+            (t0 + PAUSE_FIRST, t0, t0 + s)
+        );
+        // Started after it began: doubled, from now.
+        let t1 = t0 + PAUSE_FIRST + s;
+        p.hit(t1 - s, t1, wall);
+        assert_eq!((p.until, p.began), (t1 + 2 * PAUSE_FIRST, t1));
+        let mut t = t1;
+        for _ in 0..5 {
+            p.hit(t + s, t + 2 * s, wall);
+            t += 2 * s;
+        }
+        assert_eq!(p.until - p.began, PAUSE_MAX);
+        // An old step's hit once the pause is over begins it again at its length.
+        let late = p.until + s;
+        p.hit(p.began - s, late, wall);
+        assert_eq!((p.until, p.began), (late + PAUSE_MAX, late));
+        assert!(p.active(late) && !p.active(late + PAUSE_MAX));
+    }
+
+    #[test]
+    fn hh_mm_is_utc() {
+        let t = time::macros::datetime!(2026-11-20 14:05:59 +02:00);
+        assert_eq!(hh_mm(t), "12:05");
     }
 
     #[tokio::test(start_paused = true)]

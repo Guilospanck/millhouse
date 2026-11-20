@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use crate::playbook::SavedPlan;
 
@@ -251,6 +252,8 @@ mod tests {
 pub struct RunnerStatus(
     Arc<RwLock<(bool, Option<String>)>>,
     Arc<RwLock<BTreeMap<String, StepProgress>>>,
+    /// Claude usage-limit pauses: context name to the pause's end.
+    Arc<RwLock<BTreeMap<String, OffsetDateTime>>>,
 );
 
 impl Default for RunnerStatus {
@@ -258,17 +261,23 @@ impl Default for RunnerStatus {
         RunnerStatus(
             Arc::new(RwLock::new((false, Some("not started".into())))),
             Arc::default(),
+            Arc::default(),
         )
     }
 }
 
 /// Where a ticket is in its step list (`index` is 1-based).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StepProgress {
     pub step: String,
     pub index: usize,
     pub total: usize,
     pub attempt: u32,
+    /// Estimated dollars the run's Claude steps have used so far.
+    pub spent_usd: f64,
+    /// Set while the ticket waits for its context's Claude usage limit to lift.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub waiting_until: Option<OffsetDateTime>,
 }
 
 impl RunnerStatus {
@@ -293,6 +302,31 @@ impl RunnerStatus {
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Record that `context`'s Claude steps are paused until `until`.
+    pub fn set_pause(&self, context: &str, until: OffsetDateTime) {
+        self.2
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(context.to_string(), until);
+    }
+
+    pub fn clear_pause(&self, context: &str) {
+        self.2
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(context);
+    }
+
+    /// The paused contexts and their ends, sorted by context name.
+    pub fn pauses(&self) -> Vec<(String, OffsetDateTime)> {
+        self.2
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
             .collect()
     }
 
@@ -322,6 +356,8 @@ mod status_tests {
             index,
             total: 3,
             attempt: 1,
+            spent_usd: 0.0,
+            waiting_until: None,
         };
         s.set_step("T-2", p("agent", 2));
         s.set_step("T-1", p("prepare", 1));
@@ -335,6 +371,36 @@ mod status_tests {
         s.clear_step("nope");
         assert_eq!(s.steps().len(), 1);
         assert_eq!(s.snapshot(), (false, Some("not started".into())));
+    }
+
+    #[test]
+    fn pauses_set_clear_and_sort() {
+        let s = RunnerStatus::default();
+        let at = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        s.set_pause("work", at);
+        s.set_pause("personal", at);
+        assert_eq!(
+            s.pauses(),
+            [("personal".to_string(), at), ("work".to_string(), at)]
+        );
+        s.clear_pause("work");
+        s.clear_pause("nope");
+        assert_eq!(s.pauses(), [("personal".to_string(), at)]);
+    }
+
+    #[test]
+    fn step_progress_serializes_waiting_until_as_rfc3339() {
+        let p = StepProgress {
+            step: "agent".into(),
+            index: 2,
+            total: 3,
+            attempt: 1,
+            spent_usd: 1.25,
+            waiting_until: Some(OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()),
+        };
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["waiting_until"], "2027-01-15T08:00:00Z");
+        assert_eq!(v["spent_usd"], 1.25);
     }
 
     #[test]
