@@ -49,6 +49,8 @@ export const setStatus = (id: string, status: Status, note?: string) =>
   post<Ticket>(`${base(id)}/status`, note === undefined ? { status } : { status, note })
 export const queue = (id: string) => post<Ticket>(`${base(id)}/queue`)
 export const unqueue = (id: string) => post<Ticket>(`${base(id)}/unqueue`)
+export const answerTicket = (id: string, text: string) =>
+  post<Ticket>(`${base(id)}/answer`, { text })
 export const addComment = (id: string, text: string) =>
   post<Ticket>(`${base(id)}/comments`, { text })
 

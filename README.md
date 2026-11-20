@@ -43,6 +43,8 @@ One file per ticket, `<id>.md`: TOML front matter between `+++` lines (title, pr
 
 The runner takes `queued` tickets, one at a time by default, and works on each inside an [osh](https://github.com/Guilospanck/oh-my-openshell) (OpenShell) sandbox. A ticket ends as `in_review` with a `pr_url`, or as `blocked` with the reason in its history. The runner needs the osh service; it never sees your tokens, only osh does.
 
+Ticket statuses: `backlog`, `queued`, `working`, `needs_you` (the agent asked a question and waits for you, see Questions), `in_review`, `blocked`, `done`.
+
 Run `millhouse setup` first, then `serve`:
 
 ```sh
@@ -70,6 +72,20 @@ Attachments: osh must share the tickets folder (`setup --attachments`). If it do
 A `blocked` ticket is retried by queueing it again (`queue` in the board or MCP). Moving a ticket out of `working` by hand cancels its run and keeps your change. Stopping `serve` leaves running jobs alone; on the next start they are picked up again.
 
 `scripts/real-run.sh` is an end-to-end check against a running `serve`: it creates a ticket for project `millhouse` (context `personal`, a one-line README change), prints its id, queues it and polls every 10 seconds for up to 30 minutes. `scripts/real-run.sh T-0007` follows an existing ticket instead (it creates nothing, and queues the ticket only if it is in `backlog`). Each API call is tried 3 times, 2 seconds apart. It exits 0 and prints the pull request URL on `in_review`, 1 with the last history entry on `blocked`, 2 on a timeout or API error. It needs `curl`, `jq` and `timeout` (or `gtimeout`), reads the token from `${MILLHOUSE_HOME:-~/.config/millhouse}/token`, and starts and stops nothing.
+
+## Questions
+
+An agent can stop and ask you a question instead of guessing. Any Claude step can do it: the agent (and its retries), an `instruction` step and a `skill` step.
+
+- How an agent asks: it writes `/sandbox/question.json` as `{"question":"...","choices":["..."]}` (`choices` is optional) and stops. A `Stop` hook reminds it once to write the result file or `question.json`, so it cannot loop.
+- The ticket moves to `needs_you` and the board shows the question on its card, in the `Needs you` column. The run gives up its run slot, so other tickets can run meanwhile.
+- No time limit and no limit on the number of questions: the ticket waits until you answer, and an agent can ask again after an answer.
+- Three ways to answer, with a text of 1 to 4000 characters:
+  - On the board: press a choice button, or type in the text box and press Send.
+  - MCP (Model Context Protocol): the tool `answer_ticket(id, text)`.
+  - Command line: `millhouse answer T-0007 "text"`. It talks to the running `millhouse serve` and gives up after 30 seconds.
+- An answer sets the ticket back to `working`. The same Claude session continues at the same step, in the same sandbox; steps that already passed are not run again.
+- Moving the ticket out of `needs_you` by hand cancels the run and keeps your change.
 
 ## Playbooks
 

@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { answerTicket } from './api'
   import { safePrUrl, stepTitle } from './board'
+  import { answerText } from './question'
   import type { Ticket } from './types'
 
   let {
@@ -15,42 +17,145 @@
     step?: string | null
     onselect: (id: string) => void
   } = $props()
+
+  let typed = $state('')
+  let sending = $state(false)
+  let error = $state('')
+
+  async function send(choice: string | null) {
+    const text = answerText(choice, typed)
+    if (text === null) {
+      error = 'Type an answer of 1 to 4000 characters.'
+      return
+    }
+    sending = true
+    error = ''
+    try {
+      await answerTicket(ticket.id, text)
+      typed = ''
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e)
+    } finally {
+      sending = false
+    }
+  }
 </script>
 
-<button class="card" class:selected onclick={() => onselect(ticket.id)} type="button">
-  <span class="head">
-    <span class="prio {ticket.priority}" title="Priority: {ticket.priority}"></span>
-    <span class="title" class:untitled={!ticket.title}>{ticket.title || '(untitled)'}</span>
-  </span>
-  <span class="meta">
-    <span class="id">{ticket.id}</span>
-    {#if ticket.project}<span>{ticket.project}</span>{/if}
-    {#if ticket.context}<span class="badge {ticket.context}">{ticket.context}</span>{/if}
-    {#if safePrUrl(ticket.pr_url)}
-      <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <a
-        class="badge pr"
-        href={safePrUrl(ticket.pr_url)}
-        target="_blank"
-        rel="noopener noreferrer"
-        onclick={(e) => e.stopPropagation()}>PR</a
-      >
-    {/if}
-    {#if problems.length > 0}
-      <span class="badge warn" title={problems.join(', ')}>needs fields</span>
-    {/if}
-  </span>
-  {#if ticket.status === 'working' && step}
-    <span class="step" title={stepTitle(step)}>{step}</span>
-  {/if}
-  {#if ticket.tags.length > 0}
-    <span class="tags">
-      {#each ticket.tags as tag (tag)}<span class="tag">{tag}</span>{/each}
+<div class="wrap">
+  <button class="card" class:selected onclick={() => onselect(ticket.id)} type="button">
+    <span class="head">
+      <span class="prio {ticket.priority}" title="Priority: {ticket.priority}"></span>
+      <span class="title" class:untitled={!ticket.title}>{ticket.title || '(untitled)'}</span>
     </span>
+    <span class="meta">
+      <span class="id">{ticket.id}</span>
+      {#if ticket.project}<span>{ticket.project}</span>{/if}
+      {#if ticket.context}<span class="badge {ticket.context}">{ticket.context}</span>{/if}
+      {#if safePrUrl(ticket.pr_url)}
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <a
+          class="badge pr"
+          href={safePrUrl(ticket.pr_url)}
+          target="_blank"
+          rel="noopener noreferrer"
+          onclick={(e) => e.stopPropagation()}>PR</a
+        >
+      {/if}
+      {#if problems.length > 0}
+        <span class="badge warn" title={problems.join(', ')}>needs fields</span>
+      {/if}
+    </span>
+    {#if ticket.status === 'working' && step}
+      <span class="step" title={stepTitle(step)}>{step}</span>
+    {/if}
+    {#if ticket.tags.length > 0}
+      <span class="tags">
+        {#each ticket.tags as tag (tag)}<span class="tag">{tag}</span>{/each}
+      </span>
+    {/if}
+  </button>
+  {#if ticket.status === 'needs_you' && ticket.question}
+    <div class="ask">
+      <p class="question">{ticket.question.text}</p>
+      {#if ticket.question.choices.length > 0}
+        <div class="choices">
+          {#each ticket.question.choices as choice (choice)}
+            <button type="button" class="choice" disabled={sending} onclick={() => send(choice)}
+              >{choice}</button
+            >
+          {/each}
+        </div>
+      {/if}
+      <textarea
+        rows="2"
+        placeholder="Your answer"
+        aria-label="Your answer"
+        bind:value={typed}
+        disabled={sending}
+      ></textarea>
+      <button type="button" class="send" disabled={sending} onclick={() => send(null)}>Send</button>
+      {#if error}<p class="error" role="alert">{error}</p>{/if}
+    </div>
   {/if}
-</button>
+</div>
 
 <style>
+  .wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+  }
+  .ask {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    padding: 0.6rem 0.7rem;
+    border: 1px solid var(--accent);
+    border-radius: 6px;
+    background: var(--card);
+    min-width: 0;
+  }
+  .question {
+    margin: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .choices {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+  }
+  .choice,
+  .send {
+    padding: 0.3rem 0.5rem;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--card);
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+  }
+  .send {
+    align-self: flex-start;
+  }
+  .choice:hover,
+  .send:hover {
+    border-color: var(--accent);
+  }
+  textarea {
+    width: 100%;
+    box-sizing: border-box;
+    font: inherit;
+    resize: vertical;
+  }
+  .error {
+    margin: 0;
+    font-size: 0.78rem;
+    color: #b42318;
+    overflow-wrap: anywhere;
+  }
   .step {
     font-size: 0.75rem;
     color: var(--muted, inherit);
