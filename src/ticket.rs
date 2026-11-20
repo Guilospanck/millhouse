@@ -31,6 +31,7 @@ pub enum Status {
     Backlog,
     Queued,
     Working,
+    NeedsYou,
     InReview,
     Blocked,
     Done,
@@ -44,6 +45,19 @@ pub struct Attachment {
     pub added_by: String,
     #[serde(with = "time::serde::rfc3339")]
     pub added_at: OffsetDateTime,
+}
+
+/// A question an agent stopped to ask the owner. Set with the status `needs_you`; cleared
+/// when the owner answers or the ticket moves to another status.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Question {
+    pub text: String,
+    #[serde(default)]
+    pub choices: Vec<String>,
+    /// The playbook step that asked.
+    pub step: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub asked_at: OffsetDateTime,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -73,6 +87,9 @@ pub struct Ticket {
     /// Pull request opened for this ticket; omitted from the file and JSON when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_url: Option<String>,
+    /// The open question while the status is `needs_you`; omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<Question>,
     /// Front matter keys this version does not know (an owner's own key, a typo). Kept
     /// so a store write never drops them; not part of the API JSON.
     #[serde(skip)]
@@ -102,6 +119,8 @@ struct FrontMatter {
     history: Vec<HistoryEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pr_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    question: Option<Question>,
     /// Every other key, written back unchanged.
     #[serde(flatten)]
     extra: toml::Table,
@@ -169,6 +188,7 @@ impl Ticket {
             history: fm.history,
             description: rest[body_start..].to_string(),
             pr_url: fm.pr_url,
+            question: fm.question,
             extra: fm.extra,
         })
     }
@@ -194,6 +214,7 @@ impl Ticket {
             attachments: self.attachments.clone(),
             history: self.history.clone(),
             pr_url: self.pr_url.clone(),
+            question: self.question.clone(),
             extra: self.extra.clone(),
         };
         let toml = toml::to_string(&fm).map_err(|e| format!("front matter: {e}"))?;
@@ -251,8 +272,26 @@ mod tests {
             }],
             description: "line one\n\nline three\n".into(),
             pr_url: None,
+            question: None,
             extra: toml::Table::new(),
         }
+    }
+
+    #[test]
+    fn needs_you_round_trips_as_snake_case() {
+        let mut t = full();
+        t.status = Status::NeedsYou;
+        t.question = Some(Question {
+            text: "Which one?".into(),
+            choices: vec!["a".into(), "b".into()],
+            step: "agent".into(),
+            asked_at: datetime!(2026-11-20 09:00:00 UTC),
+        });
+        let out = t.render().unwrap();
+        assert!(out.contains("status = \"needs_you\""), "{out}");
+        assert_eq!(Ticket::parse("abc", &out).unwrap(), t);
+        t.question = None;
+        assert!(!t.render().unwrap().contains("question"));
     }
 
     #[test]

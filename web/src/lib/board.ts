@@ -9,12 +9,13 @@ import type {
   TicketPatch,
 } from './types'
 
-export const STATUSES: Status[] = ['backlog', 'queued', 'working', 'in_review', 'blocked', 'done']
+export const STATUSES: Status[] = ['backlog', 'queued', 'working', 'needs_you', 'in_review', 'blocked', 'done']
 
 export const STATUS_LABELS: Record<Status, string> = {
   backlog: 'Backlog',
   queued: 'Queued',
   working: 'Working',
+  needs_you: 'Needs you',
   in_review: 'In review',
   blocked: 'Blocked',
   done: 'Done',

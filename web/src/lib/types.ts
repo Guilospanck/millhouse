@@ -1,4 +1,4 @@
-export type Status = 'backlog' | 'queued' | 'working' | 'in_review' | 'blocked' | 'done'
+export type Status = 'backlog' | 'queued' | 'working' | 'needs_you' | 'in_review' | 'blocked' | 'done'
 export type Priority = 'urgent' | 'high' | 'normal' | 'low'
 export type Context = 'personal' | 'work'
 
@@ -16,6 +16,14 @@ export interface HistoryEntry {
   text: string
 }
 
+/** A question an agent stopped to ask the owner; set while the status is needs_you. */
+export interface Question {
+  text: string
+  choices: string[]
+  step: string
+  asked_at: string
+}
+
 /** Hand-edited files may lack title, project and context. */
 export interface Ticket {
   id: string
@@ -30,6 +38,7 @@ export interface Ticket {
   history: HistoryEntry[]
   description: string
   pr_url?: string
+  question?: Question
 }
 
 export interface OkEntry {

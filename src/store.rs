@@ -1,7 +1,7 @@
 //! Folder-backed ticket store: one Markdown file per ticket, written only by this process.
 
 use crate::ticket::{
-    Attachment, Context, HistoryEntry, Priority, Status, Ticket, neutralise_fence_lines,
+    Attachment, Context, HistoryEntry, Priority, Question, Status, Ticket, neutralise_fence_lines,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -143,6 +143,7 @@ fn status_name(s: Status) -> &'static str {
         Status::Backlog => "backlog",
         Status::Queued => "queued",
         Status::Working => "working",
+        Status::NeedsYou => "needs_you",
         Status::InReview => "in_review",
         Status::Blocked => "blocked",
         Status::Done => "done",
@@ -363,6 +364,14 @@ fn read_ticket_file(path: &Path) -> FileText {
     }
 }
 
+/// How much of a question or answer a history line quotes.
+const HISTORY_QUOTE_CHARS: usize = 200;
+
+/// The first `n` characters of `s` (characters, not bytes).
+fn first_chars(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
 /// What a file with an empty front matter and body parses to.
 fn empty_ticket(id: &str) -> Ticket {
     Ticket {
@@ -378,6 +387,7 @@ fn empty_ticket(id: &str) -> Ticket {
         history: vec![],
         description: String::new(),
         pr_url: None,
+        question: None,
         extra: toml::Table::new(),
     }
 }
@@ -582,6 +592,7 @@ impl Store {
             history: vec![],
             description: n.description,
             pr_url: None,
+            question: None,
             extra: toml::Table::new(),
         };
         Self::note(&mut t, actor, "created".into());
@@ -726,6 +737,11 @@ impl Store {
         note: Option<&str>,
         actor: &str,
     ) -> Result<Ticket> {
+        if status == Status::NeedsYou {
+            return Err(StoreError::Invalid(
+                "needs_you is set only when an agent asks a question".into(),
+            ));
+        }
         let mut t = self.read(id)?;
         if status == Status::Queued {
             let problems = t.problems();
@@ -746,6 +762,7 @@ impl Store {
             text.push_str(n);
         }
         t.status = status;
+        t.question = None;
         Self::note(&mut t, actor, text);
         self.write(g, &mut t)?;
         Ok(t)
@@ -797,6 +814,47 @@ impl Store {
         );
         Self::note(&mut t, actor, text);
         t.status = Status::InReview;
+        self.write(&mut g, &mut t)?;
+        Ok(IfStatus::Done(t))
+    }
+
+    /// Record question `q` and set status `needs_you`, in one write, only if ticket `id`
+    /// is still `expect`.
+    pub fn ask_if(&self, id: &str, expect: Status, q: Question, actor: &str) -> Result<IfStatus> {
+        let mut g = self.lock();
+        self.sync_before_write(&mut g, id)?;
+        let mut t = self.read(id)?;
+        if t.status != expect {
+            return Ok(IfStatus::Moved(t.status));
+        }
+        let text = format!(
+            "{} asks: {}",
+            q.step,
+            first_chars(&q.text, HISTORY_QUOTE_CHARS)
+        );
+        t.status = Status::NeedsYou;
+        t.question = Some(q);
+        Self::note(&mut t, actor, text);
+        self.write(&mut g, &mut t)?;
+        Ok(IfStatus::Done(t))
+    }
+
+    /// Clear the question and set status `working`, in one write, only if ticket `id` is
+    /// `needs_you`.
+    pub fn answer_if(&self, id: &str, text: &str, actor: &str) -> Result<IfStatus> {
+        let mut g = self.lock();
+        self.sync_before_write(&mut g, id)?;
+        let mut t = self.read(id)?;
+        if t.status != Status::NeedsYou {
+            return Ok(IfStatus::Moved(t.status));
+        }
+        t.status = Status::Working;
+        t.question = None;
+        Self::note(
+            &mut t,
+            actor,
+            format!("answered: {}", first_chars(text, HISTORY_QUOTE_CHARS)),
+        );
         self.write(&mut g, &mut t)?;
         Ok(IfStatus::Done(t))
     }
@@ -1163,6 +1221,122 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let s = Store::open(d.path().join("tickets"), 1000).unwrap();
         (d, s)
+    }
+
+    fn question(text: &str) -> Question {
+        Question {
+            text: text.into(),
+            choices: vec!["a".into(), "b".into()],
+            step: "agent".into(),
+            asked_at: OffsetDateTime::now_utc(),
+        }
+    }
+
+    /// A ticket moved to `working`, as the runner leaves it.
+    fn working(s: &Store) -> Ticket {
+        let t = s.create(new("a"), "me").unwrap();
+        s.set_status(&t.id, Status::Working, None, "runner")
+            .unwrap()
+    }
+
+    #[test]
+    fn ask_if_sets_question_status_and_history() {
+        let (_d, s) = store();
+        let t = working(&s);
+        let long = "é".repeat(250);
+        let IfStatus::Done(d) = s
+            .ask_if(&t.id, Status::Working, question(&long), "runner")
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(d.status, Status::NeedsYou);
+        assert_eq!(d.question.as_ref().unwrap().text, long);
+        let h = d.history.last().unwrap();
+        assert_eq!(h.actor, "runner");
+        assert_eq!(h.text, format!("agent asks: {}", "é".repeat(200)));
+        assert_eq!(s.get(&t.id).unwrap(), d);
+    }
+
+    #[test]
+    fn ask_if_from_another_status_writes_nothing() {
+        let (_d, s) = store();
+        let t = s.create(new("a"), "me").unwrap();
+        let r = s
+            .ask_if(&t.id, Status::Working, question("why?"), "runner")
+            .unwrap();
+        assert!(matches!(r, IfStatus::Moved(Status::Backlog)), "{r:?}");
+        let same = s.get(&t.id).unwrap();
+        assert_eq!(same, t);
+    }
+
+    #[test]
+    fn answer_if_clears_question_and_sets_working() {
+        let (_d, s) = store();
+        let t = working(&s);
+        s.ask_if(&t.id, Status::Working, question("why?"), "runner")
+            .unwrap();
+        let answer = "x".repeat(300);
+        let IfStatus::Done(d) = s.answer_if(&t.id, &answer, "owner").unwrap() else {
+            panic!()
+        };
+        assert_eq!(d.status, Status::Working);
+        assert_eq!(d.question, None);
+        let h = d.history.last().unwrap();
+        assert_eq!(h.actor, "owner");
+        assert_eq!(h.text, format!("answered: {}", "x".repeat(200)));
+        assert_eq!(s.get(&t.id).unwrap(), d);
+    }
+
+    #[test]
+    fn answer_if_refuses_a_ticket_not_waiting() {
+        let (_d, s) = store();
+        let t = working(&s);
+        let r = s.answer_if(&t.id, "yes", "owner").unwrap();
+        assert!(matches!(r, IfStatus::Moved(Status::Working)), "{r:?}");
+        assert_eq!(s.get(&t.id).unwrap(), t);
+    }
+
+    #[test]
+    fn set_status_to_needs_you_is_refused() {
+        let (_d, s) = store();
+        let t = working(&s);
+        assert!(matches!(
+            s.set_status(&t.id, Status::NeedsYou, None, "agent"),
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(matches!(
+            s.set_status_if(&t.id, Status::Working, Status::NeedsYou, None, "agent"),
+            Err(StoreError::Invalid(_))
+        ));
+        assert_eq!(s.get(&t.id).unwrap(), t);
+    }
+
+    #[test]
+    fn moving_out_of_needs_you_clears_the_question() {
+        let (_d, s) = store();
+        let t = working(&s);
+        s.ask_if(&t.id, Status::Working, question("why?"), "runner")
+            .unwrap();
+        let b = s
+            .set_status(&t.id, Status::Blocked, Some("gave up"), "me")
+            .unwrap();
+        assert_eq!(b.question, None);
+        assert_eq!(s.get(&t.id).unwrap().question, None);
+    }
+
+    #[test]
+    fn old_ticket_file_without_question_loads() {
+        let (d, s) = store();
+        let path = d.path().join("tickets").join("T-0009.md");
+        fs::write(
+            &path,
+            "+++\ntitle = \"old\"\nproject = \"web\"\ncontext = \"work\"\nstatus = \"working\"\n+++\nbody\n",
+        )
+        .unwrap();
+        let t = s.get("T-0009").unwrap();
+        assert_eq!(t.status, Status::Working);
+        assert_eq!(t.question, None);
     }
 
     #[test]

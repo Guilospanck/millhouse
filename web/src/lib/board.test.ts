@@ -50,7 +50,7 @@ describe('board', () => {
       ok('d', 'backlog', 'high'),
       ok('e', 'done', 'normal'),
     ])
-    expect(STATUSES).toEqual(['backlog', 'queued', 'working', 'in_review', 'blocked', 'done'])
+    expect(STATUSES).toEqual(['backlog', 'queued', 'working', 'needs_you', 'in_review', 'blocked', 'done'])
     expect(g.backlog.map((t) => t.id)).toEqual(['b', 'd', 'c', 'a'])
     expect(g.done.map((t) => t.id)).toEqual(['e'])
     expect(g.queued).toEqual([])

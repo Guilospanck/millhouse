@@ -7,7 +7,8 @@
 # README change), prints its id, and queues it. With TICKET_ID (such as T-0007) it creates
 # nothing and follows that ticket instead, queueing it only if it is in `backlog`; use it to
 # pick up a run again after this script stopped. It then polls every 10 seconds (at most 30
-# minutes) and prints each status change. Exit 0 with the pull request URL on `in_review`;
+# minutes) and prints each status change; a `needs_you` ticket counts as still running and
+# its question is printed once. Exit 0 with the pull request URL on `in_review`;
 # exit 1 with the last history entry on `blocked`; exit 2 on a timeout or an API error.
 # Each read is tried up to 3 times, 2 seconds apart, before it counts as an error. A write
 # is sent again only after a read shows it did not land, so a lost reply never makes a
@@ -137,7 +138,7 @@ create_ticket() {
 }
 
 poll_loop() {
-  local id="$1" last="" t status
+  local id="$1" last="" asked="" t status q
   while true; do
     t=$(api GET "/tickets/$id")
     status=$(jq -r '.status' <<<"$t")
@@ -146,6 +147,14 @@ poll_loop() {
       last="$status"
     fi
     case "$status" in
+    needs_you)
+      # Still running: the agent waits for an answer. Print the question once.
+      q=$(jq -r '.question.text // ""' <<<"$t")
+      if [ "$q" != "$asked" ]; then
+        echo "question: $q"
+        asked="$q"
+      fi
+      ;;
     in_review)
       echo "pr_url: $(jq -r '.pr_url // "(none)"' <<<"$t")"
       return 0

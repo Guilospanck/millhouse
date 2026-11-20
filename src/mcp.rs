@@ -364,7 +364,7 @@ impl TicketTools {
     }
 
     #[tool(
-        description = "Set the status of a ticket (backlog, queued, working, in_review, blocked, done) with an optional note. A ticket with a missing title, project or context cannot be queued."
+        description = "Set the status of a ticket (backlog, queued, working, needs_you, in_review, blocked, done; needs_you cannot be set this way, only an agent question sets it) with an optional note. A ticket with a missing title, project or context cannot be queued."
     )]
     async fn set_status(&self, Parameters(p): Parameters<StatusParams>) -> CallToolResult {
         let s = self.store.clone();
