@@ -537,8 +537,8 @@ struct Inner<T: OshTransport> {
     /// When this runner was made: the start taken, for the pause rules, of a job started
     /// before it (one followed again after a restart).
     born: Instant,
-    /// Held while an answer is saved to a record and the ticket, so nothing reads the
-    /// record in between.
+    /// Held while an answer is saved to a record and the ticket, and while a waiting run
+    /// looks at both, so the run never sees one without the other.
     answering: tokio::sync::Mutex<()>,
 }
 
@@ -791,28 +791,33 @@ impl<T: OshTransport> Runner<T> {
             return Err(AnswerError::TooLong);
         }
         let store_err = |e: StoreError| AnswerError::Store(e.to_string());
+        // The waiting run reads the ticket and the record under this lock too, so it never
+        // sees an answer that `answer_if` then refuses.
         let _g = self.inner.answering.lock().await;
-        let id2 = id.to_string();
-        let t = self
-            .with_store(move |s| s.get(&id2))
-            .await
-            .map_err(store_err)?;
-        if t.status != Status::NeedsYou {
-            return Err(AnswerError::NotWaiting);
-        }
-        let before = self
-            .inner
-            .state
-            .get(id)
-            .filter(|r| waits_for_answer(r) && r.asked.as_ref().is_some_and(|a| a.answer.is_none()))
-            .ok_or(AnswerError::NoRun)?;
+        let waiting = self.inner.state.get(id).filter(|r| {
+            waits_for_answer(r) && r.asked.as_ref().is_some_and(|a| a.answer.is_none())
+        });
+        let Some(before) = waiting else {
+            let id2 = id.to_string();
+            let t = self
+                .with_store(move |s| s.get(&id2))
+                .await
+                .map_err(store_err)?;
+            return Err(if t.status == Status::NeedsYou {
+                AnswerError::NoRun
+            } else {
+                AnswerError::NotWaiting
+            });
+        };
         let mut rec = before.clone();
         if let Some(a) = rec.asked.as_mut() {
             a.answer = Some(text.to_string());
         }
+        let written = rec.clone();
         self.with_state(move |s| s.put(rec))
             .await
             .map_err(|e| AnswerError::Store(e.to_string()))?;
+        // `answer_if` refuses unless the ticket is `needs_you`.
         let (id2, text2) = (id.to_string(), text.to_string());
         let r = self
             .with_store(move |s| s.answer_if(&id2, &text2, OWNER))
@@ -820,8 +825,11 @@ impl<T: OshTransport> Runner<T> {
         if let Ok(IfStatus::Done(t)) = r {
             return Ok(t);
         }
-        // The answer did not reach the ticket: take it off the record again.
-        if let Err(e) = self.with_state(move |s| s.put(before)).await {
+        // The answer did not reach the ticket: take it off the record again, unless the
+        // record is gone or has changed since (then it is no longer this answer's).
+        if self.inner.state.get(id).as_ref() == Some(&written)
+            && let Err(e) = self.with_state(move |s| s.put(before)).await
+        {
             eprintln!("millhouse: runner: {id}: cannot clear an unused answer: {e}");
         }
         match r {
@@ -1479,24 +1487,33 @@ impl<T: OshTransport> Runner<T> {
         }
         loop {
             self.show_step(id, plan, None, Some(a.text.clone()));
-            let id2 = id.to_string();
-            match self.with_store(move |s| s.get(&id2)).await {
-                Ok(t) if t.status == Status::NeedsYou => {}
-                Ok(t) if t.status == Status::Working => {
-                    // Read after the ticket: an answer is saved before the ticket moves.
-                    let saved = self.inner.state.get(id).and_then(|r| r.asked);
-                    if let Some(x) = saved.filter(|x| x.answer.is_some()) {
-                        return Ok(x);
-                    }
-                    // Working with no answer: a restart came between saving the question
-                    // and putting it on the ticket, or the owner moved the ticket back.
-                    // Ask again.
-                    self.ask(id, &step, &a).await;
-                }
-                Err(StoreError::Io(_)) => {}
-                Ok(_) | Err(_) => return Err(End::Cancelled),
+            if let Some(r) = self.answer_seen(id, &step, &a).await {
+                return r;
             }
             tokio::time::sleep(self.inner.poll).await;
+        }
+    }
+
+    /// One look of the wait for an answer: `Some` ends the wait. Done under the
+    /// `answering` lock, so an answer `Runner::answer` is still writing is never seen half
+    /// done (saved on the record, but refused for the ticket).
+    async fn answer_seen(&self, id: &str, step: &str, a: &Asked) -> Option<Result<Asked, End>> {
+        let _g = self.inner.answering.lock().await;
+        let id2 = id.to_string();
+        match self.with_store(move |s| s.get(&id2)).await {
+            Ok(t) if t.status == Status::NeedsYou => None,
+            Ok(t) if t.status == Status::Working => {
+                let saved = self.inner.state.get(id).and_then(|r| r.asked);
+                if let Some(x) = saved.filter(|x| x.answer.is_some()) {
+                    return Some(Ok(x));
+                }
+                // Working with no answer: a restart came between saving the question and
+                // putting it on the ticket, or the owner moved the ticket back. Ask again.
+                self.ask(id, step, a).await;
+                None
+            }
+            Err(StoreError::Io(_)) => None,
+            Ok(_) | Err(_) => Some(Err(End::Cancelled)),
         }
     }
 

@@ -4096,6 +4096,39 @@ mod playbooks {
             }
 
             #[tokio::test(start_paused = true)]
+            async fn an_answer_the_ticket_refuses_is_never_used() {
+                let env = qenv(1, &[], vec![asks(Q, 0.4, Some("s-1"))], Jobs::default());
+                let id = queued(&env, Priority::Normal, Context::Personal);
+                env.runner.tick().await;
+                asked(&env, &id, "Which database?").await;
+                let waiting = env.state.get(&id).unwrap();
+                // The owner moves the ticket by hand just before the answer reaches it: the
+                // answer is saved on the record, then refused by the ticket.
+                env.store
+                    .set_status(&id, Status::Working, None, "owner")
+                    .unwrap();
+                assert_eq!(
+                    env.runner.answer(&id, "sqlite").await.unwrap_err(),
+                    AnswerError::NotWaiting
+                );
+                assert_eq!(env.state.get(&id), Some(waiting.clone()));
+                // The run asks again instead of resuming with the refused answer.
+                asked(&env, &id, "Which database?").await;
+                sleep(3 * SLOW).await;
+                assert_eq!(agent_argvs(&env).len(), 1);
+                assert_eq!(env.state.get(&id), Some(waiting));
+                let t = ticket(&env, &id);
+                assert_eq!(notes(&t, "asks:").len(), 2, "{:#?}", t.history);
+                assert!(!t.history.iter().any(|h| h.text.starts_with("answered:")));
+                env.runner.answer(&id, "postgres").await.unwrap();
+                env.runner.wait_idle().await;
+                assert_eq!(ticket(&env, &id).status, Status::InReview);
+                let a = agent_argvs(&env);
+                assert_eq!(a.len(), 2);
+                assert_eq!(a[1], answer_argv(&a[0], "s-1", "postgres").unwrap());
+            }
+
+            #[tokio::test(start_paused = true)]
             async fn a_usage_limit_hit_wins_over_a_question() {
                 let hit = Out {
                     code: 1,
