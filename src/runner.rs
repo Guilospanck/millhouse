@@ -7,9 +7,7 @@
 
 use crate::config::{Config, ContextConfig, read_osh_token};
 use crate::osh::{ExecResult, HttpTransport, JobInfo, JobState, OshClient, OshError, OshTransport};
-use crate::playbook::{
-    AttachmentNote, Stage, after_stages, agent_argv, agent_prompt, before_stages,
-};
+use crate::playbook::{Action, AttachmentNote, PlanStep, legacy_plan};
 use crate::runner_state::{RunRecord, RunnerState, RunnerStatus};
 use crate::store::{self, Filter, IfStatus, Store, StoreError, TicketEntry};
 use crate::ticket::{Context, Priority, Status, Ticket};
@@ -24,7 +22,7 @@ use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 
 pub const ACTOR: &str = "runner";
-pub const RESULT_FILE: &str = "/sandbox/result.json";
+pub use crate::playbook::RESULT_FILE;
 /// Longest job-output reason (in chars) written to a ticket's history; keeps the end.
 pub const REASON_MAX_CHARS: usize = 500;
 /// Longest osh error or refusal (in chars) written to a ticket's history; keeps the start,
@@ -223,8 +221,7 @@ enum Wrote {
 /// A ticket's sandbox and stages.
 struct Plan {
     sandbox: String,
-    stages: Vec<Stage>,
-    max_secs: Option<u64>,
+    stages: Vec<PlanStep>,
     /// The attachments share for the sandbox spec, if any.
     share: Option<Value>,
 }
@@ -596,7 +593,7 @@ impl<T: OshTransport> Runner<T> {
             ));
         };
         if let Err(end) = self
-            .follow_stage(&t.id, plan.stages[i].name, job, true)
+            .follow_stage(&t.id, &plan.stages[i].name, job, true)
             .await
         {
             return end;
@@ -658,18 +655,17 @@ impl<T: OshTransport> Runner<T> {
 
     fn plan(&self, t: &Ticket, ctx: &ContextConfig, project: &str, sandbox: String) -> Plan {
         let (share, note) = self.attachments(t);
-        let project_dir = format!("/sandbox/{project}");
-        let prompt = agent_prompt(t, &project_dir, &note);
-        let mut stages = before_stages(&ctx.repo_url(project), project, &t.id);
-        stages.push(Stage {
-            name: "agent",
-            argv: agent_argv(&project_dir, &prompt),
-        });
-        stages.extend(after_stages());
+        let stages = legacy_plan(
+            t,
+            &ctx.repo_url(project),
+            project,
+            &note,
+            ctx.stage_max_secs,
+        )
+        .steps;
         Plan {
             sandbox,
             stages,
-            max_secs: ctx.stage_max_secs,
             share,
         }
     }
@@ -711,24 +707,35 @@ impl<T: OshTransport> Runner<T> {
         self.run_from(&t.id, &plan, 0).await
     }
 
-    /// Run `plan`'s stages from index `from`, then read the result.
+    /// Run `plan`'s stages from index `from`; a `check-result` step reads the result.
     async fn run_from(&self, id: &str, plan: &Plan, from: usize) -> End {
+        let mut last = None;
         for stage in &plan.stages[from..] {
+            let argv = match &stage.action {
+                Action::Exec { argv, .. } => argv,
+                Action::CheckResult => {
+                    match self.read_result(&plan.sandbox).await {
+                        End::Review(url) => last = Some(End::Review(url)),
+                        end => return end,
+                    }
+                    continue;
+                }
+            };
             if let Err(end) = self.wait_slot(id).await {
                 return end;
             }
             let job = match self
-                .start_stage(id, &plan.sandbox, stage, plan.max_secs)
+                .start_stage(id, &plan.sandbox, &stage.name, argv, stage.max_secs)
                 .await
             {
                 Ok(j) => j,
                 Err(end) => return end,
             };
-            if let Err(end) = self.follow_stage(id, stage.name, &job, false).await {
+            if let Err(end) = self.follow_stage(id, &stage.name, &job, false).await {
                 return end;
             }
         }
-        self.read_result(&plan.sandbox).await
+        last.unwrap_or_else(|| End::Blocked("the run has no result check".into()))
     }
 
     /// Record the stage, then start it as an osh job. The record (with no job yet) is saved
@@ -737,10 +744,10 @@ impl<T: OshTransport> Runner<T> {
         &self,
         id: &str,
         sandbox: &str,
-        stage: &Stage,
+        name: &str,
+        argv: &[String],
         max_secs: Option<u64>,
     ) -> Result<String, End> {
-        let name = stage.name;
         let mut rec = RunRecord {
             ticket: id.to_string(),
             sandbox: sandbox.to_string(),
@@ -748,12 +755,7 @@ impl<T: OshTransport> Runner<T> {
             job: None,
         };
         self.save(rec.clone()).await?;
-        let job = match self
-            .inner
-            .osh
-            .exec_start(sandbox, &stage.argv, max_secs)
-            .await
-        {
+        let job = match self.inner.osh.exec_start(sandbox, argv, max_secs).await {
             Ok(j) => j,
             // The request may have reached osh and started the job; osh cannot list jobs
             // by stage, so starting it again could run a second copy. Leave it to the owner.

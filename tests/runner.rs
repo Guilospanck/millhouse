@@ -1,6 +1,6 @@
 use millhouse::config::Config;
 use millhouse::osh::{FakeTransport, OshClient, OshError, OshTransport};
-use millhouse::playbook::{NOTE_SKIPPED, before_stages};
+use millhouse::playbook::{Action, AttachmentNote, NOTE_SKIPPED, RESULT_FILE, legacy_plan};
 use millhouse::runner::{CANCELLED_NOTE, Runner};
 use millhouse::runner_state::{RunRecord, RunnerState};
 use millhouse::store::{Filter, NewTicket, Store, TicketEntry};
@@ -194,16 +194,27 @@ async fn queued_ticket_runs_all_stages_in_order_and_ends_in_review_with_pr_url()
 
     let execs = calls_of(&env.fake, "sandbox_exec");
     assert_eq!(execs.len(), 3, "{execs:#?}");
-    let prepare = &before_stages("https://example.com/app.git", "app", &id)[0];
-    assert_eq!(execs[0]["argv"], json!(prepare.argv));
+    let plan = legacy_plan(
+        &ticket(&env, &id),
+        "https://example.com/app.git",
+        "app",
+        &AttachmentNote::None,
+        None,
+    );
+    let Action::Exec { argv: prepare, .. } = &plan.steps[0].action else {
+        panic!("prepare is not an exec step");
+    };
+    assert_eq!(execs[0]["argv"], json!(prepare));
     assert_eq!(execs[0]["wait_secs"], 0);
-    // The agent starts in the project's folder: `sh -c <cd script> sh <dir> claude -p ...`.
+    // The agent removes its result file and starts in the project's folder:
+    // `sh -c <step script> sh <result file> <dir> claude -p ...`.
     assert_eq!(execs[1]["argv"][0], "sh");
-    assert_eq!(execs[1]["argv"][4], "/sandbox/app");
-    assert_eq!(execs[1]["argv"][5], "claude");
-    assert_eq!(execs[1]["argv"][6], "-p");
+    assert_eq!(execs[1]["argv"][4], RESULT_FILE);
+    assert_eq!(execs[1]["argv"][5], "/sandbox/app");
+    assert_eq!(execs[1]["argv"][6], "claude");
+    assert_eq!(execs[1]["argv"][7], "-p");
     assert!(
-        execs[1]["argv"][7]
+        execs[1]["argv"][8]
             .as_str()
             .unwrap()
             .contains("Users cannot log in.")
@@ -1107,8 +1118,8 @@ fn entries_after_owner_move(t: &Ticket, to: &str) -> Vec<(String, String)> {
 fn agent_prompt_sent(fake: &FakeTransport) -> String {
     calls_of(fake, "sandbox_exec")
         .into_iter()
-        .find(|a| a["argv"][5] == "claude")
-        .expect("agent started")["argv"][7]
+        .find(|a| a["argv"][6] == "claude")
+        .expect("agent started")["argv"][8]
         .as_str()
         .unwrap()
         .to_string()
@@ -1276,7 +1287,7 @@ async fn resume_continues_a_running_job() {
     assert!(calls_of(&env.fake, "sandbox_apply").is_empty());
     let execs = calls_of(&env.fake, "sandbox_exec");
     assert_eq!(execs.len(), 2, "{execs:#?}");
-    assert_eq!(execs[0]["argv"][5], "claude");
+    assert_eq!(execs[0]["argv"][6], "claude");
     assert_eq!(execs[0]["name"], json!(sandbox_of(&id)));
     let polled: Vec<Value> = calls_of(&env.fake, "job_status")
         .into_iter()
