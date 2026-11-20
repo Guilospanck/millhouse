@@ -229,6 +229,8 @@ enum Reader {
 struct Numbered {
     reader: Reader,
     seq: u64,
+    /// An `end` event was made (a Claude step's result line).
+    ended: bool,
 }
 
 impl Numbered {
@@ -238,13 +240,18 @@ impl Numbered {
         } else {
             Reader::Run(OutputParser::new("stdout"), OutputParser::new("stderr"))
         };
-        Numbered { reader, seq: 0 }
+        Numbered {
+            reader,
+            seq: 0,
+            ended: false,
+        }
     }
 
     fn number(&mut self, mut events: Vec<Event>) -> Vec<Event> {
         for e in &mut events {
             self.seq += 1;
             set_seq(e, self.seq);
+            self.ended |= matches!(e, Event::End { .. });
         }
         events
     }
@@ -266,7 +273,20 @@ impl Numbered {
     /// `run` step an `end` event from how the job ended.
     fn finish(&mut self, info: &JobInfo) -> Vec<Event> {
         let events = match &mut self.reader {
-            Reader::Claude(p) => p.finish(),
+            Reader::Claude(p) => {
+                let mut v = p.finish();
+                // No result line (the job crashed, was cancelled or lost): its end, from
+                // how the job ended, so a viewer sees it and knows the job is over.
+                if !self.ended && !v.iter().any(|e| matches!(e, Event::End { .. })) {
+                    v.push(Event::End {
+                        seq: 0,
+                        turns: None,
+                        cost_usd: None,
+                        outcome: outcome(info),
+                    });
+                }
+                v
+            }
             Reader::Run(out, err) => {
                 let mut v = out.finish();
                 v.extend(err.finish());
@@ -494,14 +514,50 @@ mod tests {
         assert_eq!(text_of(&next(&mut sub.rx).await), (2, "two".into()));
         g.write(&text_line("three"), "");
         assert_eq!(text_of(&next(&mut sub.rx).await), (3, "three".into()));
-        // The job ends: the follower stops and the channel closes.
+        // The job ends: its end (no result line, so from how it ended), then the
+        // follower stops and the channel closes.
         g.end(0);
+        assert!(matches!(next(&mut sub.rx).await, Event::End { seq: 4, .. }));
         let r = recv(&mut sub.rx).await;
         assert!(
             matches!(r, Err(broadcast::error::RecvError::Closed)),
             "{r:?}"
         );
         assert_eq!(f.followed(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ended_claude_job_without_a_result_line_gets_one_end() {
+        let (g, f) = setup();
+        g.write(&text_line("working"), "");
+        g.end(2);
+        let mut sub = f.subscribe("j1", true);
+        let mut got = Vec::new();
+        while let Ok(e) = recv(&mut sub.rx).await {
+            got.push(e);
+        }
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(
+            got[1],
+            Event::End {
+                seq: 2,
+                turns: None,
+                cost_usd: None,
+                outcome: "exit code 2".into()
+            }
+        );
+        // With a result line, its own end is the only one.
+        let (g, f) = setup();
+        g.write(r#"{"type":"result","subtype":"success","num_turns":1}"#, "");
+        g.write("\n", "");
+        g.end(1);
+        let mut sub = f.subscribe("j1", true);
+        let mut got = Vec::new();
+        while let Ok(e) = recv(&mut sub.rx).await {
+            got.push(e);
+        }
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(matches!(&got[0], Event::End { outcome, .. } if outcome == "success"));
     }
 
     #[tokio::test(start_paused = true)]

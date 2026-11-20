@@ -979,7 +979,7 @@ impl Feed {
                     // the same job is subscribed to again at the next look.
                     Err(RecvError::Closed) => {
                         w.rx = None;
-                        if !w.ended {
+                        if !w.ended && !w.retry_idle {
                             w.again_at = Some(tokio::time::Instant::now() + LIVE_LOOK_EVERY);
                         }
                     }
@@ -1010,6 +1010,7 @@ impl Feed {
                     return Ok(());
                 }
                 w.again_at = None;
+                w.retry_idle = again;
                 if again && p.claude {
                     // Same numbers on every read: only what the client has not had.
                     w.skip = w.sent;
@@ -1067,14 +1068,20 @@ struct Shown {
     ended: bool,
     /// The followed job's follower stopped before its end: subscribe again from then.
     again_at: Option<tokio::time::Instant>,
+    /// Subscribed again and nothing new sent since: a job that ended with no `end`
+    /// event is not read again and again (one extra read at most).
+    retry_idle: bool,
     told_wait: Option<WaitReason>,
 }
 
 impl Shown {
     /// Send an event of the followed job, noting its `seq` and whether it is the end.
     async fn send(&mut self, tx: &mpsc::Sender<LiveEvent>, e: LiveEvent) -> Result<(), Gone> {
-        if let Some(n) = seq_of(&e) {
-            self.sent = self.sent.max(n);
+        if let Some(n) = seq_of(&e)
+            && n > self.sent
+        {
+            self.sent = n;
+            self.retry_idle = false;
         }
         self.ended |= matches!(e, LiveEvent::End { .. });
         put(tx, e).await

@@ -1188,6 +1188,24 @@ mod live {
     }
 
     #[tokio::test]
+    async fn live_subscribes_again_only_once_to_a_job_that_gives_nothing_new() {
+        let (a, status, f, id) = live_app();
+        f.job("j1", vec![text(1, "a")], 16);
+        status.set_step(&id, step(1, "agent", Some("j1"), true));
+        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live")).await;
+        assert_eq!(s.kind().await, "step:null");
+        assert_eq!(s.kind().await, "text:1");
+        // The channel closes twice with no new event (an ended job with no end): one
+        // more subscription, then no more.
+        f.job("j1", vec![text(1, "a")], 16);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(f.subscribed().len(), 2);
+        f.job("j1", vec![text(1, "a")], 16);
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(f.subscribed().len(), 2);
+    }
+
+    #[tokio::test]
     async fn live_sends_a_run_step_from_its_start_even_after_a_seq() {
         let (a, status, f, id) = live_app();
         let out = |seq, t: &str| Event::Output {
