@@ -2112,11 +2112,24 @@ mod playbooks {
             let _ = self.fake.call(tool, args.clone()).await;
             // The screenshot listing: no files (the fake already left it unrecorded).
             if tool == "sandbox_exec" && args["argv"][4] == "/sandbox/screenshots" {
-                return Ok(json!({"exit_code": 0, "stdout": "", "stderr": ""}));
+                // A "shots" job in `jobs` turns on one screenshot, `shot.png`.
+                let shots = self.jobs.lock().unwrap().contains_key("shots");
+                if args["argv"].as_array().unwrap().len() == 6 {
+                    let id = "j-shot".to_string();
+                    let b64 = "cG5nLWJ5dGVz".to_string();
+                    self.jobs.lock().unwrap().insert(id.clone(), (0, b64));
+                    return Ok(json!({"job": id, "status": "running"}));
+                }
+                let out = if shots { "9\tshot.png\n" } else { "" };
+                return Ok(json!({"exit_code": 0, "stdout": out, "stderr": ""}));
             }
             match tool {
                 "sandbox_exec" => {
                     let (code, out) = (self.exec)(&cmd(&strs(&args["argv"])));
+                    // 999: osh itself refuses the call.
+                    if code == 999 {
+                        return Err(OshError::Refused(out));
+                    }
                     if args["wait_secs"] == 0 {
                         let mut jobs = self.jobs.lock().unwrap();
                         let id = format!("j{}", jobs.len() + 1);
@@ -2433,6 +2446,55 @@ mod playbooks {
         assert!(agents(&cmds(&env)).is_empty());
         assert!(notes(&t, ROADBLOCK).is_empty(), "{:#?}", t.history);
         assert!(env.state.all().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn verdict_read_error_in_a_before_step_blocks_without_retry() {
+        let pass = passing(Count::default());
+        let env = sim(
+            &[(
+                "base.toml",
+                "[[before]]\ninstruction = \"Check the setup.\"\n[roadblock]\nattempts = 2\n",
+            )],
+            move |c| match c {
+                Cmd::Cat(f) if f == STEP_RESULT_FILE => (999, "osh refuses the read".into()),
+                c => pass(c),
+            },
+        );
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        let r = blocked_reason(&t);
+        assert!(r.contains("osh refuses the read"), "{r}");
+        assert!(!r.starts_with("gave up"), "{r}");
+        assert!(agents(&cmds(&env)).is_empty());
+        assert!(notes(&t, ROADBLOCK).is_empty(), "{:#?}", t.history);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resumed_run_that_gives_up_still_saves_screenshots() {
+        let jobs = Jobs::default();
+        {
+            let mut j = jobs.lock().unwrap();
+            // The in-flight agent job ended badly while the runner was down; screenshots exist.
+            j.insert("j-agent".into(), (1, "agent crashed".into()));
+            j.insert("shots".into(), (0, String::new()));
+        }
+        let env = sim_full(
+            &[],
+            RunnerStatus::default(),
+            jobs,
+            passing(Count::default()),
+            |_, _, _| false,
+        );
+        let id = working_with_record(&env, Some("agent"), Some("j-agent"));
+        env.runner.resume().await;
+        env.runner.wait_idle().await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::Blocked, "{:#?}", t.history);
+        let names = attachment_names(&t);
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(names[0].ends_with("-shot.png"), "{names:?}");
     }
 
     #[tokio::test(start_paused = true)]

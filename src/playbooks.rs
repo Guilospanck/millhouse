@@ -231,8 +231,13 @@ pub fn load_dir(dir: &Path) -> Result<Vec<PlaybookFile>, String> {
     for entry in entries {
         let entry = entry.map_err(|e| format!("playbooks {}: {e}", dir.display()))?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        let is_file = entry.metadata().map(|m| m.is_file()).unwrap_or(false);
-        if is_file && name.ends_with(".toml") {
+        if !name.ends_with(".toml") {
+            continue;
+        }
+        // `fs::metadata` follows links; a dangling link is an error, not a skipped file.
+        let meta =
+            std::fs::metadata(dir.join(&name)).map_err(|e| format!("playbook {name}: {e}"))?;
+        if meta.is_file() {
             names.push(name);
         }
     }
@@ -489,6 +494,23 @@ attempts = 3
         let f = load_dir(&d).unwrap();
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].file, "a.toml");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn load_dir_follows_symlinks_and_errors_on_dangling_ones() {
+        let d = std::env::temp_dir().join(format!("mh-pb-{}-c", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("real")).unwrap();
+        std::fs::write(d.join("real").join("r.toml"), "").unwrap();
+        std::os::unix::fs::symlink("real/r.toml", d.join("link.toml")).unwrap();
+        let f = load_dir(&d).unwrap();
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "link.toml");
+
+        std::os::unix::fs::symlink("real/gone.toml", d.join("dangling.toml")).unwrap();
+        let e = load_dir(&d).unwrap_err();
+        assert!(e.starts_with("playbook dangling.toml: "), "{e}");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

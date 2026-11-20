@@ -55,6 +55,7 @@
     font-size: 0.75rem;
     color: var(--muted, inherit);
     font-family: ui-monospace, monospace;
+    overflow-wrap: anywhere;
   }
   .card {
     display: flex;

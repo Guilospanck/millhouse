@@ -258,12 +258,13 @@ fn failed(step: &PlanStep, why: String) -> StepFail {
 }
 
 /// Whether a file name from the sandbox is a screenshot we take: an image extension, and
-/// no `/`, newline, tab or leading `.`.
+/// no `/`, control character or leading `.`.
 fn screenshot_name_ok(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     !name.is_empty()
         && !name.starts_with('.')
-        && !name.contains(['/', '\n', '\t'])
+        && !name.contains('/')
+        && !name.contains(char::is_control)
         && [".png", ".jpg", ".jpeg", ".webp"]
             .iter()
             .any(|e| lower.ends_with(e))
@@ -716,6 +717,8 @@ impl<T: OshTransport> Runner<T> {
                 .end_exec(id, &rec.sandbox, &step, job, *verdict, true)
                 .await;
             if let Err(end) = self.settle(id, &mut plan, r).await {
+                self.collect_for(id, &rec.sandbox, &plan.started, &end)
+                    .await;
                 return end;
             }
         }
@@ -963,7 +966,7 @@ impl<T: OshTransport> Runner<T> {
         let out = self
             .read_file(sandbox, STEP_RESULT_FILE)
             .await
-            .map_err(StepFail::Roadblock)?;
+            .map_err(|why| failed(step, why))?;
         judge_verdict(&out).map_err(|why| failed(step, reason(&prefix, &why)))
     }
 
@@ -1628,6 +1631,15 @@ mod tests {
         assert_eq!(reason("p: ", "short"), "p: short");
         let long_prefix = "p".repeat(600);
         assert_eq!(reason(&long_prefix, "d").chars().count(), REASON_MAX_CHARS);
+    }
+
+    #[test]
+    fn screenshot_names_reject_control_characters() {
+        assert!(screenshot_name_ok("Home.PNG"));
+        assert!(!screenshot_name_ok("a\u{1b}[31m.png"));
+        assert!(!screenshot_name_ok("a\r.png"));
+        assert!(!screenshot_name_ok("a\n.png"));
+        assert!(!screenshot_name_ok("a\0.png"));
     }
 
     #[test]

@@ -63,7 +63,7 @@ Config sections in `config.toml`:
 - `[runner]`: `max_concurrent` (default `1`), `poll_secs` (default `30`; the runner also wakes at once on every ticket change).
 - `[contexts.personal]` (and `[contexts.work]`): `repo_url_template` (default `https://github.com/Guilospanck/{project}.git`), `token_env_var` (`MILLHOUSE_GITHUB_TOKEN`), `image` (`claude-code:latest`), `providers` (`["claude-code"]`), `toolchains` (none), `stage_max_secs` (unset: no limit). A ticket whose context has no section is blocked with that reason.
 
-Each run goes through three stages: prepare (clone the repository into `/sandbox/<project>` and check out the branch `millhouse/<id>`), agent (Claude Code works on the ticket, commits, pushes, opens the pull request with `gh` and writes `/sandbox/result.json` with the `pr_url`), and after (extra commands to run once the agent is done; none today). Sandboxes are kept after a run, so you can inspect them; the runner never deletes one.
+Each run goes through three stages: prepare (clone the repository into `/sandbox/<project>` and check out the branch `millhouse/<id>`), agent (Claude Code works on the ticket, commits, pushes, opens the pull request with `gh` and writes `/sandbox/result.json` with the `pr_url`), and after (the steps your playbooks add once the agent is done). Sandboxes are kept after a run, so you can inspect them; the runner never deletes one.
 
 Attachments: osh must share the tickets folder (`setup --attachments`). If it does not, the ticket is blocked with the exact `osh` commands to run; either run them and queue the ticket again, or add the tag `no-attachments` and queue again to run without the files.
 

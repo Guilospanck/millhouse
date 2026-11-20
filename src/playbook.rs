@@ -299,7 +299,7 @@ impl SavedPlan {
         let max_secs = self
             .steps
             .iter()
-            .find(|s| s.name == AGENT)
+            .find(|s| s.phase == Phase::Agent && matches!(s.action, Action::Exec { .. }))
             .and_then(|s| s.max_secs);
         let prompt = retry_prompt(&self.agent_prompt, step, detail);
         self.steps.extend(self.on_roadblock.iter().cloned());
@@ -946,6 +946,30 @@ mod tests {
         assert!(!p.roadblock("a1", "again"));
         assert_eq!(p.steps, before);
         assert_eq!(p.attempt, 2);
+    }
+
+    #[test]
+    fn retry_time_limit_comes_from_the_agent_step_not_a_step_named_agent() {
+        let sel = Selection {
+            before: vec![StepDef {
+                max_secs: Some(5),
+                ..def("agent", StepKind::Run("make deps".into()))
+            }],
+            attempts: 1,
+            ..Selection::default()
+        };
+        let mut p = build_plan(
+            &sel,
+            &ticket(),
+            URL,
+            "app",
+            &AttachmentNote::None,
+            Some(900),
+            "20261120T101500".into(),
+        );
+        assert!(p.roadblock("agent", "boom"));
+        let retry = p.steps.iter().find(|s| s.name == "agent (try 2)").unwrap();
+        assert_eq!(retry.max_secs, Some(900));
     }
 
     #[test]
