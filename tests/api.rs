@@ -963,10 +963,16 @@ mod live {
         Arc::new(move |job: String, claude: bool| {
             f.subscribed.lock().unwrap().push((job.clone(), claude));
             let jobs = f.jobs.lock().unwrap();
-            let (past, tx) = &jobs[&job];
-            Subscription {
-                past: past.clone(),
-                rx: tx.subscribe(),
+            match jobs.get(&job) {
+                Some((past, tx)) => Subscription {
+                    past: past.clone(),
+                    rx: tx.subscribe(),
+                },
+                // An ended job: nothing, and the channel is closed at once.
+                None => Subscription {
+                    past: Vec::new(),
+                    rx: broadcast::channel(1).1,
+                },
             }
         })
     }
@@ -1130,6 +1136,55 @@ mod live {
         drop(s);
         let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live?job=j2&after=11")).await;
         assert_eq!(s.kind().await, "text:12");
+    }
+
+    #[tokio::test]
+    async fn live_subscribes_again_when_a_follower_stops_while_its_job_runs() {
+        let (a, status, f, id) = live_app();
+        f.job("j1", vec![text(1, "a")], 16);
+        status.set_step(&id, step(1, "agent", Some("j1"), true));
+        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live")).await;
+        assert_eq!(s.kind().await, "step:null");
+        assert_eq!(s.kind().await, "text:1");
+        f.send("j1", text(2, "b"));
+        assert_eq!(s.kind().await, "text:2");
+        // The follower crashed (its channel closed) and a new one read the job again from
+        // its start: only what the client has not had is sent, and no step event.
+        f.job("j1", vec![text(1, "a"), text(2, "b"), text(3, "c")], 16);
+        assert_eq!(s.kind().await, "text:3");
+        f.send("j1", text(4, "d"));
+        assert_eq!(s.kind().await, "text:4");
+        assert_eq!(f.subscribed().len(), 2);
+
+        // A `run` step's job is sent again from its start, after a step event.
+        let out = |seq, t: &str| Event::Output {
+            seq,
+            stream: "stdout".into(),
+            text: t.into(),
+        };
+        f.job("r1", vec![out(1, "x")], 16);
+        status.set_step(&id, step(2, "cargo test", Some("r1"), false));
+        f.end("j1");
+        assert_eq!(s.kind().await, "step:null");
+        assert_eq!(s.kind().await, "output:1");
+        f.job("r1", vec![out(1, "x"), out(2, "y")], 16);
+        assert_eq!(s.kind().await, "step:null");
+        assert_eq!(s.kind().await, "output:1");
+        assert_eq!(s.kind().await, "output:2");
+
+        // A follower that sent the job's end is not started again.
+        let end = Event::End {
+            seq: 3,
+            turns: None,
+            cost_usd: None,
+            outcome: "success".into(),
+        };
+        f.send("r1", end);
+        assert_eq!(s.kind().await, "end:3");
+        let before = f.subscribed().len();
+        f.end("r1");
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(f.subscribed().len(), before);
     }
 
     #[tokio::test]

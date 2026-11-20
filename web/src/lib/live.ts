@@ -29,12 +29,20 @@ export interface LiveState {
 export const emptyLive = (): LiveState => ({ rows: [], lastSeq: 0, step: null, waiting: null })
 
 /**
- * Add one event. Pure. A `step` event starts over; a `seq` already seen is ignored (a
- * `seq` of 0 comes from a note the server makes itself: it is always shown and never
- * moves the cursor).
+ * Add one event. Pure. A `step` event starts over, except one with no job for the step
+ * already shown (a reconnect while the ticket waits: the server has nothing to send
+ * again, so the rows of the job that ran stay). A `seq` already seen is ignored (a `seq`
+ * of 0 comes from a note the server makes itself: it is always shown and never moves the
+ * cursor).
  */
 export function applyEvent(state: LiveState, e: LiveEvent): LiveState {
-  if (e.kind === 'step') return { rows: [], lastSeq: 0, step: e, waiting: null }
+  if (e.kind === 'step') {
+    const s = state.step
+    if (e.job === null && s && s.index === e.index && s.attempt === e.attempt && s.name === e.name) {
+      return { ...state, step: { ...e, job: s.job }, waiting: null }
+    }
+    return { rows: [], lastSeq: 0, step: e, waiting: null }
+  }
   if (e.kind === 'waiting') return { ...state, waiting: e.why }
   if (e.seq > 0 && e.seq <= state.lastSeq) return state
   const lastSeq = Math.max(state.lastSeq, e.seq)
@@ -76,7 +84,7 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
  * Follow ticket `id`'s live events, calling `onEvent` for each. EventSource cannot send
  * the Authorization header, so the stream is read with fetch. After an error it
  * reconnects with `job` and `after` from what it has seen, waiting 1 s, doubling to 30 s
- * (reset by a good connection). It stops on 401, 404 and 409. Returns a function that
+ * (reset by a connection that delivered an event; a stream that ends at once does not). It stops on 401, 404 and 409. Returns a function that
  * stops it.
  */
 export function followLive(id: string, onEvent: (e: LiveEvent) => void, opts: FollowOptions = {}): () => void {
@@ -102,7 +110,6 @@ export function followLive(id: string, onEvent: (e: LiveEvent) => void, opts: Fo
         if (res.status === 404) return opts.onStop?.('not_found')
         if (res.status === 409) return opts.onStop?.('not_running')
         if (!res.ok || !res.body) throw new Error(`live: ${res.status}`)
-        backoff = MIN_BACKOFF_MS
         opts.onConnection?.(true)
         const feed = createSseParser((_name, data) => {
           let e: LiveEvent
@@ -111,6 +118,7 @@ export function followLive(id: string, onEvent: (e: LiveEvent) => void, opts: Fo
           } catch {
             return
           }
+          backoff = MIN_BACKOFF_MS
           if (e.kind === 'step') {
             job = e.job
             after = 0

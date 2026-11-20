@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applyEvent, emptyLive, MAX_ROWS } from './live'
+import { applyEvent, emptyLive, followLive, MAX_ROWS } from './live'
 import type { LiveEvent } from './types'
 
 const text = (seq: number, t = 't', parent: string | null = null): LiveEvent => ({
@@ -62,6 +62,19 @@ describe('applyEvent', () => {
     expect(named.rows).toHaveLength(0)
   })
 
+  it('a_reconnect_while_the_step_waits_keeps_the_rows', () => {
+    const step: LiveEvent = { kind: 'step', index: 2, total: 3, name: 'agent', attempt: 1, job: 'j1' }
+    const asked = applyEvent(run([step, text(1, 'which db?'), text(2)]), { kind: 'waiting', why: 'question' })
+    // The reconnect while the ticket waits: the same step with no job.
+    const again = applyEvent(asked, { ...step, job: null })
+    expect(again.rows).toHaveLength(2)
+    expect(again.lastSeq).toBe(2)
+    expect(again.step).toMatchObject({ job: 'j1' })
+    // A step event that names a job starts over, and so does another try.
+    expect(applyEvent(again, { ...step, job: 'j2' }).rows).toHaveLength(0)
+    expect(applyEvent(again, { ...step, job: null, attempt: 2 }).rows).toHaveLength(0)
+  })
+
   it('waiting_shows_until_the_next_event', () => {
     const s = applyEvent(run([text(1)]), { kind: 'waiting', why: 'question' })
     expect(s.waiting).toBe('question')
@@ -75,5 +88,81 @@ describe('applyEvent', () => {
     expect(s.rows).toHaveLength(MAX_ROWS)
     expect(s.rows[0].event).toMatchObject({ seq: 51 })
     expect(s.lastSeq).toBe(MAX_ROWS + 50)
+  })
+})
+
+/** One scripted answer of the live route: a status, and the events of a 200 stream. */
+type Answer = number | LiveEvent[]
+
+function script(answers: Answer[]) {
+  const urls: string[] = []
+  const delays: number[] = []
+  const fetch = ((url: string) => {
+    urls.push(url)
+    const a = answers.shift() ?? 404
+    if (typeof a === 'number') return Promise.resolve(new Response(null, { status: a }))
+    const body = a.map((e) => `data: ${JSON.stringify(e)}\n\n`).join('')
+    return Promise.resolve(new Response(body, { status: 200 }))
+  }) as unknown as typeof globalThis.fetch
+  return { urls, delays, fetch }
+}
+
+/** Follow until it stops; the delays are recorded and not waited. */
+function follow(answers: Answer[]) {
+  const s = script(answers)
+  return new Promise<{ urls: string[]; delays: number[]; why: string }>((resolve) => {
+    followLive('T-1', () => {}, {
+      fetch: s.fetch,
+      token: () => 'tok',
+      delay: async (ms) => {
+        s.delays.push(ms)
+      },
+      onStop: (why) => resolve({ urls: s.urls, delays: s.delays, why }),
+    })
+  })
+}
+
+describe('followLive', () => {
+  const step: LiveEvent = { kind: 'step', index: 1, total: 2, name: 'agent', attempt: 1, job: 'j1' }
+  const note: LiveEvent = { kind: 'note', seq: 0, text: 'n' }
+
+  it('reconnects_with_the_job_and_the_highest_seq', async () => {
+    const r = await follow([[step, text(1), text(2), note], [text(3), note], 404])
+    expect(r.urls).toEqual([
+      '/api/tickets/T-1/live',
+      '/api/tickets/T-1/live?job=j1&after=2',
+      '/api/tickets/T-1/live?job=j1&after=3',
+    ])
+  })
+
+  it('backs_off_on_errors_and_empty_streams_and_resets_after_an_event', async () => {
+    const r = await follow([500, 500, [], 500, [], 500, 500, [step], 500, 404])
+    expect(r.delays).toEqual([1000, 2000, 4000, 8000, 16000, 30000, 30000, 1000, 2000])
+    expect(r.why).toBe('not_found')
+  })
+
+  it('stops_on_404_and_409', async () => {
+    const a = await follow([404])
+    expect([a.why, a.urls.length, a.delays.length]).toEqual(['not_found', 1, 0])
+    const b = await follow([409])
+    expect([b.why, b.urls.length, b.delays.length]).toEqual(['not_running', 1, 0])
+  })
+
+  it('stopping_during_a_delay_fetches_no_more', async () => {
+    const s = script([500, 500, 500])
+    let stop = () => {}
+    let waited = 0
+    stop = followLive('T-1', () => {}, {
+      fetch: s.fetch,
+      token: () => 'tok',
+      delay: (_ms, signal) => {
+        waited++
+        stop()
+        return new Promise((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+      },
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(waited).toBe(1)
+    expect(s.urls).toHaveLength(1)
   })
 })

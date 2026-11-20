@@ -3641,11 +3641,17 @@ mod playbooks {
 
         #[tokio::test(start_paused = true)]
         async fn missing_report_is_noted_and_judged_as_before() {
-            // (Output over the 128 MB reading limit gives the same note with the limit as
-            // its reason; a test of it would need that much output.)
-            let cases = [(0, "plain text, no report".to_string(), "no JSON report")];
+            // The reading limit is 128 MB; this test lowers it to 1 MB.
+            let cases = [
+                (0, "plain text, no report".to_string(), "no JSON report"),
+                (0, "x".repeat(1_048_577), "1048576"),
+            ];
             for (code, out, why) in cases {
                 let env = bsim(&[], claude_calls(vec![(code, out)], Starts::default()));
+                let env = Env {
+                    runner: env.runner.with_read_limit(1_048_576),
+                    ..env
+                };
                 let id = queued(&env, Priority::Normal, Context::Personal);
                 run_once(&env).await;
                 let t = ticket(&env, &id);
@@ -3754,11 +3760,28 @@ mod playbooks {
                 assert_eq!((s.turns, s.cost_usd), (Some(3), Some(0.5)));
                 assert_eq!(s.outcome.as_deref(), Some("success"));
                 assert_eq!(s.attempt, 1);
+                // `index` counts steps from 1, like the live view; the file prefix from 0.
+                let step0 = s.file[..2].parse::<usize>().unwrap();
+                assert_eq!(s.index, step0 + 1, "{s:?}");
                 assert_eq!(s.bytes, out.len() as u64);
                 let tr = Transcripts::new(&home(&env));
                 assert_eq!(tr.read(&id, &started, &s.file).unwrap(), out);
                 // Run steps are not saved.
                 assert!(steps.iter().all(|s| s.name != "prepare"), "{steps:?}");
+            }
+
+            #[tokio::test(start_paused = true)]
+            async fn an_error_report_is_saved_as_an_error() {
+                // An API error: subtype `success` with `is_error`, as the live view shows it.
+                let out = format!(
+                    "{STREAM_HEAD}{}\n",
+                    failed_report("success", 1, 0.1, "API Error: 500")
+                );
+                let env = bsim(&[], agent_out(out));
+                let id = run_to_end(&env).await;
+                let (_, steps) = saved(&env, &id);
+                let s = steps.iter().find(|s| s.name == "agent").unwrap();
+                assert_eq!(s.outcome.as_deref(), Some("error"), "{steps:?}");
             }
 
             #[tokio::test(start_paused = true)]

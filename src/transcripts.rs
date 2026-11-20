@@ -24,6 +24,7 @@ const CUT_NOTE: &str = r#"{"type":"millhouse_note","text":"transcript cut at 32 
 /// One saved step in a run's `run.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepMeta {
+    /// The step's place in the plan, counted from 1 (the file name's prefix counts from 0).
     pub index: usize,
     pub name: String,
     pub attempt: u32,

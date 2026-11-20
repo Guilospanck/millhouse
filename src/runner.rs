@@ -7,6 +7,7 @@
 
 use crate::config::{Config, ContextConfig, read_osh_token};
 use crate::follow::{FOLLOW_EVERY, Followers};
+use crate::live::outcome_of;
 use crate::osh::{ExecResult, HttpTransport, JobInfo, JobState, OshClient, OshError, OshTransport};
 use crate::playbook::{
     Action, AttachmentNote, ClaudeReport, Phase, PlanStep, QUESTION_FILE, SCREENSHOT_DIR,
@@ -464,16 +465,25 @@ fn delay(poll: Duration, errors: u32) -> Duration {
 }
 
 /// Reads a stdout in pieces and keeps only the text since the last newline and the last
-/// complete line that is a `result` object. A line that grows past `LINE_MAX_BYTES`
-/// without a newline is dropped up to the next newline.
-#[derive(Default)]
+/// complete line that is a `result` object. A line that grows past `line_max` bytes
+/// (`LINE_MAX_BYTES` in use) without a newline is dropped up to the next newline.
 struct ReportScan {
+    line_max: usize,
     open: String,
     skipping: bool,
     report: Option<String>,
 }
 
 impl ReportScan {
+    fn new(line_max: usize) -> Self {
+        ReportScan {
+            line_max,
+            open: String::new(),
+            skipping: false,
+            report: None,
+        }
+    }
+
     fn feed(&mut self, chunk: &str) {
         let mut rest = chunk;
         if self.skipping {
@@ -492,7 +502,7 @@ impl ReportScan {
             }
             self.open.drain(..=last);
         }
-        if self.open.len() > LINE_MAX_BYTES {
+        if self.open.len() > self.line_max {
             self.open = String::new();
             self.skipping = true;
         }
@@ -598,6 +608,8 @@ struct Inner<T: OshTransport> {
     status: RunnerStatus,
     playbooks_dir: Option<PathBuf>,
     transcripts: Option<Transcripts>,
+    /// Reading a Claude step's output stops past this many bytes (`REPORT_MAX_BYTES`).
+    read_limit: usize,
     /// Claude usage-limit pauses per context.
     pauses: Mutex<HashMap<Context, ClaudePause>>,
     /// Runs waiting for a usage-limit pause to end or for the owner's answer: a subset of
@@ -679,12 +691,23 @@ impl<T: OshTransport> Runner<T> {
                 status: extras.status,
                 playbooks_dir: extras.playbooks_dir,
                 transcripts: extras.transcripts,
+                read_limit: REPORT_MAX_BYTES,
                 pauses: Default::default(),
                 waiting: Default::default(),
                 born: Instant::now(),
                 answering: Default::default(),
             }),
         }
+    }
+
+    /// Lower the byte limit of reading a Claude step's output (test support; must be
+    /// called before the runner is cloned or started).
+    #[doc(hidden)]
+    pub fn with_read_limit(mut self, bytes: usize) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("the read limit is set before the runner is shared")
+            .read_limit = bytes;
+        self
     }
 
     /// Start runs for `queued` tickets, most urgent first and then oldest id first, until
@@ -1637,7 +1660,7 @@ impl<T: OshTransport> Runner<T> {
             },
             None => None,
         };
-        let mut scan = ReportScan::default();
+        let mut scan = ReportScan::new(LINE_MAX_BYTES);
         let mut retry = Retry::default();
         let (mut out_off, mut err_off, mut total) = (0u64, 0u64, 0usize);
         let read = loop {
@@ -1645,10 +1668,9 @@ impl<T: OshTransport> Runner<T> {
                 Ok(c) => {
                     retry.ok();
                     total += c.stdout.len();
-                    if total > REPORT_MAX_BYTES {
-                        break Err(OshError::Bad(format!(
-                            "output over {REPORT_MAX_BYTES} bytes"
-                        )));
+                    let limit = self.inner.read_limit;
+                    if total > limit {
+                        break Err(OshError::Bad(format!("output over {limit} bytes")));
                     }
                     if let Some(Err(e)) = writer.as_mut().map(|w| w.write(&c.stdout)) {
                         writer = None;
@@ -1677,7 +1699,8 @@ impl<T: OshTransport> Runner<T> {
                 .and_then(|p| p.as_ref())
                 .map(|(r, _)| r);
             let meta = StepMeta {
-                index: plan.index,
+                // Counted from 1, like the live view's `step` event.
+                index: plan.index + 1,
                 name: step.to_string(),
                 attempt: plan.attempt,
                 job: job.to_string(),
@@ -1685,7 +1708,7 @@ impl<T: OshTransport> Runner<T> {
                 bytes: 0,
                 turns: report.map(|r| r.num_turns),
                 cost_usd: report.map(own),
-                outcome: report.map(|r| r.subtype.clone()),
+                outcome: report.map(|r| outcome_of(&r.subtype, r.is_error)),
             };
             if let Err(e) = w.finish(meta) {
                 self.transcript_failed(id, step, &e).await;
@@ -2550,6 +2573,46 @@ pub async fn start_with<T: OshTransport, F: OshTransport>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const RESULT: &str = r#"{"type":"result","subtype":"success"}"#;
+
+    #[test]
+    fn report_scan_skips_a_long_line_then_finds_the_result() {
+        let mut s = ReportScan::new(16);
+        s.feed(&"x".repeat(40));
+        s.feed(&"y".repeat(40));
+        s.feed(&format!("z\n{RESULT}\n"));
+        assert_eq!(s.finish().as_deref(), Some(RESULT));
+    }
+
+    #[test]
+    fn report_scan_joins_a_result_split_across_two_feeds() {
+        let mut s = ReportScan::new(64);
+        let (a, b) = RESULT.split_at(10);
+        s.feed(&format!("{{\"type\":\"assistant\"}}\n{a}"));
+        s.feed(&format!("{b}\n"));
+        assert_eq!(s.finish().as_deref(), Some(RESULT));
+    }
+
+    #[test]
+    fn report_scan_reads_a_result_left_open_at_the_end() {
+        let mut s = ReportScan::new(64);
+        s.feed("text\n");
+        s.feed(RESULT);
+        assert_eq!(s.finish().as_deref(), Some(RESULT));
+    }
+
+    #[test]
+    fn report_scan_drops_a_long_open_line_at_the_end() {
+        let mut s = ReportScan::new(16);
+        s.feed(&format!("{RESULT}\n"));
+        s.feed(&"x".repeat(40));
+        // The earlier result stays; the long open line gives nothing.
+        assert_eq!(s.finish().as_deref(), Some(RESULT));
+        let mut s = ReportScan::new(16);
+        s.feed(&format!("{{{}", "x".repeat(40)));
+        assert_eq!(s.finish(), None);
+    }
 
     #[test]
     fn reason_keeps_prefix_and_last_chars() {

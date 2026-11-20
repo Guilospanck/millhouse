@@ -308,11 +308,7 @@ impl ClaudeParser {
                     .and_then(Value::as_str)
                     .unwrap_or("unknown");
                 let is_error = v.get("is_error").and_then(Value::as_bool) == Some(true);
-                let outcome = if is_error && subtype == "success" {
-                    "error".to_string()
-                } else {
-                    ident(subtype)
-                };
+                let outcome = outcome_of(subtype, is_error);
                 let seq = self.next_seq();
                 out.push(Event::End {
                     seq,
@@ -326,6 +322,17 @@ impl ClaudeParser {
             }
             _ => {}
         }
+    }
+}
+
+/// How a Claude step ended, from its report's `subtype` and `is_error`: an error that
+/// Claude reports as `success` (a usage limit, an API error) is `error`. The same words
+/// in the live view and in a saved step's `run.json`.
+pub fn outcome_of(subtype: &str, is_error: bool) -> String {
+    if is_error && subtype == "success" {
+        "error".to_string()
+    } else {
+        ident(subtype)
     }
 }
 
@@ -713,6 +720,13 @@ mod tests {
         let ev = events_of(&format!("{big}\n{ok}\n"));
         assert_eq!(ev.len(), 2);
         assert!(matches!(&ev[0], Event::Note { .. }));
+    }
+
+    #[test]
+    fn outcome_of_names_an_error_success_an_error() {
+        assert_eq!(outcome_of("success", false), "success");
+        assert_eq!(outcome_of("success", true), "error");
+        assert_eq!(outcome_of("error_max_turns", true), "error_max_turns");
     }
 
     #[test]

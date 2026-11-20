@@ -68,6 +68,13 @@
     }
   }
 
+  // A resumed session's `end` event carries the whole session's cost. A saved step shows
+  // the step's own cost from run.json, as the history line does; the live view says which.
+  function endCost(session: number | null): string {
+    if (opened) return opened.step.cost_usd != null ? `, ~$${opened.step.cost_usd.toFixed(2)}` : ''
+    return session != null ? `, session cost ~$${session.toFixed(2)}` : ''
+  }
+
   function label(r: LiveRow): string {
     const e = r.event
     switch (e.kind) {
@@ -80,7 +87,7 @@
       case 'output':
         return e.stream === 'stderr' ? `stderr: ${e.text}` : e.text
       case 'end':
-        return `end: ${e.outcome}${e.turns != null ? `, ${e.turns} turns` : ''}${e.cost_usd != null ? `, ~$${e.cost_usd.toFixed(2)}` : ''}`
+        return `end: ${e.outcome}${e.turns != null ? `, ${e.turns} turns` : ''}${endCost(e.cost_usd)}`
       case 'note':
         return `note: ${e.text}`
       default:

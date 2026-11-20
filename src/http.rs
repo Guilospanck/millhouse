@@ -962,6 +962,7 @@ impl Feed {
                         w.step = key;
                         w.announced = p.job.clone();
                         w.followed = None;
+                        w.again_at = None;
                         w.told_wait = None;
                     }
                     self.show_job(&mut w, p, tx).await?;
@@ -970,11 +971,18 @@ impl Feed {
             resume = None;
             tokio::select! {
                 r = recv_from(&mut w.rx) => match r {
-                    Ok(e) if unseen(&e, w.skip) => put(tx, e).await?,
+                    Ok(e) if unseen(&e, w.skip) => w.send(tx, e).await?,
                     Ok(_) => {}
                     Err(RecvError::Lagged(n)) => put(tx, lag_note(n)).await?,
-                    // The job has ended and its follower with it; the step moves on soon.
-                    Err(RecvError::Closed) => w.rx = None,
+                    // The follower has stopped. After the job's end the step moves on
+                    // soon; with no end seen it may have crashed while the job runs, so
+                    // the same job is subscribed to again at the next look.
+                    Err(RecvError::Closed) => {
+                        w.rx = None;
+                        if !w.ended {
+                            w.again_at = Some(tokio::time::Instant::now() + LIVE_LOOK_EVERY);
+                        }
+                    }
                 },
                 r = changes.changed(), if changes_open => changes_open = r.is_ok(),
                 r = self.store_changes.recv(), if store_open => {
@@ -986,7 +994,8 @@ impl Feed {
         }
     }
 
-    /// Follow the step's job if it is a new one, or tell the client why it waits.
+    /// Follow the step's job if it is a new one, or again if its follower stopped
+    /// before the job's end; or tell the client why it waits.
     async fn show_job(
         &self,
         w: &mut Shown,
@@ -994,23 +1003,36 @@ impl Feed {
         tx: &mpsc::Sender<LiveEvent>,
     ) -> Result<(), Gone> {
         match &p.job {
-            Some(j) if w.followed.as_ref() != Some(j) => {
-                if w.announced.as_ref() != Some(j) {
-                    put(tx, step_event(p)).await?;
-                    w.announced = Some(j.clone());
+            Some(j) => {
+                let again = w.followed.as_ref() == Some(j);
+                let now = tokio::time::Instant::now();
+                if again && w.again_at.is_none_or(|t| now < t) {
+                    return Ok(());
                 }
-                w.skip = w.skip_next.take().unwrap_or(0);
+                w.again_at = None;
+                if again && p.claude {
+                    // Same numbers on every read: only what the client has not had.
+                    w.skip = w.sent;
+                } else {
+                    // A `run` step's numbers may differ on a new read: from its start.
+                    if again || w.announced.as_ref() != Some(j) {
+                        put(tx, step_event(p)).await?;
+                        w.announced = Some(j.clone());
+                    }
+                    w.skip = w.skip_next.take().unwrap_or(0);
+                }
+                w.sent = w.skip;
+                w.ended = false;
                 let sub = (self.source)(j.clone(), p.claude).since(w.skip);
                 for e in sub.past {
                     if unseen(&e, w.skip) {
-                        put(tx, e).await?;
+                        w.send(tx, e).await?;
                     }
                 }
                 w.rx = Some(sub.rx);
                 w.followed = Some(j.clone());
                 w.told_wait = None;
             }
-            Some(_) => {}
             None => match p.waiting {
                 Some(why) if w.told_wait != Some(why) => {
                     let text = why.as_str().into();
@@ -1039,5 +1061,22 @@ struct Shown {
     skip: u64,
     /// `skip` for the next job followed (set once, by a resuming client).
     skip_next: Option<u64>,
+    /// The highest `seq` of the followed job the client has (sent, or had at connect).
+    sent: u64,
+    /// The followed job's `end` event was sent.
+    ended: bool,
+    /// The followed job's follower stopped before its end: subscribe again from then.
+    again_at: Option<tokio::time::Instant>,
     told_wait: Option<WaitReason>,
+}
+
+impl Shown {
+    /// Send an event of the followed job, noting its `seq` and whether it is the end.
+    async fn send(&mut self, tx: &mpsc::Sender<LiveEvent>, e: LiveEvent) -> Result<(), Gone> {
+        if let Some(n) = seq_of(&e) {
+            self.sent = self.sent.max(n);
+        }
+        self.ended |= matches!(e, LiveEvent::End { .. });
+        put(tx, e).await
+    }
 }
