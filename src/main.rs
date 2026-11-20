@@ -164,11 +164,38 @@ fn server_port(home: &std::path::Path) -> std::io::Result<u16> {
 
 /// One `POST /api/tickets/<id>/answer` over plain HTTP to the local server. The token
 /// goes in a header, never in the command line. Returns the status code and the body.
+/// The whole call (connect, write, read) is limited to `ANSWER_WAIT`, and the reply to
+/// `ANSWER_REPLY_MAX` bytes: whatever listens on the port may be another program.
+const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+const ANSWER_REPLY_MAX: u64 = 1 << 20;
+
 async fn post_answer(
     port: u16,
     token: &str,
     id: &str,
     text: &str,
+    wait: std::time::Duration,
+    reply_max: u64,
+) -> std::io::Result<(u16, String)> {
+    tokio::time::timeout(
+        wait,
+        post_answer_unlimited(port, token, id, text, reply_max),
+    )
+    .await
+    .map_err(|_| {
+        std::io::Error::other(format!(
+            "the server did not answer in {} seconds",
+            wait.as_secs()
+        ))
+    })?
+}
+
+async fn post_answer_unlimited(
+    port: u16,
+    token: &str,
+    id: &str,
+    text: &str,
+    reply_max: u64,
 ) -> std::io::Result<(u16, String)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let body = serde_json::json!({ "text": text }).to_string();
@@ -181,7 +208,13 @@ async fn post_answer(
     let mut stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
     stream.write_all(request.as_bytes()).await?;
     let mut reply = Vec::new();
-    stream.read_to_end(&mut reply).await?;
+    (&mut stream)
+        .take(reply_max + 1)
+        .read_to_end(&mut reply)
+        .await?;
+    if reply.len() as u64 > reply_max {
+        return Err(std::io::Error::other("the server's reply is too large"));
+    }
     let reply = String::from_utf8_lossy(&reply);
     let (head, body) = reply.split_once("\r\n\r\n").unwrap_or((&reply, ""));
     let code = head
@@ -215,9 +248,11 @@ async fn answer(id: &str, text: &str) -> std::io::Result<ExitCode> {
             "the token file is empty or malformed",
         ));
     }
-    let (code, body) = post_answer(port, token, id, text).await.map_err(|e| {
-        std::io::Error::other(format!("cannot reach the server on port {port}: {e}"))
-    })?;
+    let (code, body) = post_answer(port, token, id, text, ANSWER_WAIT, ANSWER_REPLY_MAX)
+        .await
+        .map_err(|e| {
+            std::io::Error::other(format!("cannot reach the server on port {port}: {e}"))
+        })?;
     if code == 200 {
         println!("answered {id}");
         return Ok(ExitCode::SUCCESS);
@@ -301,5 +336,65 @@ async fn main() -> ExitCode {
             eprintln!("millhouse: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn listener() -> (tokio::net::TcpListener, u16) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        (l, port)
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_replies_times_out() {
+        let (l, port) = listener().await;
+        let hold = tokio::spawn(async move {
+            let (_s, _) = l.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let e = post_answer(port, "t", "T-1", "x", Duration::from_millis(200), 1024)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("did not answer in 0 seconds"), "{e}");
+        hold.abort();
+    }
+
+    #[tokio::test]
+    async fn an_over_size_reply_is_refused() {
+        let (l, port) = listener().await;
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+            let _ = s.write_all(&vec![b'x'; 4096]).await;
+        });
+        let e = post_answer(port, "t", "T-1", "x", Duration::from_secs(5), 1024)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("too large"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_normal_reply_is_read() {
+        let (l, port) = listener().await;
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 409 Conflict\r\n\r\n{\"error\":\"no\"}")
+                .await;
+        });
+        let (code, body) = post_answer(port, "t", "T-1", "x", Duration::from_secs(5), 1024)
+            .await
+            .unwrap();
+        assert_eq!((code, body.as_str()), (409, "{\"error\":\"no\"}"));
     }
 }
