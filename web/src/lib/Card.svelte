@@ -79,7 +79,7 @@
       <p class="question">{ticket.question.text}</p>
       {#if ticket.question.choices.length > 0}
         <div class="choices">
-          {#each ticket.question.choices as choice (choice)}
+          {#each ticket.question.choices as choice, i (i)}
             <button type="button" class="choice" disabled={sending} onclick={() => send(choice)}
               >{choice}</button
             >
