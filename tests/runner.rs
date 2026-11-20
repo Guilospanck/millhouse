@@ -65,6 +65,8 @@ fn setup_full<T: OshTransport>(
     let cfg: Config = toml::from_str(&text).unwrap();
     let store = Store::open(tickets, 1024 * 1024).unwrap();
     let fake = Arc::new(FakeTransport::new());
+    // Only the screenshot tests look at the listing.
+    fake.answer_no_screenshots(true);
     let state = RunnerState::open(dir.path().join("runner-state.json")).unwrap();
     let extras = RunnerExtras {
         status: status.clone(),
@@ -2108,6 +2110,10 @@ mod playbooks {
             }
             // Recorded only.
             let _ = self.fake.call(tool, args.clone()).await;
+            // The screenshot listing: no files (the fake already left it unrecorded).
+            if tool == "sandbox_exec" && args["argv"][4] == "/sandbox/screenshots" {
+                return Ok(json!({"exit_code": 0, "stdout": "", "stderr": ""}));
+            }
             match tool {
                 "sandbox_exec" => {
                     let (code, out) = (self.exec)(&cmd(&strs(&args["argv"])));
@@ -2533,6 +2539,7 @@ mod playbooks {
     /// A second runner over the same store, state file and osh jobs: a restarted process.
     fn restarted(env: &Env<Sim>, jobs: Jobs, results: Count, tests: Count) -> Env<Sim> {
         let fake = Arc::new(FakeTransport::new());
+        fake.answer_no_screenshots(true);
         let state = RunnerState::open(env.dir.path().join("runner-state.json")).unwrap();
         let pass = passing(results);
         let sim = Sim {
@@ -2807,4 +2814,178 @@ mod playbooks {
         assert_eq!(got, want);
         assert!(env.status.steps().is_empty(), "cleared at the end");
     }
+}
+
+// ---- Task 5: screenshots into attachments ----
+
+fn listing(lines: &str) -> Value {
+    json!({"exit_code": 0, "stdout": lines, "stderr": ""})
+}
+
+/// Script a run that passes, then the listing, then one `job` per base64 read; every
+/// read returns `content` base64 encoded.
+fn script_screenshots(fake: &FakeTransport, lines: &str, content: &[u8]) {
+    use base64::Engine;
+    fake.script("sandbox_apply", vec![Ok(json!({"name": "x"}))]);
+    fake.script(
+        "sandbox_exec",
+        vec![
+            job("j-prepare"),
+            job("j-agent"),
+            result_file(DONE),
+            Ok(listing(lines)),
+            job("j-shot"),
+        ],
+    );
+    fake.script("job_status", vec![running(), exited(0)]);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(content);
+    // Wrapped as `base64` does, to prove whitespace is ignored.
+    let wrapped = format!("{}\n{}\n", &b64[..4], &b64[4..]);
+    fake.script(
+        "job_output",
+        vec![Ok(
+            json!({"stdout": wrapped, "stderr": "", "stdout_offset": wrapped.len(), "stderr_offset": 0, "more": false}),
+        )],
+    );
+}
+
+fn attachment_names(t: &Ticket) -> Vec<String> {
+    t.attachments.iter().map(|a| a.name.clone()).collect()
+}
+
+fn comments(t: &Ticket) -> String {
+    t.history
+        .iter()
+        .filter(|h| h.actor == "runner")
+        .map(|h| h.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn screenshots_are_saved_as_attachments_with_run_stamp() {
+    let env = setup(1);
+    env.fake.answer_no_screenshots(false);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_screenshots(&env.fake, "9\tHome.PNG\n9\tnotes.txt\n", b"png-bytes");
+    run_once(&env).await;
+
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    let names = attachment_names(&t);
+    assert_eq!(names.len(), 1, "{names:?}");
+    let stamp = names[0]
+        .strip_prefix("screenshot-")
+        .and_then(|n| n.strip_suffix("-Home.PNG"))
+        .unwrap_or_else(|| panic!("name {}", names[0]));
+    assert_eq!(stamp.len(), 15, "{stamp}");
+    assert_eq!(stamp.as_bytes()[8], b'T');
+    let path = env.store.attachment_path(&id, &names[0]).unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"png-bytes");
+
+    // Folder and file name are positional arguments, never part of the script text.
+    let execs = calls_of(&env.fake, "sandbox_exec");
+    assert_eq!(execs.len(), 5, "{execs:#?}");
+    assert_eq!(execs[3]["argv"][4], "/sandbox/screenshots");
+    assert_eq!(execs[3]["wait_secs"], 30);
+    let read = &execs[4]["argv"];
+    assert_eq!(read[0], "sh");
+    assert_eq!(read[4], "/sandbox/screenshots");
+    assert_eq!(read[5], "Home.PNG");
+    assert!(!read[2].as_str().unwrap().contains("Home"));
+}
+
+#[tokio::test]
+async fn non_images_oversize_and_over_twenty_are_skipped_with_notes() {
+    let env = setup(1);
+    env.fake.answer_no_screenshots(false);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    let mut lines =
+        String::from("2000000\ts01.png\n5\tnotes.txt\n5\t.hidden.png\n5\ta/b.png\n5\ta\tb.png\n");
+    for i in 2..=22 {
+        lines.push_str(&format!("5\ts{i:02}.png\n"));
+    }
+    script_screenshots(&env.fake, &lines, b"x");
+    run_once(&env).await;
+
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    let names = attachment_names(&t);
+    // 22 valid images, the first 20 kept, the first of those over the limit.
+    assert_eq!(names.len(), 19, "{names:?}");
+    assert!(
+        names
+            .iter()
+            .all(|n| n.ends_with(".png") && n.contains("-s"))
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.ends_with("-s01.png") || n.ends_with("-s21.png"))
+    );
+    let c = comments(&t);
+    assert!(
+        c.contains("runner: screenshots: kept the first 20 of 22"),
+        "{c}"
+    );
+    assert!(c.contains("s01.png"), "{c}");
+    // Listing plus 19 reads, after prepare, agent and the result read.
+    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 3 + 1 + 19);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_run_collects_no_screenshots() {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let p = polls.clone();
+    let env = hooked(move |s, tool, _| {
+        if tool == "job_status" && p.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+            owner_moves_working(s, Status::Backlog);
+        }
+    });
+    env.fake.answer_no_screenshots(false);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_screenshots(&env.fake, "9\ta.png\n", b"x");
+    env.fake.script("job_status", vec![running()]);
+    env.fake.script(
+        "job_cancel",
+        vec![Ok(json!({"job": "j-prepare", "state": "cancelled"}))],
+    );
+    run_once(&env).await;
+
+    let t = ticket(&env, &id);
+    assert!(t.attachments.is_empty());
+    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 1);
+    assert!(calls_of(&env.fake, "job_output").is_empty());
+}
+
+#[tokio::test]
+async fn requeued_run_does_not_collide_with_earlier_screenshots() {
+    let env = setup(1);
+    env.fake.answer_no_screenshots(false);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_screenshots(&env.fake, "9\ta.png\n", b"first");
+    run_once(&env).await;
+    assert_eq!(attachment_names(&ticket(&env, &id)).len(), 1);
+
+    // The ticket is queued again; its kept sandbox still holds a.png. The run stamp has a
+    // one second resolution.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    env.store.queue(&id, "owner").unwrap();
+    env.fake.script(
+        "sandbox_exec",
+        vec![
+            job("j-prepare"),
+            job("j-agent"),
+            result_file(DONE),
+            Ok(listing("9\ta.png\n")),
+            job("j-shot"),
+        ],
+    );
+    run_once(&env).await;
+
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    let names = attachment_names(&t);
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert_ne!(names[0], names[1]);
 }

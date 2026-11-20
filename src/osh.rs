@@ -354,6 +354,35 @@ impl<T: OshTransport> OshClient<T> {
         Ok(tail_of(&all, max_bytes).to_string())
     }
 
+    /// All of the job's stdout, read from offset 0 following `more` and the offsets.
+    /// Over `limit` bytes is an error, so a huge output never fills memory.
+    pub async fn job_stdout(&self, job: &str, limit: usize) -> Result<String, OshError> {
+        let mut out = String::new();
+        let (mut out_off, mut err_off) = (0u64, 0u64);
+        loop {
+            let r = self
+                .transport
+                .call(
+                    "job_output",
+                    json!({ "job": job, "stdout_offset": out_off, "stderr_offset": err_off }),
+                )
+                .await?;
+            out.push_str(&str_field(&r, "stdout")?);
+            if out.len() > limit {
+                return Err(OshError::Bad(format!("output over {limit} bytes")));
+            }
+            let (no, ne) = (
+                r["stdout_offset"].as_u64().unwrap_or(out_off),
+                r["stderr_offset"].as_u64().unwrap_or(err_off),
+            );
+            let more = r["more"].as_bool().unwrap_or(false);
+            if !more || (no == out_off && ne == err_off) {
+                return Ok(out);
+            }
+            (out_off, err_off) = (no, ne);
+        }
+    }
+
     pub async fn job_cancel(&self, job: &str) -> Result<(), OshError> {
         self.transport
             .call("job_cancel", json!({ "job": job }))
@@ -368,6 +397,7 @@ impl<T: OshTransport> OshClient<T> {
 pub struct FakeTransport {
     scripts: Mutex<HashMap<String, Vec<Result<Value, OshError>>>>,
     calls: Mutex<Vec<(String, Value)>>,
+    no_screenshots: std::sync::atomic::AtomicBool,
 }
 
 #[doc(hidden)]
@@ -384,6 +414,14 @@ impl FakeTransport {
             .insert(tool.to_string(), replies);
     }
 
+    /// Answer the runner's screenshot folder listing with "no files" without recording it
+    /// or using up a scripted reply, so tests that are not about screenshots keep their
+    /// scripts and call counts.
+    pub fn answer_no_screenshots(&self, on: bool) {
+        self.no_screenshots
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn calls(&self) -> Vec<(String, Value)> {
         self.calls.lock().unwrap().clone()
     }
@@ -391,6 +429,16 @@ impl FakeTransport {
 
 impl OshTransport for FakeTransport {
     async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+        let argv = &args["argv"];
+        if tool == "sandbox_exec"
+            && argv.as_array().map(Vec::len) == Some(5)
+            && argv[4] == "/sandbox/screenshots"
+            && self
+                .no_screenshots
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(json!({"exit_code": 0, "stdout": "", "stderr": ""}));
+        }
         self.calls.lock().unwrap().push((tool.to_string(), args));
         let mut scripts = self.scripts.lock().unwrap();
         let q = scripts
@@ -635,6 +683,36 @@ mod tests {
         assert_eq!(calls[0].1["stdout_offset"], 0);
         assert_eq!(calls[1].1["stdout_offset"], 4);
         assert_eq!(calls[1].1["stderr_offset"], 2);
+    }
+
+    #[tokio::test]
+    async fn job_stdout_follows_offsets_and_caps() {
+        let t = FakeTransport::new();
+        t.script(
+            "job_output",
+            vec![
+                Ok(json!({"stdout": "aaaa", "stderr": "e", "stdout_offset": 4, "stderr_offset": 1, "more": true})),
+                Ok(json!({"stdout": "bbbb", "stderr": "", "stdout_offset": 8, "stderr_offset": 1, "more": false})),
+            ],
+        );
+        let c = client(t);
+        assert_eq!(c.job_stdout("j", 100).await.unwrap(), "aaaabbbb");
+        let calls = c.transport.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].1["stdout_offset"], 0);
+        assert_eq!(calls[1].1["stdout_offset"], 4);
+        assert_eq!(calls[1].1["stderr_offset"], 1);
+
+        let t = FakeTransport::new();
+        t.script(
+            "job_output",
+            vec![
+                Ok(json!({"stdout": "aaaa", "stderr": "", "stdout_offset": 4, "stderr_offset": 0, "more": true})),
+                Ok(json!({"stdout": "bbbb", "stderr": "", "stdout_offset": 8, "stderr_offset": 0, "more": false})),
+            ],
+        );
+        let err = client(t).job_stdout("j", 6).await.unwrap_err();
+        assert_eq!(err, OshError::Bad("output over 6 bytes".into()));
     }
 
     /// Read-only; needs osh's MCP server running. `MILLHOUSE_OSH_TOKEN_FILE` names the token file.

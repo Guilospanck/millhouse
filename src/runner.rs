@@ -8,8 +8,8 @@
 use crate::config::{Config, ContextConfig, read_osh_token};
 use crate::osh::{ExecResult, HttpTransport, JobInfo, JobState, OshClient, OshError, OshTransport};
 use crate::playbook::{
-    Action, AttachmentNote, Phase, PlanStep, STEP_RESULT_FILE, SavedPlan, build_plan,
-    judge_verdict, legacy_plan,
+    Action, AttachmentNote, Phase, PlanStep, SCREENSHOT_DIR, STEP_RESULT_FILE, SavedPlan,
+    build_plan, judge_verdict, legacy_plan,
 };
 use crate::playbooks::{self, PlaybookFile};
 use crate::runner_state::{RunRecord, RunnerState, RunnerStatus, StepProgress};
@@ -54,6 +54,23 @@ pub const CANCELLED_NOTE: &str = "runner: cancelled, ticket left working";
 
 /// Tries of a resumed run's first ticket read before a store IO error counts as a failure.
 const STORE_READ_TRIES: u32 = 3;
+
+/// Prints `<size>\t<name>` for each regular file (no links, no folders) of the folder
+/// `$1`, one per line; a missing folder prints nothing. Fixed text: the folder is only
+/// ever an argument.
+const SCREENSHOT_LIST: &str = r#"cd "$1" 2>/dev/null || exit 0
+for f in *; do
+  [ -f "$f" ] && [ ! -L "$f" ] || continue
+  case "$f" in *'
+'*) continue ;; esac
+  printf '%s\t%s\n' "$(wc -c < "$f" | tr -d ' ')" "$f"
+done"#;
+/// Prints file `$2` of folder `$1` as base64. Fixed text.
+const SCREENSHOT_READ: &str = r#"base64 < "$1/$2""#;
+/// Most screenshots saved per run.
+const SCREENSHOT_MAX_FILES: usize = 20;
+/// Time limit of one screenshot read.
+const SCREENSHOT_READ_SECS: u64 = 300;
 
 /// `f` until it succeeds or fails with a non-IO error, at most `tries` times, waiting
 /// `wait` between tries. A store IO error may be transient; the others are not.
@@ -238,6 +255,18 @@ fn failed(step: &PlanStep, why: String) -> StepFail {
         Phase::Prepare | Phase::Before => StepFail::Fatal(End::Blocked(why)),
         Phase::Agent | Phase::After | Phase::OnRoadblock => StepFail::Roadblock(why),
     }
+}
+
+/// Whether a file name from the sandbox is a screenshot we take: an image extension, and
+/// no `/`, newline, tab or leading `.`.
+fn screenshot_name_ok(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.contains(['/', '\n', '\t'])
+        && [".png", ".jpg", ".jpeg", ".webp"]
+            .iter()
+            .any(|e| lower.ends_with(e))
 }
 
 /// Now, UTC, as `YYYYMMDDTHHMMSS`.
@@ -690,7 +719,10 @@ impl<T: OshTransport> Runner<T> {
                 return end;
             }
         }
-        self.run_from(id, &rec.sandbox, &mut plan).await
+        let end = self.run_from(id, &rec.sandbox, &mut plan).await;
+        self.collect_for(id, &rec.sandbox, &plan.started, &end)
+            .await;
+        end
     }
 
     /// Today's list for a record written before playbooks, at the record's stage (found
@@ -833,7 +865,9 @@ impl<T: OshTransport> Runner<T> {
                 return End::Blocked(reason_head("cannot create sandbox: ", &e.to_string()));
             }
         }
-        self.run_from(&t.id, &sandbox, &mut plan).await
+        let end = self.run_from(&t.id, &sandbox, &mut plan).await;
+        self.collect_for(&t.id, &sandbox, &plan.started, &end).await;
+        end
     }
 
     /// Run `plan`'s steps from its index to the end of the list (which grows on a
@@ -1137,6 +1171,135 @@ impl<T: OshTransport> Runner<T> {
             }
             tokio::time::sleep(self.inner.poll).await;
         }
+    }
+
+    /// Save the sandbox's screenshots, unless no step ran there (`Requeue`) or the owner
+    /// cancelled the run.
+    async fn collect_for(&self, id: &str, sandbox: &str, started: &str, end: &End) {
+        if !matches!(end, End::Cancelled | End::Requeue) {
+            self.collect_screenshots(id, sandbox, started).await;
+        }
+    }
+
+    /// Copy the images in the sandbox's screenshot folder into ticket `id`'s attachments
+    /// as `screenshot-<started>-<name>`. Names come from inside the sandbox, so none is
+    /// trusted: one with `/`, a newline, a tab or a leading `.` is skipped, and names and
+    /// the folder only ever reach the sandbox as arguments to fixed scripts. A problem
+    /// with one file is one history note; the owner moving the ticket stops it.
+    async fn collect_screenshots(&self, id: &str, sandbox: &str, started: &str) {
+        let list_argv: Vec<String> = ["sh", "-c", SCREENSHOT_LIST, "sh", SCREENSHOT_DIR]
+            .map(String::from)
+            .into();
+        let listed = match self.inner.osh.exec_wait(sandbox, &list_argv).await {
+            Ok(r) if r.exit_code == 0 => r.stdout,
+            Ok(r) => {
+                let why = reason("", &format!("exit {}: {}", r.exit_code, r.stderr));
+                self.comment(id, &format!("runner: screenshots: cannot list: {why}"))
+                    .await;
+                return;
+            }
+            Err(e) => {
+                let why = reason("", &e.to_string());
+                self.comment(id, &format!("runner: screenshots: cannot list: {why}"))
+                    .await;
+                return;
+            }
+        };
+        let mut files: Vec<(u64, String)> = listed
+            .lines()
+            .filter_map(|l| {
+                let (size, name) = l.split_once('\t')?;
+                (screenshot_name_ok(name)).then_some((size.trim().parse().ok()?, name.to_string()))
+            })
+            .collect();
+        files.sort_by(|a, b| a.1.cmp(&b.1));
+        if files.len() > SCREENSHOT_MAX_FILES {
+            let note = format!(
+                "runner: screenshots: kept the first {SCREENSHOT_MAX_FILES} of {}",
+                files.len()
+            );
+            self.comment(id, &note).await;
+            files.truncate(SCREENSHOT_MAX_FILES);
+        }
+        let max = self.inner.store.max_attachment_bytes();
+        let limit = (max / 3 * 4 + 4096) as usize;
+        for (size, name) in files {
+            if self.left_working(id).await {
+                return;
+            }
+            if size > max {
+                let note = format!(
+                    "runner: screenshots: skipped {name}: {size} bytes is over the {max} byte limit"
+                );
+                self.comment(id, &note).await;
+                continue;
+            }
+            let bytes = match self.read_screenshot(id, sandbox, &name, limit).await {
+                Ok(Some(b)) => b,
+                Ok(None) => return,
+                Err(why) => {
+                    let note = format!("runner: screenshots: skipped {name}: {}", reason("", &why));
+                    self.comment(id, &note).await;
+                    continue;
+                }
+            };
+            let (id2, att) = (id.to_string(), format!("screenshot-{started}-{name}"));
+            let saved = self
+                .with_store(move |s| s.add_attachment(&id2, &att, &bytes, ACTOR))
+                .await;
+            if let Err(e) = saved {
+                let note = format!(
+                    "runner: screenshots: skipped {name}: {}",
+                    reason("", &e.to_string())
+                );
+                self.comment(id, &note).await;
+            }
+        }
+    }
+
+    /// The bytes of screenshot `name`, read through a job's output. `Ok(None)`: the owner
+    /// moved the ticket meanwhile.
+    async fn read_screenshot(
+        &self,
+        id: &str,
+        sandbox: &str,
+        name: &str,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>, String> {
+        use base64::Engine;
+        let argv: Vec<String> = ["sh", "-c", SCREENSHOT_READ, "sh", SCREENSHOT_DIR, name]
+            .map(String::from)
+            .into();
+        let osh = &self.inner.osh;
+        let job = osh
+            .exec_start(sandbox, &argv, Some(SCREENSHOT_READ_SECS))
+            .await
+            .map_err(|e| e.to_string())?;
+        match self.wait_job(id, &job).await {
+            Followed::Moved => {
+                self.cancel(&job).await;
+                return Ok(None);
+            }
+            Followed::Failed(e, _) => return Err(e.to_string()),
+            Followed::Ended(info, _)
+                if info.state != JobState::Exited || info.exit_code != Some(0) =>
+            {
+                return Err(format!(
+                    "read failed ({:?}, exit {:?})",
+                    info.state, info.exit_code
+                ));
+            }
+            Followed::Ended(..) => {}
+        }
+        let text = osh
+            .job_stdout(&job, limit)
+            .await
+            .map_err(|e| e.to_string())?;
+        let packed: String = text.split_whitespace().collect();
+        base64::engine::general_purpose::STANDARD
+            .decode(packed)
+            .map(Some)
+            .map_err(|e| format!("not base64: {e}"))
     }
 
     /// Whether ticket `id` is gone or no longer `working`. A store IO error is not taken
