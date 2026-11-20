@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::playbook::SavedPlan;
 
 /// One running ticket: where its sandbox is and how far it got.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunRecord {
     pub ticket: String,
     pub sandbox: String,
@@ -190,6 +190,9 @@ mod tests {
             pr_url: Some("https://x/pr/1".into()),
             started: "20261120T101010".into(),
             files: vec!["a.toml".into()],
+            spent_usd: 1.5,
+            run_max_usd: Some(10.0),
+            agent_budget: Default::default(),
         });
         RunnerState::open(p.clone())
             .unwrap()

@@ -5,7 +5,7 @@
 //! of any script text, only of a prompt, and there only inside the untrusted-data markers.
 
 use crate::osh::ExecResult;
-use crate::playbooks::{Selection, StepDef, StepKind};
+use crate::playbooks::{Budget, Selection, StepDef, StepKind};
 use crate::ticket::Ticket;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -95,10 +95,14 @@ pub struct PlanStep {
     pub phase: Phase,
     pub action: Action,
     pub max_secs: Option<u64>,
+    /// A `claude -p` call (agent, retry agent, instruction, skill) whose stdout is its
+    /// JSON usage report.
+    #[serde(default)]
+    pub claude: bool,
 }
 
 /// The whole run, resolved at the claim and saved, so a restart resumes it unchanged.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct SavedPlan {
     pub steps: Vec<PlanStep>,
     /// The step running now.
@@ -120,6 +124,15 @@ pub struct SavedPlan {
     pub started: String,
     /// The playbook files used, in merge order.
     pub files: Vec<String>,
+    /// Estimated dollars spent by this run's Claude steps so far.
+    #[serde(default)]
+    pub spent_usd: f64,
+    /// No retry once `spent_usd` reaches this (estimate).
+    #[serde(default)]
+    pub run_max_usd: Option<f64>,
+    /// The agent step's budget, given to each retry agent.
+    #[serde(default)]
+    pub agent_budget: Budget,
 }
 
 const AGENT: &str = "agent";
@@ -136,12 +149,33 @@ fn step_argv(result_file: &str, project_dir: &str, cmd: &[&str]) -> Vec<String> 
 /// `claude -p <prompt>`, started in `project_dir`, so Claude Code anchors its project (its
 /// CLAUDE.md, the folder its shell calls return to) there. The sandbox is the security
 /// boundary, so it runs without permission prompts.
-fn claude_argv(result_file: &str, project_dir: &str, prompt: &str) -> Vec<String> {
+fn plain_claude_argv(result_file: &str, project_dir: &str, prompt: &str) -> Vec<String> {
     step_argv(
         result_file,
         project_dir,
         &["claude", "-p", prompt, "--dangerously-skip-permissions"],
     )
+}
+
+/// [`plain_claude_argv`] with a JSON usage report on stdout and the budget's limits, each
+/// flag and each value its own argument.
+fn claude_argv(result_file: &str, project_dir: &str, prompt: &str, budget: &Budget) -> Vec<String> {
+    let mut a = plain_claude_argv(result_file, project_dir, prompt);
+    let mut flag = |f: &str, v: String| a.extend([f.to_string(), v]);
+    flag("--output-format", "json".into());
+    if let Some(m) = &budget.model {
+        flag("--model", m.clone());
+    }
+    if let Some(e) = &budget.effort {
+        flag("--effort", e.clone());
+    }
+    if let Some(n) = budget.max_turns {
+        flag("--max-turns", n.to_string());
+    }
+    if let Some(x) = budget.max_usd {
+        flag("--max-budget-usd", format!("{x}"));
+    }
+    a
 }
 
 /// The agent step and its result check.
@@ -150,22 +184,25 @@ fn agent_steps(
     project_dir: &str,
     prompt: &str,
     max_secs: Option<u64>,
+    budget: &Budget,
 ) -> [PlanStep; 2] {
     [
         PlanStep {
             name,
             phase: Phase::Agent,
             action: Action::Exec {
-                argv: claude_argv(RESULT_FILE, project_dir, prompt),
+                argv: claude_argv(RESULT_FILE, project_dir, prompt, budget),
                 verdict: false,
             },
             max_secs,
+            claude: true,
         },
         PlanStep {
             name: CHECK_RESULT.into(),
             phase: Phase::Agent,
             action: Action::CheckResult,
             max_secs,
+            claude: false,
         },
     ]
 }
@@ -175,30 +212,43 @@ struct Resolver<'a> {
     project_dir: &'a str,
     attachments: &'a AttachmentNote,
     default_max_secs: Option<u64>,
+    /// The merged `[budget]`; a step's own keys win over it.
+    budget: &'a Budget,
 }
 
 impl Resolver<'_> {
     fn step(&self, d: &StepDef, phase: Phase) -> PlanStep {
-        let (argv, verdict) = match &d.kind {
+        let prompt = match &d.kind {
             // Owner text from the playbook file, never ticket data.
-            StepKind::Run(text) => (
-                step_argv(STEP_RESULT_FILE, self.project_dir, &["sh", "-c", text]),
-                false,
-            ),
+            StepKind::Run(text) => {
+                return PlanStep {
+                    name: d.name.clone(),
+                    phase,
+                    action: Action::Exec {
+                        argv: step_argv(STEP_RESULT_FILE, self.project_dir, &["sh", "-c", text]),
+                        verdict: false,
+                    },
+                    max_secs: d.max_secs.or(self.default_max_secs),
+                    claude: false,
+                };
+            }
             StepKind::Instruction(text) => {
-                let p = instruction_prompt(self.t, self.project_dir, self.attachments, text);
-                (claude_argv(STEP_RESULT_FILE, self.project_dir, &p), true)
+                instruction_prompt(self.t, self.project_dir, self.attachments, text)
             }
             StepKind::Skill(skill) => {
-                let p = skill_prompt(self.t, self.project_dir, self.attachments, skill);
-                (claude_argv(STEP_RESULT_FILE, self.project_dir, &p), true)
+                skill_prompt(self.t, self.project_dir, self.attachments, skill)
             }
         };
+        let budget = d.budget.or(self.budget);
         PlanStep {
             name: d.name.clone(),
             phase,
-            action: Action::Exec { argv, verdict },
+            action: Action::Exec {
+                argv: claude_argv(STEP_RESULT_FILE, self.project_dir, &prompt, &budget),
+                verdict: true,
+            },
             max_secs: d.max_secs.or(self.default_max_secs),
+            claude: true,
         }
     }
 
@@ -225,6 +275,7 @@ pub fn build_plan(
         project_dir: &project_dir,
         attachments,
         default_max_secs,
+        budget: &sel.budget,
     };
     let branch = format!("millhouse/{}", t.id);
     let mut steps = vec![PlanStep {
@@ -237,6 +288,7 @@ pub fn build_plan(
             verdict: false,
         },
         max_secs: default_max_secs,
+        claude: false,
     }];
     steps.extend(r.steps(&sel.before, Phase::Before));
     let prompt = agent_prompt(t, &project_dir, attachments);
@@ -245,6 +297,7 @@ pub fn build_plan(
         &project_dir,
         &prompt,
         default_max_secs,
+        &sel.budget,
     ));
     let after = r.steps(&sel.after, Phase::After);
     steps.extend(after.iter().cloned());
@@ -260,11 +313,15 @@ pub fn build_plan(
         pr_url: None,
         started,
         files: sel.files.clone(),
+        spent_usd: 0.0,
+        run_max_usd: sel.run_max_usd,
+        agent_budget: sel.budget.clone(),
     }
 }
 
 /// Today's list (`prepare`, `agent`, `check-result`) with no retries, for a run recorded
-/// before playbooks existed. `started` is left empty for the caller to set.
+/// before playbooks existed. `started` is left empty for the caller to set. Its agent call
+/// is the one such a run started (no JSON report), so it is not marked `claude`.
 pub fn legacy_plan(
     t: &Ticket,
     repo_url: &str,
@@ -276,7 +333,7 @@ pub fn legacy_plan(
         attempts: 0,
         ..Selection::default()
     };
-    build_plan(
+    let mut p = build_plan(
         &sel,
         t,
         repo_url,
@@ -284,7 +341,15 @@ pub fn legacy_plan(
         attachments,
         default_max_secs,
         String::new(),
-    )
+    );
+    for s in p.steps.iter_mut().filter(|s| s.claude) {
+        s.action = Action::Exec {
+            argv: plain_claude_argv(RESULT_FILE, &p.project_dir, &p.agent_prompt),
+            verdict: false,
+        };
+        s.claude = false;
+    }
+    p
 }
 
 impl SavedPlan {
@@ -308,6 +373,7 @@ impl SavedPlan {
             &self.project_dir,
             &prompt,
             max_secs,
+            &self.agent_budget,
         ));
         self.steps.extend(self.after.iter().cloned());
         self.pr_url = None;
@@ -475,6 +541,86 @@ pub fn judge_verdict(out: &ExecResult) -> Result<(), String> {
         )),
         None => Err(format!("verdict file {STEP_RESULT_FILE} has no status")),
     }
+}
+
+/// The JSON report `claude -p --output-format json` prints at the end. The cost is Claude
+/// Code's own estimate, not billing.
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+pub struct ClaudeReport {
+    #[serde(default)]
+    pub subtype: String,
+    #[serde(default)]
+    pub is_error: bool,
+    #[serde(default)]
+    pub num_turns: u32,
+    #[serde(default, rename = "total_cost_usd")]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub result: Option<String>,
+}
+
+/// What a Claude step's report says about its limits.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Usage {
+    /// No limit stopped it: judge the step as usual.
+    Ok,
+    /// Stopped by `--max-turns`, after this many turns.
+    MaxTurns(u32),
+    /// Stopped by `--max-budget-usd`, at this estimated cost.
+    MaxBudget(f64),
+    /// The subscription's session or weekly limit failed the call.
+    LimitHit,
+}
+
+/// The last line of `stdout` that is a JSON object with `"type":"result"` (the CLI may
+/// print warnings first), with that object. None if there is none or its fields do not fit.
+pub fn parse_report(stdout: &str) -> Option<(ClaudeReport, Value)> {
+    let raw = stdout.lines().rev().find_map(|l| {
+        let v: Value = serde_json::from_str(l.trim()).ok()?;
+        (v.get("type").and_then(Value::as_str) == Some("result")).then_some(v)
+    })?;
+    let r: ClaudeReport = serde_json::from_value(raw.clone()).ok()?;
+    (r.cost_usd >= 0.0).then_some((r, raw))
+}
+
+/// Which limit, if any, ended the call. A usage limit counts only on a failed call (so text
+/// a successful run writes, which may echo untrusted ticket text, never triggers it):
+/// `is_error`, a subtype other than success or the two budget stops, and the error text
+/// (`result` or `errors[]`) saying `hit your` … `limit`, or HTTP 429, or a blocking limit.
+pub fn classify(r: &ClaudeReport, raw: &Value) -> Usage {
+    match r.subtype.as_str() {
+        "error_max_turns" => return Usage::MaxTurns(r.num_turns),
+        "error_max_budget_usd" => return Usage::MaxBudget(r.cost_usd),
+        "success" => return Usage::Ok,
+        _ if !r.is_error => return Usage::Ok,
+        _ => {}
+    }
+    let says_limit = |t: &str| {
+        let t = t.to_lowercase();
+        t.contains("hit your") && t.contains("limit")
+    };
+    let errors = raw.get("errors").and_then(Value::as_array);
+    let error_texts = errors.into_iter().flatten().filter_map(|e| {
+        e.as_str()
+            .or_else(|| e.get("message").and_then(Value::as_str))
+    });
+    let hit = r
+        .result
+        .as_deref()
+        .into_iter()
+        .chain(error_texts)
+        .any(says_limit)
+        || raw.get("api_error_status").and_then(Value::as_u64) == Some(429)
+        || raw.get("terminal_reason").and_then(Value::as_str) == Some("blocking_limit");
+    if hit { Usage::LimitHit } else { Usage::Ok }
+}
+
+/// The history line for a Claude step's report.
+pub fn usage_line(step: &str, r: &ClaudeReport) -> String {
+    format!(
+        "runner: {step}: {} turns, ~${:.2} (estimate)",
+        r.num_turns, r.cost_usd
+    )
 }
 
 #[cfg(test)]
@@ -1150,5 +1296,320 @@ mod tests {
         }
         let lower = p.to_lowercase();
         assert!(!lower.contains("token") && !lower.contains("ghp_"));
+    }
+
+    fn budget(model: &str, effort: &str, turns: u32, usd: f64) -> Budget {
+        Budget {
+            model: Some(model.into()),
+            effort: Some(effort.into()),
+            max_turns: Some(turns),
+            max_usd: Some(usd),
+        }
+    }
+
+    fn budgeted() -> SavedPlan {
+        let mut sel = selection();
+        sel.budget = budget("sonnet", "high", 40, 2.5);
+        sel.run_max_usd = Some(10.0);
+        // a2 overrides two keys; a3 keeps the [budget] values.
+        sel.after[1].budget = Budget {
+            model: Some("haiku".into()),
+            max_usd: Some(1.0),
+            ..Budget::default()
+        };
+        // A budget on a run step is ignored.
+        sel.before[0].budget = budget("opus", "max", 1, 9.0);
+        build_plan(
+            &sel,
+            &ticket(),
+            URL,
+            "app",
+            &AttachmentNote::None,
+            None,
+            "20261120T101500".into(),
+        )
+    }
+
+    fn tail(s: &PlanStep) -> Vec<&str> {
+        let a = argv(s);
+        let at = a
+            .iter()
+            .position(|x| x == "--dangerously-skip-permissions")
+            .unwrap();
+        assert_eq!(at, 9, "{}", s.name);
+        a[at + 1..].iter().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn claude_steps_carry_output_json_and_budget_flags() {
+        let mut p = budgeted();
+        assert_eq!(p.run_max_usd, Some(10.0));
+        assert_eq!(p.agent_budget, budget("sonnet", "high", 40, 2.5));
+        assert_eq!(p.spent_usd, 0.0);
+        let agent_tail = [
+            "--output-format",
+            "json",
+            "--model",
+            "sonnet",
+            "--effort",
+            "high",
+            "--max-turns",
+            "40",
+            "--max-budget-usd",
+            "2.5",
+        ];
+        assert_eq!(tail(&p.steps[2]), agent_tail);
+        // a2: its own model and max_usd, the rest from [budget].
+        assert_eq!(
+            tail(&p.steps[5]),
+            [
+                "--output-format",
+                "json",
+                "--model",
+                "haiku",
+                "--effort",
+                "high",
+                "--max-turns",
+                "40",
+                "--max-budget-usd",
+                "1"
+            ]
+        );
+        assert_eq!(tail(&p.steps[6]), agent_tail);
+        // Run steps: unchanged argv, no flags.
+        assert_eq!(argv(&p.steps[1]).len(), 9);
+        assert_eq!(argv(&p.steps[1])[8], "make deps");
+        assert_eq!(argv(&p.steps[4])[8], "make test");
+        // The retry agent gets the agent step's flags.
+        assert!(p.roadblock("a1", "boom"));
+        let retry = p.steps.iter().find(|s| s.name == "agent (try 2)").unwrap();
+        assert_eq!(tail(retry), agent_tail);
+        let claude: Vec<(&str, bool)> = p
+            .steps
+            .iter()
+            .map(|s| (s.name.as_str(), s.claude))
+            .collect();
+        assert_eq!(
+            claude,
+            [
+                ("prepare", false),
+                ("b1", false),
+                ("agent", true),
+                ("check-result", false),
+                ("a1", false),
+                ("a2", true),
+                ("a3", true),
+                ("r1", false),
+                ("agent (try 2)", true),
+                ("check-result", false),
+                ("a1", false),
+                ("a2", true),
+                ("a3", true),
+            ]
+        );
+        // No budget: only the JSON output flags.
+        let p = full();
+        assert_eq!(tail(&p.steps[2]), ["--output-format", "json"]);
+        assert_eq!(p.agent_budget, Budget::default());
+        assert_eq!(p.run_max_usd, None);
+        // A plan for a run from before playbooks keeps the old agent call.
+        let l = legacy();
+        assert_eq!(argv(&l.steps[1]).len(), 10);
+        assert!(l.steps.iter().all(|s| !s.claude));
+    }
+
+    #[test]
+    fn budget_flags_are_separate_argv_entries() {
+        let sel = Selection {
+            budget: Budget {
+                model: Some("x --y".into()),
+                effort: Some("low; rm -rf /".into()),
+                max_turns: Some(3),
+                max_usd: Some(0.1),
+            },
+            ..Selection::default()
+        };
+        let p = build_plan(
+            &sel,
+            &ticket(),
+            URL,
+            "app",
+            &AttachmentNote::None,
+            None,
+            String::new(),
+        );
+        let a = argv(&p.steps[1]);
+        assert_eq!(a[2], STEP_SCRIPT);
+        assert_eq!(
+            tail(&p.steps[1]),
+            [
+                "--output-format",
+                "json",
+                "--model",
+                "x --y",
+                "--effort",
+                "low; rm -rf /",
+                "--max-turns",
+                "3",
+                "--max-budget-usd",
+                "0.1"
+            ]
+        );
+    }
+
+    const RESULT_OK: &str = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":7,"total_cost_usd":1.2345,"result":"done"}"#;
+
+    fn report(json: &str) -> (ClaudeReport, Value) {
+        parse_report(json).unwrap()
+    }
+
+    #[test]
+    fn parse_report_takes_the_last_result_line() {
+        let out = format!("Warning: something odd\n{{\"type\":\"system\"}}\n{RESULT_OK}\n\n");
+        let (r, raw) = parse_report(&out).unwrap();
+        assert_eq!(
+            r,
+            ClaudeReport {
+                subtype: "success".into(),
+                is_error: false,
+                num_turns: 7,
+                cost_usd: 1.2345,
+                result: Some("done".into()),
+            }
+        );
+        assert_eq!(raw["num_turns"], 7);
+        // A later result line wins over an earlier one.
+        let later = RESULT_OK.replace("\"num_turns\":7", "\"num_turns\":9");
+        assert_eq!(
+            parse_report(&format!("{RESULT_OK}\n{later}"))
+                .unwrap()
+                .0
+                .num_turns,
+            9
+        );
+        for bad in [
+            "",
+            "plain text answer",
+            "{\"type\":\"system\"}",
+            "[1,2]",
+            "{\"type\":\"result\",\"num_turns\":\"x\"}",
+            &RESULT_OK.replace("1.2345", "-1"),
+        ] {
+            assert_eq!(parse_report(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn classify_max_turns_and_max_budget() {
+        let (r, raw) = report(RESULT_OK);
+        assert_eq!(classify(&r, &raw), Usage::Ok);
+        let (r, raw) = report(
+            r#"{"type":"result","subtype":"error_max_turns","is_error":true,"num_turns":41,"total_cost_usd":0.5}"#,
+        );
+        assert_eq!(classify(&r, &raw), Usage::MaxTurns(41));
+        let (r, raw) = report(
+            r#"{"type":"result","subtype":"error_max_budget_usd","is_error":true,"num_turns":3,"total_cost_usd":2.61,"terminal_reason":"budget_exhausted"}"#,
+        );
+        assert_eq!(classify(&r, &raw), Usage::MaxBudget(2.61));
+        // Another failure that is not a limit: judged as today.
+        let (r, raw) = report(
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"total_cost_usd":0,"result":"boom","api_error_status":500}"#,
+        );
+        assert_eq!(classify(&r, &raw), Usage::Ok);
+    }
+
+    fn failed(extra: &str) -> (ClaudeReport, Value) {
+        report(&format!(
+            r#"{{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"total_cost_usd":0{extra}}}"#
+        ))
+    }
+
+    #[test]
+    fn limit_hit_on_failed_call_by_text_by_429_and_by_terminal_reason() {
+        for extra in [
+            r#","result":"You've hit your session limit · resets 3:45pm""#,
+            r#","result":"YOU'VE HIT YOUR WEEKLY LIMIT""#,
+            r#","errors":["You've hit your usage limit"]"#,
+            r#","errors":[{"message":"You've hit your session Limit"}]"#,
+            r#","errors":[7, "other", "you hit your limit"]"#,
+            r#","api_error_status":429"#,
+            r#","terminal_reason":"blocking_limit""#,
+        ] {
+            let (r, raw) = failed(extra);
+            assert_eq!(classify(&r, &raw), Usage::LimitHit, "{extra}");
+        }
+        for extra in [
+            r#","result":"rate limit exceeded""#,
+            r#","result":"you hit your head""#,
+            r#","errors":["hit your", "limit"]"#,
+            r#","api_error_status":500"#,
+            r#","api_error_status":"429""#,
+            r#","terminal_reason":"budget_exhausted""#,
+            r#","other":"You've hit your session limit""#,
+        ] {
+            let (r, raw) = failed(extra);
+            assert_eq!(classify(&r, &raw), Usage::Ok, "{extra}");
+        }
+        // Not a failed call: is_error false, whatever the other fields say.
+        let (r, raw) = report(
+            r#"{"type":"result","subtype":"error_during_execution","is_error":false,"num_turns":1,"total_cost_usd":0,"result":"You've hit your session limit","api_error_status":429,"terminal_reason":"blocking_limit"}"#,
+        );
+        assert_eq!(classify(&r, &raw), Usage::Ok);
+    }
+
+    #[test]
+    fn success_text_mentioning_a_limit_is_not_a_limit_hit() {
+        // A successful run's text may echo untrusted ticket text.
+        for is_error in ["false", "true"] {
+            let (r, raw) = report(&format!(
+                r#"{{"type":"result","subtype":"success","is_error":{is_error},"num_turns":2,"total_cost_usd":0.1,"result":"Ticket says: You've hit your session limit","errors":["You've hit your session limit"],"api_error_status":429,"terminal_reason":"blocking_limit"}}"#
+            ));
+            assert_eq!(classify(&r, &raw), Usage::Ok, "{is_error}");
+        }
+    }
+
+    #[test]
+    fn max_turns_text_mentioning_limit_is_max_turns() {
+        let (r, raw) = report(
+            r#"{"type":"result","subtype":"error_max_turns","is_error":true,"num_turns":5,"total_cost_usd":0.3,"result":"You've hit your session limit","api_error_status":429,"terminal_reason":"blocking_limit"}"#,
+        );
+        assert_eq!(classify(&r, &raw), Usage::MaxTurns(5));
+        let (r, raw) = report(
+            r#"{"type":"result","subtype":"error_max_budget_usd","is_error":true,"num_turns":5,"total_cost_usd":1.5,"result":"You've hit your session limit","terminal_reason":"blocking_limit"}"#,
+        );
+        assert_eq!(classify(&r, &raw), Usage::MaxBudget(1.5));
+    }
+
+    #[test]
+    fn playbooks_format_record_without_new_fields_loads() {
+        let mut v = serde_json::to_value(full()).unwrap();
+        let o = v.as_object_mut().unwrap();
+        for k in ["spent_usd", "run_max_usd", "agent_budget"] {
+            assert!(o.remove(k).is_some(), "{k}");
+        }
+        for list in ["steps", "after", "on_roadblock"] {
+            for s in o[list].as_array_mut().unwrap() {
+                assert!(s.as_object_mut().unwrap().remove("claude").is_some());
+            }
+        }
+        let p: SavedPlan = serde_json::from_value(v).unwrap();
+        assert_eq!((p.spent_usd, p.run_max_usd), (0.0, None));
+        assert_eq!(p.agent_budget, Budget::default());
+        assert!(p.steps.iter().all(|s| !s.claude));
+        assert_eq!(names(&p), names(&full()));
+    }
+
+    #[test]
+    fn usage_line_formats_estimate() {
+        let (r, _) = report(RESULT_OK);
+        assert_eq!(
+            usage_line("agent", &r),
+            "runner: agent: 7 turns, ~$1.23 (estimate)"
+        );
+        let (r, _) = failed("");
+        assert_eq!(
+            usage_line("a2", &r),
+            "runner: a2: 1 turns, ~$0.00 (estimate)"
+        );
     }
 }
