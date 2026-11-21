@@ -27,18 +27,23 @@ fn check(id: &str) -> Result<(), String> {
 }
 
 /// The argument list that splits the window: beside, or below when `narrow`. The caller
-/// has checked `ticket`.
-pub fn split_argv(exe: &str, ticket: &str, agent: Option<usize>, narrow: bool) -> Vec<String> {
-    let mut v: Vec<String> = [
-        "tmux",
-        "split-window",
-        if narrow { "-v" } else { "-h" },
-        exe,
-        "follow",
-        ticket,
-    ]
-    .map(String::from)
-    .to_vec();
+/// has checked `ticket`. A new pane gets the tmux server's environment, not ours, so a
+/// `home` (our `MILLHOUSE_HOME`, a path and no secret) is passed with `-e` (tmux 3.0+).
+pub fn split_argv(
+    exe: &str,
+    ticket: &str,
+    agent: Option<usize>,
+    narrow: bool,
+    home: Option<&str>,
+) -> Vec<String> {
+    let mut v: Vec<String> = ["tmux", "split-window", if narrow { "-v" } else { "-h" }]
+        .map(String::from)
+        .to_vec();
+    if let Some(h) = home {
+        v.push("-e".into());
+        v.push(format!("MILLHOUSE_HOME={h}"));
+    }
+    v.extend([exe, "follow", ticket].map(String::from));
     if let Some(n) = agent {
         v.push("--agent".into());
         v.push(n.to_string());
@@ -109,14 +114,17 @@ fn succeeds_within(argv: &[String], limit: Duration) -> bool {
 pub fn split_live(ticket: &str, agent: Option<usize>, narrow: bool) -> io::Result<()> {
     check(ticket).map_err(io::Error::other)?;
     let exe = std::env::current_exe()?;
-    let argv = split_argv(&exe.to_string_lossy(), ticket, agent, narrow);
-    let ok = command(&argv)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?
-        .success();
-    if ok {
+    let home = std::env::var("MILLHOUSE_HOME")
+        .ok()
+        .filter(|h| !h.is_empty());
+    let argv = split_argv(
+        &exe.to_string_lossy(),
+        ticket,
+        agent,
+        narrow,
+        home.as_deref(),
+    );
+    if succeeds_within(&argv, GET_LIMIT) {
         Ok(())
     } else {
         Err(io::Error::other("tmux could not split the window"))
@@ -152,7 +160,7 @@ mod tests {
 
     #[test]
     fn split_argv_uses_follow_and_validated_id() {
-        let v = split_argv("/bin/millhouse", "T-0031", None, false);
+        let v = split_argv("/bin/millhouse", "T-0031", None, false, None);
         assert_eq!(
             v,
             [
@@ -164,7 +172,7 @@ mod tests {
                 "T-0031"
             ]
         );
-        let v = split_argv("/bin/millhouse", "T-0031", Some(2), true);
+        let v = split_argv("/bin/millhouse", "T-0031", Some(2), true, None);
         assert_eq!(
             v,
             [
@@ -176,6 +184,24 @@ mod tests {
                 "T-0031",
                 "--agent",
                 "2"
+            ]
+        );
+    }
+
+    #[test]
+    fn split_argv_passes_the_home_with_a_space() {
+        let v = split_argv("/bin/millhouse", "T-1", None, false, Some("/tmp/my home"));
+        assert_eq!(
+            v,
+            [
+                "tmux",
+                "split-window",
+                "-h",
+                "-e",
+                "MILLHOUSE_HOME=/tmp/my home",
+                "/bin/millhouse",
+                "follow",
+                "T-1"
             ]
         );
     }
@@ -231,7 +257,7 @@ mod tests {
         let token = "not-a-ticket";
         assert!(!ticket_id_ok(token));
         let all: Vec<String> = [
-            split_argv("/x/millhouse", "T-1", Some(1), false),
+            split_argv("/x/millhouse", "T-1", Some(1), false, None),
             shell_argv("T-1", Context::Work),
             get_argv("T-1", Context::Work),
         ]

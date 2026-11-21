@@ -118,6 +118,8 @@ fn enter() -> io::Result<TermGuard> {
     std::panic::set_hook(Box::new(move |info| {
         restore();
         previous(info);
+        // A panic in a background task must not leave the loop running on a restored screen.
+        std::process::exit(101);
     }));
     ACTIVE.store(true, Ordering::SeqCst);
     let guard = TermGuard;
@@ -142,7 +144,7 @@ fn enter() -> io::Result<TermGuard> {
 /// Load everything the screens show. Each part that loads replaces the old one; on any
 /// failure the app is marked unreachable and keeps what it had. Returns true when all
 /// loaded.
-async fn reload(api: &Api, app: &mut App) -> bool {
+async fn reload(api: &Api, app: &mut App, last_flash: &mut Option<String>) -> bool {
     let (t, p, r, c, k, u) = tokio::join!(
         api.tickets(),
         api.projects(),
@@ -151,14 +153,13 @@ async fn reload(api: &Api, app: &mut App) -> bool {
         api.cost_today(),
         api.usage()
     );
-    let mut why: Option<ApiErr> = None;
+    let tickets_ok = t.is_ok();
+    let mut errs: Vec<ApiErr> = Vec::new();
     macro_rules! take {
         ($res:expr, $set:ident) => {
             match $res {
                 Ok(v) => app.$set(v),
-                Err(e) => {
-                    why.get_or_insert(e);
-                }
+                Err(e) => errs.push(e),
             }
         };
     }
@@ -168,16 +169,43 @@ async fn reload(api: &Api, app: &mut App) -> bool {
     take!(c, set_computers);
     take!(k, set_cost);
     take!(u, set_usage);
-    match why {
-        None => {
-            app.loaded();
-            true
+    let v = judge(tickets_ok, &errs);
+    if v.unreachable {
+        app.reachable = false;
+    } else if v.loaded {
+        app.loaded();
+    }
+    if let Some(m) = v.flash {
+        // The same message is shown once, not on every retry.
+        if last_flash.as_ref() != Some(&m) {
+            app.set_flash(m.clone(), Instant::now());
+            *last_flash = Some(m);
         }
-        Some(e) => {
-            app.reachable = false;
-            app.set_flash(e.message, Instant::now());
-            false
-        }
+    } else {
+        *last_flash = None;
+    }
+    errs.is_empty()
+}
+
+/// What a reload's failures mean.
+#[derive(Debug, PartialEq)]
+pub struct Verdict {
+    /// The server cannot be reached (a transport failure, no HTTP status).
+    pub unreachable: bool,
+    /// The board loaded: the tickets came and the server answered.
+    pub loaded: bool,
+    /// The first error's message, to show.
+    pub flash: Option<String>,
+}
+
+/// An HTTP error from one part leaves the app reachable with its old data; only a
+/// failure with no HTTP status marks the server unreachable.
+pub fn judge(tickets_ok: bool, errs: &[ApiErr]) -> Verdict {
+    let unreachable = errs.iter().any(|e| e.status.is_none());
+    Verdict {
+        unreachable,
+        loaded: tickets_ok && !unreachable,
+        flash: errs.first().map(|e| e.message.clone()),
     }
 }
 
@@ -264,6 +292,7 @@ async fn event_loop(
     let mut debounce = Debounce::new(RELOAD_EVERY);
     let mut hits = HitMap::default();
     let mut tried: Vec<String> = Vec::new();
+    let mut last_flash: Option<String> = None;
     let stop = signalled();
     tokio::pin!(stop);
 
@@ -301,7 +330,7 @@ async fn event_loop(
         let now = Instant::now();
         let mut reloaded = false;
         if app.needs_reload && debounce.take(now) {
-            if reload(&api, &mut app).await {
+            if reload(&api, &mut app, &mut last_flash).await {
                 tried.clear();
                 if let Some(id) = &app.ticket {
                     app.plans.remove(id);
@@ -415,6 +444,38 @@ mod tests {
         d.hold(t0, Duration::from_secs(1));
         assert!(!d.take(t0 + Duration::from_millis(900)));
         assert!(d.take(t0 + Duration::from_secs(1)));
+    }
+
+    fn err(status: Option<u16>) -> ApiErr {
+        ApiErr {
+            status,
+            message: "m".into(),
+        }
+    }
+
+    #[test]
+    fn one_http_error_keeps_the_server_reachable() {
+        let v = judge(true, &[err(Some(500))]);
+        assert!(!v.unreachable && v.loaded);
+        assert_eq!(v.flash.as_deref(), Some("m"));
+        // The tickets themselves refused: not loaded, still reachable.
+        let v = judge(false, &[err(Some(500))]);
+        assert!(!v.unreachable && !v.loaded);
+    }
+
+    #[test]
+    fn a_transport_error_is_unreachable() {
+        let v = judge(false, &[err(None)]);
+        assert!(v.unreachable && !v.loaded);
+        assert!(judge(true, &[err(Some(500)), err(None)]).unreachable);
+        assert_eq!(
+            judge(true, &[]),
+            Verdict {
+                unreachable: false,
+                loaded: true,
+                flash: None
+            }
+        );
     }
 
     #[test]

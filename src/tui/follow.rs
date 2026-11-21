@@ -166,7 +166,10 @@ impl Feed {
         } else {
             vec![]
         };
-        let last = matches!(e, Event::End { .. }) && self.step.is_none_or(|(i, t)| i >= t);
+        // Only a successful end of the last step is final: a failed attempt may be retried,
+        // and with no step seen (a late joiner) the status poll decides.
+        let last = matches!(e, Event::End { outcome, .. } if outcome == "success")
+            && self.step.is_some_and(|(i, t)| i >= t);
         (lines, last)
     }
 }
@@ -310,10 +313,19 @@ mod tests {
             attempt: 1,
             job: None,
         };
+        let failed = Event::End {
+            seq: 4,
+            turns: None,
+            cost_usd: None,
+            outcome: "failed".into(),
+        };
+        let mut late = Feed::new(None);
+        assert!(!late.event(&end, false).1, "no step seen: not final");
         let mut f = Feed::new(None);
         f.event(&step(1, 2), false);
         assert!(!f.event(&end, false).1);
         f.event(&step(2, 2), false);
+        assert!(!f.event(&failed, false).1, "a failed end may be retried");
         let (lines, last) = f.event(&end, false);
         assert!(last);
         assert_eq!(lines, ["-- end: success, 2 turns, $0.50"]);
