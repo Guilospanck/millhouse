@@ -529,12 +529,6 @@ fn is_result_line(line: &str) -> bool {
             .is_ok_and(|v| v.get("type").and_then(Value::as_str) == Some("result"))
 }
 
-fn is_rate_limit_line(line: &str) -> bool {
-    line.contains("\"rate_limit_event\"")
-        && serde_json::from_str::<Value>(line.trim())
-            .is_ok_and(|v| v.get("type").and_then(Value::as_str) == Some("rate_limit_event"))
-}
-
 /// Reads a stdout in pieces and keeps only the text since the last newline and the last
 /// complete line that is a `result` object. A line that grows past `line_max` bytes
 /// (`LINE_MAX_BYTES` in use) without a newline is dropped up to the next newline.
@@ -1922,7 +1916,8 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// Read the job's whole stdout from the start, through the save client if one is set,
-    /// into the step's file, up to the save limit. `Err`: the kind of what went wrong.
+    /// into the step's file, up to the save limit (the rest is read on only for the newest
+    /// rate limit reading). `Err`: the kind of what went wrong.
     async fn save_transcript(
         &self,
         transcripts: &Transcripts,
@@ -1942,7 +1937,7 @@ impl<T: OshTransport> Runner<T> {
         };
         let (mut out_off, mut err_off) = (0u64, 0u64);
         let mut errors = 0u32;
-        while !w.is_cut() {
+        loop {
             let c = match reader.output_from(&meta.job, out_off, err_off).await {
                 Ok(c) => c,
                 // osh answered, but not with the output (a sandbox removed, say): as
@@ -1967,28 +1962,9 @@ impl<T: OshTransport> Runner<T> {
             }
             (out_off, err_off) = (c.stdout_offset, c.stderr_offset);
         }
-        // Past the save limit the writer saw only the start of the output, so the newest
-        // reading is looked for at the end of the output instead.
-        let info = if w.is_cut() {
-            self.rate_limit_tail(&meta.job).await
-        } else {
-            w.rate_limit()
-        };
+        let info = w.rate_limit();
         self.record_rate_limit(id, info).await;
         w.finish(meta).map_err(kind)
-    }
-
-    /// The `rate_limit_info` of the last `rate_limit_event` line that starts within
-    /// `LINE_MAX_BYTES` of the end of `job`'s stdout, if it can be read.
-    async fn rate_limit_tail(&self, job: &str) -> Option<serde_json::Value> {
-        let osh = &self.inner.osh;
-        let size = self.osh_retried(|| osh.job_stdout_size(job)).await.ok()?;
-        let read = |at| self.osh_retried(move || osh.job_output_from(job, at, PROBE_OFFSET));
-        let line = last_line_matching(read, size, LINE_MAX_BYTES as u64, is_rate_limit_line)
-            .await
-            .ok()??;
-        let v: Value = serde_json::from_str(line.trim()).ok()?;
-        v.get("rate_limit_info").filter(|i| i.is_object()).cloned()
     }
 
     /// Record the rate limit windows a saved step reported for the context of ticket

@@ -4164,10 +4164,13 @@ mod playbooks {
                         "seven_day":{"utilization":u,"resetsAt":1795820400,
                         "status":"allowed"}}}})
                 };
-                // An early reading, then 40 MB, then the newest one after the cut.
+                // An early reading, the cut at 32 MB, the newest reading at about 34 MB,
+                // then more than the 4 MB window of the end, then the report.
                 let mut out = format!("{}\n", event(0.1));
-                out.push_str(&lines(40 << 20));
-                out.push_str(&format!("{}\n{}\n", event(0.4), report(7, 3.0, "done")));
+                out.push_str(&lines(34 << 20));
+                out.push_str(&format!("{}\n", event(0.4)));
+                out.push_str(&lines(6 << 20));
+                out.push_str(&format!("{}\n", report(7, 3.0, "done")));
                 let jobs = Jobs::default();
                 let env = tail_env(out, &jobs);
                 let (_open, gate) = watch::channel(true);
@@ -4178,7 +4181,25 @@ mod playbooks {
             }
 
             #[tokio::test(start_paused = true)]
-            async fn saver_stops_at_the_save_cap() {
+            async fn rate_limit_before_the_save_cap_survives_a_cut() {
+                let event = json!({"type":"rate_limit_event","rate_limit_info":{
+                    "status":"allowed","resetsAt":1795820400,"unifiedWindows":{
+                    "seven_day":{"utilization":0.1,"resetsAt":1795820400,
+                    "status":"allowed"}}}});
+                let mut out = format!("{event}\n");
+                out.push_str(&lines(40 << 20));
+                out.push_str(&format!("{}\n", report(7, 3.0, "done")));
+                let jobs = Jobs::default();
+                let env = tail_env(out, &jobs);
+                let (_open, gate) = watch::channel(true);
+                own_save_osh(&env, &jobs, gate);
+                run_to_end(&env).await;
+                let all = millhouse::usage::Usage::open(env.dir.path()).unwrap().all();
+                assert_eq!(all["personal"].windows["seven_day"].utilization, 0.1);
+            }
+
+            #[tokio::test(start_paused = true)]
+            async fn saved_transcript_is_capped_while_reading_goes_on_to_the_end() {
                 const CAP: usize = 32 << 20;
                 let mut out = lines(40 << 20);
                 out.push_str(&report(7, 3.0, "done"));
@@ -4190,17 +4211,15 @@ mod playbooks {
                 let id = run_to_end(&env).await;
                 assert_report(&env, &id, "agent: 7 turns, ~$3");
                 let reads = calls_of(&saver, "job_output");
-                assert!(
-                    (CAP / 65536..=CAP / 65536 + 1).contains(&reads.len()),
-                    "{} reads",
-                    reads.len()
-                );
-                assert!(
-                    reads
-                        .iter()
-                        .all(|a| a["stdout_offset"].as_u64().unwrap() <= CAP as u64),
-                    "read past the cap"
-                );
+                // Reads go on past the cap, to the end of the output, only to track the
+                // newest rate limit reading; none is beyond the output.
+                let last = reads
+                    .iter()
+                    .map(|a| a["stdout_offset"].as_u64().unwrap())
+                    .max()
+                    .unwrap();
+                assert!(last >= (out.len() - 65536) as u64, "stopped at {last}");
+                assert!(last <= out.len() as u64, "read past the end");
                 let (started, steps) = saved(&env, &id);
                 let s = steps.iter().find(|s| s.name == "agent").unwrap();
                 let back = Transcripts::new(&home(&env))
