@@ -1,0 +1,832 @@
+//! The terminal app's client of the local server: plain calls (`Api`) and two streams that
+//! reconnect (`spawn_events`, `spawn_live`).
+//!
+//! The token is read from `<home>/token` and goes only into one `Authorization` header
+//! (marked sensitive); it is in no URL, no argument list, no error text and no `Debug`
+//! output. Requests go straight to 127.0.0.1: no proxy, no redirect.
+
+use crate::live::Event as LiveEvent;
+use crate::store::{NewTicket, TicketPatch};
+use crate::ticket::{Status, Ticket};
+use crate::transcripts::RunInfo;
+use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_stream::StreamExt;
+
+const DEFAULT_PORT: u16 = 7878;
+/// A plain call must finish within this.
+const CALL_WAIT: Duration = Duration::from_secs(30);
+/// Creating a repository runs `gh` on the server, which has its own 60 second limit.
+const PROJECT_WAIT: Duration = Duration::from_secs(90);
+/// The most a plain reply may hold.
+const REPLY_MAX: usize = 32 << 20;
+/// The most one SSE line or event may hold before the stream is given up and reopened.
+const SSE_MAX: usize = 4 << 20;
+
+/// The port `serve` listens on: `port` in `<home>/config.toml`, else the default. Reads
+/// only; a missing file is the default.
+pub fn server_port(home: &Path) -> io::Result<u16> {
+    let text = match std::fs::read_to_string(home.join("config.toml")) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(DEFAULT_PORT),
+        Err(e) => return Err(e),
+    };
+    let table: toml::Table = text.parse().map_err(io::Error::other)?;
+    match table.get("port") {
+        None => Ok(DEFAULT_PORT),
+        Some(v) => v
+            .as_integer()
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(|| io::Error::other("config.toml: port is not a valid port")),
+    }
+}
+
+/// The server token, from `<home>/token`, trimmed.
+pub fn server_token(home: &Path) -> io::Result<String> {
+    let token = std::fs::read_to_string(home.join("token")).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("no token at {}: {e}", home.join("token").display()),
+        )
+    })?;
+    let token = token.trim();
+    if token.is_empty() || token.chars().any(char::is_control) {
+        return Err(io::Error::other("the token file is empty or malformed"));
+    }
+    Ok(token.to_string())
+}
+
+/// The port and token of the server of the millhouse home.
+pub fn local() -> io::Result<(u16, String)> {
+    let home = crate::config::default_home()?;
+    Ok((server_port(&home)?, server_token(&home)?))
+}
+
+/// A refused or failed call. `status` is the HTTP status when the server answered;
+/// `message` is the server's `error` text or a short word for what went wrong in
+/// transport. Never holds the token or the URL.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApiErr {
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+impl std::fmt::Display for ApiErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ApiErr {}
+
+impl ApiErr {
+    fn local(message: impl Into<String>) -> ApiErr {
+        ApiErr {
+            status: None,
+            message: message.into(),
+        }
+    }
+}
+
+/// What a transport error says, without reqwest's text (which names the URL).
+fn transport_text(e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        "the server did not answer in time".into()
+    } else if e.is_connect() {
+        "server not reachable".into()
+    } else if e.is_body() || e.is_decode() {
+        "the server's reply could not be read".into()
+    } else {
+        "the request to the server failed".into()
+    }
+}
+
+/// What reaches the UI loop from the streams.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Msg {
+    /// The board changed: reload.
+    Changed,
+    /// An event of a ticket's run; `job` is the job whose events these are, once known.
+    Live {
+        ticket: String,
+        event: LiveEvent,
+        job: Option<String>,
+    },
+    /// A stream is lost and being reopened. `what` is `events` or `live <ticket>`.
+    StreamDown { what: String },
+    /// A stream that was down is back.
+    StreamUp { what: String },
+}
+
+/// Waits between reconnect attempts: `delays[n]` before the (n+1)th, the last one for
+/// every later attempt. Reset by a successful connection.
+#[derive(Debug, Clone)]
+pub struct Backoff {
+    delays: Vec<Duration>,
+    /// A stream that sends nothing (not even the server's keep-alive comment) for this
+    /// long is dropped and reopened.
+    pub idle: Duration,
+}
+
+impl Backoff {
+    pub fn new(delays: Vec<Duration>) -> Backoff {
+        let delays = if delays.is_empty() {
+            vec![Duration::from_secs(1)]
+        } else {
+            delays
+        };
+        Backoff {
+            delays,
+            idle: Duration::from_secs(60),
+        }
+    }
+
+    pub fn delay(&self, attempt: usize) -> Duration {
+        self.delays[attempt.min(self.delays.len() - 1)]
+    }
+}
+
+impl Default for Backoff {
+    /// 1, 2, 4, 8, then 10 seconds.
+    fn default() -> Self {
+        Backoff::new([1, 2, 4, 8, 10].map(Duration::from_secs).to_vec())
+    }
+}
+
+/// The server's API for the terminal app. Cheap to clone.
+#[derive(Clone)]
+pub struct Api {
+    port: u16,
+    http: reqwest::Client,
+    /// No total time limit: streams live as long as they live.
+    streams: reqwest::Client,
+}
+
+impl std::fmt::Debug for Api {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Api").field("port", &self.port).finish()
+    }
+}
+
+fn ticket_id_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn file_name_ok(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('.')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn check_id(id: &str) -> Result<(), ApiErr> {
+    if ticket_id_ok(id) {
+        Ok(())
+    } else {
+        Err(ApiErr::local(format!("not a ticket id: {id}")))
+    }
+}
+
+impl Api {
+    pub fn new(port: u16, token: String) -> Api {
+        let mut headers = HeaderMap::new();
+        // A token with characters a header cannot hold is sent as nothing: the server
+        // answers 401, which is the honest result.
+        if let Ok(mut v) = HeaderValue::from_str(&format!("Bearer {token}")) {
+            v.set_sensitive(true);
+            headers.insert(AUTHORIZATION, v);
+        }
+        let build = |timeout: Option<Duration>| {
+            let mut b = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(5))
+                .default_headers(headers.clone());
+            if let Some(t) = timeout {
+                b = b.timeout(t);
+            }
+            b.build().expect("an HTTP client with these settings")
+        };
+        Api {
+            port,
+            http: build(Some(CALL_WAIT)),
+            streams: build(None),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    async fn call<T: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+        wait: Duration,
+    ) -> Result<T, ApiErr> {
+        let mut req = self.http.request(method, self.url(path)).timeout(wait);
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let res = req.send().await.map_err(|e| ApiErr {
+            status: None,
+            message: transport_text(&e),
+        })?;
+        let code = res.status().as_u16();
+        let mut buf: Vec<u8> = Vec::new();
+        let mut body = Box::pin(res.bytes_stream());
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk.map_err(|e| ApiErr {
+                status: Some(code),
+                message: transport_text(&e),
+            })?;
+            if buf.len() + chunk.len() > REPLY_MAX {
+                return Err(ApiErr {
+                    status: Some(code),
+                    message: "the server's reply is too large".into(),
+                });
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        if (200..300).contains(&code) {
+            return serde_json::from_slice(&buf).map_err(|_| ApiErr {
+                status: Some(code),
+                message: "the server's reply is not what was expected".into(),
+            });
+        }
+        let message = serde_json::from_slice::<Value>(&buf)
+            .ok()
+            .and_then(|v| v["error"].as_str().map(str::to_string))
+            .unwrap_or_else(|| format!("HTTP {code}"));
+        Err(ApiErr {
+            status: Some(code),
+            message,
+        })
+    }
+
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiErr> {
+        self.call(reqwest::Method::GET, path, None, CALL_WAIT).await
+    }
+
+    async fn post<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+        wait: Duration,
+    ) -> Result<T, ApiErr> {
+        self.call(reqwest::Method::POST, path, body, wait).await
+    }
+
+    /// The tickets that could be read. The server's list also holds entries for broken
+    /// ticket files (`kind: broken`); those are left out.
+    pub async fn tickets(&self) -> Result<Vec<Ticket>, ApiErr> {
+        let entries: Vec<Value> = self.get("/api/tickets").await?;
+        Ok(entries
+            .into_iter()
+            .filter(|e| e["kind"] == "ok")
+            .filter_map(|mut e| serde_json::from_value(e["ticket"].take()).ok())
+            .collect())
+    }
+
+    pub async fn projects(&self) -> Result<Vec<Value>, ApiErr> {
+        self.get("/api/projects").await
+    }
+
+    pub async fn runner(&self) -> Result<Value, ApiErr> {
+        self.get("/api/runner").await
+    }
+
+    pub async fn plan(&self, id: &str) -> Result<Value, ApiErr> {
+        check_id(id)?;
+        self.get(&format!("/api/tickets/{id}/plan")).await
+    }
+
+    pub async fn computers(&self) -> Result<Value, ApiErr> {
+        self.get("/api/computers").await
+    }
+
+    pub async fn cost_today(&self) -> Result<Value, ApiErr> {
+        self.get("/api/cost/today").await
+    }
+
+    pub async fn usage(&self) -> Result<Value, ApiErr> {
+        self.get("/api/usage").await
+    }
+
+    pub async fn answer(&self, id: &str, text: &str) -> Result<Ticket, ApiErr> {
+        check_id(id)?;
+        let body = serde_json::json!({ "text": text });
+        self.post(&format!("/api/tickets/{id}/answer"), Some(&body), CALL_WAIT)
+            .await
+    }
+
+    pub async fn set_status(&self, id: &str, status: Status) -> Result<Ticket, ApiErr> {
+        check_id(id)?;
+        let body = serde_json::json!({ "status": status });
+        self.post(&format!("/api/tickets/{id}/status"), Some(&body), CALL_WAIT)
+            .await
+    }
+
+    pub async fn queue(&self, id: &str) -> Result<Ticket, ApiErr> {
+        check_id(id)?;
+        self.post(&format!("/api/tickets/{id}/queue"), None, CALL_WAIT)
+            .await
+    }
+
+    pub async fn unqueue(&self, id: &str) -> Result<Ticket, ApiErr> {
+        check_id(id)?;
+        self.post(&format!("/api/tickets/{id}/unqueue"), None, CALL_WAIT)
+            .await
+    }
+
+    pub async fn patch(&self, id: &str, p: &TicketPatch) -> Result<Ticket, ApiErr> {
+        check_id(id)?;
+        let body = serde_json::to_value(p).map_err(|_| ApiErr::local("bad ticket change"))?;
+        self.call(
+            reqwest::Method::PATCH,
+            &format!("/api/tickets/{id}"),
+            Some(&body),
+            CALL_WAIT,
+        )
+        .await
+    }
+
+    pub async fn create(&self, n: &NewTicket) -> Result<Ticket, ApiErr> {
+        let body = serde_json::to_value(n).map_err(|_| ApiErr::local("bad new ticket"))?;
+        self.post("/api/tickets", Some(&body), CALL_WAIT).await
+    }
+
+    /// Make a project with a new repository.
+    pub async fn create_project(&self, p: &Value) -> Result<Value, ApiErr> {
+        self.post("/api/projects", Some(p), PROJECT_WAIT).await
+    }
+
+    /// Add a project that already has a repository.
+    pub async fn add_project(&self, p: &Value) -> Result<Value, ApiErr> {
+        self.post("/api/projects/existing", Some(p), PROJECT_WAIT)
+            .await
+    }
+
+    pub async fn runs(&self, id: &str) -> Result<Vec<RunInfo>, ApiErr> {
+        check_id(id)?;
+        self.get(&format!("/api/tickets/{id}/runs")).await
+    }
+
+    /// A saved step's events, `limit` at a time after `after`.
+    pub async fn saved_page(
+        &self,
+        id: &str,
+        started: &str,
+        file: &str,
+        after: u64,
+        limit: usize,
+    ) -> Result<Value, ApiErr> {
+        check_id(id)?;
+        if !file_name_ok(started) || !file_name_ok(file) {
+            return Err(ApiErr::local("not a saved step name"));
+        }
+        self.get(&format!(
+            "/api/tickets/{id}/runs/{started}/{file}?after={after}&limit={limit}"
+        ))
+        .await
+    }
+}
+
+// ---- Server-sent events -------------------------------------------------------------
+
+/// One event of an SSE stream.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SseEvent {
+    pub event: Option<String>,
+    pub data: String,
+}
+
+/// Cuts a byte stream into SSE events, whatever the chunk boundaries. Lines end with
+/// LF, CRLF or CR; a blank line ends an event; a line starting with `:` is a comment;
+/// `data:` lines of one event are joined with LF; an event with no data is dropped.
+#[derive(Default)]
+pub struct SseParser {
+    buf: Vec<u8>,
+    event: Option<String>,
+    data: Option<String>,
+}
+
+/// The stream held more than `SSE_MAX` bytes of one line or event.
+#[derive(Debug, PartialEq)]
+pub struct SseTooLong;
+
+impl SseParser {
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, SseTooLong> {
+        self.buf.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        let mut start = 0;
+        loop {
+            let rest = &self.buf[start..];
+            let Some(at) = rest.iter().position(|b| *b == b'\n' || *b == b'\r') else {
+                break;
+            };
+            let mut next = at + 1;
+            if rest[at] == b'\r' {
+                match rest.get(at + 1) {
+                    Some(b'\n') => next += 1,
+                    // The LF of a CRLF may come in the next chunk.
+                    None => break,
+                    Some(_) => {}
+                }
+            }
+            let line = String::from_utf8_lossy(&rest[..at]).into_owned();
+            start += next;
+            if let Some(e) = self.line(&line) {
+                out.push(e);
+            }
+        }
+        self.buf.drain(..start);
+        let held = self.buf.len() + self.data.as_ref().map_or(0, String::len);
+        if held > SSE_MAX {
+            return Err(SseTooLong);
+        }
+        Ok(out)
+    }
+
+    fn line(&mut self, line: &str) -> Option<SseEvent> {
+        if line.is_empty() {
+            let event = self.event.take();
+            return self.data.take().map(|data| SseEvent { event, data });
+        }
+        if line.starts_with(':') {
+            return None;
+        }
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "event" => self.event = Some(value.to_string()),
+            "data" => match &mut self.data {
+                Some(d) => {
+                    d.push('\n');
+                    d.push_str(value);
+                }
+                None => self.data = Some(value.to_string()),
+            },
+            // `id` and `retry` are not used: the live stream resumes by its own fields.
+            _ => {}
+        }
+        None
+    }
+}
+
+/// What the live stream of one ticket resumes from.
+#[derive(Default)]
+struct Resume {
+    job: Option<String>,
+    after: u64,
+}
+
+impl Resume {
+    /// Note an event; whether it is to be passed on (a repeat of one already seen is not).
+    fn take(&mut self, e: &LiveEvent) -> bool {
+        if let LiveEvent::Step { job, .. } = e {
+            // A step event starts a job's numbering over.
+            self.job = job.clone();
+            self.after = 0;
+            return true;
+        }
+        match crate::follow::seq_of(e) {
+            Some(n) if n > 0 => {
+                if self.job.is_some() && n <= self.after {
+                    return false;
+                }
+                self.after = n;
+                true
+            }
+            _ => true,
+        }
+    }
+}
+
+/// `path` with `?key=value&...`, values percent-encoded.
+fn with_query(path: &str, query: &[(String, String)]) -> String {
+    let mut out = path.to_string();
+    for (i, (k, v)) in query.iter().enumerate() {
+        out.push(if i == 0 { '?' } else { '&' });
+        out.push_str(k);
+        out.push('=');
+        for b in v.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(char::from(b));
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
+/// How one connection ended.
+enum End {
+    /// The server finished the stream.
+    Clean,
+    Failed,
+    /// Nobody reads the channel any more.
+    Gone,
+    /// The server says there is nothing here (404): do not try again.
+    Missing,
+}
+
+struct Stream<P, H> {
+    api: Api,
+    what: String,
+    /// Path and query for the next connection.
+    request: P,
+    /// Messages for one SSE event.
+    handle: H,
+    /// The stream is over when the server finishes it (live) or never (events).
+    ends: bool,
+    tx: mpsc::Sender<Msg>,
+    backoff: Backoff,
+}
+
+impl<P, H> Stream<P, H>
+where
+    P: FnMut() -> (String, Vec<(String, String)>),
+    H: FnMut(SseEvent) -> Vec<Msg>,
+{
+    async fn run(mut self) {
+        let (mut failures, mut down) = (0usize, false);
+        loop {
+            let end = self.once(&mut failures, &mut down).await;
+            match end {
+                End::Gone | End::Missing => return,
+                End::Clean if self.ends => return,
+                End::Clean | End::Failed => {}
+            }
+            if !down {
+                down = true;
+                let m = Msg::StreamDown {
+                    what: self.what.clone(),
+                };
+                if self.tx.send(m).await.is_err() {
+                    return;
+                }
+            }
+            tokio::time::sleep(self.backoff.delay(failures)).await;
+            failures = failures.saturating_add(1);
+        }
+    }
+
+    async fn once(&mut self, failures: &mut usize, down: &mut bool) -> End {
+        let (path, query) = (self.request)();
+        let sent = self
+            .api
+            .streams
+            .get(self.api.url(&with_query(&path, &query)))
+            .header(ACCEPT, "text/event-stream")
+            .send()
+            .await;
+        let res = match sent {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) if r.status().as_u16() == 404 && self.ends => return End::Missing,
+            Ok(_) | Err(_) => return End::Failed,
+        };
+        *failures = 0;
+        if *down {
+            *down = false;
+            let m = Msg::StreamUp {
+                what: self.what.clone(),
+            };
+            if self.tx.send(m).await.is_err() {
+                return End::Gone;
+            }
+        }
+        let mut body = Box::pin(res.bytes_stream());
+        let mut parser = SseParser::default();
+        loop {
+            let chunk = match tokio::time::timeout(self.backoff.idle, body.next()).await {
+                Err(_) | Ok(Some(Err(_))) => return End::Failed,
+                Ok(None) => return End::Clean,
+                Ok(Some(Ok(c))) => c,
+            };
+            let Ok(events) = parser.push(&chunk) else {
+                return End::Failed;
+            };
+            for e in events {
+                for m in (self.handle)(e) {
+                    if self.tx.send(m).await.is_err() {
+                        return End::Gone;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Follow `GET /api/events`: a `Msg::Changed` for each `changed` event.
+pub fn spawn_events(api: Api, tx: mpsc::Sender<Msg>) -> JoinHandle<()> {
+    spawn_events_with(api, tx, Backoff::default())
+}
+
+pub fn spawn_events_with(api: Api, tx: mpsc::Sender<Msg>, backoff: Backoff) -> JoinHandle<()> {
+    let stream = Stream {
+        api,
+        what: "events".into(),
+        request: || ("/api/events".to_string(), Vec::new()),
+        handle: |e: SseEvent| match e.event.as_deref() {
+            Some("changed") => vec![Msg::Changed],
+            _ => Vec::new(),
+        },
+        ends: false,
+        tx,
+        backoff,
+    };
+    tokio::spawn(stream.run())
+}
+
+/// Follow `GET /api/tickets/{ticket}/live`. After a lost connection it reconnects with
+/// the last `job` and `after` seq it has, so no event comes twice. Ends when the server
+/// finishes the stream (the run is over) or the ticket is gone.
+pub fn spawn_live(api: Api, ticket: String, tx: mpsc::Sender<Msg>) -> JoinHandle<()> {
+    spawn_live_with(api, ticket, tx, Backoff::default())
+}
+
+pub fn spawn_live_with(
+    api: Api,
+    ticket: String,
+    tx: mpsc::Sender<Msg>,
+    backoff: Backoff,
+) -> JoinHandle<()> {
+    if !ticket_id_ok(&ticket) {
+        return tokio::spawn(async {});
+    }
+    let resume = Arc::new(Mutex::new(Resume::default()));
+    let (r1, r2, t1, t2) = (resume.clone(), resume, ticket.clone(), ticket.clone());
+    let stream = Stream {
+        api,
+        what: format!("live {ticket}"),
+        request: move || {
+            let r = r1.lock().unwrap_or_else(|e| e.into_inner());
+            let query = match &r.job {
+                Some(j) => vec![
+                    ("job".to_string(), j.clone()),
+                    ("after".to_string(), r.after.to_string()),
+                ],
+                None => Vec::new(),
+            };
+            (format!("/api/tickets/{t1}/live"), query)
+        },
+        handle: move |e: SseEvent| {
+            let Ok(event) = serde_json::from_str::<LiveEvent>(&e.data) else {
+                return Vec::new();
+            };
+            let mut r = r2.lock().unwrap_or_else(|e| e.into_inner());
+            if !r.take(&event) {
+                return Vec::new();
+            }
+            vec![Msg::Live {
+                ticket: t2.clone(),
+                event,
+                job: r.job.clone(),
+            }]
+        },
+        ends: true,
+        tx,
+        backoff,
+    };
+    tokio::spawn(stream.run())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(event: Option<&str>, data: &str) -> SseEvent {
+        SseEvent {
+            event: event.map(str::to_string),
+            data: data.to_string(),
+        }
+    }
+
+    fn feed(chunks: &[&[u8]]) -> Vec<SseEvent> {
+        let mut p = SseParser::default();
+        chunks.iter().flat_map(|c| p.push(c).unwrap()).collect()
+    }
+
+    #[test]
+    fn parses_one_event() {
+        assert_eq!(
+            feed(&[b"event: changed\ndata: changed\n\n"]),
+            vec![ev(Some("changed"), "changed")]
+        );
+    }
+
+    #[test]
+    fn chunks_split_anywhere_give_the_same_events() {
+        let whole = b": hi\r\nevent: a\r\ndata: x\r\ndata: y\r\n\r\ndata:z\n\n";
+        let want = feed(&[whole]);
+        assert_eq!(want, vec![ev(Some("a"), "x\ny"), ev(None, "z")]);
+        for cut in 0..whole.len() {
+            assert_eq!(feed(&[&whole[..cut], &whole[cut..]]), want, "cut {cut}");
+        }
+        let bytes: Vec<&[u8]> = whole.chunks(1).collect();
+        assert_eq!(feed(&bytes), want);
+    }
+
+    #[test]
+    fn comments_blank_runs_and_empty_events_are_skipped() {
+        assert_eq!(
+            feed(&[b":keep-alive\n\n\n\nevent: x\n\ndata: ok\n\n"]),
+            vec![ev(None, "ok")]
+        );
+    }
+
+    #[test]
+    fn multi_line_data_and_lone_cr_lines() {
+        assert_eq!(feed(&[b"data: a\rdata: b\r\r:\n"]), vec![ev(None, "a\nb")]);
+        // Only one leading space is dropped; a field with no colon has an empty value.
+        assert_eq!(feed(&[b"data:  two\ndata\n\n"]), vec![ev(None, " two\n")]);
+    }
+
+    #[test]
+    fn utf8_split_between_chunks_is_kept() {
+        let s = "data: h\u{e9}llo \u{1f600}\n\n".as_bytes();
+        let cut = s.iter().position(|b| *b == 0xc3).unwrap() + 1;
+        assert_eq!(
+            feed(&[&s[..cut], &s[cut..]]),
+            vec![ev(None, "h\u{e9}llo \u{1f600}")]
+        );
+    }
+
+    #[test]
+    fn an_endless_line_is_refused() {
+        let mut p = SseParser::default();
+        let chunk = vec![b'a'; 1 << 20];
+        let mut res = Ok(Vec::new());
+        for _ in 0..6 {
+            res = p.push(&chunk);
+            if res.is_err() {
+                break;
+            }
+        }
+        assert_eq!(res, Err(SseTooLong));
+    }
+
+    #[test]
+    fn resume_drops_repeats_and_restarts_on_step() {
+        let text = |seq| LiveEvent::Text {
+            seq,
+            parent: None,
+            text: String::new(),
+        };
+        let step = |job: &str| LiveEvent::Step {
+            index: 1,
+            total: 1,
+            name: "a".into(),
+            attempt: 1,
+            job: Some(job.into()),
+        };
+        let mut r = Resume::default();
+        assert!(r.take(&step("j1")));
+        assert!(r.take(&text(1)));
+        assert!(r.take(&text(2)));
+        assert!(!r.take(&text(2)));
+        assert!(!r.take(&text(1)));
+        assert!(r.take(&LiveEvent::Note {
+            seq: 0,
+            text: "n".into()
+        }));
+        assert_eq!((r.job.as_deref(), r.after), (Some("j1"), 2));
+        assert!(r.take(&step("j2")));
+        assert_eq!((r.job.as_deref(), r.after), (Some("j2"), 0));
+        assert!(r.take(&text(1)));
+    }
+
+    #[test]
+    fn query_values_are_encoded() {
+        let q = vec![
+            ("job".to_string(), "a b&c/\u{e9}".to_string()),
+            ("after".into(), "3".into()),
+        ];
+        assert_eq!(with_query("/p", &q), "/p?job=a%20b%26c%2F%C3%A9&after=3");
+    }
+
+    #[test]
+    fn backoff_steps_then_stays() {
+        let b = Backoff::default();
+        let secs: Vec<u64> = (0..7).map(|n| b.delay(n).as_secs()).collect();
+        assert_eq!(secs, vec![1, 2, 4, 8, 10, 10, 10]);
+    }
+
+    #[test]
+    fn api_debug_hides_the_token() {
+        let api = Api::new(1, "secret-token-value".into());
+        assert!(!format!("{api:?}").contains("secret-token-value"));
+    }
+}

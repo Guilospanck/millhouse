@@ -7,6 +7,7 @@ use millhouse::runner;
 use millhouse::runner_state::RunnerStatus;
 use millhouse::setup::{RealOptions, RealShell, SetupOpts, all_clear, render, run_setup};
 use millhouse::store::Store;
+use millhouse::tui::client::{server_port, server_token};
 use millhouse::watch;
 use std::io::{IsTerminal, Write};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -179,24 +180,6 @@ fn playbook_show(id: &str, tickets_dir: Option<PathBuf>) -> std::io::Result<Exit
     Ok(ExitCode::SUCCESS)
 }
 
-/// The port `serve` listens on: `port` in `<home>/config.toml`, else the default. Reads
-/// only; a missing file is the default.
-fn server_port(home: &std::path::Path) -> std::io::Result<u16> {
-    let text = match std::fs::read_to_string(home.join("config.toml")) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(7878),
-        Err(e) => return Err(e),
-    };
-    let table: toml::Table = text.parse().map_err(std::io::Error::other)?;
-    match table.get("port") {
-        None => Ok(7878),
-        Some(v) => v
-            .as_integer()
-            .and_then(|n| u16::try_from(n).ok())
-            .ok_or_else(|| std::io::Error::other("config.toml: port is not a valid port")),
-    }
-}
-
 /// One request over plain HTTP to the local server. The token goes in a header, never
 /// in the command line. Returns the status code and the body. The whole call (connect,
 /// write, read) is limited to `wait`, and the reply to `reply_max` bytes: whatever
@@ -267,23 +250,6 @@ async fn api_request_unlimited(
         .and_then(|c| c.parse().ok())
         .ok_or_else(|| std::io::Error::other("the server sent no HTTP status"))?;
     Ok((code, body.to_string()))
-}
-
-/// The server token, read the way `answer` always has: from `<home>/token`, trimmed.
-fn server_token(home: &std::path::Path) -> std::io::Result<String> {
-    let token = std::fs::read_to_string(home.join("token")).map_err(|e| {
-        std::io::Error::new(
-            e.kind(),
-            format!("no token at {}: {e}", home.join("token").display()),
-        )
-    })?;
-    let token = token.trim();
-    if token.is_empty() || token.chars().any(char::is_control) {
-        return Err(std::io::Error::other(
-            "the token file is empty or malformed",
-        ));
-    }
-    Ok(token.to_string())
 }
 
 /// Sends one request to the running server; a non 2xx reply becomes the server's `error`

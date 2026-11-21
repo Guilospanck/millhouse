@@ -14,5 +14,6 @@ pub mod setup;
 pub mod store;
 pub mod ticket;
 pub mod transcripts;
+pub mod tui;
 pub mod usage;
 pub mod watch;

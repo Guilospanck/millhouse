@@ -1,0 +1,396 @@
+//! The TUI's API client and resuming streams, against a real server on a real port.
+//! The server runs in its own runtime so that dropping it cuts every connection, like a
+//! killed process.
+
+use millhouse::http::{guard_host, router_with_status};
+use millhouse::live::Event as LiveEvent;
+use millhouse::runner::AnswerError;
+use millhouse::runner_state::{RunnerStatus, StepProgress};
+use millhouse::store::{NewTicket, Store, TicketPatch};
+use millhouse::ticket::{Context, Status};
+use millhouse::tui::client::{Api, Backoff, Msg, spawn_events_with, spawn_live_with};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc};
+
+const TOKEN: &str = "test-token-0123456789abcdef";
+const WAIT: Duration = Duration::from_secs(20);
+
+struct Server {
+    port: u16,
+    rt: Option<tokio::runtime::Runtime>,
+    store: Store,
+    changes: broadcast::Sender<()>,
+    status: RunnerStatus,
+    history: Arc<Mutex<Vec<LiveEvent>>>,
+    live_tx: broadcast::Sender<LiveEvent>,
+    _dir: tempfile::TempDir,
+}
+
+impl Server {
+    fn new() -> Server {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("tickets"), 1 << 20).unwrap();
+        let (changes, _) = broadcast::channel(16);
+        let (live_tx, _) = broadcast::channel(64);
+        let history: Arc<Mutex<Vec<LiveEvent>>> = Arc::default();
+        let status = RunnerStatus::default();
+        status.set_running();
+        let (h, tx) = (history.clone(), live_tx.clone());
+        status.set_live(Some(Arc::new(move |_job, _claude| {
+            // Past and receiver taken under one lock: nothing is missed or doubled.
+            let past = h.lock().unwrap();
+            millhouse::follow::Subscription {
+                past: past.clone(),
+                rx: tx.subscribe(),
+            }
+        })));
+        let mut s = Server {
+            port: 0,
+            rt: None,
+            store,
+            changes,
+            status,
+            history,
+            live_tx,
+            _dir: dir,
+        };
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        s.port = l.local_addr().unwrap().port();
+        drop(l);
+        s.start();
+        s
+    }
+
+    fn start(&mut self) {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let web = self._dir.path().join("web");
+        std::fs::create_dir_all(&web).unwrap();
+        let app = guard_host(
+            router_with_status(
+                self.store.clone(),
+                TOKEN.to_string(),
+                web,
+                self.changes.clone(),
+                millhouse::mcp::HostPaths::default(),
+                self.status.clone(),
+            ),
+            self.port,
+        );
+        let port = self.port;
+        // Bound before returning, so a client can connect at once. Bounded retries:
+        // the port may need a moment after the last server.
+        let std_listener = (0..100)
+            .find_map(|_| {
+                std::net::TcpListener::bind(("127.0.0.1", port))
+                    .ok()
+                    .or_else(|| {
+                        std::thread::sleep(Duration::from_millis(50));
+                        None
+                    })
+            })
+            .unwrap_or_else(|| panic!("cannot bind port {port}"));
+        std_listener.set_nonblocking(true).unwrap();
+        let listener = {
+            let _enter = rt.enter();
+            tokio::net::TcpListener::from_std(std_listener).unwrap()
+        };
+        rt.spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        self.rt = Some(rt);
+    }
+
+    fn stop(&mut self) {
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+    }
+
+    fn api(&self) -> Api {
+        Api::new(self.port, TOKEN.to_string())
+    }
+
+    fn ticket(&self) -> String {
+        self.store
+            .create(
+                NewTicket {
+                    title: "Fix login".into(),
+                    project: "web".into(),
+                    context: Context::Work,
+                    tags: vec![],
+                    description: "It breaks.\n".into(),
+                    priority: None,
+                },
+                "test",
+            )
+            .unwrap()
+            .id
+    }
+
+    /// Add a live event to the history and tell the connected clients.
+    fn emit(&self, e: LiveEvent) {
+        let mut h = self.history.lock().unwrap();
+        h.push(e.clone());
+        let _ = self.live_tx.send(e);
+    }
+
+    fn run_step(&self, id: &str) {
+        self.store
+            .set_status(id, Status::Working, None, "test")
+            .unwrap();
+        self.status.set_step(
+            id,
+            StepProgress {
+                step: "agent".into(),
+                index: 1,
+                total: 1,
+                attempt: 1,
+                job: Some("job-1".into()),
+                claude: true,
+                ..StepProgress::default()
+            },
+        );
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn text(seq: u64) -> LiveEvent {
+    LiveEvent::Text {
+        seq,
+        parent: None,
+        text: format!("line {seq}"),
+    }
+}
+
+fn fast() -> Backoff {
+    Backoff::new(vec![Duration::from_millis(50)])
+}
+
+async fn next(rx: &mut mpsc::Receiver<Msg>) -> Msg {
+    tokio::time::timeout(WAIT, rx.recv())
+        .await
+        .expect("no message in time")
+        .expect("channel closed")
+}
+
+/// Messages until one satisfies `pick`, within the time limit.
+async fn until<T>(rx: &mut mpsc::Receiver<Msg>, mut pick: impl FnMut(Msg) -> Option<T>) -> T {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let m = tokio::time::timeout(left, rx.recv())
+            .await
+            .expect("expected message did not come")
+            .expect("channel closed");
+        if let Some(v) = pick(m) {
+            return v;
+        }
+    }
+}
+
+#[tokio::test]
+async fn api_lists_tickets_with_token() {
+    let s = Server::new();
+    let id = s.ticket();
+    let api = s.api();
+    let list = api.tickets().await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, id);
+
+    // A wrong token is refused, and the message never holds either token.
+    let bad = Api::new(s.port, "wrong-token-value".into());
+    let e = bad.tickets().await.unwrap_err();
+    assert_eq!(e.status, Some(401));
+    assert!(!e.message.contains("wrong-token-value"), "{}", e.message);
+    assert!(!e.message.contains(TOKEN), "{}", e.message);
+    assert!(!format!("{bad:?}").contains("wrong-token-value"));
+}
+
+#[tokio::test]
+async fn api_error_carries_server_message() {
+    let s = Server::new();
+    let id = s.ticket();
+    s.status.set_answerer(Some(Arc::new(|_, _| {
+        Box::pin(async { Err(AnswerError::NotWaiting) })
+    })));
+    let e = s.api().answer(&id, "yes").await.unwrap_err();
+    assert_eq!(e.status, Some(409));
+    assert_eq!(e.message, AnswerError::NotWaiting.to_string());
+}
+
+#[tokio::test]
+async fn api_transport_error_has_no_status_and_no_secret() {
+    let mut s = Server::new();
+    let api = s.api();
+    s.stop();
+    let e = api.tickets().await.unwrap_err();
+    assert_eq!(e.status, None);
+    assert!(!e.message.contains(TOKEN), "{}", e.message);
+    assert!(!e.message.contains("127.0.0.1"), "{}", e.message);
+}
+
+#[tokio::test]
+async fn api_writes_round_trip() {
+    let s = Server::new();
+    let api = s.api();
+    let t = api
+        .create(&NewTicket {
+            title: "New".into(),
+            project: "web".into(),
+            context: Context::Personal,
+            tags: vec!["a".into()],
+            description: "d".into(),
+            priority: None,
+        })
+        .await
+        .unwrap();
+    let t = api
+        .patch(
+            &t.id,
+            &TicketPatch {
+                title: Some("Renamed".into()),
+                ..TicketPatch::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(t.title.as_deref(), Some("Renamed"));
+    assert_eq!(t.tags, vec!["a".to_string()]);
+    let t = api.set_status(&t.id, Status::InReview).await.unwrap();
+    assert_eq!(t.status, Status::InReview);
+    let e = api.answer("../x", "no").await.unwrap_err();
+    assert_eq!(e.status, None, "a bad id is refused before any request");
+    assert!(api.runner().await.unwrap().is_object());
+}
+
+#[tokio::test]
+async fn events_stream_sends_changed_on_create() {
+    let s = Server::new();
+    let (tx, mut rx) = mpsc::channel(32);
+    let h = spawn_events_with(s.api(), tx, fast());
+    // The stream may not be connected yet: change until it is seen, within the limit.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        s.ticket();
+        // The file watcher tells the change feed in the real server.
+        let _ = s.changes.send(());
+        if let Ok(Some(Msg::Changed)) =
+            tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no Changed");
+    }
+    h.abort();
+}
+
+#[tokio::test]
+async fn live_stream_resumes_without_repeats() {
+    let mut s = Server::new();
+    let id = s.ticket();
+    s.run_step(&id);
+    s.emit(text(1));
+    s.emit(text(2));
+    s.emit(text(3));
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let h = spawn_live_with(s.api(), id.clone(), tx, fast());
+    let mut seen: Vec<u64> = Vec::new();
+    while seen.len() < 3 {
+        if let Msg::Live {
+            event: LiveEvent::Text { seq, .. },
+            job,
+            ..
+        } = next(&mut rx).await
+        {
+            assert_eq!(job.as_deref(), Some("job-1"));
+            seen.push(seq);
+        }
+    }
+    assert_eq!(seen, vec![1, 2, 3]);
+
+    // The connection drops mid-run; more events happen while it is down.
+    s.stop();
+    s.emit(text(4));
+    s.emit(text(5));
+    until(&mut rx, |m| {
+        matches!(m, Msg::StreamDown { .. }).then_some(())
+    })
+    .await;
+    s.start();
+    until(&mut rx, |m| matches!(m, Msg::StreamUp { .. }).then_some(())).await;
+
+    let mut after: Vec<u64> = Vec::new();
+    while after.len() < 2 {
+        match next(&mut rx).await {
+            Msg::Live {
+                event: LiveEvent::Text { seq, .. },
+                ..
+            } => after.push(seq),
+            Msg::Live {
+                event: LiveEvent::Step { .. },
+                ..
+            } => panic!("a resume must not repeat the step event"),
+            _ => {}
+        }
+    }
+    assert_eq!(after, vec![4, 5]);
+    h.abort();
+}
+
+#[tokio::test]
+async fn stream_down_then_up_on_server_restart() {
+    let mut s = Server::new();
+    let (tx, mut rx) = mpsc::channel(32);
+    let h = spawn_events_with(s.api(), tx, fast());
+    // Wait for the stream to be up: a change reaches us.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let _ = s.changes.send(());
+        if let Ok(Some(Msg::Changed)) =
+            tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+    }
+    s.stop();
+    let what = until(&mut rx, |m| match m {
+        Msg::StreamDown { what } => Some(what),
+        _ => None,
+    })
+    .await;
+    assert_eq!(what, "events");
+    s.start();
+    let what = until(&mut rx, |m| match m {
+        Msg::StreamUp { what } => Some(what),
+        _ => None,
+    })
+    .await;
+    assert_eq!(what, "events");
+    h.abort();
+}
+
+#[tokio::test]
+async fn live_stream_ends_when_the_run_ends() {
+    let s = Server::new();
+    let id = s.ticket();
+    // No run, ticket in backlog: the server ends the stream at once, cleanly.
+    let (tx, mut rx) = mpsc::channel(32);
+    let h = spawn_live_with(s.api(), id, tx, fast());
+    tokio::time::timeout(WAIT, h)
+        .await
+        .expect("the task should end")
+        .unwrap();
+    while rx.try_recv().is_ok() {}
+}
