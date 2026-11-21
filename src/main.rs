@@ -441,6 +441,15 @@ async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
     let host_paths = HostPaths::new(&cfg.attachment_roots(), std::slice::from_ref(&home));
     // One status shared by the board (`/api/runner`) and the runner that sets it.
     let status = RunnerStatus::default();
+    // Claude's rate limit windows: recorded by the runner, served by the board. A home
+    // that cannot be read leaves them off.
+    let usage = match millhouse::usage::Usage::open(&home) {
+        Ok(u) => Some(u),
+        Err(e) => {
+            eprintln!("usage off: {}: {e}", home.join("usage.json").display());
+            None
+        }
+    };
     let projects = millhouse::projects::Projects::new(
         &home,
         store.clone(),
@@ -449,7 +458,7 @@ async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
         changes.clone(),
     );
     let app = http::guard_host(
-        http::router_with_projects(
+        http::router_with_usage(
             store.clone(),
             token.clone(),
             web_dir,
@@ -458,6 +467,7 @@ async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
             status.clone(),
             Some(millhouse::transcripts::Transcripts::new(&home)),
             Some(projects),
+            usage.clone(),
         ),
         cfg.port,
     );
@@ -467,7 +477,7 @@ async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     // Keep the handle alive for the whole process; a runner that cannot start leaves
     // the board and MCP running.
-    let _runner = match runner::start(store, &cfg, &home, changes, status.clone()).await {
+    let _runner = match runner::start(store, &cfg, &home, changes, status.clone(), usage).await {
         Ok(h) => Some(h),
         Err(reason) => {
             eprintln!("runner off: {reason}");

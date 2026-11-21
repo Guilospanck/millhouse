@@ -436,6 +436,11 @@ impl TranscriptWriter {
         Ok(())
     }
 
+    /// The newest `rate_limit_info` among the lines written so far.
+    pub fn rate_limit(&self) -> Option<serde_json::Value> {
+        self.parser.rate_limit().cloned()
+    }
+
     /// Whether the save limit was reached: nothing more will be kept.
     pub fn is_cut(&self) -> bool {
         self.cut

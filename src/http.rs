@@ -10,6 +10,7 @@ use crate::runner_state::{LiveSource, RunnerStatus, WaitReason};
 use crate::store::{Filter, NewTicket, Store, StoreError, TicketPatch};
 use crate::ticket::{Attachment, Status};
 use crate::transcripts::{RunInfo, Transcripts};
+use crate::usage::Usage;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Request, State};
 use axum::http::request::Parts;
@@ -196,6 +197,8 @@ struct AppState {
     transcripts: Option<Transcripts>,
     /// Creating and listing projects; none when the server cannot offer them.
     projects: Option<Projects>,
+    /// Claude's rate limit windows; none when the server does not record them.
+    usage: Option<Usage>,
 }
 
 /// Run blocking store work off the async threads.
@@ -277,6 +280,33 @@ pub fn router_with_projects(
     transcripts: Option<Transcripts>,
     projects: Option<Projects>,
 ) -> Router {
+    router_with_usage(
+        store,
+        token,
+        web_dir,
+        changes,
+        host_paths,
+        runner,
+        transcripts,
+        projects,
+        None,
+    )
+}
+
+/// [`router_with_projects`] that can also report Claude's rate limit windows
+/// (`GET /api/usage`).
+#[allow(clippy::too_many_arguments)]
+pub fn router_with_usage(
+    store: Store,
+    token: String,
+    web_dir: PathBuf,
+    changes: broadcast::Sender<()>,
+    host_paths: HostPaths,
+    runner: RunnerStatus,
+    transcripts: Option<Transcripts>,
+    projects: Option<Projects>,
+    usage: Option<Usage>,
+) -> Router {
     // One byte over the store's own limit, so an oversize body is cut off while it is
     // read and the store's check still sees a body that is too large.
     let upload_limit =
@@ -318,6 +348,7 @@ pub fn router_with_projects(
         .route("/projects/existing", post(add_project))
         .route("/events", get(events))
         .route("/runner", get(runner_status))
+        .route("/usage", get(usage_readings))
         .fallback(api_not_found)
         .method_not_allowed_fallback(api_method_not_allowed)
         .layer(middleware::from_fn_with_state(token.clone(), require_token))
@@ -327,6 +358,7 @@ pub fn router_with_projects(
             runner: runner.clone(),
             transcripts,
             projects,
+            usage,
         });
     // Stateless: a fresh handler per request, no sessions kept.
     let mcp = StreamableHttpService::new(
@@ -690,6 +722,12 @@ async fn answer_ticket(
 fn rfc3339(t: time::OffsetDateTime) -> Option<String> {
     t.format(&time::format_description::well_known::Rfc3339)
         .ok()
+}
+
+/// Claude's rate limit windows per context, as the runner last saw them.
+async fn usage_readings(State(s): State<AppState>) -> Json<serde_json::Value> {
+    let all = s.usage.map(|u| u.all()).unwrap_or_default();
+    Json(serde_json::to_value(all).unwrap_or_default())
 }
 
 async fn runner_status(State(s): State<AppState>) -> Json<serde_json::Value> {

@@ -1760,3 +1760,57 @@ repo_url_template = "https://github.com/acme/{project}.git"
         assert_eq!(v["error"], "projects are not available on this server");
     }
 }
+
+mod usage {
+    use super::*;
+    use millhouse::ticket::Context;
+    use millhouse::usage::Usage;
+
+    fn app_with_usage() -> App {
+        let a = app();
+        let home = a._dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let usage = Usage::open(&home).unwrap();
+        let info = json!({"unifiedWindows":{"seven_day":
+            {"utilization":0.02,"resetsAt":1795820400,"status":"allowed"}}});
+        usage.record(Context::Personal, &info).unwrap();
+        let app = millhouse::http::router_with_usage(
+            a.store.clone(),
+            TOKEN.to_string(),
+            a.web.clone(),
+            a.changes.clone(),
+            millhouse::mcp::HostPaths::default(),
+            RunnerStatus::default(),
+            None,
+            None,
+            Some(usage),
+        );
+        App { app, ..a }
+    }
+
+    #[tokio::test]
+    async fn usage_endpoint_returns_readings() {
+        let a = app_with_usage();
+        let (s, v) = send_json(&a.app, req("GET", "/api/usage", Body::empty())).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let p = &v["personal"];
+        assert_eq!(
+            p["windows"]["seven_day"],
+            json!({"utilization":0.02,"resets_at":1795820400,"status":"allowed"})
+        );
+        let at = p["read_at"].as_str().unwrap();
+        time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).unwrap();
+        assert!(v.get("work").is_none());
+        // Without a usage file the answer is an empty object.
+        let (s, v) = send_json(&app().app, req("GET", "/api/usage", Body::empty())).await;
+        assert_eq!((s, v), (StatusCode::OK, json!({})));
+    }
+
+    #[tokio::test]
+    async fn usage_endpoint_needs_token() {
+        let a = app_with_usage();
+        let r = Request::get("/api/usage").body(Body::empty()).unwrap();
+        let (s, _) = send_json(&a.app, r).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+}

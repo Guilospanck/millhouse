@@ -24,6 +24,7 @@ use crate::runner_state::{Asked, RunRecord, RunnerState, RunnerStatus, StepProgr
 use crate::store::{self, Filter, IfStatus, Store, StoreError, TicketEntry};
 use crate::ticket::{Context, Priority, Question, Status, Ticket};
 use crate::transcripts::{StepMeta, Transcripts};
+use crate::usage::Usage as WindowUsage;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -674,6 +675,8 @@ struct Inner<T: OshTransport> {
     playbooks_dir: Option<PathBuf>,
     projects_dir: Option<PathBuf>,
     transcripts: Option<Transcripts>,
+    /// Where a saved Claude step's rate limit windows are recorded.
+    usage: Option<WindowUsage>,
     /// Saves a transcript reads through, when set (the followers' own osh client in
     /// `start_with`); else the runner's.
     save_osh: Mutex<Option<Arc<dyn OutputReader>>>,
@@ -709,6 +712,8 @@ pub struct RunnerExtras {
     pub transcripts: Option<Transcripts>,
     /// The project folder; `None` clones every project from its context's template.
     pub projects_dir: Option<PathBuf>,
+    /// Where Claude's rate limit windows are recorded; `None` records nothing.
+    pub usage: Option<WindowUsage>,
 }
 
 impl<T: OshTransport> Clone for Runner<T> {
@@ -762,6 +767,7 @@ impl<T: OshTransport> Runner<T> {
                 playbooks_dir: extras.playbooks_dir,
                 projects_dir: extras.projects_dir,
                 transcripts: extras.transcripts,
+                usage: extras.usage,
                 save_osh: Mutex::new(None),
                 pauses: Default::default(),
                 waiting: Default::default(),
@@ -1955,7 +1961,24 @@ impl<T: OshTransport> Runner<T> {
             }
             (out_off, err_off) = (c.stdout_offset, c.stderr_offset);
         }
+        self.record_rate_limit(id, w.rate_limit()).await;
         w.finish(meta).map_err(kind)
+    }
+
+    /// Record the rate limit windows a saved step reported for the context of ticket
+    /// `id`. A ticket without a context records nothing; a failure is ignored.
+    async fn record_rate_limit(&self, id: &str, info: Option<serde_json::Value>) {
+        let (Some(usage), Some(info)) = (&self.inner.usage, info) else {
+            return;
+        };
+        let id = id.to_string();
+        if let Ok(Some(context)) = self
+            .with_store(move |s| s.get(&id))
+            .await
+            .map(|t| t.context)
+        {
+            let _ = usage.record(context, &info);
+        }
     }
 
     /// Claude's usage limit stopped the step at `plan.index`, which `started` then. Save
@@ -2701,6 +2724,7 @@ pub async fn start(
     home: &Path,
     changes: broadcast::Sender<()>,
     status: RunnerStatus,
+    usage: Option<WindowUsage>,
 ) -> Result<JoinHandle<()>, String> {
     let token_path = home.join(&cfg.osh.token_file);
     let token = read_osh_token(&token_path).map_err(|e| match e.kind() {
@@ -2725,6 +2749,7 @@ pub async fn start(
         playbooks_dir: Some(home.join(PLAYBOOKS_DIR)),
         transcripts: Some(Transcripts::new(home)),
         projects_dir: Some(home.join(PROJECTS_DIR)),
+        usage,
     };
     let runner = Runner::new_with(
         store,

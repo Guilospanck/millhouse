@@ -79,6 +79,7 @@ fn setup_full<T: OshTransport>(
         playbooks_dir: playbooks.then(|| dir.path().join("playbooks")),
         transcripts: Some(Transcripts::new(&dir.path().join(TRANSCRIPTS_HOME))),
         projects_dir: Some(dir.path().join("projects")),
+        usage: Some(millhouse::usage::Usage::open(dir.path()).unwrap()),
     };
     let runner = Runner::new_with(
         store.clone(),
@@ -1942,7 +1943,7 @@ mod start {
         let (changes, _) = broadcast::channel(8);
         let status = RunnerStatus::default();
         let app = board(store.clone(), &changes, &status);
-        let err = start(store, &cfg, dir.path(), changes, status.clone())
+        let err = start(store, &cfg, dir.path(), changes, status.clone(), None)
             .await
             .unwrap_err();
         assert!(err.contains("osh-token"), "{err}");
@@ -1963,9 +1964,16 @@ mod start {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         let store = Store::open(dir.path().join("tickets"), 1024).unwrap();
         let (changes, _) = broadcast::channel(8);
-        let err = start(store, &cfg, dir.path(), changes, RunnerStatus::default())
-            .await
-            .unwrap_err();
+        let err = start(
+            store,
+            &cfg,
+            dir.path(),
+            changes,
+            RunnerStatus::default(),
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(!err.contains(OSH_SECRET), "{err}");
     }
 
@@ -1989,7 +1997,7 @@ mod start {
         let store = Store::open(dir.path().join("tickets"), 1024).unwrap();
         let (changes, _) = broadcast::channel(8);
         let status = RunnerStatus::default();
-        let h = start(store, &cfg, &home, changes, status.clone())
+        let h = start(store, &cfg, &home, changes, status.clone(), None)
             .await
             .unwrap();
         let mode = std::fs::metadata(&home).unwrap().permissions().mode();
@@ -3773,6 +3781,24 @@ mod playbooks {
                 assert_eq!(tr.read(&id, &started, &s.file).unwrap(), out);
                 // Run steps are not saved.
                 assert!(steps.iter().all(|s| s.name != "prepare"), "{steps:?}");
+            }
+
+            #[tokio::test(start_paused = true)]
+            async fn claude_step_rate_limit_is_recorded_for_context() {
+                let event = json!({"type":"rate_limit_event","rate_limit_info":{
+                    "status":"allowed","resetsAt":1795820400,"rateLimitType":"seven_day",
+                    "unifiedWindows":{"seven_day":{"utilization":0.02,
+                        "resetsAt":1795820400,"status":"allowed"}}}});
+                let out = format!("{STREAM_HEAD}{event}\n{}\n", report(3, 0.5, "done"));
+                let env = bsim(&[], agent_out(out));
+                let id = run_to_end(&env).await;
+                let t = ticket(&env, &id);
+                assert!(notes(&t, "transcript not saved").is_empty());
+                let all = millhouse::usage::Usage::open(env.dir.path()).unwrap().all();
+                assert_eq!(all.len(), 1, "{all:?}");
+                let w = &all["personal"].windows["seven_day"];
+                assert_eq!((w.utilization, w.resets_at), (0.02, 1795820400));
+                assert_eq!(w.status, "allowed");
             }
 
             #[tokio::test(start_paused = true)]
