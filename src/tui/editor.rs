@@ -73,6 +73,15 @@ impl Editor {
         }
     }
 
+    /// An editor holding `text`, in insert mode with the cursor at its end.
+    pub fn with_text(text: &str) -> Editor {
+        let mut e = Editor::new();
+        e.lines = text.split('\n').map(String::from).collect();
+        e.row = e.lines.len() - 1;
+        e.col = e.len(e.row);
+        e
+    }
+
     pub fn mode(&self) -> Mode {
         self.mode
     }
@@ -335,6 +344,16 @@ mod tests {
         for c in s.chars() {
             e.key(k(c));
         }
+    }
+
+    #[test]
+    fn with_text_keeps_lines_and_ends_the_cursor_after_them() {
+        let mut e = Editor::with_text("one\ntwo");
+        assert_eq!(e.lines(), ["one", "two"]);
+        assert_eq!(e.cursor(), (1, 3));
+        e.key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
+        assert_eq!(e.lines()[1], "two!");
+        assert_eq!(Editor::with_text("").lines(), [""]);
     }
 
     #[test]

@@ -1,0 +1,922 @@
+use super::*;
+use crate::live::Event;
+use crate::tui::forms::tests::ticket;
+use crate::tui::view::Hit;
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
+use ratatui::layout::Rect;
+use serde_json::json;
+use std::cell::RefCell;
+use std::time::Duration;
+
+#[derive(Default)]
+struct Fake {
+    calls: RefCell<Vec<String>>,
+    fail: RefCell<Option<ApiErr>>,
+}
+
+impl Fake {
+    fn log(&self, s: String) -> Result<(), ApiErr> {
+        self.calls.borrow_mut().push(s);
+        match self.fail.borrow_mut().take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+    fn calls(&self) -> Vec<String> {
+        self.calls.borrow().clone()
+    }
+    fn fail_with(&self, status: Option<u16>, m: &str) {
+        *self.fail.borrow_mut() = Some(ApiErr {
+            status,
+            message: m.into(),
+        });
+    }
+}
+
+impl ApiLike for &Fake {
+    async fn answer(&self, id: &str, text: &str) -> Result<Ticket, ApiErr> {
+        self.log(format!("answer {id} {text}"))?;
+        Ok(ticket(id, "answered", Status::Working))
+    }
+    async fn set_status(&self, id: &str, s: Status) -> Result<Ticket, ApiErr> {
+        self.log(format!("set_status {id} {s:?}"))?;
+        Ok(ticket(id, "moved", s))
+    }
+    async fn queue(&self, id: &str) -> Result<Ticket, ApiErr> {
+        self.log(format!("queue {id}"))?;
+        Ok(ticket(id, "queued", Status::Queued))
+    }
+    async fn unqueue(&self, id: &str) -> Result<Ticket, ApiErr> {
+        self.log(format!("unqueue {id}"))?;
+        Ok(ticket(id, "unqueued", Status::Backlog))
+    }
+    async fn patch(&self, id: &str, p: &TicketPatch) -> Result<Ticket, ApiErr> {
+        self.log(format!("patch {id} {}", serde_json::to_string(p).unwrap()))?;
+        Ok(ticket(
+            id,
+            p.title.as_deref().unwrap_or("patched"),
+            Status::Backlog,
+        ))
+    }
+    async fn create(&self, n: &NewTicket) -> Result<Ticket, ApiErr> {
+        self.log(format!("create {}", serde_json::to_string(n).unwrap()))?;
+        Ok(ticket("T-99", &n.title, Status::Backlog))
+    }
+    async fn create_project(&self, p: &Value) -> Result<Value, ApiErr> {
+        self.log(format!("create_project {p}"))?;
+        Ok(json!({}))
+    }
+    async fn add_project(&self, p: &Value) -> Result<Value, ApiErr> {
+        self.log(format!("add_project {p}"))?;
+        Ok(json!({}))
+    }
+}
+
+#[derive(Default)]
+struct FakeTmux {
+    calls: RefCell<Vec<String>>,
+}
+impl Tmux for &FakeTmux {
+    fn split_live(&self, t: &str, agent: Option<usize>, narrow: bool) -> std::io::Result<()> {
+        self.calls
+            .borrow_mut()
+            .push(format!("split {t} {agent:?} {narrow}"));
+        Ok(())
+    }
+    fn shell(&self, t: &str, c: Context) -> Result<(), String> {
+        self.calls.borrow_mut().push(format!("shell {t} {c:?}"));
+        Err("needs tmux".into())
+    }
+}
+
+struct Fix {
+    fake: Fake,
+    tmux: FakeTmux,
+    app: App,
+    layout: Layout,
+    ui: Ui,
+    now: Instant,
+}
+
+fn fix() -> Fix {
+    let mut app = App::new();
+    app.set_projects(vec![json!({"name": "proj"}), json!({"name": "other"})]);
+    let t = |id: &str, s: Status| ticket(id, &format!("title {id}"), s);
+    let mut other = t("T-9", Status::Backlog);
+    other.project = Some("other".into());
+    let mut nocontext = t("T-7", Status::Backlog);
+    nocontext.context = None;
+    app.set_tickets(vec![
+        t("T-1", Status::Working),
+        t("T-2", Status::NeedsYou),
+        t("T-3", Status::Blocked),
+        t("T-4", Status::Queued),
+        t("T-5", Status::InReview),
+        t("T-6", Status::Backlog),
+        nocontext,
+        t("T-8", Status::Done),
+        other,
+    ]);
+    app.loaded();
+    app.project = Some("proj".into());
+    Fix {
+        fake: Fake::default(),
+        tmux: FakeTmux::default(),
+        app,
+        layout: Layout::default(),
+        ui: Ui::default(),
+        now: Instant::now(),
+    }
+}
+
+impl Fix {
+    fn select(&mut self, id: &str) {
+        self.app.ticket = Some(id.into());
+    }
+    async fn act(&mut self, a: Action) {
+        let actor = Actor {
+            api: &self.fake,
+            tmux: &self.tmux,
+        };
+        actor
+            .perform(&mut self.app, &mut self.layout, &mut self.ui, a, self.now)
+            .await;
+    }
+    async fn key(&mut self, code: KeyCode) {
+        self.key_mod(code, KeyModifiers::NONE).await;
+    }
+    async fn key_mod(&mut self, code: KeyCode, m: KeyModifiers) {
+        let k = KeyEvent {
+            code,
+            modifiers: m,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+        let actor = Actor {
+            api: &self.fake,
+            tmux: &self.tmux,
+        };
+        actor
+            .key(&mut self.app, &mut self.layout, &mut self.ui, k, self.now)
+            .await;
+    }
+    async fn type_str(&mut self, s: &str) {
+        for c in s.chars() {
+            self.key(KeyCode::Char(c)).await;
+        }
+    }
+    async fn mouse(&mut self, kind: MouseEventKind, x: u16, y: u16, h: &HitMap) {
+        let e = MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let actor = Actor {
+            api: &self.fake,
+            tmux: &self.tmux,
+        };
+        actor
+            .mouse(
+                &mut self.app,
+                &mut self.layout,
+                &mut self.ui,
+                e,
+                h,
+                self.now,
+            )
+            .await;
+    }
+    fn reset(&mut self, id: &str, s: Status) {
+        self.app
+            .tickets
+            .iter_mut()
+            .find(|t| t.id == id)
+            .unwrap()
+            .status = s;
+    }
+    fn flash(&self) -> Option<String> {
+        self.app.flash_text(self.now).map(String::from)
+    }
+    fn status(&self, id: &str) -> Status {
+        self.app.find(id).unwrap().status
+    }
+}
+
+// ---- moves
+
+#[tokio::test]
+async fn working_card_does_not_move() {
+    let mut f = fix();
+    f.select("T-1");
+    f.act(Action::MoveCard(Dir::Right)).await;
+    f.act(Action::MoveCard(Dir::Left)).await;
+    f.act(Action::Drag("T-1".into(), 4)).await;
+    f.act(Action::Queue).await;
+    f.act(Action::Unqueue).await;
+    assert!(f.fake.calls().is_empty());
+    assert_eq!(f.status("T-1"), Status::Working);
+    assert!(f.flash().unwrap().contains("runner"));
+}
+
+#[tokio::test]
+async fn needs_you_card_does_not_move_but_says_why() {
+    let mut f = fix();
+    f.select("T-2");
+    f.act(Action::MoveCard(Dir::Right)).await;
+    assert!(f.fake.calls().is_empty());
+    assert!(f.flash().unwrap().contains("answer"));
+    f.act(Action::Drag("T-2".into(), 5)).await;
+    assert!(f.fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn blocked_moves_to_queued_with_queue_call() {
+    let mut f = fix();
+    f.select("T-3");
+    f.act(Action::MoveCard(Dir::Right)).await;
+    assert_eq!(f.fake.calls(), ["queue T-3"]);
+    assert_eq!(f.status("T-3"), Status::Queued);
+    assert!(f.app.needs_reload);
+    assert_eq!(f.app.ticket.as_deref(), Some("T-3"));
+}
+
+#[tokio::test]
+async fn blocked_has_nothing_to_its_left() {
+    let mut f = fix();
+    f.select("T-3");
+    f.act(Action::MoveCard(Dir::Left)).await;
+    assert!(f.fake.calls().is_empty());
+    assert!(f.flash().is_some());
+}
+
+#[tokio::test]
+async fn blocked_dragged_to_backlog_sets_status() {
+    let mut f = fix();
+    f.select("T-3");
+    f.act(Action::Drag("T-3".into(), 4)).await;
+    assert_eq!(f.fake.calls(), ["set_status T-3 Backlog"]);
+    f.reset("T-3", Status::Blocked);
+    f.act(Action::Drag("T-3".into(), 5)).await; // blocked cannot go to done
+    assert_eq!(f.fake.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn in_review_goes_to_backlog_or_done_only() {
+    let mut f = fix();
+    f.select("T-5");
+    f.act(Action::MoveCard(Dir::Right)).await;
+    f.reset("T-5", Status::InReview);
+    f.act(Action::Drag("T-5".into(), 5)).await;
+    f.reset("T-5", Status::InReview);
+    f.act(Action::Drag("T-5".into(), 2)).await;
+    f.act(Action::MoveCard(Dir::Left)).await;
+    assert_eq!(
+        f.fake.calls(),
+        ["set_status T-5 Backlog", "set_status T-5 Done"]
+    );
+}
+
+#[tokio::test]
+async fn backlog_queued_and_done_move_among_themselves() {
+    let mut f = fix();
+    f.select("T-6");
+    f.act(Action::MoveCard(Dir::Left)).await; // backlog -> queued
+    f.select("T-4");
+    f.act(Action::MoveCard(Dir::Right)).await; // queued -> backlog (skips in review)
+    f.select("T-8");
+    f.act(Action::MoveCard(Dir::Left)).await; // done -> backlog
+    f.reset("T-6", Status::Backlog);
+    f.select("T-6");
+    f.act(Action::MoveCard(Dir::Right)).await; // backlog -> done
+    assert_eq!(
+        f.fake.calls(),
+        [
+            "queue T-6",
+            "unqueue T-4",
+            "set_status T-8 Backlog",
+            "set_status T-6 Done"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn queued_dragged_to_done_unqueues_then_sets_done() {
+    let mut f = fix();
+    f.select("T-4");
+    f.act(Action::Drag("T-4".into(), 5)).await;
+    assert_eq!(f.fake.calls(), ["unqueue T-4", "set_status T-4 Done"]);
+    f.act(Action::Drag("T-4".into(), 2)).await; // same lane as its old status? now done -> queued
+    assert_eq!(f.fake.calls()[2], "queue T-4");
+}
+
+#[tokio::test]
+async fn drag_to_own_lane_or_runner_lane_does_nothing() {
+    let mut f = fix();
+    f.select("T-6");
+    f.act(Action::Drag("T-6".into(), 4)).await;
+    f.act(Action::Drag("T-6".into(), 1)).await;
+    f.act(Action::Drag("T-6".into(), 0)).await;
+    f.act(Action::Drag("T-6".into(), 3)).await;
+    f.act(Action::Drag("T-6".into(), 77)).await;
+    f.act(Action::Drag("nope".into(), 5)).await;
+    assert!(f.fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn queue_and_unqueue_keys() {
+    let mut f = fix();
+    f.select("T-6");
+    f.key(KeyCode::Char('q')).await;
+    f.select("T-4");
+    f.key(KeyCode::Char('u')).await;
+    f.reset("T-6", Status::Backlog);
+    f.select("T-6");
+    f.key(KeyCode::Char('u')).await; // not queued: no call
+    assert_eq!(f.fake.calls(), ["queue T-6", "unqueue T-4"]);
+    assert!(f.flash().unwrap().contains("not queued"));
+}
+
+#[tokio::test]
+async fn refused_queue_opens_edit_form_with_reason() {
+    let mut f = fix();
+    f.select("T-7");
+    f.fake.fail_with(Some(422), "ticket has no context");
+    f.act(Action::Queue).await;
+    match &f.ui.overlay {
+        Some(Overlay::Ticket(form)) => {
+            assert_eq!(form.id.as_deref(), Some("T-7"));
+            assert_eq!(form.top.as_deref(), Some("ticket has no context"));
+        }
+        _ => panic!("expected the edit form"),
+    }
+    assert_eq!(f.status("T-7"), Status::Backlog);
+}
+
+#[tokio::test]
+async fn other_refusals_flash_and_change_nothing() {
+    let mut f = fix();
+    f.select("T-6");
+    f.fake.fail_with(Some(409), "someone else moved it");
+    f.act(Action::MoveCard(Dir::Right)).await;
+    assert_eq!(f.flash().as_deref(), Some("someone else moved it"));
+    assert_eq!(f.status("T-6"), Status::Backlog);
+    assert!(f.ui.overlay.is_none());
+    // a transport error while queueing also flashes and opens no form
+    f.fake.fail_with(None, "server not reachable");
+    f.act(Action::Queue).await;
+    assert_eq!(f.flash().as_deref(), Some("server not reachable"));
+    assert!(f.ui.overlay.is_none());
+    // the flash ends after 5 seconds
+    assert!(f.app.flash_text(f.now + Duration::from_secs(6)).is_none());
+}
+
+// ---- answer box
+
+#[tokio::test]
+async fn answer_send_posts_and_closes_box() {
+    let mut f = fix();
+    f.select("T-2");
+    f.key(KeyCode::Enter).await;
+    assert!(matches!(f.ui.overlay, Some(Overlay::Answer(_))));
+    f.type_str("hi").await;
+    f.key(KeyCode::Enter).await;
+    assert_eq!(f.fake.calls(), ["answer T-2 hi"]);
+    assert!(f.ui.overlay.is_none());
+    assert_eq!(f.status("T-2"), Status::Working);
+}
+
+#[tokio::test]
+async fn answer_error_stays_in_box() {
+    let mut f = fix();
+    f.select("T-2");
+    f.key(KeyCode::Enter).await;
+    f.type_str("hi").await;
+    f.fake.fail_with(Some(409), "not waiting for an answer");
+    f.key(KeyCode::Enter).await;
+    match &f.ui.overlay {
+        Some(Overlay::Answer(b)) => {
+            assert_eq!(b.error.as_deref(), Some("not waiting for an answer"));
+            assert_eq!(b.editor.lines(), ["hi"]);
+        }
+        _ => panic!("box closed"),
+    }
+    assert_eq!(f.status("T-2"), Status::NeedsYou);
+}
+
+#[tokio::test]
+async fn digit_in_normal_mode_sends_that_choice() {
+    let mut f = fix();
+    f.select("T-2");
+    f.key(KeyCode::Enter).await;
+    f.key(KeyCode::Esc).await;
+    f.key(KeyCode::Char('2')).await;
+    assert_eq!(f.fake.calls(), ["answer T-2 y"]);
+    // a digit past the choices sends nothing
+    f.select("T-2");
+    f.ui.overlay = None;
+    f.app
+        .tickets
+        .iter_mut()
+        .find(|t| t.id == "T-2")
+        .unwrap()
+        .status = Status::NeedsYou;
+    f.key(KeyCode::Enter).await;
+    f.key(KeyCode::Esc).await;
+    f.key(KeyCode::Char('5')).await;
+    assert_eq!(f.fake.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn esc_twice_cancels_the_answer_box() {
+    let mut f = fix();
+    f.select("T-2");
+    f.key(KeyCode::Enter).await;
+    f.key(KeyCode::Esc).await;
+    f.key(KeyCode::Esc).await;
+    assert!(f.ui.overlay.is_none());
+}
+
+#[tokio::test]
+async fn enter_on_other_cards_follows_them() {
+    let mut f = fix();
+    f.select("T-1");
+    f.key(KeyCode::Enter).await;
+    assert_eq!(f.app.followed.as_deref(), Some("T-1"));
+    assert!(f.ui.overlay.is_none());
+}
+
+// ---- jump box, keys, search
+
+#[tokio::test]
+async fn jump_box_finds_ticket_and_runs_hide_details() {
+    let mut f = fix();
+    f.key(KeyCode::Char('\u{e135}')).await;
+    assert!(matches!(f.ui.overlay, Some(Overlay::Jump(_))));
+    f.type_str("t-9").await;
+    f.key(KeyCode::Enter).await;
+    assert!(f.ui.overlay.is_none());
+    assert_eq!(f.app.ticket.as_deref(), Some("T-9"));
+    assert_eq!(f.app.project.as_deref(), Some("other"));
+
+    f.key(KeyCode::Char(':')).await;
+    f.type_str("hide details").await;
+    f.key(KeyCode::Enter).await;
+    assert!(f.ui.overlay.is_none());
+    assert!(!f.layout.visible(Part::Details));
+
+    f.key(KeyCode::Char(':')).await;
+    f.type_str("layout reset").await;
+    f.key(KeyCode::Enter).await;
+    assert!(f.layout.hidden.is_empty() && f.layout.zoom.is_none());
+
+    f.key(KeyCode::Char(':')).await;
+    f.type_str("zoom live").await;
+    f.key(KeyCode::Enter).await;
+    assert_eq!(f.layout.zoom, Some(Part::Live));
+}
+
+#[tokio::test]
+async fn jump_box_selects_a_project() {
+    let mut f = fix();
+    f.key(KeyCode::Char(':')).await;
+    f.type_str("oth").await;
+    f.key(KeyCode::Enter).await;
+    assert_eq!(f.app.project.as_deref(), Some("other"));
+    f.key(KeyCode::Char(':')).await;
+    f.key(KeyCode::Esc).await;
+    assert!(f.ui.overlay.is_none());
+}
+
+#[tokio::test]
+async fn question_mark_opens_keys_and_any_key_closes_it() {
+    let mut f = fix();
+    f.key(KeyCode::Char('?')).await;
+    assert!(matches!(f.ui.overlay, Some(Overlay::Keys)));
+    f.select("T-6");
+    f.key(KeyCode::Char('q')).await; // swallowed: only closes the list
+    assert!(f.ui.overlay.is_none());
+    assert!(f.fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn search_keeps_the_text_on_enter() {
+    let mut f = fix();
+    f.key(KeyCode::Char('/')).await;
+    f.type_str("abc").await;
+    f.key(KeyCode::Backspace).await;
+    f.key(KeyCode::Enter).await;
+    assert_eq!(f.ui.search.as_deref(), Some("ab"));
+    assert!(f.ui.overlay.is_none());
+    f.key(KeyCode::Char('/')).await;
+    f.key(KeyCode::Esc).await;
+    assert_eq!(f.ui.search, None);
+}
+
+// ---- forms
+
+#[tokio::test]
+async fn new_ticket_form_posts_create_and_selects_it() {
+    let mut f = fix();
+    f.key(KeyCode::Char('c')).await;
+    f.type_str("New thing").await;
+    f.key(KeyCode::Tab).await;
+    f.key(KeyCode::Tab).await;
+    f.key(KeyCode::Right).await; // context personal
+    f.key(KeyCode::Enter).await;
+    let calls = f.fake.calls();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].starts_with("create ") && calls[0].contains("\"title\":\"New thing\""));
+    assert!(calls[0].contains("\"project\":\"proj\""));
+    assert!(f.ui.overlay.is_none());
+    assert_eq!(f.app.ticket.as_deref(), Some("T-99"));
+}
+
+#[tokio::test]
+async fn invalid_form_makes_no_call_and_server_error_keeps_it_open() {
+    let mut f = fix();
+    f.key(KeyCode::Char('c')).await;
+    f.key(KeyCode::Enter).await;
+    assert!(f.fake.calls().is_empty());
+    match &f.ui.overlay {
+        Some(Overlay::Ticket(form)) => {
+            assert_eq!(form.error.as_deref(), Some("the title is empty"))
+        }
+        _ => panic!(),
+    }
+    f.type_str("x").await;
+    f.key(KeyCode::Tab).await;
+    f.key(KeyCode::Tab).await;
+    f.key(KeyCode::Right).await;
+    f.fake.fail_with(Some(400), "bad project");
+    f.key(KeyCode::Enter).await;
+    match &f.ui.overlay {
+        Some(Overlay::Ticket(form)) => assert_eq!(form.error.as_deref(), Some("bad project")),
+        _ => panic!(),
+    }
+}
+
+#[tokio::test]
+async fn edit_form_patches_only_changes() {
+    let mut f = fix();
+    f.select("T-6");
+    f.key(KeyCode::Char('e')).await;
+    f.type_str("!").await;
+    f.key(KeyCode::Enter).await;
+    assert_eq!(f.fake.calls().len(), 1);
+    assert!(f.fake.calls()[0].starts_with("patch T-6 {\"title\":\"title T-6!\"}"));
+    assert!(f.ui.overlay.is_none());
+}
+
+#[tokio::test]
+async fn new_project_form_creates_or_adds() {
+    let mut f = fix();
+    f.key(KeyCode::Char('N')).await;
+    f.type_str("app").await;
+    f.key(KeyCode::Tab).await;
+    f.key(KeyCode::Right).await;
+    f.key(KeyCode::Enter).await;
+    assert!(f.fake.calls()[0].starts_with("create_project "));
+    assert!(f.ui.overlay.is_none() && f.app.needs_reload);
+    f.key(KeyCode::Char('N')).await;
+    f.type_str("old").await;
+    f.key(KeyCode::Tab).await;
+    f.key(KeyCode::Right).await;
+    f.key(KeyCode::Tab).await;
+    f.key(KeyCode::Tab).await;
+    f.type_str("git@x:y/z.git").await;
+    f.key(KeyCode::Enter).await;
+    assert!(f.fake.calls()[1].starts_with("add_project "));
+}
+
+// ---- keys that move the selection
+
+#[tokio::test]
+async fn j_k_move_within_a_lane_and_h_l_across_lanes() {
+    let mut f = fix();
+    f.select("T-6");
+    f.key(KeyCode::Char('j')).await;
+    assert_eq!(f.app.ticket.as_deref(), Some("T-7"));
+    f.key(KeyCode::Char('j')).await; // end of the lane: stays
+    assert_eq!(f.app.ticket.as_deref(), Some("T-7"));
+    f.key(KeyCode::Char('k')).await;
+    assert_eq!(f.app.ticket.as_deref(), Some("T-6"));
+    f.key(KeyCode::Char('l')).await;
+    assert_eq!(f.app.ticket.as_deref(), Some("T-8"));
+    f.key(KeyCode::Char('l')).await;
+    assert_eq!(f.app.ticket.as_deref(), Some("T-8"));
+    f.key(KeyCode::Char('h')).await;
+    assert_eq!(f.app.ticket.as_deref(), Some("T-6"));
+    f.key(KeyCode::Char('h')).await; // lane 3 holds T-5
+    assert_eq!(f.app.ticket.as_deref(), Some("T-5"));
+}
+
+#[tokio::test]
+async fn first_move_with_nothing_selected_picks_a_card() {
+    let mut f = fix();
+    f.key(KeyCode::Char('j')).await;
+    assert_eq!(f.app.ticket.as_deref(), Some("T-2"));
+}
+
+#[tokio::test]
+async fn big_j_k_switch_project() {
+    let mut f = fix();
+    f.key(KeyCode::Char('J')).await;
+    assert_eq!(f.app.project.as_deref(), Some("other"));
+    assert_eq!(f.app.ticket.as_deref(), Some("T-9"));
+    f.key(KeyCode::Char('J')).await;
+    assert_eq!(f.app.project.as_deref(), Some("proj"));
+    f.key(KeyCode::Char('K')).await;
+    assert_eq!(f.app.project.as_deref(), Some("other"));
+}
+
+#[tokio::test]
+async fn n_jumps_to_the_ticket_that_needs_you() {
+    let mut f = fix();
+    f.app.project = Some("other".into());
+    f.layout.focus = Part::Details;
+    f.key(KeyCode::Char('n')).await;
+    assert_eq!(f.app.ticket.as_deref(), Some("T-2"));
+    assert_eq!(f.app.project.as_deref(), Some("proj"));
+    assert_eq!(f.layout.focus, Part::Board);
+    f.app.set_tickets(vec![]);
+    f.key(KeyCode::Char('n')).await;
+    assert!(f.flash().unwrap().contains("nothing"));
+}
+
+#[tokio::test]
+async fn ctrl_hjkl_moves_focus_between_visible_parts() {
+    let mut f = fix();
+    let c = KeyModifiers::CONTROL;
+    f.key_mod(KeyCode::Char('j'), c).await;
+    assert_eq!(f.layout.focus, Part::Live);
+    f.key_mod(KeyCode::Char('h'), c).await;
+    assert_eq!(f.layout.focus, Part::Left);
+    f.key_mod(KeyCode::Char('l'), c).await;
+    assert_eq!(f.layout.focus, Part::Board);
+    f.key_mod(KeyCode::Char('l'), c).await;
+    assert_eq!(f.layout.focus, Part::Details);
+    f.key_mod(KeyCode::Char('h'), c).await;
+    assert_eq!(f.layout.focus, Part::Board);
+    f.key_mod(KeyCode::Char('k'), c).await;
+    assert_eq!(f.layout.focus, Part::Board);
+    f.layout.toggle(Part::Details);
+    f.key_mod(KeyCode::Char('l'), c).await;
+    assert_eq!(f.layout.focus, Part::Board);
+}
+
+#[tokio::test]
+async fn tab_walks_the_agent_tabs_of_the_followed_ticket() {
+    let mut f = fix();
+    f.app.followed = Some("T-1".into());
+    f.app.apply_live(
+        "T-1",
+        &Event::Tool {
+            seq: 1,
+            id: "h1".into(),
+            parent: None,
+            tool: "Task".into(),
+            summary: String::new(),
+        },
+    );
+    f.key(KeyCode::Tab).await;
+    assert_eq!(f.app.agent, AgentKey::Helper("h1".into()));
+    f.key(KeyCode::Tab).await;
+    assert_eq!(f.app.agent, AgentKey::Main);
+}
+
+#[tokio::test]
+async fn left_part_moves_over_projects_and_agents() {
+    let mut f = fix();
+    f.layout.focus = Part::Left;
+    f.app.project = None;
+    f.key(KeyCode::Char('j')).await;
+    assert_eq!(f.app.project.as_deref(), Some("proj"));
+    f.key(KeyCode::Char('j')).await; // T-2 asks (needs-you lane comes first)
+    assert_eq!(f.app.ticket.as_deref(), Some("T-2"));
+    f.key(KeyCode::Char('j')).await; // T-1 works
+    assert_eq!(f.app.ticket.as_deref(), Some("T-1"));
+    f.key(KeyCode::Char('j')).await;
+    assert_eq!(f.app.project.as_deref(), Some("other"));
+    assert_eq!(f.app.ticket, None);
+    f.key(KeyCode::Char('j')).await; // the end: stays
+    assert_eq!(f.app.project.as_deref(), Some("other"));
+    f.key(KeyCode::Char('k')).await;
+    f.key(KeyCode::Char('k')).await;
+    assert_eq!(f.app.ticket.as_deref(), Some("T-2"));
+    f.key(KeyCode::Enter).await; // enter on an agent that asks opens the answer box
+    assert!(matches!(f.ui.overlay, Some(Overlay::Answer(_))));
+}
+
+#[tokio::test]
+async fn details_scrolls_with_j_k_and_the_wheel() {
+    let mut f = fix();
+    f.layout.focus = Part::Details;
+    f.key(KeyCode::Char('j')).await;
+    f.key(KeyCode::Char('j')).await;
+    f.key(KeyCode::Char('k')).await;
+    assert_eq!(f.app.details_scroll, 1);
+    f.act(Action::Scroll(Part::Details, -5)).await;
+    assert_eq!(f.app.details_scroll, 0);
+    f.act(Action::Scroll(Part::Details, 3)).await;
+    assert_eq!(f.app.details_scroll, 3);
+}
+
+#[tokio::test]
+async fn hide_zoom_and_esc_keys() {
+    let mut f = fix();
+    f.key(KeyCode::Char('[')).await;
+    f.key(KeyCode::Char(']')).await;
+    assert!(!f.layout.visible(Part::Left) && !f.layout.visible(Part::Details));
+    f.key(KeyCode::Char('[')).await;
+    assert!(f.layout.visible(Part::Left));
+    f.key(KeyCode::Char('z')).await;
+    assert_eq!(f.layout.zoom, Some(Part::Board));
+    f.key(KeyCode::Esc).await;
+    assert_eq!(f.layout.zoom, None);
+    f.key(KeyCode::Char('Q')).await;
+    assert!(f.ui.quit);
+}
+
+#[tokio::test]
+async fn alt_keys_change_nothing() {
+    let mut f = fix();
+    f.select("T-6");
+    for c in ['h', 'j', 'k', 'l', 'f'] {
+        f.key_mod(KeyCode::Char(c), KeyModifiers::ALT).await;
+    }
+    f.key_mod(KeyCode::Char('a'), KeyModifiers::CONTROL).await;
+    assert_eq!(f.app.ticket.as_deref(), Some("T-6"));
+    assert_eq!(f.layout, Layout::default());
+    assert!(f.ui.overlay.is_none() && f.fake.calls().is_empty() && !f.ui.quit);
+}
+
+// ---- tmux
+
+#[tokio::test]
+async fn shell_and_live_split_go_through_tmux() {
+    let mut f = fix();
+    f.select("T-1");
+    f.key(KeyCode::Char('t')).await;
+    assert_eq!(f.tmux.calls.borrow().clone(), ["shell T-1 Work"]);
+    assert_eq!(f.flash().as_deref(), Some("needs tmux"));
+    f.layout.focus = Part::Live;
+    f.app.followed = Some("T-1".into());
+    f.ui.narrow = true;
+    f.key(KeyCode::Char('L')).await;
+    assert_eq!(f.tmux.calls.borrow()[1], "split T-1 None true");
+    // a ticket without a context cannot have a shell
+    f.select("T-7");
+    f.key(KeyCode::Char('t')).await;
+    assert_eq!(f.tmux.calls.borrow().len(), 2);
+    assert!(f.flash().unwrap().contains("context"));
+}
+
+#[tokio::test]
+async fn live_split_names_the_helper_agent() {
+    let mut f = fix();
+    f.app.followed = Some("T-1".into());
+    f.app.apply_live(
+        "T-1",
+        &Event::Tool {
+            seq: 1,
+            id: "h1".into(),
+            parent: None,
+            tool: "Task".into(),
+            summary: String::new(),
+        },
+    );
+    f.app.agent = AgentKey::Helper("h1".into());
+    f.act(Action::LiveSplit).await;
+    assert_eq!(f.tmux.calls.borrow()[0], "split T-1 Some(1) false");
+}
+
+// ---- mouse
+
+fn hits() -> HitMap {
+    let mut h = HitMap::default();
+    h.push(Rect::new(0, 0, 60, 10), Hit::Part(Part::Board));
+    h.push(Rect::new(1, 0, 8, 1), Hit::PartTitle(Part::Board));
+    h.push(Rect::new(55, 0, 3, 1), Hit::HideKey(Part::Board));
+    h.push(Rect::new(0, 1, 30, 9), Hit::Lane(4));
+    h.push(Rect::new(30, 1, 30, 9), Hit::Lane(5));
+    h.push(Rect::new(0, 2, 29, 4), Hit::Ticket("T-6".into()));
+    h.push(Rect::new(0, 60, 10, 5), Hit::Part(Part::Left));
+    h.push(Rect::new(0, 60, 10, 1), Hit::Project("other".into()));
+    h.push(
+        Rect::new(0, 61, 10, 1),
+        Hit::Agent("T-1".into(), AgentKey::Main),
+    );
+    h.push(
+        Rect::new(0, 62, 10, 1),
+        Hit::Tab(AgentKey::Helper("h".into())),
+    );
+    h.push(Rect::new(0, 63, 10, 1), Hit::RunStep("T-8".into(), 1, 2));
+    h
+}
+
+#[tokio::test]
+async fn click_hide_key_hides_part() {
+    let mut f = fix();
+    let h = hits();
+    f.mouse(MouseEventKind::Down(MouseButton::Left), 56, 0, &h)
+        .await;
+    assert!(!f.layout.visible(Part::Board));
+}
+
+#[tokio::test]
+async fn click_on_live_hide_key_zooms_it() {
+    let mut f = fix();
+    f.act(Action::Hide(Part::Live)).await;
+    assert_eq!(f.layout.zoom, Some(Part::Live));
+    assert!(f.layout.visible(Part::Live));
+}
+
+#[tokio::test]
+async fn double_click_title_zooms() {
+    let mut f = fix();
+    let h = hits();
+    let d = MouseEventKind::Down(MouseButton::Left);
+    f.mouse(d, 2, 0, &h).await;
+    assert_eq!(f.layout.zoom, None);
+    f.mouse(d, 2, 0, &h).await;
+    assert_eq!(f.layout.zoom, Some(Part::Board));
+    assert_eq!(f.layout.focus, Part::Board);
+}
+
+#[tokio::test]
+async fn click_selects_and_double_click_opens_a_card() {
+    let mut f = fix();
+    let h = hits();
+    let d = MouseEventKind::Down(MouseButton::Left);
+    f.layout.focus = Part::Details;
+    f.mouse(d, 3, 3, &h).await;
+    assert_eq!(f.app.ticket.as_deref(), Some("T-6"));
+    assert_eq!(f.layout.focus, Part::Board);
+    f.select("T-2");
+    f.act(Action::DoubleClick(Hit::Ticket("T-2".into()))).await;
+    assert!(matches!(f.ui.overlay, Some(Overlay::Answer(_))));
+}
+
+#[tokio::test]
+async fn drag_card_to_lane_moves() {
+    let mut f = fix();
+    let h = hits();
+    f.mouse(MouseEventKind::Down(MouseButton::Left), 3, 3, &h)
+        .await;
+    f.mouse(MouseEventKind::Drag(MouseButton::Left), 40, 5, &h)
+        .await;
+    f.mouse(MouseEventKind::Up(MouseButton::Left), 40, 5, &h)
+        .await;
+    assert_eq!(f.fake.calls(), ["set_status T-6 Done"]);
+}
+
+#[tokio::test]
+async fn other_clicks_select_and_focus() {
+    let mut f = fix();
+    f.act(Action::Click(Hit::Project("other".into()))).await;
+    assert_eq!(f.app.project.as_deref(), Some("other"));
+    assert_eq!(f.layout.focus, Part::Left);
+    f.act(Action::Click(Hit::Agent("T-1".into(), AgentKey::Main)))
+        .await;
+    assert_eq!(
+        (f.app.ticket.as_deref(), f.app.followed.as_deref()),
+        (Some("T-1"), Some("T-1"))
+    );
+    f.act(Action::Click(Hit::Tab(AgentKey::Helper("h".into()))))
+        .await;
+    assert_eq!(f.app.agent, AgentKey::Helper("h".into()));
+    assert_eq!(f.layout.focus, Part::Live);
+    f.act(Action::Click(Hit::RunStep("T-8".into(), 1, 2))).await;
+    assert_eq!(f.app.run_sel, Some((1, 2)));
+    assert_eq!(f.layout.focus, Part::Details);
+    f.app.project = Some("proj".into());
+    f.act(Action::Click(Hit::Lane(4))).await;
+    assert_eq!(f.app.ticket.as_deref(), Some("T-6"));
+    f.act(Action::Click(Hit::Part(Part::Left))).await;
+    assert_eq!(f.layout.focus, Part::Left);
+}
+
+#[tokio::test]
+async fn wheel_over_the_board_steps_the_selection() {
+    let mut f = fix();
+    f.select("T-6");
+    f.act(Action::Scroll(Part::Board, 1)).await;
+    assert_eq!(f.app.ticket.as_deref(), Some("T-7"));
+    f.act(Action::Scroll(Part::Board, -1)).await;
+    assert_eq!(f.app.ticket.as_deref(), Some("T-6"));
+    f.act(Action::Scroll(Part::Live, 1)).await; // nothing to scroll there yet
+}
+
+#[tokio::test]
+async fn mouse_is_ignored_while_an_overlay_is_open() {
+    let mut f = fix();
+    f.key(KeyCode::Char('?')).await;
+    let h = hits();
+    f.mouse(MouseEventKind::Down(MouseButton::Left), 56, 0, &h)
+        .await;
+    assert!(f.layout.visible(Part::Board));
+}

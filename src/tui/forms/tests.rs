@@ -1,0 +1,197 @@
+use super::*;
+use crate::ticket::{Question, Status};
+use time::OffsetDateTime;
+
+fn k(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+}
+fn code(c: KeyCode) -> KeyEvent {
+    KeyEvent::new(c, KeyModifiers::NONE)
+}
+fn typ(f: &mut TicketForm, s: &str) {
+    for c in s.chars() {
+        f.key(k(c));
+    }
+}
+
+pub fn ticket(id: &str, title: &str, status: Status) -> Ticket {
+    Ticket {
+        id: id.into(),
+        title: Some(title.into()),
+        project: Some("proj".into()),
+        context: Some(Context::Work),
+        tags: vec!["a".into(), "b".into()],
+        priority: Priority::High,
+        status,
+        created_at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
+        attachments: vec![],
+        history: vec![],
+        description: "line one\nline two".into(),
+        pr_url: None,
+        question: (status == Status::NeedsYou).then(|| Question {
+            text: "which?".into(),
+            choices: vec!["x".into(), "y".into()],
+            step: "s".into(),
+            asked_at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
+        }),
+        extra: toml::Table::new(),
+    }
+}
+
+#[test]
+fn new_ticket_form_builds_a_new_ticket() {
+    let mut f = TicketForm::new_ticket(vec!["proj".into(), "other".into()], Some("proj"));
+    typ(&mut f, "Fix it");
+    f.key(code(KeyCode::Tab)); // project
+    f.key(code(KeyCode::Tab)); // context
+    f.key(code(KeyCode::Right)); // personal
+    f.key(code(KeyCode::Tab)); // tags
+    typ(&mut f, "x, y z");
+    f.key(code(KeyCode::Tab)); // description
+    typ(&mut f, "why");
+    f.key(code(KeyCode::Tab)); // priority
+    f.key(code(KeyCode::Right));
+    let n = f.to_new().unwrap();
+    assert_eq!(n.title, "Fix it");
+    assert_eq!(n.project, "proj");
+    assert_eq!(n.context, Context::Personal);
+    assert_eq!(n.tags, ["x", "y", "z"]);
+    assert_eq!(n.description, "why");
+    assert_eq!(n.priority, Some(Priority::Low));
+}
+
+#[test]
+fn new_ticket_needs_title_project_and_context() {
+    let mut f = TicketForm::new_ticket(vec![], None);
+    assert_eq!(f.to_new().unwrap_err(), "the title is empty");
+    typ(&mut f, "t");
+    assert_eq!(f.to_new().unwrap_err(), "pick a project");
+    f.project = "p".into();
+    assert!(f.to_new().unwrap_err().contains("context"));
+}
+
+#[test]
+fn enter_submits_from_a_line_field_and_esc_cancels() {
+    let mut f = TicketForm::new_ticket(vec![], None);
+    assert_eq!(f.key(code(KeyCode::Enter)), FormOut::Submit);
+    assert_eq!(f.key(code(KeyCode::Esc)), FormOut::Cancel);
+    f.focus = TicketField::Description;
+    // enter on an empty description submits; esc goes to normal mode, a second esc cancels
+    assert_eq!(f.key(code(KeyCode::Enter)), FormOut::Submit);
+    assert_eq!(f.key(code(KeyCode::Esc)), FormOut::None);
+    assert_eq!(f.key(code(KeyCode::Esc)), FormOut::Cancel);
+    let mut s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    assert_eq!(f.key(s), FormOut::Submit);
+    s.kind = KeyEventKind::Release;
+    assert_eq!(f.key(s), FormOut::None);
+}
+
+#[test]
+fn project_field_suggests_and_walks_the_list() {
+    let mut f = TicketForm::new_ticket(vec!["alpha".into(), "beta".into()], None);
+    f.focus = TicketField::Project;
+    f.key(code(KeyCode::Right));
+    assert_eq!(f.project, "alpha");
+    f.key(code(KeyCode::Right));
+    assert_eq!(f.project, "beta");
+    f.project = "AL".into();
+    assert_eq!(f.suggestions(), ["alpha"]);
+}
+
+#[test]
+fn edit_form_sends_only_changed_fields() {
+    let t = ticket("T-1", "Old", Status::Backlog);
+    let mut f = TicketForm::edit(&t, vec!["proj".into()], Some("needs a context".into()));
+    assert_eq!(f.top.as_deref(), Some("needs a context"));
+    assert_eq!(f.to_patch().unwrap_err(), "nothing changed");
+    assert_eq!(f.desc.lines(), ["line one", "line two"]);
+    typ(&mut f, "er");
+    f.focus = TicketField::Priority;
+    f.key(code(KeyCode::Left));
+    let p = f.to_patch().unwrap();
+    assert_eq!(p.title.as_deref(), Some("Older"));
+    assert_eq!(p.priority, Some(Priority::Urgent));
+    assert!(
+        p.project.is_none() && p.context.is_none() && p.tags.is_none() && p.description.is_none()
+    );
+}
+
+#[test]
+fn project_form_builds_create_or_add_json() {
+    let mut f = ProjectForm::new();
+    assert_eq!(f.payload().unwrap_err(), "the name is empty");
+    for c in "app".chars() {
+        f.key(k(c));
+    }
+    assert!(f.payload().unwrap_err().contains("context"));
+    f.key(code(KeyCode::Tab));
+    f.key(code(KeyCode::Right));
+    f.key(code(KeyCode::Tab));
+    for c in "does things".chars() {
+        f.key(k(c));
+    }
+    let (existing, v) = f.payload().unwrap();
+    assert!(!existing);
+    assert_eq!(
+        v,
+        json!({"name":"app","context":"personal","description":"does things","visibility":"private"})
+    );
+    f.key(code(KeyCode::Tab));
+    for c in "git@x:y/z.git".chars() {
+        f.key(k(c));
+    }
+    let (existing, v) = f.payload().unwrap();
+    assert!(existing);
+    assert_eq!(v["repo_url"], "git@x:y/z.git");
+    assert!(v.get("visibility").is_none());
+}
+
+fn app() -> App {
+    let mut a = App::new();
+    a.set_projects(vec![json!({"name": "proj"}), json!({"name": "other"})]);
+    a.set_tickets(vec![
+        ticket("T-0031", "Parser bug", Status::Backlog),
+        ticket("T-0032", "Add hide details option", Status::Backlog),
+    ]);
+    a
+}
+
+#[test]
+fn jump_finds_tickets_projects_and_commands() {
+    let a = app();
+    let mut j = JumpBox::default();
+    for c in "t-0031".chars() {
+        j.key(k(c), &a);
+    }
+    assert_eq!(j.results(&a)[0].0, JumpItem::Ticket("T-0031".into()));
+    j.query = "OTH".into();
+    assert_eq!(j.results(&a)[0].0, JumpItem::Project("other".into()));
+    j.query = "layout reset".into();
+    assert_eq!(j.results(&a)[0].0, JumpItem::Command(JumpCmd::LayoutReset));
+    j.query = "zoom live".into();
+    assert_eq!(
+        j.results(&a)[0].0,
+        JumpItem::Command(JumpCmd::Zoom(Part::Live))
+    );
+    j.query = "nothing like it".into();
+    assert!(j.results(&a).is_empty());
+    assert_eq!(j.key(code(KeyCode::Enter), &a), JumpOut::None);
+}
+
+#[test]
+fn jump_enter_runs_the_selected_result() {
+    let a = app();
+    let mut j = JumpBox::default();
+    for c in "hide det".chars() {
+        j.key(k(c), &a);
+    }
+    // the command comes first, then the ticket whose title says "hide details"
+    assert_eq!(j.key(code(KeyCode::Down), &a), JumpOut::None);
+    assert_eq!(j.sel, 1);
+    j.key(code(KeyCode::Up), &a);
+    assert_eq!(
+        j.key(code(KeyCode::Enter), &a),
+        JumpOut::Run(JumpItem::Command(JumpCmd::Hide(Part::Details)))
+    );
+    assert_eq!(j.key(code(KeyCode::Esc), &a), JumpOut::Cancel);
+}

@@ -1,0 +1,290 @@
+use super::*;
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, MouseButton, MouseEvent};
+use ratatui::layout::Rect;
+
+fn k(c: char) -> KeyEvent {
+    key(KeyCode::Char(c), KeyModifiers::NONE)
+}
+fn key(code: KeyCode, m: KeyModifiers) -> KeyEvent {
+    KeyEvent {
+        code,
+        modifiers: m,
+        kind: KeyEventKind::Press,
+        state: KeyEventState::NONE,
+    }
+}
+fn ctx(focus: Part) -> KeyCtx {
+    KeyCtx {
+        focus,
+        zoomed: false,
+    }
+}
+fn act(c: char) -> Option<Action> {
+    key_action(k(c), ctx(Part::Board))
+}
+
+#[test]
+fn alt_keys_are_not_bound() {
+    for c in ['h', 'j', 'k', 'l', 'f'] {
+        assert_eq!(
+            key_action(key(KeyCode::Char(c), KeyModifiers::ALT), ctx(Part::Board)),
+            None
+        );
+    }
+    for code in [KeyCode::Left, KeyCode::Right, KeyCode::Up, KeyCode::Down] {
+        assert_eq!(
+            key_action(key(code, KeyModifiers::ALT), ctx(Part::Board)),
+            None
+        );
+    }
+    assert_eq!(
+        key_action(
+            key(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            ctx(Part::Board)
+        ),
+        None
+    );
+}
+
+#[test]
+fn e135_opens_jump_box() {
+    assert_eq!(act('\u{e135}'), Some(Action::Jump));
+    assert_eq!(act(':'), Some(Action::Jump));
+}
+
+#[test]
+fn every_key_of_the_map() {
+    use Action::*;
+    use Dir::*;
+    let cases: Vec<(char, Action)> = vec![
+        ('j', Move(Down)),
+        ('k', Move(Up)),
+        ('h', Lane(Left)),
+        ('l', Lane(Right)),
+        ('J', Project(Down)),
+        ('K', Project(Up)),
+        ('n', NextNeedsYou),
+        ('c', NewTicket),
+        ('N', NewProject),
+        ('H', MoveCard(Left)),
+        ('L', MoveCard(Right)),
+        ('e', Edit),
+        ('q', Queue),
+        ('u', Unqueue),
+        ('[', Hide(Part::Left)),
+        ('-', Hide(Part::Board)),
+        (']', Hide(Part::Details)),
+        ('z', Zoom),
+        ('t', Shell),
+        ('/', Search),
+        ('?', Keys),
+        ('Q', Quit),
+        ('G', FollowEnd),
+    ];
+    for (c, a) in cases {
+        assert_eq!(act(c), Some(a), "key {c}");
+    }
+    assert_eq!(
+        key_action(key(KeyCode::Tab, KeyModifiers::NONE), ctx(Part::Board)),
+        Some(Action::NextTab)
+    );
+    assert_eq!(
+        key_action(key(KeyCode::Enter, KeyModifiers::NONE), ctx(Part::Board)),
+        Some(Action::Open)
+    );
+    assert_eq!(act('x'), None);
+}
+
+#[test]
+fn shifted_letters_arrive_with_shift() {
+    let e = key(KeyCode::Char('J'), KeyModifiers::SHIFT);
+    assert_eq!(
+        key_action(e, ctx(Part::Board)),
+        Some(Action::Project(Dir::Down))
+    );
+}
+
+#[test]
+fn ctrl_hjkl_focus_parts() {
+    for (c, d) in [
+        ('h', Dir::Left),
+        ('j', Dir::Down),
+        ('k', Dir::Up),
+        ('l', Dir::Right),
+    ] {
+        assert_eq!(
+            key_action(
+                key(KeyCode::Char(c), KeyModifiers::CONTROL),
+                ctx(Part::Board)
+            ),
+            Some(Action::FocusPart(d))
+        );
+    }
+}
+
+#[test]
+fn big_l_is_live_split_in_the_live_part() {
+    assert_eq!(key_action(k('L'), ctx(Part::Live)), Some(Action::LiveSplit));
+    assert_eq!(
+        key_action(k('L'), ctx(Part::Board)),
+        Some(Action::MoveCard(Dir::Right))
+    );
+    assert_eq!(
+        key_action(k('H'), ctx(Part::Live)),
+        Some(Action::MoveCard(Dir::Left))
+    );
+}
+
+#[test]
+fn esc_leaves_zoom_only() {
+    let esc = key(KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(key_action(esc, ctx(Part::Board)), None);
+    let z = KeyCtx {
+        focus: Part::Board,
+        zoomed: true,
+    };
+    assert_eq!(key_action(esc, z), Some(Action::Zoom));
+}
+
+#[test]
+fn releases_are_ignored() {
+    let mut e = k('j');
+    e.kind = KeyEventKind::Release;
+    assert_eq!(key_action(e, ctx(Part::Board)), None);
+}
+
+#[test]
+fn help_table_lists_every_bound_key() {
+    let all: String = KEYS.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(" ");
+    for needle in [
+        "j", "k", "h", "l", "J", "K", "tab", "ctrl-h", "n", "enter", "c", "N", "H", "e", "q", "u",
+        "[", "-", "]", "z", "esc", "L", "t", "/", "?", ":", "Q", "G",
+    ] {
+        assert!(all.contains(needle), "help lacks {needle}");
+    }
+}
+
+// ---- mouse
+
+fn hits() -> HitMap {
+    let mut h = HitMap::default();
+    h.push(Rect::new(0, 0, 40, 20), Hit::Part(Part::Board));
+    h.push(Rect::new(1, 0, 8, 1), Hit::PartTitle(Part::Board));
+    h.push(Rect::new(36, 0, 3, 1), Hit::HideKey(Part::Board));
+    h.push(Rect::new(0, 1, 20, 15), Hit::Lane(2));
+    h.push(Rect::new(20, 1, 20, 15), Hit::Lane(4));
+    h.push(Rect::new(0, 2, 19, 4), Hit::Ticket("T-1".into()));
+    h
+}
+fn ev(kind: MouseEventKind, x: u16, y: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+fn left(kind: fn(MouseButton) -> MouseEventKind) -> MouseEventKind {
+    kind(MouseButton::Left)
+}
+
+#[test]
+fn click_selects_then_double_click_opens_card() {
+    let (mut m, h, t0) = (Mouse::default(), hits(), Instant::now());
+    let down = left(MouseEventKind::Down);
+    assert_eq!(
+        m.event(ev(down, 3, 3), &h, t0),
+        Some(Action::Click(Hit::Ticket("T-1".into())))
+    );
+    let up = left(MouseEventKind::Up);
+    assert_eq!(m.event(ev(up, 3, 3), &h, t0), None);
+    assert_eq!(
+        m.event(ev(down, 3, 3), &h, t0 + Duration::from_millis(200)),
+        Some(Action::DoubleClick(Hit::Ticket("T-1".into())))
+    );
+    // a third click right after starts over
+    assert_eq!(
+        m.event(ev(down, 3, 3), &h, t0 + Duration::from_millis(300)),
+        Some(Action::Click(Hit::Ticket("T-1".into())))
+    );
+}
+
+#[test]
+fn slow_second_click_is_a_click() {
+    let (mut m, h, t0) = (Mouse::default(), hits(), Instant::now());
+    let down = left(MouseEventKind::Down);
+    m.event(ev(down, 3, 3), &h, t0);
+    assert_eq!(
+        m.event(ev(down, 3, 3), &h, t0 + Duration::from_secs(2)),
+        Some(Action::Click(Hit::Ticket("T-1".into())))
+    );
+}
+
+#[test]
+fn double_click_title_zooms() {
+    let (mut m, h, t0) = (Mouse::default(), hits(), Instant::now());
+    let down = left(MouseEventKind::Down);
+    m.event(ev(down, 2, 0), &h, t0);
+    assert_eq!(
+        m.event(ev(down, 2, 0), &h, t0 + Duration::from_millis(100)),
+        Some(Action::DoubleClick(Hit::PartTitle(Part::Board)))
+    );
+}
+
+#[test]
+fn click_on_hide_key_hides_part() {
+    let (mut m, h) = (Mouse::default(), hits());
+    assert_eq!(
+        m.event(ev(left(MouseEventKind::Down), 37, 0), &h, Instant::now()),
+        Some(Action::Hide(Part::Board))
+    );
+}
+
+#[test]
+fn drag_card_to_lane_moves() {
+    let (mut m, h, t0) = (Mouse::default(), hits(), Instant::now());
+    m.event(ev(left(MouseEventKind::Down), 3, 3), &h, t0);
+    assert_eq!(m.event(ev(left(MouseEventKind::Drag), 25, 5), &h, t0), None);
+    assert_eq!(
+        m.event(ev(left(MouseEventKind::Up), 25, 5), &h, t0),
+        Some(Action::Drag("T-1".into(), 4))
+    );
+}
+
+#[test]
+fn drag_inside_the_same_lane_is_not_a_move() {
+    let (mut m, h, t0) = (Mouse::default(), hits(), Instant::now());
+    m.event(ev(left(MouseEventKind::Down), 3, 3), &h, t0);
+    assert_eq!(m.event(ev(left(MouseEventKind::Up), 3, 12), &h, t0), None);
+}
+
+#[test]
+fn wheel_scrolls_the_part_under_the_pointer() {
+    let (mut m, h, t0) = (Mouse::default(), hits(), Instant::now());
+    assert_eq!(
+        m.event(ev(MouseEventKind::ScrollDown, 3, 3), &h, t0),
+        Some(Action::Scroll(Part::Board, 1))
+    );
+    assert_eq!(
+        m.event(ev(MouseEventKind::ScrollUp, 30, 9), &h, t0),
+        Some(Action::Scroll(Part::Board, -1))
+    );
+    assert_eq!(
+        m.event(ev(MouseEventKind::ScrollDown, 90, 90), &h, t0),
+        None
+    );
+}
+
+#[test]
+fn click_on_nothing_and_other_buttons_do_nothing() {
+    let (mut m, h, t0) = (Mouse::default(), hits(), Instant::now());
+    assert_eq!(
+        m.event(ev(left(MouseEventKind::Down), 90, 90), &h, t0),
+        None
+    );
+    assert_eq!(
+        m.event(ev(MouseEventKind::Down(MouseButton::Right), 3, 3), &h, t0),
+        None
+    );
+    assert_eq!(m.event(ev(MouseEventKind::Moved, 3, 3), &h, t0), None);
+}

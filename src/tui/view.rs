@@ -15,7 +15,9 @@ mod board;
 mod bottom;
 mod details;
 mod left;
+pub use left::project_names;
 mod live;
+pub mod overlay;
 mod usage;
 
 /// A clickable thing, for the mouse input.

@@ -32,7 +32,7 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
 }
 
 /// Project names: the registered ones, else those the tickets name.
-fn project_names(app: &App) -> Vec<String> {
+pub fn project_names(app: &App) -> Vec<String> {
     let mut v: Vec<String> = app
         .projects
         .iter()

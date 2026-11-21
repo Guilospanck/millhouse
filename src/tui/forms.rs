@@ -1,0 +1,585 @@
+//! Forms and the jump box: their fields, editing, validation and what they send. No drawing, no I/O.
+
+use super::editor::{Editor, EditorOut};
+use super::layout::Part;
+use super::state::App;
+use crate::store::{NewTicket, TicketPatch};
+use crate::ticket::{Context, Priority, Ticket};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use serde_json::{Value, json};
+
+/// The grey, not-sent computer line of the new ticket form.
+pub const COMPUTER_NOTE: &str = "this Mac / any free";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormOut {
+    None,
+    Cancel,
+    Submit,
+}
+
+/// Plain text typing: a character appends, backspace removes. True when the key was text.
+fn type_text(s: &mut String, k: KeyEvent) -> bool {
+    if k.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+    {
+        return false;
+    }
+    match k.code {
+        KeyCode::Char(c) => s.push(c),
+        KeyCode::Backspace => {
+            s.pop();
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn cycle<T: Copy + PartialEq>(all: &[T], cur: T, forward: bool) -> T {
+    let i = all.iter().position(|x| *x == cur).unwrap_or(0);
+    let n = all.len();
+    all[if forward {
+        (i + 1) % n
+    } else {
+        (i + n - 1) % n
+    }]
+}
+
+fn is_cycle_key(k: KeyEvent) -> Option<bool> {
+    match k.code {
+        KeyCode::Right | KeyCode::Char(' ') => Some(true),
+        KeyCode::Left => Some(false),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TicketField {
+    Title,
+    Project,
+    Context,
+    Tags,
+    Description,
+    Priority,
+}
+
+pub const TICKET_FIELDS: [TicketField; 6] = [
+    TicketField::Title,
+    TicketField::Project,
+    TicketField::Context,
+    TicketField::Tags,
+    TicketField::Description,
+    TicketField::Priority,
+];
+
+const PRIORITIES: [Priority; 4] = [
+    Priority::Urgent,
+    Priority::High,
+    Priority::Normal,
+    Priority::Low,
+];
+
+pub fn priority_name(p: Priority) -> &'static str {
+    match p {
+        Priority::Urgent => "urgent",
+        Priority::High => "high",
+        Priority::Normal => "normal",
+        Priority::Low => "low",
+    }
+}
+
+pub fn context_name(c: Option<Context>) -> &'static str {
+    match c {
+        Some(Context::Personal) => "personal",
+        Some(Context::Work) => "work",
+        None => "none",
+    }
+}
+
+/// New ticket (`id` is None) or edit of one.
+#[derive(Debug, Clone)]
+pub struct TicketForm {
+    pub id: Option<String>,
+    /// A message above the fields: the server's reason for a refused queue.
+    pub top: Option<String>,
+    /// The last error from the server; the form stays open.
+    pub error: Option<String>,
+    pub title: String,
+    pub project: String,
+    pub context: Option<Context>,
+    pub tags: String,
+    pub desc: Editor,
+    pub priority: Priority,
+    pub focus: TicketField,
+    pub projects: Vec<String>,
+    original: Option<Ticket>,
+}
+
+impl TicketForm {
+    pub fn new_ticket(projects: Vec<String>, project: Option<&str>) -> TicketForm {
+        TicketForm {
+            id: None,
+            top: None,
+            error: None,
+            title: String::new(),
+            project: project.unwrap_or_default().to_string(),
+            context: None,
+            tags: String::new(),
+            desc: Editor::new(),
+            priority: Priority::default(),
+            focus: TicketField::Title,
+            projects,
+            original: None,
+        }
+    }
+
+    pub fn edit(t: &Ticket, projects: Vec<String>, top: Option<String>) -> TicketForm {
+        TicketForm {
+            id: Some(t.id.clone()),
+            top,
+            error: None,
+            title: t.title.clone().unwrap_or_default(),
+            project: t.project.clone().unwrap_or_default(),
+            context: t.context,
+            tags: t.tags.join(", "),
+            desc: Editor::with_text(&t.description),
+            priority: t.priority,
+            focus: TicketField::Title,
+            projects,
+            original: Some(t.clone()),
+        }
+    }
+
+    /// Projects whose name contains what is typed in the project field.
+    pub fn suggestions(&self) -> Vec<&str> {
+        let q = self.project.to_lowercase();
+        self.projects
+            .iter()
+            .map(String::as_str)
+            .filter(|p| p.to_lowercase().contains(&q))
+            .collect()
+    }
+
+    fn step(&mut self, forward: bool) {
+        self.focus = cycle(&TICKET_FIELDS, self.focus, forward);
+    }
+
+    fn description(&self) -> String {
+        self.desc.lines().join("\n")
+    }
+
+    pub fn key(&mut self, k: KeyEvent) -> FormOut {
+        if k.kind == KeyEventKind::Release {
+            return FormOut::None;
+        }
+        if k.modifiers == KeyModifiers::CONTROL && k.code == KeyCode::Char('s') {
+            return FormOut::Submit;
+        }
+        match k.code {
+            KeyCode::Tab => return self.step_out(true),
+            KeyCode::BackTab => return self.step_out(false),
+            _ => {}
+        }
+        match self.focus {
+            TicketField::Description => {
+                if k.code == KeyCode::Enter && self.description().trim().is_empty() {
+                    return FormOut::Submit;
+                }
+                match self.desc.key(k) {
+                    EditorOut::Send(_) => FormOut::Submit,
+                    EditorOut::Cancel => FormOut::Cancel,
+                    _ => FormOut::None,
+                }
+            }
+            f => {
+                if k.code == KeyCode::Esc {
+                    return FormOut::Cancel;
+                }
+                if k.code == KeyCode::Enter {
+                    return FormOut::Submit;
+                }
+                match f {
+                    TicketField::Title => {
+                        type_text(&mut self.title, k);
+                    }
+                    TicketField::Tags => {
+                        type_text(&mut self.tags, k);
+                    }
+                    TicketField::Project => {
+                        if !type_text(&mut self.project, k) {
+                            self.pick_project(k);
+                        }
+                    }
+                    TicketField::Context => {
+                        if let Some(fw) = is_cycle_key(k) {
+                            self.context = cycle(
+                                &[None, Some(Context::Personal), Some(Context::Work)],
+                                self.context,
+                                fw,
+                            );
+                        }
+                    }
+                    TicketField::Priority => {
+                        if let Some(fw) = is_cycle_key(k) {
+                            self.priority = cycle(&PRIORITIES, self.priority, fw);
+                        }
+                    }
+                    TicketField::Description => {}
+                }
+                FormOut::None
+            }
+        }
+    }
+
+    fn step_out(&mut self, fw: bool) -> FormOut {
+        self.step(fw);
+        FormOut::None
+    }
+
+    /// Left/Right/Down/Up in the project field walk through the known projects.
+    fn pick_project(&mut self, k: KeyEvent) {
+        let fw = match k.code {
+            KeyCode::Right | KeyCode::Down => true,
+            KeyCode::Left | KeyCode::Up => false,
+            _ => return,
+        };
+        if self.projects.is_empty() {
+            return;
+        }
+        let i = self.projects.iter().position(|p| *p == self.project);
+        let n = self.projects.len();
+        let next = match (i, fw) {
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+            (None, true) => 0,
+            (None, false) => n - 1,
+        };
+        self.project = self.projects[next].clone();
+    }
+
+    fn tag_list(&self) -> Vec<String> {
+        self.tags
+            .split([',', ' '])
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(String::from)
+            .collect()
+    }
+
+    fn checked(&self) -> Result<(String, String), String> {
+        let title = self.title.trim();
+        let project = self.project.trim();
+        if title.is_empty() {
+            return Err("the title is empty".into());
+        }
+        if project.is_empty() {
+            return Err("pick a project".into());
+        }
+        Ok((title.to_string(), project.to_string()))
+    }
+
+    /// The body of a new ticket. The computer is not part of it.
+    pub fn to_new(&self) -> Result<NewTicket, String> {
+        let (title, project) = self.checked()?;
+        let context = self
+            .context
+            .ok_or_else(|| "pick a context (left/right on the context line)".to_string())?;
+        Ok(NewTicket {
+            title,
+            project,
+            context,
+            tags: self.tag_list(),
+            description: self.description(),
+            priority: Some(self.priority),
+        })
+    }
+
+    /// Only the fields that differ from the ticket as it was opened.
+    pub fn to_patch(&self) -> Result<TicketPatch, String> {
+        let (title, project) = self.checked()?;
+        let Some(o) = &self.original else {
+            return Err("not an edit".into());
+        };
+        let mut p = TicketPatch::default();
+        if o.title.as_deref() != Some(title.as_str()) {
+            p.title = Some(title);
+        }
+        if o.project.as_deref() != Some(project.as_str()) {
+            p.project = Some(project);
+        }
+        if self.context != o.context && self.context.is_some() {
+            p.context = self.context;
+        }
+        let tags = self.tag_list();
+        if tags != o.tags {
+            p.tags = Some(tags);
+        }
+        let d = self.description();
+        if d != o.description {
+            p.description = Some(d);
+        }
+        if self.priority != o.priority {
+            p.priority = Some(self.priority);
+        }
+        let none = p.title.is_none()
+            && p.project.is_none()
+            && p.context.is_none()
+            && p.tags.is_none()
+            && p.description.is_none()
+            && p.priority.is_none();
+        if none {
+            return Err("nothing changed".into());
+        }
+        Ok(p)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectField {
+    Name,
+    Context,
+    Description,
+    RepoUrl,
+    Visibility,
+}
+
+const PROJECT_FIELDS: [ProjectField; 5] = [
+    ProjectField::Name,
+    ProjectField::Context,
+    ProjectField::Description,
+    ProjectField::RepoUrl,
+    ProjectField::Visibility,
+];
+
+/// New project: with a repository address it adds an existing repository, without one it
+/// creates a new repository.
+#[derive(Debug, Clone)]
+pub struct ProjectForm {
+    pub error: Option<String>,
+    pub name: String,
+    pub context: Option<Context>,
+    pub description: String,
+    pub repo_url: String,
+    pub public: bool,
+    pub focus: ProjectField,
+}
+
+impl Default for ProjectForm {
+    fn default() -> Self {
+        ProjectForm::new()
+    }
+}
+
+impl ProjectForm {
+    pub fn new() -> ProjectForm {
+        ProjectForm {
+            error: None,
+            name: String::new(),
+            context: None,
+            description: String::new(),
+            repo_url: String::new(),
+            public: false,
+            focus: ProjectField::Name,
+        }
+    }
+
+    pub fn adds_existing(&self) -> bool {
+        !self.repo_url.trim().is_empty()
+    }
+
+    pub fn key(&mut self, k: KeyEvent) -> FormOut {
+        if k.kind == KeyEventKind::Release {
+            return FormOut::None;
+        }
+        if k.modifiers == KeyModifiers::CONTROL && k.code == KeyCode::Char('s') {
+            return FormOut::Submit;
+        }
+        match k.code {
+            KeyCode::Tab => self.focus = cycle(&PROJECT_FIELDS, self.focus, true),
+            KeyCode::BackTab => self.focus = cycle(&PROJECT_FIELDS, self.focus, false),
+            KeyCode::Esc => return FormOut::Cancel,
+            KeyCode::Enter => return FormOut::Submit,
+            _ => match self.focus {
+                ProjectField::Name => {
+                    type_text(&mut self.name, k);
+                }
+                ProjectField::Description => {
+                    type_text(&mut self.description, k);
+                }
+                ProjectField::RepoUrl => {
+                    type_text(&mut self.repo_url, k);
+                }
+                ProjectField::Context => {
+                    if let Some(fw) = is_cycle_key(k) {
+                        self.context = cycle(
+                            &[None, Some(Context::Personal), Some(Context::Work)],
+                            self.context,
+                            fw,
+                        );
+                    }
+                }
+                ProjectField::Visibility => {
+                    if is_cycle_key(k).is_some() {
+                        self.public = !self.public;
+                    }
+                }
+            },
+        }
+        FormOut::None
+    }
+
+    /// Whether it adds an existing repository, and the JSON to send.
+    pub fn payload(&self) -> Result<(bool, Value), String> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err("the name is empty".into());
+        }
+        let context = self
+            .context
+            .ok_or_else(|| "pick a context (left/right on the context line)".to_string())?;
+        let context = context_name(Some(context));
+        let desc = self.description.trim();
+        if self.adds_existing() {
+            let mut v = json!({"name": name, "context": context, "repo_url": self.repo_url.trim()});
+            if !desc.is_empty() {
+                v["description"] = json!(desc);
+            }
+            Ok((true, v))
+        } else {
+            let vis = if self.public { "public" } else { "private" };
+            Ok((
+                false,
+                json!({"name": name, "context": context, "description": desc, "visibility": vis}),
+            ))
+        }
+    }
+}
+
+// ---- jump box
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JumpCmd {
+    Hide(Part),
+    Show(Part),
+    Zoom(Part),
+    Unzoom,
+    LayoutReset,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JumpItem {
+    Ticket(String),
+    Project(String),
+    Command(JumpCmd),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JumpOut {
+    None,
+    Cancel,
+    Run(JumpItem),
+}
+
+const SHOWN: usize = 12;
+
+fn part_name(p: Part) -> &'static str {
+    match p {
+        Part::Left => "left",
+        Part::Board => "board",
+        Part::Live => "live",
+        Part::Details => "details",
+    }
+}
+
+/// Every command with the words it is typed as.
+pub fn commands() -> Vec<(String, JumpCmd)> {
+    let mut v = vec![];
+    for p in [Part::Left, Part::Board, Part::Details] {
+        v.push((format!("hide {}", part_name(p)), JumpCmd::Hide(p)));
+    }
+    for p in [Part::Left, Part::Board, Part::Details] {
+        v.push((format!("show {}", part_name(p)), JumpCmd::Show(p)));
+    }
+    for p in [Part::Left, Part::Board, Part::Live, Part::Details] {
+        v.push((format!("zoom {}", part_name(p)), JumpCmd::Zoom(p)));
+    }
+    v.push(("unzoom".into(), JumpCmd::Unzoom));
+    v.push(("layout reset".into(), JumpCmd::LayoutReset));
+    v
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct JumpBox {
+    pub query: String,
+    pub sel: usize,
+}
+
+impl JumpBox {
+    /// What the query finds: commands, then projects, then tickets. Every word of the query
+    /// must appear in the line (case does not matter).
+    pub fn results(&self, app: &App) -> Vec<(JumpItem, String)> {
+        let words: Vec<String> = self
+            .query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        let ok = |line: &str| {
+            let l = line.to_lowercase();
+            words.iter().all(|w| l.contains(w))
+        };
+        let mut out = vec![];
+        for (name, c) in commands() {
+            if ok(&name) {
+                out.push((JumpItem::Command(c), name));
+            }
+        }
+        for p in super::view::project_names(app) {
+            if ok(&p) {
+                out.push((JumpItem::Project(p.clone()), format!("project {p}")));
+            }
+        }
+        if !words.is_empty() {
+            for t in &app.tickets {
+                let line = format!(
+                    "{} {} {}",
+                    t.id,
+                    t.title.as_deref().unwrap_or(""),
+                    t.project.as_deref().unwrap_or("")
+                );
+                if ok(&line) {
+                    let title = t.title.as_deref().unwrap_or("(no title)");
+                    out.push((JumpItem::Ticket(t.id.clone()), format!("{}  {title}", t.id)));
+                }
+            }
+        }
+        out.truncate(SHOWN);
+        out
+    }
+
+    pub fn key(&mut self, k: KeyEvent, app: &App) -> JumpOut {
+        if k.kind == KeyEventKind::Release {
+            return JumpOut::None;
+        }
+        let n = self.results(app).len();
+        match k.code {
+            KeyCode::Esc => return JumpOut::Cancel,
+            KeyCode::Enter => {
+                return match self.results(app).into_iter().nth(self.sel) {
+                    Some((item, _)) => JumpOut::Run(item),
+                    None => JumpOut::None,
+                };
+            }
+            KeyCode::Down | KeyCode::Tab => self.sel = (self.sel + 1).min(n.saturating_sub(1)),
+            KeyCode::Up | KeyCode::BackTab => self.sel = self.sel.saturating_sub(1),
+            _ => {
+                if type_text(&mut self.query, k) {
+                    self.sel = 0;
+                }
+            }
+        }
+        JumpOut::None
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

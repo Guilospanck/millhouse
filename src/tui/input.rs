@@ -1,0 +1,208 @@
+//! Keys and mouse to actions. No I/O and no state of the app: only what a key or a click means.
+//!
+//! The app never binds Alt+hjkl, Alt+arrows, Alt+f or C-a: tmux owns them.
+
+use super::layout::Part;
+use super::view::{Hit, HitMap};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use std::time::{Duration, Instant};
+
+/// The private-use character Cmd+K arrives as in the owner's terminal.
+pub const CMD_K: char = '\u{e135}';
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    Move(Dir),
+    Lane(Dir),
+    Project(Dir),
+    NextTab,
+    FocusPart(Dir),
+    NextNeedsYou,
+    Open,
+    NewTicket,
+    NewProject,
+    MoveCard(Dir),
+    Edit,
+    Queue,
+    Unqueue,
+    Hide(Part),
+    Zoom,
+    LiveSplit,
+    Shell,
+    Search,
+    Keys,
+    Jump,
+    Quit,
+    /// Follow the end of the live feed.
+    FollowEnd,
+    Click(Hit),
+    DoubleClick(Hit),
+    Scroll(Part, i32),
+    /// A card dropped on a lane: ticket id, lane index.
+    Drag(String, usize),
+}
+
+/// What a key needs to know about the screen.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyCtx {
+    pub focus: Part,
+    pub zoomed: bool,
+}
+
+/// Every bound key and what it does, for the `?` overlay.
+pub const KEYS: &[(&str, &str)] = &[
+    ("j / k", "move down / up in the focused part"),
+    ("h / l", "previous / next lane of the board"),
+    ("J / K", "next / previous project"),
+    ("tab", "next agent tab"),
+    (
+        "ctrl-h/j/k/l",
+        "focus the part to the left / below / above / right",
+    ),
+    ("n", "next ticket that needs you"),
+    ("enter", "open the ticket, or answer its question"),
+    ("c", "new ticket"),
+    ("N", "new project"),
+    ("H / L", "move the card to the previous / next lane"),
+    ("e", "edit the ticket"),
+    ("q", "queue the ticket"),
+    ("u", "unqueue the ticket"),
+    ("[ / - / ]", "hide or show the left part / board / details"),
+    ("z", "zoom the focused part (z or esc goes back)"),
+    ("esc", "leave zoom"),
+    (
+        "L",
+        "split a tmux pane with the live feed (live part focused)",
+    ),
+    ("t", "shell in the ticket's sandbox (tmux)"),
+    ("G", "follow the end of the live feed"),
+    ("/", "search"),
+    ("?", "this list"),
+    (": or cmd-k", "jump box: a ticket, a project or a command"),
+    ("Q", "quit"),
+];
+
+/// The action of a key press, if it is bound.
+pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
+    use Action::*;
+    if k.kind == KeyEventKind::Release {
+        return None;
+    }
+    let m = k.modifiers;
+    if m.contains(KeyModifiers::CONTROL) {
+        let only = m == KeyModifiers::CONTROL;
+        return match k.code {
+            KeyCode::Char('h') if only => Some(FocusPart(Dir::Left)),
+            KeyCode::Char('j') if only => Some(FocusPart(Dir::Down)),
+            KeyCode::Char('k') if only => Some(FocusPart(Dir::Up)),
+            KeyCode::Char('l') if only => Some(FocusPart(Dir::Right)),
+            KeyCode::Char('c') if only => Some(Quit),
+            _ => None,
+        };
+    }
+    if m.intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META) {
+        return None;
+    }
+    match k.code {
+        KeyCode::Tab => Some(NextTab),
+        KeyCode::Enter => Some(Open),
+        KeyCode::Esc => ctx.zoomed.then_some(Zoom),
+        KeyCode::Char(c) => Some(match c {
+            'j' => Move(Dir::Down),
+            'k' => Move(Dir::Up),
+            'h' => Lane(Dir::Left),
+            'l' => Lane(Dir::Right),
+            'J' => Project(Dir::Down),
+            'K' => Project(Dir::Up),
+            'n' => NextNeedsYou,
+            'c' => NewTicket,
+            'N' => NewProject,
+            'H' => MoveCard(Dir::Left),
+            'L' if ctx.focus == Part::Live => LiveSplit,
+            'L' => MoveCard(Dir::Right),
+            'e' => Edit,
+            'q' => Queue,
+            'u' => Unqueue,
+            '[' => Hide(Part::Left),
+            '-' => Hide(Part::Board),
+            ']' => Hide(Part::Details),
+            'z' => Zoom,
+            't' => Shell,
+            '/' => Search,
+            '?' => Keys,
+            ':' | CMD_K => Jump,
+            'Q' => Quit,
+            'G' => FollowEnd,
+            _ => return None,
+        }),
+        _ => None,
+    }
+}
+
+/// Mouse state between events: the last click (for double clicks) and a press that may become a drag.
+#[derive(Debug, Default)]
+pub struct Mouse {
+    last: Option<(Instant, u16, u16)>,
+    /// Ticket and lane under the pointer when the button went down.
+    pressed: Option<(String, Option<usize>)>,
+}
+
+fn lane_at(h: &HitMap, x: u16, y: u16) -> Option<usize> {
+    h.items.iter().rev().find_map(|(r, hit)| match hit {
+        Hit::Lane(i) if x >= r.x && x < r.right() && y >= r.y && y < r.bottom() => Some(*i),
+        _ => None,
+    })
+}
+
+fn part_at(h: &HitMap, x: u16, y: u16) -> Option<Part> {
+    h.items.iter().rev().find_map(|(r, hit)| match hit {
+        Hit::Part(p) if x >= r.x && x < r.right() && y >= r.y && y < r.bottom() => Some(*p),
+        _ => None,
+    })
+}
+
+impl Mouse {
+    pub fn event(&mut self, e: MouseEvent, hits: &HitMap, now: Instant) -> Option<Action> {
+        let (x, y) = (e.column, e.row);
+        match e.kind {
+            MouseEventKind::ScrollDown => part_at(hits, x, y).map(|p| Action::Scroll(p, 1)),
+            MouseEventKind::ScrollUp => part_at(hits, x, y).map(|p| Action::Scroll(p, -1)),
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.pressed = None;
+                let hit = hits.at(x, y)?.clone();
+                let double = self.last.is_some_and(|(t, lx, ly)| {
+                    (lx, ly) == (x, y) && now.duration_since(t) < DOUBLE_CLICK
+                });
+                self.last = if double { None } else { Some((now, x, y)) };
+                if let Hit::Ticket(id) = &hit {
+                    self.pressed = Some((id.clone(), lane_at(hits, x, y)));
+                }
+                Some(match hit {
+                    Hit::HideKey(p) => Action::Hide(p),
+                    h if double => Action::DoubleClick(h),
+                    h => Action::Click(h),
+                })
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let (id, from) = self.pressed.take()?;
+                let to = lane_at(hits, x, y)?;
+                (Some(to) != from).then_some(Action::Drag(id, to))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

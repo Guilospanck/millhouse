@@ -1,0 +1,469 @@
+//! Perform an action against the app, the layout and the server.
+//!
+//! The server is reached through [`ApiLike`] so tests use a fake; tmux through [`Tmux`].
+//! Only `ApiErr::message` is ever shown: the client has already kept the token out of it.
+
+use super::agents::AgentKey;
+use super::client::{Api, ApiErr};
+use super::editor::Editor;
+use super::forms::{JumpBox, ProjectForm, TicketForm};
+use super::input::{Action, Dir, KeyCtx, Mouse, key_action};
+use super::layout::{Layout, Part};
+use super::state::App;
+use super::tmux;
+use super::view::{Hit, HitMap, project_names};
+use crate::store::{NewTicket, TicketPatch};
+use crate::ticket::{Context, Status, Ticket};
+use crossterm::event::{KeyEvent, KeyEventKind, MouseEvent};
+use serde_json::Value;
+use std::io;
+use std::path::PathBuf;
+use std::time::Instant;
+
+mod moves;
+mod overlays;
+mod select;
+
+pub use select::select_ticket;
+
+#[allow(async_fn_in_trait)]
+pub trait ApiLike {
+    async fn answer(&self, id: &str, text: &str) -> Result<Ticket, ApiErr>;
+    async fn set_status(&self, id: &str, status: Status) -> Result<Ticket, ApiErr>;
+    async fn queue(&self, id: &str) -> Result<Ticket, ApiErr>;
+    async fn unqueue(&self, id: &str) -> Result<Ticket, ApiErr>;
+    async fn patch(&self, id: &str, p: &TicketPatch) -> Result<Ticket, ApiErr>;
+    async fn create(&self, n: &NewTicket) -> Result<Ticket, ApiErr>;
+    async fn create_project(&self, p: &Value) -> Result<Value, ApiErr>;
+    async fn add_project(&self, p: &Value) -> Result<Value, ApiErr>;
+}
+
+impl ApiLike for Api {
+    async fn answer(&self, id: &str, text: &str) -> Result<Ticket, ApiErr> {
+        Api::answer(self, id, text).await
+    }
+    async fn set_status(&self, id: &str, status: Status) -> Result<Ticket, ApiErr> {
+        Api::set_status(self, id, status).await
+    }
+    async fn queue(&self, id: &str) -> Result<Ticket, ApiErr> {
+        Api::queue(self, id).await
+    }
+    async fn unqueue(&self, id: &str) -> Result<Ticket, ApiErr> {
+        Api::unqueue(self, id).await
+    }
+    async fn patch(&self, id: &str, p: &TicketPatch) -> Result<Ticket, ApiErr> {
+        Api::patch(self, id, p).await
+    }
+    async fn create(&self, n: &NewTicket) -> Result<Ticket, ApiErr> {
+        Api::create(self, n).await
+    }
+    async fn create_project(&self, p: &Value) -> Result<Value, ApiErr> {
+        Api::create_project(self, p).await
+    }
+    async fn add_project(&self, p: &Value) -> Result<Value, ApiErr> {
+        Api::add_project(self, p).await
+    }
+}
+
+/// What the app asks of tmux.
+pub trait Tmux {
+    fn split_live(&self, ticket: &str, agent: Option<usize>, narrow: bool) -> io::Result<()>;
+    fn shell(&self, ticket: &str, context: Context) -> Result<(), String>;
+}
+
+pub struct RealTmux;
+
+impl Tmux for RealTmux {
+    fn split_live(&self, ticket: &str, agent: Option<usize>, narrow: bool) -> io::Result<()> {
+        tmux::split_live(ticket, agent, narrow)
+    }
+    fn shell(&self, ticket: &str, context: Context) -> Result<(), String> {
+        tmux::shell(ticket, context)
+    }
+}
+
+/// The answer box over the board.
+pub struct AnswerBox {
+    pub ticket: String,
+    pub question: String,
+    pub choices: Vec<String>,
+    pub editor: Editor,
+    pub error: Option<String>,
+}
+
+pub enum Overlay {
+    Answer(AnswerBox),
+    Ticket(Box<TicketForm>),
+    Project(ProjectForm),
+    Jump(JumpBox),
+    Search(String),
+    Keys,
+}
+
+/// What is open over the screen, and the few facts the UI loop sets.
+#[derive(Default)]
+pub struct Ui {
+    pub overlay: Option<Overlay>,
+    pub quit: bool,
+    /// The feed search kept by `/` then enter.
+    pub search: Option<String>,
+    /// Where the layout is saved; None keeps it in memory only.
+    pub home: Option<PathBuf>,
+    /// The window is narrow: split tmux panes below instead of beside.
+    pub narrow: bool,
+    pub mouse: Mouse,
+}
+
+pub struct Actor<A, T> {
+    pub api: A,
+    pub tmux: T,
+}
+
+fn selected_id(app: &App) -> Option<String> {
+    app.ticket.clone()
+}
+
+impl<A: ApiLike, T: Tmux> Actor<A, T> {
+    /// A key press: the open overlay takes it, else it is looked up in the key map.
+    pub async fn key(
+        &self,
+        app: &mut App,
+        layout: &mut Layout,
+        ui: &mut Ui,
+        k: KeyEvent,
+        now: Instant,
+    ) {
+        if k.kind == KeyEventKind::Release {
+            return;
+        }
+        if ui.overlay.is_some() {
+            return self.overlay_key(app, layout, ui, k, now).await;
+        }
+        let ctx = KeyCtx {
+            focus: layout.focus,
+            zoomed: layout.zoom.is_some(),
+        };
+        if let Some(a) = key_action(k, ctx) {
+            self.perform(app, layout, ui, a, now).await;
+        }
+    }
+
+    /// A mouse event; ignored while an overlay is open.
+    pub async fn mouse(
+        &self,
+        app: &mut App,
+        layout: &mut Layout,
+        ui: &mut Ui,
+        e: MouseEvent,
+        hits: &HitMap,
+        now: Instant,
+    ) {
+        if ui.overlay.is_some() {
+            return;
+        }
+        if let Some(a) = ui.mouse.event(e, hits, now) {
+            self.perform(app, layout, ui, a, now).await;
+        }
+    }
+
+    pub async fn perform(
+        &self,
+        app: &mut App,
+        layout: &mut Layout,
+        ui: &mut Ui,
+        a: Action,
+        now: Instant,
+    ) {
+        match a {
+            Action::Move(d) => {
+                let down = d == Dir::Down;
+                match layout.focus {
+                    Part::Board => select::step_card(app, down, 1),
+                    Part::Left => select::step_left(app, down, 1),
+                    Part::Details => {
+                        app.details_scroll = if down {
+                            app.details_scroll + 1
+                        } else {
+                            app.details_scroll.saturating_sub(1)
+                        }
+                    }
+                    Part::Live => {}
+                }
+            }
+            Action::Lane(d) => select::step_lane(app, d),
+            Action::Project(d) => select::step_project(app, d == Dir::Down),
+            Action::NextTab => select::next_tab(app),
+            Action::FocusPart(d) => select::focus_part(layout, d),
+            Action::NextNeedsYou => match app.next_needs_you() {
+                Some(id) => {
+                    select_ticket(app, &id);
+                    layout.focus = if layout.visible(Part::Board) {
+                        Part::Board
+                    } else {
+                        Part::Live
+                    };
+                }
+                None => app.set_flash("nothing needs you", now),
+            },
+            Action::Open => self.open(app, layout, ui, now),
+            Action::NewTicket => {
+                let f = TicketForm::new_ticket(project_names(app), app.project.as_deref());
+                ui.overlay = Some(Overlay::Ticket(Box::new(f)));
+            }
+            Action::NewProject => ui.overlay = Some(Overlay::Project(ProjectForm::new())),
+            Action::Edit => match selected_id(app).and_then(|id| app.find(&id).cloned()) {
+                Some(t) => {
+                    let f = TicketForm::edit(&t, project_names(app), None);
+                    ui.overlay = Some(Overlay::Ticket(Box::new(f)));
+                }
+                None => app.set_flash("no ticket selected", now),
+            },
+            Action::MoveCard(d) => {
+                let Some(t) = selected_id(app).and_then(|id| app.find(&id).cloned()) else {
+                    return app.set_flash("no ticket selected", now);
+                };
+                match moves::step_target(t.status, d) {
+                    Ok(to) => self.run_move(app, ui, now, &t, to).await,
+                    Err(why) => app.set_flash(why, now),
+                }
+            }
+            Action::Queue => {
+                let Some(t) = selected_id(app).and_then(|id| app.find(&id).cloned()) else {
+                    return app.set_flash("no ticket selected", now);
+                };
+                if t.status == Status::Queued {
+                    return app.set_flash("already queued", now);
+                }
+                match moves::targets(t.status).contains(&Status::Queued) {
+                    true => self.run_move(app, ui, now, &t, Status::Queued).await,
+                    false => app.set_flash(
+                        moves::fixed_reason(t.status).unwrap_or("it cannot be queued from here"),
+                        now,
+                    ),
+                }
+            }
+            Action::Unqueue => {
+                let Some(t) = selected_id(app).and_then(|id| app.find(&id).cloned()) else {
+                    return app.set_flash("no ticket selected", now);
+                };
+                if t.status == Status::Queued {
+                    self.run_move(app, ui, now, &t, Status::Backlog).await;
+                } else {
+                    app.set_flash(moves::fixed_reason(t.status).unwrap_or("not queued"), now);
+                }
+            }
+            Action::Drag(id, lane) => {
+                if let Some(t) = app.find(&id).cloned()
+                    && let Some(to) = moves::drop_target(t.status, lane)
+                {
+                    self.run_move(app, ui, now, &t, to).await;
+                }
+            }
+            Action::Hide(p) => {
+                if p == Part::Live {
+                    layout.focus = Part::Live;
+                    layout.zoom_toggle();
+                } else {
+                    layout.toggle(p);
+                }
+                save_layout(app, layout, ui, now);
+            }
+            Action::Zoom => layout.zoom_toggle(),
+            Action::LiveSplit => {
+                let Some(id) = app.followed.clone().or_else(|| selected_id(app)) else {
+                    return app.set_flash("no agent to follow", now);
+                };
+                let idx = app.agents.get(&id).and_then(|a| {
+                    let l = a.list();
+                    l.iter()
+                        .position(|v| v.key == app.agent && v.key != AgentKey::Main)
+                });
+                if let Err(e) = self.tmux.split_live(&id, idx, ui.narrow) {
+                    app.set_flash(e.to_string(), now);
+                }
+            }
+            Action::Shell => {
+                let Some(t) = selected_id(app)
+                    .or_else(|| app.followed.clone())
+                    .and_then(|id| app.find(&id).cloned())
+                else {
+                    return app.set_flash("no ticket selected", now);
+                };
+                let Some(c) = t.context else {
+                    return app.set_flash("the ticket has no context; edit it first", now);
+                };
+                if let Err(e) = self.tmux.shell(&t.id, c) {
+                    app.set_flash(e, now);
+                }
+            }
+            Action::Search => ui.overlay = Some(Overlay::Search(String::new())),
+            Action::Keys => ui.overlay = Some(Overlay::Keys),
+            Action::Jump => ui.overlay = Some(Overlay::Jump(JumpBox::default())),
+            Action::Quit => ui.quit = true,
+            Action::FollowEnd => {}
+            Action::Click(h) => click(app, layout, ui, h, now),
+            Action::DoubleClick(h) => match h {
+                Hit::Ticket(id) => {
+                    click(app, layout, ui, Hit::Ticket(id), now);
+                    self.open(app, layout, ui, now);
+                }
+                Hit::PartTitle(p) => {
+                    layout.focus = p;
+                    layout.zoom_toggle();
+                }
+                h => click(app, layout, ui, h, now),
+            },
+            Action::Scroll(p, n) => {
+                let down = n > 0;
+                let n = n.unsigned_abs() as usize;
+                match p {
+                    Part::Details => {
+                        app.details_scroll = if down {
+                            app.details_scroll + n
+                        } else {
+                            app.details_scroll.saturating_sub(n)
+                        }
+                    }
+                    Part::Board => select::step_card(app, down, n),
+                    Part::Left => select::step_left(app, down, n),
+                    Part::Live => {}
+                }
+            }
+        }
+    }
+
+    /// `enter`: answer a question, or follow the ticket's agents.
+    fn open(&self, app: &mut App, layout: &mut Layout, ui: &mut Ui, now: Instant) {
+        let Some(t) = selected_id(app).and_then(|id| app.find(&id).cloned()) else {
+            // the left part on a project row: show its board
+            if layout.focus == Part::Left && app.project.is_some() && layout.visible(Part::Board) {
+                layout.focus = Part::Board;
+            }
+            return;
+        };
+        match (&t.status, &t.question) {
+            (Status::NeedsYou, Some(q)) => {
+                ui.overlay = Some(Overlay::Answer(AnswerBox {
+                    ticket: t.id.clone(),
+                    question: q.text.clone(),
+                    choices: q.choices.clone(),
+                    editor: Editor::new(),
+                    error: None,
+                }));
+            }
+            (Status::Working, _) => {
+                app.followed = Some(t.id.clone());
+                if layout.focus != Part::Left {
+                    layout.focus = Part::Live;
+                }
+            }
+            _ => {
+                if layout.visible(Part::Details) && layout.zoom.is_none() {
+                    layout.focus = Part::Details;
+                } else {
+                    app.set_flash(
+                        format!("{} is {:?}: nothing to follow", t.id, t.status),
+                        now,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Ask the server for a move. A refused queue opens the edit form with the server's reason;
+    /// any other failure is flashed.
+    async fn run_move(&self, app: &mut App, ui: &mut Ui, now: Instant, t: &Ticket, to: Status) {
+        let res = match (t.status, to) {
+            (_, Status::Queued) => self.api.queue(&t.id).await,
+            (Status::Queued, Status::Done) => match self.api.unqueue(&t.id).await {
+                Ok(_) => self.api.set_status(&t.id, Status::Done).await,
+                Err(e) => Err(e),
+            },
+            (Status::Queued, _) => self.api.unqueue(&t.id).await,
+            _ => self.api.set_status(&t.id, to).await,
+        };
+        match res {
+            Ok(new) => store(app, new),
+            Err(e) if to == Status::Queued && e.status.is_some_and(|s| s < 500) => {
+                let f = TicketForm::edit(t, project_names(app), Some(e.message));
+                ui.overlay = Some(Overlay::Ticket(Box::new(f)));
+            }
+            Err(e) => app.set_flash(e.message, now),
+        }
+    }
+}
+
+/// Put a ticket the server returned into the board and ask for a reload.
+pub(crate) fn store(app: &mut App, new: Ticket) {
+    match app.tickets.iter_mut().find(|t| t.id == new.id) {
+        Some(slot) => *slot = new,
+        None => app.tickets.push(new),
+    }
+    app.needs_reload = true;
+}
+
+fn save_layout(app: &mut App, layout: &Layout, ui: &Ui, now: Instant) {
+    if let Some(home) = &ui.home
+        && layout.save(home).is_err()
+    {
+        app.set_flash("could not save the layout", now);
+    }
+}
+
+fn click(app: &mut App, layout: &mut Layout, ui: &mut Ui, h: Hit, now: Instant) {
+    match h {
+        Hit::Part(p) | Hit::PartTitle(p) => {
+            if layout.visible(p) {
+                layout.focus = p;
+            }
+        }
+        Hit::HideKey(p) => {
+            if p == Part::Live {
+                layout.focus = Part::Live;
+                layout.zoom_toggle();
+            } else {
+                layout.toggle(p);
+            }
+            save_layout(app, layout, ui, now);
+        }
+        Hit::Project(p) => {
+            app.project = Some(p);
+            app.ticket = None;
+            app.details_scroll = 0;
+            layout.focus = Part::Left;
+        }
+        Hit::Lane(i) => {
+            layout.focus = Part::Board;
+            if let Some(p) = app.project.clone()
+                && let Some(id) = app
+                    .lanes(&p)
+                    .get(i)
+                    .and_then(|l| l.first())
+                    .map(|t| t.id.clone())
+            {
+                select_ticket(app, &id);
+            }
+        }
+        Hit::Ticket(id) => {
+            select_ticket(app, &id);
+            layout.focus = Part::Board;
+        }
+        Hit::Agent(id, key) => {
+            select_ticket(app, &id);
+            app.agent = key;
+            app.followed = Some(id);
+            layout.focus = Part::Left;
+        }
+        Hit::Tab(key) => {
+            app.agent = key;
+            layout.focus = Part::Live;
+        }
+        Hit::RunStep(_, run, step) => {
+            app.run_sel = Some((run, step));
+            layout.focus = Part::Details;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
