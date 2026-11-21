@@ -125,6 +125,9 @@ async fn lists_all_tools() {
         "show_agents",
         "show_blocked",
         "answer_ticket",
+        "list_projects",
+        "create_project",
+        "add_project",
     ];
     want.sort();
     assert_eq!(names, want);
@@ -561,4 +564,96 @@ async fn show_blocked_lists_tickets_that_need_you_with_their_question() {
     assert_eq!(b.as_array().unwrap().len(), 1, "{b}");
     assert_eq!(b[0]["ticket"]["id"], id);
     assert_eq!(b[0]["question"], "Which database?");
+}
+
+async fn start_with_projects(gh_body: &str) -> Server {
+    use millhouse::config::Config;
+    use millhouse::gh::Gh;
+    use millhouse::http::router_with_projects;
+    use millhouse::projects::Projects;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::Builder::new().prefix("mh-").tempdir().unwrap();
+    let store = Store::open(dir.path().join("tickets"), LIMIT).unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let gh_path = home.join("gh");
+    std::fs::write(&gh_path, format!("#!/bin/sh\n{gh_body}\n")).unwrap();
+    std::fs::set_permissions(&gh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cfg: Config = toml::from_str(
+        "tickets_dir = \"/unused\"\n[contexts.personal]\nrepo_url_template = \"https://github.com/acme/{project}.git\"\n",
+    )
+    .unwrap();
+    let gh = Gh {
+        program: gh_path,
+        create_limit: Duration::from_secs(2),
+        view_limit: Duration::from_secs(2),
+    };
+    let (changes, _) = broadcast::channel(16);
+    let projects = Projects::new(&home, store.clone(), &cfg, gh, changes.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = guard_host(
+        router_with_projects(
+            store.clone(),
+            TOKEN.into(),
+            dir.path().to_path_buf(),
+            changes,
+            HostPaths::default(),
+            RunnerStatus::default(),
+            None,
+            Some(projects),
+        ),
+        addr.port(),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Server { dir, store, addr }
+}
+
+#[tokio::test]
+async fn create_and_list_projects_over_mcp() {
+    let s = start_with_projects("exit 0").await;
+    let c = connect(&s).await;
+    let r = call(
+        &c,
+        "create_project",
+        json!({"name": "foo", "context": "personal", "description": "A CLI"}),
+    )
+    .await;
+    let v = json_of(&r);
+    let id = v["ticket_id"].as_str().unwrap();
+    assert_eq!(s.store.get(id).unwrap().history[0].actor, "agent");
+    let l = json_of(&call(&c, "list_projects", json!({})).await);
+    assert_eq!(l[0]["name"], "foo");
+    assert_eq!(l[0]["registered"], true);
+    let a = json_of(
+        &call(
+            &c,
+            "add_project",
+            json!({"name": "bar", "context": "personal"}),
+        )
+        .await,
+    );
+    assert_eq!(a["project"]["name"], "bar");
+}
+
+#[tokio::test]
+async fn create_project_collision_is_a_tool_error() {
+    let s = start_with_projects("exit 0").await;
+    let c = connect(&s).await;
+    let args = json!({"name": "foo", "context": "personal", "description": "d"});
+    json_of(&call(&c, "create_project", args.clone()).await);
+    let r = call(&c, "create_project", args).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("foo"), "{}", text(&r));
+}
+
+#[tokio::test]
+async fn projects_tools_without_the_service_are_tool_errors() {
+    let s = start().await;
+    let c = connect(&s).await;
+    let r = call(&c, "list_projects", json!({})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("not available"), "{}", text(&r));
 }

@@ -281,8 +281,15 @@ async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
     let host_paths = HostPaths::new(&cfg.attachment_roots(), std::slice::from_ref(&home));
     // One status shared by the board (`/api/runner`) and the runner that sets it.
     let status = RunnerStatus::default();
+    let projects = millhouse::projects::Projects::new(
+        &home,
+        store.clone(),
+        &cfg,
+        millhouse::gh::Gh::new(cfg.gh.program.clone()),
+        changes.clone(),
+    );
     let app = http::guard_host(
-        http::router_with_transcripts(
+        http::router_with_projects(
             store.clone(),
             token.clone(),
             web_dir,
@@ -290,6 +297,7 @@ async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
             host_paths,
             status.clone(),
             Some(millhouse::transcripts::Transcripts::new(&home)),
+            Some(projects),
         ),
         cfg.port,
     );

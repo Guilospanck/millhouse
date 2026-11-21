@@ -2,6 +2,7 @@
 //! recorded as done by `agent`. Tool results are the same JSON as the REST API; every
 //! failure is a tool error (`is_error`) carrying the store's message, never a path.
 
+use crate::projects::{ExistingProject, NewProject, ProjectError, Projects};
 use crate::runner_state::RunnerStatus;
 use crate::store::{Filter, HAND_EDIT, NewTicket, Store, StoreError, TicketEntry, TicketPatch};
 use crate::ticket::{Context, Priority, Status};
@@ -25,11 +26,18 @@ pub struct TicketTools {
     host_paths: HostPaths,
     /// Where `answer_ticket` finds the running runner.
     runner: RunnerStatus,
+    /// Behind the project tools; none when the server cannot offer them.
+    projects: Option<Projects>,
 }
 
 impl TicketTools {
     /// The tickets folder is always added to `host_paths`' refused folders.
-    pub fn new(store: Store, mut host_paths: HostPaths, runner: RunnerStatus) -> Self {
+    pub fn new(
+        store: Store,
+        mut host_paths: HostPaths,
+        runner: RunnerStatus,
+        projects: Option<Projects>,
+    ) -> Self {
         host_paths
             .forbidden
             .push(canonical_or_absolute(store.dir()));
@@ -37,7 +45,14 @@ impl TicketTools {
             store,
             host_paths,
             runner,
+            projects,
         }
+    }
+
+    fn projects(&self) -> Result<&Projects, CallToolResult> {
+        self.projects
+            .as_ref()
+            .ok_or_else(|| fail("projects are not available on this server"))
     }
 }
 
@@ -173,6 +188,17 @@ fn store_fail(e: StoreError) -> CallToolResult {
     match e {
         // The detail may name files; log it here, never send it.
         StoreError::Io(m) => {
+            eprintln!("millhouse: io error: {m}");
+            fail("internal error")
+        }
+        e => fail(e.to_string()),
+    }
+}
+
+fn project_fail(e: ProjectError) -> CallToolResult {
+    match e {
+        // The detail may name files; log it here, never send it.
+        ProjectError::Io(m) => {
             eprintln!("millhouse: io error: {m}");
             fail("internal error")
         }
@@ -516,6 +542,42 @@ impl TicketTools {
                 fail("internal error")
             }
             Err(e) => fail(e.to_string()),
+        }
+    }
+
+    #[tool(
+        description = "List the projects: every registered project and every project name only tickets use, each with its context, repository URL, description and ticket counts per status."
+    )]
+    async fn list_projects(&self) -> CallToolResult {
+        match self.projects() {
+            Ok(p) => ok_json(&p.list().await),
+            Err(e) => e,
+        }
+    }
+
+    #[tool(
+        description = "Create a project: creates a GitHub repository with the owner's `gh`, registers the project and queues a setup ticket. Returns the project, repo_url, the setup ticket_id and the clone_command."
+    )]
+    async fn create_project(&self, Parameters(p): Parameters<NewProject>) -> CallToolResult {
+        match self.projects() {
+            Ok(s) => match s.create(p, ACTOR).await {
+                Ok(c) => ok_json(&c),
+                Err(e) => project_fail(e),
+            },
+            Err(e) => e,
+        }
+    }
+
+    #[tool(
+        description = "Register a project whose repository already exists (checked with `gh` when it is on GitHub). Returns the project and an optional note."
+    )]
+    async fn add_project(&self, Parameters(p): Parameters<ExistingProject>) -> CallToolResult {
+        match self.projects() {
+            Ok(s) => match s.add(p).await {
+                Ok(a) => ok_json(&a),
+                Err(e) => project_fail(e),
+            },
+            Err(e) => e,
         }
     }
 

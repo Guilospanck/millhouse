@@ -4,6 +4,7 @@
 use crate::follow::seq_of;
 use crate::live::Event as LiveEvent;
 use crate::mcp::{HostPaths, TicketTools};
+use crate::projects::{ExistingProject, NewProject, ProjectError, Projects};
 use crate::runner::AnswerError;
 use crate::runner_state::{LiveSource, RunnerStatus, WaitReason};
 use crate::store::{Filter, NewTicket, Store, StoreError, TicketPatch};
@@ -90,10 +91,40 @@ impl From<StoreError> for ApiError {
     }
 }
 
+impl From<ProjectError> for ApiError {
+    fn from(e: ProjectError) -> Self {
+        match e {
+            ProjectError::Invalid(m) => Self::new(StatusCode::BAD_REQUEST, m),
+            ProjectError::Exists(m) => Self::new(StatusCode::CONFLICT, m),
+            ProjectError::Gh(m) => Self::new(StatusCode::BAD_GATEWAY, m),
+            ProjectError::Partial(m) => Self::new(StatusCode::INTERNAL_SERVER_ERROR, m),
+            // The detail may name files; log it here, never send it.
+            ProjectError::Io(m) => {
+                eprintln!("millhouse: io error: {m}");
+                Self::internal()
+            }
+        }
+    }
+}
+
+fn projects_of(s: &AppState) -> Result<&Projects, ApiError> {
+    s.projects.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "projects are not available on this server",
+        )
+    })
+}
+
 /// An axum rejection (bad JSON, bad query, body too large, ...) as a JSON error.
 fn rejection(status: StatusCode, text: String) -> ApiError {
     if status == StatusCode::PAYLOAD_TOO_LARGE {
         return ApiError::new(status, "request body too large");
+    }
+    // A body of the wrong shape (unknown or missing field) is a bad request, like the
+    // store's own validation errors.
+    if status == StatusCode::UNPROCESSABLE_ENTITY {
+        return ApiError::new(StatusCode::BAD_REQUEST, text);
     }
     ApiError::new(status, text)
 }
@@ -163,6 +194,8 @@ struct AppState {
     runner: RunnerStatus,
     /// Where saved steps are read back from; none when the server has no home for them.
     transcripts: Option<Transcripts>,
+    /// Creating and listing projects; none when the server cannot offer them.
+    projects: Option<Projects>,
 }
 
 /// Run blocking store work off the async threads.
@@ -220,6 +253,30 @@ pub fn router_with_transcripts(
     runner: RunnerStatus,
     transcripts: Option<Transcripts>,
 ) -> Router {
+    router_with_projects(
+        store,
+        token,
+        web_dir,
+        changes,
+        host_paths,
+        runner,
+        transcripts,
+        None,
+    )
+}
+
+/// [`router_with_transcripts`] that can also list, create and add projects.
+#[allow(clippy::too_many_arguments)]
+pub fn router_with_projects(
+    store: Store,
+    token: String,
+    web_dir: PathBuf,
+    changes: broadcast::Sender<()>,
+    host_paths: HostPaths,
+    runner: RunnerStatus,
+    transcripts: Option<Transcripts>,
+    projects: Option<Projects>,
+) -> Router {
     // One byte over the store's own limit, so an oversize body is cut off while it is
     // read and the store's check still sees a body that is too large.
     let upload_limit =
@@ -237,6 +294,7 @@ pub fn router_with_transcripts(
     )
     .unwrap_or(usize::MAX);
     let mcp_store = store.clone();
+    let mcp_projects = projects.clone();
     let api = Router::new()
         .route("/tickets", get(list_tickets).post(create_ticket))
         .route("/tickets/{id}", get(get_ticket).patch(patch_ticket))
@@ -256,6 +314,8 @@ pub fn router_with_transcripts(
             "/tickets/{id}/attachments/{name}",
             get(download_attachment).delete(remove_attachment),
         )
+        .route("/projects", get(list_projects).post(create_project))
+        .route("/projects/existing", post(add_project))
         .route("/events", get(events))
         .route("/runner", get(runner_status))
         .fallback(api_not_found)
@@ -266,6 +326,7 @@ pub fn router_with_transcripts(
             changes,
             runner: runner.clone(),
             transcripts,
+            projects,
         });
     // Stateless: a fresh handler per request, no sessions kept.
     let mcp = StreamableHttpService::new(
@@ -274,6 +335,7 @@ pub fn router_with_transcripts(
                 mcp_store.clone(),
                 host_paths.clone(),
                 runner.clone(),
+                mcp_projects.clone(),
             ))
         },
         Arc::new(LocalSessionManager::default()),
@@ -362,6 +424,26 @@ async fn list_tickets(
 ) -> Result<Response, ApiError> {
     let entries = blocking(move || Ok(s.store.list(&f))).await?;
     Ok(Json(entries).into_response())
+}
+
+async fn list_projects(State(s): State<AppState>) -> Result<Response, ApiError> {
+    Ok(Json(projects_of(&s)?.list().await).into_response())
+}
+
+async fn create_project(
+    State(s): State<AppState>,
+    ApiJson(n): ApiJson<NewProject>,
+) -> Result<Response, ApiError> {
+    let c = projects_of(&s)?.create(n, ACTOR).await?;
+    Ok((StatusCode::CREATED, Json(c)).into_response())
+}
+
+async fn add_project(
+    State(s): State<AppState>,
+    ApiJson(a): ApiJson<ExistingProject>,
+) -> Result<Response, ApiError> {
+    let a = projects_of(&s)?.add(a).await?;
+    Ok((StatusCode::CREATED, Json(a)).into_response())
 }
 
 async fn create_ticket(

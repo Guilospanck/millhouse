@@ -1631,3 +1631,132 @@ mod read_back {
         );
     }
 }
+
+// Projects: the REST front door, with a fake `gh` program.
+mod projects_api {
+    use super::*;
+    use millhouse::config::Config;
+    use millhouse::gh::Gh;
+    use millhouse::projects::Projects;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    const CFG: &str = r#"
+tickets_dir = "/unused"
+[contexts.personal]
+repo_url_template = "https://github.com/acme/{project}.git"
+"#;
+
+    fn app_with_projects(gh_body: &str) -> App {
+        let a = app();
+        let home = a._dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let gh_path = home.join("gh");
+        std::fs::write(&gh_path, format!("#!/bin/sh\n{gh_body}\n")).unwrap();
+        std::fs::set_permissions(&gh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg: Config = toml::from_str(CFG).unwrap();
+        let gh = Gh {
+            program: gh_path,
+            create_limit: Duration::from_secs(2),
+            view_limit: Duration::from_secs(2),
+        };
+        let projects = Projects::new(&home, a.store.clone(), &cfg, gh, a.changes.clone());
+        let app = millhouse::http::router_with_projects(
+            a.store.clone(),
+            TOKEN.to_string(),
+            a.web.clone(),
+            a.changes.clone(),
+            millhouse::mcp::HostPaths::default(),
+            RunnerStatus::default(),
+            None,
+            Some(projects),
+        );
+        App { app, ..a }
+    }
+
+    #[tokio::test]
+    async fn projects_need_the_token() {
+        let a = app_with_projects("exit 0");
+        let r = Request::get("/api/projects").body(Body::empty()).unwrap();
+        let (s, _) = send_json(&a.app, r).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn list_projects_includes_unregistered() {
+        let a = app_with_projects("exit 0");
+        a.store
+            .create(
+                millhouse::store::NewTicket {
+                    title: "t".into(),
+                    project: "old".into(),
+                    context: millhouse::ticket::Context::Personal,
+                    tags: vec![],
+                    description: String::new(),
+                    priority: None,
+                },
+                "me",
+            )
+            .unwrap();
+        let (s, v) = send_json(&a.app, req("GET", "/api/projects", Body::empty())).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v[0]["name"], "old");
+        assert_eq!(v[0]["registered"], false);
+        assert_eq!(v[0]["counts"]["backlog"], 1);
+    }
+
+    #[tokio::test]
+    async fn create_project_returns_201_with_ticket() {
+        let a = app_with_projects("exit 0");
+        let body = json!({"name": "foo", "context": "personal", "description": "A CLI"});
+        let (s, v) = send_json(&a.app, json_req("POST", "/api/projects", body)).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        assert_eq!(v["clone_command"], "gh repo clone acme/foo");
+        let id = v["ticket_id"].as_str().unwrap();
+        let t = a.store.get(id).unwrap();
+        assert_eq!(t.history[0].actor, "owner");
+    }
+
+    #[tokio::test]
+    async fn create_project_errors_map_to_statuses() {
+        let a = app_with_projects("exit 0");
+        let ok = json!({"name": "foo", "context": "personal", "description": "d"});
+        let (s, _) = send_json(&a.app, json_req("POST", "/api/projects", ok.clone())).await;
+        assert_eq!(s, StatusCode::CREATED);
+        let (s, v) = send_json(&a.app, json_req("POST", "/api/projects", ok)).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        assert_error(&v);
+        let bad = json!({"name": "../x", "context": "personal", "description": "d"});
+        let (s, v) = send_json(&a.app, json_req("POST", "/api/projects", bad)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        let extra = json!({"name": "z", "context": "personal", "description": "d", "x": 1});
+        let (s, _) = send_json(&a.app, json_req("POST", "/api/projects", extra)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+
+        let a = app_with_projects("echo 'gh: not logged in' >&2; exit 4");
+        let body = json!({"name": "foo", "context": "personal", "description": "d"});
+        let (s, v) = send_json(&a.app, json_req("POST", "/api/projects", body)).await;
+        assert_eq!(s, StatusCode::BAD_GATEWAY, "{v}");
+        assert!(
+            v["error"].as_str().unwrap().contains("not logged in"),
+            "{v}"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_existing_project_returns_201() {
+        let a = app_with_projects("exit 0");
+        let body = json!({"name": "bar", "context": "personal"});
+        let (s, v) = send_json(&a.app, json_req("POST", "/api/projects/existing", body)).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        assert_eq!(v["project"]["name"], "bar");
+    }
+
+    #[tokio::test]
+    async fn projects_off_answers_503() {
+        let a = app();
+        let (s, v) = send_json(&a.app, req("GET", "/api/projects", Body::empty())).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(v["error"], "projects are not available on this server");
+    }
+}
