@@ -795,18 +795,10 @@ async fn read_saved_step(
     let t = s.transcripts.ok_or_else(no_such_step)?;
     let after = q.after.unwrap_or(0);
     let limit = q.limit.unwrap_or(READ_PAGE_MAX).clamp(1, READ_PAGE_MAX);
-    let page = tokio::task::spawn_blocking(move || {
-        let text = t.read(&id, &started, &file).ok()?;
-        let mut rest = crate::live::events_of(&text)
-            .into_iter()
-            .filter(|e| seq_of(e).is_some_and(|n| n > after));
-        let events: Vec<LiveEvent> = rest.by_ref().take(limit).collect();
-        let next = rest.next().and(events.last()).and_then(seq_of);
-        Some((events, next))
-    })
-    .await
-    .map_err(|_| ApiError::internal())?
-    .ok_or_else(no_such_step)?;
+    let page = tokio::task::spawn_blocking(move || t.read_page(&id, &started, &file, after, limit))
+        .await
+        .map_err(|_| ApiError::internal())?
+        .ok_or_else(no_such_step)?;
     Ok(Json(
         serde_json::json!({ "events": page.0, "next": page.1 }),
     ))

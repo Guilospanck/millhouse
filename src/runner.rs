@@ -1685,6 +1685,7 @@ impl<T: OshTransport> Runner<T> {
                 turns: report.map(|r| r.num_turns),
                 cost_usd: report.map(own),
                 outcome: report.map(|r| outcome_of(&r.subtype, r.is_error)),
+                marks: Vec::new(),
             };
             self.spawn_save(t.clone(), id, &plan.started, plan.index, meta);
         }

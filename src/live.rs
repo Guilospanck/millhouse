@@ -193,6 +193,21 @@ impl ClaudeParser {
         Self::default()
     }
 
+    /// A parser for text that starts at a line start, after `seq` events. The only state
+    /// carried between whole lines is the count, so this gives the events a parse from the
+    /// top would give from there.
+    pub fn starting_at(seq: u64) -> Self {
+        Self {
+            seq,
+            ..Self::default()
+        }
+    }
+
+    /// How many events the lines fed so far made.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
     /// Add a chunk of output; get the events of every line it completes.
     pub fn feed(&mut self, chunk: &str) -> Vec<Event> {
         let mut events = Vec::new();

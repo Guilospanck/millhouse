@@ -1418,6 +1418,7 @@ mod read_back {
             turns: Some(3),
             cost_usd: Some(0.5),
             outcome: Some("success".into()),
+            marks: Vec::new(),
         })
         .unwrap();
         format!("{index:02}-job1.jsonl")
@@ -1436,6 +1437,24 @@ mod read_back {
             Some(Transcripts::new(&home)),
         );
         (App { app, ..a }, home)
+    }
+
+    #[tokio::test]
+    async fn a_page_after_a_mark_returns_the_next_events() {
+        let (a, home) = with_home();
+        let id = mk_ticket(&a);
+        let file = save(&home, &id, RUN, 0, &transcript(1600));
+        let uri = format!("/api/tickets/{id}/runs/{RUN}/{file}?after=500&limit=500");
+        let (s, v) = send_json(&a.app, req("GET", &uri, Body::empty())).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let seqs: Vec<u64> = v["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(seqs, (501..=1000).collect::<Vec<_>>());
+        assert_eq!(v["next"], 1000);
     }
 
     #[tokio::test]

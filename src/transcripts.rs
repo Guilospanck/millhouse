@@ -10,13 +10,14 @@
 //! an error.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
+use crate::live::{ClaudeParser, Event};
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime, PrimitiveDateTime};
 
@@ -37,6 +38,17 @@ static RUN_FILE_LOCK: Mutex<()> = Mutex::new(());
 static TEMP_COUNT: AtomicU64 = AtomicU64::new(0);
 const CUT_NOTE: &str = r#"{"type":"millhouse_note","text":"transcript cut at 32 MB"}"#;
 
+/// A place in a saved step's file where reading can start: `byte` is where a line starts,
+/// and the lines before it made `seq` events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mark {
+    pub seq: u64,
+    pub byte: u64,
+}
+
+/// A mark is put at the first line start once this many more events were made.
+const MARK_EVERY: u64 = 500;
+
 /// One saved step in a run's `run.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepMeta {
@@ -51,6 +63,14 @@ pub struct StepMeta {
     pub turns: Option<u32>,
     pub cost_usd: Option<f64>,
     pub outcome: Option<String>,
+    /// Where a read-back can start; empty in entries saved before marks (read from the top).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<Mark>,
+}
+
+/// The last mark at or before event `after`: reading from it misses nothing past `after`.
+fn nearest_mark(marks: &[Mark], after: u64) -> Option<&Mark> {
+    marks.iter().rev().find(|m| m.seq <= after)
 }
 
 /// One run that has saved steps.
@@ -173,6 +193,9 @@ impl Transcripts {
             cap: self.cap,
             cut: false,
             ends_in_newline: true,
+            parser: ClaudeParser::new(),
+            marks: Vec::new(),
+            next_mark: MARK_EVERY,
         })
     }
 
@@ -212,6 +235,63 @@ impl Transcripts {
             ));
         }
         Ok(String::from_utf8_lossy(&fs::read(dir.join(file))?).into_owned())
+    }
+
+    /// Up to `limit` events of a saved step with `seq` past `after`, and the last `seq`
+    /// returned when more remain. Reading starts at the nearest mark and stops once
+    /// `limit + 1` events are found. `None` for a file the run does not list or cannot be
+    /// read.
+    pub fn read_page(
+        &self,
+        ticket: &str,
+        run_start: &str,
+        file: &str,
+        after: u64,
+        limit: usize,
+    ) -> Option<(Vec<Event>, Option<u64>)> {
+        let dir = self.run_dir(ticket, run_start).ok()?;
+        checked(file, "file name").ok()?;
+        let run = load_run(&dir);
+        let step = run.steps.iter().find(|s| s.file == file)?;
+        let mark = nearest_mark(&step.marks, after).filter(|m| m.byte <= step.bytes);
+        let (seq, byte) = mark.map_or((0, 0), |m| (m.seq, m.byte));
+        let mut f = fs::File::open(dir.join(file)).ok()?;
+        f.seek(SeekFrom::Start(byte)).ok()?;
+        let mut reader = BufReader::new(f);
+        let mut parser = ClaudeParser::starting_at(seq);
+        let mut found: Vec<Event> = Vec::new();
+        let mut line = Vec::new();
+        let mut done = false;
+        while !done && found.len() <= limit {
+            line.clear();
+            if reader.read_until(b'\n', &mut line).ok()? == 0 {
+                break;
+            }
+            let text = String::from_utf8_lossy(&line);
+            let events = if line.ends_with(b"\n") {
+                parser.feed(&text)
+            } else {
+                // The last line, without a newline.
+                done = true;
+                let mut e = parser.feed(&text);
+                e.extend(parser.finish());
+                e
+            };
+            found.extend(
+                events
+                    .into_iter()
+                    .filter(|e| crate::follow::seq_of(e).is_some_and(|n| n > after)),
+            );
+        }
+        found.truncate(limit + 1);
+        let more = found.len() > limit;
+        found.truncate(limit);
+        let next = if more {
+            found.last().and_then(crate::follow::seq_of)
+        } else {
+            None
+        };
+        Some((found, next))
     }
 
     /// Remove the run folders that started more than `keep_days` days before `now`;
@@ -315,6 +395,10 @@ pub struct TranscriptWriter {
     cap: u64,
     cut: bool,
     ends_in_newline: bool,
+    /// Counts events as lines are written, to place marks.
+    parser: ClaudeParser,
+    marks: Vec<Mark>,
+    next_mark: u64,
 }
 
 impl TranscriptWriter {
@@ -328,6 +412,7 @@ impl TranscriptWriter {
         while !chunk.is_char_boundary(take) {
             take -= 1;
         }
+        self.mark_lines(&chunk[..take]);
         self.append(&chunk[..take])?;
         if take < chunk.len() {
             self.cut = true;
@@ -345,6 +430,21 @@ impl TranscriptWriter {
     /// Whether the save limit was reached: nothing more will be kept.
     pub fn is_cut(&self) -> bool {
         self.cut
+    }
+
+    /// Feed `text` (about to be written at `self.bytes`) to the parser; at each line start
+    /// where `next_mark` events are made, record a mark.
+    fn mark_lines(&mut self, text: &str) {
+        let mut at = self.bytes;
+        for piece in text.split_inclusive('\n') {
+            let _ = self.parser.feed(piece);
+            at += piece.len() as u64;
+            if piece.ends_with('\n') && self.parser.seq() >= self.next_mark {
+                let seq = self.parser.seq();
+                self.marks.push(Mark { seq, byte: at });
+                self.next_mark = (seq / MARK_EVERY + 1) * MARK_EVERY;
+            }
+        }
     }
 
     fn append(&mut self, text: &str) -> io::Result<()> {
@@ -365,6 +465,7 @@ impl TranscriptWriter {
         self.done = true;
         meta.file = self.file.clone();
         meta.bytes = self.bytes;
+        meta.marks = std::mem::take(&mut self.marks);
         let _one_writer = RUN_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut run = load_run(&self.dir);
         match run.steps.iter_mut().find(|s| s.file == meta.file) {
@@ -417,6 +518,7 @@ mod tests {
             turns: Some(3),
             cost_usd: Some(0.5),
             outcome: Some("success".into()),
+            marks: Vec::new(),
         }
     }
 
@@ -679,5 +781,126 @@ mod tests {
         // A new step in that run starts the list again.
         save(&t, "20260101T000000", 2, "k", "y\n");
         assert_eq!(t.runs("T-1")[0].steps.len(), 1);
+    }
+
+    /// `n` text lines, one event each.
+    fn lines(n: usize) -> String {
+        (0..n)
+            .map(|i| {
+                format!(
+                    "{}\n",
+                    serde_json::json!({"type":"assistant","parent_tool_use_id":null,
+                        "message":{"content":[{"type":"text","text":format!("line {i}")}]}})
+                )
+            })
+            .collect()
+    }
+
+    fn seqs(events: &[crate::live::Event]) -> Vec<u64> {
+        events.iter().filter_map(crate::follow::seq_of).collect()
+    }
+
+    #[test]
+    fn pages_with_marks_equal_a_full_parse() {
+        let d = tempfile::tempdir().unwrap();
+        let t = Transcripts::new(d.path());
+        let text = lines(1600);
+        save(&t, "20260101T000000", 1, "j", &text);
+        let whole = crate::live::events_of(&text);
+        for limit in [500usize, 37] {
+            let mut got = Vec::new();
+            let mut after = 0;
+            loop {
+                let (events, next) = t
+                    .read_page("T-1", "20260101T000000", "01-j.jsonl", after, limit)
+                    .unwrap();
+                assert!(events.len() <= limit);
+                got.extend(events);
+                match next {
+                    Some(n) => after = n,
+                    None => break,
+                }
+            }
+            assert_eq!(got, whole, "limit {limit}");
+        }
+    }
+
+    #[test]
+    fn page_reads_from_the_nearest_mark() {
+        let d = tempfile::tempdir().unwrap();
+        let t = Transcripts::new(d.path());
+        let text = lines(1600);
+        save(&t, "20260101T000000", 1, "j", &text);
+        let marks = t.runs("T-1")[0].steps[0].marks.clone();
+        assert_eq!(
+            marks.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![500, 1000, 1500]
+        );
+        // The mark of seq 1000 is where line 1001 starts.
+        let at: usize = text.split_inclusive('\n').take(1000).map(str::len).sum();
+        assert_eq!(marks[1].byte, at as u64);
+        let m = nearest_mark(&marks, 1200).unwrap();
+        assert_eq!(m.seq, 1000);
+        assert!(nearest_mark(&marks, 499).is_none());
+        let (events, next) = t
+            .read_page("T-1", "20260101T000000", "01-j.jsonl", 1200, 3)
+            .unwrap();
+        assert_eq!(seqs(&events), vec![1201, 1202, 1203]);
+        assert_eq!(next, Some(1203));
+    }
+
+    #[test]
+    fn a_mark_in_the_middle_of_a_line_that_makes_many_events_is_safe() {
+        let d = tempfile::tempdir().unwrap();
+        let t = Transcripts::new(d.path());
+        // Lines of 3 events each: marks fall after whole lines.
+        let line = serde_json::json!({"type":"assistant","parent_tool_use_id":null,
+            "message":{"content":[{"type":"text","text":"a"},{"type":"text","text":"b"},
+            {"type":"text","text":"c"}]}});
+        let text: String = (0..400).map(|_| format!("{line}\n")).collect();
+        save(&t, "20260101T000000", 1, "j", &text);
+        let whole = crate::live::events_of(&text);
+        let (events, _) = t
+            .read_page("T-1", "20260101T000000", "01-j.jsonl", 700, 500)
+            .unwrap();
+        let want: Vec<_> = whole
+            .into_iter()
+            .filter(|e| crate::follow::seq_of(e) > Some(700))
+            .take(500)
+            .collect();
+        assert_eq!(events, want);
+    }
+
+    #[test]
+    fn entry_without_marks_still_pages() {
+        let d = tempfile::tempdir().unwrap();
+        let t = Transcripts::new(d.path());
+        let text = lines(600);
+        save(&t, "20260101T000000", 1, "j", &text);
+        let run = d.path().join("runs/T-1/20260101T000000/run.json");
+        let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&run).unwrap()).unwrap();
+        v["steps"][0].as_object_mut().unwrap().remove("marks");
+        fs::write(&run, serde_json::to_vec(&v).unwrap()).unwrap();
+        assert!(t.runs("T-1")[0].steps[0].marks.is_empty());
+        let (events, next) = t
+            .read_page("T-1", "20260101T000000", "01-j.jsonl", 550, 100)
+            .unwrap();
+        assert_eq!(seqs(&events), (551..=600).collect::<Vec<_>>());
+        assert_eq!(next, None);
+    }
+
+    #[test]
+    fn read_page_refuses_an_unlisted_file() {
+        let d = tempfile::tempdir().unwrap();
+        let t = Transcripts::new(d.path());
+        save(&t, "20260101T000000", 1, "j", &lines(2));
+        assert!(
+            t.read_page("T-1", "20260101T000000", "nope.jsonl", 0, 5)
+                .is_none()
+        );
+        assert!(
+            t.read_page("T-1", "20260101T000000", "../x", 0, 5)
+                .is_none()
+        );
     }
 }
