@@ -3,6 +3,9 @@
 //!
 //! Layout under the millhouse home: `runs/<ticket id>/<run start>/<NN>-<job id>.jsonl`
 //! (Claude's lines as they came) and `run.json` beside it, listing the saved steps.
+//! A step's file is written under a temporary name (ending `.part`) and renamed once
+//! whole, then listed; a save cut short (a restart) leaves no listed step, and `prune`
+//! removes what it left.
 //! Folders are mode 0700 and files 0600. Nothing here logs or returns transcript text in
 //! an error.
 
@@ -10,6 +13,9 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime, PrimitiveDateTime};
@@ -19,6 +25,16 @@ const RUNS_DIR: &str = "runs";
 const RUN_FILE: &str = "run.json";
 /// At most this much of one step is saved.
 const SAVE_CAP: u64 = 32 * 1024 * 1024;
+/// The end of the name a step's file has while it is written; renamed when done.
+const TEMP_SUFFIX: &str = ".part";
+/// A temporary file untouched this long belongs to no save still going (a save writes as
+/// it reads), so `prune` removes it.
+const TEMP_STALE: Duration = Duration::hours(1);
+/// Held while a `run.json` is read, changed and replaced, so two steps finishing at once
+/// never lose one another's entry. One lock for every run: the work under it is short.
+static RUN_FILE_LOCK: Mutex<()> = Mutex::new(());
+/// Makes each temporary name of this process its own.
+static TEMP_COUNT: AtomicU64 = AtomicU64::new(0);
 const CUT_NOTE: &str = r#"{"type":"millhouse_note","text":"transcript cut at 32 MB"}"#;
 
 /// One saved step in a run's `run.json`.
@@ -116,8 +132,9 @@ impl Transcripts {
             .join(checked(run_start, "run start")?))
     }
 
-    /// Start the file of step `index`'s job. A file of the same job (the step followed
-    /// again after a restart) is written again from the start.
+    /// Start the file of step `index`'s job, under a temporary name of its own. A file of
+    /// the same job (the step followed again after a restart) is replaced when this one
+    /// finishes.
     pub fn writer(
         &self,
         ticket: &str,
@@ -139,15 +156,18 @@ impl Transcripts {
             .collect();
         let file = format!("{index:02}-{job_part}.jsonl");
         private_dir(&dir)?;
+        let n = TEMP_COUNT.fetch_add(1, Ordering::Relaxed);
+        let temp = dir.join(format!("{file}.{}-{n}{TEMP_SUFFIX}", std::process::id()));
         let f = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
-            .open(dir.join(&file))?;
+            .open(&temp)?;
         Ok(TranscriptWriter {
             dir,
             file,
+            temp,
+            done: false,
             out: f,
             bytes: 0,
             cap: self.cap,
@@ -196,9 +216,12 @@ impl Transcripts {
 
     /// Remove the run folders that started more than `keep_days` days before `now`;
     /// how many were removed. `0` keeps everything. A folder whose name is not a run start
-    /// is left alone.
+    /// is left alone. In the folders kept, the temporary files of saves cut short (not
+    /// written to for `TEMP_STALE`) are removed, whatever `keep_days`.
     pub fn prune(&self, keep_days: u64, now: OffsetDateTime) -> usize {
+        let stale = SystemTime::from(now.saturating_sub(TEMP_STALE));
         if keep_days == 0 {
+            self.remove_stale_temps(stale);
             return 0;
         }
         let days = i64::try_from(keep_days).unwrap_or(i64::MAX / 86_400 / 2);
@@ -223,12 +246,49 @@ impl Transcripts {
                         .is_some_and(|p| p.assume_utc() < cutoff);
                 if old && fs::remove_dir_all(r.path()).is_ok() {
                     removed += 1;
+                } else if r.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    remove_stale_temps_in(&r.path(), stale);
                 }
             }
             // Only succeeds when no run is left.
             let _ = fs::remove_dir(t.path());
         }
         removed
+    }
+
+    fn remove_stale_temps(&self, stale: SystemTime) {
+        let Ok(tickets) = fs::read_dir(self.home.join(RUNS_DIR)) else {
+            return;
+        };
+        for t in tickets.flatten() {
+            if !t.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            for r in fs::read_dir(t.path()).into_iter().flatten().flatten() {
+                if r.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    remove_stale_temps_in(&r.path(), stale);
+                }
+            }
+        }
+    }
+}
+
+/// Remove the temporary files in run folder `dir` last written before `stale`.
+fn remove_stale_temps_in(dir: &Path, stale: SystemTime) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let temp = e
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.ends_with(TEMP_SUFFIX));
+        let old = e
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.modified().is_ok_and(|t| t < stale));
+        if temp && old {
+            let _ = fs::remove_file(e.path());
+        }
     }
 }
 
@@ -243,10 +303,13 @@ pub async fn prune_every(transcripts: Transcripts, keep_days: u64, every: std::t
     }
 }
 
-/// The open file of one step's transcript.
+/// The open file of one step's transcript. Dropped unfinished, its temporary file goes.
 pub struct TranscriptWriter {
     dir: PathBuf,
     file: String,
+    /// Where the text is written until `finish` renames it to `file`.
+    temp: PathBuf,
+    done: bool,
     out: fs::File,
     bytes: u64,
     cap: u64,
@@ -279,6 +342,11 @@ impl TranscriptWriter {
         Ok(())
     }
 
+    /// Whether the save limit was reached: nothing more will be kept.
+    pub fn is_cut(&self) -> bool {
+        self.cut
+    }
+
     fn append(&mut self, text: &str) -> io::Result<()> {
         if let Some(last) = text.as_bytes().last() {
             self.out.write_all(text.as_bytes())?;
@@ -288,13 +356,16 @@ impl TranscriptWriter {
         Ok(())
     }
 
-    /// Close the file and list the step in the run's `run.json`: replacing an entry for
-    /// the same file, else adding one. `meta.file` and `meta.bytes` are set from this
-    /// writer.
-    pub fn finish(self, mut meta: StepMeta) -> io::Result<()> {
+    /// Give the file its name and list the step in the run's `run.json`: replacing an
+    /// entry for the same file, else adding one. `meta.file` and `meta.bytes` are set from
+    /// this writer. `run.json` is changed by one writer at a time.
+    pub fn finish(mut self, mut meta: StepMeta) -> io::Result<()> {
         self.out.sync_all()?;
-        meta.file = self.file;
+        fs::rename(&self.temp, self.dir.join(&self.file))?;
+        self.done = true;
+        meta.file = self.file.clone();
         meta.bytes = self.bytes;
+        let _one_writer = RUN_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut run = load_run(&self.dir);
         match run.steps.iter_mut().find(|s| s.file == meta.file) {
             Some(s) => *s = meta,
@@ -319,6 +390,14 @@ impl TranscriptWriter {
             let _ = fs::remove_file(&tmp);
         }
         r
+    }
+}
+
+impl Drop for TranscriptWriter {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = fs::remove_file(&self.temp);
+        }
     }
 }
 
@@ -501,6 +580,91 @@ mod tests {
         tokio::time::sleep(every).await;
         assert!(t.runs("T-1").is_empty(), "pruned after a day");
         task.abort();
+    }
+
+    /// The names of the files in the run's folder.
+    fn files_in(d: &Path, run: &str) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(d.join("runs/T-1").join(run))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_step_being_saved_has_no_file_by_its_name_until_finished() {
+        let d = tempfile::tempdir().unwrap();
+        let t = Transcripts::new(d.path());
+        let mut w = t.writer("T-1", "20260101T000000", 1, "j").unwrap();
+        w.write("x\n").unwrap();
+        let during = files_in(d.path(), "20260101T000000");
+        assert!(!during.contains(&"01-j.jsonl".to_string()), "{during:?}");
+        assert_eq!(during.len(), 1, "{during:?}");
+        assert!(during[0].ends_with(TEMP_SUFFIX), "{during:?}");
+        w.finish(meta(1, "j")).unwrap();
+        assert_eq!(
+            files_in(d.path(), "20260101T000000"),
+            ["01-j.jsonl", "run.json"]
+        );
+        // A save given up leaves nothing behind.
+        let mut w = t.writer("T-1", "20260101T000000", 2, "k").unwrap();
+        w.write("y\n").unwrap();
+        drop(w);
+        assert_eq!(
+            files_in(d.path(), "20260101T000000"),
+            ["01-j.jsonl", "run.json"]
+        );
+        assert_eq!(t.runs("T-1")[0].steps.len(), 1);
+    }
+
+    #[test]
+    fn steps_finished_at_once_are_all_listed() {
+        let d = tempfile::tempdir().unwrap();
+        let t = Transcripts::new(d.path());
+        let n = 16;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(n));
+        let threads: Vec<_> = (1..=n)
+            .map(|i| {
+                let (t, barrier) = (t.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    let job = format!("j{i}");
+                    let mut w = t.writer("T-1", "20260101T000000", i, &job).unwrap();
+                    w.write("x\n").unwrap();
+                    barrier.wait();
+                    w.finish(meta(i, &job)).unwrap();
+                })
+            })
+            .collect();
+        for th in threads {
+            th.join().unwrap();
+        }
+        assert_eq!(t.runs("T-1")[0].steps.len(), n);
+    }
+
+    #[test]
+    fn prune_removes_stale_unfinished_saves_only() {
+        let d = tempfile::tempdir().unwrap();
+        let t = Transcripts::new(d.path());
+        save(&t, "20260210T000000", 1, "j", "kept\n");
+        let run = d.path().join("runs/T-1/20260210T000000");
+        let stale = run.join(format!("02-k.jsonl.1-1{TEMP_SUFFIX}"));
+        let fresh = run.join(format!("03-l.jsonl.1-2{TEMP_SUFFIX}"));
+        fs::write(&stale, "half").unwrap();
+        fs::write(&fresh, "half").unwrap();
+        let now = OffsetDateTime::now_utc();
+        let old = std::time::SystemTime::from(now - Duration::hours(2));
+        fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert_eq!(t.prune(36_500, now), 0, "no run removed");
+        assert!(!stale.exists());
+        assert!(fresh.exists(), "a save still being written stays");
+        assert!(run.join("01-j.jsonl").exists());
+        assert_eq!(t.runs("T-1")[0].steps.len(), 1);
     }
 
     #[test]

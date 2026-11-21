@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +19,14 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// sandbox and set up git, so it gets far longer than other calls.
 const CREATE_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const EXEC_WAIT_SECS: u64 = 30;
+/// The largest offset osh's `job_output` takes (osh `jobs::MAX_OFFSET`). Asked from here,
+/// osh answers with no text and the stream's size as the offset.
+pub const PROBE_OFFSET: u64 = 1 << 62;
+/// Most bytes osh sends of one stream in one `job_output` reply (osh `jobs::CHUNK`).
+pub const OUTPUT_CHUNK: u64 = 64 * 1024;
+/// Leading U+FFFD that may stand for the cut-off end of a character when a read starts
+/// inside it (one per byte, at most three).
+const CUT_CHAR_MAX: usize = 3;
 
 /// Errors never carry the bearer token.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +50,40 @@ impl fmt::Display for OshError {
 }
 
 impl std::error::Error for OshError {}
+
+impl OshError {
+    /// The kind of error alone, with no text from osh: fit for a history note.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            OshError::Unreachable(_) => "osh unreachable",
+            OshError::TimedOut(_) => "osh did not answer in time",
+            OshError::Refused(_) => "osh refused",
+            OshError::Bad(_) => "osh bad reply",
+        }
+    }
+}
+
+/// Reads a job's output, one `job_output` call at a time: what the transcript saver needs,
+/// with the transport's type left out so the runner can hold a client of another type.
+pub trait OutputReader: Send + Sync + 'static {
+    fn output_from<'a>(
+        &'a self,
+        job: &'a str,
+        stdout_offset: u64,
+        stderr_offset: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<OutputChunk, OshError>> + Send + 'a>>;
+}
+
+impl<T: OshTransport> OutputReader for OshClient<T> {
+    fn output_from<'a>(
+        &'a self,
+        job: &'a str,
+        stdout_offset: u64,
+        stderr_offset: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<OutputChunk, OshError>> + Send + 'a>> {
+        Box::pin(self.job_output_from(job, stdout_offset, stderr_offset))
+    }
+}
 
 pub trait OshTransport: Send + Sync + 'static {
     fn call(&self, tool: &str, args: Value)
@@ -395,6 +438,36 @@ impl<T: OshTransport> OshClient<T> {
         }
     }
 
+    /// The size of the job's stdout, from one `job_output` call at `PROBE_OFFSET`. An osh
+    /// that does not answer such a call with no text and an offset below it is `Bad`.
+    pub async fn job_stdout_size(&self, job: &str) -> Result<u64, OshError> {
+        let c = self
+            .job_output_from(job, PROBE_OFFSET, PROBE_OFFSET)
+            .await?;
+        if !c.stdout.is_empty() || c.stdout_offset >= PROBE_OFFSET {
+            return Err(OshError::Bad("no output size in the reply".into()));
+        }
+        Ok(c.stdout_offset)
+    }
+
+    /// The last line of the job's stdout that `pred` takes, looked for at most about
+    /// `max_back` bytes back from `size` (see [`last_line_matching`]).
+    pub async fn job_last_line_matching(
+        &self,
+        job: &str,
+        size: u64,
+        max_back: u64,
+        pred: impl Fn(&str) -> bool,
+    ) -> Result<Option<String>, OshError> {
+        last_line_matching(
+            |off| self.job_output_from(job, off, PROBE_OFFSET),
+            size,
+            max_back,
+            pred,
+        )
+        .await
+    }
+
     pub async fn job_cancel(&self, job: &str) -> Result<(), OshError> {
         self.transport
             .call("job_cancel", json!({ "job": job }))
@@ -403,12 +476,166 @@ impl<T: OshTransport> OshClient<T> {
     }
 }
 
+/// The last line of a finished job's stdout (`size` bytes) that `pred` takes, read
+/// backwards from the end in `OUTPUT_CHUNK` pieces. `read(offset)` is one `job_output`
+/// call for stdout from `offset`. A line counts only once it is whole: it starts at the
+/// start of the output or after a newline, and ends at a newline or at the end of the
+/// output. Lines that start more than about `max_back` bytes (one piece more at most)
+/// before the end are not looked at: `None`.
+///
+/// osh answers a read that starts inside a character with one U+FFFD per byte of it; that
+/// head is dropped and its place found from the end of the reply, so the text pieced
+/// together is exactly the stream's. A reply that does not fit (no progress, past the end
+/// asked for) is `Bad`.
+pub async fn last_line_matching<R, Fut>(
+    read: R,
+    size: u64,
+    max_back: u64,
+    pred: impl Fn(&str) -> bool,
+) -> Result<Option<String>, OshError>
+where
+    R: FnMut(u64) -> Fut,
+    Fut: Future<Output = Result<OutputChunk, OshError>>,
+{
+    let mut read = read;
+    let bad = |what: &str| Err(OshError::Bad(format!("job output read backwards: {what}")));
+    // `tail` is exactly the stream's bytes from `b` to the end.
+    let (mut tail, mut b) = (String::new(), size);
+    let floor = size.saturating_sub(max_back);
+    // The end (in `tail`) of the newest line not yet looked at: lines ending after it
+    // were looked at already.
+    let mut next_end = 0;
+    loop {
+        // Look at the lines now whole, newest first.
+        loop {
+            let start = tail[..next_end].rfind('\n').map_or(0, |i| i + 1);
+            if start == 0 && b > 0 {
+                // This line may begin before `b`: read further back first.
+                break;
+            }
+            let line = &tail[start..next_end];
+            if pred(line) {
+                return Ok(Some(line.to_string()));
+            }
+            if start == 0 {
+                return Ok(None);
+            }
+            next_end = start - 1;
+        }
+        if b <= floor {
+            return Ok(None);
+        }
+        // One piece back: `[from, b)`. osh never sends more than a piece, so a reply
+        // from inside the stream ends at `b` at the latest; one that ends short of it (a
+        // character cut) is read on from where it ended. Only a read from 0 can go past.
+        let from = b.saturating_sub(OUTPUT_CHUNK);
+        let c = read(from).await?;
+        if c.stdout_offset <= from || (from > 0 && c.stdout_offset > b) {
+            return bad("a reply out of place");
+        }
+        let mut text = c.stdout.as_str();
+        let mut at = c.stdout_offset;
+        let start = if from == 0 {
+            if text.len() as u64 != at {
+                return bad("text that does not fit its offsets");
+            }
+            if at > b {
+                let want = b as usize;
+                if !text.is_char_boundary(want) {
+                    return bad("a piece that does not end on a character");
+                }
+                text = &text[..want];
+                at = b;
+            }
+            0
+        } else {
+            for _ in 0..CUT_CHAR_MAX {
+                match text.strip_prefix('\u{FFFD}') {
+                    Some(rest) => text = rest,
+                    None => break,
+                }
+            }
+            // Where the text kept starts, counted from the end of the reply.
+            match at.checked_sub(text.len() as u64) {
+                Some(s) if s >= from => s,
+                _ => return bad("text that does not fit its offsets"),
+            }
+        };
+        let mut piece = text.to_string();
+        while at < b {
+            let d = read(at).await?;
+            if d.stdout_offset <= at {
+                return bad("no progress");
+            }
+            let want = (b - at) as usize;
+            if d.stdout.len() >= want {
+                if !d.stdout.is_char_boundary(want) {
+                    return bad("a piece that does not end on a character");
+                }
+                piece.push_str(&d.stdout[..want]);
+                at = b;
+            } else {
+                if d.stdout.len() as u64 != d.stdout_offset - at {
+                    return bad("text that does not fit its offsets");
+                }
+                piece.push_str(&d.stdout);
+                at = d.stdout_offset;
+            }
+        }
+        next_end += piece.len();
+        piece.push_str(&tail);
+        tail = piece;
+        b = start;
+    }
+}
+
+/// A `job_output` reply the way osh gives one (`jobs::output`) for a job whose stdout is
+/// `out` and whose stderr is empty: at most `OUTPUT_CHUNK` bytes from the offset, a
+/// character cut by the limit left for the next call, and an offset at or past the end
+/// answered with no text and the size. Test support (also used by `tests/`).
+#[doc(hidden)]
+pub fn osh_output_reply(
+    out: &[u8],
+    stdout_offset: u64,
+    stderr_offset: u64,
+) -> Result<Value, OshError> {
+    if stdout_offset > PROBE_OFFSET || stderr_offset > PROBE_OFFSET {
+        return Err(OshError::Refused(format!(
+            "the offset must be at most {PROBE_OFFSET}"
+        )));
+    }
+    let size = out.len() as u64;
+    let (text, next) = if stdout_offset >= size {
+        (String::new(), size)
+    } else {
+        let from = stdout_offset as usize;
+        let to = out.len().min(from + OUTPUT_CHUNK as usize);
+        let data = &out[from..to];
+        let mut keep = data.len();
+        // A finished job: only a character cut by the limit waits for the next call.
+        if let Err(e) = std::str::from_utf8(data)
+            && e.error_len().is_none()
+            && to < out.len()
+        {
+            keep = e.valid_up_to();
+        }
+        (
+            String::from_utf8_lossy(&data[..keep]).into_owned(),
+            stdout_offset + keep as u64,
+        )
+    };
+    Ok(json!({"stdout": text, "stderr": "", "stdout_offset": next,
+        "stderr_offset": 0, "more": next < size}))
+}
+
 /// Scripted transport for tests (also used by `tests/`).
 #[doc(hidden)]
 #[derive(Default)]
 pub struct FakeTransport {
     scripts: Mutex<HashMap<String, Vec<Result<Value, OshError>>>>,
     calls: Mutex<Vec<(String, Value)>>,
+    /// Jobs whose `job_output` is answered from a whole stdout, as osh would.
+    outputs: Mutex<HashMap<String, Arc<[u8]>>>,
     no_screenshots: std::sync::atomic::AtomicBool,
     no_question: std::sync::atomic::AtomicBool,
 }
@@ -446,6 +673,15 @@ impl FakeTransport {
     pub fn calls(&self) -> Vec<(String, Value)> {
         self.calls.lock().unwrap().clone()
     }
+
+    /// Answer `job_output` for `job` from its whole stdout `text` the way osh does (see
+    /// [`osh_output_reply`]), offsets past the end included, in place of a script.
+    pub fn output(&self, job: &str, text: &str) {
+        self.outputs
+            .lock()
+            .unwrap()
+            .insert(job.to_string(), Arc::from(text.as_bytes()));
+    }
 }
 
 impl OshTransport for FakeTransport {
@@ -470,7 +706,19 @@ impl OshTransport for FakeTransport {
             );
             return Ok(json!({"exit_code": 1, "stdout": "", "stderr": e}));
         }
-        self.calls.lock().unwrap().push((tool.to_string(), args));
+        self.calls
+            .lock()
+            .unwrap()
+            .push((tool.to_string(), args.clone()));
+        if tool == "job_output" {
+            let out = args["job"]
+                .as_str()
+                .and_then(|j| self.outputs.lock().unwrap().get(j).cloned());
+            if let Some(out) = out {
+                let at = |k: &str| args[k].as_u64().unwrap_or(0);
+                return osh_output_reply(&out, at("stdout_offset"), at("stderr_offset"));
+            }
+        }
         let mut scripts = self.scripts.lock().unwrap();
         let q = scripts
             .get_mut(tool)
@@ -744,6 +992,207 @@ mod tests {
         );
         let err = client(t).job_stdout("j", 6).await.unwrap_err();
         assert_eq!(err, OshError::Bad("output over 6 bytes".into()));
+    }
+
+    #[tokio::test]
+    async fn the_size_probe_asks_past_the_end_and_reads_the_size() {
+        let t = FakeTransport::new();
+        t.output("j", "abc\né\n");
+        let c = client(t);
+        assert_eq!(c.job_stdout_size("j").await.unwrap(), 7);
+        let calls = c.transport.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1["stdout_offset"], json!(PROBE_OFFSET));
+        assert_eq!(calls[0].1["stderr_offset"], json!(PROBE_OFFSET));
+        // An osh that sends text, or no offset, gave no size.
+        for reply in [
+            json!({"stdout": "abc", "stderr": "", "stdout_offset": 3, "more": false}),
+            json!({"stdout": "", "stderr": "", "more": false}),
+        ] {
+            let t = FakeTransport::new();
+            t.script("job_output", vec![Ok(reply)]);
+            let e = client(t).job_stdout_size("j").await.unwrap_err();
+            assert!(matches!(e, OshError::Bad(_)), "{e}");
+        }
+        // A refusal (an older osh) stays a refusal.
+        let t = FakeTransport::new();
+        t.script("job_output", vec![Err(OshError::Refused("offset".into()))]);
+        let e = client(t).job_stdout_size("j").await.unwrap_err();
+        assert_eq!(e, OshError::Refused("offset".into()));
+    }
+
+    #[test]
+    fn the_fake_answers_like_osh_at_and_past_the_end_and_inside_a_character() {
+        let out = "aé".as_bytes();
+        let r = osh_output_reply(out, 3, 0).unwrap();
+        assert_eq!(
+            (r["stdout"].as_str(), r["stdout_offset"].as_u64()),
+            (Some(""), Some(3))
+        );
+        let r = osh_output_reply(out, PROBE_OFFSET, PROBE_OFFSET).unwrap();
+        assert_eq!(r["stdout_offset"], 3);
+        assert!(osh_output_reply(out, PROBE_OFFSET + 1, 0).is_err());
+        // From inside `é`: one U+FFFD for its last byte.
+        let r = osh_output_reply(out, 2, 0).unwrap();
+        assert_eq!(
+            (r["stdout"].as_str(), r["stdout_offset"].as_u64()),
+            (Some("\u{FFFD}"), Some(3))
+        );
+    }
+
+    const R: &str = "{\"type\":\"result\"";
+
+    fn is_r(line: &str) -> bool {
+        line.starts_with(R)
+    }
+
+    /// The last line `is_r` takes, from a plain split.
+    fn last_r(out: &str) -> Option<String> {
+        out.split('\n').rev().find(|l| is_r(l)).map(str::to_string)
+    }
+
+    async fn scan(out: &str, max_back: u64) -> (Result<Option<String>, OshError>, usize) {
+        let t = FakeTransport::new();
+        t.output("j", out);
+        let c = client(t);
+        let size = out.len() as u64;
+        let r = c.job_last_line_matching("j", size, max_back, is_r).await;
+        (r, c.transport.calls().len())
+    }
+
+    /// Lines of `len` bytes (newline included) with a multibyte character now and then.
+    fn filler(total: usize, len: usize, seed: usize) -> String {
+        let chars = ["é", "€", "𝄞", "x"];
+        let mut s = String::new();
+        let mut n = seed;
+        while s.len() < total {
+            let mut line = String::from("{\"type\":\"assistant\",\"t\":\"");
+            while line.len() + 3 < len {
+                line.push_str(chars[n % chars.len()]);
+                n = n.wrapping_mul(31).wrapping_add(7);
+            }
+            line.push_str("\"}\n");
+            s.push_str(&line);
+        }
+        s
+    }
+
+    #[tokio::test]
+    async fn a_result_at_the_end_of_3_mb_takes_one_read() {
+        let mut out = filler(3 << 20, 120, 1);
+        let r = format!("{R},\"n\":1}}");
+        out.push_str(&r);
+        out.push('\n');
+        let (found, calls) = scan(&out, 4 << 20).await;
+        assert_eq!(found.unwrap(), Some(r));
+        assert!(calls <= 2, "{calls} reads");
+    }
+
+    #[tokio::test]
+    async fn the_tail_scan_agrees_with_a_plain_split() {
+        let chunk = OUTPUT_CHUNK as usize;
+        let mut cases = Vec::new();
+        for (seed, line_len) in [(1, 100), (2, 333), (3, 70_000), (4, 200_000)] {
+            for back in [
+                0,
+                1,
+                2,
+                3,
+                99,
+                100,
+                101,
+                chunk - 1,
+                chunk,
+                chunk + 1,
+                chunk + 100,
+                3 * chunk + 5,
+            ] {
+                for trailing in ["\n", "", "\n{\"type\":\"sys", "\nnoise\n\n"] {
+                    let r = format!(
+                        "{R},\"seed\":{seed},\"back\":{back},\"pad\":\"{}\"}}",
+                        "é".repeat(seed * 40)
+                    );
+                    let mut out = filler(5 * chunk, line_len, seed);
+                    out.push_str(&r);
+                    out.push_str(trailing);
+                    // `back` bytes of more lines after the result line.
+                    if back > 0 {
+                        if !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        out.push_str(&filler(back, 50, seed + back));
+                    }
+                    cases.push(out);
+                }
+            }
+        }
+        // No match at all, a match that is the whole output, an empty output.
+        cases.push(filler(3 * chunk, 90, 9));
+        cases.push(format!("{R}}}"));
+        cases.push(String::new());
+        cases.push(format!("{R},\"a\":1}}\n{}", filler(2 * chunk + 7, 64, 5)));
+        for out in cases {
+            let (found, _) = scan(&out, 64 << 20).await;
+            let found = found.unwrap();
+            assert!(
+                found == last_r(&out),
+                "len {}: {:?}",
+                out.len(),
+                found.map(|f| f.len())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_result_line_straddling_a_read_comes_back_whole() {
+        let r = format!("{R},\"x\":\"{}\"}}", "é€".repeat(30));
+        // Lines after the result, `want` bytes in all, so the result line starts 100 bytes
+        // before the 64 KB mark counted from the end.
+        let want = OUTPUT_CHUNK as usize + 100 - r.len() - 1;
+        let line = "{\"type\":\"assistant\"}\n";
+        let mut after = line.repeat(want / line.len() - 1);
+        after.push_str(&"z".repeat(want - after.len() - 1));
+        after.push('\n');
+        let mut out = filler(4 * OUTPUT_CHUNK as usize, 77, 2);
+        out.push_str(&r);
+        out.push('\n');
+        let start = out.len() - r.len() - 1;
+        out.push_str(&after);
+        assert_eq!(out.len() - start, OUTPUT_CHUNK as usize + 100);
+        let (found, _) = scan(&out, 4 << 20).await;
+        assert_eq!(found.unwrap(), Some(r));
+    }
+
+    #[tokio::test]
+    async fn a_result_further_back_than_the_limit_is_not_looked_at() {
+        let r = format!("{R}}}");
+        let mut out = format!("{r}\n");
+        out.push_str(&filler(5 << 20, 1000, 4));
+        let (found, calls) = scan(&out, 4 << 20).await;
+        assert_eq!(found.unwrap(), None);
+        // About 4 MB of reads, not 5.
+        assert!(
+            calls <= (4 << 20) / OUTPUT_CHUNK as usize + 2,
+            "{calls} reads"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_past_the_offset_asked_for_is_bad() {
+        let t = FakeTransport::new();
+        // Always the whole text from 0, whatever was asked.
+        t.script(
+            "job_output",
+            vec![Ok(
+                json!({"stdout": "abc\n", "stderr": "", "stdout_offset": 200_000, "more": false}),
+            )],
+        );
+        let c = client(t);
+        let e = c
+            .job_last_line_matching("j", 100_000, 4 << 20, is_r)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, OshError::Bad(_)), "{e}");
     }
 
     /// Read-only; needs osh's MCP server running. `MILLHOUSE_OSH_TOKEN_FILE` names the token file.

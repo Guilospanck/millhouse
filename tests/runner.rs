@@ -1660,6 +1660,8 @@ async fn finish_does_not_overwrite_a_status_the_owner_changed() {
         });
         let id = queued(&env, Priority::Normal, Context::Personal);
         script_run(&env.fake, result_file(result));
+        // The agent's output, so its transcript is saved (that ends after the run).
+        script_output(&env.fake, "");
         run_once(&env).await;
         let t = ticket(&env, &id);
         assert_eq!(t.status, to, "{:#?}", t.history);
@@ -2060,6 +2062,7 @@ mod start {
 
 mod playbooks {
     use super::*;
+    use millhouse::osh::{PROBE_OFFSET, osh_output_reply};
     use millhouse::playbook::{QUESTION_FILE, STEP_RESULT_FILE, STEP_SCRIPT};
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -2109,6 +2112,8 @@ mod playbooks {
     type Jobs = Arc<Mutex<HashMap<String, (i64, String)>>>;
     /// The entry of `Jobs` that holds the sandbox's question file (exit code 0: present).
     const QUESTION_KEY: &str = "question";
+    /// An entry of `Jobs` with this key makes `job_output` refuse the size probe.
+    const NO_PROBE: &str = "no-probe";
 
     /// osh with jobs: each started command ends at once with the exit code and output
     /// `exec` gives it; a `cat` answers the same way. Calls are recorded in `fake`.
@@ -2205,15 +2210,18 @@ mod playbooks {
                 }
                 "job_output" => {
                     let j = args["job"].as_str().unwrap();
-                    let out = self.jobs.lock().unwrap()[j].1.clone();
-                    // Like osh: at most 64 KB a reply, from the offset asked for.
-                    let from = args["stdout_offset"].as_u64().unwrap_or(0) as usize;
-                    let mut to = out.len().min(from + 65536);
-                    while !out.is_char_boundary(to) {
-                        to -= 1;
+                    let at = |k: &str| args[k].as_u64().unwrap_or(0);
+                    let jobs = self.jobs.lock().unwrap();
+                    // A `no-probe` entry: an older osh that refuses the size probe.
+                    if jobs.contains_key(NO_PROBE) && at("stdout_offset") >= PROBE_OFFSET {
+                        return Err(OshError::Refused("offset too large".into()));
                     }
-                    Ok(json!({"stdout": &out[from..to], "stderr": "",
-                        "stdout_offset": to, "stderr_offset": 0, "more": to < out.len()}))
+                    // Like osh: at most 64 KB a reply, from the offset asked for.
+                    osh_output_reply(
+                        jobs[j].1.as_bytes(),
+                        at("stdout_offset"),
+                        at("stderr_offset"),
+                    )
                 }
                 "sandbox_apply" => Ok(json!({"name": "x", "action": "created"})),
                 _ => Ok(json!({})),
@@ -3641,17 +3649,13 @@ mod playbooks {
 
         #[tokio::test(start_paused = true)]
         async fn missing_report_is_noted_and_judged_as_before() {
-            // The reading limit is 128 MB; this test lowers it to 1 MB.
+            // The report is looked for in the last 4 MB only.
             let cases = [
                 (0, "plain text, no report".to_string(), "no JSON report"),
-                (0, "x".repeat(1_048_577), "1048576"),
+                (0, "x".repeat(5 << 20), "no JSON report"),
             ];
             for (code, out, why) in cases {
                 let env = bsim(&[], claude_calls(vec![(code, out)], Starts::default()));
-                let env = Env {
-                    runner: env.runner.with_read_limit(1_048_576),
-                    ..env
-                };
                 let id = queued(&env, Priority::Normal, Context::Personal);
                 run_once(&env).await;
                 let t = ticket(&env, &id);
@@ -3857,6 +3861,307 @@ mod playbooks {
                     steps.iter().find(|s| s.name == "agent").unwrap().turns,
                     Some(2)
                 );
+            }
+
+            // ---- The report from the end of the output, the transcript saved after ----
+
+            use tokio::sync::watch;
+
+            /// osh through which the runner's saves read: calls wait while the gate is shut.
+            struct Gated {
+                sim: Sim,
+                open: watch::Receiver<bool>,
+            }
+
+            impl OshTransport for Gated {
+                async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+                    let mut open = self.open.clone();
+                    let shut = open.wait_for(|o| *o).await.is_err();
+                    assert!(!shut, "the gate went away while shut");
+                    self.sim.call(tool, args).await
+                }
+            }
+
+            /// The runner's transcript saves read `jobs` through an osh client of their own,
+            /// as the followers' one; its calls are recorded in the returned fake, and wait
+            /// while `gate` holds false.
+            fn own_save_osh(
+                env: &Env<Sim>,
+                jobs: &Jobs,
+                gate: watch::Receiver<bool>,
+            ) -> Arc<FakeTransport> {
+                let fake = Arc::new(FakeTransport::new());
+                let sim = Sim {
+                    fake: fake.clone(),
+                    store: env.store.clone(),
+                    jobs: jobs.clone(),
+                    exec: Box::new(|_| (0, String::new())),
+                    before: Box::new(|_, _, _| false),
+                };
+                let osh = OshClient::new(Gated { sim, open: gate });
+                env.runner.set_save_osh(Arc::new(osh));
+                fake
+            }
+
+            fn tail_env(out: String, jobs: &Jobs) -> Env<Sim> {
+                budget_sim(
+                    1,
+                    PERSONAL,
+                    &[],
+                    RunnerStatus::default(),
+                    jobs.clone(),
+                    agent_out(out),
+                    |_, _, _| false,
+                )
+            }
+
+            /// The runner's `job_output` calls after the agent's start and before the next
+            /// command it sends.
+            fn reads_before_next(env: &Env<Sim>) -> Vec<Value> {
+                let calls = env.fake.calls();
+                let agent = calls
+                    .iter()
+                    .position(|(t, a)| {
+                        t == "sandbox_exec"
+                            && a["wait_secs"] == 0
+                            && matches!(cmd(&strs(&a["argv"])), Cmd::Agent(_))
+                    })
+                    .expect("the agent started");
+                calls[agent + 1..]
+                    .iter()
+                    .take_while(|(t, _)| t != "sandbox_exec")
+                    .filter(|(t, _)| t == "job_output")
+                    .map(|(_, a)| a.clone())
+                    .collect()
+            }
+
+            /// Lines of about 100 bytes, `bytes` in all at least.
+            fn lines(bytes: usize) -> String {
+                let line = format!(
+                    "{{\"type\":\"assistant\",\"pad\":\"{}\"}}\n",
+                    "x".repeat(70)
+                );
+                line.repeat(bytes.div_ceil(line.len()))
+            }
+
+            fn assert_report(env: &Env<Sim>, id: &str, note: &str) {
+                let t = ticket(env, id);
+                assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+                assert!(!notes(&t, note).is_empty(), "{:#?}", t.history);
+                assert!(notes(&t, "no usage report").is_empty(), "{:#?}", t.history);
+            }
+
+            /// The agent's saved step, its text checked against `out`.
+            fn saved_agent(env: &Env<Sim>, id: &str, out: &str) -> StepMeta {
+                let (started, steps) = saved(env, id);
+                let s = steps
+                    .iter()
+                    .find(|s| s.name == "agent")
+                    .expect("agent saved");
+                assert_eq!(s.bytes, out.len() as u64);
+                let back = Transcripts::new(&home(env))
+                    .read(id, &started, &s.file)
+                    .unwrap();
+                assert!(back == out, "saved text differs");
+                s.clone()
+            }
+
+            #[tokio::test(start_paused = true)]
+            async fn report_read_from_the_tail_in_few_calls() {
+                let mut out = lines(3 << 20);
+                out.push_str(&report(4, 1.25, "done"));
+                out.push('\n');
+                let jobs = Jobs::default();
+                let env = tail_env(out.clone(), &jobs);
+                let (_open, gate) = watch::channel(true);
+                let saver = own_save_osh(&env, &jobs, gate);
+                let id = run_to_end(&env).await;
+                assert_report(&env, &id, "agent: 4 turns, ~$1.25");
+                let reads = reads_before_next(&env);
+                assert!(
+                    !reads.is_empty() && reads.len() <= 4,
+                    "{} reads",
+                    reads.len()
+                );
+                // The whole output was read for the transcript, through the save client.
+                assert!(calls_of(&saver, "job_output").len() >= (3 << 20) / 65536);
+                saved_agent(&env, &id, &out);
+            }
+
+            #[tokio::test(start_paused = true)]
+            async fn result_line_across_a_chunk_boundary_is_found() {
+                let r = report(5, 2.5, "done");
+                let mut out = lines(500_000);
+                out.push_str(&r);
+                out.push('\n');
+                // The result line starts 100 bytes before the 64 KB mark from the end.
+                let want = 65536 + 100 - r.len() - 1;
+                let mut after = lines(want - 200);
+                after.truncate(after[..want - 200].rfind('\n').unwrap() + 1);
+                after.push_str(&"z".repeat(want - after.len() - 1));
+                after.push('\n');
+                let start = out.len() - r.len() - 1;
+                out.push_str(&after);
+                assert_eq!(out.len() - start, 65536 + 100);
+                let jobs = Jobs::default();
+                let env = tail_env(out.clone(), &jobs);
+                let id = run_to_end(&env).await;
+                assert_report(&env, &id, "agent: 5 turns, ~$2.5");
+                let s = saved_agent(&env, &id, &out);
+                assert_eq!((s.turns, s.cost_usd), (Some(5), Some(2.5)));
+            }
+
+            #[tokio::test(start_paused = true)]
+            async fn trailing_partial_line_after_result_is_ignored() {
+                let out = format!(
+                    "{STREAM_HEAD}{}\n{}",
+                    report(3, 0.5, "done"),
+                    r#"{"type":"sys"#
+                );
+                let jobs = Jobs::default();
+                let env = tail_env(out.clone(), &jobs);
+                let id = run_to_end(&env).await;
+                assert_report(&env, &id, "agent: 3 turns, ~$0.5");
+                let s = saved_agent(&env, &id, &out);
+                assert_eq!(s.outcome.as_deref(), Some("success"));
+            }
+
+            #[tokio::test(start_paused = true)]
+            async fn size_probe_refused_falls_back_to_forward_read() {
+                let mut out = format!("{STREAM_HEAD}{}", lines(200_000));
+                out.push_str(&report(6, 0.75, "done"));
+                out.push('\n');
+                let jobs = Jobs::default();
+                jobs.lock()
+                    .unwrap()
+                    .insert(NO_PROBE.into(), (0, String::new()));
+                let env = tail_env(out.clone(), &jobs);
+                let id = run_to_end(&env).await;
+                assert_report(&env, &id, "agent: 6 turns, ~$0.75");
+                let reads = reads_before_next(&env);
+                assert_eq!(reads[0]["stdout_offset"], json!(PROBE_OFFSET), "{reads:?}");
+                // Then from the start, as before.
+                assert_eq!(reads[1]["stdout_offset"], 0, "{reads:?}");
+                saved_agent(&env, &id, &out);
+            }
+
+            /// Wait, one poll interval at a time, until `f` holds.
+            async fn until(what: &str, mut f: impl AsyncFnMut() -> bool) {
+                for _ in 0..600 {
+                    if f().await {
+                        return;
+                    }
+                    sleep(SLOW).await;
+                }
+                panic!("{what}: not reached");
+            }
+
+            #[tokio::test(start_paused = true)]
+            async fn transcript_saved_after_the_step_without_holding_the_slot() {
+                let out = format!("{STREAM_HEAD}{}\n", report(3, 0.5, "done"));
+                let jobs = Jobs::default();
+                let env = tail_env(out.clone(), &jobs);
+                let (open, gate) = watch::channel(false);
+                let saver = own_save_osh(&env, &jobs, gate);
+                let a = queued(&env, Priority::Normal, Context::Personal);
+                let b = queued(&env, Priority::Normal, Context::Personal);
+                env.runner.tick().await;
+                until("the first run's end", async || {
+                    ticket(&env, &a).status == Status::InReview
+                })
+                .await;
+                assert_eq!(ticket(&env, &b).status, Status::Queued);
+                // The one slot frees while the first save still waits for osh.
+                until("the second run's end", async || {
+                    env.runner.tick().await;
+                    ticket(&env, &b).status == Status::InReview
+                })
+                .await;
+                let tr = Transcripts::new(&home(&env));
+                assert!(tr.runs(&a).is_empty(), "{:?}", tr.runs(&a));
+                assert!(calls_of(&saver, "job_output").is_empty());
+                open.send(true).unwrap();
+                env.runner.wait_idle().await;
+                for id in [&a, &b] {
+                    let s = saved_agent(&env, id, &out);
+                    assert_eq!((s.turns, s.cost_usd), (Some(3), Some(0.5)));
+                    assert_eq!(s.outcome.as_deref(), Some("success"));
+                    assert!(notes(&ticket(&env, id), "transcript not saved").is_empty());
+                }
+            }
+
+            #[tokio::test(start_paused = true)]
+            async fn two_saves_of_one_run_both_listed() {
+                let out = format!("{STREAM_HEAD}{}\n", report(2, 0.25, "done"));
+                let jobs = Jobs::default();
+                let pass = passing(Count::default());
+                let o = out.clone();
+                let env = budget_sim(
+                    1,
+                    PERSONAL,
+                    &[(
+                        "base.toml",
+                        "[[before]]\ninstruction = \"Check the setup.\"\n",
+                    )],
+                    RunnerStatus::default(),
+                    jobs.clone(),
+                    move |c| match c {
+                        Cmd::Agent(_) | Cmd::Claude(_) => (0, o.clone()),
+                        c => pass(c),
+                    },
+                    |_, _, _| false,
+                );
+                let (open, gate) = watch::channel(false);
+                own_save_osh(&env, &jobs, gate);
+                let id = queued(&env, Priority::Normal, Context::Personal);
+                env.runner.tick().await;
+                until("the run's end", async || {
+                    ticket(&env, &id).status == Status::InReview
+                })
+                .await;
+                // Both saves wait; both go on at once.
+                open.send(true).unwrap();
+                env.runner.wait_idle().await;
+                let (_, steps) = saved(&env, &id);
+                assert_eq!(steps.len(), 2, "{steps:?}");
+                assert_ne!(steps[0].index, steps[1].index);
+                assert!(steps.iter().any(|s| s.name == "agent"), "{steps:?}");
+                assert!(steps.iter().all(|s| s.turns == Some(2)), "{steps:?}");
+            }
+
+            #[tokio::test(start_paused = true)]
+            async fn saver_stops_at_the_save_cap() {
+                const CAP: usize = 32 << 20;
+                let mut out = lines(40 << 20);
+                out.push_str(&report(7, 3.0, "done"));
+                out.push('\n');
+                let jobs = Jobs::default();
+                let env = tail_env(out.clone(), &jobs);
+                let (_open, gate) = watch::channel(true);
+                let saver = own_save_osh(&env, &jobs, gate);
+                let id = run_to_end(&env).await;
+                assert_report(&env, &id, "agent: 7 turns, ~$3");
+                let reads = calls_of(&saver, "job_output");
+                assert!(
+                    (CAP / 65536..=CAP / 65536 + 1).contains(&reads.len()),
+                    "{} reads",
+                    reads.len()
+                );
+                assert!(
+                    reads
+                        .iter()
+                        .all(|a| a["stdout_offset"].as_u64().unwrap() <= CAP as u64),
+                    "read past the cap"
+                );
+                let (started, steps) = saved(&env, &id);
+                let s = steps.iter().find(|s| s.name == "agent").unwrap();
+                let back = Transcripts::new(&home(&env))
+                    .read(&id, &started, &s.file)
+                    .unwrap();
+                let note = r#"{"type":"millhouse_note","text":"transcript cut at 32 MB"}"#;
+                assert!(back.ends_with(&format!("{note}\n")), "no cap note");
+                assert!(back.len() <= CAP + note.len() + 2, "{}", back.len());
+                assert_eq!((s.turns, s.cost_usd), (Some(7), Some(3.0)));
             }
         }
 

@@ -8,7 +8,10 @@
 use crate::config::{Config, ContextConfig, read_osh_token};
 use crate::follow::{FOLLOW_EVERY, Followers};
 use crate::live::outcome_of;
-use crate::osh::{ExecResult, HttpTransport, JobInfo, JobState, OshClient, OshError, OshTransport};
+use crate::osh::{
+    ExecResult, HttpTransport, JobInfo, JobState, OshClient, OshError, OshTransport, OutputReader,
+    PROBE_OFFSET, last_line_matching,
+};
 use crate::playbook::{
     Action, AttachmentNote, ClaudeReport, Phase, PlanStep, QUESTION_FILE, SCREENSHOT_DIR,
     STEP_RESULT_FILE, SavedPlan, Usage, answer_argv, build_plan, classify, judge_verdict,
@@ -50,9 +53,11 @@ const MAX_OSH_BACKOFF: Duration = Duration::from_secs(300);
 const PAUSE_FIRST: Duration = Duration::from_secs(15 * 60);
 /// The longest such pause; further hits double it up to this.
 const PAUSE_MAX: Duration = Duration::from_secs(60 * 60);
-/// Most bytes of a Claude step's stdout read (the rest is not looked at).
+/// Most bytes of a Claude step's stdout read from the start, by an osh that cannot tell
+/// the output's size (the rest is not looked at).
 const REPORT_MAX_BYTES: usize = 128 * 1024 * 1024;
-/// Most bytes kept of a line still open (no newline yet) while reading stdout.
+/// Most bytes kept of a line still open (no newline yet) while reading stdout, and how far
+/// back from the end the report is looked for.
 const LINE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Most chars of a panic message kept in a `runner crashed` reason.
 const PANIC_TEXT_CHARS: usize = 200;
@@ -464,6 +469,15 @@ fn delay(poll: Duration, errors: u32) -> Duration {
     poll * (1u32 << errors.min(MAX_BACKOFF_STEPS))
 }
 
+/// Whether `line` (blanks around it aside) is Claude's `result` object.
+fn is_result_line(line: &str) -> bool {
+    let line = line.trim();
+    // Cheap test first: most lines are not the report.
+    line.contains("\"result\"")
+        && serde_json::from_str::<Value>(line)
+            .is_ok_and(|v| v.get("type").and_then(Value::as_str) == Some("result"))
+}
+
 /// Reads a stdout in pieces and keeps only the text since the last newline and the last
 /// complete line that is a `result` object. A line that grows past `line_max` bytes
 /// (`LINE_MAX_BYTES` in use) without a newline is dropped up to the next newline.
@@ -509,13 +523,8 @@ impl ReportScan {
     }
 
     fn keep(report: &mut Option<String>, line: &str) {
-        let line = line.trim();
-        // Cheap test first: most lines are not the report.
-        if line.contains("\"result\"")
-            && serde_json::from_str::<Value>(line)
-                .is_ok_and(|v| v.get("type").and_then(Value::as_str) == Some("result"))
-        {
-            *report = Some(line.to_string());
+        if is_result_line(line) {
+            *report = Some(line.trim().to_string());
         }
     }
 
@@ -604,12 +613,15 @@ struct Inner<T: OshTransport> {
     /// waits for a slot before it starts another stage (see `wait_slot`).
     admitted: Arc<Mutex<HashSet<String>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Transcript saves still going: they hold no slot and outlive their runs.
+    saves: Mutex<Vec<JoinHandle<()>>>,
     backoff: Mutex<OshBackoff>,
     status: RunnerStatus,
     playbooks_dir: Option<PathBuf>,
     transcripts: Option<Transcripts>,
-    /// Reading a Claude step's output stops past this many bytes (`REPORT_MAX_BYTES`).
-    read_limit: usize,
+    /// Saves a transcript reads through, when set (the followers' own osh client in
+    /// `start_with`); else the runner's.
+    save_osh: Mutex<Option<Arc<dyn OutputReader>>>,
     /// Claude usage-limit pauses per context.
     pauses: Mutex<HashMap<Context, ClaudePause>>,
     /// Runs waiting for a usage-limit pause to end or for the owner's answer: a subset of
@@ -687,11 +699,12 @@ impl<T: OshTransport> Runner<T> {
                 running: Default::default(),
                 admitted: Default::default(),
                 tasks: Default::default(),
+                saves: Default::default(),
                 backoff: Mutex::new(OshBackoff::new(poll_interval)),
                 status: extras.status,
                 playbooks_dir: extras.playbooks_dir,
                 transcripts: extras.transcripts,
-                read_limit: REPORT_MAX_BYTES,
+                save_osh: Mutex::new(None),
                 pauses: Default::default(),
                 waiting: Default::default(),
                 born: Instant::now(),
@@ -700,14 +713,10 @@ impl<T: OshTransport> Runner<T> {
         }
     }
 
-    /// Lower the byte limit of reading a Claude step's output (test support; must be
-    /// called before the runner is cloned or started).
-    #[doc(hidden)]
-    pub fn with_read_limit(mut self, bytes: usize) -> Self {
-        Arc::get_mut(&mut self.inner)
-            .expect("the read limit is set before the runner is shared")
-            .read_limit = bytes;
-        self
+    /// Read the output of the jobs whose transcripts are saved through `osh`, a client of
+    /// its own (the followers' in `start_with`), so a save never waits on the runner's.
+    pub fn set_save_osh(&self, osh: Arc<dyn OutputReader>) {
+        *lock(&self.inner.save_osh) = Some(osh);
     }
 
     /// Start runs for `queued` tickets, most urgent first and then oldest id first, until
@@ -934,10 +943,14 @@ impl<T: OshTransport> Runner<T> {
         }
     }
 
-    /// Wait until every run started so far has ended (test support).
+    /// Wait until every run started so far has ended, and every transcript save they
+    /// started too (test support).
     pub async fn wait_idle(&self) {
         loop {
-            let hs = std::mem::take(&mut *lock(&self.inner.tasks));
+            // A run starts its saves before it ends, so once the runs taken here are
+            // awaited, the next look sees their saves.
+            let mut hs = std::mem::take(&mut *lock(&self.inner.tasks));
+            hs.append(&mut *lock(&self.inner.saves));
             if hs.is_empty() {
                 return;
             }
@@ -1639,9 +1652,9 @@ impl<T: OshTransport> Runner<T> {
     /// That cost is in the history line with its turns. None, after a history note, when
     /// there is no readable report.
     ///
-    /// The whole stdout is read once, in order, and saved as the step's transcript (a
-    /// failure to save is a history note and the reading goes on). Only the open line and
-    /// the last `result` line are kept in memory.
+    /// The report is the last `result` line, read from the end of the output (see
+    /// `report_line`). The transcript is then saved by a task of its own (`spawn_save`),
+    /// which the run does not wait for.
     async fn read_report(
         &self,
         id: &str,
@@ -1650,49 +1663,12 @@ impl<T: OshTransport> Runner<T> {
         base: f64,
     ) -> Option<(ClaudeReport, Usage, f64)> {
         let step = plan.steps[plan.index].name.as_str();
-        let mut writer = match &self.inner.transcripts {
-            Some(t) => match t.writer(id, &plan.started, plan.index, job) {
-                Ok(w) => Some(w),
-                Err(e) => {
-                    self.transcript_failed(id, step, &e).await;
-                    None
-                }
-            },
-            None => None,
-        };
-        let mut scan = ReportScan::new(LINE_MAX_BYTES);
-        let mut retry = Retry::default();
-        let (mut out_off, mut err_off, mut total) = (0u64, 0u64, 0usize);
-        let read = loop {
-            match self.inner.osh.job_output_from(job, out_off, err_off).await {
-                Ok(c) => {
-                    retry.ok();
-                    total += c.stdout.len();
-                    let limit = self.inner.read_limit;
-                    if total > limit {
-                        break Err(OshError::Bad(format!("output over {limit} bytes")));
-                    }
-                    if let Some(Err(e)) = writer.as_mut().map(|w| w.write(&c.stdout)) {
-                        writer = None;
-                        self.transcript_failed(id, step, &e).await;
-                    }
-                    scan.feed(&c.stdout);
-                    if !c.more || (c.stdout_offset == out_off && c.stderr_offset == err_off) {
-                        break Ok(());
-                    }
-                    (out_off, err_off) = (c.stdout_offset, c.stderr_offset);
-                }
-                // A bad reply is not tried again.
-                Err(e @ OshError::Bad(_)) => break Err(e),
-                Err(e) => match retry.on_error(e) {
-                    Ok(()) => tokio::time::sleep(retry.wait(self.inner.poll)).await,
-                    Err(e) => break Err(e),
-                },
-            }
-        };
-        let parsed = read.map(|()| scan.finish().and_then(|line| parse_report(&line)));
+        let parsed = self
+            .report_line(job)
+            .await
+            .map(|line| line.and_then(|l| parse_report(&l)));
         let own = |r: &ClaudeReport| (r.cost_usd - base).max(0.0);
-        if let Some(w) = writer {
+        if let Some(t) = &self.inner.transcripts {
             let report = parsed
                 .as_ref()
                 .ok()
@@ -1710,9 +1686,7 @@ impl<T: OshTransport> Runner<T> {
                 cost_usd: report.map(own),
                 outcome: report.map(|r| outcome_of(&r.subtype, r.is_error)),
             };
-            if let Err(e) = w.finish(meta) {
-                self.transcript_failed(id, step, &e).await;
-            }
+            self.spawn_save(t.clone(), id, &plan.started, plan.index, meta);
         }
         let why = match parsed {
             Ok(Some((report, raw))) => {
@@ -1733,11 +1707,141 @@ impl<T: OshTransport> Runner<T> {
         None
     }
 
-    /// The history note for a transcript that could not be saved. The reason is the kind
-    /// of the I/O error only: no path and no text of the transcript.
-    async fn transcript_failed(&self, id: &str, step: &str, e: &io::Error) {
-        let note = format!("runner: {step}: transcript not saved ({})", e.kind());
-        self.comment(id, &note).await;
+    /// The last `result` line of `job`'s stdout, if one starts within `LINE_MAX_BYTES` of
+    /// the end: the stdout's size from one probe, then pieces read backwards from the end
+    /// (usually one). An osh that refuses the probe or gives no size (an older one), or
+    /// whose pieces do not fit together, is read from the start instead, as before.
+    async fn report_line(&self, job: &str) -> Result<Option<String>, OshError> {
+        let osh = &self.inner.osh;
+        let Ok(size) = self.osh_retried(|| osh.job_stdout_size(job)).await else {
+            return self.report_line_forward(job).await;
+        };
+        let read = |at| self.osh_retried(move || osh.job_output_from(job, at, PROBE_OFFSET));
+        match last_line_matching(read, size, LINE_MAX_BYTES as u64, is_result_line).await {
+            Err(OshError::Bad(_)) => self.report_line_forward(job).await,
+            r => r.map(|line| line.map(|l| l.trim().to_string())),
+        }
+    }
+
+    /// `report_line` by reading the whole stdout once, in order, up to `REPORT_MAX_BYTES`.
+    /// Only the open line and the last `result` line are kept in memory.
+    async fn report_line_forward(&self, job: &str) -> Result<Option<String>, OshError> {
+        let mut scan = ReportScan::new(LINE_MAX_BYTES);
+        let (mut out_off, mut err_off, mut total) = (0u64, 0u64, 0usize);
+        loop {
+            let osh = &self.inner.osh;
+            let c = self
+                .osh_retried(|| osh.job_output_from(job, out_off, err_off))
+                .await?;
+            total += c.stdout.len();
+            if total > REPORT_MAX_BYTES {
+                return Err(OshError::Bad(format!(
+                    "output over {REPORT_MAX_BYTES} bytes"
+                )));
+            }
+            scan.feed(&c.stdout);
+            if !c.more || (c.stdout_offset == out_off && c.stderr_offset == err_off) {
+                return Ok(scan.finish());
+            }
+            (out_off, err_off) = (c.stdout_offset, c.stderr_offset);
+        }
+    }
+
+    /// `call` until it answers: `Unreachable` and `TimedOut` are tried again after a wait
+    /// (see `Retry`); a bad reply is not.
+    async fn osh_retried<R, F, Fut>(&self, mut call: F) -> Result<R, OshError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<R, OshError>>,
+    {
+        let mut retry = Retry::default();
+        loop {
+            match call().await {
+                Ok(r) => return Ok(r),
+                Err(e @ OshError::Bad(_)) => return Err(e),
+                Err(e) => {
+                    retry.on_error(e)?;
+                    tokio::time::sleep(retry.wait(self.inner.poll)).await;
+                }
+            }
+        }
+    }
+
+    /// Save the transcript of step `index`'s `job` in a task of its own, listed with
+    /// `meta` once whole. It holds no slot and changes nothing of the run: a failure is a
+    /// history note naming its kind only. `wait_idle` waits for it.
+    fn spawn_save(
+        &self,
+        transcripts: Transcripts,
+        id: &str,
+        run_start: &str,
+        index: usize,
+        meta: StepMeta,
+    ) {
+        let me = self.clone();
+        let (id, run_start) = (id.to_string(), run_start.to_string());
+        let h = tokio::spawn(async move {
+            let step = meta.name.clone();
+            if let Err(kind) = me
+                .save_transcript(&transcripts, &id, &run_start, index, meta)
+                .await
+            {
+                let note = format!("runner: {step}: transcript not saved ({kind})");
+                me.comment(&id, &note).await;
+            }
+        });
+        let mut saves = lock(&self.inner.saves);
+        saves.retain(|h| !h.is_finished());
+        saves.push(h);
+    }
+
+    /// Read the job's whole stdout from the start, through the save client if one is set,
+    /// into the step's file, up to the save limit. `Err`: the kind of what went wrong.
+    async fn save_transcript(
+        &self,
+        transcripts: &Transcripts,
+        id: &str,
+        run_start: &str,
+        index: usize,
+        meta: StepMeta,
+    ) -> Result<(), String> {
+        let kind = |e: io::Error| e.kind().to_string();
+        let mut w = transcripts
+            .writer(id, run_start, index, &meta.job)
+            .map_err(kind)?;
+        let reader = lock(&self.inner.save_osh).clone();
+        let reader: &dyn OutputReader = match &reader {
+            Some(r) => r.as_ref(),
+            None => &self.inner.osh,
+        };
+        let (mut out_off, mut err_off) = (0u64, 0u64);
+        let mut errors = 0u32;
+        while !w.is_cut() {
+            let c = match reader.output_from(&meta.job, out_off, err_off).await {
+                Ok(c) => c,
+                // osh answered, but not with the output (a sandbox removed, say): as
+                // before, such a reply is not tried again.
+                Err(e @ (OshError::Refused(_) | OshError::Bad(_))) => {
+                    return Err(e.kind().into());
+                }
+                // osh down or slow: a few tries, then the save is given up.
+                Err(e) => {
+                    errors += 1;
+                    if errors >= MAX_BAD_IN_A_ROW {
+                        return Err(e.kind().into());
+                    }
+                    tokio::time::sleep(delay(self.inner.poll, errors)).await;
+                    continue;
+                }
+            };
+            errors = 0;
+            w.write(&c.stdout).map_err(kind)?;
+            if !c.more || (c.stdout_offset == out_off && c.stderr_offset == err_off) {
+                break;
+            }
+            (out_off, err_off) = (c.stdout_offset, c.stderr_offset);
+        }
+        w.finish(meta).map_err(kind)
     }
 
     /// Claude's usage limit stopped the step at `plan.index`, which `started` then. Save
@@ -2530,7 +2634,7 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
 /// The part of [`start`] that does not touch the network: resume, mark running, spawn
 /// the loop. The board can then hand answers to the runner and follow its jobs' events
 /// (every `FOLLOW_EVERY`, only while someone watches) through `follow_osh`, a client of
-/// their own, never the runner's.
+/// their own, never the runner's; the runner's transcript saves read through it too.
 pub async fn start_with<T: OshTransport, F: OshTransport>(
     runner: Runner<T>,
     poll: Duration,
@@ -2546,7 +2650,10 @@ pub async fn start_with<T: OshTransport, F: OshTransport>(
         let r = answering.clone();
         Box::pin(async move { r.answer(&id, &text).await })
     })));
-    let followers = Followers::new(Arc::new(follow_osh), FOLLOW_EVERY);
+    // Transcript saves read through the followers' client too, never the runner's.
+    let follow_osh = Arc::new(follow_osh);
+    runner.set_save_osh(follow_osh.clone());
+    let followers = Followers::new(follow_osh, FOLLOW_EVERY);
     status.set_live(Some(Arc::new(move |job, claude| {
         followers.subscribe(&job, claude)
     })));
