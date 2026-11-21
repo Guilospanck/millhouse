@@ -291,11 +291,25 @@ impl Api {
     /// ticket files (`kind: broken`); those are left out.
     pub async fn tickets(&self) -> Result<Vec<Ticket>, ApiErr> {
         let entries: Vec<Value> = self.get("/api/tickets").await?;
-        Ok(entries
-            .into_iter()
-            .filter(|e| e["kind"] == "ok")
-            .filter_map(|mut e| serde_json::from_value(e["ticket"].take()).ok())
-            .collect())
+        let mut out = Vec::new();
+        for mut e in entries {
+            match e["kind"].as_str() {
+                Some("ok") => out.push(serde_json::from_value(e["ticket"].take()).map_err(
+                    |_| ApiErr {
+                        status: Some(200),
+                        message: "the server's reply is not what was expected".into(),
+                    },
+                )?),
+                Some("broken") => {}
+                _ => {
+                    return Err(ApiErr {
+                        status: Some(200),
+                        message: "the server's reply is not what was expected".into(),
+                    });
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub async fn projects(&self) -> Result<Vec<Value>, ApiErr> {
@@ -563,7 +577,11 @@ where
     async fn run(mut self) {
         let (mut failures, mut down) = (0usize, false);
         loop {
-            let end = self.once(&mut failures, &mut down).await;
+            let gone = self.tx.clone();
+            let end = tokio::select! {
+                e = self.once(&mut failures, &mut down) => e,
+                () = gone.closed() => return,
+            };
             match end {
                 End::Gone | End::Missing => return,
                 End::Clean if self.ends => return,
@@ -578,24 +596,31 @@ where
                     return;
                 }
             }
-            tokio::time::sleep(self.backoff.delay(failures)).await;
+            let wait = self.backoff.delay(failures);
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = gone.closed() => return,
+            }
             failures = failures.saturating_add(1);
         }
     }
 
     async fn once(&mut self, failures: &mut usize, down: &mut bool) -> End {
         let (path, query) = (self.request)();
-        let sent = self
-            .api
-            .streams
-            .get(self.api.url(&with_query(&path, &query)))
-            .header(ACCEPT, "text/event-stream")
-            .send()
-            .await;
+        // The server must answer with its headers within the idle limit.
+        let sent = tokio::time::timeout(
+            self.backoff.idle,
+            self.api
+                .streams
+                .get(self.api.url(&with_query(&path, &query)))
+                .header(ACCEPT, "text/event-stream")
+                .send(),
+        )
+        .await;
         let res = match sent {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) if r.status().as_u16() == 404 && self.ends => return End::Missing,
-            Ok(_) | Err(_) => return End::Failed,
+            Ok(Ok(r)) if r.status().is_success() => r,
+            Ok(Ok(r)) if r.status().as_u16() == 404 && self.ends => return End::Missing,
+            Ok(Ok(_) | Err(_)) | Err(_) => return End::Failed,
         };
         *failures = 0;
         if *down {

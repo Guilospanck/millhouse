@@ -394,3 +394,91 @@ async fn live_stream_ends_when_the_run_ends() {
         .unwrap();
     while rx.try_recv().is_ok() {}
 }
+
+/// A one-shot server that answers the first request with `reply` (or never, when `None`).
+fn stub_server(reply: Option<&'static str>) -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let Ok((mut c, _)) = l.accept() else { return };
+        let mut buf = [0u8; 4096];
+        let _ = c.read(&mut buf);
+        match reply {
+            Some(body) => {
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+            // Hold the connection open, silent, until the test process ends.
+            None => std::thread::sleep(Duration::from_secs(60)),
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn tickets_refuses_an_ok_entry_it_cannot_read() {
+    let port = stub_server(Some(r#"[{"kind":"ok","ticket":{"id":5}}]"#));
+    let e = Api::new(port, TOKEN.into()).tickets().await.unwrap_err();
+    assert_eq!(e.status, Some(200));
+    assert_eq!(e.message, "the server's reply is not what was expected");
+}
+
+#[tokio::test]
+async fn tickets_skips_broken_entries() {
+    let port = stub_server(Some(r#"[{"kind":"broken","id":"T-1","error":"x"}]"#));
+    assert!(
+        Api::new(port, TOKEN.into())
+            .tickets()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_server_that_never_answers_is_a_down_stream() {
+    let port = stub_server(None);
+    let mut b = fast();
+    b.idle = Duration::from_millis(200);
+    let (tx, mut rx) = mpsc::channel(8);
+    let h = spawn_events_with(Api::new(port, TOKEN.into()), tx, b);
+    until(&mut rx, |m| {
+        matches!(m, Msg::StreamDown { .. }).then_some(())
+    })
+    .await;
+    h.abort();
+}
+
+#[tokio::test]
+async fn stream_tasks_end_when_the_receiver_is_dropped() {
+    let s = Server::new();
+    let id = s.ticket();
+    s.run_step(&id);
+    let (tx, mut rx) = mpsc::channel(8);
+    let ev = spawn_events_with(s.api(), tx.clone(), fast());
+    let live = spawn_live_with(s.api(), id, tx, fast());
+    // Both are connected once the live step event has come.
+    until(&mut rx, |m| matches!(m, Msg::Live { .. }).then_some(())).await;
+    drop(rx);
+    for h in [ev, live] {
+        tokio::time::timeout(WAIT, h)
+            .await
+            .expect("the task should end")
+            .unwrap();
+    }
+    // Same while the server is away and the task sleeps between attempts.
+    let mut s = s;
+    s.stop();
+    let (tx, rx) = mpsc::channel(8);
+    let h = spawn_events_with(s.api(), tx, Backoff::new(vec![Duration::from_secs(30)]));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(rx);
+    tokio::time::timeout(WAIT, h)
+        .await
+        .expect("the task should end")
+        .unwrap();
+}
