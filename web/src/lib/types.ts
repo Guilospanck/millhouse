@@ -123,3 +123,41 @@ export interface SavedEvents {
   events: LiveEvent[]
   next: number | null
 }
+
+export type StatusCounts = Record<Status, number>
+
+export interface ProjectEntry {
+  name: string
+  registered: boolean
+  context: Context | null
+  repo_url: string | null
+  description: string | null
+  counts: StatusCounts
+  problem?: string
+}
+
+export interface NewProject {
+  name: string
+  context: Context
+  description: string
+  visibility?: 'private' | 'public'
+}
+
+export interface ExistingProject {
+  name: string
+  context: Context
+  repo_url?: string
+  description?: string
+}
+
+export interface CreatedProject {
+  project: ProjectEntry
+  repo_url: string
+  ticket_id: string
+  clone_command: string
+}
+
+export interface AddedProject {
+  project: ProjectEntry
+  note?: string
+}

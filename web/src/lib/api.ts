@@ -1,5 +1,5 @@
 import { getToken } from './token'
-import type { Attachment, NewTicket, RunnerStatus, SavedEvents, SavedRun, Status, Ticket, TicketEntry, TicketPatch } from './types'
+import type { AddedProject, Attachment, CreatedProject, ExistingProject, NewProject, NewTicket, ProjectEntry, RunnerStatus, SavedEvents, SavedRun, Status, Ticket, TicketEntry, TicketPatch } from './types'
 
 async function request(path: string, init: RequestInit = {}): Promise<Response> {
   const token = getToken()
@@ -36,6 +36,9 @@ const enc = encodeURIComponent
 const base = (id: string) => `/api/tickets/${enc(id)}`
 
 export const listTickets = () => json<TicketEntry[]>('/api/tickets')
+export const listProjects = () => json<ProjectEntry[]>('/api/projects')
+export const createProject = (p: NewProject) => post<CreatedProject>('/api/projects', p)
+export const addProject = (p: ExistingProject) => post<AddedProject>('/api/projects/existing', p)
 export const getRunnerStatus = () => json<RunnerStatus>('/api/runner')
 export const getTicket = (id: string) => json<Ticket>(base(id))
 export const createTicket = (t: NewTicket) => post<Ticket>('/api/tickets', t)

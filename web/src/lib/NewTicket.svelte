@@ -3,7 +3,11 @@
   import { confirmDiscard, parseTags } from './board'
   import type { Context, Priority, Ticket } from './types'
 
-  let { oncreated, oncancel }: { oncreated: (t: Ticket) => void; oncancel: () => void } = $props()
+  let {
+    oncreated,
+    oncancel,
+    projects = [],
+  }: { oncreated: (t: Ticket) => void; oncancel: () => void; projects?: string[] } = $props()
 
   let title = $state('')
   let project = $state('')
@@ -51,7 +55,13 @@
 <form class="panel" onsubmit={submit} aria-label="New ticket">
   <h2>New ticket</h2>
   <label>Title <input bind:value={title} required /></label>
-  <label>Project <input bind:value={project} required /></label>
+  <label>
+    Project
+    <input bind:value={project} list="project-names" required />
+    <datalist id="project-names">
+      {#each projects as p (p)}<option value={p}></option>{/each}
+    </datalist>
+  </label>
   <label>
     Context
     <select bind:value={context} required>

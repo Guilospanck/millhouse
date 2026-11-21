@@ -1,20 +1,24 @@
 <script lang="ts">
   import Card from './Card.svelte'
   import { brokenEntries, groupByStatus, runnerBanner, stepLine, STATUS_LABELS, STATUSES } from './board'
+  import { filterByProject } from './projects'
   import type { RunnerStatus, TicketEntry } from './types'
 
   let {
-    entries,
+    entries: all,
+    project = null,
     runner = null,
     selectedId = null,
     onselect,
   }: {
     entries: TicketEntry[]
+    project?: string | null
     runner?: RunnerStatus | null
     selectedId?: string | null
     onselect: (id: string) => void
   } = $props()
 
+  const entries = $derived(filterByProject(all, project))
   const groups = $derived(groupByStatus(entries))
   const broken = $derived(brokenEntries(entries))
   const runnerText = $derived(runnerBanner(runner))

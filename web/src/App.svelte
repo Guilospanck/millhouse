@@ -1,21 +1,27 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { getRunnerStatus, listTickets } from './lib/api'
+  import { getRunnerStatus, listProjects, listTickets } from './lib/api'
   import { subscribe } from './lib/events'
   import Board from './lib/Board.svelte'
   import { confirmDiscard } from './lib/board'
   import { latestWins } from './lib/latest'
+  import NewProject from './lib/NewProject.svelte'
   import NewTicket from './lib/NewTicket.svelte'
+  import ProjectList from './lib/ProjectList.svelte'
+  import { registeredNames } from './lib/projects'
   import TicketDrawer from './lib/TicketDrawer.svelte'
   import type { EventsStatus } from './lib/events'
-  import type { RunnerStatus, TicketEntry } from './lib/types'
+  import type { ProjectEntry, RunnerStatus, TicketEntry } from './lib/types'
 
   let entries = $state<TicketEntry[]>([])
   let runner = $state<RunnerStatus | null>(null)
   let error = $state<string | null>(null)
   let stream = $state<EventsStatus>('connected')
   let selectedId = $state<string | null>(null)
+  let projects = $state<ProjectEntry[]>([])
+  let projectFilter = $state<string | null>(null)
   let creating = $state(false)
+  let creatingProject = $state(false)
   let drawerDirty = $state(false)
 
   function select(id: string) {
@@ -42,6 +48,12 @@
     (s) => (runner = s),
     () => {},
   )
+  // The project list is secondary too: a failed fetch keeps the last known list.
+  const fetchProjects = latestWins(
+    listProjects,
+    (list) => (projects = list),
+    () => {},
+  )
   // While any ticket is working, poll the runner status so the step line stays fresh.
   const anyWorking = $derived(entries.some((e) => e.kind === 'ok' && e.ticket.status === 'working'))
   $effect(() => {
@@ -54,6 +66,7 @@
     loaded = true
     void fetchList()
     void fetchRunner()
+    void fetchProjects()
   }
 
   onMount(() =>
@@ -73,6 +86,7 @@
   <header>
     <h1>millhouse</h1>
     <button type="button" class="new" onclick={() => (creating = true)}>New ticket</button>
+    <button type="button" class="new" onclick={() => (creatingProject = true)}>New project</button>
     {#if stream === 'unauthorized'}
       <p class="error" role="status">
         Access token missing or rejected. Open the URL printed by <code>millhouse serve</code>.
@@ -85,7 +99,8 @@
       </p>
     {/if}
   </header>
-  <Board {entries} {runner} {selectedId} onselect={select} />
+  <ProjectList {projects} selected={projectFilter} onselect={(n) => (projectFilter = n)} />
+  <Board {entries} project={projectFilter} {runner} {selectedId} onselect={select} />
 </main>
 
 {#if selected?.kind === 'ok'}
@@ -101,10 +116,22 @@
 
 {#if creating}
   <NewTicket
+    projects={registeredNames(projects)}
     oncancel={() => (creating = false)}
     oncreated={(t) => {
       creating = false
       select(t.id)
+      load()
+    }}
+  />
+{/if}
+
+{#if creatingProject}
+  <NewProject
+    oncancel={() => (creatingProject = false)}
+    oncreated={(id) => {
+      creatingProject = false
+      if (id) select(id)
       load()
     }}
   />
