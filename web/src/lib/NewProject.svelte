@@ -21,7 +21,7 @@
     if (reply) oncreated(reply.ticketId)
     else if (confirmDiscard(dirty)) oncancel()
   }
-  const ready = $derived(name.trim() !== '' && context !== '')
+  const ready = $derived(name.trim() !== '' && context !== '' && (mode !== 'new' || description.trim() !== ''))
 
   async function submit(e: SubmitEvent) {
     e.preventDefault()
@@ -78,7 +78,7 @@
     {:else}
       <label>Repository URL (optional) <input bind:value={repoUrl} /></label>
     {/if}
-    <label>Description <textarea rows="4" bind:value={description}></textarea></label>
+    <label>Description <textarea rows="4" bind:value={description} required={mode === 'new'}></textarea></label>
     {#if error}<p class="error" role="alert">{error}</p>{/if}
     <div class="actions">
       <button type="button" onclick={cancel}>Cancel</button>

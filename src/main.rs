@@ -360,6 +360,9 @@ fn render_projects(entries: &[serde_json::Value]) -> String {
         if !counts.is_empty() {
             parts.push(counts.join(", "));
         }
+        if let Some(p) = e["problem"].as_str() {
+            parts.push(format!("problem: {p}"));
+        }
         if e["registered"] == false {
             parts.push("[unregistered]".to_string());
         }
@@ -680,14 +683,17 @@ mod tests {
         let v = serde_json::json!([
             {"name":"foo","registered":true,"context":"personal",
              "counts":{"backlog":0,"queued":1,"working":0,"needs_you":0,"in_review":0,"blocked":2,"done":0}},
+            {"name":"bad","registered":true,"context":null,"problem":"unknown field typo",
+             "counts":{}},
             {"name":"old","registered":false,"context":"work",
              "counts":{"backlog":0,"queued":0,"working":0,"needs_you":0,"in_review":0,"blocked":0,"done":0}}
         ]);
         let out = render_projects(v.as_array().unwrap());
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines[0], "foo  personal  queued 1, blocked 2");
-        assert!(lines[1].starts_with("old  work"), "{}", lines[1]);
-        assert!(lines[1].ends_with("[unregistered]"), "{}", lines[1]);
+        assert_eq!(lines[1], "bad  -  problem: unknown field typo");
+        assert!(lines[2].starts_with("old  work"), "{}", lines[2]);
+        assert!(lines[2].ends_with("[unregistered]"), "{}", lines[2]);
     }
 
     #[test]

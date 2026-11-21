@@ -96,7 +96,7 @@ A project is a file `<config folder>/projects/<name>.toml` (folder mode 0700, fi
 context = "personal"          # personal | work
 repo_url = "https://github.com/Guilospanck/foo.git"   # optional; default: the context's template
 description = "A CLI that ..."  # optional, at most 4000 characters
-created_at = 2026-11-21T10:00:00Z
+created_at = "2026-11-21T10:00:00Z"
 ```
 
 - Name rules (new projects): 1 to 100 characters of `A-Z a-z 0-9 . _ -`, not starting with `.` or `-`. Names are unique without regard to case; a name that differs only in case from a project or a ticket's project is refused. Old ticket project names are listed as they are.

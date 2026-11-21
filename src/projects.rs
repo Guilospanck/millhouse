@@ -299,11 +299,8 @@ pub fn list(
         });
     }
     out.sort_by(|a, b| {
-        b.counts
-            .needs_you
-            .cmp(&a.counts.needs_you)
-            .then(b.counts.blocked.cmp(&a.counts.blocked))
-            .then(a.name.cmp(&b.name))
+        let key = |e: &ProjectEntry| (e.counts.needs_you == 0, e.counts.blocked == 0);
+        key(a).cmp(&key(b)).then(a.name.cmp(&b.name))
     });
     out
 }
@@ -867,17 +864,26 @@ mod tests {
             step: "agent".into(),
             asked_at: OffsetDateTime::now_utc(),
         };
-        s.ask_if(&c.id, Status::Working, q, "runner").unwrap();
-        for n in ["a", "b", "c", "d"] {
+        s.ask_if(&c.id, Status::Working, q.clone(), "runner")
+            .unwrap();
+        for _ in 0..2 {
+            let e = add(&s, "e", Context::Personal);
+            s.set_status(&e.id, Status::Working, None, "runner")
+                .unwrap();
+            s.ask_if(&e.id, Status::Working, q.clone(), "runner")
+                .unwrap();
+        }
+        for n in ["a", "b", "c", "d", "e"] {
             let mut f = pf();
             f.context = Context::Personal;
             write_project(h.path(), n, &f).unwrap();
         }
         let l = list(h.path(), &tickets(&s), &contexts());
         let names: Vec<_> = l.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["c", "b", "a", "d"]);
-        assert_eq!(l[1].counts.blocked, 1);
+        assert_eq!(names, ["c", "e", "b", "a", "d"]);
+        assert_eq!(l[2].counts.blocked, 1);
         assert_eq!(l[0].counts.needs_you, 1);
+        assert_eq!(l[1].counts.needs_you, 2);
     }
 
     #[test]

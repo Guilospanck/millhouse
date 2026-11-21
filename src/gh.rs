@@ -35,7 +35,7 @@ impl Gh {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| format!("cannot run gh ({}): {e}", self.program.display()))?;
+            .map_err(|e| format!("cannot run gh: {e}"))?;
         let out = match tokio::time::timeout(limit, child.wait_with_output()).await {
             Err(_) => return Err(format!("gh did not finish in {} seconds", limit.as_secs())),
             Ok(Err(e)) => return Err(format!("cannot run gh: {e}")),
@@ -266,6 +266,7 @@ mod tests {
         let gh = Gh::new(dir.path().join("nope"));
         let e = gh.run(&[], Duration::from_secs(10)).await.unwrap_err();
         assert!(e.contains("cannot run gh"), "{e}");
+        assert!(!e.contains(dir.path().to_str().unwrap()), "{e}");
     }
 
     #[tokio::test]
