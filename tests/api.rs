@@ -977,6 +977,27 @@ mod live {
         })
     }
 
+    /// Poll `cond` until it holds; fail after 10 s.
+    async fn wait_until(cond: impl Fn() -> bool) {
+        let end = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !cond() {
+            assert!(
+                tokio::time::Instant::now() < end,
+                "condition not met in 10 s"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Fail as soon as `cond` is false within `window`: for what must not happen.
+    async fn stays(window: Duration, cond: impl Fn() -> bool) {
+        let end = tokio::time::Instant::now() + window;
+        while tokio::time::Instant::now() < end {
+            assert!(cond(), "condition broke within {window:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     fn live_app() -> (App, RunnerStatus, Arc<FakeLive>, String) {
         let (a, status) = app_with_runner();
         let f = Arc::new(FakeLive::default());
@@ -1183,8 +1204,10 @@ mod live {
         assert_eq!(s.kind().await, "end:3");
         let before = f.subscribed().len();
         f.end("r1");
-        tokio::time::sleep(Duration::from_millis(2500)).await;
-        assert_eq!(f.subscribed().len(), before);
+        stays(Duration::from_millis(2500), || {
+            f.subscribed().len() == before
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -1198,11 +1221,9 @@ mod live {
         // The channel closes twice with no new event (an ended job with no end): one
         // more subscription, then no more.
         f.job("j1", vec![text(1, "a")], 16);
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert_eq!(f.subscribed().len(), 2);
+        wait_until(|| f.subscribed().len() == 2).await;
         f.job("j1", vec![text(1, "a")], 16);
-        tokio::time::sleep(Duration::from_millis(2500)).await;
-        assert_eq!(f.subscribed().len(), 2);
+        stays(Duration::from_millis(2500), || f.subscribed().len() == 2).await;
     }
 
     #[tokio::test]
@@ -1302,6 +1323,48 @@ mod live {
             )
             .unwrap();
         a.changes.send(()).unwrap();
+        assert_eq!(s.next().await, None);
+    }
+
+    #[tokio::test]
+    async fn live_stream_on_working_ticket_with_no_run_ends() {
+        let (a, status, _f, id) = live_app();
+        status.set_no_run_limit(Duration::from_millis(300));
+        a.store
+            .set_status(&id, millhouse::ticket::Status::Working, None, "owner")
+            .unwrap();
+        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live")).await;
+        assert_eq!(
+            s.next().await.unwrap(),
+            json!({"kind": "waiting", "why": "starting"})
+        );
+        let v = s.next().await.unwrap();
+        assert_eq!(v["kind"], "note");
+        assert_eq!(v["text"], "no run for this ticket");
+        assert_eq!(s.next().await, None);
+    }
+
+    #[tokio::test]
+    async fn live_stream_waiting_for_a_slot_stays_open() {
+        let (a, status, _f, id) = live_app();
+        status.set_no_run_limit(Duration::from_millis(300));
+        a.store
+            .set_status(&id, millhouse::ticket::Status::Working, None, "owner")
+            .unwrap();
+        // The runner has the ticket (queued or admitted) but no step yet.
+        status.set_active(&id, true);
+        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live")).await;
+        assert_eq!(
+            s.next().await.unwrap(),
+            json!({"kind": "waiting", "why": "starting"})
+        );
+        // Well past the shortened limit: nothing ends it.
+        let r = tokio::time::timeout(Duration::from_millis(2500), s.next()).await;
+        assert!(r.is_err(), "stream sent {r:?}");
+        // The run goes away without a step: now it ends.
+        status.set_active(&id, false);
+        let v = s.next().await.unwrap();
+        assert_eq!(v["text"], "no run for this ticket");
         assert_eq!(s.next().await, None);
     }
 

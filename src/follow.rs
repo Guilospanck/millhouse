@@ -278,11 +278,16 @@ impl Numbered {
                 // No result line (the job crashed, was cancelled or lost): its end, from
                 // how the job ended, so a viewer sees it and knows the job is over.
                 if !self.ended && !v.iter().any(|e| matches!(e, Event::End { .. })) {
+                    let mut o = outcome(info);
+                    // Exit 0 with no `result` line is not a success: nothing was reported.
+                    if (info.state, info.exit_code) == (JobState::Exited, Some(0)) {
+                        o = "no report".into();
+                    }
                     v.push(Event::End {
                         seq: 0,
                         turns: None,
                         cost_usd: None,
-                        outcome: outcome(info),
+                        outcome: o,
                     });
                 }
                 v
@@ -558,6 +563,22 @@ mod tests {
         }
         assert_eq!(got.len(), 1, "{got:?}");
         assert!(matches!(&got[0], Event::End { outcome, .. } if outcome == "success"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn claude_job_exit_0_without_result_ends_no_report() {
+        let (g, f) = setup();
+        g.write(&text_line("working"), "");
+        g.end(0);
+        let mut sub = f.subscribe("j1", true);
+        let mut got = Vec::new();
+        while let Ok(e) = recv(&mut sub.rx).await {
+            got.push(e);
+        }
+        assert!(
+            matches!(got.last(), Some(Event::End { outcome, .. }) if outcome == "no report"),
+            "{got:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

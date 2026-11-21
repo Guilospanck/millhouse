@@ -916,6 +916,8 @@ impl Feed {
         let mut resume = Some((q.job, q.after.unwrap_or(0)));
         let mut seen_step = false;
         let mut told_starting = false;
+        // Since when the ticket is `working` with no step and no run of the runner's.
+        let mut no_run_since: Option<tokio::time::Instant> = None;
         loop {
             // One snapshot for this whole look.
             let p = self.status.step_of(&self.id);
@@ -932,6 +934,17 @@ impl Feed {
                 // Before the first step: the sandbox is being made, or a slot awaited.
                 None if !self.ticket_runs().await => return Ok(()),
                 None => {
+                    // Queued, admitted or running, a ticket may still show a step.
+                    if self.status.is_active(&self.id) {
+                        no_run_since = None;
+                    } else {
+                        let since = *no_run_since.get_or_insert_with(tokio::time::Instant::now);
+                        if since.elapsed() >= self.status.no_run_limit() {
+                            let text = "no run for this ticket".to_string();
+                            put(tx, LiveEvent::Note { seq: 0, text }).await?;
+                            return Ok(());
+                        }
+                    }
                     if !seen_step && !told_starting {
                         let why = STARTING.into();
                         put(tx, LiveEvent::Waiting { why }).await?;
@@ -940,6 +953,7 @@ impl Feed {
                 }
                 Some(p) => {
                     seen_step = true;
+                    no_run_since = None;
                     // Only at connect: the client already has this Claude job up to `after`.
                     if let Some((Some(qj), after)) = resume.take()
                         && p.claude

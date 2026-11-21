@@ -1,6 +1,6 @@
 //! Durable record of in-flight runner tickets, so a restart can resume them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::future::Future;
 use std::io::{self, Write};
@@ -8,6 +8,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -317,7 +318,14 @@ pub struct RunnerStatus(
     Arc<RwLock<Option<LiveSource>>>,
     /// Told each time a ticket's step progress is set or cleared.
     Arc<watch::Sender<()>>,
+    /// Tickets the runner has queued for a run, admitted or running (a step or not).
+    Arc<RwLock<BTreeSet<String>>>,
+    /// How long a stream waits on a `working` ticket the runner has no run for.
+    Arc<RwLock<Duration>>,
 );
+
+/// How long a live stream waits on a `working` ticket the runner has no run for.
+pub const NO_RUN_LIMIT: Duration = Duration::from_secs(60);
 
 /// What a running runner does with an answer: `(ticket id, answer text)`.
 pub type AnswerFuture = Pin<Box<dyn Future<Output = Result<Ticket, AnswerError>> + Send>>;
@@ -334,6 +342,8 @@ impl Default for RunnerStatus {
             Arc::default(),
             Arc::default(),
             Arc::new(watch::Sender::new(())),
+            Arc::default(),
+            Arc::new(RwLock::new(NO_RUN_LIMIT)),
         )
     }
 }
@@ -426,6 +436,38 @@ impl RunnerStatus {
             p.job = None;
             p.waiting = Some(why);
         });
+    }
+
+    /// Record that the runner has (or no longer has) a run for `ticket`: queued,
+    /// admitted or running. Told to live streams, which look again.
+    pub fn set_active(&self, ticket: &str, on: bool) {
+        let mut a = self.6.write().unwrap_or_else(|e| e.into_inner());
+        if on {
+            a.insert(ticket.to_string());
+        } else {
+            a.remove(ticket);
+        }
+        drop(a);
+        self.5.send_replace(());
+    }
+
+    /// Whether the runner has a run for `ticket` (see `set_active`).
+    pub fn is_active(&self, ticket: &str) -> bool {
+        self.6
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(ticket)
+    }
+
+    /// How long a stream waits on a `working` ticket with no run (60 s unless a test
+    /// sets it shorter).
+    pub fn no_run_limit(&self) -> Duration {
+        *self.7.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Test setter for `no_run_limit`; production keeps `NO_RUN_LIMIT`.
+    pub fn set_no_run_limit(&self, d: Duration) {
+        *self.7.write().unwrap_or_else(|e| e.into_inner()) = d;
     }
 
     /// Ticket `ticket`'s step progress; `None` while it has no run.

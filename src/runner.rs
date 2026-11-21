@@ -583,6 +583,7 @@ struct RunningGuard {
     running: Arc<Mutex<HashSet<String>>>,
     admitted: Arc<Mutex<HashSet<String>>>,
     waiting: Arc<Mutex<HashSet<String>>>,
+    status: RunnerStatus,
     id: String,
 }
 
@@ -591,6 +592,7 @@ impl Drop for RunningGuard {
         lock(&self.waiting).remove(&self.id);
         lock(&self.admitted).remove(&self.id);
         lock(&self.running).remove(&self.id);
+        self.status.set_active(&self.id, false);
     }
 }
 
@@ -868,8 +870,10 @@ impl<T: OshTransport> Runner<T> {
             running: self.inner.running.clone(),
             admitted: self.inner.admitted.clone(),
             waiting: self.inner.waiting.clone(),
+            status: self.inner.status.clone(),
             id: id.clone(),
         };
+        self.inner.status.set_active(&id, true);
         let me = self.clone();
         let h = tokio::spawn(async move {
             // Dropped last, so the slot frees only after a crash is written down.
