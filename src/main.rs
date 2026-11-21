@@ -58,6 +58,16 @@ enum Command {
         #[command(subcommand)]
         command: ProjectCmd,
     },
+    /// Open the terminal app (asks the running server).
+    Tui,
+    /// Print the live feed of a ticket (asks the running server); what `L` opens in tmux.
+    Follow {
+        /// Ticket id, e.g. T-0007.
+        ticket_id: String,
+        /// Show only this agent: 0 is the main agent, 1 the first helper, and so on.
+        #[arg(long)]
+        agent: Option<usize>,
+    },
     /// Inspect playbooks.
     Playbook {
         #[command(subcommand)]
@@ -477,6 +487,10 @@ async fn main() -> ExitCode {
         } => setup(yes, attachments, tickets_dir).await,
         Command::Answer { ticket_id, text } => answer(&ticket_id, &text).await,
         Command::Project { command } => project(command).await,
+        Command::Tui => millhouse::tui::run::run().await,
+        Command::Follow { ticket_id, agent } => {
+            millhouse::tui::follow::run(&ticket_id, agent).await
+        }
         Command::Playbook {
             command:
                 PlaybookCmd::Show {

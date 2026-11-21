@@ -482,3 +482,91 @@ async fn stream_tasks_end_when_the_receiver_is_dropped() {
         .expect("the task should end")
         .unwrap();
 }
+
+// ---- millhouse follow
+
+async fn follow_text(s: &Server, id: &str, agent: Option<usize>, color: bool) -> String {
+    let mut out: Vec<u8> = Vec::new();
+    let code = tokio::time::timeout(
+        WAIT,
+        millhouse::tui::follow::follow_with(s.api(), id, agent, &mut out, color),
+    )
+    .await
+    .expect("follow did not end")
+    .unwrap();
+    assert_eq!(code, std::process::ExitCode::SUCCESS);
+    String::from_utf8(out).unwrap()
+}
+
+fn end(seq: u64) -> LiveEvent {
+    LiveEvent::End {
+        seq,
+        turns: Some(1),
+        cost_usd: None,
+        outcome: "success".into(),
+    }
+}
+
+#[tokio::test]
+async fn follow_prints_events_and_exits_on_end() {
+    let s = Server::new();
+    let id = s.ticket();
+    s.run_step(&id);
+    s.emit(text(1));
+    s.emit(LiveEvent::Tool {
+        seq: 2,
+        id: "a".into(),
+        parent: None,
+        tool: "Bash".into(),
+        summary: "ls".into(),
+    });
+    s.emit(end(3));
+    let out = follow_text(&s, &id, None, true).await;
+    assert!(out.contains("line 1"), "{out}");
+    assert!(out.contains("\x1b[1mBash\x1b[0m ls"), "{out}");
+    assert!(out.contains("-- end: success"), "{out}");
+}
+
+#[tokio::test]
+async fn follow_plain_when_not_a_terminal() {
+    let s = Server::new();
+    let id = s.ticket();
+    s.run_step(&id);
+    s.emit(text(1));
+    s.emit(end(2));
+    let out = follow_text(&s, &id, None, false).await;
+    assert!(out.contains("line 1") && !out.contains('\x1b'), "{out:?}");
+}
+
+#[tokio::test]
+async fn follow_exits_when_the_ticket_stops_running() {
+    let s = Server::new();
+    let id = s.ticket();
+    s.run_step(&id);
+    s.emit(text(1));
+    // No End: the status poll sees the ticket leave working.
+    let flip = {
+        let store = s.store.clone();
+        let id = id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            store
+                .set_status(&id, Status::InReview, None, "test")
+                .unwrap();
+        })
+    };
+    let out = follow_text(&s, &id, None, false).await;
+    flip.await.unwrap();
+    assert!(out.contains("line 1"), "{out}");
+}
+
+#[tokio::test]
+async fn follow_refuses_a_bad_id() {
+    let s = Server::new();
+    let mut out = Vec::new();
+    let e = millhouse::tui::follow::follow_with(s.api(), "../x", None, &mut out, false)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().starts_with("not a ticket id"));
+    assert!(out.is_empty());
+}

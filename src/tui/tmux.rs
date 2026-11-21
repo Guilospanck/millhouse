@@ -1,7 +1,14 @@
-//! Live panes and the shell in tmux. Task 8 fills these in; today they only check and refuse.
+//! Live panes and the shell in tmux. Every command is built as an argument list and run
+//! without a shell; the ticket id is checked first; nothing secret is passed on.
 
+use crate::runner::sandbox_name;
 use crate::ticket::Context;
 use std::io;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// `openshell sandbox get` must answer within this.
+const GET_LIMIT: Duration = Duration::from_secs(10);
 
 /// A ticket id as the server writes it: `T-` and 1 to 10 digits.
 pub fn ticket_id_ok(id: &str) -> bool {
@@ -16,17 +23,117 @@ fn check(id: &str) -> Result<(), String> {
     if std::env::var_os("TMUX").is_none_or(|v| v.is_empty()) {
         return Err("needs tmux".into());
     }
-    Err("not implemented".into())
+    Ok(())
+}
+
+/// The argument list that splits the window: beside, or below when `narrow`. The caller
+/// has checked `ticket`.
+pub fn split_argv(exe: &str, ticket: &str, agent: Option<usize>, narrow: bool) -> Vec<String> {
+    let mut v: Vec<String> = [
+        "tmux",
+        "split-window",
+        if narrow { "-v" } else { "-h" },
+        exe,
+        "follow",
+        ticket,
+    ]
+    .map(String::from)
+    .to_vec();
+    if let Some(n) = agent {
+        v.push("--agent".into());
+        v.push(n.to_string());
+    }
+    v
+}
+
+/// The argument list that asks whether the ticket's sandbox exists.
+pub fn get_argv(ticket: &str, context: Context) -> Vec<String> {
+    [
+        "openshell",
+        "sandbox",
+        "get",
+        &sandbox_name(context, ticket),
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// The argument list that opens a tmux window with a shell in the ticket's sandbox.
+pub fn shell_argv(ticket: &str, context: Context) -> Vec<String> {
+    [
+        "tmux",
+        "new-window",
+        "-n",
+        ticket,
+        "openshell",
+        "sandbox",
+        "connect",
+        &sandbox_name(context, ticket),
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+fn command(argv: &[String]) -> Command {
+    let mut c = Command::new(&argv[0]);
+    c.args(&argv[1..]);
+    c
+}
+
+/// Run `argv` with its output dropped; true when it exits 0 within `limit`. A command
+/// still running at the limit is killed and reaped.
+fn succeeds_within(argv: &[String], limit: Duration) -> bool {
+    let Ok(mut child) = command(argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let end = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return s.success(),
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 /// Split the tmux window with `millhouse follow <ticket> [--agent <n>]`.
-pub fn split_live(ticket: &str, _agent: Option<usize>, _narrow: bool) -> io::Result<()> {
-    check(ticket).map_err(io::Error::other)
+pub fn split_live(ticket: &str, agent: Option<usize>, narrow: bool) -> io::Result<()> {
+    check(ticket).map_err(io::Error::other)?;
+    let exe = std::env::current_exe()?;
+    let argv = split_argv(&exe.to_string_lossy(), ticket, agent, narrow);
+    let ok = command(&argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?
+        .success();
+    if ok {
+        Ok(())
+    } else {
+        Err(io::Error::other("tmux could not split the window"))
+    }
 }
 
 /// Open a tmux window with a shell in the ticket's sandbox.
-pub fn shell(ticket: &str, _context: Context) -> Result<(), String> {
-    check(ticket)
+pub fn shell(ticket: &str, context: Context) -> Result<(), String> {
+    check(ticket)?;
+    if !succeeds_within(&get_argv(ticket, context), GET_LIMIT) {
+        return Err(format!("no sandbox for {ticket}"));
+    }
+    if succeeds_within(&shell_argv(ticket, context), GET_LIMIT) {
+        Ok(())
+    } else {
+        Err("tmux could not open a window".into())
+    }
 }
 
 #[cfg(test)]
@@ -44,12 +151,110 @@ mod tests {
     }
 
     #[test]
-    fn bad_id_is_refused_whatever_the_environment() {
-        assert!(
-            shell("../x", Context::Work)
-                .unwrap_err()
-                .starts_with("not a ticket id")
+    fn split_argv_uses_follow_and_validated_id() {
+        let v = split_argv("/bin/millhouse", "T-0031", None, false);
+        assert_eq!(
+            v,
+            [
+                "tmux",
+                "split-window",
+                "-h",
+                "/bin/millhouse",
+                "follow",
+                "T-0031"
+            ]
         );
-        assert!(split_live("T-1 2", None, false).is_err());
+        let v = split_argv("/bin/millhouse", "T-0031", Some(2), true);
+        assert_eq!(
+            v,
+            [
+                "tmux",
+                "split-window",
+                "-v",
+                "/bin/millhouse",
+                "follow",
+                "T-0031",
+                "--agent",
+                "2"
+            ]
+        );
+    }
+
+    #[test]
+    fn shell_argv_uses_sandbox_name_lowercase() {
+        let v = shell_argv("T-0007", Context::Personal);
+        assert_eq!(
+            v,
+            [
+                "tmux",
+                "new-window",
+                "-n",
+                "T-0007",
+                "openshell",
+                "sandbox",
+                "connect",
+                "mh-p-t-0007"
+            ]
+        );
+        assert_eq!(
+            get_argv("T-0007", Context::Work),
+            ["openshell", "sandbox", "get", "mh-w-t-0007"]
+        );
+    }
+
+    #[test]
+    fn bad_id_is_refused_before_any_command() {
+        // Whatever the environment: refused with the id named, nothing run.
+        for bad in ["../x", "T-1 2", "T-1;ls", "-n", "T-"] {
+            let e = shell(bad, Context::Work).unwrap_err();
+            assert!(e.starts_with("not a ticket id"), "{e}");
+            assert!(split_live(bad, None, false).is_err());
+        }
+    }
+
+    #[test]
+    fn outside_tmux_says_needs_tmux() {
+        if std::env::var_os("TMUX").is_some_and(|v| !v.is_empty()) {
+            return; // the test host is a tmux pane: nothing to check
+        }
+        assert_eq!(shell("T-1", Context::Work).unwrap_err(), "needs tmux");
+        assert_eq!(
+            split_live("T-1", None, false).unwrap_err().to_string(),
+            "needs tmux"
+        );
+    }
+
+    #[test]
+    fn token_never_in_argv() {
+        // The builders take no token, so none can reach a command line; a token-shaped id
+        // is refused before any builder runs.
+        let token = "not-a-ticket";
+        assert!(!ticket_id_ok(token));
+        let all: Vec<String> = [
+            split_argv("/x/millhouse", "T-1", Some(1), false),
+            shell_argv("T-1", Context::Work),
+            get_argv("T-1", Context::Work),
+        ]
+        .concat();
+        assert!(
+            all.iter()
+                .all(|a| !a.contains(token) && !a.to_lowercase().contains("token"))
+        );
+    }
+
+    #[test]
+    fn a_slow_command_is_killed_at_the_limit() {
+        let t = Instant::now();
+        let sleep = ["sleep", "30"].map(String::from);
+        assert!(!succeeds_within(&sleep, Duration::from_millis(200)));
+        assert!(t.elapsed() < Duration::from_secs(5));
+        assert!(succeeds_within(
+            &["true".to_string()],
+            Duration::from_secs(5)
+        ));
+        assert!(!succeeds_within(
+            &["false".to_string()],
+            Duration::from_secs(5)
+        ));
     }
 }
