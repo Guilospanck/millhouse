@@ -110,7 +110,7 @@
     onclose={() => (selectedId = null)}
     onchange={load}
     bind:dirty={drawerDirty}
-    escapeEnabled={!creating}
+    escapeEnabled={!creating && !creatingProject}
   />
 {/if}
 
