@@ -261,7 +261,8 @@ impl Editor {
             for (c, ch) in l.chars().enumerate() {
                 v.push((r, c, class(ch)));
             }
-            if r + 1 < self.lines.len() {
+            if r + 1 < self.lines.len() || n == 0 {
+                // Line break, or a sentinel so an empty last row is addressable.
                 v.push((r, n, Class::Space));
             }
         }
@@ -410,7 +411,8 @@ mod tests {
         e.key(code(KeyCode::Esc));
         e.key(k('d'));
         e.key(k('d'));
-        assert_eq!(e.cursor().0, 0);
+        assert_eq!(e.cursor(), (0, 2));
+        assert_eq!(e.lines(), ["one"]);
     }
 
     #[test]
@@ -503,9 +505,26 @@ mod tests {
         e.key(k('0'));
         e.key(k('a'));
         e.key(k('é'));
+        assert_eq!(e.lines(), ["hé日é"]);
+        e.key(code(KeyCode::Esc));
         e.key(k('w'));
         e.key(k('b'));
         e.key(k('u'));
+        assert_eq!(e.lines(), ["hé日"]);
+    }
+
+    #[test]
+    fn b_and_w_work_on_empty_last_line() {
+        let mut e = Editor::new();
+        type_str(&mut e, "foo bar");
+        e.key(code(KeyCode::Esc));
+        e.key(k('o'));
+        e.key(code(KeyCode::Esc));
+        assert_eq!(e.cursor(), (1, 0));
+        e.key(k('b'));
+        assert_eq!(e.cursor(), (0, 4));
+        e.key(k('w'));
+        assert_eq!(e.cursor(), (1, 0));
     }
 
     #[test]
