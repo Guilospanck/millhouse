@@ -591,8 +591,10 @@ impl Drop for RunningGuard {
     fn drop(&mut self) {
         lock(&self.waiting).remove(&self.id);
         lock(&self.admitted).remove(&self.id);
-        lock(&self.running).remove(&self.id);
+        // Before leaving `running`: once it is left, `tick` may start the ticket again
+        // and mark it active, which this must not clear.
         self.status.set_active(&self.id, false);
+        lock(&self.running).remove(&self.id);
     }
 }
 
