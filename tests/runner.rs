@@ -4157,6 +4157,27 @@ mod playbooks {
             }
 
             #[tokio::test(start_paused = true)]
+            async fn rate_limit_after_the_save_cap_is_still_recorded() {
+                let event = |u: f64| {
+                    json!({"type":"rate_limit_event","rate_limit_info":{
+                        "status":"allowed","resetsAt":1795820400,"unifiedWindows":{
+                        "seven_day":{"utilization":u,"resetsAt":1795820400,
+                        "status":"allowed"}}}})
+                };
+                // An early reading, then 40 MB, then the newest one after the cut.
+                let mut out = format!("{}\n", event(0.1));
+                out.push_str(&lines(40 << 20));
+                out.push_str(&format!("{}\n{}\n", event(0.4), report(7, 3.0, "done")));
+                let jobs = Jobs::default();
+                let env = tail_env(out, &jobs);
+                let (_open, gate) = watch::channel(true);
+                own_save_osh(&env, &jobs, gate);
+                run_to_end(&env).await;
+                let all = millhouse::usage::Usage::open(env.dir.path()).unwrap().all();
+                assert_eq!(all["personal"].windows["seven_day"].utilization, 0.4);
+            }
+
+            #[tokio::test(start_paused = true)]
             async fn saver_stops_at_the_save_cap() {
                 const CAP: usize = 32 << 20;
                 let mut out = lines(40 << 20);
