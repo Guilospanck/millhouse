@@ -28,9 +28,10 @@ const RUN_FILE: &str = "run.json";
 const SAVE_CAP: u64 = 32 * 1024 * 1024;
 /// The end of the name a step's file has while it is written; renamed when done.
 const TEMP_SUFFIX: &str = ".part";
-/// A temporary file untouched this long belongs to no save still going (a save writes as
-/// it reads), so `prune` removes it.
-const TEMP_STALE: Duration = Duration::hours(1);
+/// A temporary file untouched this long and not made by this process belongs to no save
+/// still going (a save can sit idle for about 75 minutes while the sandbox is down), so
+/// `prune` removes it. A file of this process is never removed: it may be a live save.
+const TEMP_STALE: Duration = Duration::hours(24);
 /// Held while a `run.json` is read, changed and replaced, so two steps finishing at once
 /// never lose one another's entry. One lock for every run: the work under it is short.
 static RUN_FILE_LOCK: Mutex<()> = Mutex::new(());
@@ -353,6 +354,14 @@ impl Transcripts {
     }
 }
 
+/// Whether temporary file name `name` (`<file>.<pid>-<count>.part`) was made by this process.
+fn is_own_temp(name: &str) -> bool {
+    name.strip_suffix(TEMP_SUFFIX)
+        .and_then(|n| n.rsplit_once('.'))
+        .and_then(|(_, tail)| tail.split_once('-'))
+        .is_some_and(|(pid, _)| pid == std::process::id().to_string())
+}
+
 /// Remove the temporary files in run folder `dir` last written before `stale`.
 fn remove_stale_temps_in(dir: &Path, stale: SystemTime) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -362,7 +371,7 @@ fn remove_stale_temps_in(dir: &Path, stale: SystemTime) {
         let temp = e
             .file_name()
             .to_str()
-            .is_some_and(|n| n.ends_with(TEMP_SUFFIX));
+            .is_some_and(|n| n.ends_with(TEMP_SUFFIX) && !is_own_temp(n));
         let old = e
             .metadata()
             .is_ok_and(|m| m.is_file() && m.modified().is_ok_and(|t| t < stale));
@@ -461,12 +470,12 @@ impl TranscriptWriter {
     /// this writer. `run.json` is changed by one writer at a time.
     pub fn finish(mut self, mut meta: StepMeta) -> io::Result<()> {
         self.out.sync_all()?;
+        let _one_writer = RUN_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fs::rename(&self.temp, self.dir.join(&self.file))?;
         self.done = true;
         meta.file = self.file.clone();
         meta.bytes = self.bytes;
         meta.marks = std::mem::take(&mut self.marks);
-        let _one_writer = RUN_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut run = load_run(&self.dir);
         match run.steps.iter_mut().find(|s| s.file == meta.file) {
             Some(s) => *s = meta,
@@ -752,18 +761,23 @@ mod tests {
         let run = d.path().join("runs/T-1/20260210T000000");
         let stale = run.join(format!("02-k.jsonl.1-1{TEMP_SUFFIX}"));
         let fresh = run.join(format!("03-l.jsonl.1-2{TEMP_SUFFIX}"));
+        let own = run.join(format!("04-m.jsonl.{}-7{TEMP_SUFFIX}", std::process::id()));
         fs::write(&stale, "half").unwrap();
         fs::write(&fresh, "half").unwrap();
+        fs::write(&own, "half").unwrap();
         let now = OffsetDateTime::now_utc();
-        let old = std::time::SystemTime::from(now - Duration::hours(2));
-        fs::File::options()
-            .write(true)
-            .open(&stale)
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
+        let old = std::time::SystemTime::from(now - Duration::hours(25));
+        for p in [&stale, &own] {
+            fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
         assert_eq!(t.prune(36_500, now), 0, "no run removed");
         assert!(!stale.exists());
+        assert!(own.exists(), "a file of this process stays, however old");
         assert!(fresh.exists(), "a save still being written stays");
         assert!(run.join("01-j.jsonl").exists());
         assert_eq!(t.runs("T-1")[0].steps.len(), 1);

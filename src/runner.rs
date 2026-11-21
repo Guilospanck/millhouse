@@ -2651,15 +2651,16 @@ pub async fn start_with<T: OshTransport, F: OshTransport>(
 ) -> JoinHandle<()> {
     let mut rx = changes.subscribe();
     drop(changes);
+    // Transcript saves read through the followers' client too, never the runner's; set
+    // before `resume`, which can start a save.
+    let follow_osh = Arc::new(follow_osh);
+    runner.set_save_osh(follow_osh.clone());
     runner.resume().await;
     let answering = runner.clone();
     status.set_answerer(Some(Arc::new(move |id, text| {
         let r = answering.clone();
         Box::pin(async move { r.answer(&id, &text).await })
     })));
-    // Transcript saves read through the followers' client too, never the runner's.
-    let follow_osh = Arc::new(follow_osh);
-    runner.set_save_osh(follow_osh.clone());
     let followers = Followers::new(follow_osh, FOLLOW_EVERY);
     status.set_live(Some(Arc::new(move |job, claude| {
         followers.subscribe(&job, claude)
