@@ -1,5 +1,6 @@
 pub mod config;
 pub mod follow;
+pub mod gh;
 pub mod http;
 pub mod live;
 pub mod mcp;

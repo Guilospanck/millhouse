@@ -64,6 +64,8 @@ pub struct Config {
     pub osh: OshConfig,
     #[serde(default)]
     pub runner: RunnerConfig,
+    #[serde(default)]
+    pub gh: GhConfig,
     /// Per ticket context (`personal`, `work`) settings for the runner. A file with no
     /// `contexts` table (one written before contexts existed) gets the same `personal`
     /// context a new file gets; `work` is never added on its own.
@@ -88,6 +90,22 @@ impl Default for OshConfig {
             url: "http://127.0.0.1:17800/mcp".into(),
             token_file: PathBuf::new(),
             program: PathBuf::from("osh"),
+        }
+    }
+}
+
+/// The GitHub CLI used to create and check repositories for projects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct GhConfig {
+    /// The `gh` program, looked up on `PATH` unless it has a folder part.
+    pub program: PathBuf,
+}
+
+impl Default for GhConfig {
+    fn default() -> Self {
+        GhConfig {
+            program: PathBuf::from("gh"),
         }
     }
 }
@@ -224,6 +242,7 @@ impl Config {
                         ..OshConfig::default()
                     },
                     runner: RunnerConfig::default(),
+                    gh: GhConfig::default(),
                     contexts: default_contexts(),
                 };
                 ensure_home(home)?;
