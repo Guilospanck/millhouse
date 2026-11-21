@@ -62,6 +62,7 @@ If the runner cannot start (no osh, missing token file), `serve` prints `runner 
 Config sections in `config.toml`:
 
 - `[osh]`: `url` (default `http://127.0.0.1:17800/mcp`), `token_file` (default `osh-token` in the config folder), `program` (default `osh`, looked up on `PATH`).
+- `[gh]`: `program` (default `gh`, looked up on `PATH`; see "Projects").
 - `[runner]`: `max_concurrent` (default `1`), `poll_secs` (default `30`; the runner also wakes at once on every ticket change).
 - `[contexts.personal]` (and `[contexts.work]`): `repo_url_template` (default `https://github.com/Guilospanck/{project}.git`), `token_env_var` (`MILLHOUSE_GITHUB_TOKEN`), `image` (`claude-code:latest`), `providers` (`["claude-code"]`), `toolchains` (none), `stage_max_secs` (unset: no limit). A ticket whose context has no section is blocked with that reason.
 
@@ -86,6 +87,33 @@ An agent can stop and ask you a question instead of guessing. Any Claude step ca
   - Command line: `millhouse answer T-0007 "text"`. It talks to the running `millhouse serve` and gives up after 30 seconds.
 - An answer sets the ticket back to `working`. The same Claude session continues at the same step, in the same sandbox; steps that already passed are not run again.
 - Moving the ticket out of `needs_you` by hand cancels the run and keeps your change. Moving it to `working` by hand is the exception: the run does not end, it asks the same question again.
+
+## Projects
+
+A project is a file `<config folder>/projects/<name>.toml` (folder mode 0700, file 0600):
+
+```toml
+context = "personal"          # personal | work
+repo_url = "https://github.com/Guilospanck/foo.git"   # optional; default: the context's template
+description = "A CLI that ..."  # optional, at most 4000 characters
+created_at = 2026-11-21T10:00:00Z
+```
+
+- Name rules (new projects): 1 to 100 characters of `A-Z a-z 0-9 . _ -`, not starting with `.` or `-`. Names are unique without regard to case; a name that differs only in case from a project or a ticket's project is refused. Old ticket project names are listed as they are.
+- The repository a run clones is the project's `repo_url` when set, else the context's `repo_url_template`. A project that names another context than the ticket keeps the ticket's context.
+- The list shows registered projects plus every project name a ticket uses that is not registered (`[unregistered]`), with ticket counts per status; projects with `needs_you`, then `blocked`, come first.
+- Create: makes the GitHub repository (private unless `--public`, with a README so it has a first commit), registers the project and queues a first ticket `Set up the project` (tag `setup`) with your description. The owner comes from the context's `repo_url_template`; a template of another shape cannot create.
+- Add: registers a repository that already exists. For a `github.com` repository it is checked with `gh repo view`; any other URL is registered unchecked, with a note.
+- `gh` must be installed and logged in on the Mac that runs `serve`. millhouse runs it as you and never sees, reads or stores its token. The program comes from the `[gh] program` key.
+- If the agents' GitHub token is limited to selected repositories, add the new repository to it at https://github.com/settings/personal-access-tokens, then move the blocked `setup` ticket back to `queued`. The ticket's block reason repeats this.
+
+Commands (they ask the running `millhouse serve`; create and add wait up to 90 seconds):
+
+- `millhouse project list`
+- `millhouse project new <name> --context <personal|work> --description <text> [--public]`: prints the repository URL, the first ticket id and the clone command.
+- `millhouse project add <name> --context <personal|work> [--repo-url <url>] [--description <text>]`
+
+API routes, behind the same token: `GET /api/projects`, `POST /api/projects` (create), `POST /api/projects/existing` (add). MCP tools: `list_projects`, `create_project`, `add_project`.
 
 ## Live view
 

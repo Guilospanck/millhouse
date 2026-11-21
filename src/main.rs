@@ -52,10 +52,44 @@ enum Command {
         /// The answer, 1 to 4000 characters.
         text: String,
     },
+    /// List, create or add projects (asks the running server).
+    Project {
+        #[command(subcommand)]
+        command: ProjectCmd,
+    },
     /// Inspect playbooks.
     Playbook {
         #[command(subcommand)]
         command: PlaybookCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProjectCmd {
+    /// List the projects with their ticket counts.
+    List,
+    /// Create a GitHub repository and a project, and queue its first ticket.
+    New {
+        /// Project name: 1 to 100 of A-Z a-z 0-9 . _ -, not starting with . or -.
+        name: String,
+        #[arg(long, value_parser = ["personal", "work"])]
+        context: String,
+        /// What the project is, 1 to 4000 characters.
+        #[arg(long)]
+        description: String,
+        /// Make the repository public (default: private).
+        #[arg(long)]
+        public: bool,
+    },
+    /// Register a repository that already exists.
+    Add {
+        name: String,
+        #[arg(long, value_parser = ["personal", "work"])]
+        context: String,
+        #[arg(long)]
+        repo_url: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
     },
 }
 
@@ -163,24 +197,27 @@ fn server_port(home: &std::path::Path) -> std::io::Result<u16> {
     }
 }
 
-/// One `POST /api/tickets/<id>/answer` over plain HTTP to the local server. The token
-/// goes in a header, never in the command line. Returns the status code and the body.
-/// The whole call (connect, write, read) is limited to `ANSWER_WAIT`, and the reply to
-/// `ANSWER_REPLY_MAX` bytes: whatever listens on the port may be another program.
-const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// One request over plain HTTP to the local server. The token goes in a header, never
+/// in the command line. Returns the status code and the body. The whole call (connect,
+/// write, read) is limited to `wait`, and the reply to `reply_max` bytes: whatever
+/// listens on the port may be another program.
+const ANSWER_WAIT: Duration = Duration::from_secs(30);
 const ANSWER_REPLY_MAX: u64 = 1 << 20;
+/// Above `gh`'s own 60 second limit on the server.
+const PROJECT_WAIT: Duration = Duration::from_secs(90);
 
-async fn post_answer(
+async fn api_request(
     port: u16,
     token: &str,
-    id: &str,
-    text: &str,
-    wait: std::time::Duration,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    wait: Duration,
     reply_max: u64,
 ) -> std::io::Result<(u16, String)> {
     tokio::time::timeout(
         wait,
-        post_answer_unlimited(port, token, id, text, reply_max),
+        api_request_unlimited(port, token, method, path, body, reply_max),
     )
     .await
     .map_err(|_| {
@@ -191,21 +228,27 @@ async fn post_answer(
     })?
 }
 
-async fn post_answer_unlimited(
+async fn api_request_unlimited(
     port: u16,
     token: &str,
-    id: &str,
-    text: &str,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
     reply_max: u64,
 ) -> std::io::Result<(u16, String)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let body = serde_json::json!({ "text": text }).to_string();
-    let request = format!(
-        "POST /api/tickets/{id}/answer HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
-         Authorization: Bearer {token}\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+         Authorization: Bearer {token}\r\nConnection: close\r\n"
     );
+    let body = body.map(serde_json::Value::to_string);
+    match &body {
+        Some(b) => request.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
+            b.len()
+        )),
+        None => request.push_str("\r\n"),
+    }
     let mut stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
     stream.write_all(request.as_bytes()).await?;
     let mut reply = Vec::new();
@@ -226,17 +269,8 @@ async fn post_answer_unlimited(
     Ok((code, body.to_string()))
 }
 
-async fn answer(id: &str, text: &str) -> std::io::Result<ExitCode> {
-    // The id goes into the request path: only the characters a ticket id has.
-    if id.is_empty()
-        || !id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        return Err(std::io::Error::other(format!("not a ticket id: {id}")));
-    }
-    let home = config::default_home()?;
-    let port = server_port(&home)?;
+/// The server token, read the way `answer` always has: from `<home>/token`, trimmed.
+fn server_token(home: &std::path::Path) -> std::io::Result<String> {
     let token = std::fs::read_to_string(home.join("token")).map_err(|e| {
         std::io::Error::new(
             e.kind(),
@@ -249,20 +283,143 @@ async fn answer(id: &str, text: &str) -> std::io::Result<ExitCode> {
             "the token file is empty or malformed",
         ));
     }
-    let (code, body) = post_answer(port, token, id, text, ANSWER_WAIT, ANSWER_REPLY_MAX)
+    Ok(token.to_string())
+}
+
+/// Sends one request to the running server; a non 2xx reply becomes the server's `error`
+/// text. Returns the parsed JSON body.
+async fn call_server(
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    wait: Duration,
+) -> std::io::Result<serde_json::Value> {
+    let home = config::default_home()?;
+    let port = server_port(&home)?;
+    let token = server_token(&home)?;
+    let (code, text) = api_request(port, &token, method, path, body, wait, ANSWER_REPLY_MAX)
         .await
         .map_err(|e| {
             std::io::Error::other(format!("cannot reach the server on port {port}: {e}"))
         })?;
-    if code == 200 {
-        println!("answered {id}");
-        return Ok(ExitCode::SUCCESS);
+    let json = serde_json::from_str::<serde_json::Value>(&text).ok();
+    if (200..300).contains(&code) {
+        return Ok(json.unwrap_or(serde_json::Value::Null));
     }
-    let message = serde_json::from_str::<serde_json::Value>(&body)
-        .ok()
+    let message = json
         .and_then(|v| v["error"].as_str().map(str::to_string))
         .unwrap_or_else(|| format!("HTTP {code}"));
     Err(std::io::Error::other(message))
+}
+
+async fn answer(id: &str, text: &str) -> std::io::Result<ExitCode> {
+    // The id goes into the request path: only the characters a ticket id has.
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(std::io::Error::other(format!("not a ticket id: {id}")));
+    }
+    let body = serde_json::json!({ "text": text });
+    call_server(
+        "POST",
+        &format!("/api/tickets/{id}/answer"),
+        Some(&body),
+        ANSWER_WAIT,
+    )
+    .await?;
+    println!("answered {id}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// One line per project: `name  context  counts  [unregistered]`.
+fn render_projects(entries: &[serde_json::Value]) -> String {
+    const STATUSES: [&str; 7] = [
+        "backlog",
+        "queued",
+        "working",
+        "needs_you",
+        "in_review",
+        "blocked",
+        "done",
+    ];
+    let mut out = String::new();
+    for e in entries {
+        let mut parts = vec![
+            e["name"].as_str().unwrap_or("?").to_string(),
+            e["context"].as_str().unwrap_or("-").to_string(),
+        ];
+        let counts: Vec<String> = STATUSES
+            .iter()
+            .filter_map(|s| {
+                let n = e["counts"][*s].as_u64().unwrap_or(0);
+                (n > 0).then(|| format!("{s} {n}"))
+            })
+            .collect();
+        if !counts.is_empty() {
+            parts.push(counts.join(", "));
+        }
+        if e["registered"] == false {
+            parts.push("[unregistered]".to_string());
+        }
+        out.push_str(&parts.join("  "));
+        out.push('\n');
+    }
+    out
+}
+
+async fn project(command: ProjectCmd) -> std::io::Result<ExitCode> {
+    match command {
+        ProjectCmd::List => {
+            let v = call_server("GET", "/api/projects", None, ANSWER_WAIT).await?;
+            print!(
+                "{}",
+                render_projects(v.as_array().map_or(&[], Vec::as_slice))
+            );
+        }
+        ProjectCmd::New {
+            name,
+            context,
+            description,
+            public,
+        } => {
+            let body = serde_json::json!({
+                "name": name,
+                "context": context,
+                "description": description,
+                "visibility": if public { "public" } else { "private" },
+            });
+            let v = call_server("POST", "/api/projects", Some(&body), PROJECT_WAIT).await?;
+            println!("created {name}");
+            println!("repository: {}", v["repo_url"].as_str().unwrap_or("-"));
+            println!("first ticket: {}", v["ticket_id"].as_str().unwrap_or("-"));
+            println!("clone: {}", v["clone_command"].as_str().unwrap_or("-"));
+        }
+        ProjectCmd::Add {
+            name,
+            context,
+            repo_url,
+            description,
+        } => {
+            let body = serde_json::json!({
+                "name": name,
+                "context": context,
+                "repo_url": repo_url,
+                "description": description,
+            });
+            let v =
+                call_server("POST", "/api/projects/existing", Some(&body), PROJECT_WAIT).await?;
+            println!("added {name}");
+            if let Some(url) = v["project"]["repo_url"].as_str() {
+                println!("repository: {url}");
+            }
+            if let Some(note) = v["note"].as_str() {
+                println!("note: {note}");
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
@@ -338,6 +495,7 @@ async fn main() -> ExitCode {
             tickets_dir,
         } => setup(yes, attachments, tickets_dir).await,
         Command::Answer { ticket_id, text } => answer(&ticket_id, &text).await,
+        Command::Project { command } => project(command).await,
         Command::Playbook {
             command:
                 PlaybookCmd::Show {
@@ -374,9 +532,17 @@ mod tests {
             let (_s, _) = l.accept().await.unwrap();
             tokio::time::sleep(Duration::from_secs(30)).await;
         });
-        let e = post_answer(port, "t", "T-1", "x", Duration::from_millis(200), 1024)
-            .await
-            .unwrap_err();
+        let e = api_request(
+            port,
+            "t",
+            "POST",
+            "/api/tickets/T-1/answer",
+            Some(&serde_json::json!({"text":"x"})),
+            Duration::from_millis(200),
+            1024,
+        )
+        .await
+        .unwrap_err();
         assert!(e.to_string().contains("did not answer in 0 seconds"), "{e}");
         hold.abort();
     }
@@ -391,9 +557,17 @@ mod tests {
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
             let _ = s.write_all(&vec![b'x'; 4096]).await;
         });
-        let e = post_answer(port, "t", "T-1", "x", Duration::from_secs(5), 1024)
-            .await
-            .unwrap_err();
+        let e = api_request(
+            port,
+            "t",
+            "POST",
+            "/api/tickets/T-1/answer",
+            Some(&serde_json::json!({"text":"x"})),
+            Duration::from_secs(5),
+            1024,
+        )
+        .await
+        .unwrap_err();
         assert!(e.to_string().contains("too large"), "{e}");
     }
 
@@ -408,9 +582,141 @@ mod tests {
                 .write_all(b"HTTP/1.1 409 Conflict\r\n\r\n{\"error\":\"no\"}")
                 .await;
         });
-        let (code, body) = post_answer(port, "t", "T-1", "x", Duration::from_secs(5), 1024)
-            .await
-            .unwrap();
+        let (code, body) = api_request(
+            port,
+            "t",
+            "POST",
+            "/api/tickets/T-1/answer",
+            Some(&serde_json::json!({"text":"x"})),
+            Duration::from_secs(5),
+            1024,
+        )
+        .await
+        .unwrap();
         assert_eq!((code, body.as_str()), (409, "{\"error\":\"no\"}"));
+    }
+
+    async fn capture(port_l: tokio::net::TcpListener) -> tokio::task::JoinHandle<String> {
+        tokio::spawn(async move {
+            let (mut s, _) = port_l.accept().await.unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = s.read(&mut buf).await.unwrap();
+                got.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&got).to_string();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if body.len() >= len {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n[]").await;
+            String::from_utf8_lossy(&got).to_string()
+        })
+    }
+
+    #[tokio::test]
+    async fn api_request_sends_method_path_and_json_body() {
+        let (l, port) = listener().await;
+        let seen = capture(l).await;
+        let body = serde_json::json!({"name": "foo", "n": 1});
+        let (code, _) = api_request(
+            port,
+            "tok",
+            "POST",
+            "/api/projects",
+            Some(&body),
+            Duration::from_secs(5),
+            1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 200);
+        let req = seen.await.unwrap();
+        assert!(req.starts_with("POST /api/projects HTTP/1.1"), "{req}");
+        assert!(req.contains("Authorization: Bearer tok"), "{req}");
+        let sent = req.split_once("\r\n\r\n").unwrap().1;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(sent).unwrap(),
+            body
+        );
+    }
+
+    #[tokio::test]
+    async fn api_request_get_has_no_body() {
+        let (l, port) = listener().await;
+        let seen = capture(l).await;
+        api_request(
+            port,
+            "tok",
+            "GET",
+            "/api/projects",
+            None,
+            Duration::from_secs(5),
+            1024,
+        )
+        .await
+        .unwrap();
+        let req = seen.await.unwrap();
+        assert!(req.starts_with("GET /api/projects HTTP/1.1"), "{req}");
+        assert!(
+            !req.contains("Content-Length:") || req.contains("Content-Length: 0"),
+            "{req}"
+        );
+        assert_eq!(req.split_once("\r\n\r\n").unwrap().1, "");
+    }
+
+    #[test]
+    fn render_projects_shows_counts_and_unregistered() {
+        let v = serde_json::json!([
+            {"name":"foo","registered":true,"context":"personal",
+             "counts":{"backlog":0,"queued":1,"working":0,"needs_you":0,"in_review":0,"blocked":2,"done":0}},
+            {"name":"old","registered":false,"context":"work",
+             "counts":{"backlog":0,"queued":0,"working":0,"needs_you":0,"in_review":0,"blocked":0,"done":0}}
+        ]);
+        let out = render_projects(v.as_array().unwrap());
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "foo  personal  queued 1, blocked 2");
+        assert!(lines[1].starts_with("old  work"), "{}", lines[1]);
+        assert!(lines[1].ends_with("[unregistered]"), "{}", lines[1]);
+    }
+
+    #[test]
+    fn project_new_parses_flags() {
+        let ok = Cli::try_parse_from([
+            "millhouse",
+            "project",
+            "new",
+            "foo",
+            "--context",
+            "work",
+            "--description",
+            "d",
+            "--public",
+        ]);
+        assert!(ok.is_ok());
+        let missing =
+            Cli::try_parse_from(["millhouse", "project", "new", "foo", "--context", "work"]);
+        assert!(missing.is_err());
+        let bad = Cli::try_parse_from([
+            "millhouse",
+            "project",
+            "new",
+            "foo",
+            "--context",
+            "x",
+            "--description",
+            "d",
+        ]);
+        assert!(bad.is_err());
     }
 }
