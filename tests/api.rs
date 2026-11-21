@@ -746,7 +746,8 @@ async fn runner_status_lists_ticket_steps() {
         v,
         json!({"running": true, "reason": null, "paused": [], "tickets": [
             {"id": "b-2", "step": "cargo test", "index": 6, "total": 7, "attempt": 2,
-             "spent_usd": 0.0, "waiting_until": null}
+             "spent_usd": 0.0, "waiting_until": null,
+             "job": null, "claude": false, "waiting": null}
         ]})
     );
 }
@@ -790,7 +791,8 @@ async fn runner_status_lists_pauses_and_spend() {
         json!({"running": true, "reason": null,
             "paused": [{"context": "ctx-a", "until": "2099-11-20T15:30:00Z"}],
             "tickets": [{"id": "b-3", "step": "agent", "index": 1, "total": 3, "attempt": 1,
-                "spent_usd": 1.5, "waiting_until": "2099-11-20T15:30:00Z"}]})
+                "spent_usd": 1.5, "waiting_until": "2099-11-20T15:30:00Z",
+                "job": null, "claude": false, "waiting": null}]})
     );
 }
 
@@ -1812,5 +1814,244 @@ mod usage {
         let r = Request::get("/api/usage").body(Body::empty()).unwrap();
         let (s, _) = send_json(&a.app, r).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+}
+
+// ---- read-only additions for the terminal app ----
+
+mod cockpit {
+    use super::*;
+    use millhouse::runner_state::{StepProgress, WaitReason};
+    use millhouse::transcripts::{StepMeta, Transcripts};
+
+    /// An app whose home (playbooks, saved runs) is `<dir>/home` and which allows
+    /// `max_concurrent` runs at once.
+    fn app_with_home(max_concurrent: usize) -> (App, std::path::PathBuf, RunnerStatus) {
+        let a = app();
+        let home = a._dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let status = RunnerStatus::default();
+        let app = millhouse::http::router_with_plans(
+            a.store.clone(),
+            TOKEN.to_string(),
+            a.web.clone(),
+            a.changes.clone(),
+            millhouse::mcp::HostPaths::default(),
+            status.clone(),
+            Some(Transcripts::new(&home)),
+            None,
+            None,
+            Some(home.join("playbooks")),
+            max_concurrent,
+        );
+        (App { app, ..a }, home, status)
+    }
+
+    fn mk(app: &App) -> String {
+        mk_ticket(app)
+    }
+
+    #[tokio::test]
+    async fn runner_status_has_job_claude_waiting() {
+        let (a, _, status) = app_with_home(1);
+        status.set_step(
+            "T-0001",
+            StepProgress {
+                step: "agent".into(),
+                index: 2,
+                total: 4,
+                attempt: 1,
+                job: Some("job-9".into()),
+                claude: true,
+                ..Default::default()
+            },
+        );
+        status.set_step(
+            "T-0002",
+            StepProgress {
+                step: "agent".into(),
+                waiting: Some(WaitReason::Slot),
+                ..Default::default()
+            },
+        );
+        let (s, v) = send_json(&a.app, req("GET", "/api/runner", Body::empty())).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let t = v["tickets"].as_array().unwrap();
+        assert_eq!(t[0]["job"], "job-9");
+        assert_eq!(t[0]["claude"], true);
+        assert!(t[0]["waiting"].is_null());
+        assert!(t[1]["job"].is_null());
+        assert_eq!(t[1]["claude"], false);
+        assert_eq!(t[1]["waiting"], "slot");
+    }
+
+    #[tokio::test]
+    async fn plan_lists_steps_budget_attempts() {
+        let (a, home, _) = app_with_home(1);
+        let id = mk(&a);
+        let uri = format!("/api/tickets/{id}/plan");
+
+        // No playbook file: the built-in steps, no budget, the default attempts.
+        let (s, v) = send_json(&a.app, req("GET", &uri, Body::empty())).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["files"], json!([]));
+        assert_eq!(v["run_max_usd"], Value::Null);
+        assert_eq!(v["attempts"], 2);
+        let names: Vec<_> = v["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(names, ["prepare", "agent", "check-result"]);
+
+        std::fs::create_dir_all(home.join("playbooks")).unwrap();
+        std::fs::write(
+            home.join("playbooks/p.toml"),
+            "[budget]\nrun_max_usd = 5\n[roadblock]\nattempts = 3\n\
+             [[before]]\nrun = \"cargo fetch\"\n\
+             [[after]]\nskill = \"review\"\n\
+             [[after]]\nname = \"say\"\ninstruction = \"hello\"\n",
+        )
+        .unwrap();
+        let (s, v) = send_json(&a.app, req("GET", &uri, Body::empty())).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["files"], json!(["p.toml"]));
+        assert_eq!(v["run_max_usd"], 5.0);
+        assert_eq!(v["attempts"], 3);
+        let kinds: Vec<_> = v["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["kind"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["run", "run", "instruction", "run", "skill", "instruction"]
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_unknown_ticket_is_404() {
+        let (a, _, _) = app_with_home(1);
+        let (s, v) = send_json(
+            &a.app,
+            req("GET", "/api/tickets/T-9999/plan", Body::empty()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        assert_error(&v);
+    }
+
+    #[tokio::test]
+    async fn computers_has_this_mac_with_slots() {
+        let (a, _, status) = app_with_home(3);
+        status.set_step("T-0001", StepProgress::default());
+        status.set_step(
+            "T-0002",
+            StepProgress {
+                waiting: Some(WaitReason::Question),
+                ..Default::default()
+            },
+        );
+        let (s, v) = send_json(&a.app, req("GET", "/api/computers", Body::empty())).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let c = v.as_array().unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0]["name"], "this Mac");
+        assert_eq!(c[0]["local"], true);
+        assert_eq!(c[0]["max_concurrent"], 3);
+        assert_eq!(c[0]["in_use"], 1);
+        let seen = c[0]["seen"].as_str().unwrap();
+        time::OffsetDateTime::parse(seen, &time::format_description::well_known::Rfc3339).unwrap();
+    }
+
+    fn save_cost(home: &std::path::Path, ticket: &str, run: &str, index: usize, cost: f64) {
+        let mut w = Transcripts::new(home)
+            .writer(ticket, run, index, "job1")
+            .unwrap();
+        w.write("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}\n")
+            .unwrap();
+        w.finish(StepMeta {
+            index,
+            name: "agent".into(),
+            attempt: 1,
+            job: "job1".into(),
+            file: String::new(),
+            bytes: 0,
+            turns: Some(1),
+            cost_usd: Some(cost),
+            outcome: Some("success".into()),
+            marks: Vec::new(),
+        })
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cost_today_sums_saved_steps_by_hour() {
+        let (a, home, status) = app_with_home(1);
+        let id = mk(&a);
+        let now = time::OffsetDateTime::now_utc();
+        let today = format!(
+            "{:04}{:02}{:02}",
+            now.year(),
+            u8::from(now.month()),
+            now.day()
+        );
+        let yesterday = now - time::Duration::days(1);
+        let yday = format!(
+            "{:04}{:02}{:02}",
+            yesterday.year(),
+            u8::from(yesterday.month()),
+            yesterday.day()
+        );
+        save_cost(&home, &id, &format!("{today}T030000"), 0, 0.5);
+        save_cost(&home, &id, &format!("{today}T030000"), 1, 0.25);
+        save_cost(&home, &id, &format!("{today}T170501"), 0, 1.0);
+        save_cost(&home, &id, &format!("{yday}T030000"), 0, 9.0);
+        status.set_step(
+            "T-0001",
+            StepProgress {
+                spent_usd: 2.0,
+                ..Default::default()
+            },
+        );
+
+        let (s, v) = send_json(&a.app, req("GET", "/api/cost/today", Body::empty())).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let hours: Vec<f64> = v["hours"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h.as_f64().unwrap())
+            .collect();
+        assert_eq!(hours.len(), 24);
+        let cur = usize::from(now.hour());
+        let mut want = [0.0f64; 24];
+        want[3] += 0.75;
+        want[17] += 1.0;
+        want[cur] += 2.0;
+        for (i, w) in want.iter().enumerate() {
+            assert!((hours[i] - w).abs() < 1e-9, "hour {i}: {hours:?}");
+        }
+        assert!(
+            (v["total_usd"].as_f64().unwrap() - 3.75).abs() < 1e-9,
+            "{v}"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_routes_need_token() {
+        let (a, _, _) = app_with_home(1);
+        let id = mk(&a);
+        for uri in [
+            format!("/api/tickets/{id}/plan"),
+            "/api/computers".to_string(),
+            "/api/cost/today".to_string(),
+        ] {
+            let r = Request::get(&uri).body(Body::empty()).unwrap();
+            let (s, _) = send_json(&a.app, r).await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "{uri}");
+        }
     }
 }

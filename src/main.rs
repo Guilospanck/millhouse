@@ -458,7 +458,7 @@ async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
         changes.clone(),
     );
     let app = http::guard_host(
-        http::router_with_usage(
+        http::router_with_plans(
             store.clone(),
             token.clone(),
             web_dir,
@@ -468,6 +468,8 @@ async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
             Some(millhouse::transcripts::Transcripts::new(&home)),
             Some(projects),
             usage.clone(),
+            Some(home.join(runner::PLAYBOOKS_DIR)),
+            cfg.runner.max_concurrent,
         ),
         cfg.port,
     );

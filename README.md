@@ -128,6 +128,7 @@ The ticket drawer on the board has a "Live" section. It shows what the agent is 
 - `[runner] keep_transcripts_days` in `config.toml` sets how long they are kept. The default is `30`; `0` keeps them for ever. Older runs are removed when `millhouse serve` starts and once a day.
 - A transcript can hold anything the agent printed, including secrets it read. It never goes into a ticket file, the ticket history, a pull request or a log. Treat the `runs` folder like your other private files.
 - The API: `GET /api/tickets/<id>/live` (server-sent events), `GET /api/tickets/<id>/runs` and `GET /api/tickets/<id>/runs/<run start>/<file>` (`?after=<seq>&limit=<n>`). All need the token.
+- Read-only, for the terminal app, all behind the token: `GET /api/tickets/<id>/plan` (playbook files, step names and kinds, `run_max_usd`, `attempts`), `GET /api/computers` (this machine, its `max_concurrent` and slots in use), `GET /api/cost/today` (dollars per UTC hour: saved steps by their run's start, plus running steps in the current hour). `GET /api/runner` entries also carry `job`, `claude` and `waiting`.
 
 ## Playbooks
 

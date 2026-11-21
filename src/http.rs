@@ -199,6 +199,10 @@ struct AppState {
     projects: Option<Projects>,
     /// Claude's rate limit windows; none when the server does not record them.
     usage: Option<Usage>,
+    /// The playbook files a ticket's plan is picked from; none when the server has no home.
+    playbooks_dir: Option<PathBuf>,
+    /// How many runs may work at once.
+    max_concurrent: usize,
 }
 
 /// Run blocking store work off the async threads.
@@ -307,6 +311,37 @@ pub fn router_with_usage(
     projects: Option<Projects>,
     usage: Option<Usage>,
 ) -> Router {
+    router_with_plans(
+        store,
+        token,
+        web_dir,
+        changes,
+        host_paths,
+        runner,
+        transcripts,
+        projects,
+        usage,
+        None,
+        1,
+    )
+}
+
+/// [`router_with_usage`] that can also show a ticket's plan (`playbooks_dir` holds the
+/// playbook files), the machine's run slots (`max_concurrent`) and today's cost.
+#[allow(clippy::too_many_arguments)]
+pub fn router_with_plans(
+    store: Store,
+    token: String,
+    web_dir: PathBuf,
+    changes: broadcast::Sender<()>,
+    host_paths: HostPaths,
+    runner: RunnerStatus,
+    transcripts: Option<Transcripts>,
+    projects: Option<Projects>,
+    usage: Option<Usage>,
+    playbooks_dir: Option<PathBuf>,
+    max_concurrent: usize,
+) -> Router {
     // One byte over the store's own limit, so an oversize body is cut off while it is
     // read and the store's check still sees a body that is too large.
     let upload_limit =
@@ -333,6 +368,7 @@ pub fn router_with_usage(
         .route("/tickets/{id}/unqueue", post(unqueue))
         .route("/tickets/{id}/comments", post(add_comment))
         .route("/tickets/{id}/answer", post(answer_ticket))
+        .route("/tickets/{id}/plan", get(ticket_plan))
         .route("/tickets/{id}/live", get(live_ticket))
         .route("/tickets/{id}/runs", get(list_runs))
         .route("/tickets/{id}/runs/{started}/{file}", get(read_saved_step))
@@ -349,6 +385,8 @@ pub fn router_with_usage(
         .route("/events", get(events))
         .route("/runner", get(runner_status))
         .route("/usage", get(usage_readings))
+        .route("/computers", get(computers))
+        .route("/cost/today", get(cost_today))
         .fallback(api_not_found)
         .method_not_allowed_fallback(api_method_not_allowed)
         .layer(middleware::from_fn_with_state(token.clone(), require_token))
@@ -359,6 +397,8 @@ pub fn router_with_usage(
             transcripts,
             projects,
             usage,
+            playbooks_dir,
+            max_concurrent,
         });
     // Stateless: a fresh handler per request, no sessions kept.
     let mcp = StreamableHttpService::new(
@@ -730,6 +770,88 @@ async fn usage_readings(State(s): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::to_value(all).unwrap_or_default())
 }
 
+/// The steps the runner would run for ticket `id`, from the playbook files that fit it.
+async fn ticket_plan(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    use crate::playbooks::{self, StepKind};
+    let (store, dir) = (s.store.clone(), s.playbooks_dir.clone());
+    let sel = blocking(move || {
+        let t = store.get(&id)?;
+        let files = match dir {
+            Some(d) => playbooks::load_dir(&d).unwrap_or_else(|e| {
+                eprintln!("millhouse: {e}");
+                Vec::new()
+            }),
+            None => Vec::new(),
+        };
+        Ok(playbooks::select(&files, &t))
+    })
+    .await?;
+    let kind = |k: &StepKind| match k {
+        StepKind::Run(_) => "run",
+        StepKind::Instruction(_) => "instruction",
+        StepKind::Skill(_) => "skill",
+    };
+    let built_in = |name: &str, kind: &str| serde_json::json!({ "name": name, "kind": kind });
+    let defs = |v: &[playbooks::StepDef]| -> Vec<serde_json::Value> {
+        v.iter().map(|d| built_in(&d.name, kind(&d.kind))).collect()
+    };
+    // The order of `playbooks::describe`; the on-retry steps are not part of a first try.
+    let mut steps = vec![built_in("prepare", "run")];
+    steps.extend(defs(&sel.before));
+    steps.push(built_in("agent", "instruction"));
+    steps.push(built_in("check-result", "run"));
+    steps.extend(defs(&sel.after));
+    Ok(Json(serde_json::json!({
+        "files": sel.files, "steps": steps,
+        "run_max_usd": sel.run_max_usd, "attempts": sel.attempts
+    })))
+}
+
+/// The machines that run tickets: one today. `in_use` counts the runs that hold a
+/// slot, which are all but those waiting for an answer or a usage-limit pause (or for a
+/// slot itself).
+async fn computers(State(s): State<AppState>) -> Json<serde_json::Value> {
+    let in_use = s
+        .runner
+        .steps()
+        .iter()
+        .filter(|(_, p)| p.waiting.is_none())
+        .count();
+    Json(serde_json::json!([{
+        "name": "this Mac", "local": true, "max_concurrent": s.max_concurrent,
+        "in_use": in_use, "seen": rfc3339(time::OffsetDateTime::now_utc())
+    }]))
+}
+
+/// Dollars per UTC hour today: saved steps by their run's start, plus what the running
+/// steps have used so far, in the current hour.
+async fn cost_today(State(s): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let now = time::OffsetDateTime::now_utc();
+    let day = format!(
+        "{:04}{:02}{:02}",
+        now.year(),
+        u8::from(now.month()),
+        now.day()
+    );
+    let saved = s.transcripts.clone();
+    let mut hours =
+        tokio::task::spawn_blocking(move || saved.map(|t| t.cost_on(&day)).unwrap_or([0.0; 24]))
+            .await
+            .map_err(|_| ApiError::internal())?;
+    hours[usize::from(now.hour())] += s
+        .runner
+        .steps()
+        .iter()
+        .map(|(_, p)| p.spent_usd)
+        .sum::<f64>();
+    Ok(Json(serde_json::json!({
+        "total_usd": hours.iter().sum::<f64>(), "hours": hours
+    })))
+}
+
 async fn runner_status(State(s): State<AppState>) -> Json<serde_json::Value> {
     let (running, reason) = s.runner.snapshot();
     let tickets: Vec<_> = s
@@ -739,7 +861,8 @@ async fn runner_status(State(s): State<AppState>) -> Json<serde_json::Value> {
         .map(|(id, p)| {
             let mut v = serde_json::json!({
                 "id": id, "step": p.step, "index": p.index, "total": p.total, "attempt": p.attempt,
-                "spent_usd": p.spent_usd, "waiting_until": p.waiting_until.and_then(rfc3339)
+                "spent_usd": p.spent_usd, "waiting_until": p.waiting_until.and_then(rfc3339),
+                "job": p.job, "claude": p.claude, "waiting": p.waiting.map(WaitReason::as_str)
             });
             // Only while the ticket waits for the owner.
             if let Some(q) = p.question {

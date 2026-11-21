@@ -225,6 +225,38 @@ impl Transcripts {
         runs
     }
 
+    /// Dollars the saved steps of every run that started on `day` (`YYYYMMDD`, UTC) cost,
+    /// by the hour the run started. Steps without a cost count nothing.
+    pub fn cost_on(&self, day: &str) -> [f64; 24] {
+        let mut hours = [0.0; 24];
+        let Ok(tickets) = fs::read_dir(self.home.join(RUNS_DIR)) else {
+            return hours;
+        };
+        for t in tickets.flatten() {
+            let Ok(runs) = fs::read_dir(t.path()) else {
+                continue;
+            };
+            for r in runs.flatten() {
+                let Ok(started) = r.file_name().into_string() else {
+                    continue;
+                };
+                // `YYYYMMDDTHHMMSS`
+                let Some(hour) = started
+                    .strip_prefix(day)
+                    .and_then(|rest| rest.strip_prefix('T'))
+                    .and_then(|rest| rest.get(..2))
+                    .and_then(|h| h.parse::<usize>().ok())
+                    .filter(|h| *h < 24 && valid_name(&started))
+                else {
+                    continue;
+                };
+                let steps = load_run(&r.path()).steps;
+                hours[hour] += steps.iter().filter_map(|s| s.cost_usd).sum::<f64>();
+            }
+        }
+        hours
+    }
+
     /// The text of a saved step. Only a file listed in the run's `run.json` is read.
     pub fn read(&self, ticket: &str, run_start: &str, file: &str) -> io::Result<String> {
         let dir = self.run_dir(ticket, run_start)?;
