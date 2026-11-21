@@ -1,16 +1,21 @@
 //! Registered projects: one `<name>.toml` file per project in the projects directory, plus
 //! the unregistered project names that only tickets mention.
 
-use crate::config::ContextConfig;
-use crate::store::TicketEntry;
+use crate::config::{Config, ContextConfig};
+use crate::gh::{Gh, create_args, github_slug, template_owner, view_args};
+use crate::store::{Filter, NewTicket, Store, TicketEntry};
 use crate::ticket::{Context, Status, Ticket};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use time::OffsetDateTime;
+use tokio::sync::broadcast;
 
 pub const PROJECTS_DIR: &str = "projects";
 pub const DESCRIPTION_MAX_CHARS: usize = 4000;
@@ -207,6 +212,33 @@ fn template_url(
     contexts.get(context_key(c)).map(|cfg| cfg.repo_url(name))
 }
 
+fn file_entry(
+    name: String,
+    f: ProjectFile,
+    counts: StatusCounts,
+    contexts: &BTreeMap<String, ContextConfig>,
+) -> ProjectEntry {
+    ProjectEntry {
+        registered: true,
+        context: Some(f.context),
+        repo_url: f
+            .repo_url
+            .or_else(|| template_url(contexts, f.context, &name)),
+        description: f.description,
+        counts,
+        problem: None,
+        name,
+    }
+}
+
+fn counts_for(tickets: &[TicketEntry], name: &str) -> StatusCounts {
+    let mut c = StatusCounts::default();
+    for t in ok_tickets(tickets).filter(|t| ticket_project(t) == Some(name)) {
+        c.add(t.status);
+    }
+    c
+}
+
 /// Ticket ids are `T-<number>`; a longer id is a larger number.
 fn id_order(a: &str, b: &str) -> std::cmp::Ordering {
     (a.len(), a).cmp(&(b.len(), b))
@@ -239,17 +271,7 @@ pub fn list(
         registered.insert(name.clone());
         let c = counts.get(name.as_str()).cloned().unwrap_or_default();
         out.push(match read_project(dir, &name) {
-            Ok(Some(f)) => ProjectEntry {
-                registered: true,
-                context: Some(f.context),
-                repo_url: f
-                    .repo_url
-                    .or_else(|| template_url(contexts, f.context, &name)),
-                description: f.description,
-                counts: c,
-                problem: None,
-                name,
-            },
+            Ok(Some(f)) => file_entry(name, f, c, contexts),
             Ok(None) => continue,
             Err(problem) => ProjectEntry {
                 registered: true,
@@ -284,6 +306,397 @@ pub fn list(
             .then(a.name.cmp(&b.name))
     });
     out
+}
+
+pub const SETUP_TITLE: &str = "Set up the project";
+pub const SETUP_TAG: &str = "setup";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Visibility {
+    #[default]
+    Private,
+    Public,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewProject {
+    pub name: String,
+    pub context: Context,
+    pub description: String,
+    #[serde(default)]
+    pub visibility: Visibility,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExistingProject {
+    pub name: String,
+    pub context: Context,
+    #[serde(default)]
+    pub repo_url: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Created {
+    pub project: ProjectEntry,
+    pub repo_url: String,
+    pub ticket_id: String,
+    pub clone_command: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Added {
+    pub project: ProjectEntry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Why a create or add refused or stopped. The text never names a local path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectError {
+    /// The request itself is wrong (name, description, URL, context).
+    Invalid(String),
+    /// The name is taken; the text holds the existing spelling.
+    Exists(String),
+    /// `gh` failed; nothing was registered.
+    Gh(String),
+    /// The repository exists but a later step failed; the text says what exists.
+    Partial(String),
+    /// Reading or writing the projects or tickets failed.
+    Io(String),
+}
+
+impl fmt::Display for ProjectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProjectError::Invalid(m)
+            | ProjectError::Exists(m)
+            | ProjectError::Gh(m)
+            | ProjectError::Partial(m)
+            | ProjectError::Io(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for ProjectError {}
+
+fn check_name(name: &str) -> Result<(), ProjectError> {
+    if valid_name(name) {
+        Ok(())
+    } else {
+        Err(ProjectError::Invalid(
+            "project name must be 1 to 100 characters of A-Z a-z 0-9 . _ - and not start with . or -"
+                .into(),
+        ))
+    }
+}
+
+fn check_description(d: &str) -> Result<(), ProjectError> {
+    if d.chars().count() > DESCRIPTION_MAX_CHARS {
+        return Err(ProjectError::Invalid(format!(
+            "description must be at most {DESCRIPTION_MAX_CHARS} characters"
+        )));
+    }
+    Ok(())
+}
+
+fn exists(spelling: &str) -> ProjectError {
+    ProjectError::Exists(format!(
+        "project {spelling} already exists (project names are unique without regard to case)"
+    ))
+}
+
+/// True when the URL's host is `github.com` (or a subdomain), whatever its shape.
+fn on_github(url: &str) -> bool {
+    let rest = ["https://", "ssh://", "git@"]
+        .iter()
+        .find_map(|p| url.strip_prefix(p))
+        .unwrap_or(url);
+    let authority = rest.split(['/', ':']).next().unwrap_or("");
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    host == "github.com" || host.ends_with(".github.com")
+}
+
+/// For `add`: a project file in any case, or a ticket project that differs from `name`
+/// only in case. A ticket project spelled exactly `name` may be registered.
+fn add_conflict(dir: &Path, tickets: &[TicketEntry], name: &str) -> Result<Option<String>, String> {
+    let files = stems(dir).map_err(|e| format!("projects directory: {e}"))?;
+    if let Some(s) = files.into_iter().find(|s| s.eq_ignore_ascii_case(name)) {
+        return Ok(Some(s));
+    }
+    Ok(ok_tickets(tickets)
+        .filter_map(ticket_project)
+        .find(|p| p.eq_ignore_ascii_case(name) && *p != name)
+        .map(str::to_string))
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ProjectError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| ProjectError::Io(format!("internal error: {e}")))
+}
+
+enum TicketFail {
+    NotCreated(crate::store::StoreError),
+    NotQueued(String, crate::store::StoreError),
+}
+
+struct Inner {
+    dir: PathBuf,
+    store: Store,
+    contexts: BTreeMap<String, ContextConfig>,
+    gh: Gh,
+    changes: broadcast::Sender<()>,
+    /// Held from the name check to the last write of a create or add, so two requests
+    /// for one name cannot both pass the check (and both run `gh repo create`).
+    lock: tokio::sync::Mutex<()>,
+}
+
+/// Creating, adding and listing projects; one writer at a time.
+#[derive(Clone)]
+pub struct Projects {
+    inner: Arc<Inner>,
+}
+
+impl Projects {
+    pub fn new(
+        home: &Path,
+        store: Store,
+        cfg: &Config,
+        gh: Gh,
+        changes: broadcast::Sender<()>,
+    ) -> Projects {
+        Projects {
+            inner: Arc::new(Inner {
+                dir: home.join(PROJECTS_DIR),
+                store,
+                contexts: cfg.contexts.clone(),
+                gh,
+                changes,
+                lock: tokio::sync::Mutex::new(()),
+            }),
+        }
+    }
+
+    pub async fn list(&self) -> Vec<ProjectEntry> {
+        let i = self.inner.clone();
+        blocking(move || list(&i.dir, &i.store.list(&Filter::default()), &i.contexts))
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Creates the repository with `gh`, registers the project and queues its first
+    /// ticket. Runs on its own task: a caller that goes away (a closed request) cannot
+    /// stop it between the repository and the writes, and `gh` is bounded by its limit.
+    pub async fn create(&self, n: NewProject, actor: &str) -> Result<Created, ProjectError> {
+        let this = self.clone();
+        let actor = actor.to_string();
+        tokio::spawn(async move { this.create_inner(n, actor).await })
+            .await
+            .map_err(|e| ProjectError::Io(format!("internal error: {e}")))?
+    }
+
+    /// Registers an existing repository, checked with `gh repo view` when on GitHub.
+    pub async fn add(&self, a: ExistingProject) -> Result<Added, ProjectError> {
+        let this = self.clone();
+        tokio::spawn(async move { this.add_inner(a).await })
+            .await
+            .map_err(|e| ProjectError::Io(format!("internal error: {e}")))?
+    }
+
+    fn context(&self, c: Context) -> Result<&ContextConfig, ProjectError> {
+        let key = context_key(c);
+        self.inner
+            .contexts
+            .get(key)
+            .ok_or_else(|| ProjectError::Invalid(format!("no [contexts.{key}] in config")))
+    }
+
+    fn changed(&self) {
+        let _ = self.inner.changes.send(());
+    }
+
+    async fn create_inner(&self, n: NewProject, actor: String) -> Result<Created, ProjectError> {
+        check_name(&n.name)?;
+        if n.description.trim().is_empty() {
+            return Err(ProjectError::Invalid(
+                "description must not be empty".into(),
+            ));
+        }
+        check_description(&n.description)?;
+        let cfg = self.context(n.context)?;
+
+        let _guard = self.inner.lock.lock().await;
+        let i = self.inner.clone();
+        let name = n.name.clone();
+        let taken = blocking(move || name_taken(&i.dir, &i.store.list(&Filter::default()), &name))
+            .await?
+            .map_err(ProjectError::Io)?;
+        if let Some(s) = taken {
+            return Err(exists(&s));
+        }
+        let owner = template_owner(&cfg.repo_url_template).ok_or_else(|| {
+            ProjectError::Invalid(format!(
+                "the {key} context's repo_url_template is not https://github.com/<owner>/{{project}}.git \
+                 or git@github.com:<owner>/{{project}}.git, so millhouse cannot create the repository; \
+                 create it yourself and add it as an existing project",
+                key = context_key(n.context)
+            ))
+        })?;
+        let public = n.visibility == Visibility::Public;
+        self.inner
+            .gh
+            .run(
+                &create_args(&owner, &n.name, public, &n.description),
+                self.inner.gh.create_limit,
+            )
+            .await
+            .map_err(ProjectError::Gh)?;
+        let slug = format!("{owner}/{}", n.name);
+
+        let file = ProjectFile {
+            context: n.context,
+            repo_url: None,
+            description: Some(n.description.clone()),
+            created_at: OffsetDateTime::now_utc(),
+        };
+        let (i, name, f) = (self.inner.clone(), n.name.clone(), file.clone());
+        blocking(move || write_project(&i.dir, &name, &f))
+            .await?
+            .map_err(|e| {
+                ProjectError::Partial(format!(
+                    "repository {slug} was created but the project was not registered: {}; \
+                     add it as an existing project",
+                    e.kind()
+                ))
+            })?;
+        self.changed();
+
+        let i = self.inner.clone();
+        let nt = NewTicket {
+            title: SETUP_TITLE.into(),
+            project: n.name.clone(),
+            context: n.context,
+            tags: vec![SETUP_TAG.into()],
+            description: n.description.clone(),
+            priority: None,
+        };
+        let made = blocking(move || {
+            let t = i.store.create(nt, &actor).map_err(TicketFail::NotCreated)?;
+            i.store
+                .queue(&t.id, &actor)
+                .map_err(|e| TicketFail::NotQueued(t.id.clone(), e))?;
+            Ok::<_, TicketFail>((t.id, i.store.list(&Filter::default())))
+        })
+        .await?;
+        let (ticket_id, tickets) = match made {
+            Ok(v) => v,
+            Err(TicketFail::NotCreated(e)) => {
+                return Err(ProjectError::Partial(format!(
+                    "project {} and repository {slug} exist but the first ticket was not created: {e}",
+                    n.name
+                )));
+            }
+            Err(TicketFail::NotQueued(id, e)) => {
+                self.changed();
+                return Err(ProjectError::Partial(format!(
+                    "project {} and repository {slug} exist and the first ticket {id} was created \
+                     but not queued: {e}",
+                    n.name
+                )));
+            }
+        };
+        self.changed();
+        let counts = counts_for(&tickets, &n.name);
+        Ok(Created {
+            project: file_entry(n.name.clone(), file, counts, &self.inner.contexts),
+            repo_url: cfg.repo_url(&n.name),
+            ticket_id,
+            clone_command: format!("gh repo clone {slug}"),
+        })
+    }
+
+    async fn add_inner(&self, a: ExistingProject) -> Result<Added, ProjectError> {
+        check_name(&a.name)?;
+        let description = a.description.filter(|d| !d.trim().is_empty());
+        if let Some(d) = &description {
+            check_description(d)?;
+        }
+        if let Some(u) = &a.repo_url {
+            check_repo_url(u).map_err(ProjectError::Invalid)?;
+        }
+        let cfg = self.context(a.context)?;
+        let url = a.repo_url.clone().unwrap_or_else(|| cfg.repo_url(&a.name));
+        let view = match github_slug(&url) {
+            Some((owner, repo)) => Some(view_args(&owner, &repo)),
+            None if on_github(&url) => {
+                return Err(ProjectError::Invalid(format!(
+                    "{url} is on github.com but is not https://github.com/<owner>/<repo>.git \
+                     or git@github.com:<owner>/<repo>.git"
+                )));
+            }
+            None => None,
+        };
+
+        let _guard = self.inner.lock.lock().await;
+        let i = self.inner.clone();
+        let name = a.name.clone();
+        let taken =
+            blocking(move || add_conflict(&i.dir, &i.store.list(&Filter::default()), &name))
+                .await?
+                .map_err(ProjectError::Io)?;
+        if let Some(s) = taken {
+            return Err(exists(&s));
+        }
+        let note = match &view {
+            Some(args) => {
+                self.inner
+                    .gh
+                    .run(args, self.inner.gh.view_limit)
+                    .await
+                    .map_err(ProjectError::Gh)?;
+                None
+            }
+            None => Some(format!(
+                "{url} is not on github.com, so it was registered without checking that it exists"
+            )),
+        };
+
+        let file = ProjectFile {
+            context: a.context,
+            repo_url: a.repo_url,
+            description,
+            created_at: OffsetDateTime::now_utc(),
+        };
+        let (i, name, f) = (self.inner.clone(), a.name.clone(), file.clone());
+        let tickets = blocking(move || {
+            write_project(&i.dir, &name, &f).map(|()| i.store.list(&Filter::default()))
+        })
+        .await?
+        .map_err(|e| {
+            ProjectError::Io(format!(
+                "project {} was not registered: {}",
+                a.name,
+                e.kind()
+            ))
+        })?;
+        self.changed();
+        let counts = counts_for(&tickets, &a.name);
+        Ok(Added {
+            project: file_entry(a.name, file, counts, &self.inner.contexts),
+            note,
+        })
+    }
 }
 
 #[cfg(test)]

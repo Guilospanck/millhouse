@@ -1,0 +1,472 @@
+//! The `Projects` service: create and add, with a fake `gh` program.
+
+use millhouse::config::Config;
+use millhouse::gh::Gh;
+use millhouse::projects::{
+    ExistingProject, NewProject, PROJECTS_DIR, ProjectError, Projects, Visibility, read_project,
+};
+use millhouse::store::{Filter, NewTicket, Store};
+use millhouse::ticket::{Context, Status};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::sync::broadcast;
+
+const BOTH: &str = r#"
+tickets_dir = "/unused"
+[contexts.personal]
+repo_url_template = "https://github.com/acme/{project}.git"
+[contexts.work]
+repo_url_template = "https://git.example.com/{project}.git"
+"#;
+
+const PERSONAL_ONLY: &str = r#"
+tickets_dir = "/unused"
+[contexts.personal]
+repo_url_template = "https://github.com/acme/{project}.git"
+"#;
+
+struct T {
+    h: TempDir,
+    dir: PathBuf,
+    store: Store,
+    p: Projects,
+    changes: broadcast::Receiver<()>,
+}
+
+impl T {
+    fn path(&self) -> &Path {
+        self.h.path()
+    }
+
+    /// Replace the fake `gh` body.
+    fn gh(&self, body: &str) {
+        write_gh(self.h.path(), body);
+    }
+
+    fn args(&self) -> Vec<String> {
+        std::fs::read_to_string(self.path().join("gh-args"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn gh_called(&self) -> bool {
+        self.path().join("gh-args").exists()
+    }
+
+    fn tickets(&self) -> usize {
+        self.store.list(&Filter::default()).len()
+    }
+}
+
+fn write_gh(dir: &Path, body: &str) {
+    let p = dir.join("gh");
+    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn record(dir: &Path) -> String {
+    format!(
+        "for a in \"$@\"; do echo \"$a\" >> '{}/gh-args'; done",
+        dir.display()
+    )
+}
+
+fn setup_with(cfg: &str, body: impl FnOnce(&Path) -> String) -> T {
+    let h = tempfile::tempdir().unwrap();
+    let store = Store::open(h.path().join("tickets"), 1024).unwrap();
+    let cfg: Config = toml::from_str(cfg).unwrap();
+    write_gh(h.path(), &body(h.path()));
+    let gh = Gh {
+        program: h.path().join("gh"),
+        create_limit: Duration::from_secs(2),
+        view_limit: Duration::from_secs(2),
+    };
+    let (tx, rx) = broadcast::channel(16);
+    let p = Projects::new(h.path(), store.clone(), &cfg, gh, tx);
+    T {
+        dir: h.path().join(PROJECTS_DIR),
+        h,
+        store,
+        p,
+        changes: rx,
+    }
+}
+
+/// Fake `gh` that records its argv and exits 0.
+fn setup() -> T {
+    setup_with(BOTH, record)
+}
+
+fn new(name: &str, context: Context, description: &str) -> NewProject {
+    NewProject {
+        name: name.into(),
+        context,
+        description: description.into(),
+        visibility: Visibility::default(),
+    }
+}
+
+fn existing(name: &str, context: Context, repo_url: Option<&str>) -> ExistingProject {
+    ExistingProject {
+        name: name.into(),
+        context,
+        repo_url: repo_url.map(str::to_string),
+        description: None,
+    }
+}
+
+fn ticket(store: &Store, project: &str) {
+    store
+        .create(
+            NewTicket {
+                title: "t".into(),
+                project: project.into(),
+                context: Context::Personal,
+                tags: vec![],
+                description: String::new(),
+                priority: None,
+            },
+            "me",
+        )
+        .unwrap();
+}
+
+fn invalid(r: Result<impl std::fmt::Debug, ProjectError>) -> String {
+    match r {
+        Err(ProjectError::Invalid(m)) => m,
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+}
+
+fn exists(r: Result<impl std::fmt::Debug, ProjectError>) -> String {
+    match r {
+        Err(ProjectError::Exists(m)) => m,
+        other => panic!("expected Exists, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn create_makes_repo_file_and_queued_setup_ticket() {
+    let mut t = setup();
+    let c =
+        t.p.create(
+            new("foo", Context::Personal, "A CLI\nwith details"),
+            "owner",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        t.args(),
+        [
+            "repo",
+            "create",
+            "acme/foo",
+            "--private",
+            "--add-readme",
+            "--description",
+            "A CLI"
+        ]
+    );
+    assert_eq!(c.repo_url, "https://github.com/acme/foo.git");
+    assert_eq!(c.clone_command, "gh repo clone acme/foo");
+    let tk = t.store.get(&c.ticket_id).unwrap();
+    assert_eq!(
+        (tk.title.as_deref(), tk.project.as_deref(), tk.status),
+        (Some("Set up the project"), Some("foo"), Status::Queued)
+    );
+    assert_eq!(tk.context, Some(Context::Personal));
+    assert_eq!(tk.tags, ["setup"]);
+    assert_eq!(tk.description, "A CLI\nwith details");
+    let f = read_project(&t.dir, "foo").unwrap().unwrap();
+    assert_eq!(f.context, Context::Personal);
+    assert_eq!(f.description.as_deref(), Some("A CLI\nwith details"));
+    assert_eq!(c.project.name, "foo");
+    assert!(c.project.registered);
+    assert_eq!(
+        c.project.repo_url.as_deref(),
+        Some("https://github.com/acme/foo.git")
+    );
+    assert_eq!(c.project.counts.queued, 1);
+    assert!(t.changes.try_recv().is_ok(), "a change was announced");
+}
+
+#[tokio::test]
+async fn public_visibility_passes_public() {
+    let t = setup();
+    let mut n = new("foo", Context::Personal, "d");
+    n.visibility = Visibility::Public;
+    t.p.create(n, "owner").await.unwrap();
+    assert_eq!(t.args()[3], "--public");
+}
+
+#[tokio::test]
+async fn visibility_deserializes_lowercase_and_defaults_private() {
+    let n: NewProject =
+        serde_json::from_str(r#"{"name":"a","context":"personal","description":"d"}"#).unwrap();
+    assert_eq!(n.visibility, Visibility::Private);
+    let n: NewProject = serde_json::from_str(
+        r#"{"name":"a","context":"work","description":"d","visibility":"public"}"#,
+    )
+    .unwrap();
+    assert_eq!(n.visibility, Visibility::Public);
+    assert!(
+        serde_json::from_str::<NewProject>(
+            r#"{"name":"a","context":"work","description":"d","extra":1}"#
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn name_collision_in_any_case_is_refused_before_gh() {
+    let t = setup();
+    millhouse::projects::write_project(
+        &t.dir,
+        "Foo",
+        &millhouse::projects::ProjectFile {
+            context: Context::Personal,
+            repo_url: None,
+            description: None,
+            created_at: time::OffsetDateTime::now_utc(),
+        },
+    )
+    .unwrap();
+    ticket(&t.store, "bar");
+    let e = exists(t.p.create(new("foo", Context::Personal, "d"), "o").await);
+    assert!(e.contains("Foo"), "{e}");
+    let e = exists(t.p.create(new("BAR", Context::Personal, "d"), "o").await);
+    assert!(e.contains("bar"), "{e}");
+    assert!(!t.gh_called());
+}
+
+#[tokio::test]
+async fn invalid_name_or_description_is_refused() {
+    let t = setup();
+    invalid(t.p.create(new(".x", Context::Personal, "d"), "o").await);
+    invalid(t.p.create(new("a", Context::Personal, ""), "o").await);
+    invalid(t.p.create(new("a", Context::Personal, "   "), "o").await);
+    invalid(
+        t.p.create(new("a", Context::Personal, &"é".repeat(4001)), "o")
+            .await,
+    );
+    assert!(!t.gh_called());
+    t.p.create(new("a", Context::Personal, &"é".repeat(4000)), "o")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn template_of_another_shape_cannot_create() {
+    let t = setup();
+    let e = invalid(t.p.create(new("foo", Context::Work, "d"), "o").await);
+    assert!(e.contains("add it as an existing project"), "{e}");
+    assert!(!t.gh_called());
+}
+
+#[tokio::test]
+async fn gh_failure_registers_nothing() {
+    let t = setup_with(BOTH, |_| "echo 'gh: not logged in' >&2; exit 4".into());
+    match t.p.create(new("foo", Context::Personal, "d"), "o").await {
+        Err(ProjectError::Gh(m)) => assert_eq!(m, "gh: not logged in"),
+        other => panic!("expected Gh, got {other:?}"),
+    }
+    assert_eq!(read_project(&t.dir, "foo").unwrap(), None);
+    assert_eq!(t.tickets(), 0);
+}
+
+#[tokio::test]
+async fn a_hanging_gh_is_bounded_by_the_limit_and_frees_the_lock() {
+    let t = setup_with(BOTH, |_| "exec sleep 30".into());
+    let r = tokio::time::timeout(
+        Duration::from_secs(6),
+        t.p.create(new("foo", Context::Personal, "d"), "o"),
+    )
+    .await
+    .expect("answered within 6 s");
+    assert!(matches!(r, Err(ProjectError::Gh(_))), "{r:?}");
+    t.gh(&record(t.path()));
+    t.p.create(new("bar", Context::Personal, "d"), "o")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn failure_after_repo_exists_says_what_exists() {
+    let t = setup_with(BOTH, |h| {
+        format!("mkdir -p '{}/{PROJECTS_DIR}/foo.toml.tmp'", h.display())
+    });
+    let m = match t.p.create(new("foo", Context::Personal, "d"), "o").await {
+        Err(ProjectError::Partial(m)) => m,
+        other => panic!("expected Partial, got {other:?}"),
+    };
+    assert!(m.contains("acme/foo"), "{m}");
+    assert!(m.contains("add it as an existing project"), "{m}");
+    assert!(!m.contains(&t.path().display().to_string()), "{m}");
+    assert_eq!(t.tickets(), 0);
+    std::fs::remove_dir(t.dir.join("foo.toml.tmp")).unwrap();
+    t.gh(&record(t.path()));
+    t.p.add(existing("foo", Context::Personal, None))
+        .await
+        .unwrap();
+    assert!(read_project(&t.dir, "foo").unwrap().is_some());
+}
+
+#[tokio::test]
+async fn ticket_failure_after_registering_names_what_exists() {
+    let t = setup();
+    let tickets = t.path().join("tickets");
+    std::fs::set_permissions(&tickets, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let r = t.p.create(new("foo", Context::Personal, "d"), "o").await;
+    std::fs::set_permissions(&tickets, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let m = match r {
+        Err(ProjectError::Partial(m)) => m,
+        other => panic!("expected Partial, got {other:?}"),
+    };
+    assert!(m.contains("project foo"), "{m}");
+    assert!(m.contains("acme/foo"), "{m}");
+    assert!(m.contains("first ticket was not created"), "{m}");
+    assert!(!m.contains(&t.path().display().to_string()), "{m}");
+    assert!(read_project(&t.dir, "foo").unwrap().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_creates_of_one_name_run_gh_once() {
+    let t = setup_with(BOTH, |h| {
+        format!("echo x >> '{}/calls'; sleep 1", h.display())
+    });
+    let (a, b) = (t.p.clone(), t.p.clone());
+    let ja = tokio::spawn(async move { a.create(new("foo", Context::Personal, "d"), "o").await });
+    let jb = tokio::spawn(async move { b.create(new("foo", Context::Personal, "d"), "o").await });
+    let (ra, rb) = (ja.await.unwrap(), jb.await.unwrap());
+    let oks = [&ra, &rb].iter().filter(|r| r.is_ok()).count();
+    let ex = [&ra, &rb]
+        .iter()
+        .filter(|r| matches!(r, Err(ProjectError::Exists(_))))
+        .count();
+    assert_eq!((oks, ex), (1, 1), "{ra:?} {rb:?}");
+    let calls = std::fs::read_to_string(t.path().join("calls")).unwrap();
+    assert_eq!(calls.lines().count(), 1);
+}
+
+#[tokio::test]
+async fn add_checks_github_with_gh_repo_view() {
+    let t = setup();
+    let a =
+        t.p.add(existing("bar", Context::Personal, None))
+            .await
+            .unwrap();
+    assert_eq!(t.args(), ["repo", "view", "acme/bar", "--json", "name"]);
+    assert!(a.note.is_none());
+    assert_eq!(
+        a.project.repo_url.as_deref(),
+        Some("https://github.com/acme/bar.git")
+    );
+    std::fs::remove_file(t.path().join("gh-args")).unwrap();
+    t.p.add(existing(
+        "baz",
+        Context::Personal,
+        Some("https://github.com/x/y.git"),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(t.args(), ["repo", "view", "x/y", "--json", "name"]);
+    let f = read_project(&t.dir, "baz").unwrap().unwrap();
+    assert_eq!(f.repo_url.as_deref(), Some("https://github.com/x/y.git"));
+}
+
+#[tokio::test]
+async fn add_failure_refuses_with_gh_message() {
+    let t = setup_with(BOTH, |_| {
+        "echo 'GraphQL: Could not resolve to a Repository' >&2; exit 1".into()
+    });
+    match t.p.add(existing("bar", Context::Personal, None)).await {
+        Err(ProjectError::Gh(m)) => assert_eq!(m, "GraphQL: Could not resolve to a Repository"),
+        other => panic!("expected Gh, got {other:?}"),
+    }
+    assert_eq!(read_project(&t.dir, "bar").unwrap(), None);
+}
+
+#[tokio::test]
+async fn add_off_github_skips_the_check_with_a_note() {
+    let t = setup();
+    let a =
+        t.p.add(existing(
+            "z",
+            Context::Personal,
+            Some("https://git.example.com/z.git"),
+        ))
+        .await
+        .unwrap();
+    assert!(a.note.is_some());
+    assert!(!t.gh_called());
+    let a = t.p.add(existing("w", Context::Work, None)).await.unwrap();
+    assert!(a.note.is_some());
+    assert!(!t.gh_called());
+    assert_eq!(
+        a.project.repo_url.as_deref(),
+        Some("https://git.example.com/w.git")
+    );
+}
+
+#[tokio::test]
+async fn add_bad_repo_url_is_refused() {
+    let t = setup();
+    for u in [
+        "ext::sh -c x",
+        "https://a b",
+        "file:///etc",
+        "https://github.com/a/b/c",
+    ] {
+        invalid(t.p.add(existing("foo", Context::Personal, Some(u))).await);
+    }
+    assert!(!t.gh_called());
+}
+
+#[tokio::test]
+async fn add_description_is_checked() {
+    let t = setup();
+    let mut e = existing("foo", Context::Personal, None);
+    e.description = Some("x".repeat(4001));
+    invalid(t.p.add(e).await);
+    let mut e = existing("foo", Context::Personal, None);
+    e.description = Some("about foo".into());
+    let a = t.p.add(e).await.unwrap();
+    assert_eq!(a.project.description.as_deref(), Some("about foo"));
+}
+
+#[tokio::test]
+async fn add_registers_a_name_tickets_already_use() {
+    let t = setup();
+    ticket(&t.store, "old");
+    let a =
+        t.p.add(existing("old", Context::Personal, None))
+            .await
+            .unwrap();
+    assert!(a.project.registered);
+    assert_eq!(a.project.counts.backlog, 1);
+    let l = t.p.list().await;
+    let e = l.iter().find(|e| e.name == "old").unwrap();
+    assert!(e.registered);
+    assert_eq!(l.len(), 1);
+    exists(t.p.add(existing("old", Context::Personal, None)).await);
+
+    let u = setup();
+    ticket(&u.store, "old");
+    let m = exists(u.p.add(existing("OLD", Context::Personal, None)).await);
+    assert!(m.contains("old"), "{m}");
+    assert!(!u.gh_called());
+}
+
+#[tokio::test]
+async fn unconfigured_context_is_refused() {
+    let t = setup_with(PERSONAL_ONLY, record);
+    let e = invalid(t.p.create(new("foo", Context::Work, "d"), "o").await);
+    assert!(e.contains("no [contexts.work] in config"), "{e}");
+    let e = invalid(t.p.add(existing("foo", Context::Work, None)).await);
+    assert!(e.contains("no [contexts.work] in config"), "{e}");
+    assert!(!t.gh_called());
+}
