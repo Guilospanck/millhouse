@@ -153,7 +153,7 @@ impl Editor {
                 self.col = self.col.saturating_sub(1);
                 self.clamp_normal();
             }
-            KeyCode::Char(c) => {
+            KeyCode::Char(c) if super::input::typable(c) => {
                 self.insert_snapshot();
                 let b = byte_at(&self.lines[self.row], self.col);
                 self.lines[self.row].insert(b, c);

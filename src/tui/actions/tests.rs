@@ -163,6 +163,18 @@ impl Fix {
             .key(&mut self.app, &mut self.layout, &mut self.ui, k, self.now)
             .await;
     }
+    /// Run the queued background jobs against the fakes and apply their results.
+    async fn run_jobs(&mut self) {
+        for job in std::mem::take(&mut self.ui.jobs) {
+            let m = match job {
+                Job::Project { .. } => run_api_job(&&self.fake, &job).await,
+                _ => run_tmux_job(&&self.tmux, &job),
+            };
+            if let Msg::Done { kind, result } = m {
+                finish(&mut self.app, &mut self.ui, kind, result, self.now);
+            }
+        }
+    }
     async fn type_str(&mut self, s: &str) {
         for c in s.chars() {
             self.key(KeyCode::Char(c)).await;
@@ -509,11 +521,11 @@ async fn search_keeps_the_text_on_enter() {
     f.type_str("abc").await;
     f.key(KeyCode::Backspace).await;
     f.key(KeyCode::Enter).await;
-    assert_eq!(f.ui.search.as_deref(), Some("ab"));
+    assert_eq!(f.app.search.as_deref(), Some("ab"));
     assert!(f.ui.overlay.is_none());
     f.key(KeyCode::Char('/')).await;
     f.key(KeyCode::Esc).await;
-    assert_eq!(f.ui.search, None);
+    assert_eq!(f.app.search, None);
 }
 
 // ---- forms
@@ -579,6 +591,7 @@ async fn new_project_form_creates_or_adds() {
     f.key(KeyCode::Tab).await;
     f.key(KeyCode::Right).await;
     f.key(KeyCode::Enter).await;
+    f.run_jobs().await;
     assert!(f.fake.calls()[0].starts_with("create_project "));
     assert!(f.ui.overlay.is_none() && f.app.needs_reload);
     f.key(KeyCode::Char('N')).await;
@@ -589,6 +602,7 @@ async fn new_project_form_creates_or_adds() {
     f.key(KeyCode::Tab).await;
     f.type_str("git@x:y/z.git").await;
     f.key(KeyCode::Enter).await;
+    f.run_jobs().await;
     assert!(f.fake.calls()[1].starts_with("add_project "));
 }
 
@@ -761,16 +775,19 @@ async fn shell_and_live_split_go_through_tmux() {
     let mut f = fix();
     f.select("T-1");
     f.key(KeyCode::Char('t')).await;
+    f.run_jobs().await;
     assert_eq!(f.tmux.calls.borrow().clone(), ["shell T-1 Work"]);
     assert_eq!(f.flash().as_deref(), Some("needs tmux"));
     f.layout.focus = Part::Live;
     f.app.followed = Some("T-1".into());
     f.ui.narrow = true;
     f.key(KeyCode::Char('L')).await;
+    f.run_jobs().await;
     assert_eq!(f.tmux.calls.borrow()[1], "split T-1 None true");
     // a ticket without a context cannot have a shell
     f.select("T-7");
     f.key(KeyCode::Char('t')).await;
+    f.run_jobs().await;
     assert_eq!(f.tmux.calls.borrow().len(), 2);
     assert!(f.flash().unwrap().contains("context"));
 }
@@ -791,6 +808,7 @@ async fn live_split_names_the_helper_agent() {
     );
     f.app.agent = AgentKey::Helper("h1".into());
     f.act(Action::LiveSplit).await;
+    f.run_jobs().await;
     assert_eq!(f.tmux.calls.borrow()[0], "split T-1 Some(1) false");
 }
 
@@ -919,4 +937,176 @@ async fn mouse_is_ignored_while_an_overlay_is_open() {
     f.mouse(MouseEventKind::Down(MouseButton::Left), 56, 0, &h)
         .await;
     assert!(f.layout.visible(Part::Board));
+}
+
+// ---- final review fixes
+
+#[tokio::test]
+async fn queue_refused_with_a_login_or_missing_error_flashes_and_opens_no_form() {
+    for status in [401, 404, 500] {
+        let mut f = fix();
+        f.select("T-6");
+        f.fake.fail_with(Some(status), "nope");
+        f.act(Action::Queue).await;
+        assert!(f.ui.overlay.is_none(), "status {status}");
+        assert_eq!(f.flash().as_deref(), Some("nope"));
+    }
+    for status in [400, 409, 422] {
+        let mut f = fix();
+        f.select("T-6");
+        f.fake.fail_with(Some(status), "fix the ticket");
+        f.act(Action::Queue).await;
+        assert!(
+            matches!(f.ui.overlay, Some(Overlay::Ticket(_))),
+            "status {status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn project_form_submit_does_not_wait_for_the_server() {
+    let mut f = fix();
+    f.key(KeyCode::Char('N')).await;
+    f.type_str("app").await;
+    f.key(KeyCode::Tab).await;
+    f.key(KeyCode::Right).await;
+    f.key(KeyCode::Enter).await;
+    // closed at once, flash shown, nothing sent yet: the loop starts the job
+    assert!(f.ui.overlay.is_none());
+    assert_eq!(f.flash().as_deref(), Some("creating project..."));
+    assert!(f.fake.calls().is_empty());
+    assert_eq!(f.ui.jobs.len(), 1);
+    f.run_jobs().await;
+    assert_eq!(f.flash().as_deref(), Some("project app added"));
+}
+
+#[tokio::test]
+async fn a_failed_project_job_reopens_the_form_with_the_reason() {
+    let mut f = fix();
+    f.key(KeyCode::Char('N')).await;
+    f.type_str("app").await;
+    f.key(KeyCode::Tab).await;
+    f.key(KeyCode::Right).await;
+    f.key(KeyCode::Enter).await;
+    f.fake.fail_with(Some(500), "gh failed");
+    f.run_jobs().await;
+    match &f.ui.overlay {
+        Some(Overlay::Project(p)) => {
+            assert_eq!(p.error.as_deref(), Some("gh failed"));
+            assert_eq!(p.name, "app");
+        }
+        _ => panic!("expected the project form"),
+    }
+}
+
+#[tokio::test]
+async fn tmux_actions_flash_at_once_and_queue_a_job() {
+    let mut f = fix();
+    f.select("T-1");
+    f.key(KeyCode::Char('t')).await;
+    assert_eq!(f.flash().as_deref(), Some("opening shell..."));
+    assert!(f.tmux.calls.borrow().is_empty());
+    assert!(matches!(f.ui.jobs[..], [Job::Shell { .. }]));
+    f.ui.jobs.clear();
+    f.app.followed = Some("T-1".into());
+    f.act(Action::LiveSplit).await;
+    assert_eq!(f.flash().as_deref(), Some("opening pane..."));
+    assert!(matches!(f.ui.jobs[..], [Job::Split { .. }]));
+    // q and Q keep working while a job runs
+    f.key(KeyCode::Char('Q')).await;
+    assert!(f.ui.quit);
+}
+
+#[tokio::test]
+async fn search_filters_cards_by_title_or_id_and_esc_clears_it() {
+    let mut f = fix();
+    f.key(KeyCode::Char('/')).await;
+    f.type_str("TITLE t-6").await;
+    f.key(KeyCode::Enter).await;
+    let ids: Vec<String> = f
+        .app
+        .lanes("proj")
+        .iter()
+        .flatten()
+        .map(|t| t.id.clone())
+        .collect();
+    assert_eq!(ids, ["T-6"]);
+    // by id too
+    f.app.search = Some("t-8".into());
+    assert_eq!(f.app.lanes("proj").iter().flatten().count(), 1);
+    f.key(KeyCode::Char('/')).await;
+    f.key(KeyCode::Esc).await;
+    assert_eq!(f.app.search, None);
+    assert!(f.app.lanes("proj").iter().flatten().count() > 3);
+}
+
+#[tokio::test]
+async fn the_search_box_ignores_private_use_characters() {
+    let mut f = fix();
+    f.key(KeyCode::Char('/')).await;
+    f.key(KeyCode::Char('\u{e135}')).await;
+    f.type_str("a").await;
+    f.key(KeyCode::Enter).await;
+    assert_eq!(f.app.search.as_deref(), Some("a"));
+}
+
+fn notes(f: &mut Fix, n: u64) {
+    for i in 1..=n {
+        f.app.apply_live(
+            "T-1",
+            &Event::Note {
+                seq: i,
+                text: format!("line {i}"),
+            },
+        );
+    }
+}
+
+#[tokio::test]
+async fn wheel_up_on_live_leaves_the_end_and_g_follows_again() {
+    let mut f = fix();
+    f.app.followed = Some("T-1".into());
+    notes(&mut f, 20);
+    f.act(Action::Scroll(Part::Live, -1)).await;
+    assert_eq!(f.app.live_scroll, 3);
+    f.act(Action::Scroll(Part::Live, 1)).await;
+    assert_eq!(f.app.live_scroll, 0);
+    f.act(Action::Scroll(Part::Live, -100)).await;
+    assert_eq!(f.app.live_scroll, 19, "bounded by the feed");
+    f.act(Action::FollowEnd).await;
+    assert_eq!(f.app.live_scroll, 0);
+    // j and k scroll one line when the live part has the focus
+    f.layout.focus = Part::Live;
+    f.key(KeyCode::Char('k')).await;
+    assert_eq!(f.app.live_scroll, 1);
+    f.key(KeyCode::Char('j')).await;
+    assert_eq!(f.app.live_scroll, 0);
+}
+
+#[tokio::test]
+async fn clicking_a_saved_step_starts_its_transcript_and_a_new_ticket_drops_it() {
+    let mut f = fix();
+    f.select("T-1");
+    f.act(Action::Click(Hit::RunStep("T-1".into(), 0, 2))).await;
+    let s = f.app.saved.clone().unwrap();
+    assert_eq!(
+        (s.ticket.as_str(), s.run, s.step, s.next),
+        ("T-1", 0, 2, Some(0))
+    );
+    crate::tui::actions::select_ticket(&mut f.app, "T-6");
+    assert!(f.app.saved.is_none());
+}
+
+#[test]
+fn nothing_selected_at_start_picks_the_first_project_and_follows_its_working_ticket() {
+    let mut f = fix();
+    f.app.project = None;
+    initial_selection(&mut f.app);
+    assert_eq!(f.app.project.as_deref(), Some("proj"));
+    assert_eq!(f.app.followed.as_deref(), Some("T-1"));
+    // once something is chosen it is left alone
+    f.app.project = Some("other".into());
+    f.app.followed = None;
+    initial_selection(&mut f.app);
+    assert_eq!(f.app.followed, None);
 }

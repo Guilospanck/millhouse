@@ -1,6 +1,7 @@
 //! Forms and the jump box: their fields, editing, validation and what they send. No drawing, no I/O.
 
 use super::editor::{Editor, EditorOut};
+use super::input::typable;
 use super::layout::Part;
 use super::state::App;
 use crate::store::{NewTicket, TicketPatch};
@@ -26,7 +27,8 @@ fn type_text(s: &mut String, k: KeyEvent) -> bool {
         return false;
     }
     match k.code {
-        KeyCode::Char(c) => s.push(c),
+        KeyCode::Char(c) if typable(c) => s.push(c),
+        KeyCode::Char(_) => {}
         KeyCode::Backspace => {
             s.pop();
         }

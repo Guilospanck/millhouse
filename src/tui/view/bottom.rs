@@ -52,20 +52,36 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
         left.push(Span::raw("  "));
         left.push(Span::styled(t.to_string(), theme::bright()));
     }
+    if let Some(q) = app.search.as_deref().filter(|q| !q.is_empty()) {
+        left.push(Span::raw("  "));
+        left.push(Span::styled(format!("/ {q}"), theme::fg(theme::AMBER)));
+    }
     let left_w: usize = left.iter().map(Span::width).sum();
 
-    let mut hint = vec![];
-    for (i, (k, w)) in HINT.iter().enumerate() {
-        if i > 0 {
-            hint.push(Span::raw(" "));
-        }
-        hint.push(Span::styled(*k, theme::bold(theme::BRIGHT)));
-        hint.push(Span::styled(format!(" {w}"), theme::faint()));
-    }
-    let hint_w: usize = hint.iter().map(Span::width).sum();
+    let room = (area.width as usize).saturating_sub(left_w + 2);
+    let hint = fit_hint(room);
 
     f.render_widget(Paragraph::new(Line::from(left)), area);
-    if left_w + hint_w + 2 <= area.width as usize {
+    if !hint.is_empty() {
         f.render_widget(Paragraph::new(Line::from(hint).right_aligned()), area);
     }
+}
+
+/// The hint pairs that fit in `room` columns: pairs are dropped from the front, so the
+/// last ones (always `? keys`) stay. Empty when not even the last fits.
+fn fit_hint(room: usize) -> Vec<Span<'static>> {
+    for first in 0..HINT.len() {
+        let mut hint = vec![];
+        for (i, (k, w)) in HINT[first..].iter().enumerate() {
+            if i > 0 {
+                hint.push(Span::raw(" "));
+            }
+            hint.push(Span::styled(*k, theme::bold(theme::BRIGHT)));
+            hint.push(Span::styled(format!(" {w}"), theme::faint()));
+        }
+        if hint.iter().map(Span::width).sum::<usize>() <= room {
+            return hint;
+        }
+    }
+    vec![]
 }

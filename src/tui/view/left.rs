@@ -100,7 +100,7 @@ fn tree_rows(app: &App) -> Vec<Row> {
         rows.push(Row::new(Line::styled("  no projects", theme::faint())));
     }
     for name in names {
-        let lanes = app.lanes(&name);
+        let lanes = app.all_lanes(&name);
         let count = |s: Status| {
             lanes[0]
                 .iter()

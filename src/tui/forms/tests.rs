@@ -195,3 +195,23 @@ fn jump_enter_runs_the_selected_result() {
     );
     assert_eq!(j.key(code(KeyCode::Esc), &a), JumpOut::Cancel);
 }
+
+#[test]
+fn private_use_characters_are_not_typed_into_fields() {
+    let mut f = TicketForm::new_ticket(vec!["proj".into()], Some("proj"));
+    typ(&mut f, "a\u{e135}b\u{f8ff}\u{e000}c");
+    f.key(code(KeyCode::Tab));
+    f.key(code(KeyCode::Tab));
+    f.key(code(KeyCode::Tab));
+    typ(&mut f, "t\u{e135}");
+    assert_eq!(f.title, "abc");
+    assert_eq!(f.tags, "t");
+    let mut p = ProjectForm::new();
+    p.key(k('\u{e135}'));
+    p.key(k('x'));
+    assert_eq!(p.name, "x");
+    let mut e = crate::tui::editor::Editor::new();
+    e.key(k('\u{e135}'));
+    e.key(k('y'));
+    assert_eq!(e.lines()[0], "y");
+}

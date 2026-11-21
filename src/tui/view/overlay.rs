@@ -1,6 +1,6 @@
 //! The boxes drawn over the screen: answer box, forms, jump box, search and the key list.
 
-use crate::tui::actions::Overlay;
+use crate::tui::actions::{AnswerBox, Overlay};
 use crate::tui::editor::{Editor, Mode};
 use crate::tui::forms::{
     COMPUTER_NOTE, JumpBox, ProjectField, ProjectForm, TicketField, TicketForm, context_name,
@@ -39,25 +39,19 @@ pub fn draw(f: &mut Frame, app: &App, o: &Overlay) {
         ),
         Overlay::Jump(j) => ("jump".into(), jump_lines(app, j)),
         Overlay::Answer(b) => {
-            let mut v = vec![Line::styled(
-                b.question.clone(),
-                theme::bold(theme::NEEDS_YOU),
-            )];
-            for (i, c) in b.choices.iter().enumerate() {
-                v.push(Line::from(vec![
-                    Span::styled(format!("{} ", i + 1), theme::bold(theme::BRIGHT)),
-                    Span::styled(c.clone(), theme::text()),
-                ]));
-            }
-            v.push(Line::raw(""));
-            v.extend(editor_lines(&b.editor, true));
+            let mut rest = vec![Line::raw("")];
+            rest.extend(editor_lines(&b.editor, true));
             if let Some(e) = &b.error {
-                v.push(Line::styled(e.clone(), theme::fg(theme::FAILED)));
+                rest.push(Line::styled(e.clone(), theme::fg(theme::FAILED)));
             }
-            v.push(Line::styled(
+            rest.push(Line::styled(
                 "enter sends · esc normal mode · esc again closes",
                 theme::faint(),
             ));
+            // The question and choices wrap to the box and get what room the rest leaves.
+            let room = (f.area().height.saturating_sub(2) as usize).saturating_sub(rest.len());
+            let mut v = question_lines(b, text_w(f.area()), room.max(1));
+            v.extend(rest);
             (format!("answer {}", b.ticket), v)
         }
         Overlay::Ticket(t) => (
@@ -70,7 +64,7 @@ pub fn draw(f: &mut Frame, app: &App, o: &Overlay) {
         Overlay::Project(p) => ("new project".into(), project_lines(p)),
     };
     let area = f.area();
-    let w = area.width.saturating_sub(4).clamp(1, 72);
+    let w = box_w(area);
     let h = (lines.len() as u16 + 2).min(area.height.saturating_sub(2).max(1));
     let r = Rect::new(
         area.x + (area.width.saturating_sub(w)) / 2,
@@ -90,6 +84,52 @@ pub fn draw(f: &mut Frame, app: &App, o: &Overlay) {
     let inner = block.inner(r);
     f.render_widget(block, r);
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn box_w(area: Rect) -> u16 {
+    area.width.saturating_sub(4).clamp(1, 72)
+}
+
+/// The width of the text inside the box.
+fn text_w(area: Rect) -> usize {
+    box_w(area).saturating_sub(2).max(1) as usize
+}
+
+/// The question (every line of it wrapped) and the numbered choices, cut to `room` lines.
+fn question_lines(b: &AnswerBox, w: usize, room: usize) -> Vec<Line<'static>> {
+    let mut v: Vec<Line<'static>> = vec![];
+    for para in b.question.lines() {
+        let wrapped = theme::wrap(para, w);
+        if wrapped.is_empty() {
+            v.push(Line::raw(""));
+        }
+        v.extend(
+            wrapped
+                .into_iter()
+                .map(|l| Line::styled(l, theme::bold(theme::NEEDS_YOU))),
+        );
+    }
+    for (i, c) in b.choices.iter().enumerate() {
+        let lead = format!("{} ", i + 1);
+        let pad = " ".repeat(lead.chars().count());
+        for (k, l) in theme::wrap(c, w.saturating_sub(lead.chars().count()).max(1))
+            .into_iter()
+            .enumerate()
+        {
+            let head = if k == 0 { lead.clone() } else { pad.clone() };
+            v.push(Line::from(vec![
+                Span::styled(head, theme::bold(theme::BRIGHT)),
+                Span::styled(l, theme::text()),
+            ]));
+        }
+    }
+    if v.len() > room {
+        v.truncate(room);
+        if let Some(last) = v.last_mut() {
+            *last = Line::styled("…", theme::faint());
+        }
+    }
+    v
 }
 
 fn editor_lines(e: &Editor, focused: bool) -> Vec<Line<'static>> {

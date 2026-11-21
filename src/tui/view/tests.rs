@@ -2,6 +2,7 @@ use super::*;
 use crate::live::Event;
 use crate::ticket::{HistoryEntry, Priority, Question, Status, Ticket};
 use crate::transcripts::{RunInfo, StepMeta};
+use crate::tui::actions::Overlay;
 use crate::tui::agents::AgentKey;
 use crate::tui::theme::{self, paint};
 use ratatui::Terminal;
@@ -458,4 +459,178 @@ fn bottom_line_counts_and_hints() {
     ] {
         assert!(last.contains(w), "{w} not in {last}");
     }
+}
+
+// ---- final review fixes
+
+#[test]
+fn a_failed_first_load_says_not_reachable_instead_of_loading() {
+    let mut fresh = App::new();
+    fresh.project = Some("proj".into());
+    fresh.reachable = false;
+    assert!(!fresh.loaded_once);
+    let (b, _) = render(&fresh, &Layout::default(), 100, 30);
+    assert!(body(&b).contains("server not reachable"));
+    assert!(!body(&b).contains("loading..."));
+}
+
+#[test]
+fn the_keys_hint_stays_at_80_columns_and_drops_pairs_from_the_front() {
+    let mut a = app(vec![ticket("A", Status::NeedsYou)]);
+    let (b, _) = render(&a, &Layout::default(), 80, 24);
+    let last = row(&b, 23);
+    assert!(last.contains("? keys"), "{last}");
+    assert!(!last.contains("[ projects"), "{last}");
+    // with a flash on the left it still keeps `? keys`
+    a.set_flash("opening shell...", std::time::Instant::now());
+    let (b, _) = render(&a, &Layout::default(), 80, 24);
+    let last = row(&b, 23);
+    assert!(
+        last.contains("opening shell...") && last.contains("? keys"),
+        "{last}"
+    );
+    // wide enough for everything: nothing is dropped
+    let (b, _) = render(&a, &Layout::default(), 140, 24);
+    assert!(row(&b, 23).contains("[ projects"));
+}
+
+fn draw_overlay(a: &App, o: &Overlay, w: u16, h: u16) -> Buffer {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| overlay::draw(f, a, o)).unwrap();
+    term.backend().buffer().clone()
+}
+
+#[test]
+fn the_answer_box_wraps_a_long_multiline_question_and_its_choices() {
+    let a = app(vec![]);
+    let o = Overlay::Answer(crate::tui::actions::AnswerBox {
+        ticket: "T-1".into(),
+        question: "Which of the two long branches should the agent rebase onto before it starts the work\nsecond paragraph with the words zulu yankee".into(),
+        choices: vec!["use the release branch that was cut last week for the audit".into()],
+        editor: crate::tui::editor::Editor::new(),
+        error: None,
+    });
+    let b = draw_overlay(&a, &o, 80, 30);
+    let t = all(&b);
+    // every word survives: nothing is cut at the right edge
+    for w in [
+        "rebase", "onto", "starts", "zulu", "yankee", "audit", "release",
+    ] {
+        assert!(t.contains(w), "{w} missing in\n{t}");
+    }
+    assert!(t.contains("1 use the release"));
+    // a tiny terminal still draws and keeps the box inside it
+    let _ = draw_overlay(&a, &o, 30, 8);
+}
+
+fn notes(a: &mut App, n: u64) {
+    for i in 1..=n {
+        a.apply_live(
+            "T-1",
+            &Event::Note {
+                seq: i,
+                text: format!("line {i:02}"),
+            },
+        );
+    }
+}
+
+#[test]
+fn the_live_feed_honours_the_search_and_the_scroll() {
+    let mut a = app(vec![ticket("T-1", Status::Working)]);
+    a.followed = Some("T-1".into());
+    notes(&mut a, 40);
+    let (b, _) = render(&a, &Layout::default(), 120, 30);
+    assert!(all(&b).contains("line 40") && !all(&b).contains("line 01"));
+    // scrolled up: the end is out of sight, and the title says so
+    a.live_scroll = 30;
+    let (b, _) = render(&a, &Layout::default(), 120, 30);
+    assert!(!all(&b).contains("line 40") && all(&b).contains("line 10"));
+    assert!(all(&b).contains("scrolled"));
+    // a search shows only the lines that contain it, in any case
+    a.live_scroll = 0;
+    a.search = Some("LINE 0".into());
+    let (b, _) = render(&a, &Layout::default(), 120, 30);
+    assert!(all(&b).contains("line 05") && !all(&b).contains("line 15"));
+    assert!(row(&b, 29).contains("/ LINE 0"), "the filter is shown");
+}
+
+#[test]
+fn the_board_cards_follow_the_search() {
+    let mut a = app(vec![
+        ticket("A-1", Status::Working),
+        ticket("B-2", Status::Working),
+    ]);
+    a.search = Some("b-2".into());
+    let (_, hits) = render(&a, &Layout::default(), 120, 30);
+    assert!(hits.area_of(&Hit::Ticket("A-1".into())).is_none());
+    assert!(hits.area_of(&Hit::Ticket("B-2".into())).is_some());
+}
+
+#[test]
+fn a_failed_end_event_is_red_and_a_successful_one_green() {
+    for (outcome, colour) in [("exit code 2", theme::FAILED), ("success", theme::DONE)] {
+        let mut a = app(vec![ticket("T-1", Status::Working)]);
+        a.followed = Some("T-1".into());
+        a.apply_live(
+            "T-1",
+            &Event::End {
+                seq: 1,
+                turns: None,
+                cost_usd: None,
+                outcome: outcome.into(),
+            },
+        );
+        let (b, _) = render(&a, &Layout::default(), 120, 30);
+        let y = (0..30).find(|y| row(&b, *y).contains("end: ")).unwrap();
+        let x = row(&b, y).find("end: ").unwrap() as u16;
+        let x = row(&b, y)[..x as usize].chars().count() as u16;
+        assert_eq!(b[(x, y)].fg, paint(colour), "{outcome}");
+    }
+}
+
+#[test]
+fn the_zoomed_details_show_the_saved_transcript_and_ask_for_more_at_the_end() {
+    let mut a = app(vec![ticket("W-1", Status::Working)]);
+    a.ticket = Some("W-1".into());
+    a.set_runs(
+        "W-1",
+        vec![RunInfo {
+            started: "20261121T101010".into(),
+            steps: vec![StepMeta {
+                index: 1,
+                name: "prepare".into(),
+                attempt: 1,
+                job: "j".into(),
+                file: "0-prepare.jsonl".into(),
+                bytes: 10,
+                turns: None,
+                cost_usd: None,
+                outcome: None,
+                marks: vec![],
+            }],
+        }],
+    );
+    let mut s = crate::tui::state::Saved::new("W-1", 0, 0);
+    s.events.push(Event::Note {
+        seq: 1,
+        text: "saved line one".into(),
+    });
+    s.next = Some(1);
+    a.saved = Some(s);
+    let (b, _) = render(&a, &zoom(Part::Details), 100, 60);
+    let t = all(&b);
+    assert!(
+        t.contains("transcript · prepare") && t.contains("saved line one"),
+        "{t}"
+    );
+    assert!(
+        a.saved_at_end.get(),
+        "everything fits: the end is on screen"
+    );
+    assert!(t.contains("scroll for more"));
+    // scrolled past nothing yet on a short terminal: the end is not shown
+    a.saved_at_end.set(false);
+    let _ = render(&a, &zoom(Part::Details), 100, 12);
+    assert!(!a.saved_at_end.get());
 }

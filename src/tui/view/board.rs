@@ -46,9 +46,6 @@ pub fn draw(
     let msg = |f: &mut Frame, lines: Vec<Line<'static>>| {
         f.render_widget(Paragraph::new(lines), inner);
     };
-    if !app.loaded_once {
-        return msg(f, vec![Line::styled("loading...", theme::faint())]);
-    }
     if !app.reachable {
         return msg(
             f,
@@ -57,6 +54,9 @@ pub fn draw(
                 Line::styled("retrying...", theme::faint()),
             ],
         );
+    }
+    if !app.loaded_once {
+        return msg(f, vec![Line::styled("loading...", theme::faint())]);
     }
     let Some(project) = app.project.as_deref() else {
         return msg(f, vec![Line::styled("no project selected", theme::faint())]);

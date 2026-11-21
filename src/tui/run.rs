@@ -4,10 +4,12 @@
 //! SIGHUP / SIGINT. The pure choices (which tickets get a live stream, how often the board
 //! reloads) are separate functions with tests.
 
-use super::actions::{Actor, RealTmux, Ui};
-use super::client::{Api, ApiErr, Msg, local, spawn_events, spawn_live};
+use super::actions::{
+    Actor, Job, RealTmux, Ui, finish, initial_selection, run_api_job, run_tmux_job,
+};
+use super::client::{Api, ApiErr, DoneKind, Msg, local, spawn_events, spawn_live};
 use super::layout::Layout;
-use super::state::App;
+use super::state::{App, SAVED_PAGE};
 use super::view::{self, HitMap, overlay};
 use crate::ticket::{Status, Ticket};
 use crossterm::event::{
@@ -41,14 +43,27 @@ const TICK: Duration = Duration::from_millis(100);
 /// Below this many columns, tmux panes are split below instead of beside.
 const NARROW_BELOW: u16 = 100;
 
-/// The tickets that get a live stream: `working` or `needs_you`, oldest first, at most
-/// [`MAX_STREAMS`].
-pub fn want_streams(tickets: &[Ticket]) -> Vec<String> {
+/// The tickets that get a live stream: `working` or `needs_you`, the followed one and the
+/// selected one first, then the oldest, at most [`MAX_STREAMS`].
+pub fn want_streams(
+    tickets: &[Ticket],
+    followed: Option<&str>,
+    selected: Option<&str>,
+) -> Vec<String> {
     let mut v: Vec<&Ticket> = tickets
         .iter()
         .filter(|t| matches!(t.status, Status::Working | Status::NeedsYou))
         .collect();
-    v.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+    let rank = |t: &Ticket| {
+        if Some(t.id.as_str()) == followed {
+            0
+        } else if Some(t.id.as_str()) == selected {
+            1
+        } else {
+            2
+        }
+    };
+    v.sort_by(|a, b| (rank(a), a.created_at, &a.id).cmp(&(rank(b), b.created_at, &b.id)));
     v.into_iter()
         .take(MAX_STREAMS)
         .map(|t| t.id.clone())
@@ -218,7 +233,7 @@ fn sync_streams(
     streams: &mut BTreeMap<String, JoinHandle<()>>,
     restart: bool,
 ) {
-    let want = want_streams(&app.tickets);
+    let want = want_streams(&app.tickets, app.followed.as_deref(), app.ticket.as_deref());
     streams.retain(|id, h| {
         let keep = want.contains(id);
         if !keep {
@@ -254,6 +269,64 @@ async fn fetch_missing(api: &Api, app: &mut App, tried: &mut Vec<String>, zoomed
     }
 }
 
+/// Start a slow action in the background; its result comes back as a [`Msg::Done`].
+fn spawn_job(api: Api, job: Job, tx: mpsc::Sender<Msg>) {
+    tokio::spawn(async move {
+        let m = match job {
+            Job::Project { .. } => run_api_job(&api, &job).await,
+            _ => tokio::task::spawn_blocking(move || run_tmux_job(&RealTmux, &job))
+                .await
+                .unwrap_or_else(|_| Msg::Done {
+                    kind: DoneKind::Tmux,
+                    result: Err("the tmux task failed".into()),
+                }),
+        };
+        let _ = tx.send(m).await;
+    });
+}
+
+/// Fetch the next page of the saved step the zoomed details show, when one is wanted.
+fn fetch_saved(api: &Api, app: &mut App, tx: &mpsc::Sender<Msg>) {
+    let Some((ticket, run, step, after)) = app.saved_wanted() else {
+        return;
+    };
+    let Some(s) = app
+        .runs
+        .get(&ticket)
+        .and_then(|r| r.get(run))
+        .and_then(|r| {
+            r.steps
+                .get(step)
+                .map(|s| (r.started.clone(), s.file.clone()))
+        })
+    else {
+        return;
+    };
+    app.saved_started();
+    let (api, tx) = (api.clone(), tx.clone());
+    tokio::spawn(async move {
+        let result = api
+            .saved_page(&ticket, &s.0, &s.1, after, SAVED_PAGE)
+            .await
+            .map_err(|e| e.message)
+            .and_then(|v| {
+                let events = serde_json::from_value(v.get("events").cloned().unwrap_or_default())
+                    .map_err(|_| "the saved step could not be read".to_string())?;
+                let next = v.get("next").and_then(serde_json::Value::as_u64);
+                Ok((events, next))
+            });
+        let _ = tx
+            .send(Msg::SavedPage {
+                ticket,
+                run,
+                step,
+                after,
+                result,
+            })
+            .await;
+    });
+}
+
 // ---- the loop
 
 async fn signalled() {
@@ -266,6 +339,14 @@ async fn signalled() {
         return std::future::pending().await;
     };
     tokio::select! { _ = a.recv() => {}, _ = b.recv() => {}, _ = c.recv() => {} }
+}
+
+/// A message from a stream or a background action.
+fn apply_msg(app: &mut App, ui: &mut Ui, m: Msg) {
+    match m {
+        Msg::Done { kind, result } => finish(app, ui, kind, result, Instant::now()),
+        m => app.apply(m),
+    }
 }
 
 async fn event_loop(
@@ -311,11 +392,11 @@ async fn event_loop(
             },
             m = rx.recv() => {
                 if let Some(m) = m {
-                    app.apply(m);
+                    apply_msg(&mut app, &mut ui, m);
                     // Take what is already queued before drawing.
                     for _ in 0..256 {
                         match rx.try_recv() {
-                            Ok(m) => app.apply(m),
+                            Ok(m) => apply_msg(&mut app, &mut ui, m),
                             Err(_) => break,
                         }
                     }
@@ -327,6 +408,9 @@ async fn event_loop(
         if ui.quit {
             break Ok(());
         }
+        for job in ui.jobs.drain(..) {
+            spawn_job(api.clone(), job, tx.clone());
+        }
         let now = Instant::now();
         let mut reloaded = false;
         if app.needs_reload && debounce.take(now) {
@@ -335,6 +419,7 @@ async fn event_loop(
                 if let Some(id) = &app.ticket {
                     app.plans.remove(id);
                 }
+                initial_selection(&mut app);
             } else {
                 debounce.hold(now, RETRY_AFTER);
             }
@@ -342,6 +427,7 @@ async fn event_loop(
         }
         sync_streams(&api, &app, &tx, &mut streams, reloaded);
         fetch_missing(&api, &mut app, &mut tried, layout.zoom.is_some()).await;
+        fetch_saved(&api, &mut app, &tx);
         match terminal.size() {
             Ok(size) => ui.narrow = is_narrow(size.width),
             Err(e) => break Err(e),
@@ -419,18 +505,24 @@ mod tests {
             ticket("T-102", Status::NeedsYou, 5),
             ticket("T-103", Status::Working, 3),
         ];
-        assert_eq!(want_streams(&v), ["T-103", "T-102"]);
+        assert_eq!(want_streams(&v, None, None), ["T-103", "T-102"]);
         for i in 0..12 {
             v.push(ticket(&format!("T-{}", 200 + i), Status::Working, 10 + i));
         }
-        let w = want_streams(&v);
+        let w = want_streams(&v, None, None);
         assert_eq!(w.len(), 8);
         assert_eq!(w[0], "T-103");
         assert_eq!(w[1], "T-102");
         assert_eq!(w[2], "T-200");
+        // The followed and the selected ticket come first, even when they are young.
+        let w = want_streams(&v, Some("T-211"), Some("T-210"));
+        assert_eq!(&w[..2], ["T-211", "T-210"]);
+        assert_eq!(w.len(), 8);
+        // ...but only while they are working or asking.
+        assert!(!want_streams(&v, Some("T-101"), None).contains(&"T-101".to_string()));
         // A ticket that left the statuses drops out.
         v[3].status = Status::InReview;
-        assert!(!want_streams(&v).contains(&"T-103".to_string()));
+        assert!(!want_streams(&v, None, None).contains(&"T-103".to_string()));
     }
 
     #[test]

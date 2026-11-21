@@ -11,6 +11,13 @@ use std::time::{Duration, Instant};
 
 /// The private-use character Cmd+K arrives as in the owner's terminal.
 pub const CMD_K: char = '\u{e135}';
+
+/// Whether a typed character belongs in a text field: the private-use block (where Cmd+K
+/// arrives as U+E135) never does.
+pub fn typable(c: char) -> bool {
+    !('\u{e000}'..='\u{f8ff}').contains(&c)
+}
+
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

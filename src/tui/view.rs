@@ -17,6 +17,7 @@ mod details;
 mod left;
 pub use left::project_names;
 mod live;
+pub use live::{event_lines, feed_len};
 pub mod overlay;
 mod usage;
 

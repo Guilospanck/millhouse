@@ -123,6 +123,28 @@ pub enum Msg {
     StreamDown { what: String },
     /// A stream that was down is back.
     StreamUp { what: String },
+    /// A slow action (adding a project, opening tmux) finished: `Ok` is a note to show
+    /// (possibly empty), `Err` the reason it failed.
+    Done {
+        kind: DoneKind,
+        result: Result<String, String>,
+    },
+    /// A page of a saved step's events: `Ok` is the events and the `after` for the next
+    /// page when more remain.
+    SavedPage {
+        ticket: String,
+        run: usize,
+        step: usize,
+        after: u64,
+        result: Result<(Vec<LiveEvent>, Option<u64>), String>,
+    },
+}
+
+/// Which slow action a [`Msg::Done`] ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoneKind {
+    Project,
+    Tmux,
 }
 
 /// Waits between reconnect attempts: `delays[n]` before the (n+1)th, the last one for

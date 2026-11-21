@@ -4,12 +4,12 @@
 //! Only `ApiErr::message` is ever shown: the client has already kept the token out of it.
 
 use super::agents::AgentKey;
-use super::client::{Api, ApiErr};
+use super::client::{Api, ApiErr, DoneKind, Msg};
 use super::editor::Editor;
 use super::forms::{JumpBox, ProjectForm, TicketForm};
 use super::input::{Action, Dir, KeyCtx, Mouse, key_action};
 use super::layout::{Layout, Part};
-use super::state::App;
+use super::state::{App, Saved};
 use super::tmux;
 use super::view::{Hit, HitMap, project_names};
 use crate::store::{NewTicket, TicketPatch};
@@ -24,7 +24,7 @@ mod moves;
 mod overlays;
 mod select;
 
-pub use select::select_ticket;
+pub use select::{initial_selection, select_ticket};
 
 #[allow(async_fn_in_trait)]
 pub trait ApiLike {
@@ -105,13 +105,107 @@ pub enum Overlay {
 pub struct Ui {
     pub overlay: Option<Overlay>,
     pub quit: bool,
-    /// The feed search kept by `/` then enter.
-    pub search: Option<String>,
+    /// Slow actions the UI loop has yet to start in the background.
+    pub jobs: Vec<Job>,
+    /// The project form while its request runs, to reopen with the error if it fails.
+    pub pending_project: Option<ProjectForm>,
     /// Where the layout is saved; None keeps it in memory only.
     pub home: Option<PathBuf>,
     /// The window is narrow: split tmux panes below instead of beside.
     pub narrow: bool,
     pub mouse: Mouse,
+}
+
+/// A slow action that runs in the background so the screen and the keys stay alive. The UI
+/// loop starts each one and sends back a [`Msg::Done`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Job {
+    /// Create (or add an existing) project; it can take a minute.
+    Project {
+        existing: bool,
+        body: Value,
+        name: String,
+    },
+    Split {
+        ticket: String,
+        agent: Option<usize>,
+        narrow: bool,
+    },
+    Shell {
+        ticket: String,
+        context: Context,
+    },
+}
+
+/// Run a [`Job::Project`] against the server.
+pub async fn run_api_job<A: ApiLike>(api: &A, job: &Job) -> Msg {
+    let Job::Project {
+        existing,
+        body,
+        name,
+    } = job
+    else {
+        return Msg::Done {
+            kind: DoneKind::Tmux,
+            result: Err("not a server job".into()),
+        };
+    };
+    let r = if *existing {
+        api.add_project(body).await
+    } else {
+        api.create_project(body).await
+    };
+    Msg::Done {
+        kind: DoneKind::Project,
+        result: r.map(|_| name.clone()).map_err(|e| e.message),
+    }
+}
+
+/// Run a [`Job::Split`] or [`Job::Shell`] (blocking: call it off the UI loop).
+pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
+    let result = match job {
+        Job::Split {
+            ticket,
+            agent,
+            narrow,
+        } => tmux
+            .split_live(ticket, *agent, *narrow)
+            .map(|()| String::new())
+            .map_err(|e| e.to_string()),
+        Job::Shell { ticket, context } => tmux.shell(ticket, *context).map(|()| String::new()),
+        Job::Project { .. } => Err("not a tmux job".into()),
+    };
+    Msg::Done {
+        kind: DoneKind::Tmux,
+        result,
+    }
+}
+
+/// A finished background action: reload and flash, or show why it failed (a failed project
+/// reopens its form with the reason).
+pub fn finish(
+    app: &mut App,
+    ui: &mut Ui,
+    kind: DoneKind,
+    result: Result<String, String>,
+    now: Instant,
+) {
+    match (kind, result) {
+        (DoneKind::Project, Ok(name)) => {
+            ui.pending_project = None;
+            app.needs_reload = true;
+            app.set_flash(format!("project {name} added"), now);
+        }
+        (DoneKind::Project, Err(m)) => match ui.pending_project.take() {
+            Some(mut f) if ui.overlay.is_none() => {
+                f.error = Some(m);
+                ui.overlay = Some(Overlay::Project(f));
+            }
+            _ => app.set_flash(m, now),
+        },
+        (DoneKind::Tmux, Ok(_)) => {}
+        (DoneKind::Tmux, Err(m)) => app.set_flash(m, now),
+    }
 }
 
 pub struct Actor<A, T> {
@@ -187,7 +281,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                             app.details_scroll.saturating_sub(1)
                         }
                     }
-                    Part::Live => {}
+                    Part::Live => scroll_live(app, down, 1),
                 }
             }
             Action::Lane(d) => select::step_lane(app, d),
@@ -278,9 +372,12 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                     l.iter()
                         .position(|v| v.key == app.agent && v.key != AgentKey::Main)
                 });
-                if let Err(e) = self.tmux.split_live(&id, idx, ui.narrow) {
-                    app.set_flash(e.to_string(), now);
-                }
+                app.set_flash("opening pane...", now);
+                ui.jobs.push(Job::Split {
+                    ticket: id,
+                    agent: idx,
+                    narrow: ui.narrow,
+                });
             }
             Action::Shell => {
                 let Some(t) = selected_id(app)
@@ -292,15 +389,17 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 let Some(c) = t.context else {
                     return app.set_flash("the ticket has no context; edit it first", now);
                 };
-                if let Err(e) = self.tmux.shell(&t.id, c) {
-                    app.set_flash(e, now);
-                }
+                app.set_flash("opening shell...", now);
+                ui.jobs.push(Job::Shell {
+                    ticket: t.id,
+                    context: c,
+                });
             }
             Action::Search => ui.overlay = Some(Overlay::Search(String::new())),
             Action::Keys => ui.overlay = Some(Overlay::Keys),
             Action::Jump => ui.overlay = Some(Overlay::Jump(JumpBox::default())),
             Action::Quit => ui.quit = true,
-            Action::FollowEnd => {}
+            Action::FollowEnd => app.live_scroll = 0,
             Action::Click(h) => click(app, layout, ui, h, now),
             Action::DoubleClick(h) => match h {
                 Hit::Ticket(id) => {
@@ -326,7 +425,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                     }
                     Part::Board => select::step_card(app, down, n),
                     Part::Left => select::step_left(app, down, n),
-                    Part::Live => {}
+                    Part::Live => scroll_live(app, down, n * WHEEL_LINES),
                 }
             }
         }
@@ -353,6 +452,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
             }
             (Status::Working, _) => {
                 app.followed = Some(t.id.clone());
+                app.live_scroll = 0;
                 if layout.focus != Part::Left {
                     layout.focus = Part::Live;
                 }
@@ -384,7 +484,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
         };
         match res {
             Ok(new) => store(app, new),
-            Err(e) if to == Status::Queued && e.status.is_some_and(|s| s < 500) => {
+            Err(e) if to == Status::Queued && matches!(e.status, Some(400 | 409 | 422)) => {
                 let f = TicketForm::edit(t, project_names(app), Some(e.message));
                 ui.overlay = Some(Overlay::Ticket(Box::new(f)));
             }
@@ -400,6 +500,18 @@ pub(crate) fn store(app: &mut App, new: Ticket) {
         None => app.tickets.push(new),
     }
     app.needs_reload = true;
+}
+
+/// Lines the wheel moves the live feed.
+const WHEEL_LINES: usize = 3;
+
+/// Scroll the live feed `n` lines: up leaves the end, down goes back toward it.
+fn scroll_live(app: &mut App, down: bool, n: usize) {
+    app.live_scroll = if down {
+        app.live_scroll.saturating_sub(n)
+    } else {
+        (app.live_scroll + n).min(super::view::feed_len(app).saturating_sub(1))
+    };
 }
 
 fn save_layout(app: &mut App, layout: &Layout, ui: &Ui, now: Instant) {
@@ -452,14 +564,17 @@ fn click(app: &mut App, layout: &mut Layout, ui: &mut Ui, h: Hit, now: Instant) 
             select_ticket(app, &id);
             app.agent = key;
             app.followed = Some(id);
+            app.live_scroll = 0;
             layout.focus = Part::Left;
         }
         Hit::Tab(key) => {
             app.agent = key;
+            app.live_scroll = 0;
             layout.focus = Part::Live;
         }
-        Hit::RunStep(_, run, step) => {
+        Hit::RunStep(id, run, step) => {
             app.run_sel = Some((run, step));
+            app.saved = Some(Saved::new(&id, run, step));
             layout.focus = Part::Details;
         }
     }

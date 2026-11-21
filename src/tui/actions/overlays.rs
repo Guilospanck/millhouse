@@ -1,8 +1,9 @@
 //! Keys while an overlay is open.
 
-use super::{Actor, ApiLike, Overlay, Tmux, Ui, select, store};
+use super::{Actor, ApiLike, Job, Overlay, Tmux, Ui, select, store};
 use crate::tui::editor::EditorOut;
 use crate::tui::forms::{FormOut, JumpCmd, JumpItem, JumpOut};
+use crate::tui::input::typable;
 use crate::tui::layout::{Layout, Part};
 use crate::tui::state::App;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -22,13 +23,13 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
             // any key closes the list
             Overlay::Keys => {}
             Overlay::Search(mut s) => match k.code {
-                KeyCode::Esc => ui.search = None,
-                KeyCode::Enter => ui.search = Some(s),
+                KeyCode::Esc => app.search = None,
+                KeyCode::Enter => app.search = Some(s).filter(|s| !s.is_empty()),
                 KeyCode::Backspace => {
                     s.pop();
                     ui.overlay = Some(Overlay::Search(s));
                 }
-                KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) && typable(c) => {
                     s.push(c);
                     ui.overlay = Some(Overlay::Search(s));
                 }
@@ -101,21 +102,13 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                         ui.overlay = Some(Overlay::Project(f));
                     }
                     Ok((existing, body)) => {
-                        let r = if existing {
-                            self.api.add_project(&body).await
-                        } else {
-                            self.api.create_project(&body).await
-                        };
-                        match r {
-                            Ok(_) => {
-                                app.needs_reload = true;
-                                app.set_flash(format!("project {} added", f.name.trim()), now);
-                            }
-                            Err(e) => {
-                                f.error = Some(e.message);
-                                ui.overlay = Some(Overlay::Project(f));
-                            }
-                        }
+                        app.set_flash("creating project...", now);
+                        ui.jobs.push(Job::Project {
+                            existing,
+                            body,
+                            name: f.name.trim().to_string(),
+                        });
+                        ui.pending_project = Some(f);
                     }
                 },
             },

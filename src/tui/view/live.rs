@@ -87,7 +87,11 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
     if feed.height == 0 {
         return;
     }
-    let lines = feed_lines(agents, &app.agent, feed.height as usize);
+    let lines = feed_window(
+        &all_feed_lines(agents, &app.agent, app.search.as_deref()),
+        feed.height as usize,
+        app.live_scroll,
+    );
     let pad = feed.height as usize - lines.len();
     let r = Rect::new(
         feed.x,
@@ -103,6 +107,9 @@ fn live_title(app: &App, id: &str, name: Option<&str>) -> String {
     if let Some(n) = name {
         s.push(' ');
         s.push_str(n);
+    }
+    if app.live_scroll > 0 {
+        s.push_str(" · scrolled (G follows)");
     }
     if let Some(e) = runner_entry(app, id) {
         if let (Some(step), Some(i), Some(n)) = (
@@ -120,28 +127,47 @@ fn live_title(app: &App, id: &str, name: Option<&str>) -> String {
     s
 }
 
-/// The last `max` display lines of the chosen agent's events.
-fn feed_lines(agents: &Agents, key: &AgentKey, max: usize) -> Vec<Line<'static>> {
-    let events: Vec<&Event> = agents.events_for(key).collect();
-    let mut out: Vec<Line<'static>> = vec![];
-    for e in events.iter().rev() {
-        let mut ls = event_lines(e);
-        ls.reverse();
-        out.extend(ls);
-        if out.len() >= max {
-            break;
-        }
-    }
-    out.truncate(max);
-    out.reverse();
-    out
+/// Every display line of the chosen agent's events; with a search, only the lines that
+/// contain it (case-insensitive).
+fn all_feed_lines(agents: &Agents, key: &AgentKey, search: Option<&str>) -> Vec<Line<'static>> {
+    let needle = search.filter(|s| !s.is_empty()).map(str::to_lowercase);
+    agents
+        .events_for(key)
+        .flat_map(event_lines)
+        .filter(|l| {
+            needle.as_ref().is_none_or(|n| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+                    .to_lowercase()
+                    .contains(n)
+            })
+        })
+        .collect()
+}
+
+/// The `max` lines that end `scroll` lines before the end of `lines`.
+fn feed_window(lines: &[Line<'static>], max: usize, scroll: usize) -> Vec<Line<'static>> {
+    let end = lines.len().saturating_sub(scroll);
+    lines[end.saturating_sub(max)..end].to_vec()
+}
+
+/// How many lines the followed ticket's feed has now (what the live scroll is bounded by).
+pub fn feed_len(app: &App) -> usize {
+    let Some(id) = app.followed.as_deref() else {
+        return 0;
+    };
+    app.agents.get(id).map_or(0, |a| {
+        all_feed_lines(a, &app.agent, app.search.as_deref()).len()
+    })
 }
 
 fn first_lines(text: &str) -> impl Iterator<Item = String> + '_ {
     text.lines().take(20).map(|l| truncate(l, 400))
 }
 
-fn event_lines(e: &Event) -> Vec<Line<'static>> {
+pub fn event_lines(e: &Event) -> Vec<Line<'static>> {
     match e {
         Event::Tool { tool, summary, .. } => vec![Line::from(vec![
             Span::styled(tool.clone(), theme::bold(theme::BRIGHT)),
@@ -180,7 +206,12 @@ fn event_lines(e: &Event) -> Vec<Line<'static>> {
             if let Some(c) = cost_usd {
                 s.push_str(&format!(" · {}", usd(*c)));
             }
-            vec![Line::styled(s, theme::fg(theme::DONE))]
+            let c = if outcome == "success" {
+                theme::DONE
+            } else {
+                theme::FAILED
+            };
+            vec![Line::styled(s, theme::fg(c))]
         }
         Event::Step {
             index,

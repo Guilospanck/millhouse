@@ -24,13 +24,11 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
         let rows = vec![Row::new(Line::styled("no ticket selected", theme::faint()))];
         return paint_rows(f, hits, inner, rows, 0);
     };
-    paint_rows(
-        f,
-        hits,
-        inner,
-        rows(app, t, inner.width as usize, zoomed),
-        app.details_scroll,
-    );
+    let rows = rows(app, t, inner.width as usize, zoomed);
+    // The saved step asks for its next page once its last line is on screen.
+    app.saved_at_end
+        .set(app.details_scroll + inner.height as usize >= rows.len());
+    paint_rows(f, hits, inner, rows, app.details_scroll);
 }
 
 fn kv(label: &str, value: impl Into<String>) -> Row {
@@ -228,6 +226,26 @@ fn rows(app: &App, t: &Ticket, w: usize, zoomed: bool) -> Vec<Row> {
                         .hit(Hit::RunStep(t.id.clone(), ri, si))
                         .selected(sel),
                 );
+            }
+        }
+        if let Some(sv) = app.saved.as_ref().filter(|s| s.ticket == t.id) {
+            let name = runs
+                .get(sv.run)
+                .and_then(|r| r.steps.get(sv.step))
+                .map_or("", |s| s.name.as_str());
+            rows.push(blank());
+            rows.push(head(&format!("transcript · {name}")));
+            for e in &sv.events {
+                rows.extend(super::live::event_lines(e).into_iter().map(Row::new));
+            }
+            if let Some(m) = &sv.error {
+                rows.push(Row::new(Line::styled(m.clone(), theme::fg(theme::FAILED))));
+            } else if sv.loading || sv.events.is_empty() && sv.next.is_some() {
+                rows.push(Row::new(Line::styled("loading...", theme::faint())));
+            } else if sv.next.is_some() {
+                rows.push(Row::new(Line::styled("scroll for more", theme::faint())));
+            } else if sv.events.is_empty() {
+                rows.push(Row::new(Line::styled("no events", theme::faint())));
             }
         }
         rows.push(blank());

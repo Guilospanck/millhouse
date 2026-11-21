@@ -12,11 +12,35 @@ pub fn select_ticket(app: &mut App, id: &str) {
     if app.ticket.as_deref() != Some(id) {
         app.details_scroll = 0;
         app.run_sel = None;
+        app.saved = None;
     }
     app.ticket = Some(id.to_string());
     if let Some(p) = app.find(id).and_then(|t| t.project.clone()) {
         app.project = Some(p);
     }
+}
+
+/// At the start nothing is chosen: pick the first project and follow its first working
+/// ticket (else the first working ticket anywhere).
+pub fn initial_selection(app: &mut App) {
+    if app.project.is_some() || app.ticket.is_some() {
+        return;
+    }
+    let Some(p) = project_names(app).into_iter().next() else {
+        return;
+    };
+    if app.followed.is_none() {
+        app.followed = app.all_lanes(&p)[1]
+            .first()
+            .map(|t| t.id.clone())
+            .or_else(|| {
+                app.tickets
+                    .iter()
+                    .find(|t| t.status == Status::Working)
+                    .map(|t| t.id.clone())
+            });
+    }
+    app.project = Some(p);
 }
 
 fn first_card(app: &App, project: &str) -> Option<String> {
@@ -102,6 +126,7 @@ pub fn step_project(app: &mut App, down: bool) {
     app.ticket = first_card(app, &name);
     app.details_scroll = 0;
     app.run_sel = None;
+    app.saved = None;
     app.project = Some(name);
 }
 
@@ -117,7 +142,7 @@ pub fn left_rows(app: &App) -> Vec<LeftRow> {
     let mut rows = vec![];
     for name in project_names(app) {
         rows.push(LeftRow::Project(name.clone()));
-        let lanes = app.lanes(&name);
+        let lanes = app.all_lanes(&name);
         for t in lanes[0].iter().chain(lanes[1].iter()) {
             if !matches!(t.status, Status::Working | Status::NeedsYou) {
                 continue;
@@ -156,10 +181,12 @@ pub fn step_left(app: &mut App, down: bool, n: usize) {
             app.ticket = None;
             app.details_scroll = 0;
             app.run_sel = None;
+            app.saved = None;
         }
         LeftRow::Agent(id, key) => {
             select_ticket(app, &id);
             app.agent = key;
+            app.live_scroll = 0;
         }
     }
 }
@@ -181,6 +208,7 @@ pub fn next_tab(app: &mut App) {
         .position(|a| a.key == app.agent)
         .map_or(0, |i| i + 1);
     app.agent = list[i % list.len()].key.clone();
+    app.live_scroll = 0;
 }
 
 /// `ctrl-h/j/k/l`: the visible part in that direction. Nothing while a part is zoomed.
