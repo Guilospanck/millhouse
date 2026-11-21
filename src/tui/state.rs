@@ -4,6 +4,7 @@ use super::agents::{AgentKey, Agents};
 use super::client::Msg;
 use crate::live::Event;
 use crate::ticket::{Status, Ticket};
+use crate::transcripts::RunInfo;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -28,6 +29,16 @@ pub struct App {
     pub flash: Option<(String, Instant)>,
     /// Set when a stream came back or the board changed: the UI loop reloads and clears it.
     pub needs_reload: bool,
+    /// True once a board load has succeeded; before it the board says "loading...".
+    pub loaded_once: bool,
+    /// Animation step for spinners; the UI loop bumps it.
+    pub tick: usize,
+    /// Ticket id -> its saved runs, fetched when the details are zoomed.
+    pub runs: BTreeMap<String, Vec<RunInfo>>,
+    /// The saved step chosen in the zoomed details: (run, step).
+    pub run_sel: Option<(usize, usize)>,
+    /// Lines the details part is scrolled down.
+    pub details_scroll: usize,
 }
 
 impl Default for App {
@@ -48,6 +59,11 @@ impl Default for App {
             reachable: true,
             flash: None,
             needs_reload: false,
+            loaded_once: false,
+            tick: 0,
+            runs: BTreeMap::new(),
+            run_sel: None,
+            details_scroll: 0,
         }
     }
 }
@@ -75,12 +91,16 @@ impl App {
     pub fn set_usage(&mut self, u: Value) {
         self.usage = Some(u);
     }
+    pub fn set_runs(&mut self, id: &str, r: Vec<RunInfo>) {
+        self.runs.insert(id.to_string(), r);
+    }
     pub fn set_plan(&mut self, id: &str, p: Value) {
         self.plans.insert(id.to_string(), p);
     }
 
     /// A loaded board proves the server answered.
     pub fn loaded(&mut self) {
+        self.loaded_once = true;
         self.reachable = true;
         self.needs_reload = false;
     }
@@ -274,8 +294,9 @@ mod tests {
             what: "events".into(),
         });
         assert!(a.reachable && a.needs_reload);
+        assert!(!a.loaded_once);
         a.loaded();
-        assert!(!a.needs_reload);
+        assert!(!a.needs_reload && a.loaded_once);
         a.apply(Msg::Live {
             ticket: "T".into(),
             event: Event::Note {

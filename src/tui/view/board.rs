@@ -1,0 +1,243 @@
+//! Board part: the lanes of the selected project and their cards.
+
+use super::super::agents::AgentState;
+use super::super::layout::{Layout, Part};
+use super::super::state::App;
+use super::super::theme::{self, truncate};
+use super::{Hit, HitMap, frame, pr_number, runner_entry, title};
+use crate::ticket::{Status, Ticket};
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Paragraph};
+
+const LANES: [(&str, u32); 6] = [
+    ("needs you", theme::NEEDS_YOU),
+    ("working", theme::WORKING),
+    ("queued", theme::TEXT),
+    ("in review", theme::IN_REVIEW),
+    ("backlog", theme::TEXT),
+    ("done", theme::DONE),
+];
+const CARD_H: u16 = 4;
+const MIN_COL: u16 = 8;
+
+pub fn draw(
+    f: &mut Frame,
+    hits: &mut HitMap,
+    app: &App,
+    layout: &Layout,
+    area: Rect,
+    focused: bool,
+    all_lanes: bool,
+) {
+    let name = if layout.visible(Part::Left) {
+        "board".to_string()
+    } else {
+        match &app.project {
+            Some(p) => format!("board · {p}"),
+            None => "board".to_string(),
+        }
+    };
+    let inner = frame(f, hits, area, Part::Board, title(name), focused);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let msg = |f: &mut Frame, lines: Vec<Line<'static>>| {
+        f.render_widget(Paragraph::new(lines), inner);
+    };
+    if !app.loaded_once {
+        return msg(f, vec![Line::styled("loading...", theme::faint())]);
+    }
+    if !app.reachable {
+        return msg(
+            f,
+            vec![
+                Line::styled("server not reachable", theme::bold(theme::FAILED)),
+                Line::styled("retrying...", theme::faint()),
+            ],
+        );
+    }
+    let Some(project) = app.project.as_deref() else {
+        return msg(f, vec![Line::styled("no project selected", theme::faint())]);
+    };
+    let lanes = app.lanes(project);
+
+    let mut n: u16 = if all_lanes { 6 } else { 4 };
+    while n > 1 && inner.width / n < MIN_COL {
+        n -= 1;
+    }
+    let summary_row = n < 6;
+    let col_w = inner.width / n;
+    let cards_h = inner.height.saturating_sub(1 + u16::from(summary_row));
+    for i in 0..n as usize {
+        let x = inner.x + col_w * i as u16;
+        let w = if i as u16 == n - 1 {
+            inner.right() - x
+        } else {
+            col_w
+        };
+        let lane = &lanes[i];
+        let (label, color) = LANES[i];
+        hits.push(Rect::new(x, inner.y, w, 1 + cards_h), Hit::Lane(i));
+        let head = Line::from(vec![
+            Span::styled(label.to_string(), theme::bold(color)),
+            Span::styled(format!(" {}", lane.len()), theme::faint()),
+        ]);
+        f.render_widget(Paragraph::new(head), Rect::new(x, inner.y, w, 1));
+
+        let visible = (cards_h / CARD_H) as usize;
+        if visible == 0 {
+            continue;
+        }
+        let sel = lane
+            .iter()
+            .position(|t| app.ticket.as_deref() == Some(t.id.as_str()));
+        let first = sel.map_or(0, |s| (s + 1).saturating_sub(visible));
+        let cw = if i as u16 == n - 1 {
+            w
+        } else {
+            w.saturating_sub(1)
+        };
+        for (k, t) in lane.iter().skip(first).take(visible).enumerate() {
+            let r = Rect::new(x, inner.y + 1 + k as u16 * CARD_H, cw, CARD_H);
+            card(
+                f,
+                hits,
+                app,
+                t,
+                r,
+                app.ticket.as_deref() == Some(t.id.as_str()),
+            );
+        }
+    }
+    if summary_row {
+        // backlog and done (and any lane too narrow to show) collapse into one line
+        let parts: Vec<String> = (n as usize..6)
+            .map(|i| format!("{} {}", LANES[i].0, lanes[i].len()))
+            .collect();
+        let line = Line::styled(parts.join(" · "), theme::faint());
+        f.render_widget(
+            Paragraph::new(line),
+            Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
+        );
+    }
+}
+
+fn state_color(s: Status) -> u32 {
+    match s {
+        Status::NeedsYou => theme::NEEDS_YOU,
+        Status::Working => theme::WORKING,
+        Status::InReview => theme::IN_REVIEW,
+        Status::Done => theme::DONE,
+        Status::Blocked => theme::FAILED,
+        Status::Queued | Status::Backlog => theme::FAINT,
+    }
+}
+
+fn card(f: &mut Frame, hits: &mut HitMap, app: &App, t: &Ticket, r: Rect, selected: bool) {
+    if r.width < 4 || r.height < CARD_H {
+        return;
+    }
+    let border = if selected {
+        theme::WORKING
+    } else {
+        theme::FRAME
+    };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::fg(border));
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    // the state bar replaces the left border beside the two text lines
+    let bar = theme::fg(state_color(t.status));
+    for y in inner.y..inner.bottom() {
+        f.buffer_mut()[(r.x, y)].set_symbol("▌").set_style(bar);
+    }
+    let w = inner.width as usize;
+    let name = t.title.clone().unwrap_or_else(|| t.id.clone());
+    let name_style = if selected {
+        theme::bold(theme::BRIGHT)
+    } else {
+        theme::text()
+    };
+    f.render_widget(
+        Paragraph::new(Line::styled(truncate(&name, w), name_style)),
+        Rect::new(inner.x, inner.y, inner.width, 1),
+    );
+    f.render_widget(
+        Paragraph::new(state_line(app, t, w)),
+        Rect::new(inner.x, inner.y + 1, inner.width, 1),
+    );
+    hits.push(r, Hit::Ticket(t.id.clone()));
+}
+
+fn state_line(app: &App, t: &Ticket, w: usize) -> Line<'static> {
+    match t.status {
+        Status::NeedsYou => {
+            let q = t
+                .question
+                .as_ref()
+                .map(|q| q.text.as_str())
+                .unwrap_or("needs you");
+            let q = q.lines().next().unwrap_or("");
+            Line::from(vec![
+                Span::styled("◉ ", theme::fg(theme::NEEDS_YOU)),
+                Span::styled(
+                    truncate(q, w.saturating_sub(2)),
+                    theme::fg(theme::NEEDS_YOU),
+                ),
+            ])
+        }
+        Status::Blocked => Line::from(vec![
+            Span::styled("✕ ", theme::fg(theme::FAILED)),
+            Span::styled("blocked", theme::fg(theme::FAILED)),
+        ]),
+        Status::Working => working_line(app, t),
+        Status::Queued => Line::from(vec![
+            Span::styled("◌ ", theme::faint()),
+            Span::styled("any free computer", theme::faint()),
+        ]),
+        Status::InReview => {
+            let pr = t.pr_url.as_deref().and_then(pr_number);
+            Line::from(vec![
+                Span::styled("◆ ", theme::fg(theme::IN_REVIEW)),
+                Span::styled(
+                    pr.map_or("in review".to_string(), |n| format!("PR #{n}")),
+                    theme::fg(theme::IN_REVIEW),
+                ),
+            ])
+        }
+        Status::Backlog => Line::styled("· backlog", theme::faint()),
+        Status::Done => Line::styled("✓ done", theme::fg(theme::DONE)),
+    }
+}
+
+fn working_line(app: &App, t: &Ticket) -> Line<'static> {
+    let agents = app.agents.get(&t.id).map(|a| a.list()).unwrap_or_default();
+    let mut spans = vec![];
+    for a in &agents {
+        let (glyph, color) = match a.state {
+            AgentState::Working => ("●", theme::WORKING),
+            AgentState::Asks => ("◉", theme::NEEDS_YOU),
+            AgentState::Done => ("●", theme::DONE),
+        };
+        spans.push(Span::styled(glyph, theme::fg(color)));
+    }
+    if !spans.is_empty() {
+        spans.push(Span::raw(" "));
+    }
+    let step = runner_entry(app, &t.id).and_then(|e| {
+        let name = e.get("step")?.as_str()?;
+        let i = e.get("index")?.as_u64()?;
+        let n = e.get("total")?.as_u64()?;
+        Some(format!("{name} {i}/{n}"))
+    });
+    let text = if agents.len() > 1 {
+        format!("{} agents", agents.len())
+    } else {
+        step.unwrap_or_else(|| "working".into())
+    };
+    spans.push(Span::styled(text, theme::text()));
+    Line::from(spans)
+}
