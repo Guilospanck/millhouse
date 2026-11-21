@@ -7,6 +7,7 @@ pub mod mcp;
 pub mod osh;
 pub mod playbook;
 pub mod playbooks;
+pub mod projects;
 pub mod runner;
 pub mod runner_state;
 pub mod setup;
