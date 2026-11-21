@@ -1,7 +1,7 @@
 use millhouse::config::Config;
 use millhouse::osh::{FakeTransport, OshClient, OshError, OshTransport};
 use millhouse::playbook::{Action, AttachmentNote, NOTE_SKIPPED, RESULT_FILE, legacy_plan};
-use millhouse::runner::{CANCELLED_NOTE, Runner, RunnerExtras};
+use millhouse::runner::{CANCELLED_NOTE, Runner, RunnerExtras, SETUP_TAG, setup_hint};
 use millhouse::runner_state::{RunRecord, RunnerState, RunnerStatus};
 use millhouse::store::{Filter, NewTicket, Store, TicketEntry};
 use millhouse::ticket::{Context, Priority, Status, Ticket};
@@ -78,6 +78,7 @@ fn setup_full<T: OshTransport>(
         status: status.clone(),
         playbooks_dir: playbooks.then(|| dir.path().join("playbooks")),
         transcripts: Some(Transcripts::new(&dir.path().join(TRANSCRIPTS_HOME))),
+        projects_dir: Some(dir.path().join("projects")),
     };
     let runner = Runner::new_with(
         store.clone(),
@@ -5162,4 +5163,230 @@ async fn requeued_run_does_not_collide_with_earlier_screenshots() {
     let names = attachment_names(&t);
     assert_eq!(names.len(), 2, "{names:?}");
     assert_ne!(names[0], names[1]);
+}
+
+// Projects: a project file's `repo_url` and the `setup` hint.
+
+/// Write `<dir>/projects/<name>.toml` with `body`.
+fn project_file<T: OshTransport>(env: &Env<T>, name: &str, body: &str) {
+    let dir = env.dir.path().join("projects");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{name}.toml")), body).unwrap();
+}
+
+const CREATED: &str = "created_at = \"2026-11-21T10:00:00Z\"\n";
+
+/// A queued ticket of `project` with `tags`.
+fn queued_project<T: OshTransport>(
+    env: &Env<T>,
+    project: &str,
+    context: Context,
+    tags: &[&str],
+) -> String {
+    let t = env
+        .store
+        .create(
+            NewTicket {
+                title: "Set up".into(),
+                project: project.into(),
+                context,
+                tags: tags.iter().map(|s| s.to_string()).collect(),
+                description: "Start it.".into(),
+                priority: Some(Priority::Normal),
+            },
+            "owner",
+        )
+        .unwrap();
+    env.store.queue(&t.id, "owner").unwrap();
+    t.id
+}
+
+/// The repository URL the run's sandbox got and the one its prepare step cloned.
+fn cloned_urls(fake: &FakeTransport) -> (Value, Value) {
+    let applies = calls_of(fake, "sandbox_apply");
+    let execs = calls_of(fake, "sandbox_exec");
+    (
+        applies[0]["spec"]["repo"]["url"].clone(),
+        execs[0]["argv"][5].clone(),
+    )
+}
+
+#[tokio::test]
+async fn project_repo_url_is_cloned() {
+    let env = setup(1);
+    project_file(
+        &env,
+        "foo",
+        &format!(
+            "context = \"personal\"\nrepo_url = \"https://example.com/own/foo.git\"\n{CREATED}"
+        ),
+    );
+    let id = queued_project(&env, "foo", Context::Personal, &[]);
+    script_run(&env.fake, result_file(DONE));
+    run_once(&env).await;
+    assert_eq!(ticket(&env, &id).status, Status::InReview);
+    let (spec, argv) = cloned_urls(&env.fake);
+    assert_eq!(spec, "https://example.com/own/foo.git");
+    assert_eq!(argv, "https://example.com/own/foo.git");
+}
+
+#[tokio::test]
+async fn project_without_repo_url_uses_the_template() {
+    let env = setup(1);
+    project_file(&env, "foo", &format!("context = \"personal\"\n{CREATED}"));
+    let id = queued_project(&env, "foo", Context::Personal, &[]);
+    script_run(&env.fake, result_file(DONE));
+    run_once(&env).await;
+    assert_eq!(ticket(&env, &id).status, Status::InReview);
+    let (spec, argv) = cloned_urls(&env.fake);
+    assert_eq!(spec, "https://example.com/foo.git");
+    assert_eq!(argv, "https://example.com/foo.git");
+}
+
+#[tokio::test]
+async fn ticket_context_wins_over_the_project_file() {
+    let work = "[contexts.work]\nrepo_url_template = \"https://work.example.com/{project}.git\"\ntoken_env_var = \"WORK_TOKEN\"\n";
+    let env = setup_with(1, &format!("{PERSONAL}{work}"));
+    project_file(&env, "foo", &format!("context = \"work\"\n{CREATED}"));
+    let id = queued_project(&env, "foo", Context::Personal, &[]);
+    script_run(&env.fake, result_file(DONE));
+    run_once(&env).await;
+    assert_eq!(ticket(&env, &id).status, Status::InReview);
+    let spec = &calls_of(&env.fake, "sandbox_apply")[0]["spec"];
+    assert_eq!(spec["name"], json!(sandbox_of(&id)));
+    assert_eq!(
+        spec["repo"],
+        json!({"url": "https://example.com/foo.git", "env_var": "MILLHOUSE_GITHUB_TOKEN"})
+    );
+}
+
+#[tokio::test]
+async fn project_with_path_chars_uses_the_template() {
+    let env = setup(1);
+    // `<dir>/projects/../x.toml`: never read.
+    std::fs::write(
+        env.dir.path().join("x.toml"),
+        format!("context = \"personal\"\nrepo_url = \"https://evil.example.com/x.git\"\n{CREATED}"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(env.dir.path().join("projects")).unwrap();
+    let id = queued_project(&env, "../x", Context::Personal, &[]);
+    script_run(&env.fake, result_file(DONE));
+    run_once(&env).await;
+    assert_eq!(ticket(&env, &id).status, Status::InReview);
+    let (spec, argv) = cloned_urls(&env.fake);
+    assert_eq!(spec, "https://example.com/../x.git");
+    assert_eq!(argv, "https://example.com/../x.git");
+}
+
+#[tokio::test]
+async fn broken_project_file_blocks_the_run() {
+    let env = setup(1);
+    project_file(&env, "foo", "nope");
+    let id = queued_project(&env, "foo", Context::Personal, &[]);
+    run_once(&env).await;
+    let r = blocked_reason(&ticket(&env, &id));
+    assert!(r.starts_with("project foo: "), "{r}");
+    assert!(calls_of(&env.fake, "sandbox_apply").is_empty());
+}
+
+#[tokio::test]
+async fn setup_ticket_prepare_failure_gets_the_token_hint() {
+    let env = setup(1);
+    let id = queued_project(&env, "foo", Context::Personal, &[SETUP_TAG]);
+    script_failed_prepare(&env.fake, exited(128), "fatal: repository not found");
+    run_once(&env).await;
+    let r = blocked_reason(&ticket(&env, &id));
+    assert!(r.contains("fatal: repository not found"), "{r}");
+    let hint = setup_hint("https://example.com/foo.git");
+    assert_eq!(
+        hint,
+        "if the agent token is limited to selected repositories, add https://example.com/foo.git at https://github.com/settings/personal-access-tokens"
+    );
+    assert!(r.ends_with(&format!("not found\n{hint}")), "{r}");
+    assert_eq!(
+        setup_hint("git@github.com:own/foo.git"),
+        "if the agent token is limited to selected repositories, add own/foo at https://github.com/settings/personal-access-tokens"
+    );
+}
+
+#[tokio::test]
+async fn other_prepare_failure_has_no_hint() {
+    let env = setup(1);
+    let id = queued_project(&env, "foo", Context::Personal, &[]);
+    script_failed_prepare(&env.fake, exited(128), "fatal: repository not found");
+    run_once(&env).await;
+    let r = blocked_reason(&ticket(&env, &id));
+    assert!(r.contains("fatal: repository not found"), "{r}");
+    assert!(!r.contains("personal-access-tokens"), "{r}");
+}
+
+#[tokio::test]
+async fn setup_hint_survives_a_long_prepare_output() {
+    let env = setup(1);
+    let id = queued_project(&env, "foo", Context::Personal, &[SETUP_TAG]);
+    let long = format!("{}é-END", "x".repeat(5000));
+    script_failed_prepare(&env.fake, exited(1), &long);
+    run_once(&env).await;
+    let r = blocked_reason(&ticket(&env, &id));
+    let hint = setup_hint("https://example.com/foo.git");
+    assert!(r.chars().count() <= 500, "{}", r.chars().count());
+    assert!(r.ends_with(&format!("é-END\n{hint}")), "{r}");
+}
+
+/// A resumed run (a record from before playbooks) clones the project's `repo_url`, and its
+/// failed `prepare` gets the hint for that repository.
+#[tokio::test(start_paused = true)]
+async fn resumed_setup_prepare_failure_gets_the_project_hint() {
+    let env = setup(1);
+    project_file(
+        &env,
+        "foo",
+        &format!(
+            "context = \"personal\"\nrepo_url = \"https://github.com/own/foo.git\"\n{CREATED}"
+        ),
+    );
+    let id = queued_project(&env, "foo", Context::Personal, &[SETUP_TAG]);
+    env.store
+        .set_status(&id, Status::Working, Some("runner: started"), "runner")
+        .unwrap();
+    env.state
+        .put(RunRecord {
+            ticket: id.clone(),
+            sandbox: sandbox_of(&id),
+            stage: "prepare".into(),
+            job: Some("j-prepare".into()),
+            plan: None,
+            asked: None,
+        })
+        .unwrap();
+    env.fake.script("job_status", vec![exited(128)]);
+    script_output(&env.fake, "fatal: repository not found");
+    env.runner.resume().await;
+    env.runner.wait_idle().await;
+    let r = blocked_reason(&ticket(&env, &id));
+    assert!(r.contains("fatal: repository not found"), "{r}");
+    assert!(
+        r.ends_with("not found\nif the agent token is limited to selected repositories, add own/foo at https://github.com/settings/personal-access-tokens"),
+        "{r}"
+    );
+}
+
+/// A hand-edited `repo_url` of another scheme (`file://`, `ext::`) is never cloned.
+#[tokio::test]
+async fn project_repo_url_of_another_scheme_blocks_the_run() {
+    let env = setup(1);
+    project_file(
+        &env,
+        "foo",
+        &format!("context = \"personal\"\nrepo_url = \"file:///etc\"\n{CREATED}"),
+    );
+    let id = queued_project(&env, "foo", Context::Personal, &[]);
+    run_once(&env).await;
+    let r = blocked_reason(&ticket(&env, &id));
+    assert!(
+        r.starts_with("project foo: repo_url must start with"),
+        "{r}"
+    );
+    assert!(calls_of(&env.fake, "sandbox_apply").is_empty());
 }

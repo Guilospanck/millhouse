@@ -7,6 +7,7 @@
 
 use crate::config::{Config, ContextConfig, read_osh_token};
 use crate::follow::{FOLLOW_EVERY, Followers};
+use crate::gh::github_slug;
 use crate::live::outcome_of;
 use crate::osh::{
     ExecResult, HttpTransport, JobInfo, JobState, OshClient, OshError, OshTransport, OutputReader,
@@ -18,6 +19,7 @@ use crate::playbook::{
     legacy_plan, parse_question, parse_report, usage_line,
 };
 use crate::playbooks::{self, PlaybookFile};
+use crate::projects::{PROJECTS_DIR, check_repo_url, read_project};
 use crate::runner_state::{Asked, RunRecord, RunnerState, RunnerStatus, StepProgress, WaitReason};
 use crate::store::{self, Filter, IfStatus, Store, StoreError, TicketEntry};
 use crate::ticket::{Context, Priority, Question, Status, Ticket};
@@ -61,6 +63,54 @@ const REPORT_MAX_BYTES: usize = 128 * 1024 * 1024;
 const LINE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Most chars of a panic message kept in a `runner crashed` reason.
 const PANIC_TEXT_CHARS: usize = 200;
+/// The tag of a project's first ticket: its failed `prepare` step gets `setup_hint`.
+pub use crate::projects::SETUP_TAG;
+
+/// What the reason of a `setup` ticket's failed `prepare` step ends with: a clone failure
+/// cannot be told apart from others, and a token limited to selected repositories is the
+/// likely cause for a new repository.
+pub fn setup_hint(repo_url: &str) -> String {
+    let repo = github_slug(repo_url)
+        .map(|(o, n)| format!("{o}/{n}"))
+        .unwrap_or_else(|| repo_url.to_string());
+    format!(
+        "if the agent token is limited to selected repositories, add {repo} at https://github.com/settings/personal-access-tokens"
+    )
+}
+
+/// The end of `why`, a new line and the whole `hint`, at most `REASON_MAX_CHARS` chars.
+fn reason_with_hint(why: &str, hint: &str) -> String {
+    let room = REASON_MAX_CHARS.saturating_sub(hint.chars().count() + 1);
+    if room == 0 {
+        return hint.chars().take(REASON_MAX_CHARS).collect();
+    }
+    let why = reason("", why);
+    let n = why.chars().count();
+    let tail: String = why.chars().skip(n.saturating_sub(room)).collect();
+    format!("{tail}\n{hint}")
+}
+
+/// `end` with the setup hint for `repo_url` added when the run of a `setup` ticket
+/// blocked at its `prepare` step.
+fn setup_hinted(end: End, setup: bool, plan: &SavedPlan, repo_url: &str) -> End {
+    match end {
+        End::Blocked(why)
+            if setup
+                && plan
+                    .steps
+                    .get(plan.index)
+                    .is_some_and(|s| s.phase == Phase::Prepare) =>
+        {
+            End::Blocked(reason_with_hint(&why, &setup_hint(repo_url)))
+        }
+        end => end,
+    }
+}
+
+fn is_setup(t: &Ticket) -> bool {
+    t.tags.iter().any(|g| g == SETUP_TAG)
+}
+
 /// A ticket with this tag runs without its attachments (no osh share is asked for).
 pub const NO_ATTACHMENTS_TAG: &str = "no-attachments";
 /// First line of the reason when osh refuses the attachments share; osh's steps follow.
@@ -622,6 +672,7 @@ struct Inner<T: OshTransport> {
     backoff: Mutex<OshBackoff>,
     status: RunnerStatus,
     playbooks_dir: Option<PathBuf>,
+    projects_dir: Option<PathBuf>,
     transcripts: Option<Transcripts>,
     /// Saves a transcript reads through, when set (the followers' own osh client in
     /// `start_with`); else the runner's.
@@ -656,6 +707,8 @@ pub struct RunnerExtras {
     pub playbooks_dir: Option<PathBuf>,
     /// Where a Claude step's output is saved; `None` saves nothing.
     pub transcripts: Option<Transcripts>,
+    /// The project folder; `None` clones every project from its context's template.
+    pub projects_dir: Option<PathBuf>,
 }
 
 impl<T: OshTransport> Clone for Runner<T> {
@@ -707,6 +760,7 @@ impl<T: OshTransport> Runner<T> {
                 backoff: Mutex::new(OshBackoff::new(poll_interval)),
                 status: extras.status,
                 playbooks_dir: extras.playbooks_dir,
+                projects_dir: extras.projects_dir,
                 transcripts: extras.transcripts,
                 save_osh: Mutex::new(None),
                 pauses: Default::default(),
@@ -992,7 +1046,8 @@ impl<T: OshTransport> Runner<T> {
     ///
     /// The playbook files are read here, before the claim, and only here: the list built
     /// from them at the claim is saved and followed to the end, so an edit applies to the
-    /// next ticket. A file that fails to parse blocks the ticket.
+    /// next ticket. A file that fails to parse blocks the ticket. The project file is read
+    /// here too, for the repository; a broken one blocks the ticket as well.
     async fn run_ticket(&self, id: &str) {
         let t = {
             let id2 = id.to_string();
@@ -1008,10 +1063,16 @@ impl<T: OshTransport> Runner<T> {
             return;
         }
         let loaded = match self.settings(&t) {
-            Ok(v) => self.load_playbooks().await.map(|files| (v, files)),
+            Ok((ctx, project)) => match self.repo_url(&ctx, &project).await {
+                Ok(url) => self
+                    .load_playbooks()
+                    .await
+                    .map(|files| ((ctx, project, url), files)),
+                Err(r) => Err(r),
+            },
             Err(r) => Err(r),
         };
-        let ((ctx, project), files) = match loaded {
+        let ((ctx, project, repo_url), files) = match loaded {
             Ok(v) => v,
             Err(r) => {
                 self.guarded(id, Status::Queued, move |s, id, expect| {
@@ -1029,7 +1090,9 @@ impl<T: OshTransport> Runner<T> {
         if claimed != Wrote::Done {
             return;
         }
-        let end = self.drive(&t, &ctx, &project, &files, utc_stamp()).await;
+        let end = self
+            .drive(&t, &ctx, &project, &repo_url, &files, utc_stamp())
+            .await;
         self.finish(id, end).await;
         self.forget(id).await;
     }
@@ -1044,6 +1107,29 @@ impl<T: OshTransport> Runner<T> {
             .await
             .unwrap_or_else(|e| Err(format!("playbooks: cannot read: {e}")))
             .map_err(|e| reason_head("", &e))
+    }
+
+    /// The repository a run of `project` clones: its project file's `repo_url`, else the
+    /// context's template; or why it cannot run (`project <name>: <error>`). A name that
+    /// is not a valid project name is never looked up, so it cannot reach outside the
+    /// project folder. The ticket's context is used whatever the file names.
+    async fn repo_url(&self, ctx: &ContextConfig, project: &str) -> Result<String, String> {
+        let Some(dir) = self.inner.projects_dir.clone() else {
+            return Ok(ctx.repo_url(project));
+        };
+        let name = project.to_string();
+        let file = tokio::task::spawn_blocking(move || read_project(&dir, &name))
+            .await
+            .unwrap_or_else(|e| Err(format!("project {project}: cannot read: {e}")))
+            .map_err(|e| reason_head("", &e))?;
+        match file.and_then(|f| f.repo_url) {
+            Some(url) => {
+                check_repo_url(&url)
+                    .map_err(|e| reason_head(&format!("project {project}: "), &e))?;
+                Ok(url)
+            }
+            None => Ok(ctx.repo_url(project)),
+        }
     }
 
     /// Carry on with a run an earlier runner process started, from its record. `context`:
@@ -1098,6 +1184,7 @@ impl<T: OshTransport> Runner<T> {
                 .end_exec(id, &rec.sandbox, context, &mut plan, job, None, &mut asked)
                 .await;
             if let Err(end) = self.settle(id, &mut plan, r, &mut asked).await {
+                let end = self.resume_hinted(id, &plan, end).await;
                 self.collect_for(id, &rec.sandbox, &plan.started, &end)
                     .await;
                 return end;
@@ -1106,9 +1193,33 @@ impl<T: OshTransport> Runner<T> {
         let end = self
             .run_from(id, &rec.sandbox, context, &mut plan, asked)
             .await;
+        let end = self.resume_hinted(id, &plan, end).await;
         self.collect_for(id, &rec.sandbox, &plan.started, &end)
             .await;
         end
+    }
+
+    /// As [`setup_hinted`] for a resumed run: the ticket's tags are read again, and the
+    /// repository is the one its `prepare` step was given (`sh -c <script> sh <project>
+    /// <repo url> <branch>`). A ticket that cannot be read gets no hint.
+    async fn resume_hinted(&self, id: &str, plan: &SavedPlan, end: End) -> End {
+        let at_prepare = plan
+            .steps
+            .get(plan.index)
+            .filter(|s| s.phase == Phase::Prepare);
+        let url = match at_prepare.map(|s| &s.action) {
+            Some(Action::Exec { argv, .. }) => argv.get(5).cloned(),
+            _ => None,
+        };
+        let (End::Blocked(_), Some(url)) = (&end, url) else {
+            return end;
+        };
+        let id = id.to_string();
+        let setup = self
+            .with_store(move |s| s.get(&id))
+            .await
+            .is_ok_and(|t| is_setup(&t));
+        setup_hinted(end, setup, plan, &url)
     }
 
     /// Today's list for a record written before playbooks, at the record's stage (found
@@ -1121,14 +1232,9 @@ impl<T: OshTransport> Runner<T> {
         .await;
         let t = read.map_err(|e| End::Blocked(reason(&format!("{LOST_RUN}: "), &e.to_string())))?;
         let (ctx, project) = self.settings(&t).map_err(End::Blocked)?;
+        let repo_url = self.repo_url(&ctx, &project).await.map_err(End::Blocked)?;
         let (_, note) = self.attachments(&t);
-        let mut plan = legacy_plan(
-            &t,
-            &ctx.repo_url(&project),
-            &project,
-            &note,
-            ctx.stage_max_secs,
-        );
+        let mut plan = legacy_plan(&t, &repo_url, &project, &note, ctx.stage_max_secs);
         plan.started = utc_stamp();
         plan.index = plan
             .steps
@@ -1201,6 +1307,7 @@ impl<T: OshTransport> Runner<T> {
         t: &Ticket,
         ctx: &ContextConfig,
         project: &str,
+        repo_url: &str,
         files: &[PlaybookFile],
         started: String,
     ) -> End {
@@ -1209,7 +1316,6 @@ impl<T: OshTransport> Runner<T> {
             return End::Blocked("ticket has no context".into());
         };
         let sandbox = sandbox_name(context, &t.id);
-        let repo_url = ctx.repo_url(project);
         let (share, note) = self.attachments(t);
         let mut sel = playbooks::select(files, t);
         // No playbook fits: today's run, which never retries.
@@ -1219,13 +1325,13 @@ impl<T: OshTransport> Runner<T> {
         let mut plan = build_plan(
             &sel,
             t,
-            &repo_url,
+            repo_url,
             project,
             &note,
             ctx.stage_max_secs,
             started,
         );
-        let mut spec = Self::sandbox_spec(&sandbox, ctx, &repo_url);
+        let mut spec = Self::sandbox_spec(&sandbox, ctx, repo_url);
         if let Some(share) = &share {
             spec["share"] = share.clone();
         }
@@ -1254,6 +1360,7 @@ impl<T: OshTransport> Runner<T> {
         let end = self
             .run_from(&t.id, &sandbox, Some(context), &mut plan, None)
             .await;
+        let end = setup_hinted(end, is_setup(t), &plan, repo_url);
         self.collect_for(&t.id, &sandbox, &plan.started, &end).await;
         end
     }
@@ -2617,6 +2724,7 @@ pub async fn start(
         status: status.clone(),
         playbooks_dir: Some(home.join(PLAYBOOKS_DIR)),
         transcripts: Some(Transcripts::new(home)),
+        projects_dir: Some(home.join(PROJECTS_DIR)),
     };
     let runner = Runner::new_with(
         store,
