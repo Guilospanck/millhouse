@@ -257,6 +257,9 @@ async fn queued_ticket_runs_all_stages_in_order_and_ends_in_review_with_pr_url()
     let Action::Exec { argv: prepare, .. } = &plan.steps[0].action else {
         panic!("prepare is not an exec step");
     };
+    // The legacy list's prepare, but given the ticket's folder (legacy passes none).
+    let mut prepare = prepare.clone();
+    prepare[7] = files(&id).dir;
     assert_eq!(execs[0]["argv"], json!(prepare));
     assert_eq!(execs[0]["wait_secs"], 0);
     // The agent removes its result and question files and starts in the ticket's checkout:
@@ -1511,10 +1514,7 @@ impl OshTransport for StaleResultFile {
                 .iter()
                 .map(|a| a.as_str().unwrap().to_string())
                 .collect();
-            let removes = argv
-                .iter()
-                .any(|a| a.lines().any(|l| l == "rm -f -- /sandbox/result.json"));
-            if removes {
+            if removes_ticket_result(&argv) {
                 self.removed.store(true, Ordering::SeqCst);
             }
             if argv.iter().any(|a| a == "claude") {
@@ -1565,13 +1565,18 @@ async fn stale_result_file_in_a_reused_sandbox_never_counts() {
     );
     let execs = calls_of(&env.fake, "sandbox_exec");
     assert_eq!(execs.len(), 3, "{execs:#?}");
-    let prepare = execs[0]["argv"][2].as_str().unwrap();
-    assert!(
-        prepare
-            .lines()
-            .any(|l| l == "rm -f -- /sandbox/result.json"),
-        "{prepare}"
-    );
+    let prepare: Vec<String> = serde_json::from_value(execs[0]["argv"].clone()).unwrap();
+    assert!(removes_ticket_result(&prepare), "{prepare:?}");
+    assert_eq!(prepare[7], files(&id).dir);
+}
+
+/// Whether `argv` is `prepare` given a ticket folder (`$4`), whose result file it removes.
+fn removes_ticket_result(argv: &[String]) -> bool {
+    argv.len() == 8
+        && argv[7].starts_with("/sandbox/tickets/")
+        && argv[2].lines().any(|l| {
+            l == r#"rm -f -- "$files/result.json" "$files/step-result.json" "$files/question.json""#
+        })
 }
 
 const WORK: &str = "[contexts.work]\nrepo_url_template = \"https://work.example.com/{project}.git\"\nproviders = [\"claude-work\"]\n";

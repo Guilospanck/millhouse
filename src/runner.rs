@@ -1232,7 +1232,7 @@ impl<T: OshTransport> Runner<T> {
 
     /// As [`setup_hinted`] for a resumed run: the ticket's tags are read again, and the
     /// repository is the one its `prepare` step was given (`sh -c <script> sh <project>
-    /// <repo url> <branch>`). A ticket that cannot be read gets no hint.
+    /// <repo url> <branch> <ticket folder>`). A ticket that cannot be read gets no hint.
     async fn resume_hinted(&self, id: &str, plan: &SavedPlan, end: End) -> End {
         let at_prepare = plan
             .steps
