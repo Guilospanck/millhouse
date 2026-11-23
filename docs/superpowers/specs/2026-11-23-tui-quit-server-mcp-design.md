@@ -180,6 +180,16 @@ computers it shows only what `mcp status` gives.
 - Look 5 colours: `●` green `#9ece6a` for on/serving/registered, red `#f7768e` for off/not
   running, amber `#ff9e64` for "registered but points elsewhere" and for errors.
 
+## Target for item 8 (owner, 2026-11-23)
+
+The owner's goal for several computers is ONE millhouse server with one ticket list that sends
+each ticket's agent to a chosen computer (or any free one) through osh's gateways (local, VM,
+remote); those computers then need osh only, not millhouse. This design's `computers.toml` and
+SSH runner are for managing and reaching millhouse servers; item 8 must be able to reuse the
+same entries as places agents run (an entry names the computer; how agents reach it, osh
+gateway or SSH, is a field item 8 adds), so nothing here may assume every computer runs
+`millhouse serve`. The panel shows "no millhouse server" for such a computer, not an error.
+
 ## Builder-check answers (my calls, 2026-11-23)
 
 1. `mcp status --json` reports `server.port` from that computer's `config.toml` (default 7878)
