@@ -121,13 +121,26 @@ pub fn draw(
     }
     if summary_row {
         // backlog and done (and any lane too narrow to show) collapse into one line
-        let parts: Vec<String> = (n as usize..6)
-            .map(|i| format!("{} {}", LANES[i].0, lanes[i].len()))
-            .collect();
-        let line = Line::styled(parts.join(" · "), theme::faint());
+        // and each name is a drop region for its lane
+        let y = inner.bottom() - 1;
+        let mut x = inner.x;
+        let mut spans = vec![];
+        for i in n as usize..6 {
+            if i > n as usize {
+                spans.push(Span::styled(" · ", theme::faint()));
+                x += 3;
+            }
+            let text = format!("{} {}", LANES[i].0, lanes[i].len());
+            let w = (text.chars().count() as u16).min(inner.right().saturating_sub(x));
+            if w > 0 {
+                hits.push(Rect::new(x, y, w, 1), Hit::Lane(i));
+            }
+            x += text.chars().count() as u16;
+            spans.push(Span::styled(text, theme::faint()));
+        }
         f.render_widget(
-            Paragraph::new(line),
-            Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
+            Paragraph::new(Line::from(spans)),
+            Rect::new(inner.x, y, inner.width, 1),
         );
     }
 }

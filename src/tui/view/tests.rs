@@ -1060,3 +1060,32 @@ fn bottom_hint_follows_what_is_on_screen() {
     assert!(l.contains("y yes") && l.contains("n/esc cancel"), "{l}");
     assert!(!l.contains("r register"), "{l}");
 }
+
+#[test]
+fn the_summary_row_takes_drops_for_backlog_and_done() {
+    let a = app(vec![ticket("R-1", Status::InReview)]);
+    let (b, hits) = render(&a, &Layout::default(), 120, 30);
+    let board = hits.area_of(&Hit::Part(Part::Board)).unwrap();
+    let y = board.bottom() - 2; // the summary line, inside the frame
+    assert!(row(&b, y).contains("backlog"), "{}", row(&b, y));
+    for lane in [4, 5] {
+        let r = hits
+            .area_of(&Hit::Lane(lane))
+            .unwrap_or_else(|| panic!("no drop region for lane {lane}"));
+        assert_eq!(r.y, y, "lane {lane} region not on the summary line");
+    }
+}
+
+#[test]
+fn the_live_title_spins_only_while_the_ticket_works() {
+    for (s, spins) in [(Status::Working, true), (Status::InReview, false)] {
+        let mut a = app(vec![ticket("T-1", s)]);
+        a.followed = Some("T-1".into());
+        notes(&mut a, 1);
+        let (b, hits) = render(&a, &Layout::default(), 120, 30);
+        let live = hits.area_of(&Hit::Part(Part::Live)).unwrap();
+        let top = row(&b, live.y);
+        let spinning = theme::SPINNER.iter().any(|c| top.contains(*c));
+        assert_eq!(spinning, spins, "{s:?}: {top}");
+    }
+}

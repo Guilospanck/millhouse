@@ -6,6 +6,7 @@ use super::super::state::App;
 use super::super::theme::{self, truncate, usd};
 use super::{Hit, HitMap, agent_glyph, computer_name, frame, runner_entry, title};
 use crate::live::Event;
+use crate::ticket::Status;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -103,7 +104,16 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
 }
 
 fn live_title(app: &App, id: &str, name: Option<&str>) -> String {
-    let mut s = format!("{} {id}", theme::spinner(app.tick));
+    // the spinner only while the ticket works; afterwards the glyph of where it ended up
+    let glyph = match app.find(id).map(|t| t.status) {
+        Some(Status::Working) | None => theme::spinner(app.tick),
+        Some(Status::NeedsYou) => '◉',
+        Some(Status::Blocked) => '✕',
+        Some(Status::InReview) => '◆',
+        Some(Status::Done) => '✓',
+        Some(Status::Queued | Status::Backlog) => '◌',
+    };
+    let mut s = format!("{glyph} {id}");
     if let Some(n) = name {
         s.push(' ');
         s.push_str(n);

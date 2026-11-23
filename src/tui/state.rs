@@ -295,7 +295,8 @@ impl App {
         let mut v: Vec<&Ticket> = self
             .tickets
             .iter()
-            .filter(|t| t.status == Status::NeedsYou)
+            // blocked tickets are drawn in the needs-you lane and wait for the owner too
+            .filter(|t| matches!(t.status, Status::NeedsYou | Status::Blocked))
             .collect();
         v.sort_by_key(|t| {
             (
@@ -389,7 +390,8 @@ mod tests {
         assert_eq!(ids(3), ["F"]);
         assert_eq!(ids(4), ["G"]);
         assert_eq!(ids(5), ["E"]);
-        assert_eq!(a.needs_you_count(), 1);
+        // blocked waits for the owner too: counted with the lane it is drawn in
+        assert_eq!(a.needs_you_count(), 2);
         assert_eq!(a.working_count(), 1);
     }
 
@@ -411,6 +413,16 @@ mod tests {
         assert_eq!(a.next_needs_you().as_deref(), Some("N1"));
         a.set_tickets(vec![]);
         assert_eq!(a.next_needs_you(), None);
+    }
+
+    #[test]
+    fn next_needs_you_finds_a_blocked_ticket() {
+        let mut a = App::new();
+        a.set_tickets(vec![
+            t("B", "p", Status::Blocked, 10),
+            t("R", "p", Status::InReview, 5),
+        ]);
+        assert_eq!(a.next_needs_you().as_deref(), Some("B"));
     }
 
     #[test]

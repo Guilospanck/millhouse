@@ -1491,3 +1491,36 @@ async fn the_tick_does_not_eat_a_pending_answer() {
     f.key(KeyCode::Char('y')).await;
     assert_eq!(f.ui.jobs, [mcp_job("this Mac", McpWhat::Remove)]);
 }
+
+#[tokio::test]
+async fn enter_on_a_zoomed_board_zooms_the_details() {
+    let mut f = fix();
+    f.layout.focus = Part::Board;
+    f.layout.zoom_toggle();
+    f.select("T-5");
+    f.act(Action::Open).await;
+    assert_eq!(f.layout.zoom, Some(Part::Details));
+    assert_eq!(f.layout.focus, Part::Details);
+}
+
+#[tokio::test]
+async fn enter_on_a_zoomed_board_with_a_working_card_zooms_the_live_part() {
+    let mut f = fix();
+    f.layout.focus = Part::Board;
+    f.layout.zoom_toggle();
+    f.select("T-1");
+    f.act(Action::Open).await;
+    assert_eq!(f.layout.zoom, Some(Part::Live));
+    assert_eq!(f.layout.focus, Part::Live);
+}
+
+#[tokio::test]
+async fn enter_with_the_details_hidden_shows_them() {
+    let mut f = fix();
+    f.layout.toggle(Part::Details);
+    f.layout.focus = Part::Board;
+    f.select("T-5");
+    f.act(Action::Open).await;
+    assert!(f.layout.visible(Part::Details));
+    assert_eq!(f.layout.focus, Part::Details);
+}

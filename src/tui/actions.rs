@@ -421,7 +421,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 }
                 None => app.set_flash("nothing needs you", now),
             },
-            Action::Open => self.open(app, layout, ui, now),
+            Action::Open => self.open(app, layout, ui),
             Action::NewTicket => {
                 let f = TicketForm::new_ticket(project_names(app), app.project.as_deref());
                 ui.overlay = Some(Overlay::Ticket(Box::new(f)));
@@ -440,7 +440,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 let Some(t) = selected_id(app).and_then(|id| app.find(&id).cloned()) else {
                     return app.set_flash("no ticket selected", now);
                 };
-                match moves::step_target(t.status, d) {
+                match moves::step_target(t.status, d, t.pr_url.is_some()) {
                     Ok(to) => self.run_move(app, ui, now, &t, to).await,
                     Err(why) => app.set_flash(why, now),
                 }
@@ -452,7 +452,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 if t.status == Status::Queued {
                     return app.set_flash("already queued", now);
                 }
-                match moves::targets(t.status).contains(&Status::Queued) {
+                match moves::targets(t.status, t.pr_url.is_some()).contains(&Status::Queued) {
                     true => self.run_move(app, ui, now, &t, Status::Queued).await,
                     false => app.set_flash(
                         moves::fixed_reason(t.status).unwrap_or("it cannot be queued from here"),
@@ -472,7 +472,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
             }
             Action::Drag(id, lane) => {
                 if let Some(t) = app.find(&id).cloned()
-                    && let Some(to) = moves::drop_target(t.status, lane)
+                    && let Some(to) = moves::drop_target(t.status, lane, t.pr_url.is_some())
                 {
                     self.run_move(app, ui, now, &t, to).await;
                 }
@@ -528,7 +528,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
             Action::DoubleClick(h) => match h {
                 Hit::Ticket(id) => {
                     click(app, layout, ui, Hit::Ticket(id), now);
-                    self.open(app, layout, ui, now);
+                    self.open(app, layout, ui);
                 }
                 Hit::PartTitle(p) => {
                     layout.focus = p;
@@ -556,7 +556,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
     }
 
     /// `enter`: answer a question, or follow the ticket's agents.
-    fn open(&self, app: &mut App, layout: &mut Layout, ui: &mut Ui, now: Instant) {
+    fn open(&self, app: &mut App, layout: &mut Layout, ui: &mut Ui) {
         let Some(t) = selected_id(app).and_then(|id| app.find(&id).cloned()) else {
             // the left part on a project row: show its board
             if layout.focus == Part::Left && app.project.is_some() && layout.visible(Part::Board) {
@@ -577,18 +577,21 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
             (Status::Working, _) => {
                 app.followed = Some(t.id.clone());
                 app.live_scroll = 0;
-                if layout.focus != Part::Left {
+                if layout.zoom.is_some() {
+                    // the zoom hides the live part: zoom it instead
+                    layout.focus = Part::Live;
+                    layout.zoom = Some(Part::Live);
+                } else if layout.focus != Part::Left {
                     layout.focus = Part::Live;
                 }
             }
             _ => {
-                if layout.visible(Part::Details) && layout.zoom.is_none() {
-                    layout.focus = Part::Details;
-                } else {
-                    app.set_flash(
-                        format!("{} is {:?}: nothing to follow", t.id, t.status),
-                        now,
-                    );
+                if !layout.visible(Part::Details) {
+                    layout.toggle(Part::Details);
+                }
+                layout.focus = Part::Details;
+                if layout.zoom.is_some() {
+                    layout.zoom = Some(Part::Details);
                 }
             }
         }
