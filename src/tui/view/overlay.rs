@@ -3,8 +3,8 @@
 use crate::tui::actions::{AnswerBox, Overlay};
 use crate::tui::editor::{Editor, Mode};
 use crate::tui::forms::{
-    COMPUTER_NOTE, JumpBox, ProjectField, ProjectForm, TicketField, TicketForm, context_name,
-    priority_name,
+    COMPUTER_NOTE, JumpBox, JumpItem, ProjectField, ProjectForm, TicketField, TicketForm,
+    context_name, priority_name,
 };
 use crate::tui::input::KEYS;
 use crate::tui::state::App;
@@ -273,11 +273,16 @@ fn jump_lines(app: &App, j: &JumpBox) -> Vec<Line<'static>> {
     if results.is_empty() {
         v.push(Line::styled("nothing found", theme::faint()));
     }
-    for (i, (_, label)) in results.into_iter().enumerate() {
-        let style = if i == j.sel {
-            theme::text().bg(theme::paint(theme::SELECTION))
+    for (i, (item, label)) in results.into_iter().enumerate() {
+        let base = if item == JumpItem::Quit {
+            theme::bold(theme::AMBER)
         } else {
             theme::text()
+        };
+        let style = if i == j.sel {
+            base.bg(theme::paint(theme::SELECTION))
+        } else {
+            base
         };
         v.push(Line::styled(format!("  {label}"), style));
     }

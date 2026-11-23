@@ -79,6 +79,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     ("n", "next ticket that needs you"),
     ("enter", "open the ticket, or answer its question"),
+    (":q + enter", "quit"),
     ("c", "new ticket"),
     ("N", "new project"),
     ("H / L", "move the card to the previous / next lane"),

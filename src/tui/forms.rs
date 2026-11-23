@@ -473,6 +473,7 @@ pub enum JumpItem {
     Ticket(String),
     Project(String),
     Command(JumpCmd),
+    Quit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -483,6 +484,11 @@ pub enum JumpOut {
 }
 
 const SHOWN: usize = 12;
+
+/// The words of the jump box that quit, as in Vim (text trimmed, exact match).
+pub fn quit_word(query: &str) -> bool {
+    matches!(query.trim(), "q" | "wq" | "q!" | "qa" | "qa!" | "wqa" | "x")
+}
 
 fn part_name(p: Part) -> &'static str {
     match p {
@@ -530,6 +536,9 @@ impl JumpBox {
             words.iter().all(|w| l.contains(w))
         };
         let mut out = vec![];
+        if quit_word(&self.query) {
+            out.push((JumpItem::Quit, "quit".to_string()));
+        }
         for (name, c) in commands() {
             if ok(&name) {
                 out.push((JumpItem::Command(c), name));
@@ -566,6 +575,9 @@ impl JumpBox {
         match k.code {
             KeyCode::Esc => return JumpOut::Cancel,
             KeyCode::Enter => {
+                if quit_word(&self.query) {
+                    return JumpOut::Run(JumpItem::Quit);
+                }
                 return match self.results(app).into_iter().nth(self.sel) {
                     Some((item, _)) => JumpOut::Run(item),
                     None => JumpOut::None,

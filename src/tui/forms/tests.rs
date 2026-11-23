@@ -215,3 +215,40 @@ fn private_use_characters_are_not_typed_into_fields() {
     e.key(k('y'));
     assert_eq!(e.lines()[0], "y");
 }
+
+#[test]
+fn quit_word_accepts_the_seven_words_trimmed() {
+    for w in ["q", "wq", "q!", "qa", "qa!", "wqa", "x", " wq ", "qa!"] {
+        assert!(quit_word(w), "{w}");
+    }
+    for w in ["Q", "qq", "q !", "quit", ""] {
+        assert!(!quit_word(w), "{w}");
+    }
+}
+
+#[test]
+fn quit_row_is_first_for_quit_words() {
+    let a = app();
+    let mut j = JumpBox {
+        query: "q".into(),
+        ..Default::default()
+    };
+    assert_eq!(j.results(&a)[0], (JumpItem::Quit, "quit".to_string()));
+    j.query = "layout".into();
+    assert!(j.results(&a).iter().all(|(i, _)| *i != JumpItem::Quit));
+}
+
+#[test]
+fn enter_on_a_quit_word_quits_even_when_a_ticket_matches() {
+    let mut a = app();
+    a.set_tickets(vec![ticket("T-0040", "q", Status::Backlog)]);
+    let mut j = JumpBox {
+        query: "q".into(),
+        ..Default::default()
+    };
+    j.key(code(KeyCode::Down), &a);
+    assert_eq!(
+        j.key(code(KeyCode::Enter), &a),
+        JumpOut::Run(JumpItem::Quit)
+    );
+}

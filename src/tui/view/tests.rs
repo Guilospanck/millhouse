@@ -634,3 +634,21 @@ fn the_zoomed_details_show_the_saved_transcript_and_ask_for_more_at_the_end() {
     let _ = render(&a, &zoom(Part::Details), 100, 12);
     assert!(!a.saved_at_end.get());
 }
+
+#[test]
+fn bottom_line_hint_has_colon_q_quit() {
+    let a = app(vec![ticket("A", Status::NeedsYou)]);
+    let (b, _) = render(&a, &Layout::default(), 120, 30);
+    assert!(row(&b, 29).contains(":q quit"), "{}", row(&b, 29));
+}
+
+#[test]
+fn jump_box_shows_a_quit_row_for_q() {
+    let a = app(vec![]);
+    let j = crate::tui::forms::JumpBox {
+        query: "q".into(),
+        ..Default::default()
+    };
+    let b = draw_overlay(&a, &Overlay::Jump(j), 80, 24);
+    assert!(all(&b).contains("quit"));
+}

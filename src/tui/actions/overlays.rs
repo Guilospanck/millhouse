@@ -116,8 +116,9 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
     }
 }
 
-fn run_jump(app: &mut App, layout: &mut Layout, ui: &Ui, item: JumpItem, now: Instant) {
+fn run_jump(app: &mut App, layout: &mut Layout, ui: &mut Ui, item: JumpItem, now: Instant) {
     match item {
+        JumpItem::Quit => ui.quit = true,
         JumpItem::Ticket(id) => {
             select::select_ticket(app, &id);
             layout.focus = if layout.visible(Part::Board) {

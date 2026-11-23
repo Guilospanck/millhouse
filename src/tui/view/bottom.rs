@@ -10,13 +10,14 @@ use serde_json::Value;
 use std::time::Instant;
 
 /// (key, word) pairs of the hint on the right; the keys are bright.
-const HINT: [(&str, &str); 7] = [
+const HINT: [(&str, &str); 8] = [
     ("[", "projects"),
     ("-", "board"),
     ("]", "details"),
     ("z", "zoom"),
     ("n", "next needs you"),
     ("⌘K", "jump"),
+    (":q", "quit"),
     ("?", "keys"),
 ];
 

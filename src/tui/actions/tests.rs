@@ -1110,3 +1110,37 @@ fn nothing_selected_at_start_picks_the_first_project_and_follows_its_working_tic
     initial_selection(&mut f.app);
     assert_eq!(f.app.followed, None);
 }
+
+#[tokio::test]
+async fn colon_q_enter_sets_quit() {
+    let mut f = fix();
+    f.type_str(":q").await;
+    assert!(!f.ui.quit);
+    f.key(KeyCode::Enter).await;
+    assert!(f.ui.quit);
+}
+
+#[tokio::test]
+async fn colon_x_enter_quits() {
+    let mut f = fix();
+    f.type_str(":x").await;
+    f.key(KeyCode::Enter).await;
+    assert!(f.ui.quit);
+}
+
+#[tokio::test]
+async fn colon_in_the_search_overlay_is_text() {
+    let mut f = fix();
+    f.ui.overlay = Some(Overlay::Search(String::new()));
+    f.type_str(":q").await;
+    assert!(matches!(&f.ui.overlay, Some(Overlay::Search(s)) if s == ":q"));
+}
+
+#[tokio::test]
+async fn q_alone_still_queues() {
+    let mut f = fix();
+    f.select("T-6");
+    f.key(KeyCode::Char('q')).await;
+    assert_eq!(f.fake.calls(), ["queue T-6"]);
+    assert!(!f.ui.quit);
+}
