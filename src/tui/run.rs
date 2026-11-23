@@ -7,9 +7,13 @@
 use super::actions::{
     Actor, Job, RealTmux, Ui, finish, initial_selection, run_api_job, run_tmux_job,
 };
-use super::client::{Api, ApiErr, DoneKind, Msg, local, spawn_events, spawn_live};
+use super::client::{
+    Api, ApiErr, DoneKind, Msg, server_port, server_token, spawn_events, spawn_live,
+};
+use super::computers::{self, Computer, Outcome, Runner, fetch_token, outcome_text};
 use super::layout::Layout;
 use super::state::{App, SAVED_PAGE};
+use super::tunnel::Tunnel;
 use super::view::{self, HitMap, overlay};
 use crate::ticket::{Status, Ticket};
 use crossterm::event::{
@@ -24,8 +28,12 @@ use crossterm::{cursor, execute};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io::{self, IsTerminal};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -154,12 +162,134 @@ fn enter() -> io::Result<TermGuard> {
     Ok(guard)
 }
 
+// ---- connections
+
+/// Gives the server token again (read from the file, or fetched over ssh). The token is
+/// kept in memory only.
+pub type TokenSource =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>> + Send + Sync>;
+
+/// How the app reaches one computer's server.
+#[derive(Clone)]
+pub struct Connection {
+    pub name: String,
+    pub api: Api,
+    port: u16,
+    host_port: Option<u16>,
+    /// Shared with the copies made by a reconnect; killed when the last one is dropped.
+    _tunnel: Option<Arc<Tunnel>>,
+    token_source: TokenSource,
+}
+
+fn build_api(port: u16, token: String, host_port: Option<u16>) -> Api {
+    let api = Api::new(port, token);
+    match host_port {
+        Some(h) => api.with_host_port(h),
+        None => api,
+    }
+}
+
+impl Connection {
+    pub fn new(
+        name: String,
+        port: u16,
+        host_port: Option<u16>,
+        token: String,
+        tunnel: Option<Tunnel>,
+        token_source: TokenSource,
+    ) -> Connection {
+        Connection {
+            name,
+            api: build_api(port, token, host_port),
+            port,
+            host_port,
+            _tunnel: tunnel.map(Arc::new),
+            token_source,
+        }
+    }
+}
+
+/// After a 401 the token may have been renewed: ask the token source once and build the
+/// same connection with the new token. When the source fails the old connection stays.
+pub async fn reconnect_after_401(c: &Connection) -> Connection {
+    match (c.token_source)().await {
+        Ok(token) => Connection {
+            api: build_api(c.port, token, c.host_port),
+            ..c.clone()
+        },
+        Err(_) => c.clone(),
+    }
+}
+
+/// Connect to `c`. This Mac: the port and token of `home`. Another computer: its server
+/// port from `mcp status --json`, its token over ssh, and a tunnel to the port. The error
+/// is a short text for the screen; it never holds the token.
+pub async fn connect(c: &Computer, home: &Path) -> Result<Connection, String> {
+    let Some(_) = &c.ssh else {
+        let port = server_port(home).map_err(|e| e.to_string())?;
+        let token = server_token(home).map_err(|e| e.to_string())?;
+        let home = home.to_path_buf();
+        let source: TokenSource = Arc::new(move || {
+            let home = home.clone();
+            Box::pin(async move { server_token(&home).map_err(|e| e.to_string()) })
+        });
+        return Ok(Connection::new(
+            c.name.clone(),
+            port,
+            None,
+            token,
+            None,
+            source,
+        ));
+    };
+    let runner = Runner::for_computer(c);
+    let o = runner
+        .run(
+            &c.millhouse,
+            &[
+                "mcp", "status", "--json", "--claude", &c.claude, "--osh", &c.osh,
+            ],
+            computers::CALL_LIMIT,
+        )
+        .await;
+    let remote_port = match o {
+        Outcome::Ok { stdout } => remote_port(&stdout)?,
+        o => return Err(outcome_text(&o, "millhouse server")),
+    };
+    let token = fetch_token(&runner, c).await?;
+    let tunnel = Tunnel::open(c, remote_port)
+        .map_err(|e| format!("could not open the ssh tunnel: {}", e.kind()))?;
+    let local = tunnel.local_port();
+    let comp = c.clone();
+    let source: TokenSource = Arc::new(move || {
+        let (r, comp) = (Runner::for_computer(&comp), comp.clone());
+        Box::pin(async move { fetch_token(&r, &comp).await })
+    });
+    Ok(Connection::new(
+        c.name.clone(),
+        local,
+        Some(remote_port),
+        token,
+        Some(tunnel),
+        source,
+    ))
+}
+
+/// `server.port` of `mcp status --json`.
+fn remote_port(stdout: &str) -> Result<u16, String> {
+    serde_json::from_str::<serde_json::Value>(stdout.trim())
+        .ok()
+        .and_then(|v| v["server"]["port"].as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .ok_or_else(|| "the status reply is not what was expected".to_string())
+}
+
 // ---- loading
 
 /// Load everything the screens show. Each part that loads replaces the old one; on any
-/// failure the app is marked unreachable and keeps what it had. Returns true when all
-/// loaded.
-async fn reload(api: &Api, app: &mut App, last_flash: &mut Option<String>) -> bool {
+/// failure the app is marked unreachable and keeps what it had. Returns whether all
+/// loaded and whether the server refused the token (401).
+async fn reload(api: &Api, app: &mut App, last_flash: &mut Option<String>) -> (bool, bool) {
     let (t, p, r, c, k, u) = tokio::join!(
         api.tickets(),
         api.projects(),
@@ -199,7 +329,7 @@ async fn reload(api: &Api, app: &mut App, last_flash: &mut Option<String>) -> bo
     } else {
         *last_flash = None;
     }
-    errs.is_empty()
+    (errs.is_empty(), errs.iter().any(|e| e.status == Some(401)))
 }
 
 /// What a reload's failures mean.
@@ -349,22 +479,38 @@ fn apply_msg(app: &mut App, ui: &mut Ui, m: Msg) {
     }
 }
 
+/// At most one token refresh this often after a 401.
+const REAUTH_EVERY: Duration = Duration::from_secs(10);
+
+/// A connection being built in the background: a switch to another computer, or a token
+/// refresh after a 401.
+struct Pending {
+    refresh: bool,
+    task: JoinHandle<Result<Connection, String>>,
+}
+
 async fn event_loop(
-    api: Api,
+    mut conn: Connection,
+    computers: Vec<Computer>,
     home: std::path::PathBuf,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
 ) -> io::Result<()> {
+    let mut api = conn.api.clone();
     let (tx, mut rx) = mpsc::channel::<Msg>(1024);
-    let events = spawn_events(api.clone(), tx.clone());
+    let mut events = spawn_events(api.clone(), tx.clone());
     let mut streams: BTreeMap<String, JoinHandle<()>> = BTreeMap::new();
     let mut app = App::new();
+    app.computer = conn.name.clone();
+    app.computer_names = computers.iter().map(|c| c.name.clone()).collect();
     app.needs_reload = true;
+    let mut pending: Option<Pending> = None;
+    let mut last_refresh: Option<Instant> = None;
     let mut layout = Layout::load(&home);
     let mut ui = Ui {
-        home: Some(home),
+        home: Some(home.clone()),
         ..Ui::default()
     };
-    let actor = Actor {
+    let mut actor = Actor {
         api: api.clone(),
         tmux: RealTmux,
     };
@@ -402,11 +548,63 @@ async fn event_loop(
                     }
                 }
             }
+            built = async { (&mut pending.as_mut().expect("guarded").task).await },
+                if pending.is_some() =>
+            {
+                let refresh = pending.take().is_some_and(|p| p.refresh);
+                match built {
+                    Ok(Ok(c)) => {
+                        events.abort();
+                        for h in streams.values() {
+                            h.abort();
+                        }
+                        streams.clear();
+                        while rx.try_recv().is_ok() {}
+                        conn = c;
+                        api = conn.api.clone();
+                        actor = Actor { api: api.clone(), tmux: RealTmux };
+                        events = spawn_events(api.clone(), tx.clone());
+                        if !refresh {
+                            // A new computer: a new board, the same layout.
+                            app = App::new();
+                            app.computer = conn.name.clone();
+                            app.computer_names = computers.iter().map(|c| c.name.clone()).collect();
+                            ui.overlay = None;
+                            tried.clear();
+                            last_flash = None;
+                            hits = HitMap::default();
+                        }
+                        app.needs_reload = true;
+                        debounce = Debounce::new(RELOAD_EVERY);
+                    }
+                    Ok(Err(e)) if !refresh => app.set_flash(e, Instant::now()),
+                    _ => {}
+                }
+            }
             _ = tick.tick() => app.tick = app.tick.wrapping_add(1),
             () = &mut stop => break Ok(()),
         }
         if ui.quit {
             break Ok(());
+        }
+        if let Some(name) = ui.switch.take() {
+            match computers.iter().find(|c| c.name == name) {
+                Some(_) if name == conn.name => {
+                    app.set_flash(format!("already on {name}"), Instant::now());
+                }
+                Some(c) => {
+                    if let Some(p) = pending.take() {
+                        p.task.abort();
+                    }
+                    app.set_flash(format!("connecting to {name}..."), Instant::now());
+                    let (c, home) = (c.clone(), home.clone());
+                    pending = Some(Pending {
+                        refresh: false,
+                        task: tokio::spawn(async move { connect(&c, &home).await }),
+                    });
+                }
+                None => app.set_flash(format!("no computer named {name}"), Instant::now()),
+            }
         }
         for job in ui.jobs.drain(..) {
             spawn_job(api.clone(), job, tx.clone());
@@ -414,7 +612,19 @@ async fn event_loop(
         let now = Instant::now();
         let mut reloaded = false;
         if app.needs_reload && debounce.take(now) {
-            if reload(&api, &mut app, &mut last_flash).await {
+            let (ok, unauthorized) = reload(&api, &mut app, &mut last_flash).await;
+            if unauthorized
+                && pending.is_none()
+                && last_refresh.is_none_or(|t| now.duration_since(t) >= REAUTH_EVERY)
+            {
+                last_refresh = Some(now);
+                let c = conn.clone();
+                pending = Some(Pending {
+                    refresh: true,
+                    task: tokio::spawn(async move { Ok(reconnect_after_401(&c).await) }),
+                });
+            }
+            if ok {
                 tried.clear();
                 if let Some(id) = &app.ticket {
                     app.plans.remove(id);
@@ -446,27 +656,45 @@ async fn event_loop(
     for h in streams.values() {
         h.abort();
     }
+    if let Some(p) = pending {
+        p.task.abort();
+    }
     result
 }
 
-/// `millhouse tui`.
-pub async fn run() -> io::Result<ExitCode> {
+/// `millhouse tui [--computer NAME]`.
+pub async fn run(computer: Option<String>) -> io::Result<ExitCode> {
     if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
         eprintln!("millhouse tui needs a terminal");
         return Ok(ExitCode::FAILURE);
     }
-    let (port, token) = match local() {
+    let home: PathBuf = crate::config::default_home()?;
+    let computers = match computers::load(&home) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("millhouse tui: {e}");
             return Ok(ExitCode::FAILURE);
         }
     };
-    let home = crate::config::default_home()?;
-    let api = Api::new(port, token);
+    let want = computer.unwrap_or_else(|| computers::THIS_MAC.to_string());
+    let Some(chosen) = computers.iter().find(|c| c.name == want) else {
+        let known: Vec<&str> = computers.iter().map(|c| c.name.as_str()).collect();
+        eprintln!(
+            "millhouse tui: no computer named {want}; known: {}",
+            known.join(", ")
+        );
+        return Ok(ExitCode::FAILURE);
+    };
+    let conn = match connect(chosen, &home).await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("millhouse tui: {e}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
     let _guard = enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    event_loop(api, home, &mut terminal).await?;
+    event_loop(conn, computers, home, &mut terminal).await?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -574,5 +802,35 @@ mod tests {
     fn narrow_is_under_a_hundred_columns() {
         assert!(is_narrow(99));
         assert!(!is_narrow(100));
+    }
+
+    #[tokio::test]
+    async fn after_a_401_the_token_is_read_again() {
+        use std::sync::atomic::AtomicUsize;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c2 = calls.clone();
+        let source: TokenSource = Arc::new(move || {
+            let n = c2.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(format!("token-{n}")) })
+        });
+        let c = Connection::new("mini".into(), 4000, Some(7878), "old".into(), None, source);
+        let c = reconnect_after_401(&c).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            (c.name.as_str(), c.port, c.host_port),
+            ("mini", 4000, Some(7878))
+        );
+        // a source that fails keeps the connection as it was
+        let failing: TokenSource = Arc::new(|| Box::pin(async { Err("down".to_string()) }));
+        let c = Connection::new("m".into(), 1, None, "t".into(), None, failing);
+        assert_eq!(reconnect_after_401(&c).await.port, 1);
+    }
+
+    #[test]
+    fn the_remote_port_comes_from_the_status_json() {
+        let j = r#"{"server":{"running":false,"port":7001,"url":"x"},"claude":{},"osh":{}}"#;
+        assert_eq!(remote_port(j), Ok(7001));
+        assert!(remote_port("nope").is_err());
+        assert!(remote_port(r#"{"server":{"port":99999}}"#).is_err());
     }
 }

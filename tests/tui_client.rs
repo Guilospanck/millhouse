@@ -570,3 +570,61 @@ async fn follow_refuses_a_bad_id() {
     assert!(e.to_string().starts_with("not a ticket id"));
     assert!(out.is_empty());
 }
+
+/// A TCP forwarder from a random local port to `target`, like an ssh tunnel.
+fn forward(target: u16) -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    l.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let l = tokio::net::TcpListener::from_std(l).unwrap();
+            loop {
+                let Ok((mut a, _)) = l.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    if let Ok(mut b) = tokio::net::TcpStream::connect(("127.0.0.1", target)).await {
+                        let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
+                    }
+                });
+            }
+        });
+    });
+    port
+}
+
+#[tokio::test]
+async fn a_forwarded_port_needs_the_host_override() {
+    let s = Server::new();
+    let local = forward(s.port);
+    let e = Api::new(local, TOKEN.to_string())
+        .tickets()
+        .await
+        .unwrap_err();
+    assert_eq!(e.status, Some(403), "{e}");
+    let api = Api::new(local, TOKEN.to_string()).with_host_port(s.port);
+    assert!(api.tickets().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_new_token_after_401_is_picked_up() {
+    use millhouse::tui::run::{Connection, TokenSource, reconnect_after_401};
+    let s = Server::new();
+    let source: TokenSource = std::sync::Arc::new(|| Box::pin(async { Ok(TOKEN.to_string()) }));
+    let old = Connection::new(
+        "this Mac".into(),
+        s.port,
+        None,
+        "stale".into(),
+        None,
+        source,
+    );
+    assert_eq!(old.api.tickets().await.unwrap_err().status, Some(401));
+    let fresh = reconnect_after_401(&old).await;
+    assert!(fresh.api.tickets().await.unwrap().is_empty());
+}

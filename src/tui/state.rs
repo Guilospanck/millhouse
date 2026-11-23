@@ -43,6 +43,10 @@ impl Saved {
 }
 
 pub struct App {
+    /// The computer whose board this is: `this Mac` or a name from `computers.toml`.
+    pub computer: String,
+    /// Every computer name the jump box can switch to (this Mac first).
+    pub computer_names: Vec<String>,
     pub tickets: Vec<Ticket>,
     pub projects: Vec<Value>,
     pub runner: Option<Value>,
@@ -84,6 +88,8 @@ pub struct App {
 impl Default for App {
     fn default() -> App {
         App {
+            computer: "this Mac".to_string(),
+            computer_names: vec![],
             tickets: vec![],
             projects: vec![],
             runner: None,

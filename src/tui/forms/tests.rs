@@ -252,3 +252,27 @@ fn enter_on_a_quit_word_quits_even_when_a_ticket_matches() {
         JumpOut::Run(JumpItem::Quit)
     );
 }
+
+#[test]
+fn computer_commands_list_every_configured_name() {
+    let mut a = app();
+    a.computer_names = vec!["this Mac".into(), "mini".into()];
+    let mut j = JumpBox {
+        query: "computer mini".into(),
+        ..JumpBox::default()
+    };
+    let r = j.results(&a);
+    assert_eq!(
+        r[0],
+        (JumpItem::Computer("mini".into()), "computer mini".into())
+    );
+    j.query = "computer".into();
+    let items: Vec<_> = j.results(&a).into_iter().map(|(i, _)| i).collect();
+    assert!(items.contains(&JumpItem::Computer("this Mac".into())));
+    assert!(items.contains(&JumpItem::Computer("mini".into())));
+    j.query = "computer mini".into();
+    assert_eq!(
+        j.key(code(KeyCode::Enter), &a),
+        JumpOut::Run(JumpItem::Computer("mini".into()))
+    );
+}

@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod agents;
 pub mod client;
+pub mod computers;
 pub mod editor;
 pub mod follow;
 pub mod forms;
@@ -12,4 +13,5 @@ pub mod run;
 pub mod state;
 pub mod theme;
 pub mod tmux;
+pub mod tunnel;
 pub mod view;

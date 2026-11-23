@@ -473,6 +473,8 @@ pub enum JumpItem {
     Ticket(String),
     Project(String),
     Command(JumpCmd),
+    /// Switch the board to this computer.
+    Computer(String),
     Quit,
 }
 
@@ -542,6 +544,12 @@ impl JumpBox {
         for (name, c) in commands() {
             if ok(&name) {
                 out.push((JumpItem::Command(c), name));
+            }
+        }
+        for n in &app.computer_names {
+            let line = format!("computer {n}");
+            if ok(&line) {
+                out.push((JumpItem::Computer(n.clone()), line));
             }
         }
         for p in super::view::project_names(app) {

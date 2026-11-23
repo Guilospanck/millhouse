@@ -48,6 +48,8 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
         ),
         Span::raw("  "),
         Span::styled(format!("{} today", theme::usd(today)), theme::text()),
+        Span::raw("  "),
+        Span::styled(app.computer.clone(), theme::faint()),
     ];
     if let Some(t) = app.flash_text(Instant::now()) {
         left.push(Span::raw("  "));

@@ -66,7 +66,11 @@ enum Command {
         command: ProjectCmd,
     },
     /// Open the terminal app (asks the running server).
-    Tui,
+    Tui {
+        /// Show the board of this computer from `computers.toml` (default: this Mac).
+        #[arg(long, value_name = "NAME")]
+        computer: Option<String>,
+    },
     /// Print the live feed of a ticket (asks the running server); what `L` opens in tmux.
     Follow {
         /// Ticket id, e.g. T-0007.
@@ -516,7 +520,7 @@ async fn main() -> ExitCode {
         } => setup(yes, attachments, tickets_dir).await,
         Command::Answer { ticket_id, text } => answer(&ticket_id, &text).await,
         Command::Project { command } => project(command).await,
-        Command::Tui => millhouse::tui::run::run().await,
+        Command::Tui { computer } => millhouse::tui::run::run(computer).await,
         Command::Follow { ticket_id, agent } => {
             millhouse::tui::follow::run(&ticket_id, agent).await
         }

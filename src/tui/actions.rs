@@ -105,6 +105,8 @@ pub enum Overlay {
 pub struct Ui {
     pub overlay: Option<Overlay>,
     pub quit: bool,
+    /// The computer the jump box asked to switch to; the UI loop takes it.
+    pub switch: Option<String>,
     /// Slow actions the UI loop has yet to start in the background.
     pub jobs: Vec<Job>,
     /// The project form while its request runs, to reopen with the error if it fails.

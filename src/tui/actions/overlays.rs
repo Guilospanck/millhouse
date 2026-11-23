@@ -119,6 +119,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
 fn run_jump(app: &mut App, layout: &mut Layout, ui: &mut Ui, item: JumpItem, now: Instant) {
     match item {
         JumpItem::Quit => ui.quit = true,
+        JumpItem::Computer(n) => ui.switch = Some(n),
         JumpItem::Ticket(id) => {
             select::select_ticket(app, &id);
             layout.focus = if layout.visible(Part::Board) {

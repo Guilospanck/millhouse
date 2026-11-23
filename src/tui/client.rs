@@ -9,7 +9,7 @@ use crate::live::Event as LiveEvent;
 use crate::store::{NewTicket, TicketPatch};
 use crate::ticket::{Status, Ticket};
 use crate::transcripts::RunInfo;
-use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
+use reqwest::header::{ACCEPT, AUTHORIZATION, HOST, HeaderMap, HeaderValue};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::io;
@@ -186,6 +186,8 @@ impl Default for Backoff {
 #[derive(Clone)]
 pub struct Api {
     port: u16,
+    /// The default headers: the `Authorization` one (sensitive), and `Host` when set.
+    headers: HeaderMap,
     http: reqwest::Client,
     /// No total time limit: streams live as long as they live.
     streams: reqwest::Client,
@@ -227,6 +229,10 @@ impl Api {
             v.set_sensitive(true);
             headers.insert(AUTHORIZATION, v);
         }
+        Api::with_headers(port, headers)
+    }
+
+    fn with_headers(port: u16, headers: HeaderMap) -> Api {
         let build = |timeout: Option<Duration>| {
             let mut b = reqwest::Client::builder()
                 .no_proxy()
@@ -242,7 +248,18 @@ impl Api {
             port,
             http: build(Some(CALL_WAIT)),
             streams: build(None),
+            headers,
         }
+    }
+
+    /// For a forwarded port: the `Host` header names `host_port` (the port the server
+    /// checks) while the URL keeps the real one.
+    pub fn with_host_port(self, host_port: u16) -> Api {
+        let mut headers = self.headers;
+        if let Ok(v) = HeaderValue::from_str(&format!("127.0.0.1:{host_port}")) {
+            headers.insert(HOST, v);
+        }
+        Api::with_headers(self.port, headers)
     }
 
     fn url(&self, path: &str) -> String {
