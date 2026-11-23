@@ -9,6 +9,7 @@ use crate::tui::forms::{
 use crate::tui::input::KEYS;
 use crate::tui::state::App;
 use crate::tui::theme;
+use crate::tui::view::HitMap;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -16,8 +17,18 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
 const CURSOR: &str = "▏";
 
-pub fn draw(f: &mut Frame, app: &App, o: &Overlay) {
+/// Draw an overlay. The MCP panel returns what can be clicked in it; the others, nothing.
+pub fn draw(f: &mut Frame, app: &App, o: &Overlay) -> HitMap {
+    if let Overlay::Mcp(p) = o {
+        return super::mcp::draw(f, f.area(), p);
+    }
+    draw_box(f, app, o);
+    HitMap::default()
+}
+
+fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
     let (title, lines) = match o {
+        Overlay::Mcp(_) => return,
         Overlay::Keys => (
             "keys".to_string(),
             KEYS.iter()
@@ -299,7 +310,10 @@ mod tests {
     fn screen(o: &Overlay, w: u16, h: u16) -> String {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         let app = App::new();
-        term.draw(|f| draw(f, &app, o)).unwrap();
+        term.draw(|f| {
+            draw(f, &app, o);
+        })
+        .unwrap();
         let b = term.backend().buffer().clone();
         (0..h)
             .map(|y| {

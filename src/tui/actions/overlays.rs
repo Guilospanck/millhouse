@@ -5,6 +5,7 @@ use crate::tui::editor::EditorOut;
 use crate::tui::forms::{FormOut, JumpCmd, JumpItem, JumpOut};
 use crate::tui::input::typable;
 use crate::tui::layout::{Layout, Part};
+use crate::tui::mcp_panel::PanelOut;
 use crate::tui::state::App;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::time::Instant;
@@ -34,6 +35,14 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                     ui.overlay = Some(Overlay::Search(s));
                 }
                 _ => ui.overlay = Some(Overlay::Search(s)),
+            },
+            Overlay::Mcp(mut p) => match p.key(k) {
+                PanelOut::None => ui.overlay = Some(Overlay::Mcp(p)),
+                PanelOut::Close => {}
+                PanelOut::Run(job) => {
+                    ui.jobs.push(job);
+                    ui.overlay = Some(Overlay::Mcp(p));
+                }
             },
             Overlay::Jump(mut j) => match j.key(k, app) {
                 JumpOut::None => ui.overlay = Some(Overlay::Jump(j)),
@@ -162,6 +171,7 @@ fn run_jump(app: &mut App, layout: &mut Layout, ui: &mut Ui, item: JumpItem, now
                     layout.focus = Part::Board;
                 }
                 JumpCmd::StartServer => super::start_server(app, ui, now),
+                JumpCmd::Mcp => super::open_mcp(app, ui, now),
             }
             super::save_layout(app, layout, ui, now);
         }

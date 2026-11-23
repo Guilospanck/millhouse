@@ -17,6 +17,7 @@ mod details;
 mod left;
 pub use left::project_names;
 mod live;
+pub mod mcp;
 pub use live::{event_lines, feed_len};
 pub mod overlay;
 mod usage;
@@ -38,6 +39,10 @@ pub enum Hit {
     Tab(AgentKey),
     /// A saved step of a run in the zoomed details: ticket, run index, step index.
     RunStep(String, usize, usize),
+    /// A block of the MCP panel (by index).
+    McpBlock(usize),
+    /// A key label of a block of the MCP panel.
+    McpKey(usize, char),
 }
 
 /// Where each clickable thing was drawn. Later entries sit on top of earlier ones.

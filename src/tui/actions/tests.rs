@@ -1236,3 +1236,185 @@ fn a_server_reason_is_stripped_of_control_characters() {
     );
     assert_eq!(f.app.flash_text(f.now), Some("bad[31m thing"));
 }
+
+// ---- the MCP panel
+
+use crate::tui::computers::Computer;
+use crate::tui::mcp_panel::{BlockState, McpWhat};
+
+fn two_computers() -> Vec<Computer> {
+    vec![
+        Computer::this_mac(),
+        Computer {
+            name: "mini".into(),
+            ssh: Some("me@mini".into()),
+            millhouse: "millhouse".into(),
+            osh: "osh".into(),
+            claude: "claude".into(),
+        },
+    ]
+}
+
+fn mcp_fix() -> Fix {
+    let mut f = fix();
+    f.ui.computers = two_computers();
+    f
+}
+
+/// Open the panel and let every first status read come back.
+async fn open_idle(f: &mut Fix) {
+    f.key(KeyCode::Char('M')).await;
+    f.ui.jobs.clear();
+    for n in ["this Mac", "mini"] {
+        apply_mcp(
+            &mut f.ui,
+            Msg::McpStatus {
+                computer: n.into(),
+                state: BlockState::NoServer,
+                calls: None,
+            },
+            f.now,
+        );
+    }
+}
+
+fn panel(f: &Fix) -> &McpPanel {
+    match &f.ui.overlay {
+        Some(Overlay::Mcp(p)) => p,
+        _ => panic!("the panel is not open"),
+    }
+}
+
+fn mcp_job(c: &str, what: McpWhat) -> Job {
+    Job::Mcp {
+        computer: c.into(),
+        what,
+    }
+}
+
+#[tokio::test]
+async fn m_opens_the_panel_and_esc_closes_it() {
+    let mut f = mcp_fix();
+    f.key(KeyCode::Char('M')).await;
+    assert_eq!(panel(&f).blocks.len(), 2);
+    assert_eq!(panel(&f).blocks[0].name, "this Mac");
+    // opening reads every status at once
+    assert_eq!(
+        f.ui.jobs,
+        [
+            mcp_job("this Mac", McpWhat::Status),
+            mcp_job("mini", McpWhat::Status)
+        ]
+    );
+    f.key(KeyCode::Esc).await;
+    assert!(f.ui.overlay.is_none());
+}
+
+#[tokio::test]
+async fn the_panel_lists_the_board_computer_first() {
+    let mut f = mcp_fix();
+    f.app.computer = "mini".into();
+    f.key(KeyCode::Char('M')).await;
+    assert_eq!(panel(&f).blocks[0].name, "mini");
+}
+
+#[tokio::test]
+async fn keys_in_the_panel_do_not_reach_the_board_and_s_acts_on_the_block() {
+    let mut f = mcp_fix();
+    open_idle(&mut f).await;
+    f.key(KeyCode::Char('j')).await;
+    f.key(KeyCode::Char('S')).await;
+    assert_eq!(f.ui.jobs, [mcp_job("mini", McpWhat::StartServer)]);
+    assert!(!f.app.starting);
+    f.key(KeyCode::Char('c')).await;
+    assert!(matches!(f.ui.overlay, Some(Overlay::Mcp(_))));
+}
+
+#[tokio::test]
+async fn mcp_in_the_jump_box_opens_it() {
+    let mut f = mcp_fix();
+    f.key(KeyCode::Char(':')).await;
+    f.type_str("mcp").await;
+    f.key(KeyCode::Enter).await;
+    assert!(matches!(f.ui.overlay, Some(Overlay::Mcp(_))));
+    assert_eq!(f.ui.jobs.len(), 2);
+}
+
+#[tokio::test]
+async fn clicking_a_key_label_runs_that_key() {
+    let mut f = mcp_fix();
+    open_idle(&mut f).await;
+    let mut h = HitMap::default();
+    h.push(Rect::new(10, 5, 10, 1), Hit::McpKey(1, 'r'));
+    f.mouse(MouseEventKind::Down(MouseButton::Left), 12, 5, &h)
+        .await;
+    assert_eq!(f.ui.jobs, [mcp_job("mini", McpWhat::Register)]);
+    assert_eq!(panel(&f).sel, 1);
+}
+
+#[tokio::test]
+async fn clicking_a_block_selects_it() {
+    let mut f = mcp_fix();
+    f.key(KeyCode::Char('M')).await;
+    let mut h = HitMap::default();
+    h.push(Rect::new(0, 8, 40, 3), Hit::McpBlock(1));
+    f.mouse(MouseEventKind::Down(MouseButton::Left), 3, 9, &h)
+        .await;
+    assert_eq!(panel(&f).sel, 1);
+}
+
+#[tokio::test]
+async fn a_mouse_click_outside_the_panel_hits_does_nothing_to_the_board() {
+    let mut f = mcp_fix();
+    f.key(KeyCode::Char('M')).await;
+    let before = f.layout.focus;
+    f.mouse(MouseEventKind::Down(MouseButton::Left), 3, 9, &hits())
+        .await;
+    assert_eq!(f.layout.focus, before);
+}
+
+#[tokio::test]
+async fn a_finished_action_flashes_cleaned_text_and_asks_for_the_status() {
+    let mut f = mcp_fix();
+    open_idle(&mut f).await;
+    f.key(KeyCode::Char('r')).await;
+    assert_eq!(f.ui.jobs, [mcp_job("this Mac", McpWhat::Register)]);
+    f.ui.jobs.clear();
+    finish(
+        &mut f.app,
+        &mut f.ui,
+        DoneKind::Mcp,
+        crate::tui::mcp_panel::done_text("this Mac", Err("bad\u{1b}[31m news\n".into())),
+        f.now,
+    );
+    assert_eq!(f.flash().as_deref(), Some("this Mac: bad[31m news"));
+    assert_eq!(f.ui.jobs, [mcp_job("this Mac", McpWhat::Status)]);
+}
+
+#[tokio::test]
+async fn status_arrives_in_the_panel_and_the_tick_refreshes_every_5_seconds() {
+    let mut f = mcp_fix();
+    f.key(KeyCode::Char('M')).await;
+    f.ui.jobs.clear();
+    for n in ["this Mac", "mini"] {
+        apply_mcp(
+            &mut f.ui,
+            Msg::McpStatus {
+                computer: n.into(),
+                state: BlockState::NoServer,
+                calls: None,
+            },
+            f.now,
+        );
+    }
+    assert_eq!(panel(&f).blocks[1].state, BlockState::NoServer);
+    mcp_tick(&mut f.ui, f.now + Duration::from_secs(4));
+    assert!(f.ui.jobs.is_empty());
+    mcp_tick(&mut f.ui, f.now + Duration::from_secs(5));
+    assert_eq!(f.ui.jobs.len(), 2);
+    // no panel, no jobs
+    f.ui.overlay = None;
+    f.ui.jobs.clear();
+    mcp_tick(&mut f.ui, f.now + Duration::from_secs(60));
+    assert!(f.ui.jobs.is_empty());
+}

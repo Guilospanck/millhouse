@@ -53,6 +53,8 @@ pub enum Action {
     Quit,
     /// Start the server of the board's computer.
     StartServer,
+    /// Open the MCP panel.
+    Mcp,
     /// Follow the end of the live feed.
     FollowEnd,
     Click(Hit),
@@ -101,6 +103,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("?", "this list"),
     (": or cmd-k", "jump box: a ticket, a project or a command"),
     ("S", "start the board's server (when it is not running)"),
+    ("M", "the MCP panel: status, register, osh start and stop"),
     ("Q", "quit"),
 ];
 
@@ -155,6 +158,7 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
             ':' | CMD_K => Jump,
             'Q' => Quit,
             'S' => StartServer,
+            'M' => Mcp,
             'G' => FollowEnd,
             _ => return None,
         }),

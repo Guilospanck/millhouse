@@ -129,6 +129,13 @@ pub enum Msg {
         kind: DoneKind,
         result: Result<String, String>,
     },
+    /// The status of one computer for the MCP panel (`calls`: the board computer's recent
+    /// calls, when they could be read).
+    McpStatus {
+        computer: String,
+        state: super::mcp_panel::BlockState,
+        calls: Option<Vec<Value>>,
+    },
     /// A page of a saved step's events: `Ok` is the events and the `after` for the next
     /// page when more remain.
     SavedPage {
@@ -147,6 +154,9 @@ pub enum DoneKind {
     Tmux,
     /// `serve --detach` on the board's computer.
     Server,
+    /// A command of the MCP panel; its text starts with the computer's name and a newline
+    /// (see `mcp_panel::done_text`).
+    Mcp,
 }
 
 /// Waits between reconnect attempts: `delays[n]` before the (n+1)th, the last one for
@@ -368,6 +378,11 @@ impl Api {
 
     pub async fn computers(&self) -> Result<Value, ApiErr> {
         self.get("/api/computers").await
+    }
+
+    /// The server's recent MCP tool calls, newest first.
+    pub async fn mcp_calls(&self) -> Result<Vec<Value>, ApiErr> {
+        self.get("/api/mcp/calls").await
     }
 
     pub async fn cost_today(&self) -> Result<Value, ApiErr> {

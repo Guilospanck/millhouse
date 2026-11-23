@@ -4,7 +4,9 @@
 //! The fake picks its behaviour from the ssh target's name, so tests share one `PATH`:
 //! `denied*` refuses the key, `gone*` exits 127, `hang*` sleeps, `tok*` serves a token,
 //! `err*` prints the token and fails, `dies*` lets the first tunnel die at once.
+use millhouse::tui::client::{DoneKind, Msg};
 use millhouse::tui::computers::{Computer, Outcome, Runner, fetch_token};
+use millhouse::tui::mcp_panel::{BlockState, Limits, McpWhat, run_job, split_done};
 use millhouse::tui::run::connect;
 use millhouse::tui::tunnel::Tunnel;
 use std::os::unix::fs::PermissionsExt;
@@ -64,11 +66,21 @@ eval "$*"
     "mcp status") echo '{{"server":{{"running":false,"port":7001,"url":"x"}},"claude":{{}},"osh":{{}}}}';;
     "mcp headers") echo '{{"Authorization":"Bearer {SECRET}"}}';;
   esac;;
+  st*) case "$1 $2" in
+    "mcp status") echo '{{"server":{{"running":true,"port":7002,"url":"http://127.0.0.1:7002/mcp"}},"claude":{{"registered":true,"scope":"user","points_here":true,"helper_ok":true,"error":null}},"osh":{{"on":false,"listen":null,"clients":null,"error":null}}}}';;
+    *) echo "ran: $*";;
+  esac;;
   tok*) echo '{{"Authorization":"Bearer {SECRET}"}}';;
   err*) echo '{{"Authorization":"Bearer {SECRET}"}}'; exit 3;;
   *) echo "ran: $*";;
 esac"#
             ),
+        );
+        // An osh that only writes down how it was called.
+        script(
+            &bin,
+            "myosh",
+            &format!(r#"echo "myosh $@" >> '{}/myosh.log'"#, logs.display()),
         );
         // SAFETY: set once, before any test spawns a process; the other tests wait on this.
         unsafe { std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display())) };
@@ -295,4 +307,175 @@ async fn connect_failures_are_short_texts() {
         .err()
         .unwrap();
     assert_eq!(e, "no millhouse server");
+}
+
+// ---- the MCP panel's jobs
+
+/// Roomy limits for jobs that must finish; a loaded machine must not make them time out.
+fn roomy() -> Limits {
+    Limits {
+        status: LIMIT,
+        action: LIMIT,
+    }
+}
+
+fn short() -> Limits {
+    Limits {
+        status: Duration::from_millis(500),
+        action: Duration::from_millis(500),
+    }
+}
+
+fn state(m: Msg) -> (String, BlockState) {
+    match m {
+        Msg::McpStatus {
+            computer, state, ..
+        } => (computer, state),
+        m => panic!("{m:?}"),
+    }
+}
+
+fn done(m: Msg) -> (String, Result<String, String>) {
+    match m {
+        Msg::Done {
+            kind: DoneKind::Mcp,
+            result,
+        } => {
+            let (c, r) = split_done(&result);
+            (c.to_string(), r.map(str::to_string).map_err(str::to_string))
+        }
+        m => panic!("{m:?}"),
+    }
+}
+
+#[tokio::test]
+async fn status_for_two_computers_one_hanging_does_not_block_the_other() {
+    fake();
+    let (ok, hung) = (computer("st1@h"), computer("hang5@h"));
+    let t0 = Instant::now();
+    let (roomy, short) = (roomy(), short());
+    let (a, b) = tokio::join!(
+        run_job(&ok, McpWhat::Status, &roomy),
+        run_job(&hung, McpWhat::Status, &short)
+    );
+    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    let (name, s) = state(a);
+    assert_eq!(name, "st1@h");
+    match s {
+        BlockState::Status(v) => assert_eq!(v["server"]["port"], 7002),
+        s => panic!("{s:?}"),
+    }
+    assert_eq!(
+        state(b).1,
+        BlockState::Error("did not answer in time".into())
+    );
+    assert!(log("st1@h").contains("-- millhouse mcp status --json --claude claude --osh osh"));
+    let ps = pids("hang5@h");
+    assert!(until(Duration::from_secs(2), || ps.iter().all(|p| !alive(*p))).await);
+}
+
+#[tokio::test]
+async fn a_computer_needing_a_key_shows_ssh_needs_a_key() {
+    fake();
+    let m = run_job(&computer("denied5@h"), McpWhat::Status, &roomy()).await;
+    assert_eq!(state(m).1, BlockState::Error("ssh needs a key".into()));
+}
+
+#[tokio::test]
+async fn a_computer_without_millhouse_has_no_server_and_is_not_an_error() {
+    fake();
+    let m = run_job(&computer("gone5@h"), McpWhat::Status, &roomy()).await;
+    assert_eq!(state(m).1, BlockState::NoServer);
+}
+
+#[tokio::test]
+async fn a_status_reply_that_is_not_status_json_is_an_error_text() {
+    fake();
+    // the generic fake answers "ran: ..."
+    let m = run_job(&computer("ok5@h"), McpWhat::Status, &roomy()).await;
+    assert_eq!(
+        state(m).1,
+        BlockState::Error("unexpected answer from mcp status".into())
+    );
+}
+
+#[tokio::test]
+async fn register_remove_osh_start_and_stop_use_the_right_commands_and_limits() {
+    fake();
+    assert_eq!(Limits::default().status, Duration::from_secs(10));
+    assert_eq!(Limits::default().action, Duration::from_secs(20));
+    let mut c = computer("st2@h");
+    c.osh = "myosh".into();
+    c.claude = "myclaude".into();
+    for (what, note) in [
+        (McpWhat::Register, "registered"),
+        (McpWhat::Remove, "removed"),
+        (McpWhat::OshStart, "osh mcp started"),
+        (McpWhat::OshStop, "osh mcp stopped"),
+    ] {
+        let (name, r) = done(run_job(&c, what, &roomy()).await);
+        assert_eq!((name.as_str(), r), ("st2@h", Ok(note.to_string())));
+    }
+    let l = log("st2@h");
+    let lines: Vec<&str> = l.lines().collect();
+    let pre = "-o BatchMode=yes -o ConnectTimeout=5 st2@h -- ";
+    assert_eq!(
+        lines,
+        [
+            format!("{pre}millhouse mcp add --claude myclaude"),
+            format!("{pre}millhouse mcp remove --claude myclaude"),
+            format!("{pre}myosh mcp start --yes"),
+            format!("{pre}myosh mcp stop --yes"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn osh_on_this_mac_runs_the_entry_program_directly() {
+    fake();
+    let mut c = Computer::this_mac();
+    c.osh = "myosh".into();
+    let (_, r) = done(run_job(&c, McpWhat::OshStart, &roomy()).await);
+    assert_eq!(r, Ok("osh mcp started".into()));
+    let l = std::fs::read_to_string(fake().join("myosh.log")).unwrap();
+    assert!(l.lines().any(|x| x == "myosh mcp start --yes"), "{l}");
+}
+
+#[tokio::test]
+async fn an_action_that_hangs_ends_at_its_limit_and_texts_are_cleaned_by_the_ui() {
+    fake();
+    let t0 = Instant::now();
+    let (_, r) = done(run_job(&computer("hang6@h"), McpWhat::Register, &short()).await);
+    assert_eq!(r, Err("no answer in time".into()));
+    assert!(t0.elapsed() < Duration::from_secs(3));
+    let (_, r) = done(run_job(&computer("denied6@h"), McpWhat::OshStop, &roomy()).await);
+    assert_eq!(r, Err("ssh needs a key".into()));
+    let (_, r) = done(run_job(&computer("gone6@h"), McpWhat::OshStart, &roomy()).await);
+    assert_eq!(r, Err("no osh".into()));
+}
+
+#[tokio::test]
+async fn no_token_in_any_recorded_argv() {
+    fake();
+    // the "tok" computer prints the token for every command; no job may show it or send it
+    let c = computer("tok2@h");
+    for what in [
+        McpWhat::Status,
+        McpWhat::Register,
+        McpWhat::Remove,
+        McpWhat::OshStart,
+        McpWhat::OshStop,
+    ] {
+        let m = run_job(&c, what, &roomy()).await;
+        let shown = format!("{m:?}");
+        assert!(!shown.contains(SECRET), "{what:?}: {shown}");
+    }
+    for entry in std::fs::read_dir(fake()).unwrap() {
+        let p = entry.unwrap().path();
+        let text = std::fs::read_to_string(&p).unwrap_or_default();
+        if p.extension().is_some_and(|e| e == "log") {
+            assert!(!text.contains(SECRET), "{}", p.display());
+            assert!(!text.contains("Bearer"), "{}", p.display());
+        }
+    }
 }

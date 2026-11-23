@@ -5,10 +5,12 @@
 
 use super::agents::AgentKey;
 use super::client::{Api, ApiErr, DoneKind, Msg};
+use super::computers::Computer;
 use super::editor::Editor;
 use super::forms::{JumpBox, ProjectForm, TicketForm};
 use super::input::{Action, Dir, KeyCtx, Mouse, key_action};
 use super::layout::{Layout, Part};
+use super::mcp_panel::{self, McpPanel, McpWhat, PanelOut};
 use super::state::{App, Saved};
 use super::tmux;
 use super::view::{Hit, HitMap, project_names};
@@ -98,6 +100,8 @@ pub enum Overlay {
     Jump(JumpBox),
     Search(String),
     Keys,
+    /// The MCP panel.
+    Mcp(McpPanel),
 }
 
 /// What is open over the screen, and the few facts the UI loop sets.
@@ -116,6 +120,9 @@ pub struct Ui {
     /// The window is narrow: split tmux panes below instead of beside.
     pub narrow: bool,
     pub mouse: Mouse,
+    /// The computers of `computers.toml` (this Mac first), set by the UI loop; the MCP panel
+    /// has one block for each. Empty means just this Mac.
+    pub computers: Vec<Computer>,
 }
 
 /// A slow action that runs in the background so the screen and the keys stay alive. The UI
@@ -140,6 +147,11 @@ pub enum Job {
     /// `serve --detach` on the named computer (the board's).
     StartServer {
         computer: String,
+    },
+    /// A command of the MCP panel on the named computer.
+    Mcp {
+        computer: String,
+        what: McpWhat,
     },
 }
 
@@ -179,7 +191,9 @@ pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
             .map(|()| String::new())
             .map_err(|e| e.to_string()),
         Job::Shell { ticket, context } => tmux.shell(ticket, *context).map(|()| String::new()),
-        Job::Project { .. } | Job::StartServer { .. } => Err("not a tmux job".into()),
+        Job::Project { .. } | Job::StartServer { .. } | Job::Mcp { .. } => {
+            Err("not a tmux job".into())
+        }
     };
     Msg::Done {
         kind: DoneKind::Tmux,
@@ -219,6 +233,18 @@ pub fn finish(
                 Err(m) => app.set_flash(clean(&m), now),
             }
         }
+        (DoneKind::Mcp, r) => {
+            let (computer, note) = mcp_panel::split_done(&r);
+            let text = match note {
+                Ok(n) | Err(n) => clean(n),
+            };
+            if let Some(Overlay::Mcp(p)) = &mut ui.overlay
+                && let Some(j) = p.action_done(computer)
+            {
+                ui.jobs.push(j);
+            }
+            app.set_flash(format!("{}: {text}", clean(computer)), now);
+        }
         (DoneKind::Tmux, Ok(_)) => {}
         (DoneKind::Tmux, Err(m)) => app.set_flash(m, now),
     }
@@ -231,6 +257,46 @@ pub fn clean(s: &str) -> String {
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+/// Open the MCP panel (the board's computer first) and read every block's status.
+fn open_mcp(app: &App, ui: &mut Ui, now: Instant) {
+    let list = if ui.computers.is_empty() {
+        vec![Computer::this_mac()]
+    } else {
+        ui.computers.clone()
+    };
+    ui.overlay = Some(Overlay::Mcp(McpPanel::new(&list, &app.computer)));
+    mcp_tick(ui, now);
+}
+
+/// While the panel is open: queue the status reads that are due (every 5 s per computer).
+pub fn mcp_tick(ui: &mut Ui, now: Instant) {
+    if let Some(Overlay::Mcp(p)) = &mut ui.overlay {
+        ui.jobs.extend(p.refresh(now));
+    }
+}
+
+/// A status read for the panel came back.
+pub fn apply_mcp(ui: &mut Ui, m: Msg, now: Instant) {
+    if let Msg::McpStatus {
+        computer,
+        state,
+        calls,
+    } = m
+        && let Some(Overlay::Mcp(p)) = &mut ui.overlay
+    {
+        p.status_in(&computer, state, calls, now);
+    }
+}
+
+/// A click on a block or a key label of the open panel.
+fn mcp_click(ui: &mut Ui, h: &Hit) {
+    if let Some(Overlay::Mcp(p)) = &mut ui.overlay
+        && let PanelOut::Run(j) = p.click(h)
+    {
+        ui.jobs.push(j);
+    }
 }
 
 /// `S`: start the server of the board's computer, unless that is already going on.
@@ -289,7 +355,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
         hits: &HitMap,
         now: Instant,
     ) {
-        if ui.overlay.is_some() {
+        if ui.overlay.is_some() && !matches!(ui.overlay, Some(Overlay::Mcp(_))) {
             return;
         }
         if let Some(a) = ui.mouse.event(e, hits, now) {
@@ -342,6 +408,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 ui.overlay = Some(Overlay::Ticket(Box::new(f)));
             }
             Action::StartServer => start_server(app, ui, now),
+            Action::Mcp => open_mcp(app, ui, now),
             Action::NewProject => ui.overlay = Some(Overlay::Project(ProjectForm::new())),
             Action::Edit => match selected_id(app).and_then(|id| app.find(&id).cloned()) {
                 Some(t) => {
@@ -610,6 +677,7 @@ fn click(app: &mut App, layout: &mut Layout, ui: &mut Ui, h: Hit, now: Instant) 
             app.live_scroll = 0;
             layout.focus = Part::Live;
         }
+        Hit::McpBlock(_) | Hit::McpKey(..) => mcp_click(ui, &h),
         Hit::RunStep(id, run, step) => {
             app.run_sel = Some((run, step));
             app.saved = Some(Saved::new(&id, run, step));

@@ -5,13 +5,15 @@
 //! reloads) are separate functions with tests.
 
 use super::actions::{
-    Actor, Job, RealTmux, Ui, clean, finish, initial_selection, run_api_job, run_tmux_job,
+    Actor, Job, Overlay, RealTmux, Ui, apply_mcp, clean, finish, initial_selection, mcp_tick,
+    run_api_job, run_tmux_job,
 };
 use super::client::{
     Api, ApiErr, DoneKind, Msg, server_port, server_token, spawn_events, spawn_live,
 };
 use super::computers::{self, Computer, Outcome, Runner, fetch_token, outcome_text};
 use super::layout::Layout;
+use super::mcp_panel::{Limits, done_text, run_job_with_calls};
 use super::state::{App, SAVED_PAGE};
 use super::tunnel::Tunnel;
 use super::view::{self, HitMap, overlay};
@@ -510,6 +512,7 @@ async fn signalled() {
 fn apply_msg(app: &mut App, ui: &mut Ui, m: Msg) {
     match m {
         Msg::Done { kind, result } => finish(app, ui, kind, result, Instant::now()),
+        m @ Msg::McpStatus { .. } => apply_mcp(ui, m, Instant::now()),
         m => app.apply(m),
     }
 }
@@ -543,6 +546,7 @@ async fn event_loop(
     let mut layout = Layout::load(&home);
     let mut ui = Ui {
         home: Some(home.clone()),
+        computers: computers.clone(),
         ..Ui::default()
     };
     let mut actor = Actor {
@@ -641,7 +645,26 @@ async fn event_loop(
                 None => app.set_flash(format!("no computer named {name}"), Instant::now()),
             }
         }
+        mcp_tick(&mut ui, Instant::now());
         for job in ui.jobs.drain(..) {
+            if let Job::Mcp { computer, what } = &job {
+                let c = computers.iter().find(|c| c.name == *computer).cloned();
+                let board = (conn.name == *computer).then(|| api.clone());
+                let (tx, what, computer) = (tx.clone(), *what, computer.clone());
+                tokio::spawn(async move {
+                    let m = match c {
+                        Some(c) => {
+                            run_job_with_calls(&c, what, &Limits::default(), board.as_ref()).await
+                        }
+                        None => Msg::Done {
+                            kind: DoneKind::Mcp,
+                            result: done_text(&computer, Err("no such computer".into())),
+                        },
+                    };
+                    let _ = tx.send(m).await;
+                });
+                continue;
+            }
             if let Job::StartServer { computer } = &job {
                 // The board's computer, not whatever was selected since.
                 let c = computers.iter().find(|c| c.name == *computer).cloned();
@@ -698,7 +721,11 @@ async fn event_loop(
         let drawn = terminal.draw(|f| {
             hits = view::draw(f, &app, &layout);
             if let Some(o) = &ui.overlay {
-                overlay::draw(f, &app, o);
+                let over = overlay::draw(f, &app, o);
+                // While the panel is open the mouse reaches it, not the board below.
+                if matches!(o, Overlay::Mcp(_)) {
+                    hits = over;
+                }
             }
         });
         if let Err(e) = drawn {

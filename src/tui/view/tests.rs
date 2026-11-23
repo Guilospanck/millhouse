@@ -530,7 +530,10 @@ fn the_keys_hint_stays_at_80_columns_and_drops_pairs_from_the_front() {
 
 fn draw_overlay(a: &App, o: &Overlay, w: u16, h: u16) -> Buffer {
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-    term.draw(|f| overlay::draw(f, a, o)).unwrap();
+    term.draw(|f| {
+        overlay::draw(f, a, o);
+    })
+    .unwrap();
     term.backend().buffer().clone()
 }
 
@@ -685,4 +688,292 @@ fn jump_box_shows_a_quit_row_for_q() {
     };
     let b = draw_overlay(&a, &Overlay::Jump(j), 80, 24);
     assert!(all(&b).contains("quit"));
+}
+
+// ---- the MCP panel
+
+use crate::tui::computers::Computer;
+use crate::tui::mcp_panel::{BlockState, McpPanel};
+use std::time::Instant;
+
+fn status(running: bool, registered: bool, points_here: bool, on: bool) -> serde_json::Value {
+    json!({
+        "server": {"running": running, "port": 7878, "url": "http://127.0.0.1:7878/mcp"},
+        "claude": {"registered": registered, "scope": if registered {json!("user")} else {json!(null)},
+                   "points_here": points_here, "helper_ok": true, "error": null},
+        "osh": {"on": on, "listen": if on {json!("127.0.0.1:17800")} else {json!(null)},
+                "clients": if on {json!(0)} else {json!(null)}, "error": null}
+    })
+}
+
+fn named(n: &str) -> Computer {
+    Computer {
+        name: n.into(),
+        ssh: Some(format!("me@{n}")),
+        millhouse: "millhouse".into(),
+        osh: "osh".into(),
+        claude: "claude".into(),
+    }
+}
+
+fn panel_screen(p: &McpPanel, w: u16, h: u16) -> (Buffer, HitMap) {
+    let a = app(vec![]);
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    let mut hits = HitMap::default();
+    let o = Overlay::Mcp(p.clone());
+    term.draw(|f| hits = overlay::draw(f, &a, &o)).unwrap();
+    (term.backend().buffer().clone(), hits)
+}
+
+fn set(p: &mut McpPanel, name: &str, s: BlockState) {
+    p.status_in(name, s, None, Instant::now());
+}
+
+fn full(b: &Buffer) -> Rect {
+    b.area
+}
+
+#[test]
+fn panel_shows_the_three_states_with_the_spec_colours() {
+    let mut p = McpPanel::new(
+        &[Computer::this_mac(), named("mini"), named("nuc")],
+        "this Mac",
+    );
+    set(
+        &mut p,
+        "this Mac",
+        BlockState::Status(status(true, true, true, true)),
+    );
+    let (b, _) = panel_screen(&p, 90, 40);
+    let t = all(&b);
+    for w in [
+        "mcp",
+        "esc",
+        "this Mac",
+        "serving",
+        "registered",
+        "on · 0 clients",
+    ] {
+        assert!(t.contains(w), "{w} missing in\n{t}");
+    }
+    let dots = fgs(&b, full(&b), "●");
+    assert_eq!(dots, vec![paint(theme::DONE); 3], "serving, registered, on");
+
+    // not running, not registered, off: red
+    set(
+        &mut p,
+        "this Mac",
+        BlockState::Status(status(false, false, false, false)),
+    );
+    let (b, _) = panel_screen(&p, 90, 40);
+    assert_eq!(fgs(&b, full(&b), "●"), vec![paint(theme::FAILED); 3]);
+    let t = all(&b);
+    assert!(
+        t.contains("not running") && t.contains("not registered"),
+        "{t}"
+    );
+
+    // registered but elsewhere: amber; an error text: amber
+    set(
+        &mut p,
+        "this Mac",
+        BlockState::Status(status(true, true, false, true)),
+    );
+    set(&mut p, "mini", BlockState::Error("ssh needs a key".into()));
+    let (b, _) = panel_screen(&p, 90, 40);
+    let dots = fgs(&b, full(&b), "●");
+    assert_eq!(
+        dots,
+        vec![
+            paint(theme::DONE),
+            paint(theme::AMBER),
+            paint(theme::DONE),
+            paint(theme::AMBER)
+        ]
+    );
+    assert!(all(&b).contains("ssh needs a key"));
+}
+
+#[test]
+fn panel_shows_recent_calls_for_the_board_computer_only() {
+    let mut p = McpPanel::new(&[Computer::this_mac(), named("mini")], "this Mac");
+    let call = json!({"at": "2026-11-23T08:35:02Z", "tool": "create_ticket",
+        "ticket": "T-0003", "ok": true, "error": null});
+    let bad = json!({"at": "2026-11-23T08:36:10Z", "tool": "get_ticket",
+        "ticket": null, "ok": false, "error": "no such ticket"});
+    p.status_in(
+        "this Mac",
+        BlockState::Status(status(true, true, true, false)),
+        Some(vec![call.clone(), bad]),
+        Instant::now(),
+    );
+    // another computer's calls are never drawn, even if they were set
+    p.status_in(
+        "mini",
+        BlockState::Status(status(true, true, true, false)),
+        Some(vec![
+            json!({"at": "2026-11-23T09:00:00Z", "tool": "mini_only_tool",
+            "ticket": null, "ok": true, "error": null}),
+        ]),
+        Instant::now(),
+    );
+    let (b, _) = panel_screen(&p, 90, 40);
+    let t = all(&b);
+    let want = crate::tui::mcp_panel::local_hms("2026-11-23T08:35:02Z");
+    assert!(t.contains("recent calls"), "{t}");
+    assert!(t.contains(&want), "{want} missing in\n{t}");
+    assert!(t.contains("create_ticket") && t.contains("T-0003"), "{t}");
+    assert!(t.contains("no such ticket"), "{t}");
+    assert!(!t.contains("mini_only_tool"), "{t}");
+    assert_eq!(t.matches("recent calls").count(), 1);
+}
+
+#[test]
+fn panel_shows_helper_not_found_with_r_re_register() {
+    let mut p = McpPanel::new(&[Computer::this_mac()], "this Mac");
+    let mut s = status(true, true, true, true);
+    s["claude"]["helper_ok"] = json!(false);
+    set(&mut p, "this Mac", BlockState::Status(s));
+    let (b, hits) = panel_screen(&p, 90, 30);
+    let t = all(&b);
+    assert!(
+        t.contains("helper not found") && t.contains("r re-register"),
+        "{t}"
+    );
+    let r = hits.area_of(&Hit::McpKey(0, 'r')).unwrap();
+    assert_eq!(fgs(&b, Rect::new(r.x, r.y, 1, 1), "r").len(), 1);
+    // the amber dot of the claude line
+    assert!(fgs(&b, full(&b), "●").contains(&paint(theme::AMBER)));
+}
+
+#[test]
+fn panel_shows_the_claude_error_text() {
+    let mut p = McpPanel::new(&[Computer::this_mac()], "this Mac");
+    let mut s = status(true, false, false, true);
+    s["claude"]["error"] = json!("claude exited with 2\u{1b}[31m");
+    set(&mut p, "this Mac", BlockState::Status(s));
+    let (b, _) = panel_screen(&p, 90, 30);
+    let t = all(&b);
+    assert!(t.contains("claude exited with 2[31m"), "{t}");
+    assert!(!t.contains('\u{1b}'));
+}
+
+#[test]
+fn no_millhouse_server_is_neutral_not_red() {
+    let mut p = McpPanel::new(&[Computer::this_mac(), named("vm")], "this Mac");
+    set(&mut p, "vm", BlockState::NoServer);
+    let (b, _) = panel_screen(&p, 90, 30);
+    let t = all(&b);
+    assert!(t.contains("no millhouse server"), "{t}");
+    let phrase: Vec<&str> = "no millhouse server"
+        .split("")
+        .filter(|c| !c.is_empty())
+        .collect();
+    let (cx, y) = (0..b.area.height)
+        .flat_map(|y| (0..b.area.width).map(move |x| (x, y)))
+        .find(|(x, y)| {
+            phrase
+                .iter()
+                .enumerate()
+                .all(|(i, c)| b.area.width > x + i as u16 && b[(x + i as u16, *y)].symbol() == *c)
+        })
+        .expect("the phrase is drawn");
+    assert_eq!(b[(cx, y)].fg, paint(theme::FAINT));
+    // and no red dot belongs to it
+    assert!(!fgs(&b, Rect::new(0, y, b.area.width, 1), "●").contains(&paint(theme::FAILED)));
+}
+
+#[test]
+fn panel_fits_80x24_and_keeps_the_selected_block_visible() {
+    let names = ["this Mac", "a", "b", "c", "d", "e"];
+    let list: Vec<Computer> = names
+        .iter()
+        .map(|n| {
+            if *n == "this Mac" {
+                Computer::this_mac()
+            } else {
+                named(n)
+            }
+        })
+        .collect();
+    let mut p = McpPanel::new(&list, "this Mac");
+    for n in names {
+        set(
+            &mut p,
+            n,
+            BlockState::Status(status(true, true, true, true)),
+        );
+    }
+    for (sel, name) in names.iter().enumerate() {
+        p.sel = sel;
+        let (b, hits) = panel_screen(&p, 80, 24);
+        let r = hits.area_of(&Hit::McpBlock(sel));
+        assert!(r.is_some(), "block {sel} not on screen:\n{}", all(&b));
+        let r = r.unwrap();
+        assert!(r.bottom() <= 24 && r.x + r.width <= 80);
+        // the selected block's header is on the first row of its hit
+        assert!(row(&b, r.y).contains(name), "{}", row(&b, r.y));
+    }
+}
+
+#[test]
+fn panel_hit_map_has_block_and_key_label_hits() {
+    let mut p = McpPanel::new(&[Computer::this_mac(), named("mini")], "this Mac");
+    set(
+        &mut p,
+        "this Mac",
+        BlockState::Status(status(true, true, true, true)),
+    );
+    set(
+        &mut p,
+        "mini",
+        BlockState::Status(status(false, false, false, false)),
+    );
+    let (b, hits) = panel_screen(&p, 90, 40);
+    for h in [
+        Hit::McpBlock(0),
+        Hit::McpBlock(1),
+        Hit::McpKey(0, 'r'),
+        Hit::McpKey(0, 'x'),
+        Hit::McpKey(0, 's'),
+        Hit::McpKey(0, 'o'),
+        Hit::McpKey(1, 'S'),
+    ] {
+        assert!(hits.area_of(&h).is_some(), "{h:?}\n{}", all(&b));
+    }
+    // a key label is on top of its block, and its text is under it
+    let r = hits.area_of(&Hit::McpKey(0, 'x')).unwrap();
+    assert_eq!(hits.at(r.x, r.y), Some(&Hit::McpKey(0, 'x')));
+    let text: String = (r.x..r.right())
+        .map(|x| b[(x, r.y)].symbol().to_string())
+        .collect();
+    assert_eq!(text, "x remove");
+    // the server is up on block 0: no S start there
+    assert!(hits.area_of(&Hit::McpKey(0, 'S')).is_none());
+}
+
+#[test]
+fn panel_asks_before_remove() {
+    let mut p = McpPanel::new(&[Computer::this_mac()], "this Mac");
+    set(
+        &mut p,
+        "this Mac",
+        BlockState::Status(status(true, true, true, true)),
+    );
+    p.confirm = Some(crate::tui::mcp_panel::Confirm::Remove(0));
+    let (b, _) = panel_screen(&p, 90, 30);
+    assert!(all(&b).contains("y yes  n no"));
+}
+
+#[test]
+fn panel_tiny_screens_do_not_panic() {
+    let mut p = McpPanel::new(&[Computer::this_mac(), named("mini")], "this Mac");
+    set(
+        &mut p,
+        "this Mac",
+        BlockState::Status(status(true, true, true, true)),
+    );
+    for (w, h) in [(1, 1), (5, 3), (20, 4), (40, 10)] {
+        panel_screen(&p, w, h);
+    }
 }

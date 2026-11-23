@@ -217,6 +217,17 @@ async fn api_lists_tickets_with_token() {
 }
 
 #[tokio::test]
+async fn api_reads_the_recent_mcp_calls_with_the_token() {
+    let s = Server::new();
+    assert_eq!(
+        s.api().mcp_calls().await.unwrap(),
+        Vec::<serde_json::Value>::new()
+    );
+    let bad = Api::new(s.port, "wrong-token-value".into());
+    assert_eq!(bad.mcp_calls().await.unwrap_err().status, Some(401));
+}
+
+#[tokio::test]
 async fn api_error_carries_server_message() {
     let s = Server::new();
     let id = s.ticket();
