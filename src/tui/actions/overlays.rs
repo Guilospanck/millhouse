@@ -40,7 +40,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 PanelOut::None => ui.overlay = Some(Overlay::Mcp(p)),
                 PanelOut::Close => {}
                 PanelOut::Run(job) => {
-                    ui.jobs.push(job);
+                    super::queue_mcp(ui, job);
                     ui.overlay = Some(Overlay::Mcp(p));
                 }
             },

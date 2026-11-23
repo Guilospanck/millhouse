@@ -977,3 +977,36 @@ fn panel_tiny_screens_do_not_panic() {
         panel_screen(&p, w, h);
     }
 }
+
+#[test]
+fn panel_calls_belong_to_the_board_computer_even_when_it_is_not_first_in_the_file() {
+    let mut p = McpPanel::new(&[Computer::this_mac(), named("mini")], "mini");
+    let call = json!({"at": "2026-11-23T08:35:02Z", "tool": "board_tool",
+        "ticket": null, "ok": true, "error": null});
+    p.status_in(
+        "mini",
+        BlockState::Status(status(true, true, true, false)),
+        Some(vec![call]),
+        Instant::now(),
+    );
+    set(
+        &mut p,
+        "this Mac",
+        BlockState::Status(status(true, true, true, false)),
+    );
+    assert_eq!(p.blocks[0].name, "mini");
+    let t = all(&panel_screen(&p, 90, 40).0);
+    assert_eq!(t.matches("recent calls").count(), 1);
+    assert!(t.contains("board_tool"));
+}
+
+#[test]
+fn a_missing_port_is_a_question_mark_not_null() {
+    let mut p = McpPanel::new(&[Computer::this_mac()], "this Mac");
+    let mut s = status(true, true, true, false);
+    s["server"]["url"] = json!(null);
+    s["server"]["port"] = json!(null);
+    set(&mut p, "this Mac", BlockState::Status(s));
+    let t = all(&panel_screen(&p, 90, 30).0);
+    assert!(t.contains("port ?") && !t.contains("null"), "{t}");
+}

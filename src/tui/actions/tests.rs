@@ -1418,3 +1418,76 @@ async fn status_arrives_in_the_panel_and_the_tick_refreshes_every_5_seconds() {
     mcp_tick(&mut f.ui, f.now + Duration::from_secs(60));
     assert!(f.ui.jobs.is_empty());
 }
+
+#[tokio::test]
+async fn reopening_the_panel_while_a_command_runs_starts_nothing_on_that_computer() {
+    let mut f = mcp_fix();
+    open_idle(&mut f).await;
+    f.key(KeyCode::Char('r')).await;
+    assert_eq!(f.ui.jobs, [mcp_job("this Mac", McpWhat::Register)]);
+    f.ui.jobs.clear();
+    f.key(KeyCode::Esc).await;
+    f.key(KeyCode::Char('M')).await;
+    // only the other computer is read; keys on the busy one do nothing
+    assert_eq!(f.ui.jobs, [mcp_job("mini", McpWhat::Status)]);
+    f.ui.jobs.clear();
+    assert!(panel(&f).blocks[0].busy);
+    f.key(KeyCode::Char('r')).await;
+    f.key(KeyCode::Char('x')).await;
+    assert!(f.ui.jobs.is_empty());
+    assert_eq!(panel(&f).confirm, None);
+}
+
+#[tokio::test]
+async fn a_result_after_the_panel_closed_clears_the_running_state() {
+    let mut f = mcp_fix();
+    open_idle(&mut f).await;
+    f.key(KeyCode::Char('r')).await;
+    f.key(KeyCode::Esc).await;
+    assert!(f.ui.mcp_running.contains("this Mac"));
+    finish(
+        &mut f.app,
+        &mut f.ui,
+        DoneKind::Mcp,
+        crate::tui::mcp_panel::done_text("this Mac", Ok("registered".into())),
+        f.now,
+    );
+    assert!(f.ui.mcp_running.is_empty());
+    assert!(
+        f.ui.jobs
+            .iter()
+            .all(|j| *j == mcp_job("this Mac", McpWhat::Register))
+    );
+    f.ui.jobs.clear();
+    f.key(KeyCode::Char('M')).await;
+    assert_eq!(f.ui.jobs.len(), 2);
+}
+
+#[tokio::test]
+async fn a_status_after_the_panel_closed_clears_the_running_state() {
+    let mut f = mcp_fix();
+    f.key(KeyCode::Char('M')).await;
+    f.key(KeyCode::Esc).await;
+    assert_eq!(f.ui.mcp_running.len(), 2);
+    apply_mcp(
+        &mut f.ui,
+        Msg::McpStatus {
+            computer: "mini".into(),
+            state: BlockState::NoServer,
+            calls: None,
+        },
+        f.now,
+    );
+    assert_eq!(f.ui.mcp_running.len(), 1);
+}
+
+#[tokio::test]
+async fn the_tick_does_not_eat_a_pending_answer() {
+    let mut f = mcp_fix();
+    open_idle(&mut f).await;
+    f.key(KeyCode::Char('x')).await;
+    mcp_tick(&mut f.ui, f.now + Duration::from_secs(60));
+    assert!(f.ui.jobs.is_empty());
+    f.key(KeyCode::Char('y')).await;
+    assert_eq!(f.ui.jobs, [mcp_job("this Mac", McpWhat::Remove)]);
+}

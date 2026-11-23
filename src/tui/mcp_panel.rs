@@ -65,6 +65,8 @@ pub struct McpPanel {
     pub blocks: Vec<Block>,
     pub sel: usize,
     pub confirm: Option<Confirm>,
+    /// The computer whose board is shown: the only one with recent calls.
+    pub board: String,
 }
 
 impl McpPanel {
@@ -89,6 +91,16 @@ impl McpPanel {
             blocks,
             sel: 0,
             confirm: None,
+            board: board.to_string(),
+        }
+    }
+
+    /// Mark the blocks whose command is still running (from an earlier panel) as busy.
+    pub fn seed_busy<'a>(&mut self, running: impl IntoIterator<Item = &'a String>) {
+        for n in running {
+            if let Some(b) = self.blocks.iter_mut().find(|b| b.name == *n) {
+                b.busy = true;
+            }
         }
     }
 
@@ -202,6 +214,11 @@ impl McpPanel {
 
     /// The status reads that are due, with their blocks marked busy.
     pub fn refresh(&mut self, now: Instant) -> Vec<Job> {
+        // A question is waiting for its answer: reading the status now would make the
+        // block busy and swallow the `y`.
+        if self.confirm.is_some() {
+            return vec![];
+        }
         self.due(now)
             .into_iter()
             .filter_map(|i| match self.job(i, McpWhat::Status) {
@@ -604,6 +621,25 @@ mod tests {
             }
         );
         assert!(p.refresh(t0 + Duration::from_secs(60)).is_empty());
+    }
+
+    #[test]
+    fn no_refresh_while_a_question_waits_for_its_answer() {
+        let t0 = Instant::now();
+        let mut p = McpPanel::new(&three(), "this Mac");
+        p.key(k('x'));
+        assert!(p.refresh(t0).is_empty());
+        assert_eq!(p.key(k('y')), job("this Mac", McpWhat::Remove));
+    }
+
+    #[test]
+    fn seeded_busy_blocks_are_not_refreshed_or_commanded() {
+        let mut p = McpPanel::new(&three(), "this Mac");
+        p.seed_busy(&["mini".to_string()]);
+        assert!(p.blocks[1].busy);
+        assert_eq!(p.due(Instant::now()), vec![0, 2]);
+        p.key(k('j'));
+        assert_eq!(p.key(k('r')), PanelOut::None);
     }
 
     #[test]

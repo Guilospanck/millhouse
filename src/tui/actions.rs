@@ -123,6 +123,9 @@ pub struct Ui {
     /// The computers of `computers.toml` (this Mac first), set by the UI loop; the MCP panel
     /// has one block for each. Empty means just this Mac.
     pub computers: Vec<Computer>,
+    /// Computers with an MCP command running, kept here so closing and reopening the
+    /// panel does not start a second one.
+    pub mcp_running: std::collections::BTreeSet<String>,
 }
 
 /// A slow action that runs in the background so the screen and the keys stay alive. The UI
@@ -238,10 +241,11 @@ pub fn finish(
             let text = match note {
                 Ok(n) | Err(n) => clean(n),
             };
+            ui.mcp_running.remove(computer);
             if let Some(Overlay::Mcp(p)) = &mut ui.overlay
                 && let Some(j) = p.action_done(computer)
             {
-                ui.jobs.push(j);
+                queue_mcp(ui, j);
             }
             app.set_flash(format!("{}: {text}", clean(computer)), now);
         }
@@ -266,15 +270,28 @@ fn open_mcp(app: &App, ui: &mut Ui, now: Instant) {
     } else {
         ui.computers.clone()
     };
-    ui.overlay = Some(Overlay::Mcp(McpPanel::new(&list, &app.computer)));
+    let mut p = McpPanel::new(&list, &app.computer);
+    p.seed_busy(&ui.mcp_running);
+    ui.overlay = Some(Overlay::Mcp(p));
     mcp_tick(ui, now);
 }
 
 /// While the panel is open: queue the status reads that are due (every 5 s per computer).
 pub fn mcp_tick(ui: &mut Ui, now: Instant) {
     if let Some(Overlay::Mcp(p)) = &mut ui.overlay {
-        ui.jobs.extend(p.refresh(now));
+        let jobs = p.refresh(now);
+        for j in jobs {
+            queue_mcp(ui, j);
+        }
     }
+}
+
+/// Queue a panel job and remember its computer as busy.
+pub(super) fn queue_mcp(ui: &mut Ui, job: Job) {
+    if let Job::Mcp { computer, .. } = &job {
+        ui.mcp_running.insert(computer.clone());
+    }
+    ui.jobs.push(job);
 }
 
 /// A status read for the panel came back.
@@ -284,9 +301,11 @@ pub fn apply_mcp(ui: &mut Ui, m: Msg, now: Instant) {
         state,
         calls,
     } = m
-        && let Some(Overlay::Mcp(p)) = &mut ui.overlay
     {
-        p.status_in(&computer, state, calls, now);
+        ui.mcp_running.remove(&computer);
+        if let Some(Overlay::Mcp(p)) = &mut ui.overlay {
+            p.status_in(&computer, state, calls, now);
+        }
     }
 }
 
@@ -295,7 +314,7 @@ fn mcp_click(ui: &mut Ui, h: &Hit) {
     if let Some(Overlay::Mcp(p)) = &mut ui.overlay
         && let PanelOut::Run(j) = p.click(h)
     {
-        ui.jobs.push(j);
+        queue_mcp(ui, j);
     }
 }
 

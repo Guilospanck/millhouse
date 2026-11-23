@@ -132,7 +132,10 @@ fn status_lines(
     let s = &v["server"];
     let running = s["running"].as_bool().unwrap_or(false);
     let url = match shown(&s["url"]) {
-        u if u.is_empty() => format!("port {}", s["port"]),
+        u if u.is_empty() => match s["port"].as_u64() {
+            Some(n) => format!("port {n}"),
+            None => "port ?".to_string(),
+        },
         u => u,
     };
     let (left, right) = if running {
@@ -302,7 +305,7 @@ pub fn draw(f: &mut Frame, area: Rect, p: &McpPanel) -> HitMap {
         let confirm = p.confirm.filter(|c| match c {
             Confirm::Remove(n) | Confirm::OshStop(n) => *n == i,
         });
-        lines.extend(lines_of(i, b, i == 0, confirm));
+        lines.extend(lines_of(i, b, b.name == p.board, confirm));
     }
     // Scroll so that the selected block is on screen (its top when it is taller).
     let first = lines.iter().position(|l| l.block == p.sel).unwrap_or(0);
