@@ -314,6 +314,20 @@ impl<T: OshTransport> OshClient<T> {
         }
     }
 
+    /// `sandbox_list`: the names of the sandboxes that exist. Reads a bare array of
+    /// `{"name": ...}` objects or the same under `"sandboxes"`.
+    pub async fn sandbox_names(&self) -> Result<Vec<String>, OshError> {
+        let r = self.transport.call("sandbox_list", json!({})).await?;
+        let list = r.get("sandboxes").unwrap_or(&r);
+        let list = list
+            .as_array()
+            .ok_or_else(|| OshError::Bad("sandbox_list: no list".into()))?;
+        Ok(list
+            .iter()
+            .filter_map(|s| s["name"].as_str().map(String::from))
+            .collect())
+    }
+
     /// `sandbox_options`: the images, providers and toolchains a sandbox spec may name.
     pub async fn sandbox_options(&self) -> Result<Value, OshError> {
         self.transport.call("sandbox_options", json!({})).await
@@ -778,6 +792,23 @@ mod tests {
             c.transport.calls(),
             vec![("sandbox_apply".into(), json!({"spec": {"name": "s1"}}))]
         );
+    }
+
+    #[tokio::test]
+    async fn sandbox_names_reads_a_list_or_a_wrapped_list() {
+        let t = FakeTransport::new();
+        t.script(
+            "sandbox_list",
+            vec![
+                Ok(json!([{"name": "a", "phase": "Ready"}, {"name": "b"}])),
+                Ok(json!({"sandboxes": [{"name": "c"}]})),
+                Ok(json!({"x": 1})),
+            ],
+        );
+        let c = client(t);
+        assert_eq!(c.sandbox_names().await.unwrap(), ["a", "b"]);
+        assert_eq!(c.sandbox_names().await.unwrap(), ["c"]);
+        assert!(matches!(c.sandbox_names().await, Err(OshError::Bad(_))));
     }
 
     #[tokio::test]

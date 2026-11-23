@@ -5606,3 +5606,247 @@ async fn project_repo_url_of_another_scheme_blocks_the_run() {
     );
     assert!(calls_of(&env.fake, "sandbox_apply").is_empty());
 }
+
+// ---- cleanup of done tickets ----
+
+use millhouse::playbook::CLEANUP_SCRIPT;
+
+fn sandbox_present(env: &Env) {
+    env.fake
+        .script("sandbox_list", vec![Ok(json!([{"name": "mh-p-app"}]))]);
+}
+
+fn cleanup_replies(env: &Env, reply: Result<Value, OshError>) {
+    env.fake.script("sandbox_exec", vec![reply]);
+}
+
+fn cleanup_calls(env: &Env) -> Vec<Value> {
+    calls_of(&env.fake, "sandbox_exec")
+        .into_iter()
+        .filter(|a| a["argv"][2] == CLEANUP_SCRIPT)
+        .collect()
+}
+
+fn cleanup_ok() -> Result<Value, OshError> {
+    Ok(json!({"exit_code": 0, "stdout": "", "stderr": ""}))
+}
+
+/// A ticket the runner worked on, moved to `done` by the owner.
+async fn done_ticket(env: &Env) -> String {
+    let id = queued(env, Priority::Normal, Context::Personal);
+    script_run(&env.fake, result_file(DONE));
+    run_once(env).await;
+    assert_eq!(ticket(env, &id).status, Status::InReview);
+    env.store
+        .set_status(&id, Status::Done, None, "owner")
+        .unwrap();
+    id
+}
+
+fn cleaned_lines(t: &Ticket) -> Vec<String> {
+    t.history
+        .iter()
+        .filter(|h| h.text.contains("runner: cleaned up"))
+        .map(|h| h.text.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn done_ticket_is_cleaned_once() {
+    let env = setup(1);
+    let id = done_ticket(&env).await;
+    sandbox_present(&env);
+    cleanup_replies(&env, cleanup_ok());
+    run_once(&env).await;
+    run_once(&env).await;
+    let calls = cleanup_calls(&env);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["name"], json!("mh-p-app"));
+    // Positional arguments only: project, branch, ticket folder.
+    assert_eq!(
+        calls[0]["argv"],
+        json!([
+            "sh",
+            "-c",
+            CLEANUP_SCRIPT,
+            "sh",
+            "app",
+            format!("millhouse/{id}"),
+            format!("/sandbox/tickets/{id}")
+        ])
+    );
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::Done);
+    assert_eq!(cleaned_lines(&t), ["comment: runner: cleaned up"]);
+}
+
+#[tokio::test]
+async fn done_again_after_reopen_cleans_again() {
+    let env = setup(1);
+    let id = done_ticket(&env).await;
+    sandbox_present(&env);
+    cleanup_replies(&env, cleanup_ok());
+    run_once(&env).await;
+    assert_eq!(cleanup_calls(&env).len(), 1);
+
+    env.store
+        .set_status(&id, Status::Backlog, None, "owner")
+        .unwrap();
+    env.store.queue(&id, "owner").unwrap();
+    script_run(&env.fake, result_file(DONE));
+    run_once(&env).await;
+    assert_eq!(ticket(&env, &id).status, Status::InReview);
+    env.store
+        .set_status(&id, Status::Done, None, "owner")
+        .unwrap();
+    cleanup_replies(&env, cleanup_ok());
+    run_once(&env).await;
+    assert_eq!(cleanup_calls(&env).len(), 2);
+    assert_eq!(cleaned_lines(&ticket(&env, &id)).len(), 2);
+}
+
+#[tokio::test]
+async fn remote_delete_failure_is_a_history_line_not_blocked() {
+    let env = setup(1);
+    let id = done_ticket(&env).await;
+    sandbox_present(&env);
+    cleanup_replies(
+        &env,
+        Ok(json!({"exit_code": 3, "stdout": "", "stderr": "remote: deletion refused\n"})),
+    );
+    run_once(&env).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::Done);
+    assert_eq!(
+        cleaned_lines(&t),
+        ["comment: runner: cleaned up; remote branch not deleted: remote: deletion refused"]
+    );
+    // Cleaned, so it is not tried again.
+    run_once(&env).await;
+    assert_eq!(cleanup_calls(&env).len(), 1);
+}
+
+#[tokio::test]
+async fn osh_down_leaves_it_for_the_next_tick() {
+    let env = setup(1);
+    let id = done_ticket(&env).await;
+    env.fake.script(
+        "sandbox_list",
+        vec![Err(OshError::Unreachable("down".into()))],
+    );
+    run_once(&env).await;
+    assert!(cleaned_lines(&ticket(&env, &id)).is_empty());
+    assert!(cleanup_calls(&env).is_empty());
+
+    // osh answers, but the exec fails: still no comment.
+    sandbox_present(&env);
+    cleanup_replies(&env, Err(OshError::Unreachable("down".into())));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    run_once(&env).await;
+    assert_eq!(cleanup_calls(&env).len(), 1);
+    assert!(cleaned_lines(&ticket(&env, &id)).is_empty());
+
+    cleanup_replies(&env, cleanup_ok());
+    run_once(&env).await;
+    assert_eq!(cleaned_lines(&ticket(&env, &id)).len(), 1);
+}
+
+#[tokio::test]
+async fn done_ticket_with_no_sandbox_is_noted_and_left() {
+    let env = setup(1);
+    let id = done_ticket(&env).await;
+    env.fake
+        .script("sandbox_list", vec![Ok(json!([{"name": "other"}]))]);
+    run_once(&env).await;
+    assert!(cleanup_calls(&env).is_empty());
+    assert_eq!(
+        cleaned_lines(&ticket(&env, &id)),
+        ["comment: runner: cleaned up (sandbox gone; branch left on the remote)"]
+    );
+}
+
+#[tokio::test]
+async fn done_ticket_the_runner_never_worked_on_is_left_alone() {
+    let env = setup(1);
+    let t = env
+        .store
+        .create(
+            NewTicket {
+                title: "By hand".into(),
+                project: "app".into(),
+                context: Context::Personal,
+                tags: vec![],
+                description: "d".into(),
+                priority: None,
+            },
+            "owner",
+        )
+        .unwrap();
+    env.store
+        .set_status(&t.id, Status::Done, None, "owner")
+        .unwrap();
+    sandbox_present(&env);
+    run_once(&env).await;
+    assert!(env.fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn at_most_three_done_tickets_are_cleaned_per_tick() {
+    let env = setup(1);
+    let mut ids = vec![];
+    for _ in 0..4 {
+        ids.push(done_ticket(&env).await);
+    }
+    sandbox_present(&env);
+    cleanup_replies(&env, cleanup_ok());
+    run_once(&env).await;
+    assert_eq!(cleanup_calls(&env).len(), 3);
+    run_once(&env).await;
+    assert_eq!(cleanup_calls(&env).len(), 4);
+}
+
+#[tokio::test]
+async fn cleanup_removes_the_attachments_copy_and_follows_no_link() {
+    let env = setup(1);
+    let id = done_ticket(&env).await;
+    let share = share_of(&env, "mh-p-app");
+    let mine = share.join(&id);
+    std::fs::create_dir_all(&mine).unwrap();
+    std::fs::write(mine.join("a.txt"), "x").unwrap();
+    let other = share.join("T-9999");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("b.txt"), "y").unwrap();
+    sandbox_present(&env);
+    cleanup_replies(&env, cleanup_ok());
+    run_once(&env).await;
+    assert!(!mine.exists());
+    assert!(other.join("b.txt").exists());
+
+    // A link in the ticket's place is removed, not followed.
+    let id2 = done_ticket(&env).await;
+    let outside = env.dir.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("keep.txt"), "z").unwrap();
+    std::os::unix::fs::symlink(&outside, share.join(&id2)).unwrap();
+    sandbox_present(&env);
+    cleanup_replies(&env, cleanup_ok());
+    run_once(&env).await;
+    assert!(std::fs::symlink_metadata(share.join(&id2)).is_err());
+    assert!(outside.join("keep.txt").exists());
+}
+
+#[tokio::test]
+async fn failed_cleanup_keeps_the_attachments_copy() {
+    let env = setup(1);
+    let id = done_ticket(&env).await;
+    let mine = share_of(&env, "mh-p-app").join(&id);
+    std::fs::create_dir_all(&mine).unwrap();
+    sandbox_present(&env);
+    cleanup_replies(
+        &env,
+        Ok(json!({"exit_code": 2, "stdout": "", "stderr": "bad"})),
+    );
+    run_once(&env).await;
+    assert!(mine.exists());
+    assert!(cleaned_lines(&ticket(&env, &id)).is_empty());
+}

@@ -215,6 +215,55 @@ rm -rf -- "$files/screenshots" && mkdir -p "$files/screenshots"
 "#
 );
 
+// Positional arguments: $1 project, $2 branch, $3 the ticket's folder
+// (`/sandbox/tickets/<id>`). Ticket-derived values are never part of this text. Under the
+// same git lock as prepare: the worktree `$3/repo` is removed (one already gone is fine),
+// then the folder `$3`, stale worktree entries are pruned, and the local branch `$2` is
+// deleted (missing is fine; the worktree goes first, since git refuses to delete a branch
+// a worktree has checked out). Then, outside the lock, a remote branch `$2` is deleted
+// with `git push origin --delete`. Exit 0: all done (or nothing to do); 3: the remote
+// branch could not be deleted (stderr says why); 2: bad arguments.
+/// The script that cleans up after a `done` ticket; see the comment above it in the source.
+pub const CLEANUP_SCRIPT: &str = concat!(
+    r#"set -eu
+case "$1" in ""|.*|*/*) echo "bad project name" >&2; exit 2;; esac
+case "$2" in ""|-*) echo "bad branch" >&2; exit 2;; esac
+case "$3" in
+  */..|*/../*) echo "bad ticket folder" >&2; exit 2;;
+  /sandbox/tickets/?*) ;;
+  *) echo "bad ticket folder" >&2; exit 2;;
+esac
+mkdir -p /sandbox/.millhouse
+"#,
+    lock_snippet!(),
+    r#"dir="/sandbox/$1"
+if [ -d "$dir/.git" ]; then
+  cd "$dir"
+  git worktree remove --force "$3/repo" >/dev/null 2>&1 || :
+  rm -rf -- "$3"
+  git worktree prune
+  git branch -D "$2" >/dev/null 2>&1 || :
+else
+  rm -rf -- "$3"
+fi
+trap - EXIT
+unlock
+[ -d "$dir/.git" ] || exit 0
+cd "$dir"
+found=0
+git ls-remote --exit-code --heads origin "refs/heads/$2" >/dev/null 2>&1 || found=$?
+case "$found" in
+  0) ;;
+  2) exit 0;;
+  *) echo "cannot look up $2 on the remote" >&2; exit 3;;
+esac
+if ! out=$(git push origin --delete "$2" 2>&1); then
+  printf '%s\n' "$out" >&2
+  exit 3
+fi
+"#
+);
+
 /// Positional arguments: $1 the result file and $2 the question file, both removed (so only
 /// this step can write the result read after it, and a stale question goes), $3 the folder
 /// to start in, then the command and its arguments. Both paths are exported for the `Stop`
@@ -1767,6 +1816,137 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    impl GitFixture {
+        /// `CLEANUP_SCRIPT` for ticket `id` with the given arguments, under the temp root.
+        fn cleanup_with(&self, project: &str, branch: &str, dir: &str) -> std::process::Output {
+            let root = self.root();
+            let root = root.to_str().unwrap();
+            std::process::Command::new("sh")
+                .args(["-c", &CLEANUP_SCRIPT.replace("/sandbox", root), "sh"])
+                .args([project, branch, &dir.replace("/sandbox", root)])
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap()
+        }
+
+        fn cleanup(&self, id: &str) -> std::process::Output {
+            self.cleanup_with(
+                "app",
+                &format!("millhouse/{id}"),
+                &format!("/sandbox/tickets/{id}"),
+            )
+        }
+
+        /// Prepare ticket `id` and push its branch to the remote, as the agent does.
+        fn prepare_and_push(&self, id: &str) {
+            self.prepare(id);
+            let wt = self.worktree(id);
+            self.commit(&wt, "work");
+            self.git(&["push", "-q", "origin", "HEAD"], &wt);
+            assert!(!self.remote_heads(id).is_empty());
+        }
+
+        fn remote_heads(&self, id: &str) -> String {
+            self.git(
+                &[
+                    "ls-remote",
+                    "--heads",
+                    &self.remote(),
+                    &format!("millhouse/{id}"),
+                ],
+                self.tmp.path(),
+            )
+        }
+    }
+
+    #[test]
+    fn cleanup_script_is_valid_sh() {
+        let out = std::process::Command::new("sh")
+            .args(["-n", "-c", CLEANUP_SCRIPT])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn cleanup_script_removes_worktree_and_both_branches() {
+        let f = GitFixture::new();
+        f.prepare_and_push("T-1");
+        f.prepare("T-2");
+        ok(f.cleanup("T-1"));
+        assert!(!f.ticket_dir("T-1").exists());
+        let clone = f.root().join("app");
+        assert_eq!(f.git(&["branch", "--list", "millhouse/T-1"], &clone), "");
+        assert_eq!(
+            f.git(&["worktree", "list", "--porcelain"], &clone)
+                .matches("worktree ")
+                .count(),
+            2
+        );
+        assert_eq!(f.remote_heads("T-1"), "");
+        // Another ticket's worktree and branch are untouched.
+        assert!(f.worktree("T-2").join(".git").exists());
+        assert_eq!(f.branch("T-2"), "millhouse/T-2");
+    }
+
+    #[test]
+    fn cleanup_script_with_remote_already_gone_exits_0() {
+        let f = GitFixture::new();
+        f.prepare("T-1");
+        ok(f.cleanup("T-1"));
+        assert!(!f.ticket_dir("T-1").exists());
+        // Again, with nothing left anywhere.
+        ok(f.cleanup("T-1"));
+    }
+
+    #[test]
+    fn cleanup_script_without_a_clone_exits_0() {
+        let f = GitFixture::new();
+        ok(f.cleanup("T-1"));
+    }
+
+    #[test]
+    fn cleanup_script_exits_3_and_says_why_when_the_remote_refuses() {
+        let f = GitFixture::new();
+        f.prepare_and_push("T-1");
+        f.git(&["config", "receive.denyDeletes", "true"], f.remote());
+        let out = f.cleanup("T-1");
+        assert_eq!(out.status.code(), Some(3));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("denyDeletes")
+                || String::from_utf8_lossy(&out.stderr).contains("deletion"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // The local side is cleaned all the same.
+        assert!(!f.ticket_dir("T-1").exists());
+    }
+
+    #[test]
+    fn cleanup_script_refuses_bad_arguments() {
+        let f = GitFixture::new();
+        f.prepare("T-1");
+        for (p, b, d) in [
+            ("", "millhouse/T-1", "/sandbox/tickets/T-1"),
+            ("../x", "millhouse/T-1", "/sandbox/tickets/T-1"),
+            ("app", "", "/sandbox/tickets/T-1"),
+            ("app", "-D", "/sandbox/tickets/T-1"),
+            ("app", "millhouse/T-1", ""),
+            ("app", "millhouse/T-1", "/sandbox/tickets/"),
+            ("app", "millhouse/T-1", "/sandbox/tickets/../x"),
+            ("app", "millhouse/T-1", "/etc"),
+        ] {
+            let out = f.cleanup_with(p, b, d);
+            assert_eq!(out.status.code(), Some(2), "{p:?} {b:?} {d:?}");
+        }
+        assert!(f.worktree("T-1").join(".git").exists());
     }
 
     #[test]

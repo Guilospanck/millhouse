@@ -14,9 +14,9 @@ use crate::osh::{
     PROBE_OFFSET, last_line_matching,
 };
 use crate::playbook::{
-    Action, AttachmentNote, ClaudeReport, Phase, PlanStep, SavedPlan, TicketFiles, Usage,
-    answer_argv, build_plan, classify, judge_verdict, legacy_plan, parse_question, parse_report,
-    usage_line,
+    Action, AttachmentNote, CLEANUP_SCRIPT, ClaudeReport, Phase, PlanStep, SavedPlan, TicketFiles,
+    Usage, answer_argv, build_plan, classify, judge_verdict, legacy_plan, parse_question,
+    parse_report, usage_line,
 };
 use crate::playbooks::{self, PlaybookFile};
 use crate::projects::{PROJECTS_DIR, check_repo_url, read_project};
@@ -124,6 +124,11 @@ fn share_hint(path: &Path) -> String {
 pub const LOST_RUN: &str = "runner restarted and lost the run";
 /// History note when the owner moved a ticket out of `working` mid-run.
 pub const CANCELLED_NOTE: &str = "runner: cancelled, ticket left working";
+/// History note (a comment) once a `done` ticket's worktree and branches are gone; the
+/// variants for a gone sandbox or a remote branch left behind continue the same text.
+pub const CLEANED_NOTE: &str = "runner: cleaned up";
+/// Most `done` tickets cleaned in one tick, so a tick stays short.
+const CLEAN_PER_TICK: usize = 3;
 
 /// Roadblock reason when a step's question file cannot be used.
 pub const QUESTION_UNREADABLE: &str = "asked a question the runner could not read";
@@ -750,17 +755,45 @@ fn remove_from_other_shares(shares: &Path, keep: &Path, id: &str) -> io::Result<
         if share == keep {
             continue;
         }
-        let old = share.join(id);
-        let Ok(meta) = std::fs::symlink_metadata(&old) else {
-            continue;
-        };
-        if meta.is_dir() {
-            std::fs::remove_dir_all(&old)?;
-        } else {
-            std::fs::remove_file(&old)?;
-        }
+        remove_share_entry(&share.join(id))?;
     }
     Ok(())
+}
+
+/// Remove `path` (a ticket's folder in a share, or a link in its place) if it exists. A
+/// link is removed, never followed.
+fn remove_share_entry(path: &Path) -> io::Result<()> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if meta.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+/// Whether a `done` ticket still needs its cleanup: the runner worked on it (a runner
+/// `started` entry, the status note written at the claim) and no `runner: cleaned up`
+/// comment follows its last move to `done`, so a ticket reopened and done again is
+/// cleaned again.
+fn needs_cleanup(t: &Ticket) -> bool {
+    let started = t
+        .history
+        .iter()
+        .any(|h| h.actor == ACTOR && h.text.ends_with("→ working: runner: started"));
+    let done_at = t.history.iter().rposition(|h| {
+        h.text
+            .strip_prefix("set status ")
+            .and_then(|r| r.split_once(" → "))
+            .is_some_and(|(_, to)| to == "done" || to.starts_with("done:"))
+    });
+    let cleaned = |from: usize| {
+        t.history[from..]
+            .iter()
+            .any(|h| h.actor == ACTOR && h.text.starts_with(&format!("comment: {CLEANED_NOTE}")))
+    };
+    started && done_at.is_some_and(|i| !cleaned(i))
 }
 
 /// The folder `<share>/<id>` holds exactly the regular files of `from` (none when `None`).
@@ -891,6 +924,7 @@ impl<T: OshTransport> Runner<T> {
         if lock(&self.inner.backoff).active(Instant::now()) {
             return;
         }
+        self.clean_done().await;
         let mut queued = self.tickets_in(Status::Queued).await;
         // A context paused by Claude's usage limit gets no new tickets.
         queued.retain(|t| t.context.is_none_or(|c| self.pause_until(c).is_none()));
@@ -921,6 +955,93 @@ impl<T: OshTransport> Runner<T> {
                 lock(&self.inner.admitted).insert(t.id.clone());
             }
             self.spawn_run(t.id, |me, id| async move { me.run_ticket(&id).await });
+        }
+    }
+
+    /// Clean up after `done` tickets the runner worked on (see [`needs_cleanup`]), at most
+    /// `CLEAN_PER_TICK` per call: in the project's sandbox the worktree, the ticket folder
+    /// and both branches go (`CLEANUP_SCRIPT`), then the ticket's attachments copy on the
+    /// host, and one history comment says so. A sandbox that no longer exists is noted
+    /// (its branch stays on the remote). A remote branch that could not be deleted is a
+    /// history line, never a blocked ticket. An osh error leaves no comment, so the next
+    /// tick tries again.
+    async fn clean_done(&self) {
+        let todo: Vec<Ticket> = self
+            .tickets_in(Status::Done)
+            .await
+            .into_iter()
+            .filter(needs_cleanup)
+            .take(CLEAN_PER_TICK)
+            .collect();
+        if todo.is_empty() {
+            return;
+        }
+        let Ok(sandboxes) = self.inner.osh.sandbox_names().await else {
+            return;
+        };
+        for t in todo {
+            let (Some(project), Some(context)) = (t.project.as_deref(), t.context) else {
+                continue;
+            };
+            let sandbox = sandbox_name(context, project);
+            if !sandboxes.contains(&sandbox) {
+                let note = format!("{CLEANED_NOTE} (sandbox gone; branch left on the remote)");
+                self.comment(&t.id, &note).await;
+                continue;
+            }
+            // The owner may have reopened the ticket since the list was read.
+            let id = t.id.clone();
+            match self.with_store(move |s| s.get(&id)).await {
+                Ok(now) if now.status == Status::Done => {}
+                _ => continue,
+            }
+            let argv: Vec<String> = [
+                "sh",
+                "-c",
+                CLEANUP_SCRIPT,
+                "sh",
+                project,
+                &format!("millhouse/{}", t.id),
+                &TicketFiles::for_ticket(&t.id).dir,
+            ]
+            .map(String::from)
+            .into();
+            let r = match self.inner.osh.exec_wait(&sandbox, &argv).await {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("millhouse: runner: {}: cleanup: {e}", t.id);
+                    continue;
+                }
+            };
+            let note = match r.exit_code {
+                0 => CLEANED_NOTE.to_string(),
+                3 => reason_head(
+                    &format!("{CLEANED_NOTE}; remote branch not deleted: "),
+                    r.stderr.trim(),
+                ),
+                code => {
+                    eprintln!(
+                        "millhouse: runner: {}: cleanup exited {code}: {}",
+                        t.id,
+                        reason("", &r.stderr)
+                    );
+                    continue;
+                }
+            };
+            if let Some(share) = self.share_dir(&sandbox) {
+                let id = t.id.clone();
+                let gone = tokio::task::spawn_blocking(move || remove_share_entry(&share.join(id)))
+                    .await
+                    .map_err(io::Error::other)
+                    .and_then(|r| r);
+                if let Err(e) = gone {
+                    eprintln!(
+                        "millhouse: runner: {}: cleanup: attachments copy: {e}",
+                        t.id
+                    );
+                }
+            }
+            self.comment(&t.id, &note).await;
         }
     }
 
@@ -2955,6 +3076,51 @@ mod tests {
     use super::*;
 
     const RESULT: &str = r#"{"type":"result","subtype":"success"}"#;
+
+    fn with_history(lines: &[(&str, &str)]) -> Ticket {
+        let mut t = Ticket::parse("T-1", "+++\ntitle = \"x\"\n+++\nd\n").unwrap();
+        t.history = lines
+            .iter()
+            .map(|(actor, text)| crate::ticket::HistoryEntry {
+                at: OffsetDateTime::UNIX_EPOCH,
+                actor: actor.to_string(),
+                text: text.to_string(),
+            })
+            .collect();
+        t
+    }
+
+    #[test]
+    fn needs_cleanup_follows_started_done_and_cleaned_entries() {
+        const STARTED: (&str, &str) = ("runner", "set status queued → working: runner: started");
+        const DONE: (&str, &str) = ("owner", "set status in_review → done");
+        const CLEANED: (&str, &str) = ("runner", "comment: runner: cleaned up");
+        // Never claimed by the runner (done by hand): nothing in a sandbox to clean.
+        assert!(!needs_cleanup(&with_history(&[DONE])));
+        assert!(needs_cleanup(&with_history(&[STARTED, DONE])));
+        assert!(!needs_cleanup(&with_history(&[STARTED, DONE, CLEANED])));
+        // Variants of the cleaned note count too.
+        let sandbox_gone = (
+            "runner",
+            "comment: runner: cleaned up (sandbox gone; branch left on the remote)",
+        );
+        assert!(!needs_cleanup(&with_history(&[
+            STARTED,
+            DONE,
+            sandbox_gone
+        ])));
+        // Done again after a reopen: the earlier cleanup does not count.
+        let reopen = ("owner", "set status done → backlog");
+        let queue = ("owner", "set status backlog → queued");
+        assert!(needs_cleanup(&with_history(&[
+            STARTED, DONE, CLEANED, reopen, queue, STARTED, DONE
+        ])));
+        // A comment by the owner, or a note about "→ done", is not the runner's entry.
+        let fake = ("owner", "comment: runner: cleaned up");
+        assert!(needs_cleanup(&with_history(&[STARTED, DONE, fake])));
+        let chatter = ("owner", "comment: moved → done soon");
+        assert!(!needs_cleanup(&with_history(&[STARTED, chatter])));
+    }
 
     #[test]
     fn report_scan_skips_a_long_line_then_finds_the_result() {
