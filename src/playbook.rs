@@ -103,14 +103,22 @@ pub const NOTE_SKIPPED: &str = "Attachments exist for this ticket but were not p
 /// project clone and its worktrees, and releases it on exit (or earlier with `trap - EXIT`
 /// then `unlock`). With `flock`: `/sandbox/.millhouse/git.lock` on fd 9. Without: the
 /// directory `git.lock.d` beside it, a dead run's (older than 10 minutes) removed first.
-/// Either waits up to 300 s. Needs `/sandbox/.millhouse` to exist. Every script that takes
-/// the lock includes it through `lock_snippet!()` in `concat!`.
+/// Either waits up to `$wait` seconds, then writes `$why` and the lock's path to stderr
+/// and exits `$code`. Needs `/sandbox/.millhouse` to exist. Every script that takes the
+/// lock includes it through `lock_snippet!(..)` in `concat!`.
 macro_rules! lock_snippet {
-    () => {
-        r#"lock=/sandbox/.millhouse/git.lock
+    ($wait:literal, $code:literal, $why:literal) => {
+        concat!(
+            r#"lock=/sandbox/.millhouse/git.lock
 if command -v flock >/dev/null 2>&1; then
   exec 9>"$lock"
-  flock -w 300 9 || { echo "timed out waiting for $lock" >&2; exit 1; }
+  flock -w "#,
+            $wait,
+            r#" 9 || { echo ""#,
+            $why,
+            r#" $lock" >&2; exit "#,
+            $code,
+            r#"; }
   unlock() { flock -u 9; exec 9>&-; }
 else
   n=0
@@ -118,7 +126,13 @@ else
     find /sandbox/.millhouse -maxdepth 1 -name git.lock.d -type d -mmin +10 -exec rm -rf {} + 2>/dev/null || :
     mkdir "$lock.d" 2>/dev/null && break
     n=$((n + 1))
-    [ "$n" -lt 300 ] || { echo "timed out waiting for $lock.d" >&2; exit 1; }
+    [ "$n" -lt "#,
+            $wait,
+            r#" ] || { echo ""#,
+            $why,
+            r#" $lock.d" >&2; exit "#,
+            $code,
+            r#"; }
     sleep 1
   done
   unlock() { rm -rf -- "$lock.d"; }
@@ -126,11 +140,30 @@ fi
 trap unlock EXIT
 trap 'exit 1' HUP INT TERM
 "#
+        )
     };
 }
 
-/// The git lock's shell text; see [`lock_snippet!`].
-pub const LOCK_SNIPPET: &str = lock_snippet!();
+/// Prepare's git lock: waits up to 300 s (a clone or fetch can hold it long), then exits 1.
+macro_rules! prepare_lock {
+    () => {
+        lock_snippet!("300", "1", "timed out waiting for")
+    };
+}
+
+/// Cleanup's git lock: waits up to 20 s, less than osh's `exec_wait`, so cleanup has
+/// either ended or never touched git when the runner stops waiting; then exits 4, which the
+/// runner reads as "busy, try next tick".
+macro_rules! cleanup_lock {
+    () => {
+        lock_snippet!("20", "4", "busy: timed out waiting for")
+    };
+}
+
+#[cfg(test)]
+const PREPARE_LOCK: &str = prepare_lock!();
+#[cfg(test)]
+const CLEANUP_LOCK: &str = cleanup_lock!();
 
 // Positional arguments: $1 project, $2 repository URL, $3 branch, $4 the ticket's folder
 // (`/sandbox/tickets/<id>`), or empty for a run recorded before per-ticket folders.
@@ -172,7 +205,7 @@ case "$4" in
   *) echo "bad ticket folder" >&2; exit 2;;
 esac
 "#,
-    lock_snippet!(),
+    prepare_lock!(),
     r#"dir="/sandbox/$1"
 if [ -d "$dir/.git" ]; then
   git -C "$dir" fetch --prune origin
@@ -222,7 +255,8 @@ rm -rf -- "$files/screenshots" && mkdir -p "$files/screenshots"
 // deleted (missing is fine; the worktree goes first, since git refuses to delete a branch
 // a worktree has checked out). Then, outside the lock, a remote branch `$2` is deleted
 // with `git push origin --delete`. Exit 0: all done (or nothing to do); 3: the remote
-// branch could not be deleted (stderr says why); 2: bad arguments.
+// branch could not be deleted (stderr says why); 2: bad arguments; 4: the lock stayed
+// held for 20 s (stderr says "busy"), so nothing was touched.
 /// The script that cleans up after a `done` ticket; see the comment above it in the source.
 pub const CLEANUP_SCRIPT: &str = concat!(
     r#"set -eu
@@ -235,7 +269,7 @@ case "$3" in
 esac
 mkdir -p /sandbox/.millhouse
 "#,
-    lock_snippet!(),
+    cleanup_lock!(),
     r#"dir="/sandbox/$1"
 if [ -d "$dir/.git" ]; then
   cd "$dir"
@@ -1186,10 +1220,10 @@ mod tests {
     #[test]
     fn prepare_takes_the_shared_git_lock_around_git() {
         let s = PREPARE_SCRIPT;
-        let lock = s.find(LOCK_SNIPPET).expect("lock snippet");
-        assert!(LOCK_SNIPPET.contains("/sandbox/.millhouse/git.lock"));
-        assert!(LOCK_SNIPPET.contains("flock -w 300 9"));
-        assert!(LOCK_SNIPPET.contains("-mmin +10"));
+        let lock = s.find(PREPARE_LOCK).expect("lock snippet");
+        assert!(PREPARE_LOCK.contains("/sandbox/.millhouse/git.lock"));
+        assert!(PREPARE_LOCK.contains("flock -w 300 9"));
+        assert!(PREPARE_LOCK.contains("-mmin +10"));
         // Ticket values are checked before the lock; git runs inside it, and the ticket's
         // files are removed after it is released.
         assert!(s.find("case \"$4\"").unwrap() < lock);
@@ -1927,6 +1961,97 @@ mod tests {
         );
         // The local side is cleaned all the same.
         assert!(!f.ticket_dir("T-1").exists());
+    }
+
+    #[test]
+    fn cleanup_waits_20_s_for_the_lock_and_prepare_300_s() {
+        assert!(PREPARE_LOCK.contains("flock -w 300 9"));
+        assert!(PREPARE_LOCK.contains("[ \"$n\" -lt 300 ]"));
+        assert!(CLEANUP_LOCK.contains("flock -w 20 9"));
+        assert!(CLEANUP_LOCK.contains("[ \"$n\" -lt 20 ]"));
+        assert!(CLEANUP_SCRIPT.contains(CLEANUP_LOCK));
+        // One lock text: the two differ only in the wait and what a timeout does.
+        let norm = |s: &str| {
+            s.replace("300", "W")
+                .replace("20", "W")
+                .replace("exit 1;", "exit X;")
+                .replace("exit 4;", "exit X;")
+                .replace("busy: ", "")
+        };
+        assert_eq!(norm(PREPARE_LOCK), norm(CLEANUP_LOCK));
+    }
+
+    #[test]
+    fn cleanup_exits_4_busy_when_the_lock_is_held() {
+        // With `flock` when the host has it, and with the `mkdir` lock. The test waits 2 s,
+        // not 20 s (the wait is checked above).
+        let has_flock = std::process::Command::new("sh")
+            .args(["-c", "command -v flock"])
+            .output()
+            .unwrap()
+            .status
+            .success();
+        for no_flock in [false, true] {
+            if !no_flock && !has_flock {
+                continue;
+            }
+            let f = GitFixture::new();
+            f.prepare("T-1");
+            let lock = f.root().join(".millhouse/git.lock");
+            let mut holder = None;
+            let bin = if no_flock {
+                std::fs::create_dir(lock.with_extension("lock.d")).unwrap();
+                Some(f.bin_without_flock())
+            } else {
+                holder = Some(
+                    std::process::Command::new("flock")
+                        .arg(&lock)
+                        .args(["sleep", "60"])
+                        .spawn()
+                        .unwrap(),
+                );
+                let held = || {
+                    !std::process::Command::new("flock")
+                        .args(["-n"])
+                        .arg(&lock)
+                        .arg("true")
+                        .status()
+                        .unwrap()
+                        .success()
+                };
+                let t = std::time::Instant::now();
+                while !held() {
+                    assert!(t.elapsed() < std::time::Duration::from_secs(10));
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                None
+            };
+            let root = f.root();
+            let script = CLEANUP_SCRIPT
+                .replace("flock -w 20 9", "flock -w 2 9")
+                .replace("-lt 20 ]", "-lt 2 ]")
+                .replace("/sandbox", root.to_str().unwrap());
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", &script, "sh", "app", "millhouse/T-1"])
+                .arg(f.ticket_dir("T-1"))
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1");
+            if let Some(bin) = &bin {
+                c.env("PATH", bin);
+            }
+            let started = std::time::Instant::now();
+            let out = c.output().unwrap();
+            if let Some(mut h) = holder {
+                h.kill().unwrap();
+                h.wait().unwrap();
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(15));
+            assert_eq!(out.status.code(), Some(4), "no_flock {no_flock}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("busy"), "{err}");
+            // Nothing was touched.
+            assert!(f.worktree("T-1").join(".git").exists());
+        }
     }
 
     #[test]

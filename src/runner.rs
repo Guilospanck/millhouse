@@ -963,8 +963,8 @@ impl<T: OshTransport> Runner<T> {
     /// and both branches go (`CLEANUP_SCRIPT`), then the ticket's attachments copy on the
     /// host, and one history comment says so. A sandbox that no longer exists is noted
     /// (its branch stays on the remote). A remote branch that could not be deleted is a
-    /// history line, never a blocked ticket. An osh error leaves no comment, so the next
-    /// tick tries again.
+    /// history line, never a blocked ticket. An osh error, or the sandbox's git lock still
+    /// held (exit 4), leaves no comment, so the next tick tries again.
     async fn clean_done(&self) {
         let done = self.tickets_in(Status::Done).await;
         let todo: Vec<(Ticket, String, Context)> = {
@@ -972,7 +972,13 @@ impl<T: OshTransport> Runner<T> {
             done.into_iter()
                 .filter(|t| needs_cleanup(t) && !running.contains(&t.id))
                 .filter_map(|t| {
-                    let (p, c) = (t.project.clone()?, t.context?);
+                    // Trimmed as the run trims it (`settings`), so it names the same sandbox.
+                    let p = t
+                        .project
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty());
+                    let (p, c) = (p?.to_string(), t.context?);
                     Some((t, p, c))
                 })
                 .take(CLEAN_PER_TICK)
@@ -1023,6 +1029,12 @@ impl<T: OshTransport> Runner<T> {
                         &format!("{CLEANED_NOTE}; remote branch not deleted: "),
                         r.stderr.trim(),
                     ),
+                    // The git lock stayed held (a run of the project is cloning or
+                    // fetching) and nothing was touched: the next tick tries again.
+                    4 => {
+                        eprintln!("millhouse: runner: {}: cleanup: git lock busy", t.id);
+                        continue;
+                    }
                     code => {
                         // Not a transient error: noted, so it is not tried again.
                         eprintln!("millhouse: runner: {}: cleanup exited {code}", t.id);

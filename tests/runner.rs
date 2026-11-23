@@ -5861,6 +5861,36 @@ async fn permanent_failure_is_noted_once_and_not_retried() {
     assert!(mine.exists());
 }
 
+#[tokio::test]
+async fn busy_lock_leaves_it_for_a_later_tick() {
+    let env = setup(1);
+    let id = done_ticket(&env).await;
+    let mine = share_of(&env, "mh-p-app").join(&id);
+    std::fs::create_dir_all(&mine).unwrap();
+    sandbox_present(&env);
+    cleanup_replies(
+        &env,
+        Ok(
+            json!({"exit_code": 4, "stdout": "", "stderr": "busy: timed out waiting for /sandbox/.millhouse/git.lock\n"}),
+        ),
+    );
+    run_once(&env).await;
+    assert_eq!(cleanup_calls(&env).len(), 1);
+    assert!(cleaned_lines(&ticket(&env, &id)).is_empty());
+    // Nothing was cleaned, so the attachments copy stays.
+    assert!(mine.exists());
+
+    sandbox_present(&env);
+    cleanup_replies(&env, cleanup_ok());
+    run_once(&env).await;
+    assert_eq!(cleanup_calls(&env).len(), 2);
+    assert_eq!(
+        cleaned_lines(&ticket(&env, &id)),
+        ["comment: runner: cleaned up"]
+    );
+    assert!(!mine.exists());
+}
+
 /// A `done` ticket the runner once claimed, with no project: nothing to clean.
 fn write_done_without_project(env: &Env, id: &str) {
     let text = String::from(
@@ -5871,6 +5901,36 @@ fn write_done_without_project(env: &Env, id: &str) {
         text,
     )
     .unwrap();
+}
+
+/// A project name with spaces around it is run in the trimmed name's sandbox, so cleanup
+/// uses the trimmed name too.
+#[tokio::test]
+async fn cleanup_trims_the_project_name() {
+    let env = setup(1);
+    let id = "T-9100";
+    let text = String::from(
+        "+++\ntitle = \"x\"\nstatus = \"done\"\nproject = \" app \"\ncontext = \"personal\"\n\n[[history]]\nat = \"2026-01-01T00:00:00Z\"\nactor = \"runner\"\ntext = \"set status queued → working: runner: started\"\n\n[[history]]\nat = \"2026-01-01T00:00:01Z\"\nactor = \"owner\"\ntext = \"set status in_review → done\"\n+++\nd\n",
+    );
+    std::fs::write(
+        env.dir.path().join("tickets").join(format!("{id}.md")),
+        text,
+    )
+    .unwrap();
+    let mine = share_of(&env, "mh-p-app").join(id);
+    std::fs::create_dir_all(&mine).unwrap();
+    sandbox_present(&env);
+    cleanup_replies(&env, cleanup_ok());
+    run_once(&env).await;
+    let calls = cleanup_calls(&env);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["name"], json!("mh-p-app"));
+    assert_eq!(calls[0]["argv"][4], json!("app"));
+    assert_eq!(
+        cleaned_lines(&ticket(&env, id)),
+        ["comment: runner: cleaned up"]
+    );
+    assert!(!mine.exists());
 }
 
 #[tokio::test]
