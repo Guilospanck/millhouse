@@ -5,7 +5,7 @@
 #   just build        web client + release binary
 #   just check        fmt-check + lint + tests: the pre-merge gate
 #   just url          print the board URL (contains the token)
-#   just mcp-add      register the MCP server with Claude
+#   just mcp-add      register the MCP server with Claude (millhouse mcp add)
 #   just hooks-install  scan every commit for secrets (gitleaks)
 #
 # Install just:  brew install just    (https://just.systems)
@@ -163,32 +163,15 @@ copy-url:
 # Claude (MCP registration)
 # ---------------------------------------------------------------------------
 
-[doc("Register the MCP server with Claude at user scope (every project); Claude reads the token through scripts/mcp-headers.sh")]
+[doc("Register the MCP server with Claude at user scope (every project); Claude reads the token through `millhouse mcp headers`, no checkout needed")]
 [no-exit-message]
 mcp-add:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    home={{ quote(home) }}
-    [ -f "$home/token" ] || { echo "no token at $home/token: run \`just serve\` once to create it" >&2; exit 1; }
-    url=$({{ me }} _url)
-    base=${url%%/#*}
-    # No token in the registration: Claude runs this helper on each connection
-    # and it prints the Authorization header from the token file. Claude runs
-    # it in a shell from ~/.claude, so absolute paths, single-quoted.
-    q() { local s=${1//\'/\'\\\'\'}; printf "'%s'" "$s"; }
-    helper="bash $(q {{ quote(justfile_directory() / "scripts/mcp-headers.sh") }}) $(q "$home")"
-    helper=${helper//\\/\\\\}
-    helper=${helper//\"/\\\"}
-    json=$(printf '{"type":"http","url":"%s/mcp","headersHelper":"%s"}' "$base" "$helper")
-    # Re-running works: drop an earlier registration first (not found is fine),
-    # including a `local` one in this repository from an older mcp-add.
-    claude mcp remove --scope user millhouse >/dev/null 2>&1 || true
-    claude mcp remove --scope local millhouse >/dev/null 2>&1 || true
-    claude mcp add-json --scope user millhouse "$json"
+    cargo run --release --quiet -- mcp add
 
 [doc("Remove the MCP registration (user scope) from Claude")]
+[no-exit-message]
 mcp-remove:
-    claude mcp remove --scope user millhouse
+    cargo run --release --quiet -- mcp remove
 
 [doc("Show Claude's MCP registration for millhouse")]
 mcp-status:

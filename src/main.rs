@@ -69,7 +69,7 @@ enum Command {
         #[arg(long)]
         agent: Option<usize>,
     },
-    /// Registration and state of the MCP server (`status`, `headers`).
+    /// Registration and state of the MCP server (`status`, `add`, `remove`, `headers`).
     Mcp {
         /// The `claude` program to run (default: found on PATH).
         #[arg(long, global = true, value_name = "PROGRAM", default_value = "claude")]
@@ -124,6 +124,10 @@ enum McpCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Register the server with claude (user scope; claude gets a helper, not the token).
+    Add,
+    /// Remove the registration (user scope) from claude.
+    Remove,
     /// Print `{"Authorization":"Bearer <token>"}`; what claude runs as `headersHelper`.
     Headers {
         /// The millhouse home (default: the usual one).
@@ -262,6 +266,8 @@ fn mcp(claude: &str, osh: &str, command: McpCmd) -> std::io::Result<ExitCode> {
             };
             println!("{}", mcp_admin::headers(&home)?);
         }
+        McpCmd::Add => println!("{}", mcp_admin::add(&config::default_home()?, claude)?),
+        McpCmd::Remove => println!("{}", mcp_admin::remove(claude)?),
         McpCmd::Status { json } => {
             let status = mcp_admin::status(&config::default_home()?, claude, osh);
             if json {

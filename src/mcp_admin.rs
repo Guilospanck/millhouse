@@ -1,4 +1,4 @@
-//! `millhouse mcp status|headers` (and the helpers the other `mcp` commands share).
+//! `millhouse mcp status|add|remove|headers` (and the helpers the other `mcp` commands share).
 use crate::exec::{self, Captured};
 use crate::setup::mcp_on;
 use crate::tui::client::{DEFAULT_PORT, server_port, server_token};
@@ -316,16 +316,91 @@ pub fn osh_state(output: &Captured) -> OshState {
     }
 }
 
-/// Runs `program args`; a program that cannot run is a short text, never a failure.
-fn probe(program: &str, args: &[&str]) -> Result<Captured, String> {
+/// Runs `program args` within `limit`; a program that cannot run is a short text.
+fn run_text(program: &str, args: &[&str], limit: Duration) -> Result<Captured, String> {
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-    exec::run_limited(program, &args, PROBE_LIMIT).map_err(|e| {
+    exec::run_limited(program, &args, limit).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             format!("cannot run {program}: not found")
         } else {
             format!("cannot run {program}: {}", e.kind())
         }
     })
+}
+
+fn probe(program: &str, args: &[&str]) -> Result<Captured, String> {
+    run_text(program, args, PROBE_LIMIT)
+}
+
+/// Limit of each `claude` call in `add` and `remove`.
+const CLAUDE_LIMIT: Duration = Duration::from_secs(20);
+
+/// `'<exe>' mcp headers --home '<home>'`: what claude runs as `headersHelper`. Each path
+/// is single-quoted (a `'` inside becomes `'\''`), as claude runs it in a shell.
+pub fn helper_command(exe: &Path, home: &Path) -> String {
+    let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+    format!("{} mcp headers --home {}", q(exe), q(home))
+}
+
+/// Registers the server with claude at user scope. The token is not in the registration:
+/// claude runs the helper on each connection. Earlier `user` and `local` registrations
+/// are dropped first (not found is fine).
+pub fn add(home: &Path, claude: &str) -> io::Result<String> {
+    server_token(home).map_err(|_| {
+        io::Error::other(format!(
+            "no token at {}: start the server once (millhouse serve) to create it",
+            home.join("token").display()
+        ))
+    })?;
+    let port = server_port(home)?;
+    let exe = std::env::current_exe()?;
+    let json = serde_json::json!({
+        "type": "http",
+        "url": format!("http://127.0.0.1:{port}/mcp"),
+        "headersHelper": helper_command(&exe, home),
+    })
+    .to_string();
+    for scope in ["user", "local"] {
+        run_text(
+            claude,
+            &["mcp", "remove", "--scope", scope, "millhouse"],
+            CLAUDE_LIMIT,
+        )
+        .map_err(io::Error::other)?;
+    }
+    let o = run_text(
+        claude,
+        &["mcp", "add-json", "--scope", "user", "millhouse", &json],
+        CLAUDE_LIMIT,
+    )
+    .map_err(io::Error::other)?;
+    if o.timed_out || o.code != Some(0) {
+        return Err(io::Error::other(if o.timed_out {
+            "claude did not answer in time".to_string()
+        } else {
+            failure_text("claude", &o)
+        }));
+    }
+    Ok(format!(
+        "registered millhouse with claude (user scope), http://127.0.0.1:{port}/mcp"
+    ))
+}
+
+/// Removes the user-scope registration. Not found is an error carrying claude's message.
+pub fn remove(claude: &str) -> io::Result<String> {
+    let o = run_text(
+        claude,
+        &["mcp", "remove", "--scope", "user", "millhouse"],
+        CLAUDE_LIMIT,
+    )
+    .map_err(io::Error::other)?;
+    if o.timed_out {
+        return Err(io::Error::other("claude did not answer in time"));
+    }
+    if o.code != Some(0) {
+        return Err(io::Error::other(failure_text("claude", &o)));
+    }
+    Ok("removed the millhouse registration from claude (user scope)".to_string())
 }
 
 /// The state of the server, of `claude` and of `osh` on this computer. The two programs
@@ -492,6 +567,14 @@ mod tests {
     fn osh_state_unexpected_output_is_an_error() {
         assert!(osh_state(&out(0, "hello\n")).error.is_some());
         assert!(osh_state(&out(1, "")).error.is_some());
+    }
+
+    #[test]
+    fn helper_command_quotes_paths_with_spaces_and_quotes() {
+        assert_eq!(
+            helper_command(Path::new("/a b/it's/millhouse"), Path::new("/h")),
+            "'/a b/it'\\''s/millhouse' mcp headers --home '/h'"
+        );
     }
 
     #[test]

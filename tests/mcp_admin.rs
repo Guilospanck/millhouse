@@ -158,3 +158,98 @@ fn status_never_prints_the_token() {
         assert!(!String::from_utf8_lossy(&o.stderr).contains(TOKEN));
     }
 }
+
+/// A fake `claude` that appends its arguments, one line per call, to `log`.
+fn logging_claude(bin: &Path, log: &Path, exit: i32, say: &str) {
+    fake(
+        bin,
+        "claude",
+        &format!(
+            "echo \"$@\" >> '{}'\necho '{say}'\nexit {exit}",
+            log.display()
+        ),
+    );
+}
+
+#[test]
+fn add_removes_old_registrations_then_add_json() {
+    let home = home_with_token();
+    let bin = tempfile::tempdir().unwrap();
+    let log = bin.path().join("argv.log");
+    logging_claude(bin.path(), &log, 0, "ok");
+    let o = run(home.path(), bin.path(), &["mcp", "add"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let logged = std::fs::read_to_string(&log).unwrap();
+    let lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(lines.len(), 3, "{logged}");
+    assert_eq!(lines[0], "mcp remove --scope user millhouse");
+    assert_eq!(lines[1], "mcp remove --scope local millhouse");
+    let json_text = lines[2]
+        .strip_prefix("mcp add-json --scope user millhouse ")
+        .expect(lines[2]);
+    let v: serde_json::Value = serde_json::from_str(json_text).unwrap();
+    assert_eq!(v["type"], "http");
+    assert_eq!(v["url"], "http://127.0.0.1:7878/mcp");
+    let exe = Path::new(env!("CARGO_BIN_EXE_millhouse"));
+    assert_eq!(
+        v["headersHelper"],
+        millhouse::mcp_admin::helper_command(exe, home.path())
+    );
+    assert!(!logged.contains(TOKEN));
+    assert!(!json_text.contains(TOKEN));
+}
+
+#[test]
+fn add_without_token_file_fails_before_calling_claude() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let log = bin.path().join("argv.log");
+    logging_claude(bin.path(), &log, 0, "ok");
+    let o = run(home.path(), bin.path(), &["mcp", "add"]);
+    assert!(!o.status.success());
+    assert!(!log.exists() || std::fs::read_to_string(&log).unwrap().is_empty());
+}
+
+#[test]
+fn add_with_missing_claude_names_it() {
+    let home = home_with_token();
+    let bin = tempfile::tempdir().unwrap();
+    let o = run(home.path(), bin.path(), &["mcp", "add"]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("cannot run claude: "), "{err}");
+}
+
+#[test]
+fn remove_runs_user_scope_remove() {
+    let home = home_with_token();
+    let bin = tempfile::tempdir().unwrap();
+    let log = bin.path().join("argv.log");
+    logging_claude(bin.path(), &log, 0, "Removed");
+    let o = run(home.path(), bin.path(), &["mcp", "remove"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "mcp remove --scope user millhouse\n"
+    );
+}
+
+#[test]
+fn remove_not_found_is_an_error_exit_with_claudes_message() {
+    let home = home_with_token();
+    let bin = tempfile::tempdir().unwrap();
+    let log = bin.path().join("argv.log");
+    logging_claude(
+        bin.path(),
+        &log,
+        1,
+        "No MCP server found with name: millhouse",
+    );
+    let o = run(home.path(), bin.path(), &["mcp", "remove"]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("No MCP server found with name: millhouse"),
+        "{err}"
+    );
+}
