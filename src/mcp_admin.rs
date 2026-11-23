@@ -337,8 +337,9 @@ fn probe(program: &str, args: &[&str]) -> Result<Captured, String> {
     run_text(program, args, PROBE_LIMIT)
 }
 
-/// Limit of each `claude` call in `add` and `remove`.
-const CLAUDE_LIMIT: Duration = Duration::from_secs(20);
+/// Limit of each `claude` call in `add` and `remove`. `add` makes up to three calls in a
+/// row, and the terminal app stops a command after 20 s, so three of these fit in that.
+const CLAUDE_LIMIT: Duration = Duration::from_secs(6);
 
 /// `'<exe>' mcp headers --home '<home>'`: what claude runs as `headersHelper`. Each path
 /// is single-quoted (a `'` inside becomes `'\''`), as claude runs it in a shell.
@@ -627,6 +628,12 @@ pub fn detach(home: &Path, tickets_dir: Option<&Path>, wait: Duration) -> io::Re
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn three_claude_calls_fit_in_the_apps_action_limit() {
+        let app = crate::tui::mcp_panel::Limits::default().action;
+        assert!(super::CLAUDE_LIMIT * 3 < app, "{:?}", super::CLAUDE_LIMIT);
+    }
+
     use super::*;
 
     fn out(code: i32, stdout: &str) -> Captured {

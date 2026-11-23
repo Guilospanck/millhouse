@@ -521,6 +521,18 @@ fn port_in_use_by_another_program_reports_the_log_reason() {
 }
 
 #[test]
+fn a_failed_detach_also_prints_the_reason_on_stderr() {
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let r = rig_on(held.local_addr().unwrap().port());
+    let o = detach_cmd(&r).output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(err.trim(), v["reason"].as_str().unwrap(), "{err}");
+    assert!(!err.contains(SERVE_TOKEN));
+}
+
+#[test]
 fn detach_without_config_and_without_tickets_dir_fails_with_the_serve_message() {
     let home = home_with_token();
     let bin = tempfile::tempdir().unwrap();

@@ -247,7 +247,7 @@ fn call_line(c: &Value) -> Vec<Seg> {
         let e = shown(&c["error"]);
         v.push(seg(
             if e.is_empty() { "failed".into() } else { e },
-            theme::fg(theme::FAILED),
+            theme::fg(theme::AMBER),
         ));
     }
     v
@@ -350,4 +350,18 @@ pub fn draw(f: &mut Frame, area: Rect, p: &McpPanel) -> HitMap {
         }
     }
     hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_call_is_amber_not_red() {
+        let v = call_line(&serde_json::json!({"tool":"t","ok":false,"error":"boom"}));
+        let last = v.last().unwrap();
+        assert_eq!(last.text, "boom");
+        assert_eq!(last.style, theme::fg(theme::AMBER));
+        assert_ne!(theme::AMBER, theme::FAILED);
+    }
 }

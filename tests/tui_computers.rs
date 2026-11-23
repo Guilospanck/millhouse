@@ -44,6 +44,7 @@ echo "$$" >> "$LOG/$t.pid"
 case "$t" in
   denied*) echo "me@h: Permission denied (publickey)." >&2; exit 255;;
   gone*) exit 127;;
+  esc*) printf 'bad\033[31m reason\n' >&2; exit 1;;
   hang*) exec sleep 60;;
 esac
 if [ "$1" = "-N" ]; then
@@ -164,6 +165,15 @@ async fn exit_127_is_no_millhouse_server() {
         .run("millhouse", &["x"], LIMIT)
         .await;
     assert_eq!(o, Outcome::NoProgram);
+}
+
+#[tokio::test]
+async fn a_missing_ssh_is_not_a_missing_millhouse() {
+    let r = Runner::for_computer(&computer("any@h")).with_ssh_program("/nonexistent/ssh");
+    assert_eq!(
+        r.run("millhouse", &["x"], LIMIT).await,
+        Outcome::Failed("ssh not found".into())
+    );
 }
 
 #[tokio::test]
@@ -307,6 +317,12 @@ async fn connect_failures_are_short_texts() {
         .err()
         .unwrap();
     assert_eq!(e, "no millhouse server");
+    // text from the remote never reaches the screen with a control character in it
+    let e = connect(&computer("esc2@h"), home.path())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e, "bad[31m reason");
 }
 
 // ---- the MCP panel's jobs

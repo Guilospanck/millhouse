@@ -176,6 +176,8 @@ pub enum Outcome {
 #[derive(Debug, Clone)]
 pub struct Runner {
     ssh: Option<String>,
+    /// The `ssh` program to start (a test points it at a missing file).
+    ssh_program: String,
 }
 
 fn short(text: &str) -> String {
@@ -188,7 +190,16 @@ fn short(text: &str) -> String {
 
 impl Runner {
     pub fn for_computer(c: &Computer) -> Runner {
-        Runner { ssh: c.ssh.clone() }
+        Runner {
+            ssh: c.ssh.clone(),
+            ssh_program: "ssh".into(),
+        }
+    }
+
+    /// Start `program` instead of `ssh` for a remote computer.
+    pub fn with_ssh_program(mut self, program: &str) -> Runner {
+        self.ssh_program = program.into();
+        self
     }
 
     /// The command line: for this Mac `[program, args...]`; over ssh
@@ -220,7 +231,10 @@ impl Runner {
         {
             return Outcome::Failed("the ssh target is not valid".into());
         }
-        let argv = self.argv(program, args);
+        let mut argv = self.argv(program, args);
+        if self.ssh.is_some() {
+            argv[0].clone_from(&self.ssh_program);
+        }
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..])
             .stdin(Stdio::null())
@@ -230,7 +244,14 @@ impl Runner {
             .process_group(0);
         let mut child = match cmd.spawn() {
             Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Outcome::NoProgram,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // For a remote computer it is ssh that is missing, not the program.
+                return if self.ssh.is_some() {
+                    Outcome::Failed("ssh not found".into())
+                } else {
+                    Outcome::NoProgram
+                };
+            }
             Err(e) => return Outcome::Failed(format!("could not start {}: {}", argv[0], e.kind())),
         };
         let pid = child.id();

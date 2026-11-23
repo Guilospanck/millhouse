@@ -142,6 +142,8 @@ fn enter() -> io::Result<TermGuard> {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore();
+        // `exit` runs no destructors, so the ssh tunnels are stopped here.
+        super::tunnel::kill_all();
         previous(info);
         // A panic in a background task must not leave the loop running on a restored screen.
         std::process::exit(101);
@@ -227,6 +229,11 @@ pub async fn reconnect_after_401(c: &Connection) -> Connection {
 /// port from `mcp status --json`, its token over ssh, and a tunnel to the port. The error
 /// is a short text for the screen; it never holds the token.
 pub async fn connect(c: &Computer, home: &Path) -> Result<Connection, String> {
+    // Whatever a remote printed is shown, so it never carries a control character.
+    connect_raw(c, home).await.map_err(|e| clean(&e))
+}
+
+async fn connect_raw(c: &Computer, home: &Path) -> Result<Connection, String> {
     let Some(_) = &c.ssh else {
         let port = server_port(home).map_err(|e| e.to_string())?;
         let token = server_token(home).map_err(|e| e.to_string())?;
@@ -517,6 +524,16 @@ fn apply_msg(app: &mut App, ui: &mut Ui, m: Msg) {
     }
 }
 
+/// Empty the queue when the connection changes: what the old streams sent is dropped, but
+/// the results of jobs (`Done`, `McpStatus`) are applied, so no job is left "running".
+fn keep_results(rx: &mut mpsc::Receiver<Msg>, app: &mut App, ui: &mut Ui) {
+    while let Ok(m) = rx.try_recv() {
+        if matches!(m, Msg::Done { .. } | Msg::McpStatus { .. }) {
+            apply_msg(app, ui, m);
+        }
+    }
+}
+
 /// At most one token refresh this often after a 401.
 const REAUTH_EVERY: Duration = Duration::from_secs(10);
 
@@ -598,7 +615,6 @@ async fn event_loop(
                             h.abort();
                         }
                         streams.clear();
-                        while rx.try_recv().is_ok() {}
                         conn = c;
                         api = conn.api.clone();
                         actor = Actor { api: api.clone(), tmux: RealTmux };
@@ -613,6 +629,8 @@ async fn event_loop(
                             last_flash = None;
                             hits = HitMap::default();
                         }
+                        // After the reset, so a result that was queued still lands.
+                        keep_results(&mut rx, &mut app, &mut ui);
                         app.needs_reload = true;
                         debounce = Debounce::new(RELOAD_EVERY);
                     }
@@ -742,6 +760,17 @@ async fn event_loop(
     result
 }
 
+/// This Mac runs the binary that is running now, not whatever `millhouse` is on PATH (that
+/// may be missing or a stale copy). It is spawned directly, no shell, so any path is fine.
+fn use_running_binary(computers: &mut [Computer], exe: io::Result<PathBuf>) {
+    let exe = exe.and_then(|p| p.canonicalize());
+    if let (Some(mac), Ok(p)) = (computers.first_mut(), exe)
+        && mac.ssh.is_none()
+    {
+        mac.millhouse = p.to_string_lossy().into_owned();
+    }
+}
+
 /// `millhouse tui [--computer NAME]`.
 pub async fn run(computer: Option<String>) -> io::Result<ExitCode> {
     if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
@@ -749,13 +778,14 @@ pub async fn run(computer: Option<String>) -> io::Result<ExitCode> {
         return Ok(ExitCode::FAILURE);
     }
     let home: PathBuf = crate::config::default_home()?;
-    let computers = match computers::load(&home) {
+    let mut computers = match computers::load(&home) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("millhouse tui: {e}");
             return Ok(ExitCode::FAILURE);
         }
     };
+    use_running_binary(&mut computers, std::env::current_exe());
     let want = computer.unwrap_or_else(|| computers::THIS_MAC.to_string());
     let Some(chosen) = computers.iter().find(|c| c.name == want) else {
         let known: Vec<&str> = computers.iter().map(|c| c.name.as_str()).collect();
@@ -768,7 +798,7 @@ pub async fn run(computer: Option<String>) -> io::Result<ExitCode> {
     let conn = match connect(chosen, &home).await {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("millhouse tui: {e}");
+            eprintln!("millhouse tui: {}", clean(&e));
             return Ok(ExitCode::FAILURE);
         }
     };
@@ -918,6 +948,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn this_mac_runs_the_running_binary_even_with_odd_characters_in_its_path() {
+        let d = tempfile::tempdir().unwrap();
+        let odd = d.path().join("it's a dir");
+        std::fs::create_dir(&odd).unwrap();
+        let c = fake_millhouse(&odd, r#"echo '{"started":true}'"#);
+        let mut v = vec![Computer::this_mac()];
+        assert_eq!(v[0].millhouse, "millhouse");
+        use_running_binary(&mut v, Ok(PathBuf::from(&c.millhouse)));
+        assert_eq!(
+            v[0].millhouse,
+            std::fs::canonicalize(&c.millhouse)
+                .unwrap()
+                .to_string_lossy()
+        );
+        assert_eq!(
+            start_server(&Runner::for_computer(&v[0]), &v[0]).await,
+            Ok("started".into())
+        );
+        // no usable path keeps the PATH lookup; a remote entry is never touched
+        let mut v = vec![Computer::this_mac()];
+        use_running_binary(&mut v, Err(io::Error::other("x")));
+        assert_eq!(v[0].millhouse, "millhouse");
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_keeps_job_results_and_drops_stream_messages() {
+        let (tx, mut rx) = mpsc::channel::<Msg>(16);
+        let mut app = App::new();
+        let mut ui = Ui::default();
+        app.starting = true;
+        ui.mcp_running.insert("mini".into());
+        tx.send(Msg::Changed).await.unwrap();
+        tx.send(Msg::Done {
+            kind: DoneKind::Mcp,
+            result: Ok("mini\nregistered".into()),
+        })
+        .await
+        .unwrap();
+        tx.send(Msg::StreamDown {
+            what: "events".into(),
+        })
+        .await
+        .unwrap();
+        tx.send(Msg::Done {
+            kind: DoneKind::Server,
+            result: Ok("started".into()),
+        })
+        .await
+        .unwrap();
+        keep_results(&mut rx, &mut app, &mut ui);
+        assert!(ui.mcp_running.is_empty());
+        assert!(!app.starting);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn start_server_parses_started_already_running_and_failure() {
         let d = tempfile::tempdir().unwrap();
         let go = |body: &'static str| {
@@ -943,6 +1029,12 @@ mod tests {
             Err("bad[31m x".into())
         );
         assert!(go("echo not json").await.is_err());
+        // a failed `serve --detach` exits 1 with the JSON on stdout and the reason on stderr
+        assert_eq!(
+            go(r#"echo '{"started":false,"reason":"port 7878 is in use"}'; echo 'port 7878 is in use' >&2; exit 1"#)
+                .await,
+            Err("port 7878 is in use".into())
+        );
         let gone = Computer {
             millhouse: "/nonexistent/millhouse".into(),
             ..Computer::this_mac()

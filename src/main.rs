@@ -412,7 +412,11 @@ fn serve_detach(tickets_dir: Option<&std::path::Path>) -> std::io::Result<ExitCo
     let outcome = mcp_admin::detach(&home, tickets_dir, Duration::from_secs(10))?;
     println!("{}", outcome.to_json());
     Ok(match outcome {
-        mcp_admin::Detached::Failed(_) => ExitCode::FAILURE,
+        mcp_admin::Detached::Failed(reason) => {
+            // The caller of a failed run sees only stderr, so the reason goes there too.
+            eprintln!("{reason}");
+            ExitCode::FAILURE
+        }
         _ => ExitCode::SUCCESS,
     })
 }

@@ -6,8 +6,10 @@
 
 use super::client::Backoff;
 use super::computers::{Computer, ssh_target_ok};
+use std::collections::BTreeSet;
 use std::io;
 use std::process::Stdio;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
@@ -15,6 +17,23 @@ use tokio::task::JoinHandle;
 /// A tunnel that lived this long counts as healthy: the next failure starts the backoff
 /// over.
 const HEALTHY: Duration = Duration::from_secs(10);
+
+/// The pids of the ssh children that run now, so a panic (which ends the process without
+/// running destructors) can still stop them.
+static LIVE: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
+fn live() -> std::sync::MutexGuard<'static, BTreeSet<u32>> {
+    LIVE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Kill every tunnel's ssh child at once; the panic hook calls it before the process exits.
+pub fn kill_all() {
+    for pid in live().iter() {
+        // SAFETY: plain signal to an ssh child this module started and has not yet seen exit.
+        unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
+    }
+}
 
 /// A free local port: bind port 0, read it, close it.
 pub fn free_port() -> io::Result<u16> {
@@ -44,15 +63,19 @@ pub fn argv(ssh: &str, local: u16, remote: u16) -> Vec<String> {
     .collect()
 }
 
+/// The child stays in the app's process group, so a hang-up of the terminal reaches it too.
 fn spawn_ssh(argv: &[String]) -> io::Result<Child> {
-    Command::new(&argv[0])
+    let child = Command::new(&argv[0])
         .args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
-        .process_group(0)
-        .spawn()
+        .spawn()?;
+    if let Some(pid) = child.id() {
+        live().insert(pid);
+    }
+    Ok(child)
 }
 
 pub struct Tunnel {
@@ -93,7 +116,11 @@ async fn supervise(argv: Vec<String>, first: Child, backoff: Backoff) {
     loop {
         let started = Instant::now();
         if let Some(mut c) = child.take() {
+            let pid = c.id();
             let _ = c.wait().await;
+            if let Some(pid) = pid {
+                live().remove(&pid);
+            }
         }
         if started.elapsed() >= HEALTHY {
             attempt = 0;
@@ -115,6 +142,20 @@ mod tests {
             "ssh -N -o ExitOnForwardFailure=yes -o BatchMode=yes -o ServerAliveInterval=15 \
              -L 127.0.0.1:5000:127.0.0.1:7878 me@mini"
         );
+    }
+
+    #[tokio::test]
+    async fn kill_all_stops_the_children_for_the_panic_hook() {
+        // `sleep` stands in for ssh: only a lib test runs here, so no other tunnel is hit.
+        let mut child = spawn_ssh(&["sleep".to_string(), "60".to_string()]).unwrap();
+        let pid = child.id().unwrap();
+        assert!(live().contains(&pid));
+        kill_all();
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("the child survived kill_all")
+            .unwrap();
+        assert!(!status.success());
     }
 
     #[test]
