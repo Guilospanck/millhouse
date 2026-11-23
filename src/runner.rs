@@ -704,6 +704,7 @@ impl Drop for RunningGuard {
     fn drop(&mut self) {
         lock(&self.waiting).remove(&self.id);
         lock(&self.admitted).remove(&self.id);
+        self.status.clear_pre_wait(&self.id);
         // Before leaving `running`: once it is left, `tick` may start the ticket again
         // and mark it active, which this must not clear.
         self.status.set_active(&self.id, false);
@@ -1735,7 +1736,10 @@ impl<T: OshTransport> Runner<T> {
         };
         lock(&self.inner.admitted).remove(id);
         lock(&self.inner.waiting).insert(id.to_string());
+        let why = format!("waiting for sandbox {name} to finish being created");
+        self.inner.status.set_pre_wait(id, &why);
         let r = self.wait_created_inner(id, name, since).await;
+        self.inner.status.clear_pre_wait(id);
         lock(&self.inner.waiting).remove(id);
         r?;
         self.wait_slot(id).await

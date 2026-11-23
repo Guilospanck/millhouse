@@ -1250,6 +1250,9 @@ fn listed(phase: &str) -> Result<Value, OshError> {
     Ok(json!({"sandboxes": [{"name": "mh-p-app", "phase": phase}]}))
 }
 
+/// What the status says while a run waits for the sandbox.
+const WAIT_TEXT: &str = "waiting for sandbox mh-p-app to finish being created";
+
 const QUICK_WAIT: CreateWait = CreateWait {
     poll: Duration::from_millis(10),
     limit: Duration::from_secs(30),
@@ -1301,7 +1304,10 @@ async fn a_run_waits_for_a_sandbox_whose_create_timed_out_until_it_is_ready() {
         "no apply while osh creates"
     );
     assert_eq!(ticket(&env, &second).status, Status::Working);
+    assert_eq!(env.status.pre_wait_of(&second).as_deref(), Some(WAIT_TEXT));
     env.fake.script("sandbox_list", vec![listed("Ready")]);
+    eventually(|| calls_of(&env.fake, "sandbox_apply").len() == 2).await;
+    assert_eq!(env.status.pre_wait_of(&second), None, "cleared once ready");
     env.runner.wait_idle().await;
     assert_eq!(calls_of(&env.fake, "sandbox_apply").len(), 2);
     let why = blocked_reason(&ticket(&env, &second));
@@ -1338,7 +1344,10 @@ async fn a_run_waiting_for_a_sandbox_holds_no_slot_and_gives_up_after_the_limit(
     let c = queued(&env, Priority::Normal, Context::Personal);
     env.runner.tick().await;
     eventually(|| ticket(&env, &c).status == Status::Working).await;
+    eventually(|| env.status.pre_wait_of(&c).is_some()).await;
+    assert_eq!(env.status.pre_wait_of(&b).as_deref(), Some(WAIT_TEXT));
     env.runner.wait_idle().await;
+    assert!(env.status.pre_waits().is_empty(), "cleared at the limit");
     assert_eq!(calls_of(&env.fake, "sandbox_apply").len(), 1);
     let want = "sandbox mh-p-app was still being created after 20 minutes; \
                 queue it again once osh has finished";
@@ -1391,12 +1400,14 @@ async fn moving_a_run_waiting_for_a_sandbox_ends_its_wait() {
     let lists = || calls_of(&env.fake, "sandbox_list").len();
     let seen = lists();
     eventually(|| lists() >= seen + 2).await;
+    assert_eq!(env.status.pre_wait_of(&b).as_deref(), Some(WAIT_TEXT));
     env.store
         .set_status(&b, Status::Backlog, None, "owner")
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), env.runner.wait_idle())
         .await
         .expect("the wait ended");
+    assert_eq!(env.status.pre_wait_of(&b), None, "cleared when moved");
     assert_eq!(ticket(&env, &b).status, Status::Backlog);
     assert_eq!(calls_of(&env.fake, "sandbox_apply").len(), 1);
 }

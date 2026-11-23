@@ -323,6 +323,8 @@ pub struct RunnerStatus(
     Arc<RwLock<BTreeSet<String>>>,
     /// How long a stream waits on a `working` ticket the runner has no run for.
     Arc<RwLock<Duration>>,
+    /// Why a run waits before its first step (it has no step progress yet), per ticket.
+    Arc<RwLock<BTreeMap<String, String>>>,
 );
 
 /// How long a live stream waits on a `working` ticket the runner has no run for.
@@ -345,6 +347,7 @@ impl Default for RunnerStatus {
             Arc::new(watch::Sender::new(())),
             Arc::default(),
             Arc::new(RwLock::new(NO_RUN_LIMIT)),
+            Arc::default(),
         )
     }
 }
@@ -421,6 +424,47 @@ impl RunnerStatus {
             f(p);
         }
         self.5.send_replace(());
+    }
+
+    /// Record that ticket `ticket`'s run waits, before its first step, for `why` (shown as
+    /// is). Told to live streams.
+    pub fn set_pre_wait(&self, ticket: &str, why: &str) {
+        self.8
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(ticket.to_string(), why.to_string());
+        self.5.send_replace(());
+    }
+
+    /// Ticket `ticket`'s run no longer waits before its first step.
+    pub fn clear_pre_wait(&self, ticket: &str) {
+        let gone = self
+            .8
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(ticket);
+        if gone.is_some() {
+            self.5.send_replace(());
+        }
+    }
+
+    /// Why ticket `ticket`'s run waits before its first step, while it does.
+    pub fn pre_wait_of(&self, ticket: &str) -> Option<String> {
+        self.8
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(ticket)
+            .cloned()
+    }
+
+    /// The runs waiting before their first step and why, sorted by ticket id.
+    pub fn pre_waits(&self) -> Vec<(String, String)> {
+        self.8
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
     }
 
     /// Record the job of ticket `ticket`'s current step; it no longer waits.
@@ -618,6 +662,28 @@ mod status_tests {
         let p = s.step_of("T-1").unwrap();
         assert_eq!((p.job, p.waiting), (None, Some(WaitReason::Slot)));
         assert_eq!(WaitReason::UsageLimit.as_str(), "usage_limit");
+    }
+
+    #[test]
+    fn a_wait_before_the_first_step_is_set_and_cleared() {
+        let s = RunnerStatus::default();
+        let mut changes = s.step_changes();
+        changes.mark_unchanged();
+        s.set_pre_wait(
+            "T-1",
+            "waiting for sandbox mh-p-app to finish being created",
+        );
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(
+            s.pre_wait_of("T-1").as_deref(),
+            Some("waiting for sandbox mh-p-app to finish being created")
+        );
+        assert_eq!(s.pre_waits().len(), 1);
+        changes.mark_unchanged();
+        s.clear_pre_wait("T-1");
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(s.pre_wait_of("T-1"), None);
+        assert!(s.pre_waits().is_empty());
     }
 
     #[tokio::test]

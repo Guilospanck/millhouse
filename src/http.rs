@@ -899,9 +899,16 @@ async fn cost_today(State(s): State<AppState>) -> Result<Json<serde_json::Value>
 
 async fn runner_status(State(s): State<AppState>) -> Json<serde_json::Value> {
     let (running, reason) = s.runner.snapshot();
-    let tickets: Vec<_> = s
+    let steps = s.runner.steps();
+    // A run waiting before its first step has no step progress: only its id and why.
+    let before: Vec<_> = s
         .runner
-        .steps()
+        .pre_waits()
+        .into_iter()
+        .filter(|(id, _)| !steps.iter().any(|(s, _)| s == id))
+        .map(|(id, why)| (id.clone(), serde_json::json!({ "id": id, "waiting": why })))
+        .collect();
+    let mut tickets: Vec<(String, serde_json::Value)> = steps
         .into_iter()
         .map(|(id, p)| {
             let mut v = serde_json::json!({
@@ -913,9 +920,12 @@ async fn runner_status(State(s): State<AppState>) -> Json<serde_json::Value> {
             if let Some(q) = p.question {
                 v["question"] = q.into();
             }
-            v
+            (id, v)
         })
+        .chain(before)
         .collect();
+    tickets.sort_by(|a, b| a.0.cmp(&b.0));
+    let tickets: Vec<_> = tickets.into_iter().map(|(_, v)| v).collect();
     let paused: Vec<_> = s
         .runner
         .pauses()
@@ -1185,7 +1195,8 @@ impl Feed {
     /// job once known, then that job's events from the first; a new job for the same
     /// step (after an answer, a usage-limit pause or a retry) gets a `step` event again,
     /// since its events count from 1. While the ticket waits with no job, a `waiting`
-    /// event; before its run shows a first step, `waiting` with why `starting`. Ends
+    /// event; before its run shows a first step, `waiting` with why `starting`, or with the run's
+    /// reason while it waits before that step (for its sandbox to be created). Ends
     /// once the ticket has no step progress and is neither `working` nor `needs_you`.
     ///
     /// A reconnecting client passes `job` and `after`: when `job` is the job being
@@ -1203,7 +1214,9 @@ impl Feed {
         let mut w = Shown::default();
         let mut resume = Some((q.job, q.after.unwrap_or(0)));
         let mut seen_step = false;
-        let mut told_starting = false;
+        // The last `waiting` sent before the first step: `starting`, or the run's own
+        // reason while it waits before its first step.
+        let mut told_before: Option<String> = None;
         // Since when the ticket is `working` with no step and no run of the runner's.
         let mut no_run_since: Option<tokio::time::Instant> = None;
         loop {
@@ -1233,10 +1246,13 @@ impl Feed {
                             return Ok(());
                         }
                     }
-                    if !seen_step && !told_starting {
-                        let why = STARTING.into();
+                    let why = self
+                        .status
+                        .pre_wait_of(&self.id)
+                        .unwrap_or_else(|| STARTING.into());
+                    if !seen_step && told_before.as_ref() != Some(&why) {
+                        told_before = Some(why.clone());
                         put(tx, LiveEvent::Waiting { why }).await?;
-                        told_starting = true;
                     }
                 }
                 Some(p) => {

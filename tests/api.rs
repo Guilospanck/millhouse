@@ -1329,6 +1329,35 @@ mod live {
     }
 
     #[tokio::test]
+    async fn live_says_when_a_run_waits_for_its_sandbox() {
+        let (a, status, f, id) = live_app();
+        a.store
+            .set_status(&id, millhouse::ticket::Status::Working, None, "owner")
+            .unwrap();
+        status.set_active(&id, true);
+        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live")).await;
+        assert_eq!(
+            s.next().await.unwrap(),
+            json!({"kind": "waiting", "why": "starting"})
+        );
+        let why = "waiting for sandbox mh-p-app to finish being created";
+        status.set_pre_wait(&id, why);
+        assert_eq!(
+            s.next().await.unwrap(),
+            json!({"kind": "waiting", "why": why})
+        );
+        // The wait ends: back to starting, then the first step.
+        status.clear_pre_wait(&id);
+        assert_eq!(
+            s.next().await.unwrap(),
+            json!({"kind": "waiting", "why": "starting"})
+        );
+        f.job("j1", vec![text(1, "a")], 16);
+        status.set_step(&id, step(1, "prepare", Some("j1"), false));
+        assert_eq!(s.kind().await, "step:null");
+    }
+
+    #[tokio::test]
     async fn live_stream_on_working_ticket_with_no_run_ends() {
         let (a, status, _f, id) = live_app();
         status.set_no_run_limit(Duration::from_millis(300));
@@ -1883,6 +1912,19 @@ mod cockpit {
         assert!(t[1]["job"].is_null());
         assert_eq!(t[1]["claude"], false);
         assert_eq!(t[1]["waiting"], "slot");
+    }
+
+    #[tokio::test]
+    async fn runner_status_has_a_wait_before_the_first_step() {
+        let (a, _, status) = app_with_home(1);
+        let why = "waiting for sandbox mh-p-app to finish being created";
+        status.set_pre_wait("T-0003", why);
+        let (s, v) = send_json(&a.app, req("GET", "/api/runner", Body::empty())).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["tickets"], json!([{"id": "T-0003", "waiting": why}]));
+        status.clear_pre_wait("T-0003");
+        let (_, v) = send_json(&a.app, req("GET", "/api/runner", Body::empty())).await;
+        assert_eq!(v["tickets"], json!([]));
     }
 
     #[tokio::test]
