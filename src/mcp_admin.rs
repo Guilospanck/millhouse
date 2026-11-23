@@ -1,0 +1,504 @@
+//! `millhouse mcp status|headers` (and the helpers the other `mcp` commands share).
+use crate::exec::{self, Captured};
+use crate::setup::mcp_on;
+use crate::tui::client::{DEFAULT_PORT, server_port, server_token};
+use serde::Serialize;
+use std::io;
+use std::net::Ipv4Addr;
+use std::path::Path;
+use std::time::Duration;
+
+/// Limit of the `claude` and `osh` probes inside `status` (they run at the same time, so
+/// both fit in the 10 s the app allows for the whole command).
+const PROBE_LIMIT: Duration = Duration::from_secs(8);
+/// Limit of the server probe.
+const SERVER_PROBE_LIMIT: Duration = Duration::from_secs(2);
+const ERROR_CHARS: usize = 200;
+
+/// One request over plain HTTP to the local server. The token goes in a header, never
+/// in the command line. Returns the status code and the body. The whole call (connect,
+/// write, read) is limited to `wait`, and the reply to `reply_max` bytes: whatever
+/// listens on the port may be another program.
+pub async fn api_request(
+    port: u16,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    wait: Duration,
+    reply_max: u64,
+) -> io::Result<(u16, String)> {
+    tokio::time::timeout(
+        wait,
+        api_request_unlimited(port, token, method, path, body, reply_max),
+    )
+    .await
+    .map_err(|_| {
+        io::Error::other(format!(
+            "the server did not answer in {} seconds",
+            wait.as_secs()
+        ))
+    })?
+}
+
+async fn api_request_unlimited(
+    port: u16,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    reply_max: u64,
+) -> io::Result<(u16, String)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+         Authorization: Bearer {token}\r\nConnection: close\r\n"
+    );
+    let body = body.map(serde_json::Value::to_string);
+    match &body {
+        Some(b) => request.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
+            b.len()
+        )),
+        None => request.push_str("\r\n"),
+    }
+    let mut stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+    stream.write_all(request.as_bytes()).await?;
+    let mut reply = Vec::new();
+    (&mut stream)
+        .take(reply_max + 1)
+        .read_to_end(&mut reply)
+        .await?;
+    if reply.len() as u64 > reply_max {
+        return Err(io::Error::other("the server's reply is too large"));
+    }
+    let reply = String::from_utf8_lossy(&reply);
+    let (head, body) = reply.split_once("\r\n\r\n").unwrap_or((&reply, ""));
+    let code = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .ok_or_else(|| io::Error::other("the server sent no HTTP status"))?;
+    Ok((code, body.to_string()))
+}
+
+/// Whether the server of `home` answers an authenticated `GET /api/computers` with 200
+/// within 2 seconds. False when there is no token. Safe to call from async code (the
+/// request runs on its own thread).
+pub fn probe_server(home: &Path) -> bool {
+    let (Ok(port), Ok(token)) = (server_port(home), server_token(home)) else {
+        return false;
+    };
+    std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return false;
+        };
+        let reply = rt.block_on(api_request(
+            port,
+            &token,
+            "GET",
+            "/api/computers",
+            None,
+            SERVER_PROBE_LIMIT,
+            4 << 20,
+        ));
+        matches!(reply, Ok((200, _)))
+    })
+    .join()
+    .unwrap_or(false)
+}
+
+/// The one line `claude` runs as `headersHelper`: `{"Authorization":"Bearer <token>"}`
+/// (no newline). Only the characters `scripts/mcp-headers.sh` accepts are allowed, so
+/// no JSON escaping is needed; any error names the token file, never the token.
+pub fn headers(home: &Path) -> io::Result<String> {
+    let token = server_token(home)?;
+    if !token
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "._~+/=-".contains(c))
+    {
+        return Err(io::Error::other(format!(
+            "{} does not hold a token",
+            home.join("token").display()
+        )));
+    }
+    Ok(format!("{{\"Authorization\":\"Bearer {token}\"}}"))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ServerState {
+    pub running: bool,
+    pub port: u16,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ClaudeState {
+    pub registered: bool,
+    pub scope: Option<String>,
+    pub points_here: bool,
+    pub helper_ok: bool,
+    /// Why the state is unknown (program missing, unexpected output); `null` otherwise.
+    pub error: Option<String>,
+}
+
+impl ClaudeState {
+    fn unregistered() -> Self {
+        Self {
+            registered: false,
+            scope: None,
+            points_here: false,
+            helper_ok: false,
+            error: None,
+        }
+    }
+    fn failed(error: String) -> Self {
+        Self {
+            error: Some(error),
+            ..Self::unregistered()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OshState {
+    pub on: bool,
+    pub listen: Option<String>,
+    pub clients: Option<u64>,
+    pub error: Option<String>,
+}
+
+impl OshState {
+    fn failed(error: String) -> Self {
+        Self {
+            on: false,
+            listen: None,
+            clients: None,
+            error: Some(error),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Status {
+    pub server: ServerState,
+    pub claude: ClaudeState,
+    pub osh: OshState,
+}
+
+/// The first non-empty line, cut to 200 characters. Unknown output is never shown whole.
+fn first_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.chars().take(ERROR_CHARS).collect())
+}
+
+fn failure_text(program: &str, o: &Captured) -> String {
+    first_line(&o.stdout)
+        .or_else(|| first_line(&o.stderr))
+        .unwrap_or_else(|| match o.code {
+            Some(c) => format!("{program} exited with {c}"),
+            None => format!("{program} was stopped"),
+        })
+}
+
+/// Splits like a POSIX shell for the simple cases a helper command has: spaces, single
+/// and double quotes, backslash.
+fn shell_words(s: &str) -> Vec<String> {
+    let (mut words, mut cur, mut open) = (Vec::new(), String::new(), false);
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                open = true;
+                for q in chars.by_ref() {
+                    if q == '\'' {
+                        break;
+                    }
+                    cur.push(q);
+                }
+            }
+            '"' => {
+                open = true;
+                while let Some(q) = chars.next() {
+                    match q {
+                        '"' => break,
+                        '\\' => cur.extend(chars.next()),
+                        _ => cur.push(q),
+                    }
+                }
+            }
+            '\\' => {
+                open = true;
+                cur.extend(chars.next());
+            }
+            c if c.is_whitespace() => {
+                if open {
+                    words.push(std::mem::take(&mut cur));
+                    open = false;
+                }
+            }
+            c => {
+                open = true;
+                cur.push(c);
+            }
+        }
+    }
+    if open {
+        words.push(cur);
+    }
+    words
+}
+
+/// The helper still works when the first absolute path in it exists (the program, or
+/// the script handed to `bash`).
+fn helper_exists(command: &str) -> bool {
+    shell_words(command)
+        .iter()
+        .find(|w| w.starts_with('/'))
+        .is_none_or(|p| Path::new(p).exists())
+}
+
+/// Reads the output of `claude mcp get millhouse`.
+pub fn claude_state(output: &Captured, here_url: &str) -> ClaudeState {
+    if output.timed_out {
+        return ClaudeState::failed("claude did not answer in time".to_string());
+    }
+    if output.stdout.contains("No MCP server named")
+        || output.stderr.contains("No MCP server named")
+    {
+        return ClaudeState::unregistered();
+    }
+    if output.code != Some(0) {
+        return ClaudeState::failed(failure_text("claude", output));
+    }
+    let field = |name: &str| {
+        output
+            .stdout
+            .lines()
+            .find_map(|l| l.trim().strip_prefix(name))
+            .map(|v| v.trim().to_string())
+    };
+    let Some(url) = field("URL:") else {
+        return ClaudeState::failed(failure_text("claude", output));
+    };
+    ClaudeState {
+        registered: true,
+        scope: field("Scope:")
+            .filter(|s| s.to_lowercase().starts_with("user"))
+            .map(|_| "user".to_string()),
+        points_here: url == here_url,
+        helper_ok: field("Headers helper:").is_none_or(|h| helper_exists(&h)),
+        error: None,
+    }
+}
+
+/// Reads the output of `osh mcp status`.
+pub fn osh_state(output: &Captured) -> OshState {
+    if output.timed_out {
+        return OshState::failed("osh did not answer in time".to_string());
+    }
+    if output.code != Some(0) {
+        return OshState::failed(failure_text("osh", output));
+    }
+    match mcp_on(&output.stdout) {
+        Some(m) => OshState {
+            on: m.on,
+            listen: m.listen,
+            clients: m.clients,
+            error: None,
+        },
+        None => OshState::failed("osh mcp status printed an unexpected answer".to_string()),
+    }
+}
+
+/// Runs `program args`; a program that cannot run is a short text, never a failure.
+fn probe(program: &str, args: &[&str]) -> Result<Captured, String> {
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    exec::run_limited(program, &args, PROBE_LIMIT).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            format!("cannot run {program}: not found")
+        } else {
+            format!("cannot run {program}: {}", e.kind())
+        }
+    })
+}
+
+/// The state of the server, of `claude` and of `osh` on this computer. The two programs
+/// run at the same time, each limited to 8 seconds. Never fails.
+pub fn status(home: &Path, claude: &str, osh: &str) -> Status {
+    let port = server_port(home).unwrap_or(DEFAULT_PORT);
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    let (claude_program, osh_program, here) = (claude.to_string(), osh.to_string(), url.clone());
+    let claude_thread =
+        std::thread::spawn(
+            move || match probe(&claude_program, &["mcp", "get", "millhouse"]) {
+                Ok(o) => claude_state(&o, &here),
+                Err(e) => ClaudeState::failed(e),
+            },
+        );
+    let osh_thread = std::thread::spawn(move || match probe(&osh_program, &["mcp", "status"]) {
+        Ok(o) => osh_state(&o),
+        Err(e) => OshState::failed(e),
+    });
+    let running = probe_server(home);
+    Status {
+        server: ServerState { running, port, url },
+        claude: claude_thread
+            .join()
+            .unwrap_or_else(|_| ClaudeState::failed("the claude probe failed".to_string())),
+        osh: osh_thread
+            .join()
+            .unwrap_or_else(|_| OshState::failed("the osh probe failed".to_string())),
+    }
+}
+
+/// A few lines for a person (`mcp status` without `--json`).
+pub fn render(s: &Status) -> String {
+    let yn = |b: bool| if b { "yes" } else { "no" };
+    let claude = match (&s.claude.error, s.claude.registered) {
+        (Some(e), _) => format!("unknown ({e})"),
+        (None, false) => "not registered".to_string(),
+        (None, true) if !s.claude.points_here => "registered, points elsewhere".to_string(),
+        (None, true) if !s.claude.helper_ok => "registered, headers helper is gone".to_string(),
+        (None, true) => "registered".to_string(),
+    };
+    let osh = match (&s.osh.error, s.osh.on) {
+        (Some(e), _) => format!("unknown ({e})"),
+        (None, false) => "off".to_string(),
+        (None, true) => format!(
+            "on, listening on {}, {} clients",
+            s.osh.listen.as_deref().unwrap_or("?"),
+            s.osh.clients.unwrap_or(0)
+        ),
+    };
+    format!(
+        "server: running {} ({})\nclaude: {claude}\nosh: {osh}\n",
+        yn(s.server.running),
+        s.server.url
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn out(code: i32, stdout: &str) -> Captured {
+        Captured {
+            code: Some(code),
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+            timed_out: false,
+        }
+    }
+    const HERE: &str = "http://127.0.0.1:7878/mcp";
+
+    fn registered(url: &str, helper: &str) -> String {
+        format!(
+            "millhouse:\n  Scope: User config (available in all your projects)\n  Status: Connected\n  Type: http\n  URL: {url}\n  Headers helper: {helper}\n"
+        )
+    }
+
+    #[test]
+    fn claude_state_not_registered() {
+        let s = claude_state(&out(1, "No MCP server named millhouse found\n"), HERE);
+        assert!(!s.registered && !s.points_here && !s.helper_ok);
+        assert_eq!(s.scope, None);
+        assert_eq!(s.error, None);
+    }
+
+    #[test]
+    fn claude_state_points_here_when_url_matches() {
+        let s = claude_state(&out(0, &registered(HERE, "bash x")), HERE);
+        assert!(s.registered && s.points_here);
+        assert_eq!(s.scope.as_deref(), Some("user"));
+        assert_eq!(s.error, None);
+    }
+
+    #[test]
+    fn claude_state_other_url_is_registered_but_not_here() {
+        let s = claude_state(
+            &out(0, &registered("http://127.0.0.1:9999/mcp", "bash x")),
+            HERE,
+        );
+        assert!(s.registered && !s.points_here);
+    }
+
+    #[test]
+    fn claude_state_unknown_output_is_an_error_text() {
+        let s = claude_state(&out(0, "something new\nsecond line\n"), HERE);
+        assert!(!s.registered);
+        assert_eq!(s.error.as_deref(), Some("something new"));
+        let s = claude_state(&out(2, ""), HERE);
+        assert!(s.error.is_some());
+        let t = Captured {
+            code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: true,
+        };
+        assert!(
+            claude_state(&t, HERE)
+                .error
+                .unwrap()
+                .contains("did not answer")
+        );
+    }
+
+    #[test]
+    fn claude_helper_ok_false_when_program_is_gone() {
+        let o = registered(HERE, "'/nonexistent/millhouse' mcp headers --home '/h'");
+        let s = claude_state(&out(0, &o), HERE);
+        assert!(s.registered);
+        assert!(!s.helper_ok);
+    }
+
+    #[test]
+    fn claude_helper_ok_true_for_the_script_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mcp-headers.sh");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        let helper = format!("bash '{}' '/h'", script.display());
+        let s = claude_state(&out(0, &registered(HERE, &helper)), HERE);
+        assert!(s.helper_ok);
+    }
+
+    #[test]
+    fn osh_state_on_with_clients() {
+        let s = osh_state(&out(
+            0,
+            "MCP server: on, listening on 127.0.0.1:17800, 0 clients\n",
+        ));
+        assert!(s.on);
+        assert_eq!(s.listen.as_deref(), Some("127.0.0.1:17800"));
+        assert_eq!(s.clients, Some(0));
+        assert_eq!(s.error, None);
+    }
+
+    #[test]
+    fn osh_state_off() {
+        let s = osh_state(&out(0, "MCP server: off\n"));
+        assert!(!s.on);
+        assert_eq!(s.listen, None);
+        assert_eq!(s.clients, None);
+        assert_eq!(s.error, None);
+    }
+
+    #[test]
+    fn osh_state_unexpected_output_is_an_error() {
+        assert!(osh_state(&out(0, "hello\n")).error.is_some());
+        assert!(osh_state(&out(1, "")).error.is_some());
+    }
+
+    #[test]
+    fn headers_refuse_odd_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("token"), "ab\"cd\n").unwrap();
+        let e = headers(dir.path()).unwrap_err().to_string();
+        assert!(!e.contains("ab\"cd"), "{e}");
+    }
+}

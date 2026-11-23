@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_stream::StreamExt;
 
-const DEFAULT_PORT: u16 = 7878;
+pub const DEFAULT_PORT: u16 = 7878;
 /// A plain call must finish within this.
 const CALL_WAIT: Duration = Duration::from_secs(30);
 /// Creating a repository runs `gh` on the server, which has its own 60 second limit.

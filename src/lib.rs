@@ -1,9 +1,11 @@
 pub mod config;
+pub mod exec;
 pub mod follow;
 pub mod gh;
 pub mod http;
 pub mod live;
 pub mod mcp;
+pub mod mcp_admin;
 pub mod mcp_calls;
 pub mod osh;
 pub mod playbook;

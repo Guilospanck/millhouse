@@ -683,7 +683,18 @@ mod tests {
             )
         );
         drop(first);
-        let again = lock_serve(&home).unwrap();
+        // A program another test spawns at this moment holds a copy of the lock's file
+        // descriptor until its `exec`; the lock is free again right after.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let again = loop {
+            match lock_serve(&home) {
+                Ok(l) => break l,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => panic!("the lock stays taken after the first is dropped: {e}"),
+            }
+        };
         drop(again);
     }
 

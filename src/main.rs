@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use millhouse::config::{self, Config};
 use millhouse::http;
 use millhouse::mcp::HostPaths;
+use millhouse::mcp_admin::{self, api_request};
 use millhouse::playbooks;
 use millhouse::runner;
 use millhouse::runner_state::RunnerStatus;
@@ -68,6 +69,17 @@ enum Command {
         #[arg(long)]
         agent: Option<usize>,
     },
+    /// Registration and state of the MCP server (`status`, `headers`).
+    Mcp {
+        /// The `claude` program to run (default: found on PATH).
+        #[arg(long, global = true, value_name = "PROGRAM", default_value = "claude")]
+        claude: String,
+        /// The `osh` program to run (default: found on PATH).
+        #[arg(long, global = true, value_name = "PROGRAM", default_value = "osh")]
+        osh: String,
+        #[command(subcommand)]
+        command: McpCmd,
+    },
     /// Inspect playbooks.
     Playbook {
         #[command(subcommand)]
@@ -101,6 +113,22 @@ enum ProjectCmd {
         repo_url: Option<String>,
         #[arg(long)]
         description: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpCmd {
+    /// State of the millhouse server, of its registration with claude, and of osh's MCP server.
+    Status {
+        /// Print one JSON object (the only format a program should read).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print `{"Authorization":"Bearer <token>"}`; what claude runs as `headersHelper`.
+    Headers {
+        /// The millhouse home (default: the usual one).
+        #[arg(long, value_name = "PATH")]
+        home: Option<PathBuf>,
     },
 }
 
@@ -199,69 +227,6 @@ const ANSWER_REPLY_MAX: u64 = 1 << 20;
 /// Above `gh`'s own 60 second limit on the server.
 const PROJECT_WAIT: Duration = Duration::from_secs(90);
 
-async fn api_request(
-    port: u16,
-    token: &str,
-    method: &str,
-    path: &str,
-    body: Option<&serde_json::Value>,
-    wait: Duration,
-    reply_max: u64,
-) -> std::io::Result<(u16, String)> {
-    tokio::time::timeout(
-        wait,
-        api_request_unlimited(port, token, method, path, body, reply_max),
-    )
-    .await
-    .map_err(|_| {
-        std::io::Error::other(format!(
-            "the server did not answer in {} seconds",
-            wait.as_secs()
-        ))
-    })?
-}
-
-async fn api_request_unlimited(
-    port: u16,
-    token: &str,
-    method: &str,
-    path: &str,
-    body: Option<&serde_json::Value>,
-    reply_max: u64,
-) -> std::io::Result<(u16, String)> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
-         Authorization: Bearer {token}\r\nConnection: close\r\n"
-    );
-    let body = body.map(serde_json::Value::to_string);
-    match &body {
-        Some(b) => request.push_str(&format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
-            b.len()
-        )),
-        None => request.push_str("\r\n"),
-    }
-    let mut stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
-    stream.write_all(request.as_bytes()).await?;
-    let mut reply = Vec::new();
-    (&mut stream)
-        .take(reply_max + 1)
-        .read_to_end(&mut reply)
-        .await?;
-    if reply.len() as u64 > reply_max {
-        return Err(std::io::Error::other("the server's reply is too large"));
-    }
-    let reply = String::from_utf8_lossy(&reply);
-    let (head, body) = reply.split_once("\r\n\r\n").unwrap_or((&reply, ""));
-    let code = head
-        .split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse().ok())
-        .ok_or_else(|| std::io::Error::other("the server sent no HTTP status"))?;
-    Ok((code, body.to_string()))
-}
-
 /// Sends one request to the running server; a non 2xx reply becomes the server's `error`
 /// text. Returns the parsed JSON body.
 async fn call_server(
@@ -286,6 +251,30 @@ async fn call_server(
         .and_then(|v| v["error"].as_str().map(str::to_string))
         .unwrap_or_else(|| format!("HTTP {code}"));
     Err(std::io::Error::other(message))
+}
+
+fn mcp(claude: &str, osh: &str, command: McpCmd) -> std::io::Result<ExitCode> {
+    match command {
+        McpCmd::Headers { home } => {
+            let home = match home {
+                Some(h) => h,
+                None => config::default_home()?,
+            };
+            println!("{}", mcp_admin::headers(&home)?);
+        }
+        McpCmd::Status { json } => {
+            let status = mcp_admin::status(&config::default_home()?, claude, osh);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&status).map_err(std::io::Error::other)?
+                );
+            } else {
+                print!("{}", mcp_admin::render(&status));
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn answer(id: &str, text: &str) -> std::io::Result<ExitCode> {
@@ -492,6 +481,11 @@ async fn main() -> ExitCode {
         Command::Follow { ticket_id, agent } => {
             millhouse::tui::follow::run(&ticket_id, agent).await
         }
+        Command::Mcp {
+            claude,
+            osh,
+            command,
+        } => mcp(&claude, &osh, command),
         Command::Playbook {
             command:
                 PlaybookCmd::Show {

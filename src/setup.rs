@@ -255,11 +255,35 @@ impl SetupOpts {
     }
 }
 
-fn mcp_on(stdout: &str) -> Option<bool> {
+/// What `osh mcp status` says about its MCP server.
+#[derive(Debug, PartialEq)]
+pub(crate) struct McpLine {
+    pub on: bool,
+    /// The address after `listening on`, when there is one.
+    pub listen: Option<String>,
+    /// The number before `clients`, when there is one.
+    pub clients: Option<u64>,
+}
+
+/// Reads the `MCP server: on, listening on <addr>, <n> clients` line.
+pub(crate) fn mcp_on(stdout: &str) -> Option<McpLine> {
     let line = stdout
         .lines()
-        .find_map(|l| l.trim().strip_prefix("MCP server:"))?;
-    Some(line.trim_start().starts_with("on"))
+        .find_map(|l| l.trim().strip_prefix("MCP server:"))?
+        .trim();
+    let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+    Some(McpLine {
+        on: line.starts_with("on"),
+        listen: parts
+            .iter()
+            .find_map(|p| p.strip_prefix("listening on "))
+            .map(|a| a.trim().to_string()),
+        clients: parts.iter().find_map(|p| {
+            p.strip_suffix(" clients")
+                .or_else(|| p.strip_suffix(" client"))
+                .and_then(|n| n.trim().parse().ok())
+        }),
+    })
 }
 
 fn server_state(cfg: &Config, shell: &dyn Shell) -> Result<bool, String> {
@@ -269,7 +293,9 @@ fn server_state(cfg: &Config, shell: &dyn Shell) -> Result<bool, String> {
     if o.code != 0 {
         return Err(format!("`osh mcp status` exited with {}", o.code));
     }
-    mcp_on(&o.stdout).ok_or_else(|| "`osh mcp status` printed an unexpected answer".to_string())
+    mcp_on(&o.stdout)
+        .map(|m| m.on)
+        .ok_or_else(|| "`osh mcp status` printed an unexpected answer".to_string())
 }
 
 fn check_server(cfg: &Config, shell: &dyn Shell, opts: &SetupOpts) -> Check {
