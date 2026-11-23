@@ -1238,6 +1238,23 @@ async fn attachments_are_copied_under_the_ticket_id() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn share_folders_get_default_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = setup(1);
+    let id = queued_with(&env, &["bug"], true);
+    script_run(&env.fake, result_file(DONE));
+    run_once(&env).await;
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    // What a plain `create_dir` gives under this umask, as the store's folders get.
+    let plain = env.dir.path().join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    let share = share_of(&env, "mh-p-app");
+    for dir in [share.parent().unwrap(), &share, &share.join(&id)] {
+        assert_eq!(mode(dir), mode(&plain), "{dir:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn staging_replaces_the_ticket_folder_and_skips_symlinks() {
     let env = setup(1);
     let id = queued_with(&env, &["bug"], true);

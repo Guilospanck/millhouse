@@ -798,18 +798,19 @@ fn needs_cleanup(t: &Ticket) -> bool {
 
 /// The folder `<share>/<id>` holds exactly the regular files of `from` (none when `None`).
 /// Symlinks and sub-folders are skipped: a link could point at a host file outside the
-/// ticket's folder. Folders are made with mode 0700.
+/// ticket's folder. Folders are made with the default mode, as the store's are, so the
+/// sandbox user can read them through the share.
 fn stage_files(share: &Path, id: &str, from: Option<&PathBuf>) -> io::Result<()> {
     let to = share.join(id);
     match std::fs::remove_dir_all(&to) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    create_private_dir(share)?;
+    std::fs::create_dir_all(share)?;
     let Some(from) = from else {
         return Ok(());
     };
-    create_private_dir(&to)?;
+    std::fs::create_dir_all(&to)?;
     let entries = match std::fs::read_dir(from) {
         Ok(e) => e,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
