@@ -4,6 +4,7 @@ pub mod gh;
 pub mod http;
 pub mod live;
 pub mod mcp;
+pub mod mcp_calls;
 pub mod osh;
 pub mod playbook;
 pub mod playbooks;

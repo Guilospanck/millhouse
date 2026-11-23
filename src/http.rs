@@ -4,6 +4,7 @@
 use crate::follow::seq_of;
 use crate::live::Event as LiveEvent;
 use crate::mcp::{HostPaths, TicketTools};
+use crate::mcp_calls::McpCalls;
 use crate::projects::{ExistingProject, NewProject, ProjectError, Projects};
 use crate::runner::AnswerError;
 use crate::runner_state::{LiveSource, RunnerStatus, WaitReason};
@@ -203,6 +204,8 @@ struct AppState {
     playbooks_dir: Option<PathBuf>,
     /// How many runs may work at once.
     max_concurrent: usize,
+    /// The last MCP tool calls.
+    mcp_calls: McpCalls,
 }
 
 /// Run blocking store work off the async threads.
@@ -342,6 +345,39 @@ pub fn router_with_plans(
     playbooks_dir: Option<PathBuf>,
     max_concurrent: usize,
 ) -> Router {
+    router_with_calls(
+        store,
+        token,
+        web_dir,
+        changes,
+        host_paths,
+        runner,
+        transcripts,
+        projects,
+        usage,
+        playbooks_dir,
+        max_concurrent,
+        McpCalls::default(),
+    )
+}
+
+/// [`router_with_plans`] that notes every MCP tool call in `calls` (served at
+/// `GET /api/mcp/calls`).
+#[allow(clippy::too_many_arguments)]
+pub fn router_with_calls(
+    store: Store,
+    token: String,
+    web_dir: PathBuf,
+    changes: broadcast::Sender<()>,
+    host_paths: HostPaths,
+    runner: RunnerStatus,
+    transcripts: Option<Transcripts>,
+    projects: Option<Projects>,
+    usage: Option<Usage>,
+    playbooks_dir: Option<PathBuf>,
+    max_concurrent: usize,
+    calls: McpCalls,
+) -> Router {
     // One byte over the store's own limit, so an oversize body is cut off while it is
     // read and the store's check still sees a body that is too large.
     let upload_limit =
@@ -360,6 +396,7 @@ pub fn router_with_plans(
     .unwrap_or(usize::MAX);
     let mcp_store = store.clone();
     let mcp_projects = projects.clone();
+    let mcp_calls = calls.clone();
     let api = Router::new()
         .route("/tickets", get(list_tickets).post(create_ticket))
         .route("/tickets/{id}", get(get_ticket).patch(patch_ticket))
@@ -386,6 +423,7 @@ pub fn router_with_plans(
         .route("/runner", get(runner_status))
         .route("/usage", get(usage_readings))
         .route("/computers", get(computers))
+        .route("/mcp/calls", get(mcp_calls_list))
         .route("/cost/today", get(cost_today))
         .fallback(api_not_found)
         .method_not_allowed_fallback(api_method_not_allowed)
@@ -399,6 +437,7 @@ pub fn router_with_plans(
             usage,
             playbooks_dir,
             max_concurrent,
+            mcp_calls: calls,
         });
     // Stateless: a fresh handler per request, no sessions kept.
     let mcp = StreamableHttpService::new(
@@ -408,6 +447,7 @@ pub fn router_with_plans(
                 host_paths.clone(),
                 runner.clone(),
                 mcp_projects.clone(),
+                mcp_calls.clone(),
             ))
         },
         Arc::new(LocalSessionManager::default()),
@@ -808,6 +848,11 @@ async fn ticket_plan(
         "files": sel.files, "steps": steps,
         "run_max_usd": sel.run_max_usd, "attempts": sel.attempts
     })))
+}
+
+/// The last MCP tool calls, newest first.
+async fn mcp_calls_list(State(s): State<AppState>) -> Json<Vec<crate::mcp_calls::Call>> {
+    Json(s.mcp_calls.recent())
 }
 
 /// The machines that run tickets: one today. `in_use` counts the runs that hold a

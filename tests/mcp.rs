@@ -657,3 +657,72 @@ async fn projects_tools_without_the_service_are_tool_errors() {
     assert_eq!(r.is_error, Some(true));
     assert!(text(&r).contains("not available"), "{}", text(&r));
 }
+
+/// A server whose MCP calls are noted in the returned recorder.
+async fn start_with_calls() -> (Server, millhouse::mcp_calls::McpCalls) {
+    let dir = tempfile::Builder::new().prefix("mh-").tempdir().unwrap();
+    let store = Store::open(dir.path().join("tickets"), LIMIT).unwrap();
+    let (changes, _) = broadcast::channel(16);
+    let calls = millhouse::mcp_calls::McpCalls::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = guard_host(
+        millhouse::http::router_with_calls(
+            store.clone(),
+            TOKEN.into(),
+            dir.path().to_path_buf(),
+            changes,
+            HostPaths::default(),
+            RunnerStatus::default(),
+            None,
+            None,
+            None,
+            None,
+            1,
+            calls.clone(),
+        ),
+        addr.port(),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (Server { dir, store, addr }, calls)
+}
+
+#[tokio::test]
+async fn calls_are_recorded_for_create_get_and_failure() {
+    let (s, calls) = start_with_calls().await;
+    let c = connect(&s).await;
+    let t = json_of(&call(&c, "create_ticket", new_ticket("A", "web", "work")).await);
+    let id = t["id"].as_str().unwrap().to_string();
+    json_of(&call(&c, "get_ticket", json!({"id": id})).await);
+    let r = call(&c, "get_ticket", json!({"id": "T-9999"})).await;
+    assert_eq!(r.is_error, Some(true));
+
+    let recent = calls.recent();
+    assert_eq!(recent.len(), 3);
+    // Newest first.
+    assert_eq!(recent[0].tool, "get_ticket");
+    assert_eq!(recent[0].ticket.as_deref(), Some("T-9999"));
+    assert!(!recent[0].ok);
+    assert_eq!(recent[0].error.as_deref(), Some(text(&r).as_str()));
+    assert_eq!(recent[1].tool, "get_ticket");
+    assert_eq!(recent[1].ticket.as_deref(), Some(id.as_str()));
+    assert!(recent[1].ok);
+    assert_eq!(recent[1].error, None);
+    assert_eq!(recent[2].tool, "create_ticket");
+    assert_eq!(recent[2].ticket.as_deref(), Some(id.as_str()));
+    assert!(id.starts_with("T-"));
+}
+
+#[tokio::test]
+async fn recorded_calls_never_hold_arguments() {
+    let (s, calls) = start_with_calls().await;
+    let c = connect(&s).await;
+    let args = json!({"title": "A", "project": "web", "context": "work",
+        "description": "SECRETWORD-0451"});
+    json_of(&call(&c, "create_ticket", args).await);
+    assert_eq!(calls.recent().len(), 1);
+    let dump = serde_json::to_string(&calls.recent()).unwrap();
+    assert!(!dump.contains("SECRETWORD-0451"), "{dump}");
+}

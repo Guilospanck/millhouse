@@ -2055,3 +2055,58 @@ mod cockpit {
         }
     }
 }
+
+mod mcp_calls {
+    use super::*;
+    use millhouse::mcp_calls::McpCalls;
+
+    fn app_with_calls(calls: McpCalls) -> Router {
+        let a = app();
+        millhouse::http::router_with_calls(
+            a.store.clone(),
+            TOKEN.to_string(),
+            a.web.clone(),
+            a.changes.clone(),
+            millhouse::mcp::HostPaths::default(),
+            RunnerStatus::default(),
+            None,
+            None,
+            None,
+            None,
+            1,
+            calls,
+        )
+    }
+
+    #[tokio::test]
+    async fn mcp_calls_endpoint_lists_newest_first() {
+        let calls = McpCalls::default();
+        calls.record("create_ticket", Some("T-0001".into()), Ok(()));
+        calls.record("get_ticket", Some("T-0009".into()), Err("not found".into()));
+        let app = app_with_calls(calls);
+        let (s, v) = send_json(&app, req("GET", "/api/mcp/calls", Body::empty())).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let v = v.as_array().unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0]["tool"], "get_ticket");
+        assert_eq!(v[0]["ticket"], "T-0009");
+        assert_eq!(v[0]["ok"], false);
+        assert_eq!(v[0]["error"], "not found");
+        assert_eq!(v[1]["tool"], "create_ticket");
+        assert_eq!(v[1]["ok"], true);
+        assert!(v[1]["error"].is_null());
+        time::OffsetDateTime::parse(
+            v[1]["at"].as_str().unwrap(),
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_calls_endpoint_needs_token() {
+        let app = app_with_calls(McpCalls::default());
+        let r = Request::get("/api/mcp/calls").body(Body::empty()).unwrap();
+        let (s, _) = send_json(&app, r).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+}

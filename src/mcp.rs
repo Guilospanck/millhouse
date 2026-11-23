@@ -2,6 +2,7 @@
 //! recorded as done by `agent`. Tool results are the same JSON as the REST API; every
 //! failure is a tool error (`is_error`) carrying the store's message, never a path.
 
+use crate::mcp_calls::McpCalls;
 use crate::projects::{ExistingProject, NewProject, ProjectError, Projects};
 use crate::runner_state::RunnerStatus;
 use crate::store::{Filter, HAND_EDIT, NewTicket, Store, StoreError, TicketEntry, TicketPatch};
@@ -13,6 +14,7 @@ use rmcp::{tool, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
+use std::future::Future;
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -28,6 +30,8 @@ pub struct TicketTools {
     runner: RunnerStatus,
     /// Behind the project tools; none when the server cannot offer them.
     projects: Option<Projects>,
+    /// Where every tool call is noted (tool, ticket, outcome; never arguments).
+    calls: McpCalls,
 }
 
 impl TicketTools {
@@ -37,6 +41,7 @@ impl TicketTools {
         mut host_paths: HostPaths,
         runner: RunnerStatus,
         projects: Option<Projects>,
+        calls: McpCalls,
     ) -> Self {
         host_paths
             .forbidden
@@ -46,7 +51,25 @@ impl TicketTools {
             host_paths,
             runner,
             projects,
+            calls,
         }
+    }
+
+    /// Await `fut`, note the call in the recorder and return the result unchanged.
+    async fn tracked(
+        &self,
+        tool: &'static str,
+        ticket: Option<String>,
+        fut: impl Future<Output = CallToolResult>,
+    ) -> CallToolResult {
+        let r = fut.await;
+        let outcome = if r.is_error == Some(true) {
+            Err(first_text(&r).unwrap_or_default())
+        } else {
+            Ok(())
+        };
+        self.calls.record(tool, ticket, outcome);
+        r
     }
 
     fn projects(&self) -> Result<&Projects, CallToolResult> {
@@ -171,6 +194,13 @@ struct Blocked {
     /// The question a `needs_you` ticket waits on.
     #[serde(skip_serializing_if = "Option::is_none")]
     question: Option<String>,
+}
+
+/// The first text block of a result.
+fn first_text(r: &CallToolResult) -> Option<String> {
+    r.content
+        .iter()
+        .find_map(|c| c.as_text().map(|t| t.text.clone()))
 }
 
 fn ok_json<T: Serialize>(v: &T) -> CallToolResult {
@@ -344,7 +374,7 @@ impl TicketTools {
     #[tool(description = "Create a ticket in the backlog. Returns the ticket.")]
     async fn create_ticket(&self, Parameters(p): Parameters<CreateParams>) -> CallToolResult {
         let s = self.store.clone();
-        run(move || {
+        let r = run(move || {
             s.create(
                 NewTicket {
                     title: p.title,
@@ -357,13 +387,20 @@ impl TicketTools {
                 ACTOR,
             )
         })
-        .await
+        .await;
+        let id = first_text(&r)
+            .filter(|_| r.is_error != Some(true))
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v["id"].as_str().map(str::to_string));
+        self.tracked("create_ticket", id, async { r }).await
     }
 
     #[tool(description = "Get one ticket by id, with description, history and attachments.")]
     async fn get_ticket(&self, Parameters(p): Parameters<IdParams>) -> CallToolResult {
         let s = self.store.clone();
-        run(move || s.get(&p.id)).await
+        let id = p.id.clone();
+        self.tracked("get_ticket", Some(id), run(move || s.get(&p.id)))
+            .await
     }
 
     #[tool(
@@ -371,7 +408,7 @@ impl TicketTools {
     )]
     async fn list_tickets(&self, Parameters(p): Parameters<ListParams>) -> CallToolResult {
         let s = self.store.clone();
-        run(move || {
+        let fut = run(move || {
             Ok(s.list(&Filter {
                 project: p.project,
                 context: p.context,
@@ -379,8 +416,8 @@ impl TicketTools {
                 status: p.status,
                 priority: p.priority,
             }))
-        })
-        .await
+        });
+        self.tracked("list_tickets", None, fut).await
     }
 
     #[tool(
@@ -388,7 +425,8 @@ impl TicketTools {
     )]
     async fn update_ticket(&self, Parameters(p): Parameters<UpdateParams>) -> CallToolResult {
         let s = self.store.clone();
-        run(move || {
+        let id = p.id.clone();
+        let fut = run(move || {
             s.update(
                 &p.id,
                 TicketPatch {
@@ -401,8 +439,8 @@ impl TicketTools {
                 },
                 ACTOR,
             )
-        })
-        .await
+        });
+        self.tracked("update_ticket", Some(id), fut).await
     }
 
     #[tool(
@@ -410,13 +448,16 @@ impl TicketTools {
     )]
     async fn set_status(&self, Parameters(p): Parameters<StatusParams>) -> CallToolResult {
         let s = self.store.clone();
-        run(move || s.set_status(&p.id, p.status, p.note.as_deref(), ACTOR)).await
+        let id = p.id.clone();
+        let fut = run(move || s.set_status(&p.id, p.status, p.note.as_deref(), ACTOR));
+        self.tracked("set_status", Some(id), fut).await
     }
 
     #[tool(description = "Set the priority of a ticket (urgent, high, normal, low).")]
     async fn set_priority(&self, Parameters(p): Parameters<PriorityParams>) -> CallToolResult {
         let s = self.store.clone();
-        run(move || {
+        let id = p.id.clone();
+        let fut = run(move || {
             s.update(
                 &p.id,
                 TicketPatch {
@@ -425,8 +466,8 @@ impl TicketTools {
                 },
                 ACTOR,
             )
-        })
-        .await
+        });
+        self.tracked("set_priority", Some(id), fut).await
     }
 
     #[tool(
@@ -434,19 +475,25 @@ impl TicketTools {
     )]
     async fn queue_ticket(&self, Parameters(p): Parameters<IdParams>) -> CallToolResult {
         let s = self.store.clone();
-        run(move || s.queue(&p.id, ACTOR)).await
+        let id = p.id.clone();
+        let fut = run(move || s.queue(&p.id, ACTOR));
+        self.tracked("queue_ticket", Some(id), fut).await
     }
 
     #[tool(description = "Take a queued ticket back to the backlog.")]
     async fn unqueue_ticket(&self, Parameters(p): Parameters<IdParams>) -> CallToolResult {
         let s = self.store.clone();
-        run(move || s.unqueue(&p.id, ACTOR)).await
+        let id = p.id.clone();
+        let fut = run(move || s.unqueue(&p.id, ACTOR));
+        self.tracked("unqueue_ticket", Some(id), fut).await
     }
 
     #[tool(description = "Add a comment to a ticket's history.")]
     async fn add_comment(&self, Parameters(p): Parameters<CommentParams>) -> CallToolResult {
         let s = self.store.clone();
-        run(move || s.comment(&p.id, &p.text, ACTOR)).await
+        let id = p.id.clone();
+        let fut = run(move || s.comment(&p.id, &p.text, ACTOR));
+        self.tracked("add_comment", Some(id), fut).await
     }
 
     #[tool(
@@ -458,7 +505,8 @@ impl TicketTools {
     ) -> CallToolResult {
         let s = self.store.clone();
         let host_paths = self.host_paths.clone();
-        run(move || {
+        let id = p.id.clone();
+        let fut = run(move || {
             let max = s.max_attachment_bytes();
             let (name, bytes) = match (p.path, p.content_base64) {
                 (Some(path), None) => {
@@ -497,14 +545,16 @@ impl TicketTools {
                 }
             };
             s.add_attachment(&p.id, &name, &bytes, ACTOR)
-        })
-        .await
+        });
+        self.tracked("add_attachment", Some(id), fut).await
     }
 
     #[tool(description = "List the attachments of a ticket.")]
     async fn list_attachments(&self, Parameters(p): Parameters<IdParams>) -> CallToolResult {
         let s = self.store.clone();
-        run(move || s.get(&p.id).map(|t| t.attachments)).await
+        let id = p.id.clone();
+        let fut = run(move || s.get(&p.id).map(|t| t.attachments));
+        self.tracked("list_attachments", Some(id), fut).await
     }
 
     #[tool(description = "Remove an attachment from a ticket.")]
@@ -513,17 +563,24 @@ impl TicketTools {
         Parameters(p): Parameters<AttachmentParams>,
     ) -> CallToolResult {
         let s = self.store.clone();
-        run(move || {
+        let id = p.id.clone();
+        let fut = run(move || {
             s.remove_attachment(&p.id, &p.name, ACTOR)?;
             Ok(serde_json::json!({ "removed": p.name }))
-        })
-        .await
+        });
+        self.tracked("remove_attachment", Some(id), fut).await
     }
 
     #[tool(
         description = "Answer the question of a ticket in status needs_you. The agent that asked resumes with the answer (1 to 4000 characters). Returns the ticket."
     )]
     async fn answer_ticket(&self, Parameters(p): Parameters<AnswerParams>) -> CallToolResult {
+        let id = p.id.clone();
+        self.tracked("answer_ticket", Some(id), self.answer(p))
+            .await
+    }
+
+    async fn answer(&self, p: AnswerParams) -> CallToolResult {
         let Some(answer) = self.runner.answerer() else {
             return fail("the runner is not running");
         };
@@ -549,42 +606,52 @@ impl TicketTools {
         description = "List the projects: every registered project and every project name only tickets use, each with its context, repository URL, description and ticket counts per status."
     )]
     async fn list_projects(&self) -> CallToolResult {
-        match self.projects() {
-            Ok(p) => ok_json(&p.list().await),
-            Err(e) => e,
-        }
+        let fut = async {
+            match self.projects() {
+                Ok(p) => ok_json(&p.list().await),
+                Err(e) => e,
+            }
+        };
+        self.tracked("list_projects", None, fut).await
     }
 
     #[tool(
         description = "Create a project: creates a GitHub repository with the owner's `gh`, registers the project and queues a setup ticket. Returns the project, repo_url, the setup ticket_id and the clone_command."
     )]
     async fn create_project(&self, Parameters(p): Parameters<NewProject>) -> CallToolResult {
-        match self.projects() {
-            Ok(s) => match s.create(p, ACTOR).await {
-                Ok(c) => ok_json(&c),
-                Err(e) => project_fail(e),
-            },
-            Err(e) => e,
-        }
+        let fut = async {
+            match self.projects() {
+                Ok(s) => match s.create(p, ACTOR).await {
+                    Ok(c) => ok_json(&c),
+                    Err(e) => project_fail(e),
+                },
+                Err(e) => e,
+            }
+        };
+        self.tracked("create_project", None, fut).await
     }
 
     #[tool(
         description = "Register a project whose repository already exists (checked with `gh` when it is on GitHub). Returns the project and an optional note."
     )]
     async fn add_project(&self, Parameters(p): Parameters<ExistingProject>) -> CallToolResult {
-        match self.projects() {
-            Ok(s) => match s.add(p).await {
-                Ok(a) => ok_json(&a),
-                Err(e) => project_fail(e),
-            },
-            Err(e) => e,
-        }
+        let fut = async {
+            match self.projects() {
+                Ok(s) => match s.add(p).await {
+                    Ok(a) => ok_json(&a),
+                    Err(e) => project_fail(e),
+                },
+                Err(e) => e,
+            }
+        };
+        self.tracked("add_project", None, fut).await
     }
 
     #[tool(description = "Tickets an agent is working on (status working).")]
     async fn show_agents(&self) -> CallToolResult {
         let s = self.store.clone();
-        run(move || Ok(entries_with_status(&s, Status::Working))).await
+        let fut = run(move || Ok(entries_with_status(&s, Status::Working)));
+        self.tracked("show_agents", None, fut).await
     }
 
     #[tool(
@@ -592,7 +659,7 @@ impl TicketTools {
     )]
     async fn show_blocked(&self) -> CallToolResult {
         let s = self.store.clone();
-        run(move || {
+        let fut = run(move || {
             let blocked = entries_with_status(&s, Status::Blocked)
                 .into_iter()
                 .map(|ticket| Blocked {
@@ -608,8 +675,8 @@ impl TicketTools {
                     ticket,
                 });
             Ok(blocked.chain(asking).collect::<Vec<_>>())
-        })
-        .await
+        });
+        self.tracked("show_blocked", None, fut).await
     }
 }
 
