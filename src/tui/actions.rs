@@ -70,7 +70,7 @@ impl ApiLike for Api {
 /// What the app asks of tmux.
 pub trait Tmux {
     fn split_live(&self, ticket: &str, agent: Option<usize>, narrow: bool) -> io::Result<()>;
-    fn shell(&self, ticket: &str, context: Context) -> Result<(), String>;
+    fn shell(&self, ticket: &str, project: &str, context: Context) -> Result<(), String>;
 }
 
 pub struct RealTmux;
@@ -79,8 +79,8 @@ impl Tmux for RealTmux {
     fn split_live(&self, ticket: &str, agent: Option<usize>, narrow: bool) -> io::Result<()> {
         tmux::split_live(ticket, agent, narrow)
     }
-    fn shell(&self, ticket: &str, context: Context) -> Result<(), String> {
-        tmux::shell(ticket, context)
+    fn shell(&self, ticket: &str, project: &str, context: Context) -> Result<(), String> {
+        tmux::shell(ticket, project, context)
     }
 }
 
@@ -145,17 +145,13 @@ pub enum Job {
     },
     Shell {
         ticket: String,
+        project: String,
         context: Context,
     },
     /// `serve --detach` on the named computer (the board's).
-    StartServer {
-        computer: String,
-    },
+    StartServer { computer: String },
     /// A command of the MCP panel on the named computer.
-    Mcp {
-        computer: String,
-        what: McpWhat,
-    },
+    Mcp { computer: String, what: McpWhat },
 }
 
 /// Run a [`Job::Project`] against the server.
@@ -193,7 +189,13 @@ pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
             .split_live(ticket, *agent, *narrow)
             .map(|()| String::new())
             .map_err(|e| e.to_string()),
-        Job::Shell { ticket, context } => tmux.shell(ticket, *context).map(|()| String::new()),
+        Job::Shell {
+            ticket,
+            project,
+            context,
+        } => tmux
+            .shell(ticket, project, *context)
+            .map(|()| String::new()),
         Job::Project { .. } | Job::StartServer { .. } | Job::Mcp { .. } => {
             Err("not a tmux job".into())
         }
@@ -513,9 +515,13 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 let Some(c) = t.context else {
                     return app.set_flash("the ticket has no context; edit it first", now);
                 };
+                let Some(project) = t.project else {
+                    return app.set_flash("ticket has no project", now);
+                };
                 app.set_flash("opening shell...", now);
                 ui.jobs.push(Job::Shell {
                     ticket: t.id,
+                    project,
                     context: c,
                 });
             }

@@ -218,7 +218,7 @@ async fn queued_ticket_runs_all_stages_in_order_and_ends_in_review_with_pr_url()
     );
 
     let sandbox = sandbox_of(&id);
-    assert_eq!(sandbox, "mh-p-t-0001");
+    assert_eq!(sandbox, "mh-p-app");
     let applies = calls_of(&env.fake, "sandbox_apply");
     assert_eq!(applies.len(), 1);
     let spec = &applies[0]["spec"];
@@ -1052,9 +1052,9 @@ fn lost_contact(stage: &str) -> String {
     format!("lost contact with osh while starting {stage}; check the sandbox and queue again")
 }
 
-/// The sandbox of a `personal` ticket.
-fn sandbox_of(id: &str) -> String {
-    format!("mh-p-{}", id.to_lowercase())
+/// The sandbox of the `personal` tickets of the project `app`.
+fn sandbox_of(_id: &str) -> String {
+    "mh-p-app".into()
 }
 
 /// A queued ticket with `tags`, plus one attachment when `attach`.
@@ -1590,7 +1590,7 @@ async fn context_is_part_of_the_sandbox_name() {
         .into_iter()
         .map(|a| a["spec"]["name"].clone())
         .collect();
-    let work = format!("mh-w-{}", id.to_lowercase());
+    let work = "mh-w-app".to_string();
     assert_eq!(names, vec![json!(sandbox_of(&id)), json!(work)]);
     let execs = calls_of(&env.fake, "sandbox_exec");
     assert_eq!(execs[0]["name"], json!(sandbox_of(&id)));
@@ -1793,11 +1793,6 @@ async fn resumed_run_waiting_for_a_slot_stops_when_the_owner_moves_it() {
         format!("comment: {CANCELLED_NOTE}")
     );
     assert_eq!(ticket(&env, &a).status, Status::InReview);
-    let names: Vec<Value> = calls_of(&env.fake, "sandbox_exec")
-        .into_iter()
-        .map(|e| e["name"].clone())
-        .collect();
-    assert!(!names.contains(&json!(sandbox_of(&b))), "{names:?}");
     assert!(env.state.all().is_empty());
 }
 
@@ -5319,7 +5314,7 @@ async fn ticket_context_wins_over_the_project_file() {
     run_once(&env).await;
     assert_eq!(ticket(&env, &id).status, Status::InReview);
     let spec = &calls_of(&env.fake, "sandbox_apply")[0]["spec"];
-    assert_eq!(spec["name"], json!(sandbox_of(&id)));
+    assert_eq!(spec["name"], json!("mh-p-foo"));
     assert_eq!(
         spec["repo"],
         json!({"url": "https://example.com/foo.git", "env_var": "MILLHOUSE_GITHUB_TOKEN"})

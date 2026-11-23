@@ -290,18 +290,46 @@ fn panic_text(e: JoinError) -> String {
     s.chars().take(PANIC_TEXT_CHARS).collect()
 }
 
-/// The sandbox of a ticket: `mh-`, the context's initial (`p` or `w`), `-`, and the
-/// lower-cased ticket id, such as `mh-p-t-0007`. osh leaves an existing sandbox as it is
-/// (providers and repo grant included), so the context is part of the name: a ticket moved
-/// to another context never reuses the old one's credentials. The OpenShell gateway refuses
-/// names over `SANDBOX_NAME_MAX` characters; this form stays under it for any id up to
-/// `T-` and ten digits.
-pub fn sandbox_name(context: Context, ticket_id: &str) -> String {
+/// The sandbox of a project: `mh-`, the context's initial (`p` or `w`), `-`, and the
+/// project's slug, such as `mh-p-millhouse`. osh leaves an existing sandbox as it is
+/// (providers and repo grant included), so the context is part of the name: a project run
+/// in another context never reuses the old one's credentials. The OpenShell gateway refuses
+/// names over `SANDBOX_NAME_MAX` characters, so a long slug is shortened (see `slug`).
+pub fn sandbox_name(context: Context, project: &str) -> String {
     let c = match context {
         Context::Personal => 'p',
         Context::Work => 'w',
     };
-    format!("mh-{c}-{}", ticket_id.to_lowercase())
+    format!("mh-{c}-{}", slug(project))
+}
+
+/// The longest slug that fits the name as it is.
+const SLUG_MAX: usize = 14;
+/// The part of a long slug that is kept, before `-` and the 4 hex chars of the hash.
+const SLUG_KEPT: usize = 9;
+
+/// The project lower-cased, each char outside `a-z0-9-` turned into `-`. One over
+/// `SLUG_MAX` chars keeps its first `SLUG_KEPT` chars, `-`, and 4 hex chars of the FNV-1a
+/// hash of the full project name, so two long names with the same start stay apart.
+fn slug(project: &str) -> String {
+    let s: String = project
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if s.len() <= SLUG_MAX {
+        return s;
+    }
+    let hash = project.bytes().fold(0x811c_9dc5_u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    });
+    format!("{}-{:04x}", &s[..SLUG_KEPT], hash & 0xffff)
 }
 
 /// The longest sandbox name the OpenShell gateway accepts.
@@ -1321,7 +1349,7 @@ impl<T: OshTransport> Runner<T> {
         let Some(context) = t.context else {
             return End::Blocked("ticket has no context".into());
         };
-        let sandbox = sandbox_name(context, &t.id);
+        let sandbox = sandbox_name(context, project);
         let (share, note) = self.attachments(t);
         let mut sel = playbooks::select(files, t);
         // No playbook fits: today's run, which never retries.
@@ -2884,10 +2912,28 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_name_holds_context_and_lowercased_id() {
-        assert_eq!(sandbox_name(Context::Personal, "T-0007"), "mh-p-t-0007");
-        assert_eq!(sandbox_name(Context::Work, "T-0007"), "mh-w-t-0007");
-        assert!(sandbox_name(Context::Personal, "T-4294967295").len() <= SANDBOX_NAME_MAX);
+    fn sandbox_name_is_per_project_and_context() {
+        assert_eq!(
+            sandbox_name(Context::Personal, "millhouse"),
+            "mh-p-millhouse"
+        );
+        assert_eq!(sandbox_name(Context::Work, "millhouse"), "mh-w-millhouse");
+        assert_eq!(
+            sandbox_name(Context::Personal, "My_App.v2"),
+            "mh-p-my-app-v2"
+        );
+    }
+
+    #[test]
+    fn long_names_with_same_start_differ() {
+        let a = sandbox_name(Context::Personal, "elyria-admin-dashboard");
+        let b = sandbox_name(Context::Personal, "elyria-admin-backend");
+        assert_ne!(a, b);
+        for n in [&a, &b] {
+            assert!(n.len() <= SANDBOX_NAME_MAX, "{n}");
+            assert!(n.starts_with("mh-p-elyria-ad-"), "{n}");
+        }
+        assert_eq!(a, sandbox_name(Context::Personal, "elyria-admin-dashboard")); // stable
     }
 
     #[test]

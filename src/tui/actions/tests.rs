@@ -86,8 +86,8 @@ impl Tmux for &FakeTmux {
             .push(format!("split {t} {agent:?} {narrow}"));
         Ok(())
     }
-    fn shell(&self, t: &str, c: Context) -> Result<(), String> {
-        self.calls.borrow_mut().push(format!("shell {t} {c:?}"));
+    fn shell(&self, t: &str, p: &str, c: Context) -> Result<(), String> {
+        self.calls.borrow_mut().push(format!("shell {t} {p} {c:?}"));
         Err("needs tmux".into())
     }
 }
@@ -776,7 +776,7 @@ async fn shell_and_live_split_go_through_tmux() {
     f.select("T-1");
     f.key(KeyCode::Char('t')).await;
     f.run_jobs().await;
-    assert_eq!(f.tmux.calls.borrow().clone(), ["shell T-1 Work"]);
+    assert_eq!(f.tmux.calls.borrow().clone(), ["shell T-1 proj Work"]);
     assert_eq!(f.flash().as_deref(), Some("needs tmux"));
     f.layout.focus = Part::Live;
     f.app.followed = Some("T-1".into());

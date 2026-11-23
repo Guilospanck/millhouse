@@ -51,20 +51,21 @@ pub fn split_argv(
     v
 }
 
-/// The argument list that asks whether the ticket's sandbox exists.
-pub fn get_argv(ticket: &str, context: Context) -> Vec<String> {
+/// The argument list that asks whether the project's sandbox exists.
+pub fn get_argv(project: &str, context: Context) -> Vec<String> {
     [
         "openshell",
         "sandbox",
         "get",
-        &sandbox_name(context, ticket),
+        &sandbox_name(context, project),
     ]
     .map(String::from)
     .to_vec()
 }
 
-/// The argument list that opens a tmux window with a shell in the ticket's sandbox.
-pub fn shell_argv(ticket: &str, context: Context) -> Vec<String> {
+/// The argument list that opens a tmux window, named after the ticket, with a shell in
+/// the project's sandbox.
+pub fn shell_argv(ticket: &str, project: &str, context: Context) -> Vec<String> {
     [
         "tmux",
         "new-window",
@@ -73,7 +74,7 @@ pub fn shell_argv(ticket: &str, context: Context) -> Vec<String> {
         "openshell",
         "sandbox",
         "connect",
-        &sandbox_name(context, ticket),
+        &sandbox_name(context, project),
     ]
     .map(String::from)
     .to_vec()
@@ -131,13 +132,13 @@ pub fn split_live(ticket: &str, agent: Option<usize>, narrow: bool) -> io::Resul
     }
 }
 
-/// Open a tmux window with a shell in the ticket's sandbox.
-pub fn shell(ticket: &str, context: Context) -> Result<(), String> {
+/// Open a tmux window with a shell in the project's sandbox.
+pub fn shell(ticket: &str, project: &str, context: Context) -> Result<(), String> {
     check(ticket)?;
-    if !succeeds_within(&get_argv(ticket, context), GET_LIMIT) {
-        return Err(format!("no sandbox for {ticket}"));
+    if !succeeds_within(&get_argv(project, context), GET_LIMIT) {
+        return Err(format!("no sandbox for {project}"));
     }
-    if succeeds_within(&shell_argv(ticket, context), GET_LIMIT) {
+    if succeeds_within(&shell_argv(ticket, project, context), GET_LIMIT) {
         Ok(())
     } else {
         Err("tmux could not open a window".into())
@@ -207,8 +208,8 @@ mod tests {
     }
 
     #[test]
-    fn shell_argv_uses_sandbox_name_lowercase() {
-        let v = shell_argv("T-0007", Context::Personal);
+    fn shell_argv_uses_sandbox_name_of_the_project() {
+        let v = shell_argv("T-0007", "millhouse", Context::Personal);
         assert_eq!(
             v,
             [
@@ -219,12 +220,12 @@ mod tests {
                 "openshell",
                 "sandbox",
                 "connect",
-                "mh-p-t-0007"
+                "mh-p-millhouse"
             ]
         );
         assert_eq!(
-            get_argv("T-0007", Context::Work),
-            ["openshell", "sandbox", "get", "mh-w-t-0007"]
+            get_argv("millhouse", Context::Work),
+            ["openshell", "sandbox", "get", "mh-w-millhouse"]
         );
     }
 
@@ -232,7 +233,7 @@ mod tests {
     fn bad_id_is_refused_before_any_command() {
         // Whatever the environment: refused with the id named, nothing run.
         for bad in ["../x", "T-1 2", "T-1;ls", "-n", "T-"] {
-            let e = shell(bad, Context::Work).unwrap_err();
+            let e = shell(bad, "app", Context::Work).unwrap_err();
             assert!(e.starts_with("not a ticket id"), "{e}");
             assert!(split_live(bad, None, false).is_err());
         }
@@ -243,7 +244,10 @@ mod tests {
         if std::env::var_os("TMUX").is_some_and(|v| !v.is_empty()) {
             return; // the test host is a tmux pane: nothing to check
         }
-        assert_eq!(shell("T-1", Context::Work).unwrap_err(), "needs tmux");
+        assert_eq!(
+            shell("T-1", "app", Context::Work).unwrap_err(),
+            "needs tmux"
+        );
         assert_eq!(
             split_live("T-1", None, false).unwrap_err().to_string(),
             "needs tmux"
@@ -258,8 +262,8 @@ mod tests {
         assert!(!ticket_id_ok(token));
         let all: Vec<String> = [
             split_argv("/x/millhouse", "T-1", Some(1), false, None),
-            shell_argv("T-1", Context::Work),
-            get_argv("T-1", Context::Work),
+            shell_argv("T-1", "app", Context::Work),
+            get_argv("app", Context::Work),
         ]
         .concat();
         assert!(
