@@ -1,7 +1,7 @@
 use millhouse::config::Config;
 use millhouse::osh::{FakeTransport, OshClient, OshError, OshTransport};
 use millhouse::playbook::{Action, AttachmentNote, NOTE_SKIPPED, TicketFiles, legacy_plan};
-use millhouse::runner::{CANCELLED_NOTE, Runner, RunnerExtras, SETUP_TAG, setup_hint};
+use millhouse::runner::{CANCELLED_NOTE, CreateWait, Runner, RunnerExtras, SETUP_TAG, setup_hint};
 use millhouse::runner_state::{RunRecord, RunnerState, RunnerStatus};
 use millhouse::store::{Filter, NewTicket, Store, TicketEntry};
 use millhouse::ticket::{Context, Priority, Status, Ticket};
@@ -57,6 +57,27 @@ fn setup_full<T: OshTransport>(
     poll: Duration,
     wrap: impl FnOnce(Arc<FakeTransport>, &Store) -> T,
 ) -> Env<T> {
+    setup_waits(
+        max_concurrent,
+        contexts,
+        playbooks,
+        status,
+        poll,
+        CreateWait::default(),
+        wrap,
+    )
+}
+
+/// As `setup_full`; `create_wait`: how a run waits for a sandbox osh may still be creating.
+fn setup_waits<T: OshTransport>(
+    max_concurrent: usize,
+    contexts: &str,
+    playbooks: bool,
+    status: RunnerStatus,
+    poll: Duration,
+    create_wait: CreateWait,
+    wrap: impl FnOnce(Arc<FakeTransport>, &Store) -> T,
+) -> Env<T> {
     let dir = tempfile::tempdir().unwrap();
     let tickets = dir.path().join("tickets");
     let token_file = dir.path().join("osh-token");
@@ -81,6 +102,7 @@ fn setup_full<T: OshTransport>(
         projects_dir: Some(dir.path().join("projects")),
         shares_dir: Some(dir.path().join("shares")),
         usage: Some(millhouse::usage::Usage::open(dir.path()).unwrap()),
+        create_wait,
     };
     let runner = Runner::new_with(
         store.clone(),
@@ -1190,6 +1212,168 @@ async fn two_tickets_of_a_new_project_create_its_sandbox_once() {
     for id in [a, b] {
         assert_eq!(ticket(&env, &id).status, Status::Blocked);
     }
+}
+
+#[tokio::test]
+async fn the_apply_locks_are_dropped_once_no_run_uses_them() {
+    let stats = Arc::new(ApplyStats::default());
+    let st = stats.clone();
+    let env = setup_transport(2, PERSONAL, move |fake, _| SlowApply { fake, stats: st });
+    queued(&env, Priority::Normal, Context::Personal);
+    queued(&env, Priority::Normal, Context::Personal);
+    env.fake.script("sandbox_apply", vec![Ok(json!({}))]);
+    env.fake
+        .script("sandbox_exec", vec![Err(OshError::Refused("stop".into()))]);
+    run_once(&env).await;
+    assert_eq!(calls_of(&env.fake, "sandbox_apply").len(), 2);
+    assert_eq!(env.runner.apply_locks(), 0);
+}
+
+/// Passes every call to the fake; a `sandbox_apply` first waits 100 ms, as a slow osh
+/// would, so a second run of the project is waiting for the apply lock meanwhile.
+struct LateApply(Arc<FakeTransport>);
+
+impl OshTransport for LateApply {
+    async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+        if tool == "sandbox_apply" {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        self.0.call(tool, args).await
+    }
+}
+
+fn timed_out_apply() -> Result<Value, OshError> {
+    Err(OshError::TimedOut("sandbox_apply".into()))
+}
+
+fn listed(phase: &str) -> Result<Value, OshError> {
+    Ok(json!({"sandboxes": [{"name": "mh-p-app", "phase": phase}]}))
+}
+
+const QUICK_WAIT: CreateWait = CreateWait {
+    poll: Duration::from_millis(10),
+    limit: Duration::from_secs(30),
+};
+
+fn setup_late(max_concurrent: usize, wait: CreateWait) -> Env<LateApply> {
+    setup_waits(
+        max_concurrent,
+        PERSONAL,
+        false,
+        RunnerStatus::default(),
+        POLL,
+        wait,
+        |f, _| LateApply(f),
+    )
+}
+
+#[tokio::test]
+async fn a_run_waits_for_a_sandbox_whose_create_timed_out_until_it_is_ready() {
+    let env = setup_late(2, QUICK_WAIT);
+    let a = queued(&env, Priority::Normal, Context::Personal);
+    let b = queued(&env, Priority::Normal, Context::Personal);
+    env.fake
+        .script("sandbox_apply", vec![timed_out_apply(), Ok(json!({}))]);
+    // Listed, but not ready; then one with no phase, which is not ready either.
+    env.fake
+        .script("sandbox_list", vec![listed("Provisioning")]);
+    env.fake
+        .script("sandbox_exec", vec![Err(OshError::Refused("stop".into()))]);
+    env.runner.tick().await;
+    let blocked = |id: &str| ticket(&env, id).status == Status::Blocked;
+    eventually(|| blocked(&a) || blocked(&b)).await;
+    let (first, second) = if blocked(&a) { (a, b) } else { (b, a) };
+    assert_eq!(blocked_reason(&ticket(&env, &first)), CREATE_TIMED_OUT);
+    let lists = || calls_of(&env.fake, "sandbox_list").len();
+    let seen = lists();
+    eventually(|| lists() >= seen + 3).await;
+    env.fake.script(
+        "sandbox_list",
+        vec![Ok(
+            json!([{"name": "mh-p-app"}, {"name": "other", "phase": "Ready"}]),
+        )],
+    );
+    let seen = lists();
+    eventually(|| lists() >= seen + 3).await;
+    assert_eq!(
+        calls_of(&env.fake, "sandbox_apply").len(),
+        1,
+        "no apply while osh creates"
+    );
+    assert_eq!(ticket(&env, &second).status, Status::Working);
+    env.fake.script("sandbox_list", vec![listed("Ready")]);
+    env.runner.wait_idle().await;
+    assert_eq!(calls_of(&env.fake, "sandbox_apply").len(), 2);
+    let why = blocked_reason(&ticket(&env, &second));
+    assert!(why.contains("stop"), "{why}");
+    // The mark is gone: a later ticket of the project applies at once.
+    let c = queued(&env, Priority::Normal, Context::Personal);
+    env.fake
+        .script("sandbox_list", vec![listed("Provisioning")]);
+    run_once(&env).await;
+    assert_eq!(calls_of(&env.fake, "sandbox_apply").len(), 3);
+    assert!(blocked_reason(&ticket(&env, &c)).contains("stop"));
+}
+
+#[tokio::test]
+async fn a_run_waiting_for_a_sandbox_holds_no_slot_and_gives_up_after_the_limit() {
+    let wait = CreateWait {
+        poll: Duration::from_millis(10),
+        limit: Duration::from_millis(400),
+    };
+    let env = setup_late(1, wait);
+    let a = queued(&env, Priority::Normal, Context::Personal);
+    let b = queued(&env, Priority::Normal, Context::Personal);
+    env.fake
+        .script("sandbox_apply", vec![timed_out_apply(), Ok(json!({}))]);
+    env.fake
+        .script("sandbox_list", vec![listed("Provisioning")]);
+    env.fake
+        .script("sandbox_exec", vec![Err(OshError::Refused("stop".into()))]);
+    run_once(&env).await;
+    assert_eq!(blocked_reason(&ticket(&env, &a)), CREATE_TIMED_OUT);
+    env.runner.tick().await;
+    eventually(|| ticket(&env, &b).status == Status::Working).await;
+    // `b` waits without its slot, so the one slot is free for `c`.
+    let c = queued(&env, Priority::Normal, Context::Personal);
+    env.runner.tick().await;
+    eventually(|| ticket(&env, &c).status == Status::Working).await;
+    env.runner.wait_idle().await;
+    assert_eq!(calls_of(&env.fake, "sandbox_apply").len(), 1);
+    let want = "sandbox mh-p-app was still being created after 20 minutes; \
+                queue it again once osh has finished";
+    for id in [&b, &c] {
+        assert_eq!(blocked_reason(&ticket(&env, id)), want);
+    }
+    // The mark went with the limit: the next ticket applies.
+    let d = queued(&env, Priority::Normal, Context::Personal);
+    run_once(&env).await;
+    assert_eq!(calls_of(&env.fake, "sandbox_apply").len(), 2);
+    assert!(blocked_reason(&ticket(&env, &d)).contains("stop"));
+}
+
+#[tokio::test]
+async fn moving_a_run_waiting_for_a_sandbox_ends_its_wait() {
+    let env = setup_late(1, QUICK_WAIT);
+    let a = queued(&env, Priority::Normal, Context::Personal);
+    let b = queued(&env, Priority::Normal, Context::Personal);
+    env.fake.script("sandbox_apply", vec![timed_out_apply()]);
+    env.fake
+        .script("sandbox_list", vec![listed("Provisioning")]);
+    run_once(&env).await;
+    assert_eq!(blocked_reason(&ticket(&env, &a)), CREATE_TIMED_OUT);
+    env.runner.tick().await;
+    let lists = || calls_of(&env.fake, "sandbox_list").len();
+    let seen = lists();
+    eventually(|| lists() >= seen + 2).await;
+    env.store
+        .set_status(&b, Status::Backlog, None, "owner")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), env.runner.wait_idle())
+        .await
+        .expect("the wait ended");
+    assert_eq!(ticket(&env, &b).status, Status::Backlog);
+    assert_eq!(calls_of(&env.fake, "sandbox_apply").len(), 1);
 }
 
 type HookFn = Box<dyn Fn(&Store, &str, &Value) + Send + Sync>;

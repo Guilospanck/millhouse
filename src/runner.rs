@@ -189,6 +189,31 @@ where
 pub const CREATE_TIMED_OUT: &str =
     "osh did not answer sandbox creation in time; check the sandbox and queue again";
 
+/// How a run waits for a sandbox whose create timed out, which osh may still be making:
+/// it lists the sandboxes every `poll` until the sandbox is `Ready`, for up to `limit`
+/// from the timeout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CreateWait {
+    pub poll: Duration,
+    pub limit: Duration,
+}
+
+impl Default for CreateWait {
+    fn default() -> Self {
+        CreateWait {
+            poll: Duration::from_secs(10),
+            limit: Duration::from_secs(20 * 60),
+        }
+    }
+}
+
+/// Reason when a run waited the whole `CreateWait::limit` for sandbox `name`.
+fn still_creating(name: &str) -> String {
+    format!(
+        "sandbox {name} was still being created after 20 minutes; queue it again once osh has finished"
+    )
+}
+
 /// Reason when a stage's start request got no reply: the stage may or may not be running.
 fn lost_contact(stage: &str) -> String {
     format!("lost contact with osh while starting {stage}; check the sandbox and queue again")
@@ -732,8 +757,13 @@ struct Inner<T: OshTransport> {
     answering: tokio::sync::Mutex<()>,
     /// One lock per sandbox name, held around its `sandbox_apply`: osh lists, then
     /// creates, so two runs of one project applying at once could create it twice. The
-    /// second waits for the first, then gets `unchanged`.
+    /// second waits for the first, then gets `unchanged`. A name's lock is dropped once no
+    /// run holds or waits on it.
     applying: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Sandbox names whose `sandbox_apply` timed out, with when: osh may still be
+    /// creating them, so a run of one waits (see `wait_created`) instead of applying.
+    creating: Mutex<HashMap<String, Instant>>,
+    create_wait: CreateWait,
 }
 
 pub struct Runner<T: OshTransport> {
@@ -848,6 +878,8 @@ pub struct RunnerExtras {
     pub shares_dir: Option<PathBuf>,
     /// Where Claude's rate limit windows are recorded; `None` records nothing.
     pub usage: Option<WindowUsage>,
+    /// How a run waits for a sandbox osh may still be creating.
+    pub create_wait: CreateWait,
 }
 
 impl<T: OshTransport> Clone for Runner<T> {
@@ -909,6 +941,8 @@ impl<T: OshTransport> Runner<T> {
                 born: Instant::now(),
                 answering: Default::default(),
                 applying: Default::default(),
+                creating: Default::default(),
+                create_wait: extras.create_wait,
             }),
         }
     }
@@ -1250,6 +1284,12 @@ impl<T: OshTransport> Runner<T> {
 
     /// Wait until every run started so far has ended, and every transcript save they
     /// started too (test support).
+    /// How many sandbox names have an apply lock; for tests.
+    #[doc(hidden)]
+    pub fn apply_locks(&self) -> usize {
+        lock(&self.inner.applying).len()
+    }
+
     pub async fn wait_idle(&self) {
         loop {
             // A run starts its saves before it ends, so once the runs taken here are
@@ -1610,13 +1650,29 @@ impl<T: OshTransport> Runner<T> {
         if let Some(share) = &share {
             spec["share"] = json!({ "path": share.to_string_lossy(), "rw": false });
         }
-        let applying = lock(&self.inner.applying)
-            .entry(sandbox.clone())
-            .or_default()
-            .clone();
-        let created = {
-            let _one = applying.lock().await;
-            self.inner.osh.create_sandbox(spec).await
+        let created = loop {
+            if let Err(end) = self.wait_created(&t.id, &sandbox).await {
+                return end;
+            }
+            let applying = lock(&self.inner.applying)
+                .entry(sandbox.clone())
+                .or_default()
+                .clone();
+            let one = applying.lock().await;
+            // A create that timed out while this run waited for the lock marked the name.
+            if lock(&self.inner.creating).contains_key(&sandbox) {
+                drop(one);
+                self.drop_apply_lock(&sandbox, applying);
+                continue;
+            }
+            let r = self.inner.osh.create_sandbox(spec.clone()).await;
+            if matches!(r, Err(OshError::TimedOut(_))) {
+                // Before the lock is freed, so the next run of the name sees it.
+                lock(&self.inner.creating).insert(sandbox.clone(), Instant::now());
+            }
+            drop(one);
+            self.drop_apply_lock(&sandbox, applying);
+            break r;
         };
         match created {
             Ok(_) => {}
@@ -1644,6 +1700,72 @@ impl<T: OshTransport> Runner<T> {
         let end = setup_hinted(end, is_setup(t), &plan, repo_url);
         self.collect_for(&t.id, &sandbox, &plan, &end).await;
         end
+    }
+
+    /// Give up this run's handle on `name`'s apply lock (already unlocked), and drop the
+    /// lock from the map once no other run holds or waits on it: every handle is taken
+    /// under the map's mutex, so the count read under it is exact.
+    fn drop_apply_lock(&self, name: &str, handle: Arc<tokio::sync::Mutex<()>>) {
+        let mut map = lock(&self.inner.applying);
+        drop(handle);
+        if map.get(name).is_some_and(|m| Arc::strong_count(m) == 1) {
+            map.remove(name);
+        }
+    }
+
+    /// While sandbox `name` is marked as being created (its `sandbox_apply` timed out),
+    /// wait without a slot, listing the sandboxes every `create_wait.poll`, until osh
+    /// lists it `Ready`; then clear the mark and take a slot again. Past
+    /// `create_wait.limit` from the mark the run ends blocked and the mark goes. The owner
+    /// moving the ticket out of `working` ends the run as cancelled.
+    async fn wait_created(&self, id: &str, name: &str) -> Result<(), End> {
+        let Some(since) = lock(&self.inner.creating).get(name).copied() else {
+            return Ok(());
+        };
+        lock(&self.inner.admitted).remove(id);
+        lock(&self.inner.waiting).insert(id.to_string());
+        let r = self.wait_created_inner(id, name, since).await;
+        lock(&self.inner.waiting).remove(id);
+        r?;
+        self.wait_slot(id).await
+    }
+
+    async fn wait_created_inner(&self, id: &str, name: &str, since: Instant) -> Result<(), End> {
+        let CreateWait { poll, limit } = self.inner.create_wait;
+        // Clears the mark only if it is still the one this run waited on.
+        let clear = || {
+            let mut marks = lock(&self.inner.creating);
+            if marks.get(name) == Some(&since) {
+                marks.remove(name);
+            }
+        };
+        loop {
+            if self.left_working(id).await {
+                return Err(End::Cancelled);
+            }
+            let over = since.elapsed() >= limit;
+            // Before the limit, a mark gone means another run of the name saw the sandbox
+            // ready. Past it, the mark may have gone with that run's limit, so only the
+            // list tells.
+            if !over && lock(&self.inner.creating).get(name) != Some(&since) {
+                return Ok(());
+            }
+            // An osh error is no answer: look again at the next poll.
+            let ready = matches!(
+                self.inner.osh.sandboxes().await,
+                Ok(list) if list.iter().any(|s| s.name == name && s.ready())
+            );
+            if ready || over {
+                clear();
+                return if ready {
+                    Ok(())
+                } else {
+                    Err(End::Blocked(still_creating(name)))
+                };
+            }
+            let left = limit.saturating_sub(since.elapsed());
+            tokio::time::sleep(poll.min(left)).await;
+        }
     }
 
     /// Run `plan`'s steps from its index to the end of the list (which grows on a
@@ -3032,6 +3154,7 @@ pub async fn start(
         projects_dir: Some(home.join(PROJECTS_DIR)),
         shares_dir: Some(home.join(SHARES_DIR)),
         usage,
+        create_wait: CreateWait::default(),
     };
     let runner = Runner::new_with(
         store,
@@ -3105,6 +3228,13 @@ mod tests {
     use super::*;
 
     const RESULT: &str = r#"{"type":"result","subtype":"success"}"#;
+
+    #[test]
+    fn a_run_waits_for_a_sandbox_osh_still_creates_every_10_s_for_20_minutes() {
+        let w = CreateWait::default();
+        assert_eq!(w.poll, Duration::from_secs(10));
+        assert_eq!(w.limit, Duration::from_secs(20 * 60));
+    }
 
     fn with_history(lines: &[(&str, &str)]) -> Ticket {
         let mut t = Ticket::parse("T-1", "+++\ntitle = \"x\"\n+++\nd\n").unwrap();

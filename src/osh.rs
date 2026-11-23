@@ -300,6 +300,21 @@ fn tail_of(s: &str, max: usize) -> &str {
     &s[start..]
 }
 
+/// One sandbox of `sandbox_list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxEntry {
+    pub name: String,
+    /// osh's phase (`Ready` once it can run commands); `None` when osh gave none.
+    pub phase: Option<String>,
+}
+
+impl SandboxEntry {
+    /// Whether osh lists it as `Ready`; one with no phase is not.
+    pub fn ready(&self) -> bool {
+        self.phase.as_deref() == Some("Ready")
+    }
+}
+
 impl<T: OshTransport> OshClient<T> {
     pub fn new(transport: T) -> Self {
         Self { transport }
@@ -314,9 +329,20 @@ impl<T: OshTransport> OshClient<T> {
         }
     }
 
-    /// `sandbox_list`: the names of the sandboxes that exist. Reads a bare array of
-    /// `{"name": ...}` objects or the same under `"sandboxes"`.
+    /// `sandbox_list`: the names of the sandboxes that exist (see [`Self::sandboxes`]).
     pub async fn sandbox_names(&self) -> Result<Vec<String>, OshError> {
+        Ok(self
+            .sandboxes()
+            .await?
+            .into_iter()
+            .map(|s| s.name)
+            .collect())
+    }
+
+    /// `sandbox_list`: the sandboxes that exist, with their phase. Reads a bare array of
+    /// `{"name": ..., "phase": ...}` objects or the same under `"sandboxes"`; an entry
+    /// without a name is skipped.
+    pub async fn sandboxes(&self) -> Result<Vec<SandboxEntry>, OshError> {
         let r = self.transport.call("sandbox_list", json!({})).await?;
         let list = r.get("sandboxes").unwrap_or(&r);
         let list = list
@@ -324,7 +350,12 @@ impl<T: OshTransport> OshClient<T> {
             .ok_or_else(|| OshError::Bad("sandbox_list: no list".into()))?;
         Ok(list
             .iter()
-            .filter_map(|s| s["name"].as_str().map(String::from))
+            .filter_map(|s| {
+                Some(SandboxEntry {
+                    name: s["name"].as_str()?.to_string(),
+                    phase: s["phase"].as_str().map(String::from),
+                })
+            })
             .collect())
     }
 
@@ -809,6 +840,39 @@ mod tests {
         assert_eq!(c.sandbox_names().await.unwrap(), ["a", "b"]);
         assert_eq!(c.sandbox_names().await.unwrap(), ["c"]);
         assert!(matches!(c.sandbox_names().await, Err(OshError::Bad(_))));
+    }
+
+    #[tokio::test]
+    async fn sandboxes_reads_names_and_phases() {
+        let t = FakeTransport::new();
+        t.script(
+            "sandbox_list",
+            vec![
+                Ok(json!([{"name": "a", "phase": "Ready"}, {"name": "b"}, {"phase": "Ready"}])),
+                Ok(json!({"sandboxes": [{"name": "c", "phase": "Provisioning"}]})),
+                Ok(json!({"x": 1})),
+            ],
+        );
+        let c = client(t);
+        let list = c.sandboxes().await.unwrap();
+        assert_eq!(
+            list,
+            [
+                SandboxEntry {
+                    name: "a".into(),
+                    phase: Some("Ready".into())
+                },
+                SandboxEntry {
+                    name: "b".into(),
+                    phase: None
+                },
+            ]
+        );
+        assert!(list[0].ready() && !list[1].ready());
+        let list = c.sandboxes().await.unwrap();
+        assert_eq!(list[0].name, "c");
+        assert!(!list[0].ready());
+        assert!(matches!(c.sandboxes().await, Err(OshError::Bad(_))));
     }
 
     #[tokio::test]
