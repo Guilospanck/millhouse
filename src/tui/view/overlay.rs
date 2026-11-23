@@ -17,10 +17,11 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
 const CURSOR: &str = "▏";
 
-/// Draw an overlay. The MCP panel returns what can be clicked in it; the others, nothing.
+/// Draw an overlay. The MCP panel takes over the whole screen (all but the bottom line) and
+/// returns what can be clicked in it; the others are boxes over the board and return nothing.
 pub fn draw(f: &mut Frame, app: &App, o: &Overlay) -> HitMap {
     if let Overlay::Mcp(p) = o {
-        return super::mcp::draw(f, f.area(), p);
+        return super::draw_mcp(f, app, p);
     }
     draw_box(f, app, o);
     HitMap::default()

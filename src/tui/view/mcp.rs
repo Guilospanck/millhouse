@@ -274,17 +274,10 @@ fn spans(v: &[Seg], max: usize) -> Vec<Span<'static>> {
     out
 }
 
-/// Draw the panel inside `area` (a box with a margin) and return what can be clicked.
+/// Draw the panel filling `area` and return what can be clicked.
 pub fn draw(f: &mut Frame, area: Rect, p: &McpPanel) -> HitMap {
     let mut hits = HitMap::default();
-    let w = area.width.saturating_sub(2).clamp(1, 100).min(area.width);
-    let h = area.height.saturating_sub(2).max(1).min(area.height);
-    let r = Rect::new(
-        area.x + (area.width - w) / 2,
-        area.y + (area.height - h) / 2,
-        w,
-        h,
-    );
+    let r = area;
     f.render_widget(Clear, r);
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)

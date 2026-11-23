@@ -223,6 +223,20 @@ pub(super) fn pr_number(url: &str) -> Option<String> {
     (!n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).then(|| n.to_string())
 }
 
+/// The MCP panel in place of the board, the details and the live parts; the bottom line stays.
+pub fn draw_mcp(f: &mut Frame, app: &App, p: &crate::tui::mcp_panel::McpPanel) -> HitMap {
+    let area = f.area();
+    f.render_widget(
+        Block::new().style(theme::text().bg(theme::paint(theme::BG))),
+        area,
+    );
+    if area.width == 0 || area.height < 2 {
+        return HitMap::default();
+    }
+    bottom::draw(f, app, Rect::new(area.x, area.bottom() - 1, area.width, 1));
+    mcp::draw(f, Rect::new(area.x, area.y, area.width, area.height - 1), p)
+}
+
 pub fn draw(f: &mut Frame, app: &App, layout: &Layout) -> HitMap {
     let area = f.area();
     let mut hits = HitMap::default();

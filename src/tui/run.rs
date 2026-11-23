@@ -737,13 +737,14 @@ async fn event_loop(
             Err(e) => break Err(e),
         }
         let drawn = terminal.draw(|f| {
-            hits = view::draw(f, &app, &layout);
-            if let Some(o) = &ui.overlay {
-                let over = overlay::draw(f, &app, o);
-                // While the panel is open the mouse reaches it, not the board below.
-                if matches!(o, Overlay::Mcp(_)) {
-                    hits = over;
+            match &ui.overlay {
+                // The panel takes over the screen: no board below it, and the mouse reaches it.
+                Some(o @ Overlay::Mcp(_)) => hits = overlay::draw(f, &app, o),
+                Some(o) => {
+                    hits = view::draw(f, &app, &layout);
+                    overlay::draw(f, &app, o);
                 }
+                None => hits = view::draw(f, &app, &layout),
             }
         });
         if let Err(e) = drawn {

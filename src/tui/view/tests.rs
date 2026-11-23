@@ -1010,3 +1010,20 @@ fn a_missing_port_is_a_question_mark_not_null() {
     let t = all(&panel_screen(&p, 90, 30).0);
     assert!(t.contains("port ?") && !t.contains("null"), "{t}");
 }
+
+#[test]
+fn panel_takes_over_the_screen_above_the_bottom_line() {
+    let p = McpPanel::new(&[Computer::this_mac()], "this Mac");
+    let (b, _) = panel_screen(&p, 140, 30);
+    // The frame starts in the top-left corner and ends in the right column, one row above
+    // the bottom line.
+    assert_eq!(b[(0, 0)].symbol(), "╭");
+    assert_eq!(b[(139, 0)].symbol(), "╮");
+    assert_eq!(b[(0, 28)].symbol(), "╰");
+    assert_eq!(b[(139, 28)].symbol(), "╯");
+    let t = all(&b);
+    for w in ["projects", "board", "details", "live"] {
+        assert!(!t.contains(&format!("╭ {w} ")), "{w} drawn under the panel");
+    }
+    assert!(t.contains("need you"), "the bottom line stays");
+}
