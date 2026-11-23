@@ -5863,8 +5863,8 @@ async fn permanent_failure_is_noted_once_and_not_retried() {
 
 /// A `done` ticket the runner once claimed, with no project: nothing to clean.
 fn write_done_without_project(env: &Env, id: &str) {
-    let text = format!(
-        "+++\ntitle = \"x\"\nstatus = \"done\"\n\n[[history]]\nat = \"2026-01-01T00:00:00Z\"\nactor = \"runner\"\ntext = \"set status queued → working: runner: started\"\n\n[[history]]\nat = \"2026-01-01T00:00:01Z\"\nactor = \"owner\"\ntext = \"set status in_review → done\"\n+++\nd\n"
+    let text = String::from(
+        "+++\ntitle = \"x\"\nstatus = \"done\"\n\n[[history]]\nat = \"2026-01-01T00:00:00Z\"\nactor = \"runner\"\ntext = \"set status queued → working: runner: started\"\n\n[[history]]\nat = \"2026-01-01T00:00:01Z\"\nactor = \"owner\"\ntext = \"set status in_review → done\"\n+++\nd\n",
     );
     std::fs::write(
         env.dir.path().join("tickets").join(format!("{id}.md")),
