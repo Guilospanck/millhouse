@@ -113,8 +113,13 @@ fn is_setup(t: &Ticket) -> bool {
 
 /// A ticket with this tag runs without its attachments (no osh share is asked for).
 pub const NO_ATTACHMENTS_TAG: &str = "no-attachments";
-/// First line of the reason when osh refuses the attachments share; osh's steps follow.
-pub const SHARE_HINT: &str = "attachments need osh shares; run the commands below, or add the tag no-attachments and queue again";
+/// First line of the reason when osh refuses the share folder `path`; osh's message follows.
+fn share_hint(path: &Path) -> String {
+    format!(
+        "osh refused the sandbox's share folder {}; run `millhouse setup` to allow it",
+        path.display()
+    )
+}
 /// Reason for a `working` ticket whose run a restart cannot pick up again.
 pub const LOST_RUN: &str = "runner restarted and lost the run";
 /// History note when the owner moved a ticket out of `working` mid-run.
@@ -730,6 +735,33 @@ pub struct Runner<T: OshTransport> {
 pub const SHARES_DIR: &str = "shares";
 /// The folder inside a sandbox's share folder; osh mounts it at `/sandbox/attachments`.
 const SHARE_FOLDER: &str = "attachments";
+
+/// Remove `<id>/` from every sandbox's share folder under `shares` except `keep`: a ticket
+/// moved to another context must not leave its files where that context's tickets can
+/// read them. Only a direct child named exactly `id` goes; a link is removed, never followed.
+fn remove_from_other_shares(shares: &Path, keep: &Path, id: &str) -> io::Result<()> {
+    let sandboxes = match std::fs::read_dir(shares) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for sandbox in sandboxes {
+        let share = sandbox?.path().join(SHARE_FOLDER);
+        if share == keep {
+            continue;
+        }
+        let old = share.join(id);
+        let Ok(meta) = std::fs::symlink_metadata(&old) else {
+            continue;
+        };
+        if meta.is_dir() {
+            std::fs::remove_dir_all(&old)?;
+        } else {
+            std::fs::remove_file(&old)?;
+        }
+    }
+    Ok(())
+}
 
 /// The folder `<share>/<id>` holds exactly the regular files of `from` (none when `None`).
 /// Symlinks and sub-folders are skipped: a link could point at a host file outside the
@@ -1384,9 +1416,15 @@ impl<T: OshTransport> Runner<T> {
         let from = self.inner.store.dir().join(format!("{}.attachments", t.id));
         let id = t.id.clone();
         let copy = matches!(note, AttachmentNote::Provided { .. });
-        tokio::task::spawn_blocking(move || stage_files(&share, &id, copy.then_some(&from)))
-            .await
-            .map_err(io::Error::other)??;
+        let shares = self.inner.shares_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Some(shares) = shares {
+                remove_from_other_shares(&shares, &share, &id)?;
+            }
+            stage_files(&share, &id, copy.then_some(&from))
+        })
+        .await
+        .map_err(io::Error::other)??;
         Ok(note)
     }
 
@@ -1436,8 +1474,14 @@ impl<T: OshTransport> Runner<T> {
             Err(OshError::Unreachable(_)) => return End::Requeue,
             // The create was sent and may still be going on: never create a second time.
             Err(OshError::TimedOut(_)) => return End::Blocked(CREATE_TIMED_OUT.into()),
-            Err(OshError::Refused(m)) if !t.attachments.is_empty() && share.is_some() => {
-                return End::Blocked(reason_head(&format!("{SHARE_HINT}\n"), &m));
+            // Every spec carries the share, so any refusal that names it is about it.
+            Err(OshError::Refused(m))
+                if share
+                    .as_ref()
+                    .is_some_and(|p| m.contains(&*p.to_string_lossy()) || m.contains("share")) =>
+            {
+                let hint = share_hint(share.as_deref().unwrap_or(Path::new("")));
+                return End::Blocked(reason_head(&format!("{hint}\n"), &m));
             }
             Err(OshError::Refused(m)) => return End::Blocked(reason_head("", &m)),
             Err(e @ OshError::Bad(_)) => {
@@ -2851,7 +2895,7 @@ pub async fn start(
     Ok(start_with(runner, poll, changes, status, follow_osh).await)
 }
 
-fn create_private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
         .recursive(true)

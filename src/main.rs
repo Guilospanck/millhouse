@@ -46,9 +46,6 @@ enum Command {
         /// Do not ask before starting osh's MCP server or changing osh settings.
         #[arg(long)]
         yes: bool,
-        /// Also let osh share the tickets folder with sandboxes (for attachments).
-        #[arg(long)]
-        attachments: bool,
         /// Folder holding the ticket files (required on first run, then saved).
         #[arg(long, value_name = "PATH")]
         tickets_dir: Option<PathBuf>,
@@ -169,16 +166,11 @@ fn ask(question: &str) -> bool {
     std::io::stdin().read_line(&mut line).is_ok() && matches!(line.trim(), "y" | "Y" | "yes")
 }
 
-async fn setup(
-    yes: bool,
-    attachments: bool,
-    tickets_dir: Option<PathBuf>,
-) -> std::io::Result<ExitCode> {
+async fn setup(yes: bool, tickets_dir: Option<PathBuf>) -> std::io::Result<ExitCode> {
     let home = config::default_home()?;
     let cfg = Config::load_or_init(&home, tickets_dir)?;
     let opts = SetupOpts {
         yes,
-        attachments,
         confirm: Box::new(ask),
         interactive: std::io::stdin().is_terminal(),
     };
@@ -517,11 +509,7 @@ async fn main() -> ExitCode {
         } => serve(tickets_dir, detached)
             .await
             .map(|()| ExitCode::SUCCESS),
-        Command::Setup {
-            yes,
-            attachments,
-            tickets_dir,
-        } => setup(yes, attachments, tickets_dir).await,
+        Command::Setup { yes, tickets_dir } => setup(yes, tickets_dir).await,
         Command::Answer { ticket_id, text } => answer(&ticket_id, &text).await,
         Command::Project { command } => project(command).await,
         Command::Tui { computer } => millhouse::tui::run::run(computer).await,

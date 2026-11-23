@@ -6,6 +6,7 @@
 
 use crate::config::{self, Config};
 use crate::osh::{HttpTransport, OshClient, OshError};
+use crate::runner::{SHARES_DIR, create_private_dir};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -240,8 +241,6 @@ impl OptionsSource for FakeOptions {
 pub struct SetupOpts {
     /// `--yes`: no questions.
     pub yes: bool,
-    /// `--attachments`: also allow osh to share the tickets folder.
-    pub attachments: bool,
     /// Asks the owner y/N. Must answer `false` when there is nobody to ask.
     pub confirm: Box<dyn Fn(&str) -> bool>,
     /// Whether stdin is a terminal. osh's hidden prompt would otherwise read the token
@@ -595,23 +594,28 @@ async fn check_images<O: OptionsSource>(cfg: &Config, options: &O) -> Check {
     }
 }
 
-fn check_shares(cfg: &Config, shell: &dyn Shell, opts: &SetupOpts) -> Check {
+/// Let osh share `<home>/shares`, where the runner puts each sandbox's attachments. The
+/// folder is made first (mode 0700) so osh finds it.
+fn check_shares(cfg: &Config, home: &Path, shell: &dyn Shell, opts: &SetupOpts) -> Check {
     const N: &str = "shares";
-    let dir = cfg.tickets_dir.display().to_string();
+    let dir = home.join(SHARES_DIR).display().to_string();
     if dir.contains(':') {
         // osh reads mcp.share_roots as a PATH-style list, so ':' would split the folder.
         return Check::needs_you(
             N,
             format!(
-                "the tickets folder {dir} has a ':' in its path, which osh cannot hold in mcp.share_roots; move it"
+                "the shares folder {dir} has a ':' in its path, which osh cannot hold in mcp.share_roots; move the millhouse home"
             ),
         );
     }
     let manual = format!(
         "run: osh config set mcp.allow_share true && osh config set mcp.share_roots <your current roots>:{dir}"
     );
-    if !opts.allowed("Let osh share the tickets folder with sandboxes (osh config set mcp.allow_share, mcp.share_roots)?") {
+    if !opts.allowed("Let osh share the shares folder with sandboxes (osh config set mcp.allow_share, mcp.share_roots)?") {
         return Check::needs_you(N, manual);
+    }
+    if let Err(e) = create_private_dir(Path::new(&dir)) {
+        return Check::failed(N, format!("could not create {dir}: {e}"));
     }
     let current = match shell.run(
         &cfg.osh.program,
@@ -703,9 +707,7 @@ pub async fn run_setup<O: OptionsSource>(
     if stop {
         return out;
     }
-    if opts.attachments {
-        out.push(check_shares(cfg, shell, opts));
-    }
+    out.push(check_shares(cfg, home, shell, opts));
     out
 }
 
@@ -763,8 +765,8 @@ mod tests {
         let cs = run_setup(
             &c,
             d.path(),
-            &healthy(),
-            &opts(false, false, true),
+            &healthy_in(d.path()),
+            &opts(false, true),
             &good_options(),
         )
         .await;
@@ -779,7 +781,7 @@ mod tests {
         let c = cfg(d.path());
         write_token(&c, 0o600);
         let o = options_with_images(json!([{"image": "claude-code:latest", "built": false}]));
-        let cs = run_setup(&c, d.path(), &healthy(), &opts(false, false, true), &o).await;
+        let cs = run_setup(&c, d.path(), &healthy_in(d.path()), &opts(false, true), &o).await;
         assert_eq!(state(&cs, "image"), &CheckState::Ok);
         assert!(
             render(&cs).contains(
@@ -802,8 +804,8 @@ mod tests {
         let cs = run_setup(
             &c,
             d.path(),
-            &healthy(),
-            &opts(false, false, true),
+            &healthy_in(d.path()),
+            &opts(false, true),
             &good_options(),
         )
         .await;
@@ -820,10 +822,9 @@ mod tests {
         assert_eq!(image_tag("claude-code:v2"), "claude-code:v2");
         assert_eq!(image_tag("localhost:5000/img"), "localhost:5000/img:latest");
     }
-    fn opts(yes: bool, attachments: bool, answer: bool) -> SetupOpts {
+    fn opts(yes: bool, answer: bool) -> SetupOpts {
         SetupOpts {
             yes,
-            attachments,
             confirm: Box::new(move |_| answer),
             interactive: true,
         }
@@ -834,6 +835,14 @@ mod tests {
         s.script("mcp status", vec![on()]);
         s.script("mcp token", vec![out(&format!("{TOKEN}\n"))]);
         s.script("mcp secret list", vec![out("MILLHOUSE_GITHUB_TOKEN\n")]);
+        s
+    }
+    /// `healthy`, and osh already shares `<home>/shares`.
+    fn healthy_in(home: &Path) -> FakeShell {
+        let s = healthy();
+        let dir = home.join("shares").display().to_string();
+        s.script("config get mcp.share_roots", vec![out(&format!("{dir}\n"))]);
+        s.script("config set mcp.allow_share true", vec![out("")]);
         s
     }
     fn write_token(c: &Config, mode: u32) {
@@ -854,14 +863,7 @@ mod tests {
         let sh = healthy();
         sh.script("mcp status", vec![off(), on()]);
         sh.script("mcp start --yes", vec![out("")]);
-        let cs = run_setup(
-            &c,
-            d.path(),
-            &sh,
-            &opts(false, false, true),
-            &good_options(),
-        )
-        .await;
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, true), &good_options()).await;
         assert_eq!(state(&cs, "osh_server"), &CheckState::Fixed);
         assert!(sh.calls().iter().any(|(a, _)| a == "mcp start --yes"));
     }
@@ -873,14 +875,7 @@ mod tests {
         let sh = healthy();
         sh.script("mcp status", vec![off(), on()]);
         sh.script("mcp start --yes", vec![out("")]);
-        run_setup(
-            &c,
-            d.path(),
-            &sh,
-            &opts(false, false, true),
-            &good_options(),
-        )
-        .await;
+        run_setup(&c, d.path(), &sh, &opts(false, true), &good_options()).await;
         assert!(sh.calls().contains(&("mcp start --yes".to_string(), false)));
         assert!(!sh.calls().iter().any(|(a, _)| a == "mcp start"));
     }
@@ -892,14 +887,7 @@ mod tests {
         let sh = healthy();
         sh.script("mcp status", vec![off(), on()]);
         sh.script("mcp start --yes", vec![out("")]);
-        let cs = run_setup(
-            &c,
-            d.path(),
-            &sh,
-            &opts(true, false, false),
-            &good_options(),
-        )
-        .await;
+        let cs = run_setup(&c, d.path(), &sh, &opts(true, false), &good_options()).await;
         assert_eq!(state(&cs, "osh_server"), &CheckState::Fixed);
     }
 
@@ -909,14 +897,7 @@ mod tests {
         let c = cfg(d.path());
         let sh = healthy();
         sh.script("mcp status", vec![off()]);
-        let cs = run_setup(
-            &c,
-            d.path(),
-            &sh,
-            &opts(false, false, false),
-            &good_options(),
-        )
-        .await;
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, false), &good_options()).await;
         assert_eq!(state(&cs, "osh_server"), &CheckState::NeedsYou);
         assert!(cs[0].fix.contains("osh mcp start"), "{}", cs[0].fix);
         assert!(!sh.calls().iter().any(|(a, _)| a == "mcp start --yes"));
@@ -928,14 +909,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let c = cfg(d.path());
         let sh = healthy();
-        let cs = run_setup(
-            &c,
-            d.path(),
-            &sh,
-            &opts(false, false, true),
-            &good_options(),
-        )
-        .await;
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, true), &good_options()).await;
         assert_eq!(state(&cs, "osh_token"), &CheckState::Fixed);
         let m = std::fs::metadata(&c.osh.token_file).unwrap();
         assert_eq!(m.permissions().mode() & 0o777, 0o600);
@@ -954,14 +928,7 @@ mod tests {
         let c = cfg(d.path());
         write_token(&c, 0o644);
         let sh = healthy();
-        let cs = run_setup(
-            &c,
-            d.path(),
-            &sh,
-            &opts(false, false, true),
-            &good_options(),
-        )
-        .await;
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, true), &good_options()).await;
         assert_eq!(state(&cs, "osh_token"), &CheckState::Fixed);
         let m = std::fs::metadata(&c.osh.token_file).unwrap();
         assert_eq!(m.permissions().mode() & 0o777, 0o600);
@@ -977,14 +944,7 @@ mod tests {
             .modified()
             .unwrap();
         let sh = healthy();
-        let cs = run_setup(
-            &c,
-            d.path(),
-            &sh,
-            &opts(false, false, true),
-            &good_options(),
-        )
-        .await;
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, true), &good_options()).await;
         assert_eq!(state(&cs, "osh_token"), &CheckState::Ok);
         assert_eq!(
             std::fs::read_to_string(&c.osh.token_file).unwrap(),
@@ -1007,14 +967,7 @@ mod tests {
         let sh = healthy();
         let new = "rotated-token-value-xyz";
         sh.script("mcp token", vec![out(&format!("{new}\n"))]);
-        let cs = run_setup(
-            &c,
-            d.path(),
-            &sh,
-            &opts(false, false, true),
-            &good_options(),
-        )
-        .await;
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, true), &good_options()).await;
         assert_eq!(state(&cs, "osh_token"), &CheckState::Fixed);
         assert_eq!(
             std::fs::read_to_string(&c.osh.token_file).unwrap().trim(),
@@ -1038,14 +991,7 @@ mod tests {
             vec![out(""), out("MILLHOUSE_GITHUB_TOKEN\n")],
         );
         sh.script("mcp secret set MILLHOUSE_GITHUB_TOKEN", vec![out("")]);
-        let cs = run_setup(
-            &c,
-            d.path(),
-            &sh,
-            &opts(false, false, false),
-            &good_options(),
-        )
-        .await;
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, false), &good_options()).await;
         let names: Vec<_> = cs.iter().map(|x| x.name).collect();
         assert_eq!(
             names,
@@ -1054,7 +1000,8 @@ mod tests {
                 "osh_token",
                 "repo_secret",
                 "provider",
-                "image"
+                "image",
+                "shares"
             ]
         );
         assert_eq!(state(&cs, "osh_server"), &CheckState::NeedsYou);
@@ -1077,14 +1024,7 @@ mod tests {
             vec![out(""), out("MILLHOUSE_GITHUB_TOKEN\n")],
         );
         sh.script("mcp secret set MILLHOUSE_GITHUB_TOKEN", vec![out("")]);
-        let cs = run_setup(
-            &c,
-            d.path(),
-            &sh,
-            &opts(false, false, true),
-            &good_options(),
-        )
-        .await;
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, true), &good_options()).await;
         assert_eq!(state(&cs, "repo_secret"), &CheckState::Fixed);
         assert!(
             sh.calls()
@@ -1101,14 +1041,7 @@ mod tests {
         // The prompt exits 0 but the list still lacks the name.
         sh.script("mcp secret list", vec![out("")]);
         sh.script("mcp secret set MILLHOUSE_GITHUB_TOKEN", vec![out("")]);
-        let cs = run_setup(
-            &c,
-            d.path(),
-            &sh,
-            &opts(false, false, true),
-            &good_options(),
-        )
-        .await;
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, true), &good_options()).await;
         assert_eq!(state(&cs, "repo_secret"), &CheckState::NeedsYou);
         let fix = &cs.iter().find(|x| x.name == "repo_secret").unwrap().fix;
         assert!(
@@ -1124,7 +1057,7 @@ mod tests {
         write_token(&c, 0o600);
         let sh = healthy();
         sh.script("mcp secret list", vec![out("")]);
-        let mut o = opts(true, false, true);
+        let mut o = opts(true, true);
         o.interactive = false;
         let cs = run_setup(&c, d.path(), &sh, &o, &good_options()).await;
         assert_eq!(state(&cs, "repo_secret"), &CheckState::NeedsYou);
@@ -1141,14 +1074,7 @@ mod tests {
         let c = cfg(d.path());
         write_token(&c, 0o600);
         let sh = healthy();
-        let cs = run_setup(
-            &c,
-            d.path(),
-            &sh,
-            &opts(false, false, true),
-            &good_options(),
-        )
-        .await;
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, true), &good_options()).await;
         assert_eq!(state(&cs, "repo_secret"), &CheckState::Ok);
         assert!(
             !sh.calls()
@@ -1163,7 +1089,7 @@ mod tests {
         let c = cfg(d.path());
         write_token(&c, 0o600);
         let sh = healthy();
-        let mut o = opts(true, false, true);
+        let mut o = opts(true, true);
         o.interactive = false;
         let cs = run_setup(&c, d.path(), &sh, &o, &missing_options()).await;
         assert_eq!(state(&cs, "provider"), &CheckState::NeedsYou);
@@ -1209,7 +1135,7 @@ mod tests {
         let before = missing_options().0.unwrap();
         let after = good_options().0.unwrap();
         let src = SeqOptions(Mutex::new(vec![before.clone(), after]));
-        let cs = run_setup(&c, d.path(), &sh, &opts(false, false, true), &src).await;
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, true), &src).await;
         assert_eq!(state(&cs, "provider"), &CheckState::Fixed);
         assert!(
             sh.calls()
@@ -1219,7 +1145,7 @@ mod tests {
         let sh = healthy();
         sh.script("mcp provider add claude-code", vec![out("")]);
         let src = SeqOptions(Mutex::new(vec![before]));
-        let cs = run_setup(&c, d.path(), &sh, &opts(false, false, true), &src).await;
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, true), &src).await;
         assert_eq!(state(&cs, "provider"), &CheckState::NeedsYou);
     }
 
@@ -1236,7 +1162,7 @@ mod tests {
             "providers_to_name": [{"provider": "rust", "needs_credential": false}],
             "providers_existing": [],
         })));
-        let cs = run_setup(&c, d.path(), &sh, &opts(false, false, true), &opt).await;
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, true), &opt).await;
         assert_eq!(state(&cs, "provider"), &CheckState::Ok);
     }
 
@@ -1258,7 +1184,7 @@ mod tests {
         write_token(&c, 0o600);
         let sh = healthy();
         sh.script("mcp secret list", vec![out("")]);
-        let mut o = opts(true, false, true);
+        let mut o = opts(true, true);
         o.interactive = false;
         let cs = run_setup(&c, d.path(), &sh, &o, &missing_options()).await;
         assert_eq!(state(&cs, "repo_secret"), &CheckState::NeedsYou);
@@ -1272,21 +1198,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shares_only_with_flag() {
+    async fn shares_are_always_checked_without_the_flag() {
         let d = tempfile::tempdir().unwrap();
         let c = cfg(d.path());
         write_token(&c, 0o600);
+        let dir = d.path().join("shares").display().to_string();
         let sh = healthy();
-        let cs = run_setup(
-            &c,
-            d.path(),
-            &sh,
-            &opts(false, false, true),
-            &good_options(),
-        )
-        .await;
-        assert!(cs.iter().all(|x| x.name != "shares"));
-        assert!(!sh.calls().iter().any(|(a, _)| a.starts_with("config ")));
+        sh.script("config get mcp.share_roots", vec![out("\n")]);
+        sh.script("config set mcp.allow_share true", vec![out("")]);
+        sh.script(&format!("config set mcp.share_roots {dir}"), vec![out("")]);
+        let cs = run_setup(&c, d.path(), &sh, &opts(true, true), &good_options()).await;
+        assert_eq!(state(&cs, "shares"), &CheckState::Fixed);
+        // The folder exists, private, before osh is told to share it.
+        let mode = std::fs::metadata(d.path().join("shares"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[tokio::test]
@@ -1294,12 +1222,12 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let c = cfg(d.path());
         write_token(&c, 0o600);
-        let dir = c.tickets_dir.display().to_string();
+        let dir = d.path().join("shares").display().to_string();
         let sh = healthy();
         sh.script("config get mcp.share_roots", vec![out("\n")]);
         sh.script("config set mcp.allow_share true", vec![out("")]);
         sh.script(&format!("config set mcp.share_roots {dir}"), vec![out("")]);
-        let cs = run_setup(&c, d.path(), &sh, &opts(false, true, true), &good_options()).await;
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, true), &good_options()).await;
         assert_eq!(state(&cs, "shares"), &CheckState::Fixed);
     }
 
@@ -1308,13 +1236,13 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let c = cfg(d.path());
         write_token(&c, 0o600);
-        let dir = c.tickets_dir.display().to_string();
+        let dir = d.path().join("shares").display().to_string();
         let sh = healthy();
         sh.script("config get mcp.share_roots", vec![out("/a:/b\n")]);
         sh.script("config set mcp.allow_share true", vec![out("")]);
         let want = format!("config set mcp.share_roots /a:/b:{dir}");
         sh.script(&want, vec![out("")]);
-        let cs = run_setup(&c, d.path(), &sh, &opts(false, true, true), &good_options()).await;
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, true), &good_options()).await;
         assert_eq!(state(&cs, "shares"), &CheckState::Fixed);
         assert!(sh.calls().iter().any(|(a, _)| a == &want));
     }
@@ -1324,14 +1252,14 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let c = cfg(d.path());
         write_token(&c, 0o600);
-        let dir = c.tickets_dir.display().to_string();
+        let dir = d.path().join("shares").display().to_string();
         let sh = healthy();
         sh.script(
             "config get mcp.share_roots",
             vec![out(&format!("/a:{dir}\n"))],
         );
         sh.script("config set mcp.allow_share true", vec![out("")]);
-        let cs = run_setup(&c, d.path(), &sh, &opts(false, true, true), &good_options()).await;
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, true), &good_options()).await;
         assert_eq!(state(&cs, "shares"), &CheckState::Fixed);
         assert!(
             !sh.calls()
@@ -1343,11 +1271,11 @@ mod tests {
     #[tokio::test]
     async fn share_roots_refuses_path_with_colon() {
         let d = tempfile::tempdir().unwrap();
-        let mut c = cfg(d.path());
+        let c = cfg(d.path());
         write_token(&c, 0o600);
-        c.tickets_dir = "/x/a:b".into();
+        let home = d.path().join("a:b");
         let sh = healthy();
-        let cs = run_setup(&c, d.path(), &sh, &opts(true, true, true), &good_options()).await;
+        let cs = run_setup(&c, &home, &sh, &opts(true, true), &good_options()).await;
         assert_eq!(state(&cs, "shares"), &CheckState::NeedsYou);
         assert!(!sh.calls().iter().any(|(a, _)| a.starts_with("config ")));
     }
@@ -1358,14 +1286,7 @@ mod tests {
         let c = cfg(d.path());
         write_token(&c, 0o600);
         let sh = healthy();
-        let cs = run_setup(
-            &c,
-            d.path(),
-            &sh,
-            &opts(false, true, false),
-            &good_options(),
-        )
-        .await;
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, false), &good_options()).await;
         assert_eq!(state(&cs, "shares"), &CheckState::NeedsYou);
         assert!(!sh.calls().iter().any(|(a, _)| a.starts_with("config set")));
     }
@@ -1382,14 +1303,7 @@ mod tests {
                 stdout: String::new(),
             }],
         );
-        let cs = run_setup(
-            &c,
-            d.path(),
-            &sh,
-            &opts(false, false, true),
-            &good_options(),
-        )
-        .await;
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, true), &good_options()).await;
         assert!(matches!(state(&cs, "osh_token"), CheckState::Failed(_)));
         assert_eq!(cs.len(), 2);
         assert!(!sh.calls().iter().any(|(a, _)| a.starts_with("mcp secret")));

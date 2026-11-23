@@ -1064,7 +1064,13 @@ fn script_output(fake: &FakeTransport, text: &str) {
 
 // ---- Task 7: attachments, owner changes, overlap, restart ----
 
-const SHARE_HINT: &str = "attachments need osh shares; run the commands below, or add the tag no-attachments and queue again";
+/// The first line of the reason when osh refuses the share folder `path`.
+fn share_hint(path: &std::path::Path) -> String {
+    format!(
+        "osh refused the sandbox's share folder {}; run `millhouse setup` to allow it",
+        path.display()
+    )
+}
 const LOST_RUN: &str = "runner restarted and lost the run";
 
 fn lost_contact(stage: &str) -> String {
@@ -1282,6 +1288,59 @@ async fn work_and_personal_shares_differ() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn refused_share_without_attachments_gets_the_same_hint() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    let steps = "shares are off.";
+    env.fake
+        .script("sandbox_apply", vec![Err(OshError::Refused(steps.into()))]);
+    run_once(&env).await;
+    let hint = share_hint(&share_of(&env, "mh-p-app"));
+    assert_eq!(
+        blocked_reason(&ticket(&env, &id)),
+        format!("{hint}\n{steps}")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_context_change_removes_the_copy_from_the_old_contexts_share() {
+    let env = setup_with(1, &format!("{PERSONAL}{WORK}"));
+    let id = queued_with(&env, &["bug"], true);
+    script_run(&env.fake, result_file(DONE));
+    run_once(&env).await;
+    let personal = share_of(&env, "mh-p-app").join(&id);
+    assert!(personal.join("log.txt").is_file());
+    // Another ticket's folder in that share stays.
+    let other = share_of(&env, "mh-p-app").join("T-9999");
+    std::fs::create_dir_all(&other).unwrap();
+
+    env.store
+        .update(
+            &id,
+            millhouse::store::TicketPatch {
+                context: Some(Context::Work),
+                ..Default::default()
+            },
+            "owner",
+        )
+        .unwrap();
+    env.store
+        .set_status(&id, Status::Backlog, None, "owner")
+        .unwrap();
+    env.store.queue(&id, "owner").unwrap();
+    script_run(&env.fake, result_file(DONE));
+    run_once(&env).await;
+    assert!(
+        share_of(&env, "mh-w-app")
+            .join(&id)
+            .join("log.txt")
+            .is_file()
+    );
+    assert!(!personal.exists(), "work files left in the personal share");
+    assert!(other.is_dir());
+}
+
+#[tokio::test(start_paused = true)]
 async fn refused_share_blocks_with_steps_and_tag_hint() {
     let steps = "shares are off. Run:\n  osh config set mcp.allow_share true\n  osh config set mcp.share_roots /tickets";
     // Short: the hint line, then osh's whole message.
@@ -1290,9 +1349,10 @@ async fn refused_share_blocks_with_steps_and_tag_hint() {
     env.fake
         .script("sandbox_apply", vec![Err(OshError::Refused(steps.into()))]);
     run_once(&env).await;
+    let hint = share_hint(&share_of(&env, "mh-p-app"));
     assert_eq!(
         blocked_reason(&ticket(&env, &id)),
-        format!("{SHARE_HINT}\n{steps}")
+        format!("{hint}\n{steps}")
     );
     assert!(calls_of(&env.fake, "sandbox_exec").is_empty());
     assert!(env.state.all().is_empty());
@@ -1309,10 +1369,11 @@ async fn refused_share_blocks_with_steps_and_tag_hint() {
         .script("sandbox_apply", vec![Err(OshError::Refused(msg.clone()))]);
     run_once(&env).await;
     let r = blocked_reason(&ticket(&env, &id));
-    assert_eq!(r.lines().next(), Some(SHARE_HINT), "{r}");
+    let hint = share_hint(&share_of(&env, "mh-p-app"));
+    assert_eq!(r.lines().next(), Some(hint.as_str()), "{r}");
     // The store trims the note, so a cut that ends on a space loses it.
-    let head: String = msg.chars().take(2000 - SHARE_HINT.len() - 1).collect();
-    assert_eq!(r, format!("{SHARE_HINT}\n{head}").trim_end());
+    let head: String = msg.chars().take(2000 - hint.len() - 1).collect();
+    assert_eq!(r, format!("{hint}\n{head}").trim_end());
     assert!(r.contains("`osh config set mcp.allow_share true`"), "{r}");
     assert!(
         r.contains(&format!("`osh config set mcp.share_roots {path}`")),
