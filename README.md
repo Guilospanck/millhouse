@@ -19,7 +19,13 @@ The access token is in `~/.config/millhouse/token`. Register the MCP server with
 just mcp-add
 ```
 
-It runs `claude mcp add-json --scope user millhouse` with the server URL and a `headersHelper`: Claude runs `scripts/mcp-headers.sh` on each connection, and the script prints the `Authorization: Bearer` header from the token file. So the token is never in a command line or in Claude's config (`~/.claude.json`). The helper is called by its absolute path in this clone: run `just mcp-add` again after moving the clone or changing `MILLHOUSE_HOME` or the port. Without `just`, register it by hand the same way, or with a static header (`claude mcp add --scope user --transport http millhouse http://127.0.0.1:7878/mcp --header "Authorization: Bearer <token>"`), which puts the token in the command line and in `~/.claude.json`.
+It runs `millhouse mcp add`, which calls `claude mcp add-json --scope user millhouse` with the server URL and a `headersHelper` of `<absolute path of the millhouse binary> mcp headers --home <home>`. Claude runs that helper on each connection and it prints the `Authorization: Bearer` header from the token file, so the token is never in a command line or in Claude's config (`~/.claude.json`). No checkout is needed on a computer, only the binary. Registrations made earlier with `scripts/mcp-headers.sh` keep working. Run `just mcp-add` again after moving the binary or changing `MILLHOUSE_HOME` or the port. Without `just`, run `millhouse mcp add`, or register by hand with a static header (`claude mcp add --scope user --transport http millhouse http://127.0.0.1:7878/mcp --header "Authorization: Bearer <token>"`), which puts the token in the command line and in `~/.claude.json`.
+
+- `millhouse mcp status [--json]` tells the state of the server, of the Claude registration (`claude.registered`, `scope`, `points_here`, `helper_ok`, and `claude.error` when Claude's answer could not be read) and of osh's MCP server. `--json` is the only format a program should read.
+- `millhouse mcp remove` removes the user-scope registration.
+- `millhouse mcp headers [--home <path>]` prints the header JSON; it is what Claude runs, not something to paste anywhere.
+- `--claude <program>` and `--osh <program>` (before or after the subcommand) pick other `claude` and `osh` programs.
+- `millhouse serve --detach` starts the server in the background and prints JSON (`started`, with its pid, or `already running`). Its log is `<home>/serve.log`; the token is not written to it.
 
 The server listens on 127.0.0.1 only.
 
@@ -198,13 +204,31 @@ model = "haiku"
 
 ## Terminal app
 
-`millhouse tui` opens a terminal app over the running server (`millhouse serve` must be running). It reads the port from `config.toml` and the token from `<home>/token` itself, like `millhouse answer`; no token is passed on a command line. It needs a terminal; it takes over the screen and puts it back when it quits, also on an error, a crash or SIGTERM. Press `Q` to quit.
+`millhouse tui` opens a terminal app over the running server (`millhouse serve` must be running, or press `S` to start it, see below). It reads the port from `config.toml` and the token from `<home>/token` itself, like `millhouse answer`; no token is passed on a command line. It needs a terminal; it takes over the screen and puts it back when it quits, also on an error, a crash or SIGTERM.
 
+- Quit: `Q`, or type `:` and then `q`, `wq`, `q!`, `qa`, `qa!`, `wqa` or `x` and press Enter (vim style; nothing is saved or discarded, they all just quit).
+- Server: if the server of the board's computer is not running, the app says so and `S` starts it (the same as `millhouse serve --detach`). `millhouse tui --computer <name>` shows the board of another computer, see "Other computers" below.
 - Parts: the left part (projects, tickets, computers, Claude usage), the board (one project's lanes), the live feed of the selected ticket's agents (a tab for the main agent and each helper), and the details (plan, agents, budget). Hide the left part, board or details with `[`, `-`, `]` (the choice is kept in `<home>/tui.toml`), zoom the focused one with `z`.
-- Keys: `?` lists them all. `j/k` move, `h/l` change lane, `J/K` change project, `tab` the agent tab, `ctrl-h/j/k/l` the focused part, `n` the next ticket that needs you, `enter` opens it or answers its question (a small vim box: `enter` sends), `c` new ticket, `N` new project, `e` edit, `q`/`u` queue/unqueue, `H/L` move a card (on the board), `/` search, `:` a jump box, `Q` quit.
+- Keys: `?` lists them all. `j/k` move, `h/l` change lane, `J/K` change project, `tab` the agent tab, `ctrl-h/j/k/l` the focused part, `n` the next ticket that needs you, `enter` opens it or answers its question (a small vim box: `enter` sends), `c` new ticket, `N` new project, `e` edit, `q`/`u` queue/unqueue, `H/L` move a card (on the board), `/` search, `:` a jump box, `M` the MCP panel, `S` start the server, `Q` quit.
 - Mouse: click selects and focuses, double click on a card opens it, the wheel scrolls the part under the pointer, dragging a card to another lane moves it. Hold your terminal's selection modifier (Ghostty: Shift) to select text.
 - tmux: `L` (live part focused) splits the tmux window with `millhouse follow <ticket> [--agent <n>]`, a plain command that prints the live feed (colour only on a terminal) and exits when the last step ends or the ticket leaves `working`/`needs_you`. `t` opens a tmux window with a shell in the ticket's sandbox (`openshell sandbox connect`; it first checks the sandbox exists, within 10 seconds). Both need tmux 3.0 or newer and the app running inside it, and say "needs tmux" otherwise. Commands are run without a shell, from a checked ticket id.
 - Usage meters: in the left part, one per context and Claude window (5h, week), from the rate limits Claude reports to a step and millhouse keeps in `<home>/usage.json` (read through `GET /api/usage`); with no reading yet a context says so. The `$ today` figure is the cost of saved and running steps from `GET /api/cost/today`. If the server cannot be reached the bottom line says so and the app keeps what it showed.
+- MCP panel (`M`): one block per computer (the board's computer first), refreshed every 5 seconds. A block shows the millhouse server (running with its URL, or not running), the Claude registration (registered with its scope, registered but pointing elsewhere or with a helper not found, not registered, or Claude's error text), and osh's MCP server (on with its address and client count, or off). The board's computer also lists the recent calls: time (in your local time), tool, ticket and ok or the error. The calls are the last 50, kept in memory by the server (lost when it restarts) and served at `GET /api/mcp/calls`. Keys: `j/k` choose a block, `r` register (or re-register) with Claude, `x` remove the registration (asks `y`/`n`), `s` start osh's MCP server, `o` stop it (asks), `S` start the millhouse server, `esc` close. A computer where the `millhouse` program is not found (on this Mac too: it is run by name, so it must be on `PATH`) shows "no millhouse server".
+
+### Other computers
+
+`<home>/computers.toml` lists the computers besides this Mac (read only; the app never writes it):
+
+```toml
+[[computers]]
+name = "studio"          # shown in the app; "this Mac" is reserved
+ssh = "me@studio"        # a host, user@host or ssh Host alias; no spaces, not starting with -
+millhouse = "millhouse"  # optional: program names on that computer (default: millhouse, osh, claude)
+osh = "osh"
+claude = "claude"
+```
+
+Program names must be plain words: letters, digits and `_ . / - + @ %`; a `~` path is not accepted (use an absolute path). A bad file is reported with its name and the entry. The app runs the programs over `ssh` and reaches a remote board through a tunnel (`ssh -N -L 127.0.0.1:<local>:127.0.0.1:<remote port> <target>`) with `-o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15`. `BatchMode` means ssh never asks for a password or passphrase, so nothing can hang the app waiting for one: without a usable key the block says `ssh needs a key`. The remote token is read into memory over ssh and is in no argument list, file or log.
 
 ## Task runner
 
@@ -213,6 +237,6 @@ model = "haiku"
 - Run: `serve` builds the board if needed and starts the server (`just serve --tickets-dir <folder>` on the first run); `url`, `open`, `copy-url` and `token-path` find the board and the token.
 - Build: `web-install`, `web-build`, `web-dev`, `build`, `build-rust`.
 - Test and lint: `test`, `test-rust`, `test-web`, `lint`, `fmt`, `fmt-check`, and `check` (format, lint and tests: the gate before merging).
-- Claude: `mcp-add`, `mcp-remove`, `mcp-status` manage the MCP registration. `mcp-add` registers at `user` scope (every project), replacing an earlier `millhouse` registration at user scope and a `local` one in this repository from an older `mcp-add`; Claude reads the token through `scripts/mcp-headers.sh` (see "Token and Claude"), so it never appears in a process list. `mcp-remove` removes the user-scope registration; `mcp-status` runs `claude mcp get millhouse`.
+- Claude: `mcp-add`, `mcp-remove`, `mcp-status` manage the MCP registration. `mcp-add` registers at `user` scope (every project), replacing an earlier `millhouse` registration at user scope and a `local` one in this repository from an older `mcp-add`; they call `millhouse mcp add` and `millhouse mcp remove`, and Claude reads the token through `millhouse mcp headers` (see "Token and Claude"), so it never appears in a process list. `mcp-remove` removes the user-scope registration; `mcp-status` runs `claude mcp get millhouse`. `millhouse mcp status` says more.
 - Secrets: `hooks-install` (once per clone; needs `brew install gitleaks`) makes git scan each commit's staged changes with gitleaks and refuse the commit on a finding. `secrets-scan` scans the whole history and the working tree. Remove a flagged secret (and rotate it if real); a false positive goes in `.gitleaksignore` with the reason.
 - `check-go` tests the menu itself. `clean` removes the build output only, never the tickets folder or the config.
