@@ -63,8 +63,23 @@ pub fn argv(ssh: &str, local: u16, remote: u16) -> Vec<String> {
     .collect()
 }
 
+/// An ssh child and its entry in [`LIVE`]; the entry goes when this is dropped (the task
+/// aborted, the child replaced), so a later panic never signals a pid that may be reused.
+struct Ssh {
+    child: Child,
+    pid: Option<u32>,
+}
+
+impl Drop for Ssh {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid {
+            live().remove(&pid);
+        }
+    }
+}
+
 /// The child stays in the app's process group, so a hang-up of the terminal reaches it too.
-fn spawn_ssh(argv: &[String]) -> io::Result<Child> {
+fn spawn_ssh(argv: &[String]) -> io::Result<Ssh> {
     let child = Command::new(&argv[0])
         .args(&argv[1..])
         .stdin(Stdio::null())
@@ -72,10 +87,11 @@ fn spawn_ssh(argv: &[String]) -> io::Result<Child> {
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()?;
-    if let Some(pid) = child.id() {
+    let pid = child.id();
+    if let Some(pid) = pid {
         live().insert(pid);
     }
-    Ok(child)
+    Ok(Ssh { child, pid })
 }
 
 pub struct Tunnel {
@@ -110,17 +126,15 @@ impl Drop for Tunnel {
     }
 }
 
-async fn supervise(argv: Vec<String>, first: Child, backoff: Backoff) {
+async fn supervise(argv: Vec<String>, first: Ssh, backoff: Backoff) {
     let mut child = Some(first);
     let mut attempt = 0usize;
     loop {
         let started = Instant::now();
         if let Some(mut c) = child.take() {
-            let pid = c.id();
-            let _ = c.wait().await;
-            if let Some(pid) = pid {
-                live().remove(&pid);
-            }
+            let _ = c.child.wait().await;
+            // Reaped: its pid is free to be reused, so it leaves LIVE now (Drop).
+            drop(c);
         }
         if started.elapsed() >= HEALTHY {
             attempt = 0;
@@ -135,6 +149,9 @@ async fn supervise(argv: Vec<String>, first: Child, backoff: Backoff) {
 mod tests {
     use super::*;
 
+    /// `kill_all` signals every tunnel, so the tests that start children take turns.
+    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[test]
     fn the_command_line_is_the_specs() {
         assert_eq!(
@@ -146,9 +163,11 @@ mod tests {
 
     #[tokio::test]
     async fn kill_all_stops_the_children_for_the_panic_hook() {
+        let _turn = TURN.lock().await;
         // `sleep` stands in for ssh: only a lib test runs here, so no other tunnel is hit.
-        let mut child = spawn_ssh(&["sleep".to_string(), "60".to_string()]).unwrap();
-        let pid = child.id().unwrap();
+        let mut ssh = spawn_ssh(&["sleep".to_string(), "60".to_string()]).unwrap();
+        let pid = ssh.child.id().unwrap();
+        let child = &mut ssh.child;
         assert!(live().contains(&pid));
         kill_all();
         let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
@@ -156,6 +175,25 @@ mod tests {
             .expect("the child survived kill_all")
             .unwrap();
         assert!(!status.success());
+        drop(ssh);
+        assert!(!live().contains(&pid));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_tunnel_leaves_no_pid_for_kill_all() {
+        let _turn = TURN.lock().await;
+        let argv = ["sleep".to_string(), "60".to_string()];
+        let ssh = spawn_ssh(&argv).unwrap();
+        let pid = ssh.pid.unwrap();
+        let task = tokio::spawn(supervise(argv.to_vec(), ssh, Backoff::default()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(live().contains(&pid));
+        task.abort();
+        let _ = task.await;
+        assert!(
+            !live().contains(&pid),
+            "a dropped tunnel's pid stays in LIVE"
+        );
     }
 
     #[test]
