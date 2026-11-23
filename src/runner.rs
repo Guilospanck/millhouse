@@ -966,66 +966,73 @@ impl<T: OshTransport> Runner<T> {
     /// history line, never a blocked ticket. An osh error leaves no comment, so the next
     /// tick tries again.
     async fn clean_done(&self) {
-        let todo: Vec<Ticket> = self
-            .tickets_in(Status::Done)
-            .await
-            .into_iter()
-            .filter(needs_cleanup)
-            .take(CLEAN_PER_TICK)
-            .collect();
+        let done = self.tickets_in(Status::Done).await;
+        let todo: Vec<(Ticket, String, Context)> = {
+            let running = lock(&self.inner.running);
+            done.into_iter()
+                .filter(|t| needs_cleanup(t) && !running.contains(&t.id))
+                .filter_map(|t| {
+                    let (p, c) = (t.project.clone()?, t.context?);
+                    Some((t, p, c))
+                })
+                .take(CLEAN_PER_TICK)
+                .collect()
+        };
         if todo.is_empty() {
             return;
         }
         let Ok(sandboxes) = self.inner.osh.sandbox_names().await else {
             return;
         };
-        for t in todo {
-            let (Some(project), Some(context)) = (t.project.as_deref(), t.context) else {
-                continue;
-            };
-            let sandbox = sandbox_name(context, project);
-            if !sandboxes.contains(&sandbox) {
-                let note = format!("{CLEANED_NOTE} (sandbox gone; branch left on the remote)");
-                self.comment(&t.id, &note).await;
+        for (t, project, context) in todo {
+            let sandbox = sandbox_name(context, &project);
+            // The owner may have reopened the ticket, or a run may have claimed it, since
+            // the list was read.
+            if lock(&self.inner.running).contains(&t.id) {
                 continue;
             }
-            // The owner may have reopened the ticket since the list was read.
             let id = t.id.clone();
             match self.with_store(move |s| s.get(&id)).await {
                 Ok(now) if now.status == Status::Done => {}
                 _ => continue,
             }
-            let argv: Vec<String> = [
-                "sh",
-                "-c",
-                CLEANUP_SCRIPT,
-                "sh",
-                project,
-                &format!("millhouse/{}", t.id),
-                &TicketFiles::for_ticket(&t.id).dir,
-            ]
-            .map(String::from)
-            .into();
-            let r = match self.inner.osh.exec_wait(&sandbox, &argv).await {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("millhouse: runner: {}: cleanup: {e}", t.id);
-                    continue;
-                }
-            };
-            let note = match r.exit_code {
-                0 => CLEANED_NOTE.to_string(),
-                3 => reason_head(
-                    &format!("{CLEANED_NOTE}; remote branch not deleted: "),
-                    r.stderr.trim(),
-                ),
-                code => {
-                    eprintln!(
-                        "millhouse: runner: {}: cleanup exited {code}: {}",
-                        t.id,
-                        reason("", &r.stderr)
-                    );
-                    continue;
+            let note = if !sandboxes.contains(&sandbox) {
+                format!("{CLEANED_NOTE} (sandbox gone; branch left on the remote)")
+            } else {
+                let argv: Vec<String> = [
+                    "sh",
+                    "-c",
+                    CLEANUP_SCRIPT,
+                    "sh",
+                    &project,
+                    &format!("millhouse/{}", t.id),
+                    &TicketFiles::for_ticket(&t.id).dir,
+                ]
+                .map(String::from)
+                .into();
+                let r = match self.inner.osh.exec_wait(&sandbox, &argv).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("millhouse: runner: {}: cleanup: {e}", t.id);
+                        continue;
+                    }
+                };
+                match r.exit_code {
+                    0 => CLEANED_NOTE.to_string(),
+                    3 => reason_head(
+                        &format!("{CLEANED_NOTE}; remote branch not deleted: "),
+                        r.stderr.trim(),
+                    ),
+                    code => {
+                        // Not a transient error: noted, so it is not tried again.
+                        eprintln!("millhouse: runner: {}: cleanup exited {code}", t.id);
+                        let note = reason_head(
+                            &format!("{CLEANED_NOTE}; cleanup failed: "),
+                            r.stderr.trim(),
+                        );
+                        self.comment(&t.id, &note).await;
+                        continue;
+                    }
                 }
             };
             if let Some(share) = self.share_dir(&sandbox) {

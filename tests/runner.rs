@@ -5755,6 +5755,8 @@ async fn osh_down_leaves_it_for_the_next_tick() {
 async fn done_ticket_with_no_sandbox_is_noted_and_left() {
     let env = setup(1);
     let id = done_ticket(&env).await;
+    let mine = share_of(&env, "mh-p-app").join(&id);
+    std::fs::create_dir_all(&mine).unwrap();
     env.fake
         .script("sandbox_list", vec![Ok(json!([{"name": "other"}]))]);
     run_once(&env).await;
@@ -5763,6 +5765,7 @@ async fn done_ticket_with_no_sandbox_is_noted_and_left() {
         cleaned_lines(&ticket(&env, &id)),
         ["comment: runner: cleaned up (sandbox gone; branch left on the remote)"]
     );
+    assert!(!mine.exists());
 }
 
 #[tokio::test]
@@ -5836,7 +5839,7 @@ async fn cleanup_removes_the_attachments_copy_and_follows_no_link() {
 }
 
 #[tokio::test]
-async fn failed_cleanup_keeps_the_attachments_copy() {
+async fn permanent_failure_is_noted_once_and_not_retried() {
     let env = setup(1);
     let id = done_ticket(&env).await;
     let mine = share_of(&env, "mh-p-app").join(&id);
@@ -5844,9 +5847,82 @@ async fn failed_cleanup_keeps_the_attachments_copy() {
     sandbox_present(&env);
     cleanup_replies(
         &env,
-        Ok(json!({"exit_code": 2, "stdout": "", "stderr": "bad"})),
+        Ok(json!({"exit_code": 2, "stdout": "", "stderr": "bad ticket folder\n"})),
     );
     run_once(&env).await;
+    run_once(&env).await;
+    assert_eq!(cleanup_calls(&env).len(), 1);
+    assert_eq!(
+        cleaned_lines(&ticket(&env, &id)),
+        ["comment: runner: cleaned up; cleanup failed: bad ticket folder"]
+    );
+    assert_eq!(ticket(&env, &id).status, Status::Done);
+    // Nothing was cleaned, so the attachments copy stays.
     assert!(mine.exists());
+}
+
+/// A `done` ticket the runner once claimed, with no project: nothing to clean.
+fn write_done_without_project(env: &Env, id: &str) {
+    let text = format!(
+        "+++\ntitle = \"x\"\nstatus = \"done\"\n\n[[history]]\nat = \"2026-01-01T00:00:00Z\"\nactor = \"runner\"\ntext = \"set status queued → working: runner: started\"\n\n[[history]]\nat = \"2026-01-01T00:00:01Z\"\nactor = \"owner\"\ntext = \"set status in_review → done\"\n+++\nd\n"
+    );
+    std::fs::write(
+        env.dir.path().join("tickets").join(format!("{id}.md")),
+        text,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ineligible_done_tickets_do_not_use_up_the_cleanup_slots() {
+    let env = setup(1);
+    for n in 1..=4 {
+        write_done_without_project(&env, &format!("T-90{n:02}"));
+    }
+    let id = done_ticket(&env).await;
+    sandbox_present(&env);
+    cleanup_replies(&env, cleanup_ok());
+    run_once(&env).await;
+    assert_eq!(cleanup_calls(&env).len(), 1);
+    assert_eq!(cleaned_lines(&ticket(&env, &id)).len(), 1);
+    for n in 1..=4 {
+        assert!(cleaned_lines(&ticket(&env, &format!("T-90{n:02}"))).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_done_ticket_still_running_is_cleaned_only_after_its_run_ends() {
+    // A long poll, so the run is still in the running set while the second tick looks.
+    let env = setup_full(
+        1,
+        PERSONAL,
+        false,
+        RunnerStatus::default(),
+        Duration::from_millis(600),
+        |f, _| f,
+    );
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_run(&env.fake, result_file(DONE));
+    env.fake.script("job_status", vec![running()]);
+    env.fake.script(
+        "job_cancel",
+        vec![Ok(json!({"job": "j-prepare", "state": "cancelled"}))],
+    );
+    env.fake
+        .script("sandbox_list", vec![Ok(json!([{"name": "mh-p-app"}]))]);
+    env.runner.tick().await;
+    eventually(|| !calls_of(&env.fake, "job_status").is_empty()).await;
+    // The owner moves the working ticket straight to done.
+    env.store
+        .set_status(&id, Status::Done, None, "owner")
+        .unwrap();
+    env.runner.tick().await;
+    assert!(cleanup_calls(&env).is_empty());
     assert!(cleaned_lines(&ticket(&env, &id)).is_empty());
+
+    env.runner.wait_idle().await;
+    cleanup_replies(&env, cleanup_ok());
+    env.runner.tick().await;
+    assert_eq!(cleanup_calls(&env).len(), 1);
+    assert_eq!(cleaned_lines(&ticket(&env, &id)).len(), 1);
 }
