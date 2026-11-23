@@ -86,6 +86,11 @@ async fn api_request_unlimited(
 /// within 2 seconds. False when there is no token. Safe to call from async code (the
 /// request runs on its own thread).
 pub fn probe_server(home: &Path) -> bool {
+    probe_server_within(home, SERVER_PROBE_LIMIT)
+}
+
+/// `probe_server` with its own limit.
+pub fn probe_server_within(home: &Path, limit: Duration) -> bool {
     let (Ok(port), Ok(token)) = (server_port(home), server_token(home)) else {
         return false;
     };
@@ -102,7 +107,7 @@ pub fn probe_server(home: &Path) -> bool {
             "GET",
             "/api/computers",
             None,
-            SERVER_PROBE_LIMIT,
+            limit,
             4 << 20,
         ));
         matches!(reply, Ok((200, _)))
@@ -459,6 +464,38 @@ pub fn render(s: &Status) -> String {
     )
 }
 
+/// What was appended to the log since `start_len`.
+fn log_since(path: &Path, start_len: usize) -> String {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    String::from_utf8_lossy(&bytes[start_len.min(bytes.len())..]).into_owned()
+}
+
+/// Try the `<home>/detach.lock` (0600) without waiting; `None` when another holds it.
+fn lock_detach(home: &Path) -> io::Result<Option<std::fs::File>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = home.join("detach.lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+    // SAFETY: `file` owns a valid descriptor for the whole call.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(file));
+    }
+    let e = io::Error::last_os_error();
+    if e.kind() == io::ErrorKind::WouldBlock {
+        Ok(None)
+    } else {
+        Err(io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+    }
+}
+
 /// How `serve --detach` ended.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Detached {
@@ -491,10 +528,32 @@ pub fn detach(home: &Path, tickets_dir: Option<&Path>, wait: Duration) -> io::Re
     use std::process::{Command, Stdio};
 
     let port = server_port(home)?;
-    if probe_server(home) {
+    let started = std::time::Instant::now();
+    // Everything, including waiting for another `detach`, fits in `wait` plus 2 s.
+    let total = started + wait + Duration::from_secs(2);
+    let left = |t: std::time::Instant| t.saturating_duration_since(std::time::Instant::now());
+    crate::config::ensure_home(home)?;
+    // One `detach` at a time: a second caller waits here, then finds the server up.
+    // `std` opens with close-on-exec, so the server child never inherits this lock.
+    let _detach_lock = loop {
+        match lock_detach(home) {
+            Ok(Some(l)) => break l,
+            Ok(None) if std::time::Instant::now() < total => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(None) => {
+                return Ok(Detached::Failed(format!(
+                    "another serve --detach did not finish in {} seconds; see {}",
+                    (wait + Duration::from_secs(2)).as_secs(),
+                    home.join("serve.log").display()
+                )));
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    if probe_server_within(home, SERVER_PROBE_LIMIT.min(left(total))) {
         return Ok(Detached::AlreadyRunning { port });
     }
-    crate::config::ensure_home(home)?;
     let log_path = home.join("serve.log");
     let log = std::fs::OpenOptions::new()
         .create(true)
@@ -524,14 +583,13 @@ pub fn detach(home: &Path, tickets_dir: Option<&Path>, wait: Duration) -> io::Re
         });
     }
     let mut child = cmd.spawn()?;
-    let deadline = std::time::Instant::now() + wait;
+    let deadline = (std::time::Instant::now() + wait).min(total);
     loop {
         // A loser of the lock race exits within milliseconds; pausing first keeps its
         // exit from being mistaken for the winner's answer.
         std::thread::sleep(Duration::from_millis(100));
         if child.try_wait()?.is_some() {
-            let bytes = std::fs::read(&log_path).unwrap_or_default();
-            let text = String::from_utf8_lossy(&bytes[start_len.min(bytes.len())..]).into_owned();
+            let text = log_since(&log_path, start_len);
             if text.contains("already serving") {
                 return Ok(Detached::AlreadyRunning { port });
             }
@@ -543,7 +601,13 @@ pub fn detach(home: &Path, tickets_dir: Option<&Path>, wait: Duration) -> io::Re
                 .to_string();
             return Ok(Detached::Failed(last));
         }
-        if probe_server(home) {
+        // Started only when the child is alive and has not said it lost the lock. A plain
+        // `serve` that wins the lock between our probe and this child's start leaves a
+        // window of a few milliseconds in which the child has not yet reported.
+        if probe_server_within(home, SERVER_PROBE_LIMIT.min(left(deadline)))
+            && child.try_wait()?.is_none()
+            && !log_since(&log_path, start_len).contains("already serving")
+        {
             return Ok(Detached::Started {
                 pid: child.id(),
                 port,

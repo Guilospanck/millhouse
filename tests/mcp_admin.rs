@@ -441,6 +441,13 @@ fn second_detach_says_already_running() {
 
 #[test]
 fn two_detaches_at_once_start_exactly_one() {
+    // The race is a few milliseconds wide, so several rounds with three callers each.
+    for _ in 0..5 {
+        three_detaches_at_once();
+    }
+}
+
+fn three_detaches_at_once() {
     let r = rig();
     let mut reaper = Reaper(vec![]);
     let a = detach_cmd(&r)
@@ -451,9 +458,13 @@ fn two_detaches_at_once_start_exactly_one() {
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    let c = detach_cmd(&r)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
     let mut started = 0;
     let mut already = 0;
-    for child in [a, b] {
+    for child in [a, b, c] {
         let o = child.wait_with_output().unwrap();
         assert!(o.status.success());
         let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
@@ -465,7 +476,23 @@ fn two_detaches_at_once_start_exactly_one() {
             already += 1;
         }
     }
-    assert_eq!((started, already), (1, 1));
+    assert_eq!((started, already), (1, 2));
+    if let Some(pid) = reaper.0.first() {
+        // SAFETY: the pid is the server this round started.
+        assert_eq!(
+            unsafe { libc::kill(*pid as i32, 0) },
+            0,
+            "the started server died"
+        );
+    }
+    if let Some(pid) = reaper.0.first() {
+        // SAFETY: the pid is the server this round started.
+        assert_eq!(
+            unsafe { libc::kill(*pid as i32, 0) },
+            0,
+            "the started server died"
+        );
+    }
 }
 
 #[test]
