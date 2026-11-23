@@ -354,6 +354,7 @@ pub fn add(home: &Path, claude: &str) -> io::Result<String> {
     })?;
     let port = server_port(home)?;
     let exe = std::env::current_exe()?;
+    let exe = exe.canonicalize().unwrap_or(exe);
     let json = serde_json::json!({
         "type": "http",
         "url": format!("http://127.0.0.1:{port}/mcp"),
