@@ -47,18 +47,18 @@ One file per ticket, `<id>.md`: TOML front matter between `+++` lines (title, pr
 
 ## Runner
 
-The runner takes `queued` tickets, one at a time by default, and works on each inside an [osh](https://github.com/Guilospanck/oh-my-openshell) (OpenShell) sandbox. A ticket ends as `in_review` with a `pr_url`, or as `blocked` with the reason in its history. The runner needs the osh service; it never sees your tokens, only osh does.
+The runner takes `queued` tickets, one at a time by default, and works on each inside an [osh](https://github.com/Guilospanck/oh-my-openshell) (OpenShell) sandbox. There is one sandbox per project and context, named `mh-<p|w>-<project>` (`p` is personal, `w` is work). Inside it, each ticket gets its own git worktree on the branch `millhouse/<id>`, so tickets of one project can run side by side without touching each other's files. A ticket ends as `in_review` with a `pr_url`, or as `blocked` with the reason in its history. The runner needs the osh service; it never sees your tokens, only osh does.
 
 Ticket statuses: `backlog`, `queued`, `working`, `needs_you` (the agent asked a question and waits for you, see Questions), `in_review`, `blocked`, `done`.
 
 Run `millhouse setup` first, then `serve`:
 
 ```sh
-cargo run -- setup --yes --tickets-dir <folder>   # add --attachments to share the tickets folder with sandboxes
+cargo run -- setup --yes --tickets-dir <folder>
 cargo run -- serve
 ```
 
-`setup` checks the prerequisites and fixes what it can: it starts osh's MCP server, writes the osh token file (`osh-token` in the config folder, mode 600), saves osh settings, checks that each context's image is one osh has (an image not built yet is built by osh on the first run, which then takes several minutes), and prints what remains. Without `--yes` it asks before each change. What stays with you:
+`setup` always allows osh to share the folder `<home>/shares` with sandboxes (that is how attachments reach them). If you installed millhouse before project sandboxes, run `millhouse setup` once after upgrading. `setup` checks the prerequisites and fixes what it can: it starts osh's MCP server, writes the osh token file (`osh-token` in the config folder, mode 600), saves osh settings, checks that each context's image is one osh has (an image not built yet is built by osh on the first run, which then takes several minutes), and prints what remains. Without `--yes` it asks before each change. What stays with you:
 
 1. Paste the GitHub fine-grained token for `MILLHOUSE_GITHUB_TOKEN` at osh's hidden `secret set` prompt (setup prints the command).
 2. Run `claude setup-token`, then `osh mcp provider add claude-code`.
@@ -72,9 +72,11 @@ Config sections in `config.toml`:
 - `[runner]`: `max_concurrent` (default `1`), `poll_secs` (default `30`; the runner also wakes at once on every ticket change).
 - `[contexts.personal]` (and `[contexts.work]`): `repo_url_template` (default `https://github.com/Guilospanck/{project}.git`), `token_env_var` (`MILLHOUSE_GITHUB_TOKEN`), `image` (`claude-code:latest`), `providers` (`["claude-code"]`), `toolchains` (none), `stage_max_secs` (unset: no limit). A ticket whose context has no section is blocked with that reason.
 
-Each run goes through three stages: prepare (clone the repository into `/sandbox/<project>` and check out the branch `millhouse/<id>`), agent (Claude Code works on the ticket, commits, pushes, opens the pull request with `gh` and writes `/sandbox/result.json` with the `pr_url`), and after (the steps your playbooks add once the agent is done). Sandboxes are kept after a run, so you can inspect them; the runner never deletes one.
+Each run goes through three stages: prepare (clone the repository into `/sandbox/<project>` if it is not there, otherwise fetch, then add the ticket's worktree at `/sandbox/tickets/<id>/repo` on the branch `millhouse/<id>`), agent (Claude Code works in that worktree, commits, pushes, opens the pull request with `gh` and writes `/sandbox/tickets/<id>/result.json` with the `pr_url`), and after (the steps your playbooks add once the agent is done). The clone in `/sandbox/<project>` stays on the default branch and nobody works there. Each ticket's own files (result, question, step result, screenshots) live in `/sandbox/tickets/<id>/`.
 
-Attachments: osh must share the tickets folder (`setup --attachments`). If it does not, the ticket is blocked with the exact `osh` commands to run; either run them and queue the ticket again, or add the tag `no-attachments` and queue again to run without the files.
+Sandboxes are kept, so you can inspect them; the runner never deletes one. The worktree is kept while the ticket is open, so retries and `t` find it. When a ticket moves to `done`, the runner removes its worktree, its `/sandbox/tickets/<id>/` folder and its local branch. It also deletes the branch `millhouse/<id>` on the remote if it is still there (GitHub may have deleted it when the pull request merged), and the ticket's attachments copy on the host. A failed delete is a line in the history; it does not block the ticket.
+
+Attachments: the runner keeps one folder per sandbox, `<home>/shares/<sandbox>/attachments`, copies a ticket's files into it before the run, and osh shares it read-only into the sandbox. The files appear at `/sandbox/attachments/<id>/`. Only tickets of that project and context land there, so work files never reach a personal sandbox. If osh refuses the share, run `millhouse setup` (it allows `<home>/shares`) and queue the ticket again.
 
 A `blocked` ticket is retried by queueing it again (`queue` in the board or MCP). Moving a ticket out of `working` by hand cancels its run and keeps your change. Stopping `serve` leaves running jobs alone; on the next start they are picked up again.
 
@@ -84,14 +86,14 @@ A `blocked` ticket is retried by queueing it again (`queue` in the board or MCP)
 
 An agent can stop and ask you a question instead of guessing. Any Claude step can do it: the agent (and its retries), an `instruction` step and a `skill` step.
 
-- How an agent asks: it writes `/sandbox/question.json` as `{"question":"...","choices":["..."]}` (`choices` is optional) and stops. A `Stop` hook reminds it once to write the result file or `question.json`, so it cannot loop.
+- How an agent asks: it writes `/sandbox/tickets/<id>/question.json` as `{"question":"...","choices":["..."]}` (`choices` is optional) and stops. A `Stop` hook reminds it once to write the result file or `question.json`, so it cannot loop.
 - The ticket moves to `needs_you` and the board shows the question on its card, in the `Needs you` column. The run gives up its run slot, so other tickets can run meanwhile.
 - No time limit and no limit on the number of questions: the ticket waits until you answer, and an agent can ask again after an answer.
 - Three ways to answer, with a text of 1 to 4000 characters:
   - On the board: press a choice button, or type in the text box and press Send.
   - MCP (Model Context Protocol): the tool `answer_ticket(id, text)`.
   - Command line: `millhouse answer T-0007 "text"`. It talks to the running `millhouse serve` and gives up after 30 seconds.
-- An answer sets the ticket back to `working`. The same Claude session continues at the same step, in the same sandbox; steps that already passed are not run again.
+- An answer sets the ticket back to `working`. The same Claude session continues at the same step, in the same sandbox and worktree; steps that already passed are not run again.
 - Moving the ticket out of `needs_you` by hand cancels the run and keeps your change. Moving it to `working` by hand is the exception: the run does not end, it asks the same question again.
 
 ## Projects
@@ -168,10 +170,10 @@ attempts = 2                               # retries after the first try
 - Order: all files that fit are joined phase by phase, most general first: fewer match keys first, then `context` before `project` before `tag`, then by file name. `roadblock.attempts` comes from the most specific file that sets it; the default is 2 retries. If no file fits, there are no retries.
 - A broken file (it does not parse) blocks every ticket claimed meanwhile, with the reason `playbook <file>: <error>`; the runner never runs a ticket with fewer steps than you wrote.
 - Phases: `before` (after the clone, before the agent), `after` (once the agent is done and its result is accepted), `on_roadblock` (before each retry).
-- Step kinds, exactly one per step, plus optional `name` and `max_secs`: `run` is a shell command in `/sandbox/<project>` (your text, never ticket text); `instruction` is a separate Claude call given your text; `skill` is a Claude call told to run that skill.
-- Verdict file: an `instruction` or `skill` step must write `/sandbox/step-result.json` as `{"status":"pass"}` or `{"status":"fail","reason":"..."}`. A missing or invalid file counts as `fail`.
+- Step kinds, exactly one per step, plus optional `name` and `max_secs`: `run` is a shell command in the ticket's worktree (your text, never ticket text); `instruction` is a separate Claude call given your text; `skill` is a Claude call told to run that skill.
+- Verdict file: an `instruction` or `skill` step must write `/sandbox/tickets/<id>/step-result.json` as `{"status":"pass"}` or `{"status":"fail","reason":"..."}`. A missing or invalid file counts as `fail`.
 - Roadblocks: a failing `after` step, a failing agent, a `fail` verdict, a timeout (exit 124) or a bad result file starts a retry: the `on_roadblock` steps, then a fresh agent in the same sandbox told what failed, then the result check and the `after` steps again. After the last retry the ticket is `blocked` and its history says what each try hit. A failing `before` step blocks at once, without a retry. The board shows the current step on working cards.
-- Screenshots: files the agent saves in `/sandbox/screenshots/` (png, jpg, jpeg, webp; at most 20, each within `max_attachment_mb`) are saved as ticket attachments named `screenshot-<run start UTC YYYYMMDDTHHMMSS>-<file name>`. For visual work the sandbox image needs a browser (for example headless Chromium for Playwright); the default image has none, and you build one with osh's image tools.
+- Screenshots: files the agent saves in `/sandbox/tickets/<id>/screenshots/` (png, jpg, jpeg, webp; at most 20, each within `max_attachment_mb`) are saved as ticket attachments named `screenshot-<run start UTC YYYYMMDDTHHMMSS>-<file name>`. For visual work the sandbox image needs a browser (for example headless Chromium for Playwright); the default image has none, and you build one with osh's image tools.
 - `millhouse playbook show T-0007` (or `just playbook-show T-0007`) prints the files that fit that ticket, the numbered steps the runner would run and the retries, without running or changing anything. It exits 1 on a broken file or an unknown ticket. It reads `config.toml` if present; without one it needs `--tickets-dir`.
 
 ### Budgets
@@ -211,7 +213,7 @@ model = "haiku"
 - Parts: the left part (projects, tickets, computers, Claude usage), the board (one project's lanes), the live feed of the selected ticket's agents (a tab for the main agent and each helper), and the details (plan, agents, budget). Hide the left part, board or details with `[`, `-`, `]` (the choice is kept in `<home>/tui.toml`), zoom the focused one with `z`.
 - Keys: `?` lists them all. `j/k` move, `h/l` change lane, `J/K` change project, `tab` the agent tab, `ctrl-h/j/k/l` the focused part, `n` the next ticket that needs you, `enter` opens it or answers its question (a small vim box: `enter` sends), `c` new ticket, `N` new project, `e` edit, `q`/`u` queue/unqueue, `H/L` move a card (on the board), `/` search, `:` a jump box, `M` the MCP panel, `S` start the server, `Q` quit. The jump box (`:`) also takes the words `computer <name>` (switch the board to that computer), `start server` and `mcp`; the bottom status line names the computer whose board is shown.
 - Mouse: click selects and focuses, double click on a card opens it, the wheel scrolls the part under the pointer, dragging a card to another lane moves it. Hold your terminal's selection modifier (Ghostty: Shift) to select text.
-- tmux: `L` (live part focused) splits the tmux window with `millhouse follow <ticket> [--agent <n>]`, a plain command that prints the live feed (colour only on a terminal) and exits when the last step ends or the ticket leaves `working`/`needs_you`. `t` opens a tmux window with a shell in the ticket's sandbox (`openshell sandbox connect`; it first checks the sandbox exists, within 10 seconds). Both need tmux 3.0 or newer and the app running inside it, and say "needs tmux" otherwise. Commands are run without a shell, from a checked ticket id.
+- tmux: `L` (live part focused) splits the tmux window with `millhouse follow <ticket> [--agent <n>]`, a plain command that prints the live feed (colour only on a terminal) and exits when the last step ends or the ticket leaves `working`/`needs_you`. `t` opens a tmux window with a shell in the project's sandbox, in the ticket's worktree (`openshell sandbox connect`; it first checks the sandbox exists, within 10 seconds). Both need tmux 3.0 or newer and the app running inside it, and say "needs tmux" otherwise. Commands are run without a shell, from a checked ticket id.
 - Usage meters: in the left part, one per context and Claude window (5h, week), from the rate limits Claude reports to a step and millhouse keeps in `<home>/usage.json` (read through `GET /api/usage`); with no reading yet a context says so. The `$ today` figure is the cost of saved and running steps from `GET /api/cost/today`. If the server cannot be reached the bottom line says so and the app keeps what it showed.
 - MCP panel (`M`): one block per computer (the board's computer first), refreshed every 5 seconds. A block shows the millhouse server (running with its URL, or not running), the Claude registration (registered with its scope, registered but pointing elsewhere or with a helper not found, not registered, or Claude's error text), and osh's MCP server (on with its address and client count, or off). The board's computer also lists the recent calls: time (in your local time), tool, ticket and ok or the error. The calls are the last 50, kept in memory by the server (lost when it restarts) and served at `GET /api/mcp/calls`. Keys: `j/k` choose a block, `r` register (or re-register) with Claude, `x` remove the registration (asks `y`/`n`), `s` start osh's MCP server, `o` stop it (asks), `S` start the millhouse server, `esc` close. On this Mac the app runs the binary that is running now (not a `millhouse` on `PATH`); on another computer, one where the `millhouse` program is not found shows "no millhouse server".
 

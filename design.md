@@ -45,11 +45,11 @@ An MCP server over the ticket folder. Tools **(my guess; refine while building)*
 
 ## Runner
 
-- Polls for `queued` tickets and takes them in priority order, then oldest first. Runs as many tickets at once as the machine can handle (owner's decision). The limit can be changed at runtime, without a restart, from the page or through MCP; worktrees and per-ticket sandboxes keep tickets apart.
+- Polls for `queued` tickets and takes them in priority order, then oldest first. Runs as many tickets at once as the machine can handle (owner's decision). The limit can be changed at runtime, without a restart, from the page or through MCP; worktrees keep tickets apart (one sandbox per project, see `docs/superpowers/specs/2026-11-23-project-sandboxes-design.md`).
 - Resolves the ticket: `context` selects the settings (parent folder, GitHub owner, OpenShell providers); `project` selects the directory `<root>/<project>`.
 - If the directory exists, use it. If not, create it, check whether the repository exists on the owner's GitHub, create it if it does not, then clone or initialise.
-- Creates a git worktree per ticket on a branch named from the ticket **(my call)**, so work on one project never collides.
-- Starts the sandbox with `openshell sandbox create` (`--name`, `--from <image>`, `--provider ...`, then a command), as `osh` already does. The Claude subscription token comes from the OpenShell `claude-code` provider.
+- Creates a git worktree per ticket on a branch `millhouse/<ticket id>` inside the project's sandbox, so work on one project never collides. Superseded in part: see `docs/superpowers/specs/2026-11-23-project-sandboxes-design.md`.
+- Starts the project's sandbox (one per project and context, not per ticket) with `openshell sandbox create` (`--name`, `--from <image>`, `--provider ...`, then a command), as `osh` already does. The Claude subscription token comes from the OpenShell `claude-code` provider.
 - Runs the playbook stages itself, as separate steps, not just as text in the prompt **(my call)**, so the agent cannot skip them.
 - Mounts the ticket's attachments read-only (see Attachments).
 - Moves the ticket's status as work progresses and, at the end, makes sure a pull request is open and links it on the ticket.
@@ -96,7 +96,7 @@ Answered by reading `osh`:
 
 My calls (change any of them):
 - **Finish detection:** the runner creates the sandbox detached and runs the agent with `exec` (as `osh` does with `--detach` then `exec`), then reads its exit code and a small result file the agent writes at the end (`done`, `stuck` with a reason). Running out of time or tokens is the runner's own timeout. The sandbox stays afterwards (see Runner).
-- **Playbook steps that are skills or instructions:** each runs as its own agent invocation in the same sandbox, in order. One sandbox per ticket, not per step; retries and fallbacks reuse it.
+- **Playbook steps that are skills or instructions:** each runs as its own agent invocation in the same sandbox, in order. One sandbox per project and one worktree per ticket, not per step (see `docs/superpowers/specs/2026-11-23-project-sandboxes-design.md`); retries and fallbacks reuse it.
 - **One long-lived local process** runs the runner, the live view and the MCP server over HTTP; the owner's Claude connects to it. Ticket files are written only by that process, so there is no locking problem; edits made by hand in an editor are picked up by a file watcher.
 - **Budgets:** per playbook, with global defaults (time: no limit by default, owner's decision; tokens set by the subscription's window), all configurable.
 - **Opening the sandbox terminal in the page:** through `openshell` attached to a pty over a websocket; decided during step 4.

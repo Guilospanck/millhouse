@@ -97,7 +97,7 @@ pub const KEYS: &[(&str, &str)] = &[
         "L",
         "split a tmux pane with the live feed (live part focused)",
     ),
-    ("t", "shell in the ticket's sandbox (tmux)"),
+    ("t", "shell in the ticket's worktree (tmux)"),
     ("G", "follow the end of the live feed"),
     ("/", "search"),
     ("?", "this list"),
