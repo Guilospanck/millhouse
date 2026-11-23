@@ -459,6 +459,108 @@ pub fn render(s: &Status) -> String {
     )
 }
 
+/// How `serve --detach` ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Detached {
+    Started { pid: u32, port: u16 },
+    AlreadyRunning { port: u16 },
+    Failed(String),
+}
+
+impl Detached {
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            Self::Started { pid, port } => {
+                serde_json::json!({"started": true, "pid": pid, "port": port})
+            }
+            Self::AlreadyRunning { port } => {
+                serde_json::json!({"started": false, "reason": "already running", "port": port})
+            }
+            Self::Failed(reason) => serde_json::json!({"started": false, "reason": reason}),
+        }
+    }
+}
+
+/// Start `current_exe() serve --detached` in a new session, output appended to
+/// `<home>/serve.log` (0600), and wait up to `wait` for it to answer. The parent never
+/// takes the serve lock: the child does, and a child that loses it says `already serving`
+/// in the log, which becomes `AlreadyRunning`.
+pub fn detach(home: &Path, tickets_dir: Option<&Path>, wait: Duration) -> io::Result<Detached> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let port = server_port(home)?;
+    if probe_server(home) {
+        return Ok(Detached::AlreadyRunning { port });
+    }
+    crate::config::ensure_home(home)?;
+    let log_path = home.join("serve.log");
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&log_path)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", log_path.display())))?;
+    log.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    // Only what this run appends is read back; older runs' lines mean nothing here.
+    let start_len = log.metadata()?.len() as usize;
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.arg("serve").arg("--detached");
+    if let Some(dir) = tickets_dir {
+        cmd.arg("--tickets-dir").arg(dir);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log));
+    // SAFETY: `setsid` is async-signal-safe and touches no memory of this process.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        // A loser of the lock race exits within milliseconds; pausing first keeps its
+        // exit from being mistaken for the winner's answer.
+        std::thread::sleep(Duration::from_millis(100));
+        if child.try_wait()?.is_some() {
+            let bytes = std::fs::read(&log_path).unwrap_or_default();
+            let text = String::from_utf8_lossy(&bytes[start_len.min(bytes.len())..]).into_owned();
+            if text.contains("already serving") {
+                return Ok(Detached::AlreadyRunning { port });
+            }
+            let last = text
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("the server exited without a message")
+                .to_string();
+            return Ok(Detached::Failed(last));
+        }
+        if probe_server(home) {
+            return Ok(Detached::Started {
+                pid: child.id(),
+                port,
+            });
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(Detached::Failed(format!(
+                "the server did not answer in {} seconds; see {}",
+                wait.as_secs(),
+                log_path.display()
+            )));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

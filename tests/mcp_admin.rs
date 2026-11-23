@@ -286,3 +286,254 @@ fn add_registers_the_canonical_path_when_run_through_a_symlink() {
         millhouse::mcp_admin::helper_command(&target, home.path())
     );
 }
+
+// ---- serve --detach ----
+
+/// `serve` only accepts a 64 character hex token.
+const SERVE_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn home_with_serve_token() -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    let t = home.path().join("token");
+    std::fs::write(&t, format!("{SERVE_TOKEN}\n")).unwrap();
+    std::fs::set_permissions(&t, std::fs::Permissions::from_mode(0o600)).unwrap();
+    home
+}
+
+/// Kills the pid it holds when dropped, also while a test panics.
+struct Reaper(Vec<u32>);
+
+impl Reaper {
+    fn watch(&mut self, v: &serde_json::Value) {
+        if let Some(pid) = v["pid"].as_u64() {
+            self.0.push(pid as u32);
+        }
+    }
+}
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        for pid in &self.0 {
+            // SAFETY: plain signal to a pid this test started.
+            unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
+        }
+    }
+}
+
+struct Rig {
+    home: tempfile::TempDir,
+    bin: tempfile::TempDir,
+    _tickets: tempfile::TempDir,
+    _web: tempfile::TempDir,
+    port: u16,
+}
+
+fn free_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+fn rig() -> Rig {
+    rig_on(free_port())
+}
+
+fn rig_on(port: u16) -> Rig {
+    let home = home_with_serve_token();
+    let bin = tempfile::tempdir().unwrap();
+    fake(bin.path(), "osh", "echo 'MCP server: off'");
+    let tickets = tempfile::tempdir().unwrap();
+    let web = tempfile::tempdir().unwrap();
+    std::fs::write(web.path().join("index.html"), "<html></html>").unwrap();
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            "tickets_dir = {:?}\nport = {port}\nweb_dir = {:?}\n",
+            tickets.path(),
+            web.path()
+        ),
+    )
+    .unwrap();
+    Rig {
+        home,
+        bin,
+        _tickets: tickets,
+        _web: web,
+        port,
+    }
+}
+
+fn detach_cmd(r: &Rig) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_millhouse"));
+    c.args(["serve", "--detach"])
+        .env("MILLHOUSE_HOME", r.home.path())
+        .env("PATH", format!("{}:/usr/bin:/bin", r.bin.path().display()));
+    c
+}
+
+fn detach(r: &Rig, reaper: &mut Reaper) -> (serde_json::Value, bool) {
+    let o = detach_cmd(r).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&o.stderr)));
+    reaper.watch(&v);
+    (v, o.status.success())
+}
+
+fn get_computers(port: u16) -> u16 {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        s,
+        "GET /api/computers HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+         Authorization: Bearer {SERVE_TOKEN}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    out.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+#[test]
+fn detach_starts_a_server_that_answers_and_survives() {
+    let r = rig();
+    let mut reaper = Reaper(vec![]);
+    let (v, ok) = detach(&r, &mut reaper);
+    assert!(ok);
+    assert_eq!(v["started"], true, "{v}");
+    assert_eq!(v["port"], r.port);
+    let pid = v["pid"].as_u64().unwrap() as i32;
+    assert_eq!(get_computers(r.port), 200);
+    // SAFETY: reads session ids only.
+    unsafe {
+        assert_ne!(libc::getsid(pid), libc::getsid(0));
+        assert_eq!(libc::kill(pid, 0), 0, "the server is still alive");
+    }
+}
+
+#[test]
+fn detached_serve_log_has_no_token() {
+    let r = rig();
+    let mut reaper = Reaper(vec![]);
+    let (v, _) = detach(&r, &mut reaper);
+    assert_eq!(v["started"], true, "{v}");
+    let log = r.home.path().join("serve.log");
+    let mode = std::fs::metadata(&log).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.contains("board:"), "{text}");
+    assert!(!text.contains(SERVE_TOKEN), "{text}");
+}
+
+#[test]
+fn second_detach_says_already_running() {
+    let r = rig();
+    let mut reaper = Reaper(vec![]);
+    let (first, _) = detach(&r, &mut reaper);
+    assert_eq!(first["started"], true, "{first}");
+    let (second, ok) = detach(&r, &mut reaper);
+    assert!(ok);
+    assert_eq!(second["started"], false);
+    assert_eq!(second["reason"], "already running");
+    assert_eq!(second["port"], r.port);
+    assert!(second.get("pid").is_none());
+}
+
+#[test]
+fn two_detaches_at_once_start_exactly_one() {
+    let r = rig();
+    let mut reaper = Reaper(vec![]);
+    let a = detach_cmd(&r)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let b = detach_cmd(&r)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut started = 0;
+    let mut already = 0;
+    for child in [a, b] {
+        let o = child.wait_with_output().unwrap();
+        assert!(o.status.success());
+        let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        reaper.watch(&v);
+        if v["started"] == true {
+            started += 1;
+        } else {
+            assert_eq!(v["reason"], "already running", "{v}");
+            already += 1;
+        }
+    }
+    assert_eq!((started, already), (1, 1));
+}
+
+#[test]
+fn port_in_use_by_another_program_reports_the_log_reason() {
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let r = rig_on(held.local_addr().unwrap().port());
+    let mut reaper = Reaper(vec![]);
+    let (v, ok) = detach(&r, &mut reaper);
+    assert!(!ok);
+    assert_eq!(v["started"], false, "{v}");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(!reason.is_empty());
+    let log = std::fs::read_to_string(r.home.path().join("serve.log")).unwrap();
+    assert!(log.contains(reason), "{reason} not in {log}");
+    assert!(!reason.contains(SERVE_TOKEN));
+    let ps = Command::new("ps")
+        .args(["-axo", "command"])
+        .output()
+        .unwrap();
+    let ps = String::from_utf8_lossy(&ps.stdout);
+    assert!(
+        !ps.lines()
+            .any(|l| l.contains("serve --detached") && l.contains(env!("CARGO_BIN_EXE_millhouse"))),
+        "a server was left behind"
+    );
+}
+
+#[test]
+fn detach_without_config_and_without_tickets_dir_fails_with_the_serve_message() {
+    let home = home_with_token();
+    let bin = tempfile::tempdir().unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_millhouse"))
+        .args(["serve", "--detach"])
+        .env("MILLHOUSE_HOME", home.path())
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["started"], false);
+    assert!(
+        v["reason"]
+            .as_str()
+            .unwrap()
+            .contains("pass --tickets-dir PATH on first run"),
+        "{v}"
+    );
+}
+
+#[test]
+fn detach_passes_tickets_dir_through() {
+    let home = home_with_token();
+    let bin = tempfile::tempdir().unwrap();
+    fake(bin.path(), "osh", "echo 'MCP server: off'");
+    let tickets = tempfile::tempdir().unwrap();
+    let mut reaper = Reaper(vec![]);
+    let o = Command::new(env!("CARGO_BIN_EXE_millhouse"))
+        .args(["serve", "--detach", "--tickets-dir"])
+        .arg(tickets.path())
+        .env("MILLHOUSE_HOME", home.path())
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    reaper.watch(&v);
+    let cfg = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+    assert!(
+        cfg.contains(tickets.path().to_str().unwrap()),
+        "{cfg} / {v}"
+    );
+}

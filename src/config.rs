@@ -191,7 +191,7 @@ pub fn default_home() -> io::Result<PathBuf> {
 }
 
 /// Create the home folder (owner-only) if it does not exist yet.
-fn ensure_home(home: &Path) -> io::Result<()> {
+pub fn ensure_home(home: &Path) -> io::Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)

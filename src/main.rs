@@ -34,6 +34,12 @@ enum Command {
         /// Folder holding the ticket files (required on first run, then saved).
         #[arg(long, value_name = "PATH")]
         tickets_dir: Option<PathBuf>,
+        /// Start the server in the background (log in `<home>/serve.log`) and print JSON.
+        #[arg(long, conflicts_with = "detached")]
+        detach: bool,
+        /// What `--detach` runs: like `serve`, but the `board:` line has no token.
+        #[arg(long, hide = true)]
+        detached: bool,
     },
     /// Check the prerequisites (osh, tokens, providers) and fix what can be fixed.
     Setup {
@@ -396,7 +402,18 @@ async fn project(command: ProjectCmd) -> std::io::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
+/// `serve --detach`: waits at most 10 s, prints one JSON line, exit 1 when it failed.
+fn serve_detach(tickets_dir: Option<&std::path::Path>) -> std::io::Result<ExitCode> {
+    let home = config::default_home()?;
+    let outcome = mcp_admin::detach(&home, tickets_dir, Duration::from_secs(10))?;
+    println!("{}", outcome.to_json());
+    Ok(match outcome {
+        mcp_admin::Detached::Failed(_) => ExitCode::FAILURE,
+        _ => ExitCode::SUCCESS,
+    })
+}
+
+async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<()> {
     let home = config::default_home()?;
     // One instance only, held until the process ends: a second one would block or cancel
     // the first one's runs. Taken before the tickets or the runner are touched.
@@ -466,7 +483,12 @@ async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
         Duration::from_secs(24 * 3600),
     ));
     println!("millhouse serving {}", cfg.tickets_dir.display());
-    println!("board: http://127.0.0.1:{}/#token={token}", cfg.port);
+    // A detached server's output goes to `serve.log`: the token must not.
+    if detached {
+        println!("board: http://127.0.0.1:{}/", cfg.port);
+    } else {
+        println!("board: http://127.0.0.1:{}/#token={token}", cfg.port);
+    }
     println!("MCP:   http://127.0.0.1:{}/mcp", cfg.port);
     axum::serve(listener, app).await
 }
@@ -475,7 +497,18 @@ async fn serve(tickets_dir: Option<PathBuf>) -> std::io::Result<()> {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     let r = match cli.command {
-        Command::Serve { tickets_dir } => serve(tickets_dir).await.map(|()| ExitCode::SUCCESS),
+        Command::Serve {
+            tickets_dir,
+            detach: true,
+            ..
+        } => serve_detach(tickets_dir.as_deref()),
+        Command::Serve {
+            tickets_dir,
+            detached,
+            ..
+        } => serve(tickets_dir, detached)
+            .await
+            .map(|()| ExitCode::SUCCESS),
         Command::Setup {
             yes,
             attachments,
