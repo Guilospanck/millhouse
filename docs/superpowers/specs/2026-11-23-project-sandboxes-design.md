@@ -47,7 +47,7 @@ Steps start in the worktree. Claude keeps its sessions per working folder, so `-
 
 **Running together.** The computer's `max_concurrent` limit is unchanged; tickets of one project may run side by side in its sandbox. The sandbox's CPU and memory come from the context's settings, as today.
 
-**When a ticket ends.** The worktree is kept, as the sandbox is today, so retries and `t` (take over) find it. When a ticket moves to `done`, the runner removes its worktree, its `/sandbox/tickets/<id>/` folder and its local branch, and deletes `millhouse/<id>` on the remote if it is still there (GitHub may have deleted it on merge) (owner, 2026-11-23). The delete runs inside the sandbox (`git push origin --delete millhouse/<id>`) through the repo provider, so the runner still never holds a token; the builder checks the sandbox policy allows it. A failed delete is a history line, not a blocked ticket.
+**When a ticket ends.** The worktree is kept, as the sandbox is today, so retries and `t` (take over) find it. When a ticket moves to `done`, the runner removes its worktree, its `/sandbox/tickets/<id>/` folder and its local branch. It never deletes `millhouse/<id>` on the remote: the owner deletes it, or GitHub does when the pull request is merged (owner, 2026-11-23, replacing the earlier remote delete). A failed cleanup is a history line, not a blocked ticket.
 
 **Take over (`t`) and the live view.** `t` opens a shell in the project's sandbox, in the ticket's worktree (`src/tui/tmux.rs:60,76` use `sandbox_name(context, ticket)` today; they take the project instead).
 

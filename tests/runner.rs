@@ -5782,27 +5782,6 @@ async fn done_again_after_reopen_cleans_again() {
 }
 
 #[tokio::test]
-async fn remote_delete_failure_is_a_history_line_not_blocked() {
-    let env = setup(1);
-    let id = done_ticket(&env).await;
-    sandbox_present(&env);
-    cleanup_replies(
-        &env,
-        Ok(json!({"exit_code": 3, "stdout": "", "stderr": "remote: deletion refused\n"})),
-    );
-    run_once(&env).await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::Done);
-    assert_eq!(
-        cleaned_lines(&t),
-        ["comment: runner: cleaned up; remote branch not deleted: remote: deletion refused"]
-    );
-    // Cleaned, so it is not tried again.
-    run_once(&env).await;
-    assert_eq!(cleanup_calls(&env).len(), 1);
-}
-
-#[tokio::test]
 async fn osh_down_leaves_it_for_the_next_tick() {
     let env = setup(1);
     let id = done_ticket(&env).await;
@@ -5839,7 +5818,7 @@ async fn done_ticket_with_no_sandbox_is_noted_and_left() {
     assert!(cleanup_calls(&env).is_empty());
     assert_eq!(
         cleaned_lines(&ticket(&env, &id)),
-        ["comment: runner: cleaned up (sandbox gone; branch left on the remote)"]
+        ["comment: runner: cleaned up (sandbox gone)"]
     );
     assert!(!mine.exists());
 }

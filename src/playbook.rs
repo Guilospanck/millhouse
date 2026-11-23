@@ -253,10 +253,10 @@ rm -rf -- "$files/screenshots" && mkdir -p "$files/screenshots"
 // same git lock as prepare: the worktree `$3/repo` is removed (one already gone is fine),
 // then the folder `$3`, stale worktree entries are pruned, and the local branch `$2` is
 // deleted (missing is fine; the worktree goes first, since git refuses to delete a branch
-// a worktree has checked out). Then, outside the lock, a remote branch `$2` is deleted
-// with `git push origin --delete`. Exit 0: all done (or nothing to do); 3: the remote
-// branch could not be deleted (stderr says why); 2: bad arguments; 4: the lock stayed
-// held for 20 s (stderr says "busy"), so nothing was touched.
+// a worktree has checked out). The remote branch is never touched: the owner deletes it, or
+// the forge does when its pull request is merged. Exit 0: all done (or nothing to do);
+// 2: bad arguments; 4: the lock stayed held for 20 s (stderr says "busy"), so nothing was
+// touched.
 /// The script that cleans up after a `done` ticket; see the comment above it in the source.
 pub const CLEANUP_SCRIPT: &str = concat!(
     r#"set -eu
@@ -282,19 +282,6 @@ else
 fi
 trap - EXIT
 unlock
-[ -d "$dir/.git" ] || exit 0
-cd "$dir"
-found=0
-git ls-remote --exit-code --heads origin "refs/heads/$2" >/dev/null 2>&1 || found=$?
-case "$found" in
-  0) ;;
-  2) exit 0;;
-  *) echo "cannot look up $2 on the remote" >&2; exit 3;;
-esac
-if ! out=$(git push origin --delete "$2" 2>&1); then
-  printf '%s\n' "$out" >&2
-  exit 3
-fi
 "#
 );
 
@@ -1910,7 +1897,7 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_script_removes_worktree_and_both_branches() {
+    fn cleanup_script_removes_worktree_and_local_branch_and_keeps_the_remote_one() {
         let f = GitFixture::new();
         f.prepare_and_push("T-1");
         f.prepare("T-2");
@@ -1924,7 +1911,8 @@ mod tests {
                 .count(),
             2
         );
-        assert_eq!(f.remote_heads("T-1"), "");
+        // The remote branch stays: the owner deletes it, or the forge does when the PR merges.
+        assert_ne!(f.remote_heads("T-1"), "");
         // Another ticket's worktree and branch are untouched.
         assert!(f.worktree("T-2").join(".git").exists());
         assert_eq!(f.branch("T-2"), "millhouse/T-2");
@@ -1944,23 +1932,6 @@ mod tests {
     fn cleanup_script_without_a_clone_exits_0() {
         let f = GitFixture::new();
         ok(f.cleanup("T-1"));
-    }
-
-    #[test]
-    fn cleanup_script_exits_3_and_says_why_when_the_remote_refuses() {
-        let f = GitFixture::new();
-        f.prepare_and_push("T-1");
-        f.git(&["config", "receive.denyDeletes", "true"], f.remote());
-        let out = f.cleanup("T-1");
-        assert_eq!(out.status.code(), Some(3));
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("denyDeletes")
-                || String::from_utf8_lossy(&out.stderr).contains("deletion"),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        // The local side is cleaned all the same.
-        assert!(!f.ticket_dir("T-1").exists());
     }
 
     #[test]

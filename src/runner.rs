@@ -124,8 +124,8 @@ fn share_hint(path: &Path) -> String {
 pub const LOST_RUN: &str = "runner restarted and lost the run";
 /// History note when the owner moved a ticket out of `working` mid-run.
 pub const CANCELLED_NOTE: &str = "runner: cancelled, ticket left working";
-/// History note (a comment) once a `done` ticket's worktree and branches are gone; the
-/// variants for a gone sandbox or a remote branch left behind continue the same text.
+/// History note (a comment) once a `done` ticket's worktree and local branch are gone; the
+/// variants for a gone sandbox or a failed cleanup continue the same text.
 pub const CLEANED_NOTE: &str = "runner: cleaned up";
 /// Most `done` tickets cleaned in one tick, so a tick stays short.
 const CLEAN_PER_TICK: usize = 3;
@@ -966,11 +966,11 @@ impl<T: OshTransport> Runner<T> {
 
     /// Clean up after `done` tickets the runner worked on (see [`needs_cleanup`]), at most
     /// `CLEAN_PER_TICK` per call: in the project's sandbox the worktree, the ticket folder
-    /// and both branches go (`CLEANUP_SCRIPT`), then the ticket's attachments copy on the
-    /// host, and one history comment says so. A sandbox that no longer exists is noted
-    /// (its branch stays on the remote). A remote branch that could not be deleted is a
-    /// history line, never a blocked ticket. An osh error, or the sandbox's git lock still
-    /// held (exit 4), leaves no comment, so the next tick tries again.
+    /// and the local branch go (`CLEANUP_SCRIPT`), then the ticket's attachments copy on the
+    /// host, and one history comment says so. The remote branch is left alone: the owner
+    /// deletes it, or the forge does when its pull request is merged. A sandbox that no
+    /// longer exists is noted. An osh error, or the sandbox's git lock still held (exit 4),
+    /// leaves no comment, so the next tick tries again.
     async fn clean_done(&self) {
         let done = self.tickets_in(Status::Done).await;
         let todo: Vec<(Ticket, String, Context)> = {
@@ -1009,7 +1009,7 @@ impl<T: OshTransport> Runner<T> {
                 _ => continue,
             }
             let note = if !sandboxes.contains(&sandbox) {
-                format!("{CLEANED_NOTE} (sandbox gone; branch left on the remote)")
+                format!("{CLEANED_NOTE} (sandbox gone)")
             } else {
                 let argv: Vec<String> = [
                     "sh",
@@ -1031,10 +1031,6 @@ impl<T: OshTransport> Runner<T> {
                 };
                 match r.exit_code {
                     0 => CLEANED_NOTE.to_string(),
-                    3 => reason_head(
-                        &format!("{CLEANED_NOTE}; remote branch not deleted: "),
-                        r.stderr.trim(),
-                    ),
                     // The git lock stayed held (a run of the project is cloning or
                     // fetching) and nothing was touched: the next tick tries again.
                     4 => {
@@ -3133,10 +3129,7 @@ mod tests {
         assert!(needs_cleanup(&with_history(&[STARTED, DONE])));
         assert!(!needs_cleanup(&with_history(&[STARTED, DONE, CLEANED])));
         // Variants of the cleaned note count too.
-        let sandbox_gone = (
-            "runner",
-            "comment: runner: cleaned up (sandbox gone; branch left on the remote)",
-        );
+        let sandbox_gone = ("runner", "comment: runner: cleaned up (sandbox gone)");
         assert!(!needs_cleanup(&with_history(&[
             STARTED,
             DONE,
