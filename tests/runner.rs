@@ -79,6 +79,7 @@ fn setup_full<T: OshTransport>(
         playbooks_dir: playbooks.then(|| dir.path().join("playbooks")),
         transcripts: Some(Transcripts::new(&dir.path().join(TRANSCRIPTS_HOME))),
         projects_dir: Some(dir.path().join("projects")),
+        shares_dir: Some(dir.path().join("shares")),
         usage: Some(millhouse::usage::Usage::open(dir.path()).unwrap()),
     };
     let runner = Runner::new_with(
@@ -1185,36 +1186,99 @@ fn agent_prompt_sent(fake: &FakeTransport) -> String {
         .to_string()
 }
 
+/// The share folder of `sandbox` under the test's home.
+fn share_of<T: OshTransport>(env: &Env<T>, sandbox: &str) -> std::path::PathBuf {
+    env.dir
+        .path()
+        .join("shares")
+        .join(sandbox)
+        .join("attachments")
+}
+
 #[tokio::test(start_paused = true)]
-async fn ticket_with_attachments_requests_a_read_only_share() {
+async fn every_sandbox_spec_carries_its_share() {
+    // A ticket without attachments still asks for the share, and the folder exists.
+    let env = setup(1);
+    queued(&env, Priority::Normal, Context::Personal);
+    script_run(&env.fake, result_file(DONE));
+    run_once(&env).await;
+    let spec = &calls_of(&env.fake, "sandbox_apply")[0]["spec"];
+    let path = share_of(&env, "mh-p-app");
+    assert_eq!(
+        spec["share"],
+        json!({"path": path.to_str().unwrap(), "rw": false})
+    );
+    assert!(path.is_dir());
+    let prompt = agent_prompt_sent(&env.fake);
+    assert!(!prompt.contains("/sandbox/attachments") && !prompt.contains(NOTE_SKIPPED));
+}
+
+#[tokio::test(start_paused = true)]
+async fn attachments_are_copied_under_the_ticket_id() {
     let env = setup(1);
     let id = queued_with(&env, &["bug"], true);
     script_run(&env.fake, result_file(DONE));
     run_once(&env).await;
     let t = ticket(&env, &id);
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    let spec = &calls_of(&env.fake, "sandbox_apply")[0]["spec"];
-    let path = env.store.dir().join(format!("{id}.attachments"));
-    assert_eq!(
-        spec["share"],
-        json!({"path": path.to_str().unwrap(), "rw": false})
-    );
+    let copy = share_of(&env, "mh-p-app").join(&id).join("log.txt");
+    assert_eq!(std::fs::read(copy).unwrap(), b"stack trace");
     let prompt = agent_prompt_sent(&env.fake);
     assert!(
-        prompt.contains(&format!("/sandbox/{id}.attachments")),
+        prompt.contains(&format!("/sandbox/attachments/{id}")),
         "{prompt}"
     );
     assert!(!prompt.contains(NOTE_SKIPPED));
+}
 
-    // Without attachments, no share is asked for and the prompt names no folder.
+#[tokio::test(start_paused = true)]
+async fn staging_replaces_the_ticket_folder_and_skips_symlinks() {
     let env = setup(1);
-    queued(&env, Priority::Normal, Context::Personal);
+    let id = queued_with(&env, &["bug"], true);
+    // A leftover from an earlier run, and a symlink in the ticket's attachments folder.
+    let folder = share_of(&env, "mh-p-app").join(&id);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("gone.txt"), b"old").unwrap();
+    let secret = env.dir.path().join("secret.txt");
+    std::fs::write(&secret, b"secret").unwrap();
+    let att = env.store.dir().join(format!("{id}.attachments"));
+    std::os::unix::fs::symlink(&secret, att.join("link.txt")).unwrap();
+    script_run(&env.fake, result_file(DONE));
+    run_once(&env).await;
+    assert!(folder.join("log.txt").is_file());
+    assert!(!folder.join("gone.txt").exists());
+    assert!(std::fs::symlink_metadata(folder.join("link.txt")).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn work_and_personal_shares_differ() {
+    let env = setup_with(1, &format!("{PERSONAL}{WORK}"));
+    let id = env
+        .store
+        .create(
+            NewTicket {
+                title: "Fix login".into(),
+                project: "app".into(),
+                context: Context::Work,
+                tags: vec![],
+                description: "Users cannot log in.".into(),
+                priority: Some(Priority::Normal),
+            },
+            "owner",
+        )
+        .unwrap()
+        .id;
+    env.store
+        .add_attachment(&id, "log.txt", b"stack trace", "owner")
+        .unwrap();
+    env.store.queue(&id, "owner").unwrap();
     script_run(&env.fake, result_file(DONE));
     run_once(&env).await;
     let spec = &calls_of(&env.fake, "sandbox_apply")[0]["spec"];
-    assert!(spec.get("share").is_none(), "{spec}");
-    let prompt = agent_prompt_sent(&env.fake);
-    assert!(!prompt.contains(".attachments") && !prompt.contains(NOTE_SKIPPED));
+    let path = share_of(&env, "mh-w-app");
+    assert_eq!(spec["share"]["path"], json!(path.to_str().unwrap()));
+    assert!(path.join(&id).join("log.txt").is_file());
+    assert!(!share_of(&env, "mh-p-app").join(&id).exists());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1258,7 +1322,7 @@ async fn refused_share_blocks_with_steps_and_tag_hint() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn no_attachments_tag_skips_share_and_prompt_says_so() {
+async fn no_attachments_tag_copies_nothing_and_prompt_says_so() {
     let env = setup(1);
     let id = queued_with(&env, &["bug", "no-attachments"], true);
     script_run(&env.fake, result_file(DONE));
@@ -1266,10 +1330,11 @@ async fn no_attachments_tag_skips_share_and_prompt_says_so() {
     let t = ticket(&env, &id);
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
     let spec = &calls_of(&env.fake, "sandbox_apply")[0]["spec"];
-    assert!(spec.get("share").is_none(), "{spec}");
+    assert!(spec.get("share").is_some(), "{spec}");
+    assert!(!share_of(&env, "mh-p-app").join(&id).exists());
     let prompt = agent_prompt_sent(&env.fake);
     assert!(prompt.contains(NOTE_SKIPPED), "{prompt}");
-    assert!(!prompt.contains(".attachments"), "{prompt}");
+    assert!(!prompt.contains("/sandbox/attachments"), "{prompt}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1485,15 +1550,6 @@ async fn retry_of_blocked_ticket_reuses_sandbox_name() {
     for e in &execs {
         assert_eq!(e["name"], json!(sandbox_of(&id)));
     }
-    // The reused sandbox keeps the share it was made with; the history says so, once.
-    let notes: Vec<&str> = t
-        .history
-        .iter()
-        .filter(|h| h.actor == "runner" && h.text.contains("keeps the share"))
-        .map(|h| h.text.as_str())
-        .collect();
-    assert_eq!(notes.len(), 1, "{:#?}", t.history);
-    assert!(notes[0].contains(&sandbox_of(&id)), "{}", notes[0]);
 }
 
 /// A reused sandbox holding an earlier run's `/sandbox/result.json`: the `cat` reads that

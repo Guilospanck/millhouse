@@ -701,6 +701,7 @@ struct Inner<T: OshTransport> {
     status: RunnerStatus,
     playbooks_dir: Option<PathBuf>,
     projects_dir: Option<PathBuf>,
+    shares_dir: Option<PathBuf>,
     transcripts: Option<Transcripts>,
     /// Where a saved Claude step's rate limit windows are recorded.
     usage: Option<WindowUsage>,
@@ -725,6 +726,40 @@ pub struct Runner<T: OshTransport> {
     inner: Arc<Inner<T>>,
 }
 
+/// The folder under the millhouse home with one share folder per sandbox.
+pub const SHARES_DIR: &str = "shares";
+/// The folder inside a sandbox's share folder; osh mounts it at `/sandbox/attachments`.
+const SHARE_FOLDER: &str = "attachments";
+
+/// The folder `<share>/<id>` holds exactly the regular files of `from` (none when `None`).
+/// Symlinks and sub-folders are skipped: a link could point at a host file outside the
+/// ticket's folder. Folders are made with mode 0700.
+fn stage_files(share: &Path, id: &str, from: Option<&PathBuf>) -> io::Result<()> {
+    let to = share.join(id);
+    match std::fs::remove_dir_all(&to) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    create_private_dir(share)?;
+    let Some(from) = from else {
+        return Ok(());
+    };
+    create_private_dir(&to)?;
+    let entries = match std::fs::read_dir(from) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        // `file_type` does not follow links, so a symlink is not `is_file`.
+        if entry.file_type()?.is_file() {
+            std::fs::copy(entry.path(), to.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
 /// The playbook folder under the millhouse home.
 pub const PLAYBOOKS_DIR: &str = "playbooks";
 
@@ -739,6 +774,8 @@ pub struct RunnerExtras {
     pub transcripts: Option<Transcripts>,
     /// The project folder; `None` clones every project from its context's template.
     pub projects_dir: Option<PathBuf>,
+    /// The folder holding one share folder per sandbox; `None` makes sandboxes without a share.
+    pub shares_dir: Option<PathBuf>,
     /// Where Claude's rate limit windows are recorded; `None` records nothing.
     pub usage: Option<WindowUsage>,
 }
@@ -793,6 +830,7 @@ impl<T: OshTransport> Runner<T> {
                 status: extras.status,
                 playbooks_dir: extras.playbooks_dir,
                 projects_dir: extras.projects_dir,
+                shares_dir: extras.shares_dir,
                 transcripts: extras.transcripts,
                 usage: extras.usage,
                 save_osh: Mutex::new(None),
@@ -1264,7 +1302,7 @@ impl<T: OshTransport> Runner<T> {
         let t = read.map_err(|e| End::Blocked(reason(&format!("{LOST_RUN}: "), &e.to_string())))?;
         let (ctx, project) = self.settings(&t).map_err(End::Blocked)?;
         let repo_url = self.repo_url(&ctx, &project).await.map_err(End::Blocked)?;
-        let (_, note) = self.attachments(&t);
+        let note = Self::attachment_note(&t);
         let mut plan = legacy_plan(&t, &repo_url, &project, &note, ctx.stage_max_secs);
         plan.started = utc_stamp();
         plan.index = plan
@@ -1312,24 +1350,44 @@ impl<T: OshTransport> Runner<T> {
         spec
     }
 
-    /// The read-only share of the ticket's attachments folder, and what the agent is told.
-    /// The tag `no-attachments` skips the share; the prompt then says files were left out.
-    fn attachments(&self, t: &Ticket) -> (Option<Value>, AttachmentNote) {
+    /// The folder osh shares read-only into `sandbox`: `<home>/shares/<sandbox>/attachments`
+    /// (osh mounts a share at `/sandbox/<folder name>`, so it appears at
+    /// `/sandbox/attachments`). The sandbox name holds the context, so a work ticket's
+    /// files never reach a personal sandbox. `None` when the runner has no shares folder.
+    fn share_dir(&self, sandbox: &str) -> Option<PathBuf> {
+        let dir = self.inner.shares_dir.as_ref()?;
+        Some(dir.join(sandbox).join(SHARE_FOLDER))
+    }
+
+    /// What the agent is told about the ticket's attachments. The tag `no-attachments`
+    /// leaves them out; the prompt then says so.
+    fn attachment_note(t: &Ticket) -> AttachmentNote {
         if t.attachments.is_empty() {
-            return (None, AttachmentNote::None);
-        }
-        if t.tags.iter().any(|g| g == NO_ATTACHMENTS_TAG) {
-            return (None, AttachmentNote::Skipped);
-        }
-        // osh mounts a share at /sandbox/<folder name>.
-        let folder = format!("{}.attachments", t.id);
-        let path = self.inner.store.dir().join(&folder);
-        (
-            Some(json!({ "path": path.to_string_lossy(), "rw": false })),
+            AttachmentNote::None
+        } else if t.tags.iter().any(|g| g == NO_ATTACHMENTS_TAG) {
+            AttachmentNote::Skipped
+        } else {
             AttachmentNote::Provided {
-                dir: format!("/sandbox/{folder}"),
-            },
-        )
+                dir: format!("/sandbox/{SHARE_FOLDER}/{}", t.id),
+            }
+        }
+    }
+
+    /// Put the ticket's attachments into the sandbox's share folder at `<id>/`, replacing
+    /// what an earlier run left there (so a removed attachment does not linger). A ticket
+    /// without files or with the tag `no-attachments` leaves the folder empty.
+    async fn stage_attachments(&self, t: &Ticket, sandbox: &str) -> io::Result<AttachmentNote> {
+        let note = Self::attachment_note(t);
+        let Some(share) = self.share_dir(sandbox) else {
+            return Ok(note);
+        };
+        let from = self.inner.store.dir().join(format!("{}.attachments", t.id));
+        let id = t.id.clone();
+        let copy = matches!(note, AttachmentNote::Provided { .. });
+        tokio::task::spawn_blocking(move || stage_files(&share, &id, copy.then_some(&from)))
+            .await
+            .map_err(io::Error::other)??;
+        Ok(note)
     }
 
     /// Everything between the claim and the final status. `started`: the claim time.
@@ -1347,7 +1405,13 @@ impl<T: OshTransport> Runner<T> {
             return End::Blocked("ticket has no context".into());
         };
         let sandbox = sandbox_name(context, project);
-        let (share, note) = self.attachments(t);
+        // Every sandbox spec carries its share, so a later ticket's files work in a sandbox
+        // that already exists.
+        let note = match self.stage_attachments(t, &sandbox).await {
+            Ok(n) => n,
+            Err(e) => return End::Blocked(reason("cannot stage attachments: ", &e.to_string())),
+        };
+        let share = self.share_dir(&sandbox);
         let mut sel = playbooks::select(files, t);
         // No playbook fits: today's run, which never retries.
         if sel.files.is_empty() {
@@ -1364,23 +1428,15 @@ impl<T: OshTransport> Runner<T> {
         );
         let mut spec = Self::sandbox_spec(&sandbox, ctx, repo_url);
         if let Some(share) = &share {
-            spec["share"] = share.clone();
+            spec["share"] = json!({ "path": share.to_string_lossy(), "rw": false });
         }
         match self.inner.osh.create_sandbox(spec).await {
-            Ok(reply) => {
-                // A share is fixed when a sandbox is made; osh leaves an existing one as is.
-                if reply["action"] == "unchanged" && !t.attachments.is_empty() {
-                    let note = format!(
-                        "runner: reused sandbox {sandbox}; it keeps the share it was created with"
-                    );
-                    self.comment(&t.id, &note).await;
-                }
-            }
+            Ok(_) => {}
             // osh was not reached, so nothing has started: the next wake can safely retry.
             Err(OshError::Unreachable(_)) => return End::Requeue,
             // The create was sent and may still be going on: never create a second time.
             Err(OshError::TimedOut(_)) => return End::Blocked(CREATE_TIMED_OUT.into()),
-            Err(OshError::Refused(m)) if share.is_some() => {
+            Err(OshError::Refused(m)) if !t.attachments.is_empty() && share.is_some() => {
                 return End::Blocked(reason_head(&format!("{SHARE_HINT}\n"), &m));
             }
             Err(OshError::Refused(m)) => return End::Blocked(reason_head("", &m)),
@@ -2780,6 +2836,7 @@ pub async fn start(
         playbooks_dir: Some(home.join(PLAYBOOKS_DIR)),
         transcripts: Some(Transcripts::new(home)),
         projects_dir: Some(home.join(PROJECTS_DIR)),
+        shares_dir: Some(home.join(SHARES_DIR)),
         usage,
     };
     let runner = Runner::new_with(
