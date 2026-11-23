@@ -1,6 +1,7 @@
 //! Live panes and the shell in tmux. Every command is built as an argument list and run
 //! without a shell; the ticket id is checked first; nothing secret is passed on.
 
+use crate::playbook::TicketFiles;
 use crate::runner::sandbox_name;
 use crate::ticket::Context;
 use std::io;
@@ -64,8 +65,10 @@ pub fn get_argv(project: &str, context: Context) -> Vec<String> {
 }
 
 /// The argument list that opens a tmux window, named after the ticket, with a shell in
-/// the project's sandbox.
+/// the project's sandbox, started in the ticket's worktree. The ticket is only ever an
+/// argv element, never part of the `sh -c` text.
 pub fn shell_argv(ticket: &str, project: &str, context: Context) -> Vec<String> {
+    let worktree = TicketFiles::for_ticket(ticket).worktree();
     [
         "tmux",
         "new-window",
@@ -73,8 +76,16 @@ pub fn shell_argv(ticket: &str, project: &str, context: Context) -> Vec<String> 
         ticket,
         "openshell",
         "sandbox",
-        "connect",
+        "exec",
+        "-n",
         &sandbox_name(context, project),
+        "--tty",
+        "--workdir",
+        &worktree,
+        "--",
+        "sh",
+        "-c",
+        "exec \"${SHELL:-sh}\" -l",
     ]
     .map(String::from)
     .to_vec()
@@ -208,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn shell_argv_uses_sandbox_name_of_the_project() {
+    fn shell_argv_starts_in_the_worktree() {
         let v = shell_argv("T-0007", "millhouse", Context::Personal);
         assert_eq!(
             v,
@@ -219,10 +230,24 @@ mod tests {
                 "T-0007",
                 "openshell",
                 "sandbox",
-                "connect",
-                "mh-p-millhouse"
+                "exec",
+                "-n",
+                "mh-p-millhouse",
+                "--tty",
+                "--workdir",
+                "/sandbox/tickets/T-0007/repo",
+                "--",
+                "sh",
+                "-c",
+                "exec \"${SHELL:-sh}\" -l"
             ]
         );
+    }
+
+    #[test]
+    fn shell_argv_uses_sandbox_name_of_the_project() {
+        let v = shell_argv("T-0007", "millhouse", Context::Personal);
+        assert_eq!(v[8], "mh-p-millhouse");
         assert_eq!(
             get_argv("millhouse", Context::Work),
             ["openshell", "sandbox", "get", "mh-w-millhouse"]
