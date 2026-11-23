@@ -1,5 +1,7 @@
-//! The bottom line: counts on the left, the main keys on the right. No background.
+//! The bottom line: counts on the left, the keys of what is on screen on the right. No
+//! background.
 
+use super::super::layout::Part;
 use super::super::state::App;
 use super::super::theme;
 use ratatui::Frame;
@@ -9,8 +11,22 @@ use ratatui::widgets::Paragraph;
 use serde_json::Value;
 use std::time::Instant;
 
-/// (key, word) pairs of the hint on the right; the keys are bright.
-const HINT: [(&str, &str); 8] = [
+/// What fills the screen, which decides the keys the hint shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    /// The normal layout of parts.
+    Main,
+    /// One part zoomed to the whole screen.
+    Zoom(Part),
+    /// The MCP panel; `confirming` while it asks y/n.
+    Mcp { confirming: bool },
+}
+
+type Hint = &'static [(&'static str, &'static str)];
+
+/// (key, word) pairs of the hint on the right; the keys are bright. Pairs drop from the
+/// front when the line is short, so the last ones stay.
+const MAIN: Hint = &[
     ("[", "projects"),
     ("-", "board"),
     ("]", "details"),
@@ -20,8 +36,67 @@ const HINT: [(&str, &str); 8] = [
     (":q", "quit"),
     ("?", "keys"),
 ];
+const ZOOM_LEFT: Hint = &[
+    ("J/K", "project"),
+    ("N", "new project"),
+    ("j/k", "move"),
+    ("z/esc", "unzoom"),
+    (":q", "quit"),
+    ("?", "keys"),
+];
+const ZOOM_BOARD: Hint = &[
+    ("H/L", "move card"),
+    ("q", "queue"),
+    ("c", "new"),
+    ("enter", "open"),
+    ("h/l", "lane"),
+    ("j/k", "card"),
+    ("z/esc", "unzoom"),
+    (":q", "quit"),
+    ("?", "keys"),
+];
+const ZOOM_DETAILS: Hint = &[
+    ("e", "edit"),
+    ("enter", "open"),
+    ("j/k", "scroll"),
+    ("z/esc", "unzoom"),
+    (":q", "quit"),
+    ("?", "keys"),
+];
+const ZOOM_LIVE: Hint = &[
+    ("t", "shell"),
+    ("L", "split"),
+    ("tab", "agent"),
+    ("G", "follow end"),
+    ("j/k", "scroll"),
+    ("z/esc", "unzoom"),
+    (":q", "quit"),
+    ("?", "keys"),
+];
+const MCP: Hint = &[
+    ("o", "osh stop"),
+    ("s", "osh start"),
+    ("x", "remove"),
+    ("r", "register"),
+    ("S", "start server"),
+    ("j/k", "computer"),
+    ("esc", "close"),
+];
+const MCP_CONFIRM: Hint = &[("y", "yes"), ("n/esc", "cancel")];
 
-pub fn draw(f: &mut Frame, app: &App, area: Rect) {
+fn hint_for(screen: Screen) -> Hint {
+    match screen {
+        Screen::Main => MAIN,
+        Screen::Zoom(Part::Left) => ZOOM_LEFT,
+        Screen::Zoom(Part::Board) => ZOOM_BOARD,
+        Screen::Zoom(Part::Details) => ZOOM_DETAILS,
+        Screen::Zoom(Part::Live) => ZOOM_LIVE,
+        Screen::Mcp { confirming: false } => MCP,
+        Screen::Mcp { confirming: true } => MCP_CONFIRM,
+    }
+}
+
+pub fn draw(f: &mut Frame, app: &App, area: Rect, screen: Screen) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -62,7 +137,7 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
     let left_w: usize = left.iter().map(Span::width).sum();
 
     let room = (area.width as usize).saturating_sub(left_w + 2);
-    let hint = fit_hint(room);
+    let hint = fit_hint(hint_for(screen), room);
 
     f.render_widget(Paragraph::new(Line::from(left)), area);
     if !hint.is_empty() {
@@ -71,11 +146,11 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
 }
 
 /// The hint pairs that fit in `room` columns: pairs are dropped from the front, so the
-/// last ones (always `? keys`) stay. Empty when not even the last fits.
-fn fit_hint(room: usize) -> Vec<Span<'static>> {
-    for first in 0..HINT.len() {
+/// last ones (`? keys`, `esc close`) stay. Empty when not even the last fits.
+fn fit_hint(pairs: Hint, room: usize) -> Vec<Span<'static>> {
+    for first in 0..pairs.len() {
         let mut hint = vec![];
-        for (i, (k, w)) in HINT[first..].iter().enumerate() {
+        for (i, (k, w)) in pairs[first..].iter().enumerate() {
             if i > 0 {
                 hint.push(Span::raw(" "));
             }

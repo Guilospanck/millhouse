@@ -1027,3 +1027,36 @@ fn panel_takes_over_the_screen_above_the_bottom_line() {
     }
     assert!(t.contains("need you"), "the bottom line stays");
 }
+
+#[test]
+fn bottom_hint_follows_what_is_on_screen() {
+    let a = app(vec![]);
+    let last = |b: &Buffer| row(b, b.area.height - 1);
+
+    let (b, _) = render(&a, &Layout::default(), 200, 24);
+    assert!(last(&b).contains("n next needs you"), "{}", last(&b));
+
+    let (b, _) = render(&a, &zoom(Part::Live), 200, 24);
+    let l = last(&b);
+    assert!(
+        l.contains("G follow end") && l.contains("z/esc unzoom"),
+        "{l}"
+    );
+    assert!(!l.contains("next needs you"), "{l}");
+
+    let (b, _) = render(&a, &zoom(Part::Board), 200, 24);
+    let l = last(&b);
+    assert!(l.contains("h/l lane") && l.contains("H/L move card"), "{l}");
+
+    let mut p = McpPanel::new(&[Computer::this_mac()], "this Mac");
+    let (b, _) = panel_screen(&p, 200, 24);
+    let l = last(&b);
+    assert!(l.contains("r register") && l.contains("esc close"), "{l}");
+    assert!(!l.contains(":q quit") && !l.contains("z zoom"), "{l}");
+
+    p.confirm = Some(crate::tui::mcp_panel::Confirm::Remove(0));
+    let (b, _) = panel_screen(&p, 200, 24);
+    let l = last(&b);
+    assert!(l.contains("y yes") && l.contains("n/esc cancel"), "{l}");
+    assert!(!l.contains("r register"), "{l}");
+}

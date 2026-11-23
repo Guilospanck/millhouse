@@ -233,7 +233,15 @@ pub fn draw_mcp(f: &mut Frame, app: &App, p: &crate::tui::mcp_panel::McpPanel) -
     if area.width == 0 || area.height < 2 {
         return HitMap::default();
     }
-    bottom::draw(f, app, Rect::new(area.x, area.bottom() - 1, area.width, 1));
+    let screen = bottom::Screen::Mcp {
+        confirming: p.confirm.is_some(),
+    };
+    bottom::draw(
+        f,
+        app,
+        Rect::new(area.x, area.bottom() - 1, area.width, 1),
+        screen,
+    );
     mcp::draw(f, Rect::new(area.x, area.y, area.width, area.height - 1), p)
 }
 
@@ -248,7 +256,16 @@ pub fn draw(f: &mut Frame, app: &App, layout: &Layout) -> HitMap {
         return hits;
     }
     let main = Rect::new(area.x, area.y, area.width, area.height - 1);
-    bottom::draw(f, app, Rect::new(area.x, area.bottom() - 1, area.width, 1));
+    let screen = match layout.zoom.filter(|z| layout.visible(*z)) {
+        Some(z) => bottom::Screen::Zoom(z),
+        None => bottom::Screen::Main,
+    };
+    bottom::draw(
+        f,
+        app,
+        Rect::new(area.x, area.bottom() - 1, area.width, 1),
+        screen,
+    );
 
     let focus = |p: Part| layout.focus == p;
     let part = |f: &mut Frame, hits: &mut HitMap, p: Part, r: Rect| {
