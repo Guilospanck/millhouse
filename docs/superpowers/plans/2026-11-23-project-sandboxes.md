@@ -10,6 +10,18 @@
 
 **Spec:** `docs/superpowers/specs/2026-11-23-project-sandboxes-design.md`
 
+## Checked facts
+
+Date: 2026-11-23. `osh --version`: osh 0.7.2. `openshell --version`: openshell 0.1.9. Sandboxes made with `osh sandbox create --spec F --gateway G --allow-share` (image `claude-code:latest`, repo grant `MILLHOUSE_GITHUB_TOKEN`, read-only share of a scratch folder); all deleted afterwards.
+
+- (a) File added to a share after creation is visible inside:
+  - `openshell-vm`: YES. Added `b.txt` on the host after create, then `osh sandbox exec mh-probe-vm --gateway openshell-vm -- sh -c 'ls /sandbox/attachments; cat /sandbox/attachments/b.txt'` gave `"stdout":"a.txt\nb.txt\nsecond\n"`.
+  - `openshell-docker`: NOT TESTABLE here. Create fails before the share is used: `ControlSupervisorStartFailed: create Docker supervisor staging container: Docker responded with status code 404: No such image: sha256:f1ec231b...` (the gateway's supervisor image is missing; unrelated to the share). Needs the owner to fix that gateway, or accept vm only. The docker bind mount is the same kind of mount (`driver-config-json` `docker.mounts` type `bind`), but this is unverified.
+- (b) `flock` in `claude-code:latest`: YES. `command -v flock` printed `/usr/bin/flock`.
+- (c) Push and delete of `millhouse/probe` from a sandbox with the repo grant: YES. `git push origin millhouse/probe` gave `* [new branch] millhouse/probe -> millhouse/probe`; `git push origin --delete millhouse/probe` gave `- [deleted] millhouse/probe`; `git ls-remote --heads https://github.com/Guilospanck/millhouse millhouse/probe` printed nothing afterwards.
+- (d) `openshell sandbox connect` runs a command: NO. Usage is `openshell sandbox connect [OPTIONS] [NAME]`; its only options are `--editor` and the gateway flags. For a shell in a folder use `openshell sandbox exec [OPTIONS] [SANDBOX] -- <COMMAND>...` with `--workdir <WORKDIR>` and `--tty`, for example `openshell sandbox exec -n NAME --tty --workdir /sandbox/proj -- bash -l`.
+
+
 ## Global Constraints
 
 - Sandbox name: `mh-<p|w>-<slug>`, at most `SANDBOX_NAME_MAX` = 19 characters; slug = project lower-cased, every char outside `a-z0-9-` → `-`; a slug over 14 chars → its first 9 chars + `-` + 4 lower-case hex chars of a hash of the full project name.
