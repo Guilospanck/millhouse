@@ -137,10 +137,14 @@ pub const LOCK_SNIPPET: &str = lock_snippet!();
 // Ticket-derived values are never part of this text. The two hook files make Claude Code
 // refuse to stop until it has written the result file or a question. Under the git lock
 // (several tickets of the project prepare in one sandbox): one clone per project at
-// `/sandbox/$1`, cloned or fetched; a fresh sandbox has no git identity, so one is set in
-// the clone (never globally; its worktrees share it) unless any is set. The ticket's
-// worktree `$4/repo` on branch `$3` (the local branch, else the remote one tracked, else a
-// new one from `origin/HEAD`) is added only when absent, so a retry keeps its work. With an
+// `/sandbox/$1`, cloned or fetched (and `origin/HEAD` set again, in case the remote's
+// default branch changed); a fresh sandbox has no git identity, so one is set in the clone
+// (never globally; its worktrees share it) unless any is set. The ticket's worktree
+// `$4/repo` on branch `$3` (the local branch, else the remote one tracked, else a new one
+// from `origin/HEAD`, else from the clone's `HEAD`, else an unborn branch for an empty
+// remote) is added only when absent, so a retry keeps its work. A clone that has `$3`
+// checked out itself (the old layout) is detached first, since a branch can be checked
+// out in one place only. With an
 // empty `$4`, the old layout: `$3` checked out in the clone itself. Last, the ticket's
 // earlier result, verdict, question and screenshots are removed, so only this run's agent
 // can write what the runner reads; no other ticket's files are touched.
@@ -172,6 +176,7 @@ esac
     r#"dir="/sandbox/$1"
 if [ -d "$dir/.git" ]; then
   git -C "$dir" fetch --prune origin
+  git -C "$dir" remote set-head origin --auto >/dev/null 2>&1 || :
 else
   git clone -- "$2" "$dir"
 fi
@@ -188,13 +193,18 @@ if [ -z "$4" ]; then
   fi
 elif [ ! -e "$4/repo/.git" ]; then
   git worktree prune
+  if [ "$(git symbolic-ref --quiet --short HEAD || :)" = "$3" ]; then
+    git checkout --quiet --detach
+  fi
   mkdir -p "$4"
   if git rev-parse --verify --quiet "refs/heads/$3" >/dev/null; then
     git worktree add "$4/repo" "$3"
   elif git rev-parse --verify --quiet "refs/remotes/origin/$3" >/dev/null; then
     git worktree add --track -b "$3" "$4/repo" "origin/$3"
+  elif base=$(git rev-parse --verify --quiet origin/HEAD) || base=$(git rev-parse --verify --quiet HEAD); then
+    git worktree add --no-track -b "$3" "$4/repo" "$base"
   else
-    git worktree add --no-track -b "$3" "$4/repo" origin/HEAD
+    git worktree add --orphan -b "$3" "$4/repo"
   fi
 fi
 trap - EXIT
@@ -1606,6 +1616,19 @@ mod tests {
 
     impl GitFixture {
         fn new() -> Self {
+            let f = Self::empty();
+            let seed = f.tmp.path().join("seed");
+            f.git(
+                &["clone", "-q", &f.remote(), seed.to_str().unwrap()],
+                f.tmp.path(),
+            );
+            f.commit(&seed, "init");
+            f.git(&["push", "-q", "origin", "HEAD:refs/heads/main"], &seed);
+            f
+        }
+
+        /// A remote with no commits at all.
+        fn empty() -> Self {
             let f = Self {
                 tmp: tempfile::tempdir().unwrap(),
             };
@@ -1615,13 +1638,6 @@ mod tests {
                 &["-c", "init.defaultBranch=main", "init", "--bare", "-q"],
                 f.remote(),
             );
-            let seed = f.tmp.path().join("seed");
-            f.git(
-                &["clone", "-q", &f.remote(), seed.to_str().unwrap()],
-                f.tmp.path(),
-            );
-            f.commit(&seed, "init");
-            f.git(&["push", "-q", "origin", "HEAD:refs/heads/main"], &seed);
             f
         }
 
@@ -1801,6 +1817,54 @@ mod tests {
         std::fs::write(&work, "kept").unwrap();
         f.prepare("T-1");
         assert_eq!(std::fs::read_to_string(&work).unwrap(), "kept");
+    }
+
+    #[test]
+    fn prepare_detaches_a_clone_on_the_ticket_branch() {
+        // A clone kept from the old layout, with the ticket's branch checked out in it.
+        let f = GitFixture::new();
+        let clone = f.root().join("app");
+        f.git(
+            &["clone", "-q", &f.remote(), clone.to_str().unwrap()],
+            f.root(),
+        );
+        f.git(&["checkout", "-q", "-b", "millhouse/T-1"], &clone);
+        let want = f.commit(&clone, "old layout work");
+        f.prepare("T-1");
+        assert_eq!(f.branch("T-1"), "millhouse/T-1");
+        assert_eq!(f.head("T-1"), want);
+    }
+
+    #[test]
+    fn prepare_follows_a_renamed_default_branch() {
+        let f = GitFixture::new();
+        f.prepare("T-1");
+        // The remote's default branch becomes `trunk`, with a new commit; `main` is gone.
+        f.git(&["branch", "-m", "main", "trunk"], f.remote());
+        let seed = f.tmp.path().join("seed");
+        let want = f.commit(&seed, "on trunk");
+        f.git(&["push", "-q", "origin", "HEAD:refs/heads/trunk"], &seed);
+        f.prepare("T-2");
+        assert_eq!(f.branch("T-2"), "millhouse/T-2");
+        assert_eq!(f.head("T-2"), want);
+    }
+
+    #[test]
+    fn prepare_on_an_empty_remote_starts_an_unborn_branch() {
+        let f = GitFixture::empty();
+        f.prepare("T-1");
+        assert_eq!(f.branch("T-1"), "millhouse/T-1");
+        let head = f
+            .git_cmd(
+                &["rev-parse", "--verify", "--quiet", "HEAD"],
+                f.worktree("T-1"),
+            )
+            .output()
+            .unwrap();
+        assert!(!head.status.success(), "no commit yet");
+        // A retry keeps it.
+        f.prepare("T-1");
+        assert_eq!(f.branch("T-1"), "millhouse/T-1");
     }
 
     #[test]
