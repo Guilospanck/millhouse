@@ -137,6 +137,10 @@ pub enum Job {
         ticket: String,
         context: Context,
     },
+    /// `serve --detach` on the named computer (the board's).
+    StartServer {
+        computer: String,
+    },
 }
 
 /// Run a [`Job::Project`] against the server.
@@ -175,7 +179,7 @@ pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
             .map(|()| String::new())
             .map_err(|e| e.to_string()),
         Job::Shell { ticket, context } => tmux.shell(ticket, *context).map(|()| String::new()),
-        Job::Project { .. } => Err("not a tmux job".into()),
+        Job::Project { .. } | Job::StartServer { .. } => Err("not a tmux job".into()),
     };
     Msg::Done {
         kind: DoneKind::Tmux,
@@ -205,9 +209,40 @@ pub fn finish(
             }
             _ => app.set_flash(m, now),
         },
+        (DoneKind::Server, r) => {
+            app.starting = false;
+            match r {
+                Ok(note) => {
+                    app.needs_reload = true;
+                    app.set_flash(format!("server {}", clean(&note)), now);
+                }
+                Err(m) => app.set_flash(clean(&m), now),
+            }
+        }
         (DoneKind::Tmux, Ok(_)) => {}
         (DoneKind::Tmux, Err(m)) => app.set_flash(m, now),
     }
+}
+
+/// Text from a computer, safe to show: no control characters, no edge spaces.
+pub fn clean(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// `S`: start the server of the board's computer, unless that is already going on.
+fn start_server(app: &mut App, ui: &mut Ui, now: Instant) {
+    if app.starting {
+        return;
+    }
+    app.starting = true;
+    ui.jobs.push(Job::StartServer {
+        computer: app.computer.clone(),
+    });
+    app.set_flash("starting server...", now);
 }
 
 pub struct Actor<A, T> {
@@ -306,6 +341,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 let f = TicketForm::new_ticket(project_names(app), app.project.as_deref());
                 ui.overlay = Some(Overlay::Ticket(Box::new(f)));
             }
+            Action::StartServer => start_server(app, ui, now),
             Action::NewProject => ui.overlay = Some(Overlay::Project(ProjectForm::new())),
             Action::Edit => match selected_id(app).and_then(|id| app.find(&id).cloned()) {
                 Some(t) => {

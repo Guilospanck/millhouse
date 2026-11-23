@@ -61,6 +61,8 @@ pub struct App {
     pub agent: AgentKey,
     pub followed: Option<String>,
     pub reachable: bool,
+    /// `serve --detach` is running for this board (set by `S`, cleared when it ends).
+    pub starting: bool,
     pub flash: Option<(String, Instant)>,
     /// Set when a stream came back or the board changed: the UI loop reloads and clears it.
     pub needs_reload: bool,
@@ -103,6 +105,7 @@ impl Default for App {
             agent: AgentKey::Main,
             followed: None,
             reachable: true,
+            starting: false,
             flash: None,
             needs_reload: false,
             loaded_once: false,

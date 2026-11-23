@@ -145,6 +145,8 @@ pub enum Msg {
 pub enum DoneKind {
     Project,
     Tmux,
+    /// `serve --detach` on the board's computer.
+    Server,
 }
 
 /// Waits between reconnect attempts: `delays[n]` before the (n+1)th, the last one for

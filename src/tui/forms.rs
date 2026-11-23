@@ -466,6 +466,7 @@ pub enum JumpCmd {
     Zoom(Part),
     Unzoom,
     LayoutReset,
+    StartServer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -515,6 +516,7 @@ pub fn commands() -> Vec<(String, JumpCmd)> {
     }
     v.push(("unzoom".into(), JumpCmd::Unzoom));
     v.push(("layout reset".into(), JumpCmd::LayoutReset));
+    v.push(("start server".into(), JumpCmd::StartServer));
     v
 }
 

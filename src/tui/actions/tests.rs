@@ -1144,3 +1144,95 @@ async fn q_alone_still_queues() {
     assert_eq!(f.fake.calls(), ["queue T-6"]);
     assert!(!f.ui.quit);
 }
+
+// ---- start the server
+
+#[tokio::test]
+async fn capital_s_queues_a_start_server_job_for_the_board_computer() {
+    let mut f = fix();
+    f.app.computer = "mini".into();
+    f.key(KeyCode::Char('S')).await;
+    assert_eq!(
+        f.ui.jobs,
+        [Job::StartServer {
+            computer: "mini".into()
+        }]
+    );
+    assert!(f.app.starting);
+    assert_eq!(f.app.flash_text(f.now), Some("starting server..."));
+    // a second S while it starts does nothing
+    f.key(KeyCode::Char('S')).await;
+    assert_eq!(f.ui.jobs.len(), 1);
+}
+
+#[tokio::test]
+async fn lowercase_s_does_nothing_outside_the_panel() {
+    let mut f = fix();
+    f.key(KeyCode::Char('s')).await;
+    assert!(f.ui.jobs.is_empty());
+    assert!(!f.app.starting);
+    assert!(f.app.flash.is_none());
+}
+
+#[tokio::test]
+async fn start_server_in_the_jump_box_does_the_same() {
+    let mut f = fix();
+    f.app.computer = "mini".into();
+    f.key(KeyCode::Char(':')).await;
+    f.type_str("start server").await;
+    f.key(KeyCode::Enter).await;
+    assert_eq!(
+        f.ui.jobs,
+        [Job::StartServer {
+            computer: "mini".into()
+        }]
+    );
+    assert!(f.app.starting);
+    assert_eq!(f.app.flash_text(f.now), Some("starting server..."));
+}
+
+#[test]
+fn done_server_ok_triggers_a_reload_and_clears_starting() {
+    let mut f = fix();
+    f.app.starting = true;
+    f.app.needs_reload = false;
+    finish(
+        &mut f.app,
+        &mut f.ui,
+        DoneKind::Server,
+        Ok("started".into()),
+        f.now,
+    );
+    assert!(f.app.needs_reload);
+    assert!(!f.app.starting);
+    assert_eq!(f.app.flash_text(f.now), Some("server started"));
+}
+
+#[test]
+fn done_server_err_flashes_the_reason() {
+    let mut f = fix();
+    f.app.starting = true;
+    finish(
+        &mut f.app,
+        &mut f.ui,
+        DoneKind::Server,
+        Err("port 7878 is in use".into()),
+        f.now,
+    );
+    assert!(!f.app.starting);
+    assert!(!f.app.needs_reload);
+    assert_eq!(f.app.flash_text(f.now), Some("port 7878 is in use"));
+}
+
+#[test]
+fn a_server_reason_is_stripped_of_control_characters() {
+    let mut f = fix();
+    finish(
+        &mut f.app,
+        &mut f.ui,
+        DoneKind::Server,
+        Err("bad\u{1b}[31m thing\n".into()),
+        f.now,
+    );
+    assert_eq!(f.app.flash_text(f.now), Some("bad[31m thing"));
+}

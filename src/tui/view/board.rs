@@ -47,11 +47,19 @@ pub fn draw(
         f.render_widget(Paragraph::new(lines), inner);
     };
     if !app.reachable {
+        let second = if app.starting {
+            "starting server...".to_string()
+        } else {
+            format!(
+                "server not running on {}  S start it",
+                crate::tui::actions::clean(&app.computer)
+            )
+        };
         return msg(
             f,
             vec![
                 Line::styled("server not reachable", theme::bold(theme::FAILED)),
-                Line::styled("retrying...", theme::faint()),
+                Line::styled(second, theme::faint()),
             ],
         );
     }

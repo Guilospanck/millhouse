@@ -161,6 +161,7 @@ fn run_jump(app: &mut App, layout: &mut Layout, ui: &mut Ui, item: JumpItem, now
                     layout.zoom = None;
                     layout.focus = Part::Board;
                 }
+                JumpCmd::StartServer => super::start_server(app, ui, now),
             }
             super::save_layout(app, layout, ui, now);
         }

@@ -5,7 +5,7 @@
 //! reloads) are separate functions with tests.
 
 use super::actions::{
-    Actor, Job, RealTmux, Ui, finish, initial_selection, run_api_job, run_tmux_job,
+    Actor, Job, RealTmux, Ui, clean, finish, initial_selection, run_api_job, run_tmux_job,
 };
 use super::client::{
     Api, ApiErr, DoneKind, Msg, server_port, server_token, spawn_events, spawn_live,
@@ -399,6 +399,41 @@ async fn fetch_missing(api: &Api, app: &mut App, tried: &mut Vec<String>, zoomed
     }
 }
 
+/// The limit of `serve --detach` (it waits at most 10 s for the server itself).
+const START_LIMIT: Duration = Duration::from_secs(15);
+
+/// Run `<millhouse> serve --detach` on `c`: `Ok("started")`, `Ok("already running")`, or the
+/// reason (a text without control characters, whatever the computer printed).
+pub async fn start_server(r: &Runner, c: &Computer) -> Result<String, String> {
+    start_server_within(r, c, START_LIMIT).await
+}
+
+async fn start_server_within(r: &Runner, c: &Computer, limit: Duration) -> Result<String, String> {
+    match r.run(&c.millhouse, &["serve", "--detach"], limit).await {
+        Outcome::Ok { stdout } => parse_detached(&stdout),
+        o => Err(clean(&outcome_text(&o, "millhouse server"))),
+    }
+}
+
+/// The last line of `stdout` that is JSON, read as the reply of `serve --detach`.
+fn parse_detached(stdout: &str) -> Result<String, String> {
+    let v = stdout
+        .lines()
+        .rev()
+        .find_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
+        .filter(serde_json::Value::is_object)
+        .ok_or_else(|| "the start reply is not what was expected".to_string())?;
+    if v["started"].as_bool() == Some(true) {
+        return Ok("started".into());
+    }
+    let reason = v["reason"].as_str().map(clean).unwrap_or_default();
+    match reason.as_str() {
+        "already running" => Ok(reason),
+        "" => Err("the server did not start".into()),
+        _ => Err(reason.chars().take(200).collect()),
+    }
+}
+
 /// Start a slow action in the background; its result comes back as a [`Msg::Done`].
 fn spawn_job(api: Api, job: Job, tx: mpsc::Sender<Msg>) {
     tokio::spawn(async move {
@@ -607,6 +642,24 @@ async fn event_loop(
             }
         }
         for job in ui.jobs.drain(..) {
+            if let Job::StartServer { computer } = &job {
+                // The board's computer, not whatever was selected since.
+                let c = computers.iter().find(|c| c.name == *computer).cloned();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let result = match c {
+                        Some(c) => start_server(&Runner::for_computer(&c), &c).await,
+                        None => Err("no such computer".into()),
+                    };
+                    let _ = tx
+                        .send(Msg::Done {
+                            kind: DoneKind::Server,
+                            result,
+                        })
+                        .await;
+                });
+                continue;
+            }
             spawn_job(api.clone(), job, tx.clone());
         }
         let now = Instant::now();
@@ -824,6 +877,65 @@ mod tests {
         let failing: TokenSource = Arc::new(|| Box::pin(async { Err("down".to_string()) }));
         let c = Connection::new("m".into(), 1, None, "t".into(), None, failing);
         assert_eq!(reconnect_after_401(&c).await.port, 1);
+    }
+
+    fn fake_millhouse(dir: &Path, body: &str) -> Computer {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join("millhouse");
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Computer {
+            millhouse: p.to_string_lossy().into_owned(),
+            ..Computer::this_mac()
+        }
+    }
+
+    #[tokio::test]
+    async fn start_server_parses_started_already_running_and_failure() {
+        let d = tempfile::tempdir().unwrap();
+        let go = |body: &'static str| {
+            let c = fake_millhouse(d.path(), body);
+            async move { start_server(&Runner::for_computer(&c), &c).await }
+        };
+        assert_eq!(
+            go(r#"[ "$1 $2" = "serve --detach" ] && echo '{"started":true,"pid":9,"port":7878}'"#)
+                .await,
+            Ok("started".into())
+        );
+        assert_eq!(
+            go(r#"echo '{"started":false,"reason":"already running","port":7878}'"#).await,
+            Ok("already running".into())
+        );
+        assert_eq!(
+            go(r#"echo '{"started":false,"reason":"port 7878 is in use"}'"#).await,
+            Err("port 7878 is in use".into())
+        );
+        // a reason from a remote never carries terminal escapes
+        assert_eq!(
+            go(r#"printf '{"started":false,"reason":"bad\\u001b[31m x"}\n'"#).await,
+            Err("bad[31m x".into())
+        );
+        assert!(go("echo not json").await.is_err());
+        let gone = Computer {
+            millhouse: "/nonexistent/millhouse".into(),
+            ..Computer::this_mac()
+        };
+        assert_eq!(
+            start_server(&Runner::for_computer(&gone), &gone).await,
+            Err("no millhouse server".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn start_server_on_a_hung_host_gives_up_at_15s_limit() {
+        assert_eq!(START_LIMIT, Duration::from_secs(15));
+        let d = tempfile::tempdir().unwrap();
+        let c = fake_millhouse(d.path(), "sleep 30");
+        let t = Instant::now();
+        let r =
+            start_server_within(&Runner::for_computer(&c), &c, Duration::from_millis(400)).await;
+        assert_eq!(r, Err("no answer in time".into()));
+        assert!(t.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

@@ -291,6 +291,40 @@ fn unreachable_shows_message_not_empty_board() {
 }
 
 #[test]
+fn server_down_says_not_running_on_the_computer_and_s() {
+    let mut a = app(vec![ticket("A-1", Status::Working)]);
+    a.reachable = false;
+    a.computer = "mini".into();
+    let (b, _) = render(&a, &Layout::default(), 100, 30);
+    assert!(
+        body(&b).contains("server not running on mini  S start it"),
+        "{}",
+        body(&b)
+    );
+    assert!(!body(&b).contains("retrying..."));
+}
+
+#[test]
+fn server_down_name_is_clean_of_control_characters() {
+    let mut a = app(vec![]);
+    a.reachable = false;
+    a.computer = "m\u{1b}i".into();
+    let (b, _) = render(&a, &Layout::default(), 100, 30);
+    assert!(body(&b).contains("server not running on mi  S start it"));
+    assert!(!all(&b).contains('\u{1b}'));
+}
+
+#[test]
+fn while_starting_it_says_starting_server() {
+    let mut a = app(vec![ticket("A-1", Status::Working)]);
+    a.reachable = false;
+    a.starting = true;
+    let (b, _) = render(&a, &Layout::default(), 100, 30);
+    assert!(body(&b).contains("starting server..."), "{}", body(&b));
+    assert!(!body(&b).contains("S start it"));
+}
+
+#[test]
 fn renders_at_80x24_without_panic() {
     let mut a = app(vec![
         ticket("A-1", Status::NeedsYou),

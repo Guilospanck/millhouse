@@ -51,6 +51,8 @@ pub enum Action {
     Keys,
     Jump,
     Quit,
+    /// Start the server of the board's computer.
+    StartServer,
     /// Follow the end of the live feed.
     FollowEnd,
     Click(Hit),
@@ -98,6 +100,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("/", "search"),
     ("?", "this list"),
     (": or cmd-k", "jump box: a ticket, a project or a command"),
+    ("S", "start the board's server (when it is not running)"),
     ("Q", "quit"),
 ];
 
@@ -151,6 +154,7 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
             '?' => Keys,
             ':' | CMD_K => Jump,
             'Q' => Quit,
+            'S' => StartServer,
             'G' => FollowEnd,
             _ => return None,
         }),
