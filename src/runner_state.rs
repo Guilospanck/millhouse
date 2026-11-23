@@ -227,6 +227,7 @@ mod tests {
             run_max_usd: Some(10.0),
             agent_budget: Default::default(),
             hooks: true,
+            ticket_dir: "/sandbox/tickets/a".into(),
         });
         RunnerState::open(p.clone())
             .unwrap()

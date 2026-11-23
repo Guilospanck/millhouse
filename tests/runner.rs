@@ -1,6 +1,6 @@
 use millhouse::config::Config;
 use millhouse::osh::{FakeTransport, OshClient, OshError, OshTransport};
-use millhouse::playbook::{Action, AttachmentNote, NOTE_SKIPPED, RESULT_FILE, legacy_plan};
+use millhouse::playbook::{Action, AttachmentNote, NOTE_SKIPPED, TicketFiles, legacy_plan};
 use millhouse::runner::{CANCELLED_NOTE, Runner, RunnerExtras, SETUP_TAG, setup_hint};
 use millhouse::runner_state::{RunRecord, RunnerState, RunnerStatus};
 use millhouse::store::{Filter, NewTicket, Store, TicketEntry};
@@ -98,6 +98,19 @@ fn setup_full<T: OshTransport>(
         cfg,
         status,
     }
+}
+
+/// Where ticket `id`'s files are in its project's sandbox.
+fn files(id: &str) -> TicketFiles {
+    TicketFiles::for_ticket(id)
+}
+
+/// Whether `argv` is a `cat` of a ticket's result file (not its step result file).
+fn reads_result(argv: &Value) -> bool {
+    argv[0] == "cat"
+        && argv[1]
+            .as_str()
+            .is_some_and(|f| f.ends_with("/result.json"))
 }
 
 /// Where a test runner saves transcripts, under the test's folder.
@@ -246,21 +259,23 @@ async fn queued_ticket_runs_all_stages_in_order_and_ends_in_review_with_pr_url()
     };
     assert_eq!(execs[0]["argv"], json!(prepare));
     assert_eq!(execs[0]["wait_secs"], 0);
-    // The agent removes its result file and starts in the project's folder:
-    // `sh -c <step script> sh <result file> <dir> claude -p ...`.
+    // The agent removes its result and question files and starts in the ticket's checkout:
+    // `sh -c <step script> sh <result file> <question file> <dir> claude -p ...`.
+    let f = files(&id);
     assert_eq!(execs[1]["argv"][0], "sh");
-    assert_eq!(execs[1]["argv"][4], RESULT_FILE);
-    assert_eq!(execs[1]["argv"][5], "/sandbox/app");
-    assert_eq!(execs[1]["argv"][6], "claude");
-    assert_eq!(execs[1]["argv"][7], "-p");
+    assert_eq!(execs[1]["argv"][4], json!(f.result()));
+    assert_eq!(execs[1]["argv"][5], json!(f.question()));
+    assert_eq!(execs[1]["argv"][6], json!(f.worktree()));
+    assert_eq!(execs[1]["argv"][7], "claude");
+    assert_eq!(execs[1]["argv"][8], "-p");
     assert!(
-        execs[1]["argv"][8]
+        execs[1]["argv"][9]
             .as_str()
             .unwrap()
             .contains("Users cannot log in.")
     );
     assert_eq!(execs[1]["wait_secs"], 0);
-    assert_eq!(execs[2]["argv"], json!(["cat", "/sandbox/result.json"]));
+    assert_eq!(execs[2]["argv"], json!(["cat", f.result()]));
     for e in &execs {
         assert_eq!(e["name"], json!(sandbox));
     }
@@ -1160,8 +1175,8 @@ fn entries_after_owner_move(t: &Ticket, to: &str) -> Vec<(String, String)> {
 fn agent_prompt_sent(fake: &FakeTransport) -> String {
     calls_of(fake, "sandbox_exec")
         .into_iter()
-        .find(|a| a["argv"][6] == "claude")
-        .expect("agent started")["argv"][8]
+        .find(|a| a["argv"][7] == "claude")
+        .expect("agent started")["argv"][9]
         .as_str()
         .unwrap()
         .to_string()
@@ -1329,7 +1344,7 @@ async fn resume_continues_a_running_job() {
     assert!(calls_of(&env.fake, "sandbox_apply").is_empty());
     let execs = calls_of(&env.fake, "sandbox_exec");
     assert_eq!(execs.len(), 2, "{execs:#?}");
-    assert_eq!(execs[0]["argv"][6], "claude");
+    assert_eq!(execs[0]["argv"][7], "claude");
     assert_eq!(execs[0]["name"], json!(sandbox_of(&id)));
     let polled: Vec<Value> = calls_of(&env.fake, "job_status")
         .into_iter()
@@ -1506,7 +1521,7 @@ impl OshTransport for StaleResultFile {
                 self.removed_before_agent
                     .store(self.removed.load(Ordering::SeqCst), Ordering::SeqCst);
             }
-            if argv == ["cat", "/sandbox/result.json"] {
+            if argv.len() == 2 && argv[0] == "cat" && argv[1].ends_with("/result.json") {
                 self.fake.call(tool, args).await?;
                 return Ok(if self.removed.load(Ordering::SeqCst) {
                     json!({"exit_code": 1, "stdout": "", "stderr": "cat: /sandbox/result.json: No such file or directory"})
@@ -1656,7 +1671,7 @@ async fn finish_does_not_overwrite_a_status_the_owner_changed() {
         ),
     ] {
         let env = hooked(move |s, tool, args| {
-            if tool == "sandbox_exec" && args["argv"] == json!(["cat", RESULT_FILE]) {
+            if tool == "sandbox_exec" && reads_result(&args["argv"]) {
                 owner_moves_working(s, to);
             }
         });
@@ -2067,7 +2082,7 @@ mod start {
 mod playbooks {
     use super::*;
     use millhouse::osh::{PROBE_OFFSET, osh_output_reply};
-    use millhouse::playbook::{QUESTION_FILE, STEP_RESULT_FILE, STEP_SCRIPT};
+    use millhouse::playbook::STEP_SCRIPT;
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
@@ -2102,10 +2117,10 @@ mod playbooks {
             assert!(argv[2].contains("git clone"), "{argv:?}");
             return Cmd::Prepare;
         }
-        match argv[6].as_str() {
-            "sh" => Cmd::Run(argv[8].clone()),
-            "claude" if argv[4] == RESULT_FILE => Cmd::Agent(argv[8].clone()),
-            "claude" => Cmd::Claude(argv[8].clone()),
+        match argv[7].as_str() {
+            "sh" => Cmd::Run(argv[9].clone()),
+            "claude" if argv[4].ends_with("/result.json") => Cmd::Agent(argv[9].clone()),
+            "claude" => Cmd::Claude(argv[9].clone()),
             _ => panic!("unknown command {argv:?}"),
         }
     }
@@ -2137,7 +2152,11 @@ mod playbooks {
             // Recorded only.
             let _ = self.fake.call(tool, args.clone()).await;
             // The screenshot listing: no files (the fake already left it unrecorded).
-            if tool == "sandbox_exec" && args["argv"][4] == "/sandbox/screenshots" {
+            if tool == "sandbox_exec"
+                && args["argv"][4]
+                    .as_str()
+                    .is_some_and(|d| d.ends_with("/screenshots"))
+            {
                 // A "shots" job in `jobs` turns on one screenshot, `shot.png`.
                 let shots = self.jobs.lock().unwrap().contains_key("shots");
                 if args["argv"].as_array().unwrap().len() == 6 {
@@ -2150,7 +2169,12 @@ mod playbooks {
                 return Ok(json!({"exit_code": 0, "stdout": out, "stderr": ""}));
             }
             // The question file: the "question" entry of `jobs`, once a job wrote one.
-            if tool == "sandbox_exec" && args["argv"] == json!(["cat", QUESTION_FILE]) {
+            if tool == "sandbox_exec"
+                && args["argv"][0] == "cat"
+                && args["argv"][1]
+                    .as_str()
+                    .is_some_and(|f| f.ends_with("/question.json"))
+            {
                 let q = self.jobs.lock().unwrap().get(QUESTION_KEY).cloned();
                 return Ok(match q {
                     Some((0, text)) => json!({"exit_code": 0, "stdout": text, "stderr": ""}),
@@ -2295,7 +2319,7 @@ mod playbooks {
     /// Every command passes; the result file reads `done(7)`, then `done(8)`, ...
     fn passing(results: Count) -> impl Fn(&Cmd) -> (i64, String) + Send + Sync + 'static {
         move |c| match c {
-            Cmd::Cat(f) if f == RESULT_FILE => (0, done(6 + results.n() as u32)),
+            Cmd::Cat(f) if f.ends_with("/result.json") => (0, done(6 + results.n() as u32)),
             Cmd::Cat(_) => (0, r#"{"status":"pass"}"#.into()),
             _ => (0, String::new()),
         }
@@ -2354,7 +2378,7 @@ mod playbooks {
         assert_eq!(c.len(), 3, "{c:?}");
         assert_eq!(c[0], Cmd::Prepare);
         assert!(matches!(&c[1], Cmd::Agent(_)));
-        assert_eq!(c[2], Cmd::Cat(RESULT_FILE.into()));
+        assert_eq!(c[2], Cmd::Cat(files(&id).result()));
         assert_eq!(
             calls_of(&env.fake, "sandbox_exec")[1]["argv"][2],
             json!(STEP_SCRIPT)
@@ -2386,7 +2410,7 @@ mod playbooks {
         assert_eq!(c.len(), 4, "{c:?}");
         assert_eq!(c[0], Cmd::Prepare);
         assert!(matches!(&c[1], Cmd::Agent(_)));
-        assert_eq!(c[2], Cmd::Cat(RESULT_FILE.into()));
+        assert_eq!(c[2], Cmd::Cat(files(&id).result()));
         assert_eq!(c[3], Cmd::Run("cargo test".into()));
         assert!(env.state.all().is_empty());
     }
@@ -2451,7 +2475,7 @@ mod playbooks {
         let verdicts = Count::default();
         let pass = passing(Count::default());
         let env = sim(&[("base.toml", REVIEW)], move |c| match c {
-            Cmd::Cat(f) if f == STEP_RESULT_FILE && verdicts.n() == 1 => (
+            Cmd::Cat(f) if f.ends_with("/step-result.json") && verdicts.n() == 1 => (
                 0,
                 r#"{"status":"fail","reason":"the diff is too big"}"#.into(),
             ),
@@ -2471,7 +2495,7 @@ mod playbooks {
             .collect();
         assert_eq!(claude.len(), 2, "{c:?}");
         for i in claude {
-            assert_eq!(c[i + 1], Cmd::Cat(STEP_RESULT_FILE.into()));
+            assert_eq!(c[i + 1], Cmd::Cat(files(&id).step_result()));
         }
         let n = notes(&t, "runner: try 1 hit a roadblock");
         assert!(n[0].contains("review") && n[0].contains("the diff is too big"));
@@ -2483,7 +2507,7 @@ mod playbooks {
         let env = sim(
             &[("base.toml", &format!("{REVIEW}[roadblock]\nattempts = 1\n"))],
             move |c| match c {
-                Cmd::Cat(f) if f == STEP_RESULT_FILE => (1, "cat: no such file".into()),
+                Cmd::Cat(f) if f.ends_with("/step-result.json") => (1, "cat: no such file".into()),
                 c => pass(c),
             },
         );
@@ -2492,7 +2516,10 @@ mod playbooks {
         let t = ticket(&env, &id);
         let r = blocked_reason(&t);
         assert!(r.starts_with("gave up after 2 tries: "), "{r}");
-        assert!(r.contains(STEP_RESULT_FILE) && r.contains("missing"), "{r}");
+        assert!(
+            r.contains("/step-result.json") && r.contains("missing"),
+            "{r}"
+        );
         assert_eq!(agents(&cmds(&env)).len(), 2);
     }
 
@@ -2529,7 +2556,9 @@ mod playbooks {
                 "[[before]]\ninstruction = \"Check the setup.\"\n[roadblock]\nattempts = 2\n",
             )],
             move |c| match c {
-                Cmd::Cat(f) if f == STEP_RESULT_FILE => (999, "osh refuses the read".into()),
+                Cmd::Cat(f) if f.ends_with("/step-result.json") => {
+                    (999, "osh refuses the read".into())
+                }
                 c => pass(c),
             },
         );
@@ -2908,7 +2937,7 @@ mod playbooks {
         let second = cmds(&env2);
         assert_eq!(
             second,
-            [Cmd::Cat(RESULT_FILE.into()), Cmd::Run("cargo test".into())]
+            [Cmd::Cat(files(&id).result()), Cmd::Run("cargo test".into())]
         );
         assert_eq!(agents(&first).len() + agents(&second).len(), 2);
         assert_eq!(tests_after.get(), 1);
@@ -2928,7 +2957,7 @@ mod playbooks {
             passing(results.clone()),
             // The first runner goes away while reading the result.
             move |_, tool, args| {
-                let read = tool == "sandbox_exec" && args["argv"] == json!(["cat", RESULT_FILE]);
+                let read = tool == "sandbox_exec" && reads_result(&args["argv"]);
                 if read {
                     f.store(true, Ordering::SeqCst);
                 }
@@ -2952,7 +2981,7 @@ mod playbooks {
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
         assert_eq!(
             cmds(&env2),
-            [Cmd::Cat(RESULT_FILE.into()), Cmd::Run("cargo test".into())]
+            [Cmd::Cat(files(&id).result()), Cmd::Run("cargo test".into())]
         );
         // Only the tests' own job is followed: nothing from before the restart.
         let polled = calls_of(&env2.fake, "job_status");
@@ -2989,7 +3018,8 @@ mod playbooks {
         env.runner.wait_idle().await;
         let t = ticket(&env, &id);
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-        assert_eq!(cmds(&env), [Cmd::Cat(RESULT_FILE.into())]);
+        // A record without a plan is rebuilt in the sandbox root, where its run began.
+        assert_eq!(cmds(&env), [Cmd::Cat(TicketFiles::legacy().result())]);
         // While it ran, the record held the rebuilt list, with a start time.
         let rec = seen.lock().unwrap().clone().expect("record during the run");
         let plan = rec.plan.expect("rebuilt plan");
@@ -3156,8 +3186,10 @@ mod playbooks {
         fn started(tool: &str, args: &Value) -> Option<Cmd> {
             (tool == "sandbox_exec"
                 && args["wait_secs"] == 0
-                && args["argv"][4] != "/sandbox/screenshots")
-                .then(|| cmd(&strs(&args["argv"])))
+                && !args["argv"][4]
+                    .as_str()
+                    .is_some_and(|d| d.ends_with("/screenshots")))
+            .then(|| cmd(&strs(&args["argv"])))
         }
 
         #[allow(clippy::type_complexity)]
@@ -4284,7 +4316,7 @@ mod playbooks {
                     Cmd::Cat(_) if !result.load(Ordering::SeqCst) => {
                         (1, "cat: no such file".into())
                     }
-                    Cmd::Cat(f) if f == RESULT_FILE => (0, done(7)),
+                    Cmd::Cat(f) if f.ends_with("/result.json") => (0, done(7)),
                     Cmd::Cat(_) => (0, r#"{"status":"pass"}"#.into()),
                     _ => (0, String::new()),
                 }
@@ -4431,7 +4463,7 @@ mod playbooks {
                     Jobs::default(),
                     ask_calls(vec![asks(Q, 0.40, Some("s-1")), finishes(0.51)]),
                     move |_, tool, args| {
-                        if tool == "sandbox_exec" && args["argv"] == json!(["cat", RESULT_FILE]) {
+                        if tool == "sandbox_exec" && reads_result(&args["argv"]) {
                             let state = sl.lock().unwrap().clone().unwrap();
                             let spent = state.all()[0].plan.clone().unwrap().spent_usd;
                             se.lock().unwrap().push(spent);
@@ -4847,7 +4879,7 @@ mod playbooks {
                     let a = agent_argvs(&env2);
                     assert_eq!(a.len(), 1, "{a:?}");
                     assert!(!a[0].iter().any(|x| x == "--settings"), "{:?}", a[0]);
-                    assert!(!a[0][8].contains("/sandbox/question.json"));
+                    assert!(!a[0][9].contains("question.json"));
                 });
             }
 
@@ -5122,11 +5154,12 @@ async fn screenshots_are_saved_as_attachments_with_run_stamp() {
     // Folder and file name are positional arguments, never part of the script text.
     let execs = calls_of(&env.fake, "sandbox_exec");
     assert_eq!(execs.len(), 5, "{execs:#?}");
-    assert_eq!(execs[3]["argv"][4], "/sandbox/screenshots");
+    let shots = files(&id).screenshots();
+    assert_eq!(execs[3]["argv"][4], json!(shots));
     assert_eq!(execs[3]["wait_secs"], 30);
     let read = &execs[4]["argv"];
     assert_eq!(read[0], "sh");
-    assert_eq!(read[4], "/sandbox/screenshots");
+    assert_eq!(read[4], json!(shots));
     assert_eq!(read[5], "Home.PNG");
     assert!(!read[2].as_str().unwrap().contains("Home"));
 }

@@ -14,9 +14,9 @@ use crate::osh::{
     PROBE_OFFSET, last_line_matching,
 };
 use crate::playbook::{
-    Action, AttachmentNote, ClaudeReport, Phase, PlanStep, QUESTION_FILE, SCREENSHOT_DIR,
-    STEP_RESULT_FILE, SavedPlan, Usage, answer_argv, build_plan, classify, judge_verdict,
-    legacy_plan, parse_question, parse_report, usage_line,
+    Action, AttachmentNote, ClaudeReport, Phase, PlanStep, SavedPlan, TicketFiles, Usage,
+    answer_argv, build_plan, classify, judge_verdict, legacy_plan, parse_question, parse_report,
+    usage_line,
 };
 use crate::playbooks::{self, PlaybookFile};
 use crate::projects::{PROJECTS_DIR, check_repo_url, read_project};
@@ -37,7 +37,6 @@ use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 
 pub const ACTOR: &str = "runner";
-pub use crate::playbook::RESULT_FILE;
 /// Longest job-output reason (in chars) written to a ticket's history; keeps the end.
 pub const REASON_MAX_CHARS: usize = 500;
 /// Longest osh error or refusal (in chars) written to a ticket's history; keeps the start,
@@ -483,12 +482,12 @@ fn failed_told(step: &PlanStep, why: &str, detail: String) -> StepFail {
     }
 }
 
-/// The result file a step's job writes: `STEP_RESULT_FILE` for a step with a verdict,
-/// else the agent's `RESULT_FILE`.
-fn step_result_file(step: &PlanStep) -> &'static str {
+/// The result file a step's job writes: the verdict file for a step with a verdict, else
+/// the agent's result file.
+fn step_result_file(step: &PlanStep, f: &TicketFiles) -> String {
     match step.action {
-        Action::Exec { verdict: true, .. } => STEP_RESULT_FILE,
-        _ => RESULT_FILE,
+        Action::Exec { verdict: true, .. } => f.step_result(),
+        _ => f.result(),
     }
 }
 
@@ -1219,8 +1218,7 @@ impl<T: OshTransport> Runner<T> {
                 .await;
             if let Err(end) = self.settle(id, &mut plan, r, &mut asked).await {
                 let end = self.resume_hinted(id, &plan, end).await;
-                self.collect_for(id, &rec.sandbox, &plan.started, &end)
-                    .await;
+                self.collect_for(id, &rec.sandbox, &plan, &end).await;
                 return end;
             }
         }
@@ -1228,8 +1226,7 @@ impl<T: OshTransport> Runner<T> {
             .run_from(id, &rec.sandbox, context, &mut plan, asked)
             .await;
         let end = self.resume_hinted(id, &plan, end).await;
-        self.collect_for(id, &rec.sandbox, &plan.started, &end)
-            .await;
+        self.collect_for(id, &rec.sandbox, &plan, &end).await;
         end
     }
 
@@ -1395,7 +1392,7 @@ impl<T: OshTransport> Runner<T> {
             .run_from(&t.id, &sandbox, Some(context), &mut plan, None)
             .await;
         let end = setup_hinted(end, is_setup(t), &plan, repo_url);
-        self.collect_for(&t.id, &sandbox, &plan.started, &end).await;
+        self.collect_for(&t.id, &sandbox, &plan, &end).await;
         end
     }
 
@@ -1511,7 +1508,7 @@ impl<T: OshTransport> Runner<T> {
     ) -> Result<(), StepFail> {
         let step = plan.steps[plan.index].clone();
         match &step.action {
-            Action::CheckResult => match self.read_result(sandbox).await {
+            Action::CheckResult => match self.read_result(sandbox, &plan.files()).await {
                 End::Review(url) => {
                     plan.pr_url = Some(url);
                     Ok(())
@@ -1627,7 +1624,7 @@ impl<T: OshTransport> Runner<T> {
                 && !timed_out
             {
                 let out = self
-                    .read_file(sandbox, step_result_file(&step))
+                    .read_file(sandbox, &step_result_file(&step, &plan.files()))
                     .await
                     .map_err(|why| failed(&step, why))?;
                 if out.exit_code != 0 {
@@ -1641,13 +1638,14 @@ impl<T: OshTransport> Runner<T> {
         }
         let prefix = format!("stage {}: ", step.name);
         let out = self
-            .read_file(sandbox, STEP_RESULT_FILE)
+            .read_file(sandbox, &plan.files().step_result())
             .await
             .map_err(|why| failed(&step, why))?;
-        judge_verdict(&out).map_err(|why| failed(&step, reason(&prefix, &why)))
+        judge_verdict(&out, &plan.files().step_result())
+            .map_err(|why| failed(&step, reason(&prefix, &why)))
     }
 
-    /// After a Claude step's job exited: did it leave a question in `QUESTION_FILE`? Not
+    /// After a Claude step's job exited: did it leave a question in the ticket's question file? Not
     /// when its result file exists too: then a history line says the question was
     /// ignored, and the step is judged as usual. A question is saved on the record (with
     /// `job`, the job that asked) and then on the ticket, which goes to `needs_you`:
@@ -1663,14 +1661,14 @@ impl<T: OshTransport> Runner<T> {
     ) -> Result<(), StepFail> {
         let step = &plan.steps[plan.index];
         let q = self
-            .read_file(sandbox, QUESTION_FILE)
+            .read_file(sandbox, &plan.files().question())
             .await
             .map_err(|why| failed(step, why))?;
         if q.exit_code != 0 {
             return Ok(());
         }
         let result = self
-            .read_file(sandbox, step_result_file(step))
+            .read_file(sandbox, &step_result_file(step, &plan.files()))
             .await
             .map_err(|why| failed(step, why))?;
         let parsed = parse_question(q.stdout.as_bytes());
@@ -2382,9 +2380,10 @@ impl<T: OshTransport> Runner<T> {
 
     /// Save the sandbox's screenshots, unless no step ran there (`Requeue`) or the owner
     /// cancelled the run.
-    async fn collect_for(&self, id: &str, sandbox: &str, started: &str, end: &End) {
+    async fn collect_for(&self, id: &str, sandbox: &str, plan: &SavedPlan, end: &End) {
         if !matches!(end, End::Cancelled | End::Requeue) {
-            self.collect_screenshots(id, sandbox, started).await;
+            self.collect_screenshots(id, sandbox, &plan.started, &plan.files().screenshots())
+                .await;
         }
     }
 
@@ -2393,8 +2392,8 @@ impl<T: OshTransport> Runner<T> {
     /// trusted: one with `/`, a newline, a tab or a leading `.` is skipped, and names and
     /// the folder only ever reach the sandbox as arguments to fixed scripts. A problem
     /// with one file is one history note; the owner moving the ticket stops it.
-    async fn collect_screenshots(&self, id: &str, sandbox: &str, started: &str) {
-        let list_argv: Vec<String> = ["sh", "-c", SCREENSHOT_LIST, "sh", SCREENSHOT_DIR]
+    async fn collect_screenshots(&self, id: &str, sandbox: &str, started: &str, dir: &str) {
+        let list_argv: Vec<String> = ["sh", "-c", SCREENSHOT_LIST, "sh", dir]
             .map(String::from)
             .into();
         let listed = match self.inner.osh.exec_wait(sandbox, &list_argv).await {
@@ -2441,7 +2440,7 @@ impl<T: OshTransport> Runner<T> {
                 self.comment(id, &note).await;
                 continue;
             }
-            let bytes = match self.read_screenshot(id, sandbox, &name, limit).await {
+            let bytes = match self.read_screenshot(id, sandbox, dir, &name, limit).await {
                 Ok(Some(b)) => b,
                 Ok(None) => return,
                 Err(why) => {
@@ -2470,11 +2469,12 @@ impl<T: OshTransport> Runner<T> {
         &self,
         id: &str,
         sandbox: &str,
+        dir: &str,
         name: &str,
         limit: usize,
     ) -> Result<Option<Vec<u8>>, String> {
         use base64::Engine;
-        let argv: Vec<String> = ["sh", "-c", SCREENSHOT_READ, "sh", SCREENSHOT_DIR, name]
+        let argv: Vec<String> = ["sh", "-c", SCREENSHOT_READ, "sh", dir, name]
             .map(String::from)
             .into();
         let osh = &self.inner.osh;
@@ -2539,9 +2539,10 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// Read and judge the agent's result file.
-    async fn read_result(&self, sandbox: &str) -> End {
-        match self.read_file(sandbox, RESULT_FILE).await {
-            Ok(out) => judge_result(&out),
+    async fn read_result(&self, sandbox: &str, f: &TicketFiles) -> End {
+        let file = f.result();
+        match self.read_file(sandbox, &file).await {
+            Ok(out) => judge_result(&out, &file),
             Err(r) => End::Blocked(r),
         }
     }
@@ -2703,17 +2704,17 @@ impl<T: OshTransport> Runner<T> {
 }
 
 /// What the result file says: a pull request, or why the ticket is blocked.
-fn judge_result(out: &ExecResult) -> End {
+fn judge_result(out: &ExecResult, file: &str) -> End {
     if out.exit_code != 0 {
         return End::Blocked(reason(
-            &format!("result file {RESULT_FILE} is missing: "),
+            &format!("result file {file} is missing: "),
             out.stderr.trim(),
         ));
     }
     let v: Value = match serde_json::from_str(&out.stdout) {
         Ok(v) => v,
         Err(e) => {
-            return End::Blocked(format!("result file {RESULT_FILE} is not valid JSON: {e}"));
+            return End::Blocked(format!("result file {file} is not valid JSON: {e}"));
         }
     };
     match v.get("status").and_then(Value::as_str) {
@@ -2736,10 +2737,10 @@ fn judge_result(out: &ExecResult) -> End {
             End::Blocked(reason("agent stuck: ", why))
         }
         Some(other) => End::Blocked(reason(
-            &format!("result file {RESULT_FILE} has unknown status: "),
+            &format!("result file {file} has unknown status: "),
             other,
         )),
-        None => End::Blocked(format!("result file {RESULT_FILE} has no status")),
+        None => End::Blocked(format!("result file {file} has no status")),
     }
 }
 
@@ -3078,6 +3079,9 @@ mod tests {
             stdout: r#"{"status":"done","pr_url":"https://a\nb"}"#.into(),
             stderr: String::new(),
         };
-        assert!(matches!(judge_result(&out), End::Blocked(_)));
+        assert!(matches!(
+            judge_result(&out, "/sandbox/result.json"),
+            End::Blocked(_)
+        ));
     }
 }

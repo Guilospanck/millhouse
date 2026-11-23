@@ -662,7 +662,7 @@ impl FakeTransport {
             .store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Answer the runner's read of the question file (`cat /sandbox/question.json`) with
+    /// Answer the runner's read of the question file (`cat <ticket folder>/question.json`) with
     /// "no such file" without recording it or using up a scripted reply, so tests that
     /// are not about questions keep their scripts and call counts.
     pub fn answer_no_question(&self, on: bool) {
@@ -689,7 +689,9 @@ impl OshTransport for FakeTransport {
         let argv = &args["argv"];
         if tool == "sandbox_exec"
             && argv.as_array().map(Vec::len) == Some(5)
-            && argv[4] == "/sandbox/screenshots"
+            && argv[4]
+                .as_str()
+                .is_some_and(|d| d.ends_with("/screenshots"))
             && self
                 .no_screenshots
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -697,12 +699,16 @@ impl OshTransport for FakeTransport {
             return Ok(json!({"exit_code": 0, "stdout": "", "stderr": ""}));
         }
         if tool == "sandbox_exec"
-            && *argv == json!(["cat", crate::playbook::QUESTION_FILE])
+            && argv.as_array().map(Vec::len) == Some(2)
+            && argv[0] == "cat"
+            && argv[1]
+                .as_str()
+                .is_some_and(|p| p.starts_with("/sandbox/") && p.ends_with("/question.json"))
             && self.no_question.load(std::sync::atomic::Ordering::SeqCst)
         {
             let e = format!(
                 "cat: {}: No such file or directory",
-                crate::playbook::QUESTION_FILE
+                argv[1].as_str().unwrap()
             );
             return Ok(json!({"exit_code": 1, "stdout": "", "stderr": e}));
         }
