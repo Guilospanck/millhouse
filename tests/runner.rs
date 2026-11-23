@@ -1353,6 +1353,31 @@ async fn a_run_waiting_for_a_sandbox_holds_no_slot_and_gives_up_after_the_limit(
 }
 
 #[tokio::test]
+async fn a_ticket_queued_again_after_the_limit_applies_at_once() {
+    let wait = CreateWait {
+        poll: Duration::from_millis(10),
+        limit: Duration::from_millis(200),
+    };
+    let env = setup_late(1, wait);
+    let a = queued(&env, Priority::Normal, Context::Personal);
+    env.fake
+        .script("sandbox_apply", vec![timed_out_apply(), Ok(json!({}))]);
+    env.fake
+        .script("sandbox_list", vec![listed("Provisioning")]);
+    env.fake
+        .script("sandbox_exec", vec![Err(OshError::Refused("stop".into()))]);
+    run_once(&env).await;
+    assert_eq!(blocked_reason(&ticket(&env, &a)), CREATE_TIMED_OUT);
+    // Nobody waited on the mark; the owner queues the ticket again after the limit.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    env.store.queue(&a, "owner").unwrap();
+    run_once(&env).await;
+    assert_eq!(calls_of(&env.fake, "sandbox_apply").len(), 2);
+    let why = blocked_reason(&ticket(&env, &a));
+    assert!(why.contains("stop"), "{why}");
+}
+
+#[tokio::test]
 async fn moving_a_run_waiting_for_a_sandbox_ends_its_wait() {
     let env = setup_late(1, QUICK_WAIT);
     let a = queued(&env, Priority::Normal, Context::Personal);

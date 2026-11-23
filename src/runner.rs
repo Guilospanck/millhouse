@@ -1282,14 +1282,14 @@ impl<T: OshTransport> Runner<T> {
         }
     }
 
-    /// Wait until every run started so far has ended, and every transcript save they
-    /// started too (test support).
     /// How many sandbox names have an apply lock; for tests.
     #[doc(hidden)]
     pub fn apply_locks(&self) -> usize {
         lock(&self.inner.applying).len()
     }
 
+    /// Wait until every run started so far has ended, and every transcript save they
+    /// started too (test support).
     pub async fn wait_idle(&self) {
         loop {
             // A run starts its saves before it ends, so once the runs taken here are
@@ -1716,11 +1716,22 @@ impl<T: OshTransport> Runner<T> {
     /// While sandbox `name` is marked as being created (its `sandbox_apply` timed out),
     /// wait without a slot, listing the sandboxes every `create_wait.poll`, until osh
     /// lists it `Ready`; then clear the mark and take a slot again. Past
-    /// `create_wait.limit` from the mark the run ends blocked and the mark goes. The owner
+    /// `create_wait.limit` from the mark the waiting run ends blocked and the mark goes; a
+    /// run that finds a mark already past the limit clears it and applies. The owner
     /// moving the ticket out of `working` ends the run as cancelled.
     async fn wait_created(&self, id: &str, name: &str) -> Result<(), End> {
-        let Some(since) = lock(&self.inner.creating).get(name).copied() else {
-            return Ok(());
+        let since = {
+            let mut marks = lock(&self.inner.creating);
+            let Some(since) = marks.get(name).copied() else {
+                return Ok(());
+            };
+            // Past the limit with nobody waiting on it (a ticket queued again, as
+            // `CREATE_TIMED_OUT` says): osh's create is over, so this run applies.
+            if since.elapsed() >= self.inner.create_wait.limit {
+                marks.remove(name);
+                return Ok(());
+            }
+            since
         };
         lock(&self.inner.admitted).remove(id);
         lock(&self.inner.waiting).insert(id.to_string());
@@ -1743,11 +1754,14 @@ impl<T: OshTransport> Runner<T> {
             if self.left_working(id).await {
                 return Err(End::Cancelled);
             }
+            // Read before the clock: a mark that another run clears at its limit is then
+            // always seen past the limit here too.
+            let marked = lock(&self.inner.creating).get(name) == Some(&since);
             let over = since.elapsed() >= limit;
             // Before the limit, a mark gone means another run of the name saw the sandbox
             // ready. Past it, the mark may have gone with that run's limit, so only the
             // list tells.
-            if !over && lock(&self.inner.creating).get(name) != Some(&since) {
+            if !over && !marked {
                 return Ok(());
             }
             // An osh error is no answer: look again at the next poll.
