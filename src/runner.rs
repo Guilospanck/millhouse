@@ -730,6 +730,10 @@ struct Inner<T: OshTransport> {
     /// Held while an answer is saved to a record and the ticket, and while a waiting run
     /// looks at both, so the run never sees one without the other.
     answering: tokio::sync::Mutex<()>,
+    /// One lock per sandbox name, held around its `sandbox_apply`: osh lists, then
+    /// creates, so two runs of one project applying at once could create it twice. The
+    /// second waits for the first, then gets `unchanged`.
+    applying: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 pub struct Runner<T: OshTransport> {
@@ -904,6 +908,7 @@ impl<T: OshTransport> Runner<T> {
                 waiting: Default::default(),
                 born: Instant::now(),
                 answering: Default::default(),
+                applying: Default::default(),
             }),
         }
     }
@@ -1609,7 +1614,15 @@ impl<T: OshTransport> Runner<T> {
         if let Some(share) = &share {
             spec["share"] = json!({ "path": share.to_string_lossy(), "rw": false });
         }
-        match self.inner.osh.create_sandbox(spec).await {
+        let applying = lock(&self.inner.applying)
+            .entry(sandbox.clone())
+            .or_default()
+            .clone();
+        let created = {
+            let _one = applying.lock().await;
+            self.inner.osh.create_sandbox(spec).await
+        };
+        match created {
             Ok(_) => {}
             // osh was not reached, so nothing has started: the next wake can safely retry.
             Err(OshError::Unreachable(_)) => return End::Requeue,

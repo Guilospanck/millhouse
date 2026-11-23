@@ -1133,6 +1133,65 @@ fn working_with_record<T: OshTransport>(
     id
 }
 
+/// What [`SlowApply`] saw: the most applies in flight at once, and the creates.
+#[derive(Default)]
+struct ApplyStats {
+    in_flight: AtomicUsize,
+    most: AtomicUsize,
+    creates: AtomicUsize,
+    made: std::sync::Mutex<Vec<String>>,
+}
+
+/// osh's `sandbox_apply` as osh runs it: slow, and it lists the sandboxes before it
+/// creates, so a second apply of one name while the first is going would create twice.
+struct SlowApply {
+    fake: Arc<FakeTransport>,
+    stats: Arc<ApplyStats>,
+}
+
+impl OshTransport for SlowApply {
+    async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+        if tool != "sandbox_apply" {
+            return self.fake.call(tool, args).await;
+        }
+        let st = &self.stats;
+        let now = st.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        st.most.fetch_max(now, Ordering::SeqCst);
+        let name = args["spec"]["name"].as_str().unwrap().to_string();
+        let exists = st.made.lock().unwrap().contains(&name);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let r = if exists {
+            json!({"name": name, "status": "unchanged"})
+        } else {
+            st.creates.fetch_add(1, Ordering::SeqCst);
+            st.made.lock().unwrap().push(name.clone());
+            json!({"name": name, "status": "created"})
+        };
+        st.in_flight.fetch_sub(1, Ordering::SeqCst);
+        self.fake.call(tool, args).await.map(|_| r)
+    }
+}
+
+#[tokio::test]
+async fn two_tickets_of_a_new_project_create_its_sandbox_once() {
+    let stats = Arc::new(ApplyStats::default());
+    let st = stats.clone();
+    let env = setup_transport(2, PERSONAL, move |fake, _| SlowApply { fake, stats: st });
+    let a = queued(&env, Priority::Normal, Context::Personal);
+    let b = queued(&env, Priority::Normal, Context::Personal);
+    // After the sandbox, every run blocks at once: only the creates matter here.
+    env.fake.script("sandbox_apply", vec![Ok(json!({}))]);
+    env.fake
+        .script("sandbox_exec", vec![Err(OshError::Refused("stop".into()))]);
+    run_once(&env).await;
+    assert_eq!(calls_of(&env.fake, "sandbox_apply").len(), 2);
+    assert_eq!(stats.most.load(Ordering::SeqCst), 1, "one apply at a time");
+    assert_eq!(stats.creates.load(Ordering::SeqCst), 1);
+    for id in [a, b] {
+        assert_eq!(ticket(&env, &id).status, Status::Blocked);
+    }
+}
+
 type HookFn = Box<dyn Fn(&Store, &str, &Value) + Send + Sync>;
 
 /// Runs `f` (with the store) before each call, then passes the call to the fake.
