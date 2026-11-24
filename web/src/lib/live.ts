@@ -1,6 +1,6 @@
 import { createSseParser } from './sse'
 import { getToken } from './token'
-import type { LiveEvent } from './types'
+import type { LiveEvent, Status } from './types'
 
 /** The most rows kept; older ones are dropped. */
 export const MAX_ROWS = 2000
@@ -41,6 +41,11 @@ export function waitingText(why: string): string {
   if (!t) return 'Waiting.'
   const s = t[0].toUpperCase() + t.slice(1)
   return /[.!?]$/.test(s) ? s : `${s}.`
+}
+
+/** Whether the ticket can be typed to: its Claude step is running with a job. */
+export function canMessage(status: Status, step: StepEvent | null): boolean {
+  return status === 'working' && !!step && step.claude && step.job !== null
 }
 
 export const emptyLive = (): LiveState => ({ rows: [], lastSeq: 0, step: null, waiting: null })

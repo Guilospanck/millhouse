@@ -54,6 +54,8 @@ export const queue = (id: string) => post<Ticket>(`${base(id)}/queue`)
 export const unqueue = (id: string) => post<Ticket>(`${base(id)}/unqueue`)
 export const answerTicket = (id: string, text: string) =>
   post<Ticket>(`${base(id)}/answer`, { text })
+export const messageAgent = (id: string, text: string) =>
+  post<{ sent: boolean }>(`${base(id)}/message`, { text })
 export const addComment = (id: string, text: string) =>
   post<Ticket>(`${base(id)}/comments`, { text })
 

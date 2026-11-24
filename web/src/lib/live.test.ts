@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applyEvent, emptyLive, followLive, MAX_ROWS, waitingText } from './live'
+import { applyEvent, emptyLive, followLive, MAX_ROWS, waitingText, canMessage } from './live'
 import type { LiveEvent } from './types'
 
 const text = (seq: number, t = 't', parent: string | null = null): LiveEvent => ({
@@ -178,5 +178,17 @@ describe('waitingText', () => {
   })
   it('falls back for an empty reason', () => {
     expect(waitingText(' ')).toBe('Waiting.')
+  })
+})
+
+describe('canMessage', () => {
+  const step = (claude: boolean, job: string | null) =>
+    ({ kind: 'step', index: 1, total: 2, name: 'x', attempt: 1, job, claude }) as Extract<LiveEvent, { kind: 'step' }>
+  it('canMessage only while a Claude step with a job runs', () => {
+    expect(canMessage('working', step(true, 'j'))).toBe(true)
+    expect(canMessage('needs_you', step(true, 'j'))).toBe(false)
+    expect(canMessage('working', step(false, 'j'))).toBe(false)
+    expect(canMessage('working', step(true, null))).toBe(false)
+    expect(canMessage('working', null)).toBe(false)
   })
 })

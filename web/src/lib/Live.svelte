@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { listRuns, readSavedStep } from './api'
-  import { applyEvent, emptyLive, followLive, waitingText, type LiveRow, type LiveState } from './live'
+  import { listRuns, messageAgent, readSavedStep } from './api'
+  import { applyEvent, canMessage, emptyLive, followLive, waitingText, type LiveRow, type LiveState } from './live'
   import type { SavedRun, SavedStep, Status } from './types'
 
   let { id, status }: { id: string; status: Status } = $props()
@@ -13,6 +13,31 @@
   let opened = $state<{ run: string; step: SavedStep } | null>(null)
   let next = $state<number | null>(null)
   let error = $state<string | null>(null)
+  let draft = $state('')
+  let sending = $state(false)
+  let sendError = $state<string | null>(null)
+
+  async function send() {
+    const text = draft.trim()
+    if (!text || sending) return
+    sending = true
+    sendError = null
+    try {
+      await messageAgent(id, text)
+      draft = ''
+    } catch (e) {
+      sendError = e instanceof Error ? e.message : String(e)
+    } finally {
+      sending = false
+    }
+  }
+
+  function onKey(e: KeyboardEvent) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault()
+      void send()
+    }
+  }
 
   // Follow the stream while the ticket runs; the cleanup closes it when the ticket or the
   // status changes or the drawer closes.
@@ -147,6 +172,20 @@
       {/each}
     </ol>
   {/if}
+  {#if canMessage(status, view.step)}
+    <form onsubmit={(e) => (e.preventDefault(), send())}>
+      <textarea
+        rows="2"
+        maxlength="4000"
+        aria-label="Message to the agent"
+        placeholder="Message the agent (Enter sends, Shift+Enter for a new line)"
+        bind:value={draft}
+        onkeydown={onKey}
+      ></textarea>
+      <button type="submit" disabled={sending || !draft.trim()}>Send</button>
+      {#if sendError}<p class="error" role="alert">{sendError}</p>{/if}
+    </form>
+  {/if}
 </section>
 
 <style>
@@ -172,6 +211,18 @@
   .error {
     font-size: 0.85rem;
     color: #b42318;
+  }
+  form {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    align-items: flex-start;
+  }
+  textarea {
+    width: 100%;
+    box-sizing: border-box;
+    font: inherit;
+    resize: vertical;
   }
   .run {
     display: flex;
