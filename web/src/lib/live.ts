@@ -168,3 +168,36 @@ export function followLive(id: string, onEvent: (e: LiveEvent) => void, opts: Fo
   void run()
   return () => ctrl.abort()
 }
+
+/** The message box's state, tied to the ticket it was made for. */
+export interface Composer {
+  id: string
+  draft: string
+  sending: boolean
+  error: string | null
+}
+
+export const emptyComposer = (id: string): Composer => ({ id, draft: '', sending: false, error: null })
+
+/**
+ * Send the draft. The reply only touches the composer if it is still for the same ticket,
+ * and success clears the draft only if it is still the text that was sent.
+ */
+export async function submitDraft(
+  get: () => Composer,
+  set: (c: Composer) => void,
+  send: (id: string, text: string) => Promise<unknown>,
+): Promise<void> {
+  const c = get()
+  const text = c.draft.trim()
+  if (!text || c.sending) return
+  set({ ...c, sending: true, error: null })
+  try {
+    await send(c.id, text)
+    const now = get()
+    if (now.id === c.id) set({ ...now, sending: false, draft: now.draft === c.draft ? '' : now.draft })
+  } catch (e) {
+    const now = get()
+    if (now.id === c.id) set({ ...now, sending: false, error: e instanceof Error ? e.message : String(e) })
+  }
+}

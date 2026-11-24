@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applyEvent, emptyLive, followLive, MAX_ROWS, waitingText, canMessage } from './live'
+import { applyEvent, emptyLive, followLive, MAX_ROWS, waitingText, canMessage, emptyComposer, submitDraft, type Composer } from './live'
 import type { LiveEvent } from './types'
 
 const text = (seq: number, t = 't', parent: string | null = null): LiveEvent => ({
@@ -190,5 +190,38 @@ describe('canMessage', () => {
     expect(canMessage('working', step(false, 'j'))).toBe(false)
     expect(canMessage('working', step(true, null))).toBe(false)
     expect(canMessage('working', null)).toBe(false)
+  })
+})
+
+describe('submitDraft', () => {
+  const setup = (id = 'A', draft = 'hi') => {
+    let c: Composer = { ...emptyComposer(id), draft }
+    return { get: () => c, set: (n: Composer) => (c = n) }
+  }
+  it('success clears only the text that was sent', async () => {
+    const t = setup()
+    await submitDraft(t.get, t.set, async () => {})
+    expect(t.get()).toMatchObject({ draft: '', sending: false })
+    const u = setup()
+    await submitDraft(u.get, u.set, async () => u.set({ ...u.get(), draft: 'newer' }))
+    expect(u.get()).toMatchObject({ draft: 'newer', sending: false })
+  })
+  it('a reply for an old ticket is ignored', async () => {
+    const t = setup()
+    await submitDraft(t.get, t.set, async () => t.set({ ...emptyComposer('B'), draft: 'hi' }))
+    expect(t.get()).toEqual({ ...emptyComposer('B'), draft: 'hi' })
+    const u = setup()
+    await submitDraft(u.get, u.set, async () => {
+      u.set(emptyComposer('B'))
+      throw new Error('boom')
+    })
+    expect(u.get()).toEqual(emptyComposer('B'))
+  })
+  it('an error is kept and the draft stays', async () => {
+    const t = setup()
+    await submitDraft(t.get, t.set, async () => {
+      throw new Error('no')
+    })
+    expect(t.get()).toMatchObject({ draft: 'hi', sending: false, error: 'no' })
   })
 })

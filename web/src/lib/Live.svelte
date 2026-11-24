@@ -1,6 +1,6 @@
 <script lang="ts">
   import { listRuns, messageAgent, readSavedStep } from './api'
-  import { applyEvent, canMessage, emptyLive, followLive, waitingText, type LiveRow, type LiveState } from './live'
+  import { applyEvent, canMessage, emptyComposer, emptyLive, submitDraft, followLive, waitingText, type LiveRow, type LiveState } from './live'
   import type { SavedRun, SavedStep, Status } from './types'
 
   let { id, status }: { id: string; status: Status } = $props()
@@ -13,24 +13,19 @@
   let opened = $state<{ run: string; step: SavedStep } | null>(null)
   let next = $state<number | null>(null)
   let error = $state<string | null>(null)
-  let draft = $state('')
-  let sending = $state(false)
-  let sendError = $state<string | null>(null)
+  let composer = $state(emptyComposer(""))
 
-  async function send() {
-    const text = draft.trim()
-    if (!text || sending) return
-    sending = true
-    sendError = null
-    try {
-      await messageAgent(id, text)
-      draft = ''
-    } catch (e) {
-      sendError = e instanceof Error ? e.message : String(e)
-    } finally {
-      sending = false
-    }
-  }
+  // A new ticket starts with an empty message box.
+  $effect(() => {
+    composer = emptyComposer(id)
+  })
+
+  const send = () =>
+    submitDraft(
+      () => composer,
+      (c) => (composer = c),
+      messageAgent,
+    )
 
   function onKey(e: KeyboardEvent) {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
@@ -179,11 +174,11 @@
         maxlength="4000"
         aria-label="Message to the agent"
         placeholder="Message the agent (Enter sends, Shift+Enter for a new line)"
-        bind:value={draft}
+        bind:value={composer.draft}
         onkeydown={onKey}
       ></textarea>
-      <button type="submit" disabled={sending || !draft.trim()}>Send</button>
-      {#if sendError}<p class="error" role="alert">{sendError}</p>{/if}
+      <button type="submit" disabled={composer.sending || !composer.draft.trim()}>Send</button>
+      {#if composer.error}<p class="error" role="alert">{composer.error}</p>{/if}
     </form>
   {/if}
 </section>
