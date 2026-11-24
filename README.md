@@ -96,6 +96,10 @@ An agent can stop and ask you a question instead of guessing. Any Claude step ca
 - An answer sets the ticket back to `working`. The same Claude session continues at the same step, in the same sandbox and worktree; steps that already passed are not run again.
 - Moving the ticket out of `needs_you` by hand cancels the run and keeps your change. Moving it to `working` by hand is the exception: the run does not end, it asks the same question again.
 
+### Type to the agent
+
+While a Claude step of a `working` ticket runs, you can send its agent a message; the running session reads it as if you had typed it into Claude Code (1 to 4000 characters). On the board press `i` in the TUI (terminal user interface) or use the text box on the web. API: `POST /api/tickets/{id}/message` with `{"text":"..."}` answers 202 `{"sent":true}`, 400 for empty or too long text, 409 with the reason when it cannot be sent. MCP: the tool `message_agent(id, text)`.
+
 ## Projects
 
 A project is a file `<config folder>/projects/<name>.toml` (folder mode 0700, file 0600):

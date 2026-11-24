@@ -819,11 +819,38 @@ fn fake_answerer(store: Store) -> millhouse::runner_state::Answerer {
     })
 }
 
+/// A fake runner messenger: refuses like the real one for backlog and the title `late`.
+fn fake_messenger(store: Store) -> millhouse::runner_state::Messenger {
+    use millhouse::inbox::MessageError;
+    std::sync::Arc::new(move |id: String, text: String| {
+        let store = store.clone();
+        Box::pin(async move {
+            if text.trim().is_empty() {
+                return Err(MessageError::Empty);
+            }
+            if text.chars().count() > 4000 {
+                return Err(MessageError::TooLong);
+            }
+            let t = store
+                .get(&id)
+                .map_err(|e| MessageError::Store(e.to_string()))?;
+            if t.status == millhouse::ticket::Status::Backlog {
+                Err(MessageError::NoAgent)
+            } else if t.title.as_deref() == Some("late") {
+                Err(MessageError::Finished)
+            } else {
+                Ok(())
+            }
+        })
+    })
+}
+
 fn app_with_runner() -> (App, RunnerStatus) {
     let a = app();
     let status = RunnerStatus::default();
     status.set_running();
     status.set_answerer(Some(fake_answerer(a.store.clone())));
+    status.set_messenger(Some(fake_messenger(a.store.clone())));
     let app = router_with_status(
         a.store.clone(),
         TOKEN.to_string(),
@@ -900,6 +927,90 @@ async fn answer_route_refuses_empty_and_over_long_text() {
         assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
         assert!(v["error"].is_string());
     }
+}
+
+#[tokio::test]
+async fn message_route_sends_with_202() {
+    let (a, _) = app_with_runner();
+    let id = mk_ticket(&a);
+    a.store
+        .set_status(&id, millhouse::ticket::Status::Working, None, "owner")
+        .unwrap();
+    let uri = format!("/api/tickets/{id}/message");
+    let (s, v) = send_json(&a.app, json_req("POST", &uri, json!({"text": "hi"}))).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    assert_eq!(v, json!({"sent": true}));
+}
+
+#[tokio::test]
+async fn message_route_refuses_with_409_and_the_reason() {
+    let (a, status) = app_with_runner();
+    let id = mk_ticket(&a);
+    let uri = format!("/api/tickets/{id}/message");
+    let (s, v) = send_json(&a.app, json_req("POST", &uri, json!({"text": "hi"}))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("no agent step is running"),
+        "{v}"
+    );
+    let late = a
+        .store
+        .create(
+            millhouse::store::NewTicket {
+                title: "late".into(),
+                project: "p".into(),
+                context: millhouse::ticket::Context::Personal,
+                tags: vec![],
+                description: String::new(),
+                priority: None,
+            },
+            "owner",
+        )
+        .unwrap()
+        .id;
+    a.store
+        .set_status(&late, millhouse::ticket::Status::Working, None, "owner")
+        .unwrap();
+    let uri2 = format!("/api/tickets/{late}/message");
+    let (s, v) = send_json(&a.app, json_req("POST", &uri2, json!({"text": "hi"}))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(
+        v["error"],
+        "the agent just finished; your message is kept as a comment"
+    );
+    status.set_stopped("off");
+    let (s, v) = send_json(&a.app, json_req("POST", &uri, json!({"text": "hi"}))).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(v["error"].as_str().unwrap().contains("not running"), "{v}");
+}
+
+#[tokio::test]
+async fn message_route_refuses_empty_and_over_long_text() {
+    let (a, _) = app_with_runner();
+    let id = mk_ticket(&a);
+    a.store
+        .set_status(&id, millhouse::ticket::Status::Working, None, "owner")
+        .unwrap();
+    let uri = format!("/api/tickets/{id}/message");
+    for text in ["  ".to_string(), "x".repeat(4001)] {
+        let (s, v) = send_json(&a.app, json_req("POST", &uri, json!({"text": text}))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].is_string());
+    }
+}
+
+#[tokio::test]
+async fn message_route_404s_an_unknown_ticket() {
+    let (a, _) = app_with_runner();
+    let (s, _) = send_json(
+        &a.app,
+        json_req("POST", "/api/tickets/T-9999/message", json!({"text": "hi"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

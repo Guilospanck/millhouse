@@ -125,6 +125,7 @@ async fn lists_all_tools() {
         "show_agents",
         "show_blocked",
         "answer_ticket",
+        "message_agent",
         "list_projects",
         "create_project",
         "add_project",
@@ -497,6 +498,21 @@ async fn start_with_answerer() -> Server {
             })
         },
     )));
+    let st = store.clone();
+    status.set_messenger(Some(std::sync::Arc::new(
+        move |id: String, text: String| {
+            let st = st.clone();
+            Box::pin(async move {
+                use millhouse::inbox::MessageError;
+                if text.trim().is_empty() {
+                    return Err(MessageError::Empty);
+                }
+                st.get(&id)
+                    .map(|_| ())
+                    .map_err(|e| MessageError::Store(e.to_string()))
+            })
+        },
+    )));
     let app = guard_host(
         router_with_status(
             store.clone(),
@@ -529,6 +545,25 @@ async fn mcp_answer_ticket_answers() {
     let s2 = start().await;
     let c2 = connect(&s2).await;
     let r = call(&c2, "answer_ticket", json!({"id": "T-0001", "text": "yes"})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("not running"), "{}", text(&r));
+}
+
+#[tokio::test]
+async fn mcp_message_agent_sends_and_refuses() {
+    let s = start_with_answerer().await;
+    let c = connect(&s).await;
+    let t = json_of(&call(&c, "create_ticket", new_ticket("a", "p", "personal")).await);
+    let id = t["id"].as_str().unwrap();
+    let r = call(&c, "message_agent", json!({"id": id, "text": "hi"})).await;
+    assert_eq!(json_of(&r), json!({"sent": true}));
+    let r = call(&c, "message_agent", json!({"id": id, "text": " "})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("empty"), "{}", text(&r));
+    // Without a running runner the tool says so.
+    let s2 = start().await;
+    let c2 = connect(&s2).await;
+    let r = call(&c2, "message_agent", json!({"id": "T-0001", "text": "hi"})).await;
     assert_eq!(r.is_error, Some(true));
     assert!(text(&r).contains("not running"), "{}", text(&r));
 }

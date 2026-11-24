@@ -405,6 +405,7 @@ pub fn router_with_calls(
         .route("/tickets/{id}/unqueue", post(unqueue))
         .route("/tickets/{id}/comments", post(add_comment))
         .route("/tickets/{id}/answer", post(answer_ticket))
+        .route("/tickets/{id}/message", post(message_agent))
         .route("/tickets/{id}/plan", get(ticket_plan))
         .route("/tickets/{id}/live", get(live_ticket))
         .route("/tickets/{id}/runs", get(list_runs))
@@ -795,6 +796,39 @@ async fn answer_ticket(
                 eprintln!("millhouse: answer failed: {m}");
                 ApiError::internal()
             }
+        }),
+    }
+}
+
+/// Type to the agent of a running ticket; the runner checks everything.
+async fn message_agent(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(body): ApiJson<AnswerBody>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    use crate::inbox::MessageError;
+    let id2 = id.clone();
+    let store = s.store.clone();
+    blocking(move || store.get(&id2)).await?;
+    let send = s
+        .runner
+        .messenger()
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "the runner is not running"))?;
+    match send(id, body.text).await {
+        Ok(()) => Ok((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "sent": true })),
+        )),
+        Err(e) => Err(match e {
+            MessageError::Empty | MessageError::TooLong => {
+                ApiError::new(StatusCode::BAD_REQUEST, e.to_string())
+            }
+            // The detail may name files; log it here, never send it.
+            MessageError::Store(m) => {
+                eprintln!("millhouse: message failed: {m}");
+                ApiError::internal()
+            }
+            _ => ApiError::new(StatusCode::CONFLICT, e.to_string()),
         }),
     }
 }

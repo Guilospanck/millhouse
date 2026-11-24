@@ -578,6 +578,37 @@ impl TicketTools {
     }
 
     #[tool(
+        description = "Send a message to the agent working on a ticket while one of its Claude steps runs (status working); the running session reads it as if typed into Claude Code (1 to 4000 characters). Returns {\"sent\":true}, or why it was not sent."
+    )]
+    async fn message_agent(&self, Parameters(p): Parameters<AnswerParams>) -> CallToolResult {
+        let id = p.id.clone();
+        self.tracked("message_agent", Some(id), self.message(p))
+            .await
+    }
+
+    async fn message(&self, p: AnswerParams) -> CallToolResult {
+        use crate::inbox::MessageError;
+        let Some(send) = self.runner.messenger() else {
+            return fail("the runner is not running");
+        };
+        let (s, id) = (self.store.clone(), p.id.clone());
+        match tokio::task::spawn_blocking(move || s.get(&id)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return store_fail(e),
+            Err(_) => return fail("internal error"),
+        }
+        match send(p.id, p.text).await {
+            Ok(()) => ok_json(&serde_json::json!({ "sent": true })),
+            Err(MessageError::Store(m)) => {
+                // The detail may name files; log it here, never send it.
+                eprintln!("millhouse: message failed: {m}");
+                fail("internal error")
+            }
+            Err(e) => fail(e.to_string()),
+        }
+    }
+
+    #[tool(
         description = "List the projects: every registered project and every project name only tickets use, each with its context, repository URL, description and ticket counts per status."
     )]
     async fn list_projects(&self) -> CallToolResult {
