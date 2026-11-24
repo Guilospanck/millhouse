@@ -4430,11 +4430,14 @@ mod playbooks {
                             && matches!(cmd(&strs(&a["argv"])), Cmd::Agent(_))
                     })
                     .expect("the agent started");
+                // The inbox scan's forward reads when the job ends come before the
+                // report's, which start with the size probe.
                 calls[agent + 1..]
                     .iter()
                     .take_while(|(t, _)| t != "sandbox_exec")
                     .filter(|(t, _)| t == "job_output")
                     .map(|(_, a)| a.clone())
+                    .skip_while(|a| a["stdout_offset"] != json!(PROBE_OFFSET))
                     .collect()
             }
 
@@ -6362,6 +6365,17 @@ fn working_at_agent<T: OshTransport>(
     id
 }
 
+/// `run` to its end, failing (not hanging) if it is not done in 60 s of test time.
+async fn bounded(run: impl std::future::Future<Output = ()>) {
+    tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .expect("the run did not end");
+}
+
+fn job_cancelled() -> Result<Value, OshError> {
+    Ok(json!({"job": "j-agent", "state": "cancelled"}))
+}
+
 fn has_note(t: &Ticket, text: &str) -> bool {
     t.history.iter().any(|h| h.text == text)
 }
@@ -6375,7 +6389,7 @@ async fn a_step_ends_when_its_result_follows_every_replay() {
         "j-agent",
         &format!("{}{}", replay("the prompt"), result_line("success")),
     );
-    run_once(&env).await;
+    bounded(run_once(&env)).await;
     let t = ticket(&env, &id);
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
     assert_eq!(
@@ -6402,7 +6416,7 @@ async fn an_error_result_is_judged_as_a_failed_exit() {
             result_line("error_during_execution")
         ),
     );
-    run_once(&env).await;
+    bounded(run_once(&env)).await;
     // Without playbooks there is no retry: the roadblock blocks the ticket.
     let why = blocked_reason(&ticket(&env, &id));
     assert!(
@@ -6436,7 +6450,7 @@ async fn a_step_followed_again_after_a_restart_counts_the_inbox_and_ends_on_its_
     script_agent_cancel(&env.fake);
     env.fake.output("j-agent", &both);
     env.runner.resume().await;
-    env.runner.wait_idle().await;
+    bounded(env.runner.wait_idle()).await;
     let t = ticket(&env, &id);
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
     assert_eq!(
@@ -6463,7 +6477,7 @@ async fn a_step_followed_again_after_a_restart_counts_the_inbox_and_ends_on_its_
         result_line("success")
     );
     env.fake.output("j-agent", &more);
-    env.runner.wait_idle().await;
+    bounded(env.runner.wait_idle()).await;
     assert_eq!(ticket(&env, &id).status, Status::InReview);
     assert_eq!(calls_of(&env.fake, "job_cancel").len(), 1);
 
@@ -6477,7 +6491,7 @@ async fn a_step_followed_again_after_a_restart_counts_the_inbox_and_ends_on_its_
     script_agent_cancel(&env.fake);
     env.fake.output("j-agent", &prompt_only);
     env.runner.resume().await;
-    env.runner.wait_idle().await;
+    bounded(env.runner.wait_idle()).await;
     let t = ticket(&env, &id);
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
     assert!(
@@ -6505,7 +6519,7 @@ async fn a_plan_saved_before_the_inbox_runs_as_before() {
     env.fake.script("sandbox_exec", vec![result_file(DONE)]);
     env.fake.output("j-agent", &result_line("success"));
     env.runner.resume().await;
-    env.runner.wait_idle().await;
+    bounded(env.runner.wait_idle()).await;
     let t = ticket(&env, &id);
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
     assert!(calls_of(&env.fake, "job_cancel").is_empty());
@@ -6516,6 +6530,62 @@ async fn a_plan_saved_before_the_inbox_runs_as_before() {
     // Its usage report is still read once it exits.
     assert!(
         has_note(&t, "comment: runner: agent: 3 turns, ~$0.50 (estimate)"),
+        "{:#?}",
+        t.history
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_job_found_cancelled_after_its_result_is_judged_by_the_result() {
+    // The runner cancelled the job after its result, then restarted before moving on.
+    let env = setup(1);
+    let id = working_at_agent(&env, |_| {});
+    let counted = Ok(json!({"exit_code": 0, "stdout": "1\n", "stderr": ""}));
+    env.fake
+        .script("sandbox_exec", vec![counted, result_file(DONE)]);
+    env.fake.script("job_status", vec![job_cancelled()]);
+    env.fake.output(
+        "j-agent",
+        &format!("{}{}", replay("the prompt"), result_line("success")),
+    );
+    env.runner.resume().await;
+    bounded(env.runner.wait_idle()).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert!(calls_of(&env.fake, "job_cancel").is_empty());
+    assert!(
+        has_note(&t, "comment: runner: agent: 3 turns, ~$0.50 (estimate)"),
+        "{:#?}",
+        t.history
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_that_exits_by_itself_is_judged_as_today_and_counts_its_last_replays() {
+    // Two lines in the inbox, both replayed after the last poll; claude then hit its turn
+    // limit and exited 1.
+    let env = setup(1);
+    let id = working_at_agent(&env, |plan| plan.attempts = 0);
+    let counted = Ok(json!({"exit_code": 0, "stdout": "2\n", "stderr": ""}));
+    env.fake.script("sandbox_exec", vec![counted]);
+    env.fake.script("job_status", vec![exited(1)]);
+    env.fake.output(
+        "j-agent",
+        &format!(
+            "{}{}{}",
+            replay("the prompt"),
+            replay("a message"),
+            result_line("error_max_turns")
+        ),
+    );
+    env.runner.resume().await;
+    bounded(env.runner.wait_idle()).await;
+    let t = ticket(&env, &id);
+    let why = blocked_reason(&t);
+    assert!(why.contains("hit its turn limit (3 turns)"), "{why}");
+    assert!(calls_of(&env.fake, "job_cancel").is_empty());
+    assert!(
+        !t.history.iter().any(|h| h.text.contains("unread")),
         "{:#?}",
         t.history
     );

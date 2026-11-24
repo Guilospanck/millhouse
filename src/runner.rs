@@ -459,6 +459,15 @@ enum Followed {
     Moved,
 }
 
+/// How an inbox step the runner ended after its result is judged: as an exit, 0 for a
+/// `success` result and 1 for any other.
+fn ended_by_result(ok: bool) -> JobInfo {
+    JobInfo {
+        state: JobState::Exited,
+        exit_code: Some(if ok { 0 } else { 1 }),
+    }
+}
+
 /// The result of a guarded status write.
 #[derive(Debug, PartialEq)]
 enum Wrote {
@@ -2822,7 +2831,9 @@ impl<T: OshTransport> Runner<T> {
     /// and each `running` reply also reads the job's new stdout: once a result follows
     /// every message written to the inbox, the runner cancels the job and it ends as an
     /// exit, 0 for a `success` result and 1 for any other: claude does not exit after a
-    /// result while its stdin stays open.
+    /// result while its stdin stays open. On any other end the new stdout is read once
+    /// more; a job found cancelled after such a result (the runner restarted after
+    /// cancelling it) is judged the same way.
     async fn wait_job(
         &self,
         id: &str,
@@ -2850,14 +2861,25 @@ impl<T: OshTransport> Runner<T> {
                     let ended = inbox.lock().await.seen(&scan);
                     if let Some(ok) = ended {
                         self.cancel(job).await;
-                        let info = JobInfo {
-                            state: JobState::Exited,
-                            exit_code: Some(if ok { 0 } else { 1 }),
-                        };
-                        return Followed::Ended(info, true);
+                        return Followed::Ended(ended_by_result(ok), true);
                     }
                 }
-                Ok(i) => return Followed::Ended(i, seen),
+                Ok(i) => {
+                    let Some(inbox) = inbox else {
+                        return Followed::Ended(i, seen);
+                    };
+                    // What claude read since the last poll counts, so none of it is kept
+                    // as unread. A job cancelled after its result (by this runner before a
+                    // restart) is judged by that result, as when the end was decided here.
+                    self.scan_output(job, &mut read_to, &mut scan).await;
+                    let ended = inbox.lock().await.seen(&scan);
+                    return match ended {
+                        Some(ok) if i.state == JobState::Cancelled => {
+                            Followed::Ended(ended_by_result(ok), seen)
+                        }
+                        _ => Followed::Ended(i, seen),
+                    };
+                }
                 Err(e) => {
                     if let Err(e) = retry.on_error(e) {
                         return Followed::Failed(e, seen);
