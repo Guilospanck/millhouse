@@ -802,6 +802,66 @@ pub struct Runner<T: OshTransport> {
 
 /// The folder under the millhouse home with one share folder per sandbox.
 pub const SHARES_DIR: &str = "shares";
+/// Where the shares go when osh refuses to share from under the millhouse home:
+/// `~/.millhouse/shares`.
+const SHARES_FALLBACK: &str = ".millhouse/shares";
+
+/// Folders under the user's home osh never shares with a sandbox over MCP, even when they are
+/// in `mcp.share_roots`. A copy of osh's `SECRET_DIRS` (oh-my-openshell
+/// `tui/core/src/sandbox.rs`, `risky_share`); keep the two in step.
+const OSH_SECRET_DIRS: &[&str] = &[
+    ".ssh", ".aws", ".gnupg", ".config", ".kube", ".docker", ".azure", ".local", ".claude",
+    "Library",
+];
+/// System folders osh never shares (same source).
+const OSH_SYSTEM_DIRS: &[&str] = &[
+    "/etc", "/var", "/usr", "/root", "/bin", "/sbin", "/System", "/private",
+];
+
+/// Why osh would refuse to share `path` with a sandbox, or `None` when it would share it.
+/// `user_home` is `$HOME`. Mirrors osh's `risky_share`.
+pub fn osh_refuses_share(path: &Path, user_home: Option<&Path>) -> Option<String> {
+    let p = path.to_string_lossy();
+    let p = p.trim_end_matches('/');
+    if let Some(h) = user_home.map(|h| h.to_string_lossy().trim_end_matches('/').to_string()) {
+        if p == h || h.starts_with(&format!("{p}/")) {
+            return Some(format!("{p} is or holds your home folder"));
+        }
+        if let Some(rest) = p.strip_prefix(&format!("{h}/")) {
+            let top = rest.split('/').next().unwrap_or("");
+            if OSH_SECRET_DIRS.contains(&top) {
+                return Some(format!(
+                    "{top} holds credentials or settings the host trusts"
+                ));
+            }
+        }
+    }
+    OSH_SYSTEM_DIRS
+        .iter()
+        .find(|s| p == **s || p.starts_with(&format!("{s}/")))
+        .map(|s| format!("{s} is a system folder"))
+}
+
+/// The runner's shares folder: `<home>/shares`, or `~/.millhouse/shares` when osh would
+/// refuse to share it from under `$HOME` (the default home, `~/.config/millhouse`, is such a
+/// place). A home outside `$HOME` keeps its own shares folder.
+pub fn shares_dir_for(home: &Path, user_home: Option<&Path>) -> PathBuf {
+    let dir = home.join(SHARES_DIR);
+    match user_home {
+        Some(u) if dir.starts_with(u) && osh_refuses_share(&dir, Some(u)).is_some() => {
+            u.join(SHARES_FALLBACK)
+        }
+        _ => dir,
+    }
+}
+
+/// [`shares_dir_for`] with `$HOME`.
+pub fn shares_dir(home: &Path) -> PathBuf {
+    let user = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    shares_dir_for(home, user.as_deref())
+}
 /// The folder inside a sandbox's share folder; osh mounts it at `/sandbox/attachments`.
 const SHARE_FOLDER: &str = "attachments";
 
@@ -1708,7 +1768,7 @@ impl<T: OshTransport> Runner<T> {
         spec
     }
 
-    /// The folder osh shares read-only into `sandbox`: `<home>/shares/<sandbox>/attachments`
+    /// The folder osh shares read-only into `sandbox`: `<shares folder>/<sandbox>/attachments`
     /// (osh mounts a share at `/sandbox/<folder name>`, so it appears at
     /// `/sandbox/attachments`). The sandbox name holds the context, so a work ticket's
     /// files never reach a personal sandbox. `None` when the runner has no shares folder.
@@ -3506,7 +3566,7 @@ pub async fn start(
         playbooks_dir: Some(home.join(PLAYBOOKS_DIR)),
         transcripts: Some(Transcripts::new(home)),
         projects_dir: Some(home.join(PROJECTS_DIR)),
-        shares_dir: Some(home.join(SHARES_DIR)),
+        shares_dir: Some(shares_dir(home)),
         usage,
         create_wait: CreateWait::default(),
     };
@@ -3587,6 +3647,44 @@ mod tests {
     use super::*;
 
     const RESULT: &str = r#"{"type":"result","subtype":"success"}"#;
+
+    #[test]
+    fn shares_leave_a_home_under_a_folder_osh_refuses() {
+        let user = Path::new("/Users/me");
+        assert_eq!(
+            shares_dir_for(Path::new("/Users/me/.config/millhouse"), Some(user)),
+            PathBuf::from("/Users/me/.millhouse/shares")
+        );
+        assert_eq!(
+            shares_dir_for(Path::new("/Users/me/Library/millhouse"), Some(user)),
+            PathBuf::from("/Users/me/.millhouse/shares")
+        );
+        // A home osh shares from stays where it is.
+        assert_eq!(
+            shares_dir_for(Path::new("/Users/me/mh"), Some(user)),
+            PathBuf::from("/Users/me/mh/shares")
+        );
+        assert_eq!(
+            shares_dir_for(Path::new("/Users/me/.config/millhouse"), None),
+            PathBuf::from("/Users/me/.config/millhouse/shares")
+        );
+        // Outside $HOME (a test's temp home) nothing moves into the user's home.
+        assert_eq!(
+            shares_dir_for(Path::new("/var/folders/x/home"), Some(user)),
+            PathBuf::from("/var/folders/x/home/shares")
+        );
+    }
+
+    #[test]
+    fn osh_refusal_mirrors_its_share_rules() {
+        let user = Some(Path::new("/Users/me"));
+        assert!(osh_refuses_share(Path::new("/Users/me/.config/millhouse/shares"), user).is_some());
+        assert!(osh_refuses_share(Path::new("/Users/me/.ssh/x"), user).is_some());
+        assert!(osh_refuses_share(Path::new("/private/tmp/x"), user).is_some());
+        assert!(osh_refuses_share(Path::new("/Users/me"), user).is_some());
+        assert!(osh_refuses_share(Path::new("/Users/me/.millhouse/shares"), user).is_none());
+        assert!(osh_refuses_share(Path::new("/Users/me/.configx/s"), user).is_none());
+    }
 
     #[test]
     fn a_run_waits_for_a_sandbox_osh_still_creates_every_10_s_for_20_minutes() {

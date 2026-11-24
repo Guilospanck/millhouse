@@ -6,7 +6,7 @@
 
 use crate::config::{self, Config};
 use crate::osh::{HttpTransport, OshClient, OshError};
-use crate::runner::{SHARES_DIR, create_private_dir};
+use crate::runner::{create_private_dir, shares_dir};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -594,11 +594,11 @@ async fn check_images<O: OptionsSource>(cfg: &Config, options: &O) -> Check {
     }
 }
 
-/// Let osh share `<home>/shares`, where the runner puts each sandbox's attachments. The
+/// Let osh share the runner's shares folder ([`shares_dir`]), where it puts each sandbox's attachments. The
 /// folder is made first (mode 0700) so osh finds it.
 fn check_shares(cfg: &Config, home: &Path, shell: &dyn Shell, opts: &SetupOpts) -> Check {
     const N: &str = "shares";
-    let dir = home.join(SHARES_DIR).display().to_string();
+    let dir = shares_dir(home).display().to_string();
     if dir.contains(':') {
         // osh reads mcp.share_roots as a PATH-style list, so ':' would split the folder.
         return Check::needs_you(

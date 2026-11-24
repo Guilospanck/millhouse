@@ -58,7 +58,7 @@ cargo run -- setup --yes --tickets-dir <folder>
 cargo run -- serve
 ```
 
-`setup` always allows osh to share the folder `<home>/shares` with sandboxes (that is how attachments reach them). If you installed millhouse before project sandboxes, run `millhouse setup` once after upgrading. `setup` checks the prerequisites and fixes what it can: it starts osh's MCP server, writes the osh token file (`osh-token` in the config folder, mode 600), saves osh settings, checks that each context's image is one osh has (an image not built yet is built by osh on the first run, which then takes several minutes), and prints what remains. Without `--yes` it asks before each change. What stays with you:
+`setup` always allows osh to share the shares folder with sandboxes (that is how attachments reach them). It is `<home>/shares`, except when osh would refuse a folder there: osh never shares from under `~/.config`, `~/.ssh`, `~/.local`, `~/Library` and similar, so with the default home (`~/.config/millhouse`) the shares folder is `~/.millhouse/shares`. If you installed millhouse before project sandboxes, run `millhouse setup` once after upgrading. `setup` checks the prerequisites and fixes what it can: it starts osh's MCP server, writes the osh token file (`osh-token` in the config folder, mode 600), saves osh settings, checks that each context's image is one osh has (an image not built yet is built by osh on the first run, which then takes several minutes), and prints what remains. Without `--yes` it asks before each change. What stays with you:
 
 1. Paste the GitHub fine-grained token for `MILLHOUSE_GITHUB_TOKEN` at osh's hidden `secret set` prompt (setup prints the command).
 2. Run `claude setup-token`, then `osh mcp provider add claude-code`.
@@ -76,7 +76,7 @@ Each run goes through three stages: prepare (clone the repository into `/sandbox
 
 Sandboxes are kept, so you can inspect them; the runner never deletes one. The worktree is kept while the ticket is open, so retries and `t` find it. When a ticket moves to `done`, the runner removes its worktree, its `/sandbox/tickets/<id>/` folder, its local branch and the ticket's attachments copy on the host. It never deletes the branch `millhouse/<id>` on GitHub: you delete it, or GitHub does when the pull request is merged. A failed cleanup is a line in the history; it does not block the ticket.
 
-Attachments: the runner keeps one folder per sandbox, `<home>/shares/<sandbox>/attachments`, copies a ticket's files into it before the run, and osh shares it read-only into the sandbox. The files appear at `/sandbox/attachments/<id>/`. Only tickets of that project and context land there, so work files never reach a personal sandbox. If osh refuses the share, run `millhouse setup` (it allows `<home>/shares`) and queue the ticket again.
+Attachments: the runner keeps one folder per sandbox, `<shares folder>/<sandbox>/attachments`, copies a ticket's files into it before the run, and osh shares it read-only into the sandbox. The files appear at `/sandbox/attachments/<id>/`. Only tickets of that project and context land there, so work files never reach a personal sandbox. If osh refuses the share, run `millhouse setup` (it allows the shares folder) and queue the ticket again.
 
 A `blocked` ticket is retried by queueing it again (`queue` in the board or MCP). Moving a ticket out of `working` by hand cancels its run and keeps your change. Stopping `serve` leaves running jobs alone; on the next start they are picked up again.
 
