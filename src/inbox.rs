@@ -1,0 +1,282 @@
+//! Messages typed to a running agent: the line written to its inbox file, the scan of
+//! claude's output that tells which messages it has read, and the per-ticket state.
+
+use std::fmt;
+
+use crate::live::{ClaudeParser, Event};
+use crate::runner::ANSWER_MAX_CHARS;
+
+/// One stream-json user line for `text`; always a single line.
+pub fn user_line(text: &str) -> String {
+    serde_json::json!({"type":"user","message":{"role":"user","content":text}}).to_string()
+}
+
+/// Appends `$2` and a newline to the inbox `$1`, which must exist. Text only travels as an argument.
+pub const APPEND_SCRIPT: &str =
+    r#"[ -f "$1" ] || { echo "no inbox" >&2; exit 3; }; printf '%s\n' "$2" >> "$1""#;
+
+/// Prints the line count of the inbox `$1`.
+pub const COUNT_SCRIPT: &str = r#"wc -l < "$1""#;
+
+/// Counts replayed messages in claude output and notes a `result` after the last of them.
+#[derive(Default)]
+pub struct InboxScan {
+    parser: ClaudeParser,
+    replayed: u32,
+    /// The outcome of a `result` seen after the last replay.
+    result: Option<String>,
+}
+
+impl InboxScan {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn feed(&mut self, chunk: &str) {
+        for event in self.parser.feed(chunk) {
+            match event {
+                Event::User { .. } => {
+                    self.replayed += 1;
+                    self.result = None;
+                }
+                Event::End { outcome, .. } => self.result = Some(outcome),
+                _ => {}
+            }
+        }
+    }
+
+    pub fn replayed(&self) -> u32 {
+        self.replayed
+    }
+
+    /// `Some(ok)` when a result came after the last replay and every written message was replayed.
+    pub fn ended(&self, written: u32) -> Option<bool> {
+        let outcome = self.result.as_ref()?;
+        (self.replayed >= written).then(|| outcome == "success")
+    }
+}
+
+/// The inbox of one running agent step.
+pub struct Inbox {
+    pub sandbox: String,
+    pub path: String,
+    pub step: String,
+    written: u32,
+    replayed: u32,
+    accepting: bool,
+    closing: bool,
+    sent: Vec<String>,
+}
+
+impl Inbox {
+    pub fn new(sandbox: String, path: String, step: String, written: u32) -> Self {
+        Self {
+            sandbox,
+            path,
+            step,
+            written,
+            replayed: 0,
+            accepting: false,
+            closing: false,
+            sent: Vec::new(),
+        }
+    }
+
+    pub fn admit(&self) -> Result<(), MessageError> {
+        if self.closing {
+            Err(MessageError::Finished)
+        } else if !self.accepting {
+            Err(MessageError::Starting)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn wrote(&mut self, text: String) {
+        self.written += 1;
+        self.sent.push(text);
+    }
+
+    pub fn seen(&mut self, scan: &InboxScan) -> Option<bool> {
+        self.replayed = scan.replayed();
+        if self.replayed >= 1 {
+            self.accepting = true;
+        }
+        let ended = scan.ended(self.written);
+        if ended.is_some() {
+            self.closing = true;
+        }
+        ended
+    }
+
+    /// Stops admitting; returns how many messages claude never read and the texts known of them.
+    pub fn close(&mut self) -> (u32, Vec<String>) {
+        self.closing = true;
+        let unread = self.written.saturating_sub(self.replayed);
+        let take = (unread as usize).min(self.sent.len());
+        (unread, self.sent[self.sent.len() - take..].to_vec())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MessageError {
+    Empty,
+    TooLong,
+    NoAgent,
+    NeedsYou,
+    Starting,
+    Finished,
+    Unsent(String),
+    Store(String),
+}
+
+impl fmt::Display for MessageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => write!(f, "the message is empty"),
+            Self::TooLong => write!(f, "a message is at most {ANSWER_MAX_CHARS} characters"),
+            Self::NoAgent => write!(f, "no agent step is running on this ticket"),
+            Self::NeedsYou => write!(f, "the agent waits for your answer; use the answer box"),
+            Self::Starting => write!(f, "the agent is starting; try again in a few seconds"),
+            Self::Finished => write!(
+                f,
+                "the agent just finished; your message is kept as a comment"
+            ),
+            Self::Unsent(e) => write!(f, "the message was not sent: {e}"),
+            Self::Store(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for MessageError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn replay(t: &str) -> String {
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"user","isReplay":true,"message":{"role":"user","content":t}})
+        )
+    }
+
+    fn result(sub: &str) -> String {
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"result","subtype":sub,"is_error":false})
+        )
+    }
+
+    fn scan(parts: &[String]) -> InboxScan {
+        let mut s = InboxScan::new();
+        for p in parts {
+            s.feed(p);
+        }
+        s
+    }
+
+    #[test]
+    fn user_line_is_one_json_line_for_any_text() {
+        for text in [
+            "a\nb".to_string(),
+            "\"q\" $(rm -rf /) `x`".to_string(),
+            "\u{7}bell".to_string(),
+            "é".repeat(4000),
+        ] {
+            let line = user_line(&text);
+            assert!(!line.contains('\n'));
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(v["type"], "user");
+            assert_eq!(v["message"]["content"], text.as_str());
+        }
+    }
+
+    #[test]
+    fn the_append_script_passes_text_only_as_an_argument() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = dir.path().join("inbox.jsonl");
+        let pwned = dir.path().join("pwned");
+        let line = format!("$(touch {})", pwned.display());
+        let run = |inbox: &std::path::Path| {
+            std::process::Command::new("sh")
+                .args(["-c", APPEND_SCRIPT, "sh"])
+                .arg(inbox)
+                .arg(&line)
+                .output()
+                .unwrap()
+        };
+        let missing = run(&inbox);
+        assert_eq!(missing.status.code(), Some(3));
+        assert!(!inbox.exists());
+        std::fs::write(&inbox, "").unwrap();
+        assert!(run(&inbox).status.success());
+        assert_eq!(
+            std::fs::read_to_string(&inbox).unwrap(),
+            format!("{line}\n")
+        );
+        assert!(!pwned.exists());
+    }
+
+    #[test]
+    fn a_result_after_every_replay_ends() {
+        let s = scan(&[replay("p"), replay("m"), result("success")]);
+        assert_eq!(s.ended(2), Some(true));
+        assert_eq!(s.ended(3), None);
+    }
+
+    #[test]
+    fn a_replay_after_the_result_keeps_it_running() {
+        let mut s = scan(&[replay("p"), result("success"), replay("m")]);
+        assert_eq!(s.ended(2), None);
+        s.feed(&result("error_max_turns"));
+        assert_eq!(s.ended(2), Some(false));
+    }
+
+    #[test]
+    fn a_result_split_across_feeds_counts_once() {
+        let all = [replay("p"), result("success")].concat();
+        let mut s = InboxScan::new();
+        for b in all.as_bytes().chunks(1) {
+            s.feed(std::str::from_utf8(b).unwrap());
+        }
+        assert_eq!(s.replayed(), 1);
+        assert_eq!(s.ended(1), Some(true));
+    }
+
+    #[test]
+    fn an_inbox_admits_only_while_accepting_and_open() {
+        let mut ib = Inbox::new("s".into(), "p".into(), "step".into(), 0);
+        assert_eq!(ib.admit(), Err(MessageError::Starting));
+        assert_eq!(ib.seen(&scan(&[replay("p")])), None);
+        assert_eq!(ib.admit(), Ok(()));
+        let done = scan(&[replay("p"), result("success")]);
+        assert_eq!(ib.seen(&done), Some(true));
+        assert_eq!(ib.admit(), Err(MessageError::Finished));
+    }
+
+    #[test]
+    fn close_names_the_unread_messages() {
+        let mut ib = Inbox::new("s".into(), "p".into(), "step".into(), 1);
+        ib.wrote("a".into());
+        ib.wrote("b".into());
+        ib.seen(&scan(&[replay("p"), replay("a")]));
+        assert_eq!(ib.close(), (1, vec!["b".to_string()]));
+
+        let mut ib = Inbox::new("s".into(), "p".into(), "step".into(), 3);
+        ib.seen(&scan(&[replay("p")]));
+        assert_eq!(ib.close(), (2, vec![]));
+    }
+
+    #[test]
+    fn errors_read_as_specified() {
+        assert_eq!(
+            MessageError::TooLong.to_string(),
+            "a message is at most 4000 characters"
+        );
+        assert_eq!(
+            MessageError::Unsent("x".into()).to_string(),
+            "the message was not sent: x"
+        );
+    }
+}
