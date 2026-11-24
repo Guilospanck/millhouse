@@ -13,6 +13,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bool) {
     let followed = app.followed.as_deref().and_then(|id| app.find(id));
@@ -88,8 +89,10 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
     if feed.height == 0 {
         return;
     }
+    app.live_width.set(feed.width);
+    app.live_height.set(feed.height);
     let lines = feed_window(
-        &all_feed_lines(agents, &app.agent, app.search.as_deref()),
+        &all_feed_lines(app, agents),
         feed.height as usize,
         app.live_scroll,
     );
@@ -139,22 +142,36 @@ fn live_title(app: &App, id: &str, name: Option<&str>) -> String {
 
 /// Every display line of the chosen agent's events; with a search, only the lines that
 /// contain it (case-insensitive).
-fn all_feed_lines(agents: &Agents, key: &AgentKey, search: Option<&str>) -> Vec<Line<'static>> {
-    let needle = search.filter(|s| !s.is_empty()).map(str::to_lowercase);
-    agents
-        .events_for(key)
-        .flat_map(event_lines)
-        .filter(|l| {
-            needle.as_ref().is_none_or(|n| {
+fn all_feed_lines(app: &App, agents: &Agents) -> Vec<Line<'static>> {
+    let events: Vec<&Event> = agents.events_for(&app.agent).collect();
+    let lines = feed_lines(&events, feed_width(app), &app.live_open, app.live_cursor);
+    let needle = app
+        .search
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    match needle {
+        None => lines,
+        Some(n) => lines
+            .into_iter()
+            .filter(|l| {
                 l.spans
                     .iter()
                     .map(|s| s.content.as_ref())
                     .collect::<String>()
                     .to_lowercase()
-                    .contains(n)
+                    .contains(&n)
             })
-        })
-        .collect()
+            .collect(),
+    }
+}
+
+/// The width the feed was last drawn at (80 before the first drawing).
+fn feed_width(app: &App) -> usize {
+    match app.live_width.get() {
+        0 => 80,
+        w => w as usize,
+    }
 }
 
 /// The `max` lines that end `scroll` lines before the end of `lines`.
@@ -168,78 +185,269 @@ pub fn feed_len(app: &App) -> usize {
     let Some(id) = app.followed.as_deref() else {
         return 0;
     };
-    app.agents.get(id).map_or(0, |a| {
-        all_feed_lines(a, &app.agent, app.search.as_deref()).len()
-    })
+    app.agents
+        .get(id)
+        .map_or(0, |a| all_feed_lines(app, a).len())
+}
+
+/// The `seq` of every tool box the chosen agent shows, oldest first.
+pub fn box_seqs(app: &App) -> Vec<u64> {
+    let Some(a) = app.followed.as_deref().and_then(|id| app.agents.get(id)) else {
+        return vec![];
+    };
+    a.events_for(&app.agent)
+        .filter_map(|e| match e {
+            Event::Tool { seq, .. } => Some(*seq),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Scroll the live feed so the box `seq` is in view (no-op while a search filters it).
+pub fn keep_box_in_view(app: &mut App, seq: u64) {
+    if app.search.is_some() {
+        return;
+    }
+    let Some(a) = app.followed.as_deref().and_then(|id| app.agents.get(id)) else {
+        return;
+    };
+    let events: Vec<&Event> = a.events_for(&app.agent).collect();
+    let (lines, spans) = build(&events, feed_width(app), &app.live_open, app.live_cursor);
+    let Some(&(top, bottom)) = spans.get(&seq) else {
+        return;
+    };
+    let h = (app.live_height.get() as usize).max(1);
+    let len = lines.len();
+    let end = len.saturating_sub(app.live_scroll);
+    let start = end.saturating_sub(h);
+    if bottom > end {
+        app.live_scroll = len - bottom;
+    } else if top < start {
+        app.live_scroll = len.saturating_sub(top + h);
+    }
 }
 
 fn first_lines(text: &str) -> impl Iterator<Item = String> + '_ {
     text.lines().take(20).map(|l| truncate(l, 400))
 }
 
-pub fn event_lines(e: &Event) -> Vec<Line<'static>> {
-    match e {
-        Event::Tool { tool, summary, .. } => vec![Line::from(vec![
-            Span::styled(tool.clone(), theme::bold(theme::BRIGHT)),
-            Span::styled(format!(" {summary}"), theme::text()),
-        ])],
-        Event::ToolResult { ok, head, .. } => {
-            let c = if *ok { theme::DONE } else { theme::FAILED };
-            let mark = if *ok { "↳ " } else { "✕ " };
-            first_lines(head)
-                .enumerate()
-                .map(|(i, l)| {
-                    let lead = if i == 0 { mark } else { "  " };
-                    Line::styled(format!("  {lead}{l}"), theme::fg(c))
-                })
-                .collect()
+const BODY_LEAD: &str = "  ⎿ ";
+const BODY_PAD: &str = "    ";
+/// Lines of a tool result shown until the box is opened.
+const COLLAPSED: usize = 3;
+
+/// The feed as Claude Code draws it: a `Tool` and its `ToolResult` (matched by id) are one
+/// box, keyed by the tool's `seq`; `open` boxes show all of their output; the `cursor` box
+/// is highlighted.
+pub fn feed_lines(
+    events: &[&Event],
+    width: usize,
+    open: &BTreeSet<u64>,
+    cursor: Option<u64>,
+) -> Vec<Line<'static>> {
+    build(events, width, open, cursor).0
+}
+
+type Spans = BTreeMap<u64, (usize, usize)>;
+
+/// The lines, and for each box the line range `[top, bottom)` it fills.
+fn build(
+    events: &[&Event],
+    width: usize,
+    open: &BTreeSet<u64>,
+    cursor: Option<u64>,
+) -> (Vec<Line<'static>>, Spans) {
+    let width = width.max(8);
+    let tools: BTreeSet<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Tool { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut results: BTreeMap<&str, &Event> = BTreeMap::new();
+    for e in events {
+        if let Event::ToolResult { r#for, .. } = e {
+            results.entry(r#for.as_str()).or_insert(e);
         }
-        Event::Text { text, .. } => first_lines(text)
-            .map(|l| Line::styled(l, theme::text()))
-            .collect(),
-        Event::Output { text, .. } => first_lines(text)
-            .map(|l| Line::styled(format!("  {l}"), theme::faint()))
-            .collect(),
-        Event::Note { text, .. } => first_lines(text)
-            .map(|l| Line::styled(format!("· {l}"), theme::faint()))
-            .collect(),
-        Event::User { text, .. } => vec![Line::styled(
-            format!("› {}", first_lines(text).next().unwrap_or_default()),
-            theme::fg(theme::WORKING),
-        )],
-        Event::End {
-            outcome,
-            turns,
-            cost_usd,
-            ..
-        } => {
-            let mut s = format!("end: {outcome}");
-            if let Some(t) = turns {
-                s.push_str(&format!(" · {t} turns"));
-            }
-            if let Some(c) = cost_usd {
-                s.push_str(&format!(" · {}", usd(*c)));
-            }
-            let c = if outcome == "success" {
-                theme::DONE
-            } else {
-                theme::FAILED
-            };
-            vec![Line::styled(s, theme::fg(c))]
-        }
-        Event::Step {
-            index,
-            total,
-            name,
-            attempt,
-            ..
-        } => vec![Line::styled(
-            format!("── step {name} {index}/{total} · try {attempt}"),
-            theme::fg(theme::WORKING),
-        )],
-        Event::Waiting { why } => vec![Line::styled(
-            format!("waiting: {why}"),
-            theme::fg(theme::NEEDS_YOU),
-        )],
     }
+    let mut out: Vec<Line<'static>> = vec![];
+    let mut spans = Spans::new();
+    let mut prompt = true;
+    for e in events {
+        match e {
+            Event::Tool {
+                seq,
+                id,
+                tool,
+                summary,
+                diff,
+                todos,
+                ..
+            } => {
+                let top = out.len();
+                let mut head = Line::from(vec![
+                    Span::styled("● ", theme::text()),
+                    Span::styled(truncate(tool, width), theme::bold(theme::BRIGHT)),
+                    Span::styled(
+                        format!(
+                            " {}",
+                            truncate(summary, width.saturating_sub(tool.chars().count() + 3))
+                        ),
+                        theme::text(),
+                    ),
+                ]);
+                if cursor == Some(*seq) {
+                    head = head.style(Style::default().bg(theme::paint(theme::SELECTION)));
+                }
+                out.push(head);
+                let mut body: Vec<Line<'static>> = vec![];
+                let room = width.saturating_sub(BODY_PAD.chars().count());
+                if let Some(d) = diff.as_ref().filter(|d| !d.lines.is_empty()) {
+                    for l in &d.lines {
+                        let (mark, c) = if l.added {
+                            ('+', theme::DONE)
+                        } else {
+                            ('-', theme::FAILED)
+                        };
+                        body.push(Line::styled(
+                            format!("{mark} {}", truncate(&l.text, room.saturating_sub(2))),
+                            theme::fg(c),
+                        ));
+                    }
+                    if d.more > 0 {
+                        body.push(Line::styled(format!("+{} more", d.more), theme::faint()));
+                    }
+                }
+                for t in todos.iter().flatten() {
+                    let (g, st) = match t.status.as_str() {
+                        "completed" => ('☑', theme::faint()),
+                        "in_progress" => ('◐', theme::text()),
+                        _ => ('☐', theme::text()),
+                    };
+                    body.push(Line::styled(
+                        format!("{g} {}", truncate(&t.text, room.saturating_sub(2))),
+                        st,
+                    ));
+                }
+                if let Some(Event::ToolResult {
+                    ok, head, lines, ..
+                }) = results.get(id.as_str())
+                {
+                    let c = if *ok { theme::TEXT } else { theme::FAILED };
+                    let all: Vec<&str> = if head.is_empty() {
+                        vec![]
+                    } else {
+                        head.split('\n').collect()
+                    };
+                    let shown = if open.contains(seq) {
+                        all.len()
+                    } else {
+                        all.len().min(COLLAPSED)
+                    };
+                    for l in &all[..shown] {
+                        body.push(Line::styled(truncate(l, room), theme::fg(c)));
+                    }
+                    let left = (*lines as usize).saturating_sub(shown);
+                    if left > 0 {
+                        body.push(Line::styled(format!("+{left} lines"), theme::faint()));
+                    }
+                }
+                for (i, l) in body.into_iter().enumerate() {
+                    let lead = if i == 0 { BODY_LEAD } else { BODY_PAD };
+                    let mut sp = vec![Span::styled(lead, theme::faint())];
+                    let st = l.style;
+                    sp.extend(
+                        l.spans
+                            .into_iter()
+                            .map(|x| Span::styled(x.content, st.patch(x.style))),
+                    );
+                    out.push(Line::from(sp));
+                }
+                spans.insert(*seq, (top, out.len()));
+            }
+            Event::ToolResult {
+                r#for, ok, head, ..
+            } => {
+                // a result whose tool is not in view: draw it alone
+                if !tools.contains(r#for.as_str()) {
+                    let c = if *ok { theme::TEXT } else { theme::FAILED };
+                    for (i, l) in first_lines(head).enumerate() {
+                        let lead = if i == 0 { BODY_LEAD } else { BODY_PAD };
+                        out.push(Line::styled(format!("{lead}{l}"), theme::fg(c)));
+                    }
+                }
+            }
+            Event::Text { text, .. } => {
+                for l in theme::wrap(text, width) {
+                    out.push(Line::styled(l, theme::text()));
+                }
+            }
+            Event::User { text, .. } => {
+                let you = theme::fg(theme::YOU);
+                if prompt {
+                    prompt = false;
+                    let n = text.lines().count();
+                    let first = text.lines().next().unwrap_or_default();
+                    out.push(Line::styled(
+                        format!("› {}", truncate(first, width.saturating_sub(2))),
+                        you,
+                    ));
+                    if n > 1 {
+                        out.push(Line::styled(format!("  +{} lines", n - 1), theme::faint()));
+                    }
+                } else {
+                    for (i, l) in theme::wrap(text, width.saturating_sub(2))
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let lead = if i == 0 { "› " } else { "  " };
+                        out.push(Line::styled(format!("{lead}{l}"), you));
+                    }
+                }
+            }
+            Event::Output { text, .. } => out
+                .extend(first_lines(text).map(|l| Line::styled(format!("  {l}"), theme::faint()))),
+            Event::Note { text, .. } => out
+                .extend(first_lines(text).map(|l| Line::styled(format!("· {l}"), theme::faint()))),
+            Event::End {
+                outcome,
+                turns,
+                cost_usd,
+                ..
+            } => {
+                let mut s = format!("end: {outcome}");
+                if let Some(t) = turns {
+                    s.push_str(&format!(" · {t} turns"));
+                }
+                if let Some(c) = cost_usd {
+                    s.push_str(&format!(" · {}", usd(*c)));
+                }
+                let c = if outcome == "success" {
+                    theme::DONE
+                } else {
+                    theme::FAILED
+                };
+                out.push(Line::styled(s, theme::fg(c)));
+            }
+            Event::Step {
+                index,
+                total,
+                name,
+                attempt,
+                ..
+            } => {
+                prompt = true;
+                out.push(Line::styled(
+                    format!("── step {name} {index}/{total} · try {attempt}"),
+                    theme::fg(theme::WORKING),
+                ));
+            }
+            Event::Waiting { why } => out.push(Line::styled(
+                format!("waiting: {why}"),
+                theme::fg(theme::NEEDS_YOU),
+            )),
+        }
+    }
+    (out, spans)
 }

@@ -1165,3 +1165,193 @@ fn a_run_between_steps_keeps_its_step_on_the_card() {
     let (b, _) = render(&a, &Layout::default(), 200, 30);
     assert!(body(&b).contains("agent 2/3"), "{}", body(&b));
 }
+
+fn text_of(l: &ratatui::text::Line) -> String {
+    l.spans.iter().map(|s| s.content.as_ref()).collect()
+}
+
+fn fg_of(l: &ratatui::text::Line) -> Option<ratatui::style::Color> {
+    l.spans.last().and_then(|s| s.style.fg).or(l.style.fg)
+}
+
+fn feed(events: &[Event], open: &[u64]) -> Vec<ratatui::text::Line<'static>> {
+    let refs: Vec<&Event> = events.iter().collect();
+    let open = open.iter().copied().collect();
+    crate::tui::view::feed_lines(&refs, 100, &open, None)
+}
+
+fn tool_ev(seq: u64, id: &str, tool: &str) -> Event {
+    Event::Tool {
+        seq,
+        id: id.into(),
+        parent: None,
+        tool: tool.into(),
+        summary: "src/a.rs".into(),
+        diff: None,
+        todos: None,
+    }
+}
+
+fn result_ev(seq: u64, id: &str, head: String, lines: u32) -> Event {
+    Event::ToolResult {
+        seq,
+        r#for: id.into(),
+        parent: None,
+        ok: true,
+        head,
+        lines,
+    }
+}
+
+#[test]
+fn your_messages_show_with_a_chevron_in_their_colour() {
+    let user = |seq, text: &str| Event::User {
+        seq,
+        text: text.into(),
+    };
+    let l = feed(
+        &[user(1, "do it\nplease\nnow"), user(2, "and then this")],
+        &[],
+    );
+    let t: Vec<String> = l.iter().map(text_of).collect();
+    assert_eq!(t, ["› do it", "  +2 lines", "› and then this"]);
+    assert_eq!(l[2].style.fg, Some(paint(theme::YOU)));
+    assert_eq!(fg_of(&l[2]), Some(paint(theme::YOU)));
+}
+
+#[test]
+fn agent_text_wraps_to_the_feed_width() {
+    let text = vec!["abc"; 30].join(" ");
+    assert_eq!(text.len(), 119);
+    let e = [Event::Text {
+        seq: 1,
+        parent: None,
+        text: text.clone(),
+    }];
+    let refs: Vec<&Event> = e.iter().collect();
+    let l = crate::tui::view::feed_lines(&refs, 40, &Default::default(), None);
+    assert_eq!(l.len(), 3);
+    assert_eq!(l.iter().map(text_of).collect::<Vec<_>>().join(" "), text);
+}
+
+#[test]
+fn an_edit_box_shows_red_and_green_lines_then_more() {
+    let mut t = tool_ev(1, "t1", "Edit");
+    if let Event::Tool { diff, .. } = &mut t {
+        *diff = Some(crate::live::Diff {
+            lines: vec![
+                crate::live::DiffLine {
+                    added: false,
+                    text: "old".into(),
+                },
+                crate::live::DiffLine {
+                    added: true,
+                    text: "new".into(),
+                },
+            ],
+            more: 7,
+        });
+    }
+    let l = feed(&[t], &[]);
+    let t: Vec<String> = l.iter().map(text_of).collect();
+    assert_eq!(t[0], "● Edit src/a.rs");
+    assert_eq!(t[1], "  ⎿ - old");
+    assert_eq!(t[2], "    + new");
+    assert_eq!(t[3], "    +7 more");
+    assert_eq!(fg_of(&l[1]), Some(paint(theme::FAILED)));
+    assert_eq!(fg_of(&l[2]), Some(paint(theme::DONE)));
+    // an empty diff draws no body
+    let mut e = tool_ev(2, "t2", "Write");
+    if let Event::Tool { diff, .. } = &mut e {
+        *diff = Some(crate::live::Diff {
+            lines: vec![],
+            more: 0,
+        });
+    }
+    assert_eq!(feed(&[e], &[]).len(), 1);
+}
+
+#[test]
+fn a_todowrite_box_shows_the_list_with_glyphs() {
+    let mut t = tool_ev(1, "t1", "TodoWrite");
+    if let Event::Tool { todos, .. } = &mut t {
+        *todos = Some(
+            [("a", "pending"), ("b", "in_progress"), ("c", "completed")]
+                .iter()
+                .map(|(x, s)| crate::live::Todo {
+                    text: x.to_string(),
+                    status: s.to_string(),
+                })
+                .collect(),
+        );
+    }
+    let t: Vec<String> = feed(&[t], &[]).iter().map(text_of).collect();
+    assert_eq!(t[1..], ["  ⎿ ☐ a", "    ◐ b", "    ☑ c"]);
+}
+
+#[test]
+fn tool_output_is_collapsed_to_3_lines_until_opened() {
+    let head = (1..=20)
+        .map(|i| format!("l{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let ev = [tool_ev(1, "t1", "Bash"), result_ev(2, "t1", head, 25)];
+    let t: Vec<String> = feed(&ev, &[]).iter().map(text_of).collect();
+    assert_eq!(t.len(), 1 + 3 + 1, "{t:?}");
+    assert_eq!(t[4], "    +22 lines");
+    let t: Vec<String> = feed(&ev, &[1]).iter().map(text_of).collect();
+    assert_eq!(t.len(), 1 + 20 + 1);
+    assert_eq!(t[21], "    +5 lines");
+    // a head longer than `lines` says nothing negative
+    let ev = [
+        tool_ev(1, "t1", "Bash"),
+        result_ev(2, "t1", "a\nb\nc\nd".into(), 2),
+    ];
+    let t: Vec<String> = feed(&ev, &[]).iter().map(text_of).collect();
+    assert_eq!(t.len(), 4);
+}
+
+#[test]
+fn the_feed_at_100x30_draws_boxes() {
+    let mut a = app(vec![ticket("T-1", Status::Working)]);
+    a.followed = Some("T-1".into());
+    let mut edit = tool_ev(2, "t1", "Edit");
+    if let Event::Tool { diff, .. } = &mut edit {
+        *diff = Some(crate::live::Diff {
+            lines: vec![
+                crate::live::DiffLine {
+                    added: false,
+                    text: "let a = 1;".into(),
+                },
+                crate::live::DiffLine {
+                    added: true,
+                    text: "let a = 2;".into(),
+                },
+            ],
+            more: 3,
+        });
+    }
+    let head = (1..=20)
+        .map(|i| format!("out {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for e in [
+        Event::User {
+            seq: 1,
+            text: "fix the thing\nsecond line".into(),
+        },
+        edit,
+        Event::Text {
+            seq: 3,
+            parent: None,
+            text: "Done with the edit, now running the tests.".into(),
+        },
+        tool_ev(4, "t2", "Bash"),
+        result_ev(5, "t2", head, 25),
+    ] {
+        a.apply_live("T-1", &e);
+    }
+    let (b, _) = render(&a, &zoom(Part::Live), 100, 30);
+    println!("{}", body(&b));
+    assert!(all(&b).contains("+22 lines"));
+}

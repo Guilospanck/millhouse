@@ -1630,3 +1630,81 @@ async fn a_refused_message_stays_open_with_the_reason() {
         _ => panic!("box closed"),
     }
 }
+
+fn boxes(f: &mut Fix, n: u64) {
+    for i in 1..=n {
+        f.app.apply_live(
+            "T-1",
+            &Event::Tool {
+                seq: i,
+                id: format!("t{i}"),
+                parent: None,
+                tool: "Bash".into(),
+                summary: "ls".into(),
+                diff: None,
+                todos: None,
+            },
+        );
+    }
+}
+
+#[tokio::test]
+async fn j_k_in_the_zoomed_live_part_pick_boxes() {
+    let mut f = fix();
+    f.app.followed = Some("T-1".into());
+    boxes(&mut f, 3);
+    f.layout.focus = Part::Live;
+    f.layout.zoom = Some(Part::Live);
+    f.key(KeyCode::Char('k')).await;
+    assert_eq!(f.app.live_cursor, Some(3), "k with none picks the newest");
+    f.key(KeyCode::Char('k')).await;
+    assert_eq!(f.app.live_cursor, Some(2));
+    f.key(KeyCode::Char('j')).await;
+    f.key(KeyCode::Char('j')).await;
+    assert_eq!(f.app.live_cursor, Some(3), "stays on the last");
+    f.key(KeyCode::Char('G')).await;
+    assert_eq!(f.app.live_cursor, None);
+    assert_eq!(f.app.live_scroll, 0);
+}
+
+#[tokio::test]
+async fn enter_in_the_zoomed_live_part_opens_the_picked_box() {
+    let mut f = fix();
+    f.app.followed = Some("T-1".into());
+    boxes(&mut f, 2);
+    f.layout.focus = Part::Live;
+    f.layout.zoom = Some(Part::Live);
+    f.key(KeyCode::Char('k')).await;
+    f.key(KeyCode::Enter).await;
+    assert!(f.app.live_open.contains(&2));
+    f.key(KeyCode::Enter).await;
+    assert!(f.app.live_open.is_empty());
+    // a new step forgets the boxes
+    f.key(KeyCode::Enter).await;
+    f.app.apply(crate::tui::client::Msg::Live {
+        ticket: "T-1".into(),
+        event: Event::Step {
+            index: 2,
+            total: 2,
+            name: "s".into(),
+            attempt: 1,
+            job: None,
+            claude: true,
+        },
+        job: None,
+    });
+    assert!(f.app.live_open.is_empty() && f.app.live_cursor.is_none());
+}
+
+#[tokio::test]
+async fn enter_outside_the_zoom_still_opens_the_ticket() {
+    let mut f = fix();
+    f.app.followed = Some("T-1".into());
+    boxes(&mut f, 2);
+    f.app.live_cursor = Some(2);
+    f.select("T-1");
+    f.layout.focus = Part::Board;
+    f.key(KeyCode::Enter).await;
+    assert!(f.app.live_open.is_empty());
+    assert_eq!(f.layout.focus, Part::Live, "followed the working ticket");
+}

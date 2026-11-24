@@ -15,6 +15,8 @@ pub const FAINT: u32 = 0x5c5c5c;
 pub const SELECTION: u32 = 0x262626;
 
 pub const NEEDS_YOU: u32 = 0xff9e64;
+/// Your own messages to the agent.
+pub const YOU: u32 = 0x7aa2f7;
 pub const WORKING: u32 = 0x7dcfff;
 pub const IN_REVIEW: u32 = 0xbb9af7;
 pub const DONE: u32 = 0x9ece6a;

@@ -404,7 +404,25 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
         a: Action,
         now: Instant,
     ) {
+        let followed = app.followed.clone();
+        self.perform_inner(app, layout, ui, a, now).await;
+        if app.followed != followed {
+            app.clear_boxes();
+        }
+    }
+
+    async fn perform_inner(
+        &self,
+        app: &mut App,
+        layout: &mut Layout,
+        ui: &mut Ui,
+        a: Action,
+        now: Instant,
+    ) {
+        let zoomed_live = layout.zoom == Some(Part::Live);
         match a {
+            Action::Move(d) if zoomed_live => pick_box(app, d == Dir::Down),
+            Action::Open if zoomed_live => toggle_box(app),
             Action::Move(d) => {
                 let down = d == Dir::Down;
                 match layout.focus {
@@ -558,7 +576,12 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
             Action::Keys => ui.overlay = Some(Overlay::Keys),
             Action::Jump => ui.overlay = Some(Overlay::Jump(JumpBox::default())),
             Action::Quit => ui.quit = true,
-            Action::FollowEnd => app.live_scroll = 0,
+            Action::FollowEnd => {
+                app.live_scroll = 0;
+                if zoomed_live {
+                    app.live_cursor = None;
+                }
+            }
             Action::Click(h) => click(app, layout, ui, h, now),
             Action::DoubleClick(h) => match h {
                 Hit::Ticket(id) => {
@@ -674,6 +697,34 @@ fn scroll_live(app: &mut App, down: bool, n: usize) {
     } else {
         (app.live_scroll + n).min(super::view::feed_len(app).saturating_sub(1))
     };
+}
+
+/// `j`/`k` in the zoomed live part: pick the next / previous tool box (`k` with none
+/// picked takes the newest) and keep it in view.
+fn pick_box(app: &mut App, down: bool) {
+    let boxes = super::view::box_seqs(app);
+    let at = app
+        .live_cursor
+        .and_then(|c| boxes.iter().position(|&s| s == c));
+    let next = match (at, down) {
+        (None, true) => boxes.first(),
+        (None, false) => boxes.last(),
+        (Some(i), true) => boxes.get(i + 1).or(boxes.get(i)),
+        (Some(i), false) => boxes.get(i.saturating_sub(1)),
+    };
+    if let Some(&seq) = next {
+        app.live_cursor = Some(seq);
+        super::view::keep_box_in_view(app, seq);
+    }
+}
+
+/// `enter` in the zoomed live part: expand or collapse the picked box.
+fn toggle_box(app: &mut App) {
+    let Some(c) = app.live_cursor else { return };
+    if !app.live_open.remove(&c) {
+        app.live_open.insert(c);
+    }
+    super::view::keep_box_in_view(app, c);
 }
 
 fn save_layout(app: &mut App, layout: &Layout, ui: &Ui, now: Instant) {

@@ -86,6 +86,10 @@ pub const KEYS: &[(&str, &str)] = &[
     ("n", "next ticket that needs you"),
     ("enter", "open the ticket, or answer its question"),
     (":q + enter", "quit"),
+    (
+        "j / k, enter",
+        "in the zoomed live part: pick a tool box, expand or collapse it",
+    ),
     ("i", "message the agent (live part, while it runs)"),
     ("c", "new ticket"),
     ("N", "new project"),

@@ -77,7 +77,12 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
         Overlay::Project(p) => ("new project".into(), project_lines(p)),
     };
     let area = f.area();
-    let w = box_w(area);
+    // the key list has long lines
+    let w = if matches!(o, Overlay::Keys) {
+        area.width.saturating_sub(4).clamp(1, 84)
+    } else {
+        box_w(area)
+    };
     let h = (lines.len() as u16 + 2).min(area.height.saturating_sub(2).max(1));
     let r = Rect::new(
         area.x + (area.width.saturating_sub(w)) / 2,

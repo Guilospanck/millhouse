@@ -8,7 +8,7 @@ use crate::ticket::{Status, Ticket};
 use crate::transcripts::RunInfo;
 use serde_json::Value;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 const FLASH: Duration = Duration::from_secs(5);
@@ -80,6 +80,13 @@ pub struct App {
     pub search: Option<String>,
     /// Lines the live feed is scrolled up from its end; 0 follows the end.
     pub live_scroll: usize,
+    /// Tool boxes (by the tool event's `seq`) opened to show all of their output.
+    pub live_open: BTreeSet<u64>,
+    /// The tool box picked in the zoomed live part.
+    pub live_cursor: Option<u64>,
+    /// Width and height of the live feed as last drawn (set by the drawing).
+    pub live_width: Cell<u16>,
+    pub live_height: Cell<u16>,
     /// The saved step shown in the zoomed details.
     pub saved: Option<Saved>,
     /// Set by the drawing when the zoomed details show their last line: the next page of
@@ -115,6 +122,10 @@ impl Default for App {
             details_scroll: 0,
             search: None,
             live_scroll: 0,
+            live_open: BTreeSet::new(),
+            live_cursor: None,
+            live_width: Cell::new(0),
+            live_height: Cell::new(0),
             saved: None,
             saved_at_end: Cell::new(false),
         }
@@ -158,6 +169,12 @@ impl App {
         self.needs_reload = false;
     }
 
+    /// Forget the picked and opened tool boxes.
+    pub fn clear_boxes(&mut self) {
+        self.live_open.clear();
+        self.live_cursor = None;
+    }
+
     pub fn apply_live(&mut self, ticket: &str, e: &Event) {
         self.agents.entry(ticket.to_string()).or_default().apply(e);
     }
@@ -168,14 +185,20 @@ impl App {
         match m {
             Msg::Changed => self.needs_reload = true,
             Msg::Live { ticket, event, .. } => {
-                // A feed scrolled up stays where it is while lines arrive below it.
-                if self.live_scroll > 0
-                    && self.search.is_none()
+                if matches!(event, Event::Step { .. })
                     && self.followed.as_deref() == Some(ticket.as_str())
                 {
-                    self.live_scroll += view::event_lines(&event).len();
+                    self.clear_boxes();
                 }
-                self.apply_live(&ticket, &event)
+                // A feed scrolled up stays where it is while lines arrive below it.
+                let keep = self.live_scroll > 0
+                    && self.search.is_none()
+                    && self.followed.as_deref() == Some(ticket.as_str());
+                let before = if keep { view::feed_len(self) } else { 0 };
+                self.apply_live(&ticket, &event);
+                if keep {
+                    self.live_scroll += view::feed_len(self).saturating_sub(before);
+                }
             }
             // Only the board's own stream tells whether the server is there: a live
             // stream can fail by itself (it answers 409 while the runner is off).

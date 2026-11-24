@@ -244,9 +244,13 @@ fn rows(app: &App, t: &Ticket, w: usize, zoomed: bool) -> Vec<Row> {
                 .map_or("", |s| s.name.as_str());
             rows.push(blank());
             rows.push(head(&format!("transcript · {name}")));
-            for e in &sv.events {
-                rows.extend(super::live::event_lines(e).into_iter().map(Row::new));
-            }
+            let events: Vec<&crate::live::Event> = sv.events.iter().collect();
+            let none = std::collections::BTreeSet::new();
+            rows.extend(
+                super::live::feed_lines(&events, w, &none, None)
+                    .into_iter()
+                    .map(Row::new),
+            );
             if let Some(m) = &sv.error {
                 rows.push(Row::new(Line::styled(m.clone(), theme::fg(theme::FAILED))));
             } else if sv.loading || sv.events.is_empty() && sv.next.is_some() {
