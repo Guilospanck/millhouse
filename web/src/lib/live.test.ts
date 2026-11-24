@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applyEvent, emptyLive, followLive, MAX_ROWS, waitingText, canMessage, emptyComposer, submitDraft, type Composer } from './live'
+import { applyEvent, emptyLive, followLive, MAX_ROWS, waitingText, canMessage, emptyComposer, submitDraft, collapse, TODO_GLYPH, type Composer } from './live'
 import type { LiveEvent } from './types'
 
 const text = (seq: number, t = 't', parent: string | null = null): LiveEvent => ({
@@ -223,5 +223,27 @@ describe('submitDraft', () => {
       throw new Error('no')
     })
     expect(t.get()).toMatchObject({ draft: 'hi', sending: false, error: 'no' })
+  })
+})
+
+describe('collapse', () => {
+  const head = Array.from({ length: 20 }, (_, i) => `l${i}`).join('\n')
+  it('shows 3 lines and counts the rest', () => {
+    expect(collapse(head, 25, false)).toEqual({ shown: ['l0', 'l1', 'l2'], more: 22 })
+    const open = collapse(head, 25, true)
+    expect(open.shown).toHaveLength(20)
+    expect(open.more).toBe(5)
+    expect(collapse('a\nb', 2, false)).toEqual({ shown: ['a', 'b'], more: 0 })
+  })
+  it('never counts below zero', () => {
+    expect(collapse('a\nb\nc\nd', 1, false).more).toBe(0)
+    expect(collapse('a\nb\nc\nd', 1, true).more).toBe(0)
+    expect(collapse('', 0, false)).toEqual({ shown: [], more: 0 })
+  })
+})
+
+describe('TODO_GLYPH', () => {
+  it('todo glyphs', () => {
+    expect(TODO_GLYPH).toEqual({ pending: '☐', in_progress: '◐', completed: '☑' })
   })
 })

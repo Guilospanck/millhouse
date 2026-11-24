@@ -1,6 +1,6 @@
 <script lang="ts">
   import { listRuns, messageAgent, readSavedStep } from './api'
-  import { applyEvent, canMessage, emptyComposer, emptyLive, submitDraft, followLive, waitingText, type LiveRow, type LiveState } from './live'
+  import { applyEvent, canMessage, emptyComposer, collapse, emptyLive, submitDraft, TODO_GLYPH, followLive, waitingText, type LiveRow, type LiveState } from './live'
   import type { SavedRun, SavedStep, Status } from './types'
 
   let { id, status }: { id: string; status: Status } = $props()
@@ -14,6 +14,12 @@
   let next = $state<number | null>(null)
   let error = $state<string | null>(null)
   let composer = $state(emptyComposer(""))
+  // Rows whose result is shown whole, by row index; cleared when a new step starts.
+  let expanded = $state<Record<number, boolean>>({})
+  $effect(() => {
+    void view.step
+    expanded = {}
+  })
 
   // A new ticket starts with an empty message box.
   $effect(() => {
@@ -156,12 +162,44 @@
   {#if view.rows.length > 0}
     <ol class="rows">
       {#each view.rows as row, i (i)}
-        <li class:sub={row.depth === 1} class:bad={row.event.kind === 'tool_result' && !row.event.ok}>
-          <span class="line">{label(row)}</span>
-          {#if row.result}
-            <span class="line result" class:bad={!row.result.ok}>
-              {row.result.ok ? 'result' : 'error'}: {row.result.head}
-            </span>
+        {@const e = row.event}
+        <li class:sub={row.depth === 1} class:bad={e.kind === 'tool_result' && !e.ok} class:you={e.kind === 'user'} class:tool={e.kind === 'tool'}>
+          {#if e.kind === 'tool'}
+            <span class="line"><b>{e.tool}</b> {e.summary}</span>
+            {#if e.diff && e.diff.lines.length > 0}
+              <div class="diff">
+                {#each e.diff.lines as l, j (j)}
+                  <span class="line" class:add={l.added} class:del={!l.added}>{l.added ? '+' : '-'} {l.text}</span>
+                {/each}
+                {#if e.diff.more > 0}<span class="muted">+{e.diff.more} more</span>{/if}
+              </div>
+            {/if}
+            {#if e.todos && e.todos.length > 0}
+              <div class="todos">
+                {#each e.todos as t, j (j)}
+                  <span class="line" class:done={t.status === 'completed'}>{TODO_GLYPH[t.status] ?? '☐'} {t.text}</span>
+                {/each}
+              </div>
+            {/if}
+            {#if row.result}
+              {@const r = row.result}
+              {@const c = collapse(r.head, r.lines, !!expanded[i])}
+              <div class="result" class:bad={!r.ok}>
+                {#if c.shown.length === 0}
+                  <span class="line">{r.ok ? 'result' : 'error'}</span>
+                {/if}
+                {#each c.shown as l, j (j)}
+                  <span class="line">{l}</span>
+                {/each}
+                {#if c.more > 0 || expanded[i]}
+                  <button type="button" class="toggle" aria-expanded={!!expanded[i]} onclick={() => (expanded[i] = !expanded[i])}>
+                    {expanded[i] ? 'show less' : `+${c.more} ${c.more === 1 ? 'line' : 'lines'}`}
+                  </button>
+                {/if}
+              </div>
+            {/if}
+          {:else}
+            <span class="line">{label(row)}</span>
           {/if}
         </li>
       {/each}
@@ -253,9 +291,44 @@
     overflow-wrap: anywhere;
   }
   .result {
+    display: flex;
+    flex-direction: column;
     color: var(--muted);
   }
   .bad {
-    color: #b42318;
+    color: var(--del);
+  }
+  li.you {
+    color: var(--you);
+  }
+  li.tool {
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 0.3rem 0.5rem;
+    gap: 0.2rem;
+  }
+  .diff,
+  .todos {
+    display: flex;
+    flex-direction: column;
+  }
+  .add {
+    color: var(--add);
+  }
+  .del {
+    color: var(--del);
+  }
+  .done {
+    color: var(--muted);
+    text-decoration: line-through;
+  }
+  .toggle {
+    align-self: flex-start;
+    border: 0;
+    background: none;
+    padding: 0;
+    font: inherit;
+    color: var(--accent);
+    cursor: pointer;
   }
 </style>

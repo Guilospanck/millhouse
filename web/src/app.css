@@ -7,6 +7,9 @@
   --text: #1d2330;
   --muted: #667085;
   --accent: #2e6bf0;
+  --add: #067647;
+  --del: #b42318;
+  --you: #5925dc;
   font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
   line-height: 1.4;
 }
@@ -20,6 +23,9 @@
     --text: #e6e9ef;
     --muted: #98a2b3;
     --accent: #6c9bff;
+    --add: #47cd89;
+    --del: #f97066;
+    --you: #b692f6;
   }
 }
 

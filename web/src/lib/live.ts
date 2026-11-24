@@ -201,3 +201,19 @@ export async function submitDraft(
     if (now.id === c.id) set({ ...now, sending: false, error: e instanceof Error ? e.message : String(e) })
   }
 }
+
+/** Lines of tool output shown while collapsed. */
+const COLLAPSED_LINES = 3
+
+/**
+ * The lines of a result to draw and how many more there are. `head` is the lines the
+ * server kept, `lines` the whole count. Closed shows the first 3; open shows all of `head`.
+ */
+export function collapse(head: string, lines: number, open: boolean): { shown: string[]; more: number } {
+  const all = head === '' ? [] : head.split('\n')
+  const shown = open ? all : all.slice(0, COLLAPSED_LINES)
+  return { shown, more: Math.max(0, lines - shown.length) }
+}
+
+/** The glyph drawn before a todo, by status. */
+export const TODO_GLYPH: Record<string, string> = { pending: '☐', in_progress: '◐', completed: '☑' }
