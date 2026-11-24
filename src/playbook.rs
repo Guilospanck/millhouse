@@ -299,14 +299,17 @@ pub const STEP_SCRIPT: &str = r#"rm -f -- "$1" "$2" && cd "$3" && export MILLHOU
 
 /// A Claude step's script. Positional arguments: $1 to $3 as for [`STEP_SCRIPT`], $4 the
 /// inbox file, $5 its first line (the prompt), then the command and its arguments. The
-/// inbox gets the first line; `tail -F` feeds it, and every line appended later, to the
-/// command's stdin through a fifo, and is stopped once the command exits (a plain pipe
-/// would only end on `tail`'s next write). No value is ever part of this text.
+/// inbox is made anew (a new file, not an old one rewritten) with the first line; `tail -f`
+/// feeds it, and every line appended later, to the command's stdin through a fifo, and is
+/// stopped once the command exits (a plain pipe would only end on `tail`'s next write).
+/// `tail -f` follows the file it opened, not the name: a feeder an earlier step left
+/// running stays on that step's old file and never reads this one. No value is ever part
+/// of this text.
 pub const CLAUDE_STEP_SCRIPT: &str = r#"rm -f -- "$1" "$2" && cd "$3" && export MILLHOUSE_RESULT_FILE="$1" MILLHOUSE_QUESTION_FILE="$2" || exit 1
 inbox=$4 fifo=$4.fifo
-printf '%s\n' "$5" > "$inbox" && rm -f -- "$fifo" && mkfifo -- "$fifo" || exit 1
+rm -f -- "$inbox" && printf '%s\n' "$5" > "$inbox" && rm -f -- "$fifo" && mkfifo -- "$fifo" || exit 1
 shift 5
-tail -n +1 -F -- "$inbox" > "$fifo" 2>/dev/null &
+tail -n +1 -f -- "$inbox" > "$fifo" 2>/dev/null &
 t=$!
 "$@" < "$fifo"
 s=$?
@@ -1661,6 +1664,61 @@ mod tests {
         assert!(!question.exists());
         assert!(!tmp.path().join("inbox.jsonl.fifo").exists());
         assert!(!tmp.path().join("pwned").exists());
+    }
+
+    #[test]
+    fn a_feeder_left_running_never_reads_the_next_steps_inbox() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inbox = tmp.path().join("inbox.jsonl");
+        let (pid, got) = (tmp.path().join("pid"), tmp.path().join("got"));
+        let step = |first: &str, cmd: &[&str]| {
+            std::process::Command::new("sh")
+                .args(["-c", CLAUDE_STEP_SCRIPT, "sh"])
+                .arg(tmp.path().join("r.json"))
+                .arg(tmp.path().join("q.json"))
+                .arg(tmp.path())
+                .arg(&inbox)
+                .arg(first)
+                .args(cmd)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        // The old step's command is never stopped: it reads up to two lines, keeping each
+        // at once.
+        let reader = format!(
+            "echo $$ > '{}'; n=0; while [ $n -lt 2 ] && IFS= read -r l; do \
+             printf '%s\\n' \"$l\" >> '{}'; n=$((n + 1)); done",
+            pid.display(),
+            got.display()
+        );
+        let mut old = step("old prompt", &["sh", "-c", &reader]);
+        let wait_for = |p: &std::path::Path| {
+            for _ in 0..200 {
+                if std::fs::read_to_string(p).is_ok_and(|s| s.ends_with('\n')) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("{} was not written", p.display());
+        };
+        wait_for(&pid);
+        // The next step writes its own inbox, and a message is appended to it.
+        let mut new = step("new prompt", &["head", "-n", "1"]);
+        assert!(new.wait().unwrap().success());
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&inbox)
+            .unwrap();
+        std::io::Write::write_all(&mut f, b"a message\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        let pid = std::fs::read_to_string(&pid).unwrap();
+        std::process::Command::new("kill")
+            .arg(pid.trim())
+            .status()
+            .unwrap();
+        old.wait().unwrap();
+        assert_eq!(std::fs::read_to_string(&got).unwrap(), "old prompt\n");
     }
 
     #[test]
