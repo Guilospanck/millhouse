@@ -92,6 +92,11 @@ impl Inbox {
         }
     }
 
+    /// How many lines the inbox holds as far as the runner knows, the prompt included.
+    pub fn written(&self) -> u32 {
+        self.written
+    }
+
     pub fn wrote(&mut self, text: String) {
         self.written += 1;
         self.sent.push(text);
@@ -127,6 +132,9 @@ pub enum MessageError {
     Starting,
     Finished,
     Unsent(String),
+    /// osh's reply to the append was lost and the inbox could not be counted; the message
+    /// is waited for as if written.
+    MaybeUnsent(String),
     Store(String),
 }
 
@@ -143,6 +151,7 @@ impl fmt::Display for MessageError {
                 "the agent just finished; your message is kept as a comment"
             ),
             Self::Unsent(e) => write!(f, "the message was not sent: {e}"),
+            Self::MaybeUnsent(e) => write!(f, "the message may not have been sent: {e}"),
             Self::Store(e) => write!(f, "{e}"),
         }
     }
@@ -277,6 +286,10 @@ mod tests {
         assert_eq!(
             MessageError::Unsent("x".into()).to_string(),
             "the message was not sent: x"
+        );
+        assert_eq!(
+            MessageError::MaybeUnsent("x".into()).to_string(),
+            "the message may not have been sent: x"
         );
     }
 }

@@ -1304,10 +1304,12 @@ impl<T: OshTransport> Runner<T> {
 
     /// The owner's message to the Claude step running on ticket `id`: 1 to
     /// `ANSWER_MAX_CHARS` characters, not only blanks. It is appended to the step's inbox
-    /// with one exec, never retried: claude reads it when its turn ends. The inbox is
-    /// locked from the check to the count, so the end decision sees the message either
-    /// written and counted or refused. A message that comes after the end decision is
-    /// kept as an owner comment (`Finished`).
+    /// with one exec, never retried: claude reads it when its turn ends. When osh's reply
+    /// to it is lost, the inbox's lines are counted to tell whether it landed; a message
+    /// that cannot be told is counted as written, so the step never ends before it is
+    /// read (`MaybeUnsent`). The inbox is locked from the check to the count, so the end
+    /// decision sees the message either written and counted or refused. A message that
+    /// comes after the end decision is kept as an owner comment (`Finished`).
     pub async fn message(&self, id: &str, text: &str) -> Result<(), MessageError> {
         if text.trim().is_empty() {
             return Err(MessageError::Empty);
@@ -1351,10 +1353,34 @@ impl<T: OshTransport> Runner<T> {
                 inbox.wrote(text.to_string());
                 Ok(())
             }
-            Ok(r) => Err(MessageError::Unsent(
-                r.stderr.trim().chars().take(200).collect(),
-            )),
-            Err(e) => Err(MessageError::Unsent(e.to_string())),
+            Ok(r) => {
+                let why: String = r.stderr.trim().chars().take(200).collect();
+                Err(MessageError::Unsent(if why.is_empty() {
+                    format!("exit code {}", r.exit_code)
+                } else {
+                    why
+                }))
+            }
+            Err(e) => {
+                let argv = ["sh", "-c", COUNT_SCRIPT, "sh", &inbox.path].map(String::from);
+                let count = self
+                    .exec_retried(&inbox.sandbox, &argv, &inbox.path)
+                    .await
+                    .ok()
+                    .filter(|r| r.exit_code == 0)
+                    .and_then(|r| r.stdout.trim().parse::<u32>().ok());
+                match count {
+                    Some(n) if n > inbox.written() => {
+                        inbox.wrote(text.to_string());
+                        Ok(())
+                    }
+                    Some(_) => Err(MessageError::Unsent(e.to_string())),
+                    None => {
+                        inbox.wrote(text.to_string());
+                        Err(MessageError::MaybeUnsent(e.to_string()))
+                    }
+                }
+            }
         }
     }
 

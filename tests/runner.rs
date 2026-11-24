@@ -6874,23 +6874,47 @@ async fn an_append_osh_cannot_do_is_not_counted() {
     let env = setup(1);
     let id = agent_reading(&env, &replay("the prompt")).await;
     let no_inbox = Ok(json!({"exit_code": 3, "stdout": "", "stderr": "no inbox\n"}));
+    let silent = Ok(json!({"exit_code": 3, "stdout": "", "stderr": " \n"}));
     env.fake.script(
         "sandbox_exec",
         vec![
             Err(OshError::TimedOut("call timed out".into())),
+            // The recount: the prompt alone, so the line did not land.
+            counted("1\n"),
             no_inbox,
+            silent,
             result_file(DONE),
         ],
     );
-    assert!(matches!(
+    assert_eq!(
         env.runner.message(&id, "lost").await,
-        Err(MessageError::Unsent(_))
-    ));
+        Err(MessageError::Unsent(
+            "osh did not answer in time: call timed out".into()
+        ))
+    );
     assert_eq!(
         env.runner.message(&id, "lost too").await,
         Err(MessageError::Unsent("no inbox".into()))
     );
-    assert_eq!(appends(&env.fake).len(), 2);
+    assert_eq!(
+        env.runner.message(&id, "lost again").await,
+        Err(MessageError::Unsent("exit code 3".into()))
+    );
+    assert_eq!(appends(&env.fake).len(), 3);
+    assert_eq!(
+        calls_of(&env.fake, "sandbox_exec")
+            .iter()
+            .filter(|a| a["argv"][2] == millhouse::inbox::COUNT_SCRIPT)
+            .map(|a| a["argv"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!([
+            "sh",
+            "-c",
+            millhouse::inbox::COUNT_SCRIPT,
+            "sh",
+            files(&id).inbox()
+        ])]
+    );
     env.fake.output(
         "j-agent",
         &format!("{}{}", replay("the prompt"), result_line("success")),
@@ -6923,4 +6947,83 @@ async fn messages_unread_when_the_step_ends_are_kept_as_comments() {
         t.history
     );
     assert!(calls_of(&env.fake, "job_cancel").is_empty());
+}
+
+/// An exec reply with `out` as stdout.
+fn counted(out: &str) -> Result<Value, OshError> {
+    Ok(json!({"exit_code": 0, "stdout": out, "stderr": ""}))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_reply_whose_line_landed_counts_the_message() {
+    let env = setup(1);
+    let id = agent_reading(&env, &replay("the prompt")).await;
+    env.fake.script(
+        "sandbox_exec",
+        vec![
+            Err(OshError::TimedOut("call timed out".into())),
+            // The recount: the prompt and m1.
+            counted("2\n"),
+            result_file(DONE),
+        ],
+    );
+    env.runner.message(&id, "m1").await.unwrap();
+    env.runner.message(&id, "m2").await.unwrap();
+    // Claude read m1 and answered it; m2 is still waited for.
+    let first = format!(
+        "{}{}{}",
+        replay("the prompt"),
+        replay("m1"),
+        result_line("success")
+    );
+    env.fake.output("j-agent", &first);
+    let n = agent_reads(&env.fake);
+    eventually(|| agent_reads(&env.fake) >= n + 5).await;
+    assert!(calls_of(&env.fake, "job_cancel").is_empty());
+    env.fake.output(
+        "j-agent",
+        &format!("{first}{}{}", replay("m2"), result_line("success")),
+    );
+    bounded(env.runner.wait_idle()).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert_eq!(calls_of(&env.fake, "job_cancel").len(), 1);
+    assert!(!mentions_messages(&t), "{:#?}", t.history);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_reply_that_cannot_be_counted_waits_for_the_message() {
+    let env = setup(1);
+    let id = agent_reading(&env, &replay("the prompt")).await;
+    let no_count = Ok(json!({"exit_code": 1, "stdout": "", "stderr": "no such file"}));
+    env.fake.script(
+        "sandbox_exec",
+        vec![
+            Err(OshError::TimedOut("call timed out".into())),
+            no_count,
+            result_file(DONE),
+        ],
+    );
+    let e = env.runner.message(&id, "m1").await.unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "the message may not have been sent: osh did not answer in time: call timed out"
+    );
+    let first = format!("{}{}", replay("the prompt"), result_line("success"));
+    env.fake.output("j-agent", &first);
+    let n = agent_reads(&env.fake);
+    eventually(|| agent_reads(&env.fake) >= n + 5).await;
+    assert!(calls_of(&env.fake, "job_cancel").is_empty());
+    // The job ends by itself before m1 is replayed: it is kept as a comment.
+    env.fake.script("job_status", vec![exited(0)]);
+    bounded(env.runner.wait_idle()).await;
+    let t = ticket(&env, &id);
+    assert!(
+        has_owner_note(
+            &t,
+            "message to the agent, not read before the step ended: m1"
+        ),
+        "{:#?}",
+        t.history
+    );
 }
