@@ -1,6 +1,6 @@
 <script lang="ts">
   import { listRuns, messageAgent, readSavedStep } from './api'
-  import { applyEvent, canMessage, emptyComposer, collapse, emptyLive, submitDraft, TODO_GLYPH, followLive, waitingText, type LiveRow, type LiveState } from './live'
+  import { applyEvent, canMessage, emptyComposer, collapse, emptyLive, rowKey, stepKey, submitDraft, TODO_GLYPH, followLive, waitingText, type LiveRow, type LiveState } from './live'
   import type { SavedRun, SavedStep, Status } from './types'
 
   let { id, status }: { id: string; status: Status } = $props()
@@ -15,9 +15,10 @@
   let error = $state<string | null>(null)
   let composer = $state(emptyComposer(""))
   // Rows whose result is shown whole, by row index; cleared when a new step starts.
-  let expanded = $state<Record<number, boolean>>({})
+  let expanded = $state<Record<string, boolean>>({})
+  const stepId = $derived(stepKey(view.step))
   $effect(() => {
-    void view.step
+    void stepId
     expanded = {}
   })
 
@@ -183,7 +184,8 @@
             {/if}
             {#if row.result}
               {@const r = row.result}
-              {@const c = collapse(r.head, r.lines, !!expanded[i])}
+              {@const k = rowKey(row) ?? ''}
+              {@const c = collapse(r.head, r.lines, !!expanded[k])}
               <div class="result" class:bad={!r.ok}>
                 {#if c.shown.length === 0}
                   <span class="line">{r.ok ? 'result' : 'error'}</span>
@@ -191,9 +193,12 @@
                 {#each c.shown as l, j (j)}
                   <span class="line">{l}</span>
                 {/each}
-                {#if c.more > 0 || expanded[i]}
-                  <button type="button" class="toggle" aria-expanded={!!expanded[i]} onclick={() => (expanded[i] = !expanded[i])}>
-                    {expanded[i] ? 'show less' : `+${c.more} ${c.more === 1 ? 'line' : 'lines'}`}
+                {#if expanded[k] && c.more > 0}
+                  <span class="muted">+{c.more} {c.more === 1 ? 'line' : 'lines'}</span>
+                {/if}
+                {#if c.more > 0 || expanded[k]}
+                  <button type="button" class="toggle" aria-expanded={!!expanded[k]} onclick={() => (expanded[k] = !expanded[k])}>
+                    {expanded[k] ? 'show less' : `+${c.more} ${c.more === 1 ? 'line' : 'lines'}`}
                   </button>
                 {/if}
               </div>
@@ -243,7 +248,7 @@
   }
   .error {
     font-size: 0.85rem;
-    color: #b42318;
+    color: var(--del);
   }
   form {
     display: flex;

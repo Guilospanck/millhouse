@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applyEvent, emptyLive, followLive, MAX_ROWS, waitingText, canMessage, emptyComposer, submitDraft, collapse, TODO_GLYPH, type Composer } from './live'
+import { applyEvent, emptyLive, followLive, MAX_ROWS, waitingText, canMessage, emptyComposer, submitDraft, collapse, TODO_GLYPH, rowKey, stepKey, type Composer } from './live'
 import type { LiveEvent } from './types'
 
 const text = (seq: number, t = 't', parent: string | null = null): LiveEvent => ({
@@ -245,5 +245,31 @@ describe('collapse', () => {
 describe('TODO_GLYPH', () => {
   it('todo glyphs', () => {
     expect(TODO_GLYPH).toEqual({ pending: '☐', in_progress: '◐', completed: '☑' })
+  })
+})
+
+describe('expansion keys', () => {
+  it('an expanded row stays expanded after rows are trimmed from the front', () => {
+    const evs: LiveEvent[] = Array.from({ length: MAX_ROWS }, (_, i) => tool(i + 1, `t${i}`))
+    let s = run(evs)
+    const expanded: Record<string, boolean> = { t10: true }
+    const open = () => s.rows.filter((r) => expanded[rowKey(r) ?? ''] === true).map((r) => rowKey(r))
+    expect(open()).toEqual(['t10'])
+    s = applyEvent(s, tool(MAX_ROWS + 1, 'new'))
+    s = applyEvent(s, tool(MAX_ROWS + 2, 'new2'))
+    expect(s.rows).toHaveLength(MAX_ROWS)
+    expect(open()).toEqual(['t10'])
+    for (let i = 0; i < 20; i++) s = applyEvent(s, tool(MAX_ROWS + 3 + i, `n${i}`))
+    expect(open()).toEqual([])
+  })
+  it('a rebuilt step keeps its key', () => {
+    const a = { kind: 'step', index: 1, total: 2, name: 'x', attempt: 1, job: 'j', claude: true } as const
+    expect(stepKey({ ...a, job: null })).toBe(stepKey(a))
+    expect(stepKey({ ...a, attempt: 2 })).not.toBe(stepKey(a))
+  })
+})
+describe('collapse of a cut result', () => {
+  it('open keeps the unseen count', () => {
+    expect(collapse('a\nb', 5, true)).toEqual({ shown: ['a', 'b'], more: 3 })
   })
 })

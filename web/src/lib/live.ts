@@ -217,3 +217,13 @@ export function collapse(head: string, lines: number, open: boolean): { shown: s
 
 /** The glyph drawn before a todo, by status. */
 export const TODO_GLYPH: Record<string, string> = { pending: '☐', in_progress: '◐', completed: '☑' }
+
+/** A stable key for a tool row, kept when older rows are trimmed from the front. */
+export function rowKey(row: LiveRow): string | null {
+  return row.event.kind === 'tool' ? row.event.id : null
+}
+
+/** The key of a step: the same for a reconnect that rebuilds its object. */
+export function stepKey(step: StepEvent | null): string {
+  return step ? `${step.index}:${step.attempt}:${step.name}` : ''
+}
