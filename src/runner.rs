@@ -8,6 +8,7 @@
 use crate::config::{Config, ContextConfig, read_osh_token};
 use crate::follow::{FOLLOW_EVERY, Followers};
 use crate::gh::github_slug;
+use crate::inbox::{COUNT_SCRIPT, Inbox, InboxScan};
 use crate::live::outcome_of;
 use crate::osh::{
     ExecResult, HttpTransport, JobInfo, JobState, OshClient, OshError, OshTransport, OutputReader,
@@ -16,7 +17,7 @@ use crate::osh::{
 use crate::playbook::{
     Action, AttachmentNote, CLEANUP_SCRIPT, ClaudeReport, Phase, PlanStep, SavedPlan, TicketFiles,
     Usage, answer_argv, build_plan, classify, judge_verdict, legacy_plan, parse_question,
-    parse_report, usage_line,
+    parse_report, takes_messages, usage_line,
 };
 use crate::playbooks::{self, PlaybookFile};
 use crate::projects::{PROJECTS_DIR, check_repo_url, read_project};
@@ -49,6 +50,9 @@ const TAIL_BYTES: usize = REASON_MAX_CHARS * 4;
 const MAX_BACKOFF_STEPS: u32 = 4;
 /// Bad replies in a row before a run gives up: one is transient, this many are not.
 const MAX_BAD_IN_A_ROW: u32 = 10;
+/// The longest wait between polls of a step that reads an inbox, so the owner's messages
+/// and its end are noticed soon.
+const INBOX_POLL: Duration = Duration::from_secs(5);
 /// Longest runner-wide pause after failed reachability checks.
 const MAX_OSH_BACKOFF: Duration = Duration::from_secs(300);
 /// The first pause of a context after a Claude usage-limit hit.
@@ -761,6 +765,10 @@ struct Inner<T: OshTransport> {
     /// second waits for the first, then gets `unchanged`. A name's lock is dropped once no
     /// run holds or waits on it.
     applying: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The inbox of each ticket whose Claude step runs now, while the runner follows its
+    /// job. Its lock is held to write a message and to note what claude has read, never
+    /// while a job is cancelled.
+    inboxes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Inbox>>>>,
     /// Sandbox names whose `sandbox_apply` timed out, with when: osh may still be
     /// creating them, so a run of one waits (see `wait_created`) instead of applying.
     creating: Mutex<HashMap<String, Instant>>,
@@ -942,6 +950,7 @@ impl<T: OshTransport> Runner<T> {
                 born: Instant::now(),
                 answering: Default::default(),
                 applying: Default::default(),
+                inboxes: Default::default(),
                 creating: Default::default(),
                 create_wait: extras.create_wait,
             }),
@@ -1942,6 +1951,9 @@ impl<T: OshTransport> Runner<T> {
     /// its result file; then the step is judged. `asked` holds an answer when this job
     /// resumed a session: only what it adds to the session's cost is counted, and a job that
     /// did not get going is `SessionLost`.
+    ///
+    /// A Claude step that reads an inbox has it in `inboxes` while its job is followed; the
+    /// runner ends that job once its result follows every message (see `wait_job`).
     #[allow(clippy::too_many_arguments)]
     async fn end_exec(
         &self,
@@ -1957,7 +1969,20 @@ impl<T: OshTransport> Runner<T> {
         let verdict = matches!(step.action, Action::Exec { verdict: true, .. });
         // Known now, after a start or a restart: a viewer can follow it.
         self.inner.status.set_job(id, job);
-        let info = self.follow_stage(id, &step, job, started.is_none()).await?;
+        let inbox = match &step.action {
+            Action::Exec { argv, .. } if step.claude && takes_messages(argv) => Some(
+                self.open_inbox(id, sandbox, plan, &step, started.is_none())
+                    .await,
+            ),
+            _ => None,
+        };
+        let followed = self
+            .follow_stage(id, &step, job, started.is_none(), inbox.as_ref())
+            .await;
+        if let Some(inbox) = &inbox {
+            self.close_inbox(id, inbox).await;
+        }
+        let info = followed?;
         let started = started.unwrap_or(self.inner.born);
         let resumed = answered(asked.as_ref()).cloned();
         let mut said = None;
@@ -2033,6 +2058,74 @@ impl<T: OshTransport> Runner<T> {
             .map_err(|why| failed(&step, why))?;
         judge_verdict(&out, &plan.files().step_result())
             .map_err(|why| failed(&step, reason(&prefix, &why)))
+    }
+
+    /// The inbox of `step`, put in `inboxes` for ticket `id`. Claude has the prompt alone
+    /// to read, unless the job was started before a restart: then the inbox's lines are
+    /// counted (the prompt, if they cannot be, with a note).
+    async fn open_inbox(
+        &self,
+        id: &str,
+        sandbox: &str,
+        plan: &SavedPlan,
+        step: &PlanStep,
+        restarted: bool,
+    ) -> Arc<tokio::sync::Mutex<Inbox>> {
+        let path = plan.files().inbox();
+        let mut written = 1;
+        if restarted {
+            let argv = ["sh", "-c", COUNT_SCRIPT, "sh", &path].map(String::from);
+            let count = self
+                .exec_retried(sandbox, &argv, &path)
+                .await
+                .ok()
+                .filter(|r| r.exit_code == 0)
+                .and_then(|r| r.stdout.trim().parse::<u32>().ok());
+            match count {
+                Some(n) => written = n.max(1),
+                None => {
+                    let note = format!(
+                        "runner: {}: could not count the inbox after a restart",
+                        step.name
+                    );
+                    self.comment(id, &note).await;
+                }
+            }
+        }
+        let inbox = Arc::new(tokio::sync::Mutex::new(Inbox::new(
+            sandbox.to_string(),
+            path,
+            step.name.clone(),
+            written,
+        )));
+        lock(&self.inner.inboxes).insert(id.to_string(), inbox.clone());
+        inbox
+    }
+
+    /// Take ticket `id`'s inbox out of `inboxes` and close it once its job is followed to
+    /// the end: no message is taken after this. Each message claude never read is kept as
+    /// an owner comment; those whose text is unknown (written before a restart) get one
+    /// runner note.
+    async fn close_inbox(&self, id: &str, inbox: &Arc<tokio::sync::Mutex<Inbox>>) {
+        {
+            let mut map = lock(&self.inner.inboxes);
+            if map.get(id).is_some_and(|i| Arc::ptr_eq(i, inbox)) {
+                map.remove(id);
+            }
+        }
+        let (step, (unread, texts)) = {
+            let mut i = inbox.lock().await;
+            (i.step.clone(), i.close())
+        };
+        for text in &texts {
+            let note = format!("message to the agent, not read before the step ended: {text}");
+            self.comment_as(id, &note, OWNER).await;
+        }
+        let unknown = (unread as usize).saturating_sub(texts.len());
+        if unknown > 0 {
+            let note = format!("runner: {step} ended with {unknown} message(s) unread");
+            self.comment(id, &note).await;
+        }
     }
 
     /// After a Claude step's job exited: did it leave a question in the ticket's question file? Not
@@ -2630,18 +2723,20 @@ impl<T: OshTransport> Runner<T> {
 
     /// Follow a step's job to its end. `resumed`: the job was started before a restart,
     /// so a job osh does not know (or lost) before any good reply means the run was lost.
+    /// `inbox`: the step's, when it reads one (see `wait_job`).
     async fn follow_stage(
         &self,
         id: &str,
         step: &PlanStep,
         job: &str,
         resumed: bool,
+        inbox: Option<&Arc<tokio::sync::Mutex<Inbox>>>,
     ) -> Result<JobInfo, StepFail> {
         let name = step.name.as_str();
         let fatal = |r: String| StepFail::Fatal(End::Blocked(r));
         let lost =
             |detail: &str| fatal(reason_head(&format!("{LOST_RUN} (stage {name}): "), detail));
-        let info = match self.wait_job(id, job).await {
+        let info = match self.wait_job(id, job, inbox).await {
             Followed::Moved => {
                 self.cancel(job).await;
                 return Err(StepFail::Fatal(End::Cancelled));
@@ -2722,11 +2817,27 @@ impl<T: OshTransport> Runner<T> {
     /// before each poll: once the owner moves it out of `working`, stop with `Moved`.
     /// Transient errors are retried with a growing wait; only a refusal or a run of bad
     /// replies gives up.
-    async fn wait_job(&self, id: &str, job: &str) -> Followed {
+    ///
+    /// With an `inbox` (a Claude step reading one), polls come at least every `INBOX_POLL`
+    /// and each `running` reply also reads the job's new stdout: once a result follows
+    /// every message written to the inbox, the runner cancels the job and it ends as an
+    /// exit, 0 for a `success` result and 1 for any other: claude does not exit after a
+    /// result while its stdin stays open.
+    async fn wait_job(
+        &self,
+        id: &str,
+        job: &str,
+        inbox: Option<&Arc<tokio::sync::Mutex<Inbox>>>,
+    ) -> Followed {
         let mut retry = Retry::default();
         let mut seen = false;
+        let poll = match inbox {
+            Some(_) => self.inner.poll.min(INBOX_POLL),
+            None => self.inner.poll,
+        };
+        let (mut scan, mut read_to) = (InboxScan::new(), 0u64);
         loop {
-            tokio::time::sleep(retry.wait(self.inner.poll)).await;
+            tokio::time::sleep(retry.wait(poll)).await;
             if self.left_working(id).await {
                 return Followed::Moved;
             }
@@ -2734,6 +2845,17 @@ impl<T: OshTransport> Runner<T> {
                 Ok(i) if i.state == JobState::Running => {
                     retry.ok();
                     seen = true;
+                    let Some(inbox) = inbox else { continue };
+                    self.scan_output(job, &mut read_to, &mut scan).await;
+                    let ended = inbox.lock().await.seen(&scan);
+                    if let Some(ok) = ended {
+                        self.cancel(job).await;
+                        let info = JobInfo {
+                            state: JobState::Exited,
+                            exit_code: Some(if ok { 0 } else { 1 }),
+                        };
+                        return Followed::Ended(info, true);
+                    }
                 }
                 Ok(i) => return Followed::Ended(i, seen),
                 Err(e) => {
@@ -2741,6 +2863,28 @@ impl<T: OshTransport> Runner<T> {
                         return Followed::Failed(e, seen);
                     }
                 }
+            }
+        }
+    }
+
+    /// Feed `scan` with `job`'s stdout from `read_to` up to what osh has now, moving
+    /// `read_to` on. An osh error ends this read; the next one goes on from there.
+    async fn scan_output(&self, job: &str, read_to: &mut u64, scan: &mut InboxScan) {
+        loop {
+            // Stderr is not wanted: asked from past any end, osh sends none of it.
+            let Ok(c) = self
+                .inner
+                .osh
+                .job_output_from(job, *read_to, PROBE_OFFSET)
+                .await
+            else {
+                return;
+            };
+            scan.feed(&c.stdout);
+            let moved = c.stdout_offset != *read_to;
+            *read_to = c.stdout_offset;
+            if !c.more || !moved {
+                return;
             }
         }
     }
@@ -2872,7 +3016,7 @@ impl<T: OshTransport> Runner<T> {
             .exec_start(sandbox, &argv, Some(SCREENSHOT_READ_SECS))
             .await
             .map_err(|e| e.to_string())?;
-        match self.wait_job(id, &job).await {
+        match self.wait_job(id, &job, None).await {
             Followed::Moved => {
                 self.cancel(&job).await;
                 return Ok(None);
@@ -2939,10 +3083,21 @@ impl<T: OshTransport> Runner<T> {
 
     /// `cat path` in the sandbox, riding out transient osh errors; `Err` is a reason.
     async fn read_file(&self, sandbox: &str, path: &str) -> Result<ExecResult, String> {
-        let argv = ["cat", path].map(String::from);
+        self.exec_retried(sandbox, &["cat", path].map(String::from), path)
+            .await
+    }
+
+    /// `argv` through `exec_wait`, riding out transient osh errors; `Err` is a reason that
+    /// names `path`, the file it reads.
+    async fn exec_retried(
+        &self,
+        sandbox: &str,
+        argv: &[String],
+        path: &str,
+    ) -> Result<ExecResult, String> {
         let mut retry = Retry::default();
         loop {
-            match self.inner.osh.exec_wait(sandbox, &argv).await {
+            match self.inner.osh.exec_wait(sandbox, argv).await {
                 Ok(r) => return Ok(r),
                 Err(e) => {
                     if let Err(e) = retry.on_error(e) {
@@ -3062,9 +3217,14 @@ impl<T: OshTransport> Runner<T> {
 
     /// Add a history note as the runner; logs on failure.
     async fn comment(&self, id: &str, text: &str) {
+        self.comment_as(id, text, ACTOR).await;
+    }
+
+    /// Add a history note as `actor`; logs on failure.
+    async fn comment_as(&self, id: &str, text: &str, actor: &'static str) {
         let (id2, text2) = (id.to_string(), text.to_string());
         if let Err(e) = self
-            .with_store(move |s| s.comment(&id2, &text2, ACTOR))
+            .with_store(move |s| s.comment(&id2, &text2, actor))
             .await
         {
             eprintln!("millhouse: runner: {id}: {e}");

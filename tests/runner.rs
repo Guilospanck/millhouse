@@ -1,6 +1,8 @@
 use millhouse::config::Config;
 use millhouse::osh::{FakeTransport, OshClient, OshError, OshTransport};
-use millhouse::playbook::{Action, AttachmentNote, NOTE_SKIPPED, TicketFiles, legacy_plan};
+use millhouse::playbook::{
+    Action, AttachmentNote, CLAUDE_STEP_SCRIPT, NOTE_SKIPPED, TicketFiles, legacy_plan,
+};
 use millhouse::runner::{CANCELLED_NOTE, CreateWait, Runner, RunnerExtras, SETUP_TAG, setup_hint};
 use millhouse::runner_state::{RunRecord, RunnerState, RunnerStatus};
 use millhouse::store::{Filter, NewTicket, Store, TicketEntry};
@@ -285,21 +287,25 @@ async fn queued_ticket_runs_all_stages_in_order_and_ends_in_review_with_pr_url()
     prepare[7] = files(&id).dir;
     assert_eq!(execs[0]["argv"], json!(prepare));
     assert_eq!(execs[0]["wait_secs"], 0);
-    // The agent removes its result and question files and starts in the ticket's checkout:
-    // `sh -c <step script> sh <result file> <question file> <dir> claude -p ...`.
+    // The agent removes its result and question files, starts in the ticket's checkout and
+    // reads its prompt from the inbox: `sh -c <claude step script> sh <result file>
+    // <question file> <dir> <inbox> <first line> claude -p ...`.
     let f = files(&id);
     assert_eq!(execs[1]["argv"][0], "sh");
+    assert_eq!(execs[1]["argv"][2], json!(CLAUDE_STEP_SCRIPT));
     assert_eq!(execs[1]["argv"][4], json!(f.result()));
     assert_eq!(execs[1]["argv"][5], json!(f.question()));
     assert_eq!(execs[1]["argv"][6], json!(f.worktree()));
-    assert_eq!(execs[1]["argv"][7], "claude");
-    assert_eq!(execs[1]["argv"][8], "-p");
+    assert_eq!(execs[1]["argv"][7], json!(f.inbox()));
+    let first: Value = serde_json::from_str(execs[1]["argv"][8].as_str().unwrap()).unwrap();
     assert!(
-        execs[1]["argv"][9]
+        first["message"]["content"]
             .as_str()
             .unwrap()
             .contains("Users cannot log in.")
     );
+    assert_eq!(execs[1]["argv"][9], "claude");
+    assert_eq!(execs[1]["argv"][10], "-p");
     assert_eq!(execs[1]["wait_secs"], 0);
     assert_eq!(execs[2]["argv"], json!(["cat", f.result()]));
     for e in &execs {
@@ -1461,14 +1467,14 @@ fn entries_after_owner_move(t: &Ticket, to: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The prompt of the first agent started: its inbox's first line.
 fn agent_prompt_sent(fake: &FakeTransport) -> String {
-    calls_of(fake, "sandbox_exec")
+    let agent = calls_of(fake, "sandbox_exec")
         .into_iter()
-        .find(|a| a["argv"][7] == "claude")
-        .expect("agent started")["argv"][9]
-        .as_str()
-        .unwrap()
-        .to_string()
+        .find(|a| a["argv"][9] == "claude")
+        .expect("agent started");
+    let first: Value = serde_json::from_str(agent["argv"][8].as_str().unwrap()).unwrap();
+    first["message"]["content"].as_str().unwrap().to_string()
 }
 
 /// The share folder of `sandbox` under the test's home.
@@ -2500,7 +2506,7 @@ mod start {
 mod playbooks {
     use super::*;
     use millhouse::osh::{PROBE_OFFSET, osh_output_reply};
-    use millhouse::playbook::STEP_SCRIPT;
+    use millhouse::playbook::{CLAUDE_STEP_SCRIPT, STEP_SCRIPT};
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
@@ -2517,6 +2523,8 @@ mod playbooks {
         Claude(String),
         /// `cat <file>`.
         Cat(String),
+        /// The inbox's line count, read when a Claude step is followed after a restart.
+        Count,
     }
 
     fn strs(v: &Value) -> Vec<String> {
@@ -2530,6 +2538,19 @@ mod playbooks {
     fn cmd(argv: &[String]) -> Cmd {
         if argv[0] == "cat" {
             return Cmd::Cat(argv[1].clone());
+        }
+        if argv[2] == millhouse::inbox::COUNT_SCRIPT {
+            return Cmd::Count;
+        }
+        if argv[2] == CLAUDE_STEP_SCRIPT {
+            assert_eq!(argv[9], "claude", "{argv:?}");
+            let first: Value = serde_json::from_str(&argv[8]).unwrap();
+            let prompt = first["message"]["content"].as_str().unwrap().to_string();
+            return if argv[4].ends_with("/result.json") {
+                Cmd::Agent(prompt)
+            } else {
+                Cmd::Claude(prompt)
+            };
         }
         if argv[2] != STEP_SCRIPT {
             assert!(argv[2].contains("git clone"), "{argv:?}");
@@ -2600,11 +2621,16 @@ mod playbooks {
                 });
             }
             match tool {
+                // The prompt alone in the inbox.
+                "sandbox_exec" if cmd(&strs(&args["argv"])) == Cmd::Count => {
+                    Ok(json!({"exit_code": 0, "stdout": "1\n", "stderr": ""}))
+                }
                 "sandbox_exec" => {
                     let (code, mut out) = (self.exec)(&cmd(&strs(&args["argv"])));
                     // A step's job removes the question file first; output starting
                     // `question:<json>` writes `<json>` to it and is the rest after that line.
-                    if args["wait_secs"] == 0 && args["argv"][2] == STEP_SCRIPT {
+                    let step = [STEP_SCRIPT, CLAUDE_STEP_SCRIPT].map(|s| json!(s));
+                    if args["wait_secs"] == 0 && step.contains(&args["argv"][2]) {
                         let mut jobs = self.jobs.lock().unwrap();
                         let written = out
                             .strip_prefix("question:")
@@ -2799,7 +2825,7 @@ mod playbooks {
         assert_eq!(c[2], Cmd::Cat(files(&id).result()));
         assert_eq!(
             calls_of(&env.fake, "sandbox_exec")[1]["argv"][2],
-            json!(STEP_SCRIPT)
+            json!(CLAUDE_STEP_SCRIPT)
         );
 
         // No retries: a stuck agent blocks with today's reason and no roadblock note.
@@ -3347,7 +3373,8 @@ mod playbooks {
         let t = ticket(&env2, &id);
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
         assert_eq!(t.pr_url.as_deref(), Some("https://github.com/o/app/pull/8"));
-        // The second runner followed the retry job, then read the result and ran the tests.
+        // The second runner counted the retry's inbox and followed its job, then read the
+        // result and ran the tests.
         assert_eq!(
             calls_of(&env2.fake, "job_status")[0]["job"],
             json!(rec.job.clone().unwrap())
@@ -3355,7 +3382,11 @@ mod playbooks {
         let second = cmds(&env2);
         assert_eq!(
             second,
-            [Cmd::Cat(files(&id).result()), Cmd::Run("cargo test".into())]
+            [
+                Cmd::Count,
+                Cmd::Cat(files(&id).result()),
+                Cmd::Run("cargo test".into())
+            ]
         );
         assert_eq!(agents(&first).len() + agents(&second).len(), 2);
         assert_eq!(tests_after.get(), 1);
@@ -6260,4 +6291,232 @@ async fn a_done_ticket_still_running_is_cleaned_only_after_its_run_ends() {
     env.runner.tick().await;
     assert_eq!(cleanup_calls(&env).len(), 1);
     assert_eq!(cleaned_lines(&ticket(&env, &id)).len(), 1);
+}
+
+// ---- Type to the agent ----
+
+/// A replayed stream-json user message, as claude echoes one it read from its inbox.
+fn replay(text: &str) -> String {
+    format!(
+        "{}\n",
+        json!({"type":"user","isReplay":true,"message":{"role":"user","content":text}})
+    )
+}
+
+/// A `result` line with outcome `subtype`, an error unless it is `success`.
+fn result_line(subtype: &str) -> String {
+    format!(
+        "{}\n",
+        json!({"type":"result","subtype":subtype,"is_error":subtype != "success",
+            "num_turns":3,"total_cost_usd":0.5,"result":"did it"})
+    )
+}
+
+/// A run whose prepare job exits 0 and whose agent jobs, all `j-agent`, keep running.
+fn script_inbox_run(fake: &FakeTransport) {
+    fake.script("sandbox_apply", vec![Ok(json!({"name": "x"}))]);
+    fake.script(
+        "sandbox_exec",
+        vec![job("j-prepare"), job("j-agent"), result_file(DONE)],
+    );
+    fake.script("job_status", vec![running(), exited(0), running()]);
+    script_agent_cancel(fake);
+}
+
+fn script_agent_cancel(fake: &FakeTransport) {
+    fake.script(
+        "job_cancel",
+        vec![Ok(json!({"job": "j-agent", "state": "cancelled"}))],
+    );
+}
+
+/// A `working` ticket whose record follows job `j-agent` as today's agent step, the
+/// argv of that step changed by `edit`.
+fn working_at_agent<T: OshTransport>(
+    env: &Env<T>,
+    edit: impl FnOnce(&mut millhouse::playbook::SavedPlan),
+) -> String {
+    let id = working_with_record(env, None, None);
+    let mut plan = millhouse::playbook::build_plan(
+        &millhouse::playbooks::Selection::default(),
+        &ticket(env, &id),
+        "https://example.com/app.git",
+        "app",
+        &AttachmentNote::None,
+        None,
+        "20261124T100000".into(),
+    );
+    plan.index = 1;
+    assert_eq!(plan.steps[1].name, "agent");
+    edit(&mut plan);
+    env.state
+        .put(RunRecord {
+            ticket: id.clone(),
+            sandbox: sandbox_of(&id),
+            stage: "agent".into(),
+            job: Some("j-agent".into()),
+            plan: Some(plan),
+            asked: None,
+        })
+        .unwrap();
+    id
+}
+
+fn has_note(t: &Ticket, text: &str) -> bool {
+    t.history.iter().any(|h| h.text == text)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_ends_when_its_result_follows_every_replay() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_inbox_run(&env.fake);
+    env.fake.output(
+        "j-agent",
+        &format!("{}{}", replay("the prompt"), result_line("success")),
+    );
+    run_once(&env).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert_eq!(
+        calls_of(&env.fake, "job_cancel"),
+        vec![json!({"job": "j-agent"})]
+    );
+    assert!(
+        has_note(&t, "comment: runner: agent: 3 turns, ~$0.50 (estimate)"),
+        "{:#?}",
+        t.history
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_error_result_is_judged_as_a_failed_exit() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_inbox_run(&env.fake);
+    env.fake.output(
+        "j-agent",
+        &format!(
+            "{}{}",
+            replay("the prompt"),
+            result_line("error_during_execution")
+        ),
+    );
+    run_once(&env).await;
+    // Without playbooks there is no retry: the roadblock blocks the ticket.
+    let why = blocked_reason(&ticket(&env, &id));
+    assert!(
+        why.starts_with("stage agent failed with exit code 1"),
+        "{why}"
+    );
+    assert_eq!(
+        calls_of(&env.fake, "job_cancel"),
+        vec![json!({"job": "j-agent"})]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_followed_again_after_a_restart_counts_the_inbox_and_ends_on_its_result() {
+    use millhouse::inbox::COUNT_SCRIPT;
+    let counted = |out: &str| Ok(json!({"exit_code": 0, "stdout": out, "stderr": ""}));
+    let both = format!(
+        "{}{}{}",
+        replay("the prompt"),
+        replay("a message"),
+        result_line("success")
+    );
+    let prompt_only = format!("{}{}", replay("the prompt"), result_line("success"));
+
+    // Two lines in the inbox, both replayed, then the result: the step ends.
+    let env = setup(1);
+    let id = working_at_agent(&env, |_| {});
+    env.fake
+        .script("sandbox_exec", vec![counted("2\n"), result_file(DONE)]);
+    env.fake.script("job_status", vec![running()]);
+    script_agent_cancel(&env.fake);
+    env.fake.output("j-agent", &both);
+    env.runner.resume().await;
+    env.runner.wait_idle().await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert_eq!(
+        calls_of(&env.fake, "sandbox_exec")[0]["argv"],
+        json!(["sh", "-c", COUNT_SCRIPT, "sh", files(&id).inbox()])
+    );
+    assert_eq!(calls_of(&env.fake, "job_cancel").len(), 1);
+
+    // The second line not replayed yet: the result does not end the step.
+    let env = setup(1);
+    let id = working_at_agent(&env, |_| {});
+    env.fake
+        .script("sandbox_exec", vec![counted("2\n"), result_file(DONE)]);
+    env.fake.script("job_status", vec![running()]);
+    script_agent_cancel(&env.fake);
+    env.fake.output("j-agent", &prompt_only);
+    env.runner.resume().await;
+    eventually(|| calls_of(&env.fake, "job_output").len() >= 5).await;
+    assert!(calls_of(&env.fake, "job_cancel").is_empty());
+    // Claude reads the second line and answers it.
+    let more = format!(
+        "{prompt_only}{}{}",
+        replay("a message"),
+        result_line("success")
+    );
+    env.fake.output("j-agent", &more);
+    env.runner.wait_idle().await;
+    assert_eq!(ticket(&env, &id).status, Status::InReview);
+    assert_eq!(calls_of(&env.fake, "job_cancel").len(), 1);
+
+    // The count cannot be read: the prompt alone is counted, with a note.
+    let env = setup(1);
+    let id = working_at_agent(&env, |_| {});
+    let no_count = Ok(json!({"exit_code": 1, "stdout": "", "stderr": "no such file"}));
+    env.fake
+        .script("sandbox_exec", vec![no_count, result_file(DONE)]);
+    env.fake.script("job_status", vec![running()]);
+    script_agent_cancel(&env.fake);
+    env.fake.output("j-agent", &prompt_only);
+    env.runner.resume().await;
+    env.runner.wait_idle().await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert!(
+        has_note(
+            &t,
+            "comment: runner: agent: could not count the inbox after a restart"
+        ),
+        "{:#?}",
+        t.history
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plan_saved_before_the_inbox_runs_as_before() {
+    let env = setup(1);
+    let id = working_at_agent(&env, |plan| {
+        let t = Ticket::parse("t-0", "+++\ntitle = \"x\"\n+++\nd\n").unwrap();
+        let old = legacy_plan(&t, "u", "app", &AttachmentNote::None, None);
+        plan.steps[1].action = old.steps[1].action.clone();
+    });
+    env.fake.script(
+        "job_status",
+        vec![running(), running(), running(), exited(0)],
+    );
+    env.fake.script("sandbox_exec", vec![result_file(DONE)]);
+    env.fake.output("j-agent", &result_line("success"));
+    env.runner.resume().await;
+    env.runner.wait_idle().await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert!(calls_of(&env.fake, "job_cancel").is_empty());
+    let tools: Vec<String> = env.fake.calls().into_iter().map(|(t, _)| t).collect();
+    let last_poll = tools.iter().rposition(|t| t == "job_status").unwrap();
+    let first_read = tools.iter().position(|t| t == "job_output").unwrap();
+    assert!(first_read > last_poll, "{tools:?}");
+    // Its usage report is still read once it exits.
+    assert!(
+        has_note(&t, "comment: runner: agent: 3 turns, ~$0.50 (estimate)"),
+        "{:#?}",
+        t.history
+    );
 }

@@ -4,6 +4,7 @@
 //! Ticket text (title, description, tags, attachment names) is untrusted: it is never part
 //! of any script text, only of a prompt, and there only inside the untrusted-data markers.
 
+use crate::inbox::user_line;
 use crate::osh::ExecResult;
 use crate::playbooks::{Budget, Selection, StepDef, StepKind};
 use crate::ticket::Ticket;
@@ -22,7 +23,7 @@ pub enum AttachmentNote {
 pub const HOOK_DIR: &str = "/sandbox/.millhouse";
 
 /// Where one ticket's files live in its project's sandbox: the worktree, the agent's result
-/// file, a step's verdict file, a question for the owner and the screenshots.
+/// file, a step's verdict file, a question for the owner, the inbox and the screenshots.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TicketFiles {
     pub dir: String,
@@ -56,6 +57,11 @@ impl TicketFiles {
     /// Where an agent leaves a question for the owner instead of a result.
     pub fn question(&self) -> String {
         format!("{}/question.json", self.dir)
+    }
+
+    /// The inbox a Claude step reads its stdin from: one stream-json user line each.
+    pub fn inbox(&self) -> String {
+        format!("{}/inbox.jsonl", self.dir)
     }
 
     /// Where the agent leaves screenshots.
@@ -291,6 +297,32 @@ unlock
 /// hook. No value is ever part of this text.
 pub const STEP_SCRIPT: &str = r#"rm -f -- "$1" "$2" && cd "$3" && export MILLHOUSE_RESULT_FILE="$1" MILLHOUSE_QUESTION_FILE="$2" && shift 3 && exec "$@""#;
 
+/// A Claude step's script. Positional arguments: $1 to $3 as for [`STEP_SCRIPT`], $4 the
+/// inbox file, $5 its first line (the prompt), then the command and its arguments. The
+/// inbox gets the first line; `tail -F` feeds it, and every line appended later, to the
+/// command's stdin through a fifo, and is stopped once the command exits (a plain pipe
+/// would only end on `tail`'s next write). No value is ever part of this text.
+pub const CLAUDE_STEP_SCRIPT: &str = r#"rm -f -- "$1" "$2" && cd "$3" && export MILLHOUSE_RESULT_FILE="$1" MILLHOUSE_QUESTION_FILE="$2" || exit 1
+inbox=$4 fifo=$4.fifo
+printf '%s\n' "$5" > "$inbox" && rm -f -- "$fifo" && mkfifo -- "$fifo" || exit 1
+shift 5
+tail -n +1 -F -- "$inbox" > "$fifo" 2>/dev/null &
+t=$!
+"$@" < "$fifo"
+s=$?
+kill "$t" 2>/dev/null
+rm -f -- "$fifo"
+exit "$s""#;
+
+/// Where a Claude step's argv holds the inbox's first line.
+const FIRST_LINE_AT: usize = 8;
+
+/// Whether `argv` is a Claude step that reads its prompt and the owner's messages from
+/// an inbox (a plan saved before inboxes passes the prompt after `-p`).
+pub fn takes_messages(argv: &[String]) -> bool {
+    argv.get(2).map(String::as_str) == Some(CLAUDE_STEP_SCRIPT)
+}
+
 /// Which part of the list a step belongs to.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -387,11 +419,9 @@ fn step_argv(result_file: &str, f: &TicketFiles, project_dir: &str, cmd: &[&str]
     .collect()
 }
 
-/// `claude -p <prompt>`, started in `project_dir`, so Claude Code anchors its project (its
-/// CLAUDE.md, the folder its shell calls return to) there. The sandbox is the security
-/// boundary, so it runs without permission prompts. `hooks`: the sandbox has the `Stop`
-/// hook files, so the call loads them with `--settings` (Claude Code exits at once when
-/// that file is missing).
+/// `claude -p <prompt>`, the call of a run recorded before playbooks (see
+/// [`legacy_plan`]), started in `project_dir`. `hooks`: the call loads the `Stop` hook
+/// files with `--settings`.
 fn plain_claude_argv(
     result_file: &str,
     f: &TicketFiles,
@@ -412,23 +442,37 @@ fn without_question_rule(prompt: &str, f: &TicketFiles) -> String {
 }
 
 /// A Claude step's saved argv turned into the call that resumes its session with the
-/// owner's answer: the prompt (the entry after `-p`, found by position since a prompt may
-/// itself be `-p`) is replaced and `--resume <session_id>` is appended. None if the argv
-/// is not a `claude -p <prompt>` call.
+/// owner's answer, and `--resume <session_id>` appended. The answer replaces the inbox's
+/// first line, or in an argv saved before inboxes the prompt (the entry after `-p`, found
+/// by position since a prompt may itself be `-p`). None if the argv is neither.
 pub fn answer_argv(argv: &[String], session_id: &str, answer: &str) -> Option<Vec<String>> {
+    let text = format!("The owner answered your question: {answer}");
+    let resume = ["--resume".to_string(), session_id.to_string()];
+    if takes_messages(argv) {
+        let mut a = argv.to_vec();
+        *a.get_mut(FIRST_LINE_AT)? = user_line(&text);
+        a.extend(resume);
+        return Some(a);
+    }
     let at = argv
         .windows(3)
         .position(|w| w[0] == "claude" && w[1] == "-p")?
         + 2;
     let mut a = argv.to_vec();
-    a[at] = format!("The owner answered your question: {answer}");
-    a.extend(["--resume".to_string(), session_id.to_string()]);
+    a[at] = text;
+    a.extend(resume);
     Some(a)
 }
 
-/// [`plain_claude_argv`] with Claude's output as one JSON line per event (`stream-json`,
-/// which needs `--verbose`; the usage report is the last line) and the budget's limits,
-/// each flag and each value its own argument.
+/// A Claude step through [`CLAUDE_STEP_SCRIPT`], started in `project_dir` so Claude Code
+/// anchors its project (its CLAUDE.md, the folder its shell calls return to) there. The
+/// prompt is the inbox's first line; claude reads stream-json from stdin and echoes each
+/// message it reads (`--replay-user-messages`), which tells the runner what it has read.
+/// The sandbox is the security boundary, so it runs without permission prompts. `hooks`:
+/// the sandbox has the `Stop` hook files, so the call loads them with `--settings` (Claude
+/// Code exits at once when that file is missing). Its output is one JSON line per event
+/// (`stream-json`, which needs `--verbose`; the usage report is the last line), then the
+/// budget's limits, each flag and each value its own argument.
 fn claude_argv(
     result_file: &str,
     f: &TicketFiles,
@@ -437,7 +481,29 @@ fn claude_argv(
     budget: &Budget,
     hooks: bool,
 ) -> Vec<String> {
-    let mut a = plain_claude_argv(result_file, f, project_dir, prompt, hooks);
+    let (question, inbox, first) = (f.question(), f.inbox(), user_line(prompt));
+    let mut a: Vec<String> = [
+        "sh",
+        "-c",
+        CLAUDE_STEP_SCRIPT,
+        "sh",
+        result_file,
+        &question,
+        project_dir,
+        &inbox,
+        &first,
+        "claude",
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--replay-user-messages",
+        "--dangerously-skip-permissions",
+    ]
+    .map(String::from)
+    .to_vec();
+    if hooks {
+        a.extend(["--settings", "/sandbox/.millhouse/settings.json"].map(String::from));
+    }
     a.extend(["--output-format", "stream-json", "--verbose"].map(String::from));
     let mut flag = |f: &str, v: String| a.extend([f.to_string(), v]);
     if let Some(m) = &budget.model {
@@ -1161,7 +1227,7 @@ mod tests {
         );
         let agent = p.steps.iter().find(|s| s.name == "agent").unwrap();
         let a = argv(agent);
-        let at = a.iter().position(|x| x == STEP_SCRIPT).unwrap();
+        let at = a.iter().position(|x| x == CLAUDE_STEP_SCRIPT).unwrap();
         assert_eq!(
             a[at + 2..at + 5],
             [
@@ -1446,10 +1512,10 @@ mod tests {
                 "{}",
                 s.name
             );
-            assert!(a[9].contains(&rq), "{}", s.name);
+            assert!(first_line(a).contains(&rq), "{}", s.name);
         }
         let retry = p.steps.iter().find(|s| s.name == "agent (try 2)").unwrap();
-        assert!(argv(retry)[9].contains(&rq));
+        assert!(first_line(argv(retry)).contains(&rq));
     }
 
     #[test]
@@ -1486,14 +1552,121 @@ mod tests {
         let retry = p.steps.iter().find(|s| s.name == "agent (try 2)").unwrap();
         let a = argv(retry);
         assert!(!a.iter().any(|x| x == "--settings"), "{a:?}");
-        assert!(!a[9].contains(&rule_question(&p.files())));
+        assert!(!first_line(a).contains(&rule_question(&p.files())));
         assert!(a.iter().any(|x| x == "--output-format"));
+    }
+
+    /// The `message.content` of a Claude step's first inbox line.
+    fn first_line(a: &[String]) -> String {
+        let v: Value = serde_json::from_str(&a[FIRST_LINE_AT]).unwrap();
+        assert_eq!(v["type"], "user");
+        v["message"]["content"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn claude_steps_read_the_prompt_from_the_inbox() {
+        let p = build_plan(
+            &Selection::default(),
+            &ticket(),
+            URL,
+            "app",
+            &AttachmentNote::None,
+            None,
+            "20261120T101500".into(),
+        );
+        let agent = p.steps.iter().find(|s| s.name == "agent").unwrap();
+        let a = argv(agent);
+        assert!(takes_messages(a));
+        assert_eq!(a[2], CLAUDE_STEP_SCRIPT);
+        assert_eq!(a[7], tf().inbox());
+        assert_eq!(tf().inbox(), "/sandbox/tickets/t-1/inbox.jsonl");
+        assert!(first_line(a).contains("Users cannot log in."));
+        assert_eq!(
+            a[9..14],
+            [
+                "claude",
+                "-p",
+                "--input-format",
+                "stream-json",
+                "--replay-user-messages"
+            ]
+        );
+        assert!(!a.contains(&p.agent_prompt), "{a:?}");
+    }
+
+    #[test]
+    fn answer_argv_puts_the_answer_on_the_first_line() {
+        let p = full();
+        let a = argv(&p.steps[2]);
+        let r = answer_argv(a, "sess-1", "use -p flag").unwrap();
+        assert!(takes_messages(&r));
+        assert_eq!(
+            first_line(&r),
+            "The owner answered your question: use -p flag"
+        );
+        assert_eq!(r[r.len() - 2..], ["--resume", "sess-1"]);
+        assert_eq!(r[..FIRST_LINE_AT], a[..FIRST_LINE_AT]);
+        assert_eq!(r[FIRST_LINE_AT + 1..r.len() - 2], a[FIRST_LINE_AT + 1..]);
+    }
+
+    #[test]
+    fn legacy_plans_keep_the_prompt_argument() {
+        let p = legacy();
+        let a = argv(&p.steps[1]);
+        assert!(!takes_messages(a));
+        assert_eq!(a[7..9], ["claude", "-p"]);
+        assert_eq!(a[9], p.agent_prompt);
+    }
+
+    #[test]
+    fn the_claude_step_script_feeds_the_inbox_and_stops_the_feeder() {
+        let out = std::process::Command::new("sh")
+            .args(["-n", "-c", CLAUDE_STEP_SCRIPT])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(!CLAUDE_STEP_SCRIPT.contains("claude"));
+        let tmp = tempfile::tempdir().unwrap();
+        let result = tmp.path().join("r $(touch pwned).json");
+        let question = tmp.path().join("q.json");
+        std::fs::write(&question, "{}").unwrap();
+        let inbox = tmp.path().join("inbox.jsonl");
+        std::fs::write(&inbox, "stale\n").unwrap();
+        let first = user_line("hi $(touch pwned)");
+        // The command reads the first line from its stdin and exits; the script then
+        // stops the feeder and removes the fifo.
+        let out = std::process::Command::new("sh")
+            .args(["-c", CLAUDE_STEP_SCRIPT, "sh"])
+            .arg(&result)
+            .arg(&question)
+            .arg(tmp.path())
+            .arg(&inbox)
+            .arg(&first)
+            .args([
+                "sh",
+                "-c",
+                "head -n 1; printf '%s|%s' \"$MILLHOUSE_RESULT_FILE\" \"$MILLHOUSE_QUESTION_FILE\"; exit 3",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            format!("{first}\n{}|{}", result.display(), question.display())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&inbox).unwrap(),
+            format!("{first}\n")
+        );
+        assert!(!question.exists());
+        assert!(!tmp.path().join("inbox.jsonl.fifo").exists());
+        assert!(!tmp.path().join("pwned").exists());
     }
 
     #[test]
     fn answer_argv_swaps_the_prompt_and_resumes() {
-        let p = full();
-        let a = argv(&p.steps[2]);
+        let p = legacy();
+        let a = argv(&p.steps[1]);
         let r = answer_argv(a, "sess-1", "use -p flag").unwrap();
         assert_eq!(r.len(), a.len() + 2);
         assert_eq!(r[..9], a[..9]);
@@ -2355,9 +2528,9 @@ mod tests {
             "20261120T101500".into(),
         );
         let a = argv(&plan.steps[1]);
-        assert_eq!(a[2], STEP_SCRIPT);
+        assert_eq!(a[2], CLAUDE_STEP_SCRIPT);
         assert_eq!(a[6], "/sandbox/tickets/t-1/repo");
-        assert!(a[9].contains("p $(id) `id`"));
+        assert!(first_line(a).contains("p $(id) `id`"));
         // The project name only ever reaches `prepare`, as an argument.
         assert_eq!(argv(&plan.steps[0])[4], "a\"; rm -rf / #");
         assert!(!a.iter().any(|x| x.contains("rm -rf")));
@@ -2508,11 +2681,11 @@ mod tests {
         // The instruction and skill steps: their own prompts through claude.
         let a = argv(&p.steps[5]);
         let rv = rule_verdict(&tf());
-        assert_eq!(a[7..9], ["claude", "-p"]);
-        assert!(a[9].contains("Review the diff.") && a[9].contains(&rv));
-        assert_eq!(a[10], "--dangerously-skip-permissions");
+        assert_eq!(a[9..11], ["claude", "-p"]);
+        assert!(first_line(a).contains("Review the diff.") && first_line(a).contains(&rv));
+        assert_eq!(a[14], "--dangerously-skip-permissions");
         let a = argv(&p.steps[6]);
-        assert!(a[9].contains("/verify") && a[9].contains(&rv));
+        assert!(first_line(a).contains("/verify") && first_line(a).contains(&rv));
     }
 
     fn names_of(s: &[PlanStep]) -> Vec<&str> {
@@ -2530,7 +2703,12 @@ mod tests {
             if s.phase == Phase::Prepare {
                 continue;
             }
-            assert_eq!(argv[2], STEP_SCRIPT, "{}", s.name);
+            let script = if s.claude {
+                CLAUDE_STEP_SCRIPT
+            } else {
+                STEP_SCRIPT
+            };
+            assert_eq!(argv[2], script, "{}", s.name);
             let want = if s.phase == Phase::Agent {
                 tf().result()
             } else {
@@ -2538,10 +2716,7 @@ mod tests {
             };
             assert_eq!(argv[4], want, "{}", s.name);
             assert_eq!(argv[5], tf().question(), "{}", s.name);
-            assert_eq!(
-                *verdict,
-                argv[7..9] == ["claude", "-p"] && want == tf().step_result()
-            );
+            assert_eq!(*verdict, takes_messages(argv) && want == tf().step_result());
         }
     }
 
@@ -2636,7 +2811,10 @@ mod tests {
         assert_eq!((&retry.phase, retry.max_secs), (&Phase::Agent, Some(900)));
         let a = argv(retry);
         assert_eq!(a[4], tf().result());
-        assert_eq!(a[9], retry_prompt(&p.agent_prompt, "a1", "tests failed"));
+        assert_eq!(
+            first_line(a),
+            retry_prompt(&p.agent_prompt, "a1", "tests failed")
+        );
         assert_eq!(p.steps[9].action, Action::CheckResult);
         assert_eq!(p.steps[10..], p.after[..]);
         assert_eq!(p.steps[7], p.on_roadblock[0]);
@@ -2898,7 +3076,7 @@ mod tests {
             .iter()
             .position(|x| x == "--dangerously-skip-permissions")
             .unwrap();
-        assert_eq!(at, 10, "{}", s.name);
+        assert_eq!(at, 14, "{}", s.name);
         assert_eq!(a[at + 1], "--settings", "{}", s.name);
         a[at + 3..].iter().map(String::as_str).collect()
     }
@@ -3007,7 +3185,7 @@ mod tests {
             String::new(),
         );
         let a = argv(&p.steps[1]);
-        assert_eq!(a[2], STEP_SCRIPT);
+        assert_eq!(a[2], CLAUDE_STEP_SCRIPT);
         assert_eq!(
             tail(&p.steps[1]),
             [
