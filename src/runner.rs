@@ -8,7 +8,8 @@
 use crate::config::{Config, ContextConfig, read_osh_token};
 use crate::follow::{FOLLOW_EVERY, Followers};
 use crate::gh::github_slug;
-use crate::inbox::{COUNT_SCRIPT, Inbox, InboxScan};
+pub use crate::inbox::MessageError;
+use crate::inbox::{APPEND_SCRIPT, COUNT_SCRIPT, Inbox, InboxScan, user_line};
 use crate::live::outcome_of;
 use crate::osh::{
     ExecResult, HttpTransport, JobInfo, JobState, OshClient, OshError, OshTransport, OutputReader,
@@ -1298,6 +1299,62 @@ impl<T: OshTransport> Runner<T> {
         match r {
             Ok(_) => Err(AnswerError::NotWaiting),
             Err(e) => Err(store_err(e)),
+        }
+    }
+
+    /// The owner's message to the Claude step running on ticket `id`: 1 to
+    /// `ANSWER_MAX_CHARS` characters, not only blanks. It is appended to the step's inbox
+    /// with one exec, never retried: claude reads it when its turn ends. The inbox is
+    /// locked from the check to the count, so the end decision sees the message either
+    /// written and counted or refused. A message that comes after the end decision is
+    /// kept as an owner comment (`Finished`).
+    pub async fn message(&self, id: &str, text: &str) -> Result<(), MessageError> {
+        if text.trim().is_empty() {
+            return Err(MessageError::Empty);
+        }
+        if text.chars().count() > ANSWER_MAX_CHARS {
+            return Err(MessageError::TooLong);
+        }
+        let inbox = lock(&self.inner.inboxes).get(id).cloned();
+        let Some(inbox) = inbox else {
+            let id2 = id.to_string();
+            let t = self
+                .with_store(move |s| s.get(&id2))
+                .await
+                .map_err(|e| MessageError::Store(e.to_string()))?;
+            return Err(if t.status == Status::NeedsYou {
+                MessageError::NeedsYou
+            } else {
+                MessageError::NoAgent
+            });
+        };
+        let mut inbox = inbox.lock().await;
+        if let Err(e) = inbox.admit() {
+            if e == MessageError::Finished {
+                let note =
+                    format!("message to the agent, kept (the agent had just finished): {text}");
+                self.comment_as(id, &note, OWNER).await;
+            }
+            return Err(e);
+        }
+        let argv = [
+            "sh",
+            "-c",
+            APPEND_SCRIPT,
+            "sh",
+            &inbox.path,
+            &user_line(text),
+        ]
+        .map(String::from);
+        match self.inner.osh.exec_wait(&inbox.sandbox, &argv).await {
+            Ok(r) if r.exit_code == 0 => {
+                inbox.wrote(text.to_string());
+                Ok(())
+            }
+            Ok(r) => Err(MessageError::Unsent(
+                r.stderr.trim().chars().take(200).collect(),
+            )),
+            Err(e) => Err(MessageError::Unsent(e.to_string())),
         }
     }
 
@@ -3398,6 +3455,11 @@ pub async fn start_with<T: OshTransport, F: OshTransport>(
     status.set_answerer(Some(Arc::new(move |id, text| {
         let r = answering.clone();
         Box::pin(async move { r.answer(&id, &text).await })
+    })));
+    let messaging = runner.clone();
+    status.set_messenger(Some(Arc::new(move |id, text| {
+        let r = messaging.clone();
+        Box::pin(async move { r.message(&id, &text).await })
     })));
     let followers = Followers::new(follow_osh, FOLLOW_EVERY);
     status.set_live(Some(Arc::new(move |job, claude| {

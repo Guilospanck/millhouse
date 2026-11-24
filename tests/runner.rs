@@ -2525,6 +2525,8 @@ mod playbooks {
         Cat(String),
         /// The inbox's line count, read when a Claude step is followed after a restart.
         Count,
+        /// An owner's message appended to the inbox: its line.
+        Append(String),
     }
 
     fn strs(v: &Value) -> Vec<String> {
@@ -2541,6 +2543,9 @@ mod playbooks {
         }
         if argv[2] == millhouse::inbox::COUNT_SCRIPT {
             return Cmd::Count;
+        }
+        if argv[2] == millhouse::inbox::APPEND_SCRIPT {
+            return Cmd::Append(argv[5].clone());
         }
         if argv[2] == CLAUDE_STEP_SCRIPT {
             assert_eq!(argv[9], "claude", "{argv:?}");
@@ -4876,13 +4881,54 @@ mod playbooks {
 
             #[tokio::test(start_paused = true)]
             async fn an_answer_resumes_the_same_step_with_the_session() {
-                let env = qenv(1, &[], vec![asks(Q, 0.4, Some("s-1"))], Jobs::default());
+                const ANSWERED: &str = "The owner answered your question: sqlite";
+                let jobs = Jobs::default();
+                // The resumed job runs until the runner ends it.
+                let reading = Out {
+                    code: 0,
+                    out: format!("slow:1000\n{}", replay(ANSWERED)),
+                    result: true,
+                };
+                let env = qenv(
+                    1,
+                    &[],
+                    vec![asks(Q, 0.4, Some("s-1")), reading],
+                    jobs.clone(),
+                );
                 let id = queued(&env, Priority::Normal, Context::Personal);
                 env.runner.tick().await;
                 asked(&env, &id, "Which database?").await;
+                let before: std::collections::HashSet<String> =
+                    jobs.lock().unwrap().keys().cloned().collect();
                 let t = env.runner.answer(&id, "sqlite").await.unwrap();
                 assert_eq!(t.status, Status::Working);
                 assert_eq!(t.question, None);
+                // Once the resumed job's first line is replayed, a message to it is taken.
+                let resumed = || {
+                    env.status
+                        .step_of(&id)
+                        .and_then(|p| p.job)
+                        .filter(|j| !before.contains(j))
+                };
+                let reads = |j: &str| {
+                    calls_of(&env.fake, "job_output")
+                        .iter()
+                        .filter(|a| a["job"] == j)
+                        .count()
+                };
+                until("the resumed job is read", || {
+                    resumed().is_some_and(|j| reads(&j) >= 2)
+                })
+                .await;
+                env.runner.message(&id, "also add tests").await.unwrap();
+                let job = resumed().unwrap();
+                let read_all = format!(
+                    "slow:1000\n{}{}{}\n",
+                    replay(ANSWERED),
+                    replay("also add tests"),
+                    report(3, 0.1, "done")
+                );
+                jobs.lock().unwrap().insert(job, (0, read_all));
                 env.runner.wait_idle().await;
                 let t = ticket(&env, &id);
                 assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
@@ -4896,6 +4942,15 @@ mod playbooks {
                 let a = agent_argvs(&env);
                 assert_eq!(a.len(), 2);
                 assert_eq!(a[1], answer_argv(&a[0], "s-1", "sqlite").unwrap());
+                let first: Value = serde_json::from_str(&a[1][8]).unwrap();
+                assert_eq!(first["message"]["content"], ANSWERED);
+                assert!(
+                    t.history
+                        .iter()
+                        .all(|h| !h.text.contains("message to the agent")),
+                    "{:#?}",
+                    t.history
+                );
                 let c = cmds(&env);
                 assert_eq!(c.iter().filter(|c| **c == Cmd::Prepare).count(), 1);
                 assert!(env.state.all().is_empty());
@@ -6589,4 +6644,283 @@ async fn a_step_that_exits_by_itself_is_judged_as_today_and_counts_its_last_repl
         "{:#?}",
         t.history
     );
+}
+
+// ---- Typing to the running agent ----
+
+use millhouse::inbox::{APPEND_SCRIPT, user_line};
+use millhouse::runner::MessageError;
+use std::sync::atomic::AtomicBool;
+
+/// How many times the runner read `j-agent`'s output.
+fn agent_reads(fake: &FakeTransport) -> usize {
+    calls_of(fake, "job_output")
+        .iter()
+        .filter(|a| a["job"] == "j-agent")
+        .count()
+}
+
+/// The argv of every inbox append sent to the sandbox.
+fn appends(fake: &FakeTransport) -> Vec<Value> {
+    calls_of(fake, "sandbox_exec")
+        .into_iter()
+        .filter(|a| a["argv"][2] == APPEND_SCRIPT)
+        .map(|a| a["argv"].clone())
+        .collect()
+}
+
+/// Whether `t` has the owner comment `text`.
+fn has_owner_note(t: &Ticket, text: &str) -> bool {
+    t.history
+        .iter()
+        .any(|h| h.actor == "owner" && h.text == format!("comment: {text}"))
+}
+
+fn mentions_messages(t: &Ticket) -> bool {
+    t.history
+        .iter()
+        .any(|h| h.text.contains("message to the agent"))
+}
+
+/// Start the run of a new queued ticket whose agent job has printed `out`; return once
+/// the runner has read that output and judged it.
+async fn agent_reading<T: OshTransport>(env: &Env<T>, out: &str) -> String {
+    let id = queued(env, Priority::Normal, Context::Personal);
+    script_inbox_run(&env.fake);
+    env.fake.output("j-agent", out);
+    env.runner.tick().await;
+    // The second read starts only after the first one was judged.
+    eventually(|| agent_reads(&env.fake) >= 2).await;
+    id
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_mid_turn_ends_the_step_after_one_result() {
+    let env = setup(1);
+    let id = agent_reading(&env, &replay("the prompt")).await;
+    env.runner
+        .message(&id, "also fix the README")
+        .await
+        .unwrap();
+    assert_eq!(
+        appends(&env.fake),
+        vec![json!([
+            "sh",
+            "-c",
+            APPEND_SCRIPT,
+            "sh",
+            files(&id).inbox(),
+            user_line("also fix the README")
+        ])]
+    );
+    env.fake.output(
+        "j-agent",
+        &format!(
+            "{}{}{}",
+            replay("the prompt"),
+            replay("also fix the README"),
+            result_line("success")
+        ),
+    );
+    bounded(env.runner.wait_idle()).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert_eq!(calls_of(&env.fake, "job_cancel").len(), 1);
+    assert!(!mentions_messages(&t), "{:#?}", t.history);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_result_with_an_unread_message_keeps_the_step_running() {
+    let env = setup(1);
+    let id = agent_reading(&env, &replay("the prompt")).await;
+    env.runner.message(&id, "m").await.unwrap();
+    let first = format!("{}{}", replay("the prompt"), result_line("success"));
+    env.fake.output("j-agent", &first);
+    let n = agent_reads(&env.fake);
+    eventually(|| agent_reads(&env.fake) >= n + 5).await;
+    assert!(calls_of(&env.fake, "job_cancel").is_empty());
+    env.fake.output(
+        "j-agent",
+        &format!("{first}{}{}", replay("m"), result_line("success")),
+    );
+    bounded(env.runner.wait_idle()).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert_eq!(calls_of(&env.fake, "job_cancel").len(), 1);
+    assert!(!mentions_messages(&t), "{:#?}", t.history);
+}
+
+/// osh whose `job_cancel` waits while `open` holds false; `asked` is set once one comes.
+struct GateCancel {
+    fake: Arc<FakeTransport>,
+    open: tokio::sync::watch::Receiver<bool>,
+    asked: Arc<AtomicBool>,
+}
+
+impl OshTransport for GateCancel {
+    async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+        if tool == "job_cancel" {
+            self.asked.store(true, Ordering::SeqCst);
+            let mut open = self.open.clone();
+            let shut = open.wait_for(|o| *o).await.is_err();
+            assert!(!shut, "the gate went away while shut");
+        }
+        self.fake.call(tool, args).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_after_the_end_decision_becomes_a_comment() {
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let asked = Arc::new(AtomicBool::new(false));
+    let a = asked.clone();
+    let env = setup_transport(1, PERSONAL, move |fake, _| GateCancel {
+        fake,
+        open: gate,
+        asked: a,
+    });
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_inbox_run(&env.fake);
+    env.fake.output(
+        "j-agent",
+        &format!("{}{}", replay("the prompt"), result_line("success")),
+    );
+    env.runner.tick().await;
+    eventually(|| asked.load(Ordering::SeqCst)).await;
+    let e = env.runner.message(&id, "late").await.unwrap_err();
+    assert_eq!(e, MessageError::Finished);
+    assert_eq!(
+        e.to_string(),
+        "the agent just finished; your message is kept as a comment"
+    );
+    open.send(true).unwrap();
+    bounded(env.runner.wait_idle()).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert!(
+        has_owner_note(
+            &t,
+            "message to the agent, kept (the agent had just finished): late"
+        ),
+        "{:#?}",
+        t.history
+    );
+    assert!(appends(&env.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_before_the_prompt_is_replayed_is_refused_as_starting() {
+    let env = setup(1);
+    let id = agent_reading(&env, "").await;
+    assert_eq!(
+        env.runner.message(&id, "too soon").await,
+        Err(MessageError::Starting)
+    );
+    assert!(appends(&env.fake).is_empty());
+    env.store
+        .set_status(&id, Status::Backlog, None, "owner")
+        .unwrap();
+    bounded(env.runner.wait_idle()).await;
+}
+
+#[tokio::test]
+async fn a_message_with_no_claude_step_running_is_refused() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    env.store
+        .set_status(&id, Status::Backlog, None, "owner")
+        .unwrap();
+    assert_eq!(
+        env.runner.message(&id, "hi").await,
+        Err(MessageError::NoAgent)
+    );
+    // The limit counts characters, not bytes.
+    assert_eq!(
+        env.runner.message(&id, &"é".repeat(4000)).await,
+        Err(MessageError::NoAgent)
+    );
+    assert_eq!(
+        env.runner.message(&id, "  \n\t").await,
+        Err(MessageError::Empty)
+    );
+    assert_eq!(env.runner.message(&id, "").await, Err(MessageError::Empty));
+    assert_eq!(
+        env.runner.message(&id, &"a".repeat(4001)).await,
+        Err(MessageError::TooLong)
+    );
+    env.store
+        .set_status(&id, Status::Working, None, "runner")
+        .unwrap();
+    let q = millhouse::ticket::Question {
+        text: "Which database?".into(),
+        choices: vec![],
+        step: "agent".into(),
+        asked_at: time::OffsetDateTime::now_utc(),
+    };
+    env.store.ask_if(&id, Status::Working, q, "runner").unwrap();
+    assert_eq!(
+        env.runner.message(&id, "hi").await,
+        Err(MessageError::NeedsYou)
+    );
+    assert!(matches!(
+        env.runner.message("T-9999", "hi").await,
+        Err(MessageError::Store(_))
+    ));
+    assert!(appends(&env.fake).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_append_osh_cannot_do_is_not_counted() {
+    let env = setup(1);
+    let id = agent_reading(&env, &replay("the prompt")).await;
+    let no_inbox = Ok(json!({"exit_code": 3, "stdout": "", "stderr": "no inbox\n"}));
+    env.fake.script(
+        "sandbox_exec",
+        vec![
+            Err(OshError::TimedOut("call timed out".into())),
+            no_inbox,
+            result_file(DONE),
+        ],
+    );
+    assert!(matches!(
+        env.runner.message(&id, "lost").await,
+        Err(MessageError::Unsent(_))
+    ));
+    assert_eq!(
+        env.runner.message(&id, "lost too").await,
+        Err(MessageError::Unsent("no inbox".into()))
+    );
+    assert_eq!(appends(&env.fake).len(), 2);
+    env.fake.output(
+        "j-agent",
+        &format!("{}{}", replay("the prompt"), result_line("success")),
+    );
+    bounded(env.runner.wait_idle()).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert_eq!(calls_of(&env.fake, "job_cancel").len(), 1);
+    assert!(!mentions_messages(&t), "{:#?}", t.history);
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_unread_when_the_step_ends_are_kept_as_comments() {
+    let env = setup(1);
+    let id = agent_reading(&env, &replay("the prompt")).await;
+    env.runner.message(&id, "m1").await.unwrap();
+    env.fake.output(
+        "j-agent",
+        &format!("{}{}", replay("the prompt"), result_line("success")),
+    );
+    env.fake.script("job_status", vec![exited(0)]);
+    bounded(env.runner.wait_idle()).await;
+    let t = ticket(&env, &id);
+    assert!(
+        has_owner_note(
+            &t,
+            "message to the agent, not read before the step ended: m1"
+        ),
+        "{:#?}",
+        t.history
+    );
+    assert!(calls_of(&env.fake, "job_cancel").is_empty());
 }

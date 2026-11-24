@@ -16,7 +16,7 @@ use tokio::sync::watch;
 
 use crate::follow::Subscription;
 use crate::playbook::SavedPlan;
-use crate::runner::AnswerError;
+use crate::runner::{AnswerError, MessageError};
 use crate::ticket::Ticket;
 
 /// One running ticket: where its sandbox is and how far it got.
@@ -325,6 +325,9 @@ pub struct RunnerStatus(
     Arc<RwLock<Duration>>,
     /// Why a run waits before its first step (it has no step progress yet), per ticket.
     Arc<RwLock<BTreeMap<String, String>>>,
+    /// How to hand the owner's message to a running agent; unset while the runner is not
+    /// running.
+    Arc<RwLock<Option<Messenger>>>,
 );
 
 /// How long a live stream waits on a `working` ticket the runner has no run for.
@@ -333,6 +336,9 @@ pub const NO_RUN_LIMIT: Duration = Duration::from_secs(60);
 /// What a running runner does with an answer: `(ticket id, answer text)`.
 pub type AnswerFuture = Pin<Box<dyn Future<Output = Result<Ticket, AnswerError>> + Send>>;
 pub type Answerer = Arc<dyn Fn(String, String) -> AnswerFuture + Send + Sync>;
+/// What a running runner does with a message to a running agent: `(ticket id, text)`.
+pub type MessageFuture = Pin<Box<dyn Future<Output = Result<(), MessageError>> + Send>>;
+pub type Messenger = Arc<dyn Fn(String, String) -> MessageFuture + Send + Sync>;
 /// Follow a job's events: `(job id, whether it is a Claude step's job)`.
 pub type LiveSource = Arc<dyn Fn(String, bool) -> Subscription + Send + Sync>;
 
@@ -347,6 +353,7 @@ impl Default for RunnerStatus {
             Arc::new(watch::Sender::new(())),
             Arc::default(),
             Arc::new(RwLock::new(NO_RUN_LIMIT)),
+            Arc::default(),
             Arc::default(),
         )
     }
@@ -572,9 +579,10 @@ impl RunnerStatus {
     }
 
     pub fn set_stopped(&self, reason: impl Into<String>) {
-        // A stopped runner takes no answers and follows no jobs; this also drops the
-        // runner they hold.
+        // A stopped runner takes no answers or messages and follows no jobs; this also
+        // drops the runner they hold.
         self.set_answerer(None);
+        self.set_messenger(None);
         self.set_live(None);
         *self.0.write().unwrap_or_else(|e| e.into_inner()) = (false, Some(reason.into()));
     }
@@ -587,6 +595,17 @@ impl RunnerStatus {
     /// The function that hands an answer to the runner; `None` while it is not running.
     pub fn answerer(&self) -> Option<Answerer> {
         self.3.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Set (or clear) the function that hands a message to a running agent.
+    pub fn set_messenger(&self, m: Option<Messenger>) {
+        *self.9.write().unwrap_or_else(|e| e.into_inner()) = m;
+    }
+
+    /// The function that hands a message to a running agent; `None` while the runner is
+    /// not running.
+    pub fn messenger(&self) -> Option<Messenger> {
+        self.9.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Set (or clear) the function that follows a job's events.
@@ -697,6 +716,17 @@ mod status_tests {
         assert!(s.live().is_some());
         s.set_stopped("off");
         assert!(s.live().is_none());
+    }
+
+    #[tokio::test]
+    async fn stopping_clears_the_messenger() {
+        let s = RunnerStatus::default();
+        assert!(s.messenger().is_none());
+        s.set_messenger(Some(Arc::new(|_, _| Box::pin(async { Ok(()) }))));
+        let send = s.messenger().expect("a messenger while running");
+        assert_eq!(send("T-1".into(), "hi".into()).await, Ok(()));
+        s.set_stopped("off");
+        assert!(s.messenger().is_none());
     }
 
     #[test]
