@@ -1,6 +1,6 @@
 <script lang="ts">
   import { listRuns, readSavedStep } from './api'
-  import { applyEvent, emptyLive, followLive, type LiveRow, type LiveState } from './live'
+  import { applyEvent, emptyLive, followLive, waitingText, type LiveRow, type LiveState } from './live'
   import type { SavedRun, SavedStep, Status } from './types'
 
   let { id, status }: { id: string; status: Status } = $props()
@@ -13,13 +13,6 @@
   let opened = $state<{ run: string; step: SavedStep } | null>(null)
   let next = $state<number | null>(null)
   let error = $state<string | null>(null)
-
-  const WAITING: Record<string, string> = {
-    question: 'Waiting for your answer.',
-    usage_limit: 'Waiting: the Claude usage limit was reached.',
-    slot: 'Waiting for a free run slot.',
-    starting: 'Starting.',
-  }
 
   // Follow the stream while the ticket runs; the cleanup closes it when the ticket or the
   // status changes or the drawer closes.
@@ -106,7 +99,7 @@
       </p>
     {/if}
     {#if view.waiting}
-      <p class="muted" role="status">{WAITING[view.waiting] ?? 'Waiting.'}</p>
+      <p class="muted" role="status">{waitingText(view.waiting)}</p>
     {/if}
     {#if stopped === 'not_running'}
       <p class="muted">The runner is not running, so there is nothing to follow.</p>

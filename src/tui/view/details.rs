@@ -5,7 +5,8 @@ use super::super::layout::Part;
 use super::super::state::App;
 use super::super::theme::{self, meter_cells, meter_color, usd, usd_short, wrap};
 use super::{
-    Hit, HitMap, Row, agent_glyph, computer_name, frame, paint_rows, pr_number, runner_entry, title,
+    Hit, HitMap, Row, agent_glyph, blocked_hint, blocked_text, computer_name, frame, paint_rows,
+    pr_number, runner_entry, title, wait_text,
 };
 use crate::ticket::Ticket;
 use ratatui::Frame;
@@ -91,6 +92,14 @@ fn rows(app: &App, t: &Ticket, w: usize, zoomed: bool) -> Vec<Row> {
     rows.push(kv("branch", format!("millhouse/{}", t.id)));
     if let Some(pr) = t.pr_url.as_deref().and_then(pr_number) {
         rows.push(kv("PR", format!("#{pr}")));
+    }
+    if t.status == crate::ticket::Status::Blocked {
+        rows.push(blank());
+        rows.extend(blocked_box(&blocked_text(t), w));
+    } else if let Some(why) = wait_text(app, &t.id) {
+        for (i, l) in wrap(&why, w.saturating_sub(9)).into_iter().enumerate() {
+            rows.push(kv(if i == 0 { "waiting" } else { "" }, l));
+        }
     }
 
     // budget bar, only with a budget
@@ -262,6 +271,46 @@ fn rows(app: &App, t: &Ticket, w: usize, zoomed: bool) -> Vec<Row> {
             ])));
         }
     }
+    rows
+}
+
+/// The full reason a ticket is blocked, wrapped in a red box, and what to do about it.
+fn blocked_box(reason: &str, w: usize) -> Vec<Row> {
+    let red = theme::fg(theme::FAILED);
+    if w < 6 {
+        return wrap(reason, w.max(1))
+            .into_iter()
+            .map(|l| Row::new(Line::styled(l, red)))
+            .collect();
+    }
+    let inner = w - 4;
+    let label = "─ blocked ";
+    let mut rows = vec![Row::new(Line::styled(
+        format!(
+            "╭{label}{}╮",
+            "─".repeat(w.saturating_sub(2 + label.chars().count()))
+        ),
+        red,
+    ))];
+    let side = |l: String, style| {
+        let pad = inner.saturating_sub(l.chars().count());
+        Row::new(Line::from(vec![
+            Span::styled("│ ", red),
+            Span::styled(l, style),
+            Span::styled(format!("{} │", " ".repeat(pad)), red),
+        ]))
+    };
+    for l in reason.lines().flat_map(|l| wrap(l, inner)) {
+        rows.push(side(l, theme::text()));
+    }
+    rows.push(side(String::new(), theme::text()));
+    for l in wrap(blocked_hint(reason), inner) {
+        rows.push(side(l, theme::faint()));
+    }
+    rows.push(Row::new(Line::styled(
+        format!("╰{}╯", "─".repeat(w - 2)),
+        red,
+    )));
     rows
 }
 

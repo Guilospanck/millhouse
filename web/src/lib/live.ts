@@ -26,6 +26,23 @@ export interface LiveState {
   waiting: string | null
 }
 
+const WAITING: Record<string, string> = {
+  question: 'Waiting for your answer.',
+  usage_limit: 'Waiting: the Claude usage limit was reached.',
+  slot: 'Waiting for a free run slot.',
+  starting: 'Starting.',
+}
+
+/** Why the ticket waits, as a sentence: a known reason, else the runner's own words. */
+export function waitingText(why: string): string {
+  const known = WAITING[why]
+  if (known) return known
+  const t = why.trim()
+  if (!t) return 'Waiting.'
+  const s = t[0].toUpperCase() + t.slice(1)
+  return /[.!?]$/.test(s) ? s : `${s}.`
+}
+
 export const emptyLive = (): LiveState => ({ rows: [], lastSeq: 0, step: null, waiting: null })
 
 /**

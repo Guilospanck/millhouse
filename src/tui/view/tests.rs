@@ -1089,3 +1089,74 @@ fn the_live_title_spins_only_while_the_ticket_works() {
         assert_eq!(spinning, spins, "{s:?}: {top}");
     }
 }
+
+fn blocked(id: &str, note: &str) -> Ticket {
+    let mut t = ticket(id, Status::Blocked);
+    t.history = vec![HistoryEntry {
+        at: OffsetDateTime::UNIX_EPOCH,
+        actor: "runner".into(),
+        text: format!("set status working → blocked: {note}"),
+    }];
+    t
+}
+
+#[test]
+fn blocked_card_shows_the_start_of_its_reason() {
+    let a = app(vec![blocked(
+        "B-1",
+        "sandbox create failed: provider already exists",
+    )]);
+    let (b, _) = render(&a, &Layout::default(), 140, 30);
+    let t = body(&b);
+    assert!(t.contains("✕ sandbox crea"), "{t}");
+    assert!(!t.contains("set status"), "{t}");
+}
+
+#[test]
+fn details_show_the_full_blocked_reason_wrapped_in_a_box_with_a_hint() {
+    let long = "sandbox create failed: Some entity that we attempted to create already exists: \
+                provider already exists (github-mh-p-t-0001-millhouse)";
+    let mut a = app(vec![blocked("B-1", long)]);
+    a.ticket = Some("B-1".into());
+    let (b, _) = render(&a, &zoom(Part::Details), 60, 40);
+    let t = all(&b);
+    assert!(t.contains("╭─ blocked"), "{t}");
+    // every word of the reason is on screen, none cut at the edge
+    for word in long.split_whitespace() {
+        assert!(t.contains(word), "missing {word}\n{t}");
+    }
+    assert!(t.contains("openshell provider delete"), "{t}");
+}
+
+#[test]
+fn blocked_hint_falls_back_to_queue_again() {
+    assert_eq!(
+        blocked_hint("disk full"),
+        "fix the cause, then q to queue it again"
+    );
+    assert!(blocked_hint(crate::runner::LOST_RUN).contains("server restarted"));
+}
+
+#[test]
+fn a_run_waiting_for_its_sandbox_says_why_on_card_and_details() {
+    let why = "waiting for sandbox mh-p-proj to finish being created";
+    let mut a = app(vec![ticket("W-1", Status::Working)]);
+    a.ticket = Some("W-1".into());
+    a.runner = Some(json!({"tickets": [{"id": "W-1", "waiting": why}]}));
+    let (b, _) = render(&a, &Layout::default(), 200, 30);
+    let t = body(&b);
+    assert!(t.contains("◌ waiting for sandbox"), "{t}");
+    let (b, _) = render(&a, &zoom(Part::Details), 100, 30);
+    let t = all(&b);
+    assert!(t.contains("waiting  waiting for sandbox mh-p-proj"), "{t}");
+}
+
+#[test]
+fn a_run_between_steps_keeps_its_step_on_the_card() {
+    let mut a = app(vec![ticket("W-1", Status::Working)]);
+    a.runner = Some(json!({"tickets": [
+        {"id": "W-1", "step": "agent", "index": 2, "total": 3, "waiting": "slot"}
+    ]}));
+    let (b, _) = render(&a, &Layout::default(), 200, 30);
+    assert!(body(&b).contains("agent 2/3"), "{}", body(&b));
+}

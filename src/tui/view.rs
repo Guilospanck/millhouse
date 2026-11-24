@@ -223,6 +223,51 @@ pub(super) fn pr_number(url: &str) -> Option<String> {
     (!n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).then(|| n.to_string())
 }
 
+/// Why a blocked ticket is blocked: the note of the history entry that blocked it, without
+/// the "set status … → blocked: " head; all its lines.
+pub(super) fn blocked_text(t: &crate::ticket::Ticket) -> String {
+    let r = t.blocked_reason();
+    let first = r.lines().next().unwrap_or("");
+    let text = match first.find("→ blocked") {
+        Some(i) if r.starts_with("set status ") => {
+            let rest = &r[i + "→ blocked".len()..];
+            rest.strip_prefix(':').unwrap_or(rest).trim().to_string()
+        }
+        _ => r.trim().to_string(),
+    };
+    if text.is_empty() {
+        "no reason given".into()
+    } else {
+        text
+    }
+}
+
+/// What to do about a blocked ticket, by its reason.
+pub(super) fn blocked_hint(reason: &str) -> &'static str {
+    let r = reason.to_lowercase();
+    if r.contains("provider already exists") {
+        "a provider left from an earlier sandbox: delete it with `openshell provider delete <name>`, then q to queue again"
+    } else if r.contains(&crate::runner::LOST_RUN.to_lowercase()) {
+        "the server restarted during the run: q to run it again"
+    } else if r.contains("still being created") {
+        "q to queue it again once osh has finished creating the sandbox"
+    } else {
+        "fix the cause, then q to queue it again"
+    }
+}
+
+/// Why a run waits, in words, while it waits: before its first step (the runner's own
+/// reason) or between steps (a free slot, the usage limit, your answer).
+pub(super) fn wait_text(app: &App, id: &str) -> Option<String> {
+    let why = runner_entry(app, id)?.get("waiting")?.as_str()?;
+    Some(match why {
+        "slot" => "waiting for a free slot".into(),
+        "usage_limit" => "waiting for the usage limit to reset".into(),
+        "question" => "waiting for your answer".into(),
+        other => other.to_string(),
+    })
+}
+
 /// The MCP panel in place of the board, the details and the live parts; the bottom line stays.
 pub fn draw_mcp(f: &mut Frame, app: &App, p: &crate::tui::mcp_panel::McpPanel) -> HitMap {
     let area = f.area();

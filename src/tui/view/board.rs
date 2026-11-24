@@ -4,7 +4,7 @@ use super::super::agents::AgentState;
 use super::super::layout::{Layout, Part};
 use super::super::state::App;
 use super::super::theme::{self, truncate};
-use super::{Hit, HitMap, frame, pr_number, runner_entry, title};
+use super::{Hit, HitMap, blocked_text, frame, pr_number, runner_entry, title, wait_text};
 use crate::ticket::{Status, Ticket};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -210,11 +210,19 @@ fn state_line(app: &App, t: &Ticket, w: usize) -> Line<'static> {
                 ),
             ])
         }
-        Status::Blocked => Line::from(vec![
-            Span::styled("✕ ", theme::fg(theme::FAILED)),
-            Span::styled("blocked", theme::fg(theme::FAILED)),
-        ]),
+        Status::Blocked => {
+            let r = blocked_text(t);
+            let r = r.lines().next().unwrap_or("");
+            Line::from(vec![
+                Span::styled("✕ ", theme::fg(theme::FAILED)),
+                Span::styled(truncate(r, w.saturating_sub(2)), theme::fg(theme::FAILED)),
+            ])
+        }
+        Status::Working if has_no_step(app, t) && wait_text(app, &t.id).is_some() => {
+            waiting_line(app, t, w)
+        }
         Status::Working => working_line(app, t),
+        Status::Queued if wait_text(app, &t.id).is_some() => waiting_line(app, t, w),
         Status::Queued => Line::from(vec![
             Span::styled("◌ ", theme::faint()),
             Span::styled("any free computer", theme::faint()),
@@ -232,6 +240,19 @@ fn state_line(app: &App, t: &Ticket, w: usize) -> Line<'static> {
         Status::Backlog => Line::styled("· backlog", theme::faint()),
         Status::Done => Line::styled("✓ done", theme::fg(theme::DONE)),
     }
+}
+
+/// A run with no step yet: it waits before its first one.
+fn has_no_step(app: &App, t: &Ticket) -> bool {
+    runner_entry(app, &t.id).is_none_or(|e| e.get("step").is_none_or(|s| s.is_null()))
+}
+
+fn waiting_line(app: &App, t: &Ticket, w: usize) -> Line<'static> {
+    let why = wait_text(app, &t.id).unwrap_or_default();
+    Line::from(vec![
+        Span::styled("◌ ", theme::faint()),
+        Span::styled(truncate(&why, w.saturating_sub(2)), theme::faint()),
+    ])
 }
 
 fn working_line(app: &App, t: &Ticket) -> Line<'static> {

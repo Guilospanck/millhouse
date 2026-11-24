@@ -5,7 +5,7 @@
 use crate::mcp_calls::McpCalls;
 use crate::projects::{ExistingProject, NewProject, ProjectError, Projects};
 use crate::runner_state::RunnerStatus;
-use crate::store::{Filter, HAND_EDIT, NewTicket, Store, StoreError, TicketEntry, TicketPatch};
+use crate::store::{Filter, NewTicket, Store, StoreError, TicketEntry, TicketPatch};
 use crate::ticket::{Context, Priority, Status};
 use base64::Engine;
 use rmcp::handler::server::wrapper::Parameters;
@@ -263,31 +263,6 @@ fn entries_with_status(store: &Store, status: Status) -> Vec<crate::ticket::Tick
             TicketEntry::Broken { .. } => None,
         })
         .collect()
-}
-
-/// The history entry that blocked `t`: the latest status change to blocked, or the
-/// latest hand edit that changed the status; else the latest entry.
-fn blocked_reason(t: &crate::ticket::Ticket) -> String {
-    let blocks = |h: &&crate::ticket::HistoryEntry| {
-        let set = h.text.starts_with("set status ")
-            && h.text
-                .lines()
-                .next()
-                .is_some_and(|l| l.contains("→ blocked"));
-        let by_hand = h.actor == HAND_EDIT
-            && h.text.strip_prefix("edited by hand: ").is_some_and(|rest| {
-                let fields = rest.split(';').next().unwrap_or_default();
-                fields.split(", ").any(|f| f == "status")
-            });
-        set || by_hand
-    };
-    t.history
-        .iter()
-        .rev()
-        .find(blocks)
-        .or(t.history.last())
-        .map(|h| h.text.clone())
-        .unwrap_or_default()
 }
 
 /// Largest decoded size of `b64` that is certainly reached: padding removes at most
@@ -663,7 +638,7 @@ impl TicketTools {
             let blocked = entries_with_status(&s, Status::Blocked)
                 .into_iter()
                 .map(|ticket| Blocked {
-                    reason: blocked_reason(&ticket),
+                    reason: ticket.blocked_reason(),
                     ticket,
                     question: None,
                 });
@@ -683,6 +658,7 @@ impl TicketTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::HAND_EDIT;
     use crate::ticket::{HistoryEntry, Ticket};
     use std::path::Path;
     use time::OffsetDateTime;
@@ -709,7 +685,7 @@ mod tests {
             ("agent", "set status working → blocked: need key"),
             ("me", "comment: any news?"),
         ]);
-        assert_eq!(blocked_reason(&t), "set status working → blocked: need key");
+        assert_eq!(t.blocked_reason(), "set status working → blocked: need key");
         let t = ticket(&[
             ("me", "created"),
             (
@@ -720,13 +696,13 @@ mod tests {
             (HAND_EDIT, "edited by hand: statusy"),
         ]);
         assert_eq!(
-            blocked_reason(&t),
+            t.blocked_reason(),
             "edited by hand: title, status; unknown front matter key(s): x"
         );
         // Nothing matches: the latest entry.
         let t = ticket(&[("me", "created"), ("me", "comment: hi")]);
-        assert_eq!(blocked_reason(&t), "comment: hi");
-        assert_eq!(blocked_reason(&ticket(&[])), "");
+        assert_eq!(t.blocked_reason(), "comment: hi");
+        assert_eq!(ticket(&[]).blocked_reason(), "");
     }
 
     /// A temp folder whose path has no dot component (tempfile's default prefix is

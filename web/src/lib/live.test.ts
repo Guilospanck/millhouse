@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applyEvent, emptyLive, followLive, MAX_ROWS } from './live'
+import { applyEvent, emptyLive, followLive, MAX_ROWS, waitingText } from './live'
 import type { LiveEvent } from './types'
 
 const text = (seq: number, t = 't', parent: string | null = null): LiveEvent => ({
@@ -164,5 +164,19 @@ describe('followLive', () => {
     await new Promise((r) => setTimeout(r, 20))
     expect(waited).toBe(1)
     expect(s.urls).toHaveLength(1)
+  })
+})
+
+describe('waitingText', () => {
+  it('words a known reason', () => {
+    expect(waitingText('slot')).toBe('Waiting for a free run slot.')
+  })
+  it("shows the runner's own reason as a sentence", () => {
+    expect(waitingText('waiting for sandbox mh-p-app to finish being created')).toBe(
+      'Waiting for sandbox mh-p-app to finish being created.',
+    )
+  })
+  it('falls back for an empty reason', () => {
+    expect(waitingText(' ')).toBe('Waiting.')
   })
 })

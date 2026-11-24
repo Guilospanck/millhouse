@@ -156,6 +156,31 @@ pub fn neutralise_fence_lines(text: &str) -> String {
 }
 
 impl Ticket {
+    /// The history entry that blocked the ticket: the latest status change to blocked, or the
+    /// latest hand edit that changed the status; else the latest entry.
+    pub fn blocked_reason(&self) -> String {
+        let blocks = |h: &&HistoryEntry| {
+            let set = h.text.starts_with("set status ")
+                && h.text
+                    .lines()
+                    .next()
+                    .is_some_and(|l| l.contains("→ blocked"));
+            let by_hand = h.actor == crate::store::HAND_EDIT
+                && h.text.strip_prefix("edited by hand: ").is_some_and(|rest| {
+                    let fields = rest.split(';').next().unwrap_or_default();
+                    fields.split(", ").any(|f| f == "status")
+                });
+            set || by_hand
+        };
+        self.history
+            .iter()
+            .rev()
+            .find(blocks)
+            .or(self.history.last())
+            .map(|h| h.text.clone())
+            .unwrap_or_default()
+    }
+
     /// Parse a ticket file. Only syntactically broken front matter is an error;
     /// missing required fields are reported by [`Ticket::problems`].
     pub fn parse(id: &str, text: &str) -> Result<Ticket, String> {
