@@ -76,6 +76,11 @@ pub fn render(e: &Event, color: bool) -> Vec<String> {
             .into_iter()
             .map(|l| paint(color, DIM, &format!("· {l}")))
             .collect(),
+        Event::User { text, .. } => lines(text)
+            .into_iter()
+            .enumerate()
+            .map(|(i, l)| format!("{} {l}", if i == 0 { "›" } else { " " }))
+            .collect(),
         Event::Waiting { why } => vec![paint(color, DIM, &format!("· waiting: {}", clean(why)))],
         Event::Step {
             index,
@@ -312,6 +317,7 @@ mod tests {
             name: "agent".into(),
             attempt: 1,
             job: None,
+            claude: false,
         };
         let failed = Event::End {
             seq: 4,

@@ -1161,6 +1161,7 @@ fn step_event(p: &crate::runner_state::StepProgress) -> LiveEvent {
         name: p.step.clone(),
         attempt: p.attempt,
         job: p.job.clone(),
+        claude: p.claude,
     }
 }
 

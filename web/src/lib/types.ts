@@ -98,7 +98,8 @@ export type LiveEvent =
   | { kind: 'output'; seq: number; stream: string; text: string }
   | { kind: 'end'; seq: number; turns: number | null; cost_usd: number | null; outcome: string }
   | { kind: 'note'; seq: number; text: string }
-  | { kind: 'step'; index: number; total: number; name: string; attempt: number; job: string | null }
+  | { kind: 'user'; seq: number; text: string }
+  | { kind: 'step'; index: number; total: number; name: string; attempt: number; job: string | null; claude: boolean }
   | { kind: 'waiting'; why: string }
 
 /** One saved step in a run (a run's `run.json`). */

@@ -62,7 +62,8 @@ pub fn seq_of(e: &Event) -> Option<u64> {
         | Event::Text { seq, .. }
         | Event::Output { seq, .. }
         | Event::End { seq, .. }
-        | Event::Note { seq, .. } => Some(*seq),
+        | Event::Note { seq, .. }
+        | Event::User { seq, .. } => Some(*seq),
         Event::Step { .. } | Event::Waiting { .. } => None,
     }
 }
@@ -74,7 +75,8 @@ fn set_seq(e: &mut Event, n: u64) {
         | Event::Text { seq, .. }
         | Event::Output { seq, .. }
         | Event::End { seq, .. }
-        | Event::Note { seq, .. } => *seq = n,
+        | Event::Note { seq, .. }
+        | Event::User { seq, .. } => *seq = n,
         Event::Step { .. } | Event::Waiting { .. } => {}
     }
 }

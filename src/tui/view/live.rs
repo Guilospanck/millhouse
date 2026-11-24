@@ -203,6 +203,10 @@ pub fn event_lines(e: &Event) -> Vec<Line<'static>> {
         Event::Note { text, .. } => first_lines(text)
             .map(|l| Line::styled(format!("· {l}"), theme::faint()))
             .collect(),
+        Event::User { text, .. } => vec![Line::styled(
+            format!("› {}", first_lines(text).next().unwrap_or_default()),
+            theme::fg(theme::WORKING),
+        )],
         Event::End {
             outcome,
             turns,

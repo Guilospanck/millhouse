@@ -1093,7 +1093,7 @@ mod live {
         assert_eq!(
             s.next().await.unwrap(),
             json!({"kind": "step", "index": 1, "total": 3, "name": "agent", "attempt": 1,
-                "job": "j1"})
+                "job": "j1", "claude": true})
         );
         assert_eq!(
             s.next().await.unwrap(),
@@ -1118,7 +1118,7 @@ mod live {
         assert_eq!(
             s.next().await.unwrap(),
             json!({"kind": "step", "index": 2, "total": 3, "name": "cargo test", "attempt": 1,
-                "job": "j2"})
+                "job": "j2", "claude": false})
         );
         assert_eq!(s.kind().await, "output:1");
         assert_eq!(

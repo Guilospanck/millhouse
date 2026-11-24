@@ -51,25 +51,25 @@ describe('applyEvent', () => {
   })
 
   it('a_step_event_resets_the_list', () => {
-    const step: LiveEvent = { kind: 'step', index: 1, total: 3, name: 'agent', attempt: 1, job: null }
+    const step: LiveEvent = { kind: 'step', index: 1, total: 3, name: 'agent', attempt: 1, job: null, claude: false }
     const s = run([text(1), text(2), step, text(1, 'fresh')])
     expect(s.rows).toHaveLength(1)
     expect(s.step).toEqual(step)
     expect(s.lastSeq).toBe(1)
     // A second step event for the same step names the job.
-    const named = applyEvent(s, { ...step, job: 'j1' })
-    expect(named.step).toMatchObject({ job: 'j1' })
+    const named = applyEvent(s, { ...step, job: 'j1', claude: false })
+    expect(named.step).toMatchObject({ job: 'j1', claude: false })
     expect(named.rows).toHaveLength(0)
   })
 
   it('a_reconnect_while_the_step_waits_keeps_the_rows', () => {
-    const step: LiveEvent = { kind: 'step', index: 2, total: 3, name: 'agent', attempt: 1, job: 'j1' }
+    const step: LiveEvent = { kind: 'step', index: 2, total: 3, name: 'agent', attempt: 1, job: 'j1', claude: false }
     const asked = applyEvent(run([step, text(1, 'which db?'), text(2)]), { kind: 'waiting', why: 'question' })
     // The reconnect while the ticket waits: the same step with no job.
-    const again = applyEvent(asked, { ...step, job: null })
+    const again = applyEvent(asked, { ...step, job: null, claude: false })
     expect(again.rows).toHaveLength(2)
     expect(again.lastSeq).toBe(2)
-    expect(again.step).toMatchObject({ job: 'j1' })
+    expect(again.step).toMatchObject({ job: 'j1', claude: false })
     // A step event that names a job starts over, and so does another try.
     expect(applyEvent(again, { ...step, job: 'j2' }).rows).toHaveLength(0)
     expect(applyEvent(again, { ...step, job: null, attempt: 2 }).rows).toHaveLength(0)
@@ -123,7 +123,7 @@ function follow(answers: Answer[]) {
 }
 
 describe('followLive', () => {
-  const step: LiveEvent = { kind: 'step', index: 1, total: 2, name: 'agent', attempt: 1, job: 'j1' }
+  const step: LiveEvent = { kind: 'step', index: 1, total: 2, name: 'agent', attempt: 1, job: 'j1', claude: false }
   const note: LiveEvent = { kind: 'note', seq: 0, text: 'n' }
 
   it('reconnects_with_the_job_and_the_highest_seq', async () => {

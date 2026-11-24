@@ -83,6 +83,8 @@
         return `end: ${e.outcome}${e.turns != null ? `, ${e.turns} turns` : ''}${endCost(e.cost_usd)}`
       case 'note':
         return `note: ${e.text}`
+      case 'user':
+        return `› ${e.text}`
       default:
         return ''
     }

@@ -62,6 +62,7 @@ impl Agents {
                     h.1 = true;
                 }
             }
+            Event::User { .. } => self.main_done = false,
             Event::End { cost_usd, .. } => {
                 for h in &mut self.helpers {
                     h.1 = true;
@@ -175,7 +176,19 @@ mod tests {
             name: "s".into(),
             attempt: 1,
             job: None,
+            claude: false,
         }
+    }
+
+    #[test]
+    fn a_message_after_the_end_makes_the_main_agent_work_again() {
+        let mut a = Agents::new();
+        a.apply(&end());
+        a.apply(&Event::User {
+            seq: 100,
+            text: "go on".into(),
+        });
+        assert_eq!(a.list()[0].state, AgentState::Working);
     }
 
     #[test]

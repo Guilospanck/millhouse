@@ -56,6 +56,11 @@ pub enum Event {
         seq: u64,
         text: String,
     },
+    /// A message the owner typed to the agent, shown when claude replays it.
+    User {
+        seq: u64,
+        text: String,
+    },
     Step {
         index: u32,
         total: u32,
@@ -63,6 +68,9 @@ pub enum Event {
         attempt: u32,
         /// The job whose events follow, once known: what a client resumes by.
         job: Option<String>,
+        /// Whether the step is a claude step (one that can be typed to).
+        #[serde(default)]
+        claude: bool,
     },
     Waiting {
         why: String,
@@ -295,6 +303,23 @@ impl ClaudeParser {
                 }
             }
             Some("user") => {
+                if v.get("isReplay").and_then(Value::as_bool) == Some(true) {
+                    let raw = match v.pointer("/message/content") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(Value::Array(items)) => items
+                            .iter()
+                            .filter(|i| i.get("type").and_then(Value::as_str) == Some("text"))
+                            .filter_map(|i| i.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        _ => String::new(),
+                    };
+                    let text = cut_chars(&clean(&raw, true), TEXT_CHARS).to_string();
+                    if !text.is_empty() {
+                        let seq = self.next_seq();
+                        out.push(Event::User { seq, text });
+                    }
+                }
                 for block in content_blocks(&v) {
                     if block.get("type").and_then(Value::as_str) != Some("tool_result") {
                         continue;
@@ -447,6 +472,24 @@ mod tests {
     }
     fn parse(line: &str) -> Vec<Event> {
         events_of(&format!("{line}\n"))
+    }
+
+    #[test]
+    fn a_replayed_user_message_becomes_a_user_event() {
+        let line = json!({"type":"user","message":{"role":"user","content":"stop and\nrun the tests"},"isReplay":true}).to_string();
+        assert_eq!(
+            parse(&line),
+            vec![Event::User {
+                seq: 1,
+                text: "stop and\nrun the tests".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_user_line_without_is_replay_gives_no_user_event() {
+        let line = json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":"skill body"}]}}).to_string();
+        assert!(parse(&line).is_empty());
     }
 
     #[test]
@@ -875,8 +918,16 @@ mod tests {
                     name: "build".into(),
                     attempt: 2,
                     job: Some("j7".into()),
+                    claude: true,
                 },
-                json!({"kind":"step","index":1,"total":4,"name":"build","attempt":2,"job":"j7"}),
+                json!({"kind":"step","index":1,"total":4,"name":"build","attempt":2,"job":"j7","claude":true}),
+            ),
+            (
+                Event::User {
+                    seq: 7,
+                    text: "hi".into(),
+                },
+                json!({"seq":7,"kind":"user","text":"hi"}),
             ),
             (
                 Event::Waiting { why: "q".into() },
