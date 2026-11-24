@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applyEvent, emptyLive, followLive, MAX_ROWS, waitingText, canMessage, emptyComposer, submitDraft, collapse, TODO_GLYPH, rowKey, stepKey, type Composer } from './live'
+import { applyEvent, emptyLive, followLive, MAX_ROWS, waitingText, canMessage, emptyComposer, submitDraft, isBlank, collapse, TODO_GLYPH, rowKey, stepKey, type Composer } from './live'
 import type { LiveEvent } from './types'
 
 const text = (seq: number, t = 't', parent: string | null = null): LiveEvent => ({
@@ -216,6 +216,16 @@ describe('submitDraft', () => {
       throw new Error('boom')
     })
     expect(u.get()).toEqual(emptyComposer('B'))
+  })
+  it('a draft of control characters only is not sent', async () => {
+    const t = setup('A', ' \u001b\u0000\n\u0007')
+    let sent = false
+    await submitDraft(t.get, t.set, async () => {
+      sent = true
+    })
+    expect(sent).toBe(false)
+    expect(isBlank(' \u001b\t\u009f')).toBe(true)
+    expect(isBlank('\u001ba')).toBe(false)
   })
   it('an error is kept and the draft stays', async () => {
     const t = setup()

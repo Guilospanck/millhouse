@@ -60,7 +60,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                     b.editor.newline();
                 } else if k.code == KeyCode::Enter {
                     let text = b.editor.lines().join("\n");
-                    if !text.trim().is_empty() {
+                    if !crate::live::is_blank(&text) {
                         match self.api.message(&b.ticket, &text).await {
                             Ok(()) => {
                                 app.set_flash("message sent", now);

@@ -6844,6 +6844,11 @@ async fn a_message_with_no_claude_step_running_is_refused() {
         Err(MessageError::Empty)
     );
     assert_eq!(env.runner.message(&id, "").await, Err(MessageError::Empty));
+    // Nothing would be left of it in the replay.
+    assert_eq!(
+        env.runner.message(&id, " \u{1b}\u{0}\n\u{7}").await,
+        Err(MessageError::Empty)
+    );
     assert_eq!(
         env.runner.message(&id, &"a".repeat(4001)).await,
         Err(MessageError::TooLong)
@@ -7026,4 +7031,143 @@ async fn a_lost_reply_that_cannot_be_counted_waits_for_the_message() {
         "{:#?}",
         t.history
     );
+}
+
+/// osh whose inbox appends wait while `open` holds false; `asked` is set once one comes.
+struct GateAppend {
+    fake: Arc<FakeTransport>,
+    open: tokio::sync::watch::Receiver<bool>,
+    asked: Arc<AtomicBool>,
+}
+
+impl OshTransport for GateAppend {
+    async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+        if tool == "sandbox_exec" && args["argv"][2] == APPEND_SCRIPT {
+            self.asked.store(true, Ordering::SeqCst);
+            let mut open = self.open.clone();
+            let shut = open.wait_for(|o| *o).await.is_err();
+            assert!(!shut, "the gate went away while shut");
+        }
+        self.fake.call(tool, args).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_whose_caller_stops_waiting_is_still_written_and_waited_for() {
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let asked = Arc::new(AtomicBool::new(false));
+    let a = asked.clone();
+    let env = setup_transport(1, PERSONAL, move |fake, _| GateAppend {
+        fake,
+        open: gate,
+        asked: a,
+    });
+    let id = agent_reading(&env, &replay("the prompt")).await;
+    let (r, id2) = (env.runner.clone(), id.clone());
+    // The HTTP request is dropped while the append is with osh.
+    let caller = tokio::spawn(async move { r.message(&id2, "m").await });
+    eventually(|| asked.load(Ordering::SeqCst)).await;
+    caller.abort();
+    assert!(caller.await.is_err());
+    open.send(true).unwrap();
+    let first = format!("{}{}", replay("the prompt"), result_line("success"));
+    env.fake.output("j-agent", &first);
+    let n = agent_reads(&env.fake);
+    eventually(|| agent_reads(&env.fake) >= n + 5).await;
+    assert!(calls_of(&env.fake, "job_cancel").is_empty());
+    env.fake.output(
+        "j-agent",
+        &format!("{first}{}{}", replay("m"), result_line("success")),
+    );
+    bounded(env.runner.wait_idle()).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert_eq!(appends(&env.fake).len(), 1);
+    assert!(!mentions_messages(&t), "{:#?}", t.history);
+}
+
+fn count_calls(fake: &FakeTransport) -> usize {
+    calls_of(fake, "sandbox_exec")
+        .iter()
+        .filter(|a| a["argv"][2] == millhouse::inbox::COUNT_SCRIPT)
+        .count()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_reply_is_counted_a_few_times_only_while_osh_is_down() {
+    let env = setup(1);
+    let id = agent_reading(&env, &replay("the prompt")).await;
+    env.fake.script(
+        "sandbox_exec",
+        vec![
+            Err(OshError::TimedOut("call timed out".into())),
+            // The last reply repeats: osh stays down.
+            unreachable(),
+        ],
+    );
+    bounded(async {
+        let e = env.runner.message(&id, "m1").await.unwrap_err();
+        assert!(matches!(e, MessageError::MaybeUnsent(_)), "{e:?}");
+    })
+    .await;
+    assert_eq!(count_calls(&env.fake), 3);
+    env.fake.script("sandbox_exec", vec![result_file(DONE)]);
+    env.store
+        .set_status(&id, Status::Backlog, None, "owner")
+        .unwrap();
+    bounded(env.runner.wait_idle()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_whose_line_never_landed_ends_the_step_after_a_recount() {
+    let env = setup(1);
+    let id = agent_reading(&env, &replay("the prompt")).await;
+    let no_count = Ok(json!({"exit_code": 1, "stdout": "", "stderr": "no such file"}));
+    env.fake.script(
+        "sandbox_exec",
+        vec![
+            Err(OshError::TimedOut("call timed out".into())),
+            no_count,
+            // The backstop's recount: the prompt alone.
+            counted("1\n"),
+            result_file(DONE),
+        ],
+    );
+    let e = env.runner.message(&id, "m1").await.unwrap_err();
+    assert!(matches!(e, MessageError::MaybeUnsent(_)), "{e:?}");
+    env.fake.output(
+        "j-agent",
+        &format!("{}{}", replay("the prompt"), result_line("success")),
+    );
+    bounded(env.runner.wait_idle()).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert_eq!(calls_of(&env.fake, "job_cancel").len(), 1);
+    assert_eq!(count_calls(&env.fake), 2);
+    assert!(
+        has_owner_note(
+            &t,
+            "message to the agent, not read before the step ended: m1"
+        ),
+        "{:#?}",
+        t.history
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_follow_of_an_inbox_step_cancels_its_job_once() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_inbox_run(&env.fake);
+    let mut polls = vec![running(), exited(0), running()];
+    polls.push(bad());
+    env.fake.script("job_status", polls);
+    env.fake.script("job_cancel", vec![bad()]);
+    env.fake.output("j-agent", &replay("the prompt"));
+    bounded(run_once(&env)).await;
+    let r = blocked_reason(&ticket(&env, &id));
+    assert!(r.contains("cannot follow job"), "{r}");
+    let cancels = calls_of(&env.fake, "job_cancel");
+    assert_eq!(cancels.len(), 1, "{cancels:?}");
+    assert_eq!(cancels[0]["job"], "j-agent");
 }

@@ -20,6 +20,8 @@ const HEAD_CHARS: usize = 2000;
 const TEXT_CHARS: usize = 4000;
 const OUTPUT_CHARS: usize = 2000;
 const LONG_LINE_NOTE: &str = "one long line was skipped";
+/// The text of a replayed message that has none left after cleaning.
+pub const NO_TEXT: &str = "(a message with no text)";
 
 /// One line of a shown diff.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -124,6 +126,12 @@ fn clean(s: &str, keep_layout: bool) -> String {
         .collect()
 }
 
+/// Whether `s` has nothing left once control characters and surrounding blanks are
+/// removed: a message that would replay as no text.
+pub fn is_blank(s: &str) -> bool {
+    clean(s, true).trim().is_empty()
+}
+
 /// An identifier or name from untrusted input: no control characters, at most 200 characters.
 fn ident(s: &str) -> String {
     cut_chars(&clean(s, false), IDENT_CHARS).to_string()
@@ -136,29 +144,28 @@ fn head_of(s: &str) -> String {
     cut_chars(&lines.join("\n"), HEAD_CHARS).to_string()
 }
 
-/// The diff of an Edit (old lines removed, new lines added) or a Write (all added).
+/// The diff of an Edit (old lines removed, new lines added) or a Write (all added). Only
+/// the lines shown are kept; the rest are only counted. A tab becomes 4 spaces.
 fn diff_of(tool: &str, input: &Value) -> Option<Diff> {
     let str_of = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("");
-    let mut all: Vec<(bool, &str)> = Vec::new();
-    match tool {
-        "Edit" => {
-            let (old, new) = (str_of("old_string"), str_of("new_string"));
-            all.extend(old.lines().map(|l| (false, l)));
-            all.extend(new.lines().map(|l| (true, l)));
-        }
-        "Write" => all.extend(str_of("content").lines().map(|l| (true, l))),
+    let (old, new) = match tool {
+        "Edit" => (str_of("old_string"), str_of("new_string")),
+        "Write" => ("", str_of("content")),
         _ => return None,
-    }
-    let total = all.len();
+    };
+    let mut all = old
+        .lines()
+        .map(|l| (false, l))
+        .chain(new.lines().map(|l| (true, l)));
     let lines = all
-        .into_iter()
+        .by_ref()
         .take(DIFF_LINES)
         .map(|(added, l)| DiffLine {
             added,
-            text: cut_chars(&clean(l, false), DIFF_LINE_CHARS).to_string(),
+            text: cut_chars(&clean(&l.replace('\t', "    "), false), DIFF_LINE_CHARS).to_string(),
         })
         .collect::<Vec<_>>();
-    let more = u32::try_from(total - lines.len()).unwrap_or(u32::MAX);
+    let more = u32::try_from(all.count()).unwrap_or(u32::MAX);
     Some(Diff { lines, more })
 }
 
@@ -400,11 +407,14 @@ impl ClaudeParser {
                             .join("\n"),
                         _ => String::new(),
                     };
-                    let text = cut_chars(&clean(&raw, true), TEXT_CHARS).to_string();
-                    if !text.is_empty() {
-                        let seq = self.next_seq();
-                        out.push(Event::User { seq, text });
+                    // Every replay is one message claude read, and the runner counts
+                    // them: one with no text left still gives an event.
+                    let mut text = cut_chars(&clean(&raw, true), TEXT_CHARS).to_string();
+                    if text.is_empty() {
+                        text = NO_TEXT.into();
                     }
+                    let seq = self.next_seq();
+                    out.push(Event::User { seq, text });
                 }
                 for block in content_blocks(&v) {
                     if block.get("type").and_then(Value::as_str) != Some("tool_result") {
@@ -575,6 +585,38 @@ mod tests {
     }
 
     #[test]
+    fn a_replay_with_no_text_left_still_becomes_a_user_event() {
+        // Every replay is one message read, so each one must give an event to count.
+        for content in [
+            json!("\u{1b}\u{0}\u{7}"),
+            json!(""),
+            json!([{"type":"image"}]),
+        ] {
+            let line =
+                json!({"type":"user","message":{"role":"user","content":content},"isReplay":true})
+                    .to_string();
+            assert_eq!(
+                parse(&line),
+                vec![Event::User {
+                    seq: 1,
+                    text: NO_TEXT.into()
+                }],
+                "{content}"
+            );
+        }
+    }
+
+    #[test]
+    fn blank_means_nothing_left_after_cleaning() {
+        for s in ["", "  \n\t", "\u{1b}", "\u{0}\u{7}", " \u{1b} \n"] {
+            assert!(is_blank(s), "{s:?}");
+        }
+        for s in ["a", "\u{1b}a", " é "] {
+            assert!(!is_blank(s), "{s:?}");
+        }
+    }
+
+    #[test]
     fn a_user_line_without_is_replay_gives_no_user_event() {
         let line = json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":"skill body"}]}}).to_string();
         assert!(parse(&line).is_empty());
@@ -728,6 +770,23 @@ mod tests {
                 assert!(!d.lines[0].added && d.lines[0].text == "o1");
                 assert!(d.lines[12].added && d.lines[12].text == "n1");
                 assert_eq!(d.more, 7);
+            }
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn diff_lines_keep_tab_indentation_as_four_spaces() {
+        let input =
+            json!({"file_path":"/a","old_string":"\tx := 1","new_string":"\t\tx := 2\u{7}"});
+        let ev = parse(&assistant(
+            json!([tool_use("t", "Edit", input)]),
+            Value::Null,
+        ));
+        match &ev[0] {
+            Event::Tool { diff: Some(d), .. } => {
+                assert_eq!(d.lines[0].text, "    x := 1");
+                assert_eq!(d.lines[1].text, "        x := 2");
             }
             e => panic!("{e:?}"),
         }

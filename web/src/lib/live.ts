@@ -177,6 +177,11 @@ export interface Composer {
   error: string | null
 }
 
+/** Whether `text` has nothing left once control characters and blanks are removed, as the server checks. */
+export const isBlank = (text: string): boolean =>
+  // eslint-disable-next-line no-control-regex
+  text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '').trim() === ''
+
 export const emptyComposer = (id: string): Composer => ({ id, draft: '', sending: false, error: null })
 
 /**
@@ -190,7 +195,7 @@ export async function submitDraft(
 ): Promise<void> {
   const c = get()
   const text = c.draft.trim()
-  if (!text || c.sending) return
+  if (isBlank(text) || c.sending) return
   set({ ...c, sending: true, error: null })
   try {
     await send(c.id, text)

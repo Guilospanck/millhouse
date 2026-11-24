@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// The longest one call waits for osh's reply, `sandbox_apply` aside.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// `sandbox_apply` may build the image first (osh: "can take minutes"), then create the
 /// sandbox and set up git, so it gets far longer than other calls.
 const CREATE_TIMEOUT: Duration = Duration::from_secs(20 * 60);

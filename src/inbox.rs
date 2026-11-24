@@ -49,6 +49,11 @@ impl InboxScan {
         self.replayed
     }
 
+    /// Whether a result came after the last replay.
+    pub fn result_came(&self) -> bool {
+        self.result.is_some()
+    }
+
     /// `Some(ok)` when a result came after the last replay and every written message was replayed.
     pub fn ended(&self, written: u32) -> Option<bool> {
         let outcome = self.result.as_ref()?;
@@ -112,6 +117,19 @@ impl Inbox {
             self.closing = true;
         }
         ended
+    }
+
+    /// The step's end by `scan`'s result when the inbox holds `lines` lines (counted
+    /// under this inbox's lock) and claude replayed them all: then messages counted as
+    /// written beyond those never landed, and none is left to wait for. They stay unread.
+    pub fn recounted(&mut self, scan: &InboxScan, lines: u32) -> Option<bool> {
+        let outcome = scan.result.as_ref()?;
+        if lines > scan.replayed() {
+            return None;
+        }
+        self.replayed = scan.replayed();
+        self.closing = true;
+        Some(outcome == "success")
     }
 
     /// Stops admitting; returns how many messages claude never read and the texts known of them.
@@ -251,6 +269,35 @@ mod tests {
         }
         assert_eq!(s.replayed(), 1);
         assert_eq!(s.ended(1), Some(true));
+    }
+
+    #[test]
+    fn a_replay_with_no_text_left_is_counted() {
+        let s = scan(&[replay("p"), replay("\u{1b}\u{7}"), result("success")]);
+        assert_eq!(s.replayed(), 2);
+        assert_eq!(s.ended(2), Some(true));
+    }
+
+    #[test]
+    fn a_recount_no_higher_than_the_replays_ends_after_a_result() {
+        // A message counted as written whose line never landed in the inbox.
+        let mut ib = Inbox::new("s".into(), "p".into(), "step".into(), 1);
+        ib.wrote("lost".into());
+        let s = scan(&[replay("p"), result("success")]);
+        assert_eq!(ib.seen(&s), None);
+        assert_eq!(ib.recounted(&s, 2), None);
+        assert_eq!(ib.admit(), Ok(()));
+        assert_eq!(ib.recounted(&s, 1), Some(true));
+        assert_eq!(ib.admit(), Err(MessageError::Finished));
+        assert_eq!(ib.close(), (1, vec!["lost".to_string()]));
+        // No result yet: a recount never ends the step.
+        let mut ib = Inbox::new("s".into(), "p".into(), "step".into(), 2);
+        assert_eq!(ib.recounted(&scan(&[replay("p")]), 1), None);
+        // A replay after the result: no longer waiting on that result.
+        let mut ib = Inbox::new("s".into(), "p".into(), "step".into(), 3);
+        let s = scan(&[replay("p"), result("success"), replay("m")]);
+        assert!(!s.result_came());
+        assert_eq!(ib.recounted(&s, 1), None);
     }
 
     #[test]

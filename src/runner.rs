@@ -10,7 +10,7 @@ use crate::follow::{FOLLOW_EVERY, Followers};
 use crate::gh::github_slug;
 pub use crate::inbox::MessageError;
 use crate::inbox::{APPEND_SCRIPT, COUNT_SCRIPT, Inbox, InboxScan, user_line};
-use crate::live::outcome_of;
+use crate::live::{is_blank, outcome_of};
 use crate::osh::{
     ExecResult, HttpTransport, JobInfo, JobState, OshClient, OshError, OshTransport, OutputReader,
     PROBE_OFFSET, last_line_matching,
@@ -54,6 +54,17 @@ const MAX_BAD_IN_A_ROW: u32 = 10;
 /// The longest wait between polls of a step that reads an inbox, so the owner's messages
 /// and its end are noticed soon.
 const INBOX_POLL: Duration = Duration::from_secs(5);
+/// The most time a message's recount takes, after osh's reply to its append was lost.
+const MESSAGE_COUNT_BUDGET: Duration = Duration::from_secs(30);
+/// The most tries of that recount, within `MESSAGE_COUNT_BUDGET`.
+const MESSAGE_COUNT_TRIES: u32 = 3;
+/// The longest `Runner::message` takes once it holds the inbox: the append (one osh call)
+/// and the recount. A client waits longer than this.
+pub const MESSAGE_MAX_WAIT: Duration =
+    Duration::from_secs(crate::osh::CALL_TIMEOUT.as_secs() + MESSAGE_COUNT_BUDGET.as_secs());
+/// Polls with no new stdout after a result, while a message counted as written is not
+/// replayed, before the inbox is counted again (see `wait_job`).
+const RECOUNT_IDLE_POLLS: u32 = 2;
 /// Longest runner-wide pause after failed reachability checks.
 const MAX_OSH_BACKOFF: Duration = Duration::from_secs(300);
 /// The first pause of a context after a Claude usage-limit hit.
@@ -1310,8 +1321,19 @@ impl<T: OshTransport> Runner<T> {
     /// read (`MaybeUnsent`). The inbox is locked from the check to the count, so the end
     /// decision sees the message either written and counted or refused. A message that
     /// comes after the end decision is kept as an owner comment (`Finished`).
+    ///
+    /// The work runs in a task of its own, so a caller that stops waiting (a dropped HTTP
+    /// request) cannot cut it between the append and the count.
     pub async fn message(&self, id: &str, text: &str) -> Result<(), MessageError> {
-        if text.trim().is_empty() {
+        let (r, id, text) = (self.clone(), id.to_string(), text.to_string());
+        tokio::spawn(async move { r.deliver(&id, &text).await })
+            .await
+            .unwrap_or_else(|e| Err(MessageError::Store(format!("the message task failed: {e}"))))
+    }
+
+    async fn deliver(&self, id: &str, text: &str) -> Result<(), MessageError> {
+        // Text with nothing left once cleaned would replay as no text.
+        if is_blank(text) {
             return Err(MessageError::Empty);
         }
         if text.chars().count() > ANSWER_MAX_CHARS {
@@ -1362,13 +1384,13 @@ impl<T: OshTransport> Runner<T> {
                 }))
             }
             Err(e) => {
-                let argv = ["sh", "-c", COUNT_SCRIPT, "sh", &inbox.path].map(String::from);
-                let count = self
-                    .exec_retried(&inbox.sandbox, &argv, &inbox.path)
-                    .await
-                    .ok()
-                    .filter(|r| r.exit_code == 0)
-                    .and_then(|r| r.stdout.trim().parse::<u32>().ok());
+                let count = tokio::time::timeout(
+                    MESSAGE_COUNT_BUDGET,
+                    self.count_inbox(&inbox.sandbox, &inbox.path, MESSAGE_COUNT_TRIES),
+                )
+                .await
+                .ok()
+                .flatten();
                 match count {
                     Some(n) if n > inbox.written() => {
                         inbox.wrote(text.to_string());
@@ -1382,6 +1404,26 @@ impl<T: OshTransport> Runner<T> {
                 }
             }
         }
+    }
+
+    /// The inbox `path`'s line count, in at most `tries` tries (transient osh errors are
+    /// retried with the usual wait); `None` if it cannot be told.
+    async fn count_inbox(&self, sandbox: &str, path: &str, tries: u32) -> Option<u32> {
+        let argv = ["sh", "-c", COUNT_SCRIPT, "sh", path].map(String::from);
+        let mut retry = Retry::default();
+        for n in 1..=tries {
+            match self.inner.osh.exec_wait(sandbox, &argv).await {
+                Ok(r) if r.exit_code == 0 => return r.stdout.trim().parse::<u32>().ok(),
+                Ok(_) => return None,
+                Err(e) => {
+                    if retry.on_error(e).is_err() || n == tries {
+                        return None;
+                    }
+                    tokio::time::sleep(retry.wait(self.inner.poll)).await;
+                }
+            }
+        }
+        None
     }
 
     /// How many sandbox names have an apply lock; for tests.
@@ -2834,6 +2876,13 @@ impl<T: OshTransport> Runner<T> {
                 return Err(StepFail::Fatal(End::Cancelled));
             }
             Followed::Failed(e, seen) => {
+                // A claude reading an inbox never ends by itself: stop it, once, so it
+                // cannot live on next to the steps that follow.
+                if inbox.is_some()
+                    && let Err(c) = self.inner.osh.job_cancel(job).await
+                {
+                    eprintln!("millhouse: runner: cannot cancel job {job}: {c}");
+                }
                 if resumed && !seen {
                     return Err(lost(&e.to_string()));
                 }
@@ -2916,7 +2965,10 @@ impl<T: OshTransport> Runner<T> {
     /// exit, 0 for a `success` result and 1 for any other: claude does not exit after a
     /// result while its stdin stays open. On any other end the new stdout is read once
     /// more; a job found cancelled after such a result (the runner restarted after
-    /// cancelling it) is judged the same way.
+    /// cancelling it) is judged the same way. When a result came but a message counted as
+    /// written is not replayed and claude prints nothing for `RECOUNT_IDLE_POLLS` polls,
+    /// the inbox is counted again: holding no more lines than were replayed, the message
+    /// never landed and the step ends by that result (the message is kept as unread).
     async fn wait_job(
         &self,
         id: &str,
@@ -2930,6 +2982,7 @@ impl<T: OshTransport> Runner<T> {
             None => self.inner.poll,
         };
         let (mut scan, mut read_to) = (InboxScan::new(), 0u64);
+        let mut idle = 0u32;
         loop {
             tokio::time::sleep(retry.wait(poll)).await;
             if self.left_working(id).await {
@@ -2940,8 +2993,26 @@ impl<T: OshTransport> Runner<T> {
                     retry.ok();
                     seen = true;
                     let Some(inbox) = inbox else { continue };
+                    let before = read_to;
                     self.scan_output(job, &mut read_to, &mut scan).await;
-                    let ended = inbox.lock().await.seen(&scan);
+                    let mut i = inbox.lock().await;
+                    let mut ended = i.seen(&scan);
+                    // A result came but a message counted as written is not replayed, and
+                    // claude prints nothing: count the inbox (under its lock, so no append
+                    // is in flight). If it holds no more lines than were replayed, that
+                    // message never landed and nothing is left to wait for.
+                    idle = if ended.is_none() && scan.result_came() && read_to == before {
+                        idle + 1
+                    } else {
+                        0
+                    };
+                    if idle >= RECOUNT_IDLE_POLLS {
+                        idle = 0;
+                        if let Some(n) = self.count_inbox(&i.sandbox, &i.path, 1).await {
+                            ended = i.recounted(&scan, n);
+                        }
+                    }
+                    drop(i);
                     if let Some(ok) = ended {
                         self.cancel(job).await;
                         return Followed::Ended(ended_by_result(ok), true);

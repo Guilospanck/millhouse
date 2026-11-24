@@ -1608,6 +1608,16 @@ async fn alt_enter_adds_a_line() {
 }
 
 #[tokio::test]
+async fn a_message_of_control_characters_only_is_not_sent() {
+    let mut f = fix();
+    open_box(&mut f).await;
+    f.type_str("\u{1b} \u{7}").await;
+    f.key(KeyCode::Enter).await;
+    assert!(f.fake.calls().is_empty());
+    assert!(matches!(f.ui.overlay, Some(Overlay::Message(_))));
+}
+
+#[tokio::test]
 async fn esc_closes_the_message_box() {
     let mut f = fix();
     open_box(&mut f).await;

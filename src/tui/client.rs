@@ -23,6 +23,9 @@ use tokio_stream::StreamExt;
 pub const DEFAULT_PORT: u16 = 7878;
 /// A plain call must finish within this.
 const CALL_WAIT: Duration = Duration::from_secs(30);
+/// A message to the agent: longer than the server's longest wait for it, so the reply
+/// (sent or not) is seen rather than a timeout.
+pub const MESSAGE_WAIT: Duration = Duration::from_secs(180);
 /// Creating a repository runs `gh` on the server, which has its own 60 second limit.
 const PROJECT_WAIT: Duration = Duration::from_secs(90);
 /// The most a plain reply may hold.
@@ -408,7 +411,7 @@ impl Api {
             .post(
                 &format!("/api/tickets/{id}/message"),
                 Some(&body),
-                CALL_WAIT,
+                MESSAGE_WAIT,
             )
             .await?;
         Ok(())
@@ -801,6 +804,12 @@ pub fn spawn_live_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_waits_longer_than_the_server_may_take() {
+        assert!(MESSAGE_WAIT > crate::runner::MESSAGE_MAX_WAIT);
+        assert!(MESSAGE_WAIT > CALL_WAIT);
+    }
 
     fn ev(event: Option<&str>, data: &str) -> SseEvent {
         SseEvent {

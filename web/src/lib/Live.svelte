@@ -1,6 +1,6 @@
 <script lang="ts">
   import { listRuns, messageAgent, readSavedStep } from './api'
-  import { applyEvent, canMessage, emptyComposer, collapse, emptyLive, rowKey, stepKey, submitDraft, TODO_GLYPH, followLive, waitingText, type LiveRow, type LiveState } from './live'
+  import { applyEvent, canMessage, emptyComposer, isBlank, collapse, emptyLive, rowKey, stepKey, submitDraft, TODO_GLYPH, followLive, waitingText, type LiveRow, type LiveState } from './live'
   import type { SavedRun, SavedStep, Status } from './types'
 
   let { id, status }: { id: string; status: Status } = $props()
@@ -220,7 +220,7 @@
         bind:value={composer.draft}
         onkeydown={onKey}
       ></textarea>
-      <button type="submit" disabled={composer.sending || !composer.draft.trim()}>Send</button>
+      <button type="submit" disabled={composer.sending || isBlank(composer.draft)}>Send</button>
       {#if composer.error}<p class="error" role="alert">{composer.error}</p>{/if}
     </form>
   {/if}
