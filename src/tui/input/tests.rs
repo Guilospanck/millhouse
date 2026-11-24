@@ -294,3 +294,16 @@ fn i_is_message() {
     assert_eq!(act('i'), Some(Action::Message));
     assert!(KEYS.contains(&("i", "message the agent (live part, while it runs)")));
 }
+
+#[test]
+fn the_readme_keys_line_names_the_message_and_box_keys() {
+    let readme = include_str!("../../../README.md");
+    let keys = readme
+        .lines()
+        .find(|l| l.starts_with("- Keys: "))
+        .expect("a Keys line");
+    for k in ["`i`", "`{`/`}`", "`enter` expands"] {
+        assert!(keys.contains(k), "{k} missing from: {keys}");
+    }
+    assert!(!readme.contains("You cannot type to the agent"));
+}
