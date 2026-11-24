@@ -1,6 +1,6 @@
 //! The boxes drawn over the screen: answer box, forms, jump box, search and the key list.
 
-use crate::tui::actions::{AnswerBox, Overlay};
+use crate::tui::actions::{AnswerBox, MessageBox, Overlay};
 use crate::tui::editor::{Editor, Mode};
 use crate::tui::forms::{
     COMPUTER_NOTE, JumpBox, JumpItem, ProjectField, ProjectForm, TicketField, TicketForm,
@@ -29,7 +29,8 @@ pub fn draw(f: &mut Frame, app: &App, o: &Overlay) -> HitMap {
 
 fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
     let (title, lines) = match o {
-        Overlay::Mcp(_) => return,
+        // drawn by `draw_message`, over the live part
+        Overlay::Mcp(_) | Overlay::Message(_) => return,
         Overlay::Keys => (
             "keys".to_string(),
             KEYS.iter()
@@ -96,6 +97,40 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
     let inner = block.inner(r);
     f.render_widget(block, r);
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// The message box: over the bottom of the live part, as high as its lines, at most half of it.
+pub fn draw_message(f: &mut Frame, b: &MessageBox, live: Rect) {
+    let mut lines = editor_lines(&b.editor, true);
+    lines.pop(); // the mode line: esc closes, there is no normal mode to show
+    if let Some(e) = &b.error {
+        lines.push(Line::styled(e.clone(), theme::fg(theme::FAILED)));
+    }
+    lines.push(Line::styled(
+        "enter sends · shift/alt-enter new line · esc closes",
+        theme::faint(),
+    ));
+    let h = (lines.len() as u16 + 2).min((live.height / 2).max(1));
+    let r = Rect::new(
+        live.x,
+        live.bottom().saturating_sub(h),
+        live.width,
+        h.min(live.height),
+    );
+    f.render_widget(Clear, r);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::fg(theme::FRAME_FOCUS))
+        .style(theme::text().bg(theme::paint(theme::BG)))
+        .title_top(Line::styled(
+            format!(" message {} ", b.ticket),
+            theme::bold(theme::BRIGHT),
+        ));
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    // a long text shows its end, where the cursor is
+    let skip = (lines.len() as u16).saturating_sub(inner.height);
+    f.render_widget(Paragraph::new(lines).scroll((skip, 0)), inner);
 }
 
 fn box_w(area: Rect) -> u16 {
@@ -382,6 +417,39 @@ mod tests {
         ] {
             assert!(s.contains(w), "missing {w}");
         }
+    }
+
+    #[test]
+    fn the_message_box_sits_in_the_live_part() {
+        let b = MessageBox {
+            ticket: "T-1".into(),
+            editor: Editor::with_text("hi"),
+            error: None,
+        };
+        let live = Rect::new(5, 2, 70, 16);
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| draw_message(f, &b, live)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let mut rows = vec![];
+        for y in 0..24 {
+            let s: String = (0..80).map(|x| buf[(x, y)].symbol().to_string()).collect();
+            if !s.trim().is_empty() {
+                rows.push(y);
+            }
+        }
+        assert!(
+            rows.iter().all(|y| *y >= live.y && *y < live.bottom()),
+            "{rows:?}"
+        );
+        let all: String = (0..24)
+            .map(|y| {
+                (0..80)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(all.contains(" message T-1 ") && all.contains("hi"));
+        assert!(all.contains("enter sends · shift/alt-enter new line · esc closes"));
     }
 
     #[test]

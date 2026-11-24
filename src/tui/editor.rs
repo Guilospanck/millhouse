@@ -128,6 +128,17 @@ impl Editor {
         if t.trim().is_empty() { None } else { Some(t) }
     }
 
+    /// Split the line at the cursor and move to the new line, in insert mode.
+    pub fn newline(&mut self) {
+        self.enter_insert();
+        self.insert_snapshot();
+        let b = byte_at(&self.lines[self.row], self.col);
+        let rest = self.lines[self.row].split_off(b);
+        self.row += 1;
+        self.lines.insert(self.row, rest);
+        self.col = 0;
+    }
+
     pub fn key(&mut self, k: KeyEvent) -> EditorOut {
         if k.kind == KeyEventKind::Release
             || k.modifiers
@@ -333,6 +344,22 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn newline_splits_the_line_at_the_cursor() {
+        let mut e2 = Editor::new();
+        type_str(&mut e2, "he");
+        e2.newline();
+        type_str(&mut e2, "llo");
+        assert_eq!(e2.lines(), ["he", "llo"]);
+        assert_eq!(e2.cursor(), (1, 3));
+        assert_eq!(e2.mode(), Mode::Insert);
+        let mut e3 = Editor::with_text("abcd");
+        e3.col = 2;
+        e3.newline();
+        assert_eq!(e3.lines(), ["ab", "cd"]);
+        assert_eq!(e3.cursor(), (1, 0));
+    }
 
     fn k(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)

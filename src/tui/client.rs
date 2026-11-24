@@ -400,6 +400,20 @@ impl Api {
             .await
     }
 
+    /// Type `text` into the running agent of the ticket.
+    pub async fn message(&self, id: &str, text: &str) -> Result<(), ApiErr> {
+        check_id(id)?;
+        let body = serde_json::json!({ "text": text });
+        let _: Value = self
+            .post(
+                &format!("/api/tickets/{id}/message"),
+                Some(&body),
+                CALL_WAIT,
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn set_status(&self, id: &str, status: Status) -> Result<Ticket, ApiErr> {
         check_id(id)?;
         let body = serde_json::json!({ "status": status });

@@ -639,3 +639,52 @@ async fn a_new_token_after_401_is_picked_up() {
     let fresh = reconnect_after_401(&old).await;
     assert!(fresh.api.tickets().await.unwrap().is_empty());
 }
+
+/// A one-shot server that records the request it gets and answers with `status` and `body`.
+fn recording_server(
+    status: &'static str,
+    body: &'static str,
+) -> (u16, std::sync::mpsc::Receiver<String>) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let Ok((mut c, _)) = l.accept() else { return };
+        let mut buf = [0u8; 4096];
+        let n = c.read(&mut buf).unwrap_or(0);
+        let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+        let _ = write!(
+            c,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    });
+    (port, rx)
+}
+
+#[tokio::test]
+async fn message_posts_the_text() {
+    let (port, rx) = recording_server("202 Accepted", r#"{"sent":true}"#);
+    Api::new(port, TOKEN.into())
+        .message("T-1", "hi")
+        .await
+        .unwrap();
+    let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(req.starts_with("POST /api/tickets/T-1/message "), "{req}");
+    assert!(req.ends_with(r#"{"text":"hi"}"#), "{req}");
+
+    let (port, _rx) = recording_server(
+        "409 Conflict",
+        r#"{"error":"the agent just finished; your message is kept as a comment"}"#,
+    );
+    let e = Api::new(port, TOKEN.into())
+        .message("T-1", "hi")
+        .await
+        .unwrap_err();
+    assert_eq!(e.status, Some(409));
+    assert_eq!(
+        e.message,
+        "the agent just finished; your message is kept as a comment"
+    );
+}

@@ -49,6 +49,31 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 JumpOut::Cancel => {}
                 JumpOut::Run(item) => run_jump(app, layout, ui, item, now),
             },
+            Overlay::Message(mut b) => {
+                let line_break = k.code == KeyCode::Enter
+                    && k.modifiers
+                        .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
+                if k.code == KeyCode::Esc {
+                    return;
+                }
+                if line_break {
+                    b.editor.newline();
+                } else if k.code == KeyCode::Enter {
+                    let text = b.editor.lines().join("\n");
+                    if !text.trim().is_empty() {
+                        match self.api.message(&b.ticket, &text).await {
+                            Ok(()) => {
+                                app.set_flash("message sent", now);
+                                return;
+                            }
+                            Err(e) => b.error = Some(e.message),
+                        }
+                    }
+                } else {
+                    b.editor.key(k);
+                }
+                ui.overlay = Some(Overlay::Message(b));
+            }
             Overlay::Answer(mut b) => {
                 let text = match b.editor.key(k) {
                     EditorOut::None => None,

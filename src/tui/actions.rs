@@ -31,6 +31,7 @@ pub use select::{initial_selection, select_ticket};
 #[allow(async_fn_in_trait)]
 pub trait ApiLike {
     async fn answer(&self, id: &str, text: &str) -> Result<Ticket, ApiErr>;
+    async fn message(&self, id: &str, text: &str) -> Result<(), ApiErr>;
     async fn set_status(&self, id: &str, status: Status) -> Result<Ticket, ApiErr>;
     async fn queue(&self, id: &str) -> Result<Ticket, ApiErr>;
     async fn unqueue(&self, id: &str) -> Result<Ticket, ApiErr>;
@@ -43,6 +44,9 @@ pub trait ApiLike {
 impl ApiLike for Api {
     async fn answer(&self, id: &str, text: &str) -> Result<Ticket, ApiErr> {
         Api::answer(self, id, text).await
+    }
+    async fn message(&self, id: &str, text: &str) -> Result<(), ApiErr> {
+        Api::message(self, id, text).await
     }
     async fn set_status(&self, id: &str, status: Status) -> Result<Ticket, ApiErr> {
         Api::set_status(self, id, status).await
@@ -93,8 +97,16 @@ pub struct AnswerBox {
     pub error: Option<String>,
 }
 
+/// The box that types to the running agent, over the live part.
+pub struct MessageBox {
+    pub ticket: String,
+    pub editor: Editor,
+    pub error: Option<String>,
+}
+
 pub enum Overlay {
     Answer(AnswerBox),
+    Message(MessageBox),
     Ticket(Box<TicketForm>),
     Project(ProjectForm),
     Jump(JumpBox),
@@ -424,6 +436,23 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 None => app.set_flash("nothing needs you", now),
             },
             Action::Open => self.open(app, layout, ui),
+            Action::Message => {
+                let id = app.followed.clone().filter(|id| {
+                    layout.visible(Part::Live)
+                        && layout.zoom.is_none_or(|z| z == Part::Live)
+                        && super::view::agent_runs(app, id)
+                });
+                match id {
+                    Some(ticket) => {
+                        ui.overlay = Some(Overlay::Message(MessageBox {
+                            ticket,
+                            editor: Editor::new(),
+                            error: None,
+                        }))
+                    }
+                    None => app.set_flash("no agent running in the live part", now),
+                }
+            }
             Action::NewTicket => {
                 let f = TicketForm::new_ticket(project_names(app), app.project.as_deref());
                 ui.overlay = Some(Overlay::Ticket(Box::new(f)));

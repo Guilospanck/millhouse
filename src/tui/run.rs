@@ -12,7 +12,7 @@ use super::client::{
     Api, ApiErr, DoneKind, Msg, server_port, server_token, spawn_events, spawn_live,
 };
 use super::computers::{self, Computer, Outcome, Runner, fetch_token, outcome_text};
-use super::layout::Layout;
+use super::layout::{Layout, Part};
 use super::mcp_panel::{Limits, done_text, run_job_with_calls};
 use super::state::{App, SAVED_PAGE};
 use super::tunnel::Tunnel;
@@ -29,6 +29,7 @@ use crossterm::terminal::{
 use crossterm::{cursor, execute};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Rect;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::{self, IsTerminal};
@@ -740,6 +741,14 @@ async fn event_loop(
             match &ui.overlay {
                 // The panel takes over the screen: no board below it, and the mouse reaches it.
                 Some(o @ Overlay::Mcp(_)) => hits = overlay::draw(f, &app, o),
+                Some(Overlay::Message(b)) => {
+                    hits = view::draw(f, &app, &layout);
+                    let live = hits.part(Part::Live).unwrap_or_else(|| {
+                        let a = f.area();
+                        Rect::new(a.x, a.y + a.height / 2, a.width, a.height - a.height / 2)
+                    });
+                    overlay::draw_message(f, b, live);
+                }
                 Some(o) => {
                     hits = view::draw(f, &app, &layout);
                     overlay::draw(f, &app, o);

@@ -288,3 +288,9 @@ fn click_on_nothing_and_other_buttons_do_nothing() {
     );
     assert_eq!(m.event(ev(MouseEventKind::Moved, 3, 3), &h, t0), None);
 }
+
+#[test]
+fn i_is_message() {
+    assert_eq!(act('i'), Some(Action::Message));
+    assert!(KEYS.contains(&("i", "message the agent (live part, while it runs)")));
+}

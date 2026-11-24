@@ -67,6 +67,11 @@ impl HitMap {
             .map(|(_, h)| h)
     }
 
+    /// The area a part was drawn in.
+    pub fn part(&self, p: Part) -> Option<Rect> {
+        self.area_of(&Hit::Part(p))
+    }
+
     /// The area of the first thing equal to `hit`.
     pub fn area_of(&self, hit: &Hit) -> Option<Rect> {
         self.items.iter().find(|(_, h)| h == hit).map(|(r, _)| *r)
@@ -195,6 +200,17 @@ pub(super) fn runner_entry<'a>(app: &'a App, id: &str) -> Option<&'a Value> {
         .as_array()?
         .iter()
         .find(|t| t.get("id").and_then(Value::as_str) == Some(id))
+}
+
+/// Whether the ticket's Claude step is running now: the ticket is `working` and the runner's
+/// entry for it says a Claude job runs.
+pub fn agent_runs(app: &App, id: &str) -> bool {
+    app.find(id)
+        .is_some_and(|t| t.status == crate::ticket::Status::Working)
+        && runner_entry(app, id).is_some_and(|e| {
+            e.get("claude").and_then(Value::as_bool) == Some(true)
+                && e.get("job").is_some_and(Value::is_string)
+        })
 }
 
 /// The name of the first computer, else "this Mac".

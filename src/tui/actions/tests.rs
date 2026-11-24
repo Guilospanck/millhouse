@@ -41,6 +41,9 @@ impl ApiLike for &Fake {
         self.log(format!("answer {id} {text}"))?;
         Ok(ticket(id, "answered", Status::Working))
     }
+    async fn message(&self, id: &str, text: &str) -> Result<(), ApiErr> {
+        self.log(format!("message {id} {text}"))
+    }
     async fn set_status(&self, id: &str, s: Status) -> Result<Ticket, ApiErr> {
         self.log(format!("set_status {id} {s:?}"))?;
         Ok(ticket(id, "moved", s))
@@ -1523,4 +1526,103 @@ async fn enter_with_the_details_hidden_shows_them() {
     f.act(Action::Open).await;
     assert!(f.layout.visible(Part::Details));
     assert_eq!(f.layout.focus, Part::Details);
+}
+
+// ---- message box
+
+fn running(f: &mut Fix, claude: bool, job: Value) {
+    f.app.followed = Some("T-1".into());
+    f.app.runner = Some(json!({"tickets": [{"id": "T-1", "claude": claude, "job": job}]}));
+}
+
+#[tokio::test]
+async fn i_opens_the_message_box_only_while_the_followed_agent_runs() {
+    let mut f = fix();
+    running(&mut f, true, json!("j"));
+    f.key(KeyCode::Char('i')).await;
+    match &f.ui.overlay {
+        Some(Overlay::Message(b)) => assert_eq!(b.ticket, "T-1"),
+        _ => panic!("no message box"),
+    }
+    let flash = "no agent running in the live part";
+    let mut cases: Vec<Fix> = Vec::new();
+    for (claude, job) in [(false, json!("j")), (true, Value::Null)] {
+        let mut g = fix();
+        running(&mut g, claude, job);
+        cases.push(g);
+    }
+    let mut none = fix();
+    none.app.runner = Some(json!({"tickets": [{"id": "T-1", "claude": true, "job": "j"}]}));
+    cases.push(none);
+    let mut hidden = fix();
+    running(&mut hidden, true, json!("j"));
+    hidden.layout.zoom = Some(Part::Board); // the live part cannot be hidden: a zoom elsewhere covers it
+    cases.push(hidden);
+    for mut g in cases {
+        g.key(KeyCode::Char('i')).await;
+        assert!(g.ui.overlay.is_none());
+        assert_eq!(g.app.flash_text(g.now), Some(flash));
+    }
+}
+
+async fn open_box(f: &mut Fix) {
+    running(f, true, json!("j"));
+    f.key(KeyCode::Char('i')).await;
+}
+
+#[tokio::test]
+async fn enter_sends_and_closes() {
+    let mut f = fix();
+    open_box(&mut f).await;
+    f.type_str("hi").await;
+    f.key(KeyCode::Enter).await;
+    assert_eq!(f.fake.calls(), ["message T-1 hi"]);
+    assert!(f.ui.overlay.is_none());
+    assert_eq!(f.app.flash_text(f.now), Some("message sent"));
+}
+
+#[tokio::test]
+async fn shift_enter_adds_a_line() {
+    let mut f = fix();
+    open_box(&mut f).await;
+    f.type_str("hi").await;
+    f.key_mod(KeyCode::Enter, KeyModifiers::SHIFT).await;
+    f.type_str("there").await;
+    f.key(KeyCode::Enter).await;
+    assert_eq!(f.fake.calls(), ["message T-1 hi\nthere"]);
+}
+
+#[tokio::test]
+async fn alt_enter_adds_a_line() {
+    let mut f = fix();
+    open_box(&mut f).await;
+    f.type_str("hi").await;
+    f.key_mod(KeyCode::Enter, KeyModifiers::ALT).await;
+    f.type_str("there").await;
+    f.key(KeyCode::Enter).await;
+    assert_eq!(f.fake.calls(), ["message T-1 hi\nthere"]);
+}
+
+#[tokio::test]
+async fn esc_closes_the_message_box() {
+    let mut f = fix();
+    open_box(&mut f).await;
+    f.type_str("hi").await;
+    f.key(KeyCode::Esc).await;
+    assert!(f.ui.overlay.is_none());
+    assert!(f.fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_message_stays_open_with_the_reason() {
+    let mut f = fix();
+    open_box(&mut f).await;
+    f.type_str("hi").await;
+    let why = "the agent just finished; your message is kept as a comment";
+    f.fake.fail_with(Some(409), why);
+    f.key(KeyCode::Enter).await;
+    match &f.ui.overlay {
+        Some(Overlay::Message(b)) => assert_eq!(b.error.as_deref(), Some(why)),
+        _ => panic!("box closed"),
+    }
 }
