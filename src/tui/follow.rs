@@ -264,6 +264,8 @@ mod tests {
             parent: parent.map(String::from),
             tool: name.into(),
             summary: "x".into(),
+            diff: None,
+            todos: None,
         }
     }
 
@@ -278,6 +280,7 @@ mod tests {
             parent: None,
             ok: false,
             head: "boom\nmore".into(),
+            lines: 0,
         };
         let r = render(&bad, true);
         assert_eq!(r.len(), 2);
@@ -288,6 +291,7 @@ mod tests {
             parent: None,
             ok: true,
             head: "fine".into(),
+            lines: 0,
         };
         assert!(render(&ok, true)[0].starts_with("\x1b[32m"));
         assert!(!render(&ok, false)[0].contains('\x1b'));

@@ -92,8 +92,8 @@ export interface RunnerStatus {
 
 /** One event of a step, as the server sends it (see src/live.rs). All text is untrusted. */
 export type LiveEvent =
-  | { kind: 'tool'; seq: number; id: string; parent: string | null; tool: string; summary: string }
-  | { kind: 'tool_result'; seq: number; for: string; parent: string | null; ok: boolean; head: string }
+  | { kind: 'tool'; seq: number; id: string; parent: string | null; tool: string; summary: string; diff?: { lines: { added: boolean; text: string }[]; more: number }; todos?: { text: string; status: string }[] }
+  | { kind: 'tool_result'; seq: number; for: string; parent: string | null; ok: boolean; head: string; lines: number }
   | { kind: 'text'; seq: number; parent: string | null; text: string }
   | { kind: 'output'; seq: number; stream: string; text: string }
   | { kind: 'end'; seq: number; turns: number | null; cost_usd: number | null; outcome: string }

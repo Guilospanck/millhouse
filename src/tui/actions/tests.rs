@@ -697,6 +697,8 @@ async fn tab_walks_the_agent_tabs_of_the_followed_ticket() {
             parent: None,
             tool: "Task".into(),
             summary: String::new(),
+            diff: None,
+            todos: None,
         },
     );
     f.key(KeyCode::Tab).await;
@@ -807,6 +809,8 @@ async fn live_split_names_the_helper_agent() {
             parent: None,
             tool: "Task".into(),
             summary: String::new(),
+            diff: None,
+            todos: None,
         },
     );
     f.app.agent = AgentKey::Helper("h1".into());

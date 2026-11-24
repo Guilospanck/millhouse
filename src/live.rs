@@ -12,10 +12,35 @@ pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const SUMMARY_CHARS: usize = 200;
 const IDENT_CHARS: usize = 200;
 const HEAD_LINES: usize = 20;
+const DIFF_LINES: usize = 20;
+const DIFF_LINE_CHARS: usize = 400;
+const TODO_CHARS: usize = 200;
+const TODO_MAX: usize = 50;
 const HEAD_CHARS: usize = 2000;
 const TEXT_CHARS: usize = 4000;
 const OUTPUT_CHARS: usize = 2000;
 const LONG_LINE_NOTE: &str = "one long line was skipped";
+
+/// One line of a shown diff.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiffLine {
+    pub added: bool,
+    pub text: String,
+}
+
+/// The first lines of an Edit or Write, and how many more there were.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Diff {
+    pub lines: Vec<DiffLine>,
+    pub more: u32,
+}
+
+/// One item of a TodoWrite list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Todo {
+    pub text: String,
+    pub status: String,
+}
 
 /// What a client sees. `Step` and `Waiting` are made by the HTTP layer, never by a parser.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -27,6 +52,10 @@ pub enum Event {
         parent: Option<String>,
         tool: String,
         summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff: Option<Diff>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        todos: Option<Vec<Todo>>,
     },
     ToolResult {
         seq: u64,
@@ -35,6 +64,9 @@ pub enum Event {
         parent: Option<String>,
         ok: bool,
         head: String,
+        /// Lines of the whole content, before `head` cut it.
+        #[serde(default)]
+        lines: u32,
     },
     Text {
         seq: u64,
@@ -102,6 +134,58 @@ fn head_of(s: &str) -> String {
     let cleaned = clean(s, true);
     let lines: Vec<&str> = cleaned.split('\n').take(HEAD_LINES).collect();
     cut_chars(&lines.join("\n"), HEAD_CHARS).to_string()
+}
+
+/// The diff of an Edit (old lines removed, new lines added) or a Write (all added).
+fn diff_of(tool: &str, input: &Value) -> Option<Diff> {
+    let str_of = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("");
+    let mut all: Vec<(bool, &str)> = Vec::new();
+    match tool {
+        "Edit" => {
+            let (old, new) = (str_of("old_string"), str_of("new_string"));
+            all.extend(old.lines().map(|l| (false, l)));
+            all.extend(new.lines().map(|l| (true, l)));
+        }
+        "Write" => all.extend(str_of("content").lines().map(|l| (true, l))),
+        _ => return None,
+    }
+    let total = all.len();
+    let lines = all
+        .into_iter()
+        .take(DIFF_LINES)
+        .map(|(added, l)| DiffLine {
+            added,
+            text: cut_chars(&clean(l, false), DIFF_LINE_CHARS).to_string(),
+        })
+        .collect::<Vec<_>>();
+    let more = u32::try_from(total - lines.len()).unwrap_or(u32::MAX);
+    Some(Diff { lines, more })
+}
+
+/// The list of a TodoWrite call.
+fn todos_of(tool: &str, input: &Value) -> Option<Vec<Todo>> {
+    if tool != "TodoWrite" {
+        return None;
+    }
+    let items = input.get("todos").and_then(Value::as_array)?;
+    Some(
+        items
+            .iter()
+            .take(TODO_MAX)
+            .map(|t| {
+                let text = t.get("content").and_then(Value::as_str).unwrap_or("");
+                let status = t
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .filter(|s| matches!(*s, "in_progress" | "completed"))
+                    .unwrap_or("pending");
+                Todo {
+                    text: cut_chars(&clean(text, false), TODO_CHARS).to_string(),
+                    status: status.into(),
+                }
+            })
+            .collect(),
+    )
 }
 
 /// A short description of a tool call, from its input.
@@ -287,8 +371,8 @@ impl ClaudeParser {
                         }
                         Some("tool_use") => {
                             let tool = block.get("name").and_then(Value::as_str).unwrap_or("");
-                            let summary =
-                                summarize(block.get("input").unwrap_or(&Value::Null), tool);
+                            let input = block.get("input").unwrap_or(&Value::Null);
+                            let summary = summarize(input, tool);
                             let seq = self.next_seq();
                             out.push(Event::Tool {
                                 seq,
@@ -296,6 +380,8 @@ impl ClaudeParser {
                                 parent: parent.clone(),
                                 tool: ident(tool),
                                 summary,
+                                diff: diff_of(tool, input),
+                                todos: todos_of(tool, input),
                             });
                         }
                         _ => {}
@@ -346,6 +432,8 @@ impl ClaudeParser {
                         parent: parent.clone(),
                         ok,
                         head: head_of(&content),
+                        lines: u32::try_from(clean(&content, true).lines().count())
+                            .unwrap_or(u32::MAX),
                     });
                 }
             }
@@ -525,6 +613,19 @@ mod tests {
             ("Empty", json!({"count":3}), ""),
         ];
         for (name, input, want) in cases {
+            let want_diff = (name == "Edit").then(|| Diff {
+                lines: vec![
+                    DiffLine {
+                        added: false,
+                        text: "x".into(),
+                    },
+                    DiffLine {
+                        added: true,
+                        text: "y".into(),
+                    },
+                ],
+                more: 0,
+            });
             let ev = parse(&assistant(
                 json!([tool_use("t1", name, input)]),
                 Value::Null,
@@ -536,7 +637,9 @@ mod tests {
                     id: "t1".into(),
                     parent: None,
                     tool: name.into(),
-                    summary: want.into()
+                    summary: want.into(),
+                    diff: want_diff,
+                    todos: None,
                 }],
                 "{name}"
             );
@@ -598,6 +701,114 @@ mod tests {
             "content":[{"type":"text","text":"ü".repeat(3000)}]}])));
         match &ev[0] {
             Event::ToolResult { head, .. } => assert_eq!(head.chars().count(), 2000),
+            e => panic!("{e:?}"),
+        }
+    }
+
+    fn lines_n(prefix: &str, n: usize) -> String {
+        (1..=n)
+            .map(|i| format!("{prefix}{i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn an_edit_carries_its_diff_cut_to_20_lines() {
+        let input =
+            json!({"file_path":"/a","old_string":lines_n("o",12),"new_string":lines_n("n",15)});
+        let ev = parse(&assistant(
+            json!([tool_use("t", "Edit", input)]),
+            Value::Null,
+        ));
+        match &ev[0] {
+            Event::Tool { diff: Some(d), .. } => {
+                assert_eq!(d.lines.len(), 20);
+                assert_eq!(d.lines.iter().filter(|l| !l.added).count(), 12);
+                assert_eq!(d.lines.iter().filter(|l| l.added).count(), 8);
+                assert!(!d.lines[0].added && d.lines[0].text == "o1");
+                assert!(d.lines[12].added && d.lines[12].text == "n1");
+                assert_eq!(d.more, 7);
+            }
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn a_write_shows_every_line_as_added() {
+        let input = json!({"file_path":"/a","content":"a\nb\nc"});
+        let ev = parse(&assistant(
+            json!([tool_use("t", "Write", input)]),
+            Value::Null,
+        ));
+        match &ev[0] {
+            Event::Tool { diff: Some(d), .. } => {
+                assert_eq!(d.lines.len(), 3);
+                assert!(d.lines.iter().all(|l| l.added));
+                assert_eq!(d.more, 0);
+            }
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn a_todowrite_carries_its_list() {
+        let input = json!({"todos":[
+            {"content":"a","status":"pending"},
+            {"content":"b","status":"in_progress"},
+            {"content":"c","status":"completed"},
+            {"content":"d","status":"weird"}]});
+        let ev = parse(&assistant(
+            json!([tool_use("t", "TodoWrite", input)]),
+            Value::Null,
+        ));
+        match &ev[0] {
+            Event::Tool { todos: Some(t), .. } => {
+                let got: Vec<(&str, &str)> = t
+                    .iter()
+                    .map(|x| (x.text.as_str(), x.status.as_str()))
+                    .collect();
+                assert_eq!(
+                    got,
+                    vec![
+                        ("a", "pending"),
+                        ("b", "in_progress"),
+                        ("c", "completed"),
+                        ("d", "pending")
+                    ]
+                );
+            }
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn other_tools_carry_no_diff_or_todos() {
+        let ev = parse(&assistant(
+            json!([tool_use("t", "Bash", json!({"command":"ls"}))]),
+            Value::Null,
+        ));
+        assert!(matches!(
+            &ev[0],
+            Event::Tool {
+                diff: None,
+                todos: None,
+                ..
+            }
+        ));
+        let v = serde_json::to_value(&ev[0]).unwrap();
+        assert!(v.get("diff").is_none() && v.get("todos").is_none());
+    }
+
+    #[test]
+    fn a_tool_result_counts_its_lines() {
+        let ev = parse(&user(
+            json!([{"type":"tool_result","tool_use_id":"t","content":lines_n("l",25)}]),
+        ));
+        match &ev[0] {
+            Event::ToolResult { lines, head, .. } => {
+                assert_eq!(*lines, 25);
+                assert_eq!(head.lines().count(), 20);
+            }
             e => panic!("{e:?}"),
         }
     }
@@ -866,6 +1077,8 @@ mod tests {
                     parent: None,
                     tool: "Bash".into(),
                     summary: "ls".into(),
+                    diff: None,
+                    todos: None,
                 },
                 json!({"seq":1,"kind":"tool","id":"t","parent":null,"tool":"Bash","summary":"ls"}),
             ),
@@ -876,8 +1089,9 @@ mod tests {
                     parent: Some("p".into()),
                     ok: true,
                     head: "h".into(),
+                    lines: 1,
                 },
-                json!({"seq":2,"kind":"tool_result","for":"t","parent":"p","ok":true,"head":"h"}),
+                json!({"seq":2,"kind":"tool_result","for":"t","parent":"p","ok":true,"head":"h","lines":1}),
             ),
             (
                 Event::Text {

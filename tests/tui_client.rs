@@ -530,6 +530,8 @@ async fn follow_prints_events_and_exits_on_end() {
         parent: None,
         tool: "Bash".into(),
         summary: "ls".into(),
+        diff: None,
+        todos: None,
     });
     s.emit(end(3));
     let out = follow_text(&s, &id, None, true).await;

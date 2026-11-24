@@ -162,6 +162,8 @@ fn card_shows_dot_per_agent_and_count() {
                 parent: None,
                 tool: "Task".into(),
                 summary: "x".into(),
+                diff: None,
+                todos: None,
             },
         );
     }
@@ -209,6 +211,8 @@ fn helper_tab_done_has_green_check() {
             parent: None,
             tool: "Task".into(),
             summary: "review".into(),
+            diff: None,
+            todos: None,
         },
     );
     a.apply_live(
@@ -219,6 +223,7 @@ fn helper_tab_done_has_green_check() {
             parent: None,
             ok: true,
             head: "ok".into(),
+            lines: 0,
         },
     );
     let (b, hits) = render(&a, &Layout::default(), 120, 30);

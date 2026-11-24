@@ -143,6 +143,8 @@ mod tests {
             parent: parent.map(String::from),
             tool: name.into(),
             summary: String::new(),
+            diff: None,
+            todos: None,
         }
     }
     fn result(seq: u64, f: &str, parent: Option<&str>) -> Event {
@@ -152,6 +154,7 @@ mod tests {
             parent: parent.map(String::from),
             ok: true,
             head: String::new(),
+            lines: 0,
         }
     }
     fn text(seq: u64, parent: Option<&str>) -> Event {

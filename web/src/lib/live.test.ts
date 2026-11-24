@@ -33,7 +33,7 @@ describe('applyEvent', () => {
   })
 
   it('a_result_attaches_to_its_tool', () => {
-    const result: LiveEvent = { kind: 'tool_result', seq: 2, for: 'x', parent: null, ok: true, head: 'out' }
+    const result: LiveEvent = { kind: 'tool_result', seq: 2, for: 'x', parent: null, ok: true, head: 'out', lines: 1 }
     const s = run([tool(1, 'x'), result, text(3)])
     expect(s.rows).toHaveLength(2)
     expect(s.rows[0].result).toEqual(result)
@@ -41,7 +41,7 @@ describe('applyEvent', () => {
   })
 
   it('a_result_without_its_tool_gets_its_own_row', () => {
-    const result: LiveEvent = { kind: 'tool_result', seq: 2, for: 'gone', parent: null, ok: false, head: '' }
+    const result: LiveEvent = { kind: 'tool_result', seq: 2, for: 'gone', parent: null, ok: false, head: '', lines: 0 }
     expect(run([result]).rows).toHaveLength(1)
   })
 
