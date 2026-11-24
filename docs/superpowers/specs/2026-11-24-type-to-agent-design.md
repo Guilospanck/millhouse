@@ -1,6 +1,6 @@
 # Type to the agent, and a Claude Code-like live view
 
-Status: draft for the owner, 2026-11-24. Items marked **(my call)** are choices I made, not ones the owner made.
+Status: approved by the owner 2026-11-24. Items marked **(my call)** are choices I made, not ones the owner made.
 
 ## Why
 
@@ -20,7 +20,7 @@ The owner wants to talk to a running agent ("type to the agent") and to see what
 
 ## Design
 
-**Transport (my call).** Each claude step reads its stdin from a per-ticket inbox file, `/sandbox/tickets/<id>/inbox.jsonl`. The step script starts it as `tail -n +1 -F inbox.jsonl | claude -p --input-format stream-json --replay-user-messages --output-format stream-json --verbose …`. The step's prompt, which is today the `-p` argument, becomes the inbox's first line. To send a message, the runner appends one `{"type":"user",…}` line through `exec_wait`, under the ticket's lock. osh needs no change.
+**Transport (my call).** Each claude step reads its stdin from a per-ticket inbox file, `/sandbox/tickets/<id>/inbox.jsonl`. The step script runs `tail -n +1 -F inbox.jsonl` in the background into a fifo, runs `claude -p --input-format stream-json --replay-user-messages --output-format stream-json --verbose …` from that fifo, and kills `tail` when claude exits. A plain `tail -F … | claude` pipe would never end when claude exits by itself (a turn or budget limit), since `tail` only notices on its next write (changed 2026-11-24 while planning). The step's prompt, which is today the `-p` argument, becomes the inbox's first line. To send a message, the runner appends one `{"type":"user",…}` line through `exec_wait`, under the ticket's lock. osh needs no change.
 
 **Ending a step.** The runner counts the lines it wrote to the inbox and the user messages replayed on stdout. A step ends when a `result` event arrives and every written message has been replayed. The runner then cancels the job. A step ended this way is judged by its `result` event, as today, not by the exit code of the cancelled job. A `result` with messages still unread lets claude run on: it reads them and starts another turn. From the moment the runner decides to end the step, a new message is refused: "the agent just finished; your message is kept as a comment". The message goes into the ticket's history.
 
