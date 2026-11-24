@@ -220,15 +220,45 @@ pub fn keep_box_in_view(app: &mut App, seq: u64) {
     let len = lines.len();
     let end = len.saturating_sub(app.live_scroll);
     let start = end.saturating_sub(h);
-    if bottom > end {
+    if bottom - top > h {
+        // taller than the window: the header goes at the top
+        app.live_scroll = len.saturating_sub(top + h);
+    } else if bottom > end {
         app.live_scroll = len - bottom;
     } else if top < start {
         app.live_scroll = len.saturating_sub(top + h);
     }
 }
 
+/// The box a pick starts from when none is picked: `newer` takes the oldest box that
+/// reaches the view's top or lies below it, else the newest box that starts above the
+/// view's bottom.
+pub fn first_visible_box(app: &App, newer: bool) -> Option<u64> {
+    let a = app.followed.as_deref().and_then(|id| app.agents.get(id))?;
+    let events: Vec<&Event> = a.events_for(&app.agent).collect();
+    let (lines, spans) = build(&events, feed_width(app), &app.live_open, app.live_cursor);
+    let h = (app.live_height.get() as usize).max(1);
+    let end = lines.len().saturating_sub(app.live_scroll);
+    let start = end.saturating_sub(h);
+    let mut boxes: Vec<(u64, (usize, usize))> = spans.into_iter().collect();
+    boxes.sort_by_key(|(_, (top, _))| *top);
+    if newer {
+        boxes.iter().find(|(_, (_, b))| *b > start).map(|(s, _)| *s)
+    } else {
+        boxes
+            .iter()
+            .rev()
+            .find(|(_, (t, _))| *t < end)
+            .map(|(s, _)| *s)
+    }
+}
+
 fn first_lines(text: &str) -> impl Iterator<Item = String> + '_ {
     text.lines().take(20).map(|l| truncate(l, 400))
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "line" } else { "lines" }
 }
 
 const BODY_LEAD: &str = "  ⎿ ";
@@ -350,7 +380,10 @@ fn build(
                     }
                     let left = (*lines as usize).saturating_sub(shown);
                     if left > 0 {
-                        body.push(Line::styled(format!("+{left} lines"), theme::faint()));
+                        body.push(Line::styled(
+                            format!("+{left} {}", plural(left)),
+                            theme::faint(),
+                        ));
                     }
                 }
                 for (i, l) in body.into_iter().enumerate() {
@@ -394,7 +427,10 @@ fn build(
                         you,
                     ));
                     if n > 1 {
-                        out.push(Line::styled(format!("  +{} lines", n - 1), theme::faint()));
+                        out.push(Line::styled(
+                            format!("  +{} {}", n - 1, plural(n - 1)),
+                            theme::faint(),
+                        ));
                     }
                 } else {
                     for (i, l) in theme::wrap(text, width.saturating_sub(2))

@@ -31,6 +31,8 @@ pub enum Dir {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Move(Dir),
+    /// `{` / `}`: pick the older / newer tool box in the zoomed live part.
+    PickBox(Dir),
     Lane(Dir),
     Project(Dir),
     NextTab,
@@ -87,7 +89,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("enter", "open the ticket, or answer its question"),
     (":q + enter", "quit"),
     (
-        "j / k, enter",
+        "{ / }, enter",
         "in the zoomed live part: pick a tool box, expand or collapse it",
     ),
     ("i", "message the agent (live part, while it runs)"),
@@ -168,6 +170,8 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
             'S' => StartServer,
             'M' => Mcp,
             'G' => FollowEnd,
+            '{' => PickBox(Dir::Up),
+            '}' => PickBox(Dir::Down),
             _ => return None,
         }),
         _ => None,

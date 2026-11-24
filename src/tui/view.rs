@@ -18,7 +18,7 @@ mod left;
 pub use left::project_names;
 mod live;
 pub mod mcp;
-pub use live::{box_seqs, feed_len, feed_lines, keep_box_in_view};
+pub use live::{box_seqs, feed_len, feed_lines, first_visible_box, keep_box_in_view};
 pub mod overlay;
 mod usage;
 

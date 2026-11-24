@@ -421,7 +421,8 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
     ) {
         let zoomed_live = layout.zoom == Some(Part::Live);
         match a {
-            Action::Move(d) if zoomed_live => pick_box(app, d == Dir::Down),
+            Action::PickBox(d) if zoomed_live => pick_box(app, d == Dir::Down),
+            Action::PickBox(_) => {}
             Action::Open if zoomed_live => toggle_box(app),
             Action::Move(d) => {
                 let down = d == Dir::Down;
@@ -699,20 +700,19 @@ fn scroll_live(app: &mut App, down: bool, n: usize) {
     };
 }
 
-/// `j`/`k` in the zoomed live part: pick the next / previous tool box (`k` with none
-/// picked takes the newest) and keep it in view.
-fn pick_box(app: &mut App, down: bool) {
+/// `}` / `{` in the zoomed live part: pick the newer / older tool box (with none picked,
+/// the first one on screen in that direction) and keep it in view.
+fn pick_box(app: &mut App, newer: bool) {
     let boxes = super::view::box_seqs(app);
     let at = app
         .live_cursor
         .and_then(|c| boxes.iter().position(|&s| s == c));
-    let next = match (at, down) {
-        (None, true) => boxes.first(),
-        (None, false) => boxes.last(),
-        (Some(i), true) => boxes.get(i + 1).or(boxes.get(i)),
-        (Some(i), false) => boxes.get(i.saturating_sub(1)),
+    let next = match at {
+        None => super::view::first_visible_box(app, newer),
+        Some(i) if newer => boxes.get(i + 1).or(boxes.get(i)).copied(),
+        Some(i) => boxes.get(i.saturating_sub(1)).copied(),
     };
-    if let Some(&seq) = next {
+    if let Some(seq) = next {
         app.live_cursor = Some(seq);
         super::view::keep_box_in_view(app, seq);
     }

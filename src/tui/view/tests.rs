@@ -1355,3 +1355,31 @@ fn the_feed_at_100x30_draws_boxes() {
     println!("{}", body(&b));
     assert!(all(&b).contains("+22 lines"));
 }
+
+#[test]
+fn an_opened_box_taller_than_the_window_keeps_its_header_in_view() {
+    let mut a = app(vec![ticket("T-1", Status::Working)]);
+    a.followed = Some("T-1".into());
+    let head = (1..=20)
+        .map(|i| format!("o{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    a.apply_live("T-1", &tool_ev(1, "t1", "Bash"));
+    a.apply_live("T-1", &result_ev(2, "t1", head, 20));
+    a.live_height.set(8);
+    a.live_open.insert(1);
+    a.live_cursor = Some(1);
+    crate::tui::view::keep_box_in_view(&mut a, 1);
+    // 21 box lines, window 8: the header is the first line shown
+    assert_eq!(a.live_scroll, 21 - 8);
+}
+
+#[test]
+fn one_hidden_line_is_singular() {
+    let ev = [
+        tool_ev(1, "t1", "Bash"),
+        result_ev(2, "t1", "a\nb\nc".into(), 4),
+    ];
+    let t: Vec<String> = feed(&ev, &[]).iter().map(text_of).collect();
+    assert_eq!(t[4], "    +1 line");
+}

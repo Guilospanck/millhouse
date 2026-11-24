@@ -1649,22 +1649,42 @@ fn boxes(f: &mut Fix, n: u64) {
 }
 
 #[tokio::test]
-async fn j_k_in_the_zoomed_live_part_pick_boxes() {
+async fn braces_in_the_zoomed_live_part_pick_boxes_from_the_screen() {
     let mut f = fix();
     f.app.followed = Some("T-1".into());
-    boxes(&mut f, 3);
+    boxes(&mut f, 30);
+    f.layout.focus = Part::Live;
+    f.layout.zoom = Some(Part::Live);
+    f.app.live_height.set(10);
+    // the screen shows the last 10 lines: boxes 21..30
+    f.key(KeyCode::Char('{')).await;
+    assert_eq!(f.app.live_cursor, Some(30), "newest above the view bottom");
+    f.key(KeyCode::Char('{')).await;
+    assert_eq!(f.app.live_cursor, Some(29));
+    f.key(KeyCode::Char('}')).await;
+    f.key(KeyCode::Char('}')).await;
+    assert_eq!(f.app.live_cursor, Some(30), "stays on the newest");
+    f.key(KeyCode::Char('G')).await;
+    assert_eq!(f.app.live_cursor, None);
+    f.key(KeyCode::Char('}')).await;
+    assert_eq!(f.app.live_cursor, Some(21), "oldest on screen");
+}
+
+#[tokio::test]
+async fn j_k_in_the_zoomed_live_part_still_scroll_lines() {
+    let mut f = fix();
+    f.app.followed = Some("T-1".into());
+    notes(&mut f, 20);
     f.layout.focus = Part::Live;
     f.layout.zoom = Some(Part::Live);
     f.key(KeyCode::Char('k')).await;
-    assert_eq!(f.app.live_cursor, Some(3), "k with none picks the newest");
-    f.key(KeyCode::Char('k')).await;
-    assert_eq!(f.app.live_cursor, Some(2));
+    assert_eq!(f.app.live_scroll, 1);
     f.key(KeyCode::Char('j')).await;
-    f.key(KeyCode::Char('j')).await;
-    assert_eq!(f.app.live_cursor, Some(3), "stays on the last");
-    f.key(KeyCode::Char('G')).await;
-    assert_eq!(f.app.live_cursor, None);
     assert_eq!(f.app.live_scroll, 0);
+    boxes(&mut f, 3);
+    f.key(KeyCode::Char('k')).await;
+    assert_eq!(f.app.live_scroll, 1);
+    assert_eq!(f.app.live_cursor, None);
 }
 
 #[tokio::test]
@@ -1674,7 +1694,7 @@ async fn enter_in_the_zoomed_live_part_opens_the_picked_box() {
     boxes(&mut f, 2);
     f.layout.focus = Part::Live;
     f.layout.zoom = Some(Part::Live);
-    f.key(KeyCode::Char('k')).await;
+    f.key(KeyCode::Char('{')).await;
     f.key(KeyCode::Enter).await;
     assert!(f.app.live_open.contains(&2));
     f.key(KeyCode::Enter).await;
