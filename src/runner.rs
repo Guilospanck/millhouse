@@ -1165,6 +1165,7 @@ impl<T: OshTransport> Runner<T> {
     /// stays `queued` with no history written, and wakes are skipped for a pause that
     /// starts at the poll interval and doubles up to five minutes until a ping succeeds.
     pub async fn tick(&self) {
+        self.drop_stale_starts_now().await;
         if lock(&self.inner.backoff).active(Instant::now()) {
             return;
         }
@@ -1625,6 +1626,9 @@ impl<T: OshTransport> Runner<T> {
             }
             _ => {}
         }
+        // A follow-up start left on a ticket the owner moved away from `queued` would hold
+        // every message: it goes, and the queue is taken in order by what starts now.
+        self.drop_stale_start(id, t.status).await;
         let kept = self.inner.state.ticket(id);
         // A follow-up or quick turn is on its way: the message joins it.
         if kept.start.is_some() || kept.quick.is_some() {
@@ -2285,21 +2289,49 @@ impl<T: OshTransport> Runner<T> {
         }
     }
 
-    /// Clear each pending follow-up start whose ticket is not `queued`: the process died
-    /// between writing it and moving the ticket, so no run would claim it. Its queue stays.
+    /// Clear each pending follow-up start whose ticket is not `queued` (see
+    /// `drop_stale_start`). At a restart the process died between writing it and moving
+    /// the ticket; on a tick the owner moved the ticket away before a run claimed it.
     async fn drop_stale_starts(&self) {
         let _g = self.inner.routing.lock().await;
+        self.drop_stale_starts_locked().await;
+    }
+
+    /// `drop_stale_starts` for a tick: skipped while `routing` is held, so a slow message
+    /// never stalls the tick; the next one tries again.
+    async fn drop_stale_starts_now(&self) {
+        if let Ok(_g) = self.inner.routing.try_lock() {
+            self.drop_stale_starts_locked().await;
+        }
+    }
+
+    async fn drop_stale_starts_locked(&self) {
         for (id, t) in self.inner.state.tickets() {
-            if t.start != Some(Mode::FollowUp) || lock(&self.inner.running).contains(&id) {
+            if t.start != Some(Mode::FollowUp) {
                 continue;
             }
             let id2 = id.clone();
-            match self.with_store(move |s| s.get(&id2)).await {
-                Ok(now) if now.status != Status::Queued => {}
-                _ => continue,
+            if let Ok(now) = self.with_store(move |s| s.get(&id2)).await {
+                self.drop_stale_start(&id, now.status).await;
             }
-            if let Err(e) = self.keep(&id, |t| t.start = None).await {
+        }
+    }
+
+    /// Under `routing`: clear ticket `id`'s pending follow-up start when its ticket, now
+    /// `status`, is not `queued` and no run of it is under way, so no run would claim it.
+    /// Its queue stays. Whether it was cleared.
+    async fn drop_stale_start(&self, id: &str, status: Status) -> bool {
+        if status == Status::Queued
+            || self.inner.state.ticket(id).start != Some(Mode::FollowUp)
+            || lock(&self.inner.running).contains(id)
+        {
+            return false;
+        }
+        match self.keep(id, |t| t.start = None).await {
+            Ok(()) => true,
+            Err(e) => {
                 eprintln!("millhouse: runner: {id}: cannot clear a stale follow-up start: {e}");
+                false
             }
         }
     }

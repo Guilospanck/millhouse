@@ -7289,6 +7289,77 @@ async fn a_follow_up_start_whose_move_cannot_be_written_takes_the_message_back()
     assert!(s.queue.is_empty(), "{:?}", s.queue);
 }
 
+/// An `in_review` ticket with a pending follow-up for "fix the typo", which the owner
+/// then moved to `to` before any run claimed it.
+async fn follow_up_moved_away(env: &Env, to: Status) -> String {
+    let id = after_a_run(env, Status::InReview);
+    assert_eq!(
+        env.runner.message(&id, say("fix the typo")).await,
+        Ok(Sent::Started)
+    );
+    env.store.set_status(&id, to, None, "owner").unwrap();
+    id
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follow_up_start_left_by_a_move_away_does_not_hold_later_messages() {
+    for to in [Status::Backlog, Status::InReview, Status::Blocked] {
+        // A follow-up run takes both messages, in order.
+        let env = setup(1);
+        let id = follow_up_moved_away(&env, to).await;
+        assert_eq!(
+            env.runner.message(&id, say("and the docs")).await,
+            Ok(Sent::Started),
+            "{to:?}"
+        );
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::Queued, "{to:?}: {:#?}", t.history);
+        assert_eq!(env.state.ticket(&id).start, Some(Mode::FollowUp));
+        assert_eq!(queue_texts(&env, &id), vec!["fix the typo", "and the docs"]);
+        script_inbox_run(&env.fake);
+        let first = replay("The owner sent you a message after your work ended: fix the typo");
+        env.fake.output("j-agent", &first);
+        env.runner.tick().await;
+        eventually(|| !appends(&env.fake).is_empty()).await;
+        assert_eq!(appends(&env.fake)[0][5], user_line("and the docs"));
+        env.fake.output(
+            "j-agent",
+            &format!(
+                "{first}{}{}",
+                replay("and the docs"),
+                result_in_session("s-1")
+            ),
+        );
+        bounded(env.runner.wait_idle()).await;
+        assert!(resumes_s1(&exec_argvs(&env)[1]), "{to:?}");
+        assert!(env.state.ticket(&id).queue.is_empty());
+
+        // A quick turn takes the first one, the leftover starts the next turn.
+        let env = setup(1);
+        let id = follow_up_moved_away(&env, to).await;
+        assert_eq!(
+            env.runner.message(&id, quick("and the docs")).await,
+            Ok(Sent::Started),
+            "{to:?}"
+        );
+        let s = env.state.ticket(&id);
+        assert_eq!(s.start, Some(Mode::Quick), "{to:?}");
+        assert_eq!(queue_texts(&env, &id), vec!["fix the typo", "and the docs"]);
+        assert_eq!(ticket(&env, &id).status, to);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tick_clears_a_follow_up_start_left_by_a_move_away() {
+    let env = setup(1);
+    let id = follow_up_moved_away(&env, Status::Backlog).await;
+    env.runner.tick().await;
+    let s = env.state.ticket(&id);
+    assert_eq!(s.start, None);
+    assert_eq!(queue_texts(&env, &id), vec!["fix the typo"]);
+    assert_eq!(env.status.chat_of(&id).unwrap().start, None);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_message_waits_behind_queued_ones_so_the_order_holds() {
     let env = setup(1);
