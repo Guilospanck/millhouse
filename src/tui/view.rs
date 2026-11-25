@@ -18,7 +18,10 @@ mod left;
 pub use left::project_names;
 mod live;
 pub mod mcp;
-pub use live::{box_seqs, feed_len, feed_lines, first_visible_box, keep_box_in_view};
+pub use live::{
+    FeedView, LIST_MIN_WIDTH, LIST_WIDTH, box_seqs, feed_len, feed_lines, first_visible_box,
+    keep_box_in_view,
+};
 pub mod overlay;
 mod usage;
 
@@ -98,6 +101,20 @@ pub(super) fn frame(
     title: Vec<Span<'static>>,
     focused: bool,
 ) -> Rect {
+    frame_with(f, hits, area, part, title, Vec::new(), focused)
+}
+
+/// [`frame`] with a second title at the right, before the hide key; it is left out when
+/// the two titles and the key do not fit.
+pub(super) fn frame_with(
+    f: &mut Frame,
+    hits: &mut HitMap,
+    area: Rect,
+    part: Part,
+    title: Vec<Span<'static>>,
+    right: Vec<Span<'static>>,
+    focused: bool,
+) -> Rect {
     if area.width < 2 || area.height < 2 {
         return Rect::new(area.x, area.y, 0, 0);
     }
@@ -116,16 +133,20 @@ pub(super) fn frame(
         .border_type(BorderType::Rounded)
         .border_style(theme::fg(border))
         .style(theme::text())
-        .title_top(title_line.left_aligned());
+        .title_top(title_line.clone().left_aligned());
     if area.width >= 8 {
-        block = block.title_top(
-            Line::from(vec![
-                Span::raw(" "),
-                Span::styled(hide_key(part).to_string(), theme::bold(theme::BRIGHT)),
-                Span::raw(" "),
-            ])
-            .right_aligned(),
-        );
+        let mut spans = vec![];
+        let right_w: usize = right.iter().map(Span::width).sum();
+        if right_w > 0 && title_line.width() + right_w + 8 <= area.width as usize {
+            spans.push(Span::raw(" "));
+            spans.extend(right);
+        }
+        spans.extend([
+            Span::raw(" "),
+            Span::styled(hide_key(part).to_string(), theme::bold(theme::BRIGHT)),
+            Span::raw(" "),
+        ]);
+        block = block.title_top(Line::from(spans).right_aligned());
         hits.push(
             Rect::new(area.right() - 4, area.y, 3, 1),
             Hit::HideKey(part),

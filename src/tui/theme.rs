@@ -17,6 +17,10 @@ pub const SELECTION: u32 = 0x262626;
 pub const NEEDS_YOU: u32 = 0xff9e64;
 /// Your own messages to the agent.
 pub const YOU: u32 = 0x7aa2f7;
+/// The shaded row behind the owner's messages in the transcript.
+pub const SHADE: u32 = 0x1d2433;
+/// Inline code and fenced code in the transcript.
+pub const CODE: u32 = 0xe0af68;
 pub const WORKING: u32 = 0x7dcfff;
 pub const IN_REVIEW: u32 = 0xbb9af7;
 pub const DONE: u32 = 0x9ece6a;
@@ -135,14 +139,22 @@ pub fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
-/// `s` broken at spaces into lines of at most `width` characters (long words are cut).
+/// `s` broken at spaces into lines of at most `width` characters; a word longer than
+/// `width` is broken into pieces, so no character is ever dropped.
 pub fn wrap(s: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut out = vec![];
     for para in s.lines() {
         let mut cur = String::new();
         for word in para.split_whitespace() {
-            let word: String = truncate(word, width);
+            let mut rest: Vec<char> = word.chars().collect();
+            while rest.len() > width {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                out.push(rest.drain(..width).collect());
+            }
+            let word: String = rest.into_iter().collect();
             if !cur.is_empty() && cur.chars().count() + 1 + word.chars().count() > width {
                 out.push(std::mem::take(&mut cur));
             }
@@ -213,6 +225,7 @@ mod tests {
     #[test]
     fn text_helpers() {
         assert_eq!(wrap("aa bb cc", 5), ["aa bb", "cc"]);
+        assert_eq!(wrap("ab cdefgh i", 3), ["ab", "cde", "fgh", "i"]);
         assert_eq!(age(700), "11m ago");
         assert_eq!(usd_short(5.0), "$5");
         assert_eq!(meter_cells(0.8, 5), (4, 1));

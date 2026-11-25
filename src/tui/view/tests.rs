@@ -630,8 +630,13 @@ fn a_failed_end_event_is_red_and_a_successful_one_green() {
             },
         );
         let (b, _) = render(&a, &Layout::default(), 120, 30);
-        let y = (0..30).find(|y| row(&b, *y).contains("end: ")).unwrap();
-        let x = row(&b, y).find("end: ").unwrap() as u16;
+        let word = if outcome == "success" {
+            "step passed"
+        } else {
+            outcome
+        };
+        let y = (0..30).find(|y| row(&b, *y).contains(word)).unwrap();
+        let x = row(&b, y).find('✓').or(row(&b, y).find('✕')).unwrap() as u16;
         let x = row(&b, y)[..x as usize].chars().count() as u16;
         assert_eq!(b[(x, y)].fg, paint(colour), "{outcome}");
     }
@@ -1181,9 +1186,100 @@ fn fg_of(l: &ratatui::text::Line) -> Option<ratatui::style::Color> {
 }
 
 fn feed(events: &[Event], open: &[u64]) -> Vec<ratatui::text::Line<'static>> {
-    let refs: Vec<&Event> = events.iter().collect();
-    let open = open.iter().copied().collect();
-    crate::tui::view::feed_lines(&refs, 100, &open, None)
+    Feed::new().open(open).lines(events)
+}
+
+/// The inputs of one drawing of a feed, with defaults a test overrides.
+struct Feed {
+    width: usize,
+    open: std::collections::BTreeSet<u64>,
+    sent: Vec<crate::tui::state::SentMsg>,
+    queued: Vec<serde_json::Value>,
+    notice: Option<String>,
+    key: AgentKey,
+    /// Seconds after the first event that "now" is, and when each event came.
+    now: u64,
+    times: Vec<u64>,
+}
+
+impl Feed {
+    fn new() -> Feed {
+        Feed {
+            width: 100,
+            open: Default::default(),
+            sent: vec![],
+            queued: vec![],
+            notice: None,
+            key: AgentKey::Main,
+            now: 0,
+            times: vec![],
+        }
+    }
+    fn open(mut self, o: &[u64]) -> Feed {
+        self.open = o.iter().copied().collect();
+        self
+    }
+    fn width(mut self, w: usize) -> Feed {
+        self.width = w;
+        self
+    }
+    fn key(mut self, k: AgentKey) -> Feed {
+        self.key = k;
+        self
+    }
+    fn now(mut self, s: u64) -> Feed {
+        self.now = s;
+        self
+    }
+    fn times(mut self, t: &[u64]) -> Feed {
+        self.times = t.to_vec();
+        self
+    }
+    fn lines(&self, events: &[Event]) -> Vec<ratatui::text::Line<'static>> {
+        let t0 = std::time::Instant::now();
+        let mut ag = crate::tui::agents::Agents::new();
+        for (i, e) in events.iter().enumerate() {
+            let at = self.times.get(i).copied().unwrap_or(0);
+            ag.apply_at(e, t0 + std::time::Duration::from_secs(at));
+        }
+        crate::tui::view::feed_lines(
+            &ag,
+            &self.key,
+            &crate::tui::view::FeedView {
+                width: self.width,
+                open: &self.open,
+                cursor: None,
+                now: t0 + std::time::Duration::from_secs(self.now),
+                sent: &self.sent,
+                queued: &self.queued,
+                notice: self.notice.as_deref(),
+            },
+        )
+    }
+    fn text(&self, events: &[Event]) -> Vec<String> {
+        self.lines(events).iter().map(text_of).collect()
+    }
+}
+
+fn step_ev(first_line: crate::live::FirstLine) -> Event {
+    Event::Step {
+        index: 2,
+        total: 5,
+        name: "agent".into(),
+        attempt: 1,
+        job: None,
+        claude: true,
+        first_line,
+    }
+}
+
+fn user_ev(seq: u64, text: &str) -> Event {
+    Event::User {
+        seq,
+        text: text.into(),
+        at: Some("2026-11-25T14:06:12.000Z".into()),
+        to: None,
+    }
 }
 
 fn tool_ev(seq: u64, id: &str, tool: &str) -> Event {
@@ -1212,37 +1308,350 @@ fn result_ev(seq: u64, id: &str, head: String, lines: u32) -> Event {
     }
 }
 
+use crate::live::FirstLine;
+
 #[test]
-fn your_messages_show_with_a_chevron_in_their_colour() {
-    let user = |seq, text: &str| Event::User {
-        seq,
-        text: text.into(),
-        at: None,
-        to: None,
-    };
-    let l = feed(
-        &[user(1, "do it\nplease\nnow"), user(2, "and then this")],
-        &[],
-    );
+fn the_prompt_folds_and_is_never_drawn_as_yours() {
+    let prompt = (1..=23)
+        .map(|i| format!("prompt line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let ev = [step_ev(FirstLine::Prompt), user_ev(7, &prompt)];
+    let t = Feed::new().text(&ev);
+    assert!(t.contains(&"▸ step prompt (23 lines)".to_string()), "{t:?}");
+    assert!(t.iter().all(|l| !l.starts_with('>')), "{t:?}");
+    assert!(!t.iter().any(|l| l.contains("prompt line 5")), "{t:?}");
+    // opened by its seq: every line, faint
+    let l = Feed::new().open(&[7]).lines(&ev);
     let t: Vec<String> = l.iter().map(text_of).collect();
-    assert_eq!(t, ["› do it", "  +2 lines", "› and then this"]);
-    assert_eq!(l[2].style.fg, Some(paint(theme::YOU)));
-    assert_eq!(fg_of(&l[2]), Some(paint(theme::YOU)));
+    assert!(t.iter().any(|x| x.contains("prompt line 23")), "{t:?}");
+    let i = t.iter().position(|x| x.contains("prompt line 5")).unwrap();
+    assert_eq!(fg_of(&l[i]), Some(paint(theme::FAINT)));
+    assert!(t.iter().all(|l| !l.starts_with('>')), "{t:?}");
 }
 
 #[test]
-fn agent_text_wraps_to_the_feed_width() {
-    let text = vec!["abc"; 30].join(" ");
-    assert_eq!(text.len(), 119);
-    let e = [Event::Text {
+fn an_owner_first_line_is_drawn_as_yours() {
+    let ev = [step_ev(FirstLine::Owner), user_ev(7, "fix the typo")];
+    let l = Feed::new().lines(&ev);
+    let t: Vec<String> = l.iter().map(text_of).collect();
+    assert!(!t.iter().any(|x| x.contains("step prompt")), "{t:?}");
+    let i = t
+        .iter()
+        .position(|x| x == "> fix the typo")
+        .unwrap_or_else(|| panic!("{t:?}"));
+    assert_eq!(l[i].style.bg, Some(paint(theme::SHADE)));
+    assert_eq!(t[i + 1], "  you · 14:06 · read");
+    assert_eq!(fg_of(&l[i + 1]), Some(paint(theme::FAINT)));
+}
+
+#[test]
+fn a_long_command_wraps_and_is_not_cut() {
+    let words: Vec<String> = (0..180).map(|i| format!("w{i:03}")).collect();
+    let mut e = tool_ev(1, "t1", "Bash");
+    if let Event::Tool { summary, .. } = &mut e {
+        *summary = words.join(" ");
+    }
+    let t = Feed::new().width(40).text(&[e]);
+    assert!(
+        t.len() > 5 && t.iter().all(|l| l.chars().count() <= 40),
+        "{t:?}"
+    );
+    assert!(t[0].starts_with("⏺ Bash(w000"), "{}", t[0]);
+    let all = t.join(" ");
+    for w in &words {
+        assert!(all.contains(w.as_str()), "{w} missing");
+    }
+    // one word longer than the line is broken, never dropped
+    let mut e = tool_ev(1, "t1", "Bash");
+    if let Event::Tool { summary, .. } = &mut e {
+        *summary = "x".repeat(900);
+    }
+    let t = Feed::new().width(40).text(&[e]);
+    let xs: usize = t.iter().map(|l| l.matches('x').count()).sum();
+    assert_eq!(xs, 900);
+}
+
+#[test]
+fn tool_output_shows_3_lines_then_more_in_the_block() {
+    let head = (1..=20)
+        .map(|i| format!("l{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let ev = [tool_ev(1, "t1", "Bash"), result_ev(2, "t1", head, 25)];
+    let t = Feed::new().text(&ev);
+    assert_eq!(t[0], "⏺ Bash(src/a.rs)");
+    assert_eq!(t[1], "  ⎿ l1");
+    assert_eq!(t[3], "    l3");
+    assert_eq!(t[4], "    … +22 lines");
+    assert_eq!(t.len(), 5);
+}
+
+#[test]
+fn markdown_is_drawn() {
+    let text = "# Plan\n**bold** and `x`\n- item\n1. first\n```\ncode line\n```";
+    let ev = [Event::Text {
         seq: 1,
         parent: None,
-        text: text.clone(),
+        text: text.into(),
     }];
-    let refs: Vec<&Event> = e.iter().collect();
-    let l = crate::tui::view::feed_lines(&refs, 40, &Default::default(), None);
-    assert_eq!(l.len(), 3);
-    assert_eq!(l.iter().map(text_of).collect::<Vec<_>>().join(" "), text);
+    let l = Feed::new().lines(&ev);
+    let t: Vec<String> = l.iter().map(text_of).collect();
+    assert_eq!(
+        t,
+        [
+            "⏺ Plan",
+            "  bold and x",
+            "  • item",
+            "  1. first",
+            "    code line"
+        ]
+    );
+    let span = |line: usize, s: &str| {
+        l[line]
+            .spans
+            .iter()
+            .find(|x| x.content == s)
+            .unwrap_or_else(|| panic!("no span {s:?}"))
+            .style
+    };
+    assert!(
+        span(1, "bold")
+            .add_modifier
+            .contains(ratatui::style::Modifier::BOLD)
+    );
+    assert_eq!(span(1, "x").fg, Some(paint(theme::CODE)));
+    assert_eq!(span(0, "Plan").fg, Some(paint(theme::BRIGHT)));
+    assert!(
+        span(0, "Plan")
+            .add_modifier
+            .contains(ratatui::style::Modifier::BOLD)
+    );
+    assert_eq!(fg_of(&l[4]), Some(paint(theme::CODE)));
+}
+
+fn sub_call(seq: u64, id: &str, name: &str) -> Event {
+    let mut e = tool_ev(seq, id, "Agent");
+    if let Event::Tool {
+        summary,
+        description,
+        ..
+    } = &mut e
+    {
+        *summary = "the prompt".into();
+        *description = Some(name.into());
+    }
+    e
+}
+
+fn inner_call(seq: u64, parent: &str, id: &str, tool: &str, summary: &str) -> Event {
+    let mut e = tool_ev(seq, id, tool);
+    if let Event::Tool {
+        parent: p,
+        summary: s,
+        ..
+    } = &mut e
+    {
+        *p = Some(parent.into());
+        *s = summary.into();
+    }
+    e
+}
+
+#[test]
+fn a_running_sub_agent_shows_its_calls_under_a_rule() {
+    let ev = [
+        sub_call(1, "h1", "find auth"),
+        inner_call(2, "h1", "g1", "Grep", "fn login"),
+        inner_call(3, "h1", "g2", "Bash", "cargo test"),
+    ];
+    let t = Feed::new().times(&[0, 1, 2]).now(62).text(&ev);
+    assert_eq!(t[0], "◐ Agent(find auth) · running 1m2s");
+    assert_eq!(t[1], "  │ ⏺ Grep(fn login)");
+    assert_eq!(t[2], "  │ ◐ Bash(cargo test)");
+    assert_eq!(t.len(), 3, "{t:?}");
+}
+
+#[test]
+fn a_done_sub_agent_folds_to_one_line() {
+    let ev = [
+        sub_call(1, "h1", "read tests"),
+        inner_call(2, "h1", "g1", "Grep", "fn login"),
+        inner_call(3, "h1", "g2", "Read", "src/a.rs"),
+        result_ev(4, "h1", "Login is tested in tests/auth.rs\nmore".into(), 2),
+    ];
+    let t = Feed::new().times(&[0, 5, 6, 38]).now(60).text(&ev);
+    assert_eq!(
+        t,
+        [
+            "⏺ Agent(read tests)",
+            "  ⎿ Login is tested in tests/auth.rs · 2 tool calls · 38s"
+        ]
+    );
+    // its own transcript still shows its calls
+    let t = Feed::new()
+        .key(AgentKey::SubAgent("h1".into()))
+        .times(&[0, 5, 6, 38])
+        .text(&ev);
+    assert_eq!(t[0], "⏺ Grep(fn login)");
+}
+
+#[test]
+fn message_statuses_follow_the_events() {
+    let relay = |seq| Event::User {
+        seq,
+        text: "use X".into(),
+        at: Some("2026-11-25T14:06:12.000Z".into()),
+        to: Some(crate::live::RelayTo {
+            agent: "a1".into(),
+            name: "find".into(),
+        }),
+    };
+    let step = || step_ev(FirstLine::Prompt);
+    let has = |t: &[String], s: &str| t.iter().any(|l| l == s);
+    // a plain message: read (the first user event is the prompt)
+    let t = Feed::new().text(&[step(), user_ev(1, "hi"), user_ev(2, "again")]);
+    assert!(
+        has(&t, "> again") && has(&t, "  you · 14:06 · read"),
+        "{t:?}"
+    );
+    // a relay: read by main, then forwarded by a later SendMessage to its id
+    let t = Feed::new().text(&[step(), user_ev(1, "p"), relay(2)]);
+    assert!(has(&t, "> to find: use X"), "{t:?}");
+    assert!(has(&t, "  you · 14:06 · read by main"), "{t:?}");
+    let mut send = tool_ev(3, "s1", "SendMessage");
+    if let Event::Tool { to, .. } = &mut send {
+        *to = Some("a1".into());
+    }
+    let t = Feed::new().text(&[step(), user_ev(1, "p"), relay(2), send]);
+    assert!(has(&t, "  you · 14:06 · forwarded"), "{t:?}");
+    // the step ended without the forward
+    let end = Event::End {
+        seq: 3,
+        turns: None,
+        cost_usd: None,
+        outcome: "success".into(),
+        duration_ms: None,
+    };
+    let t = Feed::new().text(&[step(), user_ev(1, "p"), relay(2), end]);
+    assert!(has(&t, "  you · 14:06 · not forwarded"), "{t:?}");
+    // sent (not read yet), queued, and the notice last
+    let mut f = Feed::new();
+    f.sent = vec![crate::tui::state::SentMsg {
+        text: "just sent".into(),
+        at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
+        to: None,
+    }];
+    f.queued = vec![json!({"text": "later", "target": null,
+        "queued_at": "2026-11-25T14:10:00Z"})];
+    f.notice = Some("files changed; a follow-up run would check and push them".into());
+    let t = f.text(&[step(), user_ev(1, "p")]);
+    assert!(
+        has(&t, "> just sent") && has(&t, "  you · 22:13 · sent"),
+        "{t:?}"
+    );
+    assert!(
+        has(&t, "> later") && has(&t, "  you · 14:10 · queued"),
+        "{t:?}"
+    );
+    assert_eq!(
+        t.last().unwrap(),
+        "files changed; a follow-up run would check and push them"
+    );
+}
+
+fn live_app(ids: &[&str]) -> App {
+    let mut a = app(vec![ticket("T-1", Status::Working)]);
+    a.followed = Some("T-1".into());
+    for (i, id) in ids.iter().enumerate() {
+        a.apply_live("T-1", &sub_call(i as u64 + 1, id, &format!("sub {id}")));
+    }
+    a
+}
+
+#[test]
+fn the_agents_list_is_on_the_left_when_wide_and_hidden_when_narrow() {
+    let mut a = live_app(&["h1"]);
+    a.runner = Some(json!({"tickets": [
+        {"id": "T-1", "step": "agent", "index": 2, "total": 5, "attempt": 1, "spent_usd": 0.41}
+    ]}));
+    let (b, hits) = render(&a, &zoom(Part::Live), 100, 30);
+    let t = all(&b);
+    let y = (0..30).find(|y| row(&b, *y).contains(" main")).unwrap();
+    let r = row(&b, y);
+    let x = r.chars().position(|c| c == 'm').unwrap();
+    assert!((1..=20).contains(&x), "{r}");
+    assert!(r.contains("◐ main"), "{r}");
+    let m = hits.area_of(&Hit::Tab(AgentKey::Main)).unwrap();
+    assert!(m.x == 1 && m.right() <= 21, "{m:?}");
+    assert_eq!(b[(1, m.y)].bg, paint(theme::SELECTION), "main is selected");
+    let sub = hits
+        .area_of(&Hit::Tab(AgentKey::SubAgent("h1".into())))
+        .unwrap();
+    assert!(row(&b, sub.y).contains("  ◐ sub h1"), "{}", row(&b, sub.y));
+    assert!(
+        t.contains("sub-agents run") && t.contains("inside main"),
+        "{t}"
+    );
+    assert!(t.contains("j/k agent · enter"), "{t}");
+    // the header: left title, right step progress
+    let top = row(&b, 0);
+    assert!(
+        top.contains("T-1") && top.contains("agent 2/5 · try 1 · $0.41"),
+        "{top}"
+    );
+    // narrow: tabs on the first row, no list
+    let (b, hits) = render(&a, &zoom(Part::Live), 59, 30);
+    let t = all(&b);
+    assert!(
+        !t.contains("sub-agents run") && !t.contains("j/k agent"),
+        "{t}"
+    );
+    let m = hits.area_of(&Hit::Tab(AgentKey::Main)).unwrap();
+    let s = hits
+        .area_of(&Hit::Tab(AgentKey::SubAgent("h1".into())))
+        .unwrap();
+    assert_eq!((m.y, s.y), (1, 1), "tabs share the row below the frame");
+}
+
+#[test]
+fn a_running_agent_shows_its_elapsed_time_in_the_list() {
+    let a = live_app(&["h1"]);
+    let (b, hits) = render(&a, &zoom(Part::Live), 100, 30);
+    let m = hits.area_of(&Hit::Tab(AgentKey::Main)).unwrap();
+    assert!(row(&b, m.y).contains("main"), "{}", row(&b, m.y));
+    assert!(row(&b, m.y).contains("0s"), "{}", row(&b, m.y));
+}
+
+#[test]
+fn the_end_of_a_step_says_passed_with_turns_time_and_cost() {
+    let end = |outcome: &str| Event::End {
+        seq: 9,
+        turns: Some(3),
+        cost_usd: Some(0.08),
+        outcome: outcome.into(),
+        duration_ms: Some(41_000),
+    };
+    let l = Feed::new().lines(&[end("success")]);
+    assert_eq!(text_of(&l[0]), "✓ step passed · 3 turns · 41s · $0.08");
+    assert_eq!(fg_of(&l[0]), Some(paint(theme::DONE)));
+    let l = Feed::new().lines(&[end("exit code 2")]);
+    assert_eq!(text_of(&l[0]), "✕ exit code 2 · 3 turns · 41s · $0.08");
+    assert_eq!(fg_of(&l[0]), Some(paint(theme::FAILED)));
+}
+
+#[test]
+fn the_prompt_row_is_a_block_next_to_the_tools() {
+    let mut a = app(vec![ticket("T-1", Status::Working)]);
+    a.followed = Some("T-1".into());
+    for e in [
+        step_ev(FirstLine::Prompt),
+        user_ev(5, "a\nb"),
+        tool_ev(6, "t1", "Bash"),
+    ] {
+        a.apply_live("T-1", &e);
+    }
+    assert_eq!(crate::tui::view::box_seqs(&a), [5, 6]);
 }
 
 #[test]
@@ -1265,7 +1674,7 @@ fn an_edit_box_shows_red_and_green_lines_then_more() {
     }
     let l = feed(&[t], &[]);
     let t: Vec<String> = l.iter().map(text_of).collect();
-    assert_eq!(t[0], "● Edit src/a.rs");
+    assert_eq!(t[0], "⏺ Edit(src/a.rs)");
     assert_eq!(t[1], "  ⎿ - old");
     assert_eq!(t[2], "    + new");
     assert_eq!(t[3], "    +7 more");
@@ -1309,10 +1718,10 @@ fn tool_output_is_collapsed_to_3_lines_until_opened() {
     let ev = [tool_ev(1, "t1", "Bash"), result_ev(2, "t1", head, 25)];
     let t: Vec<String> = feed(&ev, &[]).iter().map(text_of).collect();
     assert_eq!(t.len(), 1 + 3 + 1, "{t:?}");
-    assert_eq!(t[4], "    +22 lines");
+    assert_eq!(t[4], "    … +22 lines");
     let t: Vec<String> = feed(&ev, &[1]).iter().map(text_of).collect();
     assert_eq!(t.len(), 1 + 20 + 1);
-    assert_eq!(t[21], "    +5 lines");
+    assert_eq!(t[21], "    … +5 lines");
     // a head longer than `lines` says nothing negative
     let ev = [
         tool_ev(1, "t1", "Bash"),
@@ -1394,5 +1803,5 @@ fn one_hidden_line_is_singular() {
         result_ev(2, "t1", "a\nb\nc".into(), 4),
     ];
     let t: Vec<String> = feed(&ev, &[]).iter().map(text_of).collect();
-    assert_eq!(t[4], "    +1 line");
+    assert_eq!(t[4], "    … +1 line");
 }

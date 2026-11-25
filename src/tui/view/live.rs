@@ -1,19 +1,27 @@
-//! Live part: the agent you follow, as tabs over a feed of its events.
+//! Live part: the agents list on the left, the followed agent's transcript on the right
+//! (spec §1). Below [`LIST_MIN_WIDTH`] columns the list gives way to a row of tabs.
 
-use super::super::agents::{AgentKey, AgentState, Agents};
+use super::super::agents::{AgentKey, AgentState, AgentView, Agents, took};
 use super::super::layout::Part;
-use super::super::state::App;
+use super::super::markdown::{Block, Inline, blocks};
+use super::super::state::{App, LiveFocus, SentMsg};
 use super::super::theme::{self, truncate, usd};
-use super::{Hit, HitMap, agent_glyph, computer_name, frame, runner_entry, title};
-use crate::live::Event;
+use super::{Hit, HitMap, agent_glyph, frame_with, runner_entry, title};
+use crate::live::{Event, FirstLine};
 use crate::ticket::Status;
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+/// The live part is at least this wide (columns) for the agents list to show.
+pub const LIST_MIN_WIDTH: u16 = 60;
+/// Columns of the agents list.
+pub const LIST_WIDTH: u16 = 20;
 
 pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bool) {
     let followed = app.followed.as_deref().and_then(|id| app.find(id));
@@ -21,7 +29,15 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
         Some(t) => live_title(app, &t.id, t.title.as_deref()),
         None => "live".to_string(),
     };
-    let inner = frame(f, hits, area, Part::Live, title(name), focused);
+    let empty = Agents::new();
+    let agents = followed
+        .and_then(|t| app.agents.get(&t.id))
+        .unwrap_or(&empty);
+    let right = match followed.and_then(|t| step_info(app, &t.id, agents)) {
+        Some(s) => vec![Span::styled(s, theme::faint())],
+        None => vec![],
+    };
+    let inner = frame_with(f, hits, area, Part::Live, title(name), right, focused);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
@@ -33,11 +49,10 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
         f.render_widget(Paragraph::new(Line::styled(text, theme::faint())), inner);
         return;
     };
-    let empty = Agents::new();
-    let agents = app.agents.get(&t.id).unwrap_or(&empty);
+    let now = Instant::now();
     let mut list = agents.list();
     if list.is_empty() {
-        list.push(super::super::agents::AgentView {
+        list.push(AgentView {
             key: AgentKey::Main,
             label: "main".into(),
             state: AgentState::Working,
@@ -47,9 +62,42 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
         });
     }
 
-    // tabs
+    let feed = if area.width >= LIST_MIN_WIDTH && inner.width > LIST_WIDTH + 2 {
+        let side = Rect::new(inner.x, inner.y, LIST_WIDTH, inner.height);
+        draw_list(f, hits, app, agents, &list, side, now);
+        let rule = vec![Line::styled("│", theme::fg(theme::FRAME)); inner.height as usize];
+        f.render_widget(
+            Paragraph::new(rule),
+            Rect::new(side.right(), inner.y, 1, inner.height),
+        );
+        let x = side.right() + 2;
+        Rect::new(x, inner.y, inner.right().saturating_sub(x), inner.height)
+    } else {
+        draw_tabs(f, hits, app, &list, inner);
+        Rect::new(
+            inner.x,
+            inner.y + 1,
+            inner.width,
+            inner.height.saturating_sub(1),
+        )
+    };
+    if feed.height == 0 || feed.width == 0 {
+        return;
+    }
+    app.live_width.set(feed.width);
+    app.live_height.set(feed.height);
+    let lines = feed_window(
+        &all_feed_lines(app, &t.id, agents, now),
+        feed.height as usize,
+        app.live_scroll,
+    );
+    f.render_widget(Paragraph::new(lines), feed);
+}
+
+/// The row of tabs of a narrow live part.
+fn draw_tabs(f: &mut Frame, hits: &mut HitMap, app: &App, list: &[AgentView], inner: Rect) {
     let mut x = inner.x;
-    for a in &list {
+    for a in list {
         let (g, c) = agent_glyph(a.state, app.tick);
         let label = format!(" {g} {} ", a.label);
         let w = (label.chars().count() as u16).min(inner.right().saturating_sub(x));
@@ -79,32 +127,88 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
         hits.push(r, Hit::Tab(a.key.clone()));
         x += w;
     }
+}
 
-    // feed: the newest lines that fit
-    let feed = Rect::new(
-        inner.x,
-        inner.y + 1,
-        inner.width,
-        inner.height.saturating_sub(1),
-    );
-    if feed.height == 0 {
-        return;
+/// The glyph and colour of an agent in the list.
+fn list_glyph(s: AgentState) -> (char, u32) {
+    match s {
+        AgentState::Working => ('◐', theme::WORKING),
+        AgentState::Asks => ('◉', theme::NEEDS_YOU),
+        AgentState::Done => ('✓', theme::DONE),
+        AgentState::Failed => ('✕', theme::FAILED),
     }
-    app.live_width.set(feed.width);
-    app.live_height.set(feed.height);
-    let lines = feed_window(
-        &all_feed_lines(app, agents),
-        feed.height as usize,
-        app.live_scroll,
+}
+
+/// The agents list: `main`, its sub-agents indented, then a note and the keys.
+fn draw_list(
+    f: &mut Frame,
+    hits: &mut HitMap,
+    app: &App,
+    agents: &Agents,
+    list: &[AgentView],
+    r: Rect,
+    now: Instant,
+) {
+    let w = r.width as usize;
+    f.render_widget(
+        Paragraph::new(Line::styled(" agents", theme::faint())),
+        Rect::new(r.x, r.y, r.width, 1),
     );
-    let pad = feed.height as usize - lines.len();
-    let r = Rect::new(
-        feed.x,
-        feed.y + pad as u16,
-        feed.width,
-        feed.height - pad as u16,
-    );
-    f.render_widget(Paragraph::new(lines), r);
+    let picked = match app.live_focus {
+        LiveFocus::List => list.get(app.agent_cursor).map(|a| &a.key),
+        LiveFocus::Transcript => None,
+    }
+    .unwrap_or(&app.agent);
+    for (i, a) in list.iter().enumerate() {
+        let y = r.y + 1 + i as u16;
+        if y >= r.bottom() {
+            break;
+        }
+        let indent = if a.key == AgentKey::Main { 0 } else { 2 };
+        let (g, c) = list_glyph(a.state);
+        let time = agents.elapsed(&a.key, now).map(took).unwrap_or_default();
+        let tail = if time.is_empty() { 1 } else { time.len() + 2 };
+        let label = truncate(&a.label, w.saturating_sub(1 + indent + 2 + tail));
+        let pad = w
+            .saturating_sub(1 + indent + 2 + label.chars().count() + time.len() + 1)
+            .max(usize::from(!time.is_empty()));
+        let sel = &a.key == picked;
+        let line = Line::from(vec![
+            Span::raw(format!(" {}", " ".repeat(indent))),
+            Span::styled(g.to_string(), theme::fg(c)),
+            Span::styled(
+                format!(" {label}"),
+                if sel {
+                    theme::bold(theme::BRIGHT)
+                } else {
+                    theme::text()
+                },
+            ),
+            Span::raw(" ".repeat(pad)),
+            Span::styled(time, theme::faint()),
+        ]);
+        let row = Rect::new(r.x, y, r.width, 1);
+        let base = if sel {
+            Style::default().bg(theme::paint(theme::SELECTION))
+        } else {
+            Style::default()
+        };
+        f.render_widget(Paragraph::new(line).style(base), row);
+        hits.push(row, Hit::Tab(a.key.clone()));
+    }
+    let mut notes: Vec<Line> = theme::wrap("sub-agents run inside main", w.saturating_sub(2))
+        .into_iter()
+        .map(|l| Line::styled(format!(" {l}"), theme::faint()))
+        .collect();
+    notes.push(Line::styled(" j/k agent · enter", theme::faint()));
+    let h = notes.len() as u16;
+    // only where they do not cover a row of the list
+    if r.height >= 1 + list.len() as u16 + h {
+        f.render_widget(
+            Paragraph::new(notes),
+            Rect::new(r.x, r.bottom() - h, r.width, h),
+        );
+    }
 }
 
 fn live_title(app: &App, id: &str, name: Option<&str>) -> String {
@@ -125,27 +229,97 @@ fn live_title(app: &App, id: &str, name: Option<&str>) -> String {
     if app.live_scroll > 0 {
         s.push_str(" · scrolled (G follows)");
     }
-    if let Some(e) = runner_entry(app, id) {
-        if let (Some(step), Some(i), Some(n)) = (
-            e.get("step").and_then(Value::as_str),
-            e.get("index").and_then(Value::as_u64),
-            e.get("total").and_then(Value::as_u64),
-        ) {
-            s.push_str(&format!(" · {step} {i}/{n}"));
-        }
-        s.push_str(&format!(" · {}", computer_name(app)));
-        if let Some(c) = e.get("spent_usd").and_then(Value::as_f64) {
-            s.push_str(&format!(" · {}", usd(c)));
-        }
-    }
     s
+}
+
+/// `{step} {i}/{n} · try {a} · {usd}`: from the runner's entry for the ticket, else from
+/// the last step event of the feed.
+fn step_info(app: &App, id: &str, agents: &Agents) -> Option<String> {
+    let entry = runner_entry(app, id);
+    let from_entry = entry.and_then(|e| {
+        Some((
+            e.get("step")?.as_str()?.to_string(),
+            e.get("index")?.as_u64()?,
+            e.get("total")?.as_u64()?,
+            e.get("attempt").and_then(Value::as_u64),
+        ))
+    });
+    let (name, i, n, attempt) = match from_entry {
+        Some(x) => x,
+        None => agents
+            .events_for(&AgentKey::Main)
+            .filter_map(|e| match e {
+                Event::Step {
+                    index,
+                    total,
+                    name,
+                    attempt,
+                    ..
+                } => Some((
+                    name.clone(),
+                    u64::from(*index),
+                    u64::from(*total),
+                    Some(u64::from(*attempt)),
+                )),
+                _ => None,
+            })
+            .last()?,
+    };
+    let mut s = format!("{name} {i}/{n}");
+    if let Some(a) = attempt {
+        s.push_str(&format!(" · try {a}"));
+    }
+    if let Some(c) = entry
+        .and_then(|e| e.get("spent_usd"))
+        .and_then(Value::as_f64)
+    {
+        s.push_str(&format!(" · {}", usd(c)));
+    }
+    Some(s)
+}
+
+/// What a drawing of the transcript needs besides the events.
+pub struct FeedView<'a> {
+    pub width: usize,
+    /// Blocks (by `seq`) opened to show all of their output.
+    pub open: &'a BTreeSet<u64>,
+    /// The block picked, highlighted.
+    pub cursor: Option<u64>,
+    pub now: Instant,
+    /// Messages sent that the feed has not replayed yet.
+    pub sent: &'a [SentMsg],
+    /// The runner's queued messages for the ticket (`chat.queued`).
+    pub queued: &'a [Value],
+    /// The runner's note on the ticket's chat (`chat.notice`), drawn last.
+    pub notice: Option<&'a str>,
+}
+
+/// The inputs of the followed ticket's transcript, from the app.
+fn feed_view<'a>(app: &'a App, id: &str, width: usize, now: Instant) -> FeedView<'a> {
+    let chat = app
+        .runner
+        .as_ref()
+        .and_then(|r| r.get("chat"))
+        .and_then(|c| c.get(id));
+    FeedView {
+        width,
+        open: &app.live_open,
+        cursor: app.live_cursor,
+        now,
+        sent: app.sent.get(id).map_or(&[][..], Vec::as_slice),
+        queued: chat
+            .and_then(|c| c.get("queued"))
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice),
+        notice: chat.and_then(|c| c.get("notice")).and_then(Value::as_str),
+    }
 }
 
 /// Every display line of the chosen agent's events; with a search, only the lines that
 /// contain it (case-insensitive).
-fn all_feed_lines(app: &App, agents: &Agents) -> Vec<Line<'static>> {
-    let events: Vec<&Event> = agents.events_for(&app.agent).collect();
-    let lines = feed_lines(&events, feed_width(app), &app.live_open, app.live_cursor);
+fn all_feed_lines(app: &App, id: &str, agents: &Agents, now: Instant) -> Vec<Line<'static>> {
+    let view = feed_view(app, id, feed_width(app), now);
+    let lines = feed_lines(agents, &app.agent, &view);
     let needle = app
         .search
         .as_deref()
@@ -188,20 +362,25 @@ pub fn feed_len(app: &App) -> usize {
     };
     app.agents
         .get(id)
-        .map_or(0, |a| all_feed_lines(app, a).len())
+        .map_or(0, |a| all_feed_lines(app, id, a, Instant::now()).len())
 }
 
-/// The `seq` of every tool box the chosen agent shows, oldest first.
+/// The feed of the followed ticket and the line range of each block, without a search.
+fn built(app: &App) -> Option<(Vec<Line<'static>>, Spans)> {
+    let id = app.followed.as_deref()?;
+    let agents = app.agents.get(id)?;
+    let view = feed_view(app, id, feed_width(app), Instant::now());
+    Some(build(agents, &app.agent, &view))
+}
+
+/// The `seq` of every block (tool box or prompt row) the chosen agent shows, oldest first.
 pub fn box_seqs(app: &App) -> Vec<u64> {
-    let Some(a) = app.followed.as_deref().and_then(|id| app.agents.get(id)) else {
+    let Some((_, spans)) = built(app) else {
         return vec![];
     };
-    a.events_for(&app.agent)
-        .filter_map(|e| match e {
-            Event::Tool { seq, .. } => Some(*seq),
-            _ => None,
-        })
-        .collect()
+    let mut v: Vec<(usize, u64)> = spans.into_iter().map(|(s, (top, _))| (top, s)).collect();
+    v.sort();
+    v.into_iter().map(|(_, s)| s).collect()
 }
 
 /// Scroll the live feed so the box `seq` is in view (no-op while a search filters it).
@@ -209,11 +388,9 @@ pub fn keep_box_in_view(app: &mut App, seq: u64) {
     if app.search.is_some() {
         return;
     }
-    let Some(a) = app.followed.as_deref().and_then(|id| app.agents.get(id)) else {
+    let Some((lines, spans)) = built(app) else {
         return;
     };
-    let events: Vec<&Event> = a.events_for(&app.agent).collect();
-    let (lines, spans) = build(&events, feed_width(app), &app.live_open, app.live_cursor);
     let Some(&(top, bottom)) = spans.get(&seq) else {
         return;
     };
@@ -235,9 +412,7 @@ pub fn keep_box_in_view(app: &mut App, seq: u64) {
 /// reaches the view's top or lies below it, else the newest box that starts above the
 /// view's bottom.
 pub fn first_visible_box(app: &App, newer: bool) -> Option<u64> {
-    let a = app.followed.as_deref().and_then(|id| app.agents.get(id))?;
-    let events: Vec<&Event> = a.events_for(&app.agent).collect();
-    let (lines, spans) = build(&events, feed_width(app), &app.live_open, app.live_cursor);
+    let (lines, spans) = built(app)?;
     let h = (app.live_height.get() as usize).max(1);
     let end = lines.len().saturating_sub(app.live_scroll);
     let start = end.saturating_sub(h);
@@ -267,28 +442,245 @@ const BODY_PAD: &str = "    ";
 /// Lines of a tool result shown until the box is opened.
 const COLLAPSED: usize = 3;
 
-/// The feed as Claude Code draws it: a `Tool` and its `ToolResult` (matched by id) are one
-/// box, keyed by the tool's `seq`; `open` boxes show all of their output; the `cursor` box
-/// is highlighted.
-pub fn feed_lines(
-    events: &[&Event],
-    width: usize,
-    open: &BTreeSet<u64>,
-    cursor: Option<u64>,
-) -> Vec<Line<'static>> {
-    build(events, width, open, cursor).0
+/// The transcript of `key` as Claude Code draws it. A `Tool` and its `ToolResult` (matched
+/// by id) are one block, keyed by the tool's `seq`, like the prompt row; `open` blocks show
+/// all of their output; the `cursor` block is highlighted.
+pub fn feed_lines(agents: &Agents, key: &AgentKey, v: &FeedView) -> Vec<Line<'static>> {
+    build(agents, key, v).0
 }
 
 type Spans = BTreeMap<u64, (usize, usize)>;
 
-/// The lines, and for each box the line range `[top, bottom)` it fills.
-fn build(
-    events: &[&Event],
+/// `HH:MM` of an RFC 3339 timestamp, as written in it.
+fn hhmm(s: &str) -> Option<String> {
+    let t = s.get(11..16)?;
+    (s.as_bytes().get(13) == Some(&b':') && t.bytes().all(|b| b.is_ascii_digit() || b == b':'))
+        .then(|| t.to_string())
+}
+
+/// Status of each relayed message (by the `User` event's `seq`): read by main, then
+/// forwarded by a later `SendMessage` to its sub-agent (one forward each), or not
+/// forwarded when the step ended first.
+fn relay_statuses(events: &[&Event]) -> BTreeMap<u64, &'static str> {
+    let mut m = BTreeMap::new();
+    let mut waiting: Vec<(u64, &str)> = vec![];
+    for e in events {
+        match e {
+            Event::User {
+                seq, to: Some(t), ..
+            } => {
+                m.insert(*seq, "read by main");
+                waiting.push((*seq, t.agent.as_str()));
+            }
+            Event::Tool {
+                tool, to: Some(to), ..
+            } if tool == "SendMessage" => {
+                if let Some(i) = waiting.iter().position(|(_, a)| a == to) {
+                    m.insert(waiting.remove(i).0, "forwarded");
+                }
+            }
+            Event::End { .. } => {
+                for (s, _) in waiting.drain(..) {
+                    m.insert(s, "not forwarded");
+                }
+            }
+            _ => {}
+        }
+    }
+    m
+}
+
+/// The owner's message on a shaded row, then its status line.
+fn owner_rows(
+    out: &mut Vec<Line<'static>>,
     width: usize,
-    open: &BTreeSet<u64>,
-    cursor: Option<u64>,
-) -> (Vec<Line<'static>>, Spans) {
-    let width = width.max(8);
+    text: &str,
+    to: Option<&str>,
+    at: Option<String>,
+    status: &str,
+) {
+    let shown = match to {
+        Some(n) => format!("to {n}: {text}"),
+        None => text.to_string(),
+    };
+    let mut rows = theme::wrap(&shown, width.saturating_sub(2));
+    if rows.is_empty() {
+        rows.push(String::new());
+    }
+    let shade = Style::default().bg(theme::paint(theme::SHADE));
+    for (i, l) in rows.into_iter().enumerate() {
+        let lead = if i == 0 { "> " } else { "  " };
+        out.push(
+            Line::from(vec![
+                Span::styled(lead, theme::bold(theme::YOU)),
+                Span::styled(l, theme::bright()),
+            ])
+            .style(shade),
+        );
+    }
+    let when = at.map(|t| format!("{t} · ")).unwrap_or_default();
+    out.push(Line::styled(
+        format!("  you · {when}{status}"),
+        theme::faint(),
+    ));
+}
+
+/// A tool call's head, wrapped: `⏺ Tool(summary)`, the tool name bold.
+fn tool_head(glyph: char, colour: u32, tool: &str, arg: &str, width: usize) -> Vec<Line<'static>> {
+    let text = if arg.is_empty() {
+        tool.to_string()
+    } else {
+        format!("{tool}({arg})")
+    };
+    let rows = theme::wrap(&text, width.saturating_sub(2));
+    let mut out = vec![];
+    for (i, l) in rows.into_iter().enumerate() {
+        let mut sp = vec![];
+        if i == 0 {
+            sp.push(Span::styled(format!("{glyph} "), theme::fg(colour)));
+            let n = tool.chars().count().min(l.chars().count());
+            let (a, b) = l.split_at(l.char_indices().nth(n).map_or(l.len(), |(i, _)| i));
+            sp.push(Span::styled(a.to_string(), theme::bold(theme::BRIGHT)));
+            sp.push(Span::styled(b.to_string(), theme::text()));
+        } else {
+            sp.push(Span::raw("  "));
+            sp.push(Span::styled(l, theme::text()));
+        }
+        out.push(Line::from(sp));
+    }
+    if out.is_empty() {
+        out.push(Line::from(Span::styled(
+            glyph.to_string(),
+            theme::fg(colour),
+        )));
+    }
+    out
+}
+
+/// `inlines` broken into lines of at most `width` characters at spaces (a longer word is
+/// broken); each line's spans keep their style.
+fn wrap_inlines(inl: &[Inline], width: usize, base: Style) -> Vec<Vec<Span<'static>>> {
+    let width = width.max(1);
+    let mut cells: Vec<(char, Style)> = vec![];
+    for i in inl {
+        let (t, st) = match i {
+            Inline::Text(t) => (t, base),
+            Inline::Bold(t) => (t, base.add_modifier(Modifier::BOLD)),
+            Inline::Code(t) => (t, theme::fg(theme::CODE)),
+        };
+        cells.extend(t.chars().map(|c| (c, st)));
+    }
+    let mut lines: Vec<Vec<(char, Style)>> = vec![];
+    let mut cur: Vec<(char, Style)> = vec![];
+    for mut word in cells
+        .split(|(c, _)| c.is_whitespace())
+        .filter(|w| !w.is_empty())
+    {
+        while word.len() > width {
+            if !cur.is_empty() {
+                lines.push(std::mem::take(&mut cur));
+            }
+            lines.push(word[..width].to_vec());
+            word = &word[width..];
+        }
+        if !cur.is_empty() && cur.len() + 1 + word.len() > width {
+            lines.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push((' ', base));
+        }
+        cur.extend_from_slice(word);
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+        .into_iter()
+        .map(|cells| {
+            let mut spans: Vec<Span<'static>> = vec![];
+            let mut text = String::new();
+            let mut style: Option<Style> = None;
+            for (c, st) in cells {
+                if let Some(s) = style.filter(|s| *s != st) {
+                    spans.push(Span::styled(std::mem::take(&mut text), s));
+                }
+                style = Some(st);
+                text.push(c);
+            }
+            if let Some(s) = style {
+                spans.push(Span::styled(text, s));
+            }
+            spans
+        })
+        .collect()
+}
+
+/// `inl` wrapped behind `lead` (the continuation lines are indented as far).
+fn led_rows(rows: &mut Vec<Vec<Span<'static>>>, lead: &str, inl: &[Inline], room: usize) {
+    let n = lead.chars().count();
+    for (i, mut r) in wrap_inlines(inl, room.saturating_sub(n), theme::text())
+        .into_iter()
+        .enumerate()
+    {
+        let l = if i == 0 {
+            lead.to_string()
+        } else {
+            " ".repeat(n)
+        };
+        r.insert(0, Span::styled(l, theme::text()));
+        rows.push(r);
+    }
+}
+
+/// The agent's text as markdown, behind a `⏺`.
+fn text_lines(text: &str, width: usize) -> Vec<Line<'static>> {
+    let room = width.saturating_sub(2).max(1);
+    let mut rows: Vec<Vec<Span<'static>>> = vec![];
+    for b in blocks(text) {
+        match b {
+            Block::Para(inl) => rows.extend(wrap_inlines(&inl, room, theme::text())),
+            Block::Heading(_, inl) => {
+                rows.extend(wrap_inlines(&inl, room, theme::bold(theme::BRIGHT)));
+            }
+            Block::Bullet(ind, inl) => {
+                led_rows(&mut rows, &format!("{}• ", "  ".repeat(ind)), &inl, room);
+            }
+            Block::Numbered(n, inl) => led_rows(&mut rows, &format!("{n}. "), &inl, room),
+            Block::Code(lines) => {
+                let inner = room.saturating_sub(2).max(1);
+                for l in lines {
+                    let cs: Vec<char> = l.chars().collect();
+                    if cs.is_empty() {
+                        rows.push(vec![Span::raw("  ")]);
+                    }
+                    for chunk in cs.chunks(inner) {
+                        rows.push(vec![Span::styled(
+                            format!("  {}", chunk.iter().collect::<String>()),
+                            theme::fg(theme::CODE),
+                        )]);
+                    }
+                }
+            }
+        }
+    }
+    if rows.is_empty() {
+        rows.push(vec![]);
+    }
+    rows.into_iter()
+        .enumerate()
+        .map(|(i, mut r)| {
+            let lead = if i == 0 { "⏺ " } else { "  " };
+            r.insert(0, Span::styled(lead, theme::text()));
+            Line::from(r)
+        })
+        .collect()
+}
+
+/// The lines, and for each block the line range `[top, bottom)` it fills.
+fn build(agents: &Agents, key: &AgentKey, v: &FeedView) -> (Vec<Line<'static>>, Spans) {
+    let width = v.width.max(8);
+    let views = agents.list();
+    let events: Vec<&Event> = agents.events_for(key).collect();
     let tools: BTreeSet<&str> = events
         .iter()
         .filter_map(|e| match e {
@@ -297,15 +689,17 @@ fn build(
         })
         .collect();
     let mut results: BTreeMap<&str, &Event> = BTreeMap::new();
-    for e in events {
+    for e in &events {
         if let Event::ToolResult { r#for, .. } = e {
             results.entry(r#for.as_str()).or_insert(e);
         }
     }
+    let relays = relay_statuses(&events);
+    let highlight = Style::default().bg(theme::paint(theme::SELECTION));
     let mut out: Vec<Line<'static>> = vec![];
     let mut spans = Spans::new();
     let mut prompt = true;
-    for e in events {
+    for e in &events {
         match e {
             Event::Tool {
                 seq,
@@ -317,74 +711,148 @@ fn build(
                 ..
             } => {
                 let top = out.len();
-                let mut head = Line::from(vec![
-                    Span::styled("● ", theme::text()),
-                    Span::styled(truncate(tool, width), theme::bold(theme::BRIGHT)),
-                    Span::styled(
-                        format!(
-                            " {}",
-                            truncate(summary, width.saturating_sub(tool.chars().count() + 3))
-                        ),
-                        theme::text(),
-                    ),
-                ]);
-                if cursor == Some(*seq) {
-                    head = head.style(Style::default().bg(theme::paint(theme::SELECTION)));
-                }
-                out.push(head);
-                let mut body: Vec<Line<'static>> = vec![];
-                let room = width.saturating_sub(BODY_PAD.chars().count());
-                if let Some(d) = diff.as_ref().filter(|d| !d.lines.is_empty()) {
-                    for l in &d.lines {
-                        let (mark, c) = if l.added {
-                            ('+', theme::DONE)
-                        } else {
-                            ('-', theme::FAILED)
-                        };
-                        body.push(Line::styled(
-                            format!("{mark} {}", truncate(&l.text, room.saturating_sub(2))),
-                            theme::fg(c),
-                        ));
-                    }
-                    if d.more > 0 {
-                        body.push(Line::styled(format!("+{} more", d.more), theme::faint()));
-                    }
-                }
-                for t in todos.iter().flatten() {
-                    let (g, st) = match t.status.as_str() {
-                        "completed" => ('☑', theme::faint()),
-                        "in_progress" => ('◐', theme::text()),
-                        _ => ('☐', theme::text()),
-                    };
-                    body.push(Line::styled(
-                        format!("{g} {}", truncate(&t.text, room.saturating_sub(2))),
-                        st,
+                let sub = views
+                    .iter()
+                    .find(|a| matches!(&a.key, AgentKey::SubAgent(s) if s == id));
+                let result = results.get(id.as_str()).copied();
+                let running = result.is_none()
+                    && sub
+                        .is_some_and(|a| matches!(a.state, AgentState::Working | AgentState::Asks));
+                let (glyph, gc) = match result {
+                    _ if running => ('◐', theme::WORKING),
+                    Some(Event::ToolResult { ok: false, .. }) => ('⏺', theme::FAILED),
+                    Some(_) => ('⏺', theme::DONE),
+                    None => ('⏺', theme::TEXT),
+                };
+                let arg = sub.map_or(summary.as_str(), |a| a.label.as_str());
+                let mut head = tool_head(glyph, gc, tool, arg, width);
+                if running
+                    && let (Some(last), Some(t)) = (
+                        head.last_mut(),
+                        agents.elapsed(&AgentKey::SubAgent(id.clone()), v.now),
+                    )
+                {
+                    last.spans.push(Span::styled(
+                        format!(" · running {}", took(t)),
+                        theme::faint(),
                     ));
                 }
-                if let Some(Event::ToolResult {
-                    ok, head, lines, ..
-                }) = results.get(id.as_str())
-                {
-                    let c = if *ok { theme::TEXT } else { theme::FAILED };
-                    let all: Vec<&str> = if head.is_empty() {
-                        vec![]
-                    } else {
-                        head.split('\n').collect()
+                if v.cursor == Some(*seq) {
+                    head = head.into_iter().map(|l| l.style(highlight)).collect();
+                }
+                out.extend(head);
+                let room = width.saturating_sub(BODY_PAD.chars().count());
+                let mut body: Vec<Line<'static>> = vec![];
+                if let (Some(a), true) = (sub, running) {
+                    // its own calls, behind a rule; the newest one is still going
+                    let calls: Vec<(&String, &String)> = agents
+                        .events_for(&a.key)
+                        .filter_map(|e| match e {
+                            Event::Tool { tool, summary, .. } => Some((tool, summary)),
+                            _ => None,
+                        })
+                        .collect();
+                    for (i, (t, s)) in calls.iter().enumerate() {
+                        let (g, c) = if i + 1 == calls.len() {
+                            ('◐', theme::WORKING)
+                        } else {
+                            ('⏺', theme::DONE)
+                        };
+                        for (j, mut l) in tool_head(g, c, t, s, width.saturating_sub(4))
+                            .into_iter()
+                            .enumerate()
+                        {
+                            let lead = if j == 0 { "  │ " } else { "  │   " };
+                            l.spans
+                                .insert(0, Span::styled(lead, theme::fg(theme::FRAME)));
+                            out.push(l);
+                        }
+                    }
+                } else if let Some(a) = sub {
+                    let (ok, answer): (bool, Vec<&str>) = match result {
+                        Some(Event::ToolResult { ok, head, .. }) => {
+                            (*ok, head.lines().collect::<Vec<_>>())
+                        }
+                        _ => (true, vec![]),
                     };
-                    let shown = if open.contains(seq) {
-                        all.len()
+                    let n = a.tool_calls;
+                    let mut tail = format!("{n} tool {}", if n == 1 { "call" } else { "calls" });
+                    if let Some(t) = a.took {
+                        tail.push_str(&format!(" · {}", took(t)));
+                    }
+                    let c = if ok { theme::TEXT } else { theme::FAILED };
+                    let shown = if v.open.contains(seq) {
+                        answer.len()
                     } else {
-                        all.len().min(COLLAPSED)
+                        answer.len().min(1)
                     };
-                    for l in &all[..shown] {
+                    for l in &answer[..shown.saturating_sub(1)] {
                         body.push(Line::styled(truncate(l, room), theme::fg(c)));
                     }
-                    let left = (*lines as usize).saturating_sub(shown);
-                    if left > 0 {
+                    let mut sp = vec![];
+                    if shown > 0 {
+                        let l = truncate(
+                            answer[shown - 1],
+                            room.saturating_sub(tail.chars().count() + 3),
+                        );
+                        sp.push(Span::styled(l, theme::fg(c)));
+                        sp.push(Span::styled(" · ", theme::faint()));
+                    }
+                    sp.push(Span::styled(tail, theme::faint()));
+                    body.push(Line::from(sp));
+                } else {
+                    if let Some(d) = diff.as_ref().filter(|d| !d.lines.is_empty()) {
+                        for l in &d.lines {
+                            let (mark, c) = if l.added {
+                                ('+', theme::DONE)
+                            } else {
+                                ('-', theme::FAILED)
+                            };
+                            body.push(Line::styled(
+                                format!("{mark} {}", truncate(&l.text, room.saturating_sub(2))),
+                                theme::fg(c),
+                            ));
+                        }
+                        if d.more > 0 {
+                            body.push(Line::styled(format!("+{} more", d.more), theme::faint()));
+                        }
+                    }
+                    for t in todos.iter().flatten() {
+                        let (g, st) = match t.status.as_str() {
+                            "completed" => ('☑', theme::faint()),
+                            "in_progress" => ('◐', theme::text()),
+                            _ => ('☐', theme::text()),
+                        };
                         body.push(Line::styled(
-                            format!("+{left} {}", plural(left)),
-                            theme::faint(),
+                            format!("{g} {}", truncate(&t.text, room.saturating_sub(2))),
+                            st,
                         ));
+                    }
+                    if let Some(Event::ToolResult {
+                        ok, head, lines, ..
+                    }) = result
+                    {
+                        let c = if *ok { theme::TEXT } else { theme::FAILED };
+                        let all: Vec<&str> = if head.is_empty() {
+                            vec![]
+                        } else {
+                            head.split('\n').collect()
+                        };
+                        let shown = if v.open.contains(seq) {
+                            all.len()
+                        } else {
+                            all.len().min(COLLAPSED)
+                        };
+                        for l in &all[..shown] {
+                            body.push(Line::styled(truncate(l, room), theme::fg(c)));
+                        }
+                        let left = (*lines as usize).saturating_sub(shown);
+                        if left > 0 {
+                            body.push(Line::styled(
+                                format!("… +{left} {}", plural(left)),
+                                theme::faint(),
+                            ));
+                        }
                     }
                 }
                 for (i, l) in body.into_iter().enumerate() {
@@ -412,35 +880,44 @@ fn build(
                     }
                 }
             }
-            Event::Text { text, .. } => {
-                for l in theme::wrap(text, width) {
-                    out.push(Line::styled(l, theme::text()));
-                }
-            }
-            Event::User { text, .. } => {
-                let you = theme::fg(theme::YOU);
+            Event::Text { text, .. } => out.extend(text_lines(text, width)),
+            Event::User { seq, text, at, to } => {
                 if prompt {
                     prompt = false;
+                    let top = out.len();
                     let n = text.lines().count();
-                    let first = text.lines().next().unwrap_or_default();
-                    out.push(Line::styled(
-                        format!("› {}", truncate(first, width.saturating_sub(2))),
-                        you,
-                    ));
-                    if n > 1 {
-                        out.push(Line::styled(
-                            format!("  +{} {}", n - 1, plural(n - 1)),
-                            theme::faint(),
-                        ));
+                    let mut head =
+                        Line::styled(format!("▸ step prompt ({n} {})", plural(n)), theme::faint());
+                    if v.cursor == Some(*seq) {
+                        head = head.style(highlight);
                     }
+                    out.push(head);
+                    if v.open.contains(seq) {
+                        for l in text.lines() {
+                            let rows = theme::wrap(l, width.saturating_sub(2));
+                            if rows.is_empty() {
+                                out.push(Line::styled("", theme::faint()));
+                            }
+                            for r in rows {
+                                out.push(Line::styled(format!("  {r}"), theme::faint()));
+                            }
+                        }
+                    }
+                    spans.insert(*seq, (top, out.len()));
                 } else {
-                    for (i, l) in theme::wrap(text, width.saturating_sub(2))
-                        .into_iter()
-                        .enumerate()
-                    {
-                        let lead = if i == 0 { "› " } else { "  " };
-                        out.push(Line::styled(format!("{lead}{l}"), you));
-                    }
+                    let status = if to.is_some() {
+                        relays.get(seq).copied().unwrap_or("read by main")
+                    } else {
+                        "read"
+                    };
+                    owner_rows(
+                        &mut out,
+                        width,
+                        text,
+                        to.as_ref().map(|t| t.name.as_str()),
+                        at.as_deref().and_then(hhmm),
+                        status,
+                    );
                 }
             }
             Event::Output { text, .. } => out
@@ -451,32 +928,36 @@ fn build(
                 outcome,
                 turns,
                 cost_usd,
+                duration_ms,
                 ..
             } => {
-                let mut s = format!("end: {outcome}");
+                let ok = outcome == "success";
+                let mut parts = vec![if ok {
+                    "✓ step passed".to_string()
+                } else {
+                    format!("✕ {outcome}")
+                }];
                 if let Some(t) = turns {
-                    s.push_str(&format!(" · {t} turns"));
+                    parts.push(format!("{t} turn{}", if *t == 1 { "" } else { "s" }));
+                }
+                if let Some(ms) = duration_ms {
+                    parts.push(took(Duration::from_millis(*ms)));
                 }
                 if let Some(c) = cost_usd {
-                    s.push_str(&format!(" · {}", usd(*c)));
+                    parts.push(usd(*c));
                 }
-                let c = if outcome == "success" {
-                    theme::DONE
-                } else {
-                    theme::FAILED
-                };
-                out.push(Line::styled(s, theme::fg(c)));
+                let c = if ok { theme::DONE } else { theme::FAILED };
+                out.push(Line::styled(parts.join(" · "), theme::fg(c)));
             }
             Event::Step {
-                index,
-                total,
                 name,
                 attempt,
+                first_line,
                 ..
             } => {
-                prompt = true;
+                prompt = *first_line == FirstLine::Prompt;
                 out.push(Line::styled(
-                    format!("── step {name} {index}/{total} · try {attempt}"),
+                    format!("── {name} · try {attempt} ──"),
                     theme::fg(theme::WORKING),
                 ));
             }
@@ -484,6 +965,29 @@ fn build(
                 format!("waiting: {why}"),
                 theme::fg(theme::NEEDS_YOU),
             )),
+        }
+    }
+    if *key == AgentKey::Main {
+        for m in v.sent {
+            let to = m.to.as_ref().map(|t| t.name.as_str());
+            let at = Some(format!("{:02}:{:02}", m.at.hour(), m.at.minute()));
+            owner_rows(&mut out, width, &m.text, to, at, "sent");
+        }
+        for q in v.queued {
+            let text = q.get("text").and_then(Value::as_str).unwrap_or_default();
+            let to = q.get("target").and_then(Value::as_str).map(|t| {
+                views
+                    .iter()
+                    .find(|a| a.agent_id.as_deref() == Some(t))
+                    .map_or("sub-agent", |a| a.label.as_str())
+            });
+            let at = q.get("queued_at").and_then(Value::as_str).and_then(hhmm);
+            owner_rows(&mut out, width, text, to, at, "queued");
+        }
+        if let Some(n) = v.notice.filter(|n| !n.is_empty()) {
+            for l in theme::wrap(n, width) {
+                out.push(Line::styled(l, theme::faint()));
+            }
         }
     }
     (out, spans)

@@ -243,10 +243,22 @@ fn rows(app: &App, t: &Ticket, w: usize, zoomed: bool) -> Vec<Row> {
                 .map_or("", |s| s.name.as_str());
             rows.push(blank());
             rows.push(head(&format!("transcript · {name}")));
-            let events: Vec<&crate::live::Event> = sv.events.iter().collect();
+            let mut agents = crate::tui::agents::Agents::new();
+            for e in &sv.events {
+                agents.apply(e);
+            }
             let none = std::collections::BTreeSet::new();
+            let view = super::live::FeedView {
+                width: w,
+                open: &none,
+                cursor: None,
+                now: std::time::Instant::now(),
+                sent: &[],
+                queued: &[],
+                notice: None,
+            };
             rows.extend(
-                super::live::feed_lines(&events, w, &none, None)
+                super::live::feed_lines(&agents, &crate::tui::agents::AgentKey::Main, &view)
                     .into_iter()
                     .map(Row::new),
             );

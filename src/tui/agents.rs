@@ -190,6 +190,19 @@ impl Agents {
         v
     }
 
+    /// How long the agent has worked: from its first event to its end, or to `now` while it
+    /// runs. `None` before any event (and for an unknown sub-agent).
+    pub fn elapsed(&self, key: &AgentKey, now: Instant) -> Option<Duration> {
+        let (start, end) = match key {
+            AgentKey::Main => (self.main_start, self.main_end),
+            AgentKey::SubAgent(id) => {
+                let s = self.subs.iter().find(|s| &s.id == id)?;
+                (Some(s.start), s.end)
+            }
+        };
+        start.map(|s| end.unwrap_or(now).saturating_duration_since(s))
+    }
+
     /// Sub-agents not yet done plus the main agent while it runs.
     pub fn active_count(&self) -> usize {
         self.list()
@@ -292,6 +305,24 @@ mod tests {
             claude: false,
             first_line: Default::default(),
         }
+    }
+
+    #[test]
+    fn elapsed_runs_to_now_while_working_and_stops_at_the_end() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut a = Agents::new();
+        assert_eq!(a.elapsed(&AgentKey::Main, at(5)), None);
+        a.apply_at(&tool(1, "h1", None, "Agent"), at(0));
+        assert_eq!(
+            a.elapsed(&AgentKey::Main, at(134)),
+            Some(Duration::from_secs(134))
+        );
+        let sub = AgentKey::SubAgent("h1".into());
+        assert_eq!(a.elapsed(&sub, at(62)), Some(Duration::from_secs(62)));
+        a.apply_at(&result_with("h1", true, None), at(38));
+        assert_eq!(a.elapsed(&sub, at(500)), Some(Duration::from_secs(38)));
+        assert_eq!(a.elapsed(&AgentKey::SubAgent("nope".into()), at(1)), None);
     }
 
     #[test]

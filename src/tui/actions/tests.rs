@@ -1715,7 +1715,7 @@ async fn enter_in_the_zoomed_live_part_opens_the_picked_box() {
     assert!(f.app.live_open.contains(&2));
     f.key(KeyCode::Enter).await;
     assert!(f.app.live_open.is_empty());
-    // a new step forgets the boxes
+    // a new step keeps the boxes: the feed keeps every step's events
     f.key(KeyCode::Enter).await;
     f.app.apply(crate::tui::client::Msg::Live {
         ticket: "T-1".into(),
@@ -1730,7 +1730,7 @@ async fn enter_in_the_zoomed_live_part_opens_the_picked_box() {
         },
         job: None,
     });
-    assert!(f.app.live_open.is_empty() && f.app.live_cursor.is_none());
+    assert!(f.app.live_open.contains(&2) && f.app.live_cursor == Some(2));
 }
 
 #[tokio::test]

@@ -3,13 +3,14 @@
 use super::agents::{AgentKey, Agents};
 use super::client::Msg;
 use super::view;
-use crate::live::Event;
+use crate::live::{Event, RelayTo};
 use crate::ticket::{Status, Ticket};
 use crate::transcripts::RunInfo;
 use serde_json::Value;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
+use time::OffsetDateTime;
 
 const FLASH: Duration = Duration::from_secs(5);
 /// Events fetched per page of a saved step.
@@ -40,6 +41,23 @@ impl Saved {
             error: None,
         }
     }
+}
+
+/// A message the owner sent that the transcript has not shown yet (claude has not replayed
+/// it): drawn with the status `sent` until a `User` event with the same text arrives.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SentMsg {
+    pub text: String,
+    pub at: OffsetDateTime,
+    pub to: Option<RelayTo>,
+}
+
+/// Which side of the zoomed live part takes `j`/`k`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LiveFocus {
+    #[default]
+    Transcript,
+    List,
 }
 
 pub struct App {
@@ -84,6 +102,11 @@ pub struct App {
     pub live_open: BTreeSet<u64>,
     /// The tool box picked in the zoomed live part.
     pub live_cursor: Option<u64>,
+    /// Ticket id -> the messages sent to it that the feed has not replayed yet.
+    pub sent: BTreeMap<String, Vec<SentMsg>>,
+    pub live_focus: LiveFocus,
+    /// The row of the agents list under the cursor while the list has the focus.
+    pub agent_cursor: usize,
     /// Width and height of the live feed as last drawn (set by the drawing).
     pub live_width: Cell<u16>,
     pub live_height: Cell<u16>,
@@ -124,6 +147,9 @@ impl Default for App {
             live_scroll: 0,
             live_open: BTreeSet::new(),
             live_cursor: None,
+            sent: BTreeMap::new(),
+            live_focus: LiveFocus::Transcript,
+            agent_cursor: 0,
             live_width: Cell::new(0),
             live_height: Cell::new(0),
             saved: None,
@@ -185,10 +211,17 @@ impl App {
         match m {
             Msg::Changed => self.needs_reload = true,
             Msg::Live { ticket, event, .. } => {
-                if matches!(event, Event::Step { .. })
-                    && self.followed.as_deref() == Some(ticket.as_str())
+                // The boxes outlive steps (the feed keeps every step's events); they are
+                // forgotten when the followed ticket changes (see `actions`).
+                if let Event::User { text, .. } = &event
+                    && let Some(v) = self.sent.get_mut(&ticket)
                 {
-                    self.clear_boxes();
+                    if let Some(i) = v.iter().position(|m| &m.text == text) {
+                        v.remove(i);
+                    }
+                    if v.is_empty() {
+                        self.sent.remove(&ticket);
+                    }
                 }
                 // A feed scrolled up stays where it is while lines arrive below it.
                 let keep = self.live_scroll > 0
@@ -510,6 +543,43 @@ mod tests {
         a.live_scroll = 4;
         a.apply(note(2));
         assert_eq!(a.live_scroll, 5);
+    }
+
+    #[test]
+    fn a_replayed_message_drops_its_sent_entry_and_a_step_keeps_the_boxes() {
+        let mut a = App::new();
+        a.followed = Some("T".into());
+        let sent = |text: &str| SentMsg {
+            text: text.into(),
+            at: time::OffsetDateTime::UNIX_EPOCH,
+            to: None,
+        };
+        a.sent.insert("T".into(), vec![sent("one"), sent("two")]);
+        a.live_open.insert(4);
+        a.live_cursor = Some(4);
+        let live = |event| Msg::Live {
+            ticket: "T".into(),
+            event,
+            job: None,
+        };
+        a.apply(live(Event::User {
+            seq: 1,
+            text: "two".into(),
+            at: None,
+            to: None,
+        }));
+        assert_eq!(a.sent["T"].len(), 1);
+        assert_eq!(a.sent["T"][0].text, "one");
+        a.apply(live(Event::Step {
+            index: 1,
+            total: 2,
+            name: "agent".into(),
+            attempt: 1,
+            job: None,
+            claude: true,
+            first_line: crate::live::FirstLine::Prompt,
+        }));
+        assert!(a.live_open.contains(&4) && a.live_cursor == Some(4));
     }
 
     #[test]
