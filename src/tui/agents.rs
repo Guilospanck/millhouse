@@ -17,6 +17,8 @@ pub enum AgentKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentState {
+    /// Not started yet: no Claude step has run (only drawn for the placeholder `main`).
+    Idle,
     Working,
     Asks,
     Done,

@@ -2054,6 +2054,33 @@ fn a_blocked_ticket_that_only_prepared_shows_no_agents_and_no_spinner() {
 }
 
 #[test]
+fn main_does_not_spin_while_a_running_ticket_is_still_preparing() {
+    let mut a = app(vec![ticket("W-2", Status::Working)]);
+    a.ticket = Some("W-2".into());
+    a.followed = Some("W-2".into());
+    a.runner = Some(json!({"tickets": [{"id": "W-2", "step": "prepare", "index": 1, "total": 3}]}));
+    a.apply_live("W-2", &plain_step("prepare", false));
+    // wide (agents list) and narrow (tabs): the placeholder `main` is idle
+    for w in [140, 50] {
+        let (b, _) = render(&a, &zoom(Part::Live), w, 30);
+        let t = all(&b);
+        // The frame's title spins for a working ticket; the `main` row must not.
+        let row = t
+            .lines()
+            .find(|l| l.contains("main"))
+            .unwrap_or_else(|| panic!("{t}"));
+        assert!(!row.contains('◐'), "{row}");
+        for s in theme::SPINNER {
+            assert!(!row.contains(s), "spinner {s} in {row}");
+        }
+    }
+    // the Claude step starts: now it works
+    a.apply_live("W-2", &plain_step("agent", true));
+    let (b, _) = render(&a, &zoom(Part::Live), 140, 30);
+    assert!(all(&b).contains('◐'));
+}
+
+#[test]
 fn a_working_agent_of_a_ticket_the_runner_does_not_run_does_not_spin() {
     let mut a = app(vec![ticket("W-1", Status::Working)]);
     a.ticket = Some("W-1".into());

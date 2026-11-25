@@ -283,7 +283,10 @@ impl ServerProbe for RealProbe {
                 .success()
                 .then(|| String::from_utf8_lossy(&o.stdout).into_owned())
         };
-        let pid = serve_pid(&ps(&["-axo", "pid=,command="])?)?;
+        // Only this user's processes: another user's server says nothing about ours.
+        // SAFETY: `getuid` has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() }.to_string();
+        let pid = serve_pid(&ps(&["-U", &uid, "-o", "pid=,command="])?)?;
         let secs = etime_secs(&ps(&["-o", "etime=", "-p", &pid.to_string()])?)?;
         SystemTime::now().checked_sub(Duration::from_secs(secs))
     }
@@ -317,16 +320,19 @@ fn resolve_program(program: &Path, path: Option<&std::ffi::OsStr>) -> Option<Pat
         .and_then(|p| fs::canonicalize(p).ok())
 }
 
-/// The pid of the process whose command is `<...>/osh mcp serve`, from `ps -axo pid=,command=`.
+/// The pid of the process whose command is `<...>/osh mcp serve`, from `ps -o pid=,command=`.
+/// More than one such process means the age cannot be told: `None`.
 fn serve_pid(ps: &str) -> Option<u32> {
-    ps.lines().find_map(|l| {
+    let mut found = ps.lines().filter_map(|l| {
         let (pid, cmd) = l.trim().split_once(char::is_whitespace)?;
         let t: Vec<&str> = cmd.split_whitespace().collect();
         match t.as_slice() {
             [prog, "mcp", "serve"] if Path::new(prog).file_name()? == "osh" => pid.parse().ok(),
             _ => None,
         }
-    })
+    });
+    let pid = found.next()?;
+    found.next().is_none().then_some(pid)
 }
 
 /// Seconds in `ps -o etime=` (`[[dd-]hh:]mm:ss`).
@@ -340,12 +346,17 @@ fn etime_secs(s: &str) -> Option<u64> {
         .split(':')
         .map(|p| p.parse().ok())
         .collect::<Option<_>>()?;
-    let secs = match parts.as_slice() {
-        [m, s] => m * 60 + s,
-        [h, m, s] => h * 3600 + m * 60 + s,
+    let (h, m, s) = match parts.as_slice() {
+        [m, s] => (0, *m, *s),
+        [h, m, s] => (*h, *m, *s),
         _ => return None,
     };
-    Some(days * 86400 + secs)
+    if m >= 60 || s >= 60 || (days > 0 && h >= 24) {
+        return None;
+    }
+    days.checked_mul(86400)?
+        .checked_add(h.checked_mul(3600)?)?
+        .checked_add(m * 60 + s)
 }
 
 impl SetupOpts {
@@ -1089,6 +1100,9 @@ mod tests {
         let ps = "  101 /usr/bin/foo osh mcp serve\n73183 /opt/homebrew/bin/osh mcp serve\n  9 vim osh mcp serve.txt\n";
         assert_eq!(serve_pid(ps), Some(73183));
         assert_eq!(serve_pid("1 /bin/zsh\n"), None);
+        // Two servers: which one is "the" server cannot be told.
+        let two = "7 /opt/homebrew/bin/osh mcp serve\n8 /usr/local/bin/osh mcp serve\n";
+        assert_eq!(serve_pid(two), None);
     }
 
     #[test]
@@ -1098,6 +1112,11 @@ mod tests {
         assert_eq!(etime_secs("02:01:05"), Some(7265));
         assert_eq!(etime_secs("5-02:01:05"), Some(5 * 86400 + 7265));
         assert_eq!(etime_secs("x"), None);
+        // Out of range fields and huge values: no answer, never a panic.
+        assert_eq!(etime_secs("01:75"), None);
+        assert_eq!(etime_secs("1-25:00:00"), None);
+        assert_eq!(etime_secs("99999999999999999-00:00:00"), None);
+        assert_eq!(etime_secs("99999999999999999:00:00"), None);
     }
 
     #[test]

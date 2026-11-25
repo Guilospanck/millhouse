@@ -99,14 +99,14 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
     f.render_widget(Paragraph::new(lines), feed);
 }
 
-/// The agents of a ticket, `main` alone before any event.
+/// The agents of a ticket; before any Claude step, `main` alone and idle (no spinner).
 pub fn list_or_main(agents: &Agents) -> Vec<AgentView> {
     let mut list = agents.list();
     if list.is_empty() {
         list.push(AgentView {
             key: AgentKey::Main,
             label: "main".into(),
-            state: AgentState::Working,
+            state: AgentState::Idle,
             agent_id: None,
             tool_calls: 0,
             took: None,
@@ -172,6 +172,7 @@ fn draw_tabs(
 /// The glyph and colour of an agent in the list.
 fn list_glyph(app: &App, id: &str, s: AgentState) -> (char, u32) {
     match s {
+        AgentState::Idle => ('·', theme::FAINT),
         AgentState::Working if !super::ticket_runs(app, id) => ('·', theme::FAINT),
         AgentState::Working => ('◐', theme::WORKING),
         AgentState::Asks => ('◉', theme::NEEDS_YOU),

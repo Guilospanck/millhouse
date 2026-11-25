@@ -343,6 +343,7 @@ pub(super) fn computer_name(app: &App) -> String {
 /// Glyph and colour of an agent's state; the working one spins.
 pub(super) fn agent_glyph(s: AgentState, tick: usize) -> (char, u32) {
     match s {
+        AgentState::Idle => ('·', theme::FAINT),
         AgentState::Working => (theme::spinner(tick), theme::WORKING),
         AgentState::Asks => ('◉', theme::NEEDS_YOU),
         AgentState::Done => ('✓', theme::DONE),
