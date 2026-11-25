@@ -20,8 +20,12 @@ pub fn user_line(text: &str) -> String {
 pub const APPEND_SCRIPT: &str =
     r#"[ -f "$1" ] || { echo "no inbox" >&2; exit 3; }; printf '%s\n' "$2" >> "$1""#;
 
-/// Prints the line count of the inbox `$1`.
-pub const COUNT_SCRIPT: &str = r#"wc -l < "$1""#;
+/// Prints how many lines of the inbox `$1` claude will replay: all but those whose text
+/// starts with `/`, which claude runs as a command and never replays (a line written
+/// before such messages were refused would otherwise keep the step waiting forever).
+/// `grep -c` prints `0` and exits 1 when nothing matches; a missing file prints nothing.
+pub const COUNT_SCRIPT: &str =
+    r#"[ -f "$1" ] || exit 3; grep -c -v '^{"message":{"content":"/' "$1" || true"#;
 
 /// Counts replayed messages in claude output and notes a `result` after the last of them,
 /// the sub-agents started and the ones main sent a message to.
@@ -314,6 +318,8 @@ pub enum MessageError {
     Empty,
     TooLong,
     BadAgent,
+    /// The text starts with `/`: claude would take it as one of its commands.
+    SlashCommand,
     NeedsYou,
     NoSession,
     Done,
@@ -330,6 +336,10 @@ impl fmt::Display for MessageError {
             Self::Empty => write!(f, "the message is empty"),
             Self::TooLong => write!(f, "a message is at most {ANSWER_MAX_CHARS} characters"),
             Self::BadAgent => write!(f, "the sub-agent id is not valid"),
+            Self::SlashCommand => write!(
+                f,
+                "a message cannot start with /: claude commands do not work for an agent run by millhouse"
+            ),
             Self::NeedsYou => write!(f, "the agent waits for your answer; use the answer box"),
             Self::NoSession => write!(f, "no agent has worked on this ticket yet; queue it"),
             Self::Done => write!(f, "the ticket is done; its worktree is gone"),
@@ -366,6 +376,41 @@ mod tests {
             s.feed(p);
         }
         s
+    }
+
+    fn count(lines: &[String]) -> String {
+        let dir = std::env::temp_dir().join(format!("mh-count-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join(format!("inbox-{}.jsonl", lines.len()));
+        std::fs::write(
+            &f,
+            lines.iter().map(|l| format!("{l}\n")).collect::<String>(),
+        )
+        .unwrap();
+        let o = std::process::Command::new("sh")
+            .args(["-c", COUNT_SCRIPT, "sh"])
+            .arg(&f)
+            .output()
+            .unwrap();
+        std::fs::remove_file(&f).unwrap();
+        assert!(o.status.success(), "{o:?}");
+        String::from_utf8(o.stdout).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn the_count_leaves_out_lines_claude_runs_as_commands() {
+        // T-0008's inbox: the prompt, a `/btw` line claude never replayed, two messages.
+        let lines = [
+            user_line("You are carrying out one step"),
+            user_line("/btw how much is 5x2"),
+            user_line("how much is 5x2"),
+            user_line("and how much is 2**3"),
+        ];
+        assert_eq!(count(&lines), "3");
+        assert_eq!(count(&lines[1..2]), "0");
+        assert_eq!(count(&[user_line("a/b"), user_line(" /x")]), "2");
+        // the shape the count relies on: the text is the first thing on the line
+        assert!(user_line("/x").starts_with(r#"{"message":{"content":"/"#));
     }
 
     #[test]

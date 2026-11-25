@@ -837,9 +837,10 @@ async fn message_agent(
             Json(serde_json::json!({ "status": sent })),
         )),
         Err(e) => Err(match e {
-            MessageError::Empty | MessageError::TooLong | MessageError::BadAgent => {
-                ApiError::new(StatusCode::BAD_REQUEST, e.to_string())
-            }
+            MessageError::Empty
+            | MessageError::TooLong
+            | MessageError::BadAgent
+            | MessageError::SlashCommand => ApiError::new(StatusCode::BAD_REQUEST, e.to_string()),
             // The detail may name files; log it here, never send it.
             MessageError::Store(m) => {
                 eprintln!("millhouse: message failed: {m}");

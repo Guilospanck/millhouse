@@ -7011,6 +7011,19 @@ async fn a_message_is_checked_before_it_is_routed() {
         env.runner.message(&id, say(" \u{1b}\u{0}\n\u{7}")).await,
         Err(MessageError::Empty)
     );
+    // claude takes a leading `/` as one of its commands and never replays the line, so
+    // the step would wait for it forever.
+    for text in ["/btw how much is 5x2", "  /help"] {
+        assert_eq!(
+            env.runner.message(&id, say(text)).await,
+            Err(MessageError::SlashCommand),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        env.runner.message(&id, say("use a/b and then /tmp")).await,
+        Ok(Sent::Queued)
+    );
     assert_eq!(
         env.runner.message(&id, say(&"a".repeat(4001))).await,
         Err(MessageError::TooLong)
@@ -7019,7 +7032,8 @@ async fn a_message_is_checked_before_it_is_routed() {
         env.runner.message("T-9999", say("hi")).await,
         Err(MessageError::Store(_))
     ));
-    assert_eq!(env.state.ticket(&id).queue.len(), 1);
+    // the 4000-character one and the one with `/` inside; nothing refused was kept
+    assert_eq!(env.state.ticket(&id).queue.len(), 2);
     assert!(appends(&env.fake).is_empty());
 }
 

@@ -1616,6 +1616,12 @@ impl<T: OshTransport> Runner<T> {
         if m.agent.as_deref().is_some_and(|a| !valid_agent_id(a)) {
             return Err(MessageError::BadAgent);
         }
+        // claude runs a line starting with `/` as a command and never replays it, so the
+        // step would wait for that replay forever. (Relayed text is not the first thing on
+        // its line, so only a message to main is concerned.)
+        if m.agent.is_none() && m.text.trim_start().starts_with('/') {
+            return Err(MessageError::SlashCommand);
+        }
         let routing = self.inner.routing.lock().await;
         let inbox = lock(&self.inner.inboxes).get(id).cloned();
         if let Some(inbox) = inbox {
