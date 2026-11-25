@@ -531,6 +531,18 @@ impl StepFail {
     }
 }
 
+/// What claude says when `--resume` names a session it does not have.
+const NO_SESSION_TEXT: &str = "No conversation found with session ID";
+
+/// Whether a resumed call's report shows its session never began: no turn, or claude's
+/// "no such session" text.
+fn never_began(r: &ClaudeReport) -> bool {
+    r.num_turns == 0
+        || r.result
+            .as_deref()
+            .is_some_and(|t| t.contains(NO_SESSION_TEXT))
+}
+
 /// A follow-up run's start: the kept session it resumes and the queued message it
 /// answers, as its first line gives it.
 struct FollowUpStart {
@@ -2405,8 +2417,11 @@ impl<T: OshTransport> Runner<T> {
                     }
                     Usage::Ok | Usage::LimitHit => {}
                 }
+                // A follow-up's error counts as its session gone only on evidence that the
+                // session never began; one that worked and then failed is a failed step.
                 if let Some(lost) = lost()
                     && report.is_error
+                    && (resumed.is_some() || never_began(report))
                 {
                     return Err(lost);
                 }
@@ -2423,7 +2438,19 @@ impl<T: OshTransport> Runner<T> {
                     .read_file(sandbox, &step_result_file(&step, &plan.files()))
                     .await
                     .map_err(|why| failed(&step, why))?;
-                if out.exit_code != 0 {
+                // A follow-up needs evidence its session never began: its report says
+                // so, or, with none, its output does.
+                let gone = resumed.is_some()
+                    || match &report {
+                        Some((r, _, _)) => never_began(r),
+                        None => self
+                            .inner
+                            .osh
+                            .job_tail(job, TAIL_BYTES)
+                            .await
+                            .is_ok_and(|t| t.contains(NO_SESSION_TEXT)),
+                    };
+                if out.exit_code != 0 && gone {
                     return Err(lost);
                 }
             }

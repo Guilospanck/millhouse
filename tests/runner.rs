@@ -7643,11 +7643,9 @@ async fn a_follow_up_whose_session_is_gone_is_a_roadblock() {
         "result":"No conversation found with session ID: s-1"});
     env.fake
         .script("sandbox_apply", vec![Ok(json!({"name": "x"}))]);
-    let no_file = Ok(json!({"exit_code": 1, "stdout": "", "stderr": "No such file"}));
-    env.fake.script(
-        "sandbox_exec",
-        vec![job("j-prepare"), job("j-agent"), no_file],
-    );
+    // Its report says so: no other call is needed.
+    env.fake
+        .script("sandbox_exec", vec![job("j-prepare"), job("j-agent")]);
     env.fake
         .script("job_status", vec![running(), exited(0), exited(1)]);
     env.fake.output("j-agent", &format!("{gone}\n"));
@@ -7723,4 +7721,68 @@ async fn a_stale_follow_up_start_is_cleared_at_a_restart() {
     assert_eq!(s.start, None);
     assert_eq!(s.queue, vec![q("fix the typo")]);
     assert_eq!(env.status.chat_of(&id).unwrap().start, None);
+}
+
+/// A follow-up whose job exits 1 printing `out`, with no result file left.
+async fn follow_up_failing(env: &Env, out: &str) -> String {
+    let id = follow_up_ticket(env, Status::InReview);
+    env.fake
+        .script("sandbox_apply", vec![Ok(json!({"name": "x"}))]);
+    let no_file = Ok(json!({"exit_code": 1, "stdout": "", "stderr": "No such file"}));
+    env.fake.script(
+        "sandbox_exec",
+        vec![job("j-prepare"), job("j-agent"), no_file],
+    );
+    env.fake
+        .script("job_status", vec![running(), exited(0), exited(1)]);
+    env.fake.output("j-agent", out);
+    bounded(run_once(env)).await;
+    id
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follow_up_whose_session_is_gone_without_a_report_is_a_roadblock() {
+    let env = setup(1);
+    let id = follow_up_failing(&env, "No conversation found with session ID: s-1\n").await;
+    assert_eq!(blocked_reason(&ticket(&env, &id)), FOLLOW_UP_LOST);
+    let reads = calls_of(&env.fake, "sandbox_exec");
+    assert!(reads_result(&reads[2]["argv"]), "{reads:#?}");
+    assert_eq!(env.state.ticket(&id).queue, vec![q("fix the typo")]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follow_up_that_fails_after_working_is_a_failed_step() {
+    let env = setup(1);
+    let failed = json!({"type":"result","subtype":"error_during_execution","is_error":true,
+        "num_turns":12,"total_cost_usd":0.9,"result":"API Error: overloaded"});
+    let out = format!(
+        "{}{failed}\n",
+        replay("The owner sent you a message after your work ended: fix the typo")
+    );
+    let id = follow_up_failing(&env, &out).await;
+    let why = blocked_reason(&ticket(&env, &id));
+    assert_ne!(why, FOLLOW_UP_LOST);
+    assert!(
+        why.starts_with("stage follow-up failed with exit code 1"),
+        "{why}"
+    );
+    assert!(why.contains("API Error: overloaded"), "{why}");
+    // The message was delivered: it is not queued again.
+    assert!(env.state.ticket(&id).queue.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follow_up_killed_after_working_is_a_failed_step() {
+    let env = setup(1);
+    let out = format!(
+        "{}Killed\n",
+        replay("The owner sent you a message after your work ended: fix the typo")
+    );
+    let id = follow_up_failing(&env, &out).await;
+    let why = blocked_reason(&ticket(&env, &id));
+    assert!(
+        why.starts_with("stage follow-up failed with exit code 1"),
+        "{why}"
+    );
+    assert!(env.state.ticket(&id).queue.is_empty());
 }
