@@ -1888,8 +1888,11 @@ impl<T: OshTransport> Runner<T> {
         }
         match &r {
             Ok(()) => self.quick_question(id, sandbox, plan).await,
-            // The owner moved the ticket: its job is cancelled, nothing more is written.
-            Err(StepFail::Fatal(End::Cancelled)) => return Some(false),
+            // The owner moved the ticket: its job is cancelled and no status is written.
+            Err(StepFail::Fatal(End::Cancelled)) => {
+                self.keep_cancelled(id, &job, q).await;
+                return Some(false);
+            }
             Err(StepFail::SessionLost { .. }) => {
                 self.comment(id, QUICK_LOST).await;
                 let note = format!("message to the agent, not read: {}", q.text);
@@ -1969,10 +1972,9 @@ impl<T: OshTransport> Runner<T> {
     /// read it.
     async fn cut_quick(&self, id: &str, q: QuickTurn) {
         self.cancel(&q.job).await;
-        let (mut scan, mut at) = (InboxScan::new(), 0u64);
-        self.scan_output(&q.job, &mut at, &mut scan).await;
+        let read = self.first_line_read(&q.job).await;
         self.comment(id, QUICK_CUT).await;
-        if scan.replayed() == 0 {
+        if !read {
             let note = format!(
                 "message to the agent, not read before the quick turn was cut by a restart: {}",
                 q.text
@@ -1982,6 +1984,49 @@ impl<T: OshTransport> Runner<T> {
         if let Err(e) = self.keep(id, |t| t.quick = None).await {
             eprintln!("millhouse: runner: {id}: cannot clear the cut quick turn: {e}");
         }
+    }
+
+    /// Whether `job`'s output shows claude read its first line (replayed it).
+    async fn first_line_read(&self, job: &str) -> bool {
+        let (mut scan, mut at) = (InboxScan::new(), 0u64);
+        self.scan_output(job, &mut at, &mut scan).await;
+        scan.replayed() > 0
+    }
+
+    /// A quick turn cancelled by the owner's move, answering `q`, whose `job` claude may
+    /// not have read yet. Unread, the message goes back first in the queue of a ticket now
+    /// `queued`, so its coming run takes it; for any other status it is kept as an owner
+    /// comment.
+    async fn keep_cancelled(&self, id: &str, job: &str, q: &Queued) {
+        if self.first_line_read(job).await {
+            return;
+        }
+        let id2 = id.to_string();
+        let queued = matches!(
+            self.with_store(move |s| s.get(&id2)).await,
+            Ok(t) if t.status == Status::Queued
+        );
+        if queued {
+            let q2 = q.clone();
+            let back = self
+                .keep(id, move |t| {
+                    if !t.queue.contains(&q2) {
+                        t.queue.insert(0, q2);
+                    }
+                })
+                .await;
+            match back {
+                Ok(()) => return,
+                Err(e) => {
+                    eprintln!("millhouse: runner: {id}: cannot keep the quick turn's message: {e}")
+                }
+            }
+        }
+        let note = format!(
+            "message to the agent, not read before the quick turn was cancelled: {}",
+            q.text
+        );
+        self.comment_as(id, &note, OWNER).await;
     }
 
     /// A claimed run's pending follow-up, from the ticket's kept state read before the

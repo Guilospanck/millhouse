@@ -7992,10 +7992,20 @@ async fn a_quick_turn_cut_by_a_restart_keeps_an_unread_message() {
 
 #[tokio::test(start_paused = true)]
 async fn moving_the_ticket_during_a_quick_turn_cancels_it() {
-    for to in [Status::Done, Status::Queued, Status::Backlog] {
+    let cases = [Status::Done, Status::Queued, Status::Backlog]
+        .into_iter()
+        .flat_map(|to| [(to, false), (to, true)]);
+    for (to, read) in cases {
         let env = setup(1);
         let id = quick_ticket(&env);
         script_quick(&env.fake, "");
+        // Claude has read the first line, or nothing yet; no result either way.
+        let out = if read {
+            replay(QUICK_FIRST)
+        } else {
+            String::new()
+        };
+        env.fake.output("j-q", &out);
         env.runner.tick().await;
         eventually(|| !calls_of(&env.fake, "job_status").is_empty()).await;
         env.store.set_status(&id, to, None, "owner").unwrap();
@@ -8012,6 +8022,21 @@ async fn moving_the_ticket_during_a_quick_turn_cancels_it() {
         assert_eq!(s.quick, None);
         assert_eq!(s.start, None);
         assert!(env.status.steps().is_empty());
+        // An unread message goes to the coming run of a queued ticket, else it is kept
+        // as an owner comment; a read one is not kept.
+        let note = "message to the agent, not read before the quick turn was cancelled: why X?";
+        let (queue, kept) = match (read, to) {
+            (true, _) => (vec![], false),
+            (false, Status::Queued) => (vec![q("why X?")], false),
+            (false, _) => (vec![], true),
+        };
+        assert_eq!(s.queue, queue, "{to:?} read={read}");
+        assert_eq!(
+            has_owner_note(&t, note),
+            kept,
+            "{to:?} read={read}: {:#?}",
+            t.history
+        );
     }
 }
 
