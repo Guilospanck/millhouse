@@ -8,7 +8,7 @@
 use crate::config::{Config, ContextConfig, read_osh_token};
 use crate::follow::{FOLLOW_EVERY, Followers};
 use crate::gh::github_slug;
-use crate::inbox::{APPEND_SCRIPT, COUNT_SCRIPT, Inbox, InboxScan, relay_text, user_line};
+use crate::inbox::{APPEND_SCRIPT, COUNT_SCRIPT, Closed, Inbox, InboxScan, relay_text, user_line};
 pub use crate::inbox::{MessageError, Sent};
 use crate::live::{is_blank, outcome_of};
 use crate::osh::{
@@ -576,15 +576,20 @@ fn valid_agent_id(a: &str) -> bool {
 }
 
 /// The line a queued message goes in as: its text, or the relay wording when it is for a
-/// sub-agent.
+/// sub-agent (named as [`TicketState::agent_name`] names it).
 fn queued_line(kept: &TicketState, q: &Queued) -> String {
     match &q.target {
-        Some(to) => {
-            let name = kept.agents.get(to).map_or("sub-agent", String::as_str);
-            relay_text(name, to, &q.text)
-        }
+        Some(to) => relay_text(&kept.agent_name(to), to, &q.text),
         None => q.text.clone(),
     }
+}
+
+/// `kept` with the sub-agents the running step's `inbox` saw so far, which the ticket
+/// keeps only once the step ends.
+fn with_live_agents(kept: &TicketState, inbox: &Inbox) -> TicketState {
+    let mut k = kept.clone();
+    k.note_agents(inbox.seen_agents());
+    k
 }
 
 /// What a retry is told after `SESSION_LOST`: the question and the answer.
@@ -1743,7 +1748,7 @@ impl<T: OshTransport> Runner<T> {
             APPEND_SCRIPT,
             "sh",
             &inbox.path,
-            &user_line(&queued_line(kept, &q)),
+            &user_line(&queued_line(&with_live_agents(kept, inbox), &q)),
         ]
         .map(String::from);
         match self.inner.osh.exec_wait(&inbox.sandbox, &argv).await {
@@ -3049,9 +3054,10 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// Take ticket `id`'s inbox out of `inboxes` and close it once its job is followed to
-    /// the end: no message is taken after this. Each message claude never read is kept as
-    /// an owner comment; those whose text is unknown (written before a restart) get one
-    /// runner note.
+    /// the end: no message is taken after this. The sub-agents the step showed are kept
+    /// with the ticket. Each message for a sub-agent that main read but never forwarded,
+    /// and each message claude never read, is kept as an owner comment; those whose text
+    /// is unknown (written before a restart) get one runner note.
     async fn close_inbox(&self, id: &str, inbox: &Arc<tokio::sync::Mutex<Inbox>>) {
         {
             let mut map = lock(&self.inner.inboxes);
@@ -3059,10 +3065,30 @@ impl<T: OshTransport> Runner<T> {
                 map.remove(id);
             }
         }
-        let (step, (unread, texts)) = {
+        let (step, closed, seen) = {
             let mut i = inbox.lock().await;
-            (i.step.clone(), i.close())
+            (i.step.clone(), i.close(), i.seen_agents().to_vec())
         };
+        let Closed {
+            unread,
+            texts,
+            unforwarded,
+        } = closed;
+        if !seen.is_empty() {
+            let s2 = seen.clone();
+            if let Err(e) = self.keep(id, move |t| t.note_agents(&s2)).await {
+                eprintln!("millhouse: runner: {id}: cannot keep the sub-agents' names: {e}");
+            }
+        }
+        let mut named = self.inner.state.ticket(id);
+        named.note_agents(&seen);
+        for (agent, text) in &unforwarded {
+            let note = format!(
+                "message to sub-agent {}, not forwarded before the step ended: {text}",
+                named.agent_name(agent)
+            );
+            self.comment_as(id, &note, OWNER).await;
+        }
         for text in &texts {
             let note = format!("message to the agent, not read before the step ended: {text}");
             self.comment_as(id, &note, OWNER).await;
@@ -3905,9 +3931,10 @@ impl<T: OshTransport> Runner<T> {
     /// `deliver` does, and taken as written when that cannot be told.
     async fn flush_queue(&self, id: &str, inbox: &mut Inbox) {
         let kept = self.inner.state.ticket(id);
+        let named = with_live_agents(&kept, inbox);
         for q in kept.queue.clone() {
             if !inbox.flushed(&q) {
-                let line = queued_line(&kept, &q);
+                let line = queued_line(&named, &q);
                 let argv = [
                     "sh",
                     "-c",

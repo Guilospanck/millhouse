@@ -8689,3 +8689,202 @@ async fn a_quick_start_survives_a_restart() {
     env.runner.resume().await;
     assert_eq!(env.state.ticket(&id).start, Some(Mode::Quick));
 }
+
+// ---- Messages to a sub-agent ----
+
+const SUB: &str = "a6f2fde616f365df0";
+
+/// Main's call of tool `name` with `input`, as tool use `id`.
+fn main_call(id: &str, name: &str, input: Value) -> String {
+    format!(
+        "{}\n",
+        json!({"type":"assistant","parent_tool_use_id":null,"message":{"content":[
+            {"type":"tool_use","id":id,"name":name,"input":input}]}})
+    )
+}
+
+/// The result of tool use `id`: sub-agent `agent` started, as claude 2.1.331 words it.
+fn agent_started(id: &str, agent: &str) -> String {
+    let text = format!(
+        "Async agent launched successfully.\nagentId: {agent} (internal ID - do not mention \
+         to user. Use SendMessage with to: '{agent}', summary: '<5-10 word recap>' to \
+         continue this agent.)"
+    );
+    format!(
+        "{}\n",
+        json!({"type":"user","parent_tool_use_id":null,"message":{"content":[
+            {"type":"tool_result","tool_use_id":id,"content":[{"type":"text","text":text}]}]}})
+    )
+}
+
+/// The prompt's replay, then main starting sub-agent `SUB` described as "find auth".
+fn prompt_and_sub_agent() -> String {
+    format!(
+        "{}{}{}",
+        replay("the prompt"),
+        main_call(
+            "t1",
+            "Agent",
+            json!({"description":"find auth","prompt":"look"})
+        ),
+        agent_started("t1", SUB)
+    )
+}
+
+fn to_sub(text: &str) -> Message {
+    Message {
+        agent: Some(SUB.into()),
+        ..say(text)
+    }
+}
+
+fn relayed_line(id: &str, name: &str, text: &str) -> Value {
+    json!([
+        "sh",
+        "-c",
+        APPEND_SCRIPT,
+        "sh",
+        files(id).inbox(),
+        user_line(&millhouse::inbox::relay_text(name, SUB, text))
+    ])
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_to_a_sub_agent_is_relayed_through_main() {
+    let env = setup(1);
+    let id = agent_reading(&env, &prompt_and_sub_agent()).await;
+    assert_eq!(
+        env.runner.message(&id, to_sub("use the cookie")).await,
+        Ok(Sent::Sent)
+    );
+    assert_eq!(
+        appends(&env.fake),
+        vec![relayed_line(&id, "find auth", "use the cookie")]
+    );
+    let relay = millhouse::inbox::relay_text("find auth", SUB, "use the cookie");
+    env.fake.output(
+        "j-agent",
+        &format!(
+            "{}{}{}{}",
+            prompt_and_sub_agent(),
+            replay(&relay),
+            main_call(
+                "s1",
+                "SendMessage",
+                json!({"to":SUB,"message":"use the cookie"})
+            ),
+            result_line("success")
+        ),
+    );
+    bounded(env.runner.wait_idle()).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert!(
+        !t.history.iter().any(|h| h.text.contains("message to")),
+        "{:#?}",
+        t.history
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unforwarded_relay_becomes_a_comment_at_step_end() {
+    let env = setup(1);
+    let id = agent_reading(&env, &prompt_and_sub_agent()).await;
+    env.runner
+        .message(&id, to_sub("use the cookie"))
+        .await
+        .unwrap();
+    let relay = millhouse::inbox::relay_text("find auth", SUB, "use the cookie");
+    env.fake.output(
+        "j-agent",
+        &format!(
+            "{}{}{}",
+            prompt_and_sub_agent(),
+            replay(&relay),
+            result_line("success")
+        ),
+    );
+    bounded(env.runner.wait_idle()).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert!(
+        has_owner_note(
+            &t,
+            "message to sub-agent find auth, not forwarded before the step ended: use the cookie"
+        ),
+        "{:#?}",
+        t.history
+    );
+    assert!(!mentions_messages(&t), "{:#?}", t.history);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_relay_keeps_its_target() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_inbox_run(&env.fake);
+    env.runner.tick().await;
+    eventually(|| agent_reads(&env.fake) >= 2).await;
+    // Before the prompt's replay the message waits, with its target.
+    assert_eq!(
+        env.runner.message(&id, to_sub("use the cookie")).await,
+        Ok(Sent::Queued)
+    );
+    let queue = env.state.ticket(&id).queue;
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].target.as_deref(), Some(SUB));
+    // The step shows the sub-agent before the flush: the relay names it.
+    env.fake.output("j-agent", &prompt_and_sub_agent());
+    eventually(|| !appends(&env.fake).is_empty()).await;
+    assert_eq!(
+        appends(&env.fake),
+        vec![relayed_line(&id, "find auth", "use the cookie")]
+    );
+    let relay = millhouse::inbox::relay_text("find auth", SUB, "use the cookie");
+    env.fake.output(
+        "j-agent",
+        &format!(
+            "{}{}{}{}",
+            prompt_and_sub_agent(),
+            replay(&relay),
+            main_call(
+                "s1",
+                "SendMessage",
+                json!({"to":SUB,"message":"use the cookie"})
+            ),
+            result_line("success")
+        ),
+    );
+    bounded(env.runner.wait_idle()).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert!(env.state.ticket(&id).queue.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_sub_agent_names_seen_are_kept() {
+    let env = setup(1);
+    let id = agent_reading(&env, &prompt_and_sub_agent()).await;
+    env.fake.output(
+        "j-agent",
+        &format!(
+            "{}{}{}{}",
+            prompt_and_sub_agent(),
+            main_call("t2", "Agent", json!({"prompt":"look again"})),
+            agent_started("t2", "b7c0ffee"),
+            result_line("success")
+        ),
+    );
+    bounded(env.runner.wait_idle()).await;
+    assert_eq!(ticket(&env, &id).status, Status::InReview);
+    let kept = env.state.ticket(&id);
+    assert_eq!(
+        kept.agents,
+        vec![
+            (SUB.to_string(), "find auth".to_string()),
+            ("b7c0ffee".to_string(), "sub-agent 2".to_string())
+        ]
+    );
+    // A message to one not seen is named as the next one would be.
+    assert_eq!(kept.agent_name("zz"), "sub-agent 3");
+}

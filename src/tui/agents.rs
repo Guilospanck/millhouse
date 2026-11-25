@@ -145,6 +145,7 @@ mod tests {
             summary: String::new(),
             diff: None,
             todos: None,
+            to: None,
         }
     }
     fn result(seq: u64, f: &str, parent: Option<&str>) -> Event {
@@ -155,6 +156,7 @@ mod tests {
             ok: true,
             head: String::new(),
             lines: 0,
+            agent_id: None,
         }
     }
     fn text(seq: u64, parent: Option<&str>) -> Event {

@@ -58,6 +58,9 @@ pub enum Event {
         diff: Option<Diff>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         todos: Option<Vec<Todo>>,
+        /// The sub-agent id a `SendMessage` call is for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
     },
     ToolResult {
         seq: u64,
@@ -69,6 +72,9 @@ pub enum Event {
         /// Lines of the whole content, before `head` cut it.
         #[serde(default)]
         lines: u32,
+        /// The sub-agent id an `Agent`/`Task` result names (`agentId: <id>`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
     },
     Text {
         seq: u64,
@@ -195,7 +201,22 @@ fn todos_of(tool: &str, input: &Value) -> Option<Vec<Todo>> {
     )
 }
 
-/// A short description of a tool call, from its input.
+/// The sub-agent id of a line `agentId: <id>` in `content`: 1 to 64 ASCII letters,
+/// digits, `_` or `-`, ended by a blank or the line's end.
+fn agent_id_of(content: &str) -> Option<String> {
+    content.lines().find_map(|l| {
+        let rest = l.trim_start().strip_prefix("agentId: ")?;
+        let id = rest.split(char::is_whitespace).next()?;
+        let ok = (1..=64).contains(&id.len())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        ok.then(|| id.to_string())
+    })
+}
+
+/// A short description of a tool call, from its input. A sub-agent call (`Agent`,
+/// `Task`) is described by its `description` only: without one it is named by number.
 fn summarize(input: &Value, tool: &str) -> String {
     let Some(obj) = input.as_object() else {
         return String::new();
@@ -203,6 +224,8 @@ fn summarize(input: &Value, tool: &str) -> String {
     let str_of = |k: &str| obj.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
     let picked = if tool == "Bash" && str_of("command").is_some() {
         str_of("command")
+    } else if matches!(tool, "Agent" | "Task") {
+        str_of("description")
     } else {
         ["file_path", "path", "notebook_path", "description"]
             .iter()
@@ -389,6 +412,10 @@ impl ClaudeParser {
                                 summary,
                                 diff: diff_of(tool, input),
                                 todos: todos_of(tool, input),
+                                to: (tool == "SendMessage")
+                                    .then(|| input.get("to").and_then(Value::as_str))
+                                    .flatten()
+                                    .map(ident),
                             });
                         }
                         _ => {}
@@ -444,6 +471,7 @@ impl ClaudeParser {
                         head: head_of(&content),
                         lines: u32::try_from(clean(&content, true).lines().count())
                             .unwrap_or(u32::MAX),
+                        agent_id: agent_id_of(&content),
                     });
                 }
             }
@@ -706,6 +734,7 @@ mod tests {
                     summary: want.into(),
                     diff: want_diff,
                     todos: None,
+                    to: None,
                 }],
                 "{name}"
             );
@@ -1162,6 +1191,7 @@ mod tests {
                     summary: "ls".into(),
                     diff: None,
                     todos: None,
+                    to: None,
                 },
                 json!({"seq":1,"kind":"tool","id":"t","parent":null,"tool":"Bash","summary":"ls"}),
             ),
@@ -1173,6 +1203,7 @@ mod tests {
                     ok: true,
                     head: "h".into(),
                     lines: 1,
+                    agent_id: None,
                 },
                 json!({"seq":2,"kind":"tool_result","for":"t","parent":"p","ok":true,"head":"h","lines":1}),
             ),
@@ -1234,6 +1265,89 @@ mod tests {
         for (ev, want) in cases {
             assert_eq!(serde_json::to_value(&ev).unwrap(), want);
         }
+    }
+
+    /// An `Agent` result as claude 2.1.331 prints it (seen in a sandbox, 2026-11-25).
+    const AGENT_RESULT: &str = "Async agent launched successfully. (This tool result is \
+        internal metadata \u{2014} never quote or paste any part of it, including the agentId \
+        below, into a user-facing reply.)\nagentId: aaccb4c0c92de9aed (internal ID - do not \
+        mention to user. Use SendMessage with to: 'aaccb4c0c92de9aed', summary: '<5-10 word \
+        recap>' to continue this agent.)\nThe agent is working in the background. You will be \
+        notified automatically when it completes.";
+
+    #[test]
+    fn an_agent_result_carries_the_sub_agent_id() {
+        let ev = parse(&user(json!([{"type":"tool_result","tool_use_id":"t",
+            "content":[{"type":"text","text":AGENT_RESULT}]}])));
+        assert!(
+            matches!(&ev[0], Event::ToolResult { agent_id: Some(a), .. } if a == "aaccb4c0c92de9aed"),
+            "{ev:?}"
+        );
+        let v = serde_json::to_value(&ev[0]).unwrap();
+        assert_eq!(v["agent_id"], "aaccb4c0c92de9aed");
+    }
+
+    #[test]
+    fn a_result_without_an_agent_id_has_none() {
+        for content in [
+            "plain output",
+            "the agentId below",
+            "agentId: ",
+            "agentId: bad!id (x)",
+            &format!("agentId: {}", "a".repeat(65)),
+        ] {
+            let ev = parse(&user(
+                json!([{"type":"tool_result","tool_use_id":"t","content":content}]),
+            ));
+            assert!(
+                matches!(&ev[0], Event::ToolResult { agent_id: None, .. }),
+                "{content}: {ev:?}"
+            );
+            let v = serde_json::to_value(&ev[0]).unwrap();
+            assert!(v.get("agent_id").is_none(), "{content}");
+        }
+    }
+
+    #[test]
+    fn a_send_message_call_carries_its_target() {
+        let ev = parse(&assistant(
+            json!([
+                tool_use(
+                    "s",
+                    "SendMessage",
+                    json!({"to":"a6f2\u{1b}fde616f365df0","message":"x"})
+                ),
+                tool_use("b", "Bash", json!({"command":"ls","to":"nobody"}))
+            ]),
+            Value::Null,
+        ));
+        assert!(
+            matches!(&ev[0], Event::Tool { to: Some(t), .. } if t == "a6f2fde616f365df0"),
+            "{ev:?}"
+        );
+        assert!(matches!(&ev[1], Event::Tool { to: None, .. }));
+        assert_eq!(
+            serde_json::to_value(&ev[0]).unwrap()["to"],
+            "a6f2fde616f365df0"
+        );
+        assert!(serde_json::to_value(&ev[1]).unwrap().get("to").is_none());
+    }
+
+    #[test]
+    fn an_agent_call_is_summed_up_by_its_description_only() {
+        let ev = parse(&assistant(
+            json!([
+                tool_use(
+                    "a",
+                    "Agent",
+                    json!({"description":"find auth","prompt":"long"})
+                ),
+                tool_use("b", "Agent", json!({"prompt":"long","subagent_type":"x"}))
+            ]),
+            Value::Null,
+        ));
+        assert!(matches!(&ev[0], Event::Tool { summary, .. } if summary == "find auth"));
+        assert!(matches!(&ev[1], Event::Tool { summary, .. } if summary.is_empty()));
     }
 
     #[test]

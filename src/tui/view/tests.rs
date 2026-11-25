@@ -164,6 +164,7 @@ fn card_shows_dot_per_agent_and_count() {
                 summary: "x".into(),
                 diff: None,
                 todos: None,
+                to: None,
             },
         );
     }
@@ -213,6 +214,7 @@ fn helper_tab_done_has_green_check() {
             summary: "review".into(),
             diff: None,
             todos: None,
+            to: None,
         },
     );
     a.apply_live(
@@ -224,6 +226,7 @@ fn helper_tab_done_has_green_check() {
             ok: true,
             head: "ok".into(),
             lines: 0,
+            agent_id: None,
         },
     );
     let (b, hits) = render(&a, &Layout::default(), 120, 30);
@@ -1189,6 +1192,7 @@ fn tool_ev(seq: u64, id: &str, tool: &str) -> Event {
         summary: "src/a.rs".into(),
         diff: None,
         todos: None,
+        to: None,
     }
 }
 
@@ -1200,6 +1204,7 @@ fn result_ev(seq: u64, id: &str, head: String, lines: u32) -> Event {
         ok: true,
         head,
         lines,
+        agent_id: None,
     }
 }
 
