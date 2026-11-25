@@ -173,6 +173,7 @@ mod tests {
             turns: None,
             cost_usd: Some(1.5),
             outcome: "ok".into(),
+            duration_ms: None,
         }
     }
     fn step() -> Event {
@@ -183,6 +184,7 @@ mod tests {
             attempt: 1,
             job: None,
             claude: false,
+            first_line: Default::default(),
         }
     }
 
@@ -193,6 +195,8 @@ mod tests {
         a.apply(&Event::User {
             seq: 100,
             text: "go on".into(),
+            at: None,
+            to: None,
         });
         assert_eq!(a.list()[0].state, AgentState::Working);
     }

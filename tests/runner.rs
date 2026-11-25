@@ -1,7 +1,9 @@
 use millhouse::config::Config;
+use millhouse::live::FirstLine;
 use millhouse::osh::{FakeTransport, OshClient, OshError, OshTransport};
 use millhouse::playbook::{
-    Action, AttachmentNote, CLAUDE_STEP_SCRIPT, NOTE_SKIPPED, TicketFiles, legacy_plan,
+    Action, AttachmentNote, CLAUDE_STEP_SCRIPT, FOLLOW_UP, NOTE_SKIPPED, QUICK_TURN, TicketFiles,
+    legacy_plan,
 };
 use millhouse::runner::{CANCELLED_NOTE, CreateWait, Runner, RunnerExtras, SETUP_TAG, setup_hint};
 use millhouse::runner_state::{KeptSession, RunRecord, RunnerState, RunnerStatus, TicketState};
@@ -4920,6 +4922,11 @@ mod playbooks {
                     resumed().is_some_and(|j| reads(&j) >= 2)
                 })
                 .await;
+                // The resumed step's first line is the owner's answer.
+                assert_eq!(
+                    env.status.step_of(&id).map(|p| p.first_line),
+                    Some(millhouse::live::FirstLine::Owner)
+                );
                 env.runner
                     .message(&id, say("also add tests"))
                     .await
@@ -8036,6 +8043,62 @@ async fn a_follow_up_run_passes_and_ends_in_review() {
         assert!(appends(&env.fake).is_empty());
         assert!(env.state.get(&id).is_none());
     }
+}
+
+/// The steps one ticket showed, with their first lines.
+type SeenSteps = Arc<std::sync::Mutex<Vec<(String, FirstLine)>>>;
+
+/// Record each step the runner shows for `id`, with its first line, as the status changes.
+fn record_steps<T: OshTransport>(
+    env: &Env<T>,
+    id: &str,
+) -> (SeenSteps, tokio::task::JoinHandle<()>) {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, FirstLine)>::new()));
+    let (s, status, id) = (seen.clone(), env.status.clone(), id.to_string());
+    let mut rx = status.step_changes();
+    let h = tokio::spawn(async move {
+        while rx.changed().await.is_ok() {
+            if let Some(p) = status.step_of(&id) {
+                let mut v = s.lock().unwrap();
+                if v.last().map(|l| &l.0) != Some(&p.step) {
+                    v.push((p.step, p.first_line));
+                }
+            }
+        }
+    });
+    (seen, h)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follow_up_step_is_shown_with_its_first_line_as_the_owners() {
+    let env = setup(1);
+    let id = follow_up_ticket(&env, Status::InReview);
+    script_inbox_run(&env.fake);
+    env.fake.output("j-agent", &follow_up_output());
+    let (seen, h) = record_steps(&env, &id);
+    bounded(run_once(&env)).await;
+    h.abort();
+    let seen = seen.lock().unwrap().clone();
+    let of = |n: &str| seen.iter().find(|s| s.0 == n).map(|s| s.1);
+    assert_eq!(of(FOLLOW_UP), Some(FirstLine::Owner), "{seen:?}");
+    assert_eq!(of("prepare"), Some(FirstLine::Prompt), "{seen:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quick_turn_is_shown_with_its_first_line_as_the_owners() {
+    let env = setup(1);
+    let id = quick_ticket(&env);
+    script_quick(&env.fake, "");
+    env.fake.output("j-q", &quick_output());
+    let (seen, h) = record_steps(&env, &id);
+    bounded(run_once(&env)).await;
+    h.abort();
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .any(|s| s.0 == QUICK_TURN && s.1 == FirstLine::Owner),
+        "{seen:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]

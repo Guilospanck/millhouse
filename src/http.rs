@@ -1220,6 +1220,7 @@ fn step_event(p: &crate::runner_state::StepProgress) -> LiveEvent {
         attempt: p.attempt,
         job: p.job.clone(),
         claude: p.claude,
+        first_line: p.first_line,
     }
 }
 

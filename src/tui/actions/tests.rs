@@ -1726,6 +1726,7 @@ async fn enter_in_the_zoomed_live_part_opens_the_picked_box() {
             attempt: 1,
             job: None,
             claude: true,
+            first_line: Default::default(),
         },
         job: None,
     });

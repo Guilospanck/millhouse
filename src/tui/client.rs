@@ -896,6 +896,7 @@ mod tests {
             attempt: 1,
             job: Some(job.into()),
             claude: false,
+            first_line: Default::default(),
         };
         let mut r = Resume::default();
         assert!(r.take(&step("j1")));

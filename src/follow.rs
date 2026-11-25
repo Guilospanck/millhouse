@@ -290,6 +290,7 @@ impl Numbered {
                         turns: None,
                         cost_usd: None,
                         outcome: o,
+                        duration_ms: None,
                     });
                 }
                 v
@@ -302,6 +303,7 @@ impl Numbered {
                     turns: None,
                     cost_usd: None,
                     outcome: outcome(info),
+                    duration_ms: None,
                 });
                 v
             }
@@ -550,7 +552,8 @@ mod tests {
                 seq: 2,
                 turns: None,
                 cost_usd: None,
-                outcome: "exit code 2".into()
+                outcome: "exit code 2".into(),
+                duration_ms: None,
             }
         );
         // With a result line, its own end is the only one.
@@ -710,7 +713,8 @@ mod tests {
                 seq: 5,
                 turns: None,
                 cost_usd: None,
-                outcome: "exit code 3".into()
+                outcome: "exit code 3".into(),
+                duration_ms: None,
             }
         );
         let r = recv(&mut sub.rx).await;

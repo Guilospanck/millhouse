@@ -1258,6 +1258,21 @@ mod live {
     }
 
     #[tokio::test]
+    async fn the_live_step_event_says_whether_the_owner_wrote_its_first_line() {
+        let (a, status, f, id) = live_app();
+        f.job("j1", vec![text(1, "one")], 16);
+        let mut p = step(1, "follow-up", Some("j1"), true);
+        p.first_line = millhouse::live::FirstLine::Owner;
+        status.set_step(&id, p);
+        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live")).await;
+        assert_eq!(
+            s.next().await.unwrap(),
+            json!({"kind": "step", "index": 1, "total": 3, "name": "follow-up", "attempt": 1,
+                "job": "j1", "claude": true, "first_line": "owner"})
+        );
+    }
+
+    #[tokio::test]
     async fn live_streams_the_current_step_and_moves_to_the_next() {
         let (a, status, f, id) = live_app();
         f.job("j1", vec![text(1, "one")], 16);
@@ -1266,7 +1281,7 @@ mod live {
         assert_eq!(
             s.next().await.unwrap(),
             json!({"kind": "step", "index": 1, "total": 3, "name": "agent", "attempt": 1,
-                "job": "j1", "claude": true})
+                "job": "j1", "claude": true, "first_line": "prompt"})
         );
         assert_eq!(
             s.next().await.unwrap(),
@@ -1291,7 +1306,7 @@ mod live {
         assert_eq!(
             s.next().await.unwrap(),
             json!({"kind": "step", "index": 2, "total": 3, "name": "cargo test", "attempt": 1,
-                "job": "j2", "claude": false})
+                "job": "j2", "claude": false, "first_line": "prompt"})
         );
         assert_eq!(s.kind().await, "output:1");
         assert_eq!(
@@ -1374,6 +1389,7 @@ mod live {
             turns: None,
             cost_usd: None,
             outcome: "success".into(),
+            duration_ms: None,
         };
         f.send("r1", end);
         assert_eq!(s.kind().await, "end:3");

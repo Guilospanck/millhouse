@@ -665,6 +665,9 @@ pub struct StepProgress {
     pub claude: bool,
     /// Set while the ticket waits with no job running.
     pub waiting: Option<WaitReason>,
+    /// What the step's first line is: its prompt, or the owner's message.
+    #[serde(default)]
+    pub first_line: crate::live::FirstLine,
 }
 
 impl RunnerStatus {

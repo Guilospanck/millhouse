@@ -515,6 +515,7 @@ fn end(seq: u64) -> LiveEvent {
         turns: Some(1),
         cost_usd: None,
         outcome: "success".into(),
+        duration_ms: None,
     }
 }
 

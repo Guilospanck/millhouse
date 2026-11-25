@@ -51,7 +51,7 @@ describe('applyEvent', () => {
   })
 
   it('a_step_event_resets_the_list', () => {
-    const step: LiveEvent = { kind: 'step', index: 1, total: 3, name: 'agent', attempt: 1, job: null, claude: false }
+    const step: LiveEvent = { kind: 'step', index: 1, total: 3, name: 'agent', attempt: 1, job: null, claude: false, first_line: 'prompt' }
     const s = run([text(1), text(2), step, text(1, 'fresh')])
     expect(s.rows).toHaveLength(1)
     expect(s.step).toEqual(step)
@@ -63,7 +63,7 @@ describe('applyEvent', () => {
   })
 
   it('a_reconnect_while_the_step_waits_keeps_the_rows', () => {
-    const step: LiveEvent = { kind: 'step', index: 2, total: 3, name: 'agent', attempt: 1, job: 'j1', claude: false }
+    const step: LiveEvent = { kind: 'step', index: 2, total: 3, name: 'agent', attempt: 1, job: 'j1', claude: false, first_line: 'prompt' }
     const asked = applyEvent(run([step, text(1, 'which db?'), text(2)]), { kind: 'waiting', why: 'question' })
     // The reconnect while the ticket waits: the same step with no job.
     const again = applyEvent(asked, { ...step, job: null, claude: false })
@@ -123,7 +123,7 @@ function follow(answers: Answer[]) {
 }
 
 describe('followLive', () => {
-  const step: LiveEvent = { kind: 'step', index: 1, total: 2, name: 'agent', attempt: 1, job: 'j1', claude: false }
+  const step: LiveEvent = { kind: 'step', index: 1, total: 2, name: 'agent', attempt: 1, job: 'j1', claude: false, first_line: 'prompt' }
   const note: LiveEvent = { kind: 'note', seq: 0, text: 'n' }
 
   it('reconnects_with_the_job_and_the_highest_seq', async () => {
@@ -183,7 +183,7 @@ describe('waitingText', () => {
 
 describe('canMessage', () => {
   const step = (claude: boolean, job: string | null) =>
-    ({ kind: 'step', index: 1, total: 2, name: 'x', attempt: 1, job, claude }) as Extract<LiveEvent, { kind: 'step' }>
+    ({ kind: 'step', index: 1, total: 2, name: 'x', attempt: 1, job, claude, first_line: 'prompt' }) as Extract<LiveEvent, { kind: 'step' }>
   it('canMessage only while a Claude step with a job runs', () => {
     expect(canMessage('working', step(true, 'j'))).toBe(true)
     expect(canMessage('needs_you', step(true, 'j'))).toBe(false)
@@ -273,7 +273,7 @@ describe('expansion keys', () => {
     expect(open()).toEqual([])
   })
   it('a rebuilt step keeps its key', () => {
-    const a = { kind: 'step', index: 1, total: 2, name: 'x', attempt: 1, job: 'j', claude: true } as const
+    const a = { kind: 'step', index: 1, total: 2, name: 'x', attempt: 1, job: 'j', claude: true, first_line: 'prompt' } as const
     expect(stepKey({ ...a, job: null })).toBe(stepKey(a))
     expect(stepKey({ ...a, attempt: 2 })).not.toBe(stepKey(a))
   })

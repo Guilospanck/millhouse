@@ -10,7 +10,7 @@ use crate::follow::{FOLLOW_EVERY, Followers};
 use crate::gh::github_slug;
 use crate::inbox::{APPEND_SCRIPT, COUNT_SCRIPT, Closed, Inbox, InboxScan, relay_text, user_line};
 pub use crate::inbox::{MessageError, Sent};
-use crate::live::{is_blank, outcome_of};
+use crate::live::{FirstLine, is_blank, outcome_of};
 use crate::osh::{
     ExecResult, HttpTransport, JobInfo, JobState, OshClient, OshError, OshTransport, OutputReader,
     PROBE_OFFSET, last_line_matching,
@@ -566,6 +566,20 @@ struct FollowUpStart {
 /// Whether `step` resumes `plan`'s kept session (a follow-up or a quick turn).
 fn resumes_kept(plan: &SavedPlan, step: &PlanStep) -> bool {
     plan.resumed.is_some() && step.claude && matches!(step.name.as_str(), FOLLOW_UP | QUICK_TURN)
+}
+
+/// What the first line of `plan`'s current step is: the owner's message for a follow-up,
+/// a quick turn or a step resumed with the owner's answer, else its prompt.
+fn first_line_of(plan: &SavedPlan, asked: Option<&Asked>) -> FirstLine {
+    let kept = plan
+        .steps
+        .get(plan.index)
+        .is_some_and(|s| s.claude && matches!(s.name.as_str(), FOLLOW_UP | QUICK_TURN));
+    if kept || answered(asked).is_some() {
+        FirstLine::Owner
+    } else {
+        FirstLine::Prompt
+    }
 }
 
 /// A sub-agent id as claude gives them: 1 to 64 ASCII letters, digits, `_` or `-`.
@@ -1980,7 +1994,7 @@ impl<T: OshTransport> Runner<T> {
         let mut plan = quick_plan(&sel, &t, ctx.stage_max_secs, utc_stamp(), &session, &first);
         lock(&self.inner.stays).insert(id.to_string(), s0);
         self.inner.status.set_notice(id, None);
-        self.show_step(id, &plan, None, None);
+        self.show_step(id, &plan, None, None, FirstLine::Owner);
         let r = self.quick_turn(id, &sandbox, context, &mut plan, &q).await;
         let _g = self.inner.routing.lock().await;
         let again = r.is_some_and(|ok| ok);
@@ -2340,7 +2354,7 @@ impl<T: OshTransport> Runner<T> {
         } else if let Some(job) = &rec.job
             && exec
         {
-            self.show_step(id, &plan, None, None);
+            self.show_step(id, &plan, None, None, first_line_of(&plan, asked.as_ref()));
             // Started before this process: its start is taken as the runner's own.
             let r = self
                 .end_exec(id, &rec.sandbox, context, &mut plan, job, None, &mut asked)
@@ -2710,7 +2724,7 @@ impl<T: OshTransport> Runner<T> {
                 if let Err(end) = self.wait_slot(id).await {
                     return end;
                 }
-                match self.wait_pause(id, context, plan).await {
+                match self.wait_pause(id, context, plan, asked.as_ref()).await {
                     Err(end) => return end,
                     // It gave up its slot while it waited: take one again, and look again.
                     Ok(true) => {}
@@ -2728,7 +2742,7 @@ impl<T: OshTransport> Runner<T> {
             {
                 return end;
             }
-            self.show_step(id, plan, None, None);
+            self.show_step(id, plan, None, None, first_line_of(plan, asked.as_ref()));
             let r = self.run_step(id, sandbox, context, plan, &mut asked).await;
             if let Err(StepFail::Paused) = r {
                 // Not started: put back the record from before, so a restart follows the
@@ -2759,6 +2773,7 @@ impl<T: OshTransport> Runner<T> {
         plan: &SavedPlan,
         waiting_until: Option<OffsetDateTime>,
         question: Option<String>,
+        first_line: FirstLine,
     ) {
         if let Some(s) = plan.steps.get(plan.index) {
             let waiting = if question.is_some() {
@@ -2779,6 +2794,7 @@ impl<T: OshTransport> Runner<T> {
                     job: None,
                     claude: s.claude,
                     waiting,
+                    first_line,
                 },
             );
         }
@@ -3216,7 +3232,7 @@ impl<T: OshTransport> Runner<T> {
             }
         }
         loop {
-            self.show_step(id, plan, None, Some(a.text.clone()));
+            self.show_step(id, plan, None, Some(a.text.clone()), FirstLine::Owner);
             if let Some(r) = self.answer_seen(id, &step, &a).await {
                 return r;
             }
@@ -3547,6 +3563,7 @@ impl<T: OshTransport> Runner<T> {
         id: &str,
         context: Option<Context>,
         plan: &SavedPlan,
+        asked: Option<&Asked>,
     ) -> Result<bool, End> {
         let Some(c) = context else {
             return Ok(false);
@@ -3561,7 +3578,7 @@ impl<T: OshTransport> Runner<T> {
                 lock(&self.inner.admitted).remove(id);
                 lock(&self.inner.waiting).insert(id.to_string());
             }
-            self.show_step(id, plan, Some(until), None);
+            self.show_step(id, plan, Some(until), None, first_line_of(plan, asked));
             if self.left_working(id).await {
                 lock(&self.inner.waiting).remove(id);
                 return Err(End::Cancelled);

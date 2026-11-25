@@ -92,14 +92,14 @@ export interface RunnerStatus {
 
 /** One event of a step, as the server sends it (see src/live.rs). All text is untrusted. */
 export type LiveEvent =
-  | { kind: 'tool'; seq: number; id: string; parent: string | null; tool: string; summary: string; diff?: { lines: { added: boolean; text: string }[]; more: number }; todos?: { text: string; status: string }[] }
-  | { kind: 'tool_result'; seq: number; for: string; parent: string | null; ok: boolean; head: string; lines: number }
+  | { kind: 'tool'; seq: number; id: string; parent: string | null; tool: string; summary: string; diff?: { lines: { added: boolean; text: string }[]; more: number }; todos?: { text: string; status: string }[]; to?: string; description?: string }
+  | { kind: 'tool_result'; seq: number; for: string; parent: string | null; ok: boolean; head: string; lines: number; agent_id?: string }
   | { kind: 'text'; seq: number; parent: string | null; text: string }
   | { kind: 'output'; seq: number; stream: string; text: string }
-  | { kind: 'end'; seq: number; turns: number | null; cost_usd: number | null; outcome: string }
+  | { kind: 'end'; seq: number; turns: number | null; cost_usd: number | null; outcome: string; duration_ms?: number }
   | { kind: 'note'; seq: number; text: string }
-  | { kind: 'user'; seq: number; text: string }
-  | { kind: 'step'; index: number; total: number; name: string; attempt: number; job: string | null; claude: boolean }
+  | { kind: 'user'; seq: number; text: string; at?: string; to?: { agent: string; name: string } }
+  | { kind: 'step'; index: number; total: number; name: string; attempt: number; job: string | null; claude: boolean; first_line: 'prompt' | 'owner' }
   | { kind: 'waiting'; why: string }
 
 /** One saved step in a run (a run's `run.json`). */

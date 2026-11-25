@@ -7,9 +7,14 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::playbook::FOLLOW_UP_LEAD;
+
 /// One input line may be at most this long; a longer one is skipped with a note.
 pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
-const SUMMARY_CHARS: usize = 200;
+const SUMMARY_CHARS: usize = 4000;
+const AT_CHARS: usize = 40;
+/// Where the rules a follow-up adds to the owner's message start.
+const RULE_TAIL: &str = "\n\nWhen finished, write ";
 const IDENT_CHARS: usize = 200;
 const HEAD_LINES: usize = 20;
 const DIFF_LINES: usize = 20;
@@ -42,6 +47,24 @@ pub struct Diff {
 pub struct Todo {
     pub text: String,
     pub status: String,
+}
+
+/// What a Claude step's first line is.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FirstLine {
+    /// The step's prompt (a client folds it).
+    #[default]
+    Prompt,
+    /// The owner's message.
+    Owner,
+}
+
+/// The sub-agent an owner's relayed message is for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RelayTo {
+    pub agent: String,
+    pub name: String,
 }
 
 /// What a client sees. `Step` and `Waiting` are made by the HTTP layer, never by a parser.
@@ -94,6 +117,9 @@ pub enum Event {
         turns: Option<u32>,
         cost_usd: Option<f64>,
         outcome: String,
+        /// How long the step ran, as claude reports it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
     },
     Note {
         seq: u64,
@@ -103,6 +129,12 @@ pub enum Event {
     User {
         seq: u64,
         text: String,
+        /// When claude replayed it (its `timestamp`, cleaned).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<String>,
+        /// The sub-agent a relay is for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<RelayTo>,
     },
     Step {
         index: u32,
@@ -114,6 +146,9 @@ pub enum Event {
         /// Whether the step is a claude step (one that can be typed to).
         #[serde(default)]
         claude: bool,
+        /// What the step's first line is: its prompt, or the owner's message.
+        #[serde(default)]
+        first_line: FirstLine,
     },
     Waiting {
         why: String,
@@ -236,14 +271,35 @@ fn summarize(input: &Value, tool: &str) -> String {
                     .find(|s| !s.is_empty())
             })
     };
-    one_line(picked.unwrap_or(""))
+    let cleaned = clean(picked.unwrap_or(""), true);
+    let lines: Vec<String> = cleaned.lines().map(|l| clean(l, false)).collect();
+    cut_marked(&lines.join(" \u{21b5} "))
 }
 
 /// The first line of `s`, cleaned and cut to `SUMMARY_CHARS` characters.
 fn one_line(s: &str) -> String {
     let cleaned = clean(s, true);
     let first = cleaned.split('\n').next().unwrap_or("");
-    cut_chars(&clean(first, false), SUMMARY_CHARS).to_string()
+    cut_marked(&clean(first, false))
+}
+
+/// `s` cut to `SUMMARY_CHARS` characters; a cut one ends with `…`.
+fn cut_marked(s: &str) -> String {
+    if s.chars().count() <= SUMMARY_CHARS {
+        return s.to_string();
+    }
+    format!("{}\u{2026}", cut_chars(s, SUMMARY_CHARS - 1))
+}
+
+/// An owner's message as the replay carries it: without the follow-up lead and the rules
+/// after it; a relay reduced to its text, with the sub-agent it is for.
+fn owner_text(raw: &str) -> (String, Option<RelayTo>) {
+    let s = raw.strip_prefix(FOLLOW_UP_LEAD).unwrap_or(raw);
+    let s = s.split(RULE_TAIL).next().unwrap_or(s);
+    match parse_relay(s) {
+        Some((name, agent, text)) => (text, Some(RelayTo { agent, name })),
+        None => (s.to_string(), None),
+    }
 }
 
 /// What the line splitter hands back.
@@ -446,12 +502,18 @@ impl ClaudeParser {
                     };
                     // Every replay is one message claude read, and the runner counts
                     // them: one with no text left still gives an event.
-                    let mut text = cut_chars(&clean(&raw, true), TEXT_CHARS).to_string();
+                    let (text, to) = owner_text(&clean(&raw, true));
+                    let mut text = cut_chars(&text, TEXT_CHARS).to_string();
                     if text.is_empty() {
                         text = NO_TEXT.into();
                     }
+                    let at = v
+                        .get("timestamp")
+                        .and_then(Value::as_str)
+                        .map(|t| cut_chars(&clean(t, false), AT_CHARS).to_string())
+                        .filter(|t| !t.is_empty());
                     let seq = self.next_seq();
-                    out.push(Event::User { seq, text });
+                    out.push(Event::User { seq, text, at, to });
                 }
                 for block in content_blocks(&v) {
                     if block.get("type").and_then(Value::as_str) != Some("tool_result") {
@@ -501,6 +563,7 @@ impl ClaudeParser {
                         .and_then(|n| u32::try_from(n).ok()),
                     cost_usd: v.get("total_cost_usd").and_then(Value::as_f64),
                     outcome,
+                    duration_ms: v.get("duration_ms").and_then(Value::as_u64),
                 });
             }
             Some("rate_limit_event") => {
@@ -641,7 +704,9 @@ mod tests {
             parse(&line),
             vec![Event::User {
                 seq: 1,
-                text: "stop and\nrun the tests".into()
+                text: "stop and\nrun the tests".into(),
+                at: None,
+                to: None,
             }]
         );
     }
@@ -661,7 +726,9 @@ mod tests {
                 parse(&line),
                 vec![Event::User {
                     seq: 1,
-                    text: NO_TEXT.into()
+                    text: NO_TEXT.into(),
+                    at: None,
+                    to: None,
                 }],
                 "{content}"
             );
@@ -690,7 +757,7 @@ mod tests {
             (
                 "Bash",
                 json!({"command":"cargo test\nsecond","description":"d"}),
-                "cargo test",
+                "cargo test \u{21b5} second",
             ),
             ("Read", json!({"file_path":"/a/b.rs","limit":5}), "/a/b.rs"),
             (
@@ -752,17 +819,121 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_summary_is_cut_to_200_characters() {
-        let long = "é".repeat(300);
-        let ev = parse(&assistant(
-            json!([tool_use("t", "Bash", json!({"command": long}))]),
-            Value::Null,
-        ));
-        match &ev[0] {
-            Event::Tool { summary, .. } => assert_eq!(summary.chars().count(), 200),
+    fn summary_of(tool: &str, input: Value) -> String {
+        match parse(&assistant(json!([tool_use("t", tool, input)]), Value::Null)).remove(0) {
+            Event::Tool { summary, .. } => summary,
             e => panic!("{e:?}"),
         }
+    }
+
+    #[test]
+    fn a_long_command_is_kept_whole_up_to_4000_characters() {
+        let kept = "é".repeat(SUMMARY_CHARS);
+        assert_eq!(summary_of("Bash", json!({"command": kept})), kept);
+        assert_eq!(
+            summary_of("Bash", json!({"command": "a\nb\nc\n"})),
+            "a \u{21b5} b \u{21b5} c"
+        );
+    }
+
+    #[test]
+    fn a_cut_summary_ends_with_an_ellipsis() {
+        let s = summary_of("Bash", json!({"command": "é".repeat(SUMMARY_CHARS + 50)}));
+        assert_eq!(s.chars().count(), SUMMARY_CHARS);
+        assert!(s.ends_with('\u{2026}'), "{}", &s[s.len() - 6..]);
+    }
+
+    #[test]
+    fn an_agent_description_stays_one_line() {
+        let ev = parse(&assistant(
+            json!([tool_use(
+                "t",
+                "Agent",
+                json!({"description": "find it\nthen more"})
+            )]),
+            Value::Null,
+        ));
+        assert!(
+            matches!(&ev[0], Event::Tool { description: Some(d), .. } if d == "find it"),
+            "{ev:?}"
+        );
+    }
+
+    #[test]
+    fn a_follow_up_first_line_is_shown_as_the_owners_text() {
+        let raw = format!(
+            "{FOLLOW_UP_LEAD}fix the typo\n\nWhen finished, write /x/result.json as {{\"status\":\"pass\"}}."
+        );
+        let line = json!({"type":"user","message":{"role":"user","content":raw},"isReplay":true})
+            .to_string();
+        assert!(
+            matches!(&parse(&line)[0], Event::User { text, to: None, .. } if text == "fix the typo")
+        );
+    }
+
+    #[test]
+    fn a_relay_replay_names_its_sub_agent() {
+        let raw = format!(
+            "{FOLLOW_UP_LEAD}{}\n\nWhen finished, write /x/r.json as {{}}.",
+            relay_text("finder", "a1", "look at auth")
+        );
+        let line = json!({"type":"user","message":{"role":"user","content":raw},"isReplay":true})
+            .to_string();
+        match &parse(&line)[0] {
+            Event::User {
+                text, to: Some(to), ..
+            } => {
+                assert_eq!(text, "look at auth");
+                assert_eq!((to.agent.as_str(), to.name.as_str()), ("a1", "finder"));
+            }
+            e => panic!("{e:?}"),
+        }
+        // A quick turn's relay has no rules after it.
+        let raw = format!("{FOLLOW_UP_LEAD}{}", relay_text("f", "a2", "go"));
+        let line = json!({"type":"user","message":{"role":"user","content":raw},"isReplay":true})
+            .to_string();
+        assert!(matches!(&parse(&line)[0], Event::User { text, to: Some(_), .. } if text == "go"));
+    }
+
+    #[test]
+    fn a_replay_keeps_its_time() {
+        let at = |t: Value| {
+            let line = json!({"type":"user","message":{"role":"user","content":"hi"},"isReplay":true,"timestamp":t}).to_string();
+            match parse(&line).remove(0) {
+                Event::User { at, .. } => at,
+                e => panic!("{e:?}"),
+            }
+        };
+        assert_eq!(
+            at(json!("2026-11-25T10:00:00.000Z")).as_deref(),
+            Some("2026-11-25T10:00:00.000Z")
+        );
+        assert_eq!(
+            at(json!("x\u{1b}y".repeat(30))).unwrap().chars().count(),
+            40
+        );
+        assert_eq!(at(Value::Null), None);
+    }
+
+    #[test]
+    fn the_result_carries_its_duration() {
+        let ev =
+            parse(r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":4521}"#);
+        assert!(matches!(
+            &ev[0],
+            Event::End {
+                duration_ms: Some(4521),
+                ..
+            }
+        ));
+        let ev = parse(r#"{"type":"result","subtype":"success","is_error":false}"#);
+        assert!(matches!(
+            &ev[0],
+            Event::End {
+                duration_ms: None,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1164,7 +1335,8 @@ mod tests {
                 seq: 1,
                 turns: Some(34),
                 cost_usd: Some(1.2),
-                outcome: "success".into()
+                outcome: "success".into(),
+                duration_ms: None,
             }]
         );
         let ev = parse(r#"{"type":"result","subtype":"success","is_error":true}"#);
@@ -1241,6 +1413,7 @@ mod tests {
                     turns: Some(3),
                     cost_usd: Some(1.5),
                     outcome: "success".into(),
+                    duration_ms: None,
                 },
                 json!({"seq":5,"kind":"end","turns":3,"cost_usd":1.5,"outcome":"success"}),
             ),
@@ -1259,13 +1432,16 @@ mod tests {
                     attempt: 2,
                     job: Some("j7".into()),
                     claude: true,
+                    first_line: Default::default(),
                 },
-                json!({"kind":"step","index":1,"total":4,"name":"build","attempt":2,"job":"j7","claude":true}),
+                json!({"kind":"step","index":1,"total":4,"name":"build","attempt":2,"job":"j7","claude":true,"first_line":"prompt"}),
             ),
             (
                 Event::User {
                     seq: 7,
                     text: "hi".into(),
+                    at: None,
+                    to: None,
                 },
                 json!({"seq":7,"kind":"user","text":"hi"}),
             ),
@@ -1368,9 +1544,9 @@ mod tests {
                 if summary == "find auth" && d == "find auth"),
             "{ev:?}"
         );
-        // No description: the summary is the prompt's first line, as before.
+        // No description: the summary is the whole prompt, its lines joined.
         assert!(
-            matches!(&ev[1], Event::Tool { summary, description: None, .. } if summary == "look"),
+            matches!(&ev[1], Event::Tool { summary, description: None, .. } if summary == "look \u{21b5} more"),
             "{ev:?}"
         );
         assert!(matches!(

@@ -626,6 +626,7 @@ fn a_failed_end_event_is_red_and_a_successful_one_green() {
                 turns: None,
                 cost_usd: None,
                 outcome: outcome.into(),
+                duration_ms: None,
             },
         );
         let (b, _) = render(&a, &Layout::default(), 120, 30);
@@ -1216,6 +1217,8 @@ fn your_messages_show_with_a_chevron_in_their_colour() {
     let user = |seq, text: &str| Event::User {
         seq,
         text: text.into(),
+        at: None,
+        to: None,
     };
     let l = feed(
         &[user(1, "do it\nplease\nnow"), user(2, "and then this")],
@@ -1347,6 +1350,8 @@ fn the_feed_at_100x30_draws_boxes() {
         Event::User {
             seq: 1,
             text: "fix the thing\nsecond line".into(),
+            at: None,
+            to: None,
         },
         edit,
         Event::Text {

@@ -318,6 +318,7 @@ mod tests {
             turns: Some(2),
             cost_usd: Some(0.5),
             outcome: "success".into(),
+            duration_ms: None,
         };
         let step = |i, t| Event::Step {
             index: i,
@@ -326,12 +327,14 @@ mod tests {
             attempt: 1,
             job: None,
             claude: false,
+            first_line: Default::default(),
         };
         let failed = Event::End {
             seq: 4,
             turns: None,
             cost_usd: None,
             outcome: "failed".into(),
+            duration_ms: None,
         };
         let mut late = Feed::new(None);
         assert!(!late.event(&end, false).1, "no step seen: not final");
