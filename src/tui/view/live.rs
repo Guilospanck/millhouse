@@ -8,7 +8,8 @@ use super::super::mcp_panel::local_offset_secs;
 use super::super::state::{App, LiveFocus, SentMsg};
 use super::super::theme::{self, truncate, usd};
 use super::{
-    Hint, Hit, HitMap, agent_glyph, frame_with, input_hint, input_target, runner_entry, title,
+    Hint, Hit, HitMap, frame_with, input_hint, input_target, runner_entry, ticket_agent_glyph,
+    title,
 };
 use crate::live::{Event, FirstLine};
 use crate::runner_state::Mode;
@@ -77,7 +78,7 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
         let x = side.right() + 2;
         Rect::new(x, inner.y, inner.right().saturating_sub(x), inner.height)
     } else {
-        draw_tabs(f, hits, app, &list, inner);
+        draw_tabs(f, hits, app, &t.id, &list, inner);
         Rect::new(
             inner.x,
             inner.y + 1,
@@ -127,10 +128,17 @@ fn draw_input(f: &mut Frame, app: &App, id: &str, r: Rect) {
 }
 
 /// The row of tabs of a narrow live part.
-fn draw_tabs(f: &mut Frame, hits: &mut HitMap, app: &App, list: &[AgentView], inner: Rect) {
+fn draw_tabs(
+    f: &mut Frame,
+    hits: &mut HitMap,
+    app: &App,
+    id: &str,
+    list: &[AgentView],
+    inner: Rect,
+) {
     let mut x = inner.x;
     for a in list {
-        let (g, c) = agent_glyph(a.state, app.tick);
+        let (g, c) = ticket_agent_glyph(app, id, a.state);
         let label = format!(" {g} {} ", a.label);
         let w = (label.chars().count() as u16).min(inner.right().saturating_sub(x));
         if w == 0 {
@@ -162,8 +170,9 @@ fn draw_tabs(f: &mut Frame, hits: &mut HitMap, app: &App, list: &[AgentView], in
 }
 
 /// The glyph and colour of an agent in the list.
-fn list_glyph(s: AgentState) -> (char, u32) {
+fn list_glyph(app: &App, id: &str, s: AgentState) -> (char, u32) {
     match s {
+        AgentState::Working if !super::ticket_runs(app, id) => ('·', theme::FAINT),
         AgentState::Working => ('◐', theme::WORKING),
         AgentState::Asks => ('◉', theme::NEEDS_YOU),
         AgentState::Done => ('✓', theme::DONE),
@@ -181,6 +190,7 @@ fn draw_list(
     r: Rect,
     now: Instant,
 ) {
+    let id = app.followed.as_deref().unwrap_or_default();
     let w = r.width as usize;
     f.render_widget(
         Paragraph::new(Line::styled(" agents", theme::faint())),
@@ -197,7 +207,7 @@ fn draw_list(
             break;
         }
         let indent = if a.key == AgentKey::Main { 0 } else { 2 };
-        let (g, c) = list_glyph(a.state);
+        let (g, c) = list_glyph(app, id, a.state);
         let time = agents.elapsed(&a.key, now).map(took).unwrap_or_default();
         let tail = if time.is_empty() { 1 } else { time.len() + 2 };
         let label = truncate(&a.label, w.saturating_sub(1 + indent + 2 + tail));
@@ -246,6 +256,7 @@ fn draw_list(
 fn live_title(app: &App, id: &str, name: Option<&str>) -> String {
     // the spinner only while the ticket works; afterwards the glyph of where it ended up
     let glyph = match app.find(id).map(|t| t.status) {
+        Some(Status::Working) if !super::ticket_runs(app, id) => '·',
         Some(Status::Working) | None => theme::spinner(app.tick),
         Some(Status::NeedsYou) => '◉',
         Some(Status::Blocked) => '✕',

@@ -93,7 +93,9 @@
     return () => clearInterval(timer)
   })
 
-  const agents = $derived(agentsOf(view, now))
+  // the ticket runs now: it is working and the runner lists it; else a working agent is drawn stopped
+  const running = $derived(status === 'working' && active)
+  const agents = $derived(agentsOf(view, now, running))
   const item = $derived<AgentItem | null>(agents.find((a) => a.key === selected && a.key !== 'main') ?? null)
   const hint = $derived(inputHint(status, view.step, chat, mode, item))
   const canType = $derived(hint.kind === 'send' || hint.kind === 'choose')
@@ -194,7 +196,8 @@
     return session != null ? ` · session cost ~$${session.toFixed(2)}` : ''
   }
 
-  const GLYPH = { working: '◐', done: '✓', failed: '✕' } as const
+  const GLYPH = { working: '◐', done: '✓', failed: '✕', stopped: '·' } as const
+  const tone = (a: AgentItem) => (a.state === 'working' ? 'go' : a.state === 'done' ? 'ok' : a.state === 'stopped' ? 'muted' : 'bad')
   const lineCount = (t: string) => t.split('\n').length
   const sub = (row: LiveRow) => {
     const e = row.event
@@ -377,8 +380,8 @@
 
   <div class="live">
     <header>
-      <span class="who"><span class={agents[0].state === 'working' ? 'go' : agents[0].state === 'done' ? 'ok' : 'bad'}>{mark(agents[0])}</span> {id}{#if title}<span class="title"> {title}</span>{/if}</span>
-      <span class="muted">{headerRight(view.step, agents[0].tookMs, cost ?? null)}</span>
+      <span class="who">{#if agents[0]}<span class={tone(agents[0])}>{mark(agents[0])}</span> {/if}{id}{#if title}<span class="title"> {title}</span>{/if}</span>
+      <span class="muted">{headerRight(view.step, agents[0]?.tookMs ?? null, cost ?? null)}</span>
     </header>
     {#if view.waiting}
       <p class="muted" role="status">{waitingText(view.waiting)}</p>
@@ -395,7 +398,7 @@
         <span class="muted">agents</span>
         {#each agents as a (a.key)}
           <button type="button" class="agent" class:sub={a.key !== 'main'} aria-pressed={(item?.key ?? 'main') === a.key} onclick={() => (selected = a.key)}>
-            <span><span class={a.state === 'working' ? 'go' : a.state === 'done' ? 'ok' : 'bad'}>{mark(a)}</span> {a.label}</span>
+            <span><span class={tone(a)}>{mark(a)}</span> {a.label}</span>
             <span class="muted">{clock(a)}</span>
           </button>
         {/each}

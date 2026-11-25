@@ -350,6 +350,22 @@ pub(super) fn agent_glyph(s: AgentState, tick: usize) -> (char, u32) {
     }
 }
 
+/// Whether the runner has the ticket now: it is `working` and the runner lists it.
+pub(super) fn ticket_runs(app: &App, id: &str) -> bool {
+    app.find(id)
+        .is_some_and(|t| t.status == crate::ticket::Status::Working)
+        && runner_entry(app, id).is_some()
+}
+
+/// The glyph of an agent of a ticket. An agent still `Working` in a ticket the runner is not
+/// running (it stopped, blocked, or the feed is old) does not spin: it is drawn stopped.
+pub(super) fn ticket_agent_glyph(app: &App, id: &str, s: AgentState) -> (char, u32) {
+    if s == AgentState::Working && !ticket_runs(app, id) {
+        return ('·', theme::FAINT);
+    }
+    agent_glyph(s, app.tick)
+}
+
 /// The pull request number at the end of a `pr_url`.
 pub(super) fn pr_number(url: &str) -> Option<String> {
     let n = url.trim_end_matches('/').rsplit('/').next()?;

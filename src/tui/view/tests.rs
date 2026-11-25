@@ -169,6 +169,7 @@ fn card_shows_dot_per_agent_and_count() {
             },
         );
     }
+    a.runner = Some(json!({"tickets": [{"id": "W-1", "step": "work", "index": 1, "total": 3}]}));
     let (b, hits) = render(&a, &zoom(Part::Board), 180, 30);
     let r = hits.area_of(&Hit::Ticket("W-1".into())).unwrap();
     let dots = fgs(&b, r, "●");
@@ -1097,6 +1098,8 @@ fn the_live_title_spins_only_while_the_ticket_works() {
     for (s, spins) in [(Status::Working, true), (Status::InReview, false)] {
         let mut a = app(vec![ticket("T-1", s)]);
         a.followed = Some("T-1".into());
+        a.runner =
+            Some(json!({"tickets": [{"id": "T-1", "step": "work", "index": 1, "total": 3}]}));
         notes(&mut a, 1);
         let (b, hits) = render(&a, &Layout::default(), 120, 30);
         let live = hits.area_of(&Hit::Part(Part::Live)).unwrap();
@@ -2021,4 +2024,51 @@ fn a_sub_agent_without_an_id_is_not_offered_as_a_target() {
     let live = hits.area_of(&Hit::Part(Part::Live)).unwrap();
     let line = row(&b, live.bottom() - 2);
     assert!(line.contains("> to sub h1 (via main)"), "{line}");
+}
+
+fn plain_step(name: &str, claude: bool) -> Event {
+    Event::Step {
+        index: 1,
+        total: 3,
+        name: name.into(),
+        attempt: 1,
+        job: None,
+        claude,
+        first_line: Default::default(),
+    }
+}
+
+#[test]
+fn a_blocked_ticket_that_only_prepared_shows_no_agents_and_no_spinner() {
+    let mut a = app(vec![ticket("B-1", Status::Blocked)]);
+    a.ticket = Some("B-1".into());
+    a.apply_live("B-1", &plain_step("prepare", false));
+    let (b, _) = render(&a, &Layout::default(), 120, 30);
+    let t = all(&b);
+    assert!(!t.contains("agents"), "{t}");
+    for s in theme::SPINNER {
+        assert!(!t.contains(s), "spinner {s} in {t}");
+    }
+    let (b, _) = render(&a, &zoom(Part::Details), 100, 30);
+    assert!(!all(&b).contains("agents"));
+}
+
+#[test]
+fn a_working_agent_of_a_ticket_the_runner_does_not_run_does_not_spin() {
+    let mut a = app(vec![ticket("W-1", Status::Working)]);
+    a.ticket = Some("W-1".into());
+    a.followed = Some("W-1".into());
+    a.apply_live("W-1", &plain_step("work", true));
+    // no runner entry: the agent is drawn stopped, in every part
+    let (b, _) = render(&a, &Layout::default(), 140, 30);
+    let t = all(&b);
+    for s in theme::SPINNER {
+        assert!(!t.contains(s), "spinner {s} in {t}");
+    }
+    assert!(!t.contains('◐'), "{t}");
+    // the runner runs it: it spins again
+    a.runner = Some(json!({"tickets": [{"id": "W-1", "step": "work", "index": 1, "total": 3}]}));
+    let (b, _) = render(&a, &Layout::default(), 140, 30);
+    let t = all(&b);
+    assert!(theme::SPINNER.iter().any(|s| t.contains(*s)), "{t}");
 }

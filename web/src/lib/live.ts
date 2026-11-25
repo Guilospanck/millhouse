@@ -43,7 +43,8 @@ export interface LiveState {
   /** Viewer clock, ms, of the first event, and of the step's end while it is over. */
   mainStart: number | null
   mainEnd: number | null
-  mainState: 'working' | 'done' | 'failed'
+  /** `null` before any Claude step: main has no state yet and is not listed. */
+  mainState: 'working' | 'done' | 'failed' | null
   /** Events of a saved transcript arrive in a burst: no time is real. */
   untimed: boolean
   /** Rows ever added (a result that joins its tool adds none); the send point of a message. */
@@ -75,7 +76,7 @@ export const emptyLive = (untimed = false): LiveState => ({
   subs: [],
   mainStart: null,
   mainEnd: null,
-  mainState: 'working',
+  mainState: null,
   untimed,
   added: 0,
 })
@@ -87,9 +88,12 @@ function track(state: LiveState, e: LiveEvent, now: number): LiveState {
   const next = { ...state, mainStart: state.mainStart ?? now }
   switch (e.kind) {
     case 'step':
+      // only a Claude step runs main; `prepare` and the checks leave it as it was
+      return e.claude ? { ...next, mainState: 'working', mainEnd: null } : next
     case 'user':
       return { ...next, mainState: 'working', mainEnd: null }
     case 'tool':
+      if (e.parent === null && state.mainState === null) next.mainState = 'working'
       if (e.parent === null && isSubAgentTool(e.tool) && !state.subs.some((s) => s.id === e.id)) {
         const d = e.description?.trim()
         const label = d ? d : `sub-agent ${state.subs.length + 1}`
@@ -124,7 +128,8 @@ export interface AgentItem {
   /** `main`, else the id of the call that started the sub-agent. */
   key: string
   label: string
-  state: 'working' | 'done' | 'failed'
+  /** `stopped`: still working in a ticket the runner is not running. */
+  state: 'working' | 'done' | 'failed' | 'stopped'
   /** The sub-agent's own id; a message can be sent to it only when this is known. */
   agentId?: string
   /** A running agent: time since its first event; a finished one: how long it took. `null` when no time is real. */
@@ -132,11 +137,12 @@ export interface AgentItem {
 }
 
 /** `main`, then each sub-agent, with the time of each. */
-export function agentsOf(state: LiveState, now: number): AgentItem[] {
+export function agentsOf(state: LiveState, now: number, running = true): AgentItem[] {
   const span = (start: number | null, end: number | null) => (state.untimed || start === null ? null : Math.max(0, (end ?? now) - start))
+  const shown = (s: 'working' | 'done' | 'failed'): AgentItem['state'] => (s === 'working' && !running ? 'stopped' : s)
   return [
-    { key: 'main', label: 'main', state: state.mainState, tookMs: span(state.mainStart, state.mainEnd) },
-    ...state.subs.map((s) => ({ key: s.id, label: s.label, state: s.state, agentId: s.agentId, tookMs: span(s.start, s.end) })),
+    ...(state.mainState === null ? [] : [{ key: 'main', label: 'main', state: shown(state.mainState), tookMs: span(state.mainStart, state.mainEnd) }]),
+    ...state.subs.map((s) => ({ key: s.id, label: s.label, state: shown(s.state), agentId: s.agentId, tookMs: span(s.start, s.end) })),
   ]
 }
 

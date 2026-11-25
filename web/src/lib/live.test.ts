@@ -380,6 +380,28 @@ describe('agentsOf', () => {
     expect(agentsOf(applyEvent(s, { kind: 'end', seq: 3, turns: 1, cost_usd: null, outcome: 'error' }, 5000), 99000)[0].state).toBe('failed')
   })
 
+  it('a step that is not Claude does not make main work', () => {
+    const prepare = stepEv({ name: 'prepare', claude: false, job: null })
+    expect(agentsOf(run([prepare]), 0)).toEqual([])
+    expect(agentsOf(run([prepare, { kind: 'note', seq: 1, text: 'n' } as LiveEvent, stepEv({ index: 2, name: 'check', claude: false, job: null })]), 0)).toEqual([])
+    expect(agentsOf(run([prepare, stepEv({ index: 2 })]), 0).map((a) => [a.key, a.state])).toEqual([['main', 'working']])
+  })
+
+  it('a non-Claude step after the end leaves main as it was', () => {
+    const end: LiveEvent = { kind: 'end', seq: 2, turns: 1, cost_usd: null, outcome: 'success' }
+    const s = run([stepEv(), end, stepEv({ index: 2, name: 'check', claude: false, job: null })])
+    expect(agentsOf(s, 0)[0].state).toBe('done')
+    expect(agentsOf(run([stepEv(), end, stepEv({ index: 3 })]), 0)[0].state).toBe('working')
+  })
+
+  it('a working agent of a ticket the runner is not running is drawn stopped', () => {
+    const s = run([stepEv(), agentTool(1, 'h1', 'a')])
+    expect(agentsOf(s, 0, false).map((a) => a.state)).toEqual(['stopped', 'stopped'])
+    expect(agentsOf(s, 0, true).map((a) => a.state)).toEqual(['working', 'working'])
+    const ended = run([stepEv(), { kind: 'end', seq: 2, turns: 1, cost_usd: null, outcome: 'success' }])
+    expect(agentsOf(ended, 0, false)[0].state).toBe('done')
+  })
+
   it('a saved transcript has no times', () => {
     const s = [stepEv(), agentTool(1, 'h1', 'a')].reduce<ReturnType<typeof emptyLive>>((st, e) => applyEvent(st, e, 5), emptyLive(true))
     expect(agentsOf(s, 99).map((a) => a.tookMs)).toEqual([null, null])

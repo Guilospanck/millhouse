@@ -1,10 +1,10 @@
 //! Left part: computers, their projects and the agents working in them, then the usage block.
 
-use super::super::agents::AgentKey;
+use super::super::agents::{AgentKey, AgentState};
 use super::super::layout::Part;
 use super::super::state::App;
 use super::super::theme;
-use super::{Hit, HitMap, Row, agent_glyph, computer_name, frame, paint_rows, title, usage};
+use super::{Hit, HitMap, Row, computer_name, frame, paint_rows, ticket_agent_glyph, title, usage};
 use crate::ticket::Status;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -164,10 +164,8 @@ fn tree_rows(app: &App) -> Vec<Row> {
                 spans.push(Span::styled(t.id.clone(), theme::text()));
                 spans.push(Span::styled("  agent asks", theme::fg(theme::NEEDS_YOU)));
             } else {
-                spans.push(Span::styled(
-                    format!("{} ", theme::spinner(app.tick)),
-                    theme::fg(theme::WORKING),
-                ));
+                let (g, c) = ticket_agent_glyph(app, &t.id, AgentState::Working);
+                spans.push(Span::styled(format!("{g} "), theme::fg(c)));
                 spans.push(Span::styled(t.id.clone(), theme::text()));
                 spans.push(Span::styled("  main", theme::faint()));
             }
@@ -184,7 +182,7 @@ fn tree_rows(app: &App) -> Vec<Row> {
                 .into_iter()
                 .filter(|a| a.key != AgentKey::Main)
             {
-                let (g, c) = agent_glyph(a.state, app.tick);
+                let (g, c) = ticket_agent_glyph(app, &t.id, a.state);
                 let sel = app.ticket.as_deref() == Some(t.id.as_str()) && app.agent == a.key;
                 let line = Line::from(vec![
                     Span::raw("      "),

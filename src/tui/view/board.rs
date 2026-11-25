@@ -4,7 +4,9 @@ use super::super::agents::AgentState;
 use super::super::layout::{Layout, Part};
 use super::super::state::App;
 use super::super::theme::{self, truncate};
-use super::{Hit, HitMap, blocked_text, frame, pr_number, runner_entry, title, wait_text};
+use super::{
+    Hit, HitMap, blocked_text, frame, pr_number, runner_entry, ticket_runs, title, wait_text,
+};
 use crate::ticket::{Status, Ticket};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -260,6 +262,7 @@ fn working_line(app: &App, t: &Ticket) -> Line<'static> {
     let mut spans = vec![];
     for a in &agents {
         let (glyph, color) = match a.state {
+            AgentState::Working if !ticket_runs(app, &t.id) => ("●", theme::FAINT),
             AgentState::Working => ("●", theme::WORKING),
             AgentState::Asks => ("◉", theme::NEEDS_YOU),
             AgentState::Done => ("●", theme::DONE),

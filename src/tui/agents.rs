@@ -92,7 +92,8 @@ impl Agents {
     pub fn apply_at(&mut self, e: &Event, now: Instant) {
         self.main_start.get_or_insert(now);
         match e {
-            Event::Step { .. } => {
+            // Only a Claude step runs the main agent; `prepare` and the checks leave it as it was.
+            Event::Step { claude: true, .. } => {
                 self.main_state = Some(AgentState::Working);
                 self.main_end = None;
             }
@@ -104,6 +105,8 @@ impl Agents {
                 ..
             } => match parent {
                 None => {
+                    // a tool call of main: it runs, even in a feed that lost its step
+                    self.main_state.get_or_insert(AgentState::Working);
                     self.main_tool_calls += 1;
                     if is_sub_agent_tool(tool) && !self.subs.iter().any(|s| &s.id == id) {
                         let label = match description.as_deref().map(str::trim) {
@@ -176,17 +179,22 @@ impl Agents {
     }
 
     pub fn list(&self) -> Vec<AgentView> {
-        let mut v = vec![AgentView {
-            key: AgentKey::Main,
-            label: "main".into(),
-            state: self.main_state.unwrap_or(AgentState::Working),
-            agent_id: None,
-            tool_calls: self.main_tool_calls,
-            took: match (self.main_start, self.main_end) {
-                (Some(a), Some(b)) if !self.untimed => Some(b.saturating_duration_since(a)),
-                _ => None,
-            },
-        }];
+        // before any Claude step main has no state, and is not listed
+        let mut v: Vec<AgentView> = self
+            .main_state
+            .map(|state| AgentView {
+                key: AgentKey::Main,
+                label: "main".into(),
+                state,
+                agent_id: None,
+                tool_calls: self.main_tool_calls,
+                took: match (self.main_start, self.main_end) {
+                    (Some(a), Some(b)) if !self.untimed => Some(b.saturating_duration_since(a)),
+                    _ => None,
+                },
+            })
+            .into_iter()
+            .collect();
         for s in &self.subs {
             v.push(AgentView {
                 key: AgentKey::SubAgent(s.id.clone()),
@@ -323,6 +331,59 @@ mod tests {
         }
     }
 
+    fn claude_step() -> Event {
+        Event::Step {
+            index: 2,
+            total: 3,
+            name: "work".into(),
+            attempt: 1,
+            job: Some("j".into()),
+            claude: true,
+            first_line: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_step_that_is_not_claude_does_not_make_main_work() {
+        let mut a = Agents::new();
+        a.apply(&step());
+        assert!(a.list().is_empty());
+        assert_eq!(a.active_count(), 0);
+        a.apply(&claude_step());
+        assert_eq!(a.list()[0].state, AgentState::Working);
+    }
+
+    #[test]
+    fn a_feed_of_non_claude_steps_lists_no_agents() {
+        let mut a = Agents::new();
+        a.apply(&step());
+        a.apply(&Event::Note {
+            seq: 1,
+            text: "n".into(),
+        });
+        a.apply(&step());
+        assert!(a.list().is_empty());
+    }
+
+    #[test]
+    fn a_non_claude_step_after_the_end_leaves_main_done() {
+        let mut a = Agents::new();
+        a.apply(&claude_step());
+        a.apply(&end());
+        a.apply(&step());
+        assert_eq!(a.list()[0].state, AgentState::Done);
+        assert_eq!(a.active_count(), 0);
+    }
+
+    #[test]
+    fn a_claude_step_after_the_end_makes_main_work_again() {
+        let mut a = Agents::new();
+        a.apply(&claude_step());
+        a.apply(&end());
+        a.apply(&claude_step());
+        assert_eq!(a.list()[0].state, AgentState::Working);
+    }
+
     #[test]
     fn untimed_agents_have_no_durations() {
         let t0 = Instant::now();
@@ -423,7 +484,7 @@ mod tests {
         a.apply(&tool_d("t1", "Agent", None));
         a.apply(&text(2, None));
         a.apply(&end());
-        a.apply(&step());
+        a.apply(&claude_step());
         let l = a.list();
         assert_eq!(l.len(), 2);
         assert_eq!(l[0].state, AgentState::Working);

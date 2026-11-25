@@ -503,7 +503,8 @@ mod tests {
             },
             job: None,
         });
-        assert_eq!(a.agents["T"].list().len(), 1);
+        assert!(!a.agents["T"].is_empty());
+        assert!(a.agents["T"].list().is_empty(), "a note is not an agent");
     }
 
     #[test]
