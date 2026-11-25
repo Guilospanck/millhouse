@@ -24,6 +24,8 @@ fn sent_message(app: &mut App, b: &MessageBox, text: String, sent: Sent, now: In
         (Sent::Started, Mode::Quick) => "quick turn started",
     };
     app.set_flash(flash, now);
+    // the runner's chat (queue, pending start) changed: fetch it now
+    app.needs_reload = true;
     if sent != Sent::Queued {
         let to = b.target.as_ref().map(|agent| RelayTo {
             agent: agent.clone(),

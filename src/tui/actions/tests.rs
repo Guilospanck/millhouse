@@ -1686,6 +1686,29 @@ async fn a_queued_reply_flashes_queued_and_leaves_no_sent_row() {
 }
 
 #[tokio::test]
+async fn every_successful_send_asks_for_a_reload() {
+    for reply in [Sent::Sent, Sent::Queued, Sent::Started] {
+        let mut f = fix();
+        chat(&mut f, "T-4", false, json!(null));
+        *f.fake.reply.borrow_mut() = Some(reply);
+        f.app.needs_reload = false;
+        f.key(KeyCode::Char('i')).await;
+        f.type_str("x").await;
+        f.key(KeyCode::Enter).await;
+        assert!(f.app.needs_reload, "{reply:?}");
+    }
+    // a refused send changes nothing on the server
+    let mut g = fix();
+    running(&mut g, true, json!("j"));
+    g.app.needs_reload = false;
+    g.key(KeyCode::Char('i')).await;
+    g.type_str("x").await;
+    g.fake.fail_with(Some(409), "no");
+    g.key(KeyCode::Enter).await;
+    assert!(!g.app.needs_reload);
+}
+
+#[tokio::test]
 async fn a_refusal_shows_the_servers_reason_in_the_box() {
     let mut f = fix();
     running(&mut f, true, json!("j"));
