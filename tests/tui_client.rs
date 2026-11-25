@@ -751,3 +751,25 @@ async fn a_refused_message_carries_the_reason() {
     assert_eq!(e.status, Some(409));
     assert_eq!(e.message, MessageError::Done.to_string());
 }
+
+#[tokio::test]
+async fn follow_says_why_when_the_ticket_has_no_run() {
+    let s = Server::new();
+    let id = s.ticket();
+    let out = follow_text(&s, &id, None, false).await;
+    assert!(
+        out.contains(&id) && out.contains("no run to follow"),
+        "{out:?}"
+    );
+}
+
+#[tokio::test]
+async fn follow_says_the_run_is_over_at_its_end() {
+    let s = Server::new();
+    let id = s.ticket();
+    s.run_step(&id);
+    s.emit(text(1));
+    s.emit(end(2));
+    let out = follow_text(&s, &id, None, false).await;
+    assert!(out.trim_end().ends_with("the run is over"), "{out:?}");
+}

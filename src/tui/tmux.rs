@@ -49,6 +49,8 @@ pub fn split_argv(
         v.push("--agent".into());
         v.push(n.to_string());
     }
+    // the pane stays open after the feed ends, until a key: it shows why it ended
+    v.push("--hold".into());
     v
 }
 
@@ -122,7 +124,7 @@ fn succeeds_within(argv: &[String], limit: Duration) -> bool {
     }
 }
 
-/// Split the tmux window with `millhouse follow <ticket> [--agent <n>]`.
+/// Split the tmux window with `millhouse follow <ticket> [--agent <n>] --hold`.
 pub fn split_live(ticket: &str, agent: Option<usize>, narrow: bool) -> io::Result<()> {
     check(ticket).map_err(io::Error::other)?;
     let exe = std::env::current_exe()?;
@@ -181,7 +183,8 @@ mod tests {
                 "-h",
                 "/bin/millhouse",
                 "follow",
-                "T-0031"
+                "T-0031",
+                "--hold"
             ]
         );
         let v = split_argv("/bin/millhouse", "T-0031", Some(2), true, None);
@@ -195,7 +198,8 @@ mod tests {
                 "follow",
                 "T-0031",
                 "--agent",
-                "2"
+                "2",
+                "--hold"
             ]
         );
     }
@@ -213,7 +217,8 @@ mod tests {
                 "MILLHOUSE_HOME=/tmp/my home",
                 "/bin/millhouse",
                 "follow",
-                "T-1"
+                "T-1",
+                "--hold"
             ]
         );
     }

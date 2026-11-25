@@ -20,7 +20,7 @@ mod live;
 pub mod mcp;
 pub use live::{
     FeedView, LIST_MIN_WIDTH, LIST_WIDTH, box_seqs, feed_len, feed_lines, first_visible_box,
-    keep_box_in_view, list_or_main,
+    keep_box_in_view, list_or_main, max_scroll,
 };
 pub mod overlay;
 mod usage;
@@ -258,6 +258,20 @@ impl Hint {
             Hint::Answer => "> answer the question".into(),
         }
     }
+
+    /// The input line while it is not being typed in: how to start (`i`), and what a
+    /// message would do. `tab` is not offered: until `i` opens the box it picks agents.
+    pub fn idle_line(&self) -> String {
+        match self {
+            Hint::Refused(s) => s.clone(),
+            Hint::Choose(_) => "> i to type · a follow-up run or a quick turn".into(),
+            Hint::Answer => "> i to answer the question".into(),
+            Hint::Send(s) => match s.strip_prefix("> ").unwrap_or(s) {
+                "type to the agent" => "> i to type to the agent".into(),
+                rest => format!("> i to type · {rest}"),
+            },
+        }
+    }
 }
 
 /// What a message to ticket `id` would do now, from the ticket's status and the runner's
@@ -468,7 +482,7 @@ pub fn draw(f: &mut Frame, app: &App, layout: &Layout) -> HitMap {
         match p {
             Part::Left => left::draw(f, hits, app, r, focus(p)),
             Part::Board => board::draw(f, hits, app, layout, r, focus(p), all_lanes),
-            Part::Live => live::draw(f, hits, app, r, focus(p)),
+            Part::Live => live::draw(f, hits, app, r, focus(p), layout.zoom == Some(p)),
             Part::Details => details::draw(f, hits, app, r, focus(p), layout.zoom == Some(p)),
         }
     };

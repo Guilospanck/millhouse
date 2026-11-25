@@ -18,7 +18,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -30,7 +30,25 @@ pub const LIST_MIN_WIDTH: u16 = 60;
 /// Columns of the agents list.
 pub const LIST_WIDTH: u16 = 20;
 
-pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bool) {
+/// Which side of the live part `j`/`k` and `enter` go to, if the part has the focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    List,
+    Transcript,
+}
+
+/// The heading of a side: the accent when the keys go to it, else faint.
+fn heading(text: String, on: bool) -> Line<'static> {
+    let style = if on {
+        theme::bold(theme::YOU)
+    } else {
+        theme::faint()
+    };
+    Line::styled(text, style)
+}
+
+/// `zoomed`: the live part fills the screen (only then the list takes `j`/`k`).
+pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bool, zoomed: bool) {
     let followed = app.followed.as_deref().and_then(|id| app.find(id));
     let name = match followed {
         Some(t) => live_title(app, &t.id, t.title.as_deref()),
@@ -66,17 +84,48 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
     };
     let now = Instant::now();
     let list = list_or_main(agents);
+    let side = match app.live_focus {
+        _ if !focused => None,
+        LiveFocus::List if zoomed => Some(Side::List),
+        _ => Some(Side::Transcript),
+    };
 
     let feed = if area.width >= LIST_MIN_WIDTH && inner.width > LIST_WIDTH + 2 {
-        let side = Rect::new(inner.x, inner.y, LIST_WIDTH, inner.height);
-        draw_list(f, hits, app, agents, &list, side, now);
+        let r = Rect::new(inner.x, inner.y, LIST_WIDTH, inner.height);
+        draw_list(
+            f,
+            hits,
+            app,
+            agents,
+            &list,
+            r,
+            now,
+            side == Some(Side::List),
+        );
         let rule = vec![Line::styled("│", theme::fg(theme::FRAME)); inner.height as usize];
         f.render_widget(
             Paragraph::new(rule),
-            Rect::new(side.right(), inner.y, 1, inner.height),
+            Rect::new(r.right(), inner.y, 1, inner.height),
         );
-        let x = side.right() + 2;
-        Rect::new(x, inner.y, inner.right().saturating_sub(x), inner.height)
+        let x = r.right() + 2;
+        let feed = Rect::new(x, inner.y, inner.right().saturating_sub(x), inner.height);
+        // the transcript's heading, beside the list's: whose transcript, and whether the
+        // keys go to it
+        let shown = list
+            .iter()
+            .find(|a| a.key == app.agent)
+            .map_or("main", |a| a.label.as_str());
+        let text = truncate(&format!("transcript · {shown}"), feed.width as usize);
+        f.render_widget(
+            Paragraph::new(heading(text, side == Some(Side::Transcript))),
+            Rect::new(feed.x, feed.y, feed.width, 1),
+        );
+        Rect::new(
+            feed.x,
+            feed.y + 1,
+            feed.width,
+            feed.height.saturating_sub(1),
+        )
     } else {
         draw_tabs(f, hits, app, &t.id, &list, inner);
         Rect::new(
@@ -86,17 +135,30 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
             inner.height.saturating_sub(1),
         )
     };
-    if feed.height == 0 || feed.width == 0 {
+    if feed.height == 0 || feed.width < 2 {
         return;
     }
-    app.live_width.set(feed.width);
-    app.live_height.set(feed.height);
-    let lines = feed_window(
-        &all_feed_lines(app, &t.id, agents, now),
-        feed.height as usize,
-        app.live_scroll,
-    );
-    f.render_widget(Paragraph::new(lines), feed);
+    // the last column is the scrollbar's, so the text does not move when it shows
+    let text = Rect::new(feed.x, feed.y, feed.width - 1, feed.height);
+    app.live_width.set(text.width);
+    app.live_height.set(text.height);
+    let lines = all_feed_lines(app, &t.id, agents, now);
+    let h = text.height as usize;
+    let (start, window) = feed_window(&lines, h, app.live_scroll);
+    f.render_widget(Paragraph::new(window), text);
+    if lines.len() > h {
+        let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some("│"))
+            .track_style(theme::fg(theme::FRAME))
+            .thumb_symbol("┃")
+            .thumb_style(theme::fg(theme::TEXT));
+        let mut state = ScrollbarState::new(lines.len() - h)
+            .viewport_content_length(h)
+            .position(start);
+        f.render_stateful_widget(bar, feed, &mut state);
+    }
 }
 
 /// The agents of a ticket; before any Claude step, `main` alone and idle (no spinner).
@@ -115,7 +177,8 @@ pub fn list_or_main(agents: &Agents) -> Vec<AgentView> {
     list
 }
 
-/// The input line: what a message would do now.
+/// The input line: how to start typing, and what a message would do now (the box `i`
+/// opens says what `tab` and `enter` do in it).
 fn draw_input(f: &mut Frame, app: &App, id: &str, r: Rect) {
     let target = input_target(app, id);
     let hint = input_hint(app, id, Mode::FollowUp, target.as_ref());
@@ -123,7 +186,7 @@ fn draw_input(f: &mut Frame, app: &App, id: &str, r: Rect) {
         Hint::Refused(_) => theme::faint(),
         _ => theme::text(),
     };
-    let text = truncate(&hint.line(), r.width as usize);
+    let text = truncate(&hint.idle_line(), r.width as usize);
     f.render_widget(Paragraph::new(Line::styled(text, style)), r);
 }
 
@@ -181,7 +244,9 @@ fn list_glyph(app: &App, id: &str, s: AgentState) -> (char, u32) {
     }
 }
 
-/// The agents list: `main`, its sub-agents indented, then a note and the keys.
+/// The agents list: `main`, its sub-agents indented, then a note and the keys. `on`: the
+/// keys go to the list; only then its cursor row is highlighted.
+#[allow(clippy::too_many_arguments)]
 fn draw_list(
     f: &mut Frame,
     hits: &mut HitMap,
@@ -190,16 +255,17 @@ fn draw_list(
     list: &[AgentView],
     r: Rect,
     now: Instant,
+    on: bool,
 ) {
     let id = app.followed.as_deref().unwrap_or_default();
     let w = r.width as usize;
     f.render_widget(
-        Paragraph::new(Line::styled(" agents", theme::faint())),
+        Paragraph::new(heading(" agents".into(), on)),
         Rect::new(r.x, r.y, r.width, 1),
     );
     let picked = match app.live_focus {
-        LiveFocus::List => list.get(app.agent_cursor).map(|a| &a.key),
-        LiveFocus::Transcript => None,
+        LiveFocus::List if on => list.get(app.agent_cursor).map(|a| &a.key),
+        _ => None,
     }
     .unwrap_or(&app.agent);
     for (i, a) in list.iter().enumerate() {
@@ -231,7 +297,7 @@ fn draw_list(
             Span::styled(time, theme::faint()),
         ]);
         let row = Rect::new(r.x, y, r.width, 1);
-        let base = if sel {
+        let base = if sel && on {
             Style::default().bg(theme::paint(theme::SELECTION))
         } else {
             Style::default()
@@ -244,6 +310,7 @@ fn draw_list(
         .map(|l| Line::styled(format!(" {l}"), theme::faint()))
         .collect();
     notes.push(Line::styled(" j/k agent · enter", theme::faint()));
+    notes.push(Line::styled(" h/l list/transcript", theme::faint()));
     let h = notes.len() as u16;
     // only where they do not cover a row of the list
     if r.height >= 1 + list.len() as u16 + h {
@@ -396,10 +463,17 @@ fn feed_width(app: &App) -> usize {
     }
 }
 
-/// The `max` lines that end `scroll` lines before the end of `lines`.
-fn feed_window(lines: &[Line<'static>], max: usize, scroll: usize) -> Vec<Line<'static>> {
-    let end = lines.len().saturating_sub(scroll);
-    lines[end.saturating_sub(max)..end].to_vec()
+/// The `max` lines that end `scroll` lines before the end of `lines`, and the index of
+/// the first. A scroll past the top keeps the view full: the first line stays at the top.
+fn feed_window(lines: &[Line<'static>], max: usize, scroll: usize) -> (usize, Vec<Line<'static>>) {
+    let end = lines.len().saturating_sub(scroll).max(max.min(lines.len()));
+    let start = end.saturating_sub(max);
+    (start, lines[start..end].to_vec())
+}
+
+/// How far up the followed feed scrolls: until its first line is at the top of the view.
+pub fn max_scroll(app: &App) -> usize {
+    feed_len(app).saturating_sub((app.live_height.get() as usize).max(1))
 }
 
 /// How many lines the followed ticket's feed has now (what the live scroll is bounded by).
@@ -752,7 +826,15 @@ fn build(agents: &Agents, key: &AgentKey, v: &FeedView) -> (Vec<Line<'static>>, 
     let mut out: Vec<Line<'static>> = vec![];
     let mut spans = Spans::new();
     let mut prompt = false;
+    // The step whose separator was drawn last, while nothing but waits has come since: the
+    // server announces a step again once its job is known (and for each new job of it),
+    // which is still the same step.
+    let mut step_shown: Option<(u32, u32, &str)> = None;
     for e in &events {
+        match e {
+            Event::Step { .. } | Event::Waiting { .. } => {}
+            _ => step_shown = None,
+        }
         match e {
             Event::Tool {
                 seq,
@@ -1000,16 +1082,21 @@ fn build(agents: &Agents, key: &AgentKey, v: &FeedView) -> (Vec<Line<'static>>, 
                 out.push(Line::styled(parts.join(" · "), theme::fg(c)));
             }
             Event::Step {
+                index,
                 name,
                 attempt,
                 first_line,
                 ..
             } => {
                 prompt = *first_line == FirstLine::Prompt;
-                out.push(Line::styled(
-                    format!("── {name} · try {attempt} ──"),
-                    theme::fg(theme::WORKING),
-                ));
+                let this = (*index, *attempt, name.as_str());
+                if step_shown != Some(this) {
+                    step_shown = Some(this);
+                    out.push(Line::styled(
+                        format!("── {name} · try {attempt} ──"),
+                        theme::fg(theme::WORKING),
+                    ));
+                }
             }
             Event::Waiting { why } => out.push(Line::styled(
                 format!("waiting: {why}"),

@@ -5,8 +5,8 @@
 //! reloads) are separate functions with tests.
 
 use super::actions::{
-    Actor, Job, Overlay, RealTmux, Ui, apply_mcp, clean, finish, initial_selection, mcp_tick,
-    run_api_job, run_tmux_job,
+    Actor, Job, Overlay, RealTmux, Ui, apply_mcp, clean, finish, follow_working, initial_selection,
+    mcp_tick, run_api_job, run_tmux_job,
 };
 use super::client::{
     Api, ApiErr, DoneKind, Msg, server_port, server_token, spawn_events, spawn_live,
@@ -742,6 +742,7 @@ async fn event_loop(
                     app.plans.remove(id);
                 }
                 initial_selection(&mut app);
+                follow_working(&mut app);
             } else {
                 debounce.hold(now, RETRY_AFTER);
             }

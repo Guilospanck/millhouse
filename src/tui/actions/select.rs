@@ -20,6 +20,39 @@ pub fn select_ticket(app: &mut App, id: &str) {
     }
 }
 
+/// On every reload: when the followed ticket is not active (none, or it left `working` and
+/// `needs_you`), follow a working ticket, the chosen project's first, else any. With nothing
+/// working, a finished followed ticket stays, so its transcript can still be read.
+pub fn follow_working(app: &mut App) {
+    let active = |s: &Status| matches!(s, Status::Working | Status::NeedsYou);
+    if app
+        .followed
+        .as_deref()
+        .and_then(|id| app.find(id))
+        .is_some_and(|t| active(&t.status))
+    {
+        return;
+    }
+    let pick = app
+        .project
+        .clone()
+        .and_then(|p| app.all_lanes(&p)[1].first().map(|t| t.id.clone()))
+        .or_else(|| {
+            app.tickets
+                .iter()
+                .find(|t| t.status == Status::Working)
+                .map(|t| t.id.clone())
+        });
+    if let Some(id) = pick
+        && app.followed.as_deref() != Some(id.as_str())
+    {
+        app.followed = Some(id);
+        app.agent = AgentKey::Main;
+        app.live_scroll = 0;
+        app.clear_boxes();
+    }
+}
+
 /// At the start nothing is chosen: pick the first project and follow its first working
 /// ticket (else the first working ticket anywhere).
 pub fn initial_selection(app: &mut App) {

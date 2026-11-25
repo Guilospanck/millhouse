@@ -2,7 +2,7 @@
 //! background.
 
 use super::super::layout::Part;
-use super::super::state::App;
+use super::super::state::{App, LiveFocus};
 use super::super::theme;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -63,12 +63,28 @@ const ZOOM_DETAILS: Hint = &[
     (":q", "quit"),
     ("?", "keys"),
 ];
+/// The zoomed live part with the keys on the transcript.
 const ZOOM_LIVE: Hint = &[
     ("t", "shell"),
     ("L", "split"),
-    ("tab", "agent"),
+    ("i", "type"),
     ("G", "follow end"),
+    ("enter", "fold"),
+    ("{/}", "block"),
     ("j/k", "scroll"),
+    ("h", "agents"),
+    ("z/esc", "unzoom"),
+    (":q", "quit"),
+    ("?", "keys"),
+];
+/// The zoomed live part with the keys on the agents list.
+const ZOOM_LIVE_LIST: Hint = &[
+    ("t", "shell"),
+    ("L", "split"),
+    ("i", "type"),
+    ("enter", "show"),
+    ("j/k", "agent"),
+    ("l", "transcript"),
     ("z/esc", "unzoom"),
     (":q", "quit"),
     ("?", "keys"),
@@ -84,8 +100,9 @@ const MCP: Hint = &[
 ];
 const MCP_CONFIRM: Hint = &[("y", "yes"), ("n/esc", "cancel")];
 
-fn hint_for(screen: Screen) -> Hint {
+fn hint_for(screen: Screen, app: &App) -> Hint {
     match screen {
+        Screen::Zoom(Part::Live) if app.live_focus == LiveFocus::List => ZOOM_LIVE_LIST,
         Screen::Main => MAIN,
         Screen::Zoom(Part::Left) => ZOOM_LEFT,
         Screen::Zoom(Part::Board) => ZOOM_BOARD,
@@ -137,7 +154,7 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect, screen: Screen) {
     let left_w: usize = left.iter().map(Span::width).sum();
 
     let room = (area.width as usize).saturating_sub(left_w + 2);
-    let hint = fit_hint(hint_for(screen), room);
+    let hint = fit_hint(hint_for(screen, app), room);
 
     f.render_widget(Paragraph::new(Line::from(left)), area);
     if !hint.is_empty() {

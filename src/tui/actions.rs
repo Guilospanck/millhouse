@@ -28,7 +28,7 @@ mod moves;
 mod overlays;
 mod select;
 
-pub use select::{initial_selection, select_ticket};
+pub use select::{follow_working, initial_selection, select_ticket};
 
 #[allow(async_fn_in_trait)]
 pub trait ApiLike {
@@ -591,6 +591,17 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 let Some(id) = app.followed.clone().or_else(|| selected_id(app)) else {
                     return app.set_flash("no agent to follow", now);
                 };
+                // `millhouse follow` ends at once when the ticket has no run: the pane
+                // would close as it opens
+                if let Some(t) = app.find(&id)
+                    && !matches!(t.status, Status::Working | Status::NeedsYou)
+                {
+                    let words = serde_json::to_value(t.status)
+                        .ok()
+                        .and_then(|v| v.as_str().map(|s| s.replace('_', " ")))
+                        .unwrap_or_default();
+                    return app.set_flash(format!("{id} is {words}: no run to follow"), now);
+                }
                 let idx = app.agents.get(&id).and_then(|a| {
                     let l = a.list();
                     l.iter()
@@ -775,11 +786,15 @@ fn pick_agent(app: &mut App) {
     }
 }
 
+/// It stops once the first line is at the top of the view: further up there is nothing to
+/// show, and every press past it would have to be undone before the view moved again.
 fn scroll_live(app: &mut App, down: bool, n: usize) {
+    let max = super::view::max_scroll(app);
+    let at = app.live_scroll.min(max);
     app.live_scroll = if down {
-        app.live_scroll.saturating_sub(n)
+        at.saturating_sub(n)
     } else {
-        (app.live_scroll + n).min(super::view::feed_len(app).saturating_sub(1))
+        (at + n).min(max)
     };
 }
 

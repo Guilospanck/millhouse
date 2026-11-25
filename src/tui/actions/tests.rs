@@ -1138,6 +1138,35 @@ fn nothing_selected_at_start_picks_the_first_project_and_follows_its_working_tic
     assert_eq!(f.app.followed, None);
 }
 
+#[test]
+fn a_ticket_that_starts_working_later_is_followed() {
+    let mut f = fix();
+    // the app opened with nothing working: nothing followed
+    f.app.project = Some("proj".into());
+    f.app.followed = None;
+    crate::tui::actions::follow_working(&mut f.app);
+    assert_eq!(f.app.followed.as_deref(), Some("T-1"));
+    // the followed ticket finished (in review): the working one takes its place
+    f.app.followed = Some("T-5".into());
+    f.app.live_scroll = 7;
+    crate::tui::actions::follow_working(&mut f.app);
+    assert_eq!(f.app.followed.as_deref(), Some("T-1"));
+    assert_eq!(f.app.live_scroll, 0);
+    // an active followed ticket (one that asks) is kept
+    f.app.followed = Some("T-2".into());
+    crate::tui::actions::follow_working(&mut f.app);
+    assert_eq!(f.app.followed.as_deref(), Some("T-2"));
+    // nothing working: a finished followed ticket stays, to be read
+    for t in &mut f.app.tickets {
+        if t.id == "T-1" {
+            t.status = Status::InReview;
+        }
+    }
+    f.app.followed = Some("T-5".into());
+    crate::tui::actions::follow_working(&mut f.app);
+    assert_eq!(f.app.followed.as_deref(), Some("T-5"));
+}
+
 #[tokio::test]
 async fn colon_q_enter_sets_quit() {
     let mut f = fix();
@@ -2011,4 +2040,43 @@ async fn enter_outside_the_zoom_still_opens_the_ticket() {
     f.key(KeyCode::Enter).await;
     assert!(f.app.live_open.is_empty());
     assert_eq!(f.layout.focus, Part::Live, "followed the working ticket");
+}
+
+#[tokio::test]
+async fn k_and_the_wheel_stop_once_the_first_line_is_at_the_top() {
+    let mut f = fix();
+    f.app.followed = Some("T-1".into());
+    notes(&mut f, 40);
+    f.layout.focus = Part::Live;
+    f.layout.zoom = Some(Part::Live);
+    f.app.live_height.set(10);
+    for _ in 0..100 {
+        f.key(KeyCode::Char('k')).await;
+    }
+    assert_eq!(f.app.live_scroll, 30, "40 lines in a view of 10");
+    // one `j` moves the view at once: no presses are lost past the top
+    f.key(KeyCode::Char('j')).await;
+    assert_eq!(f.app.live_scroll, 29);
+    f.act(Action::Scroll(Part::Live, -50)).await;
+    assert_eq!(f.app.live_scroll, 30);
+}
+
+#[tokio::test]
+async fn live_split_of_a_ticket_with_no_run_says_so_and_opens_nothing() {
+    let mut f = fix();
+    f.layout.focus = Part::Live;
+    for (id, words) in [("T-5", "in review"), ("T-8", "done"), ("T-6", "backlog")] {
+        f.app.followed = Some(id.into());
+        f.act(Action::LiveSplit).await;
+        assert!(f.ui.jobs.is_empty(), "{id}");
+        let fl = f.flash().unwrap();
+        assert!(
+            fl.contains(id) && fl.contains(words) && fl.contains("no run"),
+            "{fl}"
+        );
+    }
+    // a ticket that waits for an answer still runs: its feed goes on after the answer
+    f.app.followed = Some("T-2".into());
+    f.act(Action::LiveSplit).await;
+    assert!(matches!(f.ui.jobs[..], [Job::Split { .. }]));
 }

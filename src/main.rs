@@ -77,6 +77,9 @@ enum Command {
         /// Show only this agent: 0 is the main agent, 1 the first sub-agent, and so on.
         #[arg(long)]
         agent: Option<usize>,
+        /// At the end, wait for enter before exiting (the tmux pane `L` opens stays open).
+        #[arg(long)]
+        hold: bool,
     },
     /// Registration and state of the MCP server (`status`, `add`, `remove`, `headers`).
     Mcp {
@@ -516,9 +519,11 @@ async fn main() -> ExitCode {
         Command::Answer { ticket_id, text } => answer(&ticket_id, &text).await,
         Command::Project { command } => project(command).await,
         Command::Tui { computer } => millhouse::tui::run::run(computer).await,
-        Command::Follow { ticket_id, agent } => {
-            millhouse::tui::follow::run(&ticket_id, agent).await
-        }
+        Command::Follow {
+            ticket_id,
+            agent,
+            hold,
+        } => millhouse::tui::follow::run(&ticket_id, agent, hold).await,
         Command::Mcp {
             claude,
             osh,

@@ -108,7 +108,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("esc", "leave zoom"),
     (
         "L",
-        "split a tmux pane with the live feed (live part focused)",
+        "split a tmux pane with a running ticket's live feed (live part)",
     ),
     ("t", "shell in the ticket's worktree (tmux)"),
     ("G", "follow the end of the live feed"),

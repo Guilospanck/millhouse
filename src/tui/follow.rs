@@ -2,7 +2,8 @@
 //!
 //! Reads the port and token itself (`client::local`); nothing secret is passed to it.
 //! Colour only when the output is a terminal. Exits 0 when the last step of the run ends
-//! or the ticket leaves `working` / `needs_you`.
+//! or the ticket leaves `working` / `needs_you`, after a last line that says why; with
+//! `--hold` it first waits for enter.
 
 use super::client::{Api, Msg, local, spawn_live};
 use super::tmux::ticket_id_ok;
@@ -197,10 +198,13 @@ pub async fn follow_with<W: Write>(
     let mut feed = Feed::new(agent);
     let mut tick = tokio::time::interval(STATUS_EVERY);
     tick.tick().await;
+    // whether the ticket's run showed anything at all
+    let mut seen = false;
     let code = loop {
         tokio::select! {
             m = rx.recv() => match m {
                 Some(Msg::Live { event, .. }) => {
+                    seen = true;
                     let (lines, last) = feed.event(&event, color);
                     for l in lines {
                         writeln!(out, "{l}")?;
@@ -221,6 +225,7 @@ pub async fn follow_with<W: Write>(
                 // The server finished the stream: print what is still queued, then stop.
                 while let Ok(m) = rx.try_recv() {
                     if let Msg::Live { event, .. } = m {
+                        seen = true;
                         for l in feed.event(&event, color).0 {
                             writeln!(out, "{l}")?;
                         }
@@ -241,18 +246,37 @@ pub async fn follow_with<W: Write>(
         }
     };
     handle.abort();
+    // say why the feed stopped: a pane that only closed would not tell
+    let why = if seen {
+        "· the run is over".to_string()
+    } else {
+        format!("· {ticket} has no run to follow")
+    };
+    writeln!(out, "{}", paint(color, DIM, &why))?;
+    out.flush()?;
     Ok(code)
 }
 
-/// `millhouse follow`: the live feed of `ticket` on stdout.
-pub async fn run(ticket: &str, agent: Option<usize>) -> io::Result<ExitCode> {
+/// `millhouse follow`: the live feed of `ticket` on stdout. `hold` (what `L` passes): at
+/// the end, wait for enter before exiting, so the tmux pane stays until it is read.
+pub async fn run(ticket: &str, agent: Option<usize>, hold: bool) -> io::Result<ExitCode> {
     if !ticket_id_ok(ticket) {
         return Err(io::Error::other(format!("not a ticket id: {ticket}")));
     }
     let (port, token) = local()?;
     let color = io::stdout().is_terminal();
-    let mut out = io::stdout().lock();
-    follow_with(Api::new(port, token), ticket, agent, &mut out, color).await
+    let code = {
+        let mut out = io::stdout().lock();
+        follow_with(Api::new(port, token), ticket, agent, &mut out, color).await?
+    };
+    if hold && io::stdin().is_terminal() {
+        print!("{}", paint(color, DIM, "· press enter to close "));
+        io::stdout().flush()?;
+        tokio::task::spawn_blocking(|| io::stdin().read_line(&mut String::new()))
+            .await
+            .map_err(io::Error::other)??;
+    }
+    Ok(code)
 }
 
 #[cfg(test)]
