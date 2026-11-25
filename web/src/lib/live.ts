@@ -1,6 +1,6 @@
 import { createSseParser } from './sse'
 import { getToken } from './token'
-import type { LiveEvent, Status } from './types'
+import type { Chat, LiveEvent, MessageReply, Mode, Status } from './types'
 
 /** The most rows kept; older ones are dropped. */
 export const MAX_ROWS = 2000
@@ -16,7 +16,22 @@ export interface LiveRow {
   result?: ToolResult
 }
 
+/** A sub-agent the main agent started with an `Agent` or `Task` call. */
+export interface Sub {
+  /** The id of the call that started it. */
+  id: string
+  label: string
+  state: 'working' | 'done' | 'failed'
+  /** The sub-agent's own id, from its result; the target of a message to it. */
+  agentId?: string
+  toolCalls: number
+  /** Viewer clock, ms: when the call was seen and when its result was. */
+  start: number
+  end: number | null
+}
+
 export interface LiveState {
+  /** Rows of every step shown, a `step` row between steps. */
   rows: LiveRow[]
   /** The highest `seq` seen in this step; the `after` of a reconnect. */
   lastSeq: number
@@ -24,6 +39,13 @@ export interface LiveState {
   step: StepEvent | null
   /** Why the ticket is waiting, until the next event. */
   waiting: string | null
+  subs: Sub[]
+  /** Viewer clock, ms, of the first event, and of the step's end while it is over. */
+  mainStart: number | null
+  mainEnd: number | null
+  mainState: 'working' | 'done' | 'failed'
+  /** Events of a saved transcript arrive in a burst: no time is real. */
+  untimed: boolean
 }
 
 const WAITING: Record<string, string> = {
@@ -43,27 +65,190 @@ export function waitingText(why: string): string {
   return /[.!?]$/.test(s) ? s : `${s}.`
 }
 
-/** Whether the ticket can be typed to: its Claude step is running with a job. */
-export function canMessage(status: Status, step: StepEvent | null): boolean {
-  return status === 'working' && !!step && step.claude && step.job !== null
+export const emptyLive = (untimed = false): LiveState => ({
+  rows: [],
+  lastSeq: 0,
+  step: null,
+  waiting: null,
+  subs: [],
+  mainStart: null,
+  mainEnd: null,
+  mainState: 'working',
+  untimed,
+})
+
+const isSubAgentTool = (tool: string) => tool === 'Agent' || tool === 'Task'
+
+/** The agents' side of one event: sub-agents seen, their states, the main agent's. */
+function track(state: LiveState, e: LiveEvent, now: number): LiveState {
+  const next = { ...state, mainStart: state.mainStart ?? now }
+  switch (e.kind) {
+    case 'step':
+    case 'user':
+      return { ...next, mainState: 'working', mainEnd: null }
+    case 'tool':
+      if (e.parent === null && isSubAgentTool(e.tool) && !state.subs.some((s) => s.id === e.id)) {
+        const d = e.description?.trim()
+        const label = d ? d : `sub-agent ${state.subs.length + 1}`
+        return { ...next, subs: [...state.subs, { id: e.id, label, state: 'working', toolCalls: 0, start: now, end: null }] }
+      }
+      if (e.parent !== null && state.subs.some((s) => s.id === e.parent)) {
+        return { ...next, subs: state.subs.map((s) => (s.id === e.parent ? { ...s, toolCalls: s.toolCalls + 1 } : s)) }
+      }
+      return next
+    case 'tool_result':
+      if (!state.subs.some((s) => s.id === e.for)) return next
+      return {
+        ...next,
+        subs: state.subs.map((s) =>
+          s.id === e.for ? { ...s, state: e.ok ? 'done' : 'failed', end: now, agentId: e.agent_id ?? s.agentId } : s,
+        ),
+      }
+    case 'end':
+      return {
+        ...next,
+        subs: state.subs.map((s) => (s.state === 'working' ? { ...s, state: 'done', end: now } : s)),
+        mainState: e.outcome === 'success' ? 'done' : 'failed',
+        mainEnd: now,
+      }
+    default:
+      return next
+  }
 }
 
-export const emptyLive = (): LiveState => ({ rows: [], lastSeq: 0, step: null, waiting: null })
+/** An entry of the agents column. */
+export interface AgentItem {
+  /** `main`, else the id of the call that started the sub-agent. */
+  key: string
+  label: string
+  state: 'working' | 'done' | 'failed'
+  /** The sub-agent's own id; a message can be sent to it only when this is known. */
+  agentId?: string
+  /** A running agent: time since its first event; a finished one: how long it took. `null` when no time is real. */
+  tookMs: number | null
+}
+
+/** `main`, then each sub-agent, with the time of each. */
+export function agentsOf(state: LiveState, now: number): AgentItem[] {
+  const span = (start: number | null, end: number | null) => (state.untimed || start === null ? null : Math.max(0, (end ?? now) - start))
+  return [
+    { key: 'main', label: 'main', state: state.mainState, tookMs: span(state.mainStart, state.mainEnd) },
+    ...state.subs.map((s) => ({ key: s.id, label: s.label, state: s.state, agentId: s.agentId, tookMs: span(s.start, s.end) })),
+  ]
+}
+
+/** `38s`, `2m14s`. */
+export function took(ms: number): string {
+  const s = Math.floor(ms / 1000)
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${s % 60}s`
+}
+
+/** `HH:MM` of a time in the viewer's own time zone; `null` for no time or a bad one. */
+export function hhmm(at: string | number | undefined): string | null {
+  if (at === undefined) return null
+  const d = new Date(at)
+  if (Number.isNaN(d.getTime())) return null
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+/** The indexes of the rows that are a step's prompt: the first user row of a step whose first line is the prompt. */
+export function promptRows(rows: LiveRow[]): Set<number> {
+  const out = new Set<number>()
+  let prompt = false
+  rows.forEach((r, i) => {
+    if (r.event.kind === 'step') prompt = r.event.first_line === 'prompt'
+    else if (r.event.kind === 'user' && prompt) {
+      out.add(i)
+      prompt = false
+    }
+  })
+  return out
+}
 
 /**
- * Add one event. Pure. A `step` event starts over, except one with no job for the step
- * already shown (a reconnect while the ticket waits: the server has nothing to send
- * again, so the rows of the job that ran stay). A `seq` already seen is ignored (a `seq`
- * of 0 comes from a note the server makes itself: it is always shown and never moves the
- * cursor).
+ * The status line of an owner's message: `queued` (the runner holds it) and `sent` (not
+ * replayed yet) come from the caller; a replayed one is `read`, or for a message to a
+ * sub-agent `read by main`, then `forwarded` by a later `SendMessage` to that agent (one
+ * forward each), or `not forwarded` once the step has ended first.
  */
-export function applyEvent(state: LiveState, e: LiveEvent): LiveState {
+export function messageStatus(row: LiveRow, rows: LiveRow[], sent = false, queued = false): string {
+  if (queued) return 'queued'
+  if (sent) return 'sent'
+  const e = row.event
+  if (e.kind !== 'user' || !e.to) return 'read'
+  let status = 'read by main'
+  const waiting: { row: LiveRow; agent: string }[] = []
+  for (const r of rows) {
+    const x = r.event
+    if (r.depth !== 0) continue
+    if (x.kind === 'user' && x.to) {
+      waiting.push({ row: r, agent: x.to.agent })
+      if (r === row) status = 'read by main'
+    } else if (x.kind === 'tool' && x.tool === 'SendMessage' && x.to) {
+      const i = waiting.findIndex((w) => w.agent === x.to)
+      if (i >= 0) {
+        if (waiting[i].row === row) status = 'forwarded'
+        waiting.splice(i, 1)
+      }
+    } else if (x.kind === 'end') {
+      for (const w of waiting) if (w.row === row) status = 'not forwarded'
+      waiting.length = 0
+    }
+  }
+  return status
+}
+
+export type Hint = { kind: 'send' | 'choose' | 'answer' | 'refused'; text: string }
+
+/**
+ * What a message typed now would do (spec 2), from the ticket's status, its latest step,
+ * its chat (the runner's), the chosen mode and the sub-agent chosen. Mirrors `input_hint`
+ * in `src/tui/view.rs`; `tests/fixtures/input-line.json` pins both. A target counts only
+ * while a Claude step runs and its agent id is known.
+ */
+export function inputHint(status: Status, step: StepEvent | null, chat: Chat | null, mode: Mode, target: AgentItem | null): Hint {
+  const send = (text: string): Hint => ({ kind: 'send', text })
+  const pending = !!chat?.start
+  const afterStart = () => send('> queued: goes in after the follow-up starts')
+  const whenRunStarts = () => send('> queued: goes in when the run starts')
+  switch (status) {
+    case 'done':
+      return { kind: 'refused', text: 'the ticket is done; its worktree is gone' }
+    case 'needs_you':
+      return { kind: 'answer', text: '> answer the question' }
+    case 'working':
+      if (step && step.claude && step.job !== null) {
+        const sub = target && target.key !== 'main' && target.agentId ? target : null
+        return send(sub ? `> to ${sub.label} (via main)` : '> type to the agent')
+      }
+      if (step) return send(`> queued: goes in after "${step.name}"`)
+      return pending ? afterStart() : whenRunStarts()
+    default:
+      if (pending) return afterStart()
+      if (status === 'queued') return whenRunStarts()
+      if (!chat?.session) return { kind: 'refused', text: 'no agent has worked on this ticket yet; queue it' }
+      return { kind: 'choose', text: mode === 'quick' ? '> quick turn (tab: follow-up run)' : '> follow-up run (tab: quick turn)' }
+  }
+}
+
+/** The latest step's separator and rows are never dropped by `MAX_ROWS` alone: older rows go first. */
+const trim = (rows: LiveRow[]) => (rows.length > MAX_ROWS ? rows.slice(rows.length - MAX_ROWS) : rows)
+
+/**
+ * Add one event. Pure; `now` (ms) is the viewer's clock, for agent times. A `step` event
+ * adds a separator row and starts the seq count over, except one for the step already
+ * shown (the same job, or either one without a job: a reconnect while the ticket waits
+ * has no job to send again), which only updates the step. A `seq` already seen is ignored
+ * (a `seq` of 0 comes from a note the server makes itself: it is always shown and never
+ * moves the cursor).
+ */
+export function applyEvent(state: LiveState, e: LiveEvent, now: number = Date.now()): LiveState {
   if (e.kind === 'step') {
     const s = state.step
-    if (e.job === null && s && s.index === e.index && s.attempt === e.attempt && s.name === e.name) {
-      return { ...state, step: { ...e, job: s.job }, waiting: null }
+    if (s && s.index === e.index && s.attempt === e.attempt && s.name === e.name && (e.job === null || s.job === null || e.job === s.job)) {
+      return { ...state, step: { ...e, job: e.job ?? s.job }, waiting: null }
     }
-    return { rows: [], lastSeq: 0, step: e, waiting: null }
+    return { ...track(state, e, now), rows: trim([...state.rows, { event: e, depth: 0 }]), lastSeq: 0, step: e, waiting: null }
   }
   if (e.kind === 'waiting') return { ...state, waiting: e.why }
   if (e.seq > 0 && e.seq <= state.lastSeq) return state
@@ -75,10 +260,9 @@ export function applyEvent(state: LiveState, e: LiveEvent): LiveState {
     rows = state.rows.slice()
     rows[at] = { ...rows[at], result: e }
   } else {
-    rows = [...state.rows, { event: e, depth }]
-    if (rows.length > MAX_ROWS) rows = rows.slice(rows.length - MAX_ROWS)
+    rows = trim([...state.rows, { event: e, depth }])
   }
-  return { ...state, rows, lastSeq, waiting: null }
+  return { ...track(state, e, now), rows, lastSeq, waiting: null }
 }
 
 const MIN_BACKOFF_MS = 1000
@@ -186,24 +370,29 @@ export const emptyComposer = (id: string): Composer => ({ id, draft: '', sending
 
 /**
  * Send the draft. The reply only touches the composer if it is still for the same ticket,
- * and success clears the draft only if it is still the text that was sent.
+ * and success clears the draft only if it is still the text that was sent. Returns the
+ * server's reply on success; on a refusal nothing is returned, the draft stays and the
+ * server's reason shows as the composer's error.
  */
 export async function submitDraft(
   get: () => Composer,
   set: (c: Composer) => void,
-  send: (id: string, text: string) => Promise<unknown>,
-): Promise<void> {
+  send: (id: string, text: string, mode?: Mode, agent?: string) => Promise<MessageReply>,
+  opts: { mode?: Mode; agent?: string } = {},
+): Promise<MessageReply | undefined> {
   const c = get()
   const text = c.draft.trim()
-  if (isBlank(text) || c.sending) return
+  if (isBlank(text) || c.sending) return undefined
   set({ ...c, sending: true, error: null })
   try {
-    await send(c.id, text)
+    const reply = await send(c.id, text, opts.mode, opts.agent)
     const now = get()
     if (now.id === c.id) set({ ...now, sending: false, draft: now.draft === c.draft ? '' : now.draft })
+    return reply
   } catch (e) {
     const now = get()
     if (now.id === c.id) set({ ...now, sending: false, error: e instanceof Error ? e.message : String(e) })
+    return undefined
   }
 }
 

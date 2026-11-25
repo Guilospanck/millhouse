@@ -54,10 +54,12 @@
     (list) => (projects = list),
     () => {},
   )
-  // While any ticket is working, poll the runner status so the step line stays fresh.
+  // While any ticket is working or a drawer is open, poll the runner status so the step line and chat stay fresh.
   const anyWorking = $derived(entries.some((e) => e.kind === 'ok' && e.ticket.status === 'working'))
+  // An open drawer needs the runner's chat (queued messages, kept session) and its entry too.
+  const drawerOpen = $derived(selected?.kind === 'ok')
   $effect(() => {
-    if (!anyWorking) return
+    if (!anyWorking && !drawerOpen) return
     const timer = setInterval(() => void fetchRunner(), 5000)
     return () => clearInterval(timer)
   })
@@ -109,6 +111,9 @@
     problems={selected.problems}
     onclose={() => (selectedId = null)}
     onchange={load}
+    chat={runner?.chat?.[selected.ticket.id] ?? null}
+    active={!!runner?.tickets?.some((t) => t.id === selected.ticket.id)}
+    onsent={() => void fetchRunner()}
     bind:dirty={drawerDirty}
     escapeEnabled={!creating && !creatingProject}
   />

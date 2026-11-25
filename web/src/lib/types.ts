@@ -83,11 +83,37 @@ export interface RunnerStep {
   waiting_until?: string | null
 }
 
+/** How a message is handled when no Claude step runs. */
+export type Mode = 'follow_up' | 'quick'
+
+/** A message the owner left for a ticket that no run can take yet. */
+export interface QueuedMessage {
+  text: string
+  /** A sub-agent id the message is for. */
+  target: string | null
+  queued_at: string
+}
+
+/** A ticket's chat, as the runner shows it (`chat` of the runner status, by ticket id). */
+export interface Chat {
+  /** Whether a Claude session is kept to follow up. */
+  session: boolean
+  queued: QueuedMessage[]
+  /** A follow-up run or quick turn about to start. */
+  start: Mode | null
+  /** A note the runner left for the owner, such as why a message did not go in. */
+  notice?: string | null
+}
+
+/** The answer to a message: what happened to it. */
+export type MessageReply = { status: 'sent' | 'queued' | 'started' }
+
 export interface RunnerStatus {
   running: boolean
   reason: string | null
   tickets?: RunnerStep[]
   paused?: { context: string; until: string }[]
+  chat?: Record<string, Chat>
 }
 
 /** One event of a step, as the server sends it (see src/live.rs). All text is untrusted. */

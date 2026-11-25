@@ -23,7 +23,7 @@
     uploadWithRetry,
   } from './board'
   import type { FormFields } from './board'
-  import type { Attachment, Context, Priority, Status, Ticket } from './types'
+  import type { Attachment, Chat, Context, Priority, Status, Ticket } from './types'
 
   let {
     ticket,
@@ -32,6 +32,9 @@
     onchange,
     dirty = $bindable(false),
     escapeEnabled = true,
+    chat = null,
+    active = false,
+    onsent = () => {},
   }: {
     ticket: Ticket
     problems: string[]
@@ -41,6 +44,12 @@
     dirty?: boolean
     /** False while a layer on top (the new-ticket form) owns Escape. */
     escapeEnabled?: boolean
+    /** The runner's chat for this ticket (queued messages, kept session). */
+    chat?: Chat | null
+    /** The runner has an entry for this ticket. */
+    active?: boolean
+    /** A message went in, was queued or started a run: refresh the runner status. */
+    onsent?: () => void
   } = $props()
 
   // Formats a browser renders safely in an <img>. SVG is deliberately absent.
@@ -411,7 +420,7 @@
     </section>
   {/if}
 
-  <Live id={current.id} status={current.status} />
+  <Live id={current.id} status={current.status} {chat} {active} {onsent} />
 
   <section>
     <h3>History</h3>

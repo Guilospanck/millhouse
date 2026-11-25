@@ -1,11 +1,48 @@
 <script lang="ts">
   import { listRuns, messageAgent, readSavedStep } from './api'
-  import { applyEvent, canMessage, emptyComposer, isBlank, collapse, emptyLive, rowKey, stepKey, submitDraft, TODO_GLYPH, followLive, waitingText, type LiveRow, type LiveState } from './live'
-  import type { SavedRun, SavedStep, Status } from './types'
+  import {
+    agentsOf,
+    applyEvent,
+    collapse,
+    emptyComposer,
+    emptyLive,
+    followLive,
+    hhmm,
+    inputHint,
+    isBlank,
+    messageStatus,
+    promptRows,
+    rowKey,
+    stepKey,
+    submitDraft,
+    TODO_GLYPH,
+    took,
+    waitingText,
+    type AgentItem,
+    type LiveRow,
+    type LiveState,
+  } from './live'
+  import { blocks, type Inline } from './markdown'
+  import type { Chat, Mode, SavedRun, SavedStep, Status } from './types'
 
-  let { id, status }: { id: string; status: Status } = $props()
+  let {
+    id,
+    status,
+    chat = null,
+    active = false,
+    onsent = () => {},
+  }: {
+    id: string
+    status: Status
+    /** The runner's chat for this ticket. */
+    chat?: Chat | null
+    /** The runner has an entry for this ticket. */
+    active?: boolean
+    /** Called after a message went in, was queued or started a run: the parent refreshes the runner status. */
+    onsent?: () => void
+  } = $props()
 
-  const following = $derived(status === 'working' || status === 'needs_you')
+  const following = $derived(status === 'working' || status === 'needs_you' || active)
 
   let view = $state<LiveState>(emptyLive())
   let stopped = $state<string | null>(null)
@@ -13,26 +50,74 @@
   let opened = $state<{ run: string; step: SavedStep } | null>(null)
   let next = $state<number | null>(null)
   let error = $state<string | null>(null)
-  let composer = $state(emptyComposer(""))
-  // Rows whose result is shown whole, by row index; cleared when a new step starts.
+  let composer = $state(emptyComposer(''))
+  let mode = $state<Mode>('follow_up')
+  let selected = $state('main')
+  // Messages sent that the transcript has not replayed yet.
+  let sent = $state<{ text: string; at: number; to?: string }[]>([])
+  // Rows whose result is shown whole, by row key; cleared when a new step starts.
   let expanded = $state<Record<string, boolean>>({})
+  // Step prompts unfolded, by row index.
+  let promptOpen = $state<Record<number, boolean>>({})
+  let now = $state(Date.now())
   const stepId = $derived(stepKey(view.step))
   $effect(() => {
     void stepId
     expanded = {}
   })
 
-  // A new ticket starts with an empty message box.
+  // A new ticket starts with an empty message box, the main agent and no sent messages.
   $effect(() => {
     composer = emptyComposer(id)
+    mode = 'follow_up'
+    selected = 'main'
+    sent = []
+    promptOpen = {}
   })
 
-  const send = () =>
-    submitDraft(
+  // Agent times tick while something runs.
+  $effect(() => {
+    if (!following) return
+    const timer = setInterval(() => (now = Date.now()), 1000)
+    return () => clearInterval(timer)
+  })
+
+  const agents = $derived(agentsOf(view, now))
+  const item = $derived<AgentItem | null>(agents.find((a) => a.key === selected && a.key !== 'main') ?? null)
+  const hint = $derived(inputHint(status, view.step, chat, mode, item))
+  const canType = $derived(hint.kind === 'send' || hint.kind === 'choose')
+  const folded = $derived(promptRows(view.rows))
+  const shown = $derived(
+    view.rows
+      .map((row, i) => ({ row, i }))
+      .filter(({ row }) => (item ? 'parent' in row.event && row.event.parent === item.key : row.depth === 0)),
+  )
+  const pendingSent = $derived(
+    sent.filter((m) => !view.rows.some((r) => r.event.kind === 'user' && r.event.text.includes(m.text))),
+  )
+  const queued = $derived(chat?.queued ?? [])
+  const subLabel = (agentId: string | null): string | undefined =>
+    agentId === null ? undefined : (agents.find((a) => a.agentId === agentId)?.label ?? 'sub-agent')
+
+  const send = async () => {
+    const text = composer.draft.trim()
+    const to = canType ? item : null
+    const reply = await submitDraft(
       () => composer,
       (c) => (composer = c),
       messageAgent,
+      { mode, agent: to?.agentId },
     )
+    if (!reply) return
+    // A queued message shows from the runner's chat; the others show as sent until replayed.
+    if (reply.status !== 'queued' && composer.id === id) sent = [...sent, { text, at: Date.now(), to: to?.label }]
+    // The runner's queue and the ticket's state changed: fetch them now.
+    onsent()
+  }
+  function onSubmit(e: Event) {
+    e.preventDefault()
+    void send()
+  }
 
   function onKey(e: KeyboardEvent) {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
@@ -74,14 +159,14 @@
   async function open(run: string, step: SavedStep, more = false) {
     error = null
     if (!more) {
-      view = emptyLive()
+      view = emptyLive(true)
       next = null
     }
     opened = { run, step }
     try {
       const page = await readSavedStep(id, run, step.file, more ? view.lastSeq : 0)
       if (opened?.run !== run || opened.step !== step) return
-      view = page.events.reduce(applyEvent, view)
+      view = page.events.reduce((v, e) => applyEvent(v, e), view)
       next = page.next
     } catch (e) {
       error = e instanceof Error ? e.message : String(e)
@@ -91,42 +176,200 @@
   // A resumed session's `end` event carries the whole session's cost. A saved step shows
   // the step's own cost from run.json, as the history line does; the live view says which.
   function endCost(session: number | null): string {
-    if (opened) return opened.step.cost_usd != null ? `, ~$${opened.step.cost_usd.toFixed(2)}` : ''
-    return session != null ? `, session cost ~$${session.toFixed(2)}` : ''
+    if (opened) return opened.step.cost_usd != null ? ` · ~$${opened.step.cost_usd.toFixed(2)}` : ''
+    return session != null ? ` · session cost ~$${session.toFixed(2)}` : ''
   }
 
-  function label(r: LiveRow): string {
-    const e = r.event
-    switch (e.kind) {
-      case 'tool':
-        return `${e.tool}: ${e.summary}`
-      case 'tool_result':
-        return `${e.ok ? 'result' : 'error'}: ${e.head}`
-      case 'text':
-        return e.text
-      case 'output':
-        return e.stream === 'stderr' ? `stderr: ${e.text}` : e.text
-      case 'end':
-        return `end: ${e.outcome}${e.turns != null ? `, ${e.turns} turns` : ''}${endCost(e.cost_usd)}`
-      case 'note':
-        return `note: ${e.text}`
-      case 'user':
-        return `› ${e.text}`
-      default:
-        return ''
-    }
+  const GLYPH = { working: '◐', done: '✓', failed: '✕' } as const
+  const lineCount = (t: string) => t.split('\n').length
+  const sub = (row: LiveRow) => {
+    const e = row.event
+    return e.kind === 'tool' ? view.subs.find((s) => s.id === e.id) : undefined
   }
+  const calls = (toolId: string) => view.rows.filter((r) => r.event.kind === 'tool' && r.event.parent === toolId)
+  const clock = (a: AgentItem) => (a.tookMs === null ? '' : took(a.tookMs))
+  const mark = (a: AgentItem) => GLYPH[a.state]
 </script>
+
+{#snippet inl(parts: Inline[])}{#each parts as p, k (k)}{#if p.type === 'bold'}<b>{p.text}</b>{:else if p.type === 'code'}<code>{p.text}</code>{:else}{p.text}{/if}{/each}{/snippet}
+
+{#snippet markdown(text: string)}
+  {#each blocks(text) as b, k (k)}
+    {#if b.type === 'heading'}
+      <p class="md heading">{@render inl(b.inlines)}</p>
+    {:else if b.type === 'bullet'}
+      <p class="md" style:padding-left="{b.indent * 1.2}em">• {@render inl(b.inlines)}</p>
+    {:else if b.type === 'numbered'}
+      <p class="md">{b.number}. {@render inl(b.inlines)}</p>
+    {:else if b.type === 'code'}
+      <pre class="md code">{b.lines.join('\n')}</pre>
+    {:else}
+      <p class="md">{@render inl(b.inlines)}</p>
+    {/if}
+  {/each}
+{/snippet}
+
+{#snippet owner(text: string, to: string | undefined, at: string | null, state: string)}
+  <div class="you">
+    <span class="arrow">&gt;</span>
+    <div>
+      <span class="line">{to ? `to ${to}: ` : ''}{text}</span>
+      <span class="muted">you{at ? ` · ${at}` : ''} · {state}</span>
+    </div>
+  </div>
+{/snippet}
+
+{#snippet toolRow(row: LiveRow, i: number)}
+  {@const e = row.event}
+  {#if e.kind === 'tool'}
+    {@const s = sub(row)}
+    {@const k = rowKey(row) ?? ''}
+    {#if s}
+      {@const a = agents.find((x) => x.key === s.id)}
+      <div class="tool">
+        <span class="line"
+          ><span class:go={s.state === 'working'} class:ok={s.state !== 'working'}>{s.state === 'working' ? '◐' : '⏺'}</span>
+          <b>{e.tool}</b>({s.label})
+          <span class="muted"
+            >· sub-agent · {s.state === 'working' ? 'running ' : `${s.toolCalls} tool ${s.toolCalls === 1 ? 'call' : 'calls'} · `}{a ? clock(a) : ''}</span
+          ></span
+        >
+        {#if s.state === 'working'}
+          <div class="nested">
+            {#each calls(s.id) as c, j (j)}
+              {#if c.event.kind === 'tool'}
+                {@const last = j === calls(s.id).length - 1}
+                <span class="line"
+                  ><span class={last ? 'go' : 'ok'}>{last ? '◐' : '⏺'}</span> <b>{c.event.tool}</b> {c.event.summary}</span
+                >
+              {/if}
+            {/each}
+          </div>
+        {:else if row.result}
+          {@const all = row.result.head === '' ? [] : row.result.head.split('\n')}
+          <span class="line" class:bad={!row.result.ok}
+            ><span class="muted">⎿</span> {expanded[k] ? all.join('\n  ') : (all[0] ?? '')}</span
+          >
+          {#if all.length > 1}
+            <button type="button" class="toggle" aria-expanded={!!expanded[k]} onclick={() => (expanded[k] = !expanded[k])}>
+              {expanded[k] ? 'show less' : `+${all.length - 1} ${all.length - 1 === 1 ? 'line' : 'lines'}`}
+            </button>
+          {/if}
+        {/if}
+      </div>
+    {:else}
+      <div class="tool">
+        <span class="line"><span class={row.result ? (row.result.ok ? 'ok' : 'bad') : ''}>⏺</span> <b>{e.tool}</b> {e.summary}</span>
+        {#if e.diff && e.diff.lines.length > 0}
+          <div class="diff">
+            {#each e.diff.lines as l, j (j)}
+              <span class="line" class:add={l.added} class:del={!l.added}>{l.added ? '+' : '-'} {l.text}</span>
+            {/each}
+            {#if e.diff.more > 0}<span class="muted">+{e.diff.more} more</span>{/if}
+          </div>
+        {/if}
+        {#if e.todos && e.todos.length > 0}
+          <div class="todos">
+            {#each e.todos as t, j (j)}
+              <span class="line" class:done={t.status === 'completed'}>{TODO_GLYPH[t.status] ?? '☐'} {t.text}</span>
+            {/each}
+          </div>
+        {/if}
+        {#if row.result}
+          {@const r = row.result}
+          {@const c = collapse(r.head, r.lines, !!expanded[k])}
+          <div class="result" class:bad={!r.ok}>
+            {#if c.shown.length === 0}
+              <span class="line"><span class="muted">⎿</span> {r.ok ? 'result' : 'error'}</span>
+            {/if}
+            {#each c.shown as l, j (j)}
+              <span class="line"><span class="muted">{j === 0 ? '⎿' : ' '}</span> {l}</span>
+            {/each}
+            {#if expanded[k] && c.more > 0}
+              <span class="muted">… +{c.more} {c.more === 1 ? 'line' : 'lines'}</span>
+            {/if}
+            {#if c.more > 0 || expanded[k]}
+              <button type="button" class="toggle" aria-expanded={!!expanded[k]} onclick={() => (expanded[k] = !expanded[k])}>
+                {expanded[k] ? 'show less' : `… +${c.more} ${c.more === 1 ? 'line' : 'lines'}`}
+              </button>
+            {/if}
+          </div>
+        {/if}
+      </div>
+    {/if}
+  {/if}
+{/snippet}
+
+{#snippet transcriptRow(row: LiveRow, i: number)}
+  {@const e = row.event}
+  {#if e.kind === 'step'}
+    <div class="sep muted">── {e.name} · try {e.attempt} ──</div>
+  {:else if e.kind === 'user'}
+    {#if folded.has(i)}
+      <div>
+        <button type="button" class="toggle" aria-expanded={!!promptOpen[i]} onclick={() => (promptOpen[i] = !promptOpen[i])}>
+          {promptOpen[i] ? '▾' : '▸'} step prompt ({lineCount(e.text)} {lineCount(e.text) === 1 ? 'line' : 'lines'})
+        </button>
+        {#if promptOpen[i]}<pre class="prompt muted">{e.text}</pre>{/if}
+      </div>
+    {:else}
+      {@render owner(e.text, e.to?.name, hhmm(e.at), messageStatus(row, view.rows))}
+    {/if}
+  {:else if e.kind === 'text'}
+    <div class="said"><span class="dot">⏺</span><div>{@render markdown(e.text)}</div></div>
+  {:else if e.kind === 'tool'}
+    {@render toolRow(row, i)}
+  {:else if e.kind === 'tool_result'}
+    <div class="result" class:bad={!e.ok}><span class="line"><span class="muted">⎿</span> {e.head}</span></div>
+  {:else if e.kind === 'output'}
+    <span class="line muted">{e.stream === 'stderr' ? 'stderr: ' : ''}{e.text}</span>
+  {:else if e.kind === 'note'}
+    <span class="line muted">· {e.text}</span>
+  {:else if e.kind === 'end'}
+    <span class="line" class:ok={e.outcome === 'success'} class:bad={e.outcome !== 'success'}>
+      {e.outcome === 'success' ? '✓ step passed' : `✕ ${e.outcome}`}{e.turns != null ? ` · ${e.turns} ${e.turns === 1 ? 'turn' : 'turns'}` : ''}{e.duration_ms != null ? ` · ${took(e.duration_ms)}` : ''}{endCost(e.cost_usd)}
+    </span>
+  {/if}
+{/snippet}
 
 <section>
   <h3>Live</h3>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
-  {#if following}
-    {#if view.step}
-      <p class="muted">
-        Step {view.step.index} of {view.step.total}: {view.step.name} (try {view.step.attempt})
-      </p>
+  {#if !following}
+    {#if runs.length === 0 && !error}
+      <p class="muted">No saved steps.</p>
+    {:else}
+      {#each runs as run (run.started)}
+        <div class="saved">
+          <span class="muted">Run {run.started}</span>
+          {#each run.steps as step (step.file)}
+            <button
+              type="button"
+              class="step"
+              aria-pressed={opened?.run === run.started && opened.step === step}
+              onclick={() => open(run.started, step)}
+            >
+              {step.name} (try {step.attempt}){step.outcome ? `, ${step.outcome}` : ''}
+            </button>
+          {/each}
+        </div>
+      {/each}
+      {#if opened && next != null}
+        {@const o = opened}
+        <button type="button" onclick={() => open(o.run, o.step, true)}>Load more</button>
+      {/if}
     {/if}
+  {/if}
+
+  <div class="live">
+    <header>
+      <span class="who"><span class={agents[0].state === 'working' ? 'go' : agents[0].state === 'done' ? 'ok' : 'bad'}>{mark(agents[0])}</span> {id}</span>
+      {#if view.step}
+        <span class="muted">
+          {view.step.name} {view.step.index}/{view.step.total} · try {view.step.attempt}{clock(agents[0]) ? ` · ${clock(agents[0])}` : ''}
+        </span>
+      {/if}
+    </header>
     {#if view.waiting}
       <p class="muted" role="status">{waitingText(view.waiting)}</p>
     {/if}
@@ -137,93 +380,61 @@
     {:else if stopped === 'unauthorized'}
       <p class="muted">No access token.</p>
     {/if}
-  {:else if runs.length === 0 && !error}
-    <p class="muted">No saved steps.</p>
-  {:else}
-    {#each runs as run (run.started)}
-      <div class="run">
-        <span class="muted">Run {run.started}</span>
-        {#each run.steps as step (step.file)}
-          <button
-            type="button"
-            class="step"
-            aria-pressed={opened?.run === run.started && opened.step === step}
-            onclick={() => open(run.started, step)}
-          >
-            {step.name} (try {step.attempt}){step.outcome ? `, ${step.outcome}` : ''}
+    <div class="body">
+      <nav class="agents" aria-label="Agents">
+        <span class="muted">agents</span>
+        {#each agents as a (a.key)}
+          <button type="button" class="agent" class:sub={a.key !== 'main'} aria-pressed={(item?.key ?? 'main') === a.key} onclick={() => (selected = a.key)}>
+            <span><span class={a.state === 'working' ? 'go' : a.state === 'done' ? 'ok' : 'bad'}>{mark(a)}</span> {a.label}</span>
+            <span class="muted">{clock(a)}</span>
           </button>
         {/each}
-      </div>
-    {/each}
-    {#if opened && next != null}
-      {@const o = opened}
-      <button type="button" onclick={() => open(o.run, o.step, true)}>Load more</button>
-    {/if}
-  {/if}
-  {#if view.rows.length > 0}
-    <ol class="rows">
-      {#each view.rows as row, i (i)}
-        {@const e = row.event}
-        <li class:sub={row.depth === 1} class:bad={e.kind === 'tool_result' && !e.ok} class:you={e.kind === 'user'} class:tool={e.kind === 'tool'}>
-          {#if e.kind === 'tool'}
-            <span class="line"><b>{e.tool}</b> {e.summary}</span>
-            {#if e.diff && e.diff.lines.length > 0}
-              <div class="diff">
-                {#each e.diff.lines as l, j (j)}
-                  <span class="line" class:add={l.added} class:del={!l.added}>{l.added ? '+' : '-'} {l.text}</span>
-                {/each}
-                {#if e.diff.more > 0}<span class="muted">+{e.diff.more} more</span>{/if}
-              </div>
-            {/if}
-            {#if e.todos && e.todos.length > 0}
-              <div class="todos">
-                {#each e.todos as t, j (j)}
-                  <span class="line" class:done={t.status === 'completed'}>{TODO_GLYPH[t.status] ?? '☐'} {t.text}</span>
-                {/each}
-              </div>
-            {/if}
-            {#if row.result}
-              {@const r = row.result}
-              {@const k = rowKey(row) ?? ''}
-              {@const c = collapse(r.head, r.lines, !!expanded[k])}
-              <div class="result" class:bad={!r.ok}>
-                {#if c.shown.length === 0}
-                  <span class="line">{r.ok ? 'result' : 'error'}</span>
-                {/if}
-                {#each c.shown as l, j (j)}
-                  <span class="line">{l}</span>
-                {/each}
-                {#if expanded[k] && c.more > 0}
-                  <span class="muted">+{c.more} {c.more === 1 ? 'line' : 'lines'}</span>
-                {/if}
-                {#if c.more > 0 || expanded[k]}
-                  <button type="button" class="toggle" aria-expanded={!!expanded[k]} onclick={() => (expanded[k] = !expanded[k])}>
-                    {expanded[k] ? 'show less' : `+${c.more} ${c.more === 1 ? 'line' : 'lines'}`}
-                  </button>
-                {/if}
-              </div>
-            {/if}
-          {:else}
-            <span class="line">{label(row)}</span>
+        <span class="muted note">sub-agents run inside main; your messages go to main{item?.agentId ? ', which forwards them' : ''}</span>
+      </nav>
+      <div class="main">
+        <select class="pick" aria-label="Agent" bind:value={selected}>
+          {#each agents as a (a.key)}
+            <option value={a.key}>{mark(a)} {a.label}</option>
+          {/each}
+        </select>
+        <div class="rows">
+          {#each shown as { row, i } (i)}
+            {@render transcriptRow(row, i)}
+          {/each}
+          {#if !item}
+            {#each pendingSent as m, j (j)}
+              {@render owner(m.text, m.to, hhmm(m.at), messageStatus({ event: { kind: 'user', seq: 0, text: m.text }, depth: 0 }, [], true))}
+            {/each}
+            {#each queued as q, j (j)}
+              {@render owner(q.text, subLabel(q.target), hhmm(q.queued_at), messageStatus({ event: { kind: 'user', seq: 0, text: q.text }, depth: 0 }, [], false, true))}
+            {/each}
+            {#if chat?.notice}<span class="line muted">{chat.notice}</span>{/if}
           {/if}
-        </li>
-      {/each}
-    </ol>
-  {/if}
-  {#if canMessage(status, view.step)}
-    <form onsubmit={(e) => (e.preventDefault(), send())}>
+        </div>
+      </div>
+    </div>
+    <form onsubmit={onSubmit}>
+      {#if hint.kind === 'choose'}
+        <fieldset class="mode">
+          <legend class="muted">A message to a ticket nobody is working on</legend>
+          <label><input type="radio" name="mode-{id}" value="follow_up" bind:group={mode} /> follow-up run</label>
+          <label><input type="radio" name="mode-{id}" value="quick" bind:group={mode} /> quick turn</label>
+        </fieldset>
+      {/if}
       <textarea
         rows="2"
         maxlength="4000"
         aria-label="Message to the agent"
-        placeholder="Message the agent (Enter sends, Shift+Enter for a new line)"
+        placeholder={hint.text}
+        disabled={!canType}
         bind:value={composer.draft}
         onkeydown={onKey}
       ></textarea>
-      <button type="submit" disabled={composer.sending || isBlank(composer.draft)}>Send</button>
+      {#if hint.kind === 'refused' || hint.kind === 'answer'}<p class="muted">{hint.text.replace(/^> /, '')}</p>{/if}
+      <button type="submit" disabled={!canType || composer.sending || isBlank(composer.draft)}>Send</button>
       {#if composer.error}<p class="error" role="alert">{composer.error}</p>{/if}
     </form>
-  {/if}
+  </div>
 </section>
 
 <style>
@@ -250,46 +461,159 @@
     font-size: 0.85rem;
     color: var(--del);
   }
-  form {
+  .go {
+    color: var(--accent);
+  }
+  .ok {
+    color: var(--add);
+  }
+  .bad {
+    color: var(--del);
+  }
+  .live {
+    container-type: inline-size;
     display: flex;
     flex-direction: column;
     gap: 0.4rem;
-    align-items: flex-start;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 0.4rem 0.6rem;
+    font-family: ui-monospace, monospace;
+    font-size: 0.78rem;
   }
-  textarea {
-    width: 100%;
-    box-sizing: border-box;
+  header {
+    display: flex;
+    justify-content: space-between;
+    gap: 0.6rem;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 0.3rem;
+  }
+  .who {
+    font-weight: 700;
+  }
+  .body {
+    display: flex;
+    gap: 0.6rem;
+    min-height: 0;
+  }
+  .agents {
+    width: 12rem;
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: 0.1rem;
+    border-right: 1px solid var(--border);
+    padding-right: 0.5rem;
+  }
+  .agent {
+    display: flex;
+    justify-content: space-between;
+    gap: 0.4rem;
+    border: 0;
+    background: none;
+    padding: 0.1rem 0.3rem;
     font: inherit;
-    resize: vertical;
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
+    border-radius: 3px;
   }
-  .run {
+  .agent.sub {
+    padding-left: 1.1rem;
+  }
+  .agent[aria-pressed='true'] {
+    background: var(--column);
+  }
+  .note {
+    margin-top: 0.4rem;
+  }
+  .main {
+    flex: 1;
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 0.3rem;
   }
-  .step[aria-pressed='true'] {
-    font-weight: 600;
+  .pick {
+    display: none;
+    font: inherit;
+    align-self: flex-start;
+  }
+  /* Under 60 characters the agents column makes way; a menu picks the agent instead. */
+  @container (max-width: 60ch) {
+    .agents {
+      display: none;
+    }
+    .pick {
+      display: block;
+    }
   }
   .rows {
-    margin: 0;
-    padding: 0;
-    list-style: none;
     display: flex;
     flex-direction: column;
-    gap: 0.35rem;
+    gap: 0.45rem;
     max-height: 24rem;
     overflow-y: auto;
-    font-family: ui-monospace, monospace;
-    font-size: 0.78rem;
   }
-  li {
+  .sep {
+    text-align: center;
+  }
+  .said {
+    display: flex;
+    gap: 0.4rem;
+  }
+  .md {
+    margin: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .md.heading {
+    font-weight: 700;
+  }
+  .code {
+    background: var(--column);
+    padding: 0.2rem 0.4rem;
+    border-radius: 3px;
+    font: inherit;
+    overflow-x: auto;
+  }
+  code {
+    color: var(--accent);
+    font: inherit;
+  }
+  .you {
+    display: flex;
+    gap: 0.4rem;
+    background: var(--column);
+    border-radius: 4px;
+    padding: 0.3rem 0.5rem;
+  }
+  .you > div {
     display: flex;
     flex-direction: column;
-    border-left: 2px solid var(--border);
-    padding-left: 0.4rem;
+    min-width: 0;
   }
-  li.sub {
-    margin-left: 1rem;
+  .arrow {
+    color: var(--you);
+    font-weight: 700;
+  }
+  .prompt {
+    margin: 0.2rem 0 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-family: inherit;
+  }
+  .tool {
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+  }
+  .nested {
+    display: flex;
+    flex-direction: column;
+    border-left: 1px solid var(--border);
+    margin-left: 0.3rem;
+    padding-left: 0.6rem;
   }
   .line {
     white-space: pre-wrap;
@@ -299,23 +623,13 @@
     display: flex;
     flex-direction: column;
     color: var(--muted);
-  }
-  .bad {
-    color: var(--del);
-  }
-  li.you {
-    color: var(--you);
-  }
-  li.tool {
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    padding: 0.3rem 0.5rem;
-    gap: 0.2rem;
+    padding-left: 1rem;
   }
   .diff,
   .todos {
     display: flex;
     flex-direction: column;
+    padding-left: 1rem;
   }
   .add {
     color: var(--add);
@@ -335,5 +649,37 @@
     font: inherit;
     color: var(--accent);
     cursor: pointer;
+  }
+  .step[aria-pressed='true'] {
+    font-weight: 600;
+  }
+  .saved {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+  }
+  form {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    align-items: flex-start;
+  }
+  textarea {
+    width: 100%;
+    box-sizing: border-box;
+    font: inherit;
+    resize: vertical;
+  }
+  .mode {
+    display: flex;
+    gap: 0.8rem;
+    border: 0;
+    padding: 0;
+    margin: 0;
+  }
+  .mode legend {
+    float: left;
+    margin-right: 0.8rem;
+    padding: 0;
   }
 </style>

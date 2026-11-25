@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { applyEvent, emptyLive, followLive, MAX_ROWS, waitingText, canMessage, emptyComposer, submitDraft, isBlank, collapse, TODO_GLYPH, rowKey, stepKey, type Composer } from './live'
-import type { LiveEvent } from './types'
+import { agentsOf, hhmm, applyEvent, emptyLive, followLive, inputHint, MAX_ROWS, messageStatus, promptRows, waitingText, emptyComposer, submitDraft, isBlank, collapse, TODO_GLYPH, rowKey, stepKey, type AgentItem, type Composer } from './live'
+import type { Chat, LiveEvent, Mode, Status } from './types'
+import inputLine from '../../../tests/fixtures/input-line.json'
 
 const text = (seq: number, t = 't', parent: string | null = null): LiveEvent => ({
   kind: 'text',
@@ -50,29 +51,38 @@ describe('applyEvent', () => {
     expect(s.rows.map((r) => r.depth)).toEqual([0, 1])
   })
 
-  it('a_step_event_resets_the_list', () => {
-    const step: LiveEvent = { kind: 'step', index: 1, total: 3, name: 'agent', attempt: 1, job: null, claude: false, first_line: 'prompt' }
-    const s = run([text(1), text(2), step, text(1, 'fresh')])
-    expect(s.rows).toHaveLength(1)
-    expect(s.step).toEqual(step)
+  it('steps keep earlier rows behind a separator', () => {
+    const step: LiveEvent = { kind: 'step', index: 1, total: 3, name: 'agent', attempt: 1, job: 'j1', claude: true, first_line: 'prompt' }
+    const next: LiveEvent = { ...step, index: 2, name: 'tests', job: 'j2', claude: false }
+    const s = run([step, text(1, 'a'), text(2, 'b'), next, text(1, 'fresh')])
+    expect(s.rows.map((r) => r.event.kind)).toEqual(['step', 'text', 'text', 'step', 'text'])
+    expect(s.step).toEqual(next)
+    // the seq cursor starts over with the step
     expect(s.lastSeq).toBe(1)
-    // A second step event for the same step names the job.
-    const named = applyEvent(s, { ...step, job: 'j1', claude: false })
-    expect(named.step).toMatchObject({ job: 'j1', claude: false })
-    expect(named.rows).toHaveLength(0)
   })
 
-  it('a_reconnect_while_the_step_waits_keeps_the_rows', () => {
-    const step: LiveEvent = { kind: 'step', index: 2, total: 3, name: 'agent', attempt: 1, job: 'j1', claude: false, first_line: 'prompt' }
+  it('a step event for the step shown adds no separator and keeps the rows', () => {
+    const step: LiveEvent = { kind: 'step', index: 2, total: 3, name: 'agent', attempt: 1, job: 'j1', claude: true, first_line: 'prompt' }
     const asked = applyEvent(run([step, text(1, 'which db?'), text(2)]), { kind: 'waiting', why: 'question' })
     // The reconnect while the ticket waits: the same step with no job.
-    const again = applyEvent(asked, { ...step, job: null, claude: false })
-    expect(again.rows).toHaveLength(2)
+    const again = applyEvent(asked, { ...step, job: null, first_line: 'owner' })
+    expect(again.rows).toHaveLength(3)
     expect(again.lastSeq).toBe(2)
-    expect(again.step).toMatchObject({ job: 'j1', claude: false })
-    // A step event that names a job starts over, and so does another try.
-    expect(applyEvent(again, { ...step, job: 'j2' }).rows).toHaveLength(0)
-    expect(applyEvent(again, { ...step, job: null, attempt: 2 }).rows).toHaveLength(0)
+    expect(again.step).toMatchObject({ job: 'j1', claude: true })
+    // The same job again (a reconnect that is told the step once more).
+    expect(applyEvent(again, step).rows).toHaveLength(3)
+    // Another job, or another try, is a new step.
+    expect(applyEvent(again, { ...step, job: 'j2' }).rows).toHaveLength(4)
+    expect(applyEvent(again, { ...step, job: null, attempt: 2 }).rows).toHaveLength(4)
+  })
+
+  it('a step event with no job and first_line owner is a step of its own', () => {
+    const owner: LiveEvent = { kind: 'step', index: 1, total: 2, name: 'follow-up', attempt: 1, job: null, claude: true, first_line: 'owner' }
+    const s = run([owner])
+    expect(s.rows).toHaveLength(1)
+    expect(s.step).toEqual(owner)
+    expect(applyEvent(s, { ...owner, job: 'j9' }).step).toMatchObject({ job: 'j9' })
+    expect(applyEvent(s, { ...owner, job: 'j9' }).rows).toHaveLength(1)
   })
 
   it('waiting_shows_until_the_next_event', () => {
@@ -181,18 +191,6 @@ describe('waitingText', () => {
   })
 })
 
-describe('canMessage', () => {
-  const step = (claude: boolean, job: string | null) =>
-    ({ kind: 'step', index: 1, total: 2, name: 'x', attempt: 1, job, claude, first_line: 'prompt' }) as Extract<LiveEvent, { kind: 'step' }>
-  it('canMessage only while a Claude step with a job runs', () => {
-    expect(canMessage('working', step(true, 'j'))).toBe(true)
-    expect(canMessage('needs_you', step(true, 'j'))).toBe(false)
-    expect(canMessage('working', step(false, 'j'))).toBe(false)
-    expect(canMessage('working', step(true, null))).toBe(false)
-    expect(canMessage('working', null)).toBe(false)
-  })
-})
-
 describe('submitDraft', () => {
   const setup = (id = 'A', draft = 'hi') => {
     let c: Composer = { ...emptyComposer(id), draft }
@@ -200,15 +198,15 @@ describe('submitDraft', () => {
   }
   it('success clears only the text that was sent', async () => {
     const t = setup()
-    await submitDraft(t.get, t.set, async () => {})
+    await submitDraft(t.get, t.set, async () => ({ status: 'sent' }))
     expect(t.get()).toMatchObject({ draft: '', sending: false })
     const u = setup()
-    await submitDraft(u.get, u.set, async () => u.set({ ...u.get(), draft: 'newer' }))
+    await submitDraft(u.get, u.set, async () => (u.set({ ...u.get(), draft: 'newer' }), { status: 'sent' }))
     expect(u.get()).toMatchObject({ draft: 'newer', sending: false })
   })
   it('a reply for an old ticket is ignored', async () => {
     const t = setup()
-    await submitDraft(t.get, t.set, async () => t.set({ ...emptyComposer('B'), draft: 'hi' }))
+    await submitDraft(t.get, t.set, async () => (t.set({ ...emptyComposer('B'), draft: 'hi' }), { status: 'sent' }))
     expect(t.get()).toEqual({ ...emptyComposer('B'), draft: 'hi' })
     const u = setup()
     await submitDraft(u.get, u.set, async () => {
@@ -222,6 +220,7 @@ describe('submitDraft', () => {
     let sent = false
     await submitDraft(t.get, t.set, async () => {
       sent = true
+      return { status: 'sent' }
     })
     expect(sent).toBe(false)
     expect(isBlank(' \u001b\t\u009f')).toBe(true)
@@ -281,5 +280,180 @@ describe('expansion keys', () => {
 describe('collapse of a cut result', () => {
   it('open keeps the unseen count', () => {
     expect(collapse('a\nb', 5, true)).toEqual({ shown: ['a', 'b'], more: 3 })
+  })
+})
+
+const stepEv = (over: Partial<Extract<LiveEvent, { kind: 'step' }>> = {}): Extract<LiveEvent, { kind: 'step' }> => ({
+  kind: 'step',
+  index: 1,
+  total: 2,
+  name: 'agent',
+  attempt: 1,
+  job: 'j1',
+  claude: true,
+  first_line: 'prompt',
+  ...over,
+})
+const user = (seq: number, t: string, to?: { agent: string; name: string }): LiveEvent => ({ kind: 'user', seq, text: t, at: '2026-11-25T14:06:00Z', ...(to ? { to } : {}) })
+const agentTool = (seq: number, id: string, description?: string, name = 'Agent'): LiveEvent => ({
+  kind: 'tool',
+  seq,
+  id,
+  parent: null,
+  tool: name,
+  summary: 'the prompt',
+  ...(description !== undefined ? { description } : {}),
+})
+const result = (seq: number, id: string, ok = true, agent_id?: string): LiveEvent => ({ kind: 'tool_result', seq, for: id, parent: null, ok, head: 'done', lines: 1, ...(agent_id ? { agent_id } : {}) })
+
+describe('inputHint', () => {
+  const none: Chat = { session: false, queued: [], start: null }
+  const hint = (status: Status, e: Partial<Extract<LiveEvent, { kind: 'step' }>> | null, chat: Chat | null, mode: Mode = 'follow_up', target: AgentItem | null = null) =>
+    inputHint(status, e ? stepEv(e) : null, chat, mode, target)
+
+  it('inputHint follows the ticket state', () => {
+    expect(inputHint).toBeTypeOf('function')
+    expect(fixtureCases.length).toBeGreaterThanOrEqual(20)
+    for (const c of fixtureCases) {
+      const entry = c.entry as { step: string; claude: boolean; job: string | null } | null
+      const step = entry ? stepEv({ name: entry.step, claude: entry.claude, job: entry.job }) : null
+      const t = c.target as { label: string; id: string | null } | null
+      const target: AgentItem | null = t ? { key: 'sub', label: t.label, state: 'working', agentId: t.id ?? undefined, tookMs: null } : null
+      const got = inputHint(c.status as Status, step, c.chat as unknown as Chat, c.mode as Mode, target)
+      expect(got, c.name).toEqual(c.expect)
+    }
+  })
+
+  it('says the exact texts of the spec', () => {
+    expect(hint('working', { job: 'j' }, none)).toEqual({ kind: 'send', text: '> type to the agent' })
+    expect(hint('working', { job: null, name: 'tests' }, none).text).toBe('> queued: goes in after "tests"')
+    expect(hint('working', null, none).text).toBe('> queued: goes in when the run starts')
+    expect(hint('queued', null, none).text).toBe('> queued: goes in when the run starts')
+    expect(hint('in_review', null, { ...none, session: true }).text).toBe('> follow-up run (tab: quick turn)')
+    expect(hint('in_review', null, { ...none, session: true }, 'quick').text).toBe('> quick turn (tab: follow-up run)')
+    expect(hint('needs_you', null, none)).toEqual({ kind: 'answer', text: '> answer the question' })
+    expect(hint('done', null, none)).toEqual({ kind: 'refused', text: 'the ticket is done; its worktree is gone' })
+    expect(hint('backlog', null, null)).toEqual({ kind: 'refused', text: 'no agent has worked on this ticket yet; queue it' })
+    const sub: AgentItem = { key: 'x', label: 'find auth code', state: 'working', agentId: 'a1', tookMs: null }
+    expect(hint('working', { job: 'j' }, none, 'follow_up', sub).text).toBe('> to find auth code (via main)')
+  })
+})
+
+describe('the prompt row', () => {
+  it('the prompt row is folded only for first_line prompt', () => {
+    const rows = (first: 'prompt' | 'owner') => run([stepEv({ first_line: first }), user(1, 'line1\nline2'), user(2, 'later')]).rows
+    expect(promptRows(rows('prompt'))).toEqual(new Set([1]))
+    expect(promptRows(rows('owner'))).toEqual(new Set())
+    // a user row before any step is the owner's
+    expect(promptRows(run([user(1, 'hi')]).rows)).toEqual(new Set())
+    // each step folds its own first user row
+    const two = run([stepEv(), user(1, 'p1'), stepEv({ index: 2, job: 'j2', first_line: 'owner' }), user(1, 'mine'), stepEv({ index: 3, job: 'j3' }), user(1, 'p3')])
+    expect(promptRows(two.rows)).toEqual(new Set([1, 5]))
+  })
+})
+
+describe('agentsOf', () => {
+  it('agentsOf names sub-agents by description and gives their id', () => {
+    const s = run([
+      stepEv(),
+      agentTool(1, 'h1', 'find auth code'),
+      agentTool(2, 'h2', undefined, 'Task'),
+      { kind: 'tool', seq: 3, id: 'g', parent: 'h1', tool: 'Grep', summary: 'x' },
+      result(4, 'h1', true, 'a6f2fde616f365df0'),
+      result(5, 'h2', false),
+    ])
+    const list = agentsOf(s, Date.now())
+    expect(list.map((a) => [a.key, a.label, a.state, a.agentId])).toEqual([
+      ['main', 'main', 'working', undefined],
+      ['h1', 'find auth code', 'done', 'a6f2fde616f365df0'],
+      ['h2', 'sub-agent 2', 'failed', undefined],
+    ])
+  })
+
+  it('a running agent shows elapsed time; a finished one its took', () => {
+    const s = [stepEv(), agentTool(1, 'h1', 'a'), result(2, 'h1', true, 'x1')].reduce<ReturnType<typeof emptyLive>>((st, e, i) => applyEvent(st, e, 1000 + i * 1000), emptyLive())
+    const list = agentsOf(s, 11000)
+    expect(list[0]).toMatchObject({ state: 'working', tookMs: 10000 })
+    expect(list[1]).toMatchObject({ state: 'done', tookMs: 1000 })
+    const ended = applyEvent(s, { kind: 'end', seq: 3, turns: 1, cost_usd: 0.1, outcome: 'success' }, 5000)
+    expect(agentsOf(ended, 99000)[0]).toMatchObject({ state: 'done', tookMs: 4000 })
+    expect(agentsOf(applyEvent(s, { kind: 'end', seq: 3, turns: 1, cost_usd: null, outcome: 'error' }, 5000), 99000)[0].state).toBe('failed')
+  })
+
+  it('a saved transcript has no times', () => {
+    const s = [stepEv(), agentTool(1, 'h1', 'a')].reduce<ReturnType<typeof emptyLive>>((st, e) => applyEvent(st, e, 5), emptyLive(true))
+    expect(agentsOf(s, 99).map((a) => a.tookMs)).toEqual([null, null])
+  })
+
+  it('a still-working sub-agent is done when the step ends', () => {
+    const s = run([stepEv(), agentTool(1, 'h1', 'a'), { kind: 'end', seq: 2, turns: 1, cost_usd: null, outcome: 'success' }])
+    expect(agentsOf(s, 0)[1].state).toBe('done')
+  })
+})
+
+describe('messageStatus', () => {
+  const to = { agent: 'a1', name: 'find auth code' }
+  const send = (seq: number, id: string, target: string): LiveEvent => ({ kind: 'tool', seq, id, parent: null, tool: 'SendMessage', summary: 'x', to: target })
+  const end: LiveEvent = { kind: 'end', seq: 9, turns: 1, cost_usd: null, outcome: 'success' }
+  const status = (events: LiveEvent[], at = 1) => {
+    const rows = run(events).rows
+    return messageStatus(rows[at], rows, false, false)
+  }
+
+  it('message statuses: sent, read, read by main, forwarded, not forwarded, queued', () => {
+    const rows = run([user(1, 'hi')]).rows
+    expect(messageStatus(rows[0], rows, true, false)).toBe('sent')
+    expect(messageStatus(rows[0], rows, false, true)).toBe('queued')
+    expect(messageStatus(rows[0], rows, false, false)).toBe('read')
+    expect(status([stepEv(), user(1, 'hi', to)])).toBe('read by main')
+    expect(status([stepEv(), user(1, 'hi', to), send(2, 's1', 'a1')])).toBe('forwarded')
+    expect(status([stepEv(), user(1, 'hi', to), send(2, 's1', 'other'), end])).toBe('not forwarded')
+    // one forward each: a second message waits for its own SendMessage
+    const two = [stepEv(), user(1, 'a', to), user(2, 'b', to), send(3, 's1', 'a1')]
+    expect(status(two, 1)).toBe('forwarded')
+    expect(status(two, 2)).toBe('read by main')
+  })
+})
+
+describe('submitDraft with a mode and an agent', () => {
+  it('submitDraft sends mode and agent', async () => {
+    let c: Composer = { ...emptyComposer('A'), draft: ' hi ' }
+    const calls: unknown[][] = []
+    const reply = await submitDraft(
+      () => c,
+      (n) => (c = n),
+      async (...a) => {
+        calls.push(a)
+        return { status: 'started' as const }
+      },
+      { mode: 'quick', agent: 'a1' },
+    )
+    expect(calls).toEqual([['A', 'hi', 'quick', 'a1']])
+    expect(reply).toEqual({ status: 'started' })
+    expect(c.draft).toBe('')
+  })
+
+  it('a refusal keeps the draft and shows the reason, with no reply', async () => {
+    let c: Composer = { ...emptyComposer('A'), draft: 'hi' }
+    const reply = await submitDraft(
+      () => c,
+      (n) => (c = n),
+      async () => {
+        throw new Error('the ticket is done; its worktree is gone')
+      },
+    )
+    expect(reply).toBeUndefined()
+    expect(c).toMatchObject({ draft: 'hi', error: 'the ticket is done; its worktree is gone' })
+  })
+})
+
+const fixtureCases = inputLine as { name: string; status: string; entry: unknown; chat: unknown; mode: string; target: unknown; expect: { kind: string; text: string } }[]
+
+describe('hhmm', () => {
+  it('shows a time in the viewer own zone', () => {
+    const d = new Date('2026-11-25T14:06:30Z')
+    expect(hhmm('2026-11-25T14:06:30Z')).toBe(`${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`)
+    expect(hhmm(undefined)).toBeNull()
+    expect(hhmm('nope')).toBeNull()
   })
 })

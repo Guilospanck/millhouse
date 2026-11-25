@@ -473,5 +473,34 @@
       }
     ],
     "input": "héllo **wörld** ✓ `ñ`"
+  },
+  {
+    "input": "\t- a",
+    "blocks": [
+      {
+        "type": "para",
+        "inlines": [
+          {
+            "type": "text",
+            "text": "- a"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "input": "   3. indented number",
+    "blocks": [
+      {
+        "type": "numbered",
+        "number": "3",
+        "inlines": [
+          {
+            "type": "text",
+            "text": "indented number"
+          }
+        ]
+      }
+    ]
   }
 ]
