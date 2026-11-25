@@ -67,6 +67,38 @@ serve *ARGS:
     [ -f web/dist/index.html ] || {{ me }} web-build
     cargo run --release -- serve "$@"
 
+[doc("Build, run setup, stop the running server and start the new one in the background")]
+[no-exit-message]
+restart-server: build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    home={{ quote(home) }}
+    bin=./target/release/millhouse
+    "$bin" setup
+    # The port the server listens on: config.toml's, else the default 7878.
+    port=
+    if [ -r "$home/config.toml" ]; then
+        port=$(sed -n 's/^port[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$home/config.toml" | head -n1)
+    fi
+    port=${port:-7878}
+    # Stop only a millhouse server: the process listening on that port must be one.
+    for pid in $(lsof -nP -t -iTCP:"$port" -sTCP:LISTEN 2>/dev/null || true); do
+        cmd=$(ps -o command= -p "$pid" || true)
+        case "$cmd" in
+            *millhouse*serve*) ;;
+            *) echo "port $port is held by another program (pid $pid: $cmd); not stopping it" >&2; exit 1 ;;
+        esac
+        echo "stopping the server (pid $pid)"
+        kill -TERM "$pid" 2>/dev/null || true
+        # Up to 10 s to exit, then SIGKILL. Runs in progress resume when the server starts.
+        for _ in $(seq 1 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+        if kill -0 "$pid" 2>/dev/null; then
+            echo "pid $pid did not exit in 10 s; killing it"
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    done
+    "$bin" serve --detach
+
 [doc("Print the playbook files that fit a ticket and the steps the runner would run, e.g. just playbook-show T-0007")]
 playbook-show ID:
     cargo run --release --quiet -- playbook show "$1"

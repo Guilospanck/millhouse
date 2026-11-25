@@ -26,6 +26,7 @@ It runs `millhouse mcp add`, which calls `claude mcp add-json --scope user millh
 - `millhouse mcp headers [--home <path>]` prints the header JSON; it is what Claude runs, not something to paste anywhere.
 - `--claude <program>` and `--osh <program>` (before or after the subcommand) pick other `claude` and `osh` programs.
 - `millhouse serve --detach` starts the server in the background and prints JSON (`started`, with its pid, or `already running`). Its log is `<home>/serve.log`; the token is not written to it.
+- `just restart-server` (from a checkout) builds, runs `millhouse setup`, stops the server listening on the configured port (SIGTERM, then SIGKILL after 10 s; only a `millhouse serve` process), and starts the new build with `serve --detach`. Runs in progress resume when it starts.
 
 The server listens on 127.0.0.1 only.
 
