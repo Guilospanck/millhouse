@@ -6,7 +6,9 @@ use millhouse::mcp_admin::{self, api_request};
 use millhouse::playbooks;
 use millhouse::runner;
 use millhouse::runner_state::RunnerStatus;
-use millhouse::setup::{RealOptions, RealShell, SetupOpts, all_clear, render, run_setup};
+use millhouse::setup::{
+    RealOptions, RealProbe, RealShell, SetupOpts, all_clear, render, run_setup,
+};
 use millhouse::store::Store;
 use millhouse::tui::client::{server_port, server_token};
 use millhouse::watch;
@@ -173,6 +175,7 @@ async fn setup(yes: bool, tickets_dir: Option<PathBuf>) -> std::io::Result<ExitC
         yes,
         confirm: Box::new(ask),
         interactive: std::io::stdin().is_terminal(),
+        probe: Box::new(RealProbe),
     };
     let options = RealOptions {
         url: cfg.osh.url.clone(),

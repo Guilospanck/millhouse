@@ -16,7 +16,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// osh may compile its TUI on the first call, so non-interactive commands get a long limit.
 const OSH_TIMEOUT: Duration = Duration::from_secs(300);
@@ -246,6 +246,106 @@ pub struct SetupOpts {
     /// Whether stdin is a terminal. osh's hidden prompt would otherwise read the token
     /// from piped input, so `osh mcp secret set` is only run when this is true.
     pub interactive: bool,
+    /// Where setup learns how old the running osh MCP server is.
+    pub probe: Box<dyn ServerProbe>,
+}
+
+/// The two times that tell whether osh's MCP server runs older code than the installed osh.
+/// `None` means it could not be told.
+pub trait ServerProbe {
+    /// When the installed `osh` binary (symlinks followed) was last modified.
+    fn binary_modified(&self, program: &Path) -> Option<SystemTime>;
+    /// When the running `osh mcp serve` process started.
+    fn server_started(&self) -> Option<SystemTime>;
+}
+
+/// Reads the file system and `ps`.
+pub struct RealProbe;
+
+impl ServerProbe for RealProbe {
+    fn binary_modified(&self, program: &Path) -> Option<SystemTime> {
+        let path = std::env::var_os("PATH");
+        fs::metadata(resolve_program(program, path.as_deref())?)
+            .ok()?
+            .modified()
+            .ok()
+    }
+
+    fn server_started(&self) -> Option<SystemTime> {
+        let ps = |args: &[&str]| -> Option<String> {
+            let o = Command::new("ps")
+                .args(args)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            o.status
+                .success()
+                .then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+        };
+        let pid = serve_pid(&ps(&["-axo", "pid=,command="])?)?;
+        let secs = etime_secs(&ps(&["-o", "etime=", "-p", &pid.to_string()])?)?;
+        SystemTime::now().checked_sub(Duration::from_secs(secs))
+    }
+}
+
+#[doc(hidden)]
+#[derive(Default)]
+pub struct FakeProbe {
+    pub binary: Option<SystemTime>,
+    pub started: Option<SystemTime>,
+}
+
+impl ServerProbe for FakeProbe {
+    fn binary_modified(&self, _: &Path) -> Option<SystemTime> {
+        self.binary
+    }
+    fn server_started(&self) -> Option<SystemTime> {
+        self.started
+    }
+}
+
+/// The real file of the `osh` program: looked up on `path` unless it has a folder part,
+/// with symlinks followed (`/opt/homebrew/bin/osh` points into the Cellar).
+fn resolve_program(program: &Path, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    if program.components().count() > 1 || program.is_absolute() {
+        return fs::canonicalize(program).ok();
+    }
+    std::env::split_paths(path?)
+        .map(|d| d.join(program))
+        .find(|p| p.is_file())
+        .and_then(|p| fs::canonicalize(p).ok())
+}
+
+/// The pid of the process whose command is `<...>/osh mcp serve`, from `ps -axo pid=,command=`.
+fn serve_pid(ps: &str) -> Option<u32> {
+    ps.lines().find_map(|l| {
+        let (pid, cmd) = l.trim().split_once(char::is_whitespace)?;
+        let t: Vec<&str> = cmd.split_whitespace().collect();
+        match t.as_slice() {
+            [prog, "mcp", "serve"] if Path::new(prog).file_name()? == "osh" => pid.parse().ok(),
+            _ => None,
+        }
+    })
+}
+
+/// Seconds in `ps -o etime=` (`[[dd-]hh:]mm:ss`).
+fn etime_secs(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (days, rest) = match s.split_once('-') {
+        Some((d, r)) => (d.parse::<u64>().ok()?, r),
+        None => (0, s),
+    };
+    let parts: Vec<u64> = rest
+        .split(':')
+        .map(|p| p.parse().ok())
+        .collect::<Option<_>>()?;
+    let secs = match parts.as_slice() {
+        [m, s] => m * 60 + s,
+        [h, m, s] => h * 3600 + m * 60 + s,
+        _ => return None,
+    };
+    Some(days * 86400 + secs)
 }
 
 impl SetupOpts {
@@ -319,6 +419,37 @@ fn check_server(cfg: &Config, shell: &dyn Shell, opts: &SetupOpts) -> Check {
         Ok(false) => Check::failed(N, "osh's MCP server is still off after `osh mcp start`"),
         Err(e) => Check::failed(N, e),
     }
+}
+
+/// The server is up; is it older than the installed osh? After a `brew upgrade` the old
+/// process keeps the old code. Says nothing (`None`) when it is current or cannot be told.
+fn check_server_age(cfg: &Config, shell: &dyn Shell, opts: &SetupOpts) -> Option<Check> {
+    const N: &str = "osh_server_age";
+    const OLDER: &str = "osh's MCP server runs an older osh than the one installed";
+    let binary = opts.probe.binary_modified(&cfg.osh.program)?;
+    let started = opts.probe.server_started()?;
+    if started >= binary {
+        return None;
+    }
+    let manual = format!("{OLDER}: run: osh mcp stop --yes, then osh mcp start --yes");
+    if !opts.allowed(&format!(
+        "{OLDER}. Restart it (`osh mcp stop`, `osh mcp start`)?"
+    )) {
+        return Some(Check::needs_you(N, manual));
+    }
+    for step in ["stop", "start"] {
+        match shell.run(&cfg.osh.program, &["mcp", step, "--yes"], false) {
+            Err(e) => return Some(Check::failed(N, format!("could not run osh: {e}"))),
+            Ok(o) if o.code != 0 => {
+                return Some(Check::failed(
+                    N,
+                    format!("`osh mcp {step}` exited with {}", o.code),
+                ));
+            }
+            Ok(_) => {}
+        }
+    }
+    Some(Check::fixed(N))
 }
 
 fn token_file_good(path: &Path) -> bool {
@@ -671,9 +802,22 @@ pub async fn run_setup<O: OptionsSource>(
     let server = check_server(cfg, shell, opts);
     let server_up = server.state != CheckState::NeedsYou;
     let stop = failed(&server);
+    let up = server.state != CheckState::NeedsYou && !stop;
+    let was_ok = server.state == CheckState::Ok;
     out.push(server);
     if stop {
         return out;
+    }
+    // a server just started runs the installed code: only one that was already on can be old
+    if up
+        && was_ok
+        && let Some(c) = check_server_age(cfg, shell, opts)
+    {
+        let stop = failed(&c);
+        out.push(c);
+        if stop {
+            return out;
+        }
     }
     let c = check_token(cfg, home, shell);
     let stop = failed(&c);
@@ -827,7 +971,16 @@ mod tests {
             yes,
             confirm: Box::new(move |_| answer),
             interactive: true,
+            probe: Box::new(FakeProbe::default()),
         }
+    }
+    fn with_probe(mut o: SetupOpts, binary: Option<u64>, started: Option<u64>) -> SetupOpts {
+        let at = |s: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        o.probe = Box::new(FakeProbe {
+            binary: binary.map(at),
+            started: started.map(at),
+        });
+        o
     }
     /// A shell where everything is already fine.
     fn healthy() -> FakeShell {
@@ -854,6 +1007,115 @@ mod tests {
             .find(|c| c.name == name)
             .unwrap_or_else(|| panic!("no check {name}"))
             .state
+    }
+
+    const STALE: &str = "osh's MCP server runs an older osh than the one installed";
+
+    #[tokio::test]
+    async fn a_server_older_than_the_installed_osh_is_offered_a_restart() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let sh = healthy();
+        sh.script("mcp stop --yes", vec![out("")]);
+        sh.script("mcp start --yes", vec![out("")]);
+        let asked = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = asked.clone();
+        let mut o = with_probe(opts(false, true), Some(2000), Some(1000));
+        o.confirm = Box::new(move |q| {
+            log.lock().unwrap().push(q.to_string());
+            true
+        });
+        let cs = run_setup(&c, d.path(), &sh, &o, &good_options()).await;
+        assert!(asked.lock().unwrap()[0].contains(STALE), "{:?}", asked);
+        assert_eq!(state(&cs, "osh_server_age"), &CheckState::Fixed);
+        let calls: Vec<String> = sh.calls().into_iter().map(|(a, _)| a).collect();
+        let at = |a: &str| calls.iter().position(|c| c == a).unwrap();
+        assert!(at("mcp stop --yes") < at("mcp start --yes"), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stale_server_is_restarted_with_yes_without_asking() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let sh = healthy();
+        sh.script("mcp stop --yes", vec![out("")]);
+        sh.script("mcp start --yes", vec![out("")]);
+        let o = with_probe(opts(true, false), Some(2000), Some(1000));
+        let cs = run_setup(&c, d.path(), &sh, &o, &good_options()).await;
+        assert_eq!(state(&cs, "osh_server_age"), &CheckState::Fixed);
+    }
+
+    #[tokio::test]
+    async fn a_stale_server_is_left_alone_without_consent() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let sh = healthy();
+        let o = with_probe(opts(false, false), Some(2000), Some(1000));
+        let cs = run_setup(&c, d.path(), &sh, &o, &good_options()).await;
+        assert_eq!(state(&cs, "osh_server_age"), &CheckState::NeedsYou);
+        let line = render(&cs);
+        assert!(
+            line.contains(STALE) && line.contains("osh mcp stop --yes"),
+            "{line}"
+        );
+        assert!(!sh.calls().iter().any(|(a, _)| a.starts_with("mcp stop")));
+        assert!(!all_clear(&cs));
+    }
+
+    #[tokio::test]
+    async fn a_fresh_or_unknown_server_age_says_nothing() {
+        for (binary, started) in [
+            (Some(1000), Some(2000)),
+            (Some(1000), Some(1000)),
+            (None, Some(1000)),
+            (Some(1000), None),
+            (None, None),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let c = cfg(d.path());
+            let sh = healthy();
+            let o = with_probe(opts(true, true), binary, started);
+            let cs = run_setup(&c, d.path(), &sh, &o, &good_options()).await;
+            assert!(
+                cs.iter().all(|x| x.name != "osh_server_age"),
+                "{binary:?} {started:?}"
+            );
+            assert!(!sh.calls().iter().any(|(a, _)| a.starts_with("mcp stop")));
+        }
+    }
+
+    #[test]
+    fn the_server_process_is_found_by_its_command() {
+        let ps = "  101 /usr/bin/foo osh mcp serve\n73183 /opt/homebrew/bin/osh mcp serve\n  9 vim osh mcp serve.txt\n";
+        assert_eq!(serve_pid(ps), Some(73183));
+        assert_eq!(serve_pid("1 /bin/zsh\n"), None);
+    }
+
+    #[test]
+    fn ps_elapsed_time_is_read_in_seconds() {
+        assert_eq!(etime_secs("05"), None);
+        assert_eq!(etime_secs("01:05"), Some(65));
+        assert_eq!(etime_secs("02:01:05"), Some(7265));
+        assert_eq!(etime_secs("5-02:01:05"), Some(5 * 86400 + 7265));
+        assert_eq!(etime_secs("x"), None);
+    }
+
+    #[test]
+    fn the_osh_program_is_looked_up_on_the_path_and_symlinks_are_followed() {
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("cellar").join("osh");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, "x").unwrap();
+        let bin = d.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(&real, bin.join("osh")).unwrap();
+        let found = resolve_program(Path::new("osh"), Some(bin.as_os_str())).unwrap();
+        assert_eq!(found, real.canonicalize().unwrap());
+        assert_eq!(
+            resolve_program(&real, None).unwrap(),
+            real.canonicalize().unwrap()
+        );
+        assert_eq!(resolve_program(Path::new("osh"), Some("".as_ref())), None);
     }
 
     #[tokio::test]
