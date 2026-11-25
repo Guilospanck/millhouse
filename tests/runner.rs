@@ -8586,16 +8586,24 @@ async fn a_quick_turn_takes_a_slot() {
 /// A ticket whose quick turn, job `j-q`, was in flight when the runner stopped; `out`
 /// is that job's output.
 async fn quick_cut(out: &str) -> (Env, String) {
+    quick_cut_with(Some("j-q"), &[], out).await
+}
+
+/// As `quick_cut`, for a turn with job `job` (none: osh may or may not have started it)
+/// and the messages `typed` into it after its first line.
+async fn quick_cut_with(job: Option<&str>, typed: &[&str], out: &str) -> (Env, String) {
     let env = setup(1);
     let id = quick_ticket(&env);
+    let turn = QuickTurn {
+        job: job.map(String::from),
+        text: "why X?".into(),
+        typed: typed.iter().map(|t| t.to_string()).collect(),
+    };
     env.state
         .update_ticket(&id, |s| {
             s.queue.clear();
             s.start = None;
-            s.quick = Some(QuickTurn {
-                job: "j-q".into(),
-                text: "why X?".into(),
-            });
+            s.quick = Some(turn);
         })
         .unwrap();
     env.fake.output("j-q", out);
@@ -8873,6 +8881,213 @@ async fn a_quick_start_survives_a_restart() {
     let id = quick_ticket(&env);
     env.runner.resume().await;
     assert_eq!(env.state.ticket(&id).start, Some(Mode::Quick));
+}
+
+const QUICK_UNCLEAR: &str = "runner: quick turn: lost contact with osh while starting it; \
+     it may be running unwatched in the sandbox, check it";
+const QUICK_UNCLEAR_RESTART: &str = "runner: quick turn: the runner restarted while starting \
+     it; it may be running unwatched in the sandbox, check it";
+const QUICK_MAYBE_READ: &str =
+    "message to the agent, maybe read (the quick turn may be running unwatched): why X?";
+
+#[tokio::test(start_paused = true)]
+async fn a_quick_turn_osh_may_have_started_is_never_started_again() {
+    for e in [unreachable(), timed_out()] {
+        let env = setup(1);
+        let id = quick_ticket(&env);
+        env.state
+            .update_ticket(&id, |s| s.queue.push(q("and Y?")))
+            .unwrap();
+        env.fake.script("sandbox_exec", vec![e]);
+        bounded(run_once(&env)).await;
+        bounded(run_once(&env)).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 1);
+        assert!(
+            has_note(&t, &format!("comment: {QUICK_UNCLEAR}")),
+            "{:#?}",
+            t.history
+        );
+        assert!(has_owner_note(&t, QUICK_MAYBE_READ), "{:#?}", t.history);
+        // The message is never sent again; the one behind it waits for the owner.
+        let s = env.state.ticket(&id);
+        assert_eq!(s.queue, vec![q("and Y?")]);
+        assert_eq!((s.start, s.quick), (None, None));
+    }
+    // A plain refusal did not start it: the message stays first in the queue.
+    let env = setup(1);
+    let id = quick_ticket(&env);
+    env.fake
+        .script("sandbox_exec", vec![Err(OshError::Refused("no".into()))]);
+    bounded(run_once(&env)).await;
+    let t = ticket(&env, &id);
+    assert!(
+        has_note(
+            &t,
+            "comment: runner: quick turn could not start: osh refused: no"
+        ),
+        "{:#?}",
+        t.history
+    );
+    assert!(!mentions_messages(&t), "{:#?}", t.history);
+    let s = env.state.ticket(&id);
+    assert_eq!(s.queue, vec![q("why X?")]);
+    assert_eq!((s.start, s.quick), (None, None));
+}
+
+/// Passes calls to the fake, but a job start never answers.
+struct NoJobReply {
+    fake: Arc<FakeTransport>,
+}
+
+impl OshTransport for NoJobReply {
+    async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+        let start = tool == "sandbox_exec" && args["wait_secs"] == 0;
+        let r = self.fake.call(tool, args).await;
+        if start {
+            std::future::pending::<()>().await;
+        }
+        r
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quick_turn_is_marked_before_its_job_is_asked_for() {
+    let env = setup_transport(1, PERSONAL, |fake, _| NoJobReply { fake });
+    let id = quick_ticket(&env);
+    env.runner.tick().await;
+    eventually(|| !calls_of(&env.fake, "sandbox_exec").is_empty()).await;
+    let s = env.state.ticket(&id);
+    let marked = QuickTurn {
+        job: None,
+        text: "why X?".into(),
+        typed: vec![],
+    };
+    assert_eq!(s.quick, Some(marked));
+    assert!(s.queue.is_empty(), "{:?}", s.queue);
+    assert_eq!(s.start, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quick_turn_cut_by_a_restart_while_starting_is_never_started_again() {
+    let (env, id) = quick_cut_with(None, &[], "").await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert!(
+        has_note(&t, &format!("comment: {QUICK_UNCLEAR_RESTART}")),
+        "{:#?}",
+        t.history
+    );
+    assert!(has_owner_note(&t, QUICK_MAYBE_READ), "{:#?}", t.history);
+    assert!(calls_of(&env.fake, "job_cancel").is_empty());
+    assert!(calls_of(&env.fake, "sandbox_exec").is_empty());
+    let s = env.state.ticket(&id);
+    assert_eq!((s.start, s.quick), (None, None));
+    assert!(s.queue.is_empty(), "{:?}", s.queue);
+}
+
+fn cut_unread(text: &str) -> String {
+    format!("message to the agent, not read before the quick turn was cut by a restart: {text}")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quick_turn_cut_by_a_restart_keeps_unread_messages_typed_into_it() {
+    let typed = ["and Y?", "and Z?"];
+    let out = format!("{}{}", replay(QUICK_FIRST), replay("and Y?"));
+    let (env, id) = quick_cut_with(Some("j-q"), &typed, &out).await;
+    let t = ticket(&env, &id);
+    assert!(
+        has_owner_note(&t, &cut_unread("and Z?")),
+        "{:#?}",
+        t.history
+    );
+    assert!(
+        !has_owner_note(&t, &cut_unread("and Y?")),
+        "{:#?}",
+        t.history
+    );
+    assert!(
+        !has_owner_note(&t, &cut_unread("why X?")),
+        "{:#?}",
+        t.history
+    );
+    assert_eq!(env.state.ticket(&id).quick, None);
+
+    let (env, id) = quick_cut_with(Some("j-q"), &typed, "").await;
+    let t = ticket(&env, &id);
+    for text in ["why X?", "and Y?", "and Z?"] {
+        assert!(
+            has_owner_note(&t, &cut_unread(text)),
+            "{text}: {:#?}",
+            t.history
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_typed_into_a_quick_turn_is_kept_with_it() {
+    let env = setup(1);
+    let id = quick_ticket(&env);
+    script_quick(&env.fake, "");
+    env.fake.output("j-q", &replay(QUICK_FIRST));
+    env.runner.tick().await;
+    // The inbox takes messages once the first line is replayed.
+    eventually(|| {
+        calls_of(&env.fake, "job_output")
+            .iter()
+            .filter(|a| a["job"] == "j-q")
+            .count()
+            >= 3
+    })
+    .await;
+    assert_eq!(
+        env.runner.message(&id, quick("and Y?")).await,
+        Ok(Sent::Sent)
+    );
+    let quick_turn = env.state.ticket(&id).quick.unwrap();
+    assert_eq!(quick_turn.job.as_deref(), Some("j-q"));
+    assert_eq!(quick_turn.typed, vec!["and Y?"]);
+    let out = format!(
+        "{}{}{}",
+        replay(QUICK_FIRST),
+        replay("and Y?"),
+        result_in_session("s-1")
+    );
+    env.fake.output("j-q", &out);
+    bounded(env.runner.wait_idle()).await;
+    assert_eq!(env.state.ticket(&id).quick, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quick_turn_that_panics_lets_later_messages_start_a_turn() {
+    let env = setup_transport(1, PERSONAL, |fake, _| PanicOnce {
+        fake,
+        tool: "job_status",
+        done: Default::default(),
+    });
+    let id = quick_ticket(&env);
+    script_quick(&env.fake, "");
+    bounded(run_once(&env)).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert!(
+        t.history.iter().any(|h| h.actor == "runner"
+            && h.text
+                .starts_with("comment: runner: quick turn: runner crashed")),
+        "{:#?}",
+        t.history
+    );
+    let unread = "message to the agent, not read before the quick turn crashed: why X?";
+    assert!(has_owner_note(&t, unread), "{:#?}", t.history);
+    let cancels = calls_of(&env.fake, "job_cancel");
+    assert_eq!(cancels.len(), 1, "{cancels:#?}");
+    assert_eq!(cancels[0]["job"], "j-q");
+    assert_eq!(env.state.ticket(&id).quick, None);
+    assert_eq!(
+        env.runner.message(&id, quick("again")).await,
+        Ok(Sent::Started)
+    );
 }
 
 // ---- Messages to a sub-agent ----

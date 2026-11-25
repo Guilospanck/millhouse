@@ -106,8 +106,14 @@ pub struct Message {
 /// A quick turn in flight: the job running it and the message it answers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuickTurn {
-    pub job: String,
+    /// `None` while it is being started: osh may or may not have started the job.
+    #[serde(default)]
+    pub job: Option<String>,
     pub text: String,
+    /// The messages written into its inbox after the first line, in order: kept here, so
+    /// one claude had not read is not lost when the turn is cut.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub typed: Vec<String>,
 }
 
 /// What the runner keeps about a ticket between runs.
@@ -494,6 +500,13 @@ mod tests {
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert!(v["runs"].is_array() && v["tickets"].is_object(), "{v}");
+    }
+
+    #[test]
+    fn an_older_quick_turn_still_loads() {
+        let q: QuickTurn = serde_json::from_str(r#"{"job":"j-q","text":"why X?"}"#).unwrap();
+        assert_eq!(q.job.as_deref(), Some("j-q"));
+        assert!(q.typed.is_empty());
     }
 
     #[test]

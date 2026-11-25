@@ -178,6 +178,12 @@ const FOLLOW_UP_NOTE: &str = "runner: follow-up run for the owner's message";
 const QUICK_CHANGED: &str = "files changed; a follow-up run would check and push them";
 /// History note when a quick turn in flight was cut by a restart.
 const QUICK_CUT: &str = "runner: quick turn cut by a restart";
+/// What a quick turn osh may have started unknown to the runner leaves.
+const QUICK_UNWATCHED: &str = "it may be running unwatched in the sandbox, check it";
+const QUICK_UNCLEAR: &str = "runner: quick turn: lost contact with osh while starting it; \
+     it may be running unwatched in the sandbox, check it";
+const QUICK_UNCLEAR_RESTART: &str = "runner: quick turn: the runner restarted while starting \
+     it; it may be running unwatched in the sandbox, check it";
 /// History note when a quick turn's kept session could not be resumed.
 const QUICK_LOST: &str = "runner: quick turn: could not continue the agent's session";
 /// History note when a pending quick turn has no session to resume.
@@ -253,6 +259,20 @@ fn still_creating(name: &str) -> String {
 }
 
 /// Reason when a stage's start request got no reply: the stage may or may not be running.
+/// Whether a failed job start may have reached osh and started the job: then starting it
+/// again could run a second copy.
+fn may_have_started(e: &OshError) -> bool {
+    matches!(e, OshError::Unreachable(_) | OshError::TimedOut(_))
+}
+
+/// How a quick turn ended without being followed to its end.
+#[derive(Clone, Copy)]
+enum Cut<'a> {
+    Restart,
+    /// A crash: the note says `runner crashed…`.
+    Crash(&'a str),
+}
+
 fn lost_contact(stage: &str) -> String {
     format!("lost contact with osh while starting {stage}; check the sandbox and queue again")
 }
@@ -1609,7 +1629,33 @@ impl<T: OshTransport> Runner<T> {
             }
             // The step's end waits on the inbox's lock held here, not on `routing`.
             drop(routing);
-            return self.append_message(&mut inbox, &kept, m).await;
+            // Into a quick turn, kept first, so a restart that cuts it knows the text.
+            let typed = (kept.quick.is_some() && inbox.step == QUICK_TURN).then(|| m.text.clone());
+            if let Some(text) = typed.clone() {
+                self.keep(id, move |t| {
+                    if let Some(k) = t.quick.as_mut() {
+                        k.typed.push(text);
+                    }
+                })
+                .await
+                .map_err(|e| MessageError::Store(format!("cannot keep the message: {e}")))?;
+            }
+            let r = self.append_message(&mut inbox, &kept, m).await;
+            if let (Some(text), Err(MessageError::Unsent(_))) = (typed, &r) {
+                let gone = self
+                    .keep(id, move |t| {
+                        if let Some(k) = t.quick.as_mut()
+                            && let Some(at) = k.typed.iter().rposition(|e| *e == text)
+                        {
+                            k.typed.remove(at);
+                        }
+                    })
+                    .await;
+                if let Err(e) = gone {
+                    eprintln!("millhouse: runner: {id}: cannot drop an unsent message: {e}");
+                }
+            }
+            return r;
         }
         let id2 = id.to_string();
         let t = self
@@ -2022,8 +2068,9 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// The job of a quick turn for ticket `id`, answering queued message `q`, followed to
-    /// its end. `None`: it did not start (the start is dropped, the message stays queued,
-    /// or after a move nothing is done); `Some(passed)` once it ran.
+    /// its end. `None`: it did not start (the start is dropped, the message stays first in
+    /// the queue, or after a move nothing is done), or osh may have started it unknown to
+    /// the runner (see `quick_unclear`); `Some(passed)` once it ran.
     async fn quick_turn(
         &self,
         id: &str,
@@ -2041,6 +2088,32 @@ impl<T: OshTransport> Runner<T> {
             self.drop_quick_start(id).await;
             return None;
         }
+        // Marked before osh is asked, with the message off the queue: a restart that finds
+        // a turn without a job knows osh may have started it, and never sends it again.
+        let q2 = q.clone();
+        let marked = self
+            .keep(id, move |t| {
+                t.quick = Some(QuickTurn {
+                    job: None,
+                    text: q2.text.clone(),
+                    typed: Vec::new(),
+                });
+                t.start = None;
+                if let Some(at) = t.queue.iter().position(|e| *e == q2) {
+                    t.queue.remove(at);
+                }
+            })
+            .await;
+        if let Err(e) = marked {
+            let why = format!("cannot record it: {e}");
+            self.comment(
+                id,
+                &reason_head("runner: quick turn could not start: ", &why),
+            )
+            .await;
+            self.drop_quick_start(id).await;
+            return None;
+        }
         let started = Instant::now();
         let job = match self
             .inner
@@ -2049,28 +2122,40 @@ impl<T: OshTransport> Runner<T> {
             .await
         {
             Ok(j) => j,
+            // As for a stage (`start_stage`): starting it again could run a second copy.
+            Err(e) if may_have_started(&e) => {
+                self.quick_unclear(id, &q.text, QUICK_UNCLEAR).await;
+                return None;
+            }
             Err(e) => {
                 let note = reason_head("runner: quick turn could not start: ", &e.to_string());
                 self.comment(id, &note).await;
-                self.drop_quick_start(id).await;
+                // Not started: the message goes back first in the queue.
+                let q2 = q.clone();
+                let back = self
+                    .keep(id, move |t| {
+                        t.quick = None;
+                        if !t.queue.contains(&q2) {
+                            t.queue.insert(0, q2);
+                        }
+                    })
+                    .await;
+                if let Err(e) = back {
+                    eprintln!("millhouse: runner: {id}: cannot keep the quick turn's message: {e}");
+                }
                 return None;
             }
         };
-        let (job2, q2) = (job.clone(), q.clone());
+        let job2 = job.clone();
         let taken = self
             .keep(id, move |t| {
-                t.quick = Some(QuickTurn {
-                    job: job2,
-                    text: q2.text.clone(),
-                });
-                t.start = None;
-                if let Some(at) = t.queue.iter().position(|e| *e == q2) {
-                    t.queue.remove(at);
+                if let Some(k) = t.quick.as_mut() {
+                    k.job = Some(job2);
                 }
             })
             .await;
         if let Err(e) = taken {
-            eprintln!("millhouse: runner: {id}: cannot record the quick turn: {e}");
+            eprintln!("millhouse: runner: {id}: cannot record the quick turn's job: {e}");
         }
         let r = self
             .end_exec(
@@ -2168,22 +2253,54 @@ impl<T: OshTransport> Runner<T> {
         }
     }
 
-    /// At a restart, a quick turn still in flight ends: its job is cancelled, a note says
-    /// so, and its message becomes an owner comment unless the job's output shows claude
-    /// read it.
+    /// At a restart, a quick turn still in flight ends (see `end_quick`).
     async fn cut_quick(&self, id: &str, q: QuickTurn) {
-        self.cancel(&q.job).await;
-        let read = self.first_line_read(&q.job).await;
-        self.comment(id, QUICK_CUT).await;
-        if !read {
-            let note = format!(
-                "message to the agent, not read before the quick turn was cut by a restart: {}",
-                q.text
-            );
+        self.end_quick(id, q, Cut::Restart).await;
+    }
+
+    /// A quick turn that ends without being followed to its end, by a restart or a crash.
+    /// With a job: the job is cancelled, a note says so, and each message claude had not
+    /// read (its first line, then those typed into it) becomes an owner comment. Without
+    /// one, osh may have started it: see `quick_unclear`.
+    async fn end_quick(&self, id: &str, q: QuickTurn, cut: Cut<'_>) {
+        let Some(job) = q.job.clone() else {
+            let note = match cut {
+                Cut::Restart => QUICK_UNCLEAR_RESTART.to_string(),
+                Cut::Crash(r) => format!("runner: quick turn: {r}; {QUICK_UNWATCHED}"),
+            };
+            self.quick_unclear(id, &q.text, &note).await;
+            return;
+        };
+        self.cancel(&job).await;
+        let (mut scan, mut at) = (InboxScan::new(), 0u64);
+        self.scan_output(&job, &mut at, &mut scan).await;
+        let (note, how) = match cut {
+            Cut::Restart => (QUICK_CUT.to_string(), "was cut by a restart"),
+            Cut::Crash(r) => (format!("runner: quick turn: {r}"), "crashed"),
+        };
+        self.comment(id, &note).await;
+        let lines = std::iter::once(&q.text).chain(&q.typed);
+        for text in lines.skip(scan.replayed() as usize) {
+            let note =
+                format!("message to the agent, not read before the quick turn {how}: {text}");
             self.comment_as(id, &note, OWNER).await;
         }
         if let Err(e) = self.keep(id, |t| t.quick = None).await {
             eprintln!("millhouse: runner: {id}: cannot clear the cut quick turn: {e}");
+        }
+    }
+
+    /// A quick turn osh may have started without the runner knowing its job: nothing can
+    /// follow or cancel it, so it is never started again. `note` says so, its message
+    /// `text` becomes an owner comment, and the turn is cleared.
+    async fn quick_unclear(&self, id: &str, text: &str, note: &str) {
+        self.comment(id, note).await;
+        let kept = format!(
+            "message to the agent, maybe read (the quick turn may be running unwatched): {text}"
+        );
+        self.comment_as(id, &kept, OWNER).await;
+        if let Err(e) = self.keep(id, |t| t.quick = None).await {
+            eprintln!("millhouse: runner: {id}: cannot clear the quick turn: {e}");
         }
     }
 
@@ -3760,7 +3877,7 @@ impl<T: OshTransport> Runner<T> {
             Ok(j) => j,
             // The request may have reached osh and started the job; osh cannot list jobs
             // by stage, so starting it again could run a second copy. Leave it to the owner.
-            Err(OshError::Unreachable(_) | OshError::TimedOut(_)) => {
+            Err(e) if may_have_started(&e) => {
                 return Err(blocked(lost_contact(name)));
             }
             Err(_) if let Some(a) = answered(asked) => {
@@ -4019,11 +4136,15 @@ impl<T: OshTransport> Runner<T> {
                 }
                 inbox.flush_wrote(q.clone());
             }
-            let q2 = q.clone();
+            let (q2, quick) = (q.clone(), inbox.step == QUICK_TURN);
             let taken = self
                 .keep(id, move |t| {
                     if let Some(at) = t.queue.iter().position(|e| *e == q2) {
                         t.queue.remove(at);
+                        // Kept with a quick turn it went into, as a typed message is.
+                        if quick && let Some(k) = t.quick.as_mut() {
+                            k.typed.push(q2.text);
+                        }
                     }
                 })
                 .await;
@@ -4320,12 +4441,19 @@ impl<T: OshTransport> Runner<T> {
         eprintln!("millhouse: runner: {id}: run crashed");
         self.inner.status.clear_step(id);
         lock(&self.inner.stays).remove(id);
+        // Its step's inbox takes no more messages: nothing would read them.
+        lock(&self.inner.inboxes).remove(id);
         let text = panic_text(e);
         let r = if text.trim().is_empty() {
             "runner crashed".to_string()
         } else {
             format!("runner crashed: {}", text.trim())
         };
+        // A quick turn's ticket is not `working`: the turn ends here, or every later
+        // message would wait for it.
+        if let Some(q) = self.inner.state.ticket(id).quick {
+            self.end_quick(id, q, Cut::Crash(&r)).await;
+        }
         self.guarded(id, Status::Working, move |s, id, expect| {
             s.set_status_if(id, expect, Status::Blocked, Some(&r), ACTOR)
         })
