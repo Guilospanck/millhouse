@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
   import { listRuns, messageAgent, readSavedStep } from './api'
   import {
     agentsOf,
@@ -13,6 +14,7 @@
     isBlank,
     messageStatus,
     pendingSent,
+    restartSends,
     promptRows,
     rowKey,
     stepKey,
@@ -141,8 +143,9 @@
     const ticket = id
     if (!following) return
     view = emptyLive()
-    // the stream starts over: a send point in the old rows means nothing now
-    sent = sent.map((m) => ({ ...m, after: 0 }))
+    // the stream starts over: a send point in the old rows means nothing now. `sent` is only
+    // written here: reading it would make every send restart the stream.
+    untrack(() => (sent = restartSends(sent)))
     stopped = null
     opened = null
     return followLive(ticket, (e) => (view = applyEvent(view, e)), {

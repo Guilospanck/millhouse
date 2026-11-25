@@ -151,7 +151,7 @@ export function headerRight(step: StepEvent | null, tookMs: number | null, cost:
   const parts: string[] = []
   if (step) parts.push(`${step.name} ${step.index}/${step.total}`, `try ${step.attempt}`)
   if (tookMs !== null) parts.push(took(tookMs))
-  if (cost !== null) parts.push(`$${cost.toFixed(2)}`)
+  if (cost !== null && cost > 0) parts.push(`$${cost.toFixed(2)}`)
   return parts.join(' · ')
 }
 
@@ -166,6 +166,9 @@ export interface SentMsg {
   /** `LiveState.added` when it was sent: only later rows can be its replay. */
   after: number
 }
+
+/** The sends of a stream that starts over: its rows begin again, so every send point goes back to the start. */
+export const restartSends = (sent: SentMsg[]): SentMsg[] => sent.map((m) => ({ ...m, after: 0 }))
 
 /** The first line of a follow-up or quick turn, before the owner's text. */
 const OWNER_LINE = 'The owner sent you a message after your work ended: '

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { agentsOf, headerRight, hhmm, pendingSent, type SentMsg, applyEvent, emptyLive, followLive, inputHint, MAX_ROWS, messageStatus, promptRows, waitingText, emptyComposer, submitDraft, isBlank, collapse, TODO_GLYPH, rowKey, stepKey, type AgentItem, type Composer } from './live'
+import { agentsOf, headerRight, restartSends, hhmm, pendingSent, type SentMsg, applyEvent, emptyLive, followLive, inputHint, MAX_ROWS, messageStatus, promptRows, waitingText, emptyComposer, submitDraft, isBlank, collapse, TODO_GLYPH, rowKey, stepKey, type AgentItem, type Composer } from './live'
 import type { Chat, LiveEvent, Mode, Status } from './types'
 import inputLine from '../../../tests/fixtures/input-line.json'
 
@@ -465,6 +465,8 @@ describe('headerRight', () => {
     expect(headerRight(step, null, null)).toBe('instruction 5/5 · try 1')
     expect(headerRight(null, 5000, 1)).toBe('5s · $1.00')
     expect(headerRight(null, null, null)).toBe('')
+    // no cost before anything is spent, as in the terminal app
+    expect(headerRight(step, 5000, 0)).toBe('instruction 5/5 · try 1 · 5s')
   })
 })
 
@@ -521,5 +523,17 @@ describe('pendingSent', () => {
     const m = sentAt(st, 'please add tests')
     st = [stepEv({ first_line: 'owner' }), user(1, 'The owner sent you a message after your work ended: please add tests\nMore rules.')].reduce((x, e) => applyEvent(x, e), st)
     expect(pendingSent(st, [m])).toEqual([])
+  })
+})
+
+describe('restartSends', () => {
+  it('a restarted stream puts every send point back to the start and changes nothing else', () => {
+    const a: SentMsg = { text: 'a', at: 1, after: 7 }
+    const b: SentMsg = { text: 'b', at: 2, to: 'x', agent: 'a1', after: 9 }
+    const input = [a, b]
+    expect(restartSends(input)).toEqual([{ ...a, after: 0 }, { ...b, after: 0 }])
+    // pure: the sends it was given are untouched
+    expect(input).toEqual([a, b])
+    expect(restartSends([])).toEqual([])
   })
 })
