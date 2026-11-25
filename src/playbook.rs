@@ -7,6 +7,7 @@
 use crate::inbox::user_line;
 use crate::osh::ExecResult;
 use crate::playbooks::{Budget, Selection, StepDef, StepKind};
+use crate::runner_state::{KeptSession, Queued};
 use crate::ticket::Ticket;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -400,6 +401,29 @@ pub struct SavedPlan {
     /// per-ticket folders keeps them in the sandbox root.
     #[serde(default = "legacy_ticket_dir")]
     pub ticket_dir: String,
+    /// The kept session the step named [`FOLLOW_UP`] or [`QUICK_TURN`] resumes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed: Option<Resumed>,
+}
+
+/// The step of a follow-up run: the main agent's kept session, resumed with the owner's
+/// message.
+pub const FOLLOW_UP: &str = "follow-up";
+/// The one step of a quick turn.
+pub const QUICK_TURN: &str = "quick turn";
+/// How the first line of a follow-up starts; the owner's message follows.
+pub const FOLLOW_UP_LEAD: &str = "The owner sent you a message after your work ended: ";
+
+/// A kept session a plan resumes.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Resumed {
+    pub session_id: String,
+    /// The session's total estimated cost before this run: only what it adds is counted.
+    pub base_usd: f64,
+    /// The queued message the step answers, taken off the queue once its job runs (so a
+    /// run that ends before then leaves it queued).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<Queued>,
 }
 
 const AGENT: &str = "agent";
@@ -445,16 +469,23 @@ fn without_question_rule(prompt: &str, f: &TicketFiles) -> String {
 }
 
 /// A Claude step's saved argv turned into the call that resumes its session with the
-/// owner's answer, and `--resume <session_id>` appended. The answer replaces the inbox's
-/// first line, or in an argv saved before inboxes the prompt (the entry after `-p`, found
-/// by position since a prompt may itself be `-p`). None if the argv is neither.
+/// owner's answer, and `--resume <session_id>` appended (or, for a step that already
+/// resumes one, such as a follow-up, put in place of the one it has). The answer replaces
+/// the inbox's first line, or in an argv saved before inboxes the prompt (the entry after
+/// `-p`, found by position since a prompt may itself be `-p`). None if the argv is neither.
 pub fn answer_argv(argv: &[String], session_id: &str, answer: &str) -> Option<Vec<String>> {
     let text = format!("The owner answered your question: {answer}");
     let resume = ["--resume".to_string(), session_id.to_string()];
     if takes_messages(argv) {
         let mut a = argv.to_vec();
         *a.get_mut(FIRST_LINE_AT)? = user_line(&text);
-        a.extend(resume);
+        // The flags come after the inbox's first line, so no prompt text is matched.
+        match a[FIRST_LINE_AT + 1..].iter().position(|x| x == "--resume") {
+            Some(at) if FIRST_LINE_AT + 2 + at < a.len() => {
+                a[FIRST_LINE_AT + 2 + at] = session_id.to_string();
+            }
+            _ => a.extend(resume),
+        }
         return Some(a);
     }
     let at = argv
@@ -696,7 +727,72 @@ pub fn build_plan(
         agent_budget: sel.budget.clone(),
         hooks: true,
         ticket_dir: files.dir,
+        resumed: None,
     }
+}
+
+/// A follow-up run's list: [`build_plan`]'s, without the `before` steps, and with the
+/// agent step replaced by [`FOLLOW_UP`], which resumes `session` with the owner's message
+/// `first` (then the rule on the result file, and the ticket's pull request when it has
+/// one). `check-result` stays, even with no `after` steps: only it ends a run with a pull
+/// request. A retry is a fresh agent whose prompt ends with the owner's message.
+#[allow(clippy::too_many_arguments)]
+pub fn follow_up_plan(
+    sel: &Selection,
+    t: &Ticket,
+    repo_url: &str,
+    project: &str,
+    attachments: &AttachmentNote,
+    default_max_secs: Option<u64>,
+    started: String,
+    session: &KeptSession,
+    first: &str,
+) -> SavedPlan {
+    let sel = Selection {
+        before: Vec::new(),
+        ..sel.clone()
+    };
+    let mut p = build_plan(
+        &sel,
+        t,
+        repo_url,
+        project,
+        attachments,
+        default_max_secs,
+        started,
+    );
+    let files = p.files();
+    let mut line = format!("{FOLLOW_UP_LEAD}{first}\n\n{}", rule_result(&files));
+    if let Some(url) = &t.pr_url {
+        line.push_str(&format!(" Your pull request is {url}: give it as pr_url."));
+    }
+    let mut argv = claude_argv(
+        &files.result(),
+        &files,
+        &p.project_dir,
+        &line,
+        &sel.budget,
+        true,
+    );
+    argv.extend(["--resume".to_string(), session.id.clone()]);
+    let agent = p
+        .steps
+        .iter_mut()
+        .find(|s| s.name == AGENT)
+        .expect("build_plan has an agent step");
+    agent.name = FOLLOW_UP.into();
+    agent.action = Action::Exec {
+        argv,
+        verdict: false,
+    };
+    p.agent_prompt
+        .push_str(&format!("\n{FOLLOW_UP_LEAD}{first}\n"));
+    p.resumed = Some(Resumed {
+        session_id: session.id.clone(),
+        base_usd: session.cost_usd,
+        message: None,
+    });
+    p
 }
 
 /// Today's list (`prepare`, `agent`, `check-result`) with no retries, for a run recorded
@@ -3427,6 +3523,99 @@ mod tests {
         assert_eq!(p.agent_budget, Budget::default());
         assert!(p.steps.iter().all(|s| !s.claude));
         assert_eq!(names(&p), names(&full()));
+    }
+
+    fn kept_s1() -> KeptSession {
+        KeptSession {
+            id: "s-1".into(),
+            step: "agent".into(),
+            cost_usd: 0.4,
+        }
+    }
+
+    fn follow_up(sel: &Selection, t: &Ticket) -> SavedPlan {
+        follow_up_plan(
+            sel,
+            t,
+            URL,
+            "app",
+            &AttachmentNote::None,
+            Some(900),
+            "20261125T101500".into(),
+            &kept_s1(),
+            "fix the typo",
+        )
+    }
+
+    #[test]
+    fn a_follow_up_plan_resumes_the_kept_session() {
+        let sel = Selection {
+            before: vec![def("b1", StepKind::Run("make deps".into()))],
+            after: vec![def("a1", StepKind::Run("make test".into()))],
+            attempts: 1,
+            ..Selection::default()
+        };
+        let p = follow_up(&sel, &ticket());
+        assert_eq!(names(&p), ["prepare", FOLLOW_UP, "check-result", "a1"]);
+        let s = &p.steps[1];
+        assert!(s.claude);
+        assert_eq!(s.phase, Phase::Agent);
+        assert!(!verdict(s));
+        let a = argv(s);
+        assert_eq!(a[2], CLAUDE_STEP_SCRIPT);
+        assert_eq!(a[4], tf().result());
+        let first = first_line(a);
+        assert!(
+            first.starts_with("The owner sent you a message after your work ended: fix the typo"),
+            "{first}"
+        );
+        assert!(first.ends_with(&rule_result(&tf())), "{first}");
+        assert_eq!(a[a.len() - 2..], ["--resume", "s-1"]);
+        assert_eq!(
+            p.resumed,
+            Some(Resumed {
+                session_id: "s-1".into(),
+                base_usd: 0.4,
+                message: None,
+            })
+        );
+        assert_eq!(p.attempts, 1);
+        assert_eq!(names_of(&p.after), ["a1"]);
+        // A retry is a fresh agent that still knows the owner's message.
+        let mut p = p;
+        assert!(p.roadblock("check-result", "no result file"));
+        assert_eq!(names(&p)[4..], ["agent (try 2)", "check-result", "a1"]);
+        let retry = argv(&p.steps[4]);
+        assert!(!retry.contains(&"--resume".to_string()));
+        assert!(first_line(retry).contains("fix the typo"));
+    }
+
+    #[test]
+    fn a_follow_up_plan_without_after_steps_still_checks_the_result() {
+        let p = follow_up(&Selection::default(), &ticket());
+        assert_eq!(names(&p), ["prepare", FOLLOW_UP, "check-result"]);
+    }
+
+    #[test]
+    fn a_follow_up_gives_the_known_pull_request() {
+        let mut t = ticket();
+        t.pr_url = Some("https://github.com/o/app/pull/7".into());
+        let p = follow_up(&Selection::default(), &t);
+        let first = first_line(argv(&p.steps[1]));
+        let rule = rule_result(&tf());
+        assert!(
+            first.contains(&format!("fix the typo\n\n{rule}")),
+            "{first}"
+        );
+        assert!(first.contains("https://github.com/o/app/pull/7"), "{first}");
+    }
+
+    #[test]
+    fn an_answer_in_a_follow_up_resumes_once() {
+        let p = follow_up(&Selection::default(), &ticket());
+        let a = answer_argv(argv(&p.steps[1]), "s-2", "yes").unwrap();
+        assert_eq!(a.iter().filter(|x| *x == "--resume").count(), 1);
+        assert_eq!(a[a.len() - 2..], ["--resume", "s-2"]);
     }
 
     #[test]

@@ -16,14 +16,14 @@ use crate::osh::{
     PROBE_OFFSET, last_line_matching,
 };
 use crate::playbook::{
-    Action, AttachmentNote, CLEANUP_SCRIPT, ClaudeReport, Phase, PlanStep, SavedPlan, TicketFiles,
-    Usage, answer_argv, build_plan, classify, judge_verdict, legacy_plan, parse_question,
-    parse_report, takes_messages, usage_line,
+    Action, AttachmentNote, CLEANUP_SCRIPT, ClaudeReport, FOLLOW_UP, Phase, PlanStep, QUICK_TURN,
+    SavedPlan, TicketFiles, Usage, answer_argv, build_plan, classify, follow_up_plan,
+    judge_verdict, legacy_plan, parse_question, parse_report, takes_messages, usage_line,
 };
 use crate::playbooks::{self, PlaybookFile};
 use crate::projects::{PROJECTS_DIR, check_repo_url, read_project};
 use crate::runner_state::{
-    Asked, Chat, KeptSession, Mode, RunRecord, RunnerState, RunnerStatus, StepProgress,
+    Asked, Chat, KeptSession, Mode, Queued, RunRecord, RunnerState, RunnerStatus, StepProgress,
     TicketState, WaitReason,
 };
 use crate::store::{self, Filter, IfStatus, Store, StoreError, TicketEntry};
@@ -155,6 +155,11 @@ pub const QUESTION_UNREADABLE: &str = "asked a question the runner could not rea
 pub const QUESTION_NO_SESSION: &str = "asked a question, but its report has no session id";
 /// Roadblock reason when the step resumed with the owner's answer did not get going.
 pub const SESSION_LOST: &str = "could not continue the session after the answer";
+/// Roadblock reason when a follow-up's kept session could not be resumed.
+pub const FOLLOW_UP_LOST: &str = "could not continue the agent's session for the owner's message";
+/// History note when a pending follow-up has no session or message to resume with: the
+/// run is an ordinary one.
+const FOLLOW_UP_DROPPED: &str = "runner: follow-up dropped: no agent session";
 /// Longest answer the owner may give, in characters.
 pub const ANSWER_MAX_CHARS: usize = 4000;
 /// Characters of a question quoted in a history line.
@@ -510,9 +515,45 @@ enum StepFail {
     /// The step asked the owner this question; the ticket is `needs_you` and the record
     /// holds it. The same step runs again, resumed, once the owner answers.
     Asked(Box<Asked>),
-    /// The step resumed after an answer did not get going: a roadblock with reason
-    /// `SESSION_LOST`, whose retry is told this (the question and the answer).
-    SessionLost(String),
+    /// A step that resumed a session did not get going: a roadblock with reason `why`
+    /// (`SESSION_LOST` after an answer, `FOLLOW_UP_LOST` for a follow-up), whose retry is
+    /// told `detail` (the question and the answer, or the session).
+    SessionLost { why: &'static str, detail: String },
+}
+
+impl StepFail {
+    /// The step resumed with the owner's answer `a` did not get going.
+    fn answer_lost(a: &Asked) -> Self {
+        StepFail::SessionLost {
+            why: SESSION_LOST,
+            detail: session_detail(a),
+        }
+    }
+}
+
+/// A follow-up run's start: the kept session it resumes and the queued message it
+/// answers, as its first line gives it.
+struct FollowUpStart {
+    session: KeptSession,
+    message: Queued,
+    first: String,
+}
+
+/// Whether `step` resumes `plan`'s kept session (a follow-up or a quick turn).
+fn resumes_kept(plan: &SavedPlan, step: &PlanStep) -> bool {
+    plan.resumed.is_some() && step.claude && matches!(step.name.as_str(), FOLLOW_UP | QUICK_TURN)
+}
+
+/// The line a queued message goes in as: its text, or the relay wording when it is for a
+/// sub-agent.
+fn queued_line(kept: &TicketState, q: &Queued) -> String {
+    match &q.target {
+        Some(to) => {
+            let name = kept.agents.get(to).map_or("sub-agent", String::as_str);
+            relay_text(name, to, &q.text)
+        }
+        None => q.text.clone(),
+    }
 }
 
 /// What a retry is told after `SESSION_LOST`: the question and the answer.
@@ -1237,6 +1278,7 @@ impl<T: OshTransport> Runner<T> {
         for (id, t) in self.inner.state.tickets() {
             self.publish_chat(&id, &t);
         }
+        self.drop_stale_starts().await;
         let mut live = Vec::new();
         for rec in self.inner.state.all() {
             if lock(&self.inner.running).contains(&rec.ticket) {
@@ -1594,6 +1636,7 @@ impl<T: OshTransport> Runner<T> {
                 return;
             }
         };
+        let kept = self.inner.state.ticket(id);
         let claimed = self
             .guarded(id, Status::Queued, |s, id, expect| {
                 s.set_status_if(id, expect, Status::Working, Some("runner: started"), ACTOR)
@@ -1602,8 +1645,9 @@ impl<T: OshTransport> Runner<T> {
         if claimed != Wrote::Done {
             return;
         }
+        let follow = self.follow_up_start(id, &kept).await;
         let end = self
-            .drive(&t, &ctx, &project, &repo_url, &files, utc_stamp())
+            .drive(&t, &ctx, &project, &repo_url, &files, utc_stamp(), follow)
             .await;
         {
             let _g = self.inner.routing.lock().await;
@@ -1611,6 +1655,30 @@ impl<T: OshTransport> Runner<T> {
             self.after_run(id, &end).await;
         }
         self.forget(id).await;
+    }
+
+    /// A claimed run's pending follow-up, from the ticket's kept state read before the
+    /// claim: its session and its first queued message. The pending start is cleared
+    /// either way; one without a session or a message is noted, and the run is an ordinary
+    /// one. The message stays queued until the follow-up's step runs.
+    async fn follow_up_start(&self, id: &str, kept: &TicketState) -> Option<FollowUpStart> {
+        if kept.start != Some(Mode::FollowUp) {
+            return None;
+        }
+        if let Err(e) = self.keep(id, |t| t.start = None).await {
+            eprintln!("millhouse: runner: {id}: cannot clear the follow-up start: {e}");
+        }
+        match (&kept.session, kept.queue.first()) {
+            (Some(session), Some(q)) => Some(FollowUpStart {
+                session: session.clone(),
+                message: q.clone(),
+                first: queued_line(kept, q),
+            }),
+            _ => {
+                self.comment(id, FOLLOW_UP_DROPPED).await;
+                None
+            }
+        }
     }
 
     /// The playbook files, or why they cannot be used (`playbook <file>: <error>`). No
@@ -1645,6 +1713,25 @@ impl<T: OshTransport> Runner<T> {
                 Ok(url)
             }
             None => Ok(ctx.repo_url(project)),
+        }
+    }
+
+    /// Clear each pending follow-up start whose ticket is not `queued`: the process died
+    /// between writing it and moving the ticket, so no run would claim it. Its queue stays.
+    async fn drop_stale_starts(&self) {
+        let _g = self.inner.routing.lock().await;
+        for (id, t) in self.inner.state.tickets() {
+            if t.start != Some(Mode::FollowUp) || lock(&self.inner.running).contains(&id) {
+                continue;
+            }
+            let id2 = id.clone();
+            match self.with_store(move |s| s.get(&id2)).await {
+                Ok(now) if now.status != Status::Queued => {}
+                _ => continue,
+            }
+            if let Err(e) = self.keep(&id, |t| t.start = None).await {
+                eprintln!("millhouse: runner: {id}: cannot clear a stale follow-up start: {e}");
+            }
         }
     }
 
@@ -1846,6 +1933,8 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// Everything between the claim and the final status. `started`: the claim time.
+    /// `follow`: the run is a follow-up of the kept session.
+    #[allow(clippy::too_many_arguments)]
     async fn drive(
         &self,
         t: &Ticket,
@@ -1854,6 +1943,7 @@ impl<T: OshTransport> Runner<T> {
         repo_url: &str,
         files: &[PlaybookFile],
         started: String,
+        follow: Option<FollowUpStart>,
     ) -> End {
         // `settings` has checked the context; this only avoids a panic.
         let Some(context) = t.context else {
@@ -1872,15 +1962,34 @@ impl<T: OshTransport> Runner<T> {
         if sel.files.is_empty() {
             sel.attempts = 0;
         }
-        let mut plan = build_plan(
-            &sel,
-            t,
-            repo_url,
-            project,
-            &note,
-            ctx.stage_max_secs,
-            started,
-        );
+        let mut plan = match follow {
+            None => build_plan(
+                &sel,
+                t,
+                repo_url,
+                project,
+                &note,
+                ctx.stage_max_secs,
+                started,
+            ),
+            Some(f) => {
+                let mut p = follow_up_plan(
+                    &sel,
+                    t,
+                    repo_url,
+                    project,
+                    &note,
+                    ctx.stage_max_secs,
+                    started,
+                    &f.session,
+                    &f.first,
+                );
+                if let Some(r) = p.resumed.as_mut() {
+                    r.message = Some(f.message);
+                }
+                p
+            }
+        };
         let mut spec = Self::sandbox_spec(&sandbox, ctx, repo_url);
         if let Some(share) = &share {
             spec["share"] = json!({ "path": share.to_string_lossy(), "rw": false });
@@ -2154,7 +2263,7 @@ impl<T: OshTransport> Runner<T> {
                     Some(a) => {
                         let answer = a.answer.as_deref().unwrap_or_default();
                         answer_argv(argv, &a.session_id, answer)
-                            .ok_or_else(|| StepFail::SessionLost(session_detail(a)))?
+                            .ok_or_else(|| StepFail::answer_lost(a))?
                     }
                 };
                 let started = Instant::now();
@@ -2194,6 +2303,25 @@ impl<T: OshTransport> Runner<T> {
         let verdict = matches!(step.action, Action::Exec { verdict: true, .. });
         // Known now, after a start or a restart: a viewer can follow it.
         self.inner.status.set_job(id, job);
+        let kept = resumes_kept(plan, &step)
+            .then(|| plan.resumed.clone())
+            .flatten();
+        // Its job has its first line now: the message comes off the queue, so the inbox
+        // never gets it a second time.
+        if let Some(q) = kept.as_ref().and_then(|k| k.message.clone()) {
+            let taken = self
+                .keep(id, move |t| {
+                    if let Some(at) = t.queue.iter().position(|e| *e == q) {
+                        t.queue.remove(at);
+                    }
+                })
+                .await;
+            if let Err(e) = taken {
+                eprintln!(
+                    "millhouse: runner: {id}: cannot take the follow-up's message off the queue: {e}"
+                );
+            }
+        }
         let inbox = match &step.action {
             Action::Exec { argv, .. } if step.claude && takes_messages(argv) => Some(
                 self.open_inbox(id, sandbox, plan, &step, started.is_none())
@@ -2210,9 +2338,23 @@ impl<T: OshTransport> Runner<T> {
         let info = followed?;
         let started = started.unwrap_or(self.inner.born);
         let resumed = answered(asked.as_ref()).cloned();
+        // How a resumed session that did not get going is reported.
+        let lost = || match (&resumed, &kept) {
+            (Some(a), _) => Some(StepFail::answer_lost(a)),
+            (None, Some(k)) => Some(StepFail::SessionLost {
+                why: FOLLOW_UP_LOST,
+                detail: format!("the kept session {} could not be resumed", k.session_id),
+            }),
+            (None, None) => None,
+        };
         let mut said = None;
         if step.claude && info.state == JobState::Exited {
-            let base = resumed.as_ref().map_or(0.0, |a| a.session_cost_usd);
+            // A resumed session reports its whole total: only what this job adds counts.
+            let base = match (&resumed, &kept) {
+                (Some(a), _) => a.session_cost_usd,
+                (None, Some(k)) => k.base_usd,
+                (None, None) => 0.0,
+            };
             let report = self.read_report(id, plan, job, base).await;
             if let Some((report, usage, own)) = &report {
                 plan.spent_usd += own;
@@ -2263,17 +2405,17 @@ impl<T: OshTransport> Runner<T> {
                     }
                     Usage::Ok | Usage::LimitHit => {}
                 }
-                if let Some(a) = &resumed
+                if let Some(lost) = lost()
                     && report.is_error
                 {
-                    return Err(StepFail::SessionLost(session_detail(a)));
+                    return Err(lost);
                 }
                 said = report.result.clone().filter(|r| !r.trim().is_empty());
             }
             // A resumed job that failed and left neither a result nor a question did not
             // get going (no such session, say). A timeout is judged as one.
             let timed_out = info.exit_code == Some(124) && step.max_secs.is_some();
-            if let Some(a) = &resumed
+            if let Some(lost) = lost()
                 && info.exit_code != Some(0)
                 && !timed_out
             {
@@ -2282,7 +2424,7 @@ impl<T: OshTransport> Runner<T> {
                     .await
                     .map_err(|why| failed(&step, why))?;
                 if out.exit_code != 0 {
-                    return Err(StepFail::SessionLost(session_detail(a)));
+                    return Err(lost);
                 }
             }
         }
@@ -2853,6 +2995,44 @@ impl<T: OshTransport> Runner<T> {
         r: Result<(), StepFail>,
         asked: &mut Option<Asked>,
     ) -> Result<(), End> {
+        // A follow-up whose session is gone never read the owner's message.
+        let unread = matches!(
+            &r,
+            Err(StepFail::SessionLost {
+                why: FOLLOW_UP_LOST,
+                ..
+            })
+        )
+        .then(|| plan.resumed.as_ref().and_then(|k| k.message.clone()))
+        .flatten();
+        let settled = self.settle_step(id, plan, r, asked).await;
+        // The run ends here, with no retry to give the message to: it waits on the queue
+        // for the ticket's next run.
+        if settled.is_err()
+            && let Some(q) = unread
+        {
+            let back = self
+                .keep(id, move |t| {
+                    if !t.queue.contains(&q) {
+                        t.queue.insert(0, q);
+                    }
+                })
+                .await;
+            if let Err(e) = back {
+                eprintln!("millhouse: runner: {id}: cannot keep the follow-up's message: {e}");
+            }
+        }
+        settled
+    }
+
+    /// [`Self::settle`] without keeping an unread follow-up message.
+    async fn settle_step(
+        &self,
+        id: &str,
+        plan: &mut SavedPlan,
+        r: Result<(), StepFail>,
+        asked: &mut Option<Asked>,
+    ) -> Result<(), End> {
         let (why, detail) = match r {
             // The same step runs again, after the pause.
             Err(StepFail::Again | StepFail::Paused) => return Ok(()),
@@ -2869,12 +3049,12 @@ impl<T: OshTransport> Runner<T> {
             Err(StepFail::Roadblock(why)) => (why.clone(), why),
             Err(StepFail::RoadblockTold(why, detail)) => (why, detail),
             // As any failed `prepare` or `before` step, it blocks at once.
-            Err(StepFail::SessionLost(_))
+            Err(StepFail::SessionLost { why, .. })
                 if matches!(plan.steps[plan.index].phase, Phase::Prepare | Phase::Before) =>
             {
-                return Err(End::Blocked(SESSION_LOST.into()));
+                return Err(End::Blocked(why.into()));
             }
-            Err(StepFail::SessionLost(detail)) => (SESSION_LOST.to_string(), detail),
+            Err(StepFail::SessionLost { why, detail }) => (why.to_string(), detail),
         };
         *asked = None;
         let step = plan.steps[plan.index].name.clone();
@@ -2940,7 +3120,7 @@ impl<T: OshTransport> Runner<T> {
                 return Err(blocked(lost_contact(name)));
             }
             Err(_) if let Some(a) = answered(asked) => {
-                return Err(StepFail::SessionLost(session_detail(a)));
+                return Err(StepFail::answer_lost(a));
             }
             Err(e) => {
                 return Err(blocked(reason_head(
@@ -3160,15 +3340,9 @@ impl<T: OshTransport> Runner<T> {
     /// `deliver` does, and taken as written when that cannot be told.
     async fn flush_queue(&self, id: &str, inbox: &mut Inbox) {
         let kept = self.inner.state.ticket(id);
-        for q in kept.queue {
+        for q in kept.queue.clone() {
             if !inbox.flushed(&q) {
-                let line = match &q.target {
-                    Some(to) => {
-                        let name = kept.agents.get(to).map_or("sub-agent", String::as_str);
-                        relay_text(name, to, &q.text)
-                    }
-                    None => q.text.clone(),
-                };
+                let line = queued_line(&kept, &q);
                 let argv = [
                     "sh",
                     "-c",

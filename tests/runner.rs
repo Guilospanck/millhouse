@@ -7483,3 +7483,244 @@ async fn a_message_written_but_not_taken_off_the_queue_is_never_written_twice() 
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
     assert_eq!(appends(&env.fake).len(), 1);
 }
+
+// ---- Follow-up runs ----
+
+const FOLLOW_UP_LOST: &str = "could not continue the agent's session for the owner's message";
+
+fn kept_s1() -> KeptSession {
+    KeptSession {
+        id: "s-1".into(),
+        step: "agent".into(),
+        cost_usd: 0.4,
+    }
+}
+
+/// A ticket that has been `from` after an earlier run, now `queued` for a follow-up: the
+/// kept session `s-1` (~$0.40 so far), "fix the typo" queued, `start = FollowUp`.
+fn follow_up_ticket<T: OshTransport>(env: &Env<T>, from: Status) -> String {
+    let id = queued(env, Priority::Normal, Context::Personal);
+    env.store.set_status(&id, from, None, "runner").unwrap();
+    if from == Status::InReview {
+        env.store
+            .set_pr_url(&id, "https://github.com/o/app/pull/7", "runner")
+            .unwrap();
+    }
+    env.state
+        .update_ticket(&id, |s| {
+            s.session = Some(kept_s1());
+            s.queue.push(q("fix the typo"));
+            s.start = Some(Mode::FollowUp);
+        })
+        .unwrap();
+    env.store
+        .set_status(&id, Status::Queued, Some(FOLLOW_UP_NOTE), "runner")
+        .unwrap();
+    id
+}
+
+/// The follow-up job's output: its first line replayed, then a result whose session
+/// total is $0.60.
+fn follow_up_output() -> String {
+    format!(
+        "{}{}\n",
+        replay("The owner sent you a message after your work ended: fix the typo"),
+        json!({"type":"result","subtype":"success","is_error":false,"num_turns":3,
+            "total_cost_usd":0.6,"result":"fixed","session_id":"s-1"})
+    )
+}
+
+fn exec_argvs<T: OshTransport>(env: &Env<T>) -> Vec<Vec<String>> {
+    calls_of(&env.fake, "sandbox_exec")
+        .iter()
+        .map(|a| {
+            a["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_str().unwrap().to_string())
+                .collect()
+        })
+        .collect()
+}
+
+fn resumes_s1(argv: &[String]) -> bool {
+    argv.windows(2).any(|w| w[0] == "--resume" && w[1] == "s-1")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follow_up_run_passes_and_ends_in_review() {
+    for from in [Status::InReview, Status::Blocked, Status::Backlog] {
+        let env = setup(1);
+        let id = follow_up_ticket(&env, from);
+        script_inbox_run(&env.fake);
+        env.fake.output("j-agent", &follow_up_output());
+        bounded(run_once(&env)).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{from:?}: {:#?}", t.history);
+        let a = exec_argvs(&env);
+        assert_eq!(a.len(), 3, "{a:#?}");
+        assert!(a[0][2].contains("git worktree add"), "{:?}", a[0]);
+        assert_eq!(a[1][2], CLAUDE_STEP_SCRIPT);
+        assert!(resumes_s1(&a[1]), "{:?}", a[1]);
+        assert!(reads_result(&json!(a[2])), "{:?}", a[2]);
+        assert!(
+            has_note(&t, "comment: runner: follow-up: 3 turns, ~$0.20 (estimate)"),
+            "{:#?}",
+            t.history
+        );
+        let s = env.state.ticket(&id);
+        assert_eq!(s.start, None);
+        assert!(s.queue.is_empty(), "{:?}", s.queue);
+        assert_eq!(s.session.as_ref().map(|k| k.cost_usd), Some(0.6));
+        assert!(appends(&env.fake).is_empty());
+        assert!(env.state.get(&id).is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follow_up_that_blocks_ends_blocked() {
+    let env = setup(1);
+    let id = follow_up_ticket(&env, Status::InReview);
+    env.fake
+        .script("sandbox_apply", vec![Ok(json!({"name": "x"}))]);
+    env.fake.script(
+        "sandbox_exec",
+        vec![
+            job("j-prepare"),
+            job("j-agent"),
+            result_file(r#"{"status":"stuck","reason":"cannot find the typo"}"#),
+        ],
+    );
+    env.fake
+        .script("job_status", vec![running(), exited(0), running()]);
+    script_agent_cancel(&env.fake);
+    env.fake.output("j-agent", &follow_up_output());
+    bounded(run_once(&env)).await;
+    let why = blocked_reason(&ticket(&env, &id));
+    assert!(why.contains("cannot find the typo"), "{why}");
+    let s = env.state.ticket(&id);
+    assert_eq!(s.start, None);
+    assert!(s.queue.is_empty(), "{:?}", s.queue);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_follow_up_survives_a_restart() {
+    let env = setup(1);
+    let id = follow_up_ticket(&env, Status::InReview);
+    let state = RunnerState::open(env.dir.path().join("runner-state.json")).unwrap();
+    let runner = Runner::new_with(
+        env.store.clone(),
+        OshClient::new(env.fake.clone()),
+        env.cfg.clone(),
+        state.clone(),
+        POLL,
+        RunnerExtras::default(),
+    );
+    runner.resume().await;
+    assert_eq!(state.ticket(&id).start, Some(Mode::FollowUp));
+    script_inbox_run(&env.fake);
+    env.fake.output("j-agent", &follow_up_output());
+    runner.tick().await;
+    bounded(runner.wait_idle()).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    let a = exec_argvs(&env);
+    assert!(resumes_s1(&a[1]), "{:?}", a[1]);
+    assert!(!has_note(
+        &t,
+        "comment: runner: agent: 3 turns, ~$0.60 (estimate)"
+    ));
+    assert_eq!(state.ticket(&id).start, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follow_up_whose_session_is_gone_is_a_roadblock() {
+    let env = setup(1);
+    let id = follow_up_ticket(&env, Status::InReview);
+    let gone = json!({"type":"result","subtype":"error_during_execution","is_error":true,
+        "num_turns":0,"total_cost_usd":0.0,
+        "result":"No conversation found with session ID: s-1"});
+    env.fake
+        .script("sandbox_apply", vec![Ok(json!({"name": "x"}))]);
+    let no_file = Ok(json!({"exit_code": 1, "stdout": "", "stderr": "No such file"}));
+    env.fake.script(
+        "sandbox_exec",
+        vec![job("j-prepare"), job("j-agent"), no_file],
+    );
+    env.fake
+        .script("job_status", vec![running(), exited(0), exited(1)]);
+    env.fake.output("j-agent", &format!("{gone}\n"));
+    bounded(run_once(&env)).await;
+    assert_eq!(blocked_reason(&ticket(&env, &id)), FOLLOW_UP_LOST);
+    // The message was never read: it stays queued for the ticket's next run.
+    let s = env.state.ticket(&id);
+    assert_eq!(s.queue, vec![q("fix the typo")]);
+    assert_eq!(s.start, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follow_up_that_never_starts_its_step_keeps_the_message() {
+    let env = setup(1);
+    let id = follow_up_ticket(&env, Status::InReview);
+    script_failed_prepare(&env.fake, exited(1), "clone failed");
+    bounded(run_once(&env)).await;
+    let why = blocked_reason(&ticket(&env, &id));
+    assert!(why.contains("prepare"), "{why}");
+    let s = env.state.ticket(&id);
+    assert_eq!(s.queue, vec![q("fix the typo")]);
+    assert_eq!(s.start, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follow_up_start_without_a_session_is_dropped() {
+    let env = setup(1);
+    let id = follow_up_ticket(&env, Status::InReview);
+    env.state.update_ticket(&id, |s| s.session = None).unwrap();
+    script_inbox_run(&env.fake);
+    env.fake.output(
+        "j-agent",
+        &format!("{}{}", replay("the prompt"), result_line("success")),
+    );
+    env.runner.tick().await;
+    eventually(|| !appends(&env.fake).is_empty()).await;
+    env.fake.output(
+        "j-agent",
+        &format!(
+            "{}{}{}{}",
+            replay("the prompt"),
+            result_line("success"),
+            replay("fix the typo"),
+            result_line("success")
+        ),
+    );
+    bounded(env.runner.wait_idle()).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert!(
+        has_note(&t, "comment: runner: follow-up dropped: no agent session"),
+        "{:#?}",
+        t.history
+    );
+    let a = exec_argvs(&env);
+    assert!(!a[1].iter().any(|x| x == "--resume"), "{:?}", a[1]);
+    let s = env.state.ticket(&id);
+    assert_eq!(s.start, None);
+    assert!(s.queue.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stale_follow_up_start_is_cleared_at_a_restart() {
+    let env = setup(1);
+    // The run ended in review and the start was written, then the process died before
+    // the move to `queued`.
+    let id = follow_up_ticket(&env, Status::InReview);
+    env.store
+        .set_status(&id, Status::InReview, None, "runner")
+        .unwrap();
+    env.runner.resume().await;
+    let s = env.state.ticket(&id);
+    assert_eq!(s.start, None);
+    assert_eq!(s.queue, vec![q("fix the typo")]);
+    assert_eq!(env.status.chat_of(&id).unwrap().start, None);
+}

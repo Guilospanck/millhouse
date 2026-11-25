@@ -345,6 +345,7 @@ mod tests {
             agent_budget: Default::default(),
             hooks: true,
             ticket_dir: "/sandbox/tickets/a".into(),
+            resumed: None,
         });
         RunnerState::open(p.clone())
             .unwrap()
