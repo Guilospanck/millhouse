@@ -89,6 +89,15 @@ impl ApiLike for Api {
 pub trait Tmux {
     fn split_live(&self, ticket: &str, agent: Option<usize>, narrow: bool) -> io::Result<()>;
     fn shell(&self, ticket: &str, project: &str, context: Context) -> Result<(), String>;
+    /// A split with an interactive `claude --resume <session>` in the ticket's sandbox.
+    fn claude(
+        &self,
+        ticket: &str,
+        project: &str,
+        context: Context,
+        session: &str,
+        narrow: bool,
+    ) -> Result<(), String>;
 }
 
 pub struct RealTmux;
@@ -99,6 +108,16 @@ impl Tmux for RealTmux {
     }
     fn shell(&self, ticket: &str, project: &str, context: Context) -> Result<(), String> {
         tmux::shell(ticket, project, context)
+    }
+    fn claude(
+        &self,
+        ticket: &str,
+        project: &str,
+        context: Context,
+        session: &str,
+        narrow: bool,
+    ) -> Result<(), String> {
+        tmux::claude(ticket, project, context, session, narrow)
     }
 }
 
@@ -180,6 +199,14 @@ pub enum Job {
         project: String,
         context: Context,
     },
+    /// `L`: the ticket's kept Claude session in a split.
+    Claude {
+        ticket: String,
+        project: String,
+        context: Context,
+        session: String,
+        narrow: bool,
+    },
     /// `serve --detach` on the named computer (the board's).
     StartServer { computer: String },
     /// A command of the MCP panel on the named computer.
@@ -210,7 +237,8 @@ pub async fn run_api_job<A: ApiLike>(api: &A, job: &Job) -> Msg {
     }
 }
 
-/// Run a [`Job::Split`] or [`Job::Shell`] (blocking: call it off the UI loop).
+/// Run a [`Job::Split`], [`Job::Shell`] or [`Job::Claude`] (blocking: call it off the UI
+/// loop).
 pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
     let result = match job {
         Job::Split {
@@ -227,6 +255,15 @@ pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
             context,
         } => tmux
             .shell(ticket, project, *context)
+            .map(|()| String::new()),
+        Job::Claude {
+            ticket,
+            project,
+            context,
+            session,
+            narrow,
+        } => tmux
+            .claude(ticket, project, *context, session, *narrow)
             .map(|()| String::new()),
         Job::Project { .. } | Job::StartServer { .. } | Job::Mcp { .. } => {
             Err("not a tmux job".into())
@@ -615,6 +652,36 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                     narrow: ui.narrow,
                 });
             }
+            Action::Claude => {
+                let Some(t) = app
+                    .followed
+                    .clone()
+                    .or_else(|| selected_id(app))
+                    .and_then(|id| app.find(&id).cloned())
+                else {
+                    return app.set_flash("no ticket in the live part", now);
+                };
+                if t.status == Status::Done {
+                    return app.set_flash("the ticket is done; its worktree is gone", now);
+                }
+                let Some(session) = kept_session(app, &t.id) else {
+                    return app.set_flash("no agent session yet", now);
+                };
+                let Some(context) = t.context else {
+                    return app.set_flash("the ticket has no context; edit it first", now);
+                };
+                let Some(project) = t.project else {
+                    return app.set_flash("ticket has no project", now);
+                };
+                app.set_flash("opening claude...", now);
+                ui.jobs.push(Job::Claude {
+                    ticket: t.id,
+                    project,
+                    context,
+                    session,
+                    narrow: ui.narrow,
+                });
+            }
             Action::Shell => {
                 // the live part's keys act on the ticket it shows
                 let (first, then) = if zoomed_live {
@@ -742,6 +809,19 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
             Err(e) => app.set_flash(e.message, now),
         }
     }
+}
+
+/// The id of the Claude session the runner keeps for ticket `id` (`/api/runner`
+/// `chat[id].session_id`).
+fn kept_session(app: &App, id: &str) -> Option<String> {
+    app.runner
+        .as_ref()?
+        .get("chat")?
+        .get(id)?
+        .get("session_id")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// Put a ticket the server returned into the board and ask for a reload.

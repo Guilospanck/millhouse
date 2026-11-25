@@ -8010,6 +8010,7 @@ async fn a_queue_left_at_the_end_starts_a_follow_up() {
     assert_eq!(s.session, Some(kept_s9()));
     let chat = env.status.chat_of(&id).unwrap();
     assert_eq!(chat.start, Some(Mode::FollowUp));
+    assert_eq!(chat.session_id, Some(kept_s9().id));
 }
 
 #[tokio::test(start_paused = true)]

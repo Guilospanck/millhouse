@@ -4595,6 +4595,7 @@ impl<T: OshTransport> Runner<T> {
         let notice = self.inner.status.chat_of(id).and_then(|c| c.notice);
         let chat = (*t != TicketState::default() || notice.is_some()).then(|| Chat {
             session: t.session.is_some(),
+            session_id: t.session.as_ref().map(|k| k.id.clone()),
             queued: t.queue.clone(),
             start: t.start,
             notice,

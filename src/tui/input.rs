@@ -49,7 +49,10 @@ pub enum Action {
     Unqueue,
     Hide(Part),
     Zoom,
+    /// `F`: a tmux split that follows the live feed (`millhouse follow`).
     LiveSplit,
+    /// `L` in the live part: a tmux split with the ticket's kept Claude session.
+    Claude,
     Shell,
     Search,
     Keys,
@@ -108,8 +111,9 @@ pub const KEYS: &[(&str, &str)] = &[
     ("esc", "leave zoom"),
     (
         "L",
-        "split a tmux pane with a running ticket's live feed (live part)",
+        "the ticket's claude session, resumed in a tmux split (live part)",
     ),
+    ("F", "split a tmux pane with a running ticket's live feed"),
     ("t", "shell in the ticket's worktree (tmux)"),
     ("G", "follow the end of the live feed"),
     ("/", "search"),
@@ -185,7 +189,8 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
             'c' => NewTicket,
             'N' => NewProject,
             'H' => MoveCard(Dir::Left),
-            'L' if ctx.focus == Part::Live => LiveSplit,
+            'L' if ctx.focus == Part::Live => Claude,
+            'F' => LiveSplit,
             'L' => MoveCard(Dir::Right),
             'e' => Edit,
             'q' => Queue,

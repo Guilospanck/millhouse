@@ -599,6 +599,10 @@ pub struct RunnerStatus(
 pub struct Chat {
     /// Whether a Claude session is kept to follow up.
     pub session: bool,
+    /// The kept session's id: the terminal app's `L` resumes it interactively in the
+    /// sandbox (`claude --resume`). Left out when none is kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub queued: Vec<Queued>,
     pub start: Option<Mode>,
     /// A note the runner left for the owner, such as why a message did not go in.

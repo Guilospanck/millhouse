@@ -123,8 +123,11 @@ fn ctrl_hjkl_focus_parts() {
 }
 
 #[test]
-fn big_l_is_live_split_in_the_live_part() {
-    assert_eq!(key_action(k('L'), ctx(Part::Live)), Some(Action::LiveSplit));
+fn big_l_is_the_claude_session_in_the_live_part_and_f_the_feed_split() {
+    assert_eq!(key_action(k('L'), ctx(Part::Live)), Some(Action::Claude));
+    for p in [Part::Live, Part::Board] {
+        assert_eq!(key_action(k('F'), ctx(p)), Some(Action::LiveSplit));
+    }
     assert_eq!(
         key_action(k('L'), ctx(Part::Board)),
         Some(Action::MoveCard(Dir::Right))

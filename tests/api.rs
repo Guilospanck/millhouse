@@ -774,11 +774,14 @@ async fn runner_status_lists_chat() {
         "T-1",
         Some(Chat {
             session: true,
+            session_id: Some("4f1c-sess".into()),
             ..Chat::default()
         }),
     );
     let (_, v) = send_json(&app, req("GET", "/api/runner", Body::empty())).await;
     assert_eq!(v["chat"]["T-1"]["session"], json!(true));
+    // the kept session's id, for the terminal app's `L` (claude --resume in the sandbox)
+    assert_eq!(v["chat"]["T-1"]["session_id"], json!("4f1c-sess"));
     assert_eq!(v["chat"]["T-1"]["queued"], json!([]));
 }
 

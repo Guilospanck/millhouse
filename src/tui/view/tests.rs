@@ -2201,6 +2201,10 @@ fn the_live_part_focused_but_not_zoomed_marks_its_side_and_the_footer_lists_its_
         foot.contains("j/k scroll") && foot.contains("{/} block") && foot.contains("h agents"),
         "{foot}"
     );
+    assert!(
+        foot.contains("L claude") && foot.contains("F feed split"),
+        "{foot}"
+    );
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! Live panes and the shell in tmux. Every command is built as an argument list and run
+//! Live panes, the shell and the kept Claude session in tmux. Every command is built as an argument list and run
 //! without a shell; the ticket id is checked first; nothing secret is passed on.
 
 use crate::playbook::TicketFiles;
@@ -91,6 +91,84 @@ pub fn shell_argv(ticket: &str, project: &str, context: Context) -> Vec<String> 
     ]
     .map(String::from)
     .to_vec()
+}
+
+/// A Claude session id as Claude Code writes it: letters, digits, `-` and `_`, not starting
+/// with `-` (so it is never read as a flag), at most 128 characters.
+pub fn session_id_ok(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The argument list that splits the window (beside, or below when `narrow`) with an
+/// interactive `claude --resume <session>` in the project's sandbox, started in the
+/// ticket's worktree: the folder the runner's Claude steps start in, which Claude Code
+/// files the session under. It runs without permission prompts as those steps do (the
+/// sandbox is the boundary), and without the dialog that asks to accept that mode; the
+/// credentials are the sandbox's own. The caller has checked
+/// `ticket` and `session`.
+pub fn claude_argv(
+    ticket: &str,
+    project: &str,
+    context: Context,
+    session: &str,
+    narrow: bool,
+) -> Vec<String> {
+    let worktree = TicketFiles::for_ticket(ticket).worktree();
+    [
+        "tmux",
+        "split-window",
+        if narrow { "-v" } else { "-h" },
+        "openshell",
+        "sandbox",
+        "exec",
+        "-n",
+        &sandbox_name(context, project),
+        "--tty",
+        "--workdir",
+        &worktree,
+        "--",
+        "claude",
+        "--resume",
+        session,
+        "--dangerously-skip-permissions",
+        "--settings",
+        SKIP_BYPASS_PROMPT,
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// Settings for the interactive claude of `L`: no "accept bypass permissions mode?" dialog
+/// first (the runner's `-p` calls never show it). The sandbox is the boundary, as for them.
+const SKIP_BYPASS_PROMPT: &str = r#"{"skipDangerousModePermissionPrompt":true}"#;
+
+/// Split the tmux window with the ticket's kept Claude session, resumed interactively.
+pub fn claude(
+    ticket: &str,
+    project: &str,
+    context: Context,
+    session: &str,
+    narrow: bool,
+) -> Result<(), String> {
+    if !session_id_ok(session) {
+        return Err(format!("not a session id: {session}"));
+    }
+    check(ticket)?;
+    if !succeeds_within(&get_argv(project, context), GET_LIMIT) {
+        return Err(format!("no sandbox for {project}"));
+    }
+    if succeeds_within(
+        &claude_argv(ticket, project, context, session, narrow),
+        GET_LIMIT,
+    ) {
+        Ok(())
+    } else {
+        Err("tmux could not split the window".into())
+    }
 }
 
 fn command(argv: &[String]) -> Command {
@@ -250,6 +328,59 @@ mod tests {
     }
 
     #[test]
+    fn claude_argv_resumes_the_session_in_the_sandbox_and_the_worktree() {
+        let v = claude_argv("T-0008", "millhouse", Context::Personal, "4f1c-9a", false);
+        assert_eq!(
+            v,
+            [
+                "tmux",
+                "split-window",
+                "-h",
+                "openshell",
+                "sandbox",
+                "exec",
+                "-n",
+                "mh-p-millhouse",
+                "--tty",
+                "--workdir",
+                "/sandbox/tickets/T-0008/repo",
+                "--",
+                "claude",
+                "--resume",
+                "4f1c-9a",
+                "--dangerously-skip-permissions",
+                "--settings",
+                r#"{"skipDangerousModePermissionPrompt":true}"#
+            ]
+        );
+        let v = claude_argv("T-1", "app", Context::Work, "s", true);
+        assert_eq!(v[2], "-v");
+        // an interactive claude: no -p, no stream-json, no inbox
+        assert!(
+            !v.iter()
+                .any(|a| a == "-p" || a.contains("stream-json") || a.contains("inbox"))
+        );
+    }
+
+    #[test]
+    fn a_session_id_that_is_not_one_is_refused_before_any_command() {
+        assert!(session_id_ok("8a1d2f3c-4b5e-6f70-8192-a3b4c5d6e7f8"));
+        for bad in [
+            "",
+            "-p",
+            "--settings",
+            "a b",
+            "a;b",
+            "a/b",
+            &"x".repeat(129),
+        ] {
+            assert!(!session_id_ok(bad), "{bad}");
+            let e = claude("T-1", "app", Context::Work, bad, false).unwrap_err();
+            assert!(e.starts_with("not a session id"), "{e}");
+        }
+    }
+
+    #[test]
     fn shell_argv_uses_sandbox_name_of_the_project() {
         let v = shell_argv("T-0007", "millhouse", Context::Personal);
         assert_eq!(v[8], "mh-p-millhouse");
@@ -293,6 +424,7 @@ mod tests {
         let all: Vec<String> = [
             split_argv("/x/millhouse", "T-1", Some(1), false, None),
             shell_argv("T-1", "app", Context::Work),
+            claude_argv("T-1", "app", Context::Work, "s-1", false),
             get_argv("app", Context::Work),
         ]
         .concat();

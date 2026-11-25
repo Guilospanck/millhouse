@@ -109,6 +109,19 @@ impl Tmux for &FakeTmux {
         self.calls.borrow_mut().push(format!("shell {t} {p} {c:?}"));
         Err("needs tmux".into())
     }
+    fn claude(
+        &self,
+        t: &str,
+        p: &str,
+        c: Context,
+        session: &str,
+        narrow: bool,
+    ) -> Result<(), String> {
+        self.calls
+            .borrow_mut()
+            .push(format!("claude {t} {p} {c:?} {session} {narrow}"));
+        Ok(())
+    }
 }
 
 struct Fix {
@@ -819,7 +832,7 @@ async fn shell_and_live_split_go_through_tmux() {
     f.layout.focus = Part::Live;
     f.app.followed = Some("T-1".into());
     f.ui.narrow = true;
-    f.key(KeyCode::Char('L')).await;
+    f.key(KeyCode::Char('F')).await;
     f.run_jobs().await;
     assert_eq!(f.tmux.calls.borrow()[1], "split T-1 None true");
     // a ticket without a context cannot have a shell (the board's selection: board focused)
@@ -853,6 +866,67 @@ async fn live_split_names_the_sub_agent() {
     f.act(Action::LiveSplit).await;
     f.run_jobs().await;
     assert_eq!(f.tmux.calls.borrow()[0], "split T-1 Some(1) false");
+}
+
+/// The runner's chat for `id` with a kept session `session`.
+fn kept(f: &mut Fix, id: &str, session: Option<&str>) {
+    f.app.followed = Some(id.into());
+    f.app.runner = Some(json!({"tickets": [], "chat": {
+        id: {"session": session.is_some(), "session_id": session, "queued": [], "start": null}}}));
+}
+
+#[tokio::test]
+async fn capital_l_in_the_live_part_opens_the_kept_claude_session() {
+    let mut f = fix();
+    kept(&mut f, "T-5", Some("4f1c-sess"));
+    f.layout.focus = Part::Live;
+    f.ui.narrow = true;
+    f.key(KeyCode::Char('L')).await;
+    assert_eq!(f.flash().as_deref(), Some("opening claude..."));
+    f.run_jobs().await;
+    assert_eq!(
+        f.tmux.calls.borrow().clone(),
+        ["claude T-5 proj Work 4f1c-sess true"]
+    );
+    // zoomed too
+    f.key(KeyCode::Char('z')).await;
+    f.key(KeyCode::Char('L')).await;
+    f.run_jobs().await;
+    assert_eq!(f.tmux.calls.borrow().len(), 2);
+}
+
+#[tokio::test]
+async fn capital_l_without_a_kept_session_or_on_a_done_ticket_opens_nothing() {
+    let mut f = fix();
+    kept(&mut f, "T-5", None);
+    f.layout.focus = Part::Live;
+    f.key(KeyCode::Char('L')).await;
+    assert_eq!(f.flash().as_deref(), Some("no agent session yet"));
+    // a done ticket's worktree is gone, even with a session kept
+    kept(&mut f, "T-8", Some("4f1c-sess"));
+    f.key(KeyCode::Char('L')).await;
+    assert_eq!(
+        f.flash().as_deref(),
+        Some("the ticket is done; its worktree is gone")
+    );
+    // no runner status at all
+    f.app.runner = None;
+    f.app.followed = Some("T-5".into());
+    f.key(KeyCode::Char('L')).await;
+    assert_eq!(f.flash().as_deref(), Some("no agent session yet"));
+    f.run_jobs().await;
+    assert!(f.ui.jobs.is_empty() && f.tmux.calls.borrow().is_empty());
+}
+
+#[tokio::test]
+async fn capital_l_on_the_board_still_moves_the_card() {
+    let mut f = fix();
+    kept(&mut f, "T-5", Some("4f1c-sess"));
+    f.app.followed = None;
+    f.select("T-6");
+    f.key(KeyCode::Char('L')).await;
+    assert_eq!(f.fake.calls(), ["set_status T-6 Done"]);
+    assert!(f.ui.jobs.is_empty());
 }
 
 // ---- mouse

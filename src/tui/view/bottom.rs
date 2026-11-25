@@ -50,7 +50,8 @@ const DETAILS: Hint = &[("e", "edit"), ("enter", "open"), ("j/k", "scroll")];
 /// The live part with the keys on the transcript.
 const LIVE: Hint = &[
     ("t", "shell"),
-    ("L", "split"),
+    ("L", "claude"),
+    ("F", "feed split"),
     ("i", "type"),
     ("G", "follow end"),
     ("enter", "fold"),
@@ -61,7 +62,8 @@ const LIVE: Hint = &[
 /// The live part with the keys on the agents list.
 const LIVE_LIST: Hint = &[
     ("t", "shell"),
-    ("L", "split"),
+    ("L", "claude"),
+    ("F", "feed split"),
     ("i", "type"),
     ("enter", "show"),
     ("j/k", "agent"),
