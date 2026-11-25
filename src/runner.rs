@@ -2961,10 +2961,14 @@ impl<T: OshTransport> Runner<T> {
             let report = self.read_report(id, plan, job, base).await;
             if let Some((report, usage, own)) = &report {
                 plan.spent_usd += own;
-                if let Some(sid) = report
-                    .session_id
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
+                // The session kept is the one that did the ticket's work: the agent step (and
+                // its tries), a follow-up or a quick turn; never an instruction or skill step
+                // around it, so a message resumes the agent the owner watched.
+                if step.phase == Phase::Agent
+                    && let Some(sid) = report
+                        .session_id
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
                 {
                     let kept = KeptSession {
                         id: sid.to_string(),

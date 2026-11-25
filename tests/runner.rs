@@ -5599,6 +5599,57 @@ mod playbooks {
             }
         }
     }
+
+    /// The README's example `after` steps: an instruction, then a skill.
+    const README_AFTER: &str = "[[after]]\ninstruction = \"Check that README.md still describes the change.\"\n\n[[after]]\nskill = \"pre-pr\"\n";
+
+    /// The agent reports session `s-agent`, each instruction or skill step its own `s-skill`.
+    fn agent_and_skill_sessions(c: &Cmd) -> (i64, String) {
+        match c {
+            Cmd::Agent(_) => (0, result_in_session("s-agent")),
+            Cmd::Claude(_) => (0, result_in_session("s-skill")),
+            c => passing(Count::default())(c),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_kept_session_is_the_agents_not_an_after_steps() {
+        let env = sim(&[("base.toml", README_AFTER)], agent_and_skill_sessions);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        let c = cmds(&env);
+        assert_eq!(
+            c.iter().filter(|c| matches!(c, Cmd::Claude(_))).count(),
+            2,
+            "{c:?}"
+        );
+        let kept = env.state.ticket(&id).session.unwrap();
+        assert_eq!((kept.id.as_str(), kept.step.as_str()), ("s-agent", "agent"));
+        // A follow-up resumes the agent's session, and its own `after` steps leave it.
+        assert_eq!(
+            env.runner.message(&id, say("fix the typo")).await,
+            Ok(Sent::Started)
+        );
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        let resumed: Vec<String> = calls_of(&env.fake, "sandbox_exec")
+            .iter()
+            .map(|a| strs(&a["argv"]))
+            .filter_map(|a| {
+                let at = a.iter().position(|x| x == "--resume")?;
+                Some(a[at + 1].clone())
+            })
+            .collect();
+        assert_eq!(resumed, vec!["s-agent"]);
+        let kept = env.state.ticket(&id).session.unwrap();
+        assert_eq!(
+            (kept.id.as_str(), kept.step.as_str()),
+            ("s-agent", "follow-up")
+        );
+    }
 }
 
 // ---- Task 5: screenshots into attachments ----
@@ -7743,7 +7794,7 @@ fn kept_s9() -> KeptSession {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_run_keeps_the_last_claude_steps_session() {
+async fn a_run_keeps_the_agent_steps_session() {
     let env = setup(1);
     let id = run_with_session(&env).await;
     assert_eq!(env.state.ticket(&id).session, Some(kept_s9()));
