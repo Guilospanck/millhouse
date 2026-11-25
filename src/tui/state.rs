@@ -115,6 +115,9 @@ pub struct App {
     /// Set by the drawing when the zoomed details show their last line: the next page of
     /// the saved step is wanted.
     pub saved_at_end: Cell<bool>,
+    /// The terminal reports shift-enter apart from enter (the keyboard enhancement is on):
+    /// the hints name `shift-enter` for a new line, else `alt-enter`.
+    pub shift_enter: bool,
 }
 
 impl Default for App {
@@ -154,6 +157,7 @@ impl Default for App {
             live_height: Cell::new(0),
             saved: None,
             saved_at_end: Cell::new(false),
+            shift_enter: false,
         }
     }
 }

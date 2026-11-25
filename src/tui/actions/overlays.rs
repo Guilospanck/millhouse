@@ -116,6 +116,16 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 ui.overlay = Some(Overlay::Message(b));
             }
             Overlay::Answer(mut b) => {
+                // a new line, as in the message box (alt-enter always; shift-enter where
+                // the terminal reports it)
+                if k.code == KeyCode::Enter
+                    && k.modifiers
+                        .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                {
+                    b.editor.newline();
+                    ui.overlay = Some(Overlay::Answer(b));
+                    return;
+                }
                 let text = match b.editor.key(k) {
                     EditorOut::None => None,
                     EditorOut::Cancel => return,

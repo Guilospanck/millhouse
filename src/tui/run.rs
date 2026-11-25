@@ -150,7 +150,24 @@ impl Drop for TermGuard {
     }
 }
 
-fn enter() -> io::Result<TermGuard> {
+/// Where the terminal can tell shift-enter (and Ctrl-j) from enter, ask it to: push the
+/// keyboard enhancement (with it, a modified enter arrives with its modifiers). `supported`
+/// asks the terminal; it is a parameter so tests need no terminal. True when it was pushed:
+/// [`restore`] then pops it, and the hints name `shift-enter` for a new line.
+fn push_enhancement(
+    out: &mut impl io::Write,
+    supported: impl FnOnce() -> io::Result<bool>,
+) -> bool {
+    supported().unwrap_or(false)
+        && execute!(
+            out,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok()
+}
+
+/// Put the terminal in the app's mode; also says whether the keyboard enhancement is on.
+fn enter() -> io::Result<(TermGuard, bool)> {
     // The hook restores first so the panic message lands on the normal screen.
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -166,17 +183,9 @@ fn enter() -> io::Result<TermGuard> {
     enable_raw_mode()?;
     let mut out = io::stdout();
     execute!(out, EnterAlternateScreen, EnableMouseCapture, cursor::Hide)?;
-    // Where the terminal can tell Ctrl-j from Enter, ask it to.
-    if supports_keyboard_enhancement().unwrap_or(false)
-        && execute!(
-            out,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        )
-        .is_ok()
-    {
-        ENHANCED.store(true, Ordering::SeqCst);
-    }
-    Ok(guard)
+    let enhanced = push_enhancement(&mut out, supports_keyboard_enhancement);
+    ENHANCED.store(enhanced, Ordering::SeqCst);
+    Ok((guard, enhanced))
 }
 
 // ---- connections
@@ -566,6 +575,7 @@ async fn event_loop(
     mut conn: Connection,
     computers: Vec<Computer>,
     home: std::path::PathBuf,
+    shift_enter: bool,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
 ) -> io::Result<()> {
     let mut api = conn.api.clone();
@@ -575,6 +585,7 @@ async fn event_loop(
     let mut app = App::new();
     app.computer = conn.name.clone();
     app.computer_names = computers.iter().map(|c| c.name.clone()).collect();
+    app.shift_enter = shift_enter;
     app.needs_reload = true;
     let mut pending: Option<Pending> = None;
     let mut last_refresh: Option<Instant> = None;
@@ -640,6 +651,7 @@ async fn event_loop(
                         if !refresh {
                             // A new computer: a new board, the same layout.
                             app = App::new();
+                            app.shift_enter = shift_enter;
                             app.computer = conn.name.clone();
                             app.computer_names = computers.iter().map(|c| c.name.clone()).collect();
                             ui.overlay = None;
@@ -765,7 +777,7 @@ async fn event_loop(
                         let a = f.area();
                         Rect::new(a.x, a.y + a.height / 2, a.width, a.height - a.height / 2)
                     });
-                    overlay::draw_message(f, b, &view::box_hint(&app, b), live);
+                    overlay::draw_message(f, &app, b, &view::box_hint(&app, b), live);
                 }
                 Some(o) => {
                     hits = view::draw(f, &app, &layout);
@@ -830,9 +842,9 @@ pub async fn run(computer: Option<String>) -> io::Result<ExitCode> {
             return Ok(ExitCode::FAILURE);
         }
     };
-    let _guard = enter()?;
+    let (_guard, shift_enter) = enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    event_loop(conn, computers, home, &mut terminal).await?;
+    event_loop(conn, computers, home, shift_enter, &mut terminal).await?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -946,6 +958,18 @@ mod tests {
                 flash: None
             }
         );
+    }
+
+    #[test]
+    fn the_enhancement_is_pushed_only_where_the_terminal_reports_it() {
+        let mut out = Vec::new();
+        assert!(push_enhancement(&mut out, || Ok(true)));
+        assert_eq!(out, b"\x1b[>1u");
+        for probe in [Ok(false), Err(io::Error::other("no answer"))] {
+            let mut out = Vec::new();
+            assert!(!push_enhancement(&mut out, || probe));
+            assert!(out.is_empty());
+        }
     }
 
     #[test]

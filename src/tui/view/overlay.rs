@@ -6,7 +6,7 @@ use crate::tui::forms::{
     COMPUTER_NOTE, JumpBox, JumpItem, ProjectField, ProjectForm, TicketField, TicketForm,
     context_name, priority_name,
 };
-use crate::tui::input::KEYS;
+use crate::tui::input::{keys, newline_key};
 use crate::tui::state::App;
 use crate::tui::theme;
 use crate::tui::view::{Hint, HitMap};
@@ -33,7 +33,8 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
         Overlay::Mcp(_) | Overlay::Message(_) => return,
         Overlay::Keys => (
             "keys".to_string(),
-            KEYS.iter()
+            keys(app.shift_enter)
+                .iter()
                 .map(|(k, d)| {
                     Line::from(vec![
                         Span::styled(format!("{k:<14}"), theme::bold(theme::BRIGHT)),
@@ -58,7 +59,10 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
                 rest.push(Line::styled(e.clone(), theme::fg(theme::FAILED)));
             }
             rest.push(Line::styled(
-                "enter sends · esc normal mode · esc again closes",
+                format!(
+                    "enter sends · {} new line · esc normal mode · esc again closes",
+                    newline_key(app.shift_enter)
+                ),
                 theme::faint(),
             ));
             // The question and choices wrap to the box and get what room the rest leaves.
@@ -105,7 +109,7 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
 }
 
 /// The message box: over the bottom of the live part, as high as its lines, at most half of it.
-pub fn draw_message(f: &mut Frame, b: &MessageBox, hint: &Hint, live: Rect) {
+pub fn draw_message(f: &mut Frame, app: &App, b: &MessageBox, hint: &Hint, live: Rect) {
     let mut lines = vec![Line::styled(hint.line(), theme::bold(theme::YOU))];
     lines.extend(editor_lines(&b.editor, true));
     lines.pop(); // the mode line: esc closes, there is no normal mode to show
@@ -118,7 +122,10 @@ pub fn draw_message(f: &mut Frame, b: &MessageBox, hint: &Hint, live: Rect) {
         ""
     };
     lines.push(Line::styled(
-        format!("enter sends · shift/alt-enter new line{tab} · esc closes"),
+        format!(
+            "enter sends · {} new line{tab} · esc closes",
+            newline_key(app.shift_enter)
+        ),
         theme::faint(),
     ));
     let h = (lines.len() as u16 + 2).min((live.height / 2).max(1));
@@ -375,7 +382,7 @@ mod tests {
     #[test]
     fn question_mark_lists_every_key() {
         let s = screen(&Overlay::Keys, 100, 40);
-        for (k, d) in KEYS {
+        for (k, d) in crate::tui::input::KEYS {
             assert!(s.contains(k), "missing key {k}");
             assert!(s.contains(d), "missing text {d}");
         }
@@ -442,7 +449,8 @@ mod tests {
         };
         let live = Rect::new(5, 2, 70, 16);
         let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        term.draw(|f| draw_message(f, &b, &Hint::Send("> type to the agent".into()), live))
+        let app = App::new();
+        term.draw(|f| draw_message(f, &app, &b, &Hint::Send("> type to the agent".into()), live))
             .unwrap();
         let buf = term.backend().buffer().clone();
         let mut rows = vec![];
@@ -464,7 +472,79 @@ mod tests {
             })
             .collect();
         assert!(all.contains(" message T-1 ") && all.contains("hi"));
-        assert!(all.contains("enter sends · shift/alt-enter new line · esc closes"));
+        assert!(
+            all.contains("enter sends · alt-enter new line · esc closes"),
+            "{all}"
+        );
+    }
+
+    fn screen_of(app: &App, o: &Overlay, w: u16, h: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| {
+            draw(f, app, o);
+        })
+        .unwrap();
+        let b = term.backend().buffer().clone();
+        (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| b[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn every_hint_names_only_the_new_line_key_this_terminal_reports() {
+        for (shift, want, other) in [
+            (false, "alt-enter", "shift-enter"),
+            (true, "shift-enter", "alt-enter"),
+        ] {
+            let mut app = App::new();
+            app.shift_enter = shift;
+            // the message box
+            let b = MessageBox {
+                ticket: "T-1".into(),
+                mode: crate::runner_state::Mode::FollowUp,
+                target: None,
+                label: None,
+                editor: Editor::with_text("hi"),
+                error: None,
+            };
+            let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            let hint = Hint::Send("> type to the agent".into());
+            term.draw(|f| draw_message(f, &app, &b, &hint, Rect::new(0, 4, 80, 20)))
+                .unwrap();
+            let buf = term.backend().buffer().clone();
+            let msg: String = (0..24)
+                .map(|y| {
+                    (0..80)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            // the answer box and the key list
+            let answer = AnswerBox {
+                ticket: "T-2".into(),
+                question: "which branch?".into(),
+                choices: vec![],
+                editor: Editor::new(),
+                error: None,
+            };
+            let ans = screen_of(&app, &Overlay::Answer(answer), 80, 24);
+            let keys = screen_of(&app, &Overlay::Keys, 100, 45);
+            let row = format!("{want:<14}new line");
+            for (what, s, want) in [
+                ("message", &msg, format!("{want} new line")),
+                ("answer", &ans, format!("{want} new line")),
+                ("keys", &keys, row),
+            ] {
+                assert!(s.contains(&want), "{what} {shift}:\n{s}");
+                assert!(!s.contains(other), "{what} {shift} names {other}:\n{s}");
+            }
+        }
     }
 
     #[test]

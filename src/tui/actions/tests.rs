@@ -439,6 +439,21 @@ async fn answer_error_stays_in_box() {
 }
 
 #[tokio::test]
+async fn alt_or_shift_enter_adds_a_line_in_the_answer_box() {
+    for m in [KeyModifiers::ALT, KeyModifiers::SHIFT] {
+        let mut f = fix();
+        f.select("T-2");
+        f.key(KeyCode::Enter).await;
+        f.type_str("use").await;
+        f.key_mod(KeyCode::Enter, m).await;
+        f.type_str("main").await;
+        assert!(f.fake.calls().is_empty(), "{m:?} sent");
+        f.key(KeyCode::Enter).await;
+        assert_eq!(f.fake.calls(), ["answer T-2 use\nmain"], "{m:?}");
+    }
+}
+
+#[tokio::test]
 async fn digit_in_normal_mode_sends_that_choice() {
     let mut f = fix();
     f.select("T-2");

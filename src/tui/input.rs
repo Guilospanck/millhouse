@@ -120,6 +120,34 @@ pub const KEYS: &[(&str, &str)] = &[
     ("Q", "quit"),
 ];
 
+/// The key that adds a new line in the message and answer boxes in this terminal:
+/// `shift-enter` where the terminal reports it (the keyboard enhancement is on), else
+/// `alt-enter` (which always works; most terminals send shift-enter as a plain enter).
+pub fn newline_key(shift_enter: bool) -> &'static str {
+    if shift_enter {
+        "shift-enter"
+    } else {
+        "alt-enter"
+    }
+}
+
+/// [`KEYS`] with the new-line key of this terminal after the `i` row, for the `?` overlay.
+pub fn keys(shift_enter: bool) -> Vec<(&'static str, &'static str)> {
+    let mut v = KEYS.to_vec();
+    let at = v
+        .iter()
+        .position(|(k, _)| *k == "i")
+        .map_or(v.len(), |i| i + 1);
+    v.insert(
+        at,
+        (
+            newline_key(shift_enter),
+            "new line in the message and answer boxes",
+        ),
+    );
+    v
+}
+
 /// The action of a key press, if it is bound.
 pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
     use Action::*;
