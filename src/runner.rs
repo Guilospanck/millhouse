@@ -9,7 +9,7 @@ use crate::config::{Config, ContextConfig, read_osh_token};
 use crate::follow::{FOLLOW_EVERY, Followers};
 use crate::gh::github_slug;
 pub use crate::inbox::MessageError;
-use crate::inbox::{APPEND_SCRIPT, COUNT_SCRIPT, Inbox, InboxScan, user_line};
+use crate::inbox::{APPEND_SCRIPT, COUNT_SCRIPT, Inbox, InboxScan, relay_text, user_line};
 use crate::live::{is_blank, outcome_of};
 use crate::osh::{
     ExecResult, HttpTransport, JobInfo, JobState, OshClient, OshError, OshTransport, OutputReader,
@@ -23,8 +23,8 @@ use crate::playbook::{
 use crate::playbooks::{self, PlaybookFile};
 use crate::projects::{PROJECTS_DIR, check_repo_url, read_project};
 use crate::runner_state::{
-    Asked, Chat, KeptSession, RunRecord, RunnerState, RunnerStatus, StepProgress, TicketState,
-    WaitReason,
+    Asked, Chat, KeptSession, Mode, RunRecord, RunnerState, RunnerStatus, StepProgress,
+    TicketState, WaitReason,
 };
 use crate::store::{self, Filter, IfStatus, Store, StoreError, TicketEntry};
 use crate::ticket::{Context, Priority, Question, Status, Ticket};
@@ -163,6 +163,8 @@ const QUOTE_CHARS: usize = 200;
 const DETAIL_PART_CHARS: usize = 900;
 /// The actor of an answer.
 const OWNER: &str = "owner";
+/// The history note of a ticket sent back to `queued` for a follow-up run.
+const FOLLOW_UP_NOTE: &str = "runner: follow-up run for the owner's message";
 
 /// Tries of a resumed run's first ticket read before a store IO error counts as a failure.
 const STORE_READ_TRIES: u32 = 3;
@@ -454,7 +456,7 @@ impl std::fmt::Display for AnswerError {
 }
 
 /// How a ticket's run ends.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum End {
     /// The agent opened this pull request.
     Review(String),
@@ -784,6 +786,10 @@ struct Inner<T: OshTransport> {
     /// Held while an answer is saved to a record and the ticket, and while a waiting run
     /// looks at both, so the run never sees one without the other.
     answering: tokio::sync::Mutex<()>,
+    /// Held by the end of a run from `finish` to its "queue left → follow-up" check
+    /// (`after_run`), so a message routed to the queue under it can never land after that
+    /// check.
+    routing: tokio::sync::Mutex<()>,
     /// One lock per sandbox name, held around its `sandbox_apply`: osh lists, then
     /// creates, so two runs of one project applying at once could create it twice. The
     /// second waits for the first, then gets `unchanged`. A name's lock is dropped once no
@@ -1033,6 +1039,7 @@ impl<T: OshTransport> Runner<T> {
                 waiting: Default::default(),
                 born: Instant::now(),
                 answering: Default::default(),
+                routing: Default::default(),
                 applying: Default::default(),
                 inboxes: Default::default(),
                 creating: Default::default(),
@@ -1191,6 +1198,13 @@ impl<T: OshTransport> Runner<T> {
                 }
             }
             self.comment(&t.id, &note).await;
+            for q in self.inner.state.ticket(&t.id).queue {
+                let note = format!(
+                    "message to the agent, not delivered (the ticket is done): {}",
+                    q.text
+                );
+                self.comment_as(&t.id, &note, OWNER).await;
+            }
             if let Err(e) = self.keep(&t.id, |t| *t = TicketState::default()).await {
                 eprintln!("millhouse: runner: {}: cannot clear its chat: {e}", t.id);
             }
@@ -1441,7 +1455,7 @@ impl<T: OshTransport> Runner<T> {
         .map(String::from);
         match self.inner.osh.exec_wait(&inbox.sandbox, &argv).await {
             Ok(r) if r.exit_code == 0 => {
-                inbox.wrote(text.to_string());
+                inbox.wrote(text.to_string(), None);
                 Ok(())
             }
             Ok(r) => {
@@ -1462,12 +1476,12 @@ impl<T: OshTransport> Runner<T> {
                 .flatten();
                 match count {
                     Some(n) if n > inbox.written() => {
-                        inbox.wrote(text.to_string());
+                        inbox.wrote(text.to_string(), None);
                         Ok(())
                     }
                     Some(_) => Err(MessageError::Unsent(e.to_string())),
                     None => {
-                        inbox.wrote(text.to_string());
+                        inbox.wrote(text.to_string(), None);
                         Err(MessageError::MaybeUnsent(e.to_string()))
                     }
                 }
@@ -1591,7 +1605,11 @@ impl<T: OshTransport> Runner<T> {
         let end = self
             .drive(&t, &ctx, &project, &repo_url, &files, utc_stamp())
             .await;
-        self.finish(id, end).await;
+        {
+            let _g = self.inner.routing.lock().await;
+            self.finish(id, end.clone()).await;
+            self.after_run(id, &end).await;
+        }
         self.forget(id).await;
     }
 
@@ -1635,7 +1653,11 @@ impl<T: OshTransport> Runner<T> {
     async fn resume_ticket(&self, rec: RunRecord, context: Option<Context>) {
         let id = rec.ticket.clone();
         let end = self.resumed(&rec, context).await;
-        self.finish(&id, end).await;
+        {
+            let _g = self.inner.routing.lock().await;
+            self.finish(&id, end.clone()).await;
+            self.after_run(&id, &end).await;
+        }
         self.forget(&id).await;
     }
 
@@ -3079,6 +3101,9 @@ impl<T: OshTransport> Runner<T> {
                     let before = read_to;
                     self.scan_output(job, &mut read_to, &mut scan).await;
                     let mut i = inbox.lock().await;
+                    if i.accept(&scan) && !self.inner.state.ticket(id).queue.is_empty() {
+                        self.flush_queue(id, &mut i).await;
+                    }
                     let mut ended = i.seen(&scan);
                     // A result came but a message counted as written is not replayed, and
                     // claude prints nothing: count the inbox (under its lock, so no append
@@ -3123,6 +3148,84 @@ impl<T: OshTransport> Runner<T> {
                     }
                 }
             }
+        }
+    }
+
+    /// Append ticket `id`'s queued messages to `inbox`, oldest first, each as a message
+    /// typed to the agent would be (the relay wording for one to a sub-agent). Each is
+    /// taken off the queue once written; the first that fails stops the flush, and the
+    /// next poll tries it again. One whose reply was lost is looked for in the inbox as
+    /// `deliver` does, and taken as written when that cannot be told.
+    async fn flush_queue(&self, id: &str, inbox: &mut Inbox) {
+        let kept = self.inner.state.ticket(id);
+        for q in kept.queue {
+            let line = match &q.target {
+                Some(to) => {
+                    let name = kept.agents.get(to).map_or("sub-agent", String::as_str);
+                    relay_text(name, to, &q.text)
+                }
+                None => q.text.clone(),
+            };
+            let argv = [
+                "sh",
+                "-c",
+                APPEND_SCRIPT,
+                "sh",
+                &inbox.path,
+                &user_line(&line),
+            ]
+            .map(String::from);
+            let wrote = match self.inner.osh.exec_wait(&inbox.sandbox, &argv).await {
+                Ok(r) => r.exit_code == 0,
+                Err(_) => self
+                    .count_inbox(&inbox.sandbox, &inbox.path, 1)
+                    .await
+                    .is_none_or(|n| n > inbox.written()),
+            };
+            if !wrote {
+                return;
+            }
+            inbox.wrote(q.text.clone(), q.target.clone());
+            let taken = self
+                .keep(id, move |t| {
+                    if let Some(at) = t.queue.iter().position(|e| *e == q) {
+                        t.queue.remove(at);
+                    }
+                })
+                .await;
+            if let Err(e) = taken {
+                // Written but still queued: stop, rather than write it again.
+                eprintln!("millhouse: runner: {id}: cannot take a message off the queue: {e}");
+                return;
+            }
+        }
+    }
+
+    /// After `finish`, under `routing`: a run that ended in review with messages still
+    /// queued, no start pending and a session kept starts a follow-up (the ticket goes
+    /// back to `queued`). Any other end leaves the queue for later.
+    async fn after_run(&self, id: &str, end: &End) {
+        if !matches!(end, End::Review(_)) {
+            return;
+        }
+        let t = self.inner.state.ticket(id);
+        if t.queue.is_empty() || t.start.is_some() || t.session.is_none() {
+            return;
+        }
+        // The start goes first, so a tick that claims the queued ticket sees it.
+        if let Err(e) = self.keep(id, |t| t.start = Some(Mode::FollowUp)).await {
+            eprintln!("millhouse: runner: {id}: cannot start a follow-up: {e}");
+            return;
+        }
+        let moved = self
+            .guarded(id, Status::InReview, |s, id, expect| {
+                s.set_status_if(id, expect, Status::Queued, Some(FOLLOW_UP_NOTE), ACTOR)
+            })
+            .await;
+        if moved != Wrote::Done
+            && let Err(e) = self.keep(id, |t| t.start = None).await
+        {
+            eprintln!("millhouse: runner: {id}: cannot drop the follow-up start: {e}");
         }
     }
 

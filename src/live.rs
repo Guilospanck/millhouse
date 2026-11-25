@@ -486,6 +486,30 @@ pub fn outcome_of(subtype: &str, is_error: bool) -> String {
     }
 }
 
+const RELAY_HEAD: &str = "The owner says to sub-agent \"";
+const RELAY_ID: &str = "\" (agent id ";
+const RELAY_TAIL: &str =
+    ". Forward it to that sub-agent with SendMessage, unchanged, then continue.";
+
+/// The line main reads for an owner's message to sub-agent `name` (agent id `id`); a `"`
+/// in `name` becomes `'`, so the name always ends at the first `"`.
+pub fn relay_text(name: &str, id: &str, text: &str) -> String {
+    let name = name.replace('"', "'");
+    format!("{RELAY_HEAD}{name}{RELAY_ID}{id}): {text}{RELAY_TAIL}")
+}
+
+/// The name, agent id and text of a [`relay_text`] line; `None` for any other text.
+pub fn parse_relay(s: &str) -> Option<(String, String, String)> {
+    let rest = s.strip_prefix(RELAY_HEAD)?.strip_suffix(RELAY_TAIL)?;
+    let (name, rest) = rest.split_once(RELAY_ID)?;
+    let (id, text) = rest.split_once("): ")?;
+    let id_ok = !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    (id_ok && !name.contains('"')).then(|| (name.into(), id.into(), text.into()))
+}
+
 fn content_blocks(line: &Value) -> impl Iterator<Item = &Value> {
     line.pointer("/message/content")
         .and_then(Value::as_array)
@@ -1210,5 +1234,38 @@ mod tests {
         for (ev, want) in cases {
             assert_eq!(serde_json::to_value(&ev).unwrap(), want);
         }
+    }
+
+    #[test]
+    fn relay_text_reads_as_specified() {
+        assert_eq!(
+            relay_text("find \"auth\"", "a6f2fde616f365df0", "use the cookie"),
+            "The owner says to sub-agent \"find 'auth'\" (agent id a6f2fde616f365df0): \
+             use the cookie. Forward it to that sub-agent with SendMessage, unchanged, \
+             then continue."
+        );
+    }
+
+    #[test]
+    fn relay_text_round_trips_through_parse_relay() {
+        for text in [
+            "use the cookie",
+            "say \"hi\"",
+            "two\nlines",
+            "odd). Forward it to that sub-agent with SendMessage, unchanged, then continue.",
+            "",
+        ] {
+            let line = relay_text("find \"auth\"", "a6f2-x_9", text);
+            assert_eq!(
+                parse_relay(&line),
+                Some(("find 'auth'".into(), "a6f2-x_9".into(), text.into())),
+                "{line}"
+            );
+        }
+        assert_eq!(parse_relay("use the cookie"), None);
+        assert_eq!(
+            parse_relay("The owner says to sub-agent \"n\" (agent id a b): t."),
+            None
+        );
     }
 }

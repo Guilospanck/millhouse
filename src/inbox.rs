@@ -4,6 +4,7 @@
 use std::fmt;
 
 use crate::live::{ClaudeParser, Event};
+pub use crate::live::{parse_relay, relay_text};
 use crate::runner::ANSWER_MAX_CHARS;
 
 /// One stream-json user line for `text`; always a single line.
@@ -70,7 +71,8 @@ pub struct Inbox {
     replayed: u32,
     accepting: bool,
     closing: bool,
-    sent: Vec<String>,
+    /// Each message written, with the sub-agent it is for.
+    sent: Vec<(String, Option<String>)>,
 }
 
 impl Inbox {
@@ -87,6 +89,10 @@ impl Inbox {
         }
     }
 
+    /// Whether a message can go into the inbox now: once the step's prompt replay is
+    /// seen ([`Inbox::accept`]) and while its end is not decided. Otherwise the caller
+    /// keeps the message for later (`Starting`: before the replay; `Finished`: after the
+    /// end decision).
     pub fn admit(&self) -> Result<(), MessageError> {
         if self.closing {
             Err(MessageError::Finished)
@@ -102,16 +108,24 @@ impl Inbox {
         self.written
     }
 
-    pub fn wrote(&mut self, text: String) {
+    /// Notes a message written to the inbox: the owner's `text`, for sub-agent `target`.
+    pub fn wrote(&mut self, text: String, target: Option<String>) {
         self.written += 1;
-        self.sent.push(text);
+        self.sent.push((text, target));
     }
 
-    pub fn seen(&mut self, scan: &InboxScan) -> Option<bool> {
+    /// Notes what `scan` saw replayed; the inbox accepts messages from the first replay
+    /// (the prompt's) on. Returns whether it [admits](Inbox::admit) one now.
+    pub fn accept(&mut self, scan: &InboxScan) -> bool {
         self.replayed = scan.replayed();
         if self.replayed >= 1 {
             self.accepting = true;
         }
+        self.admit().is_ok()
+    }
+
+    pub fn seen(&mut self, scan: &InboxScan) -> Option<bool> {
+        self.replayed = scan.replayed();
         let ended = scan.ended(self.written);
         if ended.is_some() {
             self.closing = true;
@@ -137,7 +151,11 @@ impl Inbox {
         self.closing = true;
         let unread = self.written.saturating_sub(self.replayed);
         let take = (unread as usize).min(self.sent.len());
-        (unread, self.sent[self.sent.len() - take..].to_vec())
+        let texts = self.sent[self.sent.len() - take..]
+            .iter()
+            .map(|(t, _)| t.clone())
+            .collect();
+        (unread, texts)
     }
 }
 
@@ -282,8 +300,9 @@ mod tests {
     fn a_recount_no_higher_than_the_replays_ends_after_a_result() {
         // A message counted as written whose line never landed in the inbox.
         let mut ib = Inbox::new("s".into(), "p".into(), "step".into(), 1);
-        ib.wrote("lost".into());
+        ib.wrote("lost".into(), None);
         let s = scan(&[replay("p"), result("success")]);
+        assert!(ib.accept(&s));
         assert_eq!(ib.seen(&s), None);
         assert_eq!(ib.recounted(&s, 2), None);
         assert_eq!(ib.admit(), Ok(()));
@@ -304,7 +323,10 @@ mod tests {
     fn an_inbox_admits_only_while_accepting_and_open() {
         let mut ib = Inbox::new("s".into(), "p".into(), "step".into(), 0);
         assert_eq!(ib.admit(), Err(MessageError::Starting));
+        // `seen` alone does not open it: `accept` does, once the prompt is replayed.
         assert_eq!(ib.seen(&scan(&[replay("p")])), None);
+        assert_eq!(ib.admit(), Err(MessageError::Starting));
+        assert!(ib.accept(&scan(&[replay("p")])));
         assert_eq!(ib.admit(), Ok(()));
         let done = scan(&[replay("p"), result("success")]);
         assert_eq!(ib.seen(&done), Some(true));
@@ -312,10 +334,25 @@ mod tests {
     }
 
     #[test]
+    fn accept_opens_only_after_the_first_replay() {
+        let mut ib = Inbox::new("s".into(), "p".into(), "step".into(), 1);
+        assert!(!ib.accept(&scan(&[])));
+        assert_eq!(ib.admit(), Err(MessageError::Starting));
+        assert!(ib.accept(&scan(&[replay("p")])));
+        assert_eq!(ib.admit(), Ok(()));
+        // `seen` keeps deciding the end; a decided end stops accepting.
+        let done = scan(&[replay("p"), result("success")]);
+        assert!(ib.accept(&done));
+        assert_eq!(ib.seen(&done), Some(true));
+        assert!(!ib.accept(&done));
+        assert_eq!(ib.admit(), Err(MessageError::Finished));
+    }
+
+    #[test]
     fn close_names_the_unread_messages() {
         let mut ib = Inbox::new("s".into(), "p".into(), "step".into(), 1);
-        ib.wrote("a".into());
-        ib.wrote("b".into());
+        ib.wrote("a".into(), None);
+        ib.wrote("b".into(), None);
         ib.seen(&scan(&[replay("p"), replay("a")]));
         assert_eq!(ib.close(), (1, vec!["b".to_string()]));
 

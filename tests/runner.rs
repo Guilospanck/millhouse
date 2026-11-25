@@ -7257,3 +7257,191 @@ async fn a_done_ticket_loses_its_session_when_cleaned() {
     assert_eq!(env.state.ticket(&id), TicketState::default());
     assert!(env.status.chats().is_empty());
 }
+
+// ---- The message queue ----
+
+use millhouse::runner_state::{Mode, Queued};
+
+fn q(text: &str) -> Queued {
+    Queued {
+        text: text.into(),
+        target: None,
+        queued_at: time::OffsetDateTime::UNIX_EPOCH,
+    }
+}
+
+fn lint_appended(id: &str) -> Value {
+    json!([
+        "sh",
+        "-c",
+        APPEND_SCRIPT,
+        "sh",
+        files(id).inbox(),
+        user_line("also run lint")
+    ])
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_messages_go_in_after_the_prompt_replay() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    env.state
+        .update_ticket(&id, |s| s.queue.push(q("also run lint")))
+        .unwrap();
+    script_inbox_run(&env.fake);
+    env.runner.tick().await;
+    // Nothing goes in before the prompt is replayed.
+    eventually(|| agent_reads(&env.fake) >= 3).await;
+    assert!(appends(&env.fake).is_empty());
+    env.fake.output("j-agent", &replay("the prompt"));
+    eventually(|| !appends(&env.fake).is_empty()).await;
+    assert_eq!(appends(&env.fake), vec![lint_appended(&id)]);
+    assert!(env.state.ticket(&id).queue.is_empty());
+    // The prompt's result alone does not end the step: the message is not read yet.
+    let first = format!("{}{}", replay("the prompt"), result_line("success"));
+    env.fake.output("j-agent", &first);
+    let n = agent_reads(&env.fake);
+    eventually(|| agent_reads(&env.fake) >= n + 5).await;
+    assert!(calls_of(&env.fake, "job_cancel").is_empty());
+    env.fake.output(
+        "j-agent",
+        &format!(
+            "{first}{}{}",
+            replay("also run lint"),
+            result_line("success")
+        ),
+    );
+    bounded(env.runner.wait_idle()).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert_eq!(appends(&env.fake).len(), 1);
+    assert_eq!(calls_of(&env.fake, "job_cancel").len(), 1);
+    assert!(!mentions_messages(&t), "{:#?}", t.history);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_queue_survives_a_restart() {
+    let env = setup(1);
+    let id = working_at_agent(&env, |_| {});
+    env.state
+        .update_ticket(&id, |s| s.queue.push(q("also run lint")))
+        .unwrap();
+    let state = RunnerState::open(env.dir.path().join("runner-state.json")).unwrap();
+    assert_eq!(state.ticket(&id).queue, vec![q("also run lint")]);
+    let runner = Runner::new_with(
+        env.store.clone(),
+        OshClient::new(env.fake.clone()),
+        env.cfg.clone(),
+        state.clone(),
+        POLL,
+        RunnerExtras::default(),
+    );
+    let counted = Ok(json!({"exit_code": 0, "stdout": "1\n", "stderr": ""}));
+    env.fake
+        .script("sandbox_exec", vec![counted, result_file(DONE)]);
+    env.fake.script("job_status", vec![running()]);
+    script_agent_cancel(&env.fake);
+    let first = format!("{}{}", replay("the prompt"), result_line("success"));
+    env.fake.output("j-agent", &first);
+    runner.resume().await;
+    eventually(|| !appends(&env.fake).is_empty()).await;
+    assert_eq!(appends(&env.fake), vec![lint_appended(&id)]);
+    env.fake.output(
+        "j-agent",
+        &format!(
+            "{first}{}{}",
+            replay("also run lint"),
+            result_line("success")
+        ),
+    );
+    bounded(runner.wait_idle()).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert!(state.ticket(&id).queue.is_empty());
+    assert!(!mentions_messages(&t), "{:#?}", t.history);
+}
+
+/// A ticket whose run is past its last Claude step (at `check-result`), with a queued
+/// message and a kept session; resumed, its result reads `result`.
+async fn queue_left_at_the_end(env: &Env, result: &str) -> String {
+    let id = working_at_agent(env, |plan| {
+        // No retry: a stuck result blocks.
+        plan.attempts = 0;
+        plan.index = plan
+            .steps
+            .iter()
+            .position(|s| s.name == "check-result")
+            .unwrap();
+    });
+    let mut rec = env.state.get(&id).unwrap();
+    (rec.stage, rec.job) = ("check-result".into(), None);
+    env.state.put(rec).unwrap();
+    env.state
+        .update_ticket(&id, |s| {
+            s.queue.push(q("also run lint"));
+            s.session = Some(kept_s9());
+        })
+        .unwrap();
+    env.fake.script("sandbox_exec", vec![result_file(result)]);
+    env.runner.resume().await;
+    bounded(env.runner.wait_idle()).await;
+    id
+}
+
+const FOLLOW_UP_NOTE: &str = "runner: follow-up run for the owner's message";
+
+#[tokio::test(start_paused = true)]
+async fn a_queue_left_at_the_end_starts_a_follow_up() {
+    let env = setup(1);
+    let id = queue_left_at_the_end(&env, DONE).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::Queued, "{:#?}", t.history);
+    let last = t.history.last().unwrap();
+    assert_eq!(last.actor, "runner");
+    assert!(last.text.contains("→ queued"), "{:#?}", t.history);
+    assert!(last.text.ends_with(FOLLOW_UP_NOTE), "{:#?}", t.history);
+    assert_eq!(t.pr_url.as_deref(), Some("https://github.com/o/app/pull/7"));
+    let s = env.state.ticket(&id);
+    assert_eq!(s.start, Some(Mode::FollowUp));
+    assert_eq!(s.queue, vec![q("also run lint")]);
+    assert_eq!(s.session, Some(kept_s9()));
+    let chat = env.status.chat_of(&id).unwrap();
+    assert_eq!(chat.start, Some(Mode::FollowUp));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queue_left_when_the_run_blocks_waits() {
+    let env = setup(1);
+    let id = queue_left_at_the_end(&env, r#"{"status":"stuck","reason":"no db"}"#).await;
+    let t = ticket(&env, &id);
+    let why = blocked_reason(&t);
+    assert!(why.contains("no db"), "{why}");
+    assert!(!t.history.iter().any(|h| h.text.contains(FOLLOW_UP_NOTE)));
+    let s = env.state.ticket(&id);
+    assert_eq!(s.start, None);
+    assert_eq!(s.queue, vec![q("also run lint")]);
+}
+
+#[tokio::test]
+async fn queued_messages_left_when_the_ticket_is_done_become_comments() {
+    let env = setup(1);
+    let id = done_ticket(&env).await;
+    env.state
+        .update_ticket(&id, |s| {
+            s.queue.push(q("also run lint"));
+            s.queue.push(q("and the docs"));
+            s.session = Some(kept_s9());
+        })
+        .unwrap();
+    sandbox_present(&env);
+    cleanup_replies(&env, cleanup_ok());
+    run_once(&env).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::Done);
+    for text in ["also run lint", "and the docs"] {
+        let note = format!("message to the agent, not delivered (the ticket is done): {text}");
+        assert!(has_owner_note(&t, &note), "{:#?}", t.history);
+    }
+    assert_eq!(env.state.ticket(&id), TicketState::default());
+    assert!(env.status.chats().is_empty());
+}
