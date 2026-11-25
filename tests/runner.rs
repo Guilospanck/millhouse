@@ -8888,3 +8888,71 @@ async fn the_sub_agent_names_seen_are_kept() {
     // A message to one not seen is named as the next one would be.
     assert_eq!(kept.agent_name("zz"), "sub-agent 3");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_send_before_the_relay_was_read_does_not_forward_it() {
+    let env = setup(1);
+    let id = agent_reading(&env, &prompt_and_sub_agent()).await;
+    env.runner
+        .message(&id, to_sub("use the cookie"))
+        .await
+        .unwrap();
+    let relay = millhouse::inbox::relay_text("find auth", SUB, "use the cookie");
+    env.fake.output(
+        "j-agent",
+        &format!(
+            "{}{}{}{}",
+            prompt_and_sub_agent(),
+            main_call("s1", "SendMessage", json!({"to":SUB,"message":"go on"})),
+            replay(&relay),
+            result_line("success")
+        ),
+    );
+    bounded(env.runner.wait_idle()).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert!(
+        has_owner_note(
+            &t,
+            "message to sub-agent find auth, not forwarded before the step ended: use the cookie"
+        ),
+        "{:#?}",
+        t.history
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_relays_and_one_forward_keep_the_second_as_a_comment() {
+    let env = setup(1);
+    let id = agent_reading(&env, &prompt_and_sub_agent()).await;
+    for text in ["first", "second"] {
+        assert_eq!(env.runner.message(&id, to_sub(text)).await, Ok(Sent::Sent));
+    }
+    let relay = |t| millhouse::inbox::relay_text("find auth", SUB, t);
+    env.fake.output(
+        "j-agent",
+        &format!(
+            "{}{}{}{}{}",
+            prompt_and_sub_agent(),
+            replay(&relay("first")),
+            replay(&relay("second")),
+            main_call("s1", "SendMessage", json!({"to":SUB,"message":"first"})),
+            result_line("success")
+        ),
+    );
+    bounded(env.runner.wait_idle()).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    let notes: Vec<&str> = t
+        .history
+        .iter()
+        .filter(|h| h.text.contains("not forwarded"))
+        .map(|h| h.text.as_str())
+        .collect();
+    assert_eq!(
+        notes,
+        vec![
+            "comment: message to sub-agent find auth, not forwarded before the step ended: second"
+        ]
+    );
+}

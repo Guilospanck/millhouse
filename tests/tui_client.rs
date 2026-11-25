@@ -533,6 +533,7 @@ async fn follow_prints_events_and_exits_on_end() {
         diff: None,
         todos: None,
         to: None,
+        description: None,
     });
     s.emit(end(3));
     let out = follow_text(&s, &id, None, true).await;

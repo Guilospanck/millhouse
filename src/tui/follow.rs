@@ -267,6 +267,7 @@ mod tests {
             diff: None,
             todos: None,
             to: None,
+            description: None,
         }
     }
 

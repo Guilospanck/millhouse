@@ -700,6 +700,7 @@ async fn tab_walks_the_agent_tabs_of_the_followed_ticket() {
             diff: None,
             todos: None,
             to: None,
+            description: None,
         },
     );
     f.key(KeyCode::Tab).await;
@@ -813,6 +814,7 @@ async fn live_split_names_the_helper_agent() {
             diff: None,
             todos: None,
             to: None,
+            description: None,
         },
     );
     f.app.agent = AgentKey::Helper("h1".into());
@@ -1656,6 +1658,7 @@ fn boxes(f: &mut Fix, n: u64) {
                 diff: None,
                 todos: None,
                 to: None,
+                description: None,
             },
         );
     }

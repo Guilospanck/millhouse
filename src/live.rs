@@ -61,6 +61,9 @@ pub enum Event {
         /// The sub-agent id a `SendMessage` call is for.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<String>,
+        /// The `description` of a sub-agent call (`Agent`, `Task`), when it has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
     },
     ToolResult {
         seq: u64,
@@ -215,8 +218,7 @@ fn agent_id_of(content: &str) -> Option<String> {
     })
 }
 
-/// A short description of a tool call, from its input. A sub-agent call (`Agent`,
-/// `Task`) is described by its `description` only: without one it is named by number.
+/// A short description of a tool call, from its input.
 fn summarize(input: &Value, tool: &str) -> String {
     let Some(obj) = input.as_object() else {
         return String::new();
@@ -224,8 +226,6 @@ fn summarize(input: &Value, tool: &str) -> String {
     let str_of = |k: &str| obj.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
     let picked = if tool == "Bash" && str_of("command").is_some() {
         str_of("command")
-    } else if matches!(tool, "Agent" | "Task") {
-        str_of("description")
     } else {
         ["file_path", "path", "notebook_path", "description"]
             .iter()
@@ -236,7 +236,12 @@ fn summarize(input: &Value, tool: &str) -> String {
                     .find(|s| !s.is_empty())
             })
     };
-    let cleaned = clean(picked.unwrap_or(""), true);
+    one_line(picked.unwrap_or(""))
+}
+
+/// The first line of `s`, cleaned and cut to `SUMMARY_CHARS` characters.
+fn one_line(s: &str) -> String {
+    let cleaned = clean(s, true);
     let first = cleaned.split('\n').next().unwrap_or("");
     cut_chars(&clean(first, false), SUMMARY_CHARS).to_string()
 }
@@ -416,6 +421,11 @@ impl ClaudeParser {
                                     .then(|| input.get("to").and_then(Value::as_str))
                                     .flatten()
                                     .map(ident),
+                                description: matches!(tool, "Agent" | "Task")
+                                    .then(|| input.get("description").and_then(Value::as_str))
+                                    .flatten()
+                                    .map(one_line)
+                                    .filter(|d| !d.is_empty()),
                             });
                         }
                         _ => {}
@@ -735,6 +745,7 @@ mod tests {
                     diff: want_diff,
                     todos: None,
                     to: None,
+                    description: (name == "Task").then(|| want.to_string()),
                 }],
                 "{name}"
             );
@@ -1192,6 +1203,7 @@ mod tests {
                     diff: None,
                     todos: None,
                     to: None,
+                    description: None,
                 },
                 json!({"seq":1,"kind":"tool","id":"t","parent":null,"tool":"Bash","summary":"ls"}),
             ),
@@ -1334,7 +1346,7 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_call_is_summed_up_by_its_description_only() {
+    fn an_agent_call_carries_its_description_and_keeps_its_summary() {
         let ev = parse(&assistant(
             json!([
                 tool_use(
@@ -1342,12 +1354,42 @@ mod tests {
                     "Agent",
                     json!({"description":"find auth","prompt":"long"})
                 ),
-                tool_use("b", "Agent", json!({"prompt":"long","subagent_type":"x"}))
+                tool_use(
+                    "b",
+                    "Agent",
+                    json!({"prompt":"look\nmore","subagent_type":"x"})
+                ),
+                tool_use("c", "Bash", json!({"command":"ls","description":"list"}))
             ]),
             Value::Null,
         ));
-        assert!(matches!(&ev[0], Event::Tool { summary, .. } if summary == "find auth"));
-        assert!(matches!(&ev[1], Event::Tool { summary, .. } if summary.is_empty()));
+        assert!(
+            matches!(&ev[0], Event::Tool { summary, description: Some(d), .. }
+                if summary == "find auth" && d == "find auth"),
+            "{ev:?}"
+        );
+        // No description: the summary is the prompt's first line, as before.
+        assert!(
+            matches!(&ev[1], Event::Tool { summary, description: None, .. } if summary == "look"),
+            "{ev:?}"
+        );
+        assert!(matches!(
+            &ev[2],
+            Event::Tool {
+                description: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            serde_json::to_value(&ev[0]).unwrap()["description"],
+            "find auth"
+        );
+        assert!(
+            serde_json::to_value(&ev[1])
+                .unwrap()
+                .get("description")
+                .is_none()
+        );
     }
 
     #[test]

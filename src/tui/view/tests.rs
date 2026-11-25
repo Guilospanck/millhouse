@@ -165,6 +165,7 @@ fn card_shows_dot_per_agent_and_count() {
                 diff: None,
                 todos: None,
                 to: None,
+                description: None,
             },
         );
     }
@@ -215,6 +216,7 @@ fn helper_tab_done_has_green_check() {
             diff: None,
             todos: None,
             to: None,
+            description: None,
         },
     );
     a.apply_live(
@@ -1193,6 +1195,7 @@ fn tool_ev(seq: u64, id: &str, tool: &str) -> Event {
         diff: None,
         todos: None,
         to: None,
+        description: None,
     }
 }
 

@@ -146,6 +146,7 @@ mod tests {
             diff: None,
             todos: None,
             to: None,
+            description: None,
         }
     }
     fn result(seq: u64, f: &str, parent: Option<&str>) -> Event {

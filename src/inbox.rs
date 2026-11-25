@@ -1,7 +1,7 @@
 //! Messages typed to a running agent: the line written to its inbox file, the scan of
 //! claude's output that tells which messages it has read, and the per-ticket state.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::Serialize;
@@ -31,12 +31,12 @@ pub struct InboxScan {
     replayed: u32,
     /// The outcome of a `result` seen after the last replay.
     result: Option<String>,
-    /// `Agent`/`Task` call id to its description (empty when it has none).
-    calls: BTreeMap<String, String>,
+    /// `Agent`/`Task` call id to its description, when it has one.
+    calls: BTreeMap<String, Option<String>>,
     /// Each sub-agent id seen, in order, with its call's description.
     agents: Vec<(String, Option<String>)>,
-    /// The ids main's `SendMessage` calls went to.
-    forwarded: BTreeSet<String>,
+    /// Each of main's `SendMessage` calls, in order: its `to`, and how many replays came before it.
+    sends: Vec<(String, u32)>,
 }
 
 impl InboxScan {
@@ -53,16 +53,19 @@ impl InboxScan {
                 }
                 Event::End { outcome, .. } => self.result = Some(outcome),
                 Event::Tool {
-                    id, tool, summary, ..
+                    id,
+                    tool,
+                    description,
+                    ..
                 } if matches!(tool.as_str(), "Agent" | "Task") => {
-                    self.calls.insert(id, summary);
+                    self.calls.insert(id, description);
                 }
                 Event::Tool {
                     parent: None,
                     to: Some(to),
                     ..
                 } => {
-                    self.forwarded.insert(to);
+                    self.sends.push((to, self.replayed));
                 }
                 Event::ToolResult {
                     r#for,
@@ -72,8 +75,7 @@ impl InboxScan {
                     if let Some(d) = self.calls.get(&r#for)
                         && !self.agents.iter().any(|(a, _)| *a == agent)
                     {
-                        self.agents
-                            .push((agent, (!d.is_empty()).then(|| d.clone())));
+                        self.agents.push((agent, d.clone()));
                     }
                 }
                 _ => {}
@@ -85,9 +87,10 @@ impl InboxScan {
         self.replayed
     }
 
-    /// The sub-agent ids main sent a message to with `SendMessage`.
-    pub fn forwarded(&self) -> &BTreeSet<String> {
-        &self.forwarded
+    /// Main's `SendMessage` calls, in order: the id each went to, and how many replays
+    /// came before it.
+    pub fn sends(&self) -> &[(String, u32)] {
+        &self.sends
     }
 
     /// Each sub-agent seen (id, name): its call's description, else `sub-agent N` by its
@@ -135,8 +138,10 @@ pub struct Inbox {
     flushed: Vec<Queued>,
     /// Queued messages whose failed flush was logged.
     noted: Vec<Queued>,
-    /// What the last scan saw: the sub-agent ids main forwarded to, and the sub-agents.
-    forwarded: BTreeSet<String>,
+    /// The lines the inbox held before any message here was written.
+    base: u32,
+    /// What the last scan saw: main's `SendMessage` calls, and the sub-agents.
+    sends: Vec<(String, u32)>,
     agents: Vec<(String, Option<String>)>,
 }
 
@@ -147,7 +152,9 @@ pub struct Closed {
     pub unread: u32,
     /// The texts known of those.
     pub texts: Vec<String>,
-    /// Messages for a sub-agent (agent id, text) main read but never forwarded to it.
+    /// Messages for a sub-agent (agent id, text) main read but never forwarded to it: a
+    /// relay is forwarded by a `SendMessage` to its sub-agent after its replay, and each
+    /// one forwards one relay, oldest first.
     pub unforwarded: Vec<(String, String)>,
 }
 
@@ -164,7 +171,8 @@ impl Inbox {
             sent: Vec::new(),
             flushed: Vec::new(),
             noted: Vec::new(),
-            forwarded: BTreeSet::new(),
+            base: written,
+            sends: Vec::new(),
             agents: Vec::new(),
         }
     }
@@ -172,8 +180,8 @@ impl Inbox {
     /// Notes what `scan` saw so far.
     fn note(&mut self, scan: &InboxScan) {
         self.replayed = scan.replayed();
-        if self.forwarded != scan.forwarded {
-            self.forwarded = scan.forwarded.clone();
+        if self.sends.len() != scan.sends.len() {
+            self.sends = scan.sends.clone();
         }
         if self.agents.len() != scan.agents.len() {
             self.agents = scan.agents.clone();
@@ -263,13 +271,24 @@ impl Inbox {
         let take = (unread as usize).min(self.sent.len());
         let (read, unread_sent) = self.sent.split_at(self.sent.len() - take);
         let texts = unread_sent.iter().map(|(t, _)| t.clone()).collect();
-        let unforwarded = read
-            .iter()
-            .filter_map(|(t, to)| {
-                let to = to.as_ref().filter(|a| !self.forwarded.contains(*a))?;
-                Some((to.clone(), t.clone()))
-            })
-            .collect();
+        let mut used = vec![false; self.sends.len()];
+        let mut unforwarded = Vec::new();
+        for (n, (t, to)) in read.iter().enumerate() {
+            let Some(to) = to else { continue };
+            // The replays before this message's: the lines written before it.
+            let at = self
+                .base
+                .saturating_add(u32::try_from(n).unwrap_or(u32::MAX));
+            let send = self
+                .sends
+                .iter()
+                .enumerate()
+                .position(|(i, (a, before))| !used[i] && a == to && *before > at);
+            match send {
+                Some(i) => used[i] = true,
+                None => unforwarded.push((to.clone(), t.clone())),
+            }
+        }
         Closed {
             unread,
             texts,
@@ -571,15 +590,62 @@ mod tests {
     }
 
     #[test]
-    fn a_send_message_to_the_id_marks_it_forwarded() {
-        let mut s = scan(&[send("s1", "a1")]);
+    fn a_send_message_is_noted_with_the_replays_before_it() {
+        let mut s = scan(&[replay("p"), send("s1", "a1"), replay("m"), send("s2", "a1")]);
         // A sub-agent's own SendMessage is not main forwarding.
         s.feed(&format!(
             "{}\n",
             serde_json::json!({"type":"assistant","parent_tool_use_id":"t1","message":{"content":[
-                {"type":"tool_use","id":"s2","name":"SendMessage","input":{"to":"b2"}}]}})
+                {"type":"tool_use","id":"s3","name":"SendMessage","input":{"to":"b2"}}]}})
         ));
-        assert_eq!(s.forwarded(), &BTreeSet::from(["a1".to_string()]));
+        assert_eq!(s.sends(), [("a1".to_string(), 1), ("a1".to_string(), 2)]);
+    }
+
+    /// An inbox after the prompt with relays `texts` to sub-agent `a1` written, closed
+    /// after the step printed `out`.
+    fn closed_after(texts: &[&str], out: &[String]) -> Closed {
+        let mut ib = Inbox::new("s".into(), "p".into(), "step".into(), 1);
+        for t in texts {
+            ib.wrote((*t).into(), Some("a1".into()));
+        }
+        ib.seen(&scan(out));
+        ib.close()
+    }
+
+    #[test]
+    fn a_relay_is_forwarded_only_by_a_send_after_its_replay() {
+        let c = closed_after(
+            &["use the cookie"],
+            &[replay("p"), replay("r1"), send("s1", "a1")],
+        );
+        assert!(c.unforwarded.is_empty(), "{c:?}");
+        // Main's message to that sub-agent before it read the relay forwards nothing.
+        let c = closed_after(
+            &["use the cookie"],
+            &[replay("p"), send("s1", "a1"), replay("r1")],
+        );
+        assert_eq!(c.unforwarded, vec![("a1".into(), "use the cookie".into())]);
+    }
+
+    #[test]
+    fn one_send_forwards_one_relay() {
+        let c = closed_after(
+            &["first", "second"],
+            &[replay("p"), replay("r1"), replay("r2"), send("s1", "a1")],
+        );
+        assert_eq!(c.unforwarded, vec![("a1".into(), "second".into())]);
+        // A send between the two replays forwards the first only.
+        let c = closed_after(
+            &["first", "second"],
+            &[
+                replay("p"),
+                replay("r1"),
+                send("s1", "a1"),
+                replay("r2"),
+                send("s2", "a1"),
+            ],
+        );
+        assert!(c.unforwarded.is_empty(), "{c:?}");
     }
 
     #[test]
