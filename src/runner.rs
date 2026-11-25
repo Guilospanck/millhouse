@@ -18,13 +18,14 @@ use crate::osh::{
 use crate::playbook::{
     Action, AttachmentNote, CLEANUP_SCRIPT, ClaudeReport, FOLLOW_UP, Phase, PlanStep, QUICK_TURN,
     SavedPlan, TicketFiles, Usage, answer_argv, build_plan, classify, follow_up_plan,
-    judge_verdict, legacy_plan, parse_question, parse_report, takes_messages, usage_line,
+    judge_verdict, legacy_plan, parse_question, parse_report, quick_plan, takes_messages,
+    usage_line,
 };
 use crate::playbooks::{self, PlaybookFile};
 use crate::projects::{PROJECTS_DIR, check_repo_url, read_project};
 use crate::runner_state::{
-    Asked, Chat, KeptSession, Mode, Queued, RunRecord, RunnerState, RunnerStatus, StepProgress,
-    TicketState, WaitReason,
+    Asked, Chat, KeptSession, Mode, Queued, QuickTurn, RunRecord, RunnerState, RunnerStatus,
+    StepProgress, TicketState, WaitReason,
 };
 use crate::store::{self, Filter, IfStatus, Store, StoreError, TicketEntry};
 use crate::ticket::{Context, Priority, Question, Status, Ticket};
@@ -170,6 +171,14 @@ const DETAIL_PART_CHARS: usize = 900;
 const OWNER: &str = "owner";
 /// The history note of a ticket sent back to `queued` for a follow-up run.
 const FOLLOW_UP_NOTE: &str = "runner: follow-up run for the owner's message";
+/// What the live part says after a quick turn that left changes in the worktree.
+const QUICK_CHANGED: &str = "files changed; a follow-up run would check and push them";
+/// History note when a quick turn in flight was cut by a restart.
+const QUICK_CUT: &str = "runner: quick turn cut by a restart";
+/// History note when a quick turn's kept session could not be resumed.
+const QUICK_LOST: &str = "runner: quick turn: could not continue the agent's session";
+/// History note when a pending quick turn has no session to resume.
+const QUICK_DROPPED: &str = "runner: quick turn dropped: no agent session";
 
 /// Tries of a resumed run's first ticket read before a store IO error counts as a failure.
 const STORE_READ_TRIES: u32 = 3;
@@ -856,6 +865,10 @@ struct Inner<T: OshTransport> {
     /// creating them, so a run of one waits (see `wait_created`) instead of applying.
     creating: Mutex<HashMap<String, Instant>>,
     create_wait: CreateWait,
+    /// The status a run keeps its ticket in, when not `working`: a quick turn's ticket
+    /// stays in the status it had when the turn started. Moving it out of that status
+    /// cancels the run.
+    stays: Mutex<HashMap<String, Status>>,
 }
 
 pub struct Runner<T: OshTransport> {
@@ -1096,6 +1109,7 @@ impl<T: OshTransport> Runner<T> {
                 applying: Default::default(),
                 inboxes: Default::default(),
                 creating: Default::default(),
+                stays: Default::default(),
                 create_wait: extras.create_wait,
             }),
         }
@@ -1107,9 +1121,10 @@ impl<T: OshTransport> Runner<T> {
         *lock(&self.inner.save_osh) = Some(osh);
     }
 
-    /// Start runs for `queued` tickets, most urgent first and then oldest id first, until
-    /// `max_concurrent` are running. Returns without waiting for them. A ticket already in
-    /// the running set (started by an earlier wake, or resumed) is skipped.
+    /// Start runs for `queued` tickets, most urgent first and then oldest id first, then
+    /// the pending quick turns in the same order, until `max_concurrent` are running.
+    /// Returns without waiting for them. A ticket already in the running set (started by
+    /// an earlier wake, or resumed) is skipped.
     ///
     /// Before claiming anything, osh is pinged once. If it cannot be reached, every ticket
     /// stays `queued` with no history written, and wakes are skipped for a pause that
@@ -1124,10 +1139,13 @@ impl<T: OshTransport> Runner<T> {
         queued.retain(|t| t.context.is_none_or(|c| self.pause_until(c).is_none()));
         // `list` is in id order and the sort is stable, so equal priorities stay oldest first.
         queued.sort_by_key(|t| rank(t.priority));
+        let quick = self.quick_starts().await;
         let max = self.inner.cfg.runner.max_concurrent;
         {
             let running = lock(&self.inner.running);
-            if self.busy(&running) >= max || queued.iter().all(|t| running.contains(&t.id)) {
+            if self.busy(&running) >= max
+                || queued.iter().chain(&quick).all(|t| running.contains(&t.id))
+            {
                 return;
             }
         }
@@ -1150,6 +1168,51 @@ impl<T: OshTransport> Runner<T> {
             }
             self.spawn_run(t.id, |me, id| async move { me.run_ticket(&id).await });
         }
+        for t in quick {
+            if !self.claim(&t.id, max) {
+                continue;
+            }
+            self.spawn_run(t.id, |me, id| async move { me.run_quick(&id).await });
+        }
+    }
+
+    /// Take a running slot for ticket `id` if one is free and it has no run: whether it
+    /// was taken.
+    fn claim(&self, id: &str, max: usize) -> bool {
+        let mut running = lock(&self.inner.running);
+        if self.busy(&running) >= max || !running.insert(id.to_string()) {
+            return false;
+        }
+        lock(&self.inner.admitted).insert(id.to_string());
+        true
+    }
+
+    /// The tickets with a pending quick turn and no run, whose context is not paused, most
+    /// urgent first and then oldest id first.
+    async fn quick_starts(&self) -> Vec<Ticket> {
+        let ids: Vec<String> = self
+            .inner
+            .state
+            .tickets()
+            .into_iter()
+            .filter(|(_, t)| t.start == Some(Mode::Quick))
+            .map(|(id, _)| id)
+            .filter(|id| !lock(&self.inner.running).contains(id))
+            .collect();
+        let mut out = Vec::new();
+        for id in ids {
+            if let Ok(t) = self.with_store(move |s| s.get(&id)).await
+                && t.context.is_none_or(|c| self.pause_until(c).is_none())
+            {
+                out.push(t);
+            }
+        }
+        out.sort_by(|a, b| {
+            rank(a.priority)
+                .cmp(&rank(b.priority))
+                .then(a.id.cmp(&b.id))
+        });
+        out
     }
 
     /// Clean up after `done` tickets the runner worked on (see [`needs_cleanup`]), at most
@@ -1291,6 +1354,11 @@ impl<T: OshTransport> Runner<T> {
             self.publish_chat(&id, &t);
         }
         self.drop_stale_starts().await;
+        for (id, t) in self.inner.state.tickets() {
+            if let Some(q) = t.quick {
+                self.cut_quick(&id, q).await;
+            }
+        }
         let mut live = Vec::new();
         for rec in self.inner.state.all() {
             if lock(&self.inner.running).contains(&rec.ticket) {
@@ -1667,6 +1735,253 @@ impl<T: OshTransport> Runner<T> {
             self.after_run(id, &end).await;
         }
         self.forget(id).await;
+    }
+
+    /// A quick turn for ticket `id`, whose slot the caller has taken: its kept session
+    /// resumed with the first queued message, as one Claude step that never writes the
+    /// ticket's status and saves no record. The ticket stays in the status it had (see
+    /// `stays`); moving it cancels the turn. A `working`, `needs_you`, `queued` or `done`
+    /// ticket gets no turn: the pending start goes, the queue stays. Once the turn ends,
+    /// changes in the worktree are noted, and messages still queued start the next turn.
+    async fn run_quick(&self, id: &str) {
+        let t = {
+            let id2 = id.to_string();
+            match self.with_store(move |s| s.get(&id2)).await {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("millhouse: runner: {id}: {e}");
+                    return;
+                }
+            }
+        };
+        let kept = self.inner.state.ticket(id);
+        if kept.start != Some(Mode::Quick) {
+            return;
+        }
+        let s0 = t.status;
+        let ready = !matches!(
+            s0,
+            Status::Working | Status::NeedsYou | Status::Queued | Status::Done
+        );
+        let (session, q) = match (ready, &kept.session, kept.queue.first()) {
+            (true, Some(s), Some(q)) => (s.clone(), q.clone()),
+            (r, s, _) => {
+                if r && s.is_none() {
+                    self.comment(id, QUICK_DROPPED).await;
+                }
+                self.drop_quick_start(id).await;
+                return;
+            }
+        };
+        let loaded = match self.settings(&t) {
+            Ok(v) => self.load_playbooks().await.map(|files| (v, files)),
+            Err(r) => Err(r),
+        };
+        let ((ctx, project), files) = match loaded {
+            Ok(v) => v,
+            Err(r) => {
+                self.comment(id, &reason("runner: quick turn: ", &r)).await;
+                self.drop_quick_start(id).await;
+                return;
+            }
+        };
+        // `settings` has checked the context.
+        let Some(context) = t.context else { return };
+        // A hit by another ticket since `tick` looked: the next tick tries again.
+        if self.pause_until(context).is_some() {
+            return;
+        }
+        let sandbox = sandbox_name(context, &project);
+        let sel = playbooks::select(&files, &t);
+        let first = queued_line(&kept, &q);
+        let mut plan = quick_plan(&sel, &t, ctx.stage_max_secs, utc_stamp(), &session, &first);
+        lock(&self.inner.stays).insert(id.to_string(), s0);
+        self.inner.status.set_notice(id, None);
+        self.show_step(id, &plan, None, None);
+        let r = self.quick_turn(id, &sandbox, context, &mut plan, &q).await;
+        let _g = self.inner.routing.lock().await;
+        let again = r.is_some_and(|ok| ok);
+        let cleared = self
+            .keep(id, move |t| {
+                t.quick = None;
+                if !again {
+                    return;
+                }
+                // Messages that never went in start the next turn.
+                if !t.queue.is_empty() && t.session.is_some() && t.start.is_none() {
+                    t.start = Some(Mode::Quick);
+                }
+            })
+            .await;
+        if let Err(e) = cleared {
+            eprintln!("millhouse: runner: {id}: cannot end the quick turn: {e}");
+        }
+        lock(&self.inner.stays).remove(id);
+        self.inner.status.clear_step(id);
+    }
+
+    /// The job of a quick turn for ticket `id`, answering queued message `q`, followed to
+    /// its end. `None`: it did not start (the start is dropped, the message stays queued,
+    /// or after a move nothing is done); `Some(passed)` once it ran.
+    async fn quick_turn(
+        &self,
+        id: &str,
+        sandbox: &str,
+        context: Context,
+        plan: &mut SavedPlan,
+        q: &Queued,
+    ) -> Option<bool> {
+        let step = plan.steps[plan.index].clone();
+        let Action::Exec { argv, .. } = &step.action else {
+            return None;
+        };
+        // Never start once the owner has moved the ticket.
+        if self.left_working(id).await {
+            self.drop_quick_start(id).await;
+            return None;
+        }
+        let started = Instant::now();
+        let job = match self
+            .inner
+            .osh
+            .exec_start(sandbox, argv, step.max_secs)
+            .await
+        {
+            Ok(j) => j,
+            Err(e) => {
+                let note = reason_head("runner: quick turn could not start: ", &e.to_string());
+                self.comment(id, &note).await;
+                self.drop_quick_start(id).await;
+                return None;
+            }
+        };
+        let (job2, q2) = (job.clone(), q.clone());
+        let taken = self
+            .keep(id, move |t| {
+                t.quick = Some(QuickTurn {
+                    job: job2,
+                    text: q2.text.clone(),
+                });
+                t.start = None;
+                if let Some(at) = t.queue.iter().position(|e| *e == q2) {
+                    t.queue.remove(at);
+                }
+            })
+            .await;
+        if let Err(e) = taken {
+            eprintln!("millhouse: runner: {id}: cannot record the quick turn: {e}");
+        }
+        let r = self
+            .end_exec(
+                id,
+                sandbox,
+                Some(context),
+                plan,
+                &job,
+                Some(started),
+                &mut None,
+            )
+            .await;
+        // A usage-limit hit saves a record for a restart to follow; a quick turn has none.
+        if self.inner.state.get(id).is_some() {
+            self.forget(id).await;
+        }
+        match &r {
+            Ok(()) => self.quick_question(id, sandbox, plan).await,
+            // The owner moved the ticket: its job is cancelled, nothing more is written.
+            Err(StepFail::Fatal(End::Cancelled)) => return Some(false),
+            Err(StepFail::SessionLost { .. }) => {
+                self.comment(id, QUICK_LOST).await;
+                let note = format!("message to the agent, not read: {}", q.text);
+                self.comment_as(id, &note, OWNER).await;
+                return Some(false);
+            }
+            // Noted by `limit_hit`. The message goes back first in the queue, and the
+            // turn starts again once the pause is over.
+            Err(StepFail::Again) => {
+                let q2 = q.clone();
+                let back = self
+                    .keep(id, move |t| {
+                        if !t.queue.contains(&q2) {
+                            t.queue.insert(0, q2);
+                        }
+                        t.start = Some(Mode::Quick);
+                    })
+                    .await;
+                if let Err(e) = back {
+                    eprintln!("millhouse: runner: {id}: cannot keep the quick turn's message: {e}");
+                }
+            }
+            Err(
+                StepFail::Roadblock(why)
+                | StepFail::RoadblockTold(why, _)
+                | StepFail::Fatal(End::Blocked(why)),
+            ) => self.comment(id, &reason("runner: ", why)).await,
+            Err(_) => {}
+        }
+        self.quick_changes(id, sandbox, plan).await;
+        Some(r.is_ok())
+    }
+
+    /// After a quick turn that passed: a question the agent left (no hook files, so the
+    /// ticket is never `needs_you`) becomes a runner note the owner sees.
+    async fn quick_question(&self, id: &str, sandbox: &str, plan: &SavedPlan) {
+        let Ok(out) = self.read_file(sandbox, &plan.files().question()).await else {
+            return;
+        };
+        if out.exit_code != 0 {
+            return;
+        }
+        let text = match parse_question(out.stdout.as_bytes()) {
+            Ok((t, _)) => t,
+            Err(_) => "(unreadable)".to_string(),
+        };
+        let note = format!("runner: quick turn: the agent asked: {text}");
+        self.comment(id, &note).await;
+    }
+
+    /// After a quick turn: changes in the worktree are noted and shown on the live part.
+    async fn quick_changes(&self, id: &str, sandbox: &str, plan: &SavedPlan) {
+        let tree = plan.files().worktree();
+        let argv = ["git", "-C", &tree, "status", "--porcelain"].map(String::from);
+        match self.exec_retried(sandbox, &argv, &tree).await {
+            Ok(r) if r.exit_code == 0 && !r.stdout.trim().is_empty() => {
+                self.comment(id, &format!("runner: quick turn: {QUICK_CHANGED}"))
+                    .await;
+                self.inner
+                    .status
+                    .set_notice(id, Some(QUICK_CHANGED.to_string()));
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("millhouse: runner: {id}: quick turn: git status: {e}"),
+        }
+    }
+
+    /// Clear ticket `id`'s pending quick turn; its queue stays.
+    async fn drop_quick_start(&self, id: &str) {
+        if let Err(e) = self.keep(id, |t| t.start = None).await {
+            eprintln!("millhouse: runner: {id}: cannot clear the quick turn start: {e}");
+        }
+    }
+
+    /// At a restart, a quick turn still in flight ends: its job is cancelled, a note says
+    /// so, and its message becomes an owner comment unless the job's output shows claude
+    /// read it.
+    async fn cut_quick(&self, id: &str, q: QuickTurn) {
+        self.cancel(&q.job).await;
+        let (mut scan, mut at) = (InboxScan::new(), 0u64);
+        self.scan_output(&q.job, &mut at, &mut scan).await;
+        self.comment(id, QUICK_CUT).await;
+        if scan.replayed() == 0 {
+            let note = format!(
+                "message to the agent, not read before the quick turn was cut by a restart: {}",
+                q.text
+            );
+            self.comment_as(id, &note, OWNER).await;
+        }
+        if let Err(e) = self.keep(id, |t| t.quick = None).await {
+            eprintln!("millhouse: runner: {id}: cannot clear the cut quick turn: {e}");
+        }
     }
 
     /// A claimed run's pending follow-up, from the ticket's kept state read before the
@@ -3623,12 +3938,16 @@ impl<T: OshTransport> Runner<T> {
             .map_err(|e| format!("not base64: {e}"))
     }
 
-    /// Whether ticket `id` is gone or no longer `working`. A store IO error is not taken
-    /// as an owner change.
+    /// Whether ticket `id` is gone or no longer in the status its run keeps it in
+    /// (`stays`; `working` when absent). A store IO error is not taken as an owner change.
     async fn left_working(&self, id: &str) -> bool {
         let id2 = id.to_string();
+        let stays = lock(&self.inner.stays)
+            .get(id)
+            .copied()
+            .unwrap_or(Status::Working);
         match self.with_store(move |s| s.get(&id2)).await {
-            Ok(t) => t.status != Status::Working,
+            Ok(t) => t.status != stays,
             Err(StoreError::Io(_)) => false,
             Err(_) => true,
         }
@@ -3697,6 +4016,7 @@ impl<T: OshTransport> Runner<T> {
     async fn crashed(&self, id: &str, e: JoinError) {
         eprintln!("millhouse: runner: {id}: run crashed");
         self.inner.status.clear_step(id);
+        lock(&self.inner.stays).remove(id);
         let text = panic_text(e);
         let r = if text.trim().is_empty() {
             "runner crashed".to_string()

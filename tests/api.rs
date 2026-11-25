@@ -1541,6 +1541,30 @@ mod live {
     }
 
     #[tokio::test]
+    async fn live_follows_a_quick_turn_on_a_ticket_in_review() {
+        let (a, status, f, id) = live_app();
+        a.store
+            .set_status(&id, millhouse::ticket::Status::InReview, None, "owner")
+            .unwrap();
+        // A quick turn keeps the ticket in review: the run being active keeps it open.
+        status.set_active(&id, true);
+        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live")).await;
+        assert_eq!(
+            s.next().await.unwrap(),
+            json!({"kind": "waiting", "why": "starting"})
+        );
+        f.job("j1", vec![text(1, "a")], 16);
+        status.set_step(&id, step(1, "quick turn", Some("j1"), true));
+        assert_eq!(s.kind().await, "step:null");
+        assert_eq!(s.kind().await, "text:1");
+        f.end("j1");
+        status.clear_step(&id);
+        status.set_active(&id, false);
+        a.changes.send(()).unwrap();
+        assert_eq!(s.next().await, None);
+    }
+
+    #[tokio::test]
     async fn live_ends_when_the_run_ends() {
         let (a, status, f, id) = live_app();
         // No run at all: the stream ends at once.

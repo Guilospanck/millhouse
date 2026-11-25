@@ -1222,9 +1222,13 @@ impl Feed {
         let _ = self.follow(q, &tx).await;
     }
 
-    /// Whether the ticket still has a run that may show a step: `working` or `needs_you`
-    /// (an unreadable store counts as yes, and is looked at again).
+    /// Whether the ticket still has a run that may show a step: one is active (a quick
+    /// turn keeps the ticket's status), or it is `working` or `needs_you` (an unreadable
+    /// store counts as yes, and is looked at again).
     async fn ticket_runs(&self) -> bool {
+        if self.status.is_active(&self.id) {
+            return true;
+        }
         let (store, id) = (self.store.clone(), self.id.clone());
         match tokio::task::spawn_blocking(move || store.get(&id)).await {
             Ok(Ok(t)) => matches!(t.status, Status::Working | Status::NeedsYou),

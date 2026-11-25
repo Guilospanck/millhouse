@@ -7786,3 +7786,421 @@ async fn a_follow_up_killed_after_working_is_a_failed_step() {
     );
     assert!(env.state.ticket(&id).queue.is_empty());
 }
+
+// ---- Quick turns ----
+
+use millhouse::runner_state::QuickTurn;
+
+const QUICK_CHANGED: &str = "files changed; a follow-up run would check and push them";
+const QUICK_FIRST: &str = "The owner sent you a message after your work ended: why X?";
+
+/// An `in_review` ticket after an earlier run: the kept session `s-1` (~$0.40 so far),
+/// "why X?" queued, `start = Quick`.
+fn quick_ticket<T: OshTransport>(env: &Env<T>) -> String {
+    let id = queued(env, Priority::Normal, Context::Personal);
+    env.store
+        .set_status(&id, Status::InReview, None, "runner")
+        .unwrap();
+    env.store
+        .set_pr_url(&id, "https://github.com/o/app/pull/7", "runner")
+        .unwrap();
+    env.state
+        .update_ticket(&id, |s| {
+            s.session = Some(kept_s1());
+            s.queue.push(q("why X?"));
+            s.start = Some(Mode::Quick);
+        })
+        .unwrap();
+    id
+}
+
+/// The quick turn's output: its first line `first` replayed, then a result whose session
+/// total is $0.60.
+fn quick_output_for(first: &str) -> String {
+    format!(
+        "{}{}\n",
+        replay(first),
+        json!({"type":"result","subtype":"success","is_error":false,"num_turns":3,
+            "total_cost_usd":0.6,"result":"because Y","session_id":"s-1"})
+    )
+}
+
+fn quick_output() -> String {
+    quick_output_for(QUICK_FIRST)
+}
+
+/// `git status --porcelain` printing `out`.
+fn git_status(out: &str) -> Result<Value, OshError> {
+    Ok(json!({"exit_code": 0, "stdout": out, "stderr": ""}))
+}
+
+/// The quick turn's job `j-q` keeps running until its result follows its first line;
+/// `git status` then prints `changes`.
+fn script_quick(fake: &FakeTransport, changes: &str) {
+    fake.script("sandbox_exec", vec![job("j-q"), git_status(changes)]);
+    fake.script("job_status", vec![running()]);
+    fake.script(
+        "job_cancel",
+        vec![Ok(json!({"job": "j-q", "state": "cancelled"}))],
+    );
+}
+
+fn status_lines(t: &Ticket) -> usize {
+    t.history.iter().filter(|h| h.text.contains("→")).count()
+}
+
+fn is_git_status(argv: &[String], id: &str) -> bool {
+    argv == ["git", "-C", &files(id).worktree(), "status", "--porcelain"]
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quick_turn_keeps_the_status() {
+    let env = setup(1);
+    let id = quick_ticket(&env);
+    let lines = status_lines(&ticket(&env, &id));
+    script_quick(&env.fake, "");
+    env.fake.output("j-q", &quick_output());
+    bounded(run_once(&env)).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert_eq!(status_lines(&t), lines, "{:#?}", t.history);
+    assert!(calls_of(&env.fake, "sandbox_apply").is_empty());
+    let a = exec_argvs(&env);
+    assert_eq!(a.len(), 2, "{a:#?}");
+    assert_eq!(a[0][2], CLAUDE_STEP_SCRIPT);
+    assert_eq!(a[0][4], files(&id).quick_result());
+    assert!(resumes_s1(&a[0]), "{:?}", a[0]);
+    assert!(!a[0].iter().any(|x| x == "--settings"), "{:?}", a[0]);
+    assert!(is_git_status(&a[1], &id), "{:?}", a[1]);
+    assert!(
+        has_note(
+            &t,
+            "comment: runner: quick turn: 3 turns, ~$0.20 (estimate)"
+        ),
+        "{:#?}",
+        t.history
+    );
+    let s = env.state.ticket(&id);
+    assert_eq!(s.start, None);
+    assert_eq!(s.quick, None);
+    assert!(s.queue.is_empty(), "{:?}", s.queue);
+    assert_eq!(s.session.as_ref().map(|k| k.cost_usd), Some(0.6));
+    assert!(env.state.get(&id).is_none());
+    assert!(env.status.steps().is_empty());
+    assert_eq!(env.status.chat_of(&id).and_then(|c| c.notice), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quick_turn_that_changed_files_says_so() {
+    let env = setup(1);
+    let id = quick_ticket(&env);
+    script_quick(&env.fake, " M src/x.rs\n");
+    env.fake.output("j-q", &quick_output());
+    bounded(run_once(&env)).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert!(
+        has_note(&t, &format!("comment: runner: quick turn: {QUICK_CHANGED}")),
+        "{:#?}",
+        t.history
+    );
+    let chats = env.status.chats();
+    assert_eq!(
+        chats
+            .iter()
+            .find(|(k, _)| *k == id)
+            .and_then(|(_, c)| c.notice.as_deref()),
+        Some(QUICK_CHANGED)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quick_turn_takes_a_slot() {
+    let env = setup(1);
+    let id = quick_ticket(&env);
+    script_quick(&env.fake, "");
+    env.fake.script("sandbox_apply", vec![unreachable()]);
+    env.runner.tick().await;
+    eventually(|| !calls_of(&env.fake, "job_status").is_empty()).await;
+    let other = queued(&env, Priority::Urgent, Context::Personal);
+    env.runner.tick().await;
+    assert_eq!(ticket(&env, &other).status, Status::Queued);
+    assert!(calls_of(&env.fake, "sandbox_apply").is_empty());
+    env.fake.output("j-q", &quick_output());
+    bounded(env.runner.wait_idle()).await;
+    assert_eq!(ticket(&env, &id).status, Status::InReview);
+    bounded(run_once(&env)).await;
+    let t = ticket(&env, &other);
+    assert!(
+        t.history.iter().any(|h| h.text.contains("runner: started")),
+        "{:#?}",
+        t.history
+    );
+}
+
+/// A ticket whose quick turn, job `j-q`, was in flight when the runner stopped; `out`
+/// is that job's output.
+async fn quick_cut(out: &str) -> (Env, String) {
+    let env = setup(1);
+    let id = quick_ticket(&env);
+    env.state
+        .update_ticket(&id, |s| {
+            s.queue.clear();
+            s.start = None;
+            s.quick = Some(QuickTurn {
+                job: "j-q".into(),
+                text: "why X?".into(),
+            });
+        })
+        .unwrap();
+    env.fake.output("j-q", out);
+    env.fake.script(
+        "job_cancel",
+        vec![Ok(json!({"job": "j-q", "state": "cancelled"}))],
+    );
+    env.runner.resume().await;
+    bounded(env.runner.wait_idle()).await;
+    (env, id)
+}
+
+const QUICK_UNREAD: &str =
+    "message to the agent, not read before the quick turn was cut by a restart: why X?";
+
+#[tokio::test(start_paused = true)]
+async fn a_quick_turn_cut_by_a_restart_keeps_an_unread_message() {
+    let (env, id) = quick_cut("").await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert!(has_owner_note(&t, QUICK_UNREAD), "{:#?}", t.history);
+    assert!(
+        has_note(&t, "comment: runner: quick turn cut by a restart"),
+        "{:#?}",
+        t.history
+    );
+    let cancels = calls_of(&env.fake, "job_cancel");
+    assert_eq!(cancels.len(), 1, "{cancels:#?}");
+    assert_eq!(cancels[0]["job"], "j-q");
+    assert_eq!(env.state.ticket(&id).quick, None);
+
+    let (env, id) = quick_cut(&replay(QUICK_FIRST)).await;
+    let t = ticket(&env, &id);
+    assert!(!mentions_messages(&t), "{:#?}", t.history);
+    assert!(has_note(&t, "comment: runner: quick turn cut by a restart"));
+    assert_eq!(calls_of(&env.fake, "job_cancel").len(), 1);
+    assert_eq!(env.state.ticket(&id).quick, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn moving_the_ticket_during_a_quick_turn_cancels_it() {
+    for to in [Status::Done, Status::Queued, Status::Backlog] {
+        let env = setup(1);
+        let id = quick_ticket(&env);
+        script_quick(&env.fake, "");
+        env.runner.tick().await;
+        eventually(|| !calls_of(&env.fake, "job_status").is_empty()).await;
+        env.store.set_status(&id, to, None, "owner").unwrap();
+        let lines = status_lines(&ticket(&env, &id));
+        bounded(env.runner.wait_idle()).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, to, "{to:?}: {:#?}", t.history);
+        assert_eq!(status_lines(&t), lines, "{to:?}: {:#?}", t.history);
+        let cancels = calls_of(&env.fake, "job_cancel");
+        assert_eq!(cancels.len(), 1, "{to:?}: {cancels:#?}");
+        assert_eq!(cancels[0]["job"], "j-q");
+        assert!(!exec_argvs(&env).iter().any(|a| is_git_status(a, &id)));
+        let s = env.state.ticket(&id);
+        assert_eq!(s.quick, None);
+        assert_eq!(s.start, None);
+        assert!(env.status.steps().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quick_turn_whose_session_is_gone_keeps_the_message() {
+    let env = setup(1);
+    let id = quick_ticket(&env);
+    let lines = status_lines(&ticket(&env, &id));
+    let gone = json!({"type":"result","subtype":"error_during_execution","is_error":true,
+        "num_turns":0,"total_cost_usd":0.0,
+        "result":"No conversation found with session ID: s-1"});
+    env.fake.script("sandbox_exec", vec![job("j-q")]);
+    env.fake.script("job_status", vec![exited(1)]);
+    env.fake.output("j-q", &format!("{gone}\n"));
+    bounded(run_once(&env)).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert_eq!(status_lines(&t), lines, "{:#?}", t.history);
+    assert!(
+        has_note(
+            &t,
+            "comment: runner: quick turn: could not continue the agent's session"
+        ),
+        "{:#?}",
+        t.history
+    );
+    assert!(
+        has_owner_note(&t, "message to the agent, not read: why X?"),
+        "{:#?}",
+        t.history
+    );
+    let s = env.state.ticket(&id);
+    assert!(s.queue.is_empty(), "{:?}", s.queue);
+    assert_eq!((s.start, s.quick), (None, None));
+    assert_eq!(exec_argvs(&env).len(), 1);
+}
+
+/// What Claude Code prints when the subscription limit refuses the call.
+fn quick_limit_hit() -> String {
+    let v = json!({"type": "result", "subtype": "success", "is_error": true,
+        "api_error": "usage_limit_reached", "api_error_status": 429,
+        "num_turns": 1, "total_cost_usd": 0.0,
+        "result": "You've hit your session limit · resets 3pm (Europe/Berlin)"});
+    format!("{}{v}\n", replay(QUICK_FIRST))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quick_turn_respects_a_usage_limit_pause() {
+    let env = setup(1);
+    let id = quick_ticket(&env);
+    script_quick(&env.fake, "");
+    env.fake.output("j-q", &quick_limit_hit());
+    bounded(run_once(&env)).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert!(
+        t.history.iter().any(|h| h.actor == "runner"
+            && h.text
+                .starts_with("comment: runner: quick turn: Claude usage limit reached")),
+        "{:#?}",
+        t.history
+    );
+    assert!(!env.status.pauses().is_empty());
+    assert!(env.state.get(&id).is_none());
+    // The message waits for the pause to end; until then no quick turn starts.
+    let s = env.state.ticket(&id);
+    assert_eq!(s.start, Some(Mode::Quick));
+    assert_eq!(s.queue, vec![q("why X?")]);
+    assert_eq!(s.quick, None);
+    let n = exec_argvs(&env).len();
+    bounded(run_once(&env)).await;
+    assert_eq!(exec_argvs(&env).len(), n);
+    assert_eq!(env.state.ticket(&id).start, Some(Mode::Quick));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quick_turn_that_hits_its_budget_keeps_the_status() {
+    let env = setup(1);
+    let id = quick_ticket(&env);
+    let lines = status_lines(&ticket(&env, &id));
+    script_quick(&env.fake, "");
+    let over = json!({"type":"result","subtype":"error_max_budget_usd","is_error":true,
+        "num_turns":4,"total_cost_usd":2.0,"result":"","session_id":"s-1"});
+    env.fake
+        .output("j-q", &format!("{}{over}\n", replay(QUICK_FIRST)));
+    bounded(run_once(&env)).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert_eq!(status_lines(&t), lines, "{:#?}", t.history);
+    assert!(
+        has_note(
+            &t,
+            "comment: runner: quick turn hit its budget (~$2.00, estimate)"
+        ),
+        "{:#?}",
+        t.history
+    );
+    assert_eq!(env.state.ticket(&id).quick, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_of_the_ticket_waits_for_its_quick_turn() {
+    let env = setup(2);
+    let id = quick_ticket(&env);
+    script_quick(&env.fake, "");
+    env.fake.script("sandbox_apply", vec![unreachable()]);
+    env.runner.tick().await;
+    eventually(|| !calls_of(&env.fake, "job_status").is_empty()).await;
+    // The owner queues the ticket: its run never starts beside the quick turn.
+    env.store
+        .set_status(&id, Status::Queued, None, "owner")
+        .unwrap();
+    env.runner.tick().await;
+    bounded(env.runner.wait_idle()).await;
+    bounded(run_once(&env)).await;
+    let calls = env.fake.calls();
+    let at = |tool: &str| calls.iter().position(|(t, _)| t == tool);
+    let (cancel, apply) = (at("job_cancel"), at("sandbox_apply"));
+    assert!(cancel.is_some() && apply.is_some(), "{calls:#?}");
+    assert!(cancel < apply, "{calls:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_in_a_quick_turn_becomes_a_runner_comment() {
+    let env = setup(1);
+    let id = quick_ticket(&env);
+    env.fake.answer_no_question(false);
+    script_quick(&env.fake, "");
+    env.fake.script(
+        "sandbox_exec",
+        vec![
+            job("j-q"),
+            result_file(r#"{"question":"which db?"}"#),
+            git_status(""),
+        ],
+    );
+    env.fake.output("j-q", &quick_output());
+    bounded(run_once(&env)).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert!(t.question.is_none());
+    assert!(
+        has_note(
+            &t,
+            "comment: runner: quick turn: the agent asked: which db?"
+        ),
+        "{:#?}",
+        t.history
+    );
+    let a = exec_argvs(&env);
+    assert_eq!(a[1], ["cat", &files(&id).question()]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_left_after_a_quick_turn_start_the_next_one() {
+    let env = setup(1);
+    let id = quick_ticket(&env);
+    env.state
+        .update_ticket(&id, |s| s.queue.push(q("and Y?")))
+        .unwrap();
+    script_quick(&env.fake, "");
+    // The job ends at the first look: "and Y?" never went in.
+    env.fake.script("job_status", vec![exited(0)]);
+    env.fake.output("j-q", &quick_output());
+    bounded(run_once(&env)).await;
+    let s = env.state.ticket(&id);
+    assert_eq!(s.queue, vec![q("and Y?")]);
+    assert_eq!(s.start, Some(Mode::Quick));
+    assert_eq!(env.status.chat_of(&id).unwrap().start, Some(Mode::Quick));
+    env.fake
+        .script("sandbox_exec", vec![job("j-q2"), git_status("")]);
+    env.fake.output(
+        "j-q2",
+        &quick_output_for("The owner sent you a message after your work ended: and Y?"),
+    );
+    bounded(run_once(&env)).await;
+    let a = exec_argvs(&env);
+    assert_eq!(a.len(), 4, "{a:#?}");
+    assert!(resumes_s1(&a[2]), "{:?}", a[2]);
+    let s = env.state.ticket(&id);
+    assert!(s.queue.is_empty(), "{:?}", s.queue);
+    assert_eq!(s.start, None);
+    assert_eq!(ticket(&env, &id).status, Status::InReview);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quick_start_survives_a_restart() {
+    let env = setup(1);
+    let id = quick_ticket(&env);
+    env.runner.resume().await;
+    assert_eq!(env.state.ticket(&id).start, Some(Mode::Quick));
+}

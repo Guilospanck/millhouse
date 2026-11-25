@@ -55,6 +55,11 @@ impl TicketFiles {
         format!("{}/step-result.json", self.dir)
     }
 
+    /// The result file of a quick turn, so it never removes the run's `result.json`.
+    pub fn quick_result(&self) -> String {
+        format!("{}/quick-result.json", self.dir)
+    }
+
     /// Where an agent leaves a question for the owner instead of a result.
     pub fn question(&self) -> String {
         format!("{}/question.json", self.dir)
@@ -793,6 +798,64 @@ pub fn follow_up_plan(
         message: None,
     });
     p
+}
+
+/// A quick turn's list: the one step [`QUICK_TURN`], which resumes `session` with the
+/// owner's message `first` and nothing else. No `--settings`: the `Stop` hook would ask
+/// for `result.json`. Its result file is [`TicketFiles::quick_result`], and it never
+/// retries.
+pub fn quick_plan(
+    sel: &Selection,
+    t: &Ticket,
+    default_max_secs: Option<u64>,
+    started: String,
+    session: &KeptSession,
+    first: &str,
+) -> SavedPlan {
+    let files = TicketFiles::for_ticket(&t.id);
+    let project_dir = files.worktree();
+    let line = format!("{FOLLOW_UP_LEAD}{first}");
+    let mut argv = claude_argv(
+        &files.quick_result(),
+        &files,
+        &project_dir,
+        &line,
+        &sel.budget,
+        false,
+    );
+    argv.extend(["--resume".to_string(), session.id.clone()]);
+    SavedPlan {
+        steps: vec![PlanStep {
+            name: QUICK_TURN.into(),
+            phase: Phase::Agent,
+            action: Action::Exec {
+                argv,
+                verdict: false,
+            },
+            max_secs: default_max_secs,
+            claude: true,
+        }],
+        index: 0,
+        attempt: 1,
+        attempts: 0,
+        on_roadblock: Vec::new(),
+        after: Vec::new(),
+        project_dir,
+        agent_prompt: line,
+        pr_url: None,
+        started,
+        files: sel.files.clone(),
+        spent_usd: 0.0,
+        run_max_usd: sel.run_max_usd,
+        agent_budget: sel.budget.clone(),
+        hooks: false,
+        ticket_dir: files.dir,
+        resumed: Some(Resumed {
+            session_id: session.id.clone(),
+            base_usd: session.cost_usd,
+            message: None,
+        }),
+    }
 }
 
 /// Today's list (`prepare`, `agent`, `check-result`) with no retries, for a run recorded
@@ -3608,6 +3671,62 @@ mod tests {
             "{first}"
         );
         assert!(first.contains("https://github.com/o/app/pull/7"), "{first}");
+    }
+
+    #[test]
+    fn a_quick_plan_is_one_resumed_step_without_hooks() {
+        let sel = Selection {
+            before: vec![def("b1", StepKind::Run("make deps".into()))],
+            after: vec![def("a1", StepKind::Run("make test".into()))],
+            attempts: 2,
+            budget: Budget {
+                max_usd: Some(1.5),
+                ..Budget::default()
+            },
+            ..Selection::default()
+        };
+        let f = tf();
+        let p = quick_plan(
+            &sel,
+            &ticket(),
+            Some(900),
+            "20261125T101500".into(),
+            &kept_s1(),
+            "why X?",
+        );
+        assert_eq!(names(&p), [QUICK_TURN]);
+        let s = &p.steps[0];
+        assert!(s.claude);
+        assert_eq!(s.phase, Phase::Agent);
+        assert!(!verdict(s));
+        assert_eq!(s.max_secs, Some(900));
+        let a = argv(s);
+        assert_eq!(a[2], CLAUDE_STEP_SCRIPT);
+        assert_eq!(a[4], f.quick_result());
+        assert_eq!(f.quick_result(), format!("{}/quick-result.json", f.dir));
+        assert!(!a.contains(&"--settings".to_string()), "{a:?}");
+        assert!(
+            a.windows(2)
+                .any(|w| w[0] == "--max-budget-usd" && w[1] == "1.5"),
+            "{a:?}"
+        );
+        assert_eq!(
+            first_line(a),
+            "The owner sent you a message after your work ended: why X?"
+        );
+        assert_eq!(a[a.len() - 2..], ["--resume", "s-1"]);
+        assert!(!p.hooks);
+        assert_eq!(p.attempts, 0);
+        assert!(p.after.is_empty() && p.on_roadblock.is_empty());
+        assert_eq!(p.ticket_dir, f.dir);
+        assert_eq!(
+            p.resumed,
+            Some(Resumed {
+                session_id: "s-1".into(),
+                base_usd: 0.4,
+                message: None,
+            })
+        );
     }
 
     #[test]
