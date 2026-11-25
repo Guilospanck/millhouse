@@ -8,8 +8,8 @@
 use crate::config::{Config, ContextConfig, read_osh_token};
 use crate::follow::{FOLLOW_EVERY, Followers};
 use crate::gh::github_slug;
-pub use crate::inbox::MessageError;
 use crate::inbox::{APPEND_SCRIPT, COUNT_SCRIPT, Inbox, InboxScan, relay_text, user_line};
+pub use crate::inbox::{MessageError, Sent};
 use crate::live::{is_blank, outcome_of};
 use crate::osh::{
     ExecResult, HttpTransport, JobInfo, JobState, OshClient, OshError, OshTransport, OutputReader,
@@ -24,8 +24,8 @@ use crate::playbook::{
 use crate::playbooks::{self, PlaybookFile};
 use crate::projects::{PROJECTS_DIR, check_repo_url, read_project};
 use crate::runner_state::{
-    Asked, Chat, KeptSession, Mode, Queued, QuickTurn, RunRecord, RunnerState, RunnerStatus,
-    StepProgress, TicketState, WaitReason,
+    Asked, Chat, KeptSession, Message, Mode, Queued, QuickTurn, RunRecord, RunnerState,
+    RunnerStatus, StepProgress, TicketState, WaitReason,
 };
 use crate::store::{self, Filter, IfStatus, Store, StoreError, TicketEntry};
 use crate::ticket::{Context, Priority, Question, Status, Ticket};
@@ -563,6 +563,13 @@ struct FollowUpStart {
 /// Whether `step` resumes `plan`'s kept session (a follow-up or a quick turn).
 fn resumes_kept(plan: &SavedPlan, step: &PlanStep) -> bool {
     plan.resumed.is_some() && step.claude && matches!(step.name.as_str(), FOLLOW_UP | QUICK_TURN)
+}
+
+/// A sub-agent id as claude gives them: 1 to 64 ASCII letters, digits, `_` or `-`.
+fn valid_agent_id(a: &str) -> bool {
+    (1..=64).contains(&a.len())
+        && a.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// The line a queued message goes in as: its text, or the relay wording when it is for a
@@ -1518,67 +1525,195 @@ impl<T: OshTransport> Runner<T> {
         }
     }
 
-    /// The owner's message to the Claude step running on ticket `id`: 1 to
-    /// `ANSWER_MAX_CHARS` characters, not only blanks. It is appended to the step's inbox
-    /// with one exec, never retried: claude reads it when its turn ends. When osh's reply
-    /// to it is lost, the inbox's lines are counted to tell whether it landed; a message
-    /// that cannot be told is counted as written, so the step never ends before it is
-    /// read (`MaybeUnsent`). The inbox is locked from the check to the count, so the end
-    /// decision sees the message either written and counted or refused. A message that
-    /// comes after the end decision is kept as an owner comment (`Finished`).
+    /// The owner's message `m` to ticket `id`'s agent: 1 to `ANSWER_MAX_CHARS`
+    /// characters, not only blanks; `m.agent`, when set, a sub-agent id the main agent
+    /// relays it to. It is routed by where the ticket is, under `routing`, so no run's
+    /// end or follow-up start is decided in between:
+    ///
+    /// - into the running Claude step, once its prompt is replayed and while its end is
+    ///   not decided, when no queued message waits before it (`Sent`);
+    /// - queued while a run, a pending start or a quick turn is under way, and while the
+    ///   ticket is `queued`: the next Claude step takes it after its prompt, or the run's
+    ///   end starts a follow-up for it (`Queued`);
+    /// - refused for a `needs_you` ticket (the answer box), a `done` one, and one no agent
+    ///   has worked on (no kept session);
+    /// - otherwise it starts what `m.mode` asks (`Started`): a follow-up run (the ticket
+    ///   goes `queued`) or a quick turn (the status stays).
+    ///
+    /// Into a step it is appended to the inbox with one exec, never retried: claude reads
+    /// it when its turn ends. When osh's reply to it is lost, the inbox's lines are counted
+    /// to tell whether it landed; a message that cannot be told is counted as written, so
+    /// the step never ends before it is read (`MaybeUnsent`). The inbox is locked from the
+    /// check to the count, so the end decision sees the message either written and counted
+    /// or queued.
     ///
     /// The work runs in a task of its own, so a caller that stops waiting (a dropped HTTP
     /// request) cannot cut it between the append and the count.
-    pub async fn message(&self, id: &str, text: &str) -> Result<(), MessageError> {
-        let (r, id, text) = (self.clone(), id.to_string(), text.to_string());
-        tokio::spawn(async move { r.deliver(&id, &text).await })
+    pub async fn message(&self, id: &str, m: Message) -> Result<Sent, MessageError> {
+        let (r, id) = (self.clone(), id.to_string());
+        tokio::spawn(async move { r.deliver(&id, m).await })
             .await
             .unwrap_or_else(|e| Err(MessageError::Store(format!("the message task failed: {e}"))))
     }
 
-    async fn deliver(&self, id: &str, text: &str) -> Result<(), MessageError> {
+    async fn deliver(&self, id: &str, m: Message) -> Result<Sent, MessageError> {
         // Text with nothing left once cleaned would replay as no text.
-        if is_blank(text) {
+        if is_blank(&m.text) {
             return Err(MessageError::Empty);
         }
-        if text.chars().count() > ANSWER_MAX_CHARS {
+        if m.text.chars().count() > ANSWER_MAX_CHARS {
             return Err(MessageError::TooLong);
         }
-        let inbox = lock(&self.inner.inboxes).get(id).cloned();
-        let Some(inbox) = inbox else {
-            let id2 = id.to_string();
-            let t = self
-                .with_store(move |s| s.get(&id2))
-                .await
-                .map_err(|e| MessageError::Store(e.to_string()))?;
-            return Err(if t.status == Status::NeedsYou {
-                MessageError::NeedsYou
-            } else {
-                MessageError::NoAgent
-            });
-        };
-        let mut inbox = inbox.lock().await;
-        if let Err(e) = inbox.admit() {
-            if e == MessageError::Finished {
-                let note =
-                    format!("message to the agent, kept (the agent had just finished): {text}");
-                self.comment_as(id, &note, OWNER).await;
-            }
-            return Err(e);
+        if m.agent.as_deref().is_some_and(|a| !valid_agent_id(a)) {
+            return Err(MessageError::BadAgent);
         }
+        let routing = self.inner.routing.lock().await;
+        let inbox = lock(&self.inner.inboxes).get(id).cloned();
+        if let Some(inbox) = inbox {
+            let mut inbox = inbox.lock().await;
+            // Read under the inbox's lock, which a flush holds too.
+            let kept = self.inner.state.ticket(id);
+            // A queued message goes in first, so the order holds.
+            if !inbox.admit() || !kept.queue.is_empty() {
+                self.enqueue(id, &m, None).await?;
+                return Ok(Sent::Queued);
+            }
+            // The step's end waits on the inbox's lock held here, not on `routing`.
+            drop(routing);
+            return self.append_message(&mut inbox, &kept, m).await;
+        }
+        let id2 = id.to_string();
+        let t = self
+            .with_store(move |s| s.get(&id2))
+            .await
+            .map_err(|e| MessageError::Store(e.to_string()))?;
+        match t.status {
+            Status::NeedsYou => return Err(MessageError::NeedsYou),
+            Status::Done => return Err(MessageError::Done),
+            // A run is under way, or comes: its first Claude step takes the message.
+            Status::Working | Status::Queued => {
+                self.enqueue(id, &m, None).await?;
+                return Ok(Sent::Queued);
+            }
+            _ => {}
+        }
+        let kept = self.inner.state.ticket(id);
+        // A follow-up or quick turn is on its way: the message joins it.
+        if kept.start.is_some() || kept.quick.is_some() {
+            self.enqueue(id, &m, None).await?;
+            return Ok(Sent::Queued);
+        }
+        if kept.session.is_none() {
+            return Err(MessageError::NoSession);
+        }
+        match m.mode {
+            Mode::FollowUp => self.start_follow_up(id, t.status, &m).await,
+            Mode::Quick => {
+                self.enqueue(id, &m, Some(Mode::Quick)).await?;
+                // Nothing on the board changes to wake a tick.
+                self.spawn_tick();
+                Ok(Sent::Started)
+            }
+        }
+    }
+
+    /// Queue `m` for ticket `id`, last, and set its pending start to `start` when given.
+    async fn enqueue(
+        &self,
+        id: &str,
+        m: &Message,
+        start: Option<Mode>,
+    ) -> Result<Queued, MessageError> {
+        let q = Queued {
+            text: m.text.clone(),
+            target: m.agent.clone(),
+            queued_at: OffsetDateTime::now_utc(),
+        };
+        let q2 = q.clone();
+        self.keep(id, move |t| {
+            t.queue.push(q2);
+            if start.is_some() {
+                t.start = start;
+            }
+        })
+        .await
+        .map_err(|e| MessageError::Store(format!("cannot queue the message: {e}")))?;
+        Ok(q)
+    }
+
+    /// Queue `m` and start a follow-up run for it: the pending start is written first,
+    /// then the ticket moves from `from` to `queued` with a history line. A ticket the
+    /// owner moved meanwhile keeps the message queued, with no start; when the move
+    /// cannot be written the message is taken back.
+    async fn start_follow_up(
+        &self,
+        id: &str,
+        from: Status,
+        m: &Message,
+    ) -> Result<Sent, MessageError> {
+        let q = self.enqueue(id, m, Some(Mode::FollowUp)).await?;
+        let moved = self
+            .guarded(id, from, |s, id, expect| {
+                s.set_status_if(id, expect, Status::Queued, Some(FOLLOW_UP_NOTE), ACTOR)
+            })
+            .await;
+        if moved == Wrote::Done {
+            return Ok(Sent::Started);
+        }
+        let failed = moved == Wrote::Failed;
+        let undo = self
+            .keep(id, move |t| {
+                t.start = None;
+                if failed && let Some(at) = t.queue.iter().position(|e| *e == q) {
+                    t.queue.remove(at);
+                }
+            })
+            .await;
+        if let Err(e) = undo {
+            eprintln!("millhouse: runner: {id}: cannot drop the follow-up start: {e}");
+        }
+        if failed {
+            Err(MessageError::Store("cannot start the follow-up run".into()))
+        } else {
+            Ok(Sent::Queued)
+        }
+    }
+
+    /// Run a `tick` in a task of its own, kept with the runs so `wait_idle` sees it.
+    fn spawn_tick(&self) {
+        let me = self.clone();
+        let h = tokio::spawn(async move { me.tick().await });
+        let mut tasks = lock(&self.inner.tasks);
+        tasks.retain(|h| !h.is_finished());
+        tasks.push(h);
+    }
+
+    /// Append `m` to the running step's `inbox`, admitted by the caller: its text, or the
+    /// relay wording when it is for a sub-agent.
+    async fn append_message(
+        &self,
+        inbox: &mut Inbox,
+        kept: &TicketState,
+        m: Message,
+    ) -> Result<Sent, MessageError> {
+        let q = Queued {
+            text: m.text,
+            target: m.agent,
+            queued_at: OffsetDateTime::now_utc(),
+        };
         let argv = [
             "sh",
             "-c",
             APPEND_SCRIPT,
             "sh",
             &inbox.path,
-            &user_line(text),
+            &user_line(&queued_line(kept, &q)),
         ]
         .map(String::from);
         match self.inner.osh.exec_wait(&inbox.sandbox, &argv).await {
             Ok(r) if r.exit_code == 0 => {
-                inbox.wrote(text.to_string(), None);
-                Ok(())
+                inbox.wrote(q.text, q.target);
+                Ok(Sent::Sent)
             }
             Ok(r) => {
                 let why: String = r.stderr.trim().chars().take(200).collect();
@@ -1598,12 +1733,12 @@ impl<T: OshTransport> Runner<T> {
                 .flatten();
                 match count {
                     Some(n) if n > inbox.written() => {
-                        inbox.wrote(text.to_string(), None);
-                        Ok(())
+                        inbox.wrote(q.text, q.target);
+                        Ok(Sent::Sent)
                     }
                     Some(_) => Err(MessageError::Unsent(e.to_string())),
                     None => {
-                        inbox.wrote(text.to_string(), None);
+                        inbox.wrote(q.text, q.target);
                         Err(MessageError::MaybeUnsent(e.to_string()))
                     }
                 }
@@ -4346,9 +4481,9 @@ pub async fn start_with<T: OshTransport, F: OshTransport>(
         Box::pin(async move { r.answer(&id, &text).await })
     })));
     let messaging = runner.clone();
-    status.set_messenger(Some(Arc::new(move |id, text| {
+    status.set_messenger(Some(Arc::new(move |id, m| {
         let r = messaging.clone();
-        Box::pin(async move { r.message(&id, &text).await })
+        Box::pin(async move { r.message(&id, m).await })
     })));
     let followers = Followers::new(follow_osh, FOLLOW_EVERY);
     status.set_live(Some(Arc::new(move |job, claude| {

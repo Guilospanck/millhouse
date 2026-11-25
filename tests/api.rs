@@ -849,27 +849,36 @@ fn fake_answerer(store: Store) -> millhouse::runner_state::Answerer {
     })
 }
 
-/// A fake runner messenger: refuses like the real one for backlog and the title `late`.
+/// A fake runner messenger: checks like the real one; answers by the ticket's title
+/// (`sent`, `queued`, `started`, `done`), else no session. Each message it takes is
+/// noted on the ticket as `mode agent`.
 fn fake_messenger(store: Store) -> millhouse::runner_state::Messenger {
-    use millhouse::inbox::MessageError;
-    std::sync::Arc::new(move |id: String, text: String| {
+    use millhouse::inbox::{MessageError, Sent};
+    std::sync::Arc::new(move |id: String, m: millhouse::runner_state::Message| {
         let store = store.clone();
         Box::pin(async move {
-            if text.trim().is_empty() {
+            if m.text.trim().is_empty() {
                 return Err(MessageError::Empty);
             }
-            if text.chars().count() > 4000 {
+            if m.text.chars().count() > 4000 {
                 return Err(MessageError::TooLong);
+            }
+            if m.agent.as_deref().is_some_and(|a| a.contains(' ')) {
+                return Err(MessageError::BadAgent);
             }
             let t = store
                 .get(&id)
                 .map_err(|e| MessageError::Store(e.to_string()))?;
-            if t.status == millhouse::ticket::Status::Backlog {
-                Err(MessageError::NoAgent)
-            } else if t.title.as_deref() == Some("late") {
-                Err(MessageError::Finished)
-            } else {
-                Ok(())
+            let seen = format!("{:?} {:?}", m.mode, m.agent);
+            store
+                .comment(&id, &seen, "owner")
+                .map_err(|e| MessageError::Store(e.to_string()))?;
+            match t.title.as_deref() {
+                Some("sent") => Ok(Sent::Sent),
+                Some("queued") => Ok(Sent::Queued),
+                Some("started") => Ok(Sent::Started),
+                Some("done") => Err(MessageError::Done),
+                _ => Err(MessageError::NoSession),
             }
         })
     })
@@ -893,10 +902,14 @@ fn app_with_runner() -> (App, RunnerStatus) {
 }
 
 fn mk_ticket(app: &App) -> String {
+    mk_titled(app, "t")
+}
+
+fn mk_titled(app: &App, title: &str) -> String {
     app.store
         .create(
             millhouse::store::NewTicket {
-                title: "t".into(),
+                title: title.into(),
                 project: "p".into(),
                 context: millhouse::ticket::Context::Personal,
                 tags: vec![],
@@ -960,57 +973,32 @@ async fn answer_route_refuses_empty_and_over_long_text() {
 }
 
 #[tokio::test]
-async fn message_route_sends_with_202() {
+async fn message_route_answers_the_status() {
     let (a, _) = app_with_runner();
-    let id = mk_ticket(&a);
-    a.store
-        .set_status(&id, millhouse::ticket::Status::Working, None, "owner")
-        .unwrap();
-    let uri = format!("/api/tickets/{id}/message");
-    let (s, v) = send_json(&a.app, json_req("POST", &uri, json!({"text": "hi"}))).await;
-    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
-    assert_eq!(v, json!({"sent": true}));
+    for status in ["sent", "queued", "started"] {
+        let id = mk_titled(&a, status);
+        let uri = format!("/api/tickets/{id}/message");
+        let (s, v) = send_json(&a.app, json_req("POST", &uri, json!({"text": "hi"}))).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+        assert_eq!(v, json!({ "status": status }));
+    }
 }
 
 #[tokio::test]
 async fn message_route_refuses_with_409_and_the_reason() {
     let (a, status) = app_with_runner();
+    for (title, why) in [
+        ("t", "no agent has worked on this ticket yet; queue it"),
+        ("done", "the ticket is done; its worktree is gone"),
+    ] {
+        let id = mk_titled(&a, title);
+        let uri = format!("/api/tickets/{id}/message");
+        let (s, v) = send_json(&a.app, json_req("POST", &uri, json!({"text": "hi"}))).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        assert_eq!(v, json!({ "error": why }));
+    }
     let id = mk_ticket(&a);
     let uri = format!("/api/tickets/{id}/message");
-    let (s, v) = send_json(&a.app, json_req("POST", &uri, json!({"text": "hi"}))).await;
-    assert_eq!(s, StatusCode::CONFLICT, "{v}");
-    assert!(
-        v["error"]
-            .as_str()
-            .unwrap()
-            .contains("no agent step is running"),
-        "{v}"
-    );
-    let late = a
-        .store
-        .create(
-            millhouse::store::NewTicket {
-                title: "late".into(),
-                project: "p".into(),
-                context: millhouse::ticket::Context::Personal,
-                tags: vec![],
-                description: String::new(),
-                priority: None,
-            },
-            "owner",
-        )
-        .unwrap()
-        .id;
-    a.store
-        .set_status(&late, millhouse::ticket::Status::Working, None, "owner")
-        .unwrap();
-    let uri2 = format!("/api/tickets/{late}/message");
-    let (s, v) = send_json(&a.app, json_req("POST", &uri2, json!({"text": "hi"}))).await;
-    assert_eq!(s, StatusCode::CONFLICT, "{v}");
-    assert_eq!(
-        v["error"],
-        "the agent just finished; your message is kept as a comment"
-    );
     status.set_stopped("off");
     let (s, v) = send_json(&a.app, json_req("POST", &uri, json!({"text": "hi"}))).await;
     assert_eq!(s, StatusCode::CONFLICT);
@@ -1018,18 +1006,62 @@ async fn message_route_refuses_with_409_and_the_reason() {
 }
 
 #[tokio::test]
-async fn message_route_refuses_empty_and_over_long_text() {
+async fn message_route_refuses_bad_input() {
     let (a, _) = app_with_runner();
-    let id = mk_ticket(&a);
-    a.store
-        .set_status(&id, millhouse::ticket::Status::Working, None, "owner")
-        .unwrap();
+    let id = mk_titled(&a, "sent");
     let uri = format!("/api/tickets/{id}/message");
-    for text in ["  ".to_string(), "x".repeat(4001)] {
-        let (s, v) = send_json(&a.app, json_req("POST", &uri, json!({"text": text}))).await;
-        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    for body in [
+        json!({"text": "  "}),
+        json!({"text": "x".repeat(4001)}),
+        json!({"text": "hi", "agent": "a b"}),
+    ] {
+        let (s, v) = send_json(&a.app, json_req("POST", &uri, body.clone())).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}: {v}");
         assert!(v["error"].is_string());
     }
+    let (s, v) = send_json(
+        &a.app,
+        json_req("POST", &uri, json!({"text": "hi", "mode": "loud"})),
+    )
+    .await;
+    assert!(s.is_client_error(), "{s}: {v}");
+    // Nothing reached the runner but the checked ones.
+    assert!(
+        !a.store
+            .get(&id)
+            .unwrap()
+            .history
+            .iter()
+            .any(|h| h.text.contains("FollowUp") || h.text.contains("Quick"))
+    );
+}
+
+#[tokio::test]
+async fn message_route_passes_mode_and_agent() {
+    let (a, _) = app_with_runner();
+    let id = mk_titled(&a, "started");
+    let uri = format!("/api/tickets/{id}/message");
+    let body = json!({"text": "hi", "mode": "quick", "agent": "a6f2fde616f365df0"});
+    let (s, v) = send_json(&a.app, json_req("POST", &uri, body)).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let (s, _) = send_json(&a.app, json_req("POST", &uri, json!({"text": "hi"}))).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let seen: Vec<String> = a
+        .store
+        .get(&id)
+        .unwrap()
+        .history
+        .iter()
+        .filter(|h| h.actor == "owner" && h.text.starts_with("comment: "))
+        .map(|h| h.text.clone())
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            "comment: Quick Some(\"a6f2fde616f365df0\")",
+            "comment: FollowUp None"
+        ]
+    );
 }
 
 #[tokio::test]

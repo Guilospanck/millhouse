@@ -15,6 +15,7 @@ use time::OffsetDateTime;
 use tokio::sync::watch;
 
 use crate::follow::Subscription;
+use crate::inbox::Sent;
 use crate::playbook::SavedPlan;
 use crate::runner::{AnswerError, MessageError};
 use crate::ticket::Ticket;
@@ -82,12 +83,24 @@ pub struct Queued {
 }
 
 /// How queued messages are handled once the ticket can take them.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     #[default]
     FollowUp,
     Quick,
+}
+
+/// A message the owner sends to a ticket's agent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Message {
+    pub text: String,
+    /// How it is handled when no Claude step runs: a follow-up run or a quick turn.
+    pub mode: Mode,
+    /// A sub-agent id it is for, relayed by the main agent.
+    pub agent: Option<String>,
 }
 
 /// A quick turn in flight: the job running it and the message it answers.
@@ -528,9 +541,10 @@ pub const NO_RUN_LIMIT: Duration = Duration::from_secs(60);
 /// What a running runner does with an answer: `(ticket id, answer text)`.
 pub type AnswerFuture = Pin<Box<dyn Future<Output = Result<Ticket, AnswerError>> + Send>>;
 pub type Answerer = Arc<dyn Fn(String, String) -> AnswerFuture + Send + Sync>;
-/// What a running runner does with a message to a running agent: `(ticket id, text)`.
-pub type MessageFuture = Pin<Box<dyn Future<Output = Result<(), MessageError>> + Send>>;
-pub type Messenger = Arc<dyn Fn(String, String) -> MessageFuture + Send + Sync>;
+/// What a running runner does with the owner's message to a ticket's agent:
+/// `(ticket id, message)`.
+pub type MessageFuture = Pin<Box<dyn Future<Output = Result<Sent, MessageError>> + Send>>;
+pub type Messenger = Arc<dyn Fn(String, Message) -> MessageFuture + Send + Sync>;
 /// Follow a job's events: `(job id, whether it is a Claude step's job)`.
 pub type LiveSource = Arc<dyn Fn(String, bool) -> Subscription + Send + Sync>;
 
@@ -966,9 +980,14 @@ mod status_tests {
     async fn stopping_clears_the_messenger() {
         let s = RunnerStatus::default();
         assert!(s.messenger().is_none());
-        s.set_messenger(Some(Arc::new(|_, _| Box::pin(async { Ok(()) }))));
+        s.set_messenger(Some(Arc::new(|_, _| Box::pin(async { Ok(Sent::Sent) }))));
         let send = s.messenger().expect("a messenger while running");
-        assert_eq!(send("T-1".into(), "hi".into()).await, Ok(()));
+        let m = Message {
+            text: "hi".into(),
+            mode: Mode::FollowUp,
+            agent: None,
+        };
+        assert_eq!(send("T-1".into(), m).await, Ok(Sent::Sent));
         s.set_stopped("off");
         assert!(s.messenger().is_none());
     }

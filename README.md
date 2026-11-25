@@ -98,7 +98,7 @@ An agent can stop and ask you a question instead of guessing. Any Claude step ca
 
 ### Type to the agent
 
-While a Claude step of a `working` ticket runs, you can send its agent a message; the running session reads it as if you had typed it into Claude Code (1 to 4000 characters). On the board press `i` in the TUI (terminal user interface) or use the text box on the web. API: `POST /api/tickets/{id}/message` with `{"text":"..."}` answers 202 `{"sent":true}`, 400 for empty or too long text, 409 with the reason when it cannot be sent, 404 for an unknown ticket. MCP: the tool `message_agent(id, text)`.
+While a Claude step of a `working` ticket runs, you can send its agent a message; the running session reads it as if you had typed it into Claude Code (1 to 4000 characters). On the board press `i` in the TUI (terminal user interface) or use the text box on the web. API: `POST /api/tickets/{id}/message` with `{"text":"...", "mode":"follow_up"|"quick", "agent":"<sub-agent id>"}` (`mode` and `agent` optional) answers 202 `{"status":"sent"|"queued"|"started"}`, 400 for empty or too long text or a bad sub-agent id, 409 with the reason when it cannot be sent, 404 for an unknown ticket. MCP: the tool `message_agent(id, text, mode?, agent?)`.
 
 - A message is never lost without a word: claude reads it, or you are told it was not sent, or it is kept on the ticket as an owner comment.
 - The agent reads a message when its current turn ends. A message sent while it is still starting (before it has read its prompt) is refused with "the agent is starting; try again in a few seconds".

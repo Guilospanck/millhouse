@@ -499,16 +499,17 @@ async fn start_with_answerer() -> Server {
         },
     )));
     let st = store.clone();
+    // Each message taken is noted on the ticket as `mode agent`.
     status.set_messenger(Some(std::sync::Arc::new(
-        move |id: String, text: String| {
+        move |id: String, m: millhouse::runner_state::Message| {
             let st = st.clone();
             Box::pin(async move {
-                use millhouse::inbox::MessageError;
-                if text.trim().is_empty() {
+                use millhouse::inbox::{MessageError, Sent};
+                if m.text.trim().is_empty() {
                     return Err(MessageError::Empty);
                 }
-                st.get(&id)
-                    .map(|_| ())
+                st.comment(&id, &format!("{:?} {:?}", m.mode, m.agent), "owner")
+                    .map(|_| Sent::Queued)
                     .map_err(|e| MessageError::Store(e.to_string()))
             })
         },
@@ -556,7 +557,7 @@ async fn mcp_message_agent_sends_and_refuses() {
     let t = json_of(&call(&c, "create_ticket", new_ticket("a", "p", "personal")).await);
     let id = t["id"].as_str().unwrap();
     let r = call(&c, "message_agent", json!({"id": id, "text": "hi"})).await;
-    assert_eq!(json_of(&r), json!({"sent": true}));
+    assert_eq!(json_of(&r), json!({"status": "queued"}));
     let r = call(&c, "message_agent", json!({"id": id, "text": " "})).await;
     assert_eq!(r.is_error, Some(true));
     assert!(text(&r).contains("empty"), "{}", text(&r));
@@ -566,6 +567,34 @@ async fn mcp_message_agent_sends_and_refuses() {
     let r = call(&c2, "message_agent", json!({"id": "T-0001", "text": "hi"})).await;
     assert_eq!(r.is_error, Some(true));
     assert!(text(&r).contains("not running"), "{}", text(&r));
+}
+
+#[tokio::test]
+async fn mcp_message_agent_passes_mode_and_agent() {
+    let s = start_with_answerer().await;
+    let c = connect(&s).await;
+    let t = json_of(&call(&c, "create_ticket", new_ticket("a", "p", "personal")).await);
+    let id = t["id"].as_str().unwrap();
+    let args = json!({"id": id, "text": "hi", "mode": "quick", "agent": "a6f2fde616f365df0"});
+    let r = call(&c, "message_agent", args).await;
+    assert_eq!(json_of(&r), json!({"status": "queued"}));
+    call(&c, "message_agent", json!({"id": id, "text": "hi"})).await;
+    let seen: Vec<String> = s
+        .store
+        .get(id)
+        .unwrap()
+        .history
+        .iter()
+        .filter(|h| h.text.starts_with("comment: "))
+        .map(|h| h.text.clone())
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            "comment: Quick Some(\"a6f2fde616f365df0\")",
+            "comment: FollowUp None"
+        ]
+    );
 }
 
 #[tokio::test]

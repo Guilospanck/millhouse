@@ -128,6 +128,19 @@ pub struct AnswerParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct MessageParams {
+    pub id: String,
+    pub text: String,
+    /// When no Claude step runs: "follow_up" (default) starts a follow-up run, "quick" a
+    /// quick turn.
+    #[serde(default)]
+    pub mode: Option<crate::runner_state::Mode>,
+    /// A sub-agent's id; the main agent relays the message to it.
+    #[serde(default)]
+    pub agent: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct ListParams {
     pub project: Option<String>,
     pub context: Option<Context>,
@@ -578,15 +591,15 @@ impl TicketTools {
     }
 
     #[tool(
-        description = "Send a message to the agent working on a ticket while one of its Claude steps runs (status working); the running session reads it as if typed into Claude Code (1 to 4000 characters). Returns {\"sent\":true}, or why it was not sent."
+        description = "Send a message to the agent of a ticket at any time before done: into the running Claude step, queued for the next one, or (when none runs) as a follow-up run (mode \"follow_up\", default) or a quick turn (mode \"quick\"). agent: a sub-agent's id, relayed by the main agent. 1 to 4000 characters. Returns {\"status\":\"sent\"|\"queued\"|\"started\"}, or why not."
     )]
-    async fn message_agent(&self, Parameters(p): Parameters<AnswerParams>) -> CallToolResult {
+    async fn message_agent(&self, Parameters(p): Parameters<MessageParams>) -> CallToolResult {
         let id = p.id.clone();
         self.tracked("message_agent", Some(id), self.message(p))
             .await
     }
 
-    async fn message(&self, p: AnswerParams) -> CallToolResult {
+    async fn message(&self, p: MessageParams) -> CallToolResult {
         use crate::inbox::MessageError;
         let Some(send) = self.runner.messenger() else {
             return fail("the runner is not running");
@@ -597,8 +610,13 @@ impl TicketTools {
             Ok(Err(e)) => return store_fail(e),
             Err(_) => return fail("internal error"),
         }
-        match send(p.id, p.text).await {
-            Ok(()) => ok_json(&serde_json::json!({ "sent": true })),
+        let m = crate::runner_state::Message {
+            text: p.text,
+            mode: p.mode.unwrap_or_default(),
+            agent: p.agent,
+        };
+        match send(p.id, m).await {
+            Ok(sent) => ok_json(&serde_json::json!({ "status": sent })),
             Err(MessageError::Store(m)) => {
                 // The detail may name files; log it here, never send it.
                 eprintln!("millhouse: message failed: {m}");

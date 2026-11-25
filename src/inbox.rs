@@ -3,6 +3,8 @@
 
 use std::fmt;
 
+use serde::Serialize;
+
 use crate::live::{ClaudeParser, Event};
 pub use crate::live::{parse_relay, relay_text};
 use crate::runner::ANSWER_MAX_CHARS;
@@ -98,16 +100,9 @@ impl Inbox {
 
     /// Whether a message can go into the inbox now: once the step's prompt replay is
     /// seen ([`Inbox::accept`]) and while its end is not decided. Otherwise the caller
-    /// keeps the message for later (`Starting`: before the replay; `Finished`: after the
-    /// end decision).
-    pub fn admit(&self) -> Result<(), MessageError> {
-        if self.closing {
-            Err(MessageError::Finished)
-        } else if !self.accepting {
-            Err(MessageError::Starting)
-        } else {
-            Ok(())
-        }
+    /// queues the message for what comes next.
+    pub fn admit(&self) -> bool {
+        self.accepting && !self.closing
     }
 
     /// How many lines the inbox holds as far as the runner knows, the prompt included.
@@ -148,7 +143,7 @@ impl Inbox {
         if self.replayed >= 1 {
             self.accepting = true;
         }
-        self.admit().is_ok()
+        self.admit()
     }
 
     pub fn seen(&mut self, scan: &InboxScan) -> Option<bool> {
@@ -186,14 +181,26 @@ impl Inbox {
     }
 }
 
+/// Where a message the owner sent went.
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Sent {
+    /// Into the running Claude step.
+    Sent,
+    /// Queued for the next Claude step, or the follow-up that comes next.
+    Queued,
+    /// It started a follow-up run or a quick turn.
+    Started,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum MessageError {
     Empty,
     TooLong,
-    NoAgent,
+    BadAgent,
     NeedsYou,
-    Starting,
-    Finished,
+    NoSession,
+    Done,
     Unsent(String),
     /// osh's reply to the append was lost and the inbox could not be counted; the message
     /// is waited for as if written.
@@ -206,13 +213,10 @@ impl fmt::Display for MessageError {
         match self {
             Self::Empty => write!(f, "the message is empty"),
             Self::TooLong => write!(f, "a message is at most {ANSWER_MAX_CHARS} characters"),
-            Self::NoAgent => write!(f, "no agent step is running on this ticket"),
+            Self::BadAgent => write!(f, "the sub-agent id is not valid"),
             Self::NeedsYou => write!(f, "the agent waits for your answer; use the answer box"),
-            Self::Starting => write!(f, "the agent is starting; try again in a few seconds"),
-            Self::Finished => write!(
-                f,
-                "the agent just finished; your message is kept as a comment"
-            ),
+            Self::NoSession => write!(f, "no agent has worked on this ticket yet; queue it"),
+            Self::Done => write!(f, "the ticket is done; its worktree is gone"),
             Self::Unsent(e) => write!(f, "the message was not sent: {e}"),
             Self::MaybeUnsent(e) => write!(f, "the message may not have been sent: {e}"),
             Self::Store(e) => write!(f, "{e}"),
@@ -332,9 +336,9 @@ mod tests {
         assert!(ib.accept(&s));
         assert_eq!(ib.seen(&s), None);
         assert_eq!(ib.recounted(&s, 2), None);
-        assert_eq!(ib.admit(), Ok(()));
+        assert!(ib.admit());
         assert_eq!(ib.recounted(&s, 1), Some(true));
-        assert_eq!(ib.admit(), Err(MessageError::Finished));
+        assert!(!ib.admit());
         assert_eq!(ib.close(), (1, vec!["lost".to_string()]));
         // No result yet: a recount never ends the step.
         let mut ib = Inbox::new("s".into(), "p".into(), "step".into(), 2);
@@ -349,30 +353,30 @@ mod tests {
     #[test]
     fn an_inbox_admits_only_while_accepting_and_open() {
         let mut ib = Inbox::new("s".into(), "p".into(), "step".into(), 0);
-        assert_eq!(ib.admit(), Err(MessageError::Starting));
+        assert!(!ib.admit());
         // `seen` alone does not open it: `accept` does, once the prompt is replayed.
         assert_eq!(ib.seen(&scan(&[replay("p")])), None);
-        assert_eq!(ib.admit(), Err(MessageError::Starting));
+        assert!(!ib.admit());
         assert!(ib.accept(&scan(&[replay("p")])));
-        assert_eq!(ib.admit(), Ok(()));
+        assert!(ib.admit());
         let done = scan(&[replay("p"), result("success")]);
         assert_eq!(ib.seen(&done), Some(true));
-        assert_eq!(ib.admit(), Err(MessageError::Finished));
+        assert!(!ib.admit());
     }
 
     #[test]
     fn accept_opens_only_after_the_first_replay() {
         let mut ib = Inbox::new("s".into(), "p".into(), "step".into(), 1);
         assert!(!ib.accept(&scan(&[])));
-        assert_eq!(ib.admit(), Err(MessageError::Starting));
+        assert!(!ib.admit());
         assert!(ib.accept(&scan(&[replay("p")])));
-        assert_eq!(ib.admit(), Ok(()));
+        assert!(ib.admit());
         // `seen` keeps deciding the end; a decided end stops accepting.
         let done = scan(&[replay("p"), result("success")]);
         assert!(ib.accept(&done));
         assert_eq!(ib.seen(&done), Some(true));
         assert!(!ib.accept(&done));
-        assert_eq!(ib.admit(), Err(MessageError::Finished));
+        assert!(!ib.admit());
     }
 
     #[test]
@@ -393,6 +397,18 @@ mod tests {
         assert_eq!(
             MessageError::TooLong.to_string(),
             "a message is at most 4000 characters"
+        );
+        assert_eq!(
+            MessageError::NoSession.to_string(),
+            "no agent has worked on this ticket yet; queue it"
+        );
+        assert_eq!(
+            MessageError::Done.to_string(),
+            "the ticket is done; its worktree is gone"
+        );
+        assert_eq!(
+            MessageError::BadAgent.to_string(),
+            "the sub-agent id is not valid"
         );
         assert_eq!(
             MessageError::Unsent("x".into()).to_string(),

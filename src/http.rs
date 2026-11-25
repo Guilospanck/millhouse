@@ -800,11 +800,23 @@ async fn answer_ticket(
     }
 }
 
-/// Type to the agent of a running ticket; the runner checks everything.
+#[derive(Deserialize)]
+struct MessageBody {
+    text: String,
+    /// What starts when no Claude step runs: a follow-up run or a quick turn.
+    #[serde(default)]
+    mode: crate::runner_state::Mode,
+    /// A sub-agent id the main agent relays the message to.
+    #[serde(default)]
+    agent: Option<String>,
+}
+
+/// Send a message to the agent of a ticket; the runner checks everything and routes it
+/// by the ticket's state. 202 with where it went: `sent`, `queued` or `started`.
 async fn message_agent(
     State(s): State<AppState>,
     ApiPath(id): ApiPath<String>,
-    ApiJson(body): ApiJson<AnswerBody>,
+    ApiJson(body): ApiJson<MessageBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     use crate::inbox::MessageError;
     let id2 = id.clone();
@@ -814,13 +826,18 @@ async fn message_agent(
         .runner
         .messenger()
         .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "the runner is not running"))?;
-    match send(id, body.text).await {
-        Ok(()) => Ok((
+    let m = crate::runner_state::Message {
+        text: body.text,
+        mode: body.mode,
+        agent: body.agent,
+    };
+    match send(id, m).await {
+        Ok(sent) => Ok((
             StatusCode::ACCEPTED,
-            Json(serde_json::json!({ "sent": true })),
+            Json(serde_json::json!({ "status": sent })),
         )),
         Err(e) => Err(match e {
-            MessageError::Empty | MessageError::TooLong => {
+            MessageError::Empty | MessageError::TooLong | MessageError::BadAgent => {
                 ApiError::new(StatusCode::BAD_REQUEST, e.to_string())
             }
             // The detail may name files; log it here, never send it.
