@@ -46,7 +46,7 @@ describe('applyEvent', () => {
     expect(run([result]).rows).toHaveLength(1)
   })
 
-  it('a_subagent_event_is_indented_once', () => {
+  it('a_sub_agent_event_is_indented_once', () => {
     const s = run([text(1, 'top'), text(2, 'inner', 'toolu_1')])
     expect(s.rows.map((r) => r.depth)).toEqual([0, 1])
   })

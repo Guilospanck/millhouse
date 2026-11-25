@@ -72,7 +72,7 @@ enum Command {
     Follow {
         /// Ticket id, e.g. T-0007.
         ticket_id: String,
-        /// Show only this agent: 0 is the main agent, 1 the first helper, and so on.
+        /// Show only this agent: 0 is the main agent, 1 the first sub-agent, and so on.
         #[arg(long)]
         agent: Option<usize>,
     },

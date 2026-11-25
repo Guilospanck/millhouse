@@ -10,7 +10,7 @@ type StepEvent = Extract<LiveEvent, { kind: 'step' }>
 
 export interface LiveRow {
   event: LiveEvent
-  /** 1 for a subagent's event, else 0. */
+  /** 1 for a sub-agent's event, else 0. */
   depth: 0 | 1
   /** The result of a `tool` row, once it arrives. */
   result?: ToolResult

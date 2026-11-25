@@ -104,7 +104,7 @@ pub fn rule_verdict(f: &TicketFiles) -> String {
 }
 pub fn rule_question(f: &TicketFiles) -> String {
     format!(
-        "If you cannot go on without the owner's decision, write {} as {{\"question\":\"...\",\"choices\":[\"...\",\"...\"]}} (\"choices\" is optional) and stop, without writing the result file. Ask only what you cannot find out yourself. Only the main agent asks; a subagent reports back to it. If you go on after all, delete the file.",
+        "If you cannot go on without the owner's decision, write {} as {{\"question\":\"...\",\"choices\":[\"...\",\"...\"]}} (\"choices\" is optional) and stop, without writing the result file. Ask only what you cannot find out yourself. Only the main agent asks; a sub-agent reports back to it. If you go on after all, delete the file.",
         f.question()
     )
 }

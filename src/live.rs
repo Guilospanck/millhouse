@@ -1230,7 +1230,7 @@ mod tests {
     }
 
     #[test]
-    fn a_subagent_event_carries_its_parent() {
+    fn a_sub_agent_event_carries_its_parent() {
         let ev = parse(&assistant(
             json!([{"type":"text","text":"x"}]),
             json!("toolu_p"),
