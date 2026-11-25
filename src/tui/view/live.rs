@@ -41,8 +41,9 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
             key: AgentKey::Main,
             label: "main".into(),
             state: AgentState::Working,
-            cost_usd: None,
-            started: None,
+            agent_id: None,
+            tool_calls: 0,
+            took: None,
         });
     }
 

@@ -123,8 +123,8 @@ pub fn render(e: &Event, color: bool) -> Vec<String> {
 #[derive(Default)]
 pub struct Feed {
     agent: Option<usize>,
-    /// Ids of the Task calls that started helpers, in order of first appearance.
-    helpers: Vec<String>,
+    /// Ids of the Agent or Task calls that started sub-agents, in order of first appearance.
+    sub_agents: Vec<String>,
     /// The latest step seen: (index, total).
     step: Option<(u32, u32)>,
 }
@@ -141,7 +141,7 @@ impl Feed {
         match self.agent {
             None => true,
             Some(0) => parent.is_none(),
-            Some(n) => match (parent, self.helpers.get(n - 1)) {
+            Some(n) => match (parent, self.sub_agents.get(n - 1)) {
                 (Some(p), Some(h)) => p == h,
                 _ => false,
             },
@@ -156,7 +156,9 @@ impl Feed {
                 parent: None,
                 tool,
                 ..
-            } if tool == "Task" && !self.helpers.contains(id) => self.helpers.push(id.clone()),
+            } if (tool == "Task" || tool == "Agent") && !self.sub_agents.contains(id) => {
+                self.sub_agents.push(id.clone())
+            }
             Event::Step { index, total, .. } => self.step = Some((*index, *total)),
             _ => {}
         }
@@ -349,7 +351,13 @@ mod tests {
     }
 
     #[test]
-    fn agent_filter_follows_helpers_in_order() {
+    fn agent_filter_follows_sub_agents_in_order() {
+        for name in ["Task", "Agent"] {
+            let mut f = Feed::new(Some(1));
+            f.event(&tool("task1", None, name), false);
+            let own = f.event(&tool("t2", Some("task1"), "Read"), false).0;
+            assert_eq!(own, ["  Read x"], "{name}");
+        }
         let mut f = Feed::new(Some(1));
         f.event(&tool("task1", None, "Task"), false);
         let own = f.event(&tool("t2", Some("task1"), "Read"), false).0;

@@ -230,6 +230,7 @@ pub(super) fn agent_glyph(s: AgentState, tick: usize) -> (char, u32) {
         AgentState::Working => (theme::spinner(tick), theme::WORKING),
         AgentState::Asks => ('◉', theme::NEEDS_YOU),
         AgentState::Done => ('✓', theme::DONE),
+        AgentState::Failed => ('✗', theme::FAILED),
     }
 }
 

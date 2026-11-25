@@ -1,0 +1,477 @@
+[
+  {
+    "blocks": [],
+    "input": ""
+  },
+  {
+    "blocks": [
+      {
+        "inlines": [
+          {
+            "text": "plain text",
+            "type": "text"
+          }
+        ],
+        "type": "para"
+      }
+    ],
+    "input": "plain text"
+  },
+  {
+    "blocks": [
+      {
+        "inlines": [
+          {
+            "text": "Title",
+            "type": "text"
+          }
+        ],
+        "level": 1,
+        "type": "heading"
+      },
+      {
+        "inlines": [
+          {
+            "text": "Deep",
+            "type": "text"
+          }
+        ],
+        "level": 6,
+        "type": "heading"
+      },
+      {
+        "inlines": [
+          {
+            "text": "####### seven #nospace",
+            "type": "text"
+          }
+        ],
+        "type": "para"
+      }
+    ],
+    "input": "# Title\n###### Deep\n####### seven\n#nospace"
+  },
+  {
+    "blocks": [
+      {
+        "indent": 0,
+        "inlines": [
+          {
+            "text": "a",
+            "type": "text"
+          }
+        ],
+        "type": "bullet"
+      },
+      {
+        "indent": 0,
+        "inlines": [
+          {
+            "text": "b",
+            "type": "text"
+          }
+        ],
+        "type": "bullet"
+      },
+      {
+        "indent": 0,
+        "inlines": [
+          {
+            "text": "c",
+            "type": "text"
+          }
+        ],
+        "type": "bullet"
+      }
+    ],
+    "input": "- a\n* b\n+ c"
+  },
+  {
+    "blocks": [
+      {
+        "indent": 0,
+        "inlines": [
+          {
+            "text": "top",
+            "type": "text"
+          }
+        ],
+        "type": "bullet"
+      },
+      {
+        "indent": 1,
+        "inlines": [
+          {
+            "text": "nested",
+            "type": "text"
+          }
+        ],
+        "type": "bullet"
+      },
+      {
+        "indent": 2,
+        "inlines": [
+          {
+            "text": "deeper",
+            "type": "text"
+          }
+        ],
+        "type": "bullet"
+      }
+    ],
+    "input": "- top\n  - nested\n    - deeper"
+  },
+  {
+    "blocks": [
+      {
+        "inlines": [
+          {
+            "text": "one",
+            "type": "text"
+          }
+        ],
+        "number": "1",
+        "type": "numbered"
+      },
+      {
+        "inlines": [
+          {
+            "text": "two",
+            "type": "text"
+          }
+        ],
+        "number": "2",
+        "type": "numbered"
+      },
+      {
+        "inlines": [
+          {
+            "text": "twelve",
+            "type": "text"
+          }
+        ],
+        "number": "12",
+        "type": "numbered"
+      }
+    ],
+    "input": "1. one\n2. two\n12. twelve"
+  },
+  {
+    "blocks": [
+      {
+        "inlines": [
+          {
+            "text": "1) not a list 1.nospace",
+            "type": "text"
+          }
+        ],
+        "type": "para"
+      }
+    ],
+    "input": "1) not a list\n1.nospace"
+  },
+  {
+    "blocks": [
+      {
+        "inlines": [
+          {
+            "text": "bold",
+            "type": "bold"
+          },
+          {
+            "text": " and ",
+            "type": "text"
+          },
+          {
+            "text": "code",
+            "type": "code"
+          },
+          {
+            "text": " here",
+            "type": "text"
+          }
+        ],
+        "type": "para"
+      }
+    ],
+    "input": "**bold** and `code` here"
+  },
+  {
+    "blocks": [
+      {
+        "inlines": [
+          {
+            "text": "a * b *",
+            "type": "code"
+          },
+          {
+            "text": " and ",
+            "type": "text"
+          },
+          {
+            "text": "x",
+            "type": "bold"
+          }
+        ],
+        "type": "para"
+      }
+    ],
+    "input": "`a * b *` and **x**"
+  },
+  {
+    "blocks": [
+      {
+        "inlines": [
+          {
+            "text": "**unclosed bold",
+            "type": "text"
+          }
+        ],
+        "type": "para"
+      }
+    ],
+    "input": "**unclosed bold"
+  },
+  {
+    "blocks": [
+      {
+        "inlines": [
+          {
+            "text": "a `unclosed code",
+            "type": "text"
+          }
+        ],
+        "type": "para"
+      }
+    ],
+    "input": "a `unclosed code"
+  },
+  {
+    "blocks": [
+      {
+        "inlines": [
+          {
+            "text": " spaced ",
+            "type": "bold"
+          },
+          {
+            "text": " and ****",
+            "type": "text"
+          }
+        ],
+        "type": "para"
+      }
+    ],
+    "input": "** spaced ** and ****"
+  },
+  {
+    "blocks": [
+      {
+        "lines": [
+          "code",
+          "  indented"
+        ],
+        "type": "code"
+      }
+    ],
+    "input": "```\ncode\n  indented\n```"
+  },
+  {
+    "blocks": [
+      {
+        "lines": [
+          "fn main() {}"
+        ],
+        "type": "code"
+      },
+      {
+        "inlines": [
+          {
+            "text": "after",
+            "type": "text"
+          }
+        ],
+        "type": "para"
+      }
+    ],
+    "input": "```rust\nfn main() {}\n```\nafter"
+  },
+  {
+    "blocks": [
+      {
+        "lines": [
+          "unclosed fence",
+          "# not heading",
+          "**raw**"
+        ],
+        "type": "code"
+      }
+    ],
+    "input": "```\nunclosed fence\n# not heading\n**raw**"
+  },
+  {
+    "blocks": [
+      {
+        "inlines": [
+          {
+            "text": "intro",
+            "type": "text"
+          }
+        ],
+        "type": "para"
+      },
+      {
+        "lines": [
+          ""
+        ],
+        "type": "code"
+      },
+      {
+        "inlines": [
+          {
+            "text": "outro",
+            "type": "text"
+          }
+        ],
+        "type": "para"
+      }
+    ],
+    "input": "intro\n```\n\n```\n\noutro"
+  },
+  {
+    "blocks": [
+      {
+        "inlines": [
+          {
+            "text": "line one line two",
+            "type": "text"
+          }
+        ],
+        "type": "para"
+      },
+      {
+        "inlines": [
+          {
+            "text": "new para",
+            "type": "text"
+          }
+        ],
+        "type": "para"
+      }
+    ],
+    "input": "line one\nline two\n\nnew para"
+  },
+  {
+    "blocks": [
+      {
+        "inlines": [
+          {
+            "text": "text",
+            "type": "text"
+          }
+        ],
+        "type": "para"
+      },
+      {
+        "indent": 0,
+        "inlines": [
+          {
+            "text": "bullet right after",
+            "type": "text"
+          }
+        ],
+        "type": "bullet"
+      },
+      {
+        "inlines": [
+          {
+            "text": "more text",
+            "type": "text"
+          }
+        ],
+        "type": "para"
+      }
+    ],
+    "input": "text\n- bullet right after\nmore text"
+  },
+  {
+    "blocks": [
+      {
+        "inlines": [
+          {
+            "text": "Head with ",
+            "type": "text"
+          },
+          {
+            "text": "bold",
+            "type": "bold"
+          },
+          {
+            "text": " and ",
+            "type": "text"
+          },
+          {
+            "text": "code",
+            "type": "code"
+          }
+        ],
+        "level": 1,
+        "type": "heading"
+      }
+    ],
+    "input": "# Head with **bold** and `code`"
+  },
+  {
+    "blocks": [
+      {
+        "indent": 0,
+        "inlines": [
+          {
+            "text": "item with ",
+            "type": "text"
+          },
+          {
+            "text": "x*y",
+            "type": "code"
+          },
+          {
+            "text": " and ",
+            "type": "text"
+          },
+          {
+            "text": "b",
+            "type": "bold"
+          }
+        ],
+        "type": "bullet"
+      }
+    ],
+    "input": "- item with `x*y` and **b**"
+  },
+  {
+    "blocks": [
+      {
+        "inlines": [
+          {
+            "text": "héllo ",
+            "type": "text"
+          },
+          {
+            "text": "wörld",
+            "type": "bold"
+          },
+          {
+            "text": " ✓ ",
+            "type": "text"
+          },
+          {
+            "text": "ñ",
+            "type": "code"
+          }
+        ],
+        "type": "para"
+      }
+    ],
+    "input": "héllo **wörld** ✓ `ñ`"
+  }
+]

@@ -141,7 +141,7 @@ fn rows(app: &App, t: &Ticket, w: usize, zoomed: bool) -> Vec<Row> {
             .and_then(Value::as_u64)
             .map(|i| i as usize);
         let finished = t.status == crate::ticket::Status::Done;
-        let helpers = app
+        let sub_agents = app
             .agents
             .get(&t.id)
             .map_or(0, |a| a.list().len().saturating_sub(1));
@@ -153,8 +153,8 @@ fn rows(app: &App, t: &Ticket, w: usize, zoomed: bool) -> Vec<Row> {
                 _ if finished => timeline_done(s),
                 Some(c) if n < c => timeline_done(s),
                 Some(c) if n == c => {
-                    let who = if helpers > 0 {
-                        format!("main + {helpers} helpers")
+                    let who = if sub_agents > 0 {
+                        format!("main + {sub_agents} sub-agents")
                     } else {
                         "main".into()
                     };
@@ -183,12 +183,11 @@ fn rows(app: &App, t: &Ticket, w: usize, zoomed: bool) -> Vec<Row> {
                 Span::styled(format!("{g} "), theme::fg(c)),
                 Span::styled(a.label.clone(), theme::text()),
             ];
-            if let Some(s) = a.started {
-                let mins = (time::OffsetDateTime::now_utc() - s).whole_minutes().max(0);
-                spans.push(Span::styled(format!("  {mins}m"), theme::faint()));
-            }
-            if let Some(cost) = a.cost_usd {
-                spans.push(Span::styled(format!("  {}", usd(cost)), theme::faint()));
+            if let Some(d) = a.took {
+                spans.push(Span::styled(
+                    format!("  {}", super::super::agents::took(d)),
+                    theme::faint(),
+                ));
             }
             rows.push(Row::new(Line::from(spans)));
         }

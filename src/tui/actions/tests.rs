@@ -704,7 +704,7 @@ async fn tab_walks_the_agent_tabs_of_the_followed_ticket() {
         },
     );
     f.key(KeyCode::Tab).await;
-    assert_eq!(f.app.agent, AgentKey::Helper("h1".into()));
+    assert_eq!(f.app.agent, AgentKey::SubAgent("h1".into()));
     f.key(KeyCode::Tab).await;
     assert_eq!(f.app.agent, AgentKey::Main);
 }
@@ -800,7 +800,7 @@ async fn shell_and_live_split_go_through_tmux() {
 }
 
 #[tokio::test]
-async fn live_split_names_the_helper_agent() {
+async fn live_split_names_the_sub_agent() {
     let mut f = fix();
     f.app.followed = Some("T-1".into());
     f.app.apply_live(
@@ -817,7 +817,7 @@ async fn live_split_names_the_helper_agent() {
             description: None,
         },
     );
-    f.app.agent = AgentKey::Helper("h1".into());
+    f.app.agent = AgentKey::SubAgent("h1".into());
     f.act(Action::LiveSplit).await;
     f.run_jobs().await;
     assert_eq!(f.tmux.calls.borrow()[0], "split T-1 Some(1) false");
@@ -841,7 +841,7 @@ fn hits() -> HitMap {
     );
     h.push(
         Rect::new(0, 62, 10, 1),
-        Hit::Tab(AgentKey::Helper("h".into())),
+        Hit::Tab(AgentKey::SubAgent("h".into())),
     );
     h.push(Rect::new(0, 63, 10, 1), Hit::RunStep("T-8".into(), 1, 2));
     h
@@ -915,9 +915,9 @@ async fn other_clicks_select_and_focus() {
         (f.app.ticket.as_deref(), f.app.followed.as_deref()),
         (Some("T-1"), Some("T-1"))
     );
-    f.act(Action::Click(Hit::Tab(AgentKey::Helper("h".into()))))
+    f.act(Action::Click(Hit::Tab(AgentKey::SubAgent("h".into()))))
         .await;
-    assert_eq!(f.app.agent, AgentKey::Helper("h".into()));
+    assert_eq!(f.app.agent, AgentKey::SubAgent("h".into()));
     assert_eq!(f.layout.focus, Part::Live);
     f.act(Action::Click(Hit::RunStep("T-8".into(), 1, 2))).await;
     assert_eq!(f.app.run_sel, Some((1, 2)));

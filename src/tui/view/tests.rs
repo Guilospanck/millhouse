@@ -202,7 +202,7 @@ fn needs_you_card_shows_question_start() {
 }
 
 #[test]
-fn helper_tab_done_has_green_check() {
+fn sub_agent_tab_done_has_green_check() {
     let mut a = app(vec![ticket("T-1", Status::Working)]);
     a.followed = Some("T-1".into());
     a.apply_live(
@@ -233,7 +233,7 @@ fn helper_tab_done_has_green_check() {
     );
     let (b, hits) = render(&a, &Layout::default(), 120, 30);
     let tab = hits
-        .area_of(&Hit::Tab(AgentKey::Helper("h1".into())))
+        .area_of(&Hit::Tab(AgentKey::SubAgent("h1".into())))
         .unwrap();
     assert_eq!(fgs(&b, tab, "✓"), vec![paint(theme::DONE)]);
     assert!(hits.area_of(&Hit::Tab(AgentKey::Main)).is_some());

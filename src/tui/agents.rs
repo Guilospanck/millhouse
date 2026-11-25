@@ -1,14 +1,18 @@
-//! The agents of one ticket's current step, built from its live events. No I/O.
+//! The agents of one ticket, built from its live events. No I/O.
 
 use crate::live::Event;
-use time::OffsetDateTime;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+/// Events kept for the feed; the oldest go first.
+pub const FEED_EVENTS_MAX: usize = 5000;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum AgentKey {
     #[default]
     Main,
-    /// The id of the Task tool call that started the helper.
-    Helper(String),
+    /// The id of the `Agent` (or `Task`) tool call that started the sub-agent.
+    SubAgent(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +20,7 @@ pub enum AgentState {
     Working,
     Asks,
     Done,
+    Failed,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -23,18 +28,46 @@ pub struct AgentView {
     pub key: AgentKey,
     pub label: String,
     pub state: AgentState,
-    pub cost_usd: Option<f64>,
-    /// Live events carry no time, so this stays unset until the engine reports one.
-    pub started: Option<OffsetDateTime>,
+    /// The sub-agent's own id, from its result; the target of a message to it.
+    pub agent_id: Option<String>,
+    pub tool_calls: usize,
+    /// First event to last event; `None` while the agent is still working.
+    pub took: Option<Duration>,
+}
+
+#[derive(Debug, Clone)]
+struct Sub {
+    id: String,
+    label: String,
+    state: AgentState,
+    agent_id: Option<String>,
+    tool_calls: usize,
+    start: Instant,
+    end: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Agents {
-    events: Vec<Event>,
-    /// Helpers in order of first appearance, with whether each is done.
-    helpers: Vec<(String, bool)>,
-    main_done: bool,
-    main_cost: Option<f64>,
+    events: VecDeque<Event>,
+    subs: Vec<Sub>,
+    main_state: Option<AgentState>,
+    main_start: Option<Instant>,
+    main_end: Option<Instant>,
+    main_tool_calls: usize,
+}
+
+/// `38s`, `2m14s`.
+pub fn took(d: Duration) -> String {
+    let s = d.as_secs();
+    if s < 60 {
+        format!("{s}s")
+    } else {
+        format!("{}m{}s", s / 60, s % 60)
+    }
+}
+
+fn is_sub_agent_tool(tool: &str) -> bool {
+    tool == "Agent" || tool == "Task"
 }
 
 impl Agents {
@@ -43,36 +76,89 @@ impl Agents {
     }
 
     pub fn apply(&mut self, e: &Event) {
+        self.apply_at(e, Instant::now());
+    }
+
+    pub fn apply_at(&mut self, e: &Event, now: Instant) {
+        self.main_start.get_or_insert(now);
         match e {
             Event::Step { .. } => {
-                *self = Agents::default();
+                self.main_state = Some(AgentState::Working);
+                self.main_end = None;
             }
             Event::Tool {
                 id,
-                parent: None,
+                parent,
                 tool,
+                description,
                 ..
-            } if tool == "Task" => {
-                if !self.helpers.iter().any(|(h, _)| h == id) {
-                    self.helpers.push((id.clone(), false));
+            } => match parent {
+                None => {
+                    self.main_tool_calls += 1;
+                    if is_sub_agent_tool(tool) && !self.subs.iter().any(|s| &s.id == id) {
+                        let label = match description.as_deref().map(str::trim) {
+                            Some(d) if !d.is_empty() => d.to_string(),
+                            _ => format!("sub-agent {}", self.subs.len() + 1),
+                        };
+                        self.subs.push(Sub {
+                            id: id.clone(),
+                            label,
+                            state: AgentState::Working,
+                            agent_id: None,
+                            tool_calls: 0,
+                            start: now,
+                            end: None,
+                        });
+                    }
+                }
+                Some(p) => {
+                    if let Some(s) = self.subs.iter_mut().find(|s| &s.id == p) {
+                        s.tool_calls += 1;
+                    }
+                }
+            },
+            Event::ToolResult {
+                r#for,
+                ok,
+                agent_id,
+                ..
+            } => {
+                if let Some(s) = self.subs.iter_mut().find(|s| &s.id == r#for) {
+                    s.state = if *ok {
+                        AgentState::Done
+                    } else {
+                        AgentState::Failed
+                    };
+                    s.end = Some(now);
+                    if agent_id.is_some() {
+                        s.agent_id = agent_id.clone();
+                    }
                 }
             }
-            Event::ToolResult { r#for, .. } => {
-                if let Some(h) = self.helpers.iter_mut().find(|(h, _)| h == r#for) {
-                    h.1 = true;
-                }
+            Event::User { .. } => {
+                self.main_state = Some(AgentState::Working);
+                self.main_end = None;
             }
-            Event::User { .. } => self.main_done = false,
-            Event::End { cost_usd, .. } => {
-                for h in &mut self.helpers {
-                    h.1 = true;
+            Event::End { outcome, .. } => {
+                for s in &mut self.subs {
+                    if s.state == AgentState::Working {
+                        s.state = AgentState::Done;
+                        s.end = Some(now);
+                    }
                 }
-                self.main_done = true;
-                self.main_cost = *cost_usd;
+                self.main_state = Some(if outcome == "success" {
+                    AgentState::Done
+                } else {
+                    AgentState::Failed
+                });
+                self.main_end = Some(now);
             }
             _ => {}
         }
-        self.events.push(e.clone());
+        self.events.push_back(e.clone());
+        while self.events.len() > FEED_EVENTS_MAX {
+            self.events.pop_front();
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -80,39 +166,35 @@ impl Agents {
     }
 
     pub fn list(&self) -> Vec<AgentView> {
-        let main_state = if self.main_done {
-            AgentState::Done
-        } else {
-            AgentState::Working
-        };
         let mut v = vec![AgentView {
             key: AgentKey::Main,
             label: "main".into(),
-            state: main_state,
-            cost_usd: self.main_cost,
-            started: None,
+            state: self.main_state.unwrap_or(AgentState::Working),
+            agent_id: None,
+            tool_calls: self.main_tool_calls,
+            took: match (self.main_start, self.main_end) {
+                (Some(a), Some(b)) => Some(b.saturating_duration_since(a)),
+                _ => None,
+            },
         }];
-        for (n, (id, done)) in self.helpers.iter().enumerate() {
+        for s in &self.subs {
             v.push(AgentView {
-                key: AgentKey::Helper(id.clone()),
-                label: format!("helper {}", n + 1),
-                state: if *done {
-                    AgentState::Done
-                } else {
-                    AgentState::Working
-                },
-                cost_usd: None,
-                started: None,
+                key: AgentKey::SubAgent(s.id.clone()),
+                label: s.label.clone(),
+                state: s.state,
+                agent_id: s.agent_id.clone(),
+                tool_calls: s.tool_calls,
+                took: s.end.map(|e| e.saturating_duration_since(s.start)),
             });
         }
         v
     }
 
-    /// Helpers not yet done plus the main agent while it runs.
+    /// Sub-agents not yet done plus the main agent while it runs.
     pub fn active_count(&self) -> usize {
         self.list()
             .iter()
-            .filter(|a| a.state != AgentState::Done)
+            .filter(|a| matches!(a.state, AgentState::Working | AgentState::Asks))
             .count()
     }
 
@@ -126,7 +208,7 @@ impl Agents {
             };
             match key {
                 AgentKey::Main => parent.is_none(),
-                AgentKey::Helper(id) => parent == Some(id.as_str()),
+                AgentKey::SubAgent(id) => parent == Some(id.as_str()),
             }
         })
     }
@@ -136,6 +218,30 @@ impl Agents {
 mod tests {
     use super::*;
 
+    fn tool_d(id: &str, name: &str, description: Option<&str>) -> Event {
+        Event::Tool {
+            seq: 1,
+            id: id.into(),
+            parent: None,
+            tool: name.into(),
+            summary: "the prompt".into(),
+            diff: None,
+            todos: None,
+            to: None,
+            description: description.map(String::from),
+        }
+    }
+    fn result_with(f: &str, ok: bool, agent_id: Option<&str>) -> Event {
+        Event::ToolResult {
+            seq: 5,
+            r#for: f.into(),
+            parent: None,
+            ok,
+            head: String::new(),
+            lines: 0,
+            agent_id: agent_id.map(String::from),
+        }
+    }
     fn tool(seq: u64, id: &str, parent: Option<&str>, name: &str) -> Event {
         Event::Tool {
             seq,
@@ -172,7 +278,7 @@ mod tests {
             seq: 99,
             turns: None,
             cost_usd: Some(1.5),
-            outcome: "ok".into(),
+            outcome: "success".into(),
             duration_ms: None,
         }
     }
@@ -202,45 +308,111 @@ mod tests {
     }
 
     #[test]
-    fn task_tool_starts_helper_and_result_ends_it() {
-        let mut a = Agents::new();
-        a.apply(&tool(1, "t1", None, "Task"));
-        a.apply(&tool(2, "t2", None, "Task"));
-        a.apply(&tool(3, "x", None, "Bash"));
-        let l = a.list();
-        assert_eq!(l.len(), 3);
-        assert_eq!(l[1].label, "helper 1");
-        assert_eq!(l[2].label, "helper 2");
-        assert_eq!(l[1].key, AgentKey::Helper("t1".into()));
-        assert_eq!(l[1].state, AgentState::Working);
-        a.apply(&result(4, "t1", None));
-        let l = a.list();
-        assert_eq!(l[1].state, AgentState::Done);
-        assert_eq!(l[2].state, AgentState::Working);
-        assert_eq!(l[0].state, AgentState::Working);
+    fn an_agent_tool_starts_a_sub_agent_named_by_its_description() {
+        for name in ["Agent", "Task"] {
+            let mut a = Agents::new();
+            a.apply(&tool_d("t1", name, Some("review the diff")));
+            a.apply(&tool_d("t2", name, None));
+            a.apply(&tool(3, "x", None, "Bash"));
+            let l = a.list();
+            assert_eq!(l.len(), 3, "{name}");
+            assert_eq!(l[1].label, "review the diff");
+            assert_eq!(l[2].label, "sub-agent 2");
+            assert_eq!(l[1].key, AgentKey::SubAgent("t1".into()));
+            assert_eq!(l[1].state, AgentState::Working);
+            a.apply(&result(4, "t1", None));
+            let l = a.list();
+            assert_eq!(l[1].state, AgentState::Done);
+            assert_eq!(l[2].state, AgentState::Working);
+            assert_eq!(l[0].state, AgentState::Working);
+        }
     }
 
     #[test]
-    fn end_closes_open_helpers() {
+    fn a_sub_agent_result_gives_its_agent_id() {
+        let mut a = Agents::new();
+        a.apply(&tool_d("t1", "Agent", None));
+        assert_eq!(a.list()[1].agent_id, None);
+        a.apply(&result_with("t1", true, Some("a1b2c3")));
+        assert_eq!(a.list()[1].agent_id.as_deref(), Some("a1b2c3"));
+    }
+
+    #[test]
+    fn a_failed_result_marks_the_sub_agent_failed() {
+        let mut a = Agents::new();
+        a.apply(&tool_d("t1", "Agent", None));
+        a.apply(&result_with("t1", false, None));
+        assert_eq!(a.list()[1].state, AgentState::Failed);
+        assert_eq!(a.active_count(), 1);
+    }
+
+    #[test]
+    fn a_run_that_does_not_succeed_fails_the_main_agent() {
+        let mut a = Agents::new();
+        a.apply(&Event::End {
+            seq: 9,
+            turns: None,
+            cost_usd: None,
+            outcome: "error_max_turns".into(),
+            duration_ms: None,
+        });
+        assert_eq!(a.list()[0].state, AgentState::Failed);
+    }
+
+    #[test]
+    fn steps_keep_the_earlier_events() {
+        let mut a = Agents::new();
+        a.apply(&tool_d("t1", "Agent", None));
+        a.apply(&text(2, None));
+        a.apply(&end());
+        a.apply(&step());
+        let l = a.list();
+        assert_eq!(l.len(), 2);
+        assert_eq!(l[0].state, AgentState::Working);
+        assert_eq!(a.events_for(&AgentKey::Main).count(), 4);
+    }
+
+    #[test]
+    fn the_feed_drops_the_oldest_events_past_the_cap() {
+        let mut a = Agents::new();
+        for i in 0..(FEED_EVENTS_MAX as u64 + 3) {
+            a.apply(&text(i, None));
+        }
+        let k = AgentKey::Main;
+        assert_eq!(a.events_for(&k).count(), FEED_EVENTS_MAX);
+        assert!(matches!(
+            a.events_for(&k).next(),
+            Some(Event::Text { seq: 3, .. })
+        ));
+    }
+
+    #[test]
+    fn times_run_from_first_to_last_event() {
+        let t0 = Instant::now();
+        let mut a = Agents::new();
+        a.apply_at(&step(), t0);
+        a.apply_at(&tool_d("t1", "Agent", None), t0 + Duration::from_secs(10));
+        a.apply_at(
+            &tool(2, "u", Some("t1"), "Read"),
+            t0 + Duration::from_secs(12),
+        );
+        assert_eq!(a.list()[0].took, None);
+        a.apply_at(&result(3, "t1", None), t0 + Duration::from_secs(48));
+        a.apply_at(&end(), t0 + Duration::from_secs(134));
+        let l = a.list();
+        assert_eq!(took(l[0].took.unwrap()), "2m14s");
+        assert_eq!(took(l[1].took.unwrap()), "38s");
+        assert_eq!(l[1].tool_calls, 1);
+    }
+
+    #[test]
+    fn end_closes_open_sub_agents() {
         let mut a = Agents::new();
         a.apply(&tool(1, "t1", None, "Task"));
         a.apply(&end());
         let l = a.list();
         assert_eq!(l[1].state, AgentState::Done);
         assert_eq!(l[0].state, AgentState::Done);
-        assert_eq!(l[0].cost_usd, Some(1.5));
-    }
-
-    #[test]
-    fn new_step_resets_agents() {
-        let mut a = Agents::new();
-        a.apply(&tool(1, "t1", None, "Task"));
-        a.apply(&end());
-        a.apply(&step());
-        let l = a.list();
-        assert_eq!(l.len(), 1);
-        assert_eq!(l[0].state, AgentState::Working);
-        assert_eq!(a.events_for(&AgentKey::Main).count(), 1);
     }
 
     #[test]
@@ -264,14 +436,14 @@ mod tests {
     }
 
     #[test]
-    fn helper_events_filtered_by_parent() {
+    fn sub_agent_events_filtered_by_parent() {
         let mut a = Agents::new();
         a.apply(&tool(1, "t1", None, "Task"));
         a.apply(&tool(2, "u", Some("t1"), "Read"));
         a.apply(&result(3, "u", Some("t1")));
         a.apply(&text(4, Some("t2")));
         a.apply(&text(5, None));
-        let k = AgentKey::Helper("t1".into());
+        let k = AgentKey::SubAgent("t1".into());
         assert_eq!(a.events_for(&k).count(), 2);
     }
 }

@@ -9,6 +9,7 @@ pub mod follow;
 pub mod forms;
 pub mod input;
 pub mod layout;
+pub mod markdown;
 pub mod mcp_panel;
 pub mod run;
 pub mod state;

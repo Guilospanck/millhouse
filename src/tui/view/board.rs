@@ -263,6 +263,7 @@ fn working_line(app: &App, t: &Ticket) -> Line<'static> {
             AgentState::Working => ("●", theme::WORKING),
             AgentState::Asks => ("◉", theme::NEEDS_YOU),
             AgentState::Done => ("●", theme::DONE),
+            AgentState::Failed => ("●", theme::FAILED),
         };
         spans.push(Span::styled(glyph, theme::fg(color)));
     }
