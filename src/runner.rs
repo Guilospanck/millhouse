@@ -170,6 +170,9 @@ const DETAIL_PART_CHARS: usize = 900;
 /// The actor of an answer.
 const OWNER: &str = "owner";
 /// The history note of a ticket sent back to `queued` for a follow-up run.
+/// How many times a message's follow-up start tries to move a ticket the owner keeps
+/// moving between `backlog`, `blocked` and `in_review`.
+const FOLLOW_UP_MOVE_TRIES: usize = 3;
 const FOLLOW_UP_NOTE: &str = "runner: follow-up run for the owner's message";
 /// What the live part says after a quick turn that left changes in the worktree.
 const QUICK_CHANGED: &str = "files changed; a follow-up run would check and push them";
@@ -815,6 +818,8 @@ fn lock<V>(m: &Mutex<V>) -> MutexGuard<'_, V> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+type FollowUpHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 struct Inner<T: OshTransport> {
     store: Store,
     osh: OshClient<T>,
@@ -876,6 +881,9 @@ struct Inner<T: OshTransport> {
     /// stays in the status it had when the turn started. Moving it out of that status
     /// cancels the run.
     stays: Mutex<HashMap<String, Status>>,
+    /// Test support: called with the ticket id right before a message's follow-up start
+    /// moves the ticket to `queued`.
+    before_follow_up_move: Mutex<Option<FollowUpHook>>,
 }
 
 pub struct Runner<T: OshTransport> {
@@ -1117,6 +1125,7 @@ impl<T: OshTransport> Runner<T> {
                 inboxes: Default::default(),
                 creating: Default::default(),
                 stays: Default::default(),
+                before_follow_up_move: Default::default(),
                 create_wait: extras.create_wait,
             }),
         }
@@ -1642,9 +1651,11 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// Queue `m` and start a follow-up run for it: the pending start is written first,
-    /// then the ticket moves from `from` to `queued` with a history line. A ticket the
-    /// owner moved meanwhile keeps the message queued, with no start; when the move
-    /// cannot be written the message is taken back.
+    /// then the ticket moves from `from` to `queued` with a history line. When the owner
+    /// moved the ticket meanwhile, the new status decides: `queued` or `working`, a run
+    /// takes the message (no start); `backlog`, `blocked` or `in_review`, the move is
+    /// tried again from there; `needs_you` or `done`, the message is taken back and
+    /// refused as it would be. A move that cannot be written takes the message back too.
     async fn start_follow_up(
         &self,
         id: &str,
@@ -1652,30 +1663,55 @@ impl<T: OshTransport> Runner<T> {
         m: &Message,
     ) -> Result<Sent, MessageError> {
         let q = self.enqueue(id, m, Some(Mode::FollowUp)).await?;
-        let moved = self
-            .guarded(id, from, |s, id, expect| {
-                s.set_status_if(id, expect, Status::Queued, Some(FOLLOW_UP_NOTE), ACTOR)
-            })
-            .await;
-        if moved == Wrote::Done {
-            return Ok(Sent::Started);
-        }
-        let failed = moved == Wrote::Failed;
+        let mut from = from;
+        let refused = 'tries: {
+            for _ in 0..FOLLOW_UP_MOVE_TRIES {
+                let hook = lock(&self.inner.before_follow_up_move).clone();
+                if let Some(hook) = hook {
+                    hook(id);
+                }
+                let moved = self
+                    .guarded(id, from, |s, id, expect| {
+                        s.set_status_if(id, expect, Status::Queued, Some(FOLLOW_UP_NOTE), ACTOR)
+                    })
+                    .await;
+                match moved {
+                    Wrote::Done => return Ok(Sent::Started),
+                    Wrote::Moved(Status::Queued | Status::Working) => {
+                        self.undo_follow_up(id, None).await;
+                        return Ok(Sent::Queued);
+                    }
+                    Wrote::Moved(now @ (Status::Backlog | Status::Blocked | Status::InReview)) => {
+                        from = now;
+                    }
+                    Wrote::Moved(Status::NeedsYou) => break 'tries MessageError::NeedsYou,
+                    Wrote::Moved(Status::Done) => break 'tries MessageError::Done,
+                    Wrote::Failed => {
+                        break 'tries MessageError::Store("cannot start the follow-up run".into());
+                    }
+                }
+            }
+            MessageError::Store("the ticket kept moving; the follow-up did not start".into())
+        };
+        self.undo_follow_up(id, Some(q)).await;
+        Err(refused)
+    }
+
+    /// Drop ticket `id`'s pending follow-up start, and take message `q` off its queue
+    /// when given.
+    async fn undo_follow_up(&self, id: &str, q: Option<Queued>) {
         let undo = self
             .keep(id, move |t| {
                 t.start = None;
-                if failed && let Some(at) = t.queue.iter().position(|e| *e == q) {
+                if let Some(q) = q
+                    && let Some(at) = t.queue.iter().position(|e| *e == q)
+                {
                     t.queue.remove(at);
                 }
             })
             .await;
         if let Err(e) = undo {
             eprintln!("millhouse: runner: {id}: cannot drop the follow-up start: {e}");
-        }
-        if failed {
-            Err(MessageError::Store("cannot start the follow-up run".into()))
-        } else {
-            Ok(Sent::Queued)
         }
     }
 
@@ -1764,6 +1800,13 @@ impl<T: OshTransport> Runner<T> {
             }
         }
         None
+    }
+
+    /// Call `hook` with the ticket id right before a message's follow-up start moves the
+    /// ticket to `queued`; for tests.
+    #[doc(hidden)]
+    pub fn set_before_follow_up_move(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
+        *lock(&self.inner.before_follow_up_move) = Some(Arc::new(hook));
     }
 
     /// How many sandbox names have an apply lock; for tests.

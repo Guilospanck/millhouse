@@ -7169,6 +7169,119 @@ async fn a_second_message_joins_the_pending_follow_up() {
     assert!(!mentions_messages(&t), "{:#?}", t.history);
 }
 
+/// An `in_review` ticket with a kept session whose follow-up start finds it moved by
+/// `owner` (once) right before the move to `queued`; returns the id and the reply.
+async fn follow_up_moved(
+    env: &Env,
+    owner: impl Fn(&Store, &str) + Send + Sync + 'static,
+) -> (String, Result<Sent, MessageError>) {
+    let id = after_a_run(env, Status::InReview);
+    let (store, once) = (env.store.clone(), AtomicBool::new(false));
+    env.runner.set_before_follow_up_move(move |id| {
+        if !once.swap(true, Ordering::SeqCst) {
+            owner(&store, id);
+        }
+    });
+    let r = env.runner.message(&id, say("fix the typo")).await;
+    (id, r)
+}
+
+fn follow_up_notes(t: &Ticket) -> usize {
+    t.history
+        .iter()
+        .filter(|h| h.text.ends_with(FOLLOW_UP_NOTE))
+        .count()
+}
+
+#[tokio::test]
+async fn a_follow_up_start_on_a_ticket_queued_meanwhile_leaves_the_message_to_its_run() {
+    let env = setup(1);
+    let (id, r) = follow_up_moved(&env, |s, id| {
+        s.set_status(id, Status::Queued, None, "owner").unwrap();
+    })
+    .await;
+    assert_eq!(r, Ok(Sent::Queued));
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::Queued);
+    assert_eq!(follow_up_notes(&t), 0, "{:#?}", t.history);
+    assert_eq!(env.state.ticket(&id).start, None);
+    assert_eq!(queue_texts(&env, &id), vec!["fix the typo"]);
+}
+
+#[tokio::test]
+async fn a_follow_up_start_on_a_ticket_blocked_meanwhile_starts_from_there() {
+    let env = setup(1);
+    let (id, r) = follow_up_moved(&env, |s, id| {
+        s.set_status(id, Status::Blocked, Some("owner says"), "owner")
+            .unwrap();
+    })
+    .await;
+    assert_eq!(r, Ok(Sent::Started));
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::Queued, "{:#?}", t.history);
+    let last = t.history.last().unwrap();
+    assert!(last.text.contains("blocked → queued"), "{:#?}", t.history);
+    assert_eq!(follow_up_notes(&t), 1, "{:#?}", t.history);
+    assert_eq!(env.state.ticket(&id).start, Some(Mode::FollowUp));
+    assert_eq!(queue_texts(&env, &id), vec!["fix the typo"]);
+}
+
+#[tokio::test]
+async fn a_follow_up_start_on_a_ticket_done_meanwhile_is_refused() {
+    let env = setup(1);
+    let (id, r) = follow_up_moved(&env, |s, id| {
+        s.set_status(id, Status::Done, None, "owner").unwrap();
+    })
+    .await;
+    assert_eq!(r, Err(MessageError::Done));
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::Done);
+    assert_eq!(follow_up_notes(&t), 0, "{:#?}", t.history);
+    let s = env.state.ticket(&id);
+    assert_eq!(s.start, None);
+    assert!(s.queue.is_empty(), "{:?}", s.queue);
+}
+
+#[tokio::test]
+async fn a_follow_up_start_on_a_ticket_asking_meanwhile_points_to_the_answer_box() {
+    let env = setup(1);
+    let (id, r) = follow_up_moved(&env, |s, id| {
+        s.set_status(id, Status::Working, None, "runner").unwrap();
+        let q = millhouse::ticket::Question {
+            text: "Which database?".into(),
+            choices: vec![],
+            step: "agent".into(),
+            asked_at: time::OffsetDateTime::now_utc(),
+        };
+        s.ask_if(id, Status::Working, q, "runner").unwrap();
+    })
+    .await;
+    assert_eq!(r, Err(MessageError::NeedsYou));
+    assert_eq!(ticket(&env, &id).status, Status::NeedsYou);
+    let s = env.state.ticket(&id);
+    assert_eq!(s.start, None);
+    assert!(s.queue.is_empty(), "{:?}", s.queue);
+}
+
+#[tokio::test]
+async fn a_follow_up_start_whose_move_cannot_be_written_takes_the_message_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = setup(1);
+    let tickets = env.dir.path().join("tickets");
+    let shut = tickets.clone();
+    let (id, r) = follow_up_moved(&env, move |_, _| {
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o500)).unwrap();
+    })
+    .await;
+    std::fs::set_permissions(&tickets, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(r, Err(MessageError::Store(_))), "{r:?}");
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview);
+    let s = env.state.ticket(&id);
+    assert_eq!(s.start, None);
+    assert!(s.queue.is_empty(), "{:?}", s.queue);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_message_waits_behind_queued_ones_so_the_order_holds() {
     let env = setup(1);
