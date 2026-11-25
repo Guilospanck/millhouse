@@ -1901,3 +1901,124 @@ fn one_hidden_line_is_singular() {
     let t: Vec<String> = feed(&ev, &[]).iter().map(text_of).collect();
     assert_eq!(t[4], "    … +1 line");
 }
+
+// ---- the input line (spec §2)
+
+fn hint_app(case: &serde_json::Value) -> App {
+    let status: Status = serde_json::from_value(case["status"].clone()).unwrap();
+    let mut a = app(vec![ticket("T-1", status)]);
+    let mut tickets = vec![];
+    if let Some(entry) = case["entry"].as_object() {
+        let mut e = entry.clone();
+        e.insert("id".into(), json!("T-1"));
+        tickets.push(json!(e));
+    }
+    a.runner = Some(json!({"tickets": tickets, "chat": {"T-1": case["chat"].clone()}}));
+    a
+}
+
+fn hint_target(case: &serde_json::Value) -> Option<crate::tui::agents::AgentView> {
+    let t = case["target"].as_object()?;
+    Some(crate::tui::agents::AgentView {
+        key: AgentKey::SubAgent("c1".into()),
+        label: t["label"].as_str().unwrap().into(),
+        state: crate::tui::agents::AgentState::Working,
+        agent_id: t["id"].as_str().map(str::to_string),
+        tool_calls: 0,
+        took: None,
+    })
+}
+
+#[test]
+fn input_hint_follows_the_ticket_state() {
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../../tests/fixtures/input-line.json")).unwrap();
+    assert!(cases.len() >= 20);
+    for case in &cases {
+        let a = hint_app(case);
+        let mode: crate::runner_state::Mode = serde_json::from_value(case["mode"].clone()).unwrap();
+        let target = hint_target(case);
+        let hint = input_hint(&a, "T-1", mode, target.as_ref());
+        let want = &case["expect"];
+        let kind = match &hint {
+            Hint::Send(_) => "send",
+            Hint::Choose(_) => "choose",
+            Hint::Answer => "answer",
+            Hint::Refused(_) => "refused",
+        };
+        assert_eq!(kind, want["kind"], "{}", case["name"]);
+        assert_eq!(
+            hint.line(),
+            want["text"].as_str().unwrap(),
+            "{}",
+            case["name"]
+        );
+    }
+}
+
+fn working_app(id: Option<&str>) -> App {
+    let mut a = live_app(&["h1"]);
+    a.runner = Some(
+        json!({"tickets": [{"id": "T-1", "step": "agent", "index": 1, "total": 2,
+        "attempt": 1, "claude": true, "job": "j1"}], "chat": {}}),
+    );
+    if let Some(id) = id {
+        a.apply_live(
+            "T-1",
+            &Event::ToolResult {
+                seq: 50,
+                r#for: "h1".into(),
+                parent: None,
+                ok: true,
+                head: "done".into(),
+                lines: 1,
+                agent_id: Some(id.into()),
+            },
+        );
+    }
+    a.agent = AgentKey::SubAgent("h1".into());
+    a
+}
+
+#[test]
+fn the_input_line_is_always_drawn_at_the_bottom_of_the_live_part() {
+    let a = working_app(None);
+    let (b, hits) = render(&a, &zoom(Part::Live), 100, 30);
+    let live = hits.area_of(&Hit::Part(Part::Live)).unwrap();
+    let last_inner = live.bottom() - 2;
+    assert!(
+        row(&b, last_inner).contains("> type to the agent"),
+        "{}",
+        row(&b, last_inner)
+    );
+    assert!(row(&b, live.bottom() - 1).contains('╰'));
+    // unzoomed too, and in a ticket that is not running
+    let (b, hits) = render(&a, &Layout::default(), 100, 30);
+    let live = hits.area_of(&Hit::Part(Part::Live)).unwrap();
+    assert!(row(&b, live.bottom() - 2).contains("> type to the agent"));
+    let mut done = app(vec![ticket("T-1", Status::Working)]);
+    done.followed = Some("T-1".into());
+    done.runner = Some(json!({"tickets": [], "chat": {"T-1": {"session": false, "queued": []}}}));
+    done.set_tickets(vec![ticket("T-1", Status::Working)]);
+    let (b, hits) = render(&done, &zoom(Part::Live), 100, 30);
+    let live = hits.area_of(&Hit::Part(Part::Live)).unwrap();
+    assert!(
+        row(&b, live.bottom() - 2).contains("> queued: goes in when the run starts"),
+        "{}",
+        row(&b, live.bottom() - 2)
+    );
+}
+
+#[test]
+fn a_sub_agent_without_an_id_is_not_offered_as_a_target() {
+    let a = working_app(None);
+    let (b, hits) = render(&a, &zoom(Part::Live), 100, 30);
+    let live = hits.area_of(&Hit::Part(Part::Live)).unwrap();
+    let line = row(&b, live.bottom() - 2);
+    assert!(line.contains("> type to the agent"), "{line}");
+    let a = working_app(Some("a6f2fde616f365df0"));
+    let (b, hits) = render(&a, &zoom(Part::Live), 100, 30);
+    let live = hits.area_of(&Hit::Part(Part::Live)).unwrap();
+    let line = row(&b, live.bottom() - 2);
+    assert!(line.contains("> to sub h1 (via main)"), "{line}");
+}

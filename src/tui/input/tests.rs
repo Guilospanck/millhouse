@@ -292,7 +292,12 @@ fn click_on_nothing_and_other_buttons_do_nothing() {
 #[test]
 fn i_is_message() {
     assert_eq!(act('i'), Some(Action::Message));
-    assert!(KEYS.contains(&("i", "message the agent (live part, while it runs)")));
+    assert!(KEYS.contains(&(
+        "i",
+        "type to the agent (live part): enter sends, tab follow-up / quick turn"
+    )));
+    assert!(KEYS.contains(&("h / l", "in the zoomed live part: agents list / transcript")));
+    assert!(!KEYS.iter().any(|(_, d)| d.contains("while it runs")));
 }
 
 #[test]

@@ -3,9 +3,10 @@
 //! killed process.
 
 use millhouse::http::{guard_host, router_with_status};
+use millhouse::inbox::{MessageError, Sent};
 use millhouse::live::Event as LiveEvent;
 use millhouse::runner::AnswerError;
-use millhouse::runner_state::{RunnerStatus, StepProgress};
+use millhouse::runner_state::{Mode, RunnerStatus, StepProgress};
 use millhouse::store::{NewTicket, Store, TicketPatch};
 use millhouse::ticket::{Context, Status};
 use millhouse::tui::client::{Api, Backoff, Msg, spawn_events_with, spawn_live_with};
@@ -670,21 +671,24 @@ fn recording_server(
 
 #[tokio::test]
 async fn message_posts_the_text() {
-    let (port, rx) = recording_server("202 Accepted", r#"{"sent":true}"#);
-    Api::new(port, TOKEN.into())
-        .message("T-1", "hi")
+    let (port, rx) = recording_server("202 Accepted", r#"{"status":"sent"}"#);
+    let sent = Api::new(port, TOKEN.into())
+        .message("T-1", "hi", Mode::FollowUp, None)
         .await
         .unwrap();
+    assert_eq!(sent, Sent::Sent);
     let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(req.starts_with("POST /api/tickets/T-1/message "), "{req}");
-    assert!(req.ends_with(r#"{"text":"hi"}"#), "{req}");
+    let body: serde_json::Value =
+        serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body, serde_json::json!({"text": "hi", "mode": "follow_up"}));
 
     let (port, _rx) = recording_server(
         "409 Conflict",
         r#"{"error":"the agent just finished; your message is kept as a comment"}"#,
     );
     let e = Api::new(port, TOKEN.into())
-        .message("T-1", "hi")
+        .message("T-1", "hi", Mode::FollowUp, None)
         .await
         .unwrap_err();
     assert_eq!(e.status, Some(409));
@@ -692,4 +696,58 @@ async fn message_posts_the_text() {
         e.message,
         "the agent just finished; your message is kept as a comment"
     );
+}
+
+#[tokio::test]
+async fn message_posts_mode_and_agent_and_reads_the_status() {
+    let s = Server::new();
+    let id = s.ticket();
+    type Seen = Vec<(String, Mode, Option<String>)>;
+    let seen: Arc<Mutex<Seen>> = Arc::default();
+    let log = seen.clone();
+    s.status.set_messenger(Some(Arc::new(move |_, m| {
+        log.lock().unwrap().push((m.text, m.mode, m.agent));
+        let reply = match m.mode {
+            Mode::FollowUp => Sent::Queued,
+            Mode::Quick => Sent::Started,
+        };
+        Box::pin(async move { Ok(reply) })
+    })));
+    let api = s.api();
+    let a = api
+        .message(&id, "hi", Mode::FollowUp, Some("a6f2fde616f365df0"))
+        .await
+        .unwrap();
+    assert_eq!(a, Sent::Queued);
+    assert_eq!(
+        api.message(&id, "why", Mode::Quick, None).await.unwrap(),
+        Sent::Started
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            (
+                "hi".to_string(),
+                Mode::FollowUp,
+                Some("a6f2fde616f365df0".to_string())
+            ),
+            ("why".to_string(), Mode::Quick, None),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_refused_message_carries_the_reason() {
+    let s = Server::new();
+    let id = s.ticket();
+    s.status.set_messenger(Some(Arc::new(|_, _| {
+        Box::pin(async { Err(MessageError::Done) })
+    })));
+    let e = s
+        .api()
+        .message(&id, "hi", Mode::FollowUp, None)
+        .await
+        .unwrap_err();
+    assert_eq!(e.status, Some(409));
+    assert_eq!(e.message, MessageError::Done.to_string());
 }

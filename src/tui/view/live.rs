@@ -7,8 +7,11 @@ use super::super::markdown::{Block, Inline, blocks};
 use super::super::mcp_panel::local_offset_secs;
 use super::super::state::{App, LiveFocus, SentMsg};
 use super::super::theme::{self, truncate, usd};
-use super::{Hit, HitMap, agent_glyph, frame_with, runner_entry, title};
+use super::{
+    Hint, Hit, HitMap, agent_glyph, frame_with, input_hint, input_target, runner_entry, title,
+};
 use crate::live::{Event, FirstLine};
+use crate::runner_state::Mode;
 use crate::ticket::Status;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -52,18 +55,16 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
         f.render_widget(Paragraph::new(Line::styled(text, theme::faint())), inner);
         return;
     };
+    // the input line takes the bottom row: it always says what a message would do now
+    let inner = if inner.height >= 3 {
+        let row = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
+        draw_input(f, app, &t.id, row);
+        Rect::new(inner.x, inner.y, inner.width, inner.height - 1)
+    } else {
+        inner
+    };
     let now = Instant::now();
-    let mut list = agents.list();
-    if list.is_empty() {
-        list.push(AgentView {
-            key: AgentKey::Main,
-            label: "main".into(),
-            state: AgentState::Working,
-            agent_id: None,
-            tool_calls: 0,
-            took: None,
-        });
-    }
+    let list = list_or_main(agents);
 
     let feed = if area.width >= LIST_MIN_WIDTH && inner.width > LIST_WIDTH + 2 {
         let side = Rect::new(inner.x, inner.y, LIST_WIDTH, inner.height);
@@ -95,6 +96,34 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
         app.live_scroll,
     );
     f.render_widget(Paragraph::new(lines), feed);
+}
+
+/// The agents of a ticket, `main` alone before any event.
+pub fn list_or_main(agents: &Agents) -> Vec<AgentView> {
+    let mut list = agents.list();
+    if list.is_empty() {
+        list.push(AgentView {
+            key: AgentKey::Main,
+            label: "main".into(),
+            state: AgentState::Working,
+            agent_id: None,
+            tool_calls: 0,
+            took: None,
+        });
+    }
+    list
+}
+
+/// The input line: what a message would do now.
+fn draw_input(f: &mut Frame, app: &App, id: &str, r: Rect) {
+    let target = input_target(app, id);
+    let hint = input_hint(app, id, Mode::FollowUp, target.as_ref());
+    let style = match hint {
+        Hint::Refused(_) => theme::faint(),
+        _ => theme::text(),
+    };
+    let text = truncate(&hint.line(), r.width as usize);
+    f.render_widget(Paragraph::new(Line::styled(text, style)), r);
 }
 
 /// The row of tabs of a narrow live part.

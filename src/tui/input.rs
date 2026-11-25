@@ -92,7 +92,11 @@ pub const KEYS: &[(&str, &str)] = &[
         "{ / }, enter",
         "in the zoomed live part: pick a tool box, expand or collapse it",
     ),
-    ("i", "message the agent (live part, while it runs)"),
+    (
+        "i",
+        "type to the agent (live part): enter sends, tab follow-up / quick turn",
+    ),
+    ("h / l", "in the zoomed live part: agents list / transcript"),
     ("c", "new ticket"),
     ("N", "new project"),
     ("H / L", "move the card to the previous / next lane"),

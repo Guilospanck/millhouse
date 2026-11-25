@@ -1,14 +1,41 @@
 //! Keys while an overlay is open.
 
-use super::{Actor, ApiLike, Job, Overlay, Tmux, Ui, select, store};
+use super::{Actor, ApiLike, Job, MessageBox, Overlay, Tmux, Ui, select, store};
+use crate::inbox::Sent;
+use crate::live::RelayTo;
+use crate::runner_state::Mode;
 use crate::tui::editor::EditorOut;
 use crate::tui::forms::{FormOut, JumpCmd, JumpItem, JumpOut};
 use crate::tui::input::typable;
 use crate::tui::layout::{Layout, Part};
 use crate::tui::mcp_panel::PanelOut;
-use crate::tui::state::App;
+use crate::tui::state::{App, SentMsg};
+use crate::tui::view::Hint;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::time::Instant;
+
+/// What a message did: flash it, and remember a sent or started one until the transcript
+/// replays it (a queued one shows from the runner's queue instead).
+fn sent_message(app: &mut App, b: &MessageBox, text: String, sent: Sent, now: Instant) {
+    let flash = match (sent, b.mode) {
+        (Sent::Sent, _) => "message sent",
+        (Sent::Queued, _) => "message queued",
+        (Sent::Started, Mode::FollowUp) => "follow-up run started",
+        (Sent::Started, Mode::Quick) => "quick turn started",
+    };
+    app.set_flash(flash, now);
+    if sent != Sent::Queued {
+        let to = b.target.as_ref().map(|agent| RelayTo {
+            agent: agent.clone(),
+            name: b.label.clone().unwrap_or_else(|| "sub-agent".into()),
+        });
+        app.sent.entry(b.ticket.clone()).or_default().push(SentMsg {
+            text,
+            at: time::OffsetDateTime::now_utc(),
+            to,
+        });
+    }
+}
 
 impl<A: ApiLike, T: Tmux> Actor<A, T> {
     pub(super) async fn overlay_key(
@@ -56,14 +83,26 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 if k.code == KeyCode::Esc {
                     return;
                 }
-                if line_break {
+                if k.code == KeyCode::Tab {
+                    // follow-up run / quick turn, only where there is a choice
+                    if matches!(crate::tui::view::box_hint(app, &b), Hint::Choose(_)) {
+                        b.mode = match b.mode {
+                            Mode::FollowUp => Mode::Quick,
+                            Mode::Quick => Mode::FollowUp,
+                        };
+                    }
+                } else if line_break {
                     b.editor.newline();
                 } else if k.code == KeyCode::Enter {
                     let text = b.editor.lines().join("\n");
                     if !crate::live::is_blank(&text) {
-                        match self.api.message(&b.ticket, &text).await {
-                            Ok(()) => {
-                                app.set_flash("message sent", now);
+                        match self
+                            .api
+                            .message(&b.ticket, &text, b.mode, b.target.as_deref())
+                            .await
+                        {
+                            Ok(sent) => {
+                                sent_message(app, &b, text, sent, now);
                                 return;
                             }
                             Err(e) => b.error = Some(e.message),

@@ -1,0 +1,444 @@
+[
+ {
+  "name": "a claude step runs",
+  "status": "working",
+  "entry": {
+   "step": "agent",
+   "claude": true,
+   "job": "j1"
+  },
+  "chat": {
+   "session": true,
+   "queued": [],
+   "start": null
+  },
+  "mode": "follow_up",
+  "target": null,
+  "expect": {
+   "kind": "send",
+   "text": "> type to the agent"
+  }
+ },
+ {
+  "name": "a claude step runs, no kept session yet",
+  "status": "working",
+  "entry": {
+   "step": "agent",
+   "claude": true,
+   "job": "j1"
+  },
+  "chat": {
+   "session": false,
+   "queued": [],
+   "start": null
+  },
+  "mode": "follow_up",
+  "target": null,
+  "expect": {
+   "kind": "send",
+   "text": "> type to the agent"
+  }
+ },
+ {
+  "name": "a claude step runs, a known sub-agent is the target",
+  "status": "working",
+  "entry": {
+   "step": "agent",
+   "claude": true,
+   "job": "j1"
+  },
+  "chat": {
+   "session": true,
+   "queued": [],
+   "start": null
+  },
+  "mode": "follow_up",
+  "target": {
+   "label": "find auth code",
+   "id": "a6f2fde616f365df0"
+  },
+  "expect": {
+   "kind": "send",
+   "text": "> to find auth code (via main)"
+  }
+ },
+ {
+  "name": "a sub-agent without a name is called sub-agent N",
+  "status": "working",
+  "entry": {
+   "step": "agent",
+   "claude": true,
+   "job": "j1"
+  },
+  "chat": {
+   "session": true,
+   "queued": [],
+   "start": null
+  },
+  "mode": "follow_up",
+  "target": {
+   "label": "sub-agent 2",
+   "id": "b7"
+  },
+  "expect": {
+   "kind": "send",
+   "text": "> to sub-agent 2 (via main)"
+  }
+ },
+ {
+  "name": "a sub-agent whose id is unknown is not offered",
+  "status": "working",
+  "entry": {
+   "step": "agent",
+   "claude": true,
+   "job": "j1"
+  },
+  "chat": {
+   "session": true,
+   "queued": [],
+   "start": null
+  },
+  "mode": "follow_up",
+  "target": {
+   "label": "find auth code",
+   "id": null
+  },
+  "expect": {
+   "kind": "send",
+   "text": "> type to the agent"
+  }
+ },
+ {
+  "name": "a claude entry without a job is not a running step",
+  "status": "working",
+  "entry": {
+   "step": "agent",
+   "claude": true,
+   "job": null
+  },
+  "chat": {
+   "session": true,
+   "queued": [],
+   "start": null
+  },
+  "mode": "follow_up",
+  "target": null,
+  "expect": {
+   "kind": "send",
+   "text": "> queued: goes in after \"agent\""
+  }
+ },
+ {
+  "name": "a non-agent step runs",
+  "status": "working",
+  "entry": {
+   "step": "tests",
+   "claude": false,
+   "job": "j2"
+  },
+  "chat": {
+   "session": true,
+   "queued": [],
+   "start": null
+  },
+  "mode": "follow_up",
+  "target": null,
+  "expect": {
+   "kind": "send",
+   "text": "> queued: goes in after \"tests\""
+  }
+ },
+ {
+  "name": "a non-agent step runs, a target is ignored",
+  "status": "working",
+  "entry": {
+   "step": "tests",
+   "claude": false,
+   "job": "j2"
+  },
+  "chat": {
+   "session": true,
+   "queued": [],
+   "start": null
+  },
+  "mode": "follow_up",
+  "target": {
+   "label": "find auth code",
+   "id": "a6f2fde616f365df0"
+  },
+  "expect": {
+   "kind": "send",
+   "text": "> queued: goes in after \"tests\""
+  }
+ },
+ {
+  "name": "working with no step known yet",
+  "status": "working",
+  "entry": null,
+  "chat": {
+   "session": true,
+   "queued": [],
+   "start": null
+  },
+  "mode": "follow_up",
+  "target": null,
+  "expect": {
+   "kind": "send",
+   "text": "> queued: goes in when the run starts"
+  }
+ },
+ {
+  "name": "a follow-up is about to start",
+  "status": "in_review",
+  "entry": null,
+  "chat": {
+   "session": true,
+   "queued": [],
+   "start": "follow_up"
+  },
+  "mode": "follow_up",
+  "target": null,
+  "expect": {
+   "kind": "send",
+   "text": "> queued: goes in after the follow-up starts"
+  }
+ },
+ {
+  "name": "a quick turn is about to start",
+  "status": "blocked",
+  "entry": null,
+  "chat": {
+   "session": true,
+   "queued": [],
+   "start": "quick"
+  },
+  "mode": "follow_up",
+  "target": null,
+  "expect": {
+   "kind": "send",
+   "text": "> queued: goes in after the follow-up starts"
+  }
+ },
+ {
+  "name": "a queued ticket with a kept session",
+  "status": "queued",
+  "entry": null,
+  "chat": {
+   "session": true,
+   "queued": [],
+   "start": null
+  },
+  "mode": "follow_up",
+  "target": null,
+  "expect": {
+   "kind": "send",
+   "text": "> queued: goes in when the run starts"
+  }
+ },
+ {
+  "name": "a queued ticket without a session",
+  "status": "queued",
+  "entry": null,
+  "chat": {
+   "session": false,
+   "queued": [],
+   "start": null
+  },
+  "mode": "follow_up",
+  "target": null,
+  "expect": {
+   "kind": "send",
+   "text": "> queued: goes in when the run starts"
+  }
+ },
+ {
+  "name": "needs_you",
+  "status": "needs_you",
+  "entry": null,
+  "chat": {
+   "session": true,
+   "queued": [],
+   "start": null
+  },
+  "mode": "follow_up",
+  "target": null,
+  "expect": {
+   "kind": "answer",
+   "text": "> answer the question"
+  }
+ },
+ {
+  "name": "needs_you while a claude job shows",
+  "status": "needs_you",
+  "entry": {
+   "step": "agent",
+   "claude": true,
+   "job": "j1"
+  },
+  "chat": {
+   "session": true,
+   "queued": [],
+   "start": null
+  },
+  "mode": "follow_up",
+  "target": null,
+  "expect": {
+   "kind": "answer",
+   "text": "> answer the question"
+  }
+ },
+ {
+  "name": "done",
+  "status": "done",
+  "entry": null,
+  "chat": {
+   "session": true,
+   "queued": [],
+   "start": null
+  },
+  "mode": "follow_up",
+  "target": null,
+  "expect": {
+   "kind": "refused",
+   "text": "the ticket is done; its worktree is gone"
+  }
+ },
+ {
+  "name": "done with a stale runner entry",
+  "status": "done",
+  "entry": {
+   "step": "agent",
+   "claude": true,
+   "job": "j1"
+  },
+  "chat": {
+   "session": true,
+   "queued": [],
+   "start": null
+  },
+  "mode": "follow_up",
+  "target": null,
+  "expect": {
+   "kind": "refused",
+   "text": "the ticket is done; its worktree is gone"
+  }
+ },
+ {
+  "name": "backlog with no session",
+  "status": "backlog",
+  "entry": null,
+  "chat": {
+   "session": false,
+   "queued": [],
+   "start": null
+  },
+  "mode": "follow_up",
+  "target": null,
+  "expect": {
+   "kind": "refused",
+   "text": "no agent has worked on this ticket yet; queue it"
+  }
+ },
+ {
+  "name": "blocked with no session",
+  "status": "blocked",
+  "entry": null,
+  "chat": {
+   "session": false,
+   "queued": [],
+   "start": null
+  },
+  "mode": "follow_up",
+  "target": null,
+  "expect": {
+   "kind": "refused",
+   "text": "no agent has worked on this ticket yet; queue it"
+  }
+ },
+ {
+  "name": "in_review with a session, follow-up chosen",
+  "status": "in_review",
+  "entry": null,
+  "chat": {
+   "session": true,
+   "queued": [],
+   "start": null
+  },
+  "mode": "follow_up",
+  "target": null,
+  "expect": {
+   "kind": "choose",
+   "text": "> follow-up run (tab: quick turn)"
+  }
+ },
+ {
+  "name": "in_review with a session, quick turn chosen",
+  "status": "in_review",
+  "entry": null,
+  "chat": {
+   "session": true,
+   "queued": [],
+   "start": null
+  },
+  "mode": "quick",
+  "target": null,
+  "expect": {
+   "kind": "choose",
+   "text": "> quick turn (tab: follow-up run)"
+  }
+ },
+ {
+  "name": "blocked with a session",
+  "status": "blocked",
+  "entry": null,
+  "chat": {
+   "session": true,
+   "queued": [],
+   "start": null
+  },
+  "mode": "follow_up",
+  "target": null,
+  "expect": {
+   "kind": "choose",
+   "text": "> follow-up run (tab: quick turn)"
+  }
+ },
+ {
+  "name": "backlog with a session",
+  "status": "backlog",
+  "entry": null,
+  "chat": {
+   "session": true,
+   "queued": [],
+   "start": null
+  },
+  "mode": "follow_up",
+  "target": null,
+  "expect": {
+   "kind": "choose",
+   "text": "> follow-up run (tab: quick turn)"
+  }
+ },
+ {
+  "name": "a queued message list does not change a choice",
+  "status": "in_review",
+  "entry": null,
+  "chat": {
+   "session": true,
+   "queued": [
+    {
+     "text": "x",
+     "target": null,
+     "queued_at": "2026-11-25T23:30:00Z"
+    }
+   ],
+   "start": null
+  },
+  "mode": "follow_up",
+  "target": null,
+  "expect": {
+   "kind": "choose",
+   "text": "> follow-up run (tab: quick turn)"
+  }
+ }
+]

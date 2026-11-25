@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::live::{ClaudeParser, Event};
 pub use crate::live::{parse_relay, relay_text};
@@ -298,7 +298,7 @@ impl Inbox {
 }
 
 /// Where a message the owner sent went.
-#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Sent {
     /// Into the running Claude step.

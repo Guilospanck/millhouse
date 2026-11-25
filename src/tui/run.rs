@@ -764,7 +764,7 @@ async fn event_loop(
                         let a = f.area();
                         Rect::new(a.x, a.y + a.height / 2, a.width, a.height - a.height / 2)
                     });
-                    overlay::draw_message(f, b, live);
+                    overlay::draw_message(f, b, &view::box_hint(&app, b), live);
                 }
                 Some(o) => {
                     hits = view::draw(f, &app, &layout);

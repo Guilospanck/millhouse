@@ -9,7 +9,7 @@ use crate::tui::forms::{
 use crate::tui::input::KEYS;
 use crate::tui::state::App;
 use crate::tui::theme;
-use crate::tui::view::HitMap;
+use crate::tui::view::{Hint, HitMap};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -79,7 +79,7 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
     let area = f.area();
     // the key list has long lines
     let w = if matches!(o, Overlay::Keys) {
-        area.width.saturating_sub(4).clamp(1, 84)
+        area.width.saturating_sub(4).clamp(1, 90)
     } else {
         box_w(area)
     };
@@ -105,14 +105,20 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
 }
 
 /// The message box: over the bottom of the live part, as high as its lines, at most half of it.
-pub fn draw_message(f: &mut Frame, b: &MessageBox, live: Rect) {
-    let mut lines = editor_lines(&b.editor, true);
+pub fn draw_message(f: &mut Frame, b: &MessageBox, hint: &Hint, live: Rect) {
+    let mut lines = vec![Line::styled(hint.line(), theme::bold(theme::YOU))];
+    lines.extend(editor_lines(&b.editor, true));
     lines.pop(); // the mode line: esc closes, there is no normal mode to show
     if let Some(e) = &b.error {
         lines.push(Line::styled(e.clone(), theme::fg(theme::FAILED)));
     }
+    let tab = if matches!(hint, Hint::Choose(_)) {
+        " · tab switches"
+    } else {
+        ""
+    };
     lines.push(Line::styled(
-        "enter sends · shift/alt-enter new line · esc closes",
+        format!("enter sends · shift/alt-enter new line{tab} · esc closes"),
         theme::faint(),
     ));
     let h = (lines.len() as u16 + 2).min((live.height / 2).max(1));
@@ -428,12 +434,16 @@ mod tests {
     fn the_message_box_sits_in_the_live_part() {
         let b = MessageBox {
             ticket: "T-1".into(),
+            mode: crate::runner_state::Mode::FollowUp,
+            target: None,
+            label: None,
             editor: Editor::with_text("hi"),
             error: None,
         };
         let live = Rect::new(5, 2, 70, 16);
         let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        term.draw(|f| draw_message(f, &b, live)).unwrap();
+        term.draw(|f| draw_message(f, &b, &Hint::Send("> type to the agent".into()), live))
+            .unwrap();
         let buf = term.backend().buffer().clone();
         let mut rows = vec![];
         for y in 0..24 {

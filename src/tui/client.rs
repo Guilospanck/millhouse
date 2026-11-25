@@ -5,7 +5,9 @@
 //! (marked sensitive); it is in no URL, no argument list, no error text and no `Debug`
 //! output. Requests go straight to 127.0.0.1: no proxy, no redirect.
 
+use crate::inbox::Sent;
 use crate::live::Event as LiveEvent;
+use crate::runner_state::Mode;
 use crate::store::{NewTicket, TicketPatch};
 use crate::ticket::{Status, Ticket};
 use crate::transcripts::RunInfo;
@@ -88,6 +90,12 @@ impl std::fmt::Display for ApiErr {
 }
 
 impl std::error::Error for ApiErr {}
+
+/// The server's answer to a message: `{"status": "sent" | "queued" | "started"}`.
+#[derive(serde::Deserialize)]
+struct MessageReply {
+    status: Sent,
+}
 
 impl ApiErr {
     fn local(message: impl Into<String>) -> ApiErr {
@@ -403,18 +411,28 @@ impl Api {
             .await
     }
 
-    /// Type `text` into the running agent of the ticket.
-    pub async fn message(&self, id: &str, text: &str) -> Result<(), ApiErr> {
+    /// Send `text` to the ticket's agent (or to the sub-agent `agent`, through main) and say
+    /// what the server did with it. `mode` matters only when no Claude step runs.
+    pub async fn message(
+        &self,
+        id: &str,
+        text: &str,
+        mode: Mode,
+        agent: Option<&str>,
+    ) -> Result<Sent, ApiErr> {
         check_id(id)?;
-        let body = serde_json::json!({ "text": text });
-        let _: Value = self
+        let mut body = serde_json::json!({ "text": text, "mode": mode });
+        if let Some(a) = agent {
+            body["agent"] = a.into();
+        }
+        let reply: MessageReply = self
             .post(
                 &format!("/api/tickets/{id}/message"),
                 Some(&body),
                 MESSAGE_WAIT,
             )
             .await?;
-        Ok(())
+        Ok(reply.status)
     }
 
     pub async fn set_status(&self, id: &str, status: Status) -> Result<Ticket, ApiErr> {

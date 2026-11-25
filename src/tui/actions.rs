@@ -11,9 +11,11 @@ use super::forms::{JumpBox, ProjectForm, TicketForm};
 use super::input::{Action, Dir, KeyCtx, Mouse, key_action};
 use super::layout::{Layout, Part};
 use super::mcp_panel::{self, McpPanel, McpWhat, PanelOut};
-use super::state::{App, Saved};
+use super::state::{App, LiveFocus, Saved};
 use super::tmux;
-use super::view::{Hit, HitMap, project_names};
+use super::view::{Hint, Hit, HitMap, project_names};
+use crate::inbox::Sent;
+use crate::runner_state::Mode;
 use crate::store::{NewTicket, TicketPatch};
 use crate::ticket::{Context, Status, Ticket};
 use crossterm::event::{KeyEvent, KeyEventKind, MouseEvent};
@@ -31,7 +33,13 @@ pub use select::{initial_selection, select_ticket};
 #[allow(async_fn_in_trait)]
 pub trait ApiLike {
     async fn answer(&self, id: &str, text: &str) -> Result<Ticket, ApiErr>;
-    async fn message(&self, id: &str, text: &str) -> Result<(), ApiErr>;
+    async fn message(
+        &self,
+        id: &str,
+        text: &str,
+        mode: Mode,
+        agent: Option<&str>,
+    ) -> Result<Sent, ApiErr>;
     async fn set_status(&self, id: &str, status: Status) -> Result<Ticket, ApiErr>;
     async fn queue(&self, id: &str) -> Result<Ticket, ApiErr>;
     async fn unqueue(&self, id: &str) -> Result<Ticket, ApiErr>;
@@ -45,8 +53,14 @@ impl ApiLike for Api {
     async fn answer(&self, id: &str, text: &str) -> Result<Ticket, ApiErr> {
         Api::answer(self, id, text).await
     }
-    async fn message(&self, id: &str, text: &str) -> Result<(), ApiErr> {
-        Api::message(self, id, text).await
+    async fn message(
+        &self,
+        id: &str,
+        text: &str,
+        mode: Mode,
+        agent: Option<&str>,
+    ) -> Result<Sent, ApiErr> {
+        Api::message(self, id, text, mode, agent).await
     }
     async fn set_status(&self, id: &str, status: Status) -> Result<Ticket, ApiErr> {
         Api::set_status(self, id, status).await
@@ -100,6 +114,12 @@ pub struct AnswerBox {
 /// The box that types to the running agent, over the live part.
 pub struct MessageBox {
     pub ticket: String,
+    /// What a message does when no Claude step runs; `tab` switches it.
+    pub mode: Mode,
+    /// The sub-agent id the message is for (through main); `None` is the main agent.
+    pub target: Option<String>,
+    /// The sub-agent's name, for the input line.
+    pub label: Option<String>,
     pub editor: Editor,
     pub error: Option<String>,
 }
@@ -423,7 +443,18 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
         match a {
             Action::PickBox(d) if zoomed_live => pick_box(app, d == Dir::Down),
             Action::PickBox(_) => {}
+            Action::Open if zoomed_live && app.live_focus == LiveFocus::List => pick_agent(app),
             Action::Open if zoomed_live => toggle_box(app),
+            Action::Lane(d) if zoomed_live => {
+                app.live_focus = if d == Dir::Left {
+                    LiveFocus::List
+                } else {
+                    LiveFocus::Transcript
+                };
+            }
+            Action::Move(d) if zoomed_live && app.live_focus == LiveFocus::List => {
+                step_agent(app, d == Dir::Down)
+            }
             Action::Move(d) => {
                 let down = d == Dir::Down;
                 match layout.focus {
@@ -456,20 +487,39 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
             },
             Action::Open => self.open(app, layout, ui),
             Action::Message => {
-                let id = app.followed.clone().filter(|id| {
-                    layout.visible(Part::Live)
-                        && layout.zoom.is_none_or(|z| z == Part::Live)
-                        && super::view::agent_runs(app, id)
+                let id = app.followed.clone().filter(|_| {
+                    layout.visible(Part::Live) && layout.zoom.is_none_or(|z| z == Part::Live)
                 });
-                match id {
-                    Some(ticket) => {
+                let Some(ticket) = id else {
+                    return app.set_flash("no agent running in the live part", now);
+                };
+                let target = super::view::input_target(app, &ticket);
+                match super::view::input_hint(app, &ticket, Mode::FollowUp, target.as_ref()) {
+                    Hint::Answer => match app.find(&ticket).and_then(|t| t.question.clone()) {
+                        Some(q) => {
+                            ui.overlay = Some(Overlay::Answer(AnswerBox {
+                                ticket,
+                                question: q.text,
+                                choices: q.choices,
+                                editor: Editor::new(),
+                                error: None,
+                            }))
+                        }
+                        None => app.set_flash("the ticket has no question", now),
+                    },
+                    Hint::Refused(why) => app.set_flash(why, now),
+                    Hint::Send(_) | Hint::Choose(_) => {
+                        // a sub-agent is a target only once its id is known
+                        let sub = target.filter(|a| a.agent_id.is_some());
                         ui.overlay = Some(Overlay::Message(MessageBox {
                             ticket,
+                            mode: Mode::FollowUp,
+                            label: sub.as_ref().map(|a| a.label.clone()),
+                            target: sub.and_then(|a| a.agent_id),
                             editor: Editor::new(),
                             error: None,
                         }))
                     }
-                    None => app.set_flash("no agent running in the live part", now),
                 }
             }
             Action::NewTicket => {
@@ -692,6 +742,39 @@ pub(crate) fn store(app: &mut App, new: Ticket) {
 const WHEEL_LINES: usize = 3;
 
 /// Scroll the live feed `n` lines: up leaves the end, down goes back toward it.
+/// `j`/`k` with the agents list focused: the cursor moves, nothing is selected yet.
+fn step_agent(app: &mut App, down: bool) {
+    let Some(id) = app.followed.clone() else {
+        return;
+    };
+    let last = app
+        .agents
+        .get(&id)
+        .map_or(0, |a| super::view::list_or_main(a).len() - 1);
+    let at = app.agent_cursor.min(last);
+    app.agent_cursor = if down {
+        (at + 1).min(last)
+    } else {
+        at.saturating_sub(1)
+    };
+}
+
+/// `enter` with the agents list focused: the agent under the cursor becomes the one shown,
+/// and the target of the input line.
+fn pick_agent(app: &mut App) {
+    let Some(id) = app.followed.clone() else {
+        return;
+    };
+    let list = app.agents.get(&id).map_or_else(
+        || super::view::list_or_main(&Default::default()),
+        super::view::list_or_main,
+    );
+    if let Some(a) = list.get(app.agent_cursor) {
+        app.agent = a.key.clone();
+        app.live_scroll = 0;
+    }
+}
+
 fn scroll_live(app: &mut App, down: bool, n: usize) {
     app.live_scroll = if down {
         app.live_scroll.saturating_sub(n)
