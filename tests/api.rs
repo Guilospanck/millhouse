@@ -860,7 +860,7 @@ fn fake_messenger(store: Store) -> millhouse::runner_state::Messenger {
     std::sync::Arc::new(move |id: String, m: millhouse::runner_state::Message| {
         let store = store.clone();
         Box::pin(async move {
-            if m.text.trim().is_empty() {
+            if m.text.trim().is_empty() && m.images.is_empty() {
                 return Err(MessageError::Empty);
             }
             if m.text.chars().count() > 4000 {
@@ -872,7 +872,10 @@ fn fake_messenger(store: Store) -> millhouse::runner_state::Messenger {
             let t = store
                 .get(&id)
                 .map_err(|e| MessageError::Store(e.to_string()))?;
-            let seen = format!("{:?} {:?}", m.mode, m.agent);
+            let mut seen = format!("{:?} {:?}", m.mode, m.agent);
+            for i in &m.images {
+                seen.push_str(&format!(" [{} {} {}]", i.name, i.media_type, i.data.len()));
+            }
             store
                 .comment(&id, &seen, "owner")
                 .map_err(|e| MessageError::Store(e.to_string()))?;
@@ -923,6 +926,83 @@ fn mk_titled(app: &App, title: &str) -> String {
         )
         .unwrap()
         .id
+}
+
+fn b64(b: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(b)
+}
+
+fn png_of(len: usize) -> Vec<u8> {
+    let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+    b.resize(len, 1);
+    b
+}
+
+#[tokio::test]
+async fn message_route_takes_images_as_base64() {
+    let (a, _) = app_with_runner();
+    let id = mk_titled(&a, "sent");
+    let uri = format!("/api/tickets/{id}/message");
+    let body = json!({"text": "what is this?", "images": [
+        {"name": "/Users/me/shot.png", "data": b64(&png_of(100))},
+        {"data": b64(b"GIF89a-x"), "media_type": "image/gif"}]});
+    let (s, v) = send_json(&a.app, json_req("POST", &uri, body)).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let t = a.store.get(&id).unwrap();
+    let seen = &t.history.last().unwrap().text;
+    assert!(
+        seen.ends_with("[shot.png image/png 100] [image 2 image/gif 8]"),
+        "{seen}"
+    );
+    // An image alone; four of the largest fit in one request.
+    let big = b64(&png_of(millhouse::inbox::MAX_IMAGE_BYTES));
+    let body = json!({"text": "", "images": vec![json!({"data": big}); 4]});
+    let (s, v) = send_json(&a.app, json_req("POST", &uri, body)).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+}
+
+#[tokio::test]
+async fn message_route_refuses_images_it_cannot_send_with_400() {
+    let (a, _) = app_with_runner();
+    let id = mk_titled(&a, "sent");
+    let uri = format!("/api/tickets/{id}/message");
+    let png = b64(&png_of(50));
+    let cases = [
+        (
+            json!([{"data": "not base64!"}]),
+            "image 1: not valid base64",
+        ),
+        (
+            json!([{"data": png}, {"data": b64(b"%PDF-1.7")}]),
+            "image 2: not a PNG, JPEG, GIF or WebP image",
+        ),
+        (
+            json!([{"data": png, "media_type": "image/jpeg"}]),
+            "image 1: the data is image/png, not image/jpeg",
+        ),
+        (
+            json!([{"data": b64(&png_of(millhouse::inbox::MAX_IMAGE_BYTES + 1))}]),
+            "image 1: larger than 3840 KB",
+        ),
+        (
+            json!(vec![json!({"data": png}); 5]),
+            "a message carries at most 4 images",
+        ),
+    ];
+    for (images, why) in cases {
+        let body = json!({"text": "hi", "images": images});
+        let (s, v) = send_json(&a.app, json_req("POST", &uri, body)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{why}: {v}");
+        assert_eq!(v["error"], why);
+    }
+    // None reached the runner.
+    let t = a.store.get(&id).unwrap();
+    assert!(
+        !t.history.iter().any(|h| h.text.contains("FollowUp")),
+        "{:#?}",
+        t.history
+    );
 }
 
 #[tokio::test]

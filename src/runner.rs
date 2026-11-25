@@ -8,7 +8,10 @@
 use crate::config::{Config, ContextConfig, read_osh_token};
 use crate::follow::{FOLLOW_EVERY, Followers};
 use crate::gh::github_slug;
-use crate::inbox::{APPEND_SCRIPT, COUNT_SCRIPT, Closed, Inbox, InboxScan, relay_text, user_line};
+use crate::inbox::{
+    COUNT_SCRIPT, Closed, Inbox, InboxScan, LineImage, MAX_IMAGE_BYTES, MAX_IMAGES, NewImage,
+    append_argv, image_ext, image_type, relay_text,
+};
 pub use crate::inbox::{MessageError, Sent};
 use crate::live::{FirstLine, is_blank, outcome_of};
 use crate::osh::{
@@ -19,13 +22,13 @@ use crate::playbook::{
     Action, AttachmentNote, CLEANUP_SCRIPT, ClaudeReport, FOLLOW_UP, Phase, PlanStep, QUICK_TURN,
     SavedPlan, TicketFiles, Usage, answer_argv, build_plan, classify, follow_up_plan,
     judge_verdict, legacy_plan, parse_question, parse_report, quick_plan, takes_messages,
-    usage_line,
+    usage_line, with_first_images,
 };
 use crate::playbooks::{self, PlaybookFile};
 use crate::projects::{PROJECTS_DIR, check_repo_url, read_project};
 use crate::runner_state::{
-    Asked, Chat, KeptSession, Message, Mode, Queued, QuickTurn, RunRecord, RunnerState,
-    RunnerStatus, StepProgress, TicketState, WaitReason,
+    Asked, Chat, ImageRef, KeptSession, Message, Mode, Queued, QuickTurn, RunRecord, RunnerState,
+    RunnerStatus, StepProgress, TicketState, WaitReason, noted,
 };
 use crate::store::{self, Filter, IfStatus, Store, StoreError, TicketEntry};
 use crate::ticket::{Context, Priority, Question, Status, Ticket};
@@ -923,6 +926,9 @@ struct Inner<T: OshTransport> {
     /// Test support: called with the ticket id right before a message's follow-up start
     /// moves the ticket to `queued`.
     before_follow_up_move: Mutex<Option<FollowUpHook>>,
+    /// Held by a message with images from saving them to its routing's end, and while a
+    /// ticket's unused images are removed, so none is removed before it is queued.
+    images: tokio::sync::Mutex<()>,
 }
 
 pub struct Runner<T: OshTransport> {
@@ -993,6 +999,32 @@ pub fn shares_dir(home: &Path) -> PathBuf {
 }
 /// The folder inside a sandbox's share folder; osh mounts it at `/sandbox/attachments`.
 const SHARE_FOLDER: &str = "attachments";
+/// The folder under the shares folder holding each ticket's message images, at `<id>/`.
+/// It is never shared: an image is copied into the ticket's share folder, at
+/// [`SHARE_IMAGES`], right before a line that carries it is written.
+const IMAGES_DIR: &str = ".message-images";
+/// The folder of a ticket's share folder (`<share>/<id>/`) that a message's images are
+/// copied to.
+const SHARE_IMAGES: &str = "messages";
+
+/// Copy each of `refs` from `from` into `to` (made if missing), unless a file of that
+/// name and size is there already. One gone from `from` is skipped (and returned).
+fn copy_images(from: &Path, to: &Path, refs: &[ImageRef]) -> io::Result<Vec<ImageRef>> {
+    std::fs::create_dir_all(to)?;
+    let mut gone = Vec::new();
+    for r in refs {
+        let (src, dst) = (from.join(&r.file), to.join(&r.file));
+        if std::fs::symlink_metadata(&dst).is_ok_and(|m| m.is_file() && m.len() == r.bytes) {
+            continue;
+        }
+        match std::fs::copy(&src, &dst) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => gone.push(r.clone()),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(gone)
+}
 
 /// Remove `<id>/` from every sandbox's share folder under `shares` except `keep`: a ticket
 /// moved to another context must not leave its files where that context's tickets can
@@ -1165,6 +1197,7 @@ impl<T: OshTransport> Runner<T> {
                 creating: Default::default(),
                 stays: Default::default(),
                 before_follow_up_move: Default::default(),
+                images: Default::default(),
                 create_wait: extras.create_wait,
             }),
         }
@@ -1369,11 +1402,17 @@ impl<T: OshTransport> Runner<T> {
                     );
                 }
             }
+            if let Some(dir) = self.images_dir(&t.id) {
+                let gone = tokio::task::spawn_blocking(move || remove_share_entry(&dir)).await;
+                if !matches!(gone, Ok(Ok(()))) {
+                    eprintln!("millhouse: runner: {}: cleanup: message images", t.id);
+                }
+            }
             self.comment(&t.id, &note).await;
             for q in self.inner.state.ticket(&t.id).queue {
                 let note = format!(
                     "message to the agent, not delivered (the ticket is done): {}",
-                    q.text
+                    q.shown()
                 );
                 self.comment_as(&t.id, &note, OWNER).await;
             }
@@ -1605,10 +1644,15 @@ impl<T: OshTransport> Runner<T> {
             .unwrap_or_else(|e| Err(MessageError::Store(format!("the message task failed: {e}"))))
     }
 
-    async fn deliver(&self, id: &str, m: Message) -> Result<Sent, MessageError> {
-        // Text with nothing left once cleaned would replay as no text.
+    async fn deliver(&self, id: &str, mut m: Message) -> Result<Sent, MessageError> {
+        let images = std::mem::take(&mut m.images);
+        // Text with nothing left once cleaned would replay as no text; images alone are
+        // a message.
         if is_blank(&m.text) {
-            return Err(MessageError::Empty);
+            if images.is_empty() {
+                return Err(MessageError::Empty);
+            }
+            m.text = String::new();
         }
         if m.text.chars().count() > ANSWER_MAX_CHARS {
             return Err(MessageError::TooLong);
@@ -1616,12 +1660,71 @@ impl<T: OshTransport> Runner<T> {
         if m.agent.as_deref().is_some_and(|a| !valid_agent_id(a)) {
             return Err(MessageError::BadAgent);
         }
+        if !images.is_empty() && m.agent.is_some() {
+            return Err(MessageError::Image(
+                "images go to the main agent only; send them without a sub-agent".into(),
+            ));
+        }
+        if images.len() > MAX_IMAGES {
+            return Err(MessageError::Image(format!(
+                "a message carries at most {MAX_IMAGES} images"
+            )));
+        }
+        if images
+            .iter()
+            .any(|i| i.data.len() > MAX_IMAGE_BYTES || image_type(&i.data) != Some(i.media_type))
+        {
+            return Err(MessageError::Image(
+                "an image is not one that can be sent".into(),
+            ));
+        }
         // claude runs a line starting with `/` as a command and never replays it, so the
         // step would wait for that replay forever. (Relayed text is not the first thing on
-        // its line, so only a message to main is concerned.)
+        // its line, so only a message to main is concerned.) Kept with images too.
         if m.agent.is_none() && m.text.trim_start().starts_with('/') {
             return Err(MessageError::SlashCommand);
         }
+        if images.is_empty() {
+            return self.route(id, m, Vec::new()).await;
+        }
+        let _g = self.inner.images.lock().await;
+        let refs = self.save_images(id, &images).await?;
+        let r = self.route(id, m, refs.clone()).await;
+        let queued = self
+            .inner
+            .state
+            .ticket(id)
+            .queue
+            .iter()
+            .any(|q| q.images.iter().any(|i| refs.contains(i)));
+        if r.is_err() && !queued {
+            self.remove_images(id, &refs).await;
+        }
+        r
+    }
+
+    /// Remove the kept files of `refs` of ticket `id`.
+    async fn remove_images(&self, id: &str, refs: &[ImageRef]) {
+        let Some(dir) = self.images_dir(id) else {
+            return;
+        };
+        let files: Vec<PathBuf> = refs.iter().map(|r| dir.join(&r.file)).collect();
+        let r = tokio::task::spawn_blocking(move || {
+            files.iter().try_for_each(|f| remove_share_entry(f))
+        })
+        .await;
+        if !matches!(r, Ok(Ok(()))) {
+            eprintln!("millhouse: runner: {id}: cannot remove the images of an unsent message");
+        }
+    }
+
+    /// Route checked message `m` with its kept `images` (see `message`).
+    async fn route(
+        &self,
+        id: &str,
+        m: Message,
+        images: Vec<ImageRef>,
+    ) -> Result<Sent, MessageError> {
         let routing = self.inner.routing.lock().await;
         let inbox = lock(&self.inner.inboxes).get(id).cloned();
         if let Some(inbox) = inbox {
@@ -1630,13 +1733,14 @@ impl<T: OshTransport> Runner<T> {
             let kept = self.inner.state.ticket(id);
             // A queued message goes in first, so the order holds.
             if !inbox.admit() || !kept.queue.is_empty() {
-                self.enqueue(id, &m, None).await?;
+                self.enqueue(id, &m, &images, None).await?;
                 return Ok(Sent::Queued);
             }
             // The step's end waits on the inbox's lock held here, not on `routing`.
             drop(routing);
             // Into a quick turn, kept first, so a restart that cuts it knows the text.
-            let typed = (kept.quick.is_some() && inbox.step == QUICK_TURN).then(|| m.text.clone());
+            let typed =
+                (kept.quick.is_some() && inbox.step == QUICK_TURN).then(|| noted(&m.text, &images));
             if let Some(text) = typed.clone() {
                 self.keep(id, move |t| {
                     if let Some(k) = t.quick.as_mut() {
@@ -1646,7 +1750,7 @@ impl<T: OshTransport> Runner<T> {
                 .await
                 .map_err(|e| MessageError::Store(format!("cannot keep the message: {e}")))?;
             }
-            let r = self.append_message(&mut inbox, &kept, m).await;
+            let r = self.append_message(id, &mut inbox, &kept, m, images).await;
             if let (Some(text), Err(MessageError::Unsent(_))) = (typed, &r) {
                 let gone = self
                     .keep(id, move |t| {
@@ -1673,7 +1777,7 @@ impl<T: OshTransport> Runner<T> {
             Status::Done => return Err(MessageError::Done),
             // A run is under way, or comes: its first Claude step takes the message.
             Status::Working | Status::Queued => {
-                self.enqueue(id, &m, None).await?;
+                self.enqueue(id, &m, &images, None).await?;
                 return Ok(Sent::Queued);
             }
             _ => {}
@@ -1684,16 +1788,16 @@ impl<T: OshTransport> Runner<T> {
         let kept = self.inner.state.ticket(id);
         // A follow-up or quick turn is on its way: the message joins it.
         if kept.start.is_some() || kept.quick.is_some() {
-            self.enqueue(id, &m, None).await?;
+            self.enqueue(id, &m, &images, None).await?;
             return Ok(Sent::Queued);
         }
         if kept.session.is_none() {
             return Err(MessageError::NoSession);
         }
         match m.mode {
-            Mode::FollowUp => self.start_follow_up(id, t.status, &m).await,
+            Mode::FollowUp => self.start_follow_up(id, t.status, &m, &images).await,
             Mode::Quick => {
-                self.enqueue(id, &m, Some(Mode::Quick)).await?;
+                self.enqueue(id, &m, &images, Some(Mode::Quick)).await?;
                 // Nothing on the board changes to wake a tick.
                 self.spawn_tick();
                 Ok(Sent::Started)
@@ -1701,17 +1805,20 @@ impl<T: OshTransport> Runner<T> {
         }
     }
 
-    /// Queue `m` for ticket `id`, last, and set its pending start to `start` when given.
+    /// Queue `m` with its kept `images` for ticket `id`, last, and set its pending start
+    /// to `start` when given.
     async fn enqueue(
         &self,
         id: &str,
         m: &Message,
+        images: &[ImageRef],
         start: Option<Mode>,
     ) -> Result<Queued, MessageError> {
         let q = Queued {
             text: m.text.clone(),
             target: m.agent.clone(),
             queued_at: OffsetDateTime::now_utc(),
+            images: images.to_vec(),
         };
         let q2 = q.clone();
         self.keep(id, move |t| {
@@ -1736,8 +1843,9 @@ impl<T: OshTransport> Runner<T> {
         id: &str,
         from: Status,
         m: &Message,
+        images: &[ImageRef],
     ) -> Result<Sent, MessageError> {
-        let q = self.enqueue(id, m, Some(Mode::FollowUp)).await?;
+        let q = self.enqueue(id, m, images, Some(Mode::FollowUp)).await?;
         let mut from = from;
         let refused = 'tries: {
             for _ in 0..FOLLOW_UP_MOVE_TRIES {
@@ -1799,31 +1907,36 @@ impl<T: OshTransport> Runner<T> {
         tasks.push(h);
     }
 
-    /// Append `m` to the running step's `inbox`, admitted by the caller: its text, or the
-    /// relay wording when it is for a sub-agent.
+    /// Append `m` with its kept `images` to the running step's `inbox`, admitted by the
+    /// caller: its text, or the relay wording when it is for a sub-agent. The images are
+    /// put in the sandbox's share first; the line is built there from their files.
     async fn append_message(
         &self,
+        id: &str,
         inbox: &mut Inbox,
         kept: &TicketState,
         m: Message,
+        images: Vec<ImageRef>,
     ) -> Result<Sent, MessageError> {
+        let staged = self
+            .stage_images(id, &inbox.sandbox, &images)
+            .await
+            .map_err(|e| MessageError::Unsent(format!("cannot share the images: {e}")))?;
         let q = Queued {
             text: m.text,
             target: m.agent,
             queued_at: OffsetDateTime::now_utc(),
+            images,
         };
-        let argv = [
-            "sh",
-            "-c",
-            APPEND_SCRIPT,
-            "sh",
+        let argv = append_argv(
             &inbox.path,
-            &user_line(&queued_line(&with_live_agents(kept, inbox), &q)),
-        ]
-        .map(String::from);
+            &queued_line(&with_live_agents(kept, inbox), &q),
+            &staged,
+        );
+        let shown = q.shown();
         match self.inner.osh.exec_wait(&inbox.sandbox, &argv).await {
             Ok(r) if r.exit_code == 0 => {
-                inbox.wrote(q.text, q.target);
+                inbox.wrote(shown, q.target);
                 Ok(Sent::Sent)
             }
             Ok(r) => {
@@ -1844,12 +1957,12 @@ impl<T: OshTransport> Runner<T> {
                 .flatten();
                 match count {
                     Some(n) if n > inbox.written() => {
-                        inbox.wrote(q.text, q.target);
+                        inbox.wrote(shown, q.target);
                         Ok(Sent::Sent)
                     }
                     Some(_) => Err(MessageError::Unsent(e.to_string())),
                     None => {
-                        inbox.wrote(q.text, q.target);
+                        inbox.wrote(shown, q.target);
                         Err(MessageError::MaybeUnsent(e.to_string()))
                     }
                 }
@@ -1988,6 +2101,7 @@ impl<T: OshTransport> Runner<T> {
             self.after_run(id, &end).await;
         }
         self.forget(id).await;
+        self.prune_images(id).await;
     }
 
     /// A quick turn for ticket `id`, whose slot the caller has taken: its kept session
@@ -2048,6 +2162,16 @@ impl<T: OshTransport> Runner<T> {
         let sel = playbooks::select(&files, &t);
         let first = queued_line(&kept, &q);
         let mut plan = quick_plan(&sel, &t, ctx.stage_max_secs, utc_stamp(), &session, &first);
+        if let Err(e) = self
+            .first_images(id, &sandbox, &mut plan, QUICK_TURN, &q)
+            .await
+        {
+            let why = format!("cannot share the images: {e}");
+            self.comment(id, &reason("runner: quick turn: ", &why))
+                .await;
+            self.drop_quick_start(id).await;
+            return;
+        }
         lock(&self.inner.stays).insert(id.to_string(), s0);
         self.inner.status.set_notice(id, None);
         self.show_step(id, &plan, None, None, FirstLine::Owner);
@@ -2069,8 +2193,10 @@ impl<T: OshTransport> Runner<T> {
         if let Err(e) = cleared {
             eprintln!("millhouse: runner: {id}: cannot end the quick turn: {e}");
         }
+        drop(_g);
         lock(&self.inner.stays).remove(id);
         self.inner.status.clear_step(id);
+        self.prune_images(id).await;
     }
 
     /// The job of a quick turn for ticket `id`, answering queued message `q`, followed to
@@ -2101,7 +2227,7 @@ impl<T: OshTransport> Runner<T> {
             .keep(id, move |t| {
                 t.quick = Some(QuickTurn {
                     job: None,
-                    text: q2.text.clone(),
+                    text: q2.shown(),
                     typed: Vec::new(),
                 });
                 t.start = None;
@@ -2130,7 +2256,7 @@ impl<T: OshTransport> Runner<T> {
             Ok(j) => j,
             // As for a stage (`start_stage`): starting it again could run a second copy.
             Err(e) if may_have_started(&e) => {
-                self.quick_unclear(id, &q.text, QUICK_UNCLEAR).await;
+                self.quick_unclear(id, &q.shown(), QUICK_UNCLEAR).await;
                 return None;
             }
             Err(e) => {
@@ -2187,7 +2313,7 @@ impl<T: OshTransport> Runner<T> {
             }
             Err(StepFail::SessionLost { .. }) => {
                 self.comment(id, QUICK_LOST).await;
-                let note = format!("message to the agent, not read: {}", q.text);
+                let note = format!("message to the agent, not read: {}", q.shown());
                 self.comment_as(id, &note, OWNER).await;
                 return Some(false);
             }
@@ -2348,7 +2474,7 @@ impl<T: OshTransport> Runner<T> {
         }
         let note = format!(
             "message to the agent, not read before the quick turn was cancelled: {}",
-            q.text
+            q.shown()
         );
         self.comment_as(id, &note, OWNER).await;
     }
@@ -2470,6 +2596,7 @@ impl<T: OshTransport> Runner<T> {
             self.after_run(&id, &end).await;
         }
         self.forget(&id).await;
+        self.prune_images(&id).await;
     }
 
     /// Follow the record's job (if any) as the step at the saved index, then run the
@@ -2610,6 +2737,156 @@ impl<T: OshTransport> Runner<T> {
         spec
     }
 
+    /// Where ticket `id`'s message images are kept; `None` without a shares folder.
+    fn images_dir(&self, id: &str) -> Option<PathBuf> {
+        Some(self.inner.shares_dir.as_ref()?.join(IMAGES_DIR).join(id))
+    }
+
+    /// Keep `images` of a message to ticket `id` as files, each `<time>-<n>.<ext>`.
+    async fn save_images(
+        &self,
+        id: &str,
+        images: &[NewImage],
+    ) -> Result<Vec<ImageRef>, MessageError> {
+        if images.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dir = self.images_dir(id).ok_or_else(|| {
+            MessageError::Image("images cannot be sent: the runner has no shares folder".into())
+        })?;
+        let stamp = OffsetDateTime::now_utc().unix_timestamp_nanos();
+        let mut refs = Vec::new();
+        let mut files = Vec::new();
+        for (n, im) in images.iter().enumerate() {
+            let file = format!("{stamp}-{}.{}", n + 1, image_ext(im.media_type));
+            refs.push(ImageRef {
+                file: file.clone(),
+                name: im.name.clone(),
+                media_type: im.media_type.to_string(),
+                bytes: im.data.len() as u64,
+            });
+            files.push((file, im.data.clone()));
+        }
+        tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&dir)?;
+            for (f, data) in files {
+                std::fs::write(dir.join(f), data)?;
+            }
+            Ok::<_, io::Error>(())
+        })
+        .await
+        .map_err(io::Error::other)
+        .and_then(|r| r)
+        .map_err(|e| MessageError::Store(format!("cannot keep the images: {e}")))?;
+        Ok(refs)
+    }
+
+    /// Put `refs` of ticket `id` into `sandbox`'s share folder, at
+    /// `<share>/<id>/messages/`, and give each as the sandbox sees it. An image no longer
+    /// kept is left out, and logged.
+    async fn stage_images(
+        &self,
+        id: &str,
+        sandbox: &str,
+        refs: &[ImageRef],
+    ) -> io::Result<Vec<LineImage>> {
+        if refs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (Some(from), Some(share)) = (self.images_dir(id), self.share_dir(sandbox)) else {
+            return Err(io::Error::other("the runner has no shares folder"));
+        };
+        let to = share.join(id).join(SHARE_IMAGES);
+        let all = refs.to_vec();
+        let gone = tokio::task::spawn_blocking(move || copy_images(&from, &to, &all))
+            .await
+            .map_err(io::Error::other)??;
+        for g in &gone {
+            eprintln!(
+                "millhouse: runner: {id}: image {} is gone; sent without it",
+                g.name
+            );
+        }
+        Ok(refs
+            .iter()
+            .filter(|r| !gone.contains(r))
+            .map(|r| LineImage {
+                path: format!("/sandbox/{SHARE_FOLDER}/{id}/{SHARE_IMAGES}/{}", r.file),
+                media_type: r.media_type.clone(),
+                name: r.name.clone(),
+            })
+            .collect())
+    }
+
+    /// Remove ticket `id`'s kept images no queued message holds: those of messages
+    /// written, dropped or kept as comments. Under `images`, so none of a message being
+    /// routed goes.
+    async fn prune_images(&self, id: &str) {
+        let Some(dir) = self.images_dir(id) else {
+            return;
+        };
+        let _g = self.inner.images.lock().await;
+        let keep: HashSet<String> = self
+            .inner
+            .state
+            .ticket(id)
+            .queue
+            .iter()
+            .flat_map(|q| q.images.iter().map(|i| i.file.clone()))
+            .collect();
+        let r = tokio::task::spawn_blocking(move || {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            let mut left = 0;
+            for e in entries {
+                let e = e?;
+                if keep.contains(&*e.file_name().to_string_lossy()) {
+                    left += 1;
+                } else {
+                    remove_share_entry(&e.path())?;
+                }
+            }
+            if left == 0 {
+                std::fs::remove_dir(&dir)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(io::Error::other)
+        .and_then(|r| r);
+        if let Err(e) = r {
+            eprintln!("millhouse: runner: {id}: cannot remove unused images: {e}");
+        }
+    }
+
+    /// The images of message `q`, put where `sandbox` sees them, on the first line of the
+    /// plan's step `step` (a follow-up's or a quick turn's); a retry's prompt names them.
+    async fn first_images(
+        &self,
+        id: &str,
+        sandbox: &str,
+        plan: &mut SavedPlan,
+        step: &str,
+        q: &Queued,
+    ) -> io::Result<()> {
+        let images = self.stage_images(id, sandbox, &q.images).await?;
+        if images.is_empty() {
+            return Ok(());
+        }
+        for s in plan.steps.iter_mut().filter(|s| s.name == step) {
+            if let Action::Exec { argv, .. } = &mut s.action {
+                *argv = with_first_images(std::mem::take(argv), &images);
+            }
+        }
+        let paths: Vec<&str> = images.iter().map(|i| i.path.as_str()).collect();
+        plan.agent_prompt
+            .push_str(&format!("The owner's images: {}\n", paths.join(", ")));
+        Ok(())
+    }
+
     /// The folder osh shares read-only into `sandbox`: `<shares folder>/<sandbox>/attachments`
     /// (osh mounts a share at `/sandbox/<folder name>`, so it appears at
     /// `/sandbox/attachments`). The sandbox name holds the context, so a work ticket's
@@ -2709,7 +2986,16 @@ impl<T: OshTransport> Runner<T> {
                     &f.first,
                 );
                 if let Some(r) = p.resumed.as_mut() {
-                    r.message = Some(f.message);
+                    r.message = Some(f.message.clone());
+                }
+                if let Err(e) = self
+                    .first_images(&t.id, &sandbox, &mut p, FOLLOW_UP, &f.message)
+                    .await
+                {
+                    return End::Blocked(reason(
+                        "cannot share the message's images: ",
+                        &e.to_string(),
+                    ));
                 }
                 p
             }
@@ -4111,25 +4397,24 @@ impl<T: OshTransport> Runner<T> {
         for q in kept.queue.clone() {
             if !inbox.flushed(&q) {
                 let line = queued_line(&named, &q);
-                let argv = [
-                    "sh",
-                    "-c",
-                    APPEND_SCRIPT,
-                    "sh",
-                    &inbox.path,
-                    &user_line(&line),
-                ]
-                .map(String::from);
-                let failed = match self.inner.osh.exec_wait(&inbox.sandbox, &argv).await {
-                    Ok(r) if r.exit_code == 0 => None,
-                    Ok(r) => {
-                        let why: String = r.stderr.trim().chars().take(200).collect();
-                        Some(format!("exit code {}: {why}", r.exit_code))
+                let failed = match self.stage_images(id, &inbox.sandbox, &q.images).await {
+                    Err(e) => Some(format!("cannot share the images: {e}")),
+                    Ok(staged) => {
+                        let argv = append_argv(&inbox.path, &line, &staged);
+                        match self.inner.osh.exec_wait(&inbox.sandbox, &argv).await {
+                            Ok(r) if r.exit_code == 0 => None,
+                            Ok(r) => {
+                                let why: String = r.stderr.trim().chars().take(200).collect();
+                                Some(format!("exit code {}: {why}", r.exit_code))
+                            }
+                            Err(e) => {
+                                match self.count_inbox(&inbox.sandbox, &inbox.path, 1).await {
+                                    Some(n) if n <= inbox.written() => Some(e.to_string()),
+                                    _ => None,
+                                }
+                            }
+                        }
                     }
-                    Err(e) => match self.count_inbox(&inbox.sandbox, &inbox.path, 1).await {
-                        Some(n) if n <= inbox.written() => Some(e.to_string()),
-                        _ => None,
-                    },
                 };
                 if let Some(why) = failed {
                     if inbox.first_note(&q) {
@@ -4149,7 +4434,7 @@ impl<T: OshTransport> Runner<T> {
                         t.queue.remove(at);
                         // Kept with a quick turn it went into, as a typed message is.
                         if quick && let Some(k) = t.quick.as_mut() {
-                            k.typed.push(q2.text);
+                            k.typed.push(q2.shown());
                         }
                     }
                 })

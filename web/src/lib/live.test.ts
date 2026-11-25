@@ -233,6 +233,27 @@ describe('submitDraft', () => {
     })
     expect(t.get()).toMatchObject({ draft: 'hi', sending: false, error: 'no' })
   })
+  it('images go with the draft, alone too, and are cleared once sent', async () => {
+    const img = { name: 'a.png', media_type: 'image/png', data: 'iVBORw0KGgo=', bytes: 8 }
+    let c: Composer = { ...emptyComposer('A'), draft: '  ', images: [img] }
+    const t = { get: () => c, set: (n: Composer) => (c = n) }
+    const calls: unknown[][] = []
+    await submitDraft(t.get, t.set, async (...a: unknown[]) => (calls.push(a), { status: 'sent' }), { mode: 'quick' })
+    expect(calls).toEqual([['A', '', 'quick', undefined, [{ name: 'a.png', media_type: 'image/png', data: 'iVBORw0KGgo=' }]]])
+    expect(t.get()).toMatchObject({ draft: '', images: [], sending: false })
+    // A refusal keeps them.
+    c = { ...emptyComposer('A'), draft: 'hi', images: [img] }
+    await submitDraft(t.get, t.set, async () => {
+      throw new Error('image 1: not valid base64')
+    })
+    expect(t.get()).toMatchObject({ images: [img], error: 'image 1: not valid base64' })
+    // Neither text nor images: nothing is sent.
+    c = emptyComposer('A')
+    await submitDraft(t.get, t.set, async () => {
+      throw new Error('sent')
+    })
+    expect(t.get().error).toBeNull()
+  })
 })
 
 describe('collapse', () => {

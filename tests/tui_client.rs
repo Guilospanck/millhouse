@@ -673,7 +673,7 @@ fn recording_server(
 async fn message_posts_the_text() {
     let (port, rx) = recording_server("202 Accepted", r#"{"status":"sent"}"#);
     let sent = Api::new(port, TOKEN.into())
-        .message("T-1", "hi", Mode::FollowUp, None)
+        .message("T-1", "hi", Mode::FollowUp, None, &[])
         .await
         .unwrap();
     assert_eq!(sent, Sent::Sent);
@@ -688,7 +688,7 @@ async fn message_posts_the_text() {
         r#"{"error":"the agent just finished; your message is kept as a comment"}"#,
     );
     let e = Api::new(port, TOKEN.into())
-        .message("T-1", "hi", Mode::FollowUp, None)
+        .message("T-1", "hi", Mode::FollowUp, None, &[])
         .await
         .unwrap_err();
     assert_eq!(e.status, Some(409));
@@ -715,12 +715,14 @@ async fn message_posts_mode_and_agent_and_reads_the_status() {
     })));
     let api = s.api();
     let a = api
-        .message(&id, "hi", Mode::FollowUp, Some("a6f2fde616f365df0"))
+        .message(&id, "hi", Mode::FollowUp, Some("a6f2fde616f365df0"), &[])
         .await
         .unwrap();
     assert_eq!(a, Sent::Queued);
     assert_eq!(
-        api.message(&id, "why", Mode::Quick, None).await.unwrap(),
+        api.message(&id, "why", Mode::Quick, None, &[])
+            .await
+            .unwrap(),
         Sent::Started
     );
     assert_eq!(
@@ -745,11 +747,55 @@ async fn a_refused_message_carries_the_reason() {
     })));
     let e = s
         .api()
-        .message(&id, "hi", Mode::FollowUp, None)
+        .message(&id, "hi", Mode::FollowUp, None, &[])
         .await
         .unwrap_err();
     assert_eq!(e.status, Some(409));
     assert_eq!(e.message, MessageError::Done.to_string());
+}
+
+#[tokio::test]
+async fn a_message_carries_its_images_to_the_runner() {
+    use base64::Engine;
+    let s = Server::new();
+    let id = s.ticket();
+    type Seen = Vec<(String, &'static str, Vec<u8>)>;
+    let seen: Arc<Mutex<Seen>> = Arc::default();
+    let log = seen.clone();
+    s.status.set_messenger(Some(Arc::new(move |_, m| {
+        for i in m.images {
+            log.lock().unwrap().push((i.name, i.media_type, i.data));
+        }
+        Box::pin(async { Ok(Sent::Sent) })
+    })));
+    let png = b"\x89PNG\r\n\x1a\nbytes".to_vec();
+    let image = millhouse::inbox::ImageIn {
+        name: Some("shot.png".into()),
+        media_type: Some("image/png".into()),
+        data: base64::engine::general_purpose::STANDARD.encode(&png),
+    };
+    let sent = s
+        .api()
+        .message(&id, "", Mode::FollowUp, None, &[image])
+        .await
+        .unwrap();
+    assert_eq!(sent, Sent::Sent);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [("shot.png".to_string(), "image/png", png)]
+    );
+    // A file that is not an image: the server's reason.
+    let bad = millhouse::inbox::ImageIn {
+        data: base64::engine::general_purpose::STANDARD.encode(b"text"),
+        ..Default::default()
+    };
+    let e = s
+        .api()
+        .message(&id, "hi", Mode::FollowUp, None, &[bad])
+        .await
+        .unwrap_err();
+    assert_eq!(e.status, Some(400));
+    assert_eq!(e.message, "image 1: not a PNG, JPEG, GIF or WebP image");
 }
 
 #[tokio::test]

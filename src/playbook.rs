@@ -4,7 +4,7 @@
 //! Ticket text (title, description, tags, attachment names) is untrusted: it is never part
 //! of any script text, only of a prompt, and there only inside the untrusted-data markers.
 
-use crate::inbox::user_line;
+use crate::inbox::{LineImage, user_line, user_line_parts};
 use crate::osh::ExecResult;
 use crate::playbooks::{Budget, Selection, StepDef, StepKind};
 use crate::runner_state::{KeptSession, Queued};
@@ -323,13 +323,74 @@ kill "$t" 2>/dev/null
 rm -f -- "$fifo"
 exit "$s""#;
 
+/// [`CLAUDE_STEP_SCRIPT`] for a first line that carries images: $5 on are its parts (see
+/// [`user_line_parts`]), up to a `--`; the line is built in the sandbox, each image's
+/// base64 read from its file, so no image data is ever an argument. Then the command
+/// and its arguments. No value is ever part of this text.
+pub const CLAUDE_IMAGE_STEP_SCRIPT: &str = concat!(
+    r#"rm -f -- "$1" "$2" && cd "$3" && export MILLHOUSE_RESULT_FILE="$1" MILLHOUSE_QUESTION_FILE="$2" || exit 1
+inbox=$4 fifo=$4.fifo
+shift 4
+"#,
+    crate::inbox::mh_line_fn!(),
+    r#"
+rm -f -- "$inbox" && mh_line "$@" > "$inbox" && shift "$n" && [ "$1" = -- ] && shift && rm -f -- "$fifo" && mkfifo -- "$fifo" || exit 1
+tail -n +1 -f -- "$inbox" > "$fifo" 2>/dev/null &
+t=$!
+"$@" < "$fifo"
+s=$?
+kill "$t" 2>/dev/null
+rm -f -- "$fifo"
+exit "$s""#
+);
+
 /// Where a Claude step's argv holds the inbox's first line.
 const FIRST_LINE_AT: usize = 8;
 
 /// Whether `argv` is a Claude step that reads its prompt and the owner's messages from
 /// an inbox (a plan saved before inboxes passes the prompt after `-p`).
 pub fn takes_messages(argv: &[String]) -> bool {
-    argv.get(2).map(String::as_str) == Some(CLAUDE_STEP_SCRIPT)
+    matches!(
+        argv.get(2).map(String::as_str),
+        Some(CLAUDE_STEP_SCRIPT | CLAUDE_IMAGE_STEP_SCRIPT)
+    )
+}
+
+/// A Claude step's argv (through [`CLAUDE_STEP_SCRIPT`]) whose first line also carries
+/// `images`: the script becomes [`CLAUDE_IMAGE_STEP_SCRIPT`] and the line its parts. The
+/// text stays the line's own. Unchanged without images, or for any other argv.
+pub fn with_first_images(argv: Vec<String>, images: &[LineImage]) -> Vec<String> {
+    if images.is_empty() || argv.get(2).map(String::as_str) != Some(CLAUDE_STEP_SCRIPT) {
+        return argv;
+    }
+    let Some(text) = argv
+        .get(FIRST_LINE_AT)
+        .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .and_then(|v| v.pointer("/message/content")?.as_str().map(str::to_owned))
+    else {
+        return argv;
+    };
+    let mut a = argv[..FIRST_LINE_AT].to_vec();
+    a[2] = CLAUDE_IMAGE_STEP_SCRIPT.to_string();
+    a.extend(user_line_parts(&text, images));
+    a.push("--".into());
+    a.extend_from_slice(&argv[FIRST_LINE_AT + 1..]);
+    a
+}
+
+/// [`with_first_images`] undone: the image script's argv back to the plain script, its
+/// first line `line`.
+fn plain_first_line(argv: &[String], line: String) -> Option<Vec<String>> {
+    if argv.get(2).map(String::as_str) != Some(CLAUDE_IMAGE_STEP_SCRIPT) {
+        return None;
+    }
+    // The parts are JSON text and paths, never `--`.
+    let end = FIRST_LINE_AT + argv.get(FIRST_LINE_AT..)?.iter().position(|x| x == "--")?;
+    let mut a = argv[..FIRST_LINE_AT].to_vec();
+    a[2] = CLAUDE_STEP_SCRIPT.to_string();
+    a.push(line);
+    a.extend_from_slice(&argv[end + 1..]);
+    Some(a)
 }
 
 /// Which part of the list a step belongs to.
@@ -482,7 +543,11 @@ pub fn answer_argv(argv: &[String], session_id: &str, answer: &str) -> Option<Ve
     let text = format!("The owner answered your question: {answer}");
     let resume = ["--resume".to_string(), session_id.to_string()];
     if takes_messages(argv) {
-        let mut a = argv.to_vec();
+        // A first line with images is not sent again: the answer is the line.
+        let mut a = match plain_first_line(argv, user_line(&text)) {
+            Some(a) => a,
+            None => argv.to_vec(),
+        };
         *a.get_mut(FIRST_LINE_AT)? = user_line(&text);
         // The flags come after the inbox's first line, so no prompt text is matched.
         match a[FIRST_LINE_AT + 1..].iter().position(|x| x == "--resume") {
@@ -1769,6 +1834,114 @@ mod tests {
         assert_eq!(r[r.len() - 2..], ["--resume", "sess-1"]);
         assert_eq!(r[..FIRST_LINE_AT], a[..FIRST_LINE_AT]);
         assert_eq!(r[FIRST_LINE_AT + 1..r.len() - 2], a[FIRST_LINE_AT + 1..]);
+    }
+
+    fn line_image(path: &str) -> LineImage {
+        LineImage {
+            path: path.into(),
+            media_type: "image/png".into(),
+            name: "shot.png".into(),
+        }
+    }
+
+    #[test]
+    fn a_first_line_with_images_carries_their_paths_and_answers_plainly() {
+        let p = full();
+        let a = argv(&p.steps[2]).to_vec();
+        let text = first_line(&a);
+        assert_eq!(with_first_images(a.clone(), &[]), a);
+        let img = "/sandbox/attachments/t-1/messages/1.png";
+        let r = with_first_images(a.clone(), &[line_image(img)]);
+        assert!(takes_messages(&r));
+        assert_eq!(r[2], CLAUDE_IMAGE_STEP_SCRIPT);
+        assert_eq!(r[..2], a[..2]);
+        assert_eq!(r[3..FIRST_LINE_AT], a[3..FIRST_LINE_AT]);
+        assert_eq!(r[FIRST_LINE_AT + 1], img);
+        assert_eq!(r[FIRST_LINE_AT + 3], "--");
+        assert_eq!(r[FIRST_LINE_AT + 4..], a[FIRST_LINE_AT + 1..]);
+        let line = format!("{}AAAA{}", r[FIRST_LINE_AT], r[FIRST_LINE_AT + 2]);
+        let v: Value = serde_json::from_str(&line).unwrap();
+        let c = v["message"]["content"].as_array().unwrap();
+        assert_eq!(c[0]["text"], "[image: shot.png]");
+        assert_eq!(c[2]["text"], text.as_str());
+        // Done once only.
+        assert_eq!(with_first_images(r.clone(), &[line_image(img)]), r);
+        // An answer resumes with the plain script, its line the answer.
+        let ans = answer_argv(&r, "sess-1", "yes").unwrap();
+        assert_eq!(ans[2], CLAUDE_STEP_SCRIPT);
+        assert_eq!(first_line(&ans), "The owner answered your question: yes");
+        assert_eq!(
+            ans[FIRST_LINE_AT + 1..ans.len() - 2],
+            a[FIRST_LINE_AT + 1..]
+        );
+        assert_eq!(ans[ans.len() - 2..], ["--resume", "sess-1"]);
+    }
+
+    #[test]
+    fn the_image_step_script_builds_the_first_line_from_the_files() {
+        use base64::Engine;
+        let out = std::process::Command::new("sh")
+            .args(["-n", "-c", CLAUDE_IMAGE_STEP_SCRIPT])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(!CLAUDE_IMAGE_STEP_SCRIPT.contains("claude"));
+        let tmp = tempfile::tempdir().unwrap();
+        let img = tmp.path().join("1.png");
+        let bytes = b"\x89PNG\r\n\x1a\nsome bytes".repeat(500);
+        std::fs::write(&img, &bytes).unwrap();
+        let inbox = tmp.path().join("inbox.jsonl");
+        let parts = user_line_parts(
+            "look $(touch pwned)",
+            &[line_image(&img.display().to_string())],
+        );
+        let run = |parts: &[String]| {
+            std::process::Command::new("sh")
+                .args(["-c", CLAUDE_IMAGE_STEP_SCRIPT, "sh"])
+                .arg(tmp.path().join("r.json"))
+                .arg(tmp.path().join("q.json"))
+                .arg(tmp.path())
+                .arg(&inbox)
+                .args(parts)
+                .args([
+                    "--",
+                    "sh",
+                    "-c",
+                    "head -n 1; echo \"[$#|$1]\"",
+                    "sh",
+                    "--",
+                    "x",
+                ])
+                .output()
+                .unwrap()
+        };
+        let out = run(&parts);
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let (line, rest) = stdout.split_once('\n').unwrap();
+        // The command gets its own arguments, a `--` among them.
+        assert_eq!(rest, "[2|--]\n");
+        let v: Value = serde_json::from_str(line).unwrap();
+        let c = v["message"]["content"].as_array().unwrap();
+        let data = c[1]["source"]["data"].as_str().unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .unwrap(),
+            bytes
+        );
+        assert_eq!(c[2]["text"], "look $(touch pwned)");
+        assert_eq!(
+            std::fs::read_to_string(&inbox).unwrap(),
+            format!("{line}\n")
+        );
+        assert!(!tmp.path().join("pwned").exists());
+        assert!(!tmp.path().join("inbox.jsonl.fifo").exists());
+        // A missing image never starts the command.
+        std::fs::remove_file(&img).unwrap();
+        let out = run(&parts);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty());
     }
 
     #[test]

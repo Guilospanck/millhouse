@@ -6720,6 +6720,7 @@ fn say(text: &str) -> Message {
         text: text.into(),
         mode: Mode::FollowUp,
         agent: None,
+        images: vec![],
     }
 }
 
@@ -7183,6 +7184,306 @@ async fn a_message_to_a_ticket_no_agent_worked_on_is_refused() {
     }
     assert_eq!(env.state.ticket(&id), TicketState::default());
     assert_eq!(ticket(&env, &id).status, Status::InReview);
+}
+
+// ---- Images with a message ----
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n-the-image-bytes-0123456789";
+
+/// `m` with one PNG image named `shot.png`.
+fn with_image(m: Message) -> Message {
+    Message {
+        images: vec![millhouse::inbox::NewImage {
+            name: "shot.png".into(),
+            media_type: "image/png",
+            data: PNG.to_vec(),
+        }],
+        ..m
+    }
+}
+
+fn png_b64() -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(PNG)
+}
+
+/// The files kept for ticket `id`'s message images.
+fn kept_images<T: OshTransport>(env: &Env<T>, id: &str) -> Vec<String> {
+    let dir = env.dir.path().join("shares/.message-images").join(id);
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .map(|d| {
+            d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Where image `file` of ticket `id` is in its sandbox's share folder.
+fn shared_image<T: OshTransport>(env: &Env<T>, id: &str, file: &str) -> std::path::PathBuf {
+    env.dir
+        .path()
+        .join("shares")
+        .join(sandbox_of(id))
+        .join("attachments")
+        .join(id)
+        .join("messages")
+        .join(file)
+}
+
+/// No argv sent to osh carries the image data.
+fn no_image_data(fake: &FakeTransport) {
+    let b64 = png_b64();
+    for a in calls_of(fake, "sandbox_exec") {
+        assert!(!a.to_string().contains(&b64), "{a}");
+    }
+}
+
+/// A replay of a message with one image, as claude prints it.
+fn image_replay(text: &str) -> String {
+    format!(
+        "{}\n",
+        json!({"type":"user","isReplay":true,"message":{"role":"user","content":[
+            {"type":"text","text":"[image: shot.png]"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":png_b64()}},
+            {"type":"text","text":text}]}})
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_with_an_image_goes_in_by_its_path_never_its_data() {
+    use millhouse::inbox::APPEND_IMAGES_SCRIPT;
+    let env = setup(1);
+    let id = agent_reading(&env, &replay("the prompt")).await;
+    assert_eq!(
+        env.runner
+            .message(&id, with_image(say("what is this?")))
+            .await,
+        Ok(Sent::Sent)
+    );
+    let a: Vec<Value> = calls_of(&env.fake, "sandbox_exec")
+        .into_iter()
+        .filter(|a| a["argv"][2] == APPEND_IMAGES_SCRIPT)
+        .map(|a| a["argv"].clone())
+        .collect();
+    assert_eq!(a.len(), 1, "{a:?}");
+    let argv: Vec<&str> = a[0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect();
+    assert_eq!(argv[4], files(&id).inbox());
+    let kept = kept_images(&env, &id);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(kept[0].ends_with(".png"), "{kept:?}");
+    let path = format!("/sandbox/attachments/{id}/messages/{}", kept[0]);
+    assert_eq!(argv[6], path);
+    assert!(argv[5].contains("[image: shot.png]"), "{argv:?}");
+    assert!(argv[7].contains("what is this?"), "{argv:?}");
+    no_image_data(&env.fake);
+    // The image is in the share, where the sandbox reads it.
+    assert_eq!(
+        std::fs::read(shared_image(&env, &id, &kept[0])).unwrap(),
+        PNG
+    );
+    env.fake.output(
+        "j-agent",
+        &format!(
+            "{}{}{}",
+            replay("the prompt"),
+            image_replay("what is this?"),
+            result_line("success")
+        ),
+    );
+    bounded(env.runner.wait_idle()).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert!(!mentions_messages(&t), "{:#?}", t.history);
+    // Written and read: its kept file goes at the run's end.
+    assert!(kept_images(&env, &id).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unread_message_with_an_image_is_noted_with_it() {
+    let env = setup(1);
+    let id = agent_reading(&env, &replay("the prompt")).await;
+    env.runner
+        .message(&id, with_image(say("look")))
+        .await
+        .unwrap();
+    // The step ends before claude read it: the owner comment names the image.
+    env.fake.output(
+        "j-agent",
+        &format!("{}{}", replay("the prompt"), result_line("success")),
+    );
+    env.fake.script("job_status", vec![exited(0)]);
+    bounded(env.runner.wait_idle()).await;
+    let t = ticket(&env, &id);
+    assert!(
+        t.history
+            .iter()
+            .any(|h| h.text.contains("look [image: shot.png 1 KB]")),
+        "{:#?}",
+        t.history
+    );
+    assert!(kept_images(&env, &id).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_message_keeps_its_image_for_its_follow_up() {
+    use millhouse::playbook::CLAUDE_IMAGE_STEP_SCRIPT;
+    let env = setup(1);
+    let id = after_a_run(&env, Status::InReview);
+    assert_eq!(
+        env.runner
+            .message(&id, with_image(say("fix the typo")))
+            .await,
+        Ok(Sent::Started)
+    );
+    let q = env.state.ticket(&id).queue;
+    assert_eq!(q.len(), 1);
+    assert_eq!(q[0].images.len(), 1);
+    assert_eq!(q[0].images[0].name, "shot.png");
+    assert_eq!(q[0].images[0].bytes, PNG.len() as u64);
+    let kept = kept_images(&env, &id);
+    assert_eq!(kept, vec![q[0].images[0].file.clone()]);
+    // Clients see the image's name and size, never its data.
+    let chat = serde_json::to_string(&env.status.chat_of(&id).unwrap()).unwrap();
+    assert!(
+        chat.contains("shot.png") && !chat.contains(&png_b64()),
+        "{chat}"
+    );
+    script_inbox_run(&env.fake);
+    env.fake.output(
+        "j-agent",
+        &format!(
+            "{}{}\n",
+            image_replay("The owner sent you a message after your work ended: fix the typo"),
+            json!({"type":"result","subtype":"success","is_error":false,"num_turns":3,
+                "total_cost_usd":0.6,"result":"fixed","session_id":"s-1"})
+        ),
+    );
+    bounded(run_once(&env)).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    let a = &exec_argvs(&env)[1];
+    assert!(resumes_s1(a), "{a:?}");
+    assert_eq!(a[2], CLAUDE_IMAGE_STEP_SCRIPT);
+    let path = format!("/sandbox/attachments/{id}/messages/{}", kept[0]);
+    assert!(a.contains(&path), "{a:?}");
+    no_image_data(&env.fake);
+    assert!(env.state.ticket(&id).queue.is_empty());
+    assert!(kept_images(&env, &id).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quick_turn_takes_the_image_on_its_first_line() {
+    use millhouse::playbook::CLAUDE_IMAGE_STEP_SCRIPT;
+    let env = setup(1);
+    let id = after_a_run(&env, Status::InReview);
+    script_quick(&env.fake, "");
+    env.fake.output("j-q", &quick_output());
+    assert_eq!(
+        env.runner.message(&id, with_image(quick("why X?"))).await,
+        Ok(Sent::Started)
+    );
+    bounded(env.runner.wait_idle()).await;
+    let a = &exec_argvs(&env)[0];
+    assert!(resumes_s1(a), "{a:?}");
+    assert_eq!(a[2], CLAUDE_IMAGE_STEP_SCRIPT);
+    assert!(
+        a.iter()
+            .any(|x| x.starts_with(&format!("/sandbox/attachments/{id}/messages/")))
+    );
+    no_image_data(&env.fake);
+    assert!(kept_images(&env, &id).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_message_with_an_image_is_written_once_the_prompt_is_read() {
+    use millhouse::inbox::APPEND_IMAGES_SCRIPT;
+    let env = setup(1);
+    let id = agent_reading(&env, "").await;
+    assert_eq!(
+        env.runner.message(&id, with_image(say("too soon"))).await,
+        Ok(Sent::Queued)
+    );
+    let file = env.state.ticket(&id).queue[0].images[0].file.clone();
+    let image_appends = || {
+        calls_of(&env.fake, "sandbox_exec")
+            .into_iter()
+            .filter(|a| a["argv"][2] == APPEND_IMAGES_SCRIPT)
+            .map(|a| a["argv"].clone())
+            .collect::<Vec<_>>()
+    };
+    env.fake.output("j-agent", &replay("the prompt"));
+    eventually(|| !image_appends().is_empty()).await;
+    let a = &image_appends()[0];
+    assert_eq!(a[6], format!("/sandbox/attachments/{id}/messages/{file}"));
+    assert_eq!(std::fs::read(shared_image(&env, &id, &file)).unwrap(), PNG);
+    no_image_data(&env.fake);
+    env.fake.output(
+        "j-agent",
+        &format!(
+            "{}{}{}",
+            replay("the prompt"),
+            image_replay("too soon"),
+            result_line("success")
+        ),
+    );
+    bounded(env.runner.wait_idle()).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert_eq!(image_appends().len(), 1);
+    assert!(kept_images(&env, &id).is_empty());
+}
+
+#[tokio::test]
+async fn a_message_with_images_that_is_refused_keeps_none() {
+    let env = setup(1);
+    let done = after_a_run(&env, Status::Done);
+    assert_eq!(
+        env.runner.message(&done, with_image(say("hi"))).await,
+        Err(MessageError::Done)
+    );
+    assert!(kept_images(&env, &done).is_empty());
+    let id = after_a_run(&env, Status::InReview);
+    // To a sub-agent: refused, images go to main only.
+    let mut m = with_image(say("hi"));
+    m.agent = Some("a1".into());
+    let e = env.runner.message(&id, m).await.unwrap_err();
+    assert!(matches!(e, MessageError::Image(_)), "{e:?}");
+    assert_eq!(
+        e.to_string(),
+        "images go to the main agent only; send them without a sub-agent"
+    );
+    // Text that starts with `/` stays refused with an image.
+    assert_eq!(
+        env.runner.message(&id, with_image(say("/btw x"))).await,
+        Err(MessageError::SlashCommand)
+    );
+    // Not an image by its bytes.
+    let mut m = with_image(say("hi"));
+    m.images[0].data = b"%PDF-1.7".to_vec();
+    assert!(matches!(
+        env.runner.message(&id, m).await,
+        Err(MessageError::Image(_))
+    ));
+    // An image alone is a message; blank text alone is not.
+    assert_eq!(
+        env.runner.message(&id, say("  ")).await,
+        Err(MessageError::Empty)
+    );
+    assert!(kept_images(&env, &id).is_empty());
+    assert!(env.state.ticket(&id).queue.is_empty());
+    assert_eq!(
+        env.runner.message(&id, with_image(say(" "))).await,
+        Ok(Sent::Started)
+    );
+    let q = env.state.ticket(&id).queue;
+    assert_eq!((q[0].text.as_str(), q[0].images.len()), ("", 1));
 }
 
 #[tokio::test]
@@ -7870,6 +8171,7 @@ fn q(text: &str) -> Queued {
         text: text.into(),
         target: None,
         queued_at: time::OffsetDateTime::UNIX_EPOCH,
+        images: vec![],
     }
 }
 
@@ -8030,10 +8332,21 @@ async fn a_queue_left_when_the_run_blocks_waits() {
 async fn queued_messages_left_when_the_ticket_is_done_become_comments() {
     let env = setup(1);
     let id = done_ticket(&env).await;
+    // The second carries an image, kept as a file.
+    let images = env.dir.path().join("shares/.message-images").join(&id);
+    std::fs::create_dir_all(&images).unwrap();
+    std::fs::write(images.join("1-1.png"), PNG).unwrap();
+    let mut docs = q("and the docs");
+    docs.images.push(millhouse::runner_state::ImageRef {
+        file: "1-1.png".into(),
+        name: "shot.png".into(),
+        media_type: "image/png".into(),
+        bytes: 2048,
+    });
     env.state
         .update_ticket(&id, |s| {
             s.queue.push(q("also run lint"));
-            s.queue.push(q("and the docs"));
+            s.queue.push(docs);
             s.session = Some(kept_s9());
         })
         .unwrap();
@@ -8042,10 +8355,11 @@ async fn queued_messages_left_when_the_ticket_is_done_become_comments() {
     run_once(&env).await;
     let t = ticket(&env, &id);
     assert_eq!(t.status, Status::Done);
-    for text in ["also run lint", "and the docs"] {
+    for text in ["also run lint", "and the docs [image: shot.png 2 KB]"] {
         let note = format!("message to the agent, not delivered (the ticket is done): {text}");
         assert!(has_owner_note(&t, &note), "{:#?}", t.history);
     }
+    assert!(!images.exists());
     assert_eq!(env.state.ticket(&id), TicketState::default());
     assert!(env.status.chats().is_empty());
 }

@@ -80,6 +80,44 @@ pub struct Queued {
     pub target: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub queued_at: OffsetDateTime,
+    /// The images it carries, kept as files by the runner. Older state files have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageRef>,
+}
+
+impl Queued {
+    /// Its text with a note of each image, as a comment about it says it.
+    pub fn shown(&self) -> String {
+        noted(&self.text, &self.images)
+    }
+}
+
+/// `text` with a note of each image: `text [image: a.png 120 KB]`.
+pub fn noted(text: &str, images: &[ImageRef]) -> String {
+    let mut out = text.to_string();
+    for i in images {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&format!(
+            "[image: {} {}]",
+            i.name,
+            crate::inbox::size_text(i.bytes)
+        ));
+    }
+    out
+}
+
+/// An image of a message, kept as a file by the runner until the ticket is done or the
+/// message is dropped. Clients see this, never the image's data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageRef {
+    /// The kept file's name (`<n>.<ext>`, unique for the ticket).
+    pub file: String,
+    /// The name it is shown by.
+    pub name: String,
+    pub media_type: String,
+    pub bytes: u64,
 }
 
 /// How queued messages are handled once the ticket can take them.
@@ -101,6 +139,8 @@ pub struct Message {
     pub mode: Mode,
     /// A sub-agent id it is for, relayed by the main agent.
     pub agent: Option<String>,
+    /// The images it carries, checked (see [`crate::inbox::check_images`]).
+    pub images: Vec<crate::inbox::NewImage>,
 }
 
 /// A quick turn in flight: the job running it and the message it answers.
@@ -472,6 +512,12 @@ mod tests {
             text: "also this".into(),
             target: Some("a1".into()),
             queued_at: OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
+            images: vec![ImageRef {
+                file: "1.png".into(),
+                name: "shot.png".into(),
+                media_type: "image/png".into(),
+                bytes: 120_000,
+            }],
         };
         s.update_ticket("T-1", |t| {
             t.session = Some(kept());
@@ -500,6 +546,15 @@ mod tests {
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert!(v["runs"].is_array() && v["tickets"].is_object(), "{v}");
+    }
+
+    #[test]
+    fn a_queued_message_saved_before_images_still_loads() {
+        let q: Queued =
+            serde_json::from_str(r#"{"text":"hi","queued_at":"2026-11-25T10:00:00Z"}"#).unwrap();
+        assert!(q.images.is_empty());
+        // None written for a message without images.
+        assert!(!serde_json::to_string(&q).unwrap().contains("images"));
     }
 
     #[test]
@@ -1063,6 +1118,7 @@ mod status_tests {
             text: "hi".into(),
             mode: Mode::FollowUp,
             agent: None,
+            images: vec![],
         };
         assert_eq!(send("T-1".into(), m).await, Ok(Sent::Sent));
         s.set_stopped("off");

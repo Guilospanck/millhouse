@@ -49,13 +49,25 @@ impl ApiLike for &Fake {
         text: &str,
         mode: Mode,
         agent: Option<&str>,
+        images: &[crate::inbox::ImageIn],
     ) -> Result<Sent, ApiErr> {
         let mode = match mode {
             Mode::FollowUp => "follow_up",
             Mode::Quick => "quick",
         };
+        let images: String = images
+            .iter()
+            .map(|i| {
+                format!(
+                    " [{} {} {}]",
+                    i.name.as_deref().unwrap_or("-"),
+                    i.media_type.as_deref().unwrap_or("-"),
+                    i.data
+                )
+            })
+            .collect();
         self.log(format!(
-            "message {id} {text} {mode} {}",
+            "message {id} {text} {mode} {}{images}",
             agent.unwrap_or("-")
         ))?;
         Ok(self.reply.borrow().unwrap_or(Sent::Sent))
@@ -206,6 +218,15 @@ impl Fix {
                 finish(&mut self.app, &mut self.ui, kind, result, self.now);
             }
         }
+    }
+    async fn paste(&mut self, s: &str) {
+        let actor = Actor {
+            api: &self.fake,
+            tmux: &self.tmux,
+        };
+        actor
+            .paste(&mut self.app, &mut self.layout, &mut self.ui, s, self.now)
+            .await;
     }
     async fn type_str(&mut self, s: &str) {
         for c in s.chars() {
@@ -2024,6 +2045,104 @@ async fn a_message_of_control_characters_only_is_not_sent() {
     f.key(KeyCode::Enter).await;
     assert!(f.fake.calls().is_empty());
     assert!(matches!(f.ui.overlay, Some(Overlay::Message(_))));
+}
+
+/// A PNG file in a fresh folder: the folder (kept alive) and the path.
+fn png_file(name: &str) -> (tempfile::TempDir, String) {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join(name);
+    std::fs::write(&p, b"\x89PNG\r\n\x1a\nxy").unwrap();
+    let s = p.display().to_string();
+    (d, s)
+}
+
+fn box_images(f: &Fix) -> Vec<String> {
+    match &f.ui.overlay {
+        Some(Overlay::Message(b)) => b.images.iter().map(|c| c.label()).collect(),
+        _ => panic!("box closed"),
+    }
+}
+
+#[tokio::test]
+async fn a_pasted_image_path_becomes_an_image_and_is_sent() {
+    let mut f = fix();
+    open_box(&mut f).await;
+    let (_d, p) = png_file("shot one.png");
+    f.type_str("look").await;
+    // a drag pastes the path, its blank escaped
+    f.paste(&p.replace(' ', "\\ ")).await;
+    assert_eq!(box_images(&f), ["[image: shot one.png]"]);
+    f.key(KeyCode::Enter).await;
+    // "\x89PNG\r\n\x1a\nxy" as base64
+    assert_eq!(
+        f.fake.calls(),
+        ["message T-1 look follow_up - [shot one.png image/png iVBORw0KGgp4eQ==]"]
+    );
+    let sent = &f.app.sent["T-1"][0];
+    assert_eq!(
+        (sent.images[0].name.as_str(), sent.images[0].bytes),
+        ("shot one.png", 10)
+    );
+}
+
+#[tokio::test]
+async fn a_typed_image_path_becomes_an_image_and_backspace_removes_it() {
+    let mut f = fix();
+    open_box(&mut f).await;
+    let (_d, p) = png_file("a.png");
+    f.type_str(&p).await;
+    assert_eq!(box_images(&f), ["[image: a.png]"]);
+    match &f.ui.overlay {
+        Some(Overlay::Message(b)) => assert_eq!(b.editor.lines(), [""]),
+        _ => panic!("box closed"),
+    }
+    // an image alone is a message; backspace in the empty box removes it first
+    f.key(KeyCode::Backspace).await;
+    assert!(box_images(&f).is_empty());
+    f.key(KeyCode::Enter).await;
+    assert!(f.fake.calls().is_empty());
+    f.paste(&p).await;
+    f.key(KeyCode::Enter).await;
+    assert_eq!(f.fake.calls().len(), 1);
+    assert!(f.fake.calls()[0].starts_with("message T-1  follow_up - [a.png image/png "));
+}
+
+#[tokio::test]
+async fn pasted_text_goes_in_whole_and_a_bad_image_says_why() {
+    let mut f = fix();
+    open_box(&mut f).await;
+    f.paste("two\nlines").await;
+    assert!(f.fake.calls().is_empty());
+    match &f.ui.overlay {
+        Some(Overlay::Message(b)) => assert_eq!(b.editor.lines(), ["two", "lines"]),
+        _ => panic!("box closed"),
+    }
+    let d = tempfile::tempdir().unwrap();
+    let fake = d.path().join("fake.png");
+    std::fs::write(&fake, "text").unwrap();
+    f.paste(&fake.display().to_string()).await;
+    match &f.ui.overlay {
+        Some(Overlay::Message(b)) => {
+            assert!(b.images.is_empty());
+            assert_eq!(
+                b.error.as_deref(),
+                Some("fake.png is not a PNG, JPEG, GIF or WebP image")
+            );
+        }
+        _ => panic!("box closed"),
+    }
+}
+
+#[tokio::test]
+async fn a_paste_outside_the_message_box_is_keys() {
+    let mut f = fix();
+    running(&mut f, true, json!("j"));
+    // `i` opens the box, then the rest is typed into it
+    f.paste("ihello").await;
+    match &f.ui.overlay {
+        Some(Overlay::Message(b)) => assert_eq!(b.editor.lines(), ["hello"]),
+        _ => panic!("no box"),
+    }
 }
 
 #[tokio::test]

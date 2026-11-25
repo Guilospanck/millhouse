@@ -419,11 +419,15 @@ impl Api {
         text: &str,
         mode: Mode,
         agent: Option<&str>,
+        images: &[crate::inbox::ImageIn],
     ) -> Result<Sent, ApiErr> {
         check_id(id)?;
         let mut body = serde_json::json!({ "text": text, "mode": mode });
         if let Some(a) = agent {
             body["agent"] = a.into();
+        }
+        if !images.is_empty() {
+            body["images"] = serde_json::to_value(images).unwrap_or_default();
         }
         let reply: MessageReply = self
             .post(

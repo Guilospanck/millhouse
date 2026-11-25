@@ -11,7 +11,8 @@ use super::{
     Hint, Hit, HitMap, frame_with, input_hint, input_target, runner_entry, ticket_agent_glyph,
     title,
 };
-use crate::live::{Event, FirstLine};
+use crate::inbox::size_text;
+use crate::live::{Event, FirstLine, ImageNote};
 use crate::runner_state::Mode;
 use crate::ticket::Status;
 use ratatui::Frame;
@@ -624,6 +625,7 @@ fn owner_rows(
     width: usize,
     text: &str,
     to: Option<&str>,
+    images: &[ImageNote],
     at: Option<String>,
     status: &str,
 ) {
@@ -632,8 +634,14 @@ fn owner_rows(
         None => text.to_string(),
     };
     let mut rows = theme::wrap(&shown, width.saturating_sub(2));
-    if rows.is_empty() {
+    if rows.is_empty() && images.is_empty() {
         rows.push(String::new());
+    }
+    for i in images {
+        rows.extend(theme::wrap(
+            &format!("[image: {} {}]", i.name, size_text(i.bytes)),
+            width.saturating_sub(2),
+        ));
     }
     let shade = Style::default().bg(theme::paint(theme::SHADE));
     for (i, l) in rows.into_iter().enumerate() {
@@ -1014,7 +1022,13 @@ fn build(agents: &Agents, key: &AgentKey, v: &FeedView) -> (Vec<Line<'static>>, 
                 }
             }
             Event::Text { text, .. } => out.extend(text_lines(text, width)),
-            Event::User { seq, text, at, to } => {
+            Event::User {
+                seq,
+                text,
+                at,
+                to,
+                images,
+            } => {
                 if prompt {
                     prompt = false;
                     let top = out.len();
@@ -1048,6 +1062,7 @@ fn build(agents: &Agents, key: &AgentKey, v: &FeedView) -> (Vec<Line<'static>>, 
                         width,
                         text,
                         to.as_ref().map(|t| t.name.as_str()),
+                        images,
                         at.as_deref().and_then(|t| hhmm(t, v.offset_secs)),
                         status,
                     );
@@ -1109,7 +1124,7 @@ fn build(agents: &Agents, key: &AgentKey, v: &FeedView) -> (Vec<Line<'static>>, 
         for m in v.sent {
             let to = m.to.as_ref().map(|t| t.name.as_str());
             let at = Some(hm(m.at, v.offset_secs));
-            owner_rows(&mut out, width, &m.text, to, at, "sent");
+            owner_rows(&mut out, width, &m.text, to, &m.images, at, "sent");
         }
         for q in v.queued {
             let text = q.get("text").and_then(Value::as_str).unwrap_or_default();
@@ -1123,7 +1138,21 @@ fn build(agents: &Agents, key: &AgentKey, v: &FeedView) -> (Vec<Line<'static>>, 
                 .get("queued_at")
                 .and_then(Value::as_str)
                 .and_then(|t| hhmm(t, v.offset_secs));
-            owner_rows(&mut out, width, text, to, at, "queued");
+            let images: Vec<ImageNote> = q
+                .get("images")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|i| ImageNote {
+                    name: i
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("image")
+                        .to_string(),
+                    bytes: i.get("bytes").and_then(Value::as_u64).unwrap_or(0),
+                })
+                .collect();
+            owner_rows(&mut out, width, text, to, &images, at, "queued");
         }
         if let Some(n) = v.notice.filter(|n| !n.is_empty()) {
             for l in theme::wrap(n, width) {

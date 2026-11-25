@@ -4,8 +4,9 @@ use super::{Actor, ApiLike, Job, MessageBox, Overlay, Tmux, Ui, select, store};
 use crate::inbox::Sent;
 use crate::live::RelayTo;
 use crate::runner_state::Mode;
-use crate::tui::editor::EditorOut;
+use crate::tui::editor::{Editor, EditorOut};
 use crate::tui::forms::{FormOut, JumpCmd, JumpItem, JumpOut};
+use crate::tui::images;
 use crate::tui::input::typable;
 use crate::tui::layout::{Layout, Part};
 use crate::tui::mcp_panel::PanelOut;
@@ -35,7 +36,47 @@ fn sent_message(app: &mut App, b: &MessageBox, text: String, sent: Sent, now: In
             text,
             at: time::OffsetDateTime::now_utc(),
             to,
+            images: b.images.iter().map(|c| c.note()).collect(),
         });
+    }
+}
+
+/// The user's home folder, for a `~/` path.
+fn home() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").map(Into::into)
+}
+
+/// When the whole text of the box is paths to image files (typed, or dragged in by a
+/// terminal that types it), they become images and the text goes.
+fn take_typed_images(b: &mut MessageBox) {
+    let text = b.editor.lines().join("\n");
+    if let Some(paths) = images::image_paths(&text, home().as_deref()) {
+        match images::add_chips(&mut b.images, &paths) {
+            Ok(()) => {
+                b.editor = Editor::new();
+                b.error = None;
+            }
+            Err(e) => b.error = Some(e),
+        }
+    }
+}
+
+/// Text pasted into the message box: paths to image files become images; any other text
+/// goes in as typed, its line breaks as new lines.
+pub(super) fn paste_into(b: &mut MessageBox, text: &str) {
+    if let Some(paths) = images::image_paths(text, home().as_deref()) {
+        b.error = images::add_chips(&mut b.images, &paths).err();
+        return;
+    }
+    for c in text.chars() {
+        match c {
+            '\r' => {}
+            '\n' => b.editor.newline(),
+            c => {
+                b.editor
+                    .key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            }
+        }
     }
 }
 
@@ -96,11 +137,15 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 } else if line_break {
                     b.editor.newline();
                 } else if k.code == KeyCode::Enter {
-                    let text = b.editor.lines().join("\n");
-                    if !crate::live::is_blank(&text) {
+                    let mut text = b.editor.lines().join("\n");
+                    if crate::live::is_blank(&text) {
+                        text.clear();
+                    }
+                    if !text.is_empty() || !b.images.is_empty() {
+                        let images: Vec<_> = b.images.iter().map(|c| c.to_api()).collect();
                         match self
                             .api
-                            .message(&b.ticket, &text, b.mode, b.target.as_deref())
+                            .message(&b.ticket, &text, b.mode, b.target.as_deref(), &images)
                             .await
                         {
                             Ok(sent) => {
@@ -110,8 +155,18 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                             Err(e) => b.error = Some(e.message),
                         }
                     }
+                } else if k.code == KeyCode::Backspace
+                    && !b.images.is_empty()
+                    && b.editor.lines().iter().all(|l| l.is_empty())
+                {
+                    // backspace in an empty box removes the last image
+                    b.images.pop();
+                    b.error = None;
                 } else {
                     b.editor.key(k);
+                    if matches!(k.code, KeyCode::Char(_)) {
+                        take_typed_images(&mut b);
+                    }
                 }
                 ui.overlay = Some(Overlay::Message(b));
             }

@@ -1,5 +1,5 @@
 import { getToken } from './token'
-import type { AddedProject, Attachment, CreatedProject, ExistingProject, MessageReply, Mode, NewProject, NewTicket, ProjectEntry, RunnerStatus, SavedEvents, SavedRun, Status, Ticket, TicketEntry, TicketPatch } from './types'
+import type { AddedProject, Attachment, CreatedProject, ExistingProject, ImageIn, MessageReply, Mode, NewProject, NewTicket, ProjectEntry, RunnerStatus, SavedEvents, SavedRun, Status, Ticket, TicketEntry, TicketPatch } from './types'
 
 async function request(path: string, init: RequestInit = {}): Promise<Response> {
   const token = getToken()
@@ -54,8 +54,13 @@ export const queue = (id: string) => post<Ticket>(`${base(id)}/queue`)
 export const unqueue = (id: string) => post<Ticket>(`${base(id)}/unqueue`)
 export const answerTicket = (id: string, text: string) =>
   post<Ticket>(`${base(id)}/answer`, { text })
-export const messageAgent = (id: string, text: string, mode?: Mode, agent?: string) =>
-  post<MessageReply>(`${base(id)}/message`, { text, ...(mode ? { mode } : {}), ...(agent ? { agent } : {}) })
+export const messageAgent = (id: string, text: string, mode?: Mode, agent?: string, images?: ImageIn[]) =>
+  post<MessageReply>(`${base(id)}/message`, {
+    text,
+    ...(mode ? { mode } : {}),
+    ...(agent ? { agent } : {}),
+    ...(images && images.length > 0 ? { images } : {}),
+  })
 export const addComment = (id: string, text: string) =>
   post<Ticket>(`${base(id)}/comments`, { text })
 

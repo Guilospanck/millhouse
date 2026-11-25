@@ -424,6 +424,7 @@ mod tests {
             text: "go on".into(),
             at: None,
             to: None,
+            images: vec![],
         });
         assert_eq!(a.list()[0].state, AgentState::Working);
     }

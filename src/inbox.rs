@@ -20,6 +20,231 @@ pub fn user_line(text: &str) -> String {
 pub const APPEND_SCRIPT: &str =
     r#"[ -f "$1" ] || { echo "no inbox" >&2; exit 3; }; printf '%s\n' "$2" >> "$1""#;
 
+/// Most images one message carries.
+pub const MAX_IMAGES: usize = 4;
+/// The largest image, in bytes: its base64 is then at most 5 MiB, the Claude API's limit
+/// for one image.
+pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024 / 4 * 3;
+/// The largest body of a message with images: the most images, each the largest as
+/// base64, and room for the text.
+pub const MESSAGE_BODY_BYTES: usize = MAX_IMAGES * (MAX_IMAGE_BYTES / 3 * 4) + 64 * 1024;
+/// The longest image name kept.
+const IMAGE_NAME_CHARS: usize = 100;
+
+/// An image the owner sends with a message: its name and its bytes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewImage {
+    pub name: String,
+    pub media_type: &'static str,
+    pub data: Vec<u8>,
+}
+
+/// An image as a client sends it: base64 data, an optional name and media type.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ImageIn {
+    /// A name to show it by, such as its file name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// image/png, image/jpeg, image/gif or image/webp; when given it must match the data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    /// The image file, base64 encoded.
+    pub data: String,
+}
+
+/// The media type of an image Claude accepts, told by its first bytes (never its name).
+pub fn image_type(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if b.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// The file extension for an image's media type.
+pub fn image_ext(media_type: &str) -> &'static str {
+    match media_type {
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "png",
+    }
+}
+
+/// A name to show image `n` (from 1) by: the last part of `name` with control characters
+/// removed, at most 100 characters; `image <n>` when nothing is left.
+pub fn image_name(name: Option<&str>, n: usize) -> String {
+    let base = name.unwrap_or("").rsplit(['/', '\\']).next().unwrap_or("");
+    let clean: String = base
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(IMAGE_NAME_CHARS)
+        .collect();
+    let clean = clean.trim();
+    if clean.is_empty() {
+        format!("image {n}")
+    } else {
+        clean.to_string()
+    }
+}
+
+/// Decodes and checks a message's images: at most [`MAX_IMAGES`], each valid base64 of a
+/// PNG, JPEG, GIF or WebP file (told by its bytes) of at most [`MAX_IMAGE_BYTES`]; a given
+/// media type must match.
+pub fn check_images(images: &[ImageIn]) -> Result<Vec<NewImage>, MessageError> {
+    use base64::Engine;
+    if images.len() > MAX_IMAGES {
+        return Err(MessageError::Image(format!(
+            "a message carries at most {MAX_IMAGES} images"
+        )));
+    }
+    let mut out = Vec::new();
+    for (i, im) in images.iter().enumerate() {
+        let n = i + 1;
+        let bad = |why: &str| MessageError::Image(format!("image {n}: {why}"));
+        // Its decoded size is at least this, so a huge one is refused before decoding.
+        if im.data.len() / 4 * 3 > MAX_IMAGE_BYTES + 3 {
+            return Err(bad(&too_large()));
+        }
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(im.data.trim().as_bytes())
+            .map_err(|_| bad("not valid base64"))?;
+        if data.len() > MAX_IMAGE_BYTES {
+            return Err(bad(&too_large()));
+        }
+        let media_type =
+            image_type(&data).ok_or_else(|| bad("not a PNG, JPEG, GIF or WebP image"))?;
+        if let Some(t) = im.media_type.as_deref()
+            && t != media_type
+        {
+            return Err(bad(&format!("the data is {media_type}, not {t}")));
+        }
+        out.push(NewImage {
+            name: image_name(im.name.as_deref(), n),
+            media_type,
+            data,
+        });
+    }
+    Ok(out)
+}
+
+fn too_large() -> String {
+    format!("larger than {} KB", MAX_IMAGE_BYTES / 1024)
+}
+
+/// `bytes` as a client shows it: `120 KB`, `2.4 MB`.
+pub fn size_text(bytes: u64) -> String {
+    if bytes < 1024 * 1024 {
+        format!("{} KB", bytes.div_ceil(1024))
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// The text block before an image in a message line: it names the image to the agent,
+/// and tells a client what to show for it.
+pub fn image_label(name: &str) -> String {
+    format!("[image: {name}]")
+}
+
+/// The name in an [`image_label`] text.
+pub fn label_name(text: &str) -> Option<&str> {
+    text.strip_prefix("[image: ")?.strip_suffix(']')
+}
+
+/// An image a message line carries: the file in the sandbox, its media type and name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineImage {
+    pub path: String,
+    pub media_type: String,
+    pub name: String,
+}
+
+/// A stream-json user line for `text` with `images`, in parts for a script that builds it
+/// in the sandbox ([`APPEND_IMAGES_SCRIPT`]): JSON text, then each image's file path and
+/// the JSON text after it. The script puts each file's base64 between, so the image data
+/// never travels as an argument. The content is each image after its [`image_label`],
+/// then `text` (left out when empty). With no images: the one part [`user_line`].
+pub fn user_line_parts(text: &str, images: &[LineImage]) -> Vec<String> {
+    if images.is_empty() {
+        return vec![user_line(text)];
+    }
+    let mut out = Vec::new();
+    let mut cur = String::from(r#"{"message":{"content":["#);
+    for (i, im) in images.iter().enumerate() {
+        if i > 0 {
+            cur.push(',');
+        }
+        cur.push_str(&serde_json::json!({"type":"text","text":image_label(&im.name)}).to_string());
+        cur.push_str(r#",{"source":{"data":""#);
+        out.push(std::mem::take(&mut cur));
+        out.push(im.path.clone());
+        cur = format!(
+            r#"","media_type":{},"type":"base64"}},"type":"image"}}"#,
+            serde_json::Value::from(im.media_type.as_str())
+        );
+    }
+    if !text.is_empty() {
+        cur.push(',');
+        cur.push_str(&serde_json::json!({"type":"text","text":text}).to_string());
+    }
+    cur.push_str(r#"],"role":"user"},"type":"user"}"#);
+    out.push(cur);
+    out
+}
+
+/// A shell function `mh_line`: prints its first argument, then for each pair after it
+/// (until `--` or the end) the base64 of the file the pair names and the pair's text, then
+/// a newline; it sets `n` to how many arguments it used. A file it cannot read stops it
+/// with status 4.
+macro_rules! mh_line_fn {
+    () => {
+        r#"mh_line() { printf '%s' "$1"; n=1; shift
+while [ $# -ge 2 ] && [ "$1" != -- ]; do
+[ -f "$1" ] && [ -r "$1" ] || { echo "cannot read image $1" >&2; return 4; }
+base64 < "$1" | tr -d '\r\n' && printf '%s' "$2" || return 4
+n=$((n + 2)); shift 2
+done
+printf '\n'; }"#
+    };
+}
+pub(crate) use mh_line_fn;
+
+/// Appends a line built from parts ([`user_line_parts`], `$2` on) to the inbox `$1`,
+/// which must exist: built whole in a file beside it first, so a file it cannot read
+/// leaves the inbox as it was.
+pub const APPEND_IMAGES_SCRIPT: &str = concat!(
+    r#"[ -f "$1" ] || { echo "no inbox" >&2; exit 3; }
+f=$1 t=$1.part.$$
+shift
+"#,
+    mh_line_fn!(),
+    r#"
+mh_line "$@" > "$t" && cat -- "$t" >> "$f"; s=$?; rm -f -- "$t"; exit "$s""#
+);
+
+/// The argv that appends the line of `text` with `images` to `inbox`: the text-only
+/// script without images, else [`APPEND_IMAGES_SCRIPT`] with the parts.
+pub fn append_argv(inbox: &str, text: &str, images: &[LineImage]) -> Vec<String> {
+    let parts = user_line_parts(text, images);
+    let script = if images.is_empty() {
+        APPEND_SCRIPT
+    } else {
+        APPEND_IMAGES_SCRIPT
+    };
+    ["sh", "-c", script, "sh", inbox]
+        .map(String::from)
+        .into_iter()
+        .chain(parts)
+        .collect()
+}
+
 /// Prints how many lines of the inbox `$1` claude will replay: all but those whose text
 /// starts with `/`, which claude runs as a command and never replays (a line written
 /// before such messages were refused would otherwise keep the step waiting forever).
@@ -222,7 +447,7 @@ impl Inbox {
 
     /// Notes queued message `q` as written to this inbox, so it is never written again.
     pub fn flush_wrote(&mut self, q: Queued) {
-        self.wrote(q.text.clone(), q.target.clone());
+        self.wrote(q.shown(), q.target.clone());
         self.flushed.push(q);
     }
 
@@ -320,6 +545,8 @@ pub enum MessageError {
     BadAgent,
     /// The text starts with `/`: claude would take it as one of its commands.
     SlashCommand,
+    /// An image is not one that can be sent, or there are too many.
+    Image(String),
     NeedsYou,
     NoSession,
     Done,
@@ -340,6 +567,7 @@ impl fmt::Display for MessageError {
                 f,
                 "a message cannot start with /: claude commands do not work for an agent run by millhouse"
             ),
+            Self::Image(why) => write!(f, "{why}"),
             Self::NeedsYou => write!(f, "the agent waits for your answer; use the answer box"),
             Self::NoSession => write!(f, "no agent has worked on this ticket yet; queue it"),
             Self::Done => write!(f, "the ticket is done; its worktree is gone"),
@@ -453,6 +681,193 @@ mod tests {
             format!("{line}\n")
         );
         assert!(!pwned.exists());
+    }
+
+    /// A small PNG: the signature, then filler.
+    fn png(len: usize) -> Vec<u8> {
+        let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+        b.resize(len, 7);
+        b
+    }
+
+    /// Runs `argv` (an [`append_argv`]) with the host's `sh`.
+    fn run_append(argv: &[String]) -> std::process::Output {
+        std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn an_image_line_is_built_in_the_sandbox_as_one_json_line() {
+        use base64::Engine;
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = dir.path().join("inbox.jsonl");
+        std::fs::write(&inbox, format!("{}\n", user_line("prompt"))).unwrap();
+        let (a, b) = (dir.path().join("a b.png"), dir.path().join("c.gif"));
+        std::fs::write(&a, png(70_000)).unwrap();
+        std::fs::write(&b, b"GIF89a-tiny").unwrap();
+        let pwned = dir.path().join("pwned");
+        let text = format!("look \"here\" $(touch {}) `x`\nline 2", pwned.display());
+        let images = [
+            LineImage {
+                path: a.display().to_string(),
+                media_type: "image/png".into(),
+                name: "shot \"1\".png".into(),
+            },
+            LineImage {
+                path: b.display().to_string(),
+                media_type: "image/gif".into(),
+                name: "c.gif".into(),
+            },
+        ];
+        let argv = append_argv(&inbox.display().to_string(), &text, &images);
+        assert_eq!(argv[2], APPEND_IMAGES_SCRIPT);
+        // The argv carries the paths, never the data.
+        assert!(argv.iter().all(|x| x.len() < 1000), "{argv:?}");
+        assert!(argv.contains(&a.display().to_string()));
+        let out = run_append(&argv);
+        assert!(out.status.success(), "{out:?}");
+        assert!(!pwned.exists());
+        let all = std::fs::read_to_string(&inbox).unwrap();
+        let lines: Vec<&str> = all.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(all.ends_with('\n'));
+        let v: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(v["type"], "user");
+        assert_eq!(v["message"]["role"], "user");
+        let c = v["message"]["content"].as_array().unwrap();
+        assert_eq!(c.len(), 5);
+        assert_eq!(
+            c[0],
+            serde_json::json!({"type":"text","text":"[image: shot \"1\".png]"})
+        );
+        assert_eq!(c[1]["type"], "image");
+        assert_eq!(c[1]["source"]["type"], "base64");
+        assert_eq!(c[1]["source"]["media_type"], "image/png");
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(c[1]["source"]["data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(data, png(70_000));
+        assert_eq!(c[2]["text"], "[image: c.gif]");
+        assert_eq!(c[3]["source"]["media_type"], "image/gif");
+        assert_eq!(c[4], serde_json::json!({"type":"text","text":text}));
+        // Counted as a line claude replays; no part file is left.
+        let o = std::process::Command::new("sh")
+            .args(["-c", COUNT_SCRIPT, "sh"])
+            .arg(&inbox)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "2");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn an_image_only_line_has_no_text_block() {
+        let parts = user_line_parts(
+            "",
+            &[LineImage {
+                path: "/p".into(),
+                media_type: "image/png".into(),
+                name: "x".into(),
+            }],
+        );
+        assert_eq!(parts.len(), 3);
+        let line = format!("{}AAAA{}", parts[0], parts[2]);
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["message"]["content"].as_array().unwrap().len(), 2);
+        // Without images: the text-only line and script.
+        assert_eq!(user_line_parts("hi", &[]), vec![user_line("hi")]);
+        assert_eq!(append_argv("/i", "hi", &[])[2], APPEND_SCRIPT);
+    }
+
+    #[test]
+    fn an_image_that_cannot_be_read_leaves_the_inbox_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = dir.path().join("inbox.jsonl");
+        let im = |p: &std::path::Path| LineImage {
+            path: p.display().to_string(),
+            media_type: "image/png".into(),
+            name: "x".into(),
+        };
+        let missing = im(&dir.path().join("gone.png"));
+        let argv = append_argv(
+            &inbox.display().to_string(),
+            "t",
+            std::slice::from_ref(&missing),
+        );
+        assert_eq!(run_append(&argv).status.code(), Some(3));
+        std::fs::write(&inbox, "first\n").unwrap();
+        let out = run_append(&argv);
+        assert_eq!(out.status.code(), Some(4), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("cannot read image"));
+        assert_eq!(std::fs::read_to_string(&inbox).unwrap(), "first\n");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn images_are_told_by_their_bytes() {
+        assert_eq!(image_type(&png(20)), Some("image/png"));
+        assert_eq!(image_type(b"\xff\xd8\xff\xe0rest"), Some("image/jpeg"));
+        assert_eq!(image_type(b"GIF87a.."), Some("image/gif"));
+        assert_eq!(image_type(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
+        assert_eq!(image_type(b"RIFF\0\0\0\0WAVE"), None);
+        assert_eq!(image_type(b"%PDF-1.7"), None);
+        assert_eq!(image_type(b""), None);
+    }
+
+    #[test]
+    fn check_images_refuses_what_cannot_be_sent() {
+        use base64::Engine;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let img = |data: String| ImageIn {
+            name: Some("/Users/me/Desktop/shot.png".into()),
+            media_type: None,
+            data,
+        };
+        let ok = check_images(&[img(b64(&png(100)))]).unwrap();
+        assert_eq!(ok[0].name, "shot.png");
+        assert_eq!(ok[0].media_type, "image/png");
+        assert_eq!(ok[0].data, png(100));
+        let why = |r: Result<Vec<NewImage>, MessageError>| r.unwrap_err().to_string();
+        assert_eq!(
+            why(check_images(&vec![img(b64(&png(10))); 5])),
+            "a message carries at most 4 images"
+        );
+        assert_eq!(
+            why(check_images(&[img("not base64!".into())])),
+            "image 1: not valid base64"
+        );
+        assert_eq!(
+            why(check_images(&[img(b64(&png(10))), img(b64(b"%PDF-1.7"))])),
+            "image 2: not a PNG, JPEG, GIF or WebP image"
+        );
+        assert_eq!(
+            why(check_images(&[img(b64(&png(MAX_IMAGE_BYTES + 1)))])),
+            "image 1: larger than 3840 KB"
+        );
+        assert!(check_images(&[img(b64(&png(MAX_IMAGE_BYTES)))]).is_ok());
+        let mut wrong = img(b64(&png(10)));
+        wrong.media_type = Some("image/jpeg".into());
+        assert_eq!(
+            why(check_images(&[wrong])),
+            "image 1: the data is image/png, not image/jpeg"
+        );
+        // The base64 of the largest image is 5 MiB, the API's limit.
+        assert_eq!(b64(&png(MAX_IMAGE_BYTES)).len(), 5 * 1024 * 1024);
+    }
+
+    #[test]
+    fn image_names_are_short_and_plain() {
+        assert_eq!(image_name(Some("C:\\x\\a.png"), 1), "a.png");
+        assert_eq!(image_name(Some("a\u{1b}[31m.png"), 1), "a[31m.png");
+        assert_eq!(image_name(Some("  "), 2), "image 2");
+        assert_eq!(image_name(None, 3), "image 3");
+        assert_eq!(image_name(Some(&"x".repeat(300)), 1).len(), 100);
+        assert_eq!(size_text(120 * 1024), "120 KB");
+        assert_eq!(size_text(1), "1 KB");
+        assert_eq!(size_text(2_516_582), "2.4 MB");
+        assert_eq!(label_name(&image_label("a].png")), Some("a].png"));
     }
 
     #[test]

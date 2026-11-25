@@ -50,6 +50,8 @@ pub struct SentMsg {
     pub text: String,
     pub at: OffsetDateTime,
     pub to: Option<RelayTo>,
+    /// The images it carried.
+    pub images: Vec<crate::live::ImageNote>,
 }
 
 /// Which side of the live part takes `j`/`k` while the live part has the keys.
@@ -558,6 +560,7 @@ mod tests {
             text: text.into(),
             at: time::OffsetDateTime::UNIX_EPOCH,
             to: None,
+            images: vec![],
         };
         a.sent.insert("T".into(), vec![sent("one"), sent("two")]);
         a.live_open.insert(4);
@@ -572,6 +575,7 @@ mod tests {
             text: "two".into(),
             at: None,
             to: None,
+            images: vec![],
         }));
         assert_eq!(a.sent["T"].len(), 1);
         assert_eq!(a.sent["T"][0].text, "one");

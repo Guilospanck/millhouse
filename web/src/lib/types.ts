@@ -92,6 +92,16 @@ export interface QueuedMessage {
   /** A sub-agent id the message is for. */
   target: string | null
   queued_at: string
+  /** The images it carries: their names and sizes (the runner keeps the files). */
+  images?: { file: string; name: string; media_type: string; bytes: number }[]
+}
+
+/** An image sent with a message, as the server takes it. */
+export interface ImageIn {
+  name: string
+  media_type: string
+  /** The file, base64. */
+  data: string
 }
 
 /** A ticket's chat, as the runner shows it (`chat` of the runner status, by ticket id). */
@@ -124,7 +134,7 @@ export type LiveEvent =
   | { kind: 'output'; seq: number; stream: string; text: string }
   | { kind: 'end'; seq: number; turns: number | null; cost_usd: number | null; outcome: string; duration_ms?: number }
   | { kind: 'note'; seq: number; text: string }
-  | { kind: 'user'; seq: number; text: string; at?: string; to?: { agent: string; name: string } }
+  | { kind: 'user'; seq: number; text: string; at?: string; to?: { agent: string; name: string }; images?: { name: string; bytes: number }[] }
   | { kind: 'step'; index: number; total: number; name: string; attempt: number; job: string | null; claude: boolean; first_line: 'prompt' | 'owner' }
   | { kind: 'waiting'; why: string }
 

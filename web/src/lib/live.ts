@@ -1,6 +1,7 @@
 import { createSseParser } from './sse'
 import { getToken } from './token'
-import type { Chat, LiveEvent, MessageReply, Mode, Status } from './types'
+import { toApi, type ImageNote, type PendingImage } from './images'
+import type { Chat, ImageIn, LiveEvent, MessageReply, Mode, Status } from './types'
 
 /** The most rows kept; older ones are dropped. */
 export const MAX_ROWS = 2000
@@ -164,6 +165,8 @@ export function headerRight(step: StepEvent | null, tookMs: number | null, cost:
 /** A message the owner sent that the transcript has not shown yet. */
 export interface SentMsg {
   text: string
+  /** The images it carried. */
+  images?: ImageNote[]
   /** Viewer clock, ms. */
   at: number
   /** The sub-agent it is for: its label and its agent id. */
@@ -425,6 +428,8 @@ export function followLive(id: string, onEvent: (e: LiveEvent) => void, opts: Fo
 export interface Composer {
   id: string
   draft: string
+  /** Images to send with the draft. */
+  images: PendingImage[]
   sending: boolean
   error: string | null
 }
@@ -434,28 +439,37 @@ export const isBlank = (text: string): boolean =>
   // eslint-disable-next-line no-control-regex
   text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '').trim() === ''
 
-export const emptyComposer = (id: string): Composer => ({ id, draft: '', sending: false, error: null })
+export const emptyComposer = (id: string): Composer => ({ id, draft: '', images: [], sending: false, error: null })
 
 /**
- * Send the draft. The reply only touches the composer if it is still for the same ticket,
- * and success clears the draft only if it is still the text that was sent. Returns the
- * server's reply on success; on a refusal nothing is returned, the draft stays and the
- * server's reason shows as the composer's error.
+ * Send the draft and its images (images alone are a message too). The reply only touches
+ * the composer if it is still for the same ticket, and success clears the draft and the
+ * images only if they are still the ones that were sent. Returns the server's reply on
+ * success; on a refusal nothing is returned, the draft stays and the server's reason shows
+ * as the composer's error.
  */
 export async function submitDraft(
   get: () => Composer,
   set: (c: Composer) => void,
-  send: (id: string, text: string, mode?: Mode, agent?: string) => Promise<MessageReply>,
+  send: (id: string, text: string, mode?: Mode, agent?: string, images?: ImageIn[]) => Promise<MessageReply>,
   opts: { mode?: Mode; agent?: string } = {},
 ): Promise<MessageReply | undefined> {
   const c = get()
-  const text = c.draft.trim()
-  if (isBlank(text) || c.sending) return undefined
+  const text = isBlank(c.draft) ? '' : c.draft.trim()
+  if ((text === '' && c.images.length === 0) || c.sending) return undefined
   set({ ...c, sending: true, error: null })
   try {
-    const reply = await send(c.id, text, opts.mode, opts.agent)
+    const reply = await (c.images.length > 0
+      ? send(c.id, text, opts.mode, opts.agent, toApi(c.images))
+      : send(c.id, text, opts.mode, opts.agent))
     const now = get()
-    if (now.id === c.id) set({ ...now, sending: false, draft: now.draft === c.draft ? '' : now.draft })
+    if (now.id === c.id)
+      set({
+        ...now,
+        sending: false,
+        draft: now.draft === c.draft ? '' : now.draft,
+        images: now.images === c.images ? [] : now.images,
+      })
     return reply
   } catch (e) {
     const now = get()

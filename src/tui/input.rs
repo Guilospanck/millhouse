@@ -149,6 +149,13 @@ pub fn keys(shift_enter: bool) -> Vec<(&'static str, &'static str)> {
             "new line in the message and answer boxes",
         ),
     );
+    v.insert(
+        at + 1,
+        (
+            "paste a path",
+            "message box: an image file's path (or a dragged file) adds the image",
+        ),
+    );
     v
 }
 

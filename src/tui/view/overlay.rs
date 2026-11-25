@@ -111,6 +111,16 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
 /// The message box: over the bottom of the live part, as high as its lines, at most half of it.
 pub fn draw_message(f: &mut Frame, app: &App, b: &MessageBox, hint: &Hint, live: Rect) {
     let mut lines = vec![message_head(hint)];
+    if !b.images.is_empty() {
+        let mut chips = vec![];
+        for (i, c) in b.images.iter().enumerate() {
+            if i > 0 {
+                chips.push(Span::raw(" "));
+            }
+            chips.push(Span::styled(c.label(), theme::bold(theme::YOU)));
+        }
+        lines.push(Line::from(chips));
+    }
     lines.extend(editor_lines(&b.editor, true));
     lines.pop(); // the mode line: esc closes, there is no normal mode to show
     if let Some(e) = &b.error {
@@ -121,6 +131,14 @@ pub fn draw_message(f: &mut Frame, app: &App, b: &MessageBox, hint: &Hint, live:
             "enter sends · {} new line · esc closes",
             newline_key(app.shift_enter)
         ),
+        theme::faint(),
+    ));
+    lines.push(Line::styled(
+        if b.images.is_empty() {
+            IMAGE_HINT
+        } else {
+            IMAGE_REMOVE_HINT
+        },
         theme::faint(),
     ));
     let h = (lines.len() as u16 + 2).min((live.height / 2).max(1));
@@ -145,6 +163,11 @@ pub fn draw_message(f: &mut Frame, app: &App, b: &MessageBox, hint: &Hint, live:
     let skip = (lines.len() as u16).saturating_sub(inner.height);
     f.render_widget(Paragraph::new(lines).scroll((skip, 0)), inner);
 }
+
+/// How the message box takes an image.
+pub const IMAGE_HINT: &str = "paste or drag in an image file's path to add it";
+/// The same, once it has one.
+pub const IMAGE_REMOVE_HINT: &str = "backspace in an empty box removes the last image";
 
 /// The first line of the message box: where the message goes. A running Claude step takes
 /// it at once (no choice, no `tab`); with no step running both choices show, the chosen one
@@ -414,6 +437,10 @@ mod tests {
             assert!(s.contains(k), "missing key {k}");
             assert!(s.contains(d), "missing text {d}");
         }
+        assert!(
+            s.contains("paste a path") && s.contains("adds the image"),
+            "{s}"
+        );
     }
 
     #[test]
@@ -474,6 +501,7 @@ mod tests {
             label: None,
             editor: Editor::with_text("hi"),
             error: None,
+            images: vec![],
         };
         let live = Rect::new(5, 2, 70, 16);
         let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -504,6 +532,40 @@ mod tests {
             all.contains("enter sends · alt-enter new line · esc closes"),
             "{all}"
         );
+        assert!(all.contains(IMAGE_HINT), "{all}");
+    }
+
+    #[test]
+    fn the_message_box_shows_its_images_and_how_to_remove_them() {
+        let chip = |n: &str| crate::tui::images::Chip {
+            name: n.into(),
+            media_type: "image/png",
+            data: vec![1],
+        };
+        let b = MessageBox {
+            ticket: "T-1".into(),
+            mode: crate::runner_state::Mode::FollowUp,
+            target: None,
+            label: None,
+            editor: Editor::new(),
+            error: None,
+            images: vec![chip("a.png"), chip("b.png")],
+        };
+        let live = Rect::new(0, 0, 70, 16);
+        let mut term = Terminal::new(TestBackend::new(70, 16)).unwrap();
+        let app = App::new();
+        term.draw(|f| draw_message(f, &app, &b, &Hint::Send("> type".into()), live))
+            .unwrap();
+        let buf = term.backend().buffer().clone();
+        let all: String = (0..16)
+            .map(|y| {
+                (0..70)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(all.contains("[image: a.png] [image: b.png]"), "{all}");
+        assert!(all.contains(IMAGE_REMOVE_HINT), "{all}");
     }
 
     fn screen_of(app: &App, o: &Overlay, w: u16, h: u16) -> String {
@@ -539,6 +601,7 @@ mod tests {
                 label: None,
                 editor: Editor::with_text("hi"),
                 error: None,
+                images: vec![],
             };
             let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
             let hint = Hint::Send("> type to the agent".into());
@@ -583,6 +646,7 @@ mod tests {
             label: None,
             editor: Editor::with_text("hi"),
             error: None,
+            images: vec![],
         };
         let app = App::new();
         let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();

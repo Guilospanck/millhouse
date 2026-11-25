@@ -19,8 +19,9 @@ use super::tunnel::Tunnel;
 use super::view::{self, HitMap, overlay};
 use crate::ticket::{Status, Ticket};
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -138,7 +139,13 @@ fn restore() {
     if ENHANCED.swap(false, Ordering::SeqCst) {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
     }
-    let _ = execute!(out, DisableMouseCapture, LeaveAlternateScreen, cursor::Show);
+    let _ = execute!(
+        out,
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        cursor::Show
+    );
 }
 
 /// Restores the terminal when dropped, so every way out of `run` does it.
@@ -182,7 +189,14 @@ fn enter() -> io::Result<(TermGuard, bool)> {
     let guard = TermGuard;
     enable_raw_mode()?;
     let mut out = io::stdout();
-    execute!(out, EnterAlternateScreen, EnableMouseCapture, cursor::Hide)?;
+    // A paste comes whole, so a path dragged into the message box can become an image.
+    execute!(
+        out,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste,
+        cursor::Hide
+    )?;
     let enhanced = push_enhancement(&mut out, supports_keyboard_enhancement);
     ENHANCED.store(enhanced, Ordering::SeqCst);
     Ok((guard, enhanced))
@@ -613,6 +627,9 @@ async fn event_loop(
             ev = keys.next() => match ev {
                 Some(Ok(Event::Key(k))) => {
                     actor.key(&mut app, &mut layout, &mut ui, k, Instant::now()).await;
+                }
+                Some(Ok(Event::Paste(s))) => {
+                    actor.paste(&mut app, &mut layout, &mut ui, &s, Instant::now()).await;
                 }
                 Some(Ok(Event::Mouse(m))) => {
                     actor.mouse(&mut app, &mut layout, &mut ui, m, &hits, Instant::now()).await;

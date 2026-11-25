@@ -138,6 +138,10 @@ pub struct MessageParams {
     /// A sub-agent's id; the main agent relays the message to it.
     #[serde(default)]
     pub agent: Option<String>,
+    /// Images for the main agent, each base64 `data` of a PNG, JPEG, GIF or WebP file
+    /// (at most 4, each at most 3840 KB), with an optional `name`.
+    #[serde(default)]
+    pub images: Vec<crate::inbox::ImageIn>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -591,7 +595,7 @@ impl TicketTools {
     }
 
     #[tool(
-        description = "Send a message to the agent of a ticket at any time before done: into the running Claude step, queued for the next one, or (when none runs) as a follow-up run (mode \"follow_up\", default) or a quick turn (mode \"quick\"). agent: a sub-agent's id, relayed by the main agent. 1 to 4000 characters. Returns {\"status\":\"sent\"|\"queued\"|\"started\"}, or why not."
+        description = "Send a message to the agent of a ticket at any time before done: into the running Claude step, queued for the next one, or (when none runs) as a follow-up run (mode \"follow_up\", default) or a quick turn (mode \"quick\"). agent: a sub-agent's id, relayed by the main agent. 1 to 4000 characters (may be empty with images). images: up to 4 PNG, JPEG, GIF or WebP files as base64 `data` (each at most 3840 KB, optional `name`), given to the main agent as images. Returns {\"status\":\"sent\"|\"queued\"|\"started\"}, or why not."
     )]
     async fn message_agent(&self, Parameters(p): Parameters<MessageParams>) -> CallToolResult {
         let id = p.id.clone();
@@ -610,10 +614,15 @@ impl TicketTools {
             Ok(Err(e)) => return store_fail(e),
             Err(_) => return fail("internal error"),
         }
+        let images = match crate::inbox::check_images(&p.images) {
+            Ok(i) => i,
+            Err(e) => return fail(e.to_string()),
+        };
         let m = crate::runner_state::Message {
             text: p.text,
             mode: p.mode.unwrap_or_default(),
             agent: p.agent,
+            images,
         };
         match send(p.id, m).await {
             Ok(sent) => ok_json(&serde_json::json!({ "status": sent })),

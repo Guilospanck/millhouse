@@ -393,7 +393,9 @@ pub fn router_with_calls(
             .saturating_mul(4)
             .saturating_add(64 * 1024),
     )
-    .unwrap_or(usize::MAX);
+    .unwrap_or(usize::MAX)
+    // a message's images, as `message_agent` takes them
+    .max(crate::inbox::MESSAGE_BODY_BYTES);
     let mcp_store = store.clone();
     let mcp_projects = projects.clone();
     let mcp_calls = calls.clone();
@@ -405,7 +407,10 @@ pub fn router_with_calls(
         .route("/tickets/{id}/unqueue", post(unqueue))
         .route("/tickets/{id}/comments", post(add_comment))
         .route("/tickets/{id}/answer", post(answer_ticket))
-        .route("/tickets/{id}/message", post(message_agent))
+        .route(
+            "/tickets/{id}/message",
+            post(message_agent).layer(DefaultBodyLimit::max(crate::inbox::MESSAGE_BODY_BYTES)),
+        )
         .route("/tickets/{id}/plan", get(ticket_plan))
         .route("/tickets/{id}/live", get(live_ticket))
         .route("/tickets/{id}/runs", get(list_runs))
@@ -809,6 +814,9 @@ struct MessageBody {
     /// A sub-agent id the main agent relays the message to.
     #[serde(default)]
     agent: Option<String>,
+    /// Images sent with it, base64 encoded.
+    #[serde(default)]
+    images: Vec<crate::inbox::ImageIn>,
 }
 
 /// Send a message to the agent of a ticket; the runner checks everything and routes it
@@ -822,6 +830,8 @@ async fn message_agent(
     let id2 = id.clone();
     let store = s.store.clone();
     blocking(move || store.get(&id2)).await?;
+    let images = crate::inbox::check_images(&body.images)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
     let send = s
         .runner
         .messenger()
@@ -830,6 +840,7 @@ async fn message_agent(
         text: body.text,
         mode: body.mode,
         agent: body.agent,
+        images,
     };
     match send(id, m).await {
         Ok(sent) => Ok((
@@ -840,7 +851,8 @@ async fn message_agent(
             MessageError::Empty
             | MessageError::TooLong
             | MessageError::BadAgent
-            | MessageError::SlashCommand => ApiError::new(StatusCode::BAD_REQUEST, e.to_string()),
+            | MessageError::SlashCommand
+            | MessageError::Image(_) => ApiError::new(StatusCode::BAD_REQUEST, e.to_string()),
             // The detail may name files; log it here, never send it.
             MessageError::Store(m) => {
                 eprintln!("millhouse: message failed: {m}");

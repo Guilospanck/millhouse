@@ -27,6 +27,7 @@
     type LiveState,
     type SentMsg,
   } from './live'
+  import { addImages, dataUrl, imageLabel, notesOf, type ImageNote } from './images'
   import { blocks, type Inline } from './markdown'
   import type { Chat, Mode, SavedRun, SavedStep, Status } from './types'
 
@@ -113,7 +114,8 @@
     agentId === null ? undefined : (agents.find((a) => a.agentId === agentId)?.label ?? 'sub-agent')
 
   const send = async () => {
-    const text = composer.draft.trim()
+    const text = isBlank(composer.draft) ? '' : composer.draft.trim()
+    const images = notesOf(composer.images)
     const to = canType ? item : null
     const reply = await submitDraft(
       () => composer,
@@ -123,7 +125,7 @@
     )
     if (!reply) return
     // A queued message shows from the runner's chat; the others show as sent until replayed.
-    if (reply.status !== 'queued' && composer.id === id) sent = [...sent, { text, at: Date.now(), to: to?.label, agent: to?.agentId, after: view.added }]
+    if (reply.status !== 'queued' && composer.id === id) sent = [...sent, { text, images, at: Date.now(), to: to?.label, agent: to?.agentId, after: view.added }]
     // The runner's queue and the ticket's state changed: fetch them now.
     onsent()
   }
@@ -131,6 +133,41 @@
     e.preventDefault()
     void send()
   }
+
+  // Images join the composer by paste (a clipboard image), by a drop, or from the file button.
+  const addFiles = async (files: Iterable<File>) => {
+    const forId = composer.id
+    const r = await addImages(composer.images, files)
+    if (composer.id === forId) composer = { ...composer, images: r.images, error: r.error }
+  }
+  const imageFiles = (list: DataTransfer | null): File[] =>
+    list ? [...list.files].filter((f) => f.type.startsWith('image/') || f.type === '') : []
+  function onPaste(e: ClipboardEvent) {
+    const files = imageFiles(e.clipboardData)
+    if (files.length === 0) return
+    e.preventDefault()
+    void addFiles(files)
+  }
+  let dragging = $state(false)
+  function onDrop(e: DragEvent) {
+    dragging = false
+    const files = imageFiles(e.dataTransfer)
+    if (files.length === 0) return
+    e.preventDefault()
+    if (canType) void addFiles(files)
+  }
+  function onDragOver(e: DragEvent) {
+    if (!canType || !e.dataTransfer?.types.includes('Files')) return
+    e.preventDefault()
+    dragging = true
+  }
+  function onPick(e: Event) {
+    const input = e.currentTarget as HTMLInputElement
+    const files = [...(input.files ?? [])]
+    input.value = ''
+    void addFiles(files)
+  }
+  const removeImage = (i: number) => (composer = { ...composer, images: composer.images.filter((_, j) => j !== i), error: null })
 
   function onKey(e: KeyboardEvent) {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
@@ -226,11 +263,12 @@
   {/each}
 {/snippet}
 
-{#snippet owner(text: string, to: string | undefined, at: string | null, state: string)}
+{#snippet owner(text: string, to: string | undefined, at: string | null, state: string, images: ImageNote[] = [])}
   <div class="you">
     <span class="arrow">&gt;</span>
     <div>
-      <span class="line">{to ? `to ${to}: ` : ''}{text}</span>
+      {#if text !== '' || images.length === 0}<span class="line">{to ? `to ${to}: ` : ''}{text}</span>{/if}
+      {#each images as img, k (k)}<span class="line image-note">{imageLabel(img)}</span>{/each}
       <span class="muted">you{at ? ` · ${at}` : ''} · {state}</span>
     </div>
   </div>
@@ -330,7 +368,7 @@
         {#if promptOpen[i]}<pre class="prompt muted">{e.text}</pre>{/if}
       </div>
     {:else}
-      {@render owner(e.text, e.to?.name, hhmm(e.at), messageStatus(row, view.rows))}
+      {@render owner(e.text, e.to?.name, hhmm(e.at), messageStatus(row, view.rows), e.images ?? [])}
     {/if}
   {:else if e.kind === 'text'}
     <div class="said"><span class="dot">⏺</span><div>{@render markdown(e.text)}</div></div>
@@ -416,17 +454,17 @@
           {/each}
           {#if !item}
             {#each pending as m, j (j)}
-              {@render owner(m.text, m.to, hhmm(m.at), messageStatus({ event: { kind: 'user', seq: 0, text: m.text }, depth: 0 }, [], true))}
+              {@render owner(m.text, m.to, hhmm(m.at), messageStatus({ event: { kind: 'user', seq: 0, text: m.text }, depth: 0 }, [], true), m.images ?? [])}
             {/each}
             {#each queued as q, j (j)}
-              {@render owner(q.text, subLabel(q.target), hhmm(q.queued_at), messageStatus({ event: { kind: 'user', seq: 0, text: q.text }, depth: 0 }, [], false, true))}
+              {@render owner(q.text, subLabel(q.target), hhmm(q.queued_at), messageStatus({ event: { kind: 'user', seq: 0, text: q.text }, depth: 0 }, [], false, true), q.images ?? [])}
             {/each}
             {#if chat?.notice}<span class="line muted">{chat.notice}</span>{/if}
           {/if}
         </div>
       </div>
     </div>
-    <form onsubmit={onSubmit}>
+    <form onsubmit={onSubmit} class:dragging ondragover={onDragOver} ondragleave={() => (dragging = false)} ondrop={onDrop}>
       {#if hint.kind === 'choose'}
         <fieldset class="mode">
           <legend class="muted">A message to a ticket nobody is working on</legend>
@@ -442,9 +480,25 @@
         disabled={!canType}
         bind:value={composer.draft}
         onkeydown={onKey}
+        onpaste={onPaste}
       ></textarea>
+      {#if composer.images.length > 0}
+        <ul class="thumbs" aria-label="Images to send">
+          {#each composer.images as img, i (i)}
+            <li>
+              <img src={dataUrl(img)} alt={img.name} />
+              <span class="muted">{imageLabel(img)}</span>
+              <button type="button" class="remove" aria-label="Remove {img.name}" onclick={() => removeImage(i)}>×</button>
+            </li>
+          {/each}
+        </ul>
+      {/if}
       {#if hint.kind === 'refused' || hint.kind === 'answer'}<p class="muted">{hint.text.replace(/^> /, '')}</p>{/if}
-      <button type="submit" disabled={!canType || composer.sending || isBlank(composer.draft)}>Send</button>
+      <label class="pick" class:off={!canType}>
+        <input type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple disabled={!canType} onchange={onPick} />
+        Add image
+      </label>
+      <button type="submit" disabled={!canType || composer.sending || (isBlank(composer.draft) && composer.images.length === 0)}>Send</button>
       {#if composer.error}<p class="error" role="alert">{composer.error}</p>{/if}
     </form>
   </div>
@@ -687,6 +741,52 @@
     box-sizing: border-box;
     font: inherit;
     resize: vertical;
+  }
+  form.dragging textarea {
+    outline: 2px dashed currentColor;
+  }
+  .thumbs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  .thumbs li {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    max-width: 9rem;
+    font-size: 0.8em;
+  }
+  .thumbs img {
+    max-width: 9rem;
+    max-height: 6rem;
+    object-fit: contain;
+    border-radius: 4px;
+  }
+  .thumbs .remove {
+    position: absolute;
+    top: 0;
+    right: 0;
+    padding: 0 0.35rem;
+    line-height: 1.2;
+  }
+  .pick input {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+  }
+  .pick {
+    cursor: pointer;
+    text-decoration: underline;
+    font-size: 0.9em;
+  }
+  .pick.off {
+    opacity: 0.5;
+    cursor: default;
   }
   .mode {
     display: flex;

@@ -9,8 +9,10 @@ use serde_json::Value;
 
 use crate::playbook::FOLLOW_UP_LEAD;
 
-/// One input line may be at most this long; a longer one is skipped with a note.
-pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// One input line may be at most this long; a longer one is skipped with a note. Room for
+/// claude's replay of a message with the most images, each the largest (4 × 5 MiB of
+/// base64), and its text: a replay skipped would never be counted as read.
+pub const MAX_LINE_BYTES: usize = 24 * 1024 * 1024;
 const SUMMARY_CHARS: usize = 4000;
 const AT_CHARS: usize = 40;
 /// Where the rules a follow-up adds to the owner's message start.
@@ -65,6 +67,14 @@ pub enum FirstLine {
 pub struct RelayTo {
     pub agent: String,
     pub name: String,
+}
+
+/// An image an owner's message carries, as a client shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImageNote {
+    pub name: String,
+    /// Its size, from the length of its base64.
+    pub bytes: u64,
 }
 
 /// What a client sees. `Step` and `Waiting` are made by the HTTP layer, never by a parser.
@@ -135,6 +145,9 @@ pub enum Event {
         /// The sub-agent a relay is for.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<RelayTo>,
+        /// The images it carries: their names and sizes, never their data.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageNote>,
     },
     Step {
         index: u32,
@@ -490,21 +503,16 @@ impl ClaudeParser {
             }
             Some("user") => {
                 if v.get("isReplay").and_then(Value::as_bool) == Some(true) {
-                    let raw = match v.pointer("/message/content") {
-                        Some(Value::String(s)) => s.clone(),
-                        Some(Value::Array(items)) => items
-                            .iter()
-                            .filter(|i| i.get("type").and_then(Value::as_str) == Some("text"))
-                            .filter_map(|i| i.get("text").and_then(Value::as_str))
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                        _ => String::new(),
+                    let (raw, images) = match v.pointer("/message/content") {
+                        Some(Value::String(s)) => (s.clone(), Vec::new()),
+                        Some(Value::Array(items)) => replay_blocks(items),
+                        _ => (String::new(), Vec::new()),
                     };
                     // Every replay is one message claude read, and the runner counts
                     // them: one with no text left still gives an event.
                     let (text, to) = owner_text(&clean(&raw, true));
                     let mut text = cut_chars(&text, TEXT_CHARS).to_string();
-                    if text.is_empty() {
+                    if text.is_empty() && images.is_empty() {
                         text = NO_TEXT.into();
                     }
                     let at = v
@@ -513,7 +521,13 @@ impl ClaudeParser {
                         .map(|t| cut_chars(&clean(t, false), AT_CHARS).to_string())
                         .filter(|t| !t.is_empty());
                     let seq = self.next_seq();
-                    out.push(Event::User { seq, text, at, to });
+                    out.push(Event::User {
+                        seq,
+                        text,
+                        at,
+                        to,
+                        images,
+                    });
                 }
                 for block in content_blocks(&v) {
                     if block.get("type").and_then(Value::as_str) != Some("tool_result") {
@@ -609,6 +623,61 @@ pub fn parse_relay(s: &str) -> Option<(String, String, String)> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
     (id_ok && !name.contains('"')).then(|| (name.into(), id.into(), text.into()))
+}
+
+/// Most images noted of one message.
+const IMAGES_MAX: usize = 20;
+
+/// The text and the images of a replayed message's content blocks: its text blocks
+/// joined, but for the [`image_label`](crate::inbox::image_label) right before an image,
+/// which names that image (else `image N`). An image's size comes from its base64's
+/// length; its data is never copied.
+fn replay_blocks(items: &[Value]) -> (String, Vec<ImageNote>) {
+    fn kind(i: &Value) -> Option<&str> {
+        i.get("type").and_then(Value::as_str)
+    }
+    fn label(i: &Value) -> Option<&str> {
+        (kind(i) == Some("text"))
+            .then(|| i.get("text").and_then(Value::as_str))
+            .flatten()
+            .and_then(crate::inbox::label_name)
+    }
+    let mut texts = Vec::new();
+    let mut images = Vec::new();
+    for (n, item) in items.iter().enumerate() {
+        match kind(item) {
+            Some("text") => {
+                let Some(t) = item.get("text").and_then(Value::as_str) else {
+                    continue;
+                };
+                let names_next =
+                    items.get(n + 1).and_then(kind) == Some("image") && label(item).is_some();
+                if !names_next {
+                    texts.push(t);
+                }
+            }
+            Some("image") if images.len() < IMAGES_MAX => {
+                let name = n
+                    .checked_sub(1)
+                    .and_then(|p| label(&items[p]))
+                    .map(ident)
+                    .unwrap_or_else(|| format!("image {}", images.len() + 1));
+                let len = item
+                    .pointer("/source/data")
+                    .and_then(Value::as_str)
+                    .map_or(0, |d| {
+                        let pad = d.bytes().rev().take_while(|b| *b == b'=').count();
+                        (d.len() / 4 * 3).saturating_sub(pad)
+                    });
+                images.push(ImageNote {
+                    name,
+                    bytes: len as u64,
+                });
+            }
+            _ => {}
+        }
+    }
+    (texts.join("\n"), images)
 }
 
 fn content_blocks(line: &Value) -> impl Iterator<Item = &Value> {
@@ -707,6 +776,7 @@ mod tests {
                 text: "stop and\nrun the tests".into(),
                 at: None,
                 to: None,
+                images: vec![],
             }]
         );
     }
@@ -717,7 +787,7 @@ mod tests {
         for content in [
             json!("\u{1b}\u{0}\u{7}"),
             json!(""),
-            json!([{"type":"image"}]),
+            json!([{"type":"tool"}]),
         ] {
             let line =
                 json!({"type":"user","message":{"role":"user","content":content},"isReplay":true})
@@ -729,10 +799,72 @@ mod tests {
                     text: NO_TEXT.into(),
                     at: None,
                     to: None,
+                    images: vec![],
                 }],
                 "{content}"
             );
         }
+    }
+
+    #[test]
+    fn a_replayed_message_with_images_names_them_and_keeps_no_data() {
+        let data = "QUJD".repeat(30_000) + "QQ==";
+        let content = json!([
+            {"type":"text","text":"[image: shot.png]"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":data}},
+            {"type":"image","source":{"type":"base64","media_type":"image/gif","data":"R0lG"}},
+            {"type":"text","text":"[image: not before an image]"},
+            {"type":"text","text":"what is this?"}
+        ]);
+        let line =
+            json!({"type":"user","message":{"role":"user","content":content},"isReplay":true})
+                .to_string();
+        let ev = parse(&line);
+        assert_eq!(
+            ev,
+            vec![Event::User {
+                seq: 1,
+                text: "[image: not before an image]\nwhat is this?".into(),
+                at: None,
+                to: None,
+                images: vec![
+                    ImageNote {
+                        name: "shot.png".into(),
+                        bytes: 90_001
+                    },
+                    ImageNote {
+                        name: "image 2".into(),
+                        bytes: 3
+                    }
+                ],
+            }]
+        );
+        let out = serde_json::to_string(&ev[0]).unwrap();
+        assert!(!out.contains("QUJD"), "{out}");
+        // Images only: no text, and no "no text" note.
+        let content =
+            json!([{"type":"text","text":"[image: a]"},{"type":"image","source":{"data":""}}]);
+        let line = json!({"type":"user","message":{"content":content},"isReplay":true}).to_string();
+        assert!(matches!(&parse(&line)[0], Event::User { text, images, .. }
+            if text.is_empty() && images.len() == 1 && images[0].name == "a"));
+        // A follow-up's first line: the lead and the rules go, the images stay.
+        let content = json!([{"type":"text","text":"[image: a]"},{"type":"image","source":{"data":"AAAA"}},
+            {"type":"text","text":format!("{FOLLOW_UP_LEAD}fix it\n\nWhen finished, write /r.json")}]);
+        let line = json!({"type":"user","message":{"content":content},"isReplay":true}).to_string();
+        assert!(matches!(&parse(&line)[0], Event::User { text, images, .. }
+            if text == "fix it" && images.len() == 1));
+    }
+
+    #[test]
+    fn a_replay_line_with_the_largest_images_is_parsed() {
+        // Four images of the largest size, as base64, plus the longest text.
+        let data = "A".repeat(5 * 1024 * 1024);
+        let blocks: Vec<Value> = (0..4)
+            .map(|_| json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}}))
+            .chain([json!({"type":"text","text":"é".repeat(4000)})])
+            .collect();
+        let line = json!({"type":"user","message":{"content":blocks},"isReplay":true}).to_string();
+        assert!(matches!(&parse(&line)[..], [Event::User { images, .. }] if images.len() == 4));
     }
 
     #[test]
@@ -1442,6 +1574,7 @@ mod tests {
                     text: "hi".into(),
                     at: None,
                     to: None,
+                    images: vec![],
                 },
                 json!({"seq":7,"kind":"user","text":"hi"}),
             ),

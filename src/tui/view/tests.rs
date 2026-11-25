@@ -1290,6 +1290,7 @@ fn user_ev(seq: u64, text: &str) -> Event {
         text: text.into(),
         at: Some("2026-11-25T14:06:12.000Z".into()),
         to: None,
+        images: vec![],
     }
 }
 
@@ -1508,6 +1509,50 @@ fn a_done_sub_agent_folds_to_one_line() {
 }
 
 #[test]
+fn a_message_with_images_shows_each_by_name_and_size() {
+    let has = |t: &[String], s: &str| t.iter().any(|l| l == s);
+    let img = |name: &str, bytes| crate::live::ImageNote {
+        name: name.into(),
+        bytes,
+    };
+    let with_images = Event::User {
+        seq: 2,
+        text: "what is this?".into(),
+        at: Some("2026-11-25T14:06:12.000Z".into()),
+        to: None,
+        images: vec![img("shot.png", 120 * 1024), img("b.gif", 2_516_582)],
+    };
+    let t = Feed::new().text(&[step_ev(FirstLine::Prompt), user_ev(1, "p"), with_images]);
+    assert!(has(&t, "> what is this?"), "{t:?}");
+    assert!(has(&t, "  [image: shot.png 120 KB]"), "{t:?}");
+    assert!(has(&t, "  [image: b.gif 2.4 MB]"), "{t:?}");
+    // images only: the first row is the first image
+    let only = Event::User {
+        seq: 2,
+        text: String::new(),
+        at: None,
+        to: None,
+        images: vec![img("a.png", 1000)],
+    };
+    let t = Feed::new().text(&[step_ev(FirstLine::Prompt), user_ev(1, "p"), only]);
+    assert!(has(&t, "> [image: a.png 1 KB]"), "{t:?}");
+    // sent and queued ones too
+    let mut f = Feed::new();
+    f.sent = vec![crate::tui::state::SentMsg {
+        text: "sent".into(),
+        at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
+        to: None,
+        images: vec![img("s.png", 2048)],
+    }];
+    f.queued = vec![json!({"text": "later", "target": null,
+        "queued_at": "2026-11-25T14:10:00Z",
+        "images": [{"file": "1-1.png", "name": "q.png", "media_type": "image/png", "bytes": 4096}]})];
+    let t = f.text(&[]);
+    assert!(has(&t, "  [image: s.png 2 KB]"), "{t:?}");
+    assert!(has(&t, "  [image: q.png 4 KB]"), "{t:?}");
+}
+
+#[test]
 fn message_statuses_follow_the_events() {
     let relay = |seq| Event::User {
         seq,
@@ -1517,6 +1562,7 @@ fn message_statuses_follow_the_events() {
             agent: "a1".into(),
             name: "find".into(),
         }),
+        images: vec![],
     };
     let step = || step_ev(FirstLine::Prompt);
     let has = |t: &[String], s: &str| t.iter().any(|l| l == s);
@@ -1552,6 +1598,7 @@ fn message_statuses_follow_the_events() {
         text: "just sent".into(),
         at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
         to: None,
+        images: vec![],
     }];
     f.queued = vec![json!({"text": "later", "target": null,
         "queued_at": "2026-11-25T14:10:00Z"})];
@@ -1679,6 +1726,7 @@ fn message_times_show_in_the_viewers_offset() {
         text: "s".into(),
         at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
         to: None,
+        images: vec![],
     }];
     f.queued = vec![json!({"text": "q", "target": null, "queued_at": "2026-11-25T23:30:00Z"})];
     let t = f.text(&[]);
@@ -1868,6 +1916,7 @@ fn the_feed_at_100x30_draws_boxes() {
             text: "fix the thing\nsecond line".into(),
             at: None,
             to: None,
+            images: vec![],
         },
         edit,
         Event::Text {

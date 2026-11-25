@@ -39,6 +39,7 @@ pub trait ApiLike {
         text: &str,
         mode: Mode,
         agent: Option<&str>,
+        images: &[crate::inbox::ImageIn],
     ) -> Result<Sent, ApiErr>;
     async fn set_status(&self, id: &str, status: Status) -> Result<Ticket, ApiErr>;
     async fn queue(&self, id: &str) -> Result<Ticket, ApiErr>;
@@ -59,8 +60,9 @@ impl ApiLike for Api {
         text: &str,
         mode: Mode,
         agent: Option<&str>,
+        images: &[crate::inbox::ImageIn],
     ) -> Result<Sent, ApiErr> {
-        Api::message(self, id, text, mode, agent).await
+        Api::message(self, id, text, mode, agent, images).await
     }
     async fn set_status(&self, id: &str, status: Status) -> Result<Ticket, ApiErr> {
         Api::set_status(self, id, status).await
@@ -141,6 +143,9 @@ pub struct MessageBox {
     pub label: Option<String>,
     pub editor: Editor,
     pub error: Option<String>,
+    /// Images to send with it: a pasted or typed path to an image file adds one;
+    /// backspace in an empty box removes the last.
+    pub images: Vec<super::images::Chip>,
 }
 
 pub enum Overlay {
@@ -435,6 +440,32 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
         }
     }
 
+    /// Text the terminal pasted (bracketed paste). Into the message box it goes as
+    /// [`overlays::paste_into`] puts it, where paths to image files become images; anywhere
+    /// else it is the keys it would have been without bracketed paste.
+    pub async fn paste(
+        &self,
+        app: &mut App,
+        layout: &mut Layout,
+        ui: &mut Ui,
+        text: &str,
+        now: Instant,
+    ) {
+        if let Some(Overlay::Message(b)) = ui.overlay.as_mut() {
+            overlays::paste_into(b, text);
+            return;
+        }
+        for c in text.chars() {
+            let code = match c {
+                '\n' | '\r' => crossterm::event::KeyCode::Enter,
+                '\t' => crossterm::event::KeyCode::Tab,
+                c => crossterm::event::KeyCode::Char(c),
+            };
+            let k = KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
+            self.key(app, layout, ui, k, now).await;
+        }
+    }
+
     /// A mouse event; ignored while an overlay is open.
     pub async fn mouse(
         &self,
@@ -556,6 +587,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                             target: sub.and_then(|a| a.agent_id),
                             editor: Editor::new(),
                             error: None,
+                            images: vec![],
                         }))
                     }
                 }
