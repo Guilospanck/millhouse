@@ -54,6 +54,8 @@ pub struct Agents {
     main_start: Option<Instant>,
     main_end: Option<Instant>,
     main_tool_calls: usize,
+    /// Events that carry no real timing (a saved transcript): no durations are shown.
+    untimed: bool,
 }
 
 /// `38s`, `2m14s`.
@@ -73,6 +75,14 @@ fn is_sub_agent_tool(tool: &str) -> bool {
 impl Agents {
     pub fn new() -> Agents {
         Agents::default()
+    }
+
+    /// Agents built from saved events: they were all applied at once, so no time is real.
+    pub fn untimed() -> Agents {
+        Agents {
+            untimed: true,
+            ..Agents::default()
+        }
     }
 
     pub fn apply(&mut self, e: &Event) {
@@ -173,7 +183,7 @@ impl Agents {
             agent_id: None,
             tool_calls: self.main_tool_calls,
             took: match (self.main_start, self.main_end) {
-                (Some(a), Some(b)) => Some(b.saturating_duration_since(a)),
+                (Some(a), Some(b)) if !self.untimed => Some(b.saturating_duration_since(a)),
                 _ => None,
             },
         }];
@@ -184,7 +194,10 @@ impl Agents {
                 state: s.state,
                 agent_id: s.agent_id.clone(),
                 tool_calls: s.tool_calls,
-                took: s.end.map(|e| e.saturating_duration_since(s.start)),
+                took: s
+                    .end
+                    .filter(|_| !self.untimed)
+                    .map(|e| e.saturating_duration_since(s.start)),
             });
         }
         v
@@ -193,6 +206,9 @@ impl Agents {
     /// How long the agent has worked: from its first event to its end, or to `now` while it
     /// runs. `None` before any event (and for an unknown sub-agent).
     pub fn elapsed(&self, key: &AgentKey, now: Instant) -> Option<Duration> {
+        if self.untimed {
+            return None;
+        }
         let (start, end) = match key {
             AgentKey::Main => (self.main_start, self.main_end),
             AgentKey::SubAgent(id) => {
@@ -305,6 +321,17 @@ mod tests {
             claude: false,
             first_line: Default::default(),
         }
+    }
+
+    #[test]
+    fn untimed_agents_have_no_durations() {
+        let t0 = Instant::now();
+        let mut a = Agents::untimed();
+        a.apply_at(&tool(1, "h1", None, "Agent"), t0);
+        a.apply_at(&result_with("h1", true, None), t0);
+        assert!(a.list().iter().all(|v| v.took.is_none()));
+        assert_eq!(a.elapsed(&AgentKey::Main, t0), None);
+        assert_eq!(a.list()[1].state, AgentState::Done);
     }
 
     #[test]

@@ -243,7 +243,7 @@ fn rows(app: &App, t: &Ticket, w: usize, zoomed: bool) -> Vec<Row> {
                 .map_or("", |s| s.name.as_str());
             rows.push(blank());
             rows.push(head(&format!("transcript · {name}")));
-            let mut agents = crate::tui::agents::Agents::new();
+            let mut agents = crate::tui::agents::Agents::untimed();
             for e in &sv.events {
                 agents.apply(e);
             }
@@ -256,6 +256,7 @@ fn rows(app: &App, t: &Ticket, w: usize, zoomed: bool) -> Vec<Row> {
                 sent: &[],
                 queued: &[],
                 notice: None,
+                offset_secs: None,
             };
             rows.extend(
                 super::live::feed_lines(&agents, &crate::tui::agents::AgentKey::Main, &view)

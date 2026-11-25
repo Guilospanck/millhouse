@@ -1200,6 +1200,7 @@ struct Feed {
     /// Seconds after the first event that "now" is, and when each event came.
     now: u64,
     times: Vec<u64>,
+    offset: i32,
 }
 
 impl Feed {
@@ -1213,6 +1214,7 @@ impl Feed {
             key: AgentKey::Main,
             now: 0,
             times: vec![],
+            offset: 0,
         }
     }
     fn open(mut self, o: &[u64]) -> Feed {
@@ -1229,6 +1231,10 @@ impl Feed {
     }
     fn now(mut self, s: u64) -> Feed {
         self.now = s;
+        self
+    }
+    fn offset(mut self, secs: i32) -> Feed {
+        self.offset = secs;
         self
     }
     fn times(mut self, t: &[u64]) -> Feed {
@@ -1253,6 +1259,7 @@ impl Feed {
                 sent: &self.sent,
                 queued: &self.queued,
                 notice: self.notice.as_deref(),
+                offset_secs: Some(self.offset),
             },
         )
     }
@@ -1638,6 +1645,95 @@ fn the_end_of_a_step_says_passed_with_turns_time_and_cost() {
     let l = Feed::new().lines(&[end("exit code 2")]);
     assert_eq!(text_of(&l[0]), "✕ exit code 2 · 3 turns · 41s · $0.08");
     assert_eq!(fg_of(&l[0]), Some(paint(theme::FAILED)));
+}
+
+#[test]
+fn message_times_show_in_the_viewers_offset() {
+    let ev = [step_ev(FirstLine::Owner), user_ev(1, "hi")];
+    // 14:06 UTC is 16:06 two hours east and 09:06 five hours west
+    assert!(
+        Feed::new()
+            .offset(7200)
+            .text(&ev)
+            .contains(&"  you · 16:06 · read".to_string())
+    );
+    assert!(
+        Feed::new()
+            .offset(-5 * 3600)
+            .text(&ev)
+            .contains(&"  you · 09:06 · read".to_string())
+    );
+    let mut f = Feed::new().offset(7200);
+    f.sent = vec![crate::tui::state::SentMsg {
+        text: "s".into(),
+        at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
+        to: None,
+    }];
+    f.queued = vec![json!({"text": "q", "target": null, "queued_at": "2026-11-25T23:30:00Z"})];
+    let t = f.text(&[]);
+    assert!(t.contains(&"  you · 00:13 · sent".to_string()), "{t:?}");
+    assert!(t.contains(&"  you · 01:30 · queued".to_string()), "{t:?}");
+}
+
+#[test]
+fn a_long_call_under_a_running_sub_agent_neither_overflows_nor_loses_text() {
+    let words: Vec<String> = (0..60).map(|i| format!("w{i:03}")).collect();
+    let ev = [
+        sub_call(1, "h1", "find"),
+        inner_call(2, "h1", "g1", "Bash", &words.join(" ")),
+    ];
+    let t = Feed::new().width(40).times(&[0, 1]).now(5).text(&ev);
+    assert!(
+        t.len() > 4 && t.iter().all(|l| l.chars().count() <= 40),
+        "{t:?}"
+    );
+    let all = t.join(" ");
+    for w in &words {
+        assert!(all.contains(w.as_str()), "{w} missing");
+    }
+}
+
+#[test]
+fn saved_transcripts_show_no_made_up_times() {
+    let t0 = std::time::Instant::now();
+    let mut ag = crate::tui::agents::Agents::untimed();
+    for e in [
+        sub_call(1, "h1", "read tests"),
+        result_ev(2, "h1", "answer".into(), 1),
+    ] {
+        ag.apply_at(&e, t0);
+    }
+    let v = crate::tui::view::FeedView {
+        width: 100,
+        open: &Default::default(),
+        cursor: None,
+        now: t0,
+        sent: &[],
+        queued: &[],
+        notice: None,
+        offset_secs: Some(0),
+    };
+    let t: Vec<String> = crate::tui::view::feed_lines(&ag, &AgentKey::Main, &v)
+        .iter()
+        .map(text_of)
+        .collect();
+    assert_eq!(t[1], "  ⎿ answer · 0 tool calls");
+}
+
+#[test]
+fn without_a_step_before_it_a_user_event_is_the_owners() {
+    // the step line was evicted, or a saved transcript has none
+    let t = Feed::new().text(&[user_ev(1, "do it")]);
+    assert_eq!(t[0], "> do it");
+    assert!(!t.iter().any(|l| l.contains("step prompt")));
+    // only the first user line after a prompt step folds
+    let t = Feed::new().text(&[
+        step_ev(FirstLine::Prompt),
+        user_ev(1, "p"),
+        user_ev(2, "mine"),
+    ]);
+    assert!(t.contains(&"▸ step prompt (1 line)".to_string()));
+    assert!(t.contains(&"> mine".to_string()));
 }
 
 #[test]

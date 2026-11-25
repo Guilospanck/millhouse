@@ -4,6 +4,7 @@
 use super::super::agents::{AgentKey, AgentState, AgentView, Agents, took};
 use super::super::layout::Part;
 use super::super::markdown::{Block, Inline, blocks};
+use super::super::mcp_panel::local_offset_secs;
 use super::super::state::{App, LiveFocus, SentMsg};
 use super::super::theme::{self, truncate, usd};
 use super::{Hit, HitMap, agent_glyph, frame_with, runner_entry, title};
@@ -17,6 +18,8 @@ use ratatui::widgets::Paragraph;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
+use time::format_description::well_known::Rfc3339;
+use time::{OffsetDateTime, UtcOffset};
 
 /// The live part is at least this wide (columns) for the agents list to show.
 pub const LIST_MIN_WIDTH: u16 = 60;
@@ -292,6 +295,8 @@ pub struct FeedView<'a> {
     pub queued: &'a [Value],
     /// The runner's note on the ticket's chat (`chat.notice`), drawn last.
     pub notice: Option<&'a str>,
+    /// Seconds east of UTC that message times show in; `None` is this machine's local time.
+    pub offset_secs: Option<i32>,
 }
 
 /// The inputs of the followed ticket's transcript, from the app.
@@ -312,6 +317,7 @@ fn feed_view<'a>(app: &'a App, id: &str, width: usize, now: Instant) -> FeedView
             .and_then(Value::as_array)
             .map_or(&[][..], Vec::as_slice),
         notice: chat.and_then(|c| c.get("notice")).and_then(Value::as_str),
+        offset_secs: None,
     }
 }
 
@@ -451,11 +457,17 @@ pub fn feed_lines(agents: &Agents, key: &AgentKey, v: &FeedView) -> Vec<Line<'st
 
 type Spans = BTreeMap<u64, (usize, usize)>;
 
-/// `HH:MM` of an RFC 3339 timestamp, as written in it.
-fn hhmm(s: &str) -> Option<String> {
-    let t = s.get(11..16)?;
-    (s.as_bytes().get(13) == Some(&b':') && t.bytes().all(|b| b.is_ascii_digit() || b == b':'))
-        .then(|| t.to_string())
+/// `HH:MM` of an RFC 3339 timestamp in the offset `off` (seconds east of UTC), else this
+/// machine's local time.
+fn hhmm(s: &str, off: Option<i32>) -> Option<String> {
+    let t = OffsetDateTime::parse(s, &Rfc3339).ok()?;
+    Some(hm(t, off))
+}
+
+fn hm(t: OffsetDateTime, off: Option<i32>) -> String {
+    let secs = off.unwrap_or_else(|| local_offset_secs(t.unix_timestamp()));
+    let t = t.to_offset(UtcOffset::from_whole_seconds(secs).unwrap_or(UtcOffset::UTC));
+    format!("{:02}:{:02}", t.hour(), t.minute())
 }
 
 /// Status of each relayed message (by the `User` event's `seq`): read by main, then
@@ -698,7 +710,7 @@ fn build(agents: &Agents, key: &AgentKey, v: &FeedView) -> (Vec<Line<'static>>, 
     let highlight = Style::default().bg(theme::paint(theme::SELECTION));
     let mut out: Vec<Line<'static>> = vec![];
     let mut spans = Spans::new();
-    let mut prompt = true;
+    let mut prompt = false;
     for e in &events {
         match e {
             Event::Tool {
@@ -758,13 +770,10 @@ fn build(agents: &Agents, key: &AgentKey, v: &FeedView) -> (Vec<Line<'static>>, 
                         } else {
                             ('⏺', theme::DONE)
                         };
-                        for (j, mut l) in tool_head(g, c, t, s, width.saturating_sub(4))
-                            .into_iter()
-                            .enumerate()
-                        {
-                            let lead = if j == 0 { "  │ " } else { "  │   " };
+                        // `tool_head` indents its own continuation rows by 2
+                        for mut l in tool_head(g, c, t, s, width.saturating_sub(4)) {
                             l.spans
-                                .insert(0, Span::styled(lead, theme::fg(theme::FRAME)));
+                                .insert(0, Span::styled("  │ ", theme::fg(theme::FRAME)));
                             out.push(l);
                         }
                     }
@@ -915,7 +924,7 @@ fn build(agents: &Agents, key: &AgentKey, v: &FeedView) -> (Vec<Line<'static>>, 
                         width,
                         text,
                         to.as_ref().map(|t| t.name.as_str()),
-                        at.as_deref().and_then(hhmm),
+                        at.as_deref().and_then(|t| hhmm(t, v.offset_secs)),
                         status,
                     );
                 }
@@ -970,7 +979,7 @@ fn build(agents: &Agents, key: &AgentKey, v: &FeedView) -> (Vec<Line<'static>>, 
     if *key == AgentKey::Main {
         for m in v.sent {
             let to = m.to.as_ref().map(|t| t.name.as_str());
-            let at = Some(format!("{:02}:{:02}", m.at.hour(), m.at.minute()));
+            let at = Some(hm(m.at, v.offset_secs));
             owner_rows(&mut out, width, &m.text, to, at, "sent");
         }
         for q in v.queued {
@@ -981,7 +990,10 @@ fn build(agents: &Agents, key: &AgentKey, v: &FeedView) -> (Vec<Line<'static>>, 
                     .find(|a| a.agent_id.as_deref() == Some(t))
                     .map_or("sub-agent", |a| a.label.as_str())
             });
-            let at = q.get("queued_at").and_then(Value::as_str).and_then(hhmm);
+            let at = q
+                .get("queued_at")
+                .and_then(Value::as_str)
+                .and_then(|t| hhmm(t, v.offset_secs));
             owner_rows(&mut out, width, text, to, at, "queued");
         }
         if let Some(n) = v.notice.filter(|n| !n.is_empty()) {

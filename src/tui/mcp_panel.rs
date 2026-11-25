@@ -410,7 +410,7 @@ pub fn hms_at(rfc3339: &str, offset_secs: i32) -> String {
 
 /// This machine's offset from UTC at `unix` seconds. `localtime_r` is safe to call from
 /// any thread; the `time` crate's own local offset is not in a threaded process.
-fn local_offset_secs(unix: i64) -> i32 {
+pub fn local_offset_secs(unix: i64) -> i32 {
     // SAFETY: both pointers are to live locals; `localtime_r` keeps no state of its own.
     unsafe {
         let t = unix as libc::time_t;
