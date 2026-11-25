@@ -830,7 +830,11 @@ async fn message_agent(
     let id2 = id.clone();
     let store = s.store.clone();
     blocking(move || store.get(&id2)).await?;
-    let images = crate::inbox::check_images(&body.images)
+    // Decoding an image is CPU work: off the async threads.
+    let given = body.images;
+    let images = tokio::task::spawn_blocking(move || crate::inbox::check_images(&given))
+        .await
+        .map_err(|_| ApiError::internal())?
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
     let send = s
         .runner

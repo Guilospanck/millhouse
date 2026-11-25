@@ -468,7 +468,8 @@ export async function submitDraft(
         ...now,
         sending: false,
         draft: now.draft === c.draft ? '' : now.draft,
-        images: now.images === c.images ? [] : now.images,
+        // images added while it was sent stay; the sent ones go
+        images: now.images.filter((i) => !c.images.includes(i)),
       })
     return reply
   } catch (e) {

@@ -247,6 +247,11 @@ describe('submitDraft', () => {
       throw new Error('image 1: not valid base64')
     })
     expect(t.get()).toMatchObject({ images: [img], error: 'image 1: not valid base64' })
+    // An image added while the send is in flight stays; only the sent ones go.
+    const later = { ...img, name: 'b.png' }
+    c = { ...emptyComposer('A'), draft: 'hi', images: [img] }
+    await submitDraft(t.get, t.set, async () => (t.set({ ...t.get(), images: [...t.get().images, later] }), { status: 'sent' }))
+    expect(t.get().images).toEqual([later])
     // Neither text nor images: nothing is sent.
     c = emptyComposer('A')
     await submitDraft(t.get, t.set, async () => {

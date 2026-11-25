@@ -581,7 +581,8 @@ async fn mcp_message_agent_takes_images_as_base64() {
     let c = connect(&s).await;
     let t = json_of(&call(&c, "create_ticket", new_ticket("a", "p", "personal")).await);
     let id = t["id"].as_str().unwrap();
-    let png = b64(b"\x89PNG\r\n\x1a\nabc");
+    let bytes = millhouse::inbox::sample_png(3, 3, false);
+    let png = b64(&bytes);
     let args = json!({"id": id, "text": "see", "images": [{"name": "s.png", "data": png}]});
     let r = call(&c, "message_agent", args).await;
     assert_eq!(json_of(&r), json!({"status": "queued"}));
@@ -594,7 +595,10 @@ async fn mcp_message_agent_takes_images_as_base64() {
         .unwrap()
         .text
         .clone();
-    assert_eq!(last, "comment: FollowUp None [s.png image/png 11]");
+    assert_eq!(
+        last,
+        format!("comment: FollowUp None [s.png image/png {}]", bytes.len())
+    );
     // Not an image: refused before the runner.
     let args = json!({"id": id, "text": "see", "images": [{"data": b64(b"plain text")}]});
     let r = call(&c, "message_agent", args).await;

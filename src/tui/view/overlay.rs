@@ -165,7 +165,7 @@ pub fn draw_message(f: &mut Frame, app: &App, b: &MessageBox, hint: &Hint, live:
 }
 
 /// How the message box takes an image.
-pub const IMAGE_HINT: &str = "paste or drag in an image file's path to add it";
+pub const IMAGE_HINT: &str = "paste or drag in an image path (or type it, then enter) to add it";
 /// The same, once it has one.
 pub const IMAGE_REMOVE_HINT: &str = "backspace in an empty box removes the last image";
 

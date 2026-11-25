@@ -2091,6 +2091,10 @@ async fn a_typed_image_path_becomes_an_image_and_backspace_removes_it() {
     open_box(&mut f).await;
     let (_d, p) = png_file("a.png");
     f.type_str(&p).await;
+    // typed, it is text until enter, which makes it an image and sends nothing
+    assert!(box_images(&f).is_empty());
+    f.key(KeyCode::Enter).await;
+    assert!(f.fake.calls().is_empty());
     assert_eq!(box_images(&f), ["[image: a.png]"]);
     match &f.ui.overlay {
         Some(Overlay::Message(b)) => assert_eq!(b.editor.lines(), [""]),
@@ -2105,6 +2109,31 @@ async fn a_typed_image_path_becomes_an_image_and_backspace_removes_it() {
     f.key(KeyCode::Enter).await;
     assert_eq!(f.fake.calls().len(), 1);
     assert!(f.fake.calls()[0].starts_with("message T-1  follow_up - [a.png image/png "));
+}
+
+#[tokio::test]
+async fn a_typed_path_that_only_starts_with_an_image_path_stays_text() {
+    let mut f = fix();
+    open_box(&mut f).await;
+    let (_d, p) = png_file("a.png");
+    // `a.png` exists; `a.png.png` does not: no image on the way
+    f.type_str(&format!("{p}.png")).await;
+    assert!(box_images(&f).is_empty());
+    f.key(KeyCode::Enter).await;
+    assert_eq!(f.fake.calls(), [format!("message T-1 {p}.png follow_up -")]);
+}
+
+#[tokio::test]
+async fn pasted_line_breaks_of_any_kind_are_kept() {
+    let mut f = fix();
+    open_box(&mut f).await;
+    f.paste("one\r\ntwo\rthree\nfour").await;
+    match &f.ui.overlay {
+        Some(Overlay::Message(b)) => {
+            assert_eq!(b.editor.lines(), ["one", "two", "three", "four"])
+        }
+        _ => panic!("box closed"),
+    }
 }
 
 #[tokio::test]

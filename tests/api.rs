@@ -944,20 +944,29 @@ async fn message_route_takes_images_as_base64() {
     let (a, _) = app_with_runner();
     let id = mk_titled(&a, "sent");
     let uri = format!("/api/tickets/{id}/message");
+    let png = millhouse::inbox::sample_png(30, 20, false);
+    let mut gif = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255]))
+        .write_to(&mut gif, image::ImageFormat::Gif)
+        .unwrap();
+    let gif = gif.into_inner();
     let body = json!({"text": "what is this?", "images": [
-        {"name": "/Users/me/shot.png", "data": b64(&png_of(100))},
-        {"data": b64(b"GIF89a-x"), "media_type": "image/gif"}]});
+        {"name": "/Users/me/shot.png", "data": b64(&png)},
+        {"data": b64(&gif), "media_type": "image/gif"}]});
     let (s, v) = send_json(&a.app, json_req("POST", &uri, body)).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{v}");
     let t = a.store.get(&id).unwrap();
     let seen = &t.history.last().unwrap().text;
-    assert!(
-        seen.ends_with("[shot.png image/png 100] [image 2 image/gif 8]"),
-        "{seen}"
+    let want = format!(
+        "[shot.png image/png {}] [image 2 image/gif {}]",
+        png.len(),
+        gif.len()
     );
-    // An image alone; four of the largest fit in one request.
-    let big = b64(&png_of(millhouse::inbox::MAX_IMAGE_BYTES));
-    let body = json!({"text": "", "images": vec![json!({"data": big}); 4]});
+    assert!(seen.ends_with(&want), "{seen}");
+    // An image alone; four near the largest (noise does not compress) fit in one request.
+    let big = millhouse::inbox::sample_png(1100, 1100, true);
+    assert!(big.len() > 3_500_000 && big.len() <= millhouse::inbox::MAX_IMAGE_BYTES);
+    let body = json!({"text": "", "images": vec![json!({"data": b64(&big)}); 4]});
     let (s, v) = send_json(&a.app, json_req("POST", &uri, body)).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{v}");
 }
@@ -967,8 +976,12 @@ async fn message_route_refuses_images_it_cannot_send_with_400() {
     let (a, _) = app_with_runner();
     let id = mk_titled(&a, "sent");
     let uri = format!("/api/tickets/{id}/message");
-    let png = b64(&png_of(50));
+    let png = b64(&millhouse::inbox::sample_png(5, 5, false));
     let cases = [
+        (
+            json!([{"data": b64(&png_of(50))}]),
+            "image 1: cannot be read (corrupt or cut short)",
+        ),
         (
             json!([{"data": "not base64!"}]),
             "image 1: not valid base64",

@@ -149,17 +149,19 @@
     void addFiles(files)
   }
   let dragging = $state(false)
+  // A dropped file never makes the browser open it in place of the app; it is taken
+  // only while the box can be typed in.
   function onDrop(e: DragEvent) {
     dragging = false
-    const files = imageFiles(e.dataTransfer)
-    if (files.length === 0) return
+    if (!e.dataTransfer?.types.includes('Files')) return
     e.preventDefault()
-    if (canType) void addFiles(files)
+    const files = imageFiles(e.dataTransfer)
+    if (canType && files.length > 0) void addFiles(files)
   }
   function onDragOver(e: DragEvent) {
-    if (!canType || !e.dataTransfer?.types.includes('Files')) return
+    if (!e.dataTransfer?.types.includes('Files')) return
     e.preventDefault()
-    dragging = true
+    dragging = canType
   }
   function onPick(e: Event) {
     const input = e.currentTarget as HTMLInputElement

@@ -614,10 +614,14 @@ impl TicketTools {
             Ok(Err(e)) => return store_fail(e),
             Err(_) => return fail("internal error"),
         }
-        let images = match crate::inbox::check_images(&p.images) {
-            Ok(i) => i,
-            Err(e) => return fail(e.to_string()),
-        };
+        // Decoding an image is CPU work: off the async threads.
+        let given = p.images;
+        let images =
+            match tokio::task::spawn_blocking(move || crate::inbox::check_images(&given)).await {
+                Ok(Ok(i)) => i,
+                Ok(Err(e)) => return fail(e.to_string()),
+                Err(_) => return fail("internal error"),
+            };
         let m = crate::runner_state::Message {
             text: p.text,
             mode: p.mode.unwrap_or_default(),

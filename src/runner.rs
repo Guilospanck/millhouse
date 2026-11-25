@@ -79,7 +79,7 @@ const PAUSE_FIRST: Duration = Duration::from_secs(15 * 60);
 /// The longest such pause; further hits double it up to this.
 const PAUSE_MAX: Duration = Duration::from_secs(60 * 60);
 /// Most bytes of a Claude step's stdout read from the start, by an osh that cannot tell
-/// the output's size (the rest is not looked at).
+/// the output's size (the rest is not looked at); lines too long to keep do not count.
 const REPORT_MAX_BYTES: usize = 128 * 1024 * 1024;
 /// Most bytes kept of a line still open (no newline yet) while reading stdout, and how far
 /// back from the end the report is looked for.
@@ -743,6 +743,8 @@ struct ReportScan {
     open: String,
     skipping: bool,
     report: Option<String>,
+    /// Bytes of the lines longer than `line_max`, with their newlines: never kept.
+    dropped: usize,
 }
 
 impl ReportScan {
@@ -752,6 +754,7 @@ impl ReportScan {
             open: String::new(),
             skipping: false,
             report: None,
+            dropped: 0,
         }
     }
 
@@ -761,22 +764,35 @@ impl ReportScan {
             match rest.find('\n') {
                 Some(i) => {
                     rest = &rest[i + 1..];
+                    self.dropped += i + 1;
                     self.skipping = false;
                 }
-                None => return,
+                None => {
+                    self.dropped += rest.len();
+                    return;
+                }
             }
         }
         self.open.push_str(rest);
         if let Some(last) = self.open.rfind('\n') {
             for line in self.open[..last].split('\n') {
+                if line.len() > self.line_max {
+                    self.dropped += line.len() + 1;
+                }
                 Self::keep(&mut self.report, line);
             }
             self.open.drain(..=last);
         }
         if self.open.len() > self.line_max {
+            self.dropped += self.open.len();
             self.open = String::new();
             self.skipping = true;
         }
+    }
+
+    /// How many bytes fed so far were of lines too long to keep.
+    fn dropped(&self) -> usize {
+        self.dropped
     }
 
     fn keep(report: &mut Option<String>, line: &str) {
@@ -926,9 +942,10 @@ struct Inner<T: OshTransport> {
     /// Test support: called with the ticket id right before a message's follow-up start
     /// moves the ticket to `queued`.
     before_follow_up_move: Mutex<Option<FollowUpHook>>,
-    /// Held by a message with images from saving them to its routing's end, and while a
-    /// ticket's unused images are removed, so none is removed before it is queued.
-    images: tokio::sync::Mutex<()>,
+    /// One lock per ticket id, held by a message with images from saving them to its
+    /// routing's end, and while the ticket's unused images are removed, so none is
+    /// removed before it is queued. A ticket's lock is dropped once nothing holds it.
+    images: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 pub struct Runner<T: OshTransport> {
@@ -1448,6 +1465,8 @@ impl<T: OshTransport> Runner<T> {
         for (id, t) in self.inner.state.tickets() {
             self.publish_chat(&id, &t);
         }
+        // Before any run is resumed, so none moves meanwhile.
+        self.prune_kept_images().await;
         self.drop_stale_starts().await;
         for (id, t) in self.inner.state.tickets() {
             if let Some(q) = t.quick {
@@ -1522,6 +1541,35 @@ impl<T: OshTransport> Runner<T> {
             self.spawn_run(id, move |me, _| async move {
                 me.resume_ticket(rec, context).await
             });
+        }
+    }
+
+    /// At a start: the kept images of every ticket with no run record and no quick turn
+    /// lose those no queued message holds (a restart or a crash may have kept them as
+    /// comments, or written them, without the run's end that removes them). A run resumed
+    /// prunes its own at its end.
+    async fn prune_kept_images(&self) {
+        let Some(dir) = self.inner.shares_dir.as_ref().map(|d| d.join(IMAGES_DIR)) else {
+            return;
+        };
+        let ids: Vec<String> = match tokio::task::spawn_blocking(move || {
+            std::fs::read_dir(dir).map(|d| {
+                d.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+        })
+        .await
+        {
+            Ok(Ok(v)) => v,
+            _ => return,
+        };
+        for id in ids {
+            let busy =
+                self.inner.state.get(&id).is_some() || self.inner.state.ticket(&id).quick.is_some();
+            if !busy {
+                self.prune_images(&id).await;
+            }
         }
     }
 
@@ -1687,8 +1735,16 @@ impl<T: OshTransport> Runner<T> {
         if images.is_empty() {
             return self.route(id, m, Vec::new()).await;
         }
-        let _g = self.inner.images.lock().await;
-        let refs = self.save_images(id, &images).await?;
+        let held = self.image_lock(id);
+        let g = held.lock().await;
+        let refs = match self.save_images(id, &images).await {
+            Ok(r) => r,
+            Err(e) => {
+                drop(g);
+                self.drop_image_lock(id, held);
+                return Err(e);
+            }
+        };
         let r = self.route(id, m, refs.clone()).await;
         let queued = self
             .inner
@@ -1700,7 +1756,46 @@ impl<T: OshTransport> Runner<T> {
         if r.is_err() && !queued {
             self.remove_images(id, &refs).await;
         }
+        drop(g);
+        self.drop_image_lock(id, held);
         r
+    }
+
+    /// Ticket `id`'s image lock (see `images`).
+    fn image_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        lock(&self.inner.images)
+            .entry(id.to_string())
+            .or_default()
+            .clone()
+    }
+
+    /// Give up a handle on ticket `id`'s image lock (already unlocked); the lock goes once
+    /// no one else holds or waits on it. Handles are taken under the map's mutex, so the
+    /// count read under it is exact.
+    fn drop_image_lock(&self, id: &str, handle: Arc<tokio::sync::Mutex<()>>) {
+        let mut map = lock(&self.inner.images);
+        drop(handle);
+        if map.get(id).is_some_and(|m| Arc::strong_count(m) == 1) {
+            map.remove(id);
+        }
+    }
+
+    /// Remove the share copies (see `stage_images`) of `refs` of ticket `id` from
+    /// `sandbox`'s share: once a line carrying them is written, the sandbox does not need
+    /// them again.
+    async fn unshare_images(&self, id: &str, sandbox: &str, refs: &[ImageRef]) {
+        let Some(share) = self.share_dir(sandbox) else {
+            return;
+        };
+        let dir = share.join(id).join(SHARE_IMAGES);
+        let files: Vec<PathBuf> = refs.iter().map(|r| dir.join(&r.file)).collect();
+        let r = tokio::task::spawn_blocking(move || {
+            files.iter().try_for_each(|f| remove_share_entry(f))
+        })
+        .await;
+        if !matches!(r, Ok(Ok(()))) {
+            eprintln!("millhouse: runner: {id}: cannot remove a shared image");
+        }
     }
 
     /// Remove the kept files of `refs` of ticket `id`.
@@ -1936,6 +2031,7 @@ impl<T: OshTransport> Runner<T> {
         let shown = q.shown();
         match self.inner.osh.exec_wait(&inbox.sandbox, &argv).await {
             Ok(r) if r.exit_code == 0 => {
+                self.unshare_images(id, &inbox.sandbox, &q.images).await;
                 inbox.wrote(shown, q.target);
                 Ok(Sent::Sent)
             }
@@ -2193,9 +2289,9 @@ impl<T: OshTransport> Runner<T> {
         if let Err(e) = cleared {
             eprintln!("millhouse: runner: {id}: cannot end the quick turn: {e}");
         }
-        drop(_g);
         lock(&self.inner.stays).remove(id);
         self.inner.status.clear_step(id);
+        drop(_g);
         self.prune_images(id).await;
     }
 
@@ -2388,6 +2484,8 @@ impl<T: OshTransport> Runner<T> {
     /// At a restart, a quick turn still in flight ends (see `end_quick`).
     async fn cut_quick(&self, id: &str, q: QuickTurn) {
         self.end_quick(id, q, Cut::Restart).await;
+        // Its messages are comments now: their images go.
+        self.prune_images(id).await;
     }
 
     /// A quick turn that ends without being followed to its end, by a restart or a crash.
@@ -2806,6 +2904,11 @@ impl<T: OshTransport> Runner<T> {
                 "millhouse: runner: {id}: image {} is gone; sent without it",
                 g.name
             );
+            let note = format!(
+                "runner: the image {} of a message to the agent was no longer kept; the message went without it",
+                g.name
+            );
+            self.comment(id, &note).await;
         }
         Ok(refs
             .iter()
@@ -2822,10 +2925,20 @@ impl<T: OshTransport> Runner<T> {
     /// written, dropped or kept as comments. Under `images`, so none of a message being
     /// routed goes.
     async fn prune_images(&self, id: &str) {
+        let held = self.image_lock(id);
+        let g = held.lock().await;
+        self.prune_images_locked(id).await;
+        drop(g);
+        self.drop_image_lock(id, held);
+    }
+
+    /// `prune_images` under the ticket's image lock. The copies in the share folders go
+    /// too, but for those of queued messages.
+    async fn prune_images_locked(&self, id: &str) {
         let Some(dir) = self.images_dir(id) else {
             return;
         };
-        let _g = self.inner.images.lock().await;
+        let shares = self.inner.shares_dir.clone();
         let keep: HashSet<String> = self
             .inner
             .state
@@ -2834,23 +2947,39 @@ impl<T: OshTransport> Runner<T> {
             .iter()
             .flat_map(|q| q.images.iter().map(|i| i.file.clone()))
             .collect();
+        let id2 = id.to_string();
         let r = tokio::task::spawn_blocking(move || {
-            let entries = match std::fs::read_dir(&dir) {
-                Ok(e) => e,
+            // Keeps what `keep` names in `d`, removes the rest; `d` goes once empty.
+            let prune = |d: &Path| -> io::Result<()> {
+                let entries = match std::fs::read_dir(d) {
+                    Ok(e) => e,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => return Err(e),
+                };
+                let mut left = 0;
+                for e in entries {
+                    let e = e?;
+                    if keep.contains(&*e.file_name().to_string_lossy()) {
+                        left += 1;
+                    } else {
+                        remove_share_entry(&e.path())?;
+                    }
+                }
+                if left == 0 {
+                    std::fs::remove_dir(d)?;
+                }
+                Ok(())
+            };
+            prune(&dir)?;
+            let Some(shares) = shares else { return Ok(()) };
+            let sandboxes = match std::fs::read_dir(&shares) {
+                Ok(d) => d,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
                 Err(e) => return Err(e),
             };
-            let mut left = 0;
-            for e in entries {
-                let e = e?;
-                if keep.contains(&*e.file_name().to_string_lossy()) {
-                    left += 1;
-                } else {
-                    remove_share_entry(&e.path())?;
-                }
-            }
-            if left == 0 {
-                std::fs::remove_dir(&dir)?;
+            for sb in sandboxes {
+                let copies = sb?.path().join(SHARE_FOLDER).join(&id2).join(SHARE_IMAGES);
+                prune(&copies)?;
             }
             Ok(())
         })
@@ -3796,12 +3925,14 @@ impl<T: OshTransport> Runner<T> {
                 .osh_retried(|| osh.job_output_from(job, out_off, err_off))
                 .await?;
             total += c.stdout.len();
-            if total > REPORT_MAX_BYTES {
+            scan.feed(&c.stdout);
+            // Lines too long to keep (a replayed message's images) cost no memory here
+            // and do not count.
+            if total - scan.dropped() > REPORT_MAX_BYTES {
                 return Err(OshError::Bad(format!(
                     "output over {REPORT_MAX_BYTES} bytes"
                 )));
             }
-            scan.feed(&c.stdout);
             if !c.more || (c.stdout_offset == out_off && c.stderr_offset == err_off) {
                 return Ok(scan.finish());
             }
@@ -4402,7 +4533,10 @@ impl<T: OshTransport> Runner<T> {
                     Ok(staged) => {
                         let argv = append_argv(&inbox.path, &line, &staged);
                         match self.inner.osh.exec_wait(&inbox.sandbox, &argv).await {
-                            Ok(r) if r.exit_code == 0 => None,
+                            Ok(r) if r.exit_code == 0 => {
+                                self.unshare_images(id, &inbox.sandbox, &q.images).await;
+                                None
+                            }
                             Ok(r) => {
                                 let why: String = r.stderr.trim().chars().take(200).collect();
                                 Some(format!("exit code {}: {why}", r.exit_code))
@@ -5169,6 +5303,21 @@ mod tests {
         s.feed("text\n");
         s.feed(RESULT);
         assert_eq!(s.finish().as_deref(), Some(RESULT));
+    }
+
+    #[test]
+    fn report_scan_counts_the_bytes_of_long_lines_it_drops() {
+        let mut s = ReportScan::new(16);
+        // A long line whole in one piece, one over several pieces, and short ones.
+        s.feed(&format!("{}\nab\n", "x".repeat(40)));
+        assert_eq!(s.dropped(), 41);
+        s.feed(&"y".repeat(20));
+        s.feed(&"y".repeat(20));
+        s.feed("y\ncd\n");
+        assert_eq!(s.dropped(), 41 + 42);
+        // What a cap counts: the bytes read but for those dropped.
+        let read = 44 + 40 + 5;
+        assert_eq!(read - s.dropped(), 6);
     }
 
     #[test]

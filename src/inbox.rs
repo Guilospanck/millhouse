@@ -94,9 +94,18 @@ pub fn image_name(name: Option<&str>, n: usize) -> String {
     }
 }
 
-/// Decodes and checks a message's images: at most [`MAX_IMAGES`], each valid base64 of a
-/// PNG, JPEG, GIF or WebP file (told by its bytes) of at most [`MAX_IMAGE_BYTES`]; a given
-/// media type must match.
+/// The longest side an image may have: the Claude API refuses a longer one.
+pub const MAX_IMAGE_SIDE: u32 = 8000;
+/// The long edge a larger image is scaled down to, as Claude Code does: past it the API
+/// scales it down anyway, and a session with many images stays small.
+pub const IMAGE_LONG_EDGE: u32 = 1568;
+
+/// Decodes and checks a message's images: at most [`MAX_IMAGES`], each valid base64 (ASCII
+/// blanks and line breaks are ignored) of a PNG, JPEG, GIF or WebP file (told by its bytes)
+/// of at most [`MAX_IMAGE_BYTES`] that decodes whole, no side over [`MAX_IMAGE_SIDE`]; a
+/// given media type must match. One with a side over [`IMAGE_LONG_EDGE`] is scaled down
+/// to it and encoded again in its own format. It decodes images: call it off the async
+/// threads.
 pub fn check_images(images: &[ImageIn]) -> Result<Vec<NewImage>, MessageError> {
     use base64::Engine;
     if images.len() > MAX_IMAGES {
@@ -108,12 +117,17 @@ pub fn check_images(images: &[ImageIn]) -> Result<Vec<NewImage>, MessageError> {
     for (i, im) in images.iter().enumerate() {
         let n = i + 1;
         let bad = |why: &str| MessageError::Image(format!("image {n}: {why}"));
+        let b64: Vec<u8> = im
+            .data
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect();
         // Its decoded size is at least this, so a huge one is refused before decoding.
-        if im.data.len() / 4 * 3 > MAX_IMAGE_BYTES + 3 {
+        if b64.len() / 4 * 3 > MAX_IMAGE_BYTES + 3 {
             return Err(bad(&too_large()));
         }
         let data = base64::engine::general_purpose::STANDARD
-            .decode(im.data.trim().as_bytes())
+            .decode(&b64)
             .map_err(|_| bad("not valid base64"))?;
         if data.len() > MAX_IMAGE_BYTES {
             return Err(bad(&too_large()));
@@ -125,6 +139,7 @@ pub fn check_images(images: &[ImageIn]) -> Result<Vec<NewImage>, MessageError> {
         {
             return Err(bad(&format!("the data is {media_type}, not {t}")));
         }
+        let data = fit_image(data, media_type).map_err(|e| bad(&e))?;
         out.push(NewImage {
             name: image_name(im.name.as_deref(), n),
             media_type,
@@ -132,6 +147,78 @@ pub fn check_images(images: &[ImageIn]) -> Result<Vec<NewImage>, MessageError> {
         });
     }
     Ok(out)
+}
+
+/// `data`, an image of `media_type`, decoded whole to tell it is sound; scaled down to a
+/// long edge of [`IMAGE_LONG_EDGE`] and encoded again in its format when it is larger
+/// (a GIF keeps its first frame), else returned as it is.
+fn fit_image(data: Vec<u8>, media_type: &str) -> Result<Vec<u8>, String> {
+    use image::{ImageFormat, ImageReader};
+    use std::io::Cursor;
+    const UNREADABLE: &str = "cannot be read (corrupt or cut short)";
+    let format = match media_type {
+        "image/jpeg" => ImageFormat::Jpeg,
+        "image/gif" => ImageFormat::Gif,
+        "image/webp" => ImageFormat::WebP,
+        _ => ImageFormat::Png,
+    };
+    let (w, h) = ImageReader::with_format(Cursor::new(&data), format)
+        .into_dimensions()
+        .map_err(|_| UNREADABLE.to_string())?;
+    if w > MAX_IMAGE_SIDE || h > MAX_IMAGE_SIDE {
+        return Err(format!(
+            "{w}x{h} px; an image is at most {MAX_IMAGE_SIDE} px a side"
+        ));
+    }
+    let mut reader = ImageReader::with_format(Cursor::new(&data), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_SIDE);
+    limits.max_image_height = Some(MAX_IMAGE_SIDE);
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().map_err(|_| UNREADABLE.to_string())?;
+    if w.max(h) <= IMAGE_LONG_EDGE {
+        return Ok(data);
+    }
+    let img = img.resize(
+        IMAGE_LONG_EDGE,
+        IMAGE_LONG_EDGE,
+        image::imageops::FilterType::Triangle,
+    );
+    let mut out = Cursor::new(Vec::new());
+    let written = match format {
+        ImageFormat::Jpeg => image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)
+            .encode_image(&image::DynamicImage::ImageRgb8(img.to_rgb8())),
+        ImageFormat::Png => img.write_to(&mut out, format),
+        _ => image::DynamicImage::ImageRgba8(img.to_rgba8()).write_to(&mut out, format),
+    };
+    written.map_err(|e| format!("cannot be scaled down: {e}"))?;
+    let out = out.into_inner();
+    if out.len() > MAX_IMAGE_BYTES {
+        return Err(format!("{} once scaled down", too_large()));
+    }
+    Ok(out)
+}
+
+/// A PNG of `w` by `h` pixels, plain or of noise (which does not compress); for tests.
+#[doc(hidden)]
+pub fn sample_png(w: u32, h: u32, noise: bool) -> Vec<u8> {
+    let mut seed = 0x2545_f491_u32;
+    let img = image::RgbImage::from_fn(w, h, |x, y| {
+        if noise {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let b = seed.to_le_bytes();
+            image::Rgb([b[0], b[1], b[2]])
+        } else {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 90])
+        }
+    });
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png)
+        .expect("a PNG encodes");
+    out.into_inner()
 }
 
 fn too_large() -> String {
@@ -825,13 +912,15 @@ mod tests {
             media_type: None,
             data,
         };
-        let ok = check_images(&[img(b64(&png(100)))]).unwrap();
+        let small = sample_png(40, 30, false);
+        let ok = check_images(&[img(b64(&small))]).unwrap();
         assert_eq!(ok[0].name, "shot.png");
         assert_eq!(ok[0].media_type, "image/png");
-        assert_eq!(ok[0].data, png(100));
+        // Small enough: kept byte for byte.
+        assert_eq!(ok[0].data, small);
         let why = |r: Result<Vec<NewImage>, MessageError>| r.unwrap_err().to_string();
         assert_eq!(
-            why(check_images(&vec![img(b64(&png(10))); 5])),
+            why(check_images(&vec![img(b64(&small)); 5])),
             "a message carries at most 4 images"
         );
         assert_eq!(
@@ -839,15 +928,14 @@ mod tests {
             "image 1: not valid base64"
         );
         assert_eq!(
-            why(check_images(&[img(b64(&png(10))), img(b64(b"%PDF-1.7"))])),
+            why(check_images(&[img(b64(&small)), img(b64(b"%PDF-1.7"))])),
             "image 2: not a PNG, JPEG, GIF or WebP image"
         );
         assert_eq!(
             why(check_images(&[img(b64(&png(MAX_IMAGE_BYTES + 1)))])),
             "image 1: larger than 3840 KB"
         );
-        assert!(check_images(&[img(b64(&png(MAX_IMAGE_BYTES)))]).is_ok());
-        let mut wrong = img(b64(&png(10)));
+        let mut wrong = img(b64(&small));
         wrong.media_type = Some("image/jpeg".into());
         assert_eq!(
             why(check_images(&[wrong])),
@@ -855,6 +943,89 @@ mod tests {
         );
         // The base64 of the largest image is 5 MiB, the API's limit.
         assert_eq!(b64(&png(MAX_IMAGE_BYTES)).len(), 5 * 1024 * 1024);
+    }
+
+    #[test]
+    fn an_image_that_does_not_decode_whole_or_is_too_wide_is_refused() {
+        use base64::Engine;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let why = |b: &[u8]| {
+            check_images(&[ImageIn {
+                data: b64(b),
+                ..Default::default()
+            }])
+            .unwrap_err()
+            .to_string()
+        };
+        // Only the signature, then filler; and a real one cut short.
+        assert_eq!(
+            why(&png(100)),
+            "image 1: cannot be read (corrupt or cut short)"
+        );
+        let whole = sample_png(300, 200, true);
+        assert_eq!(
+            why(&whole[..whole.len() / 2]),
+            "image 1: cannot be read (corrupt or cut short)"
+        );
+        assert_eq!(
+            why(&sample_png(8001, 2, false)),
+            "image 1: 8001x2 px; an image is at most 8000 px a side"
+        );
+    }
+
+    #[test]
+    fn a_large_image_is_scaled_down_in_its_own_format() {
+        use base64::Engine;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let dims = |b: &[u8]| {
+            image::ImageReader::new(std::io::Cursor::new(b))
+                .with_guessed_format()
+                .unwrap()
+                .into_dimensions()
+                .unwrap()
+        };
+        let one = |data: Vec<u8>| {
+            check_images(&[ImageIn {
+                data: b64(&data),
+                ..Default::default()
+            }])
+            .unwrap()
+            .remove(0)
+        };
+        let big = one(sample_png(3000, 1000, false));
+        assert_eq!(big.media_type, "image/png");
+        assert_eq!(image_type(&big.data), Some("image/png"));
+        assert_eq!(dims(&big.data), (1568, 523));
+        // A JPEG stays a JPEG.
+        let rgb = image::RgbImage::from_pixel(1000, 2000, image::Rgb([200, 30, 30]));
+        let mut jpg = std::io::Cursor::new(Vec::new());
+        rgb.write_to(&mut jpg, image::ImageFormat::Jpeg).unwrap();
+        let j = one(jpg.into_inner());
+        assert_eq!(j.media_type, "image/jpeg");
+        assert_eq!(image_type(&j.data), Some("image/jpeg"));
+        assert_eq!(dims(&j.data), (784, 1568));
+        // At the long edge exactly: untouched.
+        let edge = sample_png(1568, 10, false);
+        assert_eq!(one(edge.clone()).data, edge);
+    }
+
+    #[test]
+    fn base64_with_line_breaks_is_taken() {
+        use base64::Engine;
+        let small = sample_png(20, 20, false);
+        let b = base64::engine::general_purpose::STANDARD.encode(&small);
+        // As `base64` on Linux wraps it: every 76 characters, and a trailing newline.
+        let wrapped: String = b
+            .as_bytes()
+            .chunks(76)
+            .map(|c| format!("{}\r\n", std::str::from_utf8(c).unwrap()))
+            .collect();
+        let got = check_images(&[ImageIn {
+            data: format!(" {wrapped}\t"),
+            ..Default::default()
+        }])
+        .unwrap();
+        assert_eq!(got[0].data, small);
     }
 
     #[test]

@@ -46,19 +46,23 @@ fn home() -> Option<std::path::PathBuf> {
     std::env::var_os("HOME").map(Into::into)
 }
 
-/// When the whole text of the box is paths to image files (typed, or dragged in by a
-/// terminal that types it), they become images and the text goes.
-fn take_typed_images(b: &mut MessageBox) {
+/// At `enter`: when the whole text of the box is paths to image files (typed, or dragged
+/// in by a terminal without bracketed paste, which types it), they become images, the
+/// text goes, and true is returned (nothing is sent yet). Only then, so a path being
+/// typed never turns into an image early.
+fn take_typed_images(b: &mut MessageBox) -> bool {
     let text = b.editor.lines().join("\n");
-    if let Some(paths) = images::image_paths(&text, home().as_deref()) {
-        match images::add_chips(&mut b.images, &paths) {
-            Ok(()) => {
-                b.editor = Editor::new();
-                b.error = None;
-            }
-            Err(e) => b.error = Some(e),
+    let Some(paths) = images::image_paths(&text, home().as_deref()) else {
+        return false;
+    };
+    match images::add_chips(&mut b.images, &paths) {
+        Ok(()) => {
+            b.editor = Editor::new();
+            b.error = None;
         }
+        Err(e) => b.error = Some(e),
     }
+    true
 }
 
 /// Text pasted into the message box: paths to image files become images; any other text
@@ -68,9 +72,10 @@ pub(super) fn paste_into(b: &mut MessageBox, text: &str) {
         b.error = images::add_chips(&mut b.images, &paths).err();
         return;
     }
+    // A terminal may break lines with CR LF or a lone CR: each is one new line.
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
     for c in text.chars() {
         match c {
-            '\r' => {}
             '\n' => b.editor.newline(),
             c => {
                 b.editor
@@ -136,6 +141,8 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                     }
                 } else if line_break {
                     b.editor.newline();
+                } else if k.code == KeyCode::Enter && take_typed_images(&mut b) {
+                    // typed paths became images; the next enter sends
                 } else if k.code == KeyCode::Enter {
                     let mut text = b.editor.lines().join("\n");
                     if crate::live::is_blank(&text) {
@@ -164,9 +171,6 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                     b.error = None;
                 } else {
                     b.editor.key(k);
-                    if matches!(k.code, KeyCode::Char(_)) {
-                        take_typed_images(&mut b);
-                    }
                 }
                 ui.overlay = Some(Overlay::Message(b));
             }

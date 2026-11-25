@@ -768,7 +768,7 @@ async fn a_message_carries_its_images_to_the_runner() {
         }
         Box::pin(async { Ok(Sent::Sent) })
     })));
-    let png = b"\x89PNG\r\n\x1a\nbytes".to_vec();
+    let png = millhouse::inbox::sample_png(2, 2, false);
     let image = millhouse::inbox::ImageIn {
         name: Some("shot.png".into()),
         media_type: Some("image/png".into()),

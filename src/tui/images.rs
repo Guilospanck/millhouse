@@ -163,7 +163,7 @@ mod tests {
 
     fn png(dir: &Path, name: &str) -> PathBuf {
         let p = dir.join(name);
-        std::fs::write(&p, b"\x89PNG\r\n\x1a\nrest").unwrap();
+        std::fs::write(&p, crate::inbox::sample_png(4, 3, false)).unwrap();
         p
     }
 
@@ -210,7 +210,7 @@ mod tests {
         let c = read_chip(&p).unwrap();
         assert_eq!(c.label(), "[image: shot.png]");
         assert_eq!(c.media_type, "image/png");
-        assert_eq!(c.note().bytes, 12);
+        assert_eq!(c.note().bytes, c.data.len() as u64);
         let api = c.to_api();
         assert_eq!(api.media_type.as_deref(), Some("image/png"));
         assert_eq!(crate::inbox::check_images(&[api]).unwrap()[0].data, c.data);

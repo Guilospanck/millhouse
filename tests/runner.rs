@@ -7283,11 +7283,8 @@ async fn a_message_with_an_image_goes_in_by_its_path_never_its_data() {
     assert!(argv[5].contains("[image: shot.png]"), "{argv:?}");
     assert!(argv[7].contains("what is this?"), "{argv:?}");
     no_image_data(&env.fake);
-    // The image is in the share, where the sandbox reads it.
-    assert_eq!(
-        std::fs::read(shared_image(&env, &id, &kept[0])).unwrap(),
-        PNG
-    );
+    // Copied into the share for the sandbox to read, and removed once the line is written.
+    assert!(!shared_image(&env, &id, &kept[0]).exists());
     env.fake.output(
         "j-agent",
         &format!(
@@ -7422,7 +7419,8 @@ async fn a_queued_message_with_an_image_is_written_once_the_prompt_is_read() {
     eventually(|| !image_appends().is_empty()).await;
     let a = &image_appends()[0];
     assert_eq!(a[6], format!("/sandbox/attachments/{id}/messages/{file}"));
-    assert_eq!(std::fs::read(shared_image(&env, &id, &file)).unwrap(), PNG);
+    // Its share copy goes once the line is written.
+    assert!(!shared_image(&env, &id, &file).exists());
     no_image_data(&env.fake);
     env.fake.output(
         "j-agent",
@@ -7438,6 +7436,120 @@ async fn a_queued_message_with_an_image_is_written_once_the_prompt_is_read() {
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
     assert_eq!(image_appends().len(), 1);
     assert!(kept_images(&env, &id).is_empty());
+}
+
+/// A runner on `env`'s files, as a restart makes it.
+fn restarted_runner(env: &Env) -> Runner<Arc<FakeTransport>> {
+    let state = RunnerState::open(env.dir.path().join("runner-state.json")).unwrap();
+    Runner::new_with(
+        env.store.clone(),
+        OshClient::new(env.fake.clone()),
+        env.cfg.clone(),
+        state,
+        POLL,
+        RunnerExtras {
+            status: env.status.clone(),
+            transcripts: Some(Transcripts::new(&env.dir.path().join(TRANSCRIPTS_HOME))),
+            projects_dir: Some(env.dir.path().join("projects")),
+            shares_dir: Some(env.dir.path().join("shares")),
+            ..Default::default()
+        },
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_image_message_survives_a_restart_and_strays_go() {
+    use millhouse::playbook::CLAUDE_IMAGE_STEP_SCRIPT;
+    let env = setup(1);
+    let id = after_a_run(&env, Status::InReview);
+    assert_eq!(
+        env.runner
+            .message(&id, with_image(say("fix the typo")))
+            .await,
+        Ok(Sent::Started)
+    );
+    let kept = kept_images(&env, &id);
+    // A file a crash left behind: no queued message holds it.
+    let dir = env.dir.path().join("shares/.message-images").join(&id);
+    std::fs::write(dir.join("1-1.png"), PNG).unwrap();
+    let runner = restarted_runner(&env);
+    runner.resume().await;
+    assert_eq!(kept_images(&env, &id), kept);
+    script_inbox_run(&env.fake);
+    env.fake.output(
+        "j-agent",
+        &format!(
+            "{}{}\n",
+            image_replay("The owner sent you a message after your work ended: fix the typo"),
+            json!({"type":"result","subtype":"success","is_error":false,"num_turns":3,
+                "total_cost_usd":0.6,"result":"fixed","session_id":"s-1"})
+        ),
+    );
+    runner.tick().await;
+    bounded(runner.wait_idle()).await;
+    assert_eq!(ticket(&env, &id).status, Status::InReview);
+    let a = &exec_argvs(&env)[1];
+    assert_eq!(a[2], CLAUDE_IMAGE_STEP_SCRIPT);
+    assert!(a.contains(&format!("/sandbox/attachments/{id}/messages/{}", kept[0])));
+    assert!(kept_images(&env, &id).is_empty());
+    // The run's end took the share copy too.
+    assert!(!shared_image(&env, &id, &kept[0]).exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_image_only_quick_turn_runs() {
+    use millhouse::playbook::CLAUDE_IMAGE_STEP_SCRIPT;
+    let env = setup(1);
+    let id = after_a_run(&env, Status::InReview);
+    script_quick(&env.fake, "");
+    env.fake.output("j-q", &quick_output());
+    assert_eq!(
+        env.runner.message(&id, with_image(quick(""))).await,
+        Ok(Sent::Started)
+    );
+    bounded(env.runner.wait_idle()).await;
+    let a = &exec_argvs(&env)[0];
+    assert_eq!(a[2], CLAUDE_IMAGE_STEP_SCRIPT);
+    let first: Vec<&String> = a.iter().skip(8).take_while(|x| *x != "--").collect();
+    assert_eq!(first.len(), 3, "{first:?}");
+    assert!(first[0].contains("[image: shot.png]"), "{first:?}");
+    assert!(env.state.ticket(&id).queue.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_whose_kept_image_is_gone_goes_without_it_and_says_so() {
+    let env = setup(1);
+    let id = after_a_run(&env, Status::InReview);
+    assert_eq!(
+        env.runner
+            .message(&id, with_image(say("fix the typo")))
+            .await,
+        Ok(Sent::Started)
+    );
+    for f in kept_images(&env, &id) {
+        std::fs::remove_file(
+            env.dir
+                .path()
+                .join("shares/.message-images")
+                .join(&id)
+                .join(f),
+        )
+        .unwrap();
+    }
+    script_inbox_run(&env.fake);
+    env.fake.output("j-agent", &follow_up_output());
+    bounded(run_once(&env)).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert_eq!(exec_argvs(&env)[1][2], CLAUDE_STEP_SCRIPT);
+    assert!(
+        has_note(
+            &t,
+            "comment: runner: the image shot.png of a message to the agent was no longer kept; the message went without it"
+        ),
+        "{:#?}",
+        t.history
+    );
 }
 
 #[tokio::test]
