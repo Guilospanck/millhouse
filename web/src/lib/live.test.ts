@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { agentsOf, hhmm, applyEvent, emptyLive, followLive, inputHint, MAX_ROWS, messageStatus, promptRows, waitingText, emptyComposer, submitDraft, isBlank, collapse, TODO_GLYPH, rowKey, stepKey, type AgentItem, type Composer } from './live'
+import { agentsOf, headerRight, hhmm, pendingSent, type SentMsg, applyEvent, emptyLive, followLive, inputHint, MAX_ROWS, messageStatus, promptRows, waitingText, emptyComposer, submitDraft, isBlank, collapse, TODO_GLYPH, rowKey, stepKey, type AgentItem, type Composer } from './live'
 import type { Chat, LiveEvent, Mode, Status } from './types'
 import inputLine from '../../../tests/fixtures/input-line.json'
 
@@ -455,5 +455,71 @@ describe('hhmm', () => {
     expect(hhmm('2026-11-25T14:06:30Z')).toBe(`${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`)
     expect(hhmm(undefined)).toBeNull()
     expect(hhmm('nope')).toBeNull()
+  })
+})
+
+describe('headerRight', () => {
+  it('shows step, try, time and cost', () => {
+    const step = stepEv({ name: 'instruction', index: 5, total: 5 })
+    expect(headerRight(step, 134000, 0.08)).toBe('instruction 5/5 · try 1 · 2m14s · $0.08')
+    expect(headerRight(step, null, null)).toBe('instruction 5/5 · try 1')
+    expect(headerRight(null, 5000, 1)).toBe('5s · $1.00')
+    expect(headerRight(null, null, null)).toBe('')
+  })
+})
+
+describe('pendingSent', () => {
+  const sentAt = (state: ReturnType<typeof emptyLive>, text: string, over: Partial<SentMsg> = {}): SentMsg => ({ text, at: 0, after: state.added, ...over })
+  const to = { agent: 'a1', name: 'find auth code' }
+
+  it('a message shows as sent until its own row arrives, once', () => {
+    let st = run([stepEv({ first_line: 'owner' }), user(1, 'earlier')])
+    const m = sentAt(st, 'hi')
+    expect(pendingSent(st, [m])).toEqual([m])
+    st = applyEvent(st, user(2, 'hi'))
+    expect(pendingSent(st, [m])).toEqual([])
+  })
+
+  it('the same text sent twice: each row clears one', () => {
+    let st = run([stepEv(), user(1, 'prompt')])
+    const a = sentAt(st, 'ok')
+    const b = sentAt(st, 'ok')
+    st = applyEvent(st, user(2, 'ok'))
+    expect(pendingSent(st, [a, b])).toEqual([b])
+    st = applyEvent(st, user(3, 'ok'))
+    expect(pendingSent(st, [a, b])).toEqual([])
+  })
+
+  it('a row from before the send does not clear it, and a substring is not a match', () => {
+    const st = run([stepEv(), user(1, 'ok then'), user(2, 'ok')])
+    const m = sentAt(st, 'ok')
+    expect(pendingSent(st, [m])).toEqual([m])
+    const later = applyEvent(st, user(3, 'ok then'))
+    expect(pendingSent(later, [m])).toEqual([m])
+  })
+
+  it('a relay and a main message with the same text are told apart', () => {
+    let st = run([stepEv()])
+    const main = sentAt(st, 'hi')
+    const relay = sentAt(st, 'hi', { agent: 'a1', to: 'find auth code' })
+    st = applyEvent(st, user(1, 'hi', to))
+    expect(pendingSent(st, [main, relay])).toEqual([main])
+    st = applyEvent(st, user(2, 'hi'))
+    expect(pendingSent(st, [main, relay])).toEqual([])
+  })
+
+  it('rows trimmed from the front keep the send point', () => {
+    let st = run(Array.from({ length: MAX_ROWS }, (_, i) => text(i + 1)))
+    const m = sentAt(st, 'hi')
+    st = applyEvent(st, user(MAX_ROWS + 1, 'hi'))
+    expect(st.rows).toHaveLength(MAX_ROWS)
+    expect(pendingSent(st, [m])).toEqual([])
+  })
+
+  it('a started follow-up carries the message after the owner line', () => {
+    let st = run([])
+    const m = sentAt(st, 'please add tests')
+    st = [stepEv({ first_line: 'owner' }), user(1, 'The owner sent you a message after your work ended: please add tests\nMore rules.')].reduce((x, e) => applyEvent(x, e), st)
+    expect(pendingSent(st, [m])).toEqual([])
   })
 })

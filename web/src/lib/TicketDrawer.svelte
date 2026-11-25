@@ -34,6 +34,7 @@
     escapeEnabled = true,
     chat = null,
     active = false,
+    spent = null,
     onsent = () => {},
   }: {
     ticket: Ticket
@@ -48,6 +49,8 @@
     chat?: Chat | null
     /** The runner has an entry for this ticket. */
     active?: boolean
+    /** What the current run has cost (the runner's `spent_usd`). */
+    spent?: number | null
     /** A message went in, was queued or started a run: refresh the runner status. */
     onsent?: () => void
   } = $props()
@@ -420,7 +423,7 @@
     </section>
   {/if}
 
-  <Live id={current.id} status={current.status} {chat} {active} {onsent} />
+  <Live id={current.id} title={current.title} {spent} status={current.status} {chat} {active} {onsent} />
 
   <section>
     <h3>History</h3>

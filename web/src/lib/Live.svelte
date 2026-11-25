@@ -7,10 +7,12 @@
     emptyComposer,
     emptyLive,
     followLive,
+    headerRight,
     hhmm,
     inputHint,
     isBlank,
     messageStatus,
+    pendingSent,
     promptRows,
     rowKey,
     stepKey,
@@ -21,6 +23,7 @@
     type AgentItem,
     type LiveRow,
     type LiveState,
+    type SentMsg,
   } from './live'
   import { blocks, type Inline } from './markdown'
   import type { Chat, Mode, SavedRun, SavedStep, Status } from './types'
@@ -28,11 +31,17 @@
   let {
     id,
     status,
+    title = null,
+    spent = null,
     chat = null,
     active = false,
     onsent = () => {},
   }: {
     id: string
+    /** The ticket's title, for the header. */
+    title?: string | null
+    /** What the run has cost so far (the runner's `spent_usd`). */
+    spent?: number | null
     status: Status
     /** The runner's chat for this ticket. */
     chat?: Chat | null
@@ -54,7 +63,7 @@
   let mode = $state<Mode>('follow_up')
   let selected = $state('main')
   // Messages sent that the transcript has not replayed yet.
-  let sent = $state<{ text: string; at: number; to?: string }[]>([])
+  let sent = $state<SentMsg[]>([])
   // Rows whose result is shown whole, by row key; cleared when a new step starts.
   let expanded = $state<Record<string, boolean>>({})
   // Step prompts unfolded, by row index.
@@ -92,9 +101,9 @@
       .map((row, i) => ({ row, i }))
       .filter(({ row }) => (item ? 'parent' in row.event && row.event.parent === item.key : row.depth === 0)),
   )
-  const pendingSent = $derived(
-    sent.filter((m) => !view.rows.some((r) => r.event.kind === 'user' && r.event.text.includes(m.text))),
-  )
+  const pending = $derived(pendingSent(view, sent))
+  // A saved step shows its own cost; a live run, what the runner has spent on it.
+  const cost = $derived(opened ? opened.step.cost_usd : spent)
   const queued = $derived(chat?.queued ?? [])
   const subLabel = (agentId: string | null): string | undefined =>
     agentId === null ? undefined : (agents.find((a) => a.agentId === agentId)?.label ?? 'sub-agent')
@@ -110,7 +119,7 @@
     )
     if (!reply) return
     // A queued message shows from the runner's chat; the others show as sent until replayed.
-    if (reply.status !== 'queued' && composer.id === id) sent = [...sent, { text, at: Date.now(), to: to?.label }]
+    if (reply.status !== 'queued' && composer.id === id) sent = [...sent, { text, at: Date.now(), to: to?.label, agent: to?.agentId, after: view.added }]
     // The runner's queue and the ticket's state changed: fetch them now.
     onsent()
   }
@@ -132,6 +141,8 @@
     const ticket = id
     if (!following) return
     view = emptyLive()
+    // the stream starts over: a send point in the old rows means nothing now
+    sent = sent.map((m) => ({ ...m, after: 0 }))
     stopped = null
     opened = null
     return followLive(ticket, (e) => (view = applyEvent(view, e)), {
@@ -363,12 +374,8 @@
 
   <div class="live">
     <header>
-      <span class="who"><span class={agents[0].state === 'working' ? 'go' : agents[0].state === 'done' ? 'ok' : 'bad'}>{mark(agents[0])}</span> {id}</span>
-      {#if view.step}
-        <span class="muted">
-          {view.step.name} {view.step.index}/{view.step.total} · try {view.step.attempt}{clock(agents[0]) ? ` · ${clock(agents[0])}` : ''}
-        </span>
-      {/if}
+      <span class="who"><span class={agents[0].state === 'working' ? 'go' : agents[0].state === 'done' ? 'ok' : 'bad'}>{mark(agents[0])}</span> {id}{#if title}<span class="title"> {title}</span>{/if}</span>
+      <span class="muted">{headerRight(view.step, agents[0].tookMs, cost ?? null)}</span>
     </header>
     {#if view.waiting}
       <p class="muted" role="status">{waitingText(view.waiting)}</p>
@@ -402,7 +409,7 @@
             {@render transcriptRow(row, i)}
           {/each}
           {#if !item}
-            {#each pendingSent as m, j (j)}
+            {#each pending as m, j (j)}
               {@render owner(m.text, m.to, hhmm(m.at), messageStatus({ event: { kind: 'user', seq: 0, text: m.text }, depth: 0 }, [], true))}
             {/each}
             {#each queued as q, j (j)}
@@ -490,6 +497,11 @@
   }
   .who {
     font-weight: 700;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .title {
+    font-weight: 400;
   }
   .body {
     display: flex;

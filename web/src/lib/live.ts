@@ -46,6 +46,8 @@ export interface LiveState {
   mainState: 'working' | 'done' | 'failed'
   /** Events of a saved transcript arrive in a burst: no time is real. */
   untimed: boolean
+  /** Rows ever added (a result that joins its tool adds none); the send point of a message. */
+  added: number
 }
 
 const WAITING: Record<string, string> = {
@@ -75,6 +77,7 @@ export const emptyLive = (untimed = false): LiveState => ({
   mainEnd: null,
   mainState: 'working',
   untimed,
+  added: 0,
 })
 
 const isSubAgentTool = (tool: string) => tool === 'Agent' || tool === 'Task'
@@ -141,6 +144,60 @@ export function agentsOf(state: LiveState, now: number): AgentItem[] {
 export function took(ms: number): string {
   const s = Math.floor(ms / 1000)
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${s % 60}s`
+}
+
+/** The right side of the live header: `step i/N · try a · time · $cost`, what is known. */
+export function headerRight(step: StepEvent | null, tookMs: number | null, cost: number | null): string {
+  const parts: string[] = []
+  if (step) parts.push(`${step.name} ${step.index}/${step.total}`, `try ${step.attempt}`)
+  if (tookMs !== null) parts.push(took(tookMs))
+  if (cost !== null) parts.push(`$${cost.toFixed(2)}`)
+  return parts.join(' · ')
+}
+
+/** A message the owner sent that the transcript has not shown yet. */
+export interface SentMsg {
+  text: string
+  /** Viewer clock, ms. */
+  at: number
+  /** The sub-agent it is for: its label and its agent id. */
+  to?: string
+  agent?: string
+  /** `LiveState.added` when it was sent: only later rows can be its replay. */
+  after: number
+}
+
+/** The first line of a follow-up or quick turn, before the owner's text. */
+const OWNER_LINE = 'The owner sent you a message after your work ended: '
+
+/**
+ * The sent messages whose replay has not arrived. A message is replayed by a user row that
+ * arrived after it was sent, with the same text and the same target; each row clears at
+ * most one message. A message that started a run is replayed inside the step's first line.
+ */
+export function pendingSent(state: LiveState, sent: SentMsg[]): SentMsg[] {
+  const base = state.added - state.rows.length
+  const firstOwner = new Set<number>()
+  let owner = false
+  state.rows.forEach((r, i) => {
+    if (r.event.kind === 'step') owner = r.event.first_line === 'owner'
+    else if (r.event.kind === 'user' && owner) {
+      firstOwner.add(i)
+      owner = false
+    }
+  })
+  const used = new Set<number>()
+  return sent.filter((m) => {
+    const i = state.rows.findIndex((r, k) => {
+      const e = r.event
+      if (e.kind !== 'user' || used.has(k) || base + k < m.after) return false
+      if ((e.to?.agent ?? undefined) !== m.agent) return false
+      return e.text === m.text || (!m.agent && firstOwner.has(k) && e.text.startsWith(OWNER_LINE) && e.text.includes(m.text))
+    })
+    if (i < 0) return true
+    used.add(i)
+    return false
+  })
 }
 
 /** `HH:MM` of a time in the viewer's own time zone; `null` for no time or a bad one. */
@@ -248,21 +305,23 @@ export function applyEvent(state: LiveState, e: LiveEvent, now: number = Date.no
     if (s && s.index === e.index && s.attempt === e.attempt && s.name === e.name && (e.job === null || s.job === null || e.job === s.job)) {
       return { ...state, step: { ...e, job: e.job ?? s.job }, waiting: null }
     }
-    return { ...track(state, e, now), rows: trim([...state.rows, { event: e, depth: 0 }]), lastSeq: 0, step: e, waiting: null }
+    return { ...track(state, e, now), rows: trim([...state.rows, { event: e, depth: 0 }]), added: state.added + 1, lastSeq: 0, step: e, waiting: null }
   }
   if (e.kind === 'waiting') return { ...state, waiting: e.why }
   if (e.seq > 0 && e.seq <= state.lastSeq) return state
   const lastSeq = Math.max(state.lastSeq, e.seq)
   const depth = 'parent' in e && e.parent ? 1 : 0
   let rows: LiveRow[]
+  let added = state.added
   const at = e.kind === 'tool_result' ? state.rows.findLastIndex((r) => r.event.kind === 'tool' && r.event.id === e.for && !r.result) : -1
   if (e.kind === 'tool_result' && at >= 0) {
     rows = state.rows.slice()
     rows[at] = { ...rows[at], result: e }
   } else {
     rows = trim([...state.rows, { event: e, depth }])
+    added += 1
   }
-  return { ...track(state, e, now), rows, lastSeq, waiting: null }
+  return { ...track(state, e, now), rows, added, lastSeq, waiting: null }
 }
 
 const MIN_BACKOFF_MS = 1000

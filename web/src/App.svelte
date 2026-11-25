@@ -113,6 +113,7 @@
     onchange={load}
     chat={runner?.chat?.[selected.ticket.id] ?? null}
     active={!!runner?.tickets?.some((t) => t.id === selected.ticket.id)}
+    spent={runner?.tickets?.find((t) => t.id === selected.ticket.id)?.spent_usd ?? null}
     onsent={() => void fetchRunner()}
     bind:dirty={drawerDirty}
     escapeEnabled={!creating && !creatingProject}
