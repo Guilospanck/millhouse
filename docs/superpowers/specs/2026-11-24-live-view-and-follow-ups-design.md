@@ -65,7 +65,8 @@ The owner tried the first live view on T-0004 and disliked it (2026-11-24): the 
 | A claude step runs | Into its inbox now (merged behaviour) | `> type to the agent` |
 | A non-agent step runs (tests, prepare, checks) | **Queued.** Goes in when the next claude step of this run starts, as extra lines after its prompt; if the run ends with no claude step left, it starts a follow-up run | `> queued: goes in after "<step>"` |
 | `needs_you` | The answer box, as today | `> answer the question` |
-| `in_review`, `blocked`, `backlog`, `queued` with a saved session | **Follow-up run** (default) or **quick turn** | `> follow-up run (tab: quick turn)` |
+| `queued` (with or without a saved session; owner ruling 2026-11-25) | **Queued** for the coming run: goes in after the prompt of its first claude step | `> queued: goes in when the run starts` |
+| `in_review`, `blocked`, `backlog` with a saved session | **Follow-up run** (default) or **quick turn** | `> follow-up run (tab: quick turn)` |
 | No agent session yet (never ran) | Refused: "no agent has worked on this ticket yet; queue it" | the reason |
 | `done` | Refused: "the ticket is done; its worktree is gone" | the reason |
 
