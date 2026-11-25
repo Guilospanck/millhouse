@@ -22,7 +22,10 @@ use crate::playbook::{
 };
 use crate::playbooks::{self, PlaybookFile};
 use crate::projects::{PROJECTS_DIR, check_repo_url, read_project};
-use crate::runner_state::{Asked, RunRecord, RunnerState, RunnerStatus, StepProgress, WaitReason};
+use crate::runner_state::{
+    Asked, Chat, KeptSession, RunRecord, RunnerState, RunnerStatus, StepProgress, TicketState,
+    WaitReason,
+};
 use crate::store::{self, Filter, IfStatus, Store, StoreError, TicketEntry};
 use crate::ticket::{Context, Priority, Question, Status, Ticket};
 use crate::transcripts::{StepMeta, Transcripts};
@@ -1188,6 +1191,9 @@ impl<T: OshTransport> Runner<T> {
                 }
             }
             self.comment(&t.id, &note).await;
+            if let Err(e) = self.keep(&t.id, |t| *t = TicketState::default()).await {
+                eprintln!("millhouse: runner: {}: cannot clear its chat: {e}", t.id);
+            }
         }
     }
 
@@ -1214,6 +1220,9 @@ impl<T: OshTransport> Runner<T> {
     /// (its ticket `needs_you`, or `working` once answered): no job is followed and no slot
     /// is taken. A record with a question and another job follows that job, the resumed one.
     pub async fn resume(&self) {
+        for (id, t) in self.inner.state.tickets() {
+            self.publish_chat(&id, &t);
+        }
         let mut live = Vec::new();
         for rec in self.inner.state.all() {
             if lock(&self.inner.running).contains(&rec.ticket) {
@@ -2185,6 +2194,20 @@ impl<T: OshTransport> Runner<T> {
             let report = self.read_report(id, plan, job, base).await;
             if let Some((report, usage, own)) = &report {
                 plan.spent_usd += own;
+                if let Some(sid) = report
+                    .session_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let kept = KeptSession {
+                        id: sid.to_string(),
+                        step: step.name.clone(),
+                        cost_usd: report.cost_usd,
+                    };
+                    if let Err(e) = self.keep(id, move |t| t.session = Some(kept)).await {
+                        eprintln!("millhouse: runner: {id}: cannot keep the session: {e}");
+                    }
+                }
                 if let Some(a) = asked.as_mut()
                     && resumed.is_some()
                 {
@@ -3476,6 +3499,29 @@ impl<T: OshTransport> Runner<T> {
         tokio::task::spawn_blocking(move || f(&s))
             .await
             .unwrap_or_else(|e| Err(StoreError::Io(format!("store task failed: {e}"))))
+    }
+
+    /// Change ticket `id`'s kept state, then publish its chat (the notice stays).
+    async fn keep(
+        &self,
+        id: &str,
+        f: impl FnOnce(&mut TicketState) + Send + 'static,
+    ) -> io::Result<()> {
+        let (state, id2) = (self.inner.state.clone(), id.to_string());
+        self.with_state(move |s| s.update_ticket(&id2, f)).await?;
+        self.publish_chat(id, &state.ticket(id));
+        Ok(())
+    }
+
+    fn publish_chat(&self, id: &str, t: &TicketState) {
+        let notice = self.inner.status.chat_of(id).and_then(|c| c.notice);
+        let chat = (*t != TicketState::default() || notice.is_some()).then(|| Chat {
+            session: t.session.is_some(),
+            queued: t.queue.clone(),
+            start: t.start,
+            notice,
+        });
+        self.inner.status.set_chat(id, chat);
     }
 
     async fn with_state(

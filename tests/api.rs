@@ -3,7 +3,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use millhouse::http::{guard_host, router, router_with_status};
-use millhouse::runner_state::RunnerStatus;
+use millhouse::runner_state::{Chat, RunnerStatus};
 use millhouse::store::Store;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -700,13 +700,13 @@ async fn runner_status_requires_token_and_reports_reason() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
         v,
-        json!({"running": false, "reason": "not started", "tickets": [], "paused": []})
+        json!({"running": false, "reason": "not started", "tickets": [], "paused": [], "chat": {}})
     );
     status.set_running();
     let (_, v) = send_json(&app, req("GET", "/api/runner", Body::empty())).await;
     assert_eq!(
         v,
-        json!({"running": true, "reason": null, "tickets": [], "paused": []})
+        json!({"running": true, "reason": null, "tickets": [], "paused": [], "chat": {}})
     );
 }
 
@@ -744,12 +744,42 @@ async fn runner_status_lists_ticket_steps() {
     let (_, v) = send_json(&app, req("GET", "/api/runner", Body::empty())).await;
     assert_eq!(
         v,
-        json!({"running": true, "reason": null, "paused": [], "tickets": [
+        json!({"running": true, "reason": null, "paused": [], "chat": {}, "tickets": [
             {"id": "b-2", "step": "cargo test", "index": 6, "total": 7, "attempt": 2,
              "spent_usd": 0.0, "waiting_until": null,
              "job": null, "claude": false, "waiting": null}
         ]})
     );
+}
+
+#[tokio::test]
+async fn runner_status_lists_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("tickets"), 1024).unwrap();
+    let web = dir.path().join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    std::fs::write(web.join("index.html"), "x").unwrap();
+    let (changes, _) = broadcast::channel(16);
+    let status = RunnerStatus::default();
+    let app = router_with_status(
+        store,
+        TOKEN.to_string(),
+        web,
+        changes,
+        millhouse::mcp::HostPaths::default(),
+        status.clone(),
+    );
+    status.set_running();
+    status.set_chat(
+        "T-1",
+        Some(Chat {
+            session: true,
+            ..Chat::default()
+        }),
+    );
+    let (_, v) = send_json(&app, req("GET", "/api/runner", Body::empty())).await;
+    assert_eq!(v["chat"]["T-1"]["session"], json!(true));
+    assert_eq!(v["chat"]["T-1"]["queued"], json!([]));
 }
 
 #[tokio::test]
@@ -789,7 +819,7 @@ async fn runner_status_lists_pauses_and_spend() {
     assert_eq!(
         v,
         json!({"running": true, "reason": null,
-            "paused": [{"context": "ctx-a", "until": "2099-11-20T15:30:00Z"}],
+            "chat": {}, "paused": [{"context": "ctx-a", "until": "2099-11-20T15:30:00Z"}],
             "tickets": [{"id": "b-3", "step": "agent", "index": 1, "total": 3, "attempt": 1,
                 "spent_usd": 1.5, "waiting_until": "2099-11-20T15:30:00Z",
                 "job": null, "claude": false, "waiting": null}]})

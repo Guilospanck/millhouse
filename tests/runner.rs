@@ -4,7 +4,7 @@ use millhouse::playbook::{
     Action, AttachmentNote, CLAUDE_STEP_SCRIPT, NOTE_SKIPPED, TicketFiles, legacy_plan,
 };
 use millhouse::runner::{CANCELLED_NOTE, CreateWait, Runner, RunnerExtras, SETUP_TAG, setup_hint};
-use millhouse::runner_state::{RunRecord, RunnerState, RunnerStatus};
+use millhouse::runner_state::{KeptSession, RunRecord, RunnerState, RunnerStatus, TicketState};
 use millhouse::store::{Filter, NewTicket, Store, TicketEntry};
 use millhouse::ticket::{Context, Priority, Status, Ticket};
 use millhouse::transcripts::Transcripts;
@@ -7170,4 +7170,90 @@ async fn a_failed_follow_of_an_inbox_step_cancels_its_job_once() {
     let cancels = calls_of(&env.fake, "job_cancel");
     assert_eq!(cancels.len(), 1, "{cancels:?}");
     assert_eq!(cancels[0]["job"], "j-agent");
+}
+
+// ---- Kept session and queue ----
+
+/// A `result` line that also names the Claude session.
+fn result_in_session(session: &str) -> String {
+    format!(
+        "{}\n",
+        json!({"type":"result","subtype":"success","is_error":false,"num_turns":3,
+            "total_cost_usd":0.5,"result":"did it","session_id":session})
+    )
+}
+
+/// A run to `in_review` whose agent step reports session `s-9`.
+async fn run_with_session(env: &Env) -> String {
+    let id = queued(env, Priority::Normal, Context::Personal);
+    script_inbox_run(&env.fake);
+    env.fake.output(
+        "j-agent",
+        &format!("{}{}", replay("the prompt"), result_in_session("s-9")),
+    );
+    bounded(run_once(env)).await;
+    assert_eq!(ticket(env, &id).status, Status::InReview);
+    id
+}
+
+fn kept_s9() -> KeptSession {
+    KeptSession {
+        id: "s-9".into(),
+        step: "agent".into(),
+        cost_usd: 0.5,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_keeps_the_last_claude_steps_session() {
+    let env = setup(1);
+    let id = run_with_session(&env).await;
+    assert_eq!(env.state.ticket(&id).session, Some(kept_s9()));
+    assert_eq!(env.state.get(&id), None);
+    assert!(
+        env.status
+            .chats()
+            .iter()
+            .any(|(t, c)| *t == id && c.session)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_kept_session_survives_a_restart() {
+    let env = setup(1);
+    let id = run_with_session(&env).await;
+    let reopened = RunnerState::open(env.dir.path().join("runner-state.json")).unwrap();
+    assert_eq!(reopened.ticket(&id).session, Some(kept_s9()));
+    let status = RunnerStatus::default();
+    let runner = Runner::new_with(
+        env.store.clone(),
+        OshClient::new(env.fake.clone()),
+        env.cfg.clone(),
+        reopened.clone(),
+        POLL,
+        RunnerExtras {
+            status: status.clone(),
+            ..Default::default()
+        },
+    );
+    runner.resume().await;
+    assert_eq!(reopened.ticket(&id).session, Some(kept_s9()));
+    let chats = status.chats();
+    assert_eq!(chats.len(), 1, "{chats:?}");
+    assert!(chats[0].0 == id && chats[0].1.session);
+}
+
+#[tokio::test]
+async fn a_done_ticket_loses_its_session_when_cleaned() {
+    let env = setup(1);
+    let id = done_ticket(&env).await;
+    env.state
+        .update_ticket(&id, |t| t.session = Some(kept_s9()))
+        .unwrap();
+    sandbox_present(&env);
+    cleanup_replies(&env, cleanup_ok());
+    run_once(&env).await;
+    assert_eq!(cleanup_calls(&env).len(), 1);
+    assert_eq!(env.state.ticket(&id), TicketState::default());
+    assert!(env.status.chats().is_empty());
 }

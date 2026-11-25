@@ -61,27 +61,112 @@ pub struct RunnerState {
     inner: Arc<Inner>,
 }
 
+/// A Claude session kept after a run, so the owner can follow it up.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeptSession {
+    pub id: String,
+    /// The step that ran it.
+    pub step: String,
+    pub cost_usd: f64,
+}
+
+/// A message the owner left for a ticket that no run can take yet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Queued {
+    pub text: String,
+    /// A sub-agent id the message is for.
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub queued_at: OffsetDateTime,
+}
+
+/// How queued messages are handled once the ticket can take them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    FollowUp,
+    Quick,
+}
+
+/// A quick turn in flight: the job running it and the message it answers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuickTurn {
+    pub job: String,
+    pub text: String,
+}
+
+/// What the runner keeps about a ticket between runs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TicketState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<KeptSession>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queue: Vec<Queued>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<Mode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick: Option<QuickTurn>,
+    /// Sub-agent id to name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents: BTreeMap<String, String>,
+}
+
+/// Everything the state file holds.
+#[derive(Debug, Clone, Default)]
+struct Data {
+    runs: BTreeMap<String, RunRecord>,
+    tickets: BTreeMap<String, TicketState>,
+}
+
+/// The file's shape: an object, or the bare list of records older versions wrote.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FileForm {
+    Runs(Vec<RunRecord>),
+    Object {
+        #[serde(default)]
+        runs: Vec<RunRecord>,
+        #[serde(default)]
+        tickets: BTreeMap<String, TicketState>,
+    },
+}
+
+#[derive(Serialize)]
+struct FileOut<'a> {
+    runs: Vec<&'a RunRecord>,
+    tickets: &'a BTreeMap<String, TicketState>,
+}
+
 #[derive(Debug)]
 struct Inner {
     path: PathBuf,
-    records: Mutex<BTreeMap<String, RunRecord>>,
+    records: Mutex<Data>,
 }
 
 impl RunnerState {
     /// Load `path`. A missing file is an empty state; unreadable JSON is an error
     /// naming the path (resetting it would restart tickets twice).
     pub fn open(path: PathBuf) -> io::Result<Self> {
-        let records = match fs::read_to_string(&path) {
+        let data = match fs::read_to_string(&path) {
             Ok(text) => {
-                let list: Vec<RunRecord> = serde_json::from_str(&text).map_err(|e| {
+                let form: FileForm = serde_json::from_str(&text).map_err(|e| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("corrupt runner state {}: {e}", path.display()),
                     )
                 })?;
-                list.into_iter().map(|r| (r.ticket.clone(), r)).collect()
+                let (runs, tickets) = match form {
+                    FileForm::Runs(runs) => (runs, BTreeMap::new()),
+                    FileForm::Object { runs, tickets } => (runs, tickets),
+                };
+                Data {
+                    runs: runs.into_iter().map(|r| (r.ticket.clone(), r)).collect(),
+                    tickets,
+                }
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Data::default(),
             Err(e) => {
                 return Err(io::Error::new(
                     e.kind(),
@@ -92,13 +177,13 @@ impl RunnerState {
         Ok(Self {
             inner: Arc::new(Inner {
                 path,
-                records: Mutex::new(records),
+                records: Mutex::new(data),
             }),
         })
     }
 
     pub fn get(&self, ticket: &str) -> Option<RunRecord> {
-        self.lock().get(ticket).cloned()
+        self.lock().runs.get(ticket).cloned()
     }
 
     /// Insert or replace a record and persist before returning. On a write
@@ -106,7 +191,7 @@ impl RunnerState {
     pub fn put(&self, r: RunRecord) -> io::Result<()> {
         let mut g = self.lock();
         let mut next = g.clone();
-        next.insert(r.ticket.clone(), r);
+        next.runs.insert(r.ticket.clone(), r);
         self.persist(&next)?;
         *g = next;
         Ok(())
@@ -116,7 +201,7 @@ impl RunnerState {
     pub fn remove(&self, ticket: &str) -> io::Result<()> {
         let mut g = self.lock();
         let mut next = g.clone();
-        if next.remove(ticket).is_none() {
+        if next.runs.remove(ticket).is_none() {
             return Ok(());
         }
         self.persist(&next)?;
@@ -125,18 +210,50 @@ impl RunnerState {
     }
 
     pub fn all(&self) -> Vec<RunRecord> {
-        self.lock().values().cloned().collect()
+        self.lock().runs.values().cloned().collect()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, RunRecord>> {
+    /// The ticket's kept state; the default when it has none.
+    pub fn ticket(&self, id: &str) -> TicketState {
+        self.lock().tickets.get(id).cloned().unwrap_or_default()
+    }
+
+    /// Every ticket that has kept state.
+    pub fn tickets(&self) -> Vec<(String, TicketState)> {
+        self.lock()
+            .tickets
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Change a ticket's kept state and persist before returning. A state left equal to
+    /// the default is dropped. On a write error the in-memory state is left unchanged.
+    pub fn update_ticket(&self, id: &str, f: impl FnOnce(&mut TicketState)) -> io::Result<()> {
+        let mut g = self.lock();
+        let mut next = g.clone();
+        let mut t = next.tickets.remove(id).unwrap_or_default();
+        f(&mut t);
+        if t != TicketState::default() {
+            next.tickets.insert(id.to_string(), t);
+        }
+        self.persist(&next)?;
+        *g = next;
+        Ok(())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Data> {
         self.inner.records.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Temp file (mode 0600) then rename, so readers never see a partial file.
-    fn persist(&self, records: &BTreeMap<String, RunRecord>) -> io::Result<()> {
+    fn persist(&self, data: &Data) -> io::Result<()> {
         let path = &self.inner.path;
-        let list: Vec<&RunRecord> = records.values().collect();
-        let json = serde_json::to_string_pretty(&list).map_err(io::Error::other)?;
+        let out = FileOut {
+            runs: data.runs.values().collect(),
+            tickets: &data.tickets,
+        };
+        let json = serde_json::to_string_pretty(&out).map_err(io::Error::other)?;
         let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
         tmp_name.push(".tmp");
         let tmp = path.with_file_name(tmp_name);
@@ -261,6 +378,67 @@ mod tests {
         assert_eq!(text.matches("\"asked\"").count(), 1, "{text}");
     }
 
+    fn kept() -> KeptSession {
+        KeptSession {
+            id: "s-1".into(),
+            step: "agent".into(),
+            cost_usd: 0.4,
+        }
+    }
+
+    #[test]
+    fn ticket_state_round_trips_across_reopen() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("state.json");
+        let s = RunnerState::open(p.clone()).unwrap();
+        let q = Queued {
+            text: "also this".into(),
+            target: Some("a1".into()),
+            queued_at: OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
+        };
+        s.update_ticket("T-1", |t| {
+            t.session = Some(kept());
+            t.queue.push(q.clone());
+            t.start = Some(Mode::Quick);
+        })
+        .unwrap();
+        let want = s.ticket("T-1");
+        let s2 = RunnerState::open(p).unwrap();
+        assert_eq!(s2.ticket("T-1"), want);
+        assert_eq!(s2.ticket("T-1").session, Some(kept()));
+        assert_eq!(s2.ticket("T-1").queue, vec![q]);
+        assert_eq!(s2.ticket("T-2"), TicketState::default());
+        assert!(s2.all().is_empty());
+    }
+
+    #[test]
+    fn an_array_state_file_still_loads() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("state.json");
+        std::fs::write(&p, serde_json::to_string(&[rec("a")]).unwrap()).unwrap();
+        let s = RunnerState::open(p.clone()).unwrap();
+        assert_eq!(s.all(), vec![rec("a")]);
+        assert!(s.tickets().is_empty());
+        s.put(rec("b")).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert!(v["runs"].is_array() && v["tickets"].is_object(), "{v}");
+    }
+
+    #[test]
+    fn an_empty_ticket_state_is_dropped() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("state.json");
+        let s = RunnerState::open(p.clone()).unwrap();
+        s.update_ticket("T-1", |t| t.session = Some(kept()))
+            .unwrap();
+        s.update_ticket("T-1", |t| t.session = None).unwrap();
+        assert!(s.tickets().is_empty());
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["tickets"], serde_json::json!({}));
+    }
+
     #[test]
     fn missing_file_is_empty() {
         let d = tempfile::tempdir().unwrap();
@@ -328,7 +506,20 @@ pub struct RunnerStatus(
     /// How to hand the owner's message to a running agent; unset while the runner is not
     /// running.
     Arc<RwLock<Option<Messenger>>>,
+    /// What the owner can do with each ticket's chat: session kept, messages queued.
+    Arc<RwLock<BTreeMap<String, Chat>>>,
 );
+
+/// A ticket's chat, as the board shows it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Chat {
+    /// Whether a Claude session is kept to follow up.
+    pub session: bool,
+    pub queued: Vec<Queued>,
+    pub start: Option<Mode>,
+    /// A note the runner left for the owner, such as why a message did not go in.
+    pub notice: Option<String>,
+}
 
 /// How long a live stream waits on a `working` ticket the runner has no run for.
 pub const NO_RUN_LIMIT: Duration = Duration::from_secs(60);
@@ -353,6 +544,7 @@ impl Default for RunnerStatus {
             Arc::new(watch::Sender::new(())),
             Arc::default(),
             Arc::new(RwLock::new(NO_RUN_LIMIT)),
+            Arc::default(),
             Arc::default(),
             Arc::default(),
         )
@@ -618,6 +810,57 @@ impl RunnerStatus {
         self.4.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Publish (or, with `None`, clear) ticket `id`'s chat.
+    pub fn set_chat(&self, id: &str, c: Option<Chat>) {
+        let mut g = self.10.write().unwrap_or_else(|e| e.into_inner());
+        match c {
+            Some(c) => g.insert(id.to_string(), c),
+            None => g.remove(id),
+        };
+        drop(g);
+        self.5.send_replace(());
+    }
+
+    /// Set or clear the notice on ticket `id`'s chat; a ticket with no chat and no notice
+    /// stays without one.
+    pub fn set_notice(&self, id: &str, n: Option<String>) {
+        let mut g = self.10.write().unwrap_or_else(|e| e.into_inner());
+        match (g.get_mut(id), n) {
+            (Some(c), n) => c.notice = n,
+            (None, Some(n)) => {
+                g.insert(
+                    id.to_string(),
+                    Chat {
+                        notice: Some(n),
+                        ..Chat::default()
+                    },
+                );
+            }
+            (None, None) => return,
+        }
+        drop(g);
+        self.5.send_replace(());
+    }
+
+    /// The chat of ticket `id`, if it has one.
+    pub fn chat_of(&self, id: &str) -> Option<Chat> {
+        self.10
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
+    }
+
+    /// Every ticket's chat, sorted by ticket id.
+    pub fn chats(&self) -> Vec<(String, Chat)> {
+        self.10
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
     /// `(running, reason)`; the reason is set exactly when not running.
     pub fn snapshot(&self) -> (bool, Option<String>) {
         self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
@@ -769,6 +1012,29 @@ mod status_tests {
         let v = serde_json::to_value(&p).unwrap();
         assert_eq!(v["waiting_until"], "2027-01-15T08:00:00Z");
         assert_eq!(v["spent_usd"], 1.25);
+    }
+
+    #[test]
+    fn chat_is_set_and_cleared() {
+        let s = RunnerStatus::default();
+        let mut rx = s.step_changes();
+        rx.mark_unchanged();
+        s.set_chat(
+            "T-1",
+            Some(Chat {
+                session: true,
+                ..Chat::default()
+            }),
+        );
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(s.chats().len(), 1);
+        assert!(s.chats()[0].1.session);
+        s.set_notice("T-1", Some("busy".into()));
+        assert_eq!(s.chat_of("T-1").unwrap().notice.as_deref(), Some("busy"));
+        s.set_chat("T-1", None);
+        assert!(s.chats().is_empty());
+        s.set_notice("T-2", None);
+        assert!(s.chats().is_empty());
     }
 
     #[test]

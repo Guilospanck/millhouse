@@ -966,8 +966,15 @@ async fn runner_status(State(s): State<AppState>) -> Json<serde_json::Value> {
         .into_iter()
         .map(|(context, until)| serde_json::json!({ "context": context, "until": rfc3339(until) }))
         .collect();
+    let chat: serde_json::Map<String, serde_json::Value> = s
+        .runner
+        .chats()
+        .into_iter()
+        .map(|(id, c)| (id, serde_json::to_value(c).unwrap_or_default()))
+        .collect();
     Json(serde_json::json!({
-        "running": running, "reason": reason, "tickets": tickets, "paused": paused
+        "running": running, "reason": reason, "tickets": tickets, "paused": paused,
+        "chat": chat
     }))
 }
 
