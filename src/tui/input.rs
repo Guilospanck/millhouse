@@ -94,7 +94,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "i",
-        "type to the agent (live part): enter sends, tab follow-up / quick turn",
+        "type to the agent (live part); no step running: tab follow-up / quick",
     ),
     ("h / l", "in the zoomed live part: agents list / transcript"),
     ("c", "new ticket"),

@@ -1941,6 +1941,15 @@ fn hint_target(case: &serde_json::Value) -> Option<crate::tui::agents::AgentView
 }
 
 #[test]
+fn a_running_claude_step_is_its_own_hint() {
+    let a = working_app(None);
+    assert_eq!(
+        input_hint(&a, "T-1", crate::runner_state::Mode::FollowUp, None),
+        Hint::Running("> type to the agent".into())
+    );
+}
+
+#[test]
 fn input_hint_follows_the_ticket_state() {
     let cases: Vec<serde_json::Value> =
         serde_json::from_str(include_str!("../../../tests/fixtures/input-line.json")).unwrap();
@@ -1952,7 +1961,7 @@ fn input_hint_follows_the_ticket_state() {
         let hint = input_hint(&a, "T-1", mode, target.as_ref());
         let want = &case["expect"];
         let kind = match &hint {
-            Hint::Send(_) => "send",
+            Hint::Send(_) | Hint::Running(_) => "send",
             Hint::Choose(_) => "choose",
             Hint::Answer => "answer",
             Hint::Refused(_) => "refused",

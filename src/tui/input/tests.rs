@@ -294,7 +294,7 @@ fn i_is_message() {
     assert_eq!(act('i'), Some(Action::Message));
     assert!(KEYS.contains(&(
         "i",
-        "type to the agent (live part): enter sends, tab follow-up / quick turn"
+        "type to the agent (live part); no step running: tab follow-up / quick"
     )));
     assert!(KEYS.contains(&("h / l", "in the zoomed live part: agents list / transcript")));
     assert!(!KEYS.iter().any(|(_, d)| d.contains("while it runs")));

@@ -1718,6 +1718,25 @@ async fn tab_in_the_input_switches_back_and_never_changes_the_agent() {
 }
 
 #[tokio::test]
+async fn tab_reaches_the_box_zoomed_and_not_zoomed() {
+    for zoomed in [false, true] {
+        let mut f = fix();
+        chat(&mut f, "T-5", true, json!(null));
+        f.layout.focus = Part::Live;
+        if zoomed {
+            f.key(KeyCode::Char('z')).await;
+            assert_eq!(f.layout.zoom, Some(Part::Live));
+        }
+        f.key(KeyCode::Char('i')).await;
+        f.key(KeyCode::Tab).await;
+        match &f.ui.overlay {
+            Some(Overlay::Message(b)) => assert_eq!(b.mode, Mode::Quick, "zoomed {zoomed}"),
+            _ => panic!("no message box, zoomed {zoomed}"),
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_queued_reply_flashes_queued_and_leaves_no_sent_row() {
     let mut f = fix();
     chat(&mut f, "T-4", false, json!(null));

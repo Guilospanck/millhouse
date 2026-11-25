@@ -110,20 +110,15 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
 
 /// The message box: over the bottom of the live part, as high as its lines, at most half of it.
 pub fn draw_message(f: &mut Frame, app: &App, b: &MessageBox, hint: &Hint, live: Rect) {
-    let mut lines = vec![Line::styled(hint.line(), theme::bold(theme::YOU))];
+    let mut lines = vec![message_head(hint)];
     lines.extend(editor_lines(&b.editor, true));
     lines.pop(); // the mode line: esc closes, there is no normal mode to show
     if let Some(e) = &b.error {
         lines.push(Line::styled(e.clone(), theme::fg(theme::FAILED)));
     }
-    let tab = if matches!(hint, Hint::Choose(_)) {
-        " · tab switches"
-    } else {
-        ""
-    };
     lines.push(Line::styled(
         format!(
-            "enter sends · {} new line{tab} · esc closes",
+            "enter sends · {} new line · esc closes",
             newline_key(app.shift_enter)
         ),
         theme::faint(),
@@ -149,6 +144,39 @@ pub fn draw_message(f: &mut Frame, app: &App, b: &MessageBox, hint: &Hint, live:
     // a long text shows its end, where the cursor is
     let skip = (lines.len() as u16).saturating_sub(inner.height);
     f.render_widget(Paragraph::new(lines).scroll((skip, 0)), inner);
+}
+
+/// The first line of the message box: where the message goes. A running Claude step takes
+/// it at once (no choice, no `tab`); with no step running both choices show, the chosen one
+/// marked, and `tab` switches them.
+fn message_head(hint: &Hint) -> Line<'static> {
+    use crate::runner_state::Mode;
+    match hint {
+        Hint::Running(s) => Line::from(vec![
+            Span::styled(s.clone(), theme::bold(theme::YOU)),
+            Span::styled(" · goes into the running step", theme::faint()),
+        ]),
+        Hint::Choose(mode) => {
+            let option = |on: bool, text: &str| {
+                let (dot, style) = if on {
+                    ("●", theme::bold(theme::YOU))
+                } else {
+                    ("○", theme::faint())
+                };
+                Span::styled(format!("{dot} {text}"), style)
+            };
+            Line::from(vec![
+                Span::styled("> ", theme::bold(theme::YOU)),
+                option(*mode == Mode::FollowUp, "follow-up run"),
+                Span::raw("  "),
+                option(*mode == Mode::Quick, "quick turn"),
+                Span::raw("   "),
+                Span::styled("tab", theme::bold(theme::BRIGHT)),
+                Span::styled(" switch", theme::faint()),
+            ])
+        }
+        h => Line::styled(h.line(), theme::bold(theme::YOU)),
+    }
 }
 
 fn box_w(area: Rect) -> u16 {
@@ -545,6 +573,54 @@ mod tests {
                 assert!(!s.contains(other), "{what} {shift} names {other}:\n{s}");
             }
         }
+    }
+
+    fn message_screen(hint: &Hint) -> String {
+        let b = MessageBox {
+            ticket: "T-1".into(),
+            mode: crate::runner_state::Mode::FollowUp,
+            target: None,
+            label: None,
+            editor: Editor::with_text("hi"),
+            error: None,
+        };
+        let app = App::new();
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| draw_message(f, &app, &b, hint, Rect::new(0, 4, 80, 20)))
+            .unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..24)
+            .map(|y| {
+                (0..80)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn the_message_box_says_where_a_message_goes_and_shows_the_choice() {
+        use crate::runner_state::Mode;
+        // a Claude step runs: no choice, the message goes into it
+        let s = message_screen(&Hint::Running("> type to the agent".into()));
+        assert!(s.contains("goes into the running step"), "{s}");
+        assert!(!s.contains("tab"), "{s}");
+        // no step runs: both options, the chosen one marked, and tab
+        let s = message_screen(&Hint::Choose(Mode::FollowUp));
+        assert!(
+            s.contains("● follow-up run  ○ quick turn   tab switch"),
+            "{s}"
+        );
+        let s = message_screen(&Hint::Choose(Mode::Quick));
+        assert!(
+            s.contains("○ follow-up run  ● quick turn   tab switch"),
+            "{s}"
+        );
+        // a queued message says when it goes in, and offers no tab
+        let s = message_screen(&Hint::Send("> queued: goes in after \"tests\"".into()));
+        assert!(s.contains("queued: goes in after \"tests\""), "{s}");
+        assert!(!s.contains("tab") && !s.contains("running step"), "{s}");
     }
 
     #[test]

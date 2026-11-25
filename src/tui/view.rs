@@ -237,7 +237,9 @@ fn agent_runs(app: &App, id: &str) -> bool {
 /// What a message typed now would do (spec §2); the input line says it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Hint {
-    /// It can be sent; the line to show.
+    /// A Claude step runs: the message goes into it; the line to show.
+    Running(String),
+    /// It can be sent and waits in the queue; the line to show.
     Send(String),
     /// No Claude step runs: the owner chooses a follow-up run or a quick turn.
     Choose(crate::runner_state::Mode),
@@ -252,7 +254,7 @@ impl Hint {
     pub fn line(&self) -> String {
         use crate::runner_state::Mode;
         match self {
-            Hint::Send(s) | Hint::Refused(s) => s.clone(),
+            Hint::Running(s) | Hint::Send(s) | Hint::Refused(s) => s.clone(),
             Hint::Choose(Mode::FollowUp) => "> follow-up run (tab: quick turn)".into(),
             Hint::Choose(Mode::Quick) => "> quick turn (tab: follow-up run)".into(),
             Hint::Answer => "> answer the question".into(),
@@ -266,7 +268,7 @@ impl Hint {
             Hint::Refused(s) => s.clone(),
             Hint::Choose(_) => "> i to type · a follow-up run or a quick turn".into(),
             Hint::Answer => "> i to answer the question".into(),
-            Hint::Send(s) => match s.strip_prefix("> ").unwrap_or(s) {
+            Hint::Running(s) | Hint::Send(s) => match s.strip_prefix("> ").unwrap_or(s) {
                 "type to the agent" => "> i to type to the agent".into(),
                 rest => format!("> i to type · {rest}"),
             },
@@ -303,7 +305,7 @@ pub fn input_hint(
         Status::NeedsYou => Hint::Answer,
         Status::Working if agent_runs(app, id) => {
             let sub = target.filter(|a| a.key != AgentKey::Main && a.agent_id.is_some());
-            Hint::Send(match sub {
+            Hint::Running(match sub {
                 Some(a) => format!("> to {} (via main)", a.label),
                 None => "> type to the agent".into(),
             })

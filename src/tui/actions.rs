@@ -508,7 +508,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                         None => app.set_flash("the ticket has no question", now),
                     },
                     Hint::Refused(why) => app.set_flash(why, now),
-                    Hint::Send(_) | Hint::Choose(_) => {
+                    Hint::Running(_) | Hint::Send(_) | Hint::Choose(_) => {
                         // a sub-agent is a target only once its id is known
                         let sub = target.filter(|a| a.agent_id.is_some());
                         ui.overlay = Some(Overlay::Message(MessageBox {
