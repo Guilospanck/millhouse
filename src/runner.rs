@@ -3153,49 +3153,66 @@ impl<T: OshTransport> Runner<T> {
 
     /// Append ticket `id`'s queued messages to `inbox`, oldest first, each as a message
     /// typed to the agent would be (the relay wording for one to a sub-agent). Each is
-    /// taken off the queue once written; the first that fails stops the flush, and the
-    /// next poll tries it again. One whose reply was lost is looked for in the inbox as
+    /// taken off the queue once written; one written to this inbox before but still
+    /// queued (its removal failed) is only taken off again, never written twice. The
+    /// first failure stops the flush, and the next poll tries again; it is logged once
+    /// per message and step. One whose reply was lost is looked for in the inbox as
     /// `deliver` does, and taken as written when that cannot be told.
     async fn flush_queue(&self, id: &str, inbox: &mut Inbox) {
         let kept = self.inner.state.ticket(id);
         for q in kept.queue {
-            let line = match &q.target {
-                Some(to) => {
-                    let name = kept.agents.get(to).map_or("sub-agent", String::as_str);
-                    relay_text(name, to, &q.text)
+            if !inbox.flushed(&q) {
+                let line = match &q.target {
+                    Some(to) => {
+                        let name = kept.agents.get(to).map_or("sub-agent", String::as_str);
+                        relay_text(name, to, &q.text)
+                    }
+                    None => q.text.clone(),
+                };
+                let argv = [
+                    "sh",
+                    "-c",
+                    APPEND_SCRIPT,
+                    "sh",
+                    &inbox.path,
+                    &user_line(&line),
+                ]
+                .map(String::from);
+                let failed = match self.inner.osh.exec_wait(&inbox.sandbox, &argv).await {
+                    Ok(r) if r.exit_code == 0 => None,
+                    Ok(r) => {
+                        let why: String = r.stderr.trim().chars().take(200).collect();
+                        Some(format!("exit code {}: {why}", r.exit_code))
+                    }
+                    Err(e) => match self.count_inbox(&inbox.sandbox, &inbox.path, 1).await {
+                        Some(n) if n <= inbox.written() => Some(e.to_string()),
+                        _ => None,
+                    },
+                };
+                if let Some(why) = failed {
+                    if inbox.first_note(&q) {
+                        eprintln!(
+                            "millhouse: runner: {id}: {}: cannot write a queued message: {why}",
+                            inbox.step
+                        );
+                    }
+                    return;
                 }
-                None => q.text.clone(),
-            };
-            let argv = [
-                "sh",
-                "-c",
-                APPEND_SCRIPT,
-                "sh",
-                &inbox.path,
-                &user_line(&line),
-            ]
-            .map(String::from);
-            let wrote = match self.inner.osh.exec_wait(&inbox.sandbox, &argv).await {
-                Ok(r) => r.exit_code == 0,
-                Err(_) => self
-                    .count_inbox(&inbox.sandbox, &inbox.path, 1)
-                    .await
-                    .is_none_or(|n| n > inbox.written()),
-            };
-            if !wrote {
-                return;
+                inbox.flush_wrote(q.clone());
             }
-            inbox.wrote(q.text.clone(), q.target.clone());
+            let q2 = q.clone();
             let taken = self
                 .keep(id, move |t| {
-                    if let Some(at) = t.queue.iter().position(|e| *e == q) {
+                    if let Some(at) = t.queue.iter().position(|e| *e == q2) {
                         t.queue.remove(at);
                     }
                 })
                 .await;
             if let Err(e) = taken {
-                // Written but still queued: stop, rather than write it again.
-                eprintln!("millhouse: runner: {id}: cannot take a message off the queue: {e}");
+                // Written but still queued: the next poll only tries to take it off.
+                if inbox.first_note(&q) {
+                    eprintln!("millhouse: runner: {id}: cannot take a message off the queue: {e}");
+                }
                 return;
             }
         }

@@ -6,6 +6,7 @@ use std::fmt;
 use crate::live::{ClaudeParser, Event};
 pub use crate::live::{parse_relay, relay_text};
 use crate::runner::ANSWER_MAX_CHARS;
+use crate::runner_state::Queued;
 
 /// One stream-json user line for `text`; always a single line.
 pub fn user_line(text: &str) -> String {
@@ -73,6 +74,10 @@ pub struct Inbox {
     closing: bool,
     /// Each message written, with the sub-agent it is for.
     sent: Vec<(String, Option<String>)>,
+    /// Queued messages written to this inbox, whether or not they are off the queue yet.
+    flushed: Vec<Queued>,
+    /// Queued messages whose failed flush was logged.
+    noted: Vec<Queued>,
 }
 
 impl Inbox {
@@ -86,6 +91,8 @@ impl Inbox {
             accepting: false,
             closing: false,
             sent: Vec::new(),
+            flushed: Vec::new(),
+            noted: Vec::new(),
         }
     }
 
@@ -112,6 +119,26 @@ impl Inbox {
     pub fn wrote(&mut self, text: String, target: Option<String>) {
         self.written += 1;
         self.sent.push((text, target));
+    }
+
+    /// Whether queued message `q` was written to this inbox already.
+    pub fn flushed(&self, q: &Queued) -> bool {
+        self.flushed.contains(q)
+    }
+
+    /// Notes queued message `q` as written to this inbox, so it is never written again.
+    pub fn flush_wrote(&mut self, q: Queued) {
+        self.wrote(q.text.clone(), q.target.clone());
+        self.flushed.push(q);
+    }
+
+    /// True the first time it is asked for `q`: a failure about it is logged once a step.
+    pub fn first_note(&mut self, q: &Queued) -> bool {
+        let first = !self.noted.contains(q);
+        if first {
+            self.noted.push(q.clone());
+        }
+        first
     }
 
     /// Notes what `scan` saw replayed; the inbox accepts messages from the first replay

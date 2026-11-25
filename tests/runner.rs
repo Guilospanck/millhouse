@@ -7445,3 +7445,41 @@ async fn queued_messages_left_when_the_ticket_is_done_become_comments() {
     assert_eq!(env.state.ticket(&id), TicketState::default());
     assert!(env.status.chats().is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_message_written_but_not_taken_off_the_queue_is_never_written_twice() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    env.state
+        .update_ticket(&id, |s| s.queue.push(q("also run lint")))
+        .unwrap();
+    script_inbox_run(&env.fake);
+    env.runner.tick().await;
+    eventually(|| agent_reads(&env.fake) >= 3).await;
+    // The state file cannot be written: a folder sits where its temp file goes.
+    let tmp = env.dir.path().join("runner-state.json.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    env.fake.output("j-agent", &replay("the prompt"));
+    eventually(|| !appends(&env.fake).is_empty()).await;
+    let n = agent_reads(&env.fake);
+    eventually(|| agent_reads(&env.fake) >= n + 5).await;
+    assert_eq!(appends(&env.fake), vec![lint_appended(&id)]);
+    assert_eq!(env.state.ticket(&id).queue, vec![q("also run lint")]);
+    // Once the file can be written, the message comes off the queue, still written once.
+    std::fs::remove_dir(&tmp).unwrap();
+    eventually(|| env.state.ticket(&id).queue.is_empty()).await;
+    env.fake.output(
+        "j-agent",
+        &format!(
+            "{}{}{}{}",
+            replay("the prompt"),
+            result_line("success"),
+            replay("also run lint"),
+            result_line("success")
+        ),
+    );
+    bounded(env.runner.wait_idle()).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert_eq!(appends(&env.fake).len(), 1);
+}
