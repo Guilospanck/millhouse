@@ -47,8 +47,9 @@ fn heading(text: String, on: bool) -> Line<'static> {
     Line::styled(text, style)
 }
 
-/// `zoomed`: the live part fills the screen (only then the list takes `j`/`k`).
-pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bool, zoomed: bool) {
+/// `focused`: the live part has the keys (zoomed, or focused with nothing zoomed); the side
+/// that takes them has its heading in the accent.
+pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bool) {
     let followed = app.followed.as_deref().and_then(|id| app.find(id));
     let name = match followed {
         Some(t) => live_title(app, &t.id, t.title.as_deref()),
@@ -86,7 +87,7 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
     let list = list_or_main(agents);
     let side = match app.live_focus {
         _ if !focused => None,
-        LiveFocus::List if zoomed => Some(Side::List),
+        LiveFocus::List => Some(Side::List),
         _ => Some(Side::Transcript),
     };
 

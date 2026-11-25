@@ -822,7 +822,8 @@ async fn shell_and_live_split_go_through_tmux() {
     f.key(KeyCode::Char('L')).await;
     f.run_jobs().await;
     assert_eq!(f.tmux.calls.borrow()[1], "split T-1 None true");
-    // a ticket without a context cannot have a shell
+    // a ticket without a context cannot have a shell (the board's selection: board focused)
+    f.layout.focus = Part::Board;
     f.select("T-7");
     f.key(KeyCode::Char('t')).await;
     f.run_jobs().await;
@@ -1992,6 +1993,57 @@ fn boxes(f: &mut Fix, n: u64) {
             },
         );
     }
+}
+
+#[tokio::test]
+async fn the_focused_live_part_takes_its_keys_without_a_zoom() {
+    let mut f = fix();
+    running(&mut f, true, json!("j"));
+    sub_with_id(&mut f, "h1", "a6f2fde616f365df0");
+    f.select("T-5");
+    f.layout.focus = Part::Live;
+    assert_eq!(f.layout.zoom, None);
+    // h / l: the sides of the live part, not the board's lanes
+    f.key(KeyCode::Char('h')).await;
+    assert_eq!(f.app.live_focus, LiveFocus::List);
+    assert_eq!(
+        f.app.ticket.as_deref(),
+        Some("T-5"),
+        "the board did not move"
+    );
+    // j / enter: the agents list
+    f.key(KeyCode::Char('j')).await;
+    assert_eq!(f.app.agent_cursor, 1);
+    f.key(KeyCode::Enter).await;
+    assert_eq!(f.app.agent, AgentKey::SubAgent("h1".into()));
+    assert_eq!(
+        f.layout.focus,
+        Part::Live,
+        "enter did not open the board's ticket"
+    );
+    f.key(KeyCode::Char('l')).await;
+    assert_eq!(f.app.live_focus, LiveFocus::Transcript);
+    // { } enter G: the boxes of the transcript
+    f.app.agent = AgentKey::Main;
+    boxes(&mut f, 3);
+    f.app.live_height.set(10);
+    f.key(KeyCode::Char('{')).await;
+    assert_eq!(f.app.live_cursor, Some(3));
+    f.key(KeyCode::Enter).await;
+    assert!(f.app.live_open.contains(&3));
+    f.key(KeyCode::Char('G')).await;
+    assert_eq!(f.app.live_cursor, None);
+    assert_eq!(f.app.ticket.as_deref(), Some("T-5"));
+    // t: a shell for the ticket the live part shows, not the board's
+    f.key(KeyCode::Char('t')).await;
+    f.run_jobs().await;
+    assert_eq!(f.tmux.calls.borrow().clone(), ["shell T-1 proj Work"]);
+    // the part keys still work from here
+    f.key(KeyCode::Char('-')).await;
+    assert!(!f.layout.visible(Part::Board));
+    f.key(KeyCode::Char('-')).await;
+    f.key(KeyCode::Char('z')).await;
+    assert_eq!(f.layout.zoom, Some(Part::Live));
 }
 
 #[tokio::test]

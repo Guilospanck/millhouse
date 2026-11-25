@@ -296,7 +296,7 @@ fn i_is_message() {
         "i",
         "type to the agent (live part); no step running: tab follow-up / quick"
     )));
-    assert!(KEYS.contains(&("h / l", "in the zoomed live part: agents list / transcript")));
+    assert!(KEYS.contains(&("h / l", "in the live part: agents list / transcript")));
     assert!(!KEYS.iter().any(|(_, d)| d.contains("while it runs")));
 }
 

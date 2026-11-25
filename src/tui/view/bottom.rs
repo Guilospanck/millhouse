@@ -14,8 +14,8 @@ use std::time::Instant;
 /// What fills the screen, which decides the keys the hint shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
-    /// The normal layout of parts.
-    Main,
+    /// The normal layout of parts, this one focused.
+    Focus(Part),
     /// One part zoomed to the whole screen.
     Zoom(Part),
     /// The MCP panel; `confirming` while it asks y/n.
@@ -25,46 +25,30 @@ pub enum Screen {
 type Hint = &'static [(&'static str, &'static str)];
 
 /// (key, word) pairs of the hint on the right; the keys are bright. Pairs drop from the
-/// front when the line is short, so the last ones stay.
-const MAIN: Hint = &[
+/// front when the line is short, so the last ones stay. Not zoomed, the hint is
+/// [`GLOBAL`], the focused part's keys, then [`TAIL_FOCUS`]; zoomed, the part's keys then
+/// [`TAIL_ZOOM`].
+const GLOBAL: Hint = &[
     ("[", "projects"),
     ("-", "board"),
     ("]", "details"),
-    ("z", "zoom"),
     ("n", "next needs you"),
     ("⌘K", "jump"),
-    (":q", "quit"),
-    ("?", "keys"),
 ];
-const ZOOM_LEFT: Hint = &[
-    ("J/K", "project"),
-    ("N", "new project"),
-    ("j/k", "move"),
-    ("z/esc", "unzoom"),
-    (":q", "quit"),
-    ("?", "keys"),
-];
-const ZOOM_BOARD: Hint = &[
+const TAIL_FOCUS: Hint = &[("z", "zoom"), (":q", "quit"), ("?", "keys")];
+const TAIL_ZOOM: Hint = &[("z/esc", "unzoom"), (":q", "quit"), ("?", "keys")];
+const LEFT: Hint = &[("J/K", "project"), ("N", "new project"), ("j/k", "move")];
+const BOARD: Hint = &[
     ("H/L", "move card"),
     ("q", "queue"),
     ("c", "new"),
     ("enter", "open"),
     ("h/l", "lane"),
     ("j/k", "card"),
-    ("z/esc", "unzoom"),
-    (":q", "quit"),
-    ("?", "keys"),
 ];
-const ZOOM_DETAILS: Hint = &[
-    ("e", "edit"),
-    ("enter", "open"),
-    ("j/k", "scroll"),
-    ("z/esc", "unzoom"),
-    (":q", "quit"),
-    ("?", "keys"),
-];
-/// The zoomed live part with the keys on the transcript.
-const ZOOM_LIVE: Hint = &[
+const DETAILS: Hint = &[("e", "edit"), ("enter", "open"), ("j/k", "scroll")];
+/// The live part with the keys on the transcript.
+const LIVE: Hint = &[
     ("t", "shell"),
     ("L", "split"),
     ("i", "type"),
@@ -73,21 +57,15 @@ const ZOOM_LIVE: Hint = &[
     ("{/}", "block"),
     ("j/k", "scroll"),
     ("h", "agents"),
-    ("z/esc", "unzoom"),
-    (":q", "quit"),
-    ("?", "keys"),
 ];
-/// The zoomed live part with the keys on the agents list.
-const ZOOM_LIVE_LIST: Hint = &[
+/// The live part with the keys on the agents list.
+const LIVE_LIST: Hint = &[
     ("t", "shell"),
     ("L", "split"),
     ("i", "type"),
     ("enter", "show"),
     ("j/k", "agent"),
     ("l", "transcript"),
-    ("z/esc", "unzoom"),
-    (":q", "quit"),
-    ("?", "keys"),
 ];
 const MCP: Hint = &[
     ("o", "osh stop"),
@@ -100,16 +78,23 @@ const MCP: Hint = &[
 ];
 const MCP_CONFIRM: Hint = &[("y", "yes"), ("n/esc", "cancel")];
 
-fn hint_for(screen: Screen, app: &App) -> Hint {
+/// The keys of a part: the same zoomed or focused.
+fn part_keys(p: Part, app: &App) -> Hint {
+    match p {
+        Part::Left => LEFT,
+        Part::Board => BOARD,
+        Part::Details => DETAILS,
+        Part::Live if app.live_focus == LiveFocus::List => LIVE_LIST,
+        Part::Live => LIVE,
+    }
+}
+
+fn hint_for(screen: Screen, app: &App) -> Vec<(&'static str, &'static str)> {
     match screen {
-        Screen::Zoom(Part::Live) if app.live_focus == LiveFocus::List => ZOOM_LIVE_LIST,
-        Screen::Main => MAIN,
-        Screen::Zoom(Part::Left) => ZOOM_LEFT,
-        Screen::Zoom(Part::Board) => ZOOM_BOARD,
-        Screen::Zoom(Part::Details) => ZOOM_DETAILS,
-        Screen::Zoom(Part::Live) => ZOOM_LIVE,
-        Screen::Mcp { confirming: false } => MCP,
-        Screen::Mcp { confirming: true } => MCP_CONFIRM,
+        Screen::Focus(p) => [GLOBAL, part_keys(p, app), TAIL_FOCUS].concat(),
+        Screen::Zoom(p) => [part_keys(p, app), TAIL_ZOOM].concat(),
+        Screen::Mcp { confirming: false } => MCP.to_vec(),
+        Screen::Mcp { confirming: true } => MCP_CONFIRM.to_vec(),
     }
 }
 
@@ -154,7 +139,7 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect, screen: Screen) {
     let left_w: usize = left.iter().map(Span::width).sum();
 
     let room = (area.width as usize).saturating_sub(left_w + 2);
-    let hint = fit_hint(hint_for(screen, app), room);
+    let hint = fit_hint(&hint_for(screen, app), room);
 
     f.render_widget(Paragraph::new(Line::from(left)), area);
     if !hint.is_empty() {
@@ -164,7 +149,7 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect, screen: Screen) {
 
 /// The hint pairs that fit in `room` columns: pairs are dropped from the front, so the
 /// last ones (`? keys`, `esc close`) stay. Empty when not even the last fits.
-fn fit_hint(pairs: Hint, room: usize) -> Vec<Span<'static>> {
+fn fit_hint(pairs: &[(&'static str, &'static str)], room: usize) -> Vec<Span<'static>> {
     for first in 0..pairs.len() {
         let mut hint = vec![];
         for (i, (k, w)) in pairs[first..].iter().enumerate() {

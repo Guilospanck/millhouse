@@ -439,7 +439,8 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
         a: Action,
         now: Instant,
     ) {
-        let zoomed_live = layout.zoom == Some(Part::Live);
+        // the live part has the keys when it is zoomed, or focused with nothing zoomed
+        let zoomed_live = layout.zoom.unwrap_or(layout.focus) == Part::Live;
         match a {
             Action::PickBox(d) if zoomed_live => pick_box(app, d == Dir::Down),
             Action::PickBox(_) => {}
@@ -615,10 +616,13 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 });
             }
             Action::Shell => {
-                let Some(t) = selected_id(app)
-                    .or_else(|| app.followed.clone())
-                    .and_then(|id| app.find(&id).cloned())
-                else {
+                // the live part's keys act on the ticket it shows
+                let (first, then) = if zoomed_live {
+                    (app.followed.clone(), selected_id(app))
+                } else {
+                    (selected_id(app), app.followed.clone())
+                };
+                let Some(t) = first.or(then).and_then(|id| app.find(&id).cloned()) else {
                     return app.set_flash("no ticket selected", now);
                 };
                 let Some(c) = t.context else {
@@ -798,7 +802,7 @@ fn scroll_live(app: &mut App, down: bool, n: usize) {
     };
 }
 
-/// `}` / `{` in the zoomed live part: pick the newer / older tool box (with none picked,
+/// `}` / `{` in the live part: pick the newer / older tool box (with none picked,
 /// the first one on screen in that direction) and keep it in view.
 fn pick_box(app: &mut App, newer: bool) {
     let boxes = super::view::box_seqs(app);
@@ -816,7 +820,7 @@ fn pick_box(app: &mut App, newer: bool) {
     }
 }
 
-/// `enter` in the zoomed live part: expand or collapse the picked box.
+/// `enter` in the live part: expand or collapse the picked box.
 fn toggle_box(app: &mut App) {
     let Some(c) = app.live_cursor else { return };
     if !app.live_open.remove(&c) {

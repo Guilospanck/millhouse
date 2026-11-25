@@ -31,7 +31,7 @@ pub enum Dir {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Move(Dir),
-    /// `{` / `}`: pick the older / newer tool box in the zoomed live part.
+    /// `{` / `}`: pick the older / newer tool box in the live part.
     PickBox(Dir),
     Lane(Dir),
     Project(Dir),
@@ -90,13 +90,13 @@ pub const KEYS: &[(&str, &str)] = &[
     (":q + enter", "quit"),
     (
         "{ / }, enter",
-        "in the zoomed live part: pick a tool box, expand or collapse it",
+        "in the live part: pick a tool box, expand or collapse it",
     ),
     (
         "i",
         "type to the agent (live part); no step running: tab follow-up / quick",
     ),
-    ("h / l", "in the zoomed live part: agents list / transcript"),
+    ("h / l", "in the live part: agents list / transcript"),
     ("c", "new ticket"),
     ("N", "new project"),
     ("H / L", "move the card to the previous / next lane"),

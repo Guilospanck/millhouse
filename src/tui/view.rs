@@ -469,7 +469,7 @@ pub fn draw(f: &mut Frame, app: &App, layout: &Layout) -> HitMap {
     let main = Rect::new(area.x, area.y, area.width, area.height - 1);
     let screen = match layout.zoom.filter(|z| layout.visible(*z)) {
         Some(z) => bottom::Screen::Zoom(z),
-        None => bottom::Screen::Main,
+        None => bottom::Screen::Focus(layout.focus),
     };
     bottom::draw(
         f,
@@ -484,7 +484,7 @@ pub fn draw(f: &mut Frame, app: &App, layout: &Layout) -> HitMap {
         match p {
             Part::Left => left::draw(f, hits, app, r, focus(p)),
             Part::Board => board::draw(f, hits, app, layout, r, focus(p), all_lanes),
-            Part::Live => live::draw(f, hits, app, r, focus(p), layout.zoom == Some(p)),
+            Part::Live => live::draw(f, hits, app, r, focus(p)),
             Part::Details => details::draw(f, hits, app, r, focus(p), layout.zoom == Some(p)),
         }
     };

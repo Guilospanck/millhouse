@@ -52,7 +52,7 @@ pub struct SentMsg {
     pub to: Option<RelayTo>,
 }
 
-/// Which side of the zoomed live part takes `j`/`k`.
+/// Which side of the live part takes `j`/`k` while the live part has the keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LiveFocus {
     #[default]
@@ -100,7 +100,7 @@ pub struct App {
     pub live_scroll: usize,
     /// Tool boxes (by the tool event's `seq`) opened to show all of their output.
     pub live_open: BTreeSet<u64>,
-    /// The tool box picked in the zoomed live part.
+    /// The tool box picked in the live part.
     pub live_cursor: Option<u64>,
     /// Ticket id -> the messages sent to it that the feed has not replayed yet.
     pub sent: BTreeMap<String, Vec<SentMsg>>,

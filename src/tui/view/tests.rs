@@ -535,8 +535,8 @@ fn the_keys_hint_stays_at_80_columns_and_drops_pairs_from_the_front() {
         last.contains("opening shell...") && last.contains("? keys"),
         "{last}"
     );
-    // wide enough for everything: nothing is dropped
-    let (b, _) = render(&a, &Layout::default(), 140, 24);
+    // wide enough for everything (the part keys and the board's): nothing is dropped
+    let (b, _) = render(&a, &Layout::default(), 220, 24);
     assert!(row(&b, 23).contains("[ projects"));
 }
 
@@ -2165,6 +2165,62 @@ fn the_focused_side_of_the_zoomed_live_part_is_marked_and_the_other_faint() {
     assert_eq!(b[(agents, y)].fg, paint(theme::YOU), "list focused");
     assert_eq!(b[(feed, y)].fg, paint(theme::FAINT));
     assert_eq!(b[(1, m)].bg, paint(theme::SELECTION));
+}
+
+fn focused(p: Part) -> Layout {
+    Layout {
+        focus: p,
+        ..Layout::default()
+    }
+}
+
+#[test]
+fn the_live_part_focused_but_not_zoomed_marks_its_side_and_the_footer_lists_its_keys() {
+    let mut a = live_app(&["h1"]);
+    a.live_focus = LiveFocus::List;
+    let (b, _) = render(&a, &focused(Part::Live), 200, 40);
+    let y = row_with(&b, "transcript · main");
+    let agents = col_of(&b, y, "agents");
+    let feed = col_of(&b, y, "transcript");
+    assert_eq!(b[(agents, y)].fg, paint(theme::YOU), "list focused");
+    assert_eq!(b[(feed, y)].fg, paint(theme::FAINT));
+    let foot = row(&b, 39);
+    assert!(
+        foot.contains("j/k agent") && foot.contains("l transcript") && foot.contains("z zoom"),
+        "{foot}"
+    );
+    assert!(
+        !foot.contains("h/l lane") && !foot.contains("unzoom"),
+        "{foot}"
+    );
+    a.live_focus = LiveFocus::Transcript;
+    let (b, _) = render(&a, &focused(Part::Live), 200, 40);
+    assert_eq!(b[(feed, y)].fg, paint(theme::YOU), "transcript focused");
+    let foot = row(&b, 39);
+    assert!(
+        foot.contains("j/k scroll") && foot.contains("{/} block") && foot.contains("h agents"),
+        "{foot}"
+    );
+}
+
+#[test]
+fn the_footer_lists_the_keys_of_the_focused_part_and_the_part_keys() {
+    let a = app(vec![ticket("T-1", Status::Working)]);
+    for (p, want) in [
+        (Part::Board, &["h/l lane", "j/k card", "H/L move card"][..]),
+        (Part::Left, &["J/K project", "j/k move"][..]),
+        (Part::Details, &["j/k scroll", "e edit"][..]),
+    ] {
+        let (b, _) = render(&a, &focused(p), 220, 30);
+        let foot = row(&b, 29);
+        for w in want
+            .iter()
+            .chain(&["[ projects", "- board", "] details", "z zoom", "? keys"])
+        {
+            assert!(foot.contains(w), "{p:?}: {w} not in {foot}");
+        }
+        assert!(!foot.contains("unzoom"), "{p:?}: {foot}");
+    }
 }
 
 #[test]
