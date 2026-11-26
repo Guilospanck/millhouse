@@ -1,3 +1,4 @@
+use millhouse::agent_setup::AgentSetup;
 use millhouse::config::Config;
 use millhouse::live::FirstLine;
 use millhouse::osh::{FakeTransport, OshClient, OshError, OshTransport};
@@ -82,6 +83,30 @@ fn setup_waits<T: OshTransport>(
     create_wait: CreateWait,
     wrap: impl FnOnce(Arc<FakeTransport>, &Store) -> T,
 ) -> Env<T> {
+    setup_agent(
+        max_concurrent,
+        contexts,
+        playbooks,
+        status,
+        poll,
+        create_wait,
+        None,
+        wrap,
+    )
+}
+
+/// As `setup_waits`; `agent_setup`: what installs the owner's Claude setup in a new sandbox.
+#[allow(clippy::too_many_arguments)]
+fn setup_agent<T: OshTransport>(
+    max_concurrent: usize,
+    contexts: &str,
+    playbooks: bool,
+    status: RunnerStatus,
+    poll: Duration,
+    create_wait: CreateWait,
+    agent_setup: Option<AgentSetup>,
+    wrap: impl FnOnce(Arc<FakeTransport>, &Store) -> T,
+) -> Env<T> {
     let dir = tempfile::tempdir().unwrap();
     let tickets = dir.path().join("tickets");
     let token_file = dir.path().join("osh-token");
@@ -107,7 +132,7 @@ fn setup_waits<T: OshTransport>(
         shares_dir: Some(dir.path().join("shares")),
         usage: Some(millhouse::usage::Usage::open(dir.path()).unwrap()),
         create_wait,
-        agent_setup: None,
+        agent_setup,
     };
     let runner = Runner::new_with(
         store.clone(),
@@ -9798,4 +9823,192 @@ async fn two_relays_and_one_forward_keep_the_second_as_a_comment() {
             "comment: message to sub-agent find auth, not forwarded before the step ended: second"
         ]
     );
+}
+
+// ---- the owner's Claude setup is synced into a new sandbox ----
+
+const POLICY_REPORT: &str = r#"{"sandbox":"s","status":"policy","applied":[],"skipped":[],"missing":[{"host":"api.anthropic.com","binary":"/usr/bin/claude"}],"fixes":["claude-code"],"secret_fixes":[],"unfixed":[],"failed_step":null,"scan":"clean"}"#;
+const FAILED_REPORT: &str = r#"{"sandbox":"s","status":"failed","applied":[],"skipped":[],"missing":[],"fixes":[],"secret_fixes":[],"unfixed":[],"failed_step":{"index":0,"label":"copy-skills","status":"error","tail":["boom"]},"scan":"clean"}"#;
+
+/// A fake `osh` that logs its arguments to `<dir>/args`, then runs `body`.
+fn fake_osh(dir: &std::path::Path, body: &str) -> AgentSetup {
+    use std::os::unix::fs::PermissionsExt;
+    let p = dir.join("osh");
+    let log = dir.join("args");
+    std::fs::write(
+        &p,
+        format!("#!/bin/sh\necho \"$@\" >> {}\n{body}\n", log.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    AgentSetup::new(p, Duration::from_secs(10))
+}
+
+fn sync_calls(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join("args"))
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+/// Env whose osh script is `body`; the script lives in its own folder.
+fn setup_synced(body: &str) -> (Env, TempDir) {
+    let osh_dir = tempfile::tempdir().unwrap();
+    let env = setup_agent(
+        1,
+        PERSONAL,
+        false,
+        RunnerStatus::default(),
+        POLL,
+        CreateWait::default(),
+        Some(fake_osh(osh_dir.path(), body)),
+        |f, _| f,
+    );
+    (env, osh_dir)
+}
+
+fn setup_notes(t: &Ticket) -> Vec<String> {
+    t.history
+        .iter()
+        .filter_map(|h| h.text.strip_prefix("comment: "))
+        .filter(|t| t.starts_with("runner: agent setup: "))
+        .map(String::from)
+        .collect()
+}
+
+#[tokio::test]
+async fn created_sandbox_is_synced_once() {
+    let (env, osh) = setup_synced("echo '{\"sandbox\":\"s\",\"status\":\"nothing\"}'");
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_run(&env.fake, result_file(DONE));
+    env.fake
+        .script("sandbox_apply", vec![Ok(json!({"action": "created"}))]);
+    run_once(&env).await;
+    assert_eq!(
+        sync_calls(osh.path()),
+        [format!(
+            "sync-agents --apply {} --agent claude-code",
+            sandbox_of(&id)
+        )]
+    );
+    assert_eq!(ticket(&env, &id).status, Status::InReview);
+}
+
+#[tokio::test]
+async fn unchanged_sandbox_is_not_synced() {
+    for reply in [json!({"action": "unchanged"}), json!({})] {
+        let (env, osh) = setup_synced("exit 0");
+        queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, result_file(DONE));
+        env.fake.script("sandbox_apply", vec![Ok(reply)]);
+        run_once(&env).await;
+        assert!(sync_calls(osh.path()).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn policy_missing_comments_and_run_continues() {
+    let (env, _osh) = setup_synced(&format!("echo '{POLICY_REPORT}'\nexit 3"));
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_run(&env.fake, result_file(DONE));
+    env.fake
+        .script("sandbox_apply", vec![Ok(json!({"action": "created"}))]);
+    run_once(&env).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    let notes = setup_notes(&t);
+    assert_eq!(notes.len(), 1, "{:#?}", t.history);
+    assert!(notes[0].contains("api.anthropic.com"), "{notes:?}");
+}
+
+#[tokio::test]
+async fn sync_failure_does_not_block_the_ticket() {
+    let (env, _osh) = setup_synced(&format!("echo '{FAILED_REPORT}'\nexit 1"));
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_run(&env.fake, result_file(DONE));
+    env.fake
+        .script("sandbox_apply", vec![Ok(json!({"action": "created"}))]);
+    run_once(&env).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    let notes = setup_notes(&t);
+    assert_eq!(notes.len(), 1, "{:#?}", t.history);
+    assert!(notes[0].contains("copy-skills"), "{notes:?}");
+}
+
+#[tokio::test]
+async fn no_agent_setup_means_no_call() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_run(&env.fake, result_file(DONE));
+    env.fake
+        .script("sandbox_apply", vec![Ok(json!({"action": "created"}))]);
+    run_once(&env).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert!(setup_notes(&t).is_empty());
+}
+
+/// Replies `created` to the first `sandbox_apply`, `unchanged` after, and records whether
+/// the sync had finished (its marker file exists) when each apply came.
+struct Ordered {
+    fake: Arc<FakeTransport>,
+    marker: std::path::PathBuf,
+    seen: Arc<std::sync::Mutex<Vec<bool>>>,
+}
+
+impl OshTransport for Ordered {
+    async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+        if tool != "sandbox_apply" {
+            return self.fake.call(tool, args).await;
+        }
+        let first = {
+            let mut seen = self.seen.lock().unwrap();
+            seen.push(self.marker.exists());
+            seen.len() == 1
+        };
+        let action = if first { "created" } else { "unchanged" };
+        self.fake
+            .call(tool, args)
+            .await
+            .map(|_| json!({"action": action}))
+    }
+}
+
+#[tokio::test]
+async fn second_ticket_waits_for_the_sync() {
+    let osh_dir = tempfile::tempdir().unwrap();
+    let marker = osh_dir.path().join("done");
+    let setup_prog = fake_osh(
+        osh_dir.path(),
+        &format!(
+            "sleep 0.3\ntouch {}\necho '{{\"sandbox\":\"s\",\"status\":\"nothing\"}}'",
+            marker.display()
+        ),
+    );
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (m, sn) = (marker.clone(), seen.clone());
+    let env = setup_agent(
+        2,
+        PERSONAL,
+        false,
+        RunnerStatus::default(),
+        POLL,
+        CreateWait::default(),
+        Some(setup_prog),
+        move |fake, _| Ordered {
+            fake,
+            marker: m,
+            seen: sn,
+        },
+    );
+    queued(&env, Priority::Normal, Context::Personal);
+    queued(&env, Priority::Normal, Context::Personal);
+    env.fake.script("sandbox_apply", vec![Ok(json!({}))]);
+    env.fake
+        .script("sandbox_exec", vec![Err(OshError::Refused("stop".into()))]);
+    run_once(&env).await;
+    assert_eq!(*seen.lock().unwrap(), [false, true]);
+    assert_eq!(sync_calls(osh_dir.path()).len(), 1);
 }

@@ -905,8 +905,6 @@ struct Inner<T: OshTransport> {
     /// Where a saved Claude step's rate limit windows are recorded.
     usage: Option<WindowUsage>,
     /// Installs the owner's agent setup into a sandbox; `None` installs nothing.
-    /// Nothing reads it yet: the sandbox step that installs it comes in a later task.
-    #[allow(dead_code)]
     agent_setup: Option<AgentSetup>,
     /// Saves a transcript reads through, when set (the followers' own osh client in
     /// `start_with`); else the runner's.
@@ -3161,6 +3159,11 @@ impl<T: OshTransport> Runner<T> {
                 // Before the lock is freed, so the next run of the name sees it.
                 lock(&self.inner.creating).insert(sandbox.clone(), Instant::now());
             }
+            // Before the lock is freed, so a second ticket of the project does not prepare
+            // against a half-synced sandbox.
+            if r.as_ref().is_ok_and(|v| v["action"] == "created") {
+                self.sync_agent_setup(&t.id, &sandbox).await;
+            }
             drop(one);
             self.drop_apply_lock(&sandbox, applying);
             break r;
@@ -3191,6 +3194,22 @@ impl<T: OshTransport> Runner<T> {
         let end = setup_hinted(end, is_setup(t), &plan, repo_url);
         self.collect_for(&t.id, &sandbox, &plan, &end).await;
         end
+    }
+
+    /// Install the owner's Claude setup into the sandbox just created, and tell the ticket
+    /// what did not apply. Never fails the run: a ticket without the setup still works.
+    async fn sync_agent_setup(&self, id: &str, sandbox: &str) {
+        let Some(setup) = &self.inner.agent_setup else {
+            return;
+        };
+        self.inner
+            .status
+            .set_pre_wait(id, &format!("setting up Claude in {sandbox}"));
+        let report = setup.sync(sandbox).await;
+        self.inner.status.clear_pre_wait(id);
+        if let Some(text) = crate::agent_setup::notice(&report) {
+            self.comment(id, &text).await;
+        }
     }
 
     /// Give up this run's handle on `name`'s apply lock (already unlocked), and drop the
