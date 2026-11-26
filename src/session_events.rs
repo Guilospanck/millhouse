@@ -82,10 +82,15 @@ fn bounded(field: &str, s: &str, max: usize) -> Result<String, String> {
     Ok(c)
 }
 
+/// A step ID as `playbook::step_id` makes them: 1 to 6 decimal digits, no leading zero.
 fn check_step(step: &str) -> Result<(), String> {
-    match step.as_bytes() {
-        [b'1'..=b'6'] => Ok(()),
-        _ => Err("step is not 1 to 6".into()),
+    let ok = (1..=6).contains(&step.len())
+        && !step.starts_with('0')
+        && step.bytes().all(|b| b.is_ascii_digit());
+    if ok {
+        Ok(())
+    } else {
+        Err("step is not a step ID".into())
     }
 }
 
@@ -229,15 +234,15 @@ impl SessionView {
                 answer,
                 text,
             } => {
+                // Any prompt starts a turn (ruling C11): busy until its unblocked stop.
+                self.idle = false;
                 if *steering {
                     self.steering = true;
                     self.steering_since.get_or_insert(e.at);
-                    self.idle = false;
                 }
                 if *answer {
                     self.asked = None;
                     self.answer = text.clone();
-                    self.idle = false;
                 }
             }
             SessionEvent::AskOwner { step, question } => {
@@ -477,8 +482,11 @@ mod tests {
                 "pr_url is not a one-line https URL"
             );
         }
-        for s in ["x", "7", "12", ""] {
-            assert_eq!(bad(step_done_line(json!({"step":s}))), "step is not 1 to 6");
+        for s in ["x", "0", "07", "1234567", "1a", ""] {
+            assert_eq!(
+                bad(step_done_line(json!({"step":s}))),
+                "step is not a step ID"
+            );
         }
         assert_eq!(
             bad(step_done_line(json!({"at":"yesterday"}))),
@@ -672,6 +680,40 @@ mod tests {
             ])
             .nudged_stop
         );
+    }
+
+    #[test]
+    fn view_any_prompt_is_busy_until_the_next_unblocked_stop() {
+        let next = SessionEvent::Prompt {
+            steering: false,
+            answer: false,
+            text: None,
+        };
+        let mut v = view(vec![st(0, given("1")), st(1, stop(true, false))]);
+        assert!(v.idle);
+        v.apply(&st(2, next));
+        assert!(!v.idle && !v.can_type());
+        v.apply(&st(
+            3,
+            SessionEvent::Stop {
+                reported: true,
+                nudged: false,
+                blocked: true,
+            },
+        ));
+        assert!(!v.idle);
+        v.apply(&st(4, stop(true, false)));
+        assert!(v.idle);
+    }
+
+    #[test]
+    fn step_ids_are_one_to_six_digits_without_a_leading_zero() {
+        for s in ["1", "7", "12", "999999"] {
+            assert!(
+                parse_line(&step_done_line(json!({"step":s})).to_string()).is_ok(),
+                "{s}"
+            );
+        }
     }
 
     #[test]
