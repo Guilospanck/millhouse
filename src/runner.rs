@@ -654,6 +654,9 @@ enum StepFail {
     /// The step asked the owner this question; the ticket is `needs_you` and the record
     /// holds it. The same step runs again, resumed, once the owner answers.
     Asked(Box<Asked>),
+    /// The step's session went away mid-step: it is resumed and the step given again
+    /// (`run_prompt`), with the question still pending, if any.
+    Gone(Option<Box<Asked>>),
     /// A step that resumed a session did not get going: a roadblock with reason `why`
     /// (`SESSION_LOST` after an answer, `FOLLOW_UP_LOST` for a follow-up), whose retry is
     /// told `detail` (the question and the answer, or the session).
@@ -1070,6 +1073,9 @@ struct Inner<T: OshTransport> {
     /// stays in the status it had when the turn started. Moving it out of that status
     /// cancels the run.
     stays: Mutex<HashMap<String, Status>>,
+    /// Notes on how a step was judged, written once the record shows the judgement (see
+    /// [`Runner::note_later`]).
+    later: Mutex<HashMap<String, Vec<String>>>,
     /// Test support: called with the ticket id right before a message's follow-up start
     /// moves the ticket to `queued`.
     before_follow_up_move: Mutex<Option<FollowUpHook>>,
@@ -1351,6 +1357,7 @@ impl<T: OshTransport> Runner<T> {
                 inboxes: Default::default(),
                 creating: Default::default(),
                 stays: Default::default(),
+                later: Default::default(),
                 before_follow_up_move: Default::default(),
                 images: Default::default(),
                 create_wait: extras.create_wait,
@@ -2998,6 +3005,7 @@ impl<T: OshTransport> Runner<T> {
                 .end_exec(id, &rec.sandbox, context, &mut plan, job, None, &mut asked)
                 .await;
             if let Err(end) = self.settle(id, &mut plan, r, &mut asked).await {
+                self.write_notes(id).await;
                 let end = self.resume_hinted(id, &plan, end).await;
                 self.collect_for(id, &rec.sandbox, &plan, &end).await;
                 return end;
@@ -3669,6 +3677,7 @@ impl<T: OshTransport> Runner<T> {
         let end = self
             .run_steps(id, sandbox, context, plan, asked, &mut sess, &seed)
             .await;
+        self.write_notes(id).await;
         if let Some(job) = sess.and_then(|s| s.tail_job) {
             self.cancel(&job).await;
         }
@@ -3746,6 +3755,21 @@ impl<T: OshTransport> Runner<T> {
             if let Err(end) = self.settle(id, plan, r, &mut asked).await {
                 return end;
             }
+            // The judgement on record before its notes: a restart judges no step twice.
+            if let Err(end) = self
+                .save(record(
+                    id,
+                    sandbox,
+                    plan,
+                    None,
+                    asked.as_ref(),
+                    sess.as_ref(),
+                ))
+                .await
+            {
+                return end;
+            }
+            self.write_notes(id).await;
         }
         match plan.pr_url.clone() {
             Some(url) => End::Review(url),
@@ -3850,8 +3874,16 @@ impl<T: OshTransport> Runner<T> {
                         s
                     }
                 };
-                self.run_prompt(id, sandbox, context, plan, s, pending)
-                    .await
+                let mut pending = pending;
+                loop {
+                    match self
+                        .run_prompt(id, sandbox, context, plan, s, pending)
+                        .await
+                    {
+                        Err(StepFail::Gone(p)) => pending = p.map(|a| *a),
+                        r => return r,
+                    }
+                }
             }
             Action::Exec { argv, .. } => {
                 // A hit by another ticket since `wait_pause` looked: do not start.
@@ -4265,7 +4297,7 @@ impl<T: OshTransport> Runner<T> {
         if pending.is_some() {
             lock(&self.inner.waiting).remove(id);
         }
-        if !matches!(&r, Err(StepFail::Fatal(End::Cancelled))) {
+        if !matches!(&r, Err(StepFail::Fatal(End::Cancelled) | StepFail::Gone(_))) {
             self.save_step_history(id, sandbox, plan, sess, step, sid, &r)
                 .await;
         }
@@ -4369,6 +4401,8 @@ impl<T: OshTransport> Runner<T> {
         // The last session line flagged as an API error, and the error already dealt with.
         let mut api_line: Option<Value> = None;
         let mut noted_error: Option<Value> = None;
+        // A `session_start` was read since the loop began; the liveness check is due.
+        let (mut began, mut probe) = (false, false);
         loop {
             if let Some(r) = sess.view.reported(sid).cloned() {
                 if let Some(a) = pending.take() {
@@ -4380,7 +4414,7 @@ impl<T: OshTransport> Runner<T> {
                     "runner: {name}: {} turns, ~${:.2} (estimate, with sub-agents)",
                     sess.tally.turns, sess.tally.usd
                 );
-                self.comment(id, &note).await;
+                self.note_later(id, note);
                 if let Some(end) = over_budget(name, sess, watch) {
                     return Err(end);
                 }
@@ -4494,6 +4528,7 @@ impl<T: OshTransport> Runner<T> {
             }
             if now - tallied >= TALLY_EVERY {
                 tallied = now;
+                probe = true;
                 self.tally_now(id, sandbox, sess, &mut api_line).await;
                 if let Some(end) = over_budget(name, sess, watch) {
                     return Err(end);
@@ -4511,6 +4546,10 @@ impl<T: OshTransport> Runner<T> {
             {
                 started_at = None;
                 if matches!(ctl.alive(sandbox, id).await, Ok(false)) {
+                    // It began and then went: gone mid-step, not a lost start.
+                    if began {
+                        return Err(StepFail::Gone(pending.take().map(Box::new)));
+                    }
                     return Err(StepFail::SessionLost {
                         why: SESSION_START_LOST,
                         detail: format!(
@@ -4520,6 +4559,16 @@ impl<T: OshTransport> Runner<T> {
                         ),
                     });
                 }
+            }
+            // A session gone mid-step (a sandbox restart) is resumed and the step given
+            // again, never left to wait: looked at every `TALLY_EVERY` and when the tail
+            // ends.
+            if std::mem::take(&mut probe)
+                && started_at.is_none()
+                && sess.view.reported(sid).is_none()
+                && matches!(ctl.alive(sandbox, id).await, Ok(false))
+            {
+                return Err(StepFail::Gone(pending.take().map(Box::new)));
             }
             // The offset and the tail reached, saved when they move: a restart cancels
             // the tail on record and applies no line twice.
@@ -4570,6 +4619,7 @@ impl<T: OshTransport> Runner<T> {
                             })
                         )
                     });
+                    began |= starts;
                     let mut bare = starts && std::mem::take(&mut live.lock().await.bare_start);
                     for e in events {
                         match e {
@@ -4615,6 +4665,7 @@ impl<T: OshTransport> Runner<T> {
                 && !matches!(self.inner.osh.job_status(&job).await, Ok(i) if i.state == JobState::Running)
             {
                 sess.tail_job = None;
+                probe = true;
                 if let Err(e) = self.restart_tail(sandbox, &f, sess).await {
                     eprintln!("millhouse: runner: {id}: cannot follow the event file: {e}");
                 }
@@ -5788,7 +5839,8 @@ impl<T: OshTransport> Runner<T> {
     ) -> Result<(), End> {
         let (why, detail) = match r {
             // The same step runs again, after the pause.
-            Err(StepFail::Again | StepFail::Paused) => return Ok(()),
+            // `run_step` gives a gone session's step again; never seen here.
+            Err(StepFail::Again | StepFail::Paused | StepFail::Gone(_)) => return Ok(()),
             Err(StepFail::Asked(a)) => {
                 *asked = Some(self.wait_answer(id, plan, *a).await?);
                 return Ok(());
@@ -5813,7 +5865,7 @@ impl<T: OshTransport> Runner<T> {
         let step = plan.steps[plan.index].name.clone();
         if plan.steps[plan.index].phase == Phase::OnRoadblock {
             let note = reason(&format!("runner: on_roadblock step {step} failed: "), &why);
-            self.comment(id, &note).await;
+            self.note_later(id, note);
             plan.index += 1;
             return Ok(());
         }
@@ -5825,7 +5877,7 @@ impl<T: OshTransport> Runner<T> {
             &format!("runner: try {} hit a roadblock: ", plan.attempt),
             &why,
         );
-        self.comment(id, &note).await;
+        self.note_later(id, note);
         let tried = plan.attempt;
         if plan.attempt <= plan.attempts
             && let Some(max) = plan.run_max_usd
@@ -6551,6 +6603,24 @@ impl<T: OshTransport> Runner<T> {
             eprintln!("millhouse: runner: {id}: {e}");
             Wrote::Failed
         })
+    }
+
+    /// A history note on how ticket `id`'s step was judged, written by
+    /// [`Self::write_notes`] once the record is saved past that step (or the run ends), so
+    /// a restart in between judges the step again without a second note.
+    fn note_later(&self, id: &str, text: String) {
+        lock(&self.inner.later)
+            .entry(id.to_string())
+            .or_default()
+            .push(text);
+    }
+
+    /// The notes [`Self::note_later`] kept for ticket `id`, written in order.
+    async fn write_notes(&self, id: &str) {
+        let notes = lock(&self.inner.later).remove(id).unwrap_or_default();
+        for n in notes {
+            self.comment(id, &n).await;
+        }
     }
 
     /// Add a history note as the runner; logs on failure.

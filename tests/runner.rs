@@ -8412,6 +8412,93 @@ mod restart {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_session_gone_mid_step_while_millhouse_runs_is_resumed_and_given_again() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, AutoReply::Hang);
+        given(&env, &id).await;
+        // The sandbox restarts: tmux goes mid-step, the server stays up.
+        env.fake.sim().kill(&id);
+        env.fake.sim().auto(&id, done());
+        env.runner.wait_idle().await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        let starts = env.fake.sim().starts(&id);
+        assert_eq!(starts.len(), 2, "{starts:?}");
+        assert_eq!(starts[0][4], "new");
+        assert_eq!(
+            (&starts[1][3], starts[1][4].as_str()),
+            (&starts[0][3], "resume")
+        );
+        assert_eq!(starts[1].last().unwrap(), NEXT_COMMAND);
+        assert_eq!(nexts(&env, &id), ["2", "2"]);
+        assert_eq!(gives(&env, &id, "2").await, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_after_a_middle_step_was_judged_judges_it_once() {
+        let d = down(&[(
+            "base.toml",
+            "[[after]]\nname = \"review\"\ninstruction = \"Review the diff.\"\n",
+        )]);
+        let env = &d.env;
+        let id = queued(env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        // Gone at the first osh call once the agent step's usage note is written.
+        let (store, id2) = (env.store.clone(), id.clone());
+        d.when(move || entries(&store.get(&id2).unwrap(), "runner: agent: ") > 0);
+        env.runner.tick().await;
+        d.went().await;
+        let (runner, _) = restarted(env);
+        runner.resume().await;
+        runner.wait_idle().await;
+        let t = ticket(env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert_eq!(entries(&t, "runner: agent: "), 1, "{:#?}", t.history);
+        assert_eq!(entries(&t, "runner: review: "), 1, "{:#?}", t.history);
+        assert_eq!(entries(&t, "→ in_review"), 1, "{:#?}", t.history);
+        assert_eq!(gives(env, &id, "2").await, 1);
+        assert_eq!(gives(env, &id, "4").await, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_in_a_usage_limit_pause_gives_the_step_again_with_the_short_prompt() {
+        use millhouse::playbook::continue_prompt;
+        let d = down(&[]);
+        let env = &d.env;
+        let id = queued(env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake.sim().replies(
+            &id,
+            vec![AutoReply::ApiError(json!({"error": "rate_limit"})), done()],
+        );
+        let (state, id2) = (env.state.clone(), id.clone());
+        d.when(move || {
+            state
+                .get(&id2)
+                .and_then(|r| r.session)
+                .is_some_and(|s| s.view.api_error.is_some())
+        });
+        env.runner.tick().await;
+        d.went().await;
+        let (runner, _) = restarted(env);
+        runner.resume().await;
+        runner.wait_idle().await;
+        let t = ticket(env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        let n: Vec<Value> = env
+            .fake
+            .sim()
+            .controls(&id)
+            .into_iter()
+            .filter(|c| c["op"] == "next")
+            .collect();
+        assert_eq!(n.len(), 2, "{n:?}");
+        assert_eq!(n[1]["step"], "2");
+        assert_eq!(n[1]["prompt"], continue_prompt("2"));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_record_from_the_headless_runner_is_blocked_as_lost() {
         let env = setup(1);
         let id = queued(&env, Priority::Normal, Context::Personal);
