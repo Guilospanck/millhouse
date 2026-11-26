@@ -7992,6 +7992,53 @@ mod restart {
         assert!(env.fake.sim().typed(&id).is_empty());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_message_held_while_millhouse_was_down_is_typed_once() {
+        let d = down(&[]);
+        let env = &d.env;
+        let id = queued(env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake.sim().replies(&id, vec![AutoReply::Hang]);
+        given(env, &id).await;
+        d.now().await;
+        let (runner, _) = restarted(env);
+        // Routed by the new runner before it resumes the run.
+        assert_eq!(runner.message(&id, say("try v2")).await, Ok(Sent::Held));
+        runner.resume().await;
+        for _ in 0..20 {
+            tokio::time::sleep(POLL).await;
+        }
+        // The resumed run holds the session for it.
+        let ops: Vec<Value> = env.fake.sim().controls(&id);
+        assert_eq!(ops.last().unwrap()["op"], "steer", "{ops:?}");
+        assert!(env.fake.sim().typed(&id).is_empty());
+        env.fake.sim().emit(
+            &id,
+            line(
+                "stop",
+                json!({"reported": false, "nudged": false, "blocked": false}),
+            ),
+        );
+        eventually(|| !env.fake.sim().typed(&id).is_empty()).await;
+        for _ in 0..20 {
+            tokio::time::sleep(POLL).await;
+        }
+        assert_eq!(env.fake.sim().typed(&id), ["try v2"]);
+        assert!(state_queue_empty(env, &id));
+        env.store
+            .set_status(&id, Status::Backlog, None, "owner")
+            .unwrap();
+        bounded(runner.wait_idle()).await;
+    }
+
+    fn state_queue_empty<T: OshTransport>(env: &Env<T>, id: &str) -> bool {
+        RunnerState::open(env.dir.path().join("runner-state.json"))
+            .unwrap()
+            .ticket(id)
+            .queue
+            .is_empty()
+    }
+
     #[tokio::test]
     async fn done_ticket_cleanup_kills_its_session() {
         let env = setup(1);
@@ -8386,5 +8433,126 @@ mod messages {
         no_image_data(&env.fake);
         end(&env, &id).await;
         assert!(shared_image(&env, &id, &files[0]).exists());
+        // A follow-up run's start keeps it too; the ticket's cleanup at done removes it.
+        env.runner.set_ask_before(&id, false).await.unwrap();
+        assert_eq!(
+            env.runner.message(&id, say("more")).await,
+            Ok(Sent::Started)
+        );
+        script_run(&env.fake, done());
+        bounded(run_once(&env)).await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        assert!(shared_image(&env, &id, &files[0]).exists());
+        env.store
+            .set_status(&id, Status::Done, None, "owner")
+            .unwrap();
+        sandbox_present(&env);
+        cleanup_replies(&env, cleanup_ok());
+        run_once(&env).await;
+        assert!(!shared_image(&env, &id, &files[0]).exists());
+    }
+
+    /// An `in_review` ticket whose session is there and busy: the owner works in it.
+    async fn in_review_busy(env: &Env) -> String {
+        let id = after_a_run(env, Status::InReview);
+        assert_eq!(
+            env.runner.message(&id, quick("hello")).await,
+            Ok(Sent::Sent)
+        );
+        env.fake.sim().emit(
+            &id,
+            line("prompt", json!({"steering": true, "answer": false})),
+        );
+        id
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quick_mode_into_a_busy_session_is_held_and_typed_at_its_stop() {
+        let env = setup(1);
+        let id = in_review_busy(&env).await;
+        assert_eq!(env.runner.message(&id, quick("more")).await, Ok(Sent::Held));
+        assert_eq!(queue_texts(&env, &id), ["more"]);
+        assert_eq!(ops(&env, &id).last().map(String::as_str), Some("steer"));
+        polls(20).await;
+        assert_eq!(env.fake.sim().typed(&id), ["hello"]);
+        env.fake.sim().emit(&id, stop_line());
+        bounded(env.runner.wait_idle()).await;
+        assert_eq!(env.fake.sim().typed(&id), ["hello", "more"]);
+        assert!(env.state.ticket(&id).queue.is_empty());
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn messages_held_when_a_run_ends_blocked_are_typed_at_the_stop() {
+        let env = setup(1);
+        let id = busy(&env).await;
+        assert_eq!(env.runner.message(&id, say("try v2")).await, Ok(Sent::Held));
+        // The agent gives up while the message is held; it has not stopped yet.
+        env.fake.sim().emit(
+            &id,
+            line("step_stuck", json!({"step": "2", "reason": "needs a db"})),
+        );
+        eventually(|| ticket(&env, &id).status == Status::Blocked).await;
+        polls(20).await;
+        assert!(env.fake.sim().typed(&id).is_empty());
+        env.fake.sim().emit(&id, stop_line());
+        bounded(env.runner.wait_idle()).await;
+        assert_eq!(env.fake.sim().typed(&id), ["try v2"]);
+        assert!(env.state.ticket(&id).queue.is_empty());
+        assert_eq!(ticket(&env, &id).status, Status::Blocked);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn held_messages_are_typed_once_by_concurrent_quick_messages() {
+        let env = setup(1);
+        let id = after_a_run(&env, Status::InReview);
+        env.state
+            .update_ticket(&id, |s| s.queue.push(q("old")))
+            .unwrap();
+        let (a, b) = tokio::join!(
+            env.runner.message(&id, quick("a")),
+            env.runner.message(&id, quick("b"))
+        );
+        assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
+        bounded(env.runner.wait_idle()).await;
+        let typed = env.fake.sim().typed(&id).join("\n\n");
+        assert_eq!(typed.matches("old").count(), 1, "{typed:?}");
+        for m in ["a", "b"] {
+            assert_eq!(
+                typed.split("\n\n").filter(|p| *p == m).count(),
+                1,
+                "{typed:?}"
+            );
+        }
+        assert!(env.state.ticket(&id).queue.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_paste_that_fails_lets_nothing_else_be_typed() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        // The held message's image cannot be shared: its kept file is a folder.
+        let images = env.dir.path().join("shares/.message-images").join(&id);
+        std::fs::create_dir_all(images.join("1-1.png")).unwrap();
+        let mut m = q("look");
+        m.images.push(millhouse::runner_state::ImageRef {
+            file: "1-1.png".into(),
+            name: "shot.png".into(),
+            media_type: "image/png".into(),
+            bytes: 9,
+        });
+        env.state.update_ticket(&id, |s| s.queue.push(m)).unwrap();
+        script_run(&env.fake, done());
+        env.runner.tick().await;
+        eventually(|| env.fake.sim().starts(&id).len() == 1).await;
+        polls(30).await;
+        assert!(
+            env.fake.sim().typed(&id).is_empty(),
+            "{:?}",
+            env.fake.sim().typed(&id)
+        );
+        assert_eq!(queue_texts(&env, &id), ["look"]);
+        end(&env, &id).await;
     }
 }
