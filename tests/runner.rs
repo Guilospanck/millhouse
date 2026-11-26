@@ -6947,6 +6947,44 @@ mod session {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_run_started_while_claude_is_busy_goes_on_at_its_stop() {
+        // The stop mh.py writes with no step (ruling C14), during `prepare`.
+        let stop = line(
+            "stop",
+            json!({"reported": false, "nudged": false, "blocked": false}),
+        );
+        let armed: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+        let (a, s) = (armed.clone(), stop.clone());
+        let env = setup_transport(1, PERSONAL, move |fake, _| AfterPrepare {
+            fake,
+            f: Box::new(move |fake| {
+                if let Some(id) = a.lock().unwrap().clone() {
+                    fake.sim().emit(&id, s.clone());
+                }
+            }),
+        });
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        run_once(&env).await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        // A turn of Claude's own (a sub-agent reporting back) is running at the next start.
+        env.fake.sim().emit(
+            &id,
+            line("prompt", json!({"steering": false, "answer": false})),
+        );
+        *armed.lock().unwrap() = Some(id.clone());
+        env.store
+            .set_status(&id, Status::Backlog, None, "owner")
+            .unwrap();
+        env.store.queue(&id, "owner").unwrap();
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        // Typed once that stop came, with no `/next` from the owner.
+        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn needs_you_tickets_are_not_claimed() {
         let env = setup(1);
         let id = queued(&env, Priority::Normal, Context::Personal);

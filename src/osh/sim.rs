@@ -159,6 +159,11 @@ impl SimTicket {
     fn stop(&mut self) {
         self.stop_due = false;
         let Some(step) = self.step.clone() else {
+            // Ruling C14: no step, but the stop is told.
+            self.emit(
+                "stop",
+                json!({"reported": false, "nudged": false, "blocked": false}),
+            );
             return;
         };
         let reported = self.reported.as_ref() == Some(&step);

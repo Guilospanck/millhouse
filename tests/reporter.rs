@@ -340,10 +340,19 @@ fn stop_with_a_report_and_nothing_waiting_allows() {
 }
 
 #[test]
-fn stop_without_a_step_allows() {
+fn stop_without_a_step_allows_and_says_so() {
+    // Ruling C14: a turn busy when a run's reset removed the step still tells the runner
+    // it stopped, so the run's first step can be typed.
     let d = TempDir::new().unwrap();
     let (out, code) = stop(d.path(), &stop_input(false));
     assert_eq!((out.as_str(), code), ("", 0));
+    let ev = events(d.path());
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert_eq!(ev[0]["kind"], "stop");
+    assert_eq!(
+        (&ev[0]["reported"], &ev[0]["nudged"], &ev[0]["blocked"]),
+        (&json!(false), &json!(false), &json!(false))
+    );
 }
 
 #[test]

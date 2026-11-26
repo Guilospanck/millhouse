@@ -349,6 +349,8 @@ def hook_stop(_inp):
     # turn, so the `nudged` file is the only loop guard.
     step = read_ctl("step")
     if not step:
+        # No step (a run's reset removed it): allow, but say Claude stopped (ruling C14).
+        emit("stop", reported=False, nudged=False, blocked=False)
         return
     reported = read_ctl("reported") == step
     if exists("steering") or read_ctl("asked") == step:
