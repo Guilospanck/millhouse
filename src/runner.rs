@@ -3463,6 +3463,10 @@ impl<T: OshTransport> Runner<T> {
                 End::Blocked(why) => Err(StepFail::Roadblock(why)),
                 end => Err(StepFail::Fatal(end)),
             },
+            // No plan has prompt steps until the runner is switched to sessions.
+            Action::Prompt { .. } => Err(StepFail::Fatal(End::Blocked(
+                "a prompt step needs an interactive session".into(),
+            ))),
             Action::Exec { argv, .. } => {
                 // A hit by another ticket since `wait_pause` looked: do not start.
                 if step.claude

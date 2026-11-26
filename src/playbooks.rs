@@ -29,7 +29,9 @@ pub enum StepKind {
     Skill(String),
 }
 
-/// Claude call limits; every key is optional. Dollar amounts are estimates.
+/// Claude call limits; every key is optional. Dollar amounts are estimates. `max_turns` is
+/// still parsed but ignored from the interactive-session runner on (a session has no turn
+/// limit).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Budget {
     pub model: Option<String>,

@@ -462,6 +462,7 @@ mod tests {
             hooks: true,
             ticket_dir: "/sandbox/tickets/a".into(),
             resumed: None,
+            interactive: false,
         });
         RunnerState::open(p.clone())
             .unwrap()
