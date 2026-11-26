@@ -8,6 +8,7 @@ use crate::inbox::{LineImage, user_line, user_line_parts};
 use crate::osh::ExecResult;
 use crate::playbooks::{Budget, Selection, StepDef, StepKind};
 use crate::runner_state::{KeptSession, Queued};
+use crate::session_events::Report;
 use crate::ticket::Ticket;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -479,8 +480,9 @@ pub struct PlanStep {
     pub phase: Phase,
     pub action: Action,
     pub max_secs: Option<u64>,
-    /// A `claude -p` call (agent, retry agent, instruction, skill) whose stdout is its
-    /// JSON usage report.
+    /// A Claude step (agent, retry agent, instruction, skill, follow-up): a prompt to the
+    /// ticket's session, or, in a plan saved before sessions, a `claude -p` call whose
+    /// stdout is its JSON usage report.
     #[serde(default)]
     pub claude: bool,
 }
@@ -532,6 +534,9 @@ pub struct SavedPlan {
     /// plan saved before sessions existed. The session starts with `agent_budget`.
     #[serde(default)]
     pub interactive: bool,
+    /// The last agent or follow-up report, which `check-result` judges.
+    #[serde(default)]
+    pub report: Option<Report>,
 }
 
 /// The step of a follow-up run: the main agent's kept session, resumed with the owner's
@@ -687,7 +692,28 @@ fn claude_argv(
     a
 }
 
-/// The agent step and its result check.
+/// The agent step as a prompt to the session (kind `agent` or `follow_up`), and its
+/// result check.
+fn prompt_agent_steps(
+    name: String,
+    prompt: &str,
+    kind: PromptKind,
+    max_secs: Option<u64>,
+    budget: &Budget,
+) -> [PlanStep; 2] {
+    [
+        prompt_step(&name, Phase::Agent, prompt, kind, budget.clone(), max_secs),
+        PlanStep {
+            name: CHECK_RESULT.into(),
+            phase: Phase::Agent,
+            action: Action::CheckResult,
+            max_secs,
+            claude: false,
+        },
+    ]
+}
+
+/// The agent step and its result check, for a plan saved before sessions.
 fn agent_steps(
     name: String,
     f: &TicketFiles,
@@ -749,35 +775,17 @@ impl Resolver<'_> {
                     claude: false,
                 };
             }
-            StepKind::Instruction(text) => {
-                instruction_prompt(self.t, self.files, self.project_dir, self.attachments, text)
-            }
-            StepKind::Skill(skill) => skill_prompt(
-                self.t,
-                self.files,
-                self.project_dir,
-                self.attachments,
-                skill,
-            ),
+            StepKind::Instruction(text) => text.clone(),
+            StepKind::Skill(skill) => skill_task(skill),
         };
-        let budget = d.budget.or(self.budget);
-        PlanStep {
-            name: d.name.clone(),
+        prompt_step(
+            &d.name,
             phase,
-            action: Action::Exec {
-                argv: claude_argv(
-                    &self.files.step_result(),
-                    self.files,
-                    self.project_dir,
-                    &prompt,
-                    &budget,
-                    true,
-                ),
-                verdict: true,
-            },
-            max_secs: d.max_secs.or(self.default_max_secs),
-            claude: true,
-        }
+            &step_prompt_v2(self.t, self.project_dir, self.attachments, &prompt),
+            PromptKind::Verdict,
+            d.budget.or(self.budget),
+            d.max_secs.or(self.default_max_secs),
+        )
     }
 
     fn steps(&self, defs: &[StepDef], phase: Phase) -> Vec<PlanStep> {
@@ -831,15 +839,13 @@ pub fn build_plan(
         claude: false,
     }];
     steps.extend(r.steps(&sel.before, Phase::Before));
-    let prompt = agent_prompt(t, &files, &project_dir, attachments);
-    steps.extend(agent_steps(
+    let prompt = agent_prompt_v2(t, &project_dir, attachments);
+    steps.extend(prompt_agent_steps(
         AGENT.into(),
-        &files,
-        &project_dir,
         &prompt,
+        PromptKind::Agent,
         default_max_secs,
         &sel.budget,
-        true,
     ));
     let after = r.steps(&sel.after, Phase::After);
     steps.extend(after.iter().cloned());
@@ -861,15 +867,17 @@ pub fn build_plan(
         hooks: true,
         ticket_dir: files.dir,
         resumed: None,
-        interactive: false,
+        interactive: true,
+        report: None,
     }
 }
 
 /// A follow-up run's list: [`build_plan`]'s, without the `before` steps, and with the
-/// agent step replaced by [`FOLLOW_UP`], which resumes `session` with the owner's message
-/// `first` (then the rule on the result file, and the ticket's pull request when it has
-/// one). `check-result` stays, even with no `after` steps: only it ends a run with a pull
-/// request. A retry is a fresh agent whose prompt ends with the owner's message.
+/// agent step replaced by [`FOLLOW_UP`], which gives the session the owner's message
+/// `first` (then the report rule, and the ticket's pull request when it has one).
+/// `check-result` stays, even with no `after` steps: only it ends a run with a pull
+/// request. A retry is the agent's prompt, ending with the owner's message, given to the
+/// same session.
 #[allow(clippy::too_many_arguments)]
 pub fn follow_up_plan(
     sel: &Selection,
@@ -898,29 +906,20 @@ pub fn follow_up_plan(
     if let Some(Action::Exec { argv, .. }) = p.steps.first_mut().map(|s| &mut s.action) {
         *argv.last_mut().expect("prepare has arguments") = "follow".into();
     }
-    let files = p.files();
-    let mut line = format!("{FOLLOW_UP_LEAD}{first}\n\n{}", rule_result(&files));
+    let mut line = format!("{FOLLOW_UP_LEAD}{first}\n\n{RULE_REPORT_AGENT}");
     if let Some(url) = &t.pr_url {
         line.push_str(&format!(" Your pull request is {url}: give it as pr_url."));
     }
-    let mut argv = claude_argv(
-        &files.result(),
-        &files,
-        &p.project_dir,
-        &line,
-        &sel.budget,
-        true,
-    );
-    argv.extend(["--resume".to_string(), session.id.clone()]);
     let agent = p
         .steps
         .iter_mut()
         .find(|s| s.name == AGENT)
         .expect("build_plan has an agent step");
     agent.name = FOLLOW_UP.into();
-    agent.action = Action::Exec {
-        argv,
-        verdict: false,
+    agent.action = Action::Prompt {
+        prompt: line,
+        kind: PromptKind::FollowUp,
+        budget: sel.budget.clone(),
     };
     p.agent_prompt
         .push_str(&format!("\n{FOLLOW_UP_LEAD}{first}\n"));
@@ -988,6 +987,7 @@ pub fn quick_plan(
             message: None,
         }),
         interactive: false,
+        report: None,
     }
 }
 
@@ -1025,6 +1025,7 @@ pub fn legacy_plan(
     p.ticket_dir = files.dir.clone();
     p.project_dir = format!("/sandbox/{project}");
     p.hooks = false;
+    p.interactive = false;
     p.agent_prompt = without_question_rule(
         &agent_prompt(t, &files, &p.project_dir, attachments),
         &files,
@@ -1056,7 +1057,9 @@ impl SavedPlan {
     /// `step` failed with `detail` (already cut to length by the caller). If a retry
     /// remains, append it whole (the `on_roadblock` steps, `agent (try N)`, `check-result`,
     /// the `after` steps) and return true; otherwise change nothing and return false.
-    /// Without `hooks`, the retry agent gets neither `--settings` nor the question rule.
+    /// An interactive plan's retry is a prompt to the same session; an older plan's is a
+    /// `claude -p` call, which without `hooks` gets neither `--settings` nor the question
+    /// rule.
     pub fn roadblock(&mut self, step: &str, detail: &str) -> bool {
         if self.attempt > self.attempts {
             return false;
@@ -1066,7 +1069,7 @@ impl SavedPlan {
         let max_secs = self
             .steps
             .iter()
-            .find(|s| s.phase == Phase::Agent && matches!(s.action, Action::Exec { .. }))
+            .find(|s| s.phase == Phase::Agent && s.action != Action::CheckResult)
             .and_then(|s| s.max_secs);
         let base = if self.hooks {
             self.agent_prompt.clone()
@@ -1074,18 +1077,30 @@ impl SavedPlan {
             without_question_rule(&self.agent_prompt, &files)
         };
         let prompt = retry_prompt(&base, step, detail);
+        let name = format!("{AGENT} (try {})", self.attempt);
         self.steps.extend(self.on_roadblock.iter().cloned());
-        self.steps.extend(agent_steps(
-            format!("{AGENT} (try {})", self.attempt),
-            &files,
-            &self.project_dir,
-            &prompt,
-            max_secs,
-            &self.agent_budget,
-            self.hooks,
-        ));
+        if self.interactive {
+            self.steps.extend(prompt_agent_steps(
+                name,
+                &prompt,
+                PromptKind::Agent,
+                max_secs,
+                &self.agent_budget,
+            ));
+        } else {
+            self.steps.extend(agent_steps(
+                name,
+                &files,
+                &self.project_dir,
+                &prompt,
+                max_secs,
+                &self.agent_budget,
+                self.hooks,
+            ));
+        }
         self.steps.extend(self.after.iter().cloned());
         self.pr_url = None;
+        self.report = None;
         true
     }
 }
@@ -1337,10 +1352,12 @@ pub fn skill_prompt(
     attachments: &AttachmentNote,
     skill: &str,
 ) -> String {
-    let task = format!(
-        "Run the skill `/{skill}`. If that skill is not available, report the step as failed."
-    );
-    step_prompt(t, f, project_dir, attachments, &task)
+    step_prompt(t, f, project_dir, attachments, &skill_task(skill))
+}
+
+/// The task of a `skill` step.
+fn skill_task(skill: &str) -> String {
+    format!("Run the skill `/{skill}`. If that skill is not available, report the step as failed.")
 }
 
 /// A retry agent's prompt: the first try's prompt, then which step failed and its output
@@ -1627,30 +1644,27 @@ mod tests {
         );
         assert_eq!(p.project_dir, "/sandbox/tickets/T-0007/repo");
         assert_eq!(p.ticket_dir, "/sandbox/tickets/T-0007");
-        assert!(
-            p.agent_prompt
-                .contains("/sandbox/tickets/T-0007/result.json")
-        );
-        assert!(
-            p.agent_prompt
-                .contains("/sandbox/tickets/T-0007/question.json")
-        );
+        assert!(p.interactive);
+        // The session reports through the reporter tools, never files.
+        assert!(p.agent_prompt.contains("/sandbox/tickets/T-0007/repo"));
+        assert!(p.agent_prompt.contains(RULE_REPORT_AGENT));
+        assert!(!p.agent_prompt.contains("result.json"));
+        assert!(!p.agent_prompt.contains("question.json"));
         let agent = p.steps.iter().find(|s| s.name == "agent").unwrap();
-        let a = argv(agent);
-        let at = a.iter().position(|x| x == CLAUDE_STEP_SCRIPT).unwrap();
+        assert!(agent.claude);
         assert_eq!(
-            a[at + 2..at + 5],
-            [
-                "/sandbox/tickets/T-0007/result.json",
-                "/sandbox/tickets/T-0007/question.json",
-                "/sandbox/tickets/T-0007/repo"
-            ]
+            agent.action,
+            Action::Prompt {
+                prompt: p.agent_prompt.clone(),
+                kind: PromptKind::Agent,
+                budget: Budget::default(),
+            }
         );
     }
 
     #[test]
     fn without_question_rule_strips_the_ticket_question_rule() {
-        let p = full();
+        let p = old_full();
         assert!(p.agent_prompt.contains(&rule_question(&p.files())));
         let bare = without_question_rule(&p.agent_prompt, &p.files());
         assert!(!bare.contains("question.json"), "{bare}");
@@ -1913,7 +1927,7 @@ mod tests {
         ] {
             assert!(p.contains(&rq), "{p}");
         }
-        let mut p = full();
+        let mut p = old_full();
         assert!(p.roadblock("a1", "boom"));
         let claude: Vec<&PlanStep> = p.steps.iter().filter(|s| s.claude).collect();
         assert!(claude.len() >= 3);
@@ -1960,8 +1974,8 @@ mod tests {
 
     #[test]
     fn a_plan_saved_before_hooks_retries_without_settings() {
-        assert!(full().hooks);
-        let mut v = serde_json::to_value(full()).unwrap();
+        assert!(old_full().hooks);
+        let mut v = serde_json::to_value(old_full()).unwrap();
         v.as_object_mut().unwrap().remove("hooks");
         let mut p: SavedPlan = serde_json::from_value(v).unwrap();
         assert!(!p.hooks);
@@ -1991,6 +2005,7 @@ mod tests {
             None,
             "20261120T101500".into(),
         );
+        let p = headless(p, &Selection::default(), &ticket());
         let agent = p.steps.iter().find(|s| s.name == "agent").unwrap();
         let a = argv(agent);
         assert!(takes_messages(a));
@@ -2013,7 +2028,7 @@ mod tests {
 
     #[test]
     fn answer_argv_puts_the_answer_on_the_first_line() {
-        let p = full();
+        let p = old_full();
         let a = argv(&p.steps[2]);
         let r = answer_argv(a, "sess-1", "use -p flag").unwrap();
         assert!(takes_messages(&r));
@@ -2036,7 +2051,7 @@ mod tests {
 
     #[test]
     fn a_first_line_with_images_carries_their_paths_and_answers_plainly() {
-        let p = full();
+        let p = old_full();
         let a = argv(&p.steps[2]).to_vec();
         let text = first_line(&a);
         assert_eq!(with_first_images(a.clone(), &[]), a);
@@ -2280,7 +2295,7 @@ mod tests {
 
     #[test]
     fn answer_argv_keeps_the_stream_flags() {
-        let p = full();
+        let p = old_full();
         let r = answer_argv(argv(&p.steps[2]), "s", "ok").unwrap();
         let at = r.iter().position(|x| x == "--output-format").unwrap();
         assert_eq!(r[at + 1], "stream-json");
@@ -3324,6 +3339,7 @@ mod tests {
             None,
             "20261120T101500".into(),
         );
+        let plan = headless(plan, &Selection::default(), &t);
         let a = argv(&plan.steps[1]);
         assert_eq!(a[2], CLAUDE_STEP_SCRIPT);
         assert_eq!(a[6], "/sandbox/tickets/t-1/repo");
@@ -3429,6 +3445,51 @@ mod tests {
         )
     }
 
+    /// `p` (built from `sel` for `t`) as such a plan was saved before sessions: every
+    /// Claude step a `claude -p` call, with the file rules in its prompt.
+    fn headless(mut p: SavedPlan, sel: &Selection, t: &Ticket) -> SavedPlan {
+        let (f, dir) = (p.files(), p.project_dir.clone());
+        let none = AttachmentNote::None;
+        let agent = agent_prompt(t, &f, &dir, &none);
+        let defs: Vec<&StepDef> = sel
+            .before
+            .iter()
+            .chain(&sel.after)
+            .chain(&sel.on_roadblock)
+            .collect();
+        let old = |s: &mut PlanStep| {
+            let Action::Prompt { kind, budget, .. } = &s.action else {
+                return;
+            };
+            let (file, prompt, verdict) = match kind {
+                PromptKind::Verdict => {
+                    let d = defs.iter().find(|d| d.name == s.name).unwrap();
+                    let prompt = match &d.kind {
+                        StepKind::Instruction(x) => instruction_prompt(t, &f, &dir, &none, x),
+                        StepKind::Skill(x) => skill_prompt(t, &f, &dir, &none, x),
+                        StepKind::Run(_) => unreachable!(),
+                    };
+                    (f.step_result(), prompt, true)
+                }
+                _ => (f.result(), agent.clone(), false),
+            };
+            s.action = Action::Exec {
+                argv: claude_argv(&file, &f, &dir, &prompt, budget, true),
+                verdict,
+            };
+        };
+        p.steps.iter_mut().for_each(old);
+        p.after.iter_mut().for_each(old);
+        p.on_roadblock.iter_mut().for_each(old);
+        p.agent_prompt = agent;
+        p.interactive = false;
+        p
+    }
+
+    fn old_full() -> SavedPlan {
+        headless(full(), &selection(), &ticket())
+    }
+
     #[test]
     fn steps_follow_phase_order() {
         let p = full();
@@ -3449,8 +3510,14 @@ mod tests {
                 &Phase::After
             ]
         );
-        assert!(!verdict(&p.steps[1]) && !verdict(&p.steps[2]) && !verdict(&p.steps[4]));
-        assert!(verdict(&p.steps[5]) && verdict(&p.steps[6]));
+        assert!(!verdict(&p.steps[1]) && !verdict(&p.steps[4]));
+        let kind = |s: &PlanStep| match &s.action {
+            Action::Prompt { kind, .. } => *kind,
+            _ => panic!("{} is not a prompt step", s.name),
+        };
+        assert_eq!(kind(&p.steps[2]), PromptKind::Agent);
+        assert_eq!(kind(&p.steps[5]), PromptKind::Verdict);
+        assert_eq!(kind(&p.steps[6]), PromptKind::Verdict);
         // max_secs: the step's own, else the default.
         assert_eq!(p.steps[4].max_secs, Some(60));
         assert_eq!(p.steps[5].max_secs, Some(900));
@@ -3475,14 +3542,11 @@ mod tests {
                 "make deps"
             ]
         );
-        // The instruction and skill steps: their own prompts through claude.
-        let a = argv(&p.steps[5]);
-        let rv = rule_verdict(&tf());
-        assert_eq!(a[9..11], ["claude", "-p"]);
-        assert!(first_line(a).contains("Review the diff.") && first_line(a).contains(&rv));
-        assert_eq!(a[14], "--dangerously-skip-permissions");
-        let a = argv(&p.steps[6]);
-        assert!(first_line(a).contains("/verify") && first_line(a).contains(&rv));
+        // The instruction and skill steps: their own prompts to the session.
+        let text = |i: usize| prompt_of(&p, i).unwrap();
+        assert!(text(5).contains("Review the diff.") && text(5).contains(RULE_REPORT_VERDICT));
+        assert!(text(6).contains("/verify") && text(6).contains(RULE_REPORT_VERDICT));
+        assert!(!text(5).contains("step-result.json"));
     }
 
     fn names_of(s: &[PlanStep]) -> Vec<&str> {
@@ -3597,20 +3661,26 @@ mod tests {
     fn roadblock_appends_a_full_retry_until_attempts_run_out() {
         let mut p = full();
         p.pr_url = Some("https://example.com/pr/1".into());
+        p.report = Some(Report::Stuck {
+            step: "3".into(),
+            reason: "r".into(),
+        });
         assert!(p.roadblock("a1", "tests failed"));
         assert_eq!(
             names(&p)[7..],
             ["r1", "agent (try 2)", "check-result", "a1", "a2", "a3"]
         );
         assert_eq!(p.attempt, 2);
-        assert_eq!(p.pr_url, None);
+        assert_eq!((p.pr_url.clone(), p.report.clone()), (None, None));
         let retry = &p.steps[8];
         assert_eq!((&retry.phase, retry.max_secs), (&Phase::Agent, Some(900)));
-        let a = argv(retry);
-        assert_eq!(a[4], tf().result());
         assert_eq!(
-            first_line(a),
-            retry_prompt(&p.agent_prompt, "a1", "tests failed")
+            retry.action,
+            Action::Prompt {
+                prompt: retry_prompt(&p.agent_prompt, "a1", "tests failed"),
+                kind: PromptKind::Agent,
+                budget: p.agent_budget.clone(),
+            }
         );
         assert_eq!(p.steps[9].action, Action::CheckResult);
         assert_eq!(p.steps[10..], p.after[..]);
@@ -3620,6 +3690,16 @@ mod tests {
         assert!(!p.roadblock("a1", "again"));
         assert_eq!(p.steps, before);
         assert_eq!(p.attempt, 2);
+
+        // A plan saved before sessions retries with a `claude -p` agent.
+        let mut p = old_full();
+        assert!(p.roadblock("a1", "tests failed"));
+        let a = argv(&p.steps[8]);
+        assert_eq!(a[4], tf().result());
+        assert_eq!(
+            first_line(a),
+            retry_prompt(&p.agent_prompt, "a1", "tests failed")
+        );
     }
 
     #[test]
@@ -3856,7 +3936,7 @@ mod tests {
         };
         // A budget on a run step is ignored.
         sel.before[0].budget = budget("opus", "max", 1, 9.0);
-        build_plan(
+        let p = build_plan(
             &sel,
             &ticket(),
             URL,
@@ -3864,7 +3944,8 @@ mod tests {
             &AttachmentNote::None,
             None,
             "20261120T101500".into(),
-        )
+        );
+        headless(p, &sel, &ticket())
     }
 
     fn tail(s: &PlanStep) -> Vec<&str> {
@@ -3948,7 +4029,7 @@ mod tests {
             ]
         );
         // No budget: only the JSON output flags.
-        let p = full();
+        let p = old_full();
         assert_eq!(
             tail(&p.steps[2]),
             ["--output-format", "stream-json", "--verbose"]
@@ -3981,6 +4062,7 @@ mod tests {
             None,
             String::new(),
         );
+        let p = headless(p, &sel, &ticket());
         let a = argv(&p.steps[1]);
         assert_eq!(a[2], CLAUDE_STEP_SCRIPT);
         assert_eq!(
@@ -4173,6 +4255,7 @@ mod tests {
             id: "s-1".into(),
             step: "agent".into(),
             cost_usd: 0.4,
+            transcript: None,
         }
     }
 
@@ -4191,7 +4274,7 @@ mod tests {
     }
 
     #[test]
-    fn a_follow_up_plan_resumes_the_kept_session() {
+    fn a_follow_up_plan_gives_the_message_to_the_session() {
         let sel = Selection {
             before: vec![def("b1", StepKind::Run("make deps".into()))],
             after: vec![def("a1", StepKind::Run("make test".into()))],
@@ -4199,23 +4282,21 @@ mod tests {
             ..Selection::default()
         };
         let p = follow_up(&sel, &ticket());
+        assert!(p.interactive);
         assert_eq!(names(&p), ["prepare", FOLLOW_UP, "check-result", "a1"]);
         // A follow-up keeps the ticket's event file.
         assert_eq!(argv(&p.steps[0]).last().map(String::as_str), Some("follow"));
         let s = &p.steps[1];
         assert!(s.claude);
         assert_eq!(s.phase, Phase::Agent);
-        assert!(!verdict(s));
-        let a = argv(s);
-        assert_eq!(a[2], CLAUDE_STEP_SCRIPT);
-        assert_eq!(a[4], tf().result());
-        let first = first_line(a);
-        assert!(
-            first.starts_with("The owner sent you a message after your work ended: fix the typo"),
-            "{first}"
+        let Action::Prompt { prompt, kind, .. } = &s.action else {
+            panic!("the follow-up is not a prompt step");
+        };
+        assert_eq!(*kind, PromptKind::FollowUp);
+        assert_eq!(
+            *prompt,
+            format!("{FOLLOW_UP_LEAD}fix the typo\n\n{RULE_REPORT_AGENT}")
         );
-        assert!(first.ends_with(&rule_result(&tf())), "{first}");
-        assert_eq!(a[a.len() - 2..], ["--resume", "s-1"]);
         assert_eq!(
             p.resumed,
             Some(Resumed {
@@ -4226,13 +4307,13 @@ mod tests {
         );
         assert_eq!(p.attempts, 1);
         assert_eq!(names_of(&p.after), ["a1"]);
-        // A retry is a fresh agent that still knows the owner's message.
+        // A retry is the agent's prompt that still knows the owner's message.
         let mut p = p;
-        assert!(p.roadblock("check-result", "no result file"));
+        assert!(p.roadblock("check-result", "no pull request"));
         assert_eq!(names(&p)[4..], ["agent (try 2)", "check-result", "a1"]);
-        let retry = argv(&p.steps[4]);
-        assert!(!retry.contains(&"--resume".to_string()));
-        assert!(first_line(retry).contains("fix the typo"));
+        let retry = prompt_of(&p, 4).unwrap();
+        assert!(retry.contains("fix the typo"));
+        assert!(retry.starts_with("Millhouse step 5 (agent (try 2))."));
     }
 
     #[test]
@@ -4246,13 +4327,17 @@ mod tests {
         let mut t = ticket();
         t.pr_url = Some("https://github.com/o/app/pull/7".into());
         let p = follow_up(&Selection::default(), &t);
-        let first = first_line(argv(&p.steps[1]));
-        let rule = rule_result(&tf());
+        let first = prompt_of(&p, 1).unwrap();
         assert!(
-            first.contains(&format!("fix the typo\n\n{rule}")),
+            first.contains(&format!("fix the typo\n\n{RULE_REPORT_AGENT}")),
             "{first}"
         );
-        assert!(first.contains("https://github.com/o/app/pull/7"), "{first}");
+        assert!(
+            first.ends_with(
+                " Your pull request is https://github.com/o/app/pull/7: give it as pr_url."
+            ),
+            "{first}"
+        );
     }
 
     #[test]
@@ -4309,14 +4394,6 @@ mod tests {
                 message: None,
             })
         );
-    }
-
-    #[test]
-    fn an_answer_in_a_follow_up_resumes_once() {
-        let p = follow_up(&Selection::default(), &ticket());
-        let a = answer_argv(argv(&p.steps[1]), "s-2", "yes").unwrap();
-        assert_eq!(a.iter().filter(|x| *x == "--resume").count(), 1);
-        assert_eq!(a[a.len() - 2..], ["--resume", "s-2"]);
     }
 
     #[test]
@@ -4512,7 +4589,7 @@ mod tests {
 
     #[test]
     fn plan_saved_before_prompts_still_reads() {
-        let v = serde_json::to_value(full()).unwrap();
+        let v = serde_json::to_value(old_full()).unwrap();
         let mut o = v.clone();
         assert!(o.as_object_mut().unwrap().remove("interactive").is_some());
         let p: SavedPlan = serde_json::from_value(o).unwrap();

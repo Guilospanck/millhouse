@@ -1,7 +1,7 @@
 use millhouse::agent_setup::AgentSetup;
 use millhouse::config::Config;
 use millhouse::live::FirstLine;
-use millhouse::osh::{FakeTransport, OshClient, OshError, OshTransport};
+use millhouse::osh::{AutoReply, FakeTransport, OshClient, OshError, OshTransport};
 use millhouse::playbook::{
     Action, AttachmentNote, CLAUDE_STEP_SCRIPT, FOLLOW_UP, NOTE_SKIPPED, QUICK_TURN, TicketFiles,
     legacy_plan,
@@ -160,14 +160,6 @@ fn files(id: &str) -> TicketFiles {
     TicketFiles::for_ticket(id)
 }
 
-/// Whether `argv` is a `cat` of a ticket's result file (not its step result file).
-fn reads_result(argv: &Value) -> bool {
-    argv[0] == "cat"
-        && argv[1]
-            .as_str()
-            .is_some_and(|f| f.ends_with("/result.json"))
-}
-
 /// Where a test runner saves transcripts, under the test's folder.
 const TRANSCRIPTS_HOME: &str = "transcripts-home";
 
@@ -211,15 +203,20 @@ fn exited(code: i64) -> Result<Value, OshError> {
 }
 
 const DONE: &str = r#"{"status":"done","pr_url":"https://github.com/o/app/pull/7"}"#;
+const PR: &str = "https://github.com/o/app/pull/7";
 
-/// Script one full run: prepare and agent jobs, both exit 0, then `result`.
-fn script_run(fake: &FakeTransport, result: Result<Value, OshError>) {
+/// The agent's report of a run that opened pull request `PR`.
+fn done() -> AutoReply {
+    AutoReply::Done(Some(PR.into()))
+}
+
+/// Script one full run: the sandbox, then `prepare`'s job (and any shell step's), which
+/// exits 0; every session answers its steps with `reply`.
+fn script_run(fake: &FakeTransport, reply: AutoReply) {
     fake.script("sandbox_apply", vec![Ok(json!({"name": "x"}))]);
-    fake.script(
-        "sandbox_exec",
-        vec![job("j-prepare"), job("j-agent"), result],
-    );
+    fake.script("sandbox_exec", vec![job("j-prepare")]);
     fake.script("job_status", vec![running(), exited(0)]);
+    fake.sim().auto_all(reply);
 }
 
 /// Wait (at most 10 s) until `f` holds.
@@ -259,6 +256,27 @@ fn blocked_reason(t: &Ticket) -> String {
         .unwrap_or_default()
 }
 
+/// Whether a call is one the fake's session simulation answers (and leaves unrecorded).
+fn session_call(tool: &str, args: &Value) -> bool {
+    use millhouse::session_ctl::{CONTROL_SCRIPT, MH_PATH, START_SCRIPT, TYPE_SCRIPT};
+    let a = &args["argv"];
+    match tool {
+        "job_output" | "job_status" | "job_cancel" => args["job"]
+            .as_str()
+            .is_some_and(|j| j.starts_with("events-")),
+        "sandbox_exec" => {
+            (a[0] == "tmux" && a[1] == "has-session")
+                || (a[0] == "tail" && a[3] == "-F")
+                || (a[0] == "python3" && a[1] == MH_PATH && a[2] == "slice")
+                || (a[0] == "sh"
+                    && [START_SCRIPT, TYPE_SCRIPT, CONTROL_SCRIPT]
+                        .iter()
+                        .any(|s| a[2] == *s))
+        }
+        _ => false,
+    }
+}
+
 fn calls_of(fake: &FakeTransport, tool: &str) -> Vec<Value> {
     fake.calls()
         .into_iter()
@@ -271,7 +289,7 @@ fn calls_of(fake: &FakeTransport, tool: &str) -> Vec<Value> {
 async fn queued_ticket_runs_all_stages_in_order_and_ends_in_review_with_pr_url() {
     let env = setup(1);
     let id = queued(&env, Priority::Normal, Context::Personal);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     run_once(&env).await;
 
     let t = ticket(&env, &id);
@@ -300,8 +318,9 @@ async fn queued_ticket_runs_all_stages_in_order_and_ends_in_review_with_pr_url()
     // An empty list would select no toolchain groups in osh; left out, the defaults open.
     assert!(spec.get("toolchains").is_none(), "{spec}");
 
+    // One osh job: prepare. The agent step is a prompt to the ticket's session.
     let execs = calls_of(&env.fake, "sandbox_exec");
-    assert_eq!(execs.len(), 3, "{execs:#?}");
+    assert_eq!(execs.len(), 1, "{execs:#?}");
     let plan = legacy_plan(
         &ticket(&env, &id),
         "https://example.com/app.git",
@@ -317,38 +336,35 @@ async fn queued_ticket_runs_all_stages_in_order_and_ends_in_review_with_pr_url()
     prepare[7] = files(&id).dir;
     assert_eq!(execs[0]["argv"], json!(prepare));
     assert_eq!(execs[0]["wait_secs"], 0);
-    // The agent removes its result and question files, starts in the ticket's checkout and
-    // reads its prompt from the inbox: `sh -c <claude step script> sh <result file>
-    // <question file> <dir> <inbox> <first line> claude -p ...`.
-    let f = files(&id);
-    assert_eq!(execs[1]["argv"][0], "sh");
-    assert_eq!(execs[1]["argv"][2], json!(CLAUDE_STEP_SCRIPT));
-    assert_eq!(execs[1]["argv"][4], json!(f.result()));
-    assert_eq!(execs[1]["argv"][5], json!(f.question()));
-    assert_eq!(execs[1]["argv"][6], json!(f.worktree()));
-    assert_eq!(execs[1]["argv"][7], json!(f.inbox()));
-    let first: Value = serde_json::from_str(execs[1]["argv"][8].as_str().unwrap()).unwrap();
+    assert_eq!(execs[0]["name"], json!(sandbox));
+    let nexts: Vec<Value> = env
+        .fake
+        .sim()
+        .controls(&id)
+        .into_iter()
+        .filter(|c| c["op"] == "next")
+        .collect();
+    assert_eq!(nexts.len(), 1, "{nexts:?}");
+    assert_eq!(
+        (&nexts[0]["step"], &nexts[0]["kind"]),
+        (&json!("2"), &json!("agent"))
+    );
     assert!(
-        first["message"]["content"]
+        nexts[0]["prompt"]
             .as_str()
             .unwrap()
             .contains("Users cannot log in.")
     );
-    assert_eq!(execs[1]["argv"][9], "claude");
-    assert_eq!(execs[1]["argv"][10], "-p");
-    assert_eq!(execs[1]["wait_secs"], 0);
-    assert_eq!(execs[2]["argv"], json!(["cat", f.result()]));
-    for e in &execs {
-        assert_eq!(e["name"], json!(sandbox));
-    }
+    // The session was started with millhouse's UUID: the ticket keeps it.
+    let starts = env.fake.sim().starts(&id);
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0][4], "new");
+    assert_eq!(starts[0][3], env.state.ticket(&id).session.unwrap().id);
     let polled: Vec<Value> = calls_of(&env.fake, "job_status")
         .into_iter()
         .map(|a| a["job"].clone())
         .collect();
-    assert_eq!(
-        polled,
-        vec![json!("j-prepare"), json!("j-prepare"), json!("j-agent")]
-    );
+    assert_eq!(polled, vec![json!("j-prepare"), json!("j-prepare")]);
     assert!(env.state.all().is_empty(), "record removed at the end");
 }
 
@@ -359,7 +375,7 @@ async fn toolchains_are_sent_when_configured() {
         "[contexts.personal]\nrepo_url_template = \"https://example.com/{project}.git\"\ntoolchains = [\"rust\"]\nimage = \"img:1\"\n",
     );
     queued(&env, Priority::Normal, Context::Personal);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     run_once(&env).await;
     let spec = &calls_of(&env.fake, "sandbox_apply")[0]["spec"];
     assert_eq!(spec["toolchains"], json!(["rust"]));
@@ -401,17 +417,9 @@ async fn max_concurrent_one_runs_one_at_a_time() {
     let a = queued(&env, Priority::Normal, Context::Personal);
     let b = queued(&env, Priority::Normal, Context::Personal);
     env.fake.script("sandbox_apply", vec![Ok(json!({}))]);
-    env.fake.script(
-        "sandbox_exec",
-        vec![
-            job("j-a1"),
-            job("j-a2"),
-            result_file(DONE),
-            job("j-b1"),
-            job("j-b2"),
-            result_file(DONE),
-        ],
-    );
+    env.fake
+        .script("sandbox_exec", vec![job("j-a1"), job("j-b1")]);
+    env.fake.sim().auto_all(done());
     // Jobs run until the test lets them finish.
     env.fake.script("job_status", vec![running()]);
 
@@ -474,10 +482,7 @@ async fn max_concurrent_two_runs_two_at_once() {
 async fn stuck_result_blocks_with_reason() {
     let env = setup(1);
     let id = queued(&env, Priority::Normal, Context::Personal);
-    script_run(
-        &env.fake,
-        result_file(r#"{"status":"stuck","reason":"tests need a database"}"#),
-    );
+    script_run(&env.fake, AutoReply::Stuck("tests need a database".into()));
     run_once(&env).await;
     let r = blocked_reason(&ticket(&env, &id));
     assert!(r.contains("tests need a database"), "{r}");
@@ -552,54 +557,22 @@ async fn reason_keeps_the_last_500_chars_of_output_and_the_first_2000_of_a_refus
 }
 
 #[tokio::test]
-async fn missing_or_garbage_result_file_blocks() {
-    for (reply, word) in [
-        (
-            Ok(
-                json!({"exit_code": 1, "stdout": "", "stderr": "cat: /sandbox/result.json: No such file"}),
-            ),
-            "missing",
-        ),
-        (result_file("this is not json"), "not valid JSON"),
-        (result_file(r#"{"status":"maybe"}"#), "maybe"),
-        (result_file(r#"["done"]"#), "status"),
-    ] {
-        let env = setup(1);
-        let id = queued(&env, Priority::Normal, Context::Personal);
-        script_run(&env.fake, reply);
-        run_once(&env).await;
-        let t = ticket(&env, &id);
-        let r = blocked_reason(&t);
-        assert!(r.contains("result.json"), "{r}");
-        assert!(r.contains(word), "{word}: {r}");
-        assert_eq!(t.pr_url, None);
-    }
-}
-
-#[tokio::test]
-async fn done_without_https_url_blocks() {
-    for body in [
-        r#"{"status":"done"}"#,
-        r#"{"status":"done","pr_url":""}"#,
-        r#"{"status":"done","pr_url":"http://github.com/o/app/pull/7"}"#,
-        r#"{"status":"done","pr_url":42}"#,
-    ] {
-        let env = setup(1);
-        let id = queued(&env, Priority::Normal, Context::Personal);
-        script_run(&env.fake, result_file(body));
-        run_once(&env).await;
-        let t = ticket(&env, &id);
-        let r = blocked_reason(&t);
-        assert!(r.contains("pr_url"), "{body}: {r}");
-        assert_eq!(t.pr_url, None);
-    }
+async fn pass_without_a_pr_url_blocks() {
+    // mh.py refuses such a report; the runner checks again.
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_run(&env.fake, AutoReply::Done(None));
+    run_once(&env).await;
+    let t = ticket(&env, &id);
+    assert_eq!(blocked_reason(&t), "agent said pass but gave no pr_url");
+    assert_eq!(t.pr_url, None);
 }
 
 #[tokio::test]
 async fn missing_context_section_blocks() {
     let env = setup(1);
     let id = queued(&env, Priority::Normal, Context::Work);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     run_once(&env).await;
     let r = blocked_reason(&ticket(&env, &id));
     assert_eq!(r, "no [contexts.work] in config");
@@ -613,7 +586,7 @@ async fn osh_down_leaves_tickets_queued_with_no_history_entries() {
     let env = setup(2);
     let a = queued(&env, Priority::Normal, Context::Personal);
     let b = queued(&env, Priority::Urgent, Context::Personal);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     env.fake.script(
         "sandbox_list",
         vec![Err(OshError::Unreachable("connection refused".into()))],
@@ -638,7 +611,7 @@ async fn osh_down_leaves_tickets_queued_with_no_history_entries() {
 async fn backoff_skips_wakes_then_recovers() {
     let env = setup(1);
     let id = queued(&env, Priority::Normal, Context::Personal);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     let down = || Err(OshError::Unreachable("down".into()));
     env.fake
         .script("sandbox_list", vec![down(), down(), Ok(json!({}))]);
@@ -703,11 +676,10 @@ async fn panicking_run_blocks_ticket_and_frees_slot() {
     let a = queued(&env, Priority::Urgent, Context::Personal);
     let b = queued(&env, Priority::Normal, Context::Personal);
     env.fake.script("sandbox_apply", vec![Ok(json!({}))]);
-    env.fake.script(
-        "sandbox_exec",
-        vec![job("j-a"), job("j-b1"), job("j-b2"), result_file(DONE)],
-    );
+    env.fake
+        .script("sandbox_exec", vec![job("j-a"), job("j-b1")]);
     env.fake.script("job_status", vec![exited(0)]);
+    env.fake.sim().auto_all(done());
     run_once(&env).await;
     let t = ticket(&env, &a);
     let r = blocked_reason(&t);
@@ -725,7 +697,7 @@ async fn panicking_run_blocks_ticket_and_frees_slot() {
 async fn osh_unreachable_at_start_leaves_ticket_queued() {
     let env = setup(1);
     let id = queued(&env, Priority::Normal, Context::Personal);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     env.fake.script(
         "sandbox_apply",
         vec![
@@ -758,7 +730,7 @@ fn timed_out() -> Result<Value, OshError> {
 async fn create_timeout_blocks_and_never_creates_again() {
     let env = setup(1);
     let id = queued(&env, Priority::Normal, Context::Personal);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     env.fake
         .script("sandbox_apply", vec![timed_out(), Ok(json!({}))]);
     run_once(&env).await;
@@ -774,27 +746,19 @@ async fn create_timeout_blocks_and_never_creates_again() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn timeouts_while_polling_and_reading_the_result_are_retried() {
+async fn timeouts_while_polling_are_retried() {
     let env = setup(1);
     let id = queued(&env, Priority::Normal, Context::Personal);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     env.fake.script(
         "job_status",
         vec![timed_out(), running(), timed_out(), exited(0)],
     );
-    env.fake.script(
-        "sandbox_exec",
-        vec![
-            job("j-prepare"),
-            job("j-agent"),
-            timed_out(),
-            result_file(DONE),
-        ],
-    );
     run_once(&env).await;
     let t = ticket(&env, &id);
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 4);
+    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 1);
+    assert_eq!(calls_of(&env.fake, "job_status").len(), 4);
 }
 
 #[tokio::test(start_paused = true)]
@@ -802,14 +766,12 @@ async fn timeout_at_exec_start_blocks_as_lost_contact() {
     let env = setup(1);
     let id = queued(&env, Priority::Normal, Context::Personal);
     env.fake.script("sandbox_apply", vec![Ok(json!({}))]);
-    env.fake.script(
-        "sandbox_exec",
-        vec![job("j-prepare"), timed_out(), job("j-again")],
-    );
+    env.fake
+        .script("sandbox_exec", vec![timed_out(), job("j-again")]);
     env.fake.script("job_status", vec![exited(0)]);
     run_once(&env).await;
-    assert_eq!(blocked_reason(&ticket(&env, &id)), lost_contact("agent"));
-    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 2);
+    assert_eq!(blocked_reason(&ticket(&env, &id)), lost_contact("prepare"));
+    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -830,7 +792,7 @@ async fn ping_timeout_leaves_tickets_queued() {
 async fn transient_poll_errors_do_not_block() {
     let env = setup(1);
     let id = queued(&env, Priority::Normal, Context::Personal);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     env.fake.script(
         "job_status",
         vec![
@@ -931,7 +893,7 @@ async fn refused_sandbox_create_blocks_with_osh_message() {
 async fn no_token_value_appears_in_any_call_or_history() {
     let env = setup(1);
     let id = queued(&env, Priority::Normal, Context::Personal);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     run_once(&env).await;
     let id2 = queued(&env, Priority::Normal, Context::Personal);
     script_failed_prepare(&env.fake, exited(1), "boom");
@@ -970,13 +932,13 @@ async fn no_token_value_appears_in_any_call_or_history() {
 async fn sandbox_is_never_deleted() {
     let env = setup(1);
     queued(&env, Priority::Normal, Context::Personal);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     run_once(&env).await;
     queued(&env, Priority::Normal, Context::Personal);
     script_failed_prepare(&env.fake, exited(1), "boom");
     run_once(&env).await;
     queued(&env, Priority::Normal, Context::Personal);
-    script_run(&env.fake, result_file(r#"{"status":"stuck","reason":"r"}"#));
+    script_run(&env.fake, AutoReply::Stuck("r".into()));
     run_once(&env).await;
     let tools: Vec<String> = env.fake.calls().into_iter().map(|(t, _)| t).collect();
     assert!(!tools.iter().any(|t| t == "sandbox_delete"), "{tools:?}");
@@ -995,7 +957,7 @@ fn unreachable() -> Result<Value, OshError> {
 async fn ten_bad_poll_replies_in_a_row_block_with_stage_and_osh_error() {
     let env = setup(1);
     let id = queued(&env, Priority::Normal, Context::Personal);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     let mut polls = vec![bad(); 10];
     polls.push(exited(0));
     env.fake.script("job_status", polls);
@@ -1014,7 +976,7 @@ async fn ten_bad_poll_replies_in_a_row_block_with_stage_and_osh_error() {
 async fn nine_bad_poll_replies_then_a_good_one_reset_the_count() {
     let env = setup(1);
     let id = queued(&env, Priority::Normal, Context::Personal);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     // 18 Bad in all, but never 10 without a good reply between them.
     let mut polls = vec![bad(); 9];
     polls.push(running());
@@ -1024,16 +986,16 @@ async fn nine_bad_poll_replies_then_a_good_one_reset_the_count() {
     run_once(&env).await;
     let t = ticket(&env, &id);
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    // 20 polls for prepare, 1 for the agent (the last reply repeats).
-    assert_eq!(calls_of(&env.fake, "job_status").len(), 21);
-    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 3);
+    // 20 polls for prepare; the agent is a prompt, with no job of its own.
+    assert_eq!(calls_of(&env.fake, "job_status").len(), 20);
+    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
 async fn refused_poll_blocks_at_once_with_osh_message() {
     let env = setup(1);
     let id = queued(&env, Priority::Normal, Context::Personal);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     env.fake.script(
         "job_status",
         vec![
@@ -1051,66 +1013,18 @@ async fn refused_poll_blocks_at_once_with_osh_message() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn refused_result_read_blocks_at_once_with_osh_message() {
-    let env = setup(1);
-    let id = queued(&env, Priority::Normal, Context::Personal);
-    script_run(
-        &env.fake,
-        Err(OshError::Refused("sandbox millhouse-x is stopped".into())),
-    );
-    // A retry would get a good result; there must be none.
-    env.fake.script(
-        "sandbox_exec",
-        vec![
-            job("j-prepare"),
-            job("j-agent"),
-            Err(OshError::Refused("sandbox millhouse-x is stopped".into())),
-            result_file(DONE),
-        ],
-    );
-    run_once(&env).await;
-    let t = ticket(&env, &id);
-    let r = blocked_reason(&t);
-    assert!(r.contains("result.json"), "{r}");
-    assert!(r.contains("sandbox millhouse-x is stopped"), "{r}");
-    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 3);
-    assert_eq!(t.pr_url, None);
-}
-
-#[tokio::test(start_paused = true)]
 async fn unreachable_for_many_polls_never_blocks() {
     let env = setup(1);
     let id = queued(&env, Priority::Normal, Context::Personal);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     let mut polls = vec![unreachable(); 50];
     polls.push(exited(0));
     env.fake.script("job_status", polls);
-    // The result read also rides out an outage.
-    env.fake.script(
-        "sandbox_exec",
-        vec![
-            job("j-prepare"),
-            job("j-agent"),
-            unreachable(),
-            unreachable(),
-            unreachable(),
-            unreachable(),
-            unreachable(),
-            unreachable(),
-            unreachable(),
-            unreachable(),
-            unreachable(),
-            unreachable(),
-            unreachable(),
-            unreachable(),
-            result_file(DONE),
-        ],
-    );
     run_once(&env).await;
     let t = ticket(&env, &id);
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert_eq!(calls_of(&env.fake, "job_status").len(), 52);
-    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 15);
+    assert_eq!(calls_of(&env.fake, "job_status").len(), 51);
+    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 1);
 }
 
 fn script_output(fake: &FakeTransport, text: &str) {
@@ -1185,6 +1099,7 @@ fn working_with_record<T: OshTransport>(
                 job: job.map(String::from),
                 plan: None,
                 asked: None,
+                session: None,
             })
             .unwrap();
     }
@@ -1498,13 +1413,14 @@ fn entries_after_owner_move(t: &Ticket, to: &str) -> Vec<(String, String)> {
 }
 
 /// The prompt of the first agent started: its inbox's first line.
-fn agent_prompt_sent(fake: &FakeTransport) -> String {
-    let agent = calls_of(fake, "sandbox_exec")
+fn agent_prompt_sent(fake: &FakeTransport, id: &str) -> String {
+    let next = fake
+        .sim()
+        .controls(id)
         .into_iter()
-        .find(|a| a["argv"][9] == "claude")
-        .expect("agent started");
-    let first: Value = serde_json::from_str(agent["argv"][8].as_str().unwrap()).unwrap();
-    first["message"]["content"].as_str().unwrap().to_string()
+        .find(|c| c["op"] == "next" && c["kind"] == "agent")
+        .expect("agent step given");
+    next["prompt"].as_str().unwrap().to_string()
 }
 
 /// The share folder of `sandbox` under the test's home.
@@ -1520,8 +1436,8 @@ fn share_of<T: OshTransport>(env: &Env<T>, sandbox: &str) -> std::path::PathBuf 
 async fn every_sandbox_spec_carries_its_share() {
     // A ticket without attachments still asks for the share, and the folder exists.
     let env = setup(1);
-    queued(&env, Priority::Normal, Context::Personal);
-    script_run(&env.fake, result_file(DONE));
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    script_run(&env.fake, done());
     run_once(&env).await;
     let spec = &calls_of(&env.fake, "sandbox_apply")[0]["spec"];
     let path = share_of(&env, "mh-p-app");
@@ -1530,7 +1446,7 @@ async fn every_sandbox_spec_carries_its_share() {
         json!({"path": path.to_str().unwrap(), "rw": false})
     );
     assert!(path.is_dir());
-    let prompt = agent_prompt_sent(&env.fake);
+    let prompt = agent_prompt_sent(&env.fake, &id);
     assert!(!prompt.contains("/sandbox/attachments") && !prompt.contains(NOTE_SKIPPED));
 }
 
@@ -1538,13 +1454,13 @@ async fn every_sandbox_spec_carries_its_share() {
 async fn attachments_are_copied_under_the_ticket_id() {
     let env = setup(1);
     let id = queued_with(&env, &["bug"], true);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     run_once(&env).await;
     let t = ticket(&env, &id);
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
     let copy = share_of(&env, "mh-p-app").join(&id).join("log.txt");
     assert_eq!(std::fs::read(copy).unwrap(), b"stack trace");
-    let prompt = agent_prompt_sent(&env.fake);
+    let prompt = agent_prompt_sent(&env.fake, &id);
     assert!(
         prompt.contains(&format!("/sandbox/attachments/{id}")),
         "{prompt}"
@@ -1557,7 +1473,7 @@ async fn share_folders_get_default_permissions() {
     use std::os::unix::fs::PermissionsExt;
     let env = setup(1);
     let id = queued_with(&env, &["bug"], true);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     run_once(&env).await;
     let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     // What a plain `create_dir` gives under this umask, as the store's folders get.
@@ -1581,7 +1497,7 @@ async fn staging_replaces_the_ticket_folder_and_skips_symlinks() {
     std::fs::write(&secret, b"secret").unwrap();
     let att = env.store.dir().join(format!("{id}.attachments"));
     std::os::unix::fs::symlink(&secret, att.join("link.txt")).unwrap();
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     run_once(&env).await;
     assert!(folder.join("log.txt").is_file());
     assert!(!folder.join("gone.txt").exists());
@@ -1610,7 +1526,7 @@ async fn work_and_personal_shares_differ() {
         .add_attachment(&id, "log.txt", b"stack trace", "owner")
         .unwrap();
     env.store.queue(&id, "owner").unwrap();
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     run_once(&env).await;
     let spec = &calls_of(&env.fake, "sandbox_apply")[0]["spec"];
     let path = share_of(&env, "mh-w-app");
@@ -1638,7 +1554,7 @@ async fn refused_share_without_attachments_gets_the_same_hint() {
 async fn a_context_change_removes_the_copy_from_the_old_contexts_share() {
     let env = setup_with(1, &format!("{PERSONAL}{WORK}"));
     let id = queued_with(&env, &["bug"], true);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     run_once(&env).await;
     let personal = share_of(&env, "mh-p-app").join(&id);
     assert!(personal.join("log.txt").is_file());
@@ -1660,7 +1576,7 @@ async fn a_context_change_removes_the_copy_from_the_old_contexts_share() {
         .set_status(&id, Status::Backlog, None, "owner")
         .unwrap();
     env.store.queue(&id, "owner").unwrap();
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     run_once(&env).await;
     assert!(
         share_of(&env, "mh-w-app")
@@ -1718,14 +1634,14 @@ async fn refused_share_blocks_with_steps_and_tag_hint() {
 async fn no_attachments_tag_copies_nothing_and_prompt_says_so() {
     let env = setup(1);
     let id = queued_with(&env, &["bug", "no-attachments"], true);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     run_once(&env).await;
     let t = ticket(&env, &id);
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
     let spec = &calls_of(&env.fake, "sandbox_apply")[0]["spec"];
     assert!(spec.get("share").is_some(), "{spec}");
     assert!(!share_of(&env, "mh-p-app").join(&id).exists());
-    let prompt = agent_prompt_sent(&env.fake);
+    let prompt = agent_prompt_sent(&env.fake, &id);
     assert!(prompt.contains(NOTE_SKIPPED), "{prompt}");
     assert!(!prompt.contains("/sandbox/attachments"), "{prompt}");
 }
@@ -1740,7 +1656,7 @@ async fn unqueue_during_run_cancels_job_and_keeps_status() {
         }
     });
     let id = queued(&env, Priority::Normal, Context::Personal);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     env.fake.script("job_status", vec![running()]);
     env.fake.script(
         "job_cancel",
@@ -1774,13 +1690,14 @@ async fn unqueue_during_run_cancels_job_and_keeps_status() {
 async fn two_overlapping_ticks_start_one_run() {
     let env = setup(2);
     let id = queued(&env, Priority::Normal, Context::Personal);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     tokio::join!(env.runner.tick(), env.runner.tick());
     env.runner.wait_idle().await;
     let t = ticket(&env, &id);
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
     assert_eq!(calls_of(&env.fake, "sandbox_apply").len(), 1);
-    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 3);
+    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 1);
+    assert_eq!(env.fake.sim().starts(&id).len(), 1);
     let starts = t
         .history
         .iter()
@@ -1889,6 +1806,7 @@ async fn resume_removes_records_of_tickets_no_longer_working() {
                 job: Some("j".into()),
                 plan: None,
                 asked: None,
+                session: None,
             })
             .unwrap();
     }
@@ -1920,11 +1838,9 @@ async fn retry_of_blocked_ticket_reuses_sandbox_name() {
         "sandbox_apply",
         vec![Ok(json!({"action": "unchanged", "name": sandbox_of(&id)}))],
     );
-    env.fake.script(
-        "sandbox_exec",
-        vec![job("j-prepare-2"), job("j-agent"), result_file(DONE)],
-    );
+    env.fake.script("sandbox_exec", vec![job("j-prepare-2")]);
     env.fake.script("job_status", vec![exited(0)]);
+    env.fake.sim().auto_all(done());
     run_once(&env).await;
     let t = ticket(&env, &id);
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
@@ -1943,91 +1859,6 @@ async fn retry_of_blocked_ticket_reuses_sandbox_name() {
     for e in &execs {
         assert_eq!(e["name"], json!(sandbox_of(&id)));
     }
-}
-
-/// A reused sandbox holding an earlier run's `/sandbox/result.json`: the `cat` reads that
-/// stale file unless a stage removed it first. Records whether the removal came before
-/// the agent started.
-struct StaleResultFile {
-    fake: Arc<FakeTransport>,
-    removed: std::sync::atomic::AtomicBool,
-    removed_before_agent: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl OshTransport for StaleResultFile {
-    async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
-        if tool == "sandbox_exec" {
-            let argv: Vec<String> = args["argv"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|a| a.as_str().unwrap().to_string())
-                .collect();
-            if removes_ticket_result(&argv) {
-                self.removed.store(true, Ordering::SeqCst);
-            }
-            if argv.iter().any(|a| a == "claude") {
-                self.removed_before_agent
-                    .store(self.removed.load(Ordering::SeqCst), Ordering::SeqCst);
-            }
-            if argv.len() == 2 && argv[0] == "cat" && argv[1].ends_with("/result.json") {
-                self.fake.call(tool, args).await?;
-                return Ok(if self.removed.load(Ordering::SeqCst) {
-                    json!({"exit_code": 1, "stdout": "", "stderr": "cat: /sandbox/result.json: No such file or directory"})
-                } else {
-                    json!({"exit_code": 0, "stdout": DONE, "stderr": ""})
-                });
-            }
-        }
-        self.fake.call(tool, args).await
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn stale_result_file_in_a_reused_sandbox_never_counts() {
-    let before_agent = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flag = before_agent.clone();
-    let env = setup_transport(1, PERSONAL, move |fake, _| StaleResultFile {
-        fake,
-        removed: Default::default(),
-        removed_before_agent: flag,
-    });
-    let id = queued(&env, Priority::Normal, Context::Personal);
-    // The sandbox is reused, and the agent exits 0 without writing a result.
-    env.fake.script(
-        "sandbox_apply",
-        vec![Ok(json!({"action": "unchanged", "name": sandbox_of(&id)}))],
-    );
-    env.fake.script(
-        "sandbox_exec",
-        vec![job("j-prepare"), job("j-agent"), result_file("unused")],
-    );
-    env.fake.script("job_status", vec![exited(0)]);
-    run_once(&env).await;
-    let t = ticket(&env, &id);
-    let r = blocked_reason(&t);
-    assert!(r.contains("missing"), "{r}");
-    assert_eq!(t.pr_url, None);
-    assert!(
-        before_agent.load(Ordering::SeqCst),
-        "the removal must run before the agent stage"
-    );
-    let execs = calls_of(&env.fake, "sandbox_exec");
-    assert_eq!(execs.len(), 3, "{execs:#?}");
-    let prepare: Vec<String> = serde_json::from_value(execs[0]["argv"].clone()).unwrap();
-    assert!(removes_ticket_result(&prepare), "{prepare:?}");
-    assert_eq!(prepare[7], files(&id).dir);
-}
-
-/// Whether `argv` is a new run's `prepare` given a ticket folder (`$4`), whose result file
-/// it removes.
-fn removes_ticket_result(argv: &[String]) -> bool {
-    argv.len() == 9
-        && argv[7].starts_with("/sandbox/tickets/")
-        && argv[8] == "new"
-        && argv[2].lines().any(|l| {
-            l == r#"rm -f -- "$files/result.json" "$files/step-result.json" "$files/question.json""#
-        })
 }
 
 const WORK: &str = "[contexts.work]\nrepo_url_template = \"https://work.example.com/{project}.git\"\nproviders = [\"claude-work\"]\n";
@@ -2053,7 +1884,7 @@ async fn context_is_part_of_the_sandbox_name() {
         )
         .unwrap();
     env.store.queue(&id, "owner").unwrap();
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     run_once(&env).await;
     assert_eq!(ticket(&env, &id).status, Status::InReview);
 
@@ -2072,14 +1903,7 @@ async fn context_is_part_of_the_sandbox_name() {
 
 #[tokio::test(start_paused = true)]
 async fn lost_reply_at_exec_start_blocks_and_never_starts_a_second_copy() {
-    for (execs, stage, n) in [
-        (vec![unreachable(), job("j-again")], "prepare", 1),
-        (
-            vec![job("j-prepare"), unreachable(), job("j-again")],
-            "agent",
-            2,
-        ),
-    ] {
+    for (execs, stage, n) in [(vec![unreachable(), job("j-again")], "prepare", 1)] {
         let env = setup(1);
         let id = queued(&env, Priority::Normal, Context::Personal);
         env.fake.script("sandbox_apply", vec![Ok(json!({}))]);
@@ -2119,22 +1943,25 @@ async fn resume_with_jobless_record_blocks() {
 #[tokio::test(start_paused = true)]
 async fn finish_does_not_overwrite_a_status_the_owner_changed() {
     for (result, to, word) in [
-        (DONE, Status::Backlog, "https://github.com/o/app/pull/7"),
+        (done(), Status::Backlog, "https://github.com/o/app/pull/7"),
         (
-            r#"{"status":"stuck","reason":"needs a database"}"#,
+            AutoReply::Stuck("needs a database".into()),
             Status::Done,
             "needs a database",
         ),
     ] {
+        // The run's end cancels its event tail, right before it writes the status.
         let env = hooked(move |s, tool, args| {
-            if tool == "sandbox_exec" && reads_result(&args["argv"]) {
+            if tool == "job_cancel"
+                && args["job"]
+                    .as_str()
+                    .is_some_and(|j| j.starts_with("events-"))
+            {
                 owner_moves_working(s, to);
             }
         });
         let id = queued(&env, Priority::Normal, Context::Personal);
-        script_run(&env.fake, result_file(result));
-        // The agent's output, so its transcript is saved (that ends after the run).
-        script_output(&env.fake, "");
+        script_run(&env.fake, result);
         run_once(&env).await;
         let t = ticket(&env, &id);
         assert_eq!(t.status, to, "{:#?}", t.history);
@@ -2179,15 +2006,10 @@ async fn resume_counts_resumed_tickets_against_max_concurrent() {
     assert_eq!(ticket(&env, &b).status, Status::Queued);
 
     env.fake.script("job_status", vec![exited(0)]);
-    env.fake.script(
-        "sandbox_exec",
-        vec![
-            result_file(DONE),
-            job("j-b1"),
-            job("j-b2"),
-            result_file(DONE),
-        ],
-    );
+    // The resumed run's legacy agent reads its result file; the next one is a session.
+    env.fake
+        .script("sandbox_exec", vec![result_file(DONE), job("j-b1")]);
+    env.fake.sim().auto_all(done());
     env.fake.script("sandbox_apply", vec![Ok(json!({}))]);
     env.runner.wait_idle().await;
     assert_eq!(ticket(&env, &a).status, Status::InReview);
@@ -2281,6 +2103,7 @@ fn working_record_for<T: OshTransport>(env: &Env<T>, context: Context, stage: &s
             job: Some("j-agent".into()),
             plan: None,
             asked: None,
+            session: None,
         })
         .unwrap();
     id
@@ -2626,6 +2449,15 @@ mod playbooks {
             if (self.before)(self, tool, &args) {
                 std::future::pending::<()>().await;
             }
+            // The ticket's session: the fake's own simulation answers. A step given is
+            // noted among the calls as `session_next`, so `cmds` keeps the order.
+            if session_call(tool, &args) {
+                let a = &args["argv"];
+                if a[2] == millhouse::session_ctl::CONTROL_SCRIPT && a[5] == "next" {
+                    let _ = self.fake.call("session_next", json!({"next": a[6]})).await;
+                }
+                return self.fake.call(tool, args).await;
+            }
             // Recorded only.
             let _ = self.fake.call(tool, args.clone()).await;
             // The screenshot listing: no files (the fake already left it unrecorded).
@@ -2754,6 +2586,8 @@ mod playbooks {
             before: Box::new(before),
         });
         write_playbooks(&env, files);
+        // Every step the session is given passes (the agent's with pull request 7).
+        env.fake.sim().auto_all(super::done());
         env
     }
 
@@ -2807,10 +2641,24 @@ mod playbooks {
         }
     }
 
+    /// The commands osh ran and the steps the session was given, in order: a step of
+    /// kind `agent` or `follow_up` as `Agent`, a verdict step as `Claude`.
     fn cmds<T: OshTransport>(env: &Env<T>) -> Vec<Cmd> {
-        calls_of(&env.fake, "sandbox_exec")
-            .iter()
-            .map(|a| cmd(&strs(&a["argv"])))
+        env.fake
+            .calls()
+            .into_iter()
+            .filter_map(|(tool, a)| match tool.as_str() {
+                "sandbox_exec" => Some(cmd(&strs(&a["argv"]))),
+                "session_next" => {
+                    let n: Value = serde_json::from_str(a["next"].as_str().unwrap()).unwrap();
+                    let prompt = n["prompt"].as_str().unwrap().to_string();
+                    Some(match n["kind"].as_str().unwrap() {
+                        "verdict" => Cmd::Claude(prompt),
+                        _ => Cmd::Agent(prompt),
+                    })
+                }
+                _ => None,
+            })
             .collect()
     }
 
@@ -2857,20 +2705,15 @@ mod playbooks {
         let t = ticket(&env, &id);
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
         let c = cmds(&env);
-        assert_eq!(c.len(), 3, "{c:?}");
+        assert_eq!(c.len(), 2, "{c:?}");
         assert_eq!(c[0], Cmd::Prepare);
         assert!(matches!(&c[1], Cmd::Agent(_)));
-        assert_eq!(c[2], Cmd::Cat(files(&id).result()));
-        assert_eq!(
-            calls_of(&env.fake, "sandbox_exec")[1]["argv"][2],
-            json!(CLAUDE_STEP_SCRIPT)
-        );
 
         // No retries: a stuck agent blocks with today's reason and no roadblock note.
-        let env = sim(&[], |c| match c {
-            Cmd::Cat(_) => (0, r#"{"status":"stuck","reason":"needs a db"}"#.into()),
-            _ => (0, String::new()),
-        });
+        let env = sim(&[], passing(Count::default()));
+        env.fake
+            .sim()
+            .auto_all(AutoReply::Stuck("needs a db".into()));
         let id = queued(&env, Priority::Normal, Context::Personal);
         run_once(&env).await;
         let t = ticket(&env, &id);
@@ -2889,11 +2732,10 @@ mod playbooks {
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
         assert_eq!(t.pr_url.as_deref(), Some("https://github.com/o/app/pull/7"));
         let c = cmds(&env);
-        assert_eq!(c.len(), 4, "{c:?}");
+        assert_eq!(c.len(), 3, "{c:?}");
         assert_eq!(c[0], Cmd::Prepare);
         assert!(matches!(&c[1], Cmd::Agent(_)));
-        assert_eq!(c[2], Cmd::Cat(files(&id).result()));
-        assert_eq!(c[3], Cmd::Run("cargo test".into()));
+        assert_eq!(c[2], Cmd::Run("cargo test".into()));
         assert!(env.state.all().is_empty());
     }
 
@@ -2904,6 +2746,13 @@ mod playbooks {
             flaky_tests(1, "test login::works FAILED\n", Count::default()),
         );
         let id = queued(&env, Priority::Normal, Context::Personal);
+        env.fake.sim().replies(
+            &id,
+            vec![
+                AutoReply::Done(Some("https://github.com/o/app/pull/7".into())),
+                AutoReply::Done(Some("https://github.com/o/app/pull/8".into())),
+            ],
+        );
         run_once(&env).await;
         let t = ticket(&env, &id);
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
@@ -2913,11 +2762,14 @@ mod playbooks {
         assert_eq!(runs.len(), 2, "{c:?}");
         let a = agents(&c);
         assert_eq!(a.len(), 2, "{c:?}");
-        assert!(a[1].starts_with(&a[0]));
+        // The retry's prompt is the first one's (under its own header), then the failure.
+        let body = |p: &str| p.split_once("\n\n").unwrap().1.to_string();
+        assert!(body(&a[1]).starts_with(&body(&a[0])));
         assert!(a[1].contains("cargo test"), "{}", a[1]);
         assert!(a[1].contains("test login::works FAILED"), "{}", a[1]);
-        // Prepare runs once; the retry starts at the agent.
+        // Prepare runs once; the retry starts at the agent, in the same session.
         assert_eq!(c.iter().filter(|c| **c == Cmd::Prepare).count(), 1);
+        assert_eq!(env.fake.sim().starts(&id).len(), 1);
         let n = notes(&t, "runner: try 1 hit a roadblock");
         assert_eq!(n.len(), 1, "{:#?}", t.history);
         assert!(
@@ -2933,11 +2785,11 @@ mod playbooks {
     async fn stuck_agent_retries_and_blocks_after_attempts() {
         let env = sim(
             &[("base.toml", "[roadblock]\nattempts = 1\n")],
-            |c| match c {
-                Cmd::Cat(_) => (0, r#"{"status":"stuck","reason":"needs a db"}"#.into()),
-                _ => (0, String::new()),
-            },
+            passing(Count::default()),
         );
+        env.fake
+            .sim()
+            .auto_all(AutoReply::Stuck("needs a db".into()));
         let id = queued(&env, Priority::Normal, Context::Personal);
         run_once(&env).await;
         let t = ticket(&env, &id);
@@ -2954,16 +2806,12 @@ mod playbooks {
 
     #[tokio::test(start_paused = true)]
     async fn instruction_verdict_fail_is_a_roadblock() {
-        let verdicts = Count::default();
-        let pass = passing(Count::default());
-        let env = sim(&[("base.toml", REVIEW)], move |c| match c {
-            Cmd::Cat(f) if f.ends_with("/step-result.json") && verdicts.n() == 1 => (
-                0,
-                r#"{"status":"fail","reason":"the diff is too big"}"#.into(),
-            ),
-            c => pass(c),
-        });
+        let env = sim(&[("base.toml", REVIEW)], passing(Count::default()));
         let id = queued(&env, Priority::Normal, Context::Personal);
+        env.fake.sim().replies(
+            &id,
+            vec![super::done(), AutoReply::Fail("the diff is too big".into())],
+        );
         run_once(&env).await;
         let t = ticket(&env, &id);
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
@@ -2971,37 +2819,29 @@ mod playbooks {
         let a = agents(&c);
         assert_eq!(a.len(), 2, "{c:?}");
         assert!(a[1].contains("the diff is too big") && a[1].contains("`review`"));
-        // Each instruction run is followed by its verdict read.
-        let claude: Vec<usize> = (0..c.len())
-            .filter(|&i| matches!(c[i], Cmd::Claude(_)))
-            .collect();
-        assert_eq!(claude.len(), 2, "{c:?}");
-        for i in claude {
-            assert_eq!(c[i + 1], Cmd::Cat(files(&id).step_result()));
-        }
+        // Each instruction is a step given to the session, judged by its report.
+        let claude = c.iter().filter(|c| matches!(c, Cmd::Claude(_))).count();
+        assert_eq!(claude, 2, "{c:?}");
         let n = notes(&t, "runner: try 1 hit a roadblock");
         assert!(n[0].contains("review") && n[0].contains("the diff is too big"));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn instruction_without_verdict_file_is_a_roadblock() {
-        let pass = passing(Count::default());
+    async fn instruction_stuck_is_a_roadblock() {
         let env = sim(
             &[("base.toml", &format!("{REVIEW}[roadblock]\nattempts = 1\n"))],
-            move |c| match c {
-                Cmd::Cat(f) if f.ends_with("/step-result.json") => (1, "cat: no such file".into()),
-                c => pass(c),
-            },
+            passing(Count::default()),
         );
         let id = queued(&env, Priority::Normal, Context::Personal);
+        let stuck = || AutoReply::Stuck("no reviewer".into());
+        env.fake
+            .sim()
+            .replies(&id, vec![super::done(), stuck(), super::done(), stuck()]);
         run_once(&env).await;
         let t = ticket(&env, &id);
         let r = blocked_reason(&t);
         assert!(r.starts_with("gave up after 2 tries: "), "{r}");
-        assert!(
-            r.contains("/step-result.json") && r.contains("missing"),
-            "{r}"
-        );
+        assert!(r.contains("stage review: step failed: no reviewer"), "{r}");
         assert_eq!(agents(&cmds(&env)).len(), 2);
     }
 
@@ -3030,25 +2870,22 @@ mod playbooks {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn verdict_read_error_in_a_before_step_blocks_without_retry() {
-        let pass = passing(Count::default());
+    async fn failed_instruction_in_a_before_step_blocks_without_retry() {
         let env = sim(
             &[(
                 "base.toml",
                 "[[before]]\ninstruction = \"Check the setup.\"\n[roadblock]\nattempts = 2\n",
             )],
-            move |c| match c {
-                Cmd::Cat(f) if f.ends_with("/step-result.json") => {
-                    (999, "osh refuses the read".into())
-                }
-                c => pass(c),
-            },
+            passing(Count::default()),
         );
+        env.fake
+            .sim()
+            .auto_all(AutoReply::Fail("no database".into()));
         let id = queued(&env, Priority::Normal, Context::Personal);
         run_once(&env).await;
         let t = ticket(&env, &id);
         let r = blocked_reason(&t);
-        assert!(r.contains("osh refuses the read"), "{r}");
+        assert!(r.contains("step failed: no database"), "{r}");
         assert!(!r.starts_with("gave up"), "{r}");
         assert!(agents(&cmds(&env)).is_empty());
         assert!(notes(&t, ROADBLOCK).is_empty(), "{:#?}", t.history);
@@ -3112,8 +2949,9 @@ mod playbooks {
     #[tokio::test(start_paused = true)]
     async fn the_status_names_each_steps_job_while_it_runs() {
         let status = RunnerStatus::default();
-        // At each poll of a job: the step shown then, its job and whether it is Claude's.
-        type Seen = Arc<Mutex<Vec<(String, bool, Option<String>, String)>>>;
+        // At each poll: the step shown then, whether it is Claude's, its job, and the job
+        // polled (none for the session's event tail).
+        type Seen = Arc<Mutex<Vec<(String, bool, Option<String>, Option<String>)>>>;
         let seen: Seen = Default::default();
         let (st, sn) = (status.clone(), seen.clone());
         let env = sim_full(
@@ -3123,9 +2961,12 @@ mod playbooks {
             passing(Count::default()),
             move |_, tool, args| {
                 if tool == "job_status" {
+                    let polled = args["job"].as_str().unwrap();
+                    let polled = (!polled.starts_with("events-")).then(|| polled.to_string());
                     for (_, p) in st.steps() {
-                        let polled = args["job"].as_str().unwrap().to_string();
-                        sn.lock().unwrap().push((p.step, p.claude, p.job, polled));
+                        sn.lock()
+                            .unwrap()
+                            .push((p.step, p.claude, p.job, polled.clone()));
                     }
                 }
                 false
@@ -3136,12 +2977,15 @@ mod playbooks {
         assert_eq!(ticket(&env, &id).status, Status::InReview);
         let seen = seen.lock().unwrap().clone();
         assert!(!seen.is_empty());
-        for (step, _, job, polled) in &seen {
-            assert_eq!(job.as_deref(), Some(polled.as_str()), "{step}");
+        for (step, claude, job, polled) in &seen {
+            match polled {
+                Some(p) => assert_eq!(job.as_deref(), Some(p.as_str()), "{step}"),
+                // A prompt step has no job of its own.
+                None => assert!(*claude && job.is_none(), "{step}"),
+            }
         }
         let kinds: Vec<(String, bool)> = seen.iter().map(|s| (s.0.clone(), s.1)).collect();
         assert!(kinds.contains(&("cargo test".into(), false)), "{kinds:?}");
-        assert!(kinds.iter().any(|(_, claude)| *claude), "{kinds:?}");
         assert!(status.steps().is_empty());
     }
 
@@ -3335,6 +3179,7 @@ mod playbooks {
         let fake = Arc::new(FakeTransport::new());
         fake.answer_no_screenshots(true);
         fake.answer_no_question(true);
+        fake.sim().on();
         let state = RunnerState::open(env.dir.path().join("runner-state.json")).unwrap();
         let sim = Sim {
             fake: fake.clone(),
@@ -3367,40 +3212,47 @@ mod playbooks {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn restart_after_roadblock_resumes_the_appended_retry() {
         let jobs = Jobs::default();
         let results = Count::default();
-        let agent_starts = Count::default();
+        let test_runs = Count::default();
         let frozen = Arc::new(AtomicBool::new(false));
-        let (f1, f2, a) = (frozen.clone(), frozen.clone(), agent_starts.clone());
+        let (f1, f2, n) = (frozen.clone(), frozen.clone(), test_runs.clone());
         let tests = flaky_tests(1, "boom", results.clone());
         let env = sim_full(
             &[("base.toml", CARGO_TEST)],
             RunnerStatus::default(),
             jobs.clone(),
             move |c| {
-                if matches!(c, Cmd::Agent(_)) && a.n() == 2 {
+                if matches!(c, Cmd::Run(_)) && n.n() == 2 {
                     f1.store(true, Ordering::SeqCst);
                 }
                 tests(c)
             },
-            // The first runner goes away once the retry agent's job has started.
-            move |_, tool, _| tool == "job_status" && f2.load(Ordering::SeqCst),
+            // The first runner goes away once the retry's tests have started.
+            move |_, tool, args| {
+                tool == "job_status"
+                    && f2.load(Ordering::SeqCst)
+                    && !args["job"].as_str().unwrap().starts_with("events-")
+            },
         );
         let id = queued(&env, Priority::Normal, Context::Personal);
         env.runner.tick().await;
         eventually(|| {
             env.state
                 .get(&id)
-                .is_some_and(|r| r.stage == "agent (try 2)" && r.job.is_some())
+                .and_then(|r| r.plan)
+                .is_some_and(|p| p.attempt == 2 && p.index == 6)
+                && env.state.get(&id).is_some_and(|r| r.job.is_some())
         })
         .await;
         let rec = env.state.get(&id).unwrap();
         let plan = rec.plan.as_ref().expect("saved plan");
-        assert_eq!(plan.attempt, 2);
-        assert_eq!(plan.steps[plan.index].name, "agent (try 2)");
+        assert_eq!(plan.steps[plan.index].name, "cargo test");
+        assert!(rec.session.is_some());
         let first = cmds(&env);
+        assert_eq!(agents(&first).len(), 2);
 
         // Playbooks edited while the runner was down never reach the resumed run.
         write_playbooks(&env, &[("base.toml", "[[after]]\nrun = \"make lint\"\n")]);
@@ -3410,70 +3262,67 @@ mod playbooks {
         env2.runner.wait_idle().await;
         let t = ticket(&env2, &id);
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-        assert_eq!(t.pr_url.as_deref(), Some("https://github.com/o/app/pull/8"));
-        // The second runner counted the retry's inbox and followed its job, then read the
-        // result and ran the tests.
+        // The second runner followed the retry's test job to its end, nothing more.
         assert_eq!(
             calls_of(&env2.fake, "job_status")[0]["job"],
             json!(rec.job.clone().unwrap())
         );
-        let second = cmds(&env2);
-        assert_eq!(
-            second,
-            [
-                Cmd::Count,
-                Cmd::Cat(files(&id).result()),
-                Cmd::Run("cargo test".into())
-            ]
-        );
-        assert_eq!(agents(&first).len() + agents(&second).len(), 2);
-        assert_eq!(tests_after.get(), 1);
+        assert!(cmds(&env2).is_empty(), "{:?}", cmds(&env2));
+        assert_eq!(tests_after.get(), 0);
         assert!(env2.state.all().is_empty());
     }
 
-    #[tokio::test]
-    async fn restart_during_check_result_rereads_the_result() {
-        let jobs = Jobs::default();
-        let results = Count::default();
-        let frozen = Arc::new(AtomicBool::new(false));
-        let f = frozen.clone();
-        let env = sim_full(
-            &[("base.toml", CARGO_TEST)],
-            RunnerStatus::default(),
-            jobs.clone(),
-            passing(results.clone()),
-            // The first runner goes away while reading the result.
-            move |_, tool, args| {
-                let read = tool == "sandbox_exec" && reads_result(&args["argv"]);
-                if read {
-                    f.store(true, Ordering::SeqCst);
-                }
-                read
-            },
+    #[tokio::test(start_paused = true)]
+    async fn restart_at_check_result_judges_the_saved_report() {
+        use millhouse::playbooks::{Selection, StepDef, StepKind};
+        let env = sim(&[("base.toml", CARGO_TEST)], passing(Count::default()));
+        let id = working_with_record(&env, None, None);
+        let sel = Selection {
+            after: vec![StepDef {
+                name: "cargo test".into(),
+                kind: StepKind::Run("cargo test".into()),
+                max_secs: None,
+                budget: Default::default(),
+            }],
+            ..Selection::default()
+        };
+        let mut plan = millhouse::playbook::build_plan(
+            &sel,
+            &ticket(&env, &id),
+            "https://example.com/app.git",
+            "app",
+            &AttachmentNote::None,
+            None,
+            "20261124T100000".into(),
         );
-        let id = queued(&env, Priority::Normal, Context::Personal);
-        env.runner.tick().await;
-        eventually(|| frozen.load(Ordering::SeqCst)).await;
-        let rec = env.state.get(&id).unwrap();
-        assert_eq!(
-            (rec.stage.as_str(), rec.job.as_deref()),
-            ("check-result", None)
-        );
-
-        let tests = Count::default();
-        let env2 = restarted(&env, jobs, results, tests.clone());
-        env2.runner.resume().await;
-        env2.runner.wait_idle().await;
-        let t = ticket(&env2, &id);
+        plan.index = 2;
+        assert_eq!(plan.steps[2].name, "check-result");
+        plan.report = Some(millhouse::session_events::Report::Done {
+            step: "2".into(),
+            result: millhouse::session_events::Verdict::Pass,
+            summary: "ok".into(),
+            pr_url: Some("https://github.com/o/app/pull/7".into()),
+        });
+        env.state
+            .put(RunRecord {
+                ticket: id.clone(),
+                sandbox: sandbox_of(&id),
+                stage: "check-result".into(),
+                job: None,
+                plan: Some(plan),
+                asked: None,
+                session: None,
+            })
+            .unwrap();
+        env.runner.resume().await;
+        env.runner.wait_idle().await;
+        let t = ticket(&env, &id);
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-        assert_eq!(
-            cmds(&env2),
-            [Cmd::Cat(files(&id).result()), Cmd::Run("cargo test".into())]
-        );
+        assert_eq!(t.pr_url.as_deref(), Some("https://github.com/o/app/pull/7"));
+        assert_eq!(cmds(&env), [Cmd::Run("cargo test".into())]);
         // Only the tests' own job is followed: nothing from before the restart.
-        let polled = calls_of(&env2.fake, "job_status");
+        let polled = calls_of(&env.fake, "job_status");
         assert_eq!(polled.len(), 1, "{polled:?}");
-        assert_eq!(tests.get(), 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3525,7 +3374,7 @@ mod playbooks {
 
     #[tokio::test(start_paused = true)]
     async fn owner_moving_the_ticket_during_a_retry_cancels() {
-        let agent_starts = Count::default();
+        let gives = Count::default();
         let moved_at: Arc<Mutex<Option<usize>>> = Arc::default();
         let m = moved_at.clone();
         let env = sim_full(
@@ -3533,15 +3382,21 @@ mod playbooks {
             RunnerStatus::default(),
             Jobs::default(),
             flaky_tests(1, "boom", Count::default()),
-            // The owner moves the ticket as the retry agent starts.
+            // The owner moves the ticket as the retry agent's step is given.
             move |sim, tool, args| {
+                let a = &args["argv"];
                 if tool == "sandbox_exec"
-                    && args["wait_secs"] == 0
-                    && matches!(cmd(&strs(&args["argv"])), Cmd::Agent(_))
-                    && agent_starts.n() == 2
+                    && a[2] == millhouse::session_ctl::CONTROL_SCRIPT
+                    && a[5] == "next"
+                    && gives.n() == 2
                 {
                     owner_moves_working(&sim.store, Status::Backlog);
-                    *m.lock().unwrap() = Some(calls_of(&sim.fake, "sandbox_exec").len());
+                    let n = sim
+                        .fake
+                        .calls()
+                        .into_iter()
+                        .filter(|(t, _)| t == "sandbox_exec" || t == "session_next");
+                    *m.lock().unwrap() = Some(n.count());
                 }
                 false
             },
@@ -3551,12 +3406,11 @@ mod playbooks {
         let t = ticket(&env, &id);
         assert_eq!(t.status, Status::Backlog, "{:#?}", t.history);
         let at = moved_at.lock().unwrap().expect("owner moved the ticket");
-        // The retry agent's own start is the last exec; its job is cancelled.
+        // The retry's step is the last thing given; the session is left alone.
         let c = cmds(&env);
         assert_eq!(c.len(), at + 1, "{c:?}");
         assert!(matches!(c[at], Cmd::Agent(_)));
-        let cancelled = calls_of(&env.fake, "job_cancel");
-        assert_eq!(cancelled.len(), 1, "{cancelled:?}");
+        assert!(calls_of(&env.fake, "job_cancel").is_empty());
         assert_eq!(
             t.history.last().unwrap().text,
             format!("comment: {CANCELLED_NOTE}")
@@ -3578,8 +3432,14 @@ mod playbooks {
             status,
             Jobs::default(),
             flaky_tests(1, "boom", Count::default()),
+            // At each poll of a job, and as each step is given to the session.
             move |_, tool, args| {
-                if tool == "job_status" || (tool == "sandbox_exec" && args["argv"][0] == "cat") {
+                let given = tool == "sandbox_exec"
+                    && args["argv"][2] == millhouse::session_ctl::CONTROL_SCRIPT
+                    && args["argv"][5] == "next";
+                let polled =
+                    tool == "job_status" && !args["job"].as_str().unwrap().starts_with("events-");
+                if given || polled {
                     for (_, p) in st.steps() {
                         s.lock()
                             .unwrap()
@@ -3597,10 +3457,8 @@ mod playbooks {
         let want: Vec<Progress> = [
             ("prepare", 1, 4, 1),
             ("agent", 2, 4, 1),
-            ("check-result", 3, 4, 1),
             ("cargo test", 4, 4, 1),
             ("agent (try 2)", 5, 7, 2),
-            ("check-result", 6, 7, 2),
             ("cargo test", 7, 7, 2),
         ]
         .into_iter()
@@ -3610,2042 +3468,12 @@ mod playbooks {
         assert!(env.status.steps().is_empty(), "cleared at the end");
     }
 
-    // ---- Claude usage budgets ----
-
-    mod budgets {
-        use super::*;
-        use std::collections::VecDeque;
-        use tokio::time::{Instant, sleep};
-
-        /// Poll interval of these runners: a usage-limit wait is 15 minutes or more.
-        const SLOW: Duration = Duration::from_secs(1);
-        const MIN: Duration = Duration::from_secs(60);
-        const PAUSE: Duration = Duration::from_secs(15 * 60);
-        /// How late a wait may end: a few poll intervals.
-        const SLACK: Duration = Duration::from_secs(10);
-        const LIMIT_NOTE: &str = "Claude usage limit reached";
-
-        fn report(turns: u32, cost: f64, result: &str) -> String {
-            json!({"type": "result", "subtype": "success", "is_error": false,
-                "num_turns": turns, "total_cost_usd": cost, "result": result})
-            .to_string()
-        }
-
-        fn failed_report(subtype: &str, turns: u32, cost: f64, result: &str) -> String {
-            json!({"type": "result", "subtype": subtype, "is_error": true,
-                "num_turns": turns, "total_cost_usd": cost, "result": result})
-            .to_string()
-        }
-
-        /// What Claude Code 2.1.329 prints when the subscription limit refuses the call.
-        fn limit_hit() -> (i64, String) {
-            let r = "You've hit your session limit · resets 3pm (Europe/Berlin)";
-            let v = json!({"type": "result", "subtype": "success", "is_error": true,
-                "api_error": "usage_limit_reached", "api_error_status": 429,
-                "num_turns": 1, "total_cost_usd": 0.0, "result": r});
-            (1, v.to_string())
-        }
-
-        fn ok_run() -> (i64, String) {
-            (0, report(3, 0.1, "done"))
-        }
-
-        type Starts = Arc<Mutex<Vec<(Cmd, Instant)>>>;
-
-        /// Claude steps (agent and instruction) answer in turn from `outs`, then with
-        /// `ok_run()`; each start is recorded. Other commands pass.
-        fn claude_calls(
-            outs: Vec<(i64, String)>,
-            starts: Starts,
-        ) -> impl Fn(&Cmd) -> (i64, String) + Send + Sync + 'static {
-            let outs = Mutex::new(VecDeque::from(outs));
-            let pass = passing(Count::default());
-            move |c| match c {
-                Cmd::Agent(_) | Cmd::Claude(_) => {
-                    starts.lock().unwrap().push((c.clone(), Instant::now()));
-                    outs.lock().unwrap().pop_front().unwrap_or_else(ok_run)
-                }
-                c => pass(c),
-            }
-        }
-
-        /// The job a call starts, if it starts one of the run's steps.
-        fn started(tool: &str, args: &Value) -> Option<Cmd> {
-            (tool == "sandbox_exec"
-                && args["wait_secs"] == 0
-                && !args["argv"][4]
-                    .as_str()
-                    .is_some_and(|d| d.ends_with("/screenshots")))
-            .then(|| cmd(&strs(&args["argv"])))
-        }
-
-        #[allow(clippy::type_complexity)]
-        fn budget_sim(
-            max: usize,
-            contexts: &str,
-            files: &[(&str, &str)],
-            status: RunnerStatus,
-            jobs: Jobs,
-            exec: impl Fn(&Cmd) -> (i64, String) + Send + Sync + 'static,
-            before: impl Fn(&Sim, &str, &Value) -> bool + Send + Sync + 'static,
-        ) -> Env<Sim> {
-            let env = setup_full(max, contexts, true, status, SLOW, move |fake, store| Sim {
-                fake,
-                store: store.clone(),
-                jobs,
-                exec: Box::new(exec),
-                before: Box::new(before),
-            });
-            write_playbooks(&env, files);
-            env
-        }
-
-        fn bsim(
-            files: &[(&str, &str)],
-            exec: impl Fn(&Cmd) -> (i64, String) + Send + Sync + 'static,
-        ) -> Env<Sim> {
-            budget_sim(
-                1,
-                PERSONAL,
-                files,
-                RunnerStatus::default(),
-                Jobs::default(),
-                exec,
-                |_, _, _| false,
-            )
-        }
-
-        /// The start times of the agent runs (`agent`) or of every Claude step.
-        fn times(starts: &Starts, agents_only: bool) -> Vec<Instant> {
-            starts
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(c, _)| !agents_only || matches!(c, Cmd::Agent(_)))
-                .map(|(_, t)| *t)
-                .collect()
-        }
-
-        fn assert_gap(a: Instant, b: Instant, want: Duration) {
-            let gap = b - a;
-            assert!(gap >= want && gap < want + SLACK, "{gap:?}, want {want:?}");
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn usage_is_recorded_per_claude_step_and_summed() {
-            let status = RunnerStatus::default();
-            let slot: Arc<Mutex<Option<RunnerState>>> = Arc::default();
-            let seen: Arc<Mutex<Vec<(f64, f64)>>> = Arc::default();
-            let (st, sl, se) = (status.clone(), slot.clone(), seen.clone());
-            let outs = vec![
-                (0, report(3, 0.5, "opened the pull request")),
-                (0, report(2, 0.25, "looks fine")),
-            ];
-            let env = budget_sim(
-                1,
-                PERSONAL,
-                &[("base.toml", &format!("{REVIEW}{CARGO_TEST}"))],
-                status,
-                Jobs::default(),
-                claude_calls(outs, Starts::default()),
-                move |_, tool, args| {
-                    if let Some(Cmd::Run(_)) = started(tool, args) {
-                        let state = sl.lock().unwrap().clone().unwrap();
-                        let rec = state.all()[0].plan.clone().unwrap().spent_usd;
-                        let shown = st.steps()[0].1.spent_usd;
-                        se.lock().unwrap().push((rec, shown));
-                    }
-                    false
-                },
-            );
-            *slot.lock().unwrap() = Some(env.state.clone());
-            let id = queued(&env, Priority::Normal, Context::Personal);
-            run_once(&env).await;
-            let t = ticket(&env, &id);
-            assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-            assert_eq!(
-                notes(&t, " turns, ~$"),
-                [
-                    "comment: runner: agent: 3 turns, ~$0.50 (estimate)",
-                    "comment: runner: review: 2 turns, ~$0.25 (estimate)",
-                ]
-            );
-            // Saved with the record and shown on the status before the `run` step.
-            assert_eq!(*seen.lock().unwrap(), [(0.75, 0.75)]);
-            assert!(notes(&t, "no usage report").is_empty(), "{:#?}", t.history);
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn max_turns_report_is_a_roadblock_named_turn_limit() {
-            let out = failed_report("error_max_turns", 30, 0.4, "");
-            let env = bsim(
-                &[("base.toml", CARGO_TEST)],
-                claude_calls(vec![(1, out)], Starts::default()),
-            );
-            let id = queued(&env, Priority::Normal, Context::Personal);
-            run_once(&env).await;
-            let t = ticket(&env, &id);
-            assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-            assert_eq!(
-                notes(&t, ROADBLOCK),
-                ["comment: runner: try 1 hit a roadblock: agent hit its turn limit (30 turns)"]
-            );
-            let a = agents(&cmds(&env));
-            assert_eq!(a.len(), 2);
-            assert!(
-                a[1].contains("agent hit its turn limit (30 turns)"),
-                "{}",
-                a[1]
-            );
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn max_budget_report_is_a_roadblock_named_budget() {
-            let out = failed_report("error_max_budget_usd", 12, 2.0, "");
-            let env = bsim(
-                &[("base.toml", CARGO_TEST)],
-                claude_calls(vec![(1, out)], Starts::default()),
-            );
-            let id = queued(&env, Priority::Normal, Context::Personal);
-            run_once(&env).await;
-            let t = ticket(&env, &id);
-            assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-            assert_eq!(
-                notes(&t, ROADBLOCK),
-                ["comment: runner: try 1 hit a roadblock: agent hit its budget (~$2.00, estimate)"]
-            );
-            assert_eq!(agents(&cmds(&env)).len(), 2);
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn run_budget_used_blocks_instead_of_retrying() {
-            let claude = claude_calls(vec![(0, report(3, 1.5, "done"))], Starts::default());
-            let env = bsim(
-                &[(
-                    "base.toml",
-                    &format!("[budget]\nrun_max_usd = 1.0\n{CARGO_TEST}"),
-                )],
-                move |c| match c {
-                    Cmd::Run(_) => (1, "boom".into()),
-                    c => claude(c),
-                },
-            );
-            let id = queued(&env, Priority::Normal, Context::Personal);
-            run_once(&env).await;
-            let t = ticket(&env, &id);
-            assert_eq!(
-                blocked_reason(&t),
-                "run budget used (~$1.50 of $1.00, estimate): stage cargo test failed with exit code 1: boom"
-            );
-            assert_eq!(agents(&cmds(&env)).len(), 1);
-            assert!(env.state.all().is_empty());
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn limit_hit_waits_then_reruns_the_same_step() {
-            let starts = Starts::default();
-            // No playbook: no retries, so a hit taken as a roadblock would block.
-            let env = bsim(&[], claude_calls(vec![limit_hit()], starts.clone()));
-            let id = queued(&env, Priority::Normal, Context::Personal);
-            env.runner.tick().await;
-            sleep(5 * MIN).await;
-            let t = ticket(&env, &id);
-            assert_eq!(t.status, Status::Working, "{:#?}", t.history);
-            let n = notes(&t, LIMIT_NOTE);
-            assert_eq!(n.len(), 1, "{:#?}", t.history);
-            let paused = env.status.pauses();
-            assert_eq!(paused.len(), 1);
-            assert_eq!(paused[0].0, "personal");
-            let until = paused[0].1;
-            assert_eq!(
-                n[0],
-                format!(
-                    "comment: runner: agent: {LIMIT_NOTE}; waiting until {:02}:{:02} UTC",
-                    until.hour(),
-                    until.minute()
-                )
-            );
-            let steps = env.status.steps();
-            assert_eq!(steps[0].1.step, "agent");
-            assert_eq!(steps[0].1.waiting_until, Some(until));
-            assert_eq!(times(&starts, true).len(), 1);
-
-            env.runner.wait_idle().await;
-            let t = ticket(&env, &id);
-            assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-            let s = times(&starts, true);
-            assert_eq!(s.len(), 2);
-            assert_gap(s[0], s[1], PAUSE);
-            let c = cmds(&env);
-            assert_eq!(c.iter().filter(|c| **c == Cmd::Prepare).count(), 1);
-            assert!(notes(&t, ROADBLOCK).is_empty(), "{:#?}", t.history);
-            assert_eq!(notes(&t, " turns, ~$").len(), 2);
-            // The clean rerun started after the hit: the pause is over.
-            assert!(env.status.pauses().is_empty());
-            assert!(env.state.all().is_empty());
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn limit_hit_pauses_only_that_context() {
-            // One slot: the waiting ticket gives it up.
-            let env = budget_sim(
-                1,
-                &format!("{PERSONAL}{WORK}"),
-                &[],
-                RunnerStatus::default(),
-                Jobs::default(),
-                claude_calls(vec![limit_hit()], Starts::default()),
-                |_, _, _| false,
-            );
-            let a = queued(&env, Priority::Normal, Context::Personal);
-            env.runner.tick().await;
-            sleep(MIN).await;
-            assert_eq!(notes(&ticket(&env, &a), LIMIT_NOTE).len(), 1);
-            let w = queued(&env, Priority::Normal, Context::Work);
-            let b = queued(&env, Priority::Urgent, Context::Personal);
-            env.runner.tick().await;
-            sleep(MIN).await;
-            assert_eq!(ticket(&env, &w).status, Status::InReview);
-            assert_eq!(ticket(&env, &b).status, Status::Queued);
-            assert_eq!(ticket(&env, &a).status, Status::Working);
-            env.runner.wait_idle().await;
-            assert_eq!(ticket(&env, &a).status, Status::InReview);
-            assert_eq!(ticket(&env, &b).status, Status::Queued);
-            run_once(&env).await;
-            assert_eq!(ticket(&env, &b).status, Status::InReview);
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn simultaneous_hits_double_once() {
-            let starts = Starts::default();
-            let env = budget_sim(
-                2,
-                PERSONAL,
-                &[],
-                RunnerStatus::default(),
-                Jobs::default(),
-                claude_calls(vec![limit_hit(); 4], starts.clone()),
-                |_, _, _| false,
-            );
-            let a = queued(&env, Priority::Normal, Context::Personal);
-            let b = queued(&env, Priority::Normal, Context::Personal);
-            run_once(&env).await;
-            for id in [&a, &b] {
-                let t = ticket(&env, id);
-                assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-                assert_eq!(notes(&t, LIMIT_NOTE).len(), 2, "{:#?}", t.history);
-            }
-            let s = times(&starts, true);
-            assert_eq!(s.len(), 6);
-            assert_gap(s[0], s[1], Duration::ZERO);
-            // Two hits at once: one 15-minute pause.
-            assert_gap(s[1], s[2], PAUSE);
-            assert_gap(s[2], s[3], Duration::ZERO);
-            // Two more at once: doubled once, to 30 minutes.
-            assert_gap(s[3], s[4], 2 * PAUSE);
-            assert_gap(s[4], s[5], Duration::ZERO);
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn pause_resets_after_a_clean_step_started_after_the_hit() {
-            let starts = Starts::default();
-            // agent: hit, then clean; review: hit, then clean.
-            let outs = vec![limit_hit(), ok_run(), limit_hit()];
-            let env = bsim(&[("base.toml", REVIEW)], claude_calls(outs, starts.clone()));
-            let id = queued(&env, Priority::Normal, Context::Personal);
-            run_once(&env).await;
-            let t = ticket(&env, &id);
-            assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-            let s = times(&starts, false);
-            assert_eq!(s.len(), 4);
-            assert_gap(s[0], s[1], PAUSE);
-            // The clean agent run reset the pause: 15 minutes again, not 30.
-            assert_gap(s[2], s[3], PAUSE);
-            assert!(env.status.pauses().is_empty());
-        }
-
-        fn paused_runtime() -> tokio::runtime::Runtime {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .start_paused(true)
-                .build()
-                .unwrap()
-        }
-
-        /// Make every `slow:` job of `jobs` run its full count of polls again: the jobs
-        /// are still running when a restarted runner first looks.
-        fn rearm(jobs: &Jobs) {
-            let mut j = jobs.lock().unwrap();
-            let slow: Vec<(String, i64)> = j
-                .iter()
-                .filter_map(|(k, (_, out))| {
-                    let n = out.strip_prefix("slow:")?.lines().next()?.parse().ok()?;
-                    Some((format!("polls:{k}"), n))
-                })
-                .collect();
-            for (k, n) in slow {
-                j.insert(k, (n, String::new()));
-            }
-        }
-
-        /// Two personal tickets with these agent outputs, run by a first process that goes
-        /// away once both have a limit note or `until` holds; then a second process.
-        fn two_then_restart(outs: Vec<(i64, String)>, notes_before: usize) -> (Env<Sim>, Jobs) {
-            let jobs = Jobs::default();
-            let env = budget_sim(
-                2,
-                PERSONAL,
-                &[],
-                RunnerStatus::default(),
-                jobs.clone(),
-                claude_calls(outs, Starts::default()),
-                |_, _, _| false,
-            );
-            queued(&env, Priority::Normal, Context::Personal);
-            queued(&env, Priority::Normal, Context::Personal);
-            let first = paused_runtime();
-            first.block_on(async {
-                env.runner.tick().await;
-                let count = || -> usize {
-                    env.store
-                        .list(&Filter::default())
-                        .into_iter()
-                        .filter_map(|e| match e {
-                            TicketEntry::Ok { ticket, .. } => {
-                                Some(notes(&ticket, LIMIT_NOTE).len())
-                            }
-                            TicketEntry::Broken { .. } => None,
-                        })
-                        .sum()
-                };
-                for _ in 0..60 {
-                    if count() >= notes_before {
-                        break;
-                    }
-                    sleep(SLOW).await;
-                }
-                assert_eq!(count(), notes_before);
-                sleep(3 * SLOW).await;
-            });
-            first.shutdown_background();
-            assert_eq!(env.state.all().len(), 2);
-            rearm(&jobs);
-            (env, jobs)
-        }
-
-        fn ids(env: &Env<Sim>) -> Vec<String> {
-            env.state.all().into_iter().map(|r| r.ticket).collect()
-        }
-
-        #[test]
-        fn restart_with_two_tickets_waiting_pauses_once() {
-            // One hit job ends later than the other after the restart.
-            let late = (1, format!("slow:5\n{}", limit_hit().1));
-            let (env, jobs) = two_then_restart(vec![limit_hit(), late], 2);
-            let tickets = ids(&env);
-            paused_runtime().block_on(async {
-                let starts = Starts::default();
-                let env2 = restarted_with(&env, jobs, SLOW, claude_calls(vec![], starts.clone()));
-                let t0 = Instant::now();
-                env2.runner.resume().await;
-                env2.runner.wait_idle().await;
-                for id in &tickets {
-                    let t = ticket(&env2, id);
-                    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-                }
-                // Both hits come from jobs started before this process: one 15-minute pause.
-                let s = times(&starts, true);
-                assert_eq!(s.len(), 2);
-                for at in s {
-                    let gap = at - t0;
-                    assert!(gap >= PAUSE && gap < PAUSE + SLACK, "{gap:?}");
-                }
-            });
-        }
-
-        #[test]
-        fn resumed_clean_step_keeps_a_pause_made_after_the_restart() {
-            // One agent hits the limit; the other is still running at the restart and
-            // ends clean after the restarted runner has seen the hit again.
-            let clean = (0, format!("slow:30\n{}", report(3, 0.1, "done")));
-            let (env, jobs) = two_then_restart(vec![limit_hit(), clean], 1);
-            let tickets = ids(&env);
-            paused_runtime().block_on(async {
-                let env2 =
-                    restarted_with(&env, jobs, SLOW, claude_calls(vec![], Starts::default()));
-                env2.runner.resume().await;
-                sleep(2 * MIN).await;
-                let done: Vec<&String> = tickets
-                    .iter()
-                    .filter(|id| ticket(&env2, id).status == Status::InReview)
-                    .collect();
-                assert_eq!(done.len(), 1, "the clean one ended");
-                assert!(notes(&ticket(&env2, done[0]), LIMIT_NOTE).is_empty());
-                assert_eq!(env2.status.pauses().len(), 1, "the pause is still on");
-                env2.runner.wait_idle().await;
-                for id in &tickets {
-                    assert_eq!(ticket(&env2, id).status, Status::InReview);
-                }
-            });
-        }
-
-        #[test]
-        fn restart_while_waiting_for_the_limit_reruns_the_step_once() {
-            let jobs = Jobs::default();
-            let env = budget_sim(
-                1,
-                PERSONAL,
-                &[],
-                RunnerStatus::default(),
-                jobs.clone(),
-                claude_calls(vec![(1, limit_hit().1)], Starts::default()),
-                |_, _, _| false,
-            );
-            let id = queued(&env, Priority::Normal, Context::Personal);
-            // The first process hits the limit and goes away while it waits.
-            let first = paused_runtime();
-            first.block_on(async {
-                env.runner.tick().await;
-                for _ in 0..60 {
-                    if !notes(&ticket(&env, &id), LIMIT_NOTE).is_empty() {
-                        break;
-                    }
-                    sleep(SLOW).await;
-                }
-                let t = ticket(&env, &id);
-                assert_eq!(notes(&t, LIMIT_NOTE).len(), 1, "{:#?}", t.history);
-                sleep(MIN).await;
-            });
-            first.shutdown_background();
-            let rec = env.state.get(&id).expect("record while waiting");
-            let plan = rec.plan.clone().unwrap();
-            assert_eq!(plan.steps[plan.index].name, "agent");
-            assert_eq!(rec.stage, "agent");
-            assert!(rec.job.is_some(), "{rec:?}");
-            assert_eq!(ticket(&env, &id).status, Status::Working);
-
-            let second = paused_runtime();
-            second.block_on(async {
-                let starts = Starts::default();
-                let env2 = restarted_with(&env, jobs, SLOW, claude_calls(vec![], starts.clone()));
-                let t0 = Instant::now();
-                env2.runner.resume().await;
-                env2.runner.wait_idle().await;
-                let t = ticket(&env2, &id);
-                assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-                // It followed the ended job, saw the hit again, waited, then ran it once.
-                assert_eq!(
-                    calls_of(&env2.fake, "job_status")[0]["job"],
-                    json!(rec.job.clone().unwrap())
-                );
-                assert_eq!(agents(&cmds(&env2)).len(), 1);
-                assert_eq!(notes(&t, LIMIT_NOTE).len(), 2, "{:#?}", t.history);
-                assert_gap(t0, times(&starts, true)[0], PAUSE);
-                assert!(env2.state.all().is_empty());
-            });
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn owner_moving_a_waiting_ticket_cancels() {
-            let starts = Starts::default();
-            let env = bsim(&[], claude_calls(vec![limit_hit()], starts.clone()));
-            let id = queued(&env, Priority::Normal, Context::Personal);
-            env.runner.tick().await;
-            sleep(MIN).await;
-            assert_eq!(notes(&ticket(&env, &id), LIMIT_NOTE).len(), 1);
-            owner_moves_working(&env.store, Status::Backlog);
-            let t0 = Instant::now();
-            env.runner.wait_idle().await;
-            assert!(t0.elapsed() < SLACK, "{:?}", t0.elapsed());
-            let t = ticket(&env, &id);
-            assert_eq!(t.status, Status::Backlog, "{:#?}", t.history);
-            assert_eq!(
-                t.history.last().unwrap().text,
-                format!("comment: {CANCELLED_NOTE}")
-            );
-            assert_eq!(times(&starts, true).len(), 1);
-            // The job had ended: nothing to cancel.
-            assert!(calls_of(&env.fake, "job_cancel").is_empty());
-            assert!(env.state.all().is_empty());
-            assert!(env.status.steps().is_empty());
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn missing_report_is_noted_and_judged_as_before() {
-            // The report is looked for in the last 4 MB only.
-            let cases = [
-                (0, "plain text, no report".to_string(), "no JSON report"),
-                (0, "x".repeat(5 << 20), "no JSON report"),
-            ];
-            for (code, out, why) in cases {
-                let env = bsim(&[], claude_calls(vec![(code, out)], Starts::default()));
-                let id = queued(&env, Priority::Normal, Context::Personal);
-                run_once(&env).await;
-                let t = ticket(&env, &id);
-                assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-                let n = notes(&t, "no usage report");
-                assert_eq!(n.len(), 1, "{:#?}", t.history);
-                assert!(n[0].starts_with("comment: runner: agent: no usage report ("));
-                assert!(n[0].contains(why), "{}", n[0]);
-            }
-            // A failed step without a report: today's reason, from the job's output.
-            let env = bsim(
-                &[],
-                claude_calls(vec![(1, "plain crash text".into())], Starts::default()),
-            );
-            let id = queued(&env, Priority::Normal, Context::Personal);
-            run_once(&env).await;
-            assert_eq!(
-                blocked_reason(&ticket(&env, &id)),
-                "stage agent failed with exit code 1: plain crash text"
-            );
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn failure_reason_uses_report_result_text() {
-            let out = || {
-                let r = "cannot reach the database";
-                (1, failed_report("error_during_execution", 4, 0.2, r))
-            };
-            let env = bsim(&[], claude_calls(vec![out()], Starts::default()));
-            let id = queued(&env, Priority::Normal, Context::Personal);
-            run_once(&env).await;
-            assert_eq!(
-                blocked_reason(&ticket(&env, &id)),
-                "stage agent failed with exit code 1: cannot reach the database"
-            );
-            // The retry agent is told the same text, not the raw report.
-            let env = bsim(
-                &[("base.toml", CARGO_TEST)],
-                claude_calls(vec![out()], Starts::default()),
-            );
-            let id = queued(&env, Priority::Normal, Context::Personal);
-            run_once(&env).await;
-            assert_eq!(ticket(&env, &id).status, Status::InReview);
-            let a = agents(&cmds(&env));
-            assert_eq!(a.len(), 2);
-            assert!(a[1].contains("cannot reach the database"), "{}", a[1]);
-            assert!(!a[1].contains("total_cost_usd"), "{}", a[1]);
-        }
-
-        // ---- Agent questions ----
-
-        mod transcripts {
-            use super::*;
-            use millhouse::transcripts::StepMeta;
-
-            fn home<T: OshTransport>(env: &Env<T>) -> std::path::PathBuf {
-                env.dir.path().join(TRANSCRIPTS_HOME)
-            }
-
-            /// The saved steps of the ticket's one run.
-            fn saved<T: OshTransport>(env: &Env<T>, id: &str) -> (String, Vec<StepMeta>) {
-                let runs = Transcripts::new(&home(env)).runs(id);
-                assert_eq!(runs.len(), 1, "{runs:?}");
-                (runs[0].started.clone(), runs[0].steps.clone())
-            }
-
-            fn agent_out(out: String) -> impl Fn(&Cmd) -> (i64, String) + Send + Sync + 'static {
-                let pass = passing(Count::default());
-                move |c| match c {
-                    Cmd::Agent(_) => (0, out.clone()),
-                    c => pass(c),
-                }
-            }
-
-            async fn run_to_end(env: &Env<Sim>) -> String {
-                let id = queued(env, Priority::Normal, Context::Personal);
-                env.runner.tick().await;
-                env.runner.wait_idle().await;
-                id
-            }
-
-            const STREAM_HEAD: &str = concat!(
-                r#"{"type":"system","subtype":"init"}"#,
-                "\n",
-                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}"#,
-                "\n"
-            );
-
-            #[tokio::test(start_paused = true)]
-            async fn a_claude_step_saves_its_transcript_and_reads_the_report_from_the_last_line() {
-                let out = format!("{STREAM_HEAD}{}\n", report(3, 0.5, "done"));
-                let env = bsim(&[], agent_out(out.clone()));
-                let id = run_to_end(&env).await;
-                let t = ticket(&env, &id);
-                assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-                assert!(
-                    !notes(&t, "agent: 3 turns, ~$0.5").is_empty(),
-                    "{:#?}",
-                    t.history
-                );
-                assert!(notes(&t, "transcript not saved").is_empty());
-                let (started, steps) = saved(&env, &id);
-                let agent: Vec<_> = steps.iter().filter(|s| s.name == "agent").collect();
-                assert_eq!(agent.len(), 1, "{steps:?}");
-                let s = agent[0];
-                assert_eq!((s.turns, s.cost_usd), (Some(3), Some(0.5)));
-                assert_eq!(s.outcome.as_deref(), Some("success"));
-                assert_eq!(s.attempt, 1);
-                // `index` counts steps from 1, like the live view; the file prefix from 0.
-                let step0 = s.file[..2].parse::<usize>().unwrap();
-                assert_eq!(s.index, step0 + 1, "{s:?}");
-                assert_eq!(s.bytes, out.len() as u64);
-                let tr = Transcripts::new(&home(&env));
-                assert_eq!(tr.read(&id, &started, &s.file).unwrap(), out);
-                // Run steps are not saved.
-                assert!(steps.iter().all(|s| s.name != "prepare"), "{steps:?}");
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn claude_step_rate_limit_is_recorded_for_context() {
-                let event = json!({"type":"rate_limit_event","rate_limit_info":{
-                    "status":"allowed","resetsAt":1795820400,"rateLimitType":"seven_day",
-                    "unifiedWindows":{"seven_day":{"utilization":0.02,
-                        "resetsAt":1795820400,"status":"allowed"}}}});
-                let out = format!("{STREAM_HEAD}{event}\n{}\n", report(3, 0.5, "done"));
-                let env = bsim(&[], agent_out(out));
-                let id = run_to_end(&env).await;
-                let t = ticket(&env, &id);
-                assert!(notes(&t, "transcript not saved").is_empty());
-                let all = millhouse::usage::Usage::open(env.dir.path()).unwrap().all();
-                assert_eq!(all.len(), 1, "{all:?}");
-                let w = &all["personal"].windows["seven_day"];
-                assert_eq!((w.utilization, w.resets_at), (0.02, 1795820400));
-                assert_eq!(w.status, "allowed");
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn an_error_report_is_saved_as_an_error() {
-                // An API error: subtype `success` with `is_error`, as the live view shows it.
-                let out = format!(
-                    "{STREAM_HEAD}{}\n",
-                    failed_report("success", 1, 0.1, "API Error: 500")
-                );
-                let env = bsim(&[], agent_out(out));
-                let id = run_to_end(&env).await;
-                let (_, steps) = saved(&env, &id);
-                let s = steps.iter().find(|s| s.name == "agent").unwrap();
-                assert_eq!(s.outcome.as_deref(), Some("error"), "{steps:?}");
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn a_report_is_found_after_many_chunks() {
-                // About 200 KB in lines of 100 characters: lines cross the 64 KB replies.
-                let line = format!(
-                    "{{\"type\":\"assistant\",\"pad\":\"{}\"}}\n",
-                    "x".repeat(70)
-                );
-                let mut out = line.repeat(2200);
-                out.push_str(&report(4, 1.25, "done"));
-                out.push('\n');
-                assert!(out.len() > 3 * 65536);
-                let env = bsim(&[], agent_out(out.clone()));
-                let id = run_to_end(&env).await;
-                let t = ticket(&env, &id);
-                assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-                assert!(
-                    !notes(&t, "agent: 4 turns, ~$1.25").is_empty(),
-                    "{:#?}",
-                    t.history
-                );
-                let (started, steps) = saved(&env, &id);
-                let s = steps.iter().find(|s| s.name == "agent").unwrap();
-                assert_eq!(s.bytes, out.len() as u64);
-                let back = Transcripts::new(&home(&env))
-                    .read(&id, &started, &s.file)
-                    .unwrap();
-                assert!(back == out, "saved text differs");
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn a_transcript_write_error_is_a_note_and_the_run_goes_on() {
-                use std::os::unix::fs::PermissionsExt;
-                let out = format!("{STREAM_HEAD}{}\n", report(3, 0.5, "done"));
-                let env = bsim(&[], agent_out(out));
-                std::fs::create_dir(home(&env)).unwrap();
-                std::fs::set_permissions(home(&env), std::fs::Permissions::from_mode(0o500))
-                    .unwrap();
-                let id = run_to_end(&env).await;
-                std::fs::set_permissions(home(&env), std::fs::Permissions::from_mode(0o700))
-                    .unwrap();
-                let t = ticket(&env, &id);
-                assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-                let n = notes(&t, "transcript not saved");
-                assert_eq!(
-                    n,
-                    ["comment: runner: agent: transcript not saved (permission denied)"]
-                );
-                // The report was still read.
-                assert!(
-                    !notes(&t, "agent: 3 turns, ~$0.5").is_empty(),
-                    "{:#?}",
-                    t.history
-                );
-                assert!(Transcripts::new(&home(&env)).runs(&id).is_empty());
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn a_saved_plan_with_json_output_still_reads_its_report() {
-                // `--output-format json` prints the report alone, with no final newline.
-                let env = bsim(&[], agent_out(report(2, 0.25, "done")));
-                let id = run_to_end(&env).await;
-                let t = ticket(&env, &id);
-                assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-                assert!(
-                    !notes(&t, "agent: 2 turns, ~$0.25").is_empty(),
-                    "{:#?}",
-                    t.history
-                );
-                let (_, steps) = saved(&env, &id);
-                assert_eq!(
-                    steps.iter().find(|s| s.name == "agent").unwrap().turns,
-                    Some(2)
-                );
-            }
-
-            // ---- The report from the end of the output, the transcript saved after ----
-
-            use tokio::sync::watch;
-
-            /// osh through which the runner's saves read: calls wait while the gate is shut.
-            struct Gated {
-                sim: Sim,
-                open: watch::Receiver<bool>,
-            }
-
-            impl OshTransport for Gated {
-                async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
-                    let mut open = self.open.clone();
-                    let shut = open.wait_for(|o| *o).await.is_err();
-                    assert!(!shut, "the gate went away while shut");
-                    self.sim.call(tool, args).await
-                }
-            }
-
-            /// The runner's transcript saves read `jobs` through an osh client of their own,
-            /// as the followers' one; its calls are recorded in the returned fake, and wait
-            /// while `gate` holds false.
-            fn own_save_osh(
-                env: &Env<Sim>,
-                jobs: &Jobs,
-                gate: watch::Receiver<bool>,
-            ) -> Arc<FakeTransport> {
-                let fake = Arc::new(FakeTransport::new());
-                let sim = Sim {
-                    fake: fake.clone(),
-                    store: env.store.clone(),
-                    jobs: jobs.clone(),
-                    exec: Box::new(|_| (0, String::new())),
-                    before: Box::new(|_, _, _| false),
-                };
-                let osh = OshClient::new(Gated { sim, open: gate });
-                env.runner.set_save_osh(Arc::new(osh));
-                fake
-            }
-
-            fn tail_env(out: String, jobs: &Jobs) -> Env<Sim> {
-                budget_sim(
-                    1,
-                    PERSONAL,
-                    &[],
-                    RunnerStatus::default(),
-                    jobs.clone(),
-                    agent_out(out),
-                    |_, _, _| false,
-                )
-            }
-
-            /// The runner's `job_output` calls after the agent's start and before the next
-            /// command it sends.
-            fn reads_before_next(env: &Env<Sim>) -> Vec<Value> {
-                let calls = env.fake.calls();
-                let agent = calls
-                    .iter()
-                    .position(|(t, a)| {
-                        t == "sandbox_exec"
-                            && a["wait_secs"] == 0
-                            && matches!(cmd(&strs(&a["argv"])), Cmd::Agent(_))
-                    })
-                    .expect("the agent started");
-                // The inbox scan's forward reads when the job ends come before the
-                // report's, which start with the size probe.
-                calls[agent + 1..]
-                    .iter()
-                    .take_while(|(t, _)| t != "sandbox_exec")
-                    .filter(|(t, _)| t == "job_output")
-                    .map(|(_, a)| a.clone())
-                    .skip_while(|a| a["stdout_offset"] != json!(PROBE_OFFSET))
-                    .collect()
-            }
-
-            /// Lines of about 100 bytes, `bytes` in all at least.
-            fn lines(bytes: usize) -> String {
-                let line = format!(
-                    "{{\"type\":\"assistant\",\"pad\":\"{}\"}}\n",
-                    "x".repeat(70)
-                );
-                line.repeat(bytes.div_ceil(line.len()))
-            }
-
-            fn assert_report(env: &Env<Sim>, id: &str, note: &str) {
-                let t = ticket(env, id);
-                assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-                assert!(!notes(&t, note).is_empty(), "{:#?}", t.history);
-                assert!(notes(&t, "no usage report").is_empty(), "{:#?}", t.history);
-            }
-
-            /// The agent's saved step, its text checked against `out`.
-            fn saved_agent(env: &Env<Sim>, id: &str, out: &str) -> StepMeta {
-                let (started, steps) = saved(env, id);
-                let s = steps
-                    .iter()
-                    .find(|s| s.name == "agent")
-                    .expect("agent saved");
-                assert_eq!(s.bytes, out.len() as u64);
-                let back = Transcripts::new(&home(env))
-                    .read(id, &started, &s.file)
-                    .unwrap();
-                assert!(back == out, "saved text differs");
-                s.clone()
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn report_read_from_the_tail_in_few_calls() {
-                let mut out = lines(3 << 20);
-                out.push_str(&report(4, 1.25, "done"));
-                out.push('\n');
-                let jobs = Jobs::default();
-                let env = tail_env(out.clone(), &jobs);
-                let (_open, gate) = watch::channel(true);
-                let saver = own_save_osh(&env, &jobs, gate);
-                let id = run_to_end(&env).await;
-                assert_report(&env, &id, "agent: 4 turns, ~$1.25");
-                let reads = reads_before_next(&env);
-                assert!(
-                    !reads.is_empty() && reads.len() <= 4,
-                    "{} reads",
-                    reads.len()
-                );
-                // The whole output was read for the transcript, through the save client.
-                assert!(calls_of(&saver, "job_output").len() >= (3 << 20) / 65536);
-                saved_agent(&env, &id, &out);
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn result_line_across_a_chunk_boundary_is_found() {
-                let r = report(5, 2.5, "done");
-                let mut out = lines(500_000);
-                out.push_str(&r);
-                out.push('\n');
-                // The result line starts 100 bytes before the 64 KB mark from the end.
-                let want = 65536 + 100 - r.len() - 1;
-                let mut after = lines(want - 200);
-                after.truncate(after[..want - 200].rfind('\n').unwrap() + 1);
-                after.push_str(&"z".repeat(want - after.len() - 1));
-                after.push('\n');
-                let start = out.len() - r.len() - 1;
-                out.push_str(&after);
-                assert_eq!(out.len() - start, 65536 + 100);
-                let jobs = Jobs::default();
-                let env = tail_env(out.clone(), &jobs);
-                let id = run_to_end(&env).await;
-                assert_report(&env, &id, "agent: 5 turns, ~$2.5");
-                let s = saved_agent(&env, &id, &out);
-                assert_eq!((s.turns, s.cost_usd), (Some(5), Some(2.5)));
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn trailing_partial_line_after_result_is_ignored() {
-                let out = format!(
-                    "{STREAM_HEAD}{}\n{}",
-                    report(3, 0.5, "done"),
-                    r#"{"type":"sys"#
-                );
-                let jobs = Jobs::default();
-                let env = tail_env(out.clone(), &jobs);
-                let id = run_to_end(&env).await;
-                assert_report(&env, &id, "agent: 3 turns, ~$0.5");
-                let s = saved_agent(&env, &id, &out);
-                assert_eq!(s.outcome.as_deref(), Some("success"));
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn size_probe_refused_falls_back_to_forward_read() {
-                let mut out = format!("{STREAM_HEAD}{}", lines(200_000));
-                out.push_str(&report(6, 0.75, "done"));
-                out.push('\n');
-                let jobs = Jobs::default();
-                jobs.lock()
-                    .unwrap()
-                    .insert(NO_PROBE.into(), (0, String::new()));
-                let env = tail_env(out.clone(), &jobs);
-                let id = run_to_end(&env).await;
-                assert_report(&env, &id, "agent: 6 turns, ~$0.75");
-                let reads = reads_before_next(&env);
-                assert_eq!(reads[0]["stdout_offset"], json!(PROBE_OFFSET), "{reads:?}");
-                // Then from the start, as before.
-                assert_eq!(reads[1]["stdout_offset"], 0, "{reads:?}");
-                saved_agent(&env, &id, &out);
-            }
-
-            /// Wait, one poll interval at a time, until `f` holds.
-            async fn until(what: &str, mut f: impl AsyncFnMut() -> bool) {
-                for _ in 0..600 {
-                    if f().await {
-                        return;
-                    }
-                    sleep(SLOW).await;
-                }
-                panic!("{what}: not reached");
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn transcript_saved_after_the_step_without_holding_the_slot() {
-                let out = format!("{STREAM_HEAD}{}\n", report(3, 0.5, "done"));
-                let jobs = Jobs::default();
-                let env = tail_env(out.clone(), &jobs);
-                let (open, gate) = watch::channel(false);
-                let saver = own_save_osh(&env, &jobs, gate);
-                let a = queued(&env, Priority::Normal, Context::Personal);
-                let b = queued(&env, Priority::Normal, Context::Personal);
-                env.runner.tick().await;
-                until("the first run's end", async || {
-                    ticket(&env, &a).status == Status::InReview
-                })
-                .await;
-                assert_eq!(ticket(&env, &b).status, Status::Queued);
-                // The one slot frees while the first save still waits for osh.
-                until("the second run's end", async || {
-                    env.runner.tick().await;
-                    ticket(&env, &b).status == Status::InReview
-                })
-                .await;
-                let tr = Transcripts::new(&home(&env));
-                assert!(tr.runs(&a).is_empty(), "{:?}", tr.runs(&a));
-                assert!(calls_of(&saver, "job_output").is_empty());
-                open.send(true).unwrap();
-                env.runner.wait_idle().await;
-                for id in [&a, &b] {
-                    let s = saved_agent(&env, id, &out);
-                    assert_eq!((s.turns, s.cost_usd), (Some(3), Some(0.5)));
-                    assert_eq!(s.outcome.as_deref(), Some("success"));
-                    assert!(notes(&ticket(&env, id), "transcript not saved").is_empty());
-                }
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn two_saves_of_one_run_both_listed() {
-                let out = format!("{STREAM_HEAD}{}\n", report(2, 0.25, "done"));
-                let jobs = Jobs::default();
-                let pass = passing(Count::default());
-                let o = out.clone();
-                let env = budget_sim(
-                    1,
-                    PERSONAL,
-                    &[(
-                        "base.toml",
-                        "[[before]]\ninstruction = \"Check the setup.\"\n",
-                    )],
-                    RunnerStatus::default(),
-                    jobs.clone(),
-                    move |c| match c {
-                        Cmd::Agent(_) | Cmd::Claude(_) => (0, o.clone()),
-                        c => pass(c),
-                    },
-                    |_, _, _| false,
-                );
-                let (open, gate) = watch::channel(false);
-                own_save_osh(&env, &jobs, gate);
-                let id = queued(&env, Priority::Normal, Context::Personal);
-                env.runner.tick().await;
-                until("the run's end", async || {
-                    ticket(&env, &id).status == Status::InReview
-                })
-                .await;
-                // Both saves wait; both go on at once.
-                open.send(true).unwrap();
-                env.runner.wait_idle().await;
-                let (_, steps) = saved(&env, &id);
-                assert_eq!(steps.len(), 2, "{steps:?}");
-                assert_ne!(steps[0].index, steps[1].index);
-                assert!(steps.iter().any(|s| s.name == "agent"), "{steps:?}");
-                assert!(steps.iter().all(|s| s.turns == Some(2)), "{steps:?}");
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn rate_limit_after_the_save_cap_is_still_recorded() {
-                let event = |u: f64| {
-                    json!({"type":"rate_limit_event","rate_limit_info":{
-                        "status":"allowed","resetsAt":1795820400,"unifiedWindows":{
-                        "seven_day":{"utilization":u,"resetsAt":1795820400,
-                        "status":"allowed"}}}})
-                };
-                // An early reading, the cut at 32 MB, the newest reading at about 34 MB,
-                // then more than the 4 MB window of the end, then the report.
-                let mut out = format!("{}\n", event(0.1));
-                out.push_str(&lines(34 << 20));
-                out.push_str(&format!("{}\n", event(0.4)));
-                out.push_str(&lines(6 << 20));
-                out.push_str(&format!("{}\n", report(7, 3.0, "done")));
-                let jobs = Jobs::default();
-                let env = tail_env(out, &jobs);
-                let (_open, gate) = watch::channel(true);
-                own_save_osh(&env, &jobs, gate);
-                run_to_end(&env).await;
-                let all = millhouse::usage::Usage::open(env.dir.path()).unwrap().all();
-                assert_eq!(all["personal"].windows["seven_day"].utilization, 0.4);
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn rate_limit_before_the_save_cap_survives_a_cut() {
-                let event = json!({"type":"rate_limit_event","rate_limit_info":{
-                    "status":"allowed","resetsAt":1795820400,"unifiedWindows":{
-                    "seven_day":{"utilization":0.1,"resetsAt":1795820400,
-                    "status":"allowed"}}}});
-                let mut out = format!("{event}\n");
-                out.push_str(&lines(40 << 20));
-                out.push_str(&format!("{}\n", report(7, 3.0, "done")));
-                let jobs = Jobs::default();
-                let env = tail_env(out, &jobs);
-                let (_open, gate) = watch::channel(true);
-                own_save_osh(&env, &jobs, gate);
-                run_to_end(&env).await;
-                let all = millhouse::usage::Usage::open(env.dir.path()).unwrap().all();
-                assert_eq!(all["personal"].windows["seven_day"].utilization, 0.1);
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn saved_transcript_is_capped_while_reading_goes_on_to_the_end() {
-                const CAP: usize = 32 << 20;
-                let mut out = lines(40 << 20);
-                out.push_str(&report(7, 3.0, "done"));
-                out.push('\n');
-                let jobs = Jobs::default();
-                let env = tail_env(out.clone(), &jobs);
-                let (_open, gate) = watch::channel(true);
-                let saver = own_save_osh(&env, &jobs, gate);
-                let id = run_to_end(&env).await;
-                assert_report(&env, &id, "agent: 7 turns, ~$3");
-                let reads = calls_of(&saver, "job_output");
-                // Reads go on past the cap, to the end of the output, only to track the
-                // newest rate limit reading; none is beyond the output.
-                let last = reads
-                    .iter()
-                    .map(|a| a["stdout_offset"].as_u64().unwrap())
-                    .max()
-                    .unwrap();
-                assert!(last >= (out.len() - 65536) as u64, "stopped at {last}");
-                assert!(last <= out.len() as u64, "read past the end");
-                let (started, steps) = saved(&env, &id);
-                let s = steps.iter().find(|s| s.name == "agent").unwrap();
-                let back = Transcripts::new(&home(&env))
-                    .read(&id, &started, &s.file)
-                    .unwrap();
-                let note = r#"{"type":"millhouse_note","text":"transcript cut at 32 MB"}"#;
-                assert!(back.ends_with(&format!("{note}\n")), "no cap note");
-                assert!(back.len() <= CAP + note.len() + 2, "{}", back.len());
-                assert_eq!((s.turns, s.cost_usd), (Some(7), Some(3.0)));
-            }
-        }
-
-        mod questions {
-            use super::*;
-            use millhouse::playbook::answer_argv;
-            use millhouse::runner::AnswerError;
-
-            const Q: &str = r#"{"question":"Which database?","choices":["sqlite","postgres"]}"#;
-            const Q2: &str = r#"{"question":"Which port?"}"#;
-            const LOST: &str = "could not continue the session after the answer";
-
-            /// One Claude run: its exit code and output, and whether it wrote its result file.
-            struct Out {
-                code: i64,
-                out: String,
-                result: bool,
-            }
-
-            /// A run that leaves question file `q` and a report costing `cost`, with session
-            /// `session`.
-            fn asks(q: &str, cost: f64, session: Option<&str>) -> Out {
-                let mut v = json!({"type": "result", "subtype": "success", "is_error": false,
-                    "num_turns": 2, "total_cost_usd": cost, "result": "I need a decision"});
-                if let Some(s) = session {
-                    v["session_id"] = json!(s);
-                }
-                Out {
-                    code: 0,
-                    out: format!("question:{q}\n{v}"),
-                    result: false,
-                }
-            }
-
-            fn finishes(cost: f64) -> Out {
-                Out {
-                    code: 0,
-                    out: report(3, cost, "done"),
-                    result: true,
-                }
-            }
-
-            /// Claude steps answer from `outs` in turn, then with `finishes(0.1)`. The result
-            /// file exists while the last Claude run wrote one.
-            fn ask_calls(outs: Vec<Out>) -> impl Fn(&Cmd) -> (i64, String) + Send + Sync + 'static {
-                let outs = Mutex::new(VecDeque::from(outs));
-                let result = AtomicBool::new(false);
-                move |c| match c {
-                    Cmd::Agent(_) | Cmd::Claude(_) => {
-                        let o = outs
-                            .lock()
-                            .unwrap()
-                            .pop_front()
-                            .unwrap_or_else(|| finishes(0.1));
-                        result.store(o.result, Ordering::SeqCst);
-                        (o.code, o.out)
-                    }
-                    Cmd::Cat(_) if !result.load(Ordering::SeqCst) => {
-                        (1, "cat: no such file".into())
-                    }
-                    Cmd::Cat(f) if f.ends_with("/result.json") => (0, done(7)),
-                    Cmd::Cat(_) => (0, r#"{"status":"pass"}"#.into()),
-                    _ => (0, String::new()),
-                }
-            }
-
-            fn qenv(max: usize, files: &[(&str, &str)], outs: Vec<Out>, jobs: Jobs) -> Env<Sim> {
-                budget_sim(
-                    max,
-                    PERSONAL,
-                    files,
-                    RunnerStatus::default(),
-                    jobs,
-                    ask_calls(outs),
-                    |_, _, _| false,
-                )
-            }
-
-            /// Wait, one poll interval at a time, until `f` holds.
-            async fn until(what: &str, f: impl Fn() -> bool) {
-                for _ in 0..600 {
-                    if f() {
-                        return;
-                    }
-                    sleep(SLOW).await;
-                }
-                panic!("{what}: not reached");
-            }
-
-            async fn asked<T: OshTransport>(env: &Env<T>, id: &str, text: &str) {
-                until("the question", || {
-                    let t = ticket(env, id);
-                    t.status == Status::NeedsYou && t.question.is_some_and(|q| q.text == text)
-                })
-                .await;
-            }
-
-            /// The owner moves the waiting ticket away; the run ends.
-            async fn end_wait<T: OshTransport>(env: &Env<T>, id: &str) {
-                env.store
-                    .set_status(id, Status::Backlog, None, "owner")
-                    .unwrap();
-                env.runner.wait_idle().await;
-            }
-
-            /// The argv of every agent run started.
-            fn agent_argvs(env: &Env<Sim>) -> Vec<Vec<String>> {
-                calls_of(&env.fake, "sandbox_exec")
-                    .iter()
-                    .filter(|a| a["wait_secs"] == 0)
-                    .map(|a| strs(&a["argv"]))
-                    .filter(|a| matches!(cmd(a), Cmd::Agent(_)))
-                    .collect()
-            }
-
-            fn cost_note(turns: u32, cost: &str) -> String {
-                format!("comment: runner: agent: {turns} turns, ~${cost} (estimate)")
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn a_step_run_again_after_an_answer_saves_a_second_file() {
-                let env = qenv(1, &[], vec![asks(Q, 0.4, Some("s-1"))], Jobs::default());
-                let id = queued(&env, Priority::Normal, Context::Personal);
-                env.runner.tick().await;
-                asked(&env, &id, "Which database?").await;
-                env.runner.answer(&id, "sqlite").await.unwrap();
-                env.runner.wait_idle().await;
-                let home = env.dir.path().join(TRANSCRIPTS_HOME);
-                let runs = Transcripts::new(&home).runs(&id);
-                assert_eq!(runs.len(), 1, "{runs:?}");
-                let agent: Vec<_> = runs[0].steps.iter().filter(|s| s.name == "agent").collect();
-                assert_eq!(agent.len(), 2, "{:?}", runs[0].steps);
-                assert_ne!(agent[0].file, agent[1].file);
-                assert_ne!(agent[0].job, agent[1].job);
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn a_question_moves_the_ticket_to_needs_you_and_frees_the_slot() {
-                let env = qenv(1, &[], vec![asks(Q, 0.4, Some("s-1"))], Jobs::default());
-                let a = queued(&env, Priority::Normal, Context::Personal);
-                env.runner.tick().await;
-                asked(&env, &a, "Which database?").await;
-                let t = ticket(&env, &a);
-                let q = t.question.clone().unwrap();
-                assert_eq!(q.step, "agent");
-                assert_eq!(q.choices, ["sqlite", "postgres"]);
-                assert_eq!(notes(&t, "asks:"), ["agent asks: Which database?"]);
-                let rec = env.state.get(&a).expect("record while waiting");
-                let x = rec.asked.clone().expect("asked on the record");
-                assert_eq!(rec.stage, "agent");
-                assert_eq!(rec.job.as_deref(), Some(x.job.as_str()));
-                assert_eq!(x.session_id, "s-1");
-                assert_eq!(x.text, "Which database?");
-                assert_eq!(x.answer, None);
-                assert_eq!(x.session_cost_usd, 0.4);
-                sleep(3 * SLOW).await;
-                let steps = env.status.steps();
-                assert_eq!(steps[0].1.question.as_deref(), Some("Which database?"));
-                // The slot is free: another ticket runs to the end meanwhile.
-                let b = queued(&env, Priority::Normal, Context::Personal);
-                env.runner.tick().await;
-                until("b ran", || ticket(&env, &b).status == Status::InReview).await;
-                assert_eq!(ticket(&env, &a).status, Status::NeedsYou);
-                end_wait(&env, &a).await;
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn an_answer_resumes_the_same_step_with_the_session() {
-                const ANSWERED: &str = "The owner answered your question: sqlite";
-                let jobs = Jobs::default();
-                // The resumed job runs until the runner ends it.
-                let reading = Out {
-                    code: 0,
-                    out: format!("slow:1000\n{}", replay(ANSWERED)),
-                    result: true,
-                };
-                let env = qenv(
-                    1,
-                    &[],
-                    vec![asks(Q, 0.4, Some("s-1")), reading],
-                    jobs.clone(),
-                );
-                let id = queued(&env, Priority::Normal, Context::Personal);
-                env.runner.tick().await;
-                asked(&env, &id, "Which database?").await;
-                let before: std::collections::HashSet<String> =
-                    jobs.lock().unwrap().keys().cloned().collect();
-                let t = env.runner.answer(&id, "sqlite").await.unwrap();
-                assert_eq!(t.status, Status::Working);
-                assert_eq!(t.question, None);
-                // Once the resumed job's first line is replayed, a message to it is taken.
-                let resumed = || {
-                    env.status
-                        .step_of(&id)
-                        .and_then(|p| p.job)
-                        .filter(|j| !before.contains(j))
-                };
-                let reads = |j: &str| {
-                    calls_of(&env.fake, "job_output")
-                        .iter()
-                        .filter(|a| a["job"] == j)
-                        .count()
-                };
-                until("the resumed job is read", || {
-                    resumed().is_some_and(|j| reads(&j) >= 2)
-                })
-                .await;
-                // The resumed step's first line is the owner's answer.
-                assert_eq!(
-                    env.status.step_of(&id).map(|p| p.first_line),
-                    Some(millhouse::live::FirstLine::Owner)
-                );
-                env.runner
-                    .message(&id, say("also add tests"))
-                    .await
-                    .unwrap();
-                let job = resumed().unwrap();
-                let read_all = format!(
-                    "slow:1000\n{}{}{}\n",
-                    replay(ANSWERED),
-                    replay("also add tests"),
-                    report(3, 0.1, "done")
-                );
-                jobs.lock().unwrap().insert(job, (0, read_all));
-                env.runner.wait_idle().await;
-                let t = ticket(&env, &id);
-                assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-                assert!(
-                    t.history
-                        .iter()
-                        .any(|h| h.actor == "owner" && h.text == "answered: sqlite"),
-                    "{:#?}",
-                    t.history
-                );
-                let a = agent_argvs(&env);
-                assert_eq!(a.len(), 2);
-                assert_eq!(a[1], answer_argv(&a[0], "s-1", "sqlite").unwrap());
-                let first: Value = serde_json::from_str(&a[1][8]).unwrap();
-                assert_eq!(first["message"]["content"], ANSWERED);
-                assert!(
-                    t.history
-                        .iter()
-                        .all(|h| !h.text.contains("message to the agent")),
-                    "{:#?}",
-                    t.history
-                );
-                let c = cmds(&env);
-                assert_eq!(c.iter().filter(|c| **c == Cmd::Prepare).count(), 1);
-                assert!(env.state.all().is_empty());
-                assert!(env.status.steps().is_empty());
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn only_the_resumed_calls_own_cost_is_added_to_the_run_total() {
-                let slot: Arc<Mutex<Option<RunnerState>>> = Arc::default();
-                let seen: Arc<Mutex<Vec<f64>>> = Arc::default();
-                let (sl, se) = (slot.clone(), seen.clone());
-                let env = budget_sim(
-                    1,
-                    PERSONAL,
-                    &[],
-                    RunnerStatus::default(),
-                    Jobs::default(),
-                    ask_calls(vec![asks(Q, 0.40, Some("s-1")), finishes(0.51)]),
-                    move |_, tool, args| {
-                        if tool == "sandbox_exec" && reads_result(&args["argv"]) {
-                            let state = sl.lock().unwrap().clone().unwrap();
-                            let spent = state.all()[0].plan.clone().unwrap().spent_usd;
-                            se.lock().unwrap().push(spent);
-                        }
-                        false
-                    },
-                );
-                *slot.lock().unwrap() = Some(env.state.clone());
-                let id = queued(&env, Priority::Normal, Context::Personal);
-                env.runner.tick().await;
-                asked(&env, &id, "Which database?").await;
-                env.runner.answer(&id, "sqlite").await.unwrap();
-                env.runner.wait_idle().await;
-                let t = ticket(&env, &id);
-                assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-                assert_eq!(
-                    notes(&t, " turns, ~$"),
-                    [cost_note(2, "0.40"), cost_note(3, "0.11")]
-                );
-                let last = *seen.lock().unwrap().last().unwrap();
-                assert!((last - 0.51).abs() < 1e-9, "{last}");
-            }
-
-            #[test]
-            fn a_restart_while_the_resumed_job_runs_still_subtracts_the_session_cost() {
-                let jobs = Jobs::default();
-                let slow = Out {
-                    code: 0,
-                    out: format!("slow:30\n{}", report(3, 0.51, "done")),
-                    result: true,
-                };
-                let env = qenv(1, &[], vec![asks(Q, 0.4, Some("s-1")), slow], jobs.clone());
-                let id = queued(&env, Priority::Normal, Context::Personal);
-                let first = paused_runtime();
-                first.block_on(async {
-                    env.runner.tick().await;
-                    asked(&env, &id, "Which database?").await;
-                    env.runner.answer(&id, "sqlite").await.unwrap();
-                    until("the resumed job", || {
-                        env.state.get(&id).is_some_and(|r| {
-                            r.job.is_some()
-                                && r.asked
-                                    .as_ref()
-                                    .is_some_and(|a| r.job.as_deref() != Some(a.job.as_str()))
-                        })
-                    })
-                    .await;
-                    sleep(3 * SLOW).await;
-                });
-                first.shutdown_background();
-                rearm(&jobs);
-                let rec = env.state.get(&id).unwrap();
-                assert_eq!(
-                    rec.asked.as_ref().unwrap().answer.as_deref(),
-                    Some("sqlite")
-                );
-                paused_runtime().block_on(async {
-                    let starts = Starts::default();
-                    let env2 =
-                        restarted_with(&env, jobs, SLOW, claude_calls(vec![], starts.clone()));
-                    env2.runner.resume().await;
-                    env2.runner.wait_idle().await;
-                    let t = ticket(&env2, &id);
-                    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-                    assert_eq!(
-                        calls_of(&env2.fake, "job_status")[0]["job"],
-                        json!(rec.job.clone().unwrap())
-                    );
-                    assert!(starts.lock().unwrap().is_empty(), "no job started again");
-                    assert_eq!(
-                        notes(&t, " turns, ~$"),
-                        [cost_note(2, "0.40"), cost_note(3, "0.11")]
-                    );
-                    assert!(env2.state.all().is_empty());
-                });
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn a_second_question_in_the_same_run_works() {
-                let outs = vec![
-                    asks(Q, 0.4, Some("s-1")),
-                    asks(Q2, 0.6, Some("s-1")),
-                    finishes(0.7),
-                ];
-                let env = qenv(1, &[], outs, Jobs::default());
-                let id = queued(&env, Priority::Normal, Context::Personal);
-                env.runner.tick().await;
-                asked(&env, &id, "Which database?").await;
-                env.runner.answer(&id, "sqlite").await.unwrap();
-                asked(&env, &id, "Which port?").await;
-                let rec = env.state.get(&id).unwrap();
-                let x = rec.asked.clone().unwrap();
-                assert_eq!(rec.job.as_deref(), Some(x.job.as_str()));
-                assert_eq!((x.answer, x.session_cost_usd), (None, 0.6));
-                env.runner.answer(&id, "8080").await.unwrap();
-                env.runner.wait_idle().await;
-                let t = ticket(&env, &id);
-                assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-                let a = agent_argvs(&env);
-                assert_eq!(a.len(), 3);
-                assert_eq!(a[2], answer_argv(&a[0], "s-1", "8080").unwrap());
-                assert_eq!(a[2].iter().filter(|x| *x == "--resume").count(), 1);
-                assert_eq!(notes(&t, "asks:").len(), 2);
-                assert_eq!(
-                    notes(&t, " turns, ~$"),
-                    [
-                        cost_note(2, "0.40"),
-                        cost_note(2, "0.20"),
-                        cost_note(3, "0.10")
-                    ]
-                );
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn a_result_beats_a_stray_question() {
-                let both = Out {
-                    code: 0,
-                    out: format!("question:{Q}\n{}", report(3, 0.2, "done")),
-                    result: true,
-                };
-                let env = qenv(1, &[], vec![both], Jobs::default());
-                let id = queued(&env, Priority::Normal, Context::Personal);
-                run_once(&env).await;
-                let t = ticket(&env, &id);
-                assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-                assert_eq!(
-                    notes(&t, "question ignored"),
-                    [
-                        "comment: runner: agent left a question but finished; question ignored: Which database?"
-                    ]
-                );
-                assert!(notes(&t, "asks:").is_empty());
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn an_unreadable_question_is_a_roadblock() {
-                let bad = Out {
-                    code: 0,
-                    out: format!("question:not json\n{}", report(3, 0.2, "?")),
-                    result: false,
-                };
-                let env = qenv(1, &[], vec![bad], Jobs::default());
-                let id = queued(&env, Priority::Normal, Context::Personal);
-                run_once(&env).await;
-                assert_eq!(
-                    blocked_reason(&ticket(&env, &id)),
-                    "asked a question the runner could not read"
-                );
-                assert!(env.state.all().is_empty());
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn the_retry_after_an_unreadable_question_is_told_why() {
-                let bad = Out {
-                    code: 0,
-                    out: format!("question:not json\n{}", report(3, 0.2, "?")),
-                    result: false,
-                };
-                let env = qenv(1, &[("base.toml", CARGO_TEST)], vec![bad], Jobs::default());
-                let id = queued(&env, Priority::Normal, Context::Personal);
-                run_once(&env).await;
-                let t = ticket(&env, &id);
-                assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-                assert_eq!(
-                    notes(&t, ROADBLOCK),
-                    [
-                        "comment: runner: try 1 hit a roadblock: asked a question the runner could not read"
-                    ]
-                );
-                let a = agents(&cmds(&env));
-                assert_eq!(a.len(), 2, "{a:?}");
-                assert!(
-                    a[1].contains(
-                        "asked a question the runner could not read: question file is not valid JSON"
-                    ),
-                    "{}",
-                    a[1]
-                );
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn a_question_without_session_id_is_a_roadblock() {
-                let env = qenv(1, &[], vec![asks(Q, 0.4, None)], Jobs::default());
-                let id = queued(&env, Priority::Normal, Context::Personal);
-                run_once(&env).await;
-                let t = ticket(&env, &id);
-                assert_eq!(
-                    blocked_reason(&t),
-                    "asked a question, but its report has no session id"
-                );
-                assert!(notes(&t, "asks:").is_empty());
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn moving_the_ticket_out_of_needs_you_cancels_the_run() {
-                let env = qenv(1, &[], vec![asks(Q, 0.4, Some("s-1"))], Jobs::default());
-                let id = queued(&env, Priority::Normal, Context::Personal);
-                env.runner.tick().await;
-                asked(&env, &id, "Which database?").await;
-                let t0 = Instant::now();
-                end_wait(&env, &id).await;
-                assert!(t0.elapsed() < SLACK, "{:?}", t0.elapsed());
-                let t = ticket(&env, &id);
-                assert_eq!(t.status, Status::Backlog, "{:#?}", t.history);
-                assert_eq!(t.question, None);
-                assert_eq!(
-                    t.history.last().unwrap().text,
-                    format!("comment: {CANCELLED_NOTE}")
-                );
-                assert_eq!(agent_argvs(&env).len(), 1);
-                assert!(calls_of(&env.fake, "job_cancel").is_empty());
-                assert!(env.state.all().is_empty());
-                assert!(env.status.steps().is_empty());
-            }
-
-            /// A first process that runs ticket `id` until it asks, then goes away.
-            fn ask_then_stop(env: &Env<Sim>, id: &str) {
-                let first = paused_runtime();
-                first.block_on(async {
-                    env.runner.tick().await;
-                    asked(env, id, "Which database?").await;
-                    sleep(3 * SLOW).await;
-                });
-                first.shutdown_background();
-            }
-
-            #[test]
-            fn a_restart_while_waiting_waits_again_and_starts_no_job() {
-                let jobs = Jobs::default();
-                let env = qenv(1, &[], vec![asks(Q, 0.4, Some("s-1"))], jobs.clone());
-                let id = queued(&env, Priority::Normal, Context::Personal);
-                ask_then_stop(&env, &id);
-                let first = agent_argvs(&env);
-                paused_runtime().block_on(async {
-                    let env2 = restarted_with(&env, jobs, SLOW, ask_calls(vec![]));
-                    env2.runner.resume().await;
-                    sleep(MIN).await;
-                    assert_eq!(ticket(&env2, &id).status, Status::NeedsYou);
-                    assert!(env2.fake.calls().is_empty(), "{:?}", env2.fake.calls());
-                    let steps = env2.status.steps();
-                    assert_eq!(steps[0].1.question.as_deref(), Some("Which database?"));
-                    // It holds no slot: another ticket runs meanwhile.
-                    let b = queued(&env2, Priority::Normal, Context::Personal);
-                    env2.runner.tick().await;
-                    until("b ran", || ticket(&env2, &b).status == Status::InReview).await;
-                    env2.runner.answer(&id, "sqlite").await.unwrap();
-                    env2.runner.wait_idle().await;
-                    let t = ticket(&env2, &id);
-                    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-                    let resumed = answer_argv(&first[0], "s-1", "sqlite").unwrap();
-                    let a = agent_argvs(&env2);
-                    assert_eq!(a.iter().filter(|a| **a == resumed).count(), 1, "{a:?}");
-                    assert_eq!(notes(&t, "asks:").len(), 1);
-                });
-            }
-
-            #[test]
-            fn a_restart_after_the_answer_starts_the_resumed_job_once() {
-                let jobs = Jobs::default();
-                let env = qenv(1, &[], vec![asks(Q, 0.4, Some("s-1"))], jobs.clone());
-                let id = queued(&env, Priority::Normal, Context::Personal);
-                ask_then_stop(&env, &id);
-                let first = agent_argvs(&env);
-                // Answered while no run follows the ticket (the process is gone).
-                paused_runtime()
-                    .block_on(env.runner.answer(&id, "sqlite"))
-                    .unwrap();
-                paused_runtime().block_on(async {
-                    let env2 = restarted_with(&env, jobs, SLOW, ask_calls(vec![]));
-                    env2.runner.resume().await;
-                    env2.runner.wait_idle().await;
-                    let t = ticket(&env2, &id);
-                    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-                    assert_eq!(
-                        agent_argvs(&env2),
-                        [answer_argv(&first[0], "s-1", "sqlite").unwrap()]
-                    );
-                    assert!(env2.state.all().is_empty());
-                });
-            }
-
-            #[test]
-            fn a_restart_during_the_resumed_start_blocks_like_any_lost_start() {
-                let jobs = Jobs::default();
-                let env = qenv(1, &[], vec![asks(Q, 0.4, Some("s-1"))], jobs.clone());
-                let id = queued(&env, Priority::Normal, Context::Personal);
-                ask_then_stop(&env, &id);
-                // The record as it is while the resumed job's start request is out.
-                let mut rec = env.state.get(&id).unwrap();
-                rec.job = None;
-                rec.asked.as_mut().unwrap().answer = Some("sqlite".into());
-                env.state.put(rec).unwrap();
-                env.store.answer_if(&id, "sqlite", "owner").unwrap();
-                paused_runtime().block_on(async {
-                    let env2 = restarted_with(&env, jobs, SLOW, ask_calls(vec![]));
-                    env2.runner.resume().await;
-                    env2.runner.wait_idle().await;
-                    assert_eq!(blocked_reason(&ticket(&env2, &id)), lost_contact("agent"));
-                    assert!(agent_argvs(&env2).is_empty());
-                    assert!(env2.state.all().is_empty());
-                });
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn a_lost_session_is_a_roadblock_with_question_and_answer() {
-                let gone = failed_report(
-                    "error_during_execution",
-                    0,
-                    0.0,
-                    "No conversation found with session ID: s-1",
-                );
-                let cases = [
-                    Out {
-                        code: 1,
-                        out: gone,
-                        result: false,
-                    },
-                    // osh refuses to start it: the sandbox is gone.
-                    Out {
-                        code: 999,
-                        out: "no such sandbox".into(),
-                        result: false,
-                    },
-                ];
-                for lost in cases {
-                    let outs = vec![asks(Q, 0.4, Some("s-1")), lost];
-                    let env = qenv(1, &[("base.toml", CARGO_TEST)], outs, Jobs::default());
-                    let id = queued(&env, Priority::Normal, Context::Personal);
-                    env.runner.tick().await;
-                    asked(&env, &id, "Which database?").await;
-                    env.runner.answer(&id, "sqlite").await.unwrap();
-                    env.runner.wait_idle().await;
-                    let t = ticket(&env, &id);
-                    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-                    assert_eq!(
-                        notes(&t, ROADBLOCK),
-                        [format!("comment: runner: try 1 hit a roadblock: {LOST}")]
-                    );
-                    let a = agents(&cmds(&env));
-                    assert_eq!(a.len(), 3, "{a:?}");
-                    assert!(
-                        a[2].contains("question: Which database? / answer: sqlite"),
-                        "{}",
-                        a[2]
-                    );
-                    assert!(!a[2].contains("--resume"));
-                }
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn a_lost_session_in_a_before_step_blocks_at_once() {
-                let gone = failed_report("error_during_execution", 0, 0.0, "No conversation");
-                let outs = vec![
-                    asks(Q, 0.4, Some("s-1")),
-                    Out {
-                        code: 1,
-                        out: gone,
-                        result: false,
-                    },
-                ];
-                let files = [(
-                    "base.toml",
-                    "[[before]]\ninstruction = \"Check the setup.\"\n[roadblock]\nattempts = 2\n",
-                )];
-                let env = qenv(1, &files, outs, Jobs::default());
-                let id = queued(&env, Priority::Normal, Context::Personal);
-                env.runner.tick().await;
-                asked(&env, &id, "Which database?").await;
-                env.runner.answer(&id, "sqlite").await.unwrap();
-                env.runner.wait_idle().await;
-                let t = ticket(&env, &id);
-                assert_eq!(blocked_reason(&t), LOST, "{:#?}", t.history);
-                assert!(agents(&cmds(&env)).is_empty());
-                assert!(notes(&t, ROADBLOCK).is_empty(), "{:#?}", t.history);
-                assert!(env.state.all().is_empty());
-            }
-
-            #[test]
-            fn a_question_from_a_plan_saved_before_questions_is_ignored() {
-                let jobs = Jobs::default();
-                let mut slow = asks(Q, 0.4, Some("s-1"));
-                slow.out = slow.out.replacen('\n', "\nslow:30\n", 1);
-                let env = qenv(1, &[("base.toml", CARGO_TEST)], vec![slow], jobs.clone());
-                let id = queued(&env, Priority::Normal, Context::Personal);
-                let first = paused_runtime();
-                first.block_on(async {
-                    env.runner.tick().await;
-                    until("the agent job", || {
-                        env.state
-                            .get(&id)
-                            .is_some_and(|r| r.stage == "agent" && r.job.is_some())
-                    })
-                    .await;
-                    sleep(3 * SLOW).await;
-                });
-                first.shutdown_background();
-                rearm(&jobs);
-                // The record as a runner from before questions saved it.
-                let mut rec = env.state.get(&id).unwrap();
-                rec.plan.as_mut().unwrap().hooks = false;
-                env.state.put(rec).unwrap();
-                paused_runtime().block_on(async {
-                    let env2 = restarted_with(&env, jobs, SLOW, ask_calls(vec![]));
-                    env2.runner.resume().await;
-                    let idle = tokio::time::timeout(10 * MIN, env2.runner.wait_idle()).await;
-                    let t = ticket(&env2, &id);
-                    assert!(idle.is_ok(), "{:#?}", t.history);
-                    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-                    assert!(notes(&t, "asks:").is_empty(), "{:#?}", t.history);
-                    let r = notes(&t, ROADBLOCK);
-                    assert_eq!(r.len(), 1, "{:#?}", t.history);
-                    assert!(!r[0].contains("question"), "{}", r[0]);
-                    let a = agent_argvs(&env2);
-                    assert_eq!(a.len(), 1, "{a:?}");
-                    assert!(!a[0].iter().any(|x| x == "--settings"), "{:?}", a[0]);
-                    assert!(!a[0][9].contains("question.json"));
-                });
-            }
-
-            #[test]
-            fn a_restart_before_the_question_reaches_the_ticket_asks_it() {
-                let jobs = Jobs::default();
-                let env = qenv(1, &[], vec![asks(Q, 0.4, Some("s-1"))], jobs.clone());
-                let a = queued(&env, Priority::Normal, Context::Personal);
-                ask_then_stop(&env, &a);
-                // Ticket `b` as a restart leaves it between saving the asking record and
-                // putting the question on the ticket: `working`, with a waiting record.
-                let b = working_with_record(&env, None, None);
-                let mut rec = env.state.get(&a).unwrap();
-                env.state.remove(&a).unwrap();
-                env.store
-                    .set_status(&a, Status::Backlog, None, "owner")
-                    .unwrap();
-                rec.ticket = b.clone();
-                rec.sandbox = sandbox_of(&b);
-                env.state.put(rec).unwrap();
-                paused_runtime().block_on(async {
-                    let env2 = restarted_with(&env, jobs, SLOW, ask_calls(vec![]));
-                    env2.runner.resume().await;
-                    asked(&env2, &b, "Which database?").await;
-                    sleep(3 * SLOW).await;
-                    let t = ticket(&env2, &b);
-                    assert_eq!(t.status, Status::NeedsYou);
-                    assert_eq!(t.question.as_ref().unwrap().choices, ["sqlite", "postgres"]);
-                    assert_eq!(notes(&t, "asks:"), ["agent asks: Which database?"]);
-                    assert!(env2.fake.calls().is_empty(), "{:?}", env2.fake.calls());
-                    end_wait(&env2, &b).await;
-                });
-            }
-
-            #[test]
-            fn an_answer_lost_before_a_restart_is_dropped_and_can_be_given_again() {
-                let jobs = Jobs::default();
-                let env = qenv(1, &[], vec![asks(Q, 0.4, Some("s-1"))], jobs.clone());
-                let id = queued(&env, Priority::Normal, Context::Personal);
-                ask_then_stop(&env, &id);
-                let first = agent_argvs(&env);
-                // The answer reached the record but not the ticket.
-                let mut rec = env.state.get(&id).unwrap();
-                rec.asked.as_mut().unwrap().answer = Some("sqlite".into());
-                env.state.put(rec).unwrap();
-                paused_runtime().block_on(async {
-                    let env2 = restarted_with(&env, jobs, SLOW, ask_calls(vec![]));
-                    env2.runner.resume().await;
-                    sleep(3 * SLOW).await;
-                    assert_eq!(ticket(&env2, &id).status, Status::NeedsYou);
-                    let rec = env2.state.get(&id).unwrap();
-                    assert_eq!(rec.asked.as_ref().unwrap().answer, None);
-                    assert!(env2.fake.calls().is_empty(), "{:?}", env2.fake.calls());
-                    env2.runner.answer(&id, "postgres").await.unwrap();
-                    env2.runner.wait_idle().await;
-                    let t = ticket(&env2, &id);
-                    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-                    assert_eq!(
-                        agent_argvs(&env2),
-                        [answer_argv(&first[0], "s-1", "postgres").unwrap()]
-                    );
-                });
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn answer_is_refused_without_a_waiting_run() {
-                let env = qenv(1, &[], vec![asks(Q, 0.4, Some("s-1"))], Jobs::default());
-                let id = queued(&env, Priority::Normal, Context::Personal);
-                let r = &env.runner;
-                assert_eq!(
-                    r.answer(&id, "x").await.unwrap_err(),
-                    AnswerError::NotWaiting
-                );
-                assert_eq!(r.answer(&id, " \n").await.unwrap_err(), AnswerError::Empty);
-                let long = "a".repeat(4001);
-                assert_eq!(
-                    r.answer(&id, &long).await.unwrap_err(),
-                    AnswerError::TooLong
-                );
-                r.tick().await;
-                asked(&env, &id, "Which database?").await;
-                // A waiting ticket whose run has no record.
-                let rec = env.state.get(&id).unwrap();
-                env.state.remove(&id).unwrap();
-                assert_eq!(r.answer(&id, "x").await.unwrap_err(), AnswerError::NoRun);
-                assert_eq!(ticket(&env, &id).status, Status::NeedsYou);
-                env.state.put(rec).unwrap();
-                let max = "é".repeat(4000);
-                r.answer(&id, &max).await.unwrap();
-                assert_eq!(
-                    r.answer(&id, "again").await.unwrap_err(),
-                    AnswerError::NotWaiting
-                );
-                r.wait_idle().await;
-                assert_eq!(ticket(&env, &id).status, Status::InReview);
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn an_answer_the_ticket_refuses_is_never_used() {
-                let env = qenv(1, &[], vec![asks(Q, 0.4, Some("s-1"))], Jobs::default());
-                let id = queued(&env, Priority::Normal, Context::Personal);
-                env.runner.tick().await;
-                asked(&env, &id, "Which database?").await;
-                let waiting = env.state.get(&id).unwrap();
-                // The owner moves the ticket by hand just before the answer reaches it: the
-                // answer is saved on the record, then refused by the ticket.
-                env.store
-                    .set_status(&id, Status::Working, None, "owner")
-                    .unwrap();
-                assert_eq!(
-                    env.runner.answer(&id, "sqlite").await.unwrap_err(),
-                    AnswerError::NotWaiting
-                );
-                assert_eq!(env.state.get(&id), Some(waiting.clone()));
-                // The run asks again instead of resuming with the refused answer.
-                asked(&env, &id, "Which database?").await;
-                sleep(3 * SLOW).await;
-                assert_eq!(agent_argvs(&env).len(), 1);
-                assert_eq!(env.state.get(&id), Some(waiting));
-                let t = ticket(&env, &id);
-                assert_eq!(notes(&t, "asks:").len(), 2, "{:#?}", t.history);
-                assert!(!t.history.iter().any(|h| h.text.starts_with("answered:")));
-                env.runner.answer(&id, "postgres").await.unwrap();
-                env.runner.wait_idle().await;
-                assert_eq!(ticket(&env, &id).status, Status::InReview);
-                let a = agent_argvs(&env);
-                assert_eq!(a.len(), 2);
-                assert_eq!(a[1], answer_argv(&a[0], "s-1", "postgres").unwrap());
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn a_usage_limit_hit_wins_over_a_question() {
-                let hit = Out {
-                    code: 1,
-                    out: format!("question:{Q}\n{}", limit_hit().1),
-                    result: false,
-                };
-                let env = qenv(1, &[], vec![hit], Jobs::default());
-                let id = queued(&env, Priority::Normal, Context::Personal);
-                env.runner.tick().await;
-                sleep(5 * MIN).await;
-                let t = ticket(&env, &id);
-                assert_eq!(t.status, Status::Working, "{:#?}", t.history);
-                assert_eq!(notes(&t, LIMIT_NOTE).len(), 1);
-                env.runner.wait_idle().await;
-                let t = ticket(&env, &id);
-                assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-                assert!(notes(&t, "asks:").is_empty(), "{:#?}", t.history);
-                let a = agent_argvs(&env);
-                assert_eq!(a.len(), 2);
-                assert_eq!(a[0], a[1], "the same prompt again");
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn a_usage_limit_hit_on_the_resumed_job_reruns_the_resumed_job() {
-                let hit = Out {
-                    code: 1,
-                    out: limit_hit().1,
-                    result: false,
-                };
-                let env = qenv(
-                    1,
-                    &[],
-                    vec![asks(Q, 0.4, Some("s-1")), hit],
-                    Jobs::default(),
-                );
-                let id = queued(&env, Priority::Normal, Context::Personal);
-                env.runner.tick().await;
-                asked(&env, &id, "Which database?").await;
-                env.runner.answer(&id, "sqlite").await.unwrap();
-                env.runner.wait_idle().await;
-                let t = ticket(&env, &id);
-                assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-                assert_eq!(notes(&t, LIMIT_NOTE).len(), 1);
-                let a = agent_argvs(&env);
-                assert_eq!(a.len(), 3);
-                let resumed = answer_argv(&a[0], "s-1", "sqlite").unwrap();
-                assert_eq!((&a[1], &a[2]), (&resumed, &resumed));
-            }
-
-            #[tokio::test(start_paused = true)]
-            async fn needs_you_tickets_are_not_claimed() {
-                let jobs = Jobs::default();
-                let env = qenv(2, &[], vec![asks(Q, 0.4, Some("s-1"))], jobs.clone());
-                let id = queued(&env, Priority::Normal, Context::Personal);
-                env.runner.tick().await;
-                asked(&env, &id, "Which database?").await;
-                for _ in 0..3 {
-                    env.runner.tick().await;
-                    sleep(SLOW).await;
-                }
-                // A runner that does not know the run (none resumed) leaves it alone too.
-                let other = restarted_with(&env, jobs, SLOW, ask_calls(vec![]));
-                other.runner.tick().await;
-                other.runner.wait_idle().await;
-                assert!(other.fake.calls().is_empty(), "{:?}", other.fake.calls());
-                assert_eq!(ticket(&env, &id).status, Status::NeedsYou);
-                assert_eq!(cmds(&env).iter().filter(|c| **c == Cmd::Prepare).count(), 1);
-                end_wait(&env, &id).await;
-            }
-        }
-    }
-
     /// The README's example `after` steps: an instruction, then a skill.
     const README_AFTER: &str = "[[after]]\ninstruction = \"Check that README.md still describes the change.\"\n\n[[after]]\nskill = \"pre-pr\"\n";
 
-    /// The agent reports session `s-agent`, each instruction or skill step its own `s-skill`.
-    fn agent_and_skill_sessions(c: &Cmd) -> (i64, String) {
-        match c {
-            Cmd::Agent(_) => (0, result_in_session("s-agent")),
-            Cmd::Claude(_) => (0, result_in_session("s-skill")),
-            c => passing(Count::default())(c),
-        }
-    }
-
     #[tokio::test(start_paused = true)]
-    async fn the_kept_session_is_the_agents_not_an_after_steps() {
-        let env = sim(&[("base.toml", README_AFTER)], agent_and_skill_sessions);
+    async fn the_kept_session_is_the_tickets_one_session() {
+        let env = sim(&[("base.toml", README_AFTER)], passing(Count::default()));
         let id = queued(&env, Priority::Normal, Context::Personal);
         run_once(&env).await;
         let t = ticket(&env, &id);
@@ -5656,9 +3484,15 @@ mod playbooks {
             2,
             "{c:?}"
         );
+        // The after steps went to the agent's own session.
+        let starts = env.fake.sim().starts(&id);
+        assert_eq!(starts.len(), 1);
         let kept = env.state.ticket(&id).session.unwrap();
-        assert_eq!((kept.id.as_str(), kept.step.as_str()), ("s-agent", "agent"));
-        // A follow-up resumes the agent's session, and its own `after` steps leave it.
+        assert_eq!(
+            (kept.id.as_str(), kept.step.as_str()),
+            (starts[0][3].as_str(), "agent")
+        );
+        // A follow-up gives the same session the message.
         assert_eq!(
             env.runner.message(&id, say("fix the typo")).await,
             Ok(Sent::Started)
@@ -5666,20 +3500,14 @@ mod playbooks {
         run_once(&env).await;
         let t = ticket(&env, &id);
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-        let resumed: Vec<String> = calls_of(&env.fake, "sandbox_exec")
-            .iter()
-            .map(|a| strs(&a["argv"]))
-            .filter_map(|a| {
-                let at = a.iter().position(|x| x == "--resume")?;
-                Some(a[at + 1].clone())
-            })
-            .collect();
-        assert_eq!(resumed, vec!["s-agent"]);
-        let kept = env.state.ticket(&id).session.unwrap();
         assert_eq!(
-            (kept.id.as_str(), kept.step.as_str()),
-            ("s-agent", "follow-up")
+            env.fake.sim().starts(&id).len(),
+            1,
+            "still alive: nothing started"
         );
+        assert_eq!(env.state.ticket(&id).session.unwrap(), kept);
+        let given = agents(&cmds(&env));
+        assert!(given.last().unwrap().contains("fix the typo"));
     }
 }
 
@@ -5696,15 +3524,10 @@ fn script_screenshots(fake: &FakeTransport, lines: &str, content: &[u8]) {
     fake.script("sandbox_apply", vec![Ok(json!({"name": "x"}))]);
     fake.script(
         "sandbox_exec",
-        vec![
-            job("j-prepare"),
-            job("j-agent"),
-            result_file(DONE),
-            Ok(listing(lines)),
-            job("j-shot"),
-        ],
+        vec![job("j-prepare"), Ok(listing(lines)), job("j-shot")],
     );
     fake.script("job_status", vec![running(), exited(0)]);
+    fake.sim().auto_all(done());
     let b64 = base64::engine::general_purpose::STANDARD.encode(content);
     // Wrapped as `base64` does, to prove whitespace is ignored.
     let wrapped = format!("{}\n{}\n", &b64[..4], &b64[4..]);
@@ -5752,11 +3575,11 @@ async fn screenshots_are_saved_as_attachments_with_run_stamp() {
 
     // Folder and file name are positional arguments, never part of the script text.
     let execs = calls_of(&env.fake, "sandbox_exec");
-    assert_eq!(execs.len(), 5, "{execs:#?}");
+    assert_eq!(execs.len(), 3, "{execs:#?}");
     let shots = files(&id).screenshots();
-    assert_eq!(execs[3]["argv"][4], json!(shots));
-    assert_eq!(execs[3]["wait_secs"], 30);
-    let read = &execs[4]["argv"];
+    assert_eq!(execs[1]["argv"][4], json!(shots));
+    assert_eq!(execs[1]["wait_secs"], 30);
+    let read = &execs[2]["argv"];
     assert_eq!(read[0], "sh");
     assert_eq!(read[4], json!(shots));
     assert_eq!(read[5], "Home.PNG");
@@ -5797,8 +3620,8 @@ async fn non_images_oversize_and_over_twenty_are_skipped_with_notes() {
         "{c}"
     );
     assert!(c.contains("s01.png"), "{c}");
-    // Listing plus 19 reads, after prepare, agent and the result read.
-    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 3 + 1 + 19);
+    // Listing plus 19 reads, after prepare.
+    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 1 + 1 + 19);
 }
 
 #[tokio::test(start_paused = true)]
@@ -5841,13 +3664,7 @@ async fn requeued_run_does_not_collide_with_earlier_screenshots() {
     env.store.queue(&id, "owner").unwrap();
     env.fake.script(
         "sandbox_exec",
-        vec![
-            job("j-prepare"),
-            job("j-agent"),
-            result_file(DONE),
-            Ok(listing("9\ta.png\n")),
-            job("j-shot"),
-        ],
+        vec![job("j-prepare"), Ok(listing("9\ta.png\n")), job("j-shot")],
     );
     run_once(&env).await;
 
@@ -5915,7 +3732,7 @@ async fn project_repo_url_is_cloned() {
         ),
     );
     let id = queued_project(&env, "foo", Context::Personal, &[]);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     run_once(&env).await;
     assert_eq!(ticket(&env, &id).status, Status::InReview);
     let (spec, argv) = cloned_urls(&env.fake);
@@ -5928,7 +3745,7 @@ async fn project_without_repo_url_uses_the_template() {
     let env = setup(1);
     project_file(&env, "foo", &format!("context = \"personal\"\n{CREATED}"));
     let id = queued_project(&env, "foo", Context::Personal, &[]);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     run_once(&env).await;
     assert_eq!(ticket(&env, &id).status, Status::InReview);
     let (spec, argv) = cloned_urls(&env.fake);
@@ -5942,7 +3759,7 @@ async fn ticket_context_wins_over_the_project_file() {
     let env = setup_with(1, &format!("{PERSONAL}{work}"));
     project_file(&env, "foo", &format!("context = \"work\"\n{CREATED}"));
     let id = queued_project(&env, "foo", Context::Personal, &[]);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     run_once(&env).await;
     assert_eq!(ticket(&env, &id).status, Status::InReview);
     let spec = &calls_of(&env.fake, "sandbox_apply")[0]["spec"];
@@ -5964,7 +3781,7 @@ async fn project_with_path_chars_uses_the_template() {
     .unwrap();
     std::fs::create_dir_all(env.dir.path().join("projects")).unwrap();
     let id = queued_project(&env, "../x", Context::Personal, &[]);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     run_once(&env).await;
     assert_eq!(ticket(&env, &id).status, Status::InReview);
     let (spec, argv) = cloned_urls(&env.fake);
@@ -6051,6 +3868,7 @@ async fn resumed_setup_prepare_failure_gets_the_project_hint() {
             job: Some("j-prepare".into()),
             plan: None,
             asked: None,
+            session: None,
         })
         .unwrap();
     env.fake.script("job_status", vec![exited(128)]);
@@ -6111,7 +3929,7 @@ fn cleanup_ok() -> Result<Value, OshError> {
 /// A ticket the runner worked on, moved to `done` by the owner.
 async fn done_ticket(env: &Env) -> String {
     let id = queued(env, Priority::Normal, Context::Personal);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     run_once(env).await;
     assert_eq!(ticket(env, &id).status, Status::InReview);
     env.store
@@ -6171,7 +3989,7 @@ async fn done_again_after_reopen_cleans_again() {
         .set_status(&id, Status::Backlog, None, "owner")
         .unwrap();
     env.store.queue(&id, "owner").unwrap();
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     run_once(&env).await;
     assert_eq!(ticket(&env, &id).status, Status::InReview);
     env.store
@@ -6419,7 +4237,7 @@ async fn a_done_ticket_still_running_is_cleaned_only_after_its_run_ends() {
         |f, _| f,
     );
     let id = queued(&env, Priority::Normal, Context::Personal);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     env.fake.script("job_status", vec![running()]);
     env.fake.script(
         "job_cancel",
@@ -6454,33 +4272,6 @@ fn replay(text: &str) -> String {
     )
 }
 
-/// A `result` line with outcome `subtype`, an error unless it is `success`.
-fn result_line(subtype: &str) -> String {
-    format!(
-        "{}\n",
-        json!({"type":"result","subtype":subtype,"is_error":subtype != "success",
-            "num_turns":3,"total_cost_usd":0.5,"result":"did it"})
-    )
-}
-
-/// A run whose prepare job exits 0 and whose agent jobs, all `j-agent`, keep running.
-fn script_inbox_run(fake: &FakeTransport) {
-    fake.script("sandbox_apply", vec![Ok(json!({"name": "x"}))]);
-    fake.script(
-        "sandbox_exec",
-        vec![job("j-prepare"), job("j-agent"), result_file(DONE)],
-    );
-    fake.script("job_status", vec![running(), exited(0), running()]);
-    script_agent_cancel(fake);
-}
-
-fn script_agent_cancel(fake: &FakeTransport) {
-    fake.script(
-        "job_cancel",
-        vec![Ok(json!({"job": "j-agent", "state": "cancelled"}))],
-    );
-}
-
 /// A `working` ticket whose record follows job `j-agent` as today's agent step, the
 /// argv of that step changed by `edit`.
 fn working_at_agent<T: OshTransport>(
@@ -6508,6 +4299,7 @@ fn working_at_agent<T: OshTransport>(
             job: Some("j-agent".into()),
             plan: Some(plan),
             asked: None,
+            session: None,
         })
         .unwrap();
     id
@@ -6520,228 +4312,13 @@ async fn bounded(run: impl std::future::Future<Output = ()>) {
         .expect("the run did not end");
 }
 
-fn job_cancelled() -> Result<Value, OshError> {
-    Ok(json!({"job": "j-agent", "state": "cancelled"}))
-}
-
 fn has_note(t: &Ticket, text: &str) -> bool {
     t.history.iter().any(|h| h.text == text)
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_step_ends_when_its_result_follows_every_replay() {
-    let env = setup(1);
-    let id = queued(&env, Priority::Normal, Context::Personal);
-    script_inbox_run(&env.fake);
-    env.fake.output(
-        "j-agent",
-        &format!("{}{}", replay("the prompt"), result_line("success")),
-    );
-    bounded(run_once(&env)).await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert_eq!(
-        calls_of(&env.fake, "job_cancel"),
-        vec![json!({"job": "j-agent"})]
-    );
-    assert!(
-        has_note(&t, "comment: runner: agent: 3 turns, ~$0.50 (estimate)"),
-        "{:#?}",
-        t.history
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_error_result_is_judged_as_a_failed_exit() {
-    let env = setup(1);
-    let id = queued(&env, Priority::Normal, Context::Personal);
-    script_inbox_run(&env.fake);
-    env.fake.output(
-        "j-agent",
-        &format!(
-            "{}{}",
-            replay("the prompt"),
-            result_line("error_during_execution")
-        ),
-    );
-    bounded(run_once(&env)).await;
-    // Without playbooks there is no retry: the roadblock blocks the ticket.
-    let why = blocked_reason(&ticket(&env, &id));
-    assert!(
-        why.starts_with("stage agent failed with exit code 1"),
-        "{why}"
-    );
-    assert_eq!(
-        calls_of(&env.fake, "job_cancel"),
-        vec![json!({"job": "j-agent"})]
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_step_followed_again_after_a_restart_counts_the_inbox_and_ends_on_its_result() {
-    use millhouse::inbox::COUNT_SCRIPT;
-    let counted = |out: &str| Ok(json!({"exit_code": 0, "stdout": out, "stderr": ""}));
-    let both = format!(
-        "{}{}{}",
-        replay("the prompt"),
-        replay("a message"),
-        result_line("success")
-    );
-    let prompt_only = format!("{}{}", replay("the prompt"), result_line("success"));
-
-    // Two lines in the inbox, both replayed, then the result: the step ends.
-    let env = setup(1);
-    let id = working_at_agent(&env, |_| {});
-    env.fake
-        .script("sandbox_exec", vec![counted("2\n"), result_file(DONE)]);
-    env.fake.script("job_status", vec![running()]);
-    script_agent_cancel(&env.fake);
-    env.fake.output("j-agent", &both);
-    env.runner.resume().await;
-    bounded(env.runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert_eq!(
-        calls_of(&env.fake, "sandbox_exec")[0]["argv"],
-        json!(["sh", "-c", COUNT_SCRIPT, "sh", files(&id).inbox()])
-    );
-    assert_eq!(calls_of(&env.fake, "job_cancel").len(), 1);
-
-    // The second line not replayed yet: the result does not end the step.
-    let env = setup(1);
-    let id = working_at_agent(&env, |_| {});
-    env.fake
-        .script("sandbox_exec", vec![counted("2\n"), result_file(DONE)]);
-    env.fake.script("job_status", vec![running()]);
-    script_agent_cancel(&env.fake);
-    env.fake.output("j-agent", &prompt_only);
-    env.runner.resume().await;
-    eventually(|| calls_of(&env.fake, "job_output").len() >= 5).await;
-    assert!(calls_of(&env.fake, "job_cancel").is_empty());
-    // Claude reads the second line and answers it.
-    let more = format!(
-        "{prompt_only}{}{}",
-        replay("a message"),
-        result_line("success")
-    );
-    env.fake.output("j-agent", &more);
-    bounded(env.runner.wait_idle()).await;
-    assert_eq!(ticket(&env, &id).status, Status::InReview);
-    assert_eq!(calls_of(&env.fake, "job_cancel").len(), 1);
-
-    // The count cannot be read: the prompt alone is counted, with a note.
-    let env = setup(1);
-    let id = working_at_agent(&env, |_| {});
-    let no_count = Ok(json!({"exit_code": 1, "stdout": "", "stderr": "no such file"}));
-    env.fake
-        .script("sandbox_exec", vec![no_count, result_file(DONE)]);
-    env.fake.script("job_status", vec![running()]);
-    script_agent_cancel(&env.fake);
-    env.fake.output("j-agent", &prompt_only);
-    env.runner.resume().await;
-    bounded(env.runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert!(
-        has_note(
-            &t,
-            "comment: runner: agent: could not count the inbox after a restart"
-        ),
-        "{:#?}",
-        t.history
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_plan_saved_before_the_inbox_runs_as_before() {
-    let env = setup(1);
-    let id = working_at_agent(&env, |plan| {
-        let t = Ticket::parse("t-0", "+++\ntitle = \"x\"\n+++\nd\n").unwrap();
-        let old = legacy_plan(&t, "u", "app", &AttachmentNote::None, None);
-        plan.steps[1].action = old.steps[1].action.clone();
-    });
-    env.fake.script(
-        "job_status",
-        vec![running(), running(), running(), exited(0)],
-    );
-    env.fake.script("sandbox_exec", vec![result_file(DONE)]);
-    env.fake.output("j-agent", &result_line("success"));
-    env.runner.resume().await;
-    bounded(env.runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert!(calls_of(&env.fake, "job_cancel").is_empty());
-    let tools: Vec<String> = env.fake.calls().into_iter().map(|(t, _)| t).collect();
-    let last_poll = tools.iter().rposition(|t| t == "job_status").unwrap();
-    let first_read = tools.iter().position(|t| t == "job_output").unwrap();
-    assert!(first_read > last_poll, "{tools:?}");
-    // Its usage report is still read once it exits.
-    assert!(
-        has_note(&t, "comment: runner: agent: 3 turns, ~$0.50 (estimate)"),
-        "{:#?}",
-        t.history
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_job_found_cancelled_after_its_result_is_judged_by_the_result() {
-    // The runner cancelled the job after its result, then restarted before moving on.
-    let env = setup(1);
-    let id = working_at_agent(&env, |_| {});
-    let counted = Ok(json!({"exit_code": 0, "stdout": "1\n", "stderr": ""}));
-    env.fake
-        .script("sandbox_exec", vec![counted, result_file(DONE)]);
-    env.fake.script("job_status", vec![job_cancelled()]);
-    env.fake.output(
-        "j-agent",
-        &format!("{}{}", replay("the prompt"), result_line("success")),
-    );
-    env.runner.resume().await;
-    bounded(env.runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert!(calls_of(&env.fake, "job_cancel").is_empty());
-    assert!(
-        has_note(&t, "comment: runner: agent: 3 turns, ~$0.50 (estimate)"),
-        "{:#?}",
-        t.history
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_step_that_exits_by_itself_is_judged_as_today_and_counts_its_last_replays() {
-    // Two lines in the inbox, both replayed after the last poll; claude then hit its turn
-    // limit and exited 1.
-    let env = setup(1);
-    let id = working_at_agent(&env, |plan| plan.attempts = 0);
-    let counted = Ok(json!({"exit_code": 0, "stdout": "2\n", "stderr": ""}));
-    env.fake.script("sandbox_exec", vec![counted]);
-    env.fake.script("job_status", vec![exited(1)]);
-    env.fake.output(
-        "j-agent",
-        &format!(
-            "{}{}{}",
-            replay("the prompt"),
-            replay("a message"),
-            result_line("error_max_turns")
-        ),
-    );
-    env.runner.resume().await;
-    bounded(env.runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    let why = blocked_reason(&t);
-    assert!(why.contains("hit its turn limit (3 turns)"), "{why}");
-    assert!(calls_of(&env.fake, "job_cancel").is_empty());
-    assert!(
-        !t.history.iter().any(|h| h.text.contains("unread")),
-        "{:#?}",
-        t.history
-    );
-}
-
 // ---- Typing to the running agent ----
 
-use millhouse::inbox::{APPEND_SCRIPT, user_line};
+use millhouse::inbox::APPEND_SCRIPT;
 use millhouse::runner::{MessageError, Sent};
 use millhouse::runner_state::Message;
 use std::sync::atomic::AtomicBool;
@@ -6774,14 +4351,6 @@ fn queue_texts<T: OshTransport>(env: &Env<T>, id: &str) -> Vec<String> {
         .collect()
 }
 
-/// How many times the runner read `j-agent`'s output.
-fn agent_reads(fake: &FakeTransport) -> usize {
-    calls_of(fake, "job_output")
-        .iter()
-        .filter(|a| a["job"] == "j-agent")
-        .count()
-}
-
 /// The argv of every inbox append sent to the sandbox.
 fn appends(fake: &FakeTransport) -> Vec<Value> {
     calls_of(fake, "sandbox_exec")
@@ -6802,200 +4371,6 @@ fn mentions_messages(t: &Ticket) -> bool {
     t.history
         .iter()
         .any(|h| h.text.contains("message to the agent"))
-}
-
-/// Start the run of a new queued ticket whose agent job has printed `out`; return once
-/// the runner has read that output and judged it.
-async fn agent_reading<T: OshTransport>(env: &Env<T>, out: &str) -> String {
-    let id = queued(env, Priority::Normal, Context::Personal);
-    script_inbox_run(&env.fake);
-    env.fake.output("j-agent", out);
-    env.runner.tick().await;
-    // The second read starts only after the first one was judged.
-    eventually(|| agent_reads(&env.fake) >= 2).await;
-    id
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_message_mid_turn_ends_the_step_after_one_result() {
-    let env = setup(1);
-    let id = agent_reading(&env, &replay("the prompt")).await;
-    assert_eq!(
-        env.runner.message(&id, say("also fix the README")).await,
-        Ok(Sent::Sent)
-    );
-    assert_eq!(
-        appends(&env.fake),
-        vec![json!([
-            "sh",
-            "-c",
-            APPEND_SCRIPT,
-            "sh",
-            files(&id).inbox(),
-            user_line("also fix the README")
-        ])]
-    );
-    env.fake.output(
-        "j-agent",
-        &format!(
-            "{}{}{}",
-            replay("the prompt"),
-            replay("also fix the README"),
-            result_line("success")
-        ),
-    );
-    bounded(env.runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert_eq!(calls_of(&env.fake, "job_cancel").len(), 1);
-    assert!(!mentions_messages(&t), "{:#?}", t.history);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_result_with_an_unread_message_keeps_the_step_running() {
-    let env = setup(1);
-    let id = agent_reading(&env, &replay("the prompt")).await;
-    env.runner.message(&id, say("m")).await.unwrap();
-    let first = format!("{}{}", replay("the prompt"), result_line("success"));
-    env.fake.output("j-agent", &first);
-    let n = agent_reads(&env.fake);
-    eventually(|| agent_reads(&env.fake) >= n + 5).await;
-    assert!(calls_of(&env.fake, "job_cancel").is_empty());
-    env.fake.output(
-        "j-agent",
-        &format!("{first}{}{}", replay("m"), result_line("success")),
-    );
-    bounded(env.runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert_eq!(calls_of(&env.fake, "job_cancel").len(), 1);
-    assert!(!mentions_messages(&t), "{:#?}", t.history);
-}
-
-/// osh whose `job_cancel` waits while `open` holds false; `asked` is set once one comes.
-struct GateCancel {
-    fake: Arc<FakeTransport>,
-    open: tokio::sync::watch::Receiver<bool>,
-    asked: Arc<AtomicBool>,
-}
-
-impl OshTransport for GateCancel {
-    async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
-        if tool == "job_cancel" {
-            self.asked.store(true, Ordering::SeqCst);
-            let mut open = self.open.clone();
-            let shut = open.wait_for(|o| *o).await.is_err();
-            assert!(!shut, "the gate went away while shut");
-        }
-        self.fake.call(tool, args).await
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_message_after_the_end_decision_is_queued_for_what_comes_next() {
-    let (open, gate) = tokio::sync::watch::channel(false);
-    let asked = Arc::new(AtomicBool::new(false));
-    let a = asked.clone();
-    let env = setup_transport(1, PERSONAL, move |fake, _| GateCancel {
-        fake,
-        open: gate,
-        asked: a,
-    });
-    let id = queued(&env, Priority::Normal, Context::Personal);
-    script_inbox_run(&env.fake);
-    env.fake.output(
-        "j-agent",
-        &format!("{}{}", replay("the prompt"), result_in_session("s-1")),
-    );
-    env.runner.tick().await;
-    eventually(|| asked.load(Ordering::SeqCst)).await;
-    assert_eq!(env.runner.message(&id, say("late")).await, Ok(Sent::Queued));
-    open.send(true).unwrap();
-    bounded(env.runner.wait_idle()).await;
-    // The run ends in review with the message queued: a follow-up starts for it.
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::Queued, "{:#?}", t.history);
-    assert!(t.history.last().unwrap().text.ends_with(FOLLOW_UP_NOTE));
-    assert!(!mentions_messages(&t), "{:#?}", t.history);
-    assert!(appends(&env.fake).is_empty());
-    let s = env.state.ticket(&id);
-    assert_eq!(s.start, Some(Mode::FollowUp));
-    assert_eq!(queue_texts(&env, &id), vec!["late"]);
-    // The follow-up's first line is the message.
-    script_inbox_run(&env.fake);
-    let first = "The owner sent you a message after your work ended: late";
-    env.fake.output(
-        "j-agent",
-        &format!("{}{}", replay(first), result_in_session("s-1")),
-    );
-    bounded(run_once(&env)).await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert!(resumes_s1(&exec_argvs(&env)[4]), "{:#?}", exec_argvs(&env));
-    assert!(env.state.ticket(&id).queue.is_empty());
-    assert!(!mentions_messages(&t), "{:#?}", t.history);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_message_before_the_prompt_is_replayed_is_queued() {
-    let env = setup(1);
-    let id = agent_reading(&env, "").await;
-    assert_eq!(
-        env.runner.message(&id, say("too soon")).await,
-        Ok(Sent::Queued)
-    );
-    let n = agent_reads(&env.fake);
-    eventually(|| agent_reads(&env.fake) >= n + 3).await;
-    assert!(appends(&env.fake).is_empty());
-    env.fake.output("j-agent", &replay("the prompt"));
-    eventually(|| !appends(&env.fake).is_empty()).await;
-    assert_eq!(appends(&env.fake)[0][5], user_line("too soon"));
-    env.fake.output(
-        "j-agent",
-        &format!(
-            "{}{}{}",
-            replay("the prompt"),
-            replay("too soon"),
-            result_line("success")
-        ),
-    );
-    bounded(env.runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert_eq!(appends(&env.fake).len(), 1);
-    assert!(!mentions_messages(&t), "{:#?}", t.history);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_message_during_a_non_agent_step_is_queued() {
-    let env = setup(1);
-    let id = queued(&env, Priority::Normal, Context::Personal);
-    script_inbox_run(&env.fake);
-    // `prepare` keeps running.
-    env.fake.script("job_status", vec![running()]);
-    env.runner.tick().await;
-    eventually(|| calls_of(&env.fake, "job_status").len() >= 2).await;
-    assert_eq!(ticket(&env, &id).status, Status::Working);
-    assert_eq!(
-        env.runner.message(&id, say("also run lint")).await,
-        Ok(Sent::Queued)
-    );
-    assert_eq!(queue_texts(&env, &id), vec!["also run lint"]);
-    env.fake.script("job_status", vec![exited(0), running()]);
-    env.fake.output("j-agent", &replay("the prompt"));
-    eventually(|| !appends(&env.fake).is_empty()).await;
-    assert_eq!(appends(&env.fake), vec![lint_appended(&id)]);
-    env.fake.output(
-        "j-agent",
-        &format!(
-            "{}{}{}",
-            replay("the prompt"),
-            replay("also run lint"),
-            result_line("success")
-        ),
-    );
-    bounded(env.runner.wait_idle()).await;
-    assert_eq!(ticket(&env, &id).status, Status::InReview);
 }
 
 #[tokio::test]
@@ -7094,48 +4469,7 @@ async fn a_bad_agent_id_is_refused() {
     assert_eq!(s.queue[0].target.as_deref(), Some("a6f2fde616f365df0"));
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_message_to_a_queued_ticket_waits_for_its_run() {
-    for session in [false, true] {
-        let env = setup(1);
-        let id = queued(&env, Priority::Normal, Context::Personal);
-        if session {
-            env.state
-                .update_ticket(&id, |s| s.session = Some(kept_s1()))
-                .unwrap();
-        }
-        for mode in [say("also run lint"), quick("also run lint")] {
-            env.state.update_ticket(&id, |s| s.queue.clear()).unwrap();
-            assert_eq!(env.runner.message(&id, mode).await, Ok(Sent::Queued));
-            let t = ticket(&env, &id);
-            assert_eq!(t.status, Status::Queued, "{:#?}", t.history);
-            assert_eq!(env.state.ticket(&id).start, None);
-            assert_eq!(queue_texts(&env, &id), vec!["also run lint"]);
-        }
-        script_inbox_run(&env.fake);
-        env.runner.tick().await;
-        eventually(|| agent_reads(&env.fake) >= 2).await;
-        assert!(appends(&env.fake).is_empty());
-        env.fake.output("j-agent", &replay("the prompt"));
-        eventually(|| !appends(&env.fake).is_empty()).await;
-        assert_eq!(appends(&env.fake), vec![lint_appended(&id)]);
-        // An ordinary run, not a follow-up.
-        assert!(!resumes_s1(&exec_argvs(&env)[1]));
-        env.fake.output(
-            "j-agent",
-            &format!(
-                "{}{}{}",
-                replay("the prompt"),
-                replay("also run lint"),
-                result_line("success")
-            ),
-        );
-        bounded(env.runner.wait_idle()).await;
-        assert_eq!(ticket(&env, &id).status, Status::InReview);
-    }
-}
-
-/// A ticket after an earlier run, now `from`, with the kept session `s-1`.
+/// A ticket after an earlier run, now `from`, with the kept session `S1`.
 fn after_a_run<T: OshTransport>(env: &Env<T>, from: Status) -> String {
     let id = queued(env, Priority::Normal, Context::Personal);
     env.store.set_status(&id, from, None, "runner").unwrap();
@@ -7166,12 +4500,12 @@ async fn a_message_to_an_in_review_ticket_starts_a_follow_up() {
         assert_eq!(queue_texts(&env, &id), vec!["fix the typo"]);
         assert_eq!(env.status.chat_of(&id).unwrap().start, Some(Mode::FollowUp));
         // Its run resumes the kept session with the message.
-        script_inbox_run(&env.fake);
-        env.fake.output("j-agent", &follow_up_output());
+        script_run(&env.fake, done());
         bounded(run_once(&env)).await;
         let t = ticket(&env, &id);
         assert_eq!(t.status, Status::InReview, "{from:?}: {:#?}", t.history);
-        assert!(resumes_s1(&exec_argvs(&env)[1]), "{from:?}");
+        assert!(resumed_s1(&env.fake, &id), "{from:?}");
+        assert!(given_prompts(&env.fake, &id)[0].contains("fix the typo"));
         assert!(env.state.ticket(&id).queue.is_empty());
     }
 }
@@ -7272,97 +4606,8 @@ fn no_image_data(fake: &FakeTransport) {
     }
 }
 
-/// A replay of a message with one image, as claude prints it.
-fn image_replay(text: &str) -> String {
-    format!(
-        "{}\n",
-        json!({"type":"user","isReplay":true,"message":{"role":"user","content":[
-            {"type":"text","text":"[image: shot.png]"},
-            {"type":"image","source":{"type":"base64","media_type":"image/png","data":png_b64()}},
-            {"type":"text","text":text}]}})
-    )
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_message_with_an_image_goes_in_by_its_path_never_its_data() {
-    use millhouse::inbox::APPEND_IMAGES_SCRIPT;
-    let env = setup(1);
-    let id = agent_reading(&env, &replay("the prompt")).await;
-    assert_eq!(
-        env.runner
-            .message(&id, with_image(say("what is this?")))
-            .await,
-        Ok(Sent::Sent)
-    );
-    let a: Vec<Value> = calls_of(&env.fake, "sandbox_exec")
-        .into_iter()
-        .filter(|a| a["argv"][2] == APPEND_IMAGES_SCRIPT)
-        .map(|a| a["argv"].clone())
-        .collect();
-    assert_eq!(a.len(), 1, "{a:?}");
-    let argv: Vec<&str> = a[0]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|x| x.as_str().unwrap())
-        .collect();
-    assert_eq!(argv[4], files(&id).inbox());
-    let kept = kept_images(&env, &id);
-    assert_eq!(kept.len(), 1, "{kept:?}");
-    assert!(kept[0].ends_with(".png"), "{kept:?}");
-    let path = format!("/sandbox/attachments/{id}/messages/{}", kept[0]);
-    assert_eq!(argv[6], path);
-    assert!(argv[5].contains("[image: shot.png]"), "{argv:?}");
-    assert!(argv[7].contains("what is this?"), "{argv:?}");
-    no_image_data(&env.fake);
-    // Copied into the share for the sandbox to read, and removed once the line is written.
-    assert!(!shared_image(&env, &id, &kept[0]).exists());
-    env.fake.output(
-        "j-agent",
-        &format!(
-            "{}{}{}",
-            replay("the prompt"),
-            image_replay("what is this?"),
-            result_line("success")
-        ),
-    );
-    bounded(env.runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert!(!mentions_messages(&t), "{:#?}", t.history);
-    // Written and read: its kept file goes at the run's end.
-    assert!(kept_images(&env, &id).is_empty());
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_unread_message_with_an_image_is_noted_with_it() {
-    let env = setup(1);
-    let id = agent_reading(&env, &replay("the prompt")).await;
-    env.runner
-        .message(&id, with_image(say("look")))
-        .await
-        .unwrap();
-    // The step ends before claude read it: the owner comment names the image.
-    env.fake.output(
-        "j-agent",
-        &format!("{}{}", replay("the prompt"), result_line("success")),
-    );
-    env.fake.script("job_status", vec![exited(0)]);
-    bounded(env.runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    assert!(
-        t.history
-            .iter()
-            .any(|h| h.text.contains("look [image: shot.png 1 KB]")),
-        "{:#?}",
-        t.history
-    );
-    assert!(kept_images(&env, &id).is_empty());
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_queued_message_keeps_its_image_for_its_follow_up() {
-    use millhouse::playbook::CLAUDE_IMAGE_STEP_SCRIPT;
     let env = setup(1);
     let id = after_a_run(&env, Status::InReview);
     assert_eq!(
@@ -7384,24 +4629,16 @@ async fn a_queued_message_keeps_its_image_for_its_follow_up() {
         chat.contains("shot.png") && !chat.contains(&png_b64()),
         "{chat}"
     );
-    script_inbox_run(&env.fake);
-    env.fake.output(
-        "j-agent",
-        &format!(
-            "{}{}\n",
-            image_replay("The owner sent you a message after your work ended: fix the typo"),
-            json!({"type":"result","subtype":"success","is_error":false,"num_turns":3,
-                "total_cost_usd":0.6,"result":"fixed","session_id":"s-1"})
-        ),
-    );
+    script_run(&env.fake, done());
     bounded(run_once(&env)).await;
     let t = ticket(&env, &id);
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    let a = &exec_argvs(&env)[1];
-    assert!(resumes_s1(a), "{a:?}");
-    assert_eq!(a[2], CLAUDE_IMAGE_STEP_SCRIPT);
+    assert!(resumed_s1(&env.fake, &id));
+    // The follow-up's prompt names the image by its sandbox path, never its data.
     let path = format!("/sandbox/attachments/{id}/messages/{}", kept[0]);
-    assert!(a.contains(&path), "{a:?}");
+    let p = &given_prompts(&env.fake, &id)[0];
+    assert!(p.ends_with(&format!("The owner's images: {path}")), "{p}");
+    assert!(!p.contains(&png_b64()));
     no_image_data(&env.fake);
     assert!(env.state.ticket(&id).queue.is_empty());
     assert!(kept_images(&env, &id).is_empty());
@@ -7430,46 +4667,6 @@ async fn a_quick_turn_takes_the_image_on_its_first_line() {
     assert!(kept_images(&env, &id).is_empty());
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_queued_message_with_an_image_is_written_once_the_prompt_is_read() {
-    use millhouse::inbox::APPEND_IMAGES_SCRIPT;
-    let env = setup(1);
-    let id = agent_reading(&env, "").await;
-    assert_eq!(
-        env.runner.message(&id, with_image(say("too soon"))).await,
-        Ok(Sent::Queued)
-    );
-    let file = env.state.ticket(&id).queue[0].images[0].file.clone();
-    let image_appends = || {
-        calls_of(&env.fake, "sandbox_exec")
-            .into_iter()
-            .filter(|a| a["argv"][2] == APPEND_IMAGES_SCRIPT)
-            .map(|a| a["argv"].clone())
-            .collect::<Vec<_>>()
-    };
-    env.fake.output("j-agent", &replay("the prompt"));
-    eventually(|| !image_appends().is_empty()).await;
-    let a = &image_appends()[0];
-    assert_eq!(a[6], format!("/sandbox/attachments/{id}/messages/{file}"));
-    // Its share copy goes once the line is written.
-    assert!(!shared_image(&env, &id, &file).exists());
-    no_image_data(&env.fake);
-    env.fake.output(
-        "j-agent",
-        &format!(
-            "{}{}{}",
-            replay("the prompt"),
-            image_replay("too soon"),
-            result_line("success")
-        ),
-    );
-    bounded(env.runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert_eq!(image_appends().len(), 1);
-    assert!(kept_images(&env, &id).is_empty());
-}
-
 /// A runner on `env`'s files, as a restart makes it.
 fn restarted_runner(env: &Env) -> Runner<Arc<FakeTransport>> {
     let state = RunnerState::open(env.dir.path().join("runner-state.json")).unwrap();
@@ -7491,7 +4688,6 @@ fn restarted_runner(env: &Env) -> Runner<Arc<FakeTransport>> {
 
 #[tokio::test(start_paused = true)]
 async fn a_queued_image_message_survives_a_restart_and_strays_go() {
-    use millhouse::playbook::CLAUDE_IMAGE_STEP_SCRIPT;
     let env = setup(1);
     let id = after_a_run(&env, Status::InReview);
     assert_eq!(
@@ -7507,22 +4703,12 @@ async fn a_queued_image_message_survives_a_restart_and_strays_go() {
     let runner = restarted_runner(&env);
     runner.resume().await;
     assert_eq!(kept_images(&env, &id), kept);
-    script_inbox_run(&env.fake);
-    env.fake.output(
-        "j-agent",
-        &format!(
-            "{}{}\n",
-            image_replay("The owner sent you a message after your work ended: fix the typo"),
-            json!({"type":"result","subtype":"success","is_error":false,"num_turns":3,
-                "total_cost_usd":0.6,"result":"fixed","session_id":"s-1"})
-        ),
-    );
+    script_run(&env.fake, done());
     runner.tick().await;
     bounded(runner.wait_idle()).await;
     assert_eq!(ticket(&env, &id).status, Status::InReview);
-    let a = &exec_argvs(&env)[1];
-    assert_eq!(a[2], CLAUDE_IMAGE_STEP_SCRIPT);
-    assert!(a.contains(&format!("/sandbox/attachments/{id}/messages/{}", kept[0])));
+    let p = &given_prompts(&env.fake, &id)[0];
+    assert!(p.contains(&format!("/sandbox/attachments/{id}/messages/{}", kept[0])));
     assert!(kept_images(&env, &id).is_empty());
     // The run's end took the share copy too.
     assert!(!shared_image(&env, &id, &kept[0]).exists());
@@ -7568,12 +4754,11 @@ async fn a_message_whose_kept_image_is_gone_goes_without_it_and_says_so() {
         )
         .unwrap();
     }
-    script_inbox_run(&env.fake);
-    env.fake.output("j-agent", &follow_up_output());
+    script_run(&env.fake, done());
     bounded(run_once(&env)).await;
     let t = ticket(&env, &id);
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert_eq!(exec_argvs(&env)[1][2], CLAUDE_STEP_SCRIPT);
+    assert!(!given_prompts(&env.fake, &id)[0].contains("images"));
     assert!(
         has_note(
             &t,
@@ -7660,30 +4845,17 @@ async fn a_second_message_joins_the_pending_follow_up() {
         .filter(|h| h.text.ends_with(FOLLOW_UP_NOTE))
         .count();
     assert_eq!(notes, 1, "{:#?}", t.history);
-    script_inbox_run(&env.fake);
-    env.fake.output("j-agent", "");
-    env.runner.tick().await;
-    eventually(|| agent_reads(&env.fake) >= 3).await;
-    assert!(appends(&env.fake).is_empty());
-    let first = replay("The owner sent you a message after your work ended: fix the typo");
-    env.fake.output("j-agent", &first);
-    eventually(|| !appends(&env.fake).is_empty()).await;
-    assert_eq!(appends(&env.fake)[0][5], user_line("and the docs"));
-    env.fake.output(
-        "j-agent",
-        &format!(
-            "{first}{}{}",
-            replay("and the docs"),
-            result_in_session("s-1")
-        ),
-    );
-    bounded(env.runner.wait_idle()).await;
+    // The follow-up takes the first; the second is left for the next follow-up.
+    script_run(&env.fake, done());
+    bounded(run_once(&env)).await;
+    let p = given_prompts(&env.fake, &id);
+    assert_eq!(p.len(), 1);
+    assert!(p[0].contains("fix the typo") && !p[0].contains("and the docs"));
+    assert!(resumed_s1(&env.fake, &id));
+    assert_eq!(queue_texts(&env, &id), vec!["and the docs"]);
     let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert!(resumes_s1(&exec_argvs(&env)[1]));
-    assert_eq!(appends(&env.fake).len(), 1);
-    assert!(env.state.ticket(&id).queue.is_empty());
-    assert!(!mentions_messages(&t), "{:#?}", t.history);
+    assert_eq!(t.status, Status::Queued, "{:#?}", t.history);
+    assert_eq!(env.state.ticket(&id).start, Some(Mode::FollowUp));
 }
 
 /// An `in_review` ticket with a kept session whose follow-up start finds it moved by
@@ -7826,23 +4998,11 @@ async fn a_follow_up_start_left_by_a_move_away_does_not_hold_later_messages() {
         assert_eq!(t.status, Status::Queued, "{to:?}: {:#?}", t.history);
         assert_eq!(env.state.ticket(&id).start, Some(Mode::FollowUp));
         assert_eq!(queue_texts(&env, &id), vec!["fix the typo", "and the docs"]);
-        script_inbox_run(&env.fake);
-        let first = replay("The owner sent you a message after your work ended: fix the typo");
-        env.fake.output("j-agent", &first);
-        env.runner.tick().await;
-        eventually(|| !appends(&env.fake).is_empty()).await;
-        assert_eq!(appends(&env.fake)[0][5], user_line("and the docs"));
-        env.fake.output(
-            "j-agent",
-            &format!(
-                "{first}{}{}",
-                replay("and the docs"),
-                result_in_session("s-1")
-            ),
-        );
-        bounded(env.runner.wait_idle()).await;
-        assert!(resumes_s1(&exec_argvs(&env)[1]), "{to:?}");
-        assert!(env.state.ticket(&id).queue.is_empty());
+        script_run(&env.fake, done());
+        bounded(run_once(&env)).await;
+        assert!(resumed_s1(&env.fake, &id), "{to:?}");
+        assert!(given_prompts(&env.fake, &id)[0].contains("fix the typo"));
+        assert_eq!(queue_texts(&env, &id), vec!["and the docs"]);
 
         // A quick turn takes the first one, the leftover starts the next turn.
         let env = setup(1);
@@ -7870,356 +5030,6 @@ async fn a_tick_clears_a_follow_up_start_left_by_a_move_away() {
     assert_eq!(env.status.chat_of(&id).unwrap().start, None);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_message_waits_behind_queued_ones_so_the_order_holds() {
-    let env = setup(1);
-    let id = queued(&env, Priority::Normal, Context::Personal);
-    env.state
-        .update_ticket(&id, |s| s.queue.push(q("first")))
-        .unwrap();
-    let no_inbox = Ok(json!({"exit_code": 3, "stdout": "", "stderr": "no inbox\n"}));
-    env.fake
-        .script("sandbox_apply", vec![Ok(json!({"name": "x"}))]);
-    env.fake.script(
-        "sandbox_exec",
-        vec![job("j-prepare"), job("j-agent"), no_inbox],
-    );
-    env.fake
-        .script("job_status", vec![running(), exited(0), running()]);
-    script_agent_cancel(&env.fake);
-    env.fake.output("j-agent", &replay("the prompt"));
-    env.runner.tick().await;
-    // The inbox admits now, but the first message cannot be written yet.
-    eventually(|| !appends(&env.fake).is_empty()).await;
-    assert_eq!(
-        env.runner.message(&id, say("second")).await,
-        Ok(Sent::Queued)
-    );
-    assert_eq!(queue_texts(&env, &id), vec!["first", "second"]);
-    env.fake.script("sandbox_exec", vec![result_file(DONE)]);
-    eventually(|| env.state.ticket(&id).queue.is_empty()).await;
-    let lines: Vec<Value> = appends(&env.fake).iter().map(|a| a[5].clone()).collect();
-    let n = lines.len();
-    assert_eq!(
-        lines[n - 2..],
-        [json!(user_line("first")), json!(user_line("second"))]
-    );
-    assert_eq!(
-        lines.iter().filter(|l| **l == user_line("second")).count(),
-        1
-    );
-    env.fake.output(
-        "j-agent",
-        &format!(
-            "{}{}{}{}",
-            replay("the prompt"),
-            replay("first"),
-            replay("second"),
-            result_line("success")
-        ),
-    );
-    bounded(env.runner.wait_idle()).await;
-    assert_eq!(ticket(&env, &id).status, Status::InReview);
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_append_osh_cannot_do_is_not_counted() {
-    let env = setup(1);
-    let id = agent_reading(&env, &replay("the prompt")).await;
-    let no_inbox = Ok(json!({"exit_code": 3, "stdout": "", "stderr": "no inbox\n"}));
-    let silent = Ok(json!({"exit_code": 3, "stdout": "", "stderr": " \n"}));
-    env.fake.script(
-        "sandbox_exec",
-        vec![
-            Err(OshError::TimedOut("call timed out".into())),
-            // The recount: the prompt alone, so the line did not land.
-            counted("1\n"),
-            no_inbox,
-            silent,
-            result_file(DONE),
-        ],
-    );
-    assert_eq!(
-        env.runner.message(&id, say("lost")).await,
-        Err(MessageError::Unsent(
-            "osh did not answer in time: call timed out".into()
-        ))
-    );
-    assert_eq!(
-        env.runner.message(&id, say("lost too")).await,
-        Err(MessageError::Unsent("no inbox".into()))
-    );
-    assert_eq!(
-        env.runner.message(&id, say("lost again")).await,
-        Err(MessageError::Unsent("exit code 3".into()))
-    );
-    assert_eq!(appends(&env.fake).len(), 3);
-    assert_eq!(
-        calls_of(&env.fake, "sandbox_exec")
-            .iter()
-            .filter(|a| a["argv"][2] == millhouse::inbox::COUNT_SCRIPT)
-            .map(|a| a["argv"].clone())
-            .collect::<Vec<_>>(),
-        vec![json!([
-            "sh",
-            "-c",
-            millhouse::inbox::COUNT_SCRIPT,
-            "sh",
-            files(&id).inbox()
-        ])]
-    );
-    env.fake.output(
-        "j-agent",
-        &format!("{}{}", replay("the prompt"), result_line("success")),
-    );
-    bounded(env.runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert_eq!(calls_of(&env.fake, "job_cancel").len(), 1);
-    assert!(!mentions_messages(&t), "{:#?}", t.history);
-}
-
-#[tokio::test(start_paused = true)]
-async fn messages_unread_when_the_step_ends_are_kept_as_comments() {
-    let env = setup(1);
-    let id = agent_reading(&env, &replay("the prompt")).await;
-    env.runner.message(&id, say("m1")).await.unwrap();
-    env.fake.output(
-        "j-agent",
-        &format!("{}{}", replay("the prompt"), result_line("success")),
-    );
-    env.fake.script("job_status", vec![exited(0)]);
-    bounded(env.runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    assert!(
-        has_owner_note(
-            &t,
-            "message to the agent, not read before the step ended: m1"
-        ),
-        "{:#?}",
-        t.history
-    );
-    assert!(calls_of(&env.fake, "job_cancel").is_empty());
-}
-
-/// An exec reply with `out` as stdout.
-fn counted(out: &str) -> Result<Value, OshError> {
-    Ok(json!({"exit_code": 0, "stdout": out, "stderr": ""}))
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_lost_reply_whose_line_landed_counts_the_message() {
-    let env = setup(1);
-    let id = agent_reading(&env, &replay("the prompt")).await;
-    env.fake.script(
-        "sandbox_exec",
-        vec![
-            Err(OshError::TimedOut("call timed out".into())),
-            // The recount: the prompt and m1.
-            counted("2\n"),
-            result_file(DONE),
-        ],
-    );
-    env.runner.message(&id, say("m1")).await.unwrap();
-    env.runner.message(&id, say("m2")).await.unwrap();
-    // Claude read m1 and answered it; m2 is still waited for.
-    let first = format!(
-        "{}{}{}",
-        replay("the prompt"),
-        replay("m1"),
-        result_line("success")
-    );
-    env.fake.output("j-agent", &first);
-    let n = agent_reads(&env.fake);
-    eventually(|| agent_reads(&env.fake) >= n + 5).await;
-    assert!(calls_of(&env.fake, "job_cancel").is_empty());
-    env.fake.output(
-        "j-agent",
-        &format!("{first}{}{}", replay("m2"), result_line("success")),
-    );
-    bounded(env.runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert_eq!(calls_of(&env.fake, "job_cancel").len(), 1);
-    assert!(!mentions_messages(&t), "{:#?}", t.history);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_lost_reply_that_cannot_be_counted_waits_for_the_message() {
-    let env = setup(1);
-    let id = agent_reading(&env, &replay("the prompt")).await;
-    let no_count = Ok(json!({"exit_code": 1, "stdout": "", "stderr": "no such file"}));
-    env.fake.script(
-        "sandbox_exec",
-        vec![
-            Err(OshError::TimedOut("call timed out".into())),
-            no_count,
-            result_file(DONE),
-        ],
-    );
-    let e = env.runner.message(&id, say("m1")).await.unwrap_err();
-    assert_eq!(
-        e.to_string(),
-        "the message may not have been sent: osh did not answer in time: call timed out"
-    );
-    let first = format!("{}{}", replay("the prompt"), result_line("success"));
-    env.fake.output("j-agent", &first);
-    let n = agent_reads(&env.fake);
-    eventually(|| agent_reads(&env.fake) >= n + 5).await;
-    assert!(calls_of(&env.fake, "job_cancel").is_empty());
-    // The job ends by itself before m1 is replayed: it is kept as a comment.
-    env.fake.script("job_status", vec![exited(0)]);
-    bounded(env.runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    assert!(
-        has_owner_note(
-            &t,
-            "message to the agent, not read before the step ended: m1"
-        ),
-        "{:#?}",
-        t.history
-    );
-}
-
-/// osh whose inbox appends wait while `open` holds false; `asked` is set once one comes.
-struct GateAppend {
-    fake: Arc<FakeTransport>,
-    open: tokio::sync::watch::Receiver<bool>,
-    asked: Arc<AtomicBool>,
-}
-
-impl OshTransport for GateAppend {
-    async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
-        if tool == "sandbox_exec" && args["argv"][2] == APPEND_SCRIPT {
-            self.asked.store(true, Ordering::SeqCst);
-            let mut open = self.open.clone();
-            let shut = open.wait_for(|o| *o).await.is_err();
-            assert!(!shut, "the gate went away while shut");
-        }
-        self.fake.call(tool, args).await
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_message_whose_caller_stops_waiting_is_still_written_and_waited_for() {
-    let (open, gate) = tokio::sync::watch::channel(false);
-    let asked = Arc::new(AtomicBool::new(false));
-    let a = asked.clone();
-    let env = setup_transport(1, PERSONAL, move |fake, _| GateAppend {
-        fake,
-        open: gate,
-        asked: a,
-    });
-    let id = agent_reading(&env, &replay("the prompt")).await;
-    let (r, id2) = (env.runner.clone(), id.clone());
-    // The HTTP request is dropped while the append is with osh.
-    let caller = tokio::spawn(async move { r.message(&id2, say("m")).await });
-    eventually(|| asked.load(Ordering::SeqCst)).await;
-    caller.abort();
-    assert!(caller.await.is_err());
-    open.send(true).unwrap();
-    let first = format!("{}{}", replay("the prompt"), result_line("success"));
-    env.fake.output("j-agent", &first);
-    let n = agent_reads(&env.fake);
-    eventually(|| agent_reads(&env.fake) >= n + 5).await;
-    assert!(calls_of(&env.fake, "job_cancel").is_empty());
-    env.fake.output(
-        "j-agent",
-        &format!("{first}{}{}", replay("m"), result_line("success")),
-    );
-    bounded(env.runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert_eq!(appends(&env.fake).len(), 1);
-    assert!(!mentions_messages(&t), "{:#?}", t.history);
-}
-
-fn count_calls(fake: &FakeTransport) -> usize {
-    calls_of(fake, "sandbox_exec")
-        .iter()
-        .filter(|a| a["argv"][2] == millhouse::inbox::COUNT_SCRIPT)
-        .count()
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_lost_reply_is_counted_a_few_times_only_while_osh_is_down() {
-    let env = setup(1);
-    let id = agent_reading(&env, &replay("the prompt")).await;
-    env.fake.script(
-        "sandbox_exec",
-        vec![
-            Err(OshError::TimedOut("call timed out".into())),
-            // The last reply repeats: osh stays down.
-            unreachable(),
-        ],
-    );
-    bounded(async {
-        let e = env.runner.message(&id, say("m1")).await.unwrap_err();
-        assert!(matches!(e, MessageError::MaybeUnsent(_)), "{e:?}");
-    })
-    .await;
-    assert_eq!(count_calls(&env.fake), 3);
-    env.fake.script("sandbox_exec", vec![result_file(DONE)]);
-    env.store
-        .set_status(&id, Status::Backlog, None, "owner")
-        .unwrap();
-    bounded(env.runner.wait_idle()).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_message_whose_line_never_landed_ends_the_step_after_a_recount() {
-    let env = setup(1);
-    let id = agent_reading(&env, &replay("the prompt")).await;
-    let no_count = Ok(json!({"exit_code": 1, "stdout": "", "stderr": "no such file"}));
-    env.fake.script(
-        "sandbox_exec",
-        vec![
-            Err(OshError::TimedOut("call timed out".into())),
-            no_count,
-            // The backstop's recount: the prompt alone.
-            counted("1\n"),
-            result_file(DONE),
-        ],
-    );
-    let e = env.runner.message(&id, say("m1")).await.unwrap_err();
-    assert!(matches!(e, MessageError::MaybeUnsent(_)), "{e:?}");
-    env.fake.output(
-        "j-agent",
-        &format!("{}{}", replay("the prompt"), result_line("success")),
-    );
-    bounded(env.runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert_eq!(calls_of(&env.fake, "job_cancel").len(), 1);
-    assert_eq!(count_calls(&env.fake), 2);
-    assert!(
-        has_owner_note(
-            &t,
-            "message to the agent, not read before the step ended: m1"
-        ),
-        "{:#?}",
-        t.history
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_failed_follow_of_an_inbox_step_cancels_its_job_once() {
-    let env = setup(1);
-    let id = queued(&env, Priority::Normal, Context::Personal);
-    script_inbox_run(&env.fake);
-    let mut polls = vec![running(), exited(0), running()];
-    polls.push(bad());
-    env.fake.script("job_status", polls);
-    env.fake.script("job_cancel", vec![bad()]);
-    env.fake.output("j-agent", &replay("the prompt"));
-    bounded(run_once(&env)).await;
-    let r = blocked_reason(&ticket(&env, &id));
-    assert!(r.contains("cannot follow job"), "{r}");
-    let cancels = calls_of(&env.fake, "job_cancel");
-    assert_eq!(cancels.len(), 1, "{cancels:?}");
-    assert_eq!(cancels[0]["job"], "j-agent");
-}
-
 // ---- Kept session and queue ----
 
 /// A `result` line that also names the Claude session.
@@ -8231,17 +5041,22 @@ fn result_in_session(session: &str) -> String {
     )
 }
 
-/// A run to `in_review` whose agent step reports session `s-9`.
-async fn run_with_session(env: &Env) -> String {
+/// A run to `in_review`; the ticket keeps the session its agent step started.
+async fn run_with_session(env: &Env) -> (String, KeptSession) {
     let id = queued(env, Priority::Normal, Context::Personal);
-    script_inbox_run(&env.fake);
-    env.fake.output(
-        "j-agent",
-        &format!("{}{}", replay("the prompt"), result_in_session("s-9")),
-    );
+    script_run(&env.fake, done());
     bounded(run_once(env)).await;
     assert_eq!(ticket(env, &id).status, Status::InReview);
-    id
+    let uuid = env.fake.sim().starts(&id)[0][3].clone();
+    let kept = KeptSession {
+        transcript: Some(format!(
+            "/sandbox/.claude/projects/-sandbox-tickets-{id}-repo/{uuid}.jsonl"
+        )),
+        id: uuid,
+        step: "agent".into(),
+        cost_usd: 0.0,
+    };
+    (id, kept)
 }
 
 fn kept_s9() -> KeptSession {
@@ -8249,14 +5064,15 @@ fn kept_s9() -> KeptSession {
         id: "s-9".into(),
         step: "agent".into(),
         cost_usd: 0.5,
+        transcript: None,
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_run_keeps_the_agent_steps_session() {
     let env = setup(1);
-    let id = run_with_session(&env).await;
-    assert_eq!(env.state.ticket(&id).session, Some(kept_s9()));
+    let (id, kept) = run_with_session(&env).await;
+    assert_eq!(env.state.ticket(&id).session, Some(kept));
     assert_eq!(env.state.get(&id), None);
     assert!(
         env.status
@@ -8269,9 +5085,9 @@ async fn a_run_keeps_the_agent_steps_session() {
 #[tokio::test(start_paused = true)]
 async fn the_kept_session_survives_a_restart() {
     let env = setup(1);
-    let id = run_with_session(&env).await;
+    let (id, kept) = run_with_session(&env).await;
     let reopened = RunnerState::open(env.dir.path().join("runner-state.json")).unwrap();
-    assert_eq!(reopened.ticket(&id).session, Some(kept_s9()));
+    assert_eq!(reopened.ticket(&id).session, Some(kept.clone()));
     let status = RunnerStatus::default();
     let runner = Runner::new_with(
         env.store.clone(),
@@ -8285,7 +5101,7 @@ async fn the_kept_session_survives_a_restart() {
         },
     );
     runner.resume().await;
-    assert_eq!(reopened.ticket(&id).session, Some(kept_s9()));
+    assert_eq!(reopened.ticket(&id).session, Some(kept));
     let chats = status.chats();
     assert_eq!(chats.len(), 1, "{chats:?}");
     assert!(chats[0].0 == id && chats[0].1.session);
@@ -8309,6 +5125,7 @@ async fn a_done_ticket_loses_its_session_when_cleaned() {
 // ---- The message queue ----
 
 use millhouse::runner_state::{Mode, Queued};
+use millhouse::session_events::{Report, Verdict};
 
 fn q(text: &str) -> Queued {
     Queued {
@@ -8319,103 +5136,13 @@ fn q(text: &str) -> Queued {
     }
 }
 
-fn lint_appended(id: &str) -> Value {
-    json!([
-        "sh",
-        "-c",
-        APPEND_SCRIPT,
-        "sh",
-        files(id).inbox(),
-        user_line("also run lint")
-    ])
-}
-
-#[tokio::test(start_paused = true)]
-async fn queued_messages_go_in_after_the_prompt_replay() {
-    let env = setup(1);
-    let id = queued(&env, Priority::Normal, Context::Personal);
-    env.state
-        .update_ticket(&id, |s| s.queue.push(q("also run lint")))
-        .unwrap();
-    script_inbox_run(&env.fake);
-    env.runner.tick().await;
-    // Nothing goes in before the prompt is replayed.
-    eventually(|| agent_reads(&env.fake) >= 3).await;
-    assert!(appends(&env.fake).is_empty());
-    env.fake.output("j-agent", &replay("the prompt"));
-    eventually(|| !appends(&env.fake).is_empty()).await;
-    assert_eq!(appends(&env.fake), vec![lint_appended(&id)]);
-    assert!(env.state.ticket(&id).queue.is_empty());
-    // The prompt's result alone does not end the step: the message is not read yet.
-    let first = format!("{}{}", replay("the prompt"), result_line("success"));
-    env.fake.output("j-agent", &first);
-    let n = agent_reads(&env.fake);
-    eventually(|| agent_reads(&env.fake) >= n + 5).await;
-    assert!(calls_of(&env.fake, "job_cancel").is_empty());
-    env.fake.output(
-        "j-agent",
-        &format!(
-            "{first}{}{}",
-            replay("also run lint"),
-            result_line("success")
-        ),
-    );
-    bounded(env.runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert_eq!(appends(&env.fake).len(), 1);
-    assert_eq!(calls_of(&env.fake, "job_cancel").len(), 1);
-    assert!(!mentions_messages(&t), "{:#?}", t.history);
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_queue_survives_a_restart() {
-    let env = setup(1);
-    let id = working_at_agent(&env, |_| {});
-    env.state
-        .update_ticket(&id, |s| s.queue.push(q("also run lint")))
-        .unwrap();
-    let state = RunnerState::open(env.dir.path().join("runner-state.json")).unwrap();
-    assert_eq!(state.ticket(&id).queue, vec![q("also run lint")]);
-    let runner = Runner::new_with(
-        env.store.clone(),
-        OshClient::new(env.fake.clone()),
-        env.cfg.clone(),
-        state.clone(),
-        POLL,
-        RunnerExtras::default(),
-    );
-    let counted = Ok(json!({"exit_code": 0, "stdout": "1\n", "stderr": ""}));
-    env.fake
-        .script("sandbox_exec", vec![counted, result_file(DONE)]);
-    env.fake.script("job_status", vec![running()]);
-    script_agent_cancel(&env.fake);
-    let first = format!("{}{}", replay("the prompt"), result_line("success"));
-    env.fake.output("j-agent", &first);
-    runner.resume().await;
-    eventually(|| !appends(&env.fake).is_empty()).await;
-    assert_eq!(appends(&env.fake), vec![lint_appended(&id)]);
-    env.fake.output(
-        "j-agent",
-        &format!(
-            "{first}{}{}",
-            replay("also run lint"),
-            result_line("success")
-        ),
-    );
-    bounded(runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert!(state.ticket(&id).queue.is_empty());
-    assert!(!mentions_messages(&t), "{:#?}", t.history);
-}
-
 /// A ticket whose run is past its last Claude step (at `check-result`), with a queued
-/// message and a kept session; resumed, its result reads `result`.
-async fn queue_left_at_the_end(env: &Env, result: &str) -> String {
+/// message and a kept session; resumed, `check-result` judges the agent's `report`.
+async fn queue_left_at_the_end(env: &Env, report: Option<Report>) -> String {
     let id = working_at_agent(env, |plan| {
-        // No retry: a stuck result blocks.
+        // No retry: no pull request blocks.
         plan.attempts = 0;
+        plan.report = report;
         plan.index = plan
             .steps
             .iter()
@@ -8431,10 +5158,19 @@ async fn queue_left_at_the_end(env: &Env, result: &str) -> String {
             s.session = Some(kept_s9());
         })
         .unwrap();
-    env.fake.script("sandbox_exec", vec![result_file(result)]);
     env.runner.resume().await;
     bounded(env.runner.wait_idle()).await;
     id
+}
+
+/// The agent's report of step 2 with pull request `PR`.
+fn reported_pr() -> Report {
+    Report::Done {
+        step: "2".into(),
+        result: Verdict::Pass,
+        summary: "ok".into(),
+        pr_url: Some(PR.into()),
+    }
 }
 
 const FOLLOW_UP_NOTE: &str = "runner: follow-up run for the owner's message";
@@ -8442,7 +5178,7 @@ const FOLLOW_UP_NOTE: &str = "runner: follow-up run for the owner's message";
 #[tokio::test(start_paused = true)]
 async fn a_queue_left_at_the_end_starts_a_follow_up() {
     let env = setup(1);
-    let id = queue_left_at_the_end(&env, DONE).await;
+    let id = queue_left_at_the_end(&env, Some(reported_pr())).await;
     let t = ticket(&env, &id);
     assert_eq!(t.status, Status::Queued, "{:#?}", t.history);
     let last = t.history.last().unwrap();
@@ -8462,10 +5198,10 @@ async fn a_queue_left_at_the_end_starts_a_follow_up() {
 #[tokio::test(start_paused = true)]
 async fn a_queue_left_when_the_run_blocks_waits() {
     let env = setup(1);
-    let id = queue_left_at_the_end(&env, r#"{"status":"stuck","reason":"no db"}"#).await;
+    let id = queue_left_at_the_end(&env, None).await;
     let t = ticket(&env, &id);
     let why = blocked_reason(&t);
-    assert!(why.contains("no db"), "{why}");
+    assert_eq!(why, "the agent gave no pull request");
     assert!(!t.history.iter().any(|h| h.text.contains(FOLLOW_UP_NOTE)));
     let s = env.state.ticket(&id);
     assert_eq!(s.start, None);
@@ -8508,58 +5244,22 @@ async fn queued_messages_left_when_the_ticket_is_done_become_comments() {
     assert!(env.status.chats().is_empty());
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_message_written_but_not_taken_off_the_queue_is_never_written_twice() {
-    let env = setup(1);
-    let id = queued(&env, Priority::Normal, Context::Personal);
-    env.state
-        .update_ticket(&id, |s| s.queue.push(q("also run lint")))
-        .unwrap();
-    script_inbox_run(&env.fake);
-    env.runner.tick().await;
-    eventually(|| agent_reads(&env.fake) >= 3).await;
-    // The state file cannot be written: a folder sits where its temp file goes.
-    let tmp = env.dir.path().join("runner-state.json.tmp");
-    std::fs::create_dir(&tmp).unwrap();
-    env.fake.output("j-agent", &replay("the prompt"));
-    eventually(|| !appends(&env.fake).is_empty()).await;
-    let n = agent_reads(&env.fake);
-    eventually(|| agent_reads(&env.fake) >= n + 5).await;
-    assert_eq!(appends(&env.fake), vec![lint_appended(&id)]);
-    assert_eq!(env.state.ticket(&id).queue, vec![q("also run lint")]);
-    // Once the file can be written, the message comes off the queue, still written once.
-    std::fs::remove_dir(&tmp).unwrap();
-    eventually(|| env.state.ticket(&id).queue.is_empty()).await;
-    env.fake.output(
-        "j-agent",
-        &format!(
-            "{}{}{}{}",
-            replay("the prompt"),
-            result_line("success"),
-            replay("also run lint"),
-            result_line("success")
-        ),
-    );
-    bounded(env.runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert_eq!(appends(&env.fake).len(), 1);
-}
-
 // ---- Follow-up runs ----
 
-const FOLLOW_UP_LOST: &str = "could not continue the agent's session for the owner's message";
+/// The kept session's UUID in the follow-up and quick-turn tests.
+const S1: &str = "5b1d1f6e-2c3a-4d4e-9f00-0a1b2c3d4e51";
 
 fn kept_s1() -> KeptSession {
     KeptSession {
-        id: "s-1".into(),
+        id: S1.into(),
         step: "agent".into(),
         cost_usd: 0.4,
+        transcript: None,
     }
 }
 
 /// A ticket that has been `from` after an earlier run, now `queued` for a follow-up: the
-/// kept session `s-1` (~$0.40 so far), "fix the typo" queued, `start = FollowUp`.
+/// kept session `S1` (~$0.40 so far), "fix the typo" queued, `start = FollowUp`.
 fn follow_up_ticket<T: OshTransport>(env: &Env<T>, from: Status) -> String {
     let id = queued(env, Priority::Normal, Context::Personal);
     env.store.set_status(&id, from, None, "runner").unwrap();
@@ -8581,17 +5281,6 @@ fn follow_up_ticket<T: OshTransport>(env: &Env<T>, from: Status) -> String {
     id
 }
 
-/// The follow-up job's output: its first line replayed, then a result whose session
-/// total is $0.60.
-fn follow_up_output() -> String {
-    format!(
-        "{}{}\n",
-        replay("The owner sent you a message after your work ended: fix the typo"),
-        json!({"type":"result","subtype":"success","is_error":false,"num_turns":3,
-            "total_cost_usd":0.6,"result":"fixed","session_id":"s-1"})
-    )
-}
-
 fn exec_argvs<T: OshTransport>(env: &Env<T>) -> Vec<Vec<String>> {
     calls_of(&env.fake, "sandbox_exec")
         .iter()
@@ -8606,8 +5295,24 @@ fn exec_argvs<T: OshTransport>(env: &Env<T>) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// The prompts of the steps given to ticket `id`'s session, in order.
+fn given_prompts(fake: &FakeTransport, id: &str) -> Vec<String> {
+    fake.sim()
+        .controls(id)
+        .into_iter()
+        .filter(|c| c["op"] == "next")
+        .map(|c| c["prompt"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Whether ticket `id`'s session was started once, resuming `S1`.
+fn resumed_s1(fake: &FakeTransport, id: &str) -> bool {
+    let s = fake.sim().starts(id);
+    s.len() == 1 && s[0][3] == S1 && s[0][4] == "resume"
+}
+
 fn resumes_s1(argv: &[String]) -> bool {
-    argv.windows(2).any(|w| w[0] == "--resume" && w[1] == "s-1")
+    argv.windows(2).any(|w| w[0] == "--resume" && w[1] == S1)
 }
 
 #[tokio::test(start_paused = true)]
@@ -8615,27 +5320,27 @@ async fn a_follow_up_run_passes_and_ends_in_review() {
     for from in [Status::InReview, Status::Blocked, Status::Backlog] {
         let env = setup(1);
         let id = follow_up_ticket(&env, from);
-        script_inbox_run(&env.fake);
-        env.fake.output("j-agent", &follow_up_output());
+        script_run(&env.fake, done());
         bounded(run_once(&env)).await;
         let t = ticket(&env, &id);
         assert_eq!(t.status, Status::InReview, "{from:?}: {:#?}", t.history);
         let a = exec_argvs(&env);
-        assert_eq!(a.len(), 3, "{a:#?}");
+        assert_eq!(a.len(), 1, "{a:#?}");
         assert!(a[0][2].contains("git worktree add"), "{:?}", a[0]);
-        assert_eq!(a[1][2], CLAUDE_STEP_SCRIPT);
-        assert!(resumes_s1(&a[1]), "{:?}", a[1]);
-        assert!(reads_result(&json!(a[2])), "{:?}", a[2]);
+        assert_eq!(a[0].last().map(String::as_str), Some("follow"));
+        // The kept session is resumed and given the owner's message.
+        assert!(resumed_s1(&env.fake, &id), "{from:?}");
+        let p = given_prompts(&env.fake, &id);
+        assert_eq!(p.len(), 1);
         assert!(
-            has_note(&t, "comment: runner: follow-up: 3 turns, ~$0.20 (estimate)"),
-            "{:#?}",
-            t.history
+            p[0].contains("The owner sent you a message after your work ended: fix the typo"),
+            "{}",
+            p[0]
         );
         let s = env.state.ticket(&id);
         assert_eq!(s.start, None);
         assert!(s.queue.is_empty(), "{:?}", s.queue);
-        assert_eq!(s.session.as_ref().map(|k| k.cost_usd), Some(0.6));
-        assert!(appends(&env.fake).is_empty());
+        assert_eq!(s.session.as_ref().map(|k| k.id.as_str()), Some(S1));
         assert!(env.state.get(&id).is_none());
     }
 }
@@ -8668,8 +5373,7 @@ fn record_steps<T: OshTransport>(
 async fn a_follow_up_step_is_shown_with_its_first_line_as_the_owners() {
     let env = setup(1);
     let id = follow_up_ticket(&env, Status::InReview);
-    script_inbox_run(&env.fake);
-    env.fake.output("j-agent", &follow_up_output());
+    script_run(&env.fake, done());
     let (seen, h) = record_steps(&env, &id);
     bounded(run_once(&env)).await;
     h.abort();
@@ -8700,20 +5404,7 @@ async fn a_quick_turn_is_shown_with_its_first_line_as_the_owners() {
 async fn a_follow_up_that_blocks_ends_blocked() {
     let env = setup(1);
     let id = follow_up_ticket(&env, Status::InReview);
-    env.fake
-        .script("sandbox_apply", vec![Ok(json!({"name": "x"}))]);
-    env.fake.script(
-        "sandbox_exec",
-        vec![
-            job("j-prepare"),
-            job("j-agent"),
-            result_file(r#"{"status":"stuck","reason":"cannot find the typo"}"#),
-        ],
-    );
-    env.fake
-        .script("job_status", vec![running(), exited(0), running()]);
-    script_agent_cancel(&env.fake);
-    env.fake.output("j-agent", &follow_up_output());
+    script_run(&env.fake, AutoReply::Stuck("cannot find the typo".into()));
     bounded(run_once(&env)).await;
     let why = blocked_reason(&ticket(&env, &id));
     assert!(why.contains("cannot find the typo"), "{why}");
@@ -8737,42 +5428,13 @@ async fn a_pending_follow_up_survives_a_restart() {
     );
     runner.resume().await;
     assert_eq!(state.ticket(&id).start, Some(Mode::FollowUp));
-    script_inbox_run(&env.fake);
-    env.fake.output("j-agent", &follow_up_output());
+    script_run(&env.fake, done());
     runner.tick().await;
     bounded(runner.wait_idle()).await;
     let t = ticket(&env, &id);
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    let a = exec_argvs(&env);
-    assert!(resumes_s1(&a[1]), "{:?}", a[1]);
-    assert!(!has_note(
-        &t,
-        "comment: runner: agent: 3 turns, ~$0.60 (estimate)"
-    ));
+    assert!(resumed_s1(&env.fake, &id));
     assert_eq!(state.ticket(&id).start, None);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_follow_up_whose_session_is_gone_is_a_roadblock() {
-    let env = setup(1);
-    let id = follow_up_ticket(&env, Status::InReview);
-    let gone = json!({"type":"result","subtype":"error_during_execution","is_error":true,
-        "num_turns":0,"total_cost_usd":0.0,
-        "result":"No conversation found with session ID: s-1"});
-    env.fake
-        .script("sandbox_apply", vec![Ok(json!({"name": "x"}))]);
-    // Its report says so: no other call is needed.
-    env.fake
-        .script("sandbox_exec", vec![job("j-prepare"), job("j-agent")]);
-    env.fake
-        .script("job_status", vec![running(), exited(0), exited(1)]);
-    env.fake.output("j-agent", &format!("{gone}\n"));
-    bounded(run_once(&env)).await;
-    assert_eq!(blocked_reason(&ticket(&env, &id)), FOLLOW_UP_LOST);
-    // The message was never read: it stays queued for the ticket's next run.
-    let s = env.state.ticket(&id);
-    assert_eq!(s.queue, vec![q("fix the typo")]);
-    assert_eq!(s.start, None);
 }
 
 #[tokio::test(start_paused = true)]
@@ -8793,36 +5455,24 @@ async fn a_follow_up_start_without_a_session_is_dropped() {
     let env = setup(1);
     let id = follow_up_ticket(&env, Status::InReview);
     env.state.update_ticket(&id, |s| s.session = None).unwrap();
-    script_inbox_run(&env.fake);
-    env.fake.output(
-        "j-agent",
-        &format!("{}{}", replay("the prompt"), result_line("success")),
-    );
+    script_run(&env.fake, done());
     env.runner.tick().await;
-    eventually(|| !appends(&env.fake).is_empty()).await;
-    env.fake.output(
-        "j-agent",
-        &format!(
-            "{}{}{}{}",
-            replay("the prompt"),
-            result_line("success"),
-            replay("fix the typo"),
-            result_line("success")
-        ),
-    );
     bounded(env.runner.wait_idle()).await;
     let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
     assert!(
         has_note(&t, "comment: runner: follow-up dropped: no agent session"),
         "{:#?}",
         t.history
     );
-    let a = exec_argvs(&env);
-    assert!(!a[1].iter().any(|x| x == "--resume"), "{:?}", a[1]);
+    // A whole run instead, in a new session; the message is left queued, so its end
+    // starts a follow-up for it.
+    let starts = env.fake.sim().starts(&id);
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0][4], "new");
+    assert_eq!(t.status, Status::Queued, "{:#?}", t.history);
     let s = env.state.ticket(&id);
-    assert_eq!(s.start, None);
-    assert!(s.queue.is_empty());
+    assert_eq!(s.start, Some(Mode::FollowUp));
+    assert_eq!(s.queue, vec![q("fix the typo")]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -8841,70 +5491,6 @@ async fn a_stale_follow_up_start_is_cleared_at_a_restart() {
     assert_eq!(env.status.chat_of(&id).unwrap().start, None);
 }
 
-/// A follow-up whose job exits 1 printing `out`, with no result file left.
-async fn follow_up_failing(env: &Env, out: &str) -> String {
-    let id = follow_up_ticket(env, Status::InReview);
-    env.fake
-        .script("sandbox_apply", vec![Ok(json!({"name": "x"}))]);
-    let no_file = Ok(json!({"exit_code": 1, "stdout": "", "stderr": "No such file"}));
-    env.fake.script(
-        "sandbox_exec",
-        vec![job("j-prepare"), job("j-agent"), no_file],
-    );
-    env.fake
-        .script("job_status", vec![running(), exited(0), exited(1)]);
-    env.fake.output("j-agent", out);
-    bounded(run_once(env)).await;
-    id
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_follow_up_whose_session_is_gone_without_a_report_is_a_roadblock() {
-    let env = setup(1);
-    let id = follow_up_failing(&env, "No conversation found with session ID: s-1\n").await;
-    assert_eq!(blocked_reason(&ticket(&env, &id)), FOLLOW_UP_LOST);
-    let reads = calls_of(&env.fake, "sandbox_exec");
-    assert!(reads_result(&reads[2]["argv"]), "{reads:#?}");
-    assert_eq!(env.state.ticket(&id).queue, vec![q("fix the typo")]);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_follow_up_that_fails_after_working_is_a_failed_step() {
-    let env = setup(1);
-    let failed = json!({"type":"result","subtype":"error_during_execution","is_error":true,
-        "num_turns":12,"total_cost_usd":0.9,"result":"API Error: overloaded"});
-    let out = format!(
-        "{}{failed}\n",
-        replay("The owner sent you a message after your work ended: fix the typo")
-    );
-    let id = follow_up_failing(&env, &out).await;
-    let why = blocked_reason(&ticket(&env, &id));
-    assert_ne!(why, FOLLOW_UP_LOST);
-    assert!(
-        why.starts_with("stage follow-up failed with exit code 1"),
-        "{why}"
-    );
-    assert!(why.contains("API Error: overloaded"), "{why}");
-    // The message was delivered: it is not queued again.
-    assert!(env.state.ticket(&id).queue.is_empty());
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_follow_up_killed_after_working_is_a_failed_step() {
-    let env = setup(1);
-    let out = format!(
-        "{}Killed\n",
-        replay("The owner sent you a message after your work ended: fix the typo")
-    );
-    let id = follow_up_failing(&env, &out).await;
-    let why = blocked_reason(&ticket(&env, &id));
-    assert!(
-        why.starts_with("stage follow-up failed with exit code 1"),
-        "{why}"
-    );
-    assert!(env.state.ticket(&id).queue.is_empty());
-}
-
 // ---- Quick turns ----
 
 use millhouse::runner_state::QuickTurn;
@@ -8912,7 +5498,7 @@ use millhouse::runner_state::QuickTurn;
 const QUICK_CHANGED: &str = "files changed; a follow-up run would check and push them";
 const QUICK_FIRST: &str = "The owner sent you a message after your work ended: why X?";
 
-/// An `in_review` ticket after an earlier run: the kept session `s-1` (~$0.40 so far),
+/// An `in_review` ticket after an earlier run: the kept session `S1` (~$0.40 so far),
 /// "why X?" queued, `start = Quick`.
 fn quick_ticket<T: OshTransport>(env: &Env<T>) -> String {
     let id = queued(env, Priority::Normal, Context::Personal);
@@ -8939,7 +5525,7 @@ fn quick_output_for(first: &str) -> String {
         "{}{}\n",
         replay(first),
         json!({"type":"result","subtype":"success","is_error":false,"num_turns":3,
-            "total_cost_usd":0.6,"result":"because Y","session_id":"s-1"})
+            "total_cost_usd":0.6,"result":"because Y","session_id":S1})
     )
 }
 
@@ -9245,7 +5831,7 @@ async fn a_quick_turn_that_hits_its_budget_keeps_the_status() {
     let lines = status_lines(&ticket(&env, &id));
     script_quick(&env.fake, "");
     let over = json!({"type":"result","subtype":"error_max_budget_usd","is_error":true,
-        "num_turns":4,"total_cost_usd":2.0,"result":"","session_id":"s-1"});
+        "num_turns":4,"total_cost_usd":2.0,"result":"","session_id":S1});
     env.fake
         .output("j-q", &format!("{}{over}\n", replay(QUICK_FIRST)));
     bounded(run_once(&env)).await;
@@ -9525,7 +6111,7 @@ async fn a_message_typed_into_a_quick_turn_is_kept_with_it() {
         "{}{}{}",
         replay(QUICK_FIRST),
         replay("and Y?"),
-        result_in_session("s-1")
+        result_in_session(S1)
     );
     env.fake.output("j-q", &out);
     bounded(env.runner.wait_idle()).await;
@@ -9564,271 +6150,6 @@ async fn a_quick_turn_that_panics_lets_later_messages_start_a_turn() {
 }
 
 // ---- Messages to a sub-agent ----
-
-const SUB: &str = "a6f2fde616f365df0";
-
-/// Main's call of tool `name` with `input`, as tool use `id`.
-fn main_call(id: &str, name: &str, input: Value) -> String {
-    format!(
-        "{}\n",
-        json!({"type":"assistant","parent_tool_use_id":null,"message":{"content":[
-            {"type":"tool_use","id":id,"name":name,"input":input}]}})
-    )
-}
-
-/// The result of tool use `id`: sub-agent `agent` started, as claude 2.1.331 words it.
-fn agent_started(id: &str, agent: &str) -> String {
-    let text = format!(
-        "Async agent launched successfully.\nagentId: {agent} (internal ID - do not mention \
-         to user. Use SendMessage with to: '{agent}', summary: '<5-10 word recap>' to \
-         continue this agent.)"
-    );
-    format!(
-        "{}\n",
-        json!({"type":"user","parent_tool_use_id":null,"message":{"content":[
-            {"type":"tool_result","tool_use_id":id,"content":[{"type":"text","text":text}]}]}})
-    )
-}
-
-/// The prompt's replay, then main starting sub-agent `SUB` described as "find auth".
-fn prompt_and_sub_agent() -> String {
-    format!(
-        "{}{}{}",
-        replay("the prompt"),
-        main_call(
-            "t1",
-            "Agent",
-            json!({"description":"find auth","prompt":"look"})
-        ),
-        agent_started("t1", SUB)
-    )
-}
-
-fn to_sub(text: &str) -> Message {
-    Message {
-        agent: Some(SUB.into()),
-        ..say(text)
-    }
-}
-
-fn relayed_line(id: &str, name: &str, text: &str) -> Value {
-    json!([
-        "sh",
-        "-c",
-        APPEND_SCRIPT,
-        "sh",
-        files(id).inbox(),
-        user_line(&millhouse::inbox::relay_text(name, SUB, text))
-    ])
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_message_to_a_sub_agent_is_relayed_through_main() {
-    let env = setup(1);
-    let id = agent_reading(&env, &prompt_and_sub_agent()).await;
-    assert_eq!(
-        env.runner.message(&id, to_sub("use the cookie")).await,
-        Ok(Sent::Sent)
-    );
-    assert_eq!(
-        appends(&env.fake),
-        vec![relayed_line(&id, "find auth", "use the cookie")]
-    );
-    let relay = millhouse::inbox::relay_text("find auth", SUB, "use the cookie");
-    env.fake.output(
-        "j-agent",
-        &format!(
-            "{}{}{}{}",
-            prompt_and_sub_agent(),
-            replay(&relay),
-            main_call(
-                "s1",
-                "SendMessage",
-                json!({"to":SUB,"message":"use the cookie"})
-            ),
-            result_line("success")
-        ),
-    );
-    bounded(env.runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert!(
-        !t.history.iter().any(|h| h.text.contains("message to")),
-        "{:#?}",
-        t.history
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_unforwarded_relay_becomes_a_comment_at_step_end() {
-    let env = setup(1);
-    let id = agent_reading(&env, &prompt_and_sub_agent()).await;
-    env.runner
-        .message(&id, to_sub("use the cookie"))
-        .await
-        .unwrap();
-    let relay = millhouse::inbox::relay_text("find auth", SUB, "use the cookie");
-    env.fake.output(
-        "j-agent",
-        &format!(
-            "{}{}{}",
-            prompt_and_sub_agent(),
-            replay(&relay),
-            result_line("success")
-        ),
-    );
-    bounded(env.runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert!(
-        has_owner_note(
-            &t,
-            "message to sub-agent find auth, not forwarded before the step ended: use the cookie"
-        ),
-        "{:#?}",
-        t.history
-    );
-    assert!(!mentions_messages(&t), "{:#?}", t.history);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_queued_relay_keeps_its_target() {
-    let env = setup(1);
-    let id = queued(&env, Priority::Normal, Context::Personal);
-    script_inbox_run(&env.fake);
-    env.runner.tick().await;
-    eventually(|| agent_reads(&env.fake) >= 2).await;
-    // Before the prompt's replay the message waits, with its target.
-    assert_eq!(
-        env.runner.message(&id, to_sub("use the cookie")).await,
-        Ok(Sent::Queued)
-    );
-    let queue = env.state.ticket(&id).queue;
-    assert_eq!(queue.len(), 1);
-    assert_eq!(queue[0].target.as_deref(), Some(SUB));
-    // The step shows the sub-agent before the flush: the relay names it.
-    env.fake.output("j-agent", &prompt_and_sub_agent());
-    eventually(|| !appends(&env.fake).is_empty()).await;
-    assert_eq!(
-        appends(&env.fake),
-        vec![relayed_line(&id, "find auth", "use the cookie")]
-    );
-    let relay = millhouse::inbox::relay_text("find auth", SUB, "use the cookie");
-    env.fake.output(
-        "j-agent",
-        &format!(
-            "{}{}{}{}",
-            prompt_and_sub_agent(),
-            replay(&relay),
-            main_call(
-                "s1",
-                "SendMessage",
-                json!({"to":SUB,"message":"use the cookie"})
-            ),
-            result_line("success")
-        ),
-    );
-    bounded(env.runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert!(env.state.ticket(&id).queue.is_empty());
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_sub_agent_names_seen_are_kept() {
-    let env = setup(1);
-    let id = agent_reading(&env, &prompt_and_sub_agent()).await;
-    env.fake.output(
-        "j-agent",
-        &format!(
-            "{}{}{}{}",
-            prompt_and_sub_agent(),
-            main_call("t2", "Agent", json!({"prompt":"look again"})),
-            agent_started("t2", "b7c0ffee"),
-            result_line("success")
-        ),
-    );
-    bounded(env.runner.wait_idle()).await;
-    assert_eq!(ticket(&env, &id).status, Status::InReview);
-    let kept = env.state.ticket(&id);
-    assert_eq!(
-        kept.agents,
-        vec![
-            (SUB.to_string(), "find auth".to_string()),
-            ("b7c0ffee".to_string(), "sub-agent 2".to_string())
-        ]
-    );
-    // A message to one not seen is named as the next one would be.
-    assert_eq!(kept.agent_name("zz"), "sub-agent 3");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_send_before_the_relay_was_read_does_not_forward_it() {
-    let env = setup(1);
-    let id = agent_reading(&env, &prompt_and_sub_agent()).await;
-    env.runner
-        .message(&id, to_sub("use the cookie"))
-        .await
-        .unwrap();
-    let relay = millhouse::inbox::relay_text("find auth", SUB, "use the cookie");
-    env.fake.output(
-        "j-agent",
-        &format!(
-            "{}{}{}{}",
-            prompt_and_sub_agent(),
-            main_call("s1", "SendMessage", json!({"to":SUB,"message":"go on"})),
-            replay(&relay),
-            result_line("success")
-        ),
-    );
-    bounded(env.runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert!(
-        has_owner_note(
-            &t,
-            "message to sub-agent find auth, not forwarded before the step ended: use the cookie"
-        ),
-        "{:#?}",
-        t.history
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn two_relays_and_one_forward_keep_the_second_as_a_comment() {
-    let env = setup(1);
-    let id = agent_reading(&env, &prompt_and_sub_agent()).await;
-    for text in ["first", "second"] {
-        assert_eq!(env.runner.message(&id, to_sub(text)).await, Ok(Sent::Sent));
-    }
-    let relay = |t| millhouse::inbox::relay_text("find auth", SUB, t);
-    env.fake.output(
-        "j-agent",
-        &format!(
-            "{}{}{}{}{}",
-            prompt_and_sub_agent(),
-            replay(&relay("first")),
-            replay(&relay("second")),
-            main_call("s1", "SendMessage", json!({"to":SUB,"message":"first"})),
-            result_line("success")
-        ),
-    );
-    bounded(env.runner.wait_idle()).await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    let notes: Vec<&str> = t
-        .history
-        .iter()
-        .filter(|h| h.text.contains("not forwarded"))
-        .map(|h| h.text.as_str())
-        .collect();
-    assert_eq!(
-        notes,
-        vec![
-            "comment: message to sub-agent find auth, not forwarded before the step ended: second"
-        ]
-    );
-}
 
 // ---- the owner's Claude setup is synced into a new sandbox ----
 
@@ -9886,7 +6207,7 @@ fn setup_notes(t: &Ticket) -> Vec<String> {
 async fn created_sandbox_is_synced_once() {
     let (env, osh) = setup_synced("echo '{\"sandbox\":\"s\",\"status\":\"nothing\"}'");
     let id = queued(&env, Priority::Normal, Context::Personal);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     env.fake
         .script("sandbox_apply", vec![Ok(json!({"action": "created"}))]);
     run_once(&env).await;
@@ -9905,7 +6226,7 @@ async fn unchanged_sandbox_is_not_synced() {
     for reply in [json!({"action": "unchanged"}), json!({})] {
         let (env, osh) = setup_synced("exit 0");
         queued(&env, Priority::Normal, Context::Personal);
-        script_run(&env.fake, result_file(DONE));
+        script_run(&env.fake, done());
         env.fake.script("sandbox_apply", vec![Ok(reply)]);
         run_once(&env).await;
         assert!(sync_calls(osh.path()).is_empty());
@@ -9916,7 +6237,7 @@ async fn unchanged_sandbox_is_not_synced() {
 async fn policy_missing_comments_and_run_continues() {
     let (env, _osh) = setup_synced(&format!("echo '{POLICY_REPORT}'\nexit 3"));
     let id = queued(&env, Priority::Normal, Context::Personal);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     env.fake
         .script("sandbox_apply", vec![Ok(json!({"action": "created"}))]);
     run_once(&env).await;
@@ -9931,7 +6252,7 @@ async fn policy_missing_comments_and_run_continues() {
 async fn sync_failure_does_not_block_the_ticket() {
     let (env, _osh) = setup_synced(&format!("echo '{FAILED_REPORT}'\nexit 1"));
     let id = queued(&env, Priority::Normal, Context::Personal);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     env.fake
         .script("sandbox_apply", vec![Ok(json!({"action": "created"}))]);
     run_once(&env).await;
@@ -9946,7 +6267,7 @@ async fn sync_failure_does_not_block_the_ticket() {
 async fn no_agent_setup_means_no_call() {
     let env = setup(1);
     let id = queued(&env, Priority::Normal, Context::Personal);
-    script_run(&env.fake, result_file(DONE));
+    script_run(&env.fake, done());
     env.fake
         .script("sandbox_apply", vec![Ok(json!({"action": "created"}))]);
     run_once(&env).await;
@@ -10072,4 +6393,494 @@ async fn ticket_waiting_on_another_sync_says_so() {
         "cleared once the lock is free"
     );
     assert_eq!(sync_calls(osh_dir.path()).len(), 1);
+}
+
+// ---- Claude steps as prompts to the ticket's session ----
+
+mod session {
+    use super::*;
+    use millhouse::runner::SESSION_START_LOST;
+    use millhouse::session_ctl::NEXT_COMMAND;
+
+    /// A runner whose playbooks are `files` (name, text).
+    fn with_playbooks(files: &[(&str, &str)]) -> Env {
+        let env = setup_full(1, PERSONAL, true, RunnerStatus::default(), POLL, |f, _| f);
+        let dir = env.dir.path().join("playbooks");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        env
+    }
+
+    /// The steps given to the ticket's session (`next.json` writes), in order.
+    fn nexts(env: &Env, id: &str) -> Vec<Value> {
+        env.fake
+            .sim()
+            .controls(id)
+            .into_iter()
+            .filter(|c| c["op"] == "next")
+            .collect()
+    }
+
+    fn prompt(n: &Value) -> &str {
+        n["prompt"].as_str().unwrap()
+    }
+
+    /// A ticket whose run is under way: its first prompt step given (and its events read,
+    /// so the session has started).
+    async fn given(env: &Env, id: &str) {
+        env.runner.tick().await;
+        eventually(|| {
+            env.state
+                .get(id)
+                .and_then(|r| r.session)
+                .is_some_and(|s| s.view.given.is_some())
+        })
+        .await;
+    }
+
+    fn line(kind: &str, fields: Value) -> Value {
+        let mut l = json!({"v": 1, "at": "2026-11-26T10:00:00Z", "kind": kind});
+        l.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        l
+    }
+
+    fn passed(step: &str, pr: &str) -> Value {
+        line(
+            "step_done",
+            json!({"step": step, "result": "pass", "summary": "ok", "pr_url": pr}),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn agent_step_is_given_by_next_and_done_ends_in_review() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert_eq!(t.pr_url.as_deref(), Some(PR));
+        let n = nexts(&env, &id);
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert_eq!(
+            (&n[0]["step"], &n[0]["kind"]),
+            (&json!("2"), &json!("agent"))
+        );
+        assert!(prompt(&n[0]).starts_with("Millhouse step 2 (agent)."));
+        assert!(prompt(&n[0]).contains("Users cannot log in."));
+        // The step went in as the start's first prompt: nothing was typed.
+        let starts = env.fake.sim().starts(&id);
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0][4], "new");
+        assert_eq!(starts[0].last().unwrap(), NEXT_COMMAND);
+        assert!(env.fake.sim().typed(&id).is_empty());
+        assert_eq!(env.state.ticket(&id).session.unwrap().id, starts[0][3]);
+        assert!(env.state.all().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_starts_once_per_ticket_with_the_agent_model_and_effort() {
+        let env = with_playbooks(&[(
+            "base.toml",
+            "[budget]\nmodel = \"opus\"\neffort = \"high\"\n[[after]]\nname = \"review\"\ninstruction = \"Review the diff.\"\nmodel = \"sonnet\"\n",
+        )]);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        run_once(&env).await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        let starts = env.fake.sim().starts(&id);
+        assert_eq!(starts.len(), 1, "{starts:?}");
+        let extra = &starts[0][5..];
+        assert_eq!(extra, ["--model", "opus", "--effort", "high", NEXT_COMMAND]);
+        let n = nexts(&env, &id);
+        assert_eq!(n.len(), 2);
+        assert_eq!(
+            (&n[1]["step"], &n[1]["kind"]),
+            (&json!("4"), &json!("verdict"))
+        );
+        assert!(prompt(&n[1]).contains("Do this step in a sub-agent using `sonnet`."));
+        assert!(!prompt(&n[0]).contains("sub-agent using"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn instruction_step_fail_is_a_roadblock_and_retries_in_the_same_session() {
+        let env = with_playbooks(&[(
+            "base.toml",
+            "[[after]]\nname = \"review\"\ninstruction = \"Review the diff.\"\n[roadblock]\nattempts = 1\n",
+        )]);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake.sim().replies(
+            &id,
+            vec![done(), AutoReply::Fail("the diff is too big".into())],
+        );
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        let n = nexts(&env, &id);
+        let steps: Vec<&Value> = n.iter().map(|n| &n["step"]).collect();
+        assert_eq!(steps, [&json!("2"), &json!("4"), &json!("5"), &json!("7")]);
+        assert!(prompt(&n[2]).starts_with("Millhouse step 5 (agent (try 2))."));
+        assert!(prompt(&n[2]).contains("This is a retry."));
+        assert!(prompt(&n[2]).contains("the diff is too big"));
+        assert_eq!(env.fake.sim().starts(&id).len(), 1);
+        let note = t
+            .history
+            .iter()
+            .find(|h| h.text.contains("runner: try 1 hit a roadblock"))
+            .expect("roadblock note");
+        assert!(
+            note.text
+                .contains("stage review: step failed: the diff is too big"),
+            "{}",
+            note.text
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn agent_stuck_blocks_without_retries() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, AutoReply::Stuck("no access".into()));
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(blocked_reason(&t), "agent stuck: no access");
+        assert_eq!(nexts(&env, &id).len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_shell_steps_run_once_the_agent_reports() {
+        let env = with_playbooks(&[("base.toml", "[[after]]\nrun = \"cargo test\"\n")]);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        run_once(&env).await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        let execs = calls_of(&env.fake, "sandbox_exec");
+        assert_eq!(execs.len(), 2, "{execs:#?}");
+        assert!(execs[0]["argv"][2].as_str().unwrap().contains("git clone"));
+        assert_eq!(execs[1]["argv"][9], "cargo test");
+        assert_eq!(nexts(&env, &id).len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_unreported_stop_blocks_and_keeps_the_session() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        // Silent: the Stop hook nudges once, and the second stop is let through.
+        script_run(&env.fake, AutoReply::Silent);
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(
+            blocked_reason(&t),
+            "stage agent: the agent stopped without reporting step 2"
+        );
+        // Nothing killed the session: a follow-up message resumes it.
+        let kills = calls_of(&env.fake, "sandbox_exec")
+            .into_iter()
+            .filter(|c| c.to_string().contains("kill-session"))
+            .count();
+        assert_eq!(kills, 0);
+        assert!(env.state.ticket(&id).session.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bad_event_line_is_a_comment_not_a_crash() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        // The agent asks: the run waits, and the lines below are what it reads next.
+        script_run(&env.fake, AutoReply::Ask("which db?".into()));
+        given(&env, &id).await;
+        env.fake.sim().emit(
+            &id,
+            line(
+                "step_done",
+                json!({"step": "2", "result": "maybe", "summary": "SECRET"}),
+            ),
+        );
+        env.fake.sim().emit(&id, passed("2", PR));
+        env.runner.wait_idle().await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        let bad: Vec<&str> = t
+            .history
+            .iter()
+            .filter(|h| h.text.contains("runner: bad session event: "))
+            .map(|h| h.text.as_str())
+            .collect();
+        assert_eq!(bad.len(), 1, "{:#?}", t.history);
+        assert!(
+            bad[0].ends_with("runner: bad session event: event has a missing or bad field"),
+            "{}",
+            bad[0]
+        );
+        assert!(!bad[0].contains("SECRET"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn moving_the_ticket_away_cancels_without_killing_the_session() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, AutoReply::Ask("which db?".into()));
+        given(&env, &id).await;
+        env.store
+            .set_status(&id, Status::Backlog, None, "owner")
+            .unwrap();
+        env.runner.wait_idle().await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::Backlog);
+        assert!(t.history.iter().any(|h| h.text.contains(CANCELLED_NOTE)));
+        let kills = calls_of(&env.fake, "sandbox_exec")
+            .into_iter()
+            .filter(|c| c.to_string().contains("kill-session"))
+            .count();
+        assert_eq!(kills, 0);
+        // The session is still there: a later give types into it, starting nothing.
+        assert_eq!(env.fake.sim().starts(&id).len(), 1);
+        assert!(env.state.ticket(&id).session.is_some());
+        assert!(env.state.all().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_that_dies_at_start_is_session_lost() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake.sim().die_at_start(&id);
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(blocked_reason(&t), SESSION_START_LOST);
+        assert_eq!(env.fake.sim().starts(&id).len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_retry_after_a_lost_start_uses_a_fresh_uuid_when_no_session_start_was_seen() {
+        let env = with_playbooks(&[("base.toml", "[roadblock]\nattempts = 1\n")]);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake.sim().die_at_start(&id);
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        let starts = env.fake.sim().starts(&id);
+        assert_eq!(starts.len(), 2, "{starts:?}");
+        assert_eq!(
+            (starts[0][4].as_str(), starts[1][4].as_str()),
+            ("new", "new")
+        );
+        assert_ne!(starts[0][3], starts[1][3]);
+        assert_eq!(env.state.ticket(&id).session.unwrap().id, starts[1][3]);
+        // The retry is told why the first try went.
+        let n = nexts(&env, &id);
+        assert_eq!(n.len(), 2);
+        assert!(
+            prompt(&n[1]).contains("was gone 10 s after its start"),
+            "{}",
+            prompt(&n[1])
+        );
+    }
+
+    /// A ticket in review with session `uuid` kept, queued for a follow-up with "fix the
+    /// typo".
+    fn follow_up(env: &Env, uuid: &str) -> String {
+        let id = queued(env, Priority::Normal, Context::Personal);
+        env.store
+            .set_status(&id, Status::InReview, None, "runner")
+            .unwrap();
+        env.store.set_pr_url(&id, PR, "runner").unwrap();
+        let transcript =
+            format!("/sandbox/.claude/projects/-sandbox-tickets-{id}-repo/{uuid}.jsonl");
+        env.state
+            .update_ticket(&id, |s| {
+                s.session = Some(KeptSession {
+                    id: uuid.into(),
+                    step: "agent".into(),
+                    cost_usd: 0.0,
+                    transcript: Some(transcript),
+                });
+                s.queue.push(Queued {
+                    text: "fix the typo".into(),
+                    target: None,
+                    queued_at: time::OffsetDateTime::now_utc(),
+                    images: vec![],
+                });
+                s.start = Some(Mode::FollowUp);
+            })
+            .unwrap();
+        env.store
+            .set_status(&id, Status::Queued, None, "runner")
+            .unwrap();
+        id
+    }
+
+    const UUID: &str = "7d16c633-3ed5-4199-a350-1671f307ab35";
+
+    #[tokio::test(start_paused = true)]
+    async fn a_follow_up_run_starts_its_events_at_the_current_file_size() {
+        let env = setup(1);
+        let id = follow_up(&env, UUID);
+        // The earlier run's lines: step 2 given and reported with another pull request.
+        env.fake
+            .sim()
+            .emit(&id, line("given", json!({"step": "2"})));
+        env.fake
+            .sim()
+            .emit(&id, passed("2", "https://github.com/o/app/pull/1"));
+        script_run(&env.fake, AutoReply::Done(Some(PR.into())));
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert_eq!(t.pr_url.as_deref(), Some(PR));
+        let n = nexts(&env, &id);
+        assert_eq!(n.len(), 1);
+        assert_eq!(
+            (&n[0]["step"], &n[0]["kind"]),
+            (&json!("2"), &json!("follow_up"))
+        );
+        assert!(prompt(&n[0]).contains("fix the typo"));
+        // The kept session is resumed, never started anew.
+        let starts = env.fake.sim().starts(&id);
+        assert_eq!(starts.len(), 1);
+        assert_eq!(
+            (starts[0][3].as_str(), starts[0][4].as_str()),
+            (UUID, "resume")
+        );
+        assert!(env.state.ticket(&id).queue.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_while_steering_starts_the_session_bare() {
+        let env = with_playbooks(&[(
+            "base.toml",
+            "[[after]]\nname = \"review\"\ninstruction = \"Review the diff.\"\n",
+        )]);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, AutoReply::Ask("which db?".into()));
+        given(&env, &id).await;
+        // The owner steers, the agent reports, and the session goes away.
+        env.fake.sim().emit(
+            &id,
+            line("prompt", json!({"steering": true, "answer": false})),
+        );
+        env.fake.sim().kill(&id);
+        env.fake.sim().emit(&id, passed("2", PR));
+        eventually(|| env.fake.sim().starts(&id).len() == 2).await;
+        let starts = env.fake.sim().starts(&id);
+        assert_eq!(starts[1][4], "resume");
+        assert_eq!(starts[1].len(), 5, "no first prompt: {:?}", starts[1]);
+        // The owner hands back; the review step is taken and passes.
+        env.fake
+            .sim()
+            .emit(&id, line("given", json!({"step": "4"})));
+        env.fake.sim().emit(
+            &id,
+            line(
+                "step_done",
+                json!({"step": "4", "result": "pass", "summary": "ok"}),
+            ),
+        );
+        env.runner.wait_idle().await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+
+        // "Ask before each step" starts it bare too.
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        env.state
+            .update_ticket(&id, |s| s.ask_before = true)
+            .unwrap();
+        script_run(&env.fake, done());
+        env.runner.tick().await;
+        eventually(|| env.fake.sim().starts(&id).len() == 1).await;
+        assert_eq!(env.fake.sim().starts(&id)[0].len(), 5);
+        env.fake
+            .sim()
+            .emit(&id, line("given", json!({"step": "2"})));
+        env.fake.sim().emit(&id, passed("2", PR));
+        env.runner.wait_idle().await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        assert!(env.fake.sim().typed(&id).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_start_with_a_new_id_updates_the_kept_session() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        let transcript =
+            format!("/sandbox/.claude/projects/-sandbox-tickets-{id}-repo/{UUID}.jsonl");
+        env.state
+            .update_ticket(&id, |s| {
+                s.session = Some(KeptSession {
+                    id: UUID.into(),
+                    step: "agent".into(),
+                    cost_usd: 0.0,
+                    transcript: Some(transcript),
+                });
+            })
+            .unwrap();
+        env.fake
+            .sim()
+            .session_file(&id, &["{\"a\":1}", "{\"a\":2}"]);
+        script_run(&env.fake, AutoReply::Ask("which db?".into()));
+        given(&env, &id).await;
+        let rec = env.state.get(&id).unwrap().session.unwrap();
+        assert_eq!((rec.uuid.as_str(), rec.step_start), (UUID, 16));
+        // The owner types /clear: a new session id and file.
+        let new = "0b1c2d3e-4f50-4617-8899-aabbccddeeff";
+        let file = format!("/sandbox/.claude/projects/-sandbox-tickets-{id}-repo/{new}.jsonl");
+        env.fake.sim().emit(
+            &id,
+            line(
+                "session_start",
+                json!({"session_id": new, "transcript": file, "source": "clear"}),
+            ),
+        );
+        eventually(|| env.state.ticket(&id).session.is_some_and(|k| k.id == new)).await;
+        let k = env.state.ticket(&id).session.unwrap();
+        assert_eq!(k.transcript.as_deref(), Some(file.as_str()));
+        eventually(|| {
+            env.state
+                .get(&id)
+                .and_then(|r| r.session)
+                .is_some_and(|s| s.uuid == new && s.step_start == 0)
+        })
+        .await;
+        env.fake.sim().emit(&id, passed("2", PR));
+        env.runner.wait_idle().await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn held_messages_survive_the_run_start_reset() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        env.state
+            .update_ticket(&id, |s| {
+                s.queue.push(Queued {
+                    text: "use v2".into(),
+                    target: None,
+                    queued_at: time::OffsetDateTime::now_utc(),
+                    images: vec![],
+                })
+            })
+            .unwrap();
+        script_failed_prepare(&env.fake, exited(1), "boom");
+        run_once(&env).await;
+        let ops: Vec<Value> = env
+            .fake
+            .sim()
+            .controls(&id)
+            .into_iter()
+            .map(|c| c["op"].clone())
+            .collect();
+        assert_eq!(ops, [json!("reset"), json!("steer")]);
+        // Without held messages, only the reset.
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_failed_prepare(&env.fake, exited(1), "boom");
+        run_once(&env).await;
+        assert_eq!(env.fake.sim().controls(&id), [json!({"op": "reset"})]);
+    }
 }

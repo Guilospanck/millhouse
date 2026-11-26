@@ -17,7 +17,9 @@ use tokio::sync::watch;
 use crate::follow::Subscription;
 use crate::inbox::Sent;
 use crate::playbook::SavedPlan;
+use crate::pricing::Tally;
 use crate::runner::{AnswerError, MessageError};
+use crate::session_events::SessionView;
 use crate::ticket::Ticket;
 
 /// One running ticket: where its sandbox is and how far it got.
@@ -34,6 +36,34 @@ pub struct RunRecord {
     /// answer, and with the resumed job's id until that job has been judged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<Asked>,
+    /// The run's interactive session, from its first prompt step on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionRun>,
+}
+
+/// How far a run has followed its ticket's session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionRun {
+    /// The session's UUID (the kept session's id).
+    pub uuid: String,
+    /// The event file's byte offset of the first line not applied to `view` yet.
+    pub events_offset: u64,
+    /// The osh job that tails the event file.
+    pub tail_job: Option<String>,
+    pub view: SessionView,
+    /// The session file's size when the current step was given (0 before a
+    /// `session_start` named the file).
+    pub step_start: u64,
+    pub step_secs: u64,
+    pub tally: Tally,
+    /// The event-file offset `tail_job` started at: its output byte `n` is file byte
+    /// `tail_from + n`.
+    #[serde(default)]
+    pub tail_from: u64,
+    /// This run started `uuid` with `--session-id` and has seen no `session_start` for it
+    /// yet: a start again must not reuse the UUID.
+    #[serde(default)]
+    pub unseen: bool,
 }
 
 /// A question a Claude step asked, and the owner's answer once given.
@@ -65,10 +95,15 @@ pub struct RunnerState {
 /// A Claude session kept after a run, so the owner can follow it up.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KeptSession {
+    /// The session UUID: millhouse's own, chosen at the ticket's first prompt step (a
+    /// headless run's kept the id Claude gave).
     pub id: String,
     /// The step that ran it.
     pub step: String,
     pub cost_usd: f64,
+    /// The session file, once a `session_start` named it.
+    #[serde(default)]
+    pub transcript: Option<String>,
 }
 
 /// A message the owner left for a ticket that no run can take yet.
@@ -178,6 +213,10 @@ pub struct TicketState {
     /// How many sub-agents were ever seen: the next unnamed one is `sub-agent <this + 1>`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub agents_seen: u32,
+    /// "Ask before each step": the session is started bare and `/next` is never typed for
+    /// it, so each step waits for the owner.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ask_before: bool,
 }
 
 /// How many sub-agent names a ticket keeps.
@@ -185,6 +224,10 @@ pub const AGENTS_KEPT: usize = 50;
 
 fn is_zero(n: &u32) -> bool {
     *n == 0
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// The sub-agents of a state file: the list, or the id-to-name map older versions wrote.
@@ -406,6 +449,7 @@ mod tests {
             job: Some("j1".into()),
             plan: None,
             asked: None,
+            session: None,
         }
     }
 
@@ -463,6 +507,7 @@ mod tests {
             ticket_dir: "/sandbox/tickets/a".into(),
             resumed: None,
             interactive: false,
+            report: None,
         });
         RunnerState::open(p.clone())
             .unwrap()
@@ -496,11 +541,47 @@ mod tests {
         assert_eq!(text.matches("\"asked\"").count(), 1, "{text}");
     }
 
+    #[test]
+    fn records_with_a_session_round_trip_and_older_ones_load_without() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("state.json");
+        let mut r = rec("a");
+        r.session = Some(SessionRun {
+            uuid: "7d16c633-3ed5-4199-a350-1671f307ab35".into(),
+            events_offset: 120,
+            tail_job: Some("j-tail".into()),
+            view: SessionView {
+                given: Some("2".into()),
+                idle: true,
+                ..SessionView::default()
+            },
+            step_start: 4096,
+            step_secs: 30,
+            tally: Tally::default(),
+            tail_from: 100,
+            unseen: true,
+        });
+        let state = RunnerState::open(p.clone()).unwrap();
+        state.put(r.clone()).unwrap();
+        state.put(rec("b")).unwrap();
+        assert_eq!(RunnerState::open(p.clone()).unwrap().get("a"), Some(r));
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(text.matches("\"session\"").count(), 1, "{text}");
+        // A kept session from before sessions has no transcript; ask-before is off.
+        let t: TicketState =
+            serde_json::from_str(r#"{"session":{"id":"s-1","step":"agent","cost_usd":0.4}}"#)
+                .unwrap();
+        assert_eq!(t.session, Some(kept()));
+        assert!(!t.ask_before);
+        assert!(!serde_json::to_string(&t).unwrap().contains("ask_before"));
+    }
+
     fn kept() -> KeptSession {
         KeptSession {
             id: "s-1".into(),
             step: "agent".into(),
             cost_usd: 0.4,
+            transcript: None,
         }
     }
 

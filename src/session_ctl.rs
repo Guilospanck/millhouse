@@ -320,6 +320,29 @@ pub fn start_argv(
     a
 }
 
+/// A fresh random (version 4) session UUID.
+pub fn new_uuid() -> String {
+    let mut b = [0u8; 16];
+    if getrandom::fill(&mut b).is_err() {
+        // No randomness: still unique within this process and over time.
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        b = n.to_le_bytes();
+    }
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
 /// `tmux has-session` for the ticket: exit 0 alive, 1 gone.
 pub fn alive_argv(ticket: &str) -> Vec<String> {
     ["tmux", "has-session", "-t", &format!("={ticket}")]
@@ -699,6 +722,14 @@ mod tests {
             assert!(START_SCRIPT.contains(path), "{path}");
         }
         assert_eq!(alive_argv("T-7"), ["tmux", "has-session", "-t", "=T-7"]);
+    }
+
+    #[test]
+    fn new_uuids_are_uuids_and_differ() {
+        let (a, b) = (new_uuid(), new_uuid());
+        assert!(is_uuid(&a) && is_uuid(&b), "{a} {b}");
+        assert_ne!(a, b);
+        assert_eq!(&a[14..15], "4");
     }
 
     #[test]

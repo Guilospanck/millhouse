@@ -517,6 +517,10 @@ impl SessionSim {
             ["sh", "-c", script, "sh", dir, op, data @ ..] if *script == CONTROL_SCRIPT => {
                 let ticket = dir.strip_prefix("/sandbox/tickets/")?;
                 Some(self.with(ticket, |t| {
+                    // A run starts well after the last report: Claude has stopped by then.
+                    if *op == "reset" {
+                        t.fire();
+                    }
                     let mut rec = json!({"op": op});
                     match *op {
                         "next" => {
