@@ -255,7 +255,11 @@ impl SimTicket {
                 }
                 None => {
                     self.emit("handed_back", json!({}));
-                    self.turn(false);
+                    // mh.py `CARRY_ON`: handed back mid-step, Claude goes on with it.
+                    let mid_step = self.step.as_ref().is_some_and(|s| {
+                        self.reported.as_ref() != Some(s) && self.asked.as_ref() != Some(s)
+                    });
+                    self.turn(mid_step);
                 }
             }
         } else if text.starts_with("<task-notification>") {

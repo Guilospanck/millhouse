@@ -6612,6 +6612,35 @@ mod steering {
         assert_eq!(typed.load(Ordering::SeqCst), 1);
     }
 
+    /// The owner steers a step whose nudge was spent, then hands it back: Claude is told
+    /// to carry on with that step (mh.py `CARRY_ON`), not to stop, so its stop is no
+    /// "stopped without reporting" and its report is judged.
+    #[tokio::test(start_paused = true)]
+    async fn a_mid_step_hand_back_after_the_nudge_carries_on_with_the_step() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        // Silent: the nudge is spent; then a long turn the owner types into.
+        env.fake
+            .sim()
+            .replies(&id, vec![AutoReply::Silent, AutoReply::Hang]);
+        env.runner.tick().await;
+        eventually(|| {
+            env.state
+                .get(&id)
+                .and_then(|r| r.session)
+                .is_some_and(|s| s.view.given.as_deref() == Some("2"))
+        })
+        .await;
+        env.fake.sim().owner_types(&id, "look at the logs first");
+        eventually(|| view_idle(&env, &id) == Some(true)).await;
+        polls(2).await;
+        assert_eq!(env.runner.hand_back(&id).await, Ok(HandBack::Typed));
+        env.runner.wait_idle().await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn hand_back_while_busy_only_clears_steering() {
         let env = with_review();

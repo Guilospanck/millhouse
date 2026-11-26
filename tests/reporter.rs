@@ -491,6 +491,7 @@ fn next_consumes_the_prompt_and_clears_steering() {
 #[test]
 fn next_with_nothing_waiting_says_so() {
     let d = setup("3", "agent");
+    put(d.path(), "reported", "3");
     put(d.path(), "steering", "");
     let (out, code) = mh(d.path(), &["next"], "");
     assert_eq!(code, 0);
@@ -716,4 +717,136 @@ fn stop_events_say_whether_the_hook_blocked() {
 
 fn remove(dir: &Path, name: &str) {
     fs::remove_file(sess(dir, name)).unwrap();
+}
+
+#[test]
+fn next_with_nothing_waiting_and_no_step_says_so() {
+    let d = TempDir::new().unwrap();
+    let (out, code) = mh(d.path(), &["next"], "");
+    assert_eq!(code, 0);
+    assert!(out.contains("No step is waiting"), "{out}");
+}
+
+/// A hand-back in the middle of a step: Claude is told to carry on with it, not to stop
+/// (a stop there would spend the nudge, or block the ticket when it was spent already).
+#[test]
+fn next_mid_step_says_carry_on_with_the_current_step() {
+    let d = setup("3", "agent");
+    put(d.path(), "steering", "");
+    put(d.path(), "nudged", "3");
+    let (out, code) = mh(d.path(), &["next"], "");
+    assert_eq!(code, 0);
+    assert!(out.contains("Carry on with step 3"), "{out}");
+    assert!(out.contains("step_done, ask_owner or step_stuck"), "{out}");
+    assert!(!out.contains("stop now"), "{out}");
+    assert_eq!(get(d.path(), "steering"), None);
+    let ev = events(d.path());
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert_eq!(ev[0]["kind"], "handed_back");
+    // A step waiting on the owner's answer is not carried on.
+    let d = setup("3", "agent");
+    put(d.path(), "asked", "3");
+    let (out, _) = mh(d.path(), &["next"], "");
+    assert!(out.contains("No step is waiting"), "{out}");
+}
+
+/// Runs a hook and returns its stdout, exit code and stderr.
+fn hook(dir: &Path, which: &str, stdin: &[u8]) -> (String, i32, String) {
+    let mut child = Command::new("python3")
+        .arg("-I")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/sandbox/mh.py"))
+        .args(["hook", which])
+        .env("MILLHOUSE_TICKET_DIR", dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    let out = child.wait_with_output().unwrap();
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        out.status.code().unwrap(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn a_lone_surrogate_in_hook_input_is_no_traceback() {
+    // A prompt with a lone surrogate (a `\ud800` escape) while asked: the answer event is
+    // written, with the surrogate replaced.
+    let d = setup("3", "agent");
+    put(d.path(), "asked", "3");
+    let (_, code, err) = hook(d.path(), "prompt", br#"{"prompt":"yes \ud800 ok"}"#);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let ev = events(d.path());
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert_eq!(ev[0]["answer"], true);
+    assert!(ev[0]["text"].as_str().unwrap().starts_with("yes "));
+    // StopFailure with one: its api_error is written.
+    let d = setup("3", "agent");
+    let input = br#"{"hook_event_name":"StopFailure","error":"x \udc00","transcript_path":"/t"}"#;
+    let (_, code, err) = hook(d.path(), "stop-failure", input);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let ev = events(d.path());
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert_eq!(ev[0]["kind"], "api_error");
+    // Session start with one in its path.
+    let d = setup("3", "agent");
+    let input = br#"{"session_id":"7d16c633-3ed5-4199-a350-1671f307ab35","transcript_path":"/p/\ud800.jsonl","source":"startup"}"#;
+    let (_, code, err) = hook(d.path(), "session-start", input);
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert_eq!(events(d.path())[0]["kind"], "session_start");
+}
+
+#[test]
+fn unreadable_stop_failure_input_still_writes_a_bounded_api_error() {
+    // Not JSON, and every byte a control character: escaped it would pass 16 KB.
+    let d = setup("3", "agent");
+    let raw = vec![1u8; 20_000];
+    let (_, code, err) = hook(d.path(), "stop-failure", &raw);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let ev = events(d.path());
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert_eq!(ev[0]["kind"], "api_error");
+    assert!(ev[0]["error"]["raw"].as_str().unwrap().len() <= 2048);
+}
+
+#[test]
+fn a_failing_hook_logs_to_the_ticket_folder_and_exits_0() {
+    // The event file is a folder: no event can be written.
+    let d = setup("3", "agent");
+    fs::create_dir(d.path().join("events.jsonl")).unwrap();
+    for which in ["stop", "prompt", "session-start", "stop-failure"] {
+        let (out, code, err) = hook(d.path(), which, b"{}");
+        assert_eq!((code, err.as_str()), (0, ""), "{which}");
+        // A stop is let through (nothing printed: no block).
+        if which == "stop" {
+            assert_eq!(out, "", "{which}");
+        }
+    }
+    let log = fs::read_to_string(d.path().join("hook-errors.log")).unwrap();
+    assert!(log.contains("hook stop"), "{log}");
+    assert!(log.contains("IsADirectoryError"), "{log}");
+}
+
+#[test]
+fn bad_json_hook_input_is_no_traceback() {
+    let d = setup("3", "agent");
+    for which in ["stop", "prompt", "session-start"] {
+        let (_, code, err) = hook(d.path(), which, b"{not json\xff");
+        assert_eq!((code, err.as_str()), (0, ""), "{which}");
+    }
+}
+
+/// The answer is on the server's view even when the event cannot be written: the
+/// `asked` marker stays until the event is written.
+#[test]
+fn an_answer_whose_event_fails_keeps_the_asked_marker() {
+    let d = setup("3", "agent");
+    put(d.path(), "asked", "3");
+    fs::create_dir(d.path().join("events.jsonl")).unwrap();
+    let (_, code, _) = hook(d.path(), "prompt", br#"{"prompt":"yes"}"#);
+    assert_eq!(code, 0);
+    assert_eq!(get(d.path(), "asked").as_deref(), Some("3"));
 }

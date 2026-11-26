@@ -5,15 +5,18 @@ Stdlib only. Talks to millhouse through files in $MILLHOUSE_TICKET_DIR:
 control files under session/ and the append-only events.jsonl.
 """
 import fcntl
+import io
 import json
 import os
 import sys
 import tempfile
+import traceback
 import unicodedata
 from datetime import datetime, timezone
 
 ANSWER_MAX_CHARS = 4000
 ERROR_MAX_BYTES = 4096
+RAW_MAX_BYTES = 2048
 EVENT_MAX_BYTES = 16 * 1024
 TEXT_MAX_CHARS = 2000
 LINE_MAX_BYTES = 4 * 1024 * 1024
@@ -23,6 +26,8 @@ PROTOCOL = "2025-06-18"
 RECORDED = "Recorded. Stop now; millhouse gives the next step."
 ASKED = "Asked. Stop now and wait for the owner's answer, which comes as the next prompt."
 NOTHING_WAITING = "No step is waiting. Millhouse gives the next one when it is ready; stop now."
+CARRY_ON = "Carry on with step {step}; finish it by calling step_done, ask_owner or step_stuck."
+HOOK_LOG = "hook-errors.log"
 
 
 def ticket_dir():
@@ -72,8 +77,20 @@ def now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def no_surrogates(v):
+    """`v` with every lone surrogate (from a `\\udXXX` escape) replaced, recursively."""
+    if isinstance(v, str):
+        return v.encode("utf-8", "surrogatepass").decode("utf-8", "replace")
+    if isinstance(v, dict):
+        return {no_surrogates(k): no_surrogates(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [no_surrogates(x) for x in v]
+    return v
+
+
 def encode(obj):
-    return (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    text = json.dumps(no_surrogates(obj), ensure_ascii=False, separators=(",", ":"))
+    return (text + "\n").encode("utf-8")
 
 
 def emit(kind, **fields):
@@ -314,8 +331,9 @@ def hook_prompt(inp):
     if stripped in NEXT_COMMANDS or prompt.startswith("<task-notification>"):
         emit("prompt", steering=False, answer=False)
     elif exists("asked"):
-        remove_ctl("asked")
+        # The event first: the marker goes only once the server can see the answer.
         emit("prompt", steering=False, answer=True, text=prompt[:ANSWER_MAX_CHARS])
+        remove_ctl("asked")
     else:
         write_ctl("steering", "")
         emit("prompt", steering=True, answer=False)
@@ -378,23 +396,44 @@ def hook_stop_failure(raw):
         if not isinstance(inp, dict):
             raise ValueError("not an object")
     except ValueError:
-        emit("api_error", error={"raw": cut_bytes(raw, ERROR_MAX_BYTES)})
+        emit("api_error", error={"raw": cut_bytes(raw, RAW_MAX_BYTES)})
         return
     err = {k: v for k, v in inp.items() if k != "transcript_path"}
     if len(json.dumps(err, ensure_ascii=False).encode("utf-8")) > ERROR_MAX_BYTES:
         err.pop("last_assistant_message", None)
     if len(json.dumps(err, ensure_ascii=False).encode("utf-8")) > ERROR_MAX_BYTES:
-        err = {"raw": cut_bytes(json.dumps(err, ensure_ascii=False), ERROR_MAX_BYTES)}
+        err = {"raw": cut_bytes(json.dumps(no_surrogates(err), ensure_ascii=False), RAW_MAX_BYTES)}
     emit("api_error", error=err)
 
 
 def cut_bytes(text, n):
+    text = no_surrogates(text)
     return text.encode("utf-8", errors="replace")[:n].decode("utf-8", errors="ignore")
 
 
-def cmd_hook(which):
-    sys.stdin.reconfigure(errors="replace")
-    raw = sys.stdin.read()
+def log_hook_error(which):
+    """The traceback of a failed hook, appended to the ticket folder's hook log."""
+    try:
+        os.makedirs(ticket_dir(), exist_ok=True)
+        with open(os.path.join(ticket_dir(), HOOK_LOG), "a", encoding="utf-8", errors="replace") as f:
+            f.write(f"{now()} hook {which}\n{traceback.format_exc()}\n")
+    except Exception:
+        pass
+
+
+def hook_fallback(which):
+    """What a failed hook still tells the server: a stop (let through) or an API error,
+    so the run does not wait for an event that never comes."""
+    try:
+        if which == "stop":
+            emit("stop", reported=False, nudged=False, blocked=False)
+        elif which == "stop-failure":
+            emit("api_error", error={"raw": "unreadable hook input"})
+    except Exception:
+        log_hook_error(which)
+
+
+def run_hook(which, raw):
     if which == "stop-failure":
         hook_stop_failure(raw)
         return
@@ -407,13 +446,39 @@ def cmd_hook(which):
     {"session-start": hook_session_start, "prompt": hook_prompt, "stop": hook_stop}[which](inp)
 
 
+def cmd_hook(which):
+    """A hook never fails Claude's turn: an error is logged in the ticket folder, the
+    safe default is told (`hook_fallback`), and the exit code is 0 with nothing printed
+    (a stop is let through)."""
+    out = sys.stdout
+    try:
+        sys.stdin.reconfigure(errors="replace")
+        raw = sys.stdin.read()
+        # Printed only once the hook has done all its work: a block is all or nothing.
+        sys.stdout = buf = io.StringIO()
+        try:
+            run_hook(which, raw)
+        finally:
+            sys.stdout = out
+        out.write(buf.getvalue())
+    except Exception:
+        log_hook_error(which)
+        hook_fallback(which)
+    out.flush()
+
+
 def cmd_next():
     remove_ctl("steering")
     nxt = load_next()
     if nxt is None:
         # Steering ends all the same: the server's view must see it (no `given` follows).
         emit("handed_back")
-        print(NOTHING_WAITING)
+        step = read_ctl("step")
+        # Handed back mid-step: the step goes on (a stop now would count as unreported).
+        if step and read_ctl("reported") != step and read_ctl("asked") != step:
+            print(CARRY_ON.format(step=step))
+        else:
+            print(NOTHING_WAITING)
         return
     give(nxt)
     emit("handed_back")
