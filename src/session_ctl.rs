@@ -1051,95 +1051,387 @@ mod tests {
         assert!(carry.is_empty());
     }
 
-    #[tokio::test]
-    async fn sim_gives_the_auto_reply_after_next_is_typed() {
-        let (fake, ctl) = ctl();
-        let f = tf();
-        fake.sim().auto(
-            "T-7",
-            AutoReply::Done(Some("https://github.com/o/r/pull/1".into())),
-        );
-        assert!(!ctl.alive("mh-p-app", "T-7").await.unwrap());
-        assert!(
-            ctl.start("mh-p-app", "T-7", &f, UUID, Start::New, &budget(), None)
-                .await
-                .unwrap()
-        );
-        assert!(ctl.alive("mh-p-app", "T-7").await.unwrap());
-        // A second start finds it alive and starts nothing.
-        assert!(
-            !ctl.start("mh-p-app", "T-7", &f, UUID, Start::Resume, &budget(), None)
-                .await
-                .unwrap()
-        );
-        let job = ctl.start_tail("mh-p-app", &f, 0).await.unwrap();
-        assert_eq!(job, "events-T-7");
-        let (mut read_to, mut carry) = (0, String::new());
-        assert!(
-            ctl.read_events(&job, &mut read_to, &mut carry)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        ctl.control(
-            "mh-p-app",
-            &f,
-            Control::Next {
-                step: "3",
-                kind: "agent",
-                prompt: "do it",
-            },
-        )
-        .await
-        .unwrap();
-        ctl.type_text("mh-p-app", "T-7", &f, NEXT_COMMAND)
-            .await
-            .unwrap();
-        let got: Vec<SessionEvent> = ctl
-            .read_events(&job, &mut read_to, &mut carry)
+    /// Reads what the tail printed since the last read, as plain JSON (kind first).
+    async fn read(
+        ctl: &SessionCtl<Arc<FakeTransport>>,
+        job: &str,
+        at: &mut (u64, String),
+    ) -> Vec<Value> {
+        let before = at.0;
+        let n = ctl
+            .read_events(job, &mut at.0, &mut at.1)
             .await
             .unwrap()
-            .into_iter()
-            .map(|r| r.unwrap().event)
+            .len();
+        // The same lines again, raw, from the job output the reader just consumed.
+        let fake_lines = ctl
+            .osh
+            .job_output_from(job, before, crate::osh::PROBE_OFFSET)
+            .await
+            .unwrap()
+            .stdout;
+        let v: Vec<Value> = fake_lines
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(got.len(), 3, "{got:?}");
-        assert_eq!(got[0], SessionEvent::Given { step: "3".into() });
+        assert_eq!(v.len(), n, "{v:?}");
+        v
+    }
+
+    fn kinds(v: &[Value]) -> Vec<&str> {
+        v.iter().map(|e| e["kind"].as_str().unwrap()).collect()
+    }
+
+    fn stop_of(e: &Value) -> (bool, bool, bool) {
+        assert_eq!(e["kind"], "stop", "{e}");
+        let b = |k: &str| e[k].as_bool().unwrap();
+        (b("reported"), b("nudged"), b("blocked"))
+    }
+
+    /// A started session with its tail, the session_start already read.
+    async fn started(
+        reply: AutoReply,
+    ) -> (
+        Arc<FakeTransport>,
+        SessionCtl<Arc<FakeTransport>>,
+        String,
+        (u64, String),
+    ) {
+        let (fake, ctl) = ctl();
+        fake.sim().auto("T-7", reply);
         assert!(
-            matches!(&got[1], SessionEvent::StepDone { step, pr_url: Some(u), .. } if step == "3" && u.ends_with("/1"))
+            ctl.start("s", "T-7", &tf(), UUID, Start::New, &budget(), None)
+                .await
+                .unwrap()
         );
-        assert!(matches!(
-            got[2],
-            SessionEvent::Stop {
-                reported: true,
-                blocked: false,
-                ..
-            }
-        ));
+        let job = ctl.start_tail("s", &tf(), 0).await.unwrap();
+        let mut at = (0, String::new());
+        let v = read(&ctl, &job, &mut at).await;
+        assert_eq!(kinds(&v), ["session_start"]);
+        (fake, ctl, job, at)
+    }
+
+    async fn next(ctl: &SessionCtl<Arc<FakeTransport>>, step: &str) {
+        let c = Control::Next {
+            step,
+            kind: "agent",
+            prompt: "do it",
+        };
+        ctl.control("s", &tf(), c).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sim_gives_the_auto_reply_after_next_is_typed() {
+        let (fake, ctl, job, mut at) = started(AutoReply::Done(Some(
+            "https://github.com/o/r/pull/1".into(),
+        )))
+        .await;
+        let f = tf();
+        // A second start finds it alive, starts nothing and emits nothing.
+        assert!(
+            !ctl.start("s", "T-7", &f, UUID, Start::Resume, &budget(), None)
+                .await
+                .unwrap()
+        );
+        assert!(ctl.alive("s", "T-7").await.unwrap());
+        next(&ctl, "3").await;
+        ctl.type_text("s", "T-7", &f, NEXT_COMMAND).await.unwrap();
+        // mh.py: the prompt hook, then the /next body (given, handed_back), then the report.
+        let v = read(&ctl, &job, &mut at).await;
+        assert_eq!(kinds(&v), ["prompt", "given", "handed_back", "step_done"]);
+        assert_eq!(
+            (v[0]["steering"].clone(), v[0]["answer"].clone()),
+            (json!(false), json!(false))
+        );
+        assert_eq!(v[1]["step"], "3");
+        assert_eq!(v[3]["pr_url"], "https://github.com/o/r/pull/1");
+        // Claude stops a moment later: the next read finds the stop.
+        let v = read(&ctl, &job, &mut at).await;
+        assert_eq!(stop_of(&v[0]), (true, false, false));
+        assert_eq!(v.len(), 1);
         assert_eq!(fake.sim().typed("T-7"), [NEXT_COMMAND]);
         assert_eq!(
             fake.sim().controls("T-7"),
             [json!({"op": "next", "step": "3", "kind": "agent", "prompt": "do it"})]
         );
-        // Typing again gives nothing: no step is waiting.
-        ctl.type_text("mh-p-app", "T-7", &f, NEXT_COMMAND)
+        // /next again with nothing waiting: the prompt, and a stop for the reported step.
+        ctl.type_text("s", "T-7", &f, NEXT_COMMAND_PLUGIN)
             .await
             .unwrap();
-        assert!(
-            ctl.read_events(&job, &mut read_to, &mut carry)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        let v = read(&ctl, &job, &mut at).await;
+        assert_eq!(kinds(&v), ["prompt", "stop"]);
+        assert_eq!(stop_of(&v[1]), (true, false, false));
         // A killed session is gone, and typing into it fails.
         fake.sim().kill("T-7");
-        assert!(!ctl.alive("mh-p-app", "T-7").await.unwrap());
-        assert!(ctl.type_text("mh-p-app", "T-7", &f, "hi").await.is_err());
-        // Session-file slices come from the sim.
-        fake.sim().session_file("T-7", &["{\"a\":1}", "{\"b\":2}"]);
-        let path = format!("/sandbox/.claude/projects/-sandbox-tickets-T-7-repo/{UUID}.jsonl");
-        let (lines, next, size) = ctl.slice("mh-p-app", &path, 0, 1).await.unwrap();
-        assert_eq!(lines, ["{\"a\":1}"]);
-        assert_eq!((next, size), (8, 16));
+        assert!(!ctl.alive("s", "T-7").await.unwrap());
+        assert!(ctl.type_text("s", "T-7", &f, "hi").await.is_err());
         assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    }
+
+    #[tokio::test]
+    async fn sim_start_emits_session_start_and_runs_the_first_prompt() {
+        let (fake, ctl) = ctl();
+        fake.sim().auto("T-7", AutoReply::Stuck("no".into()));
+        next(&ctl, "2").await;
+        let f = tf();
+        assert!(
+            ctl.start(
+                "s",
+                "T-7",
+                &f,
+                UUID,
+                Start::New,
+                &budget(),
+                Some(NEXT_COMMAND)
+            )
+            .await
+            .unwrap()
+        );
+        let job = ctl.start_tail("s", &f, 0).await.unwrap();
+        let mut at = (0, String::new());
+        let v = read(&ctl, &job, &mut at).await;
+        assert_eq!(
+            kinds(&v),
+            [
+                "session_start",
+                "prompt",
+                "given",
+                "handed_back",
+                "step_stuck"
+            ]
+        );
+        assert_eq!(v[0]["session_id"], UUID);
+        assert_eq!(v[0]["source"], "startup");
+        assert_eq!(
+            v[0]["transcript"],
+            format!("/sandbox/.claude/projects/-sandbox-tickets-T-7-repo/{UUID}.jsonl")
+        );
+        // The first prompt is not typed text.
+        assert!(fake.sim().typed("T-7").is_empty());
+        fake.sim().finish("T-7");
+        fake.sim().kill("T-7");
+        assert!(
+            ctl.start("s", "T-7", &f, UUID, Start::Resume, &budget(), None)
+                .await
+                .unwrap()
+        );
+        let v = read(&ctl, &job, &mut at).await;
+        assert_eq!(kinds(&v), ["stop", "session_start"]);
+        assert_eq!(v[1]["source"], "resume");
+    }
+
+    #[tokio::test]
+    async fn sim_hands_the_waiting_step_over_at_the_stop() {
+        // Ruling C12: next.json written after the report is handed over by the Stop hook,
+        // in mh.py's order: stop{blocked}, then given.
+        let (fake, ctl, job, mut at) =
+            started(AutoReply::Done(Some("https://x/pull/1".into()))).await;
+        next(&ctl, "3").await;
+        ctl.type_text("s", "T-7", &tf(), NEXT_COMMAND)
+            .await
+            .unwrap();
+        assert_eq!(
+            kinds(&read(&ctl, &job, &mut at).await).last(),
+            Some(&"step_done")
+        );
+        next(&ctl, "4").await;
+        let v = read(&ctl, &job, &mut at).await;
+        assert_eq!(kinds(&v), ["stop", "given", "step_done"]);
+        assert_eq!(stop_of(&v[0]), (true, false, true));
+        assert_eq!(v[1]["step"], "4");
+        // Held: the stop lets Claude stop, and the waiting step stays for later.
+        ctl.control("s", &tf(), Control::Hold(true)).await.unwrap();
+        let v = read(&ctl, &job, &mut at).await;
+        assert_eq!(stop_of(&v[0]), (true, false, false));
+        next(&ctl, "5").await;
+        assert!(read(&ctl, &job, &mut at).await.is_empty());
+        ctl.control("s", &tf(), Control::Hold(false)).await.unwrap();
+        ctl.type_text("s", "T-7", &tf(), NEXT_COMMAND)
+            .await
+            .unwrap();
+        let v = read(&ctl, &job, &mut at).await;
+        assert_eq!(kinds(&v), ["prompt", "given", "handed_back", "step_done"]);
+        assert_eq!(v[1]["step"], "5");
+        // Steering at the stop: Claude stops; nothing is handed over.
+        ctl.control("s", &tf(), Control::SetSteering).await.unwrap();
+        let v = read(&ctl, &job, &mut at).await;
+        assert_eq!(stop_of(&v[0]), (true, false, false));
+        next(&ctl, "6").await;
+        fake.sim().finish("T-7");
+        assert!(read(&ctl, &job, &mut at).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sim_silent_step_is_nudged_once_then_let_stop() {
+        // mh.py hook_stop (reporter.rs stop_nudges_an_unreported_step_once): first a
+        // blocking nudge, then the second stop goes through with nudged.
+        let (_fake, ctl, job, mut at) = started(AutoReply::Silent).await;
+        next(&ctl, "3").await;
+        ctl.type_text("s", "T-7", &tf(), NEXT_COMMAND)
+            .await
+            .unwrap();
+        let v = read(&ctl, &job, &mut at).await;
+        assert_eq!(
+            kinds(&v),
+            ["prompt", "given", "handed_back", "stop", "stop"]
+        );
+        assert_eq!(stop_of(&v[3]), (false, false, true));
+        assert_eq!(stop_of(&v[4]), (false, true, false));
+    }
+
+    #[tokio::test]
+    async fn sim_typed_text_is_steering_an_answer_or_neither() {
+        // The rules of mh.py hook_prompt (reporter.rs prompt_* tests).
+        let (fake, ctl, job, mut at) = started(AutoReply::Ask("A or B?".into())).await;
+        next(&ctl, "3").await;
+        ctl.type_text("s", "T-7", &tf(), NEXT_COMMAND)
+            .await
+            .unwrap();
+        assert_eq!(
+            kinds(&read(&ctl, &job, &mut at).await).last(),
+            Some(&"ask_owner")
+        );
+        // Asked: Claude stops; the stop is not reported and hands nothing over.
+        let v = read(&ctl, &job, &mut at).await;
+        assert_eq!(stop_of(&v[0]), (false, false, false));
+        // A prompt while asked is the answer (cut to 4000 chars), then Claude goes on.
+        fake.sim().auto("T-7", AutoReply::Fail("B broke".into()));
+        let long = "é".repeat(5000);
+        ctl.type_text("s", "T-7", &tf(), &long).await.unwrap();
+        let v = read(&ctl, &job, &mut at).await;
+        assert_eq!(kinds(&v), ["prompt", "step_done"]);
+        assert_eq!(
+            (v[0]["steering"].clone(), v[0]["answer"].clone()),
+            (json!(false), json!(true))
+        );
+        assert_eq!(v[0]["text"].as_str().unwrap().chars().count(), 4000);
+        assert_eq!(v[1]["result"], "fail");
+        // Any other text is steering: no report, and the stop lets Claude stop.
+        ctl.type_text("s", "T-7", &tf(), "also fix the README")
+            .await
+            .unwrap();
+        let v = read(&ctl, &job, &mut at).await;
+        // The report's pending stop comes first, then the steering turn.
+        assert_eq!(kinds(&v), ["stop", "prompt", "stop"]);
+        assert_eq!(
+            (v[1]["steering"].clone(), v[1]["answer"].clone()),
+            (json!(true), json!(false))
+        );
+        assert!(v[1].get("text").is_none());
+        assert_eq!(stop_of(&v[2]), (true, false, false));
+        // A background sub-agent's report is neither, and steering stays.
+        ctl.type_text(
+            "s",
+            "T-7",
+            &tf(),
+            "<task-notification>done</task-notification>",
+        )
+        .await
+        .unwrap();
+        let v = read(&ctl, &job, &mut at).await;
+        assert_eq!(kinds(&v), ["prompt", "stop"]);
+        assert_eq!(
+            (v[0]["steering"].clone(), v[0]["answer"].clone()),
+            (json!(false), json!(false))
+        );
+        // /next clears steering and gives the waiting step.
+        next(&ctl, "4").await;
+        assert!(
+            read(&ctl, &job, &mut at).await.is_empty(),
+            "steering: no hand-over"
+        );
+        fake.sim()
+            .auto("T-7", AutoReply::Done(Some("https://x/pull/2".into())));
+        ctl.type_text("s", "T-7", &tf(), "/millhouse:next ")
+            .await
+            .unwrap();
+        let v = read(&ctl, &job, &mut at).await;
+        assert_eq!(kinds(&v), ["prompt", "given", "handed_back", "step_done"]);
+        assert_eq!(v[0]["steering"], false);
+        fake.sim().finish("T-7");
+        let v = read(&ctl, &job, &mut at).await;
+        assert_eq!(stop_of(&v[0]), (true, false, false));
+    }
+
+    #[tokio::test]
+    async fn sim_new_prepare_removes_the_event_file() {
+        let (fake, ctl, job, mut at) = started(AutoReply::Silent).await;
+        fake.script(
+            "sandbox_exec",
+            vec![Ok(json!({"exit_code": 0, "stdout": "", "stderr": ""}))],
+        );
+        let t = crate::ticket::Ticket::parse("T-7", "+++\ntitle = \"x\"\n+++\nd\n").unwrap();
+        let p = crate::playbook::build_plan(
+            &crate::playbooks::Selection::default(),
+            &t,
+            "https://x/r.git",
+            "app",
+            &crate::playbook::AttachmentNote::None,
+            None,
+            String::new(),
+        );
+        let crate::playbook::Action::Exec { argv, .. } = &p.steps[0].action else {
+            panic!("prepare is a command")
+        };
+        let mut follow = argv.clone();
+        *follow.last_mut().unwrap() = "follow".into();
+        // A follow-up's prepare keeps the file.
+        ctl.osh.exec_wait("s", &follow).await.unwrap();
+        assert_eq!(
+            kinds(
+                &read(
+                    &ctl,
+                    &ctl.start_tail("s", &tf(), 0).await.unwrap(),
+                    &mut (0, String::new())
+                )
+                .await
+            ),
+            ["session_start"]
+        );
+        ctl.osh.exec_wait("s", argv).await.unwrap();
+        // A tail from 0 after it sees nothing of the earlier run.
+        let fresh = ctl.start_tail("s", &tf(), 0).await.unwrap();
+        assert!(read(&ctl, &fresh, &mut (0, String::new())).await.is_empty());
+        fake.sim().emit(
+            "T-7",
+            json!({"v": 1, "at": "2026-11-26T12:00:00Z", "kind": "handed_back"}),
+        );
+        assert_eq!(
+            kinds(&read(&ctl, &fresh, &mut (0, String::new())).await),
+            ["handed_back"]
+        );
+        // The prepare calls are the only ones recorded.
+        assert_eq!(fake.calls().len(), 2);
+        let _ = (job, &mut at);
+    }
+
+    #[tokio::test]
+    async fn sim_slice_gives_mh_pys_offsets() {
+        // The same file and expectations as reporter.rs
+        // slice_returns_whole_lines_and_the_next_offset.
+        let (fake, ctl) = ctl();
+        fake.sim()
+            .session_text("T-7", "{\"a\":1}\n{\"a\":2}\n{\"a\":3");
+        let path = format!("/sandbox/.claude/projects/-sandbox-tickets-T-7-repo/{UUID}.jsonl");
+        let s = |o, m| ctl.slice("s", &path, o, m);
+        assert_eq!(
+            s(0, 100).await.unwrap(),
+            (vec!["{\"a\":1}".into(), "{\"a\":2}".into()], 16, 22)
+        );
+        assert_eq!(s(0, 10).await.unwrap(), (vec!["{\"a\":1}".into()], 8, 22));
+        assert_eq!(s(8, 100).await.unwrap(), (vec!["{\"a\":2}".into()], 16, 22));
+        assert_eq!(s(16, 100).await.unwrap(), (vec![], 16, 22));
+        // Past the end, and a missing file: next is the offset asked for (ruling C13).
+        assert_eq!(s(40, 100).await.unwrap(), (vec![], 40, 22));
+        let sub = format!(
+            "/sandbox/.claude/projects/-sandbox-tickets-T-7-repo/{UUID}/subagents/agent-1.jsonl"
+        );
+        assert_eq!(
+            ctl.slice("s", &sub, 30, 100).await.unwrap(),
+            (vec![], 30, 0)
+        );
+        fake.sim().session_file("T-7", &["{\"b\":1}"]);
+        assert_eq!(s(0, 100).await.unwrap(), (vec!["{\"b\":1}".into()], 8, 8));
+        assert!(fake.calls().is_empty());
     }
 }

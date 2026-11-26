@@ -1,0 +1,510 @@
+//! A simulation of the tickets' Claude sessions in the sandbox, for tests (also used by
+//! `tests/`). It mirrors `sandbox/mh.py`: the control files, the hooks' events and their
+//! order, the `/next` body, and `mh.py slice`.
+
+use super::{OshError, osh_output_reply};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+/// mh.py's `ANSWER_MAX_CHARS`.
+const ANSWER_MAX_CHARS: usize = 4000;
+
+/// What the simulated Claude does in a turn that has a step to work on: the report it
+/// makes through the reporter tools.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum AutoReply {
+    /// `step_done` with `result: pass` (and the pull request, when given).
+    Done(Option<String>),
+    /// `step_done` with `result: fail` and this summary.
+    Fail(String),
+    /// `step_stuck` with this reason.
+    Stuck(String),
+    /// `ask_owner` with this question.
+    Ask(String),
+    /// No report: the Stop hook nudges once, then the second stop is let through.
+    Silent,
+}
+
+/// One ticket: its event file, the tail job following it, and the control files.
+#[derive(Default)]
+struct SimTicket {
+    alive: bool,
+    /// `events.jsonl`.
+    file: Vec<u8>,
+    /// The stdout of the running tail job (`events-<ticket>`), when one runs. Like
+    /// `tail -F`, it keeps what it printed when the file is removed and goes on with
+    /// the new file.
+    tail: Option<Vec<u8>>,
+    auto: Option<AutoReply>,
+    typed: Vec<String>,
+    controls: Vec<Value>,
+    // The control files under `session/`.
+    next: Option<Value>,
+    hold: bool,
+    steering: bool,
+    step: Option<String>,
+    kind: Option<String>,
+    reported: Option<String>,
+    nudged: Option<String>,
+    asked: Option<String>,
+    /// A turn reported and has not stopped yet: Claude stops a moment after a report,
+    /// so the server can write `next.json` first (the Stop-hook hand-over).
+    stop_due: bool,
+    session: Vec<u8>,
+}
+
+fn now() -> String {
+    use time::format_description::well_known::Rfc3339;
+    time::OffsetDateTime::now_utc()
+        .replace_nanosecond(0)
+        .ok()
+        .and_then(|t| t.format(&Rfc3339).ok())
+        .unwrap_or_default()
+}
+
+fn is_next_command(s: &str) -> bool {
+    let s = s.trim();
+    s == crate::session_ctl::NEXT_COMMAND || s == crate::session_ctl::NEXT_COMMAND_PLUGIN
+}
+
+impl SimTicket {
+    fn append(&mut self, line: &[u8]) {
+        self.file.extend_from_slice(line);
+        if let Some(t) = &mut self.tail {
+            t.extend_from_slice(line);
+        }
+    }
+
+    /// mh.py `emit`: one event line with `v` and `at`.
+    fn emit(&mut self, kind: &str, fields: Value) {
+        let mut line = json!({"v": 1, "at": now(), "kind": kind});
+        if let (Some(l), Value::Object(f)) = (line.as_object_mut(), fields) {
+            l.extend(f);
+        }
+        let mut b = serde_json::to_vec(&line).unwrap_or_default();
+        b.push(b'\n');
+        self.append(&b);
+    }
+
+    /// mh.py `give`: the waiting step becomes current.
+    fn give(&mut self, next: Value) {
+        let step = next["step"].as_str().unwrap_or_default().to_string();
+        self.step = Some(step.clone());
+        self.kind = next["kind"].as_str().map(String::from);
+        (self.reported, self.nudged, self.asked, self.next) = (None, None, None, None);
+        self.emit("given", json!({"step": step}));
+    }
+
+    /// The report Claude makes for the current step; whether it made one.
+    fn report(&mut self) -> bool {
+        let Some(step) = self.step.clone() else {
+            return false;
+        };
+        match self.auto.clone().unwrap_or(AutoReply::Silent) {
+            AutoReply::Done(pr) => {
+                let mut f = json!({"step": step, "result": "pass", "summary": "done"});
+                if let Some(u) = pr {
+                    f["pr_url"] = json!(u);
+                }
+                self.emit("step_done", f);
+                self.reported = Some(step);
+            }
+            AutoReply::Fail(s) => {
+                self.emit(
+                    "step_done",
+                    json!({"step": step, "result": "fail", "summary": s}),
+                );
+                self.reported = Some(step);
+            }
+            AutoReply::Stuck(r) => {
+                self.emit("step_stuck", json!({"step": step, "reason": r}));
+                self.reported = Some(step);
+            }
+            AutoReply::Ask(q) => {
+                self.emit("ask_owner", json!({"step": step, "question": q}));
+                self.asked = Some(step);
+            }
+            AutoReply::Silent => return false,
+        }
+        true
+    }
+
+    /// One turn of Claude's: when `work`, it works on the current step (the auto reply).
+    /// A turn that reported stops later ([`Self::fire`]); any other stops at once.
+    fn turn(&mut self, work: bool) {
+        if work && self.report() {
+            self.stop_due = true;
+        } else {
+            self.stop();
+        }
+    }
+
+    /// The stop of a turn that reported, when it is due.
+    fn fire(&mut self) {
+        if std::mem::take(&mut self.stop_due) {
+            self.stop();
+        }
+    }
+
+    /// mh.py `hook_stop`, and the turn a block starts.
+    fn stop(&mut self) {
+        self.stop_due = false;
+        let Some(step) = self.step.clone() else {
+            return;
+        };
+        let reported = self.reported.as_ref() == Some(&step);
+        if self.steering || self.asked.as_ref() == Some(&step) {
+            self.emit(
+                "stop",
+                json!({"reported": reported, "nudged": false, "blocked": false}),
+            );
+            return;
+        }
+        if reported {
+            let next = if self.hold { None } else { self.next.take() };
+            self.emit(
+                "stop",
+                json!({"reported": true, "nudged": false, "blocked": next.is_some()}),
+            );
+            if let Some(n) = next {
+                self.give(n);
+                self.turn(true);
+            }
+            return;
+        }
+        if self.nudged.as_ref() == Some(&step) {
+            self.emit(
+                "stop",
+                json!({"reported": false, "nudged": true, "blocked": false}),
+            );
+            return;
+        }
+        self.nudged = Some(step);
+        self.emit(
+            "stop",
+            json!({"reported": false, "nudged": false, "blocked": true}),
+        );
+        self.turn(true);
+    }
+
+    /// A prompt submitted to the session: mh.py `hook_prompt`, then the turn (for
+    /// `NEXT_COMMAND`, the `/next` body first: mh.py `cmd_next`).
+    fn prompt(&mut self, text: &str) {
+        if is_next_command(text) {
+            self.emit("prompt", json!({"steering": false, "answer": false}));
+            self.steering = false;
+            match self.next.take() {
+                Some(n) => {
+                    self.give(n);
+                    self.emit("handed_back", json!({}));
+                    self.turn(true);
+                }
+                None => self.turn(false),
+            }
+        } else if text.starts_with("<task-notification>") {
+            self.emit("prompt", json!({"steering": false, "answer": false}));
+            self.turn(false);
+        } else if self.asked.take().is_some() {
+            let cut: String = text.chars().take(ANSWER_MAX_CHARS).collect();
+            self.emit(
+                "prompt",
+                json!({"steering": false, "answer": true, "text": cut}),
+            );
+            self.turn(true);
+        } else {
+            self.steering = true;
+            self.emit("prompt", json!({"steering": true, "answer": false}));
+            self.turn(false);
+        }
+    }
+
+    /// mh.py `slice` over the session file.
+    fn slice(&self, offset: usize, max: usize) -> String {
+        let data = &self.session;
+        let (mut out, mut next) = (String::new(), offset);
+        if offset < data.len() {
+            for line in data[offset..].split_inclusive(|b| *b == b'\n') {
+                if !line.ends_with(b"\n") || (!out.is_empty() && out.len() + line.len() > max) {
+                    break;
+                }
+                out.push_str(&String::from_utf8_lossy(line));
+                next += line.len();
+            }
+        }
+        out.push_str(&format!(
+            "{}\n",
+            json!({"type": "millhouse_slice", "next": next, "size": data.len()})
+        ));
+        out
+    }
+}
+
+/// The simulation itself. While `on`, it answers the session scripts (`START_SCRIPT`,
+/// `TYPE_SCRIPT`, `CONTROL_SCRIPT`), the `tmux has-session` probe, `mh.py slice` and the
+/// event tail job (`events-<ticket>`); those calls are not recorded in
+/// [`super::FakeTransport::calls`]. A new run's `prepare` removes the event file, as the
+/// real one does.
+///
+/// Events follow mh.py: a start emits `session_start`; a typed text (or a start's first
+/// prompt) emits `prompt` with mh.py's steering and answer rules; `NEXT_COMMAND` gives the
+/// waiting step (`given`, `handed_back`); in a turn with a step to work on, the
+/// [`AutoReply`] is made. A turn that reported stops a moment later: at the next control
+/// change, typed text, [`SessionSim::finish`], or tail read that starts at the end of the
+/// output. So a `Control::Next` written after the report is handed over by the Stop hook
+/// (`stop{blocked:true}`, `given`, the reply), as in the sandbox.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct SessionSim {
+    on: std::sync::atomic::AtomicBool,
+    tickets: Mutex<HashMap<String, SimTicket>>,
+}
+
+fn exec_reply(code: i64, stdout: &str, stderr: &str) -> Result<Value, OshError> {
+    Ok(json!({"exit_code": code, "stdout": stdout, "stderr": stderr}))
+}
+
+#[doc(hidden)]
+impl SessionSim {
+    pub fn on(&self) {
+        self.on.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn is_on(&self) -> bool {
+        self.on.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn with<R>(&self, ticket: &str, f: impl FnOnce(&mut SimTicket) -> R) -> R {
+        f(self
+            .tickets
+            .lock()
+            .unwrap()
+            .entry(ticket.to_string())
+            .or_default())
+    }
+
+    /// Appends `line` as given (one line, a newline added) to the ticket's event file.
+    pub fn emit(&self, ticket: &str, line: Value) {
+        let mut b = serde_json::to_vec(&line).unwrap_or_default();
+        b.push(b'\n');
+        self.with(ticket, |t| t.append(&b));
+    }
+
+    /// What the ticket's session does in every turn with a step to work on, from now on.
+    pub fn auto(&self, ticket: &str, reply: AutoReply) {
+        self.with(ticket, |t| t.auto = Some(reply));
+    }
+
+    /// Claude stops now after its report, if it has not yet.
+    pub fn finish(&self, ticket: &str) {
+        self.with(ticket, SimTicket::fire);
+    }
+
+    /// Every text typed into the ticket's session, in order.
+    pub fn typed(&self, ticket: &str) -> Vec<String> {
+        self.with(ticket, |t| t.typed.clone())
+    }
+
+    /// Every control change, in order: `{"op": "next", "step", "kind", "prompt"}`,
+    /// `{"op": "hold" | "release" | "steer" | "unsteer" | "reset"}`.
+    pub fn controls(&self, ticket: &str) -> Vec<Value> {
+        self.with(ticket, |t| t.controls.clone())
+    }
+
+    /// The ticket's tmux session goes away (a sandbox restart), mid-turn or not.
+    pub fn kill(&self, ticket: &str) {
+        self.with(ticket, |t| (t.alive, t.stop_due) = (false, false));
+    }
+
+    /// The ticket's main session file (under `-sandbox-tickets-<id>-repo/`) is `lines`.
+    pub fn session_file(&self, ticket: &str, lines: &[&str]) {
+        self.with(ticket, |t| {
+            t.session = lines
+                .iter()
+                .flat_map(|l| format!("{l}\n").into_bytes())
+                .collect();
+        });
+    }
+
+    /// The ticket's main session file is `text`, as it is (a last line may be partial).
+    pub fn session_text(&self, ticket: &str, text: &str) {
+        self.with(ticket, |t| t.session = text.as_bytes().to_vec());
+    }
+
+    /// Notes calls the sim does not answer but the sandbox would act on: a new run's
+    /// `prepare` removes the ticket's event file.
+    pub(super) fn observe(&self, tool: &str, args: &Value) {
+        if !self.is_on() || tool != "sandbox_exec" {
+            return;
+        }
+        let a = &args["argv"];
+        let ticket = a[7]
+            .as_str()
+            .and_then(|d| d.strip_prefix("/sandbox/tickets/"));
+        if a[2].as_str() == Some(crate::playbook::PREPARE_SCRIPT)
+            && a[8].as_str() == Some("new")
+            && let Some(ticket) = ticket
+        {
+            self.with(ticket, |t| t.file.clear());
+        }
+    }
+
+    /// The sim's answer to a call it handles, `None` for any other call.
+    pub(super) fn answer(&self, tool: &str, args: &Value) -> Option<Result<Value, OshError>> {
+        use crate::session_ctl::{CONTROL_SCRIPT, MH_PATH, START_SCRIPT, TYPE_SCRIPT};
+        if !self.is_on() {
+            return None;
+        }
+        let events_job = || {
+            args["job"]
+                .as_str()
+                .and_then(|j| j.strip_prefix("events-"))
+                .map(String::from)
+        };
+        match tool {
+            "job_output" => {
+                let ticket = events_job()?;
+                let at = |k: &str| args[k].as_u64().unwrap_or(0);
+                let out = self.with(&ticket, |t| {
+                    if at("stdout_offset") >= t.tail.as_ref().map_or(0, |o| o.len() as u64) {
+                        t.fire();
+                    }
+                    t.tail.clone().unwrap_or_default()
+                });
+                return Some(osh_output_reply(
+                    &out,
+                    at("stdout_offset"),
+                    at("stderr_offset"),
+                ));
+            }
+            "job_status" => {
+                let ticket = events_job()?;
+                let running = self.with(&ticket, |t| t.tail.is_some());
+                let state = if running { "running" } else { "cancelled" };
+                return Some(Ok(json!({"state": state})));
+            }
+            "job_cancel" => {
+                let ticket = events_job()?;
+                self.with(&ticket, |t| t.tail = None);
+                return Some(Ok(json!({})));
+            }
+            "sandbox_exec" => {}
+            _ => return None,
+        }
+        let argv: Vec<&str> = args["argv"]
+            .as_array()?
+            .iter()
+            .map(|v| v.as_str().unwrap_or(""))
+            .collect();
+        match argv.as_slice() {
+            ["tmux", "has-session", "-t", target] => {
+                let ticket = target.strip_prefix('=')?;
+                let alive = self.with(ticket, |t| t.alive);
+                Some(exec_reply(if alive { 0 } else { 1 }, "", ""))
+            }
+            ["tail", "-c", from, "-F", "--", path] => {
+                let ticket = path
+                    .strip_prefix("/sandbox/tickets/")?
+                    .strip_suffix("/events.jsonl")?;
+                let from: usize = from.strip_prefix('+')?.parse().ok()?;
+                self.with(ticket, |t| {
+                    let at = from.saturating_sub(1).min(t.file.len());
+                    t.tail = Some(t.file[at..].to_vec());
+                });
+                Some(Ok(json!({"job": format!("events-{ticket}")})))
+            }
+            ["python3", mh, "slice", path, offset, max] if *mh == MH_PATH => {
+                let (offset, max): (usize, usize) = (offset.parse().ok()?, max.parse().ok()?);
+                let tickets = self.tickets.lock().unwrap();
+                let out = tickets
+                    .iter()
+                    .find(|(id, _)| {
+                        let dir = format!("/-sandbox-tickets-{id}-repo/");
+                        path.find(&dir)
+                            .is_some_and(|i| !path[i + dir.len()..].contains('/'))
+                    })
+                    .map_or_else(
+                        || SimTicket::default().slice(offset, max),
+                        |(_, t)| t.slice(offset, max),
+                    );
+                Some(exec_reply(0, &out, ""))
+            }
+            ["sh", "-c", script, "sh", rest @ ..] if *script == START_SCRIPT => {
+                let (ticket, uuid, how) = (*rest.first()?, *rest.get(3)?, *rest.get(4)?);
+                let mut extra = rest.get(5..).unwrap_or_default();
+                let mut first = None;
+                while let Some((head, tail)) = extra.split_first() {
+                    if matches!(*head, "--model" | "--effort") && !tail.is_empty() {
+                        extra = &tail[1..];
+                    } else {
+                        first = Some(*head);
+                        extra = tail;
+                    }
+                }
+                Some(self.with(ticket, |t| {
+                    if t.alive {
+                        return exec_reply(0, "alive\n", "");
+                    }
+                    t.alive = true;
+                    let source = if how == "resume" { "resume" } else { "startup" };
+                    t.emit(
+                        "session_start",
+                        json!({
+                            "session_id": uuid,
+                            "transcript": format!("/sandbox/.claude/projects/-sandbox-tickets-{ticket}-repo/{uuid}.jsonl"),
+                            "source": source,
+                        }),
+                    );
+                    if let Some(p) = first {
+                        t.prompt(p);
+                    }
+                    exec_reply(0, "started\n", "")
+                }))
+            }
+            ["sh", "-c", script, "sh", ticket, _dir, text] if *script == TYPE_SCRIPT => {
+                Some(self.with(ticket, |t| {
+                    if !t.alive {
+                        return exec_reply(1, "", &format!("can't find session: {ticket}"));
+                    }
+                    t.fire();
+                    t.typed.push(text.to_string());
+                    t.prompt(text);
+                    exec_reply(0, "", "")
+                }))
+            }
+            ["sh", "-c", script, "sh", dir, op, data @ ..] if *script == CONTROL_SCRIPT => {
+                let ticket = dir.strip_prefix("/sandbox/tickets/")?;
+                Some(self.with(ticket, |t| {
+                    let mut rec = json!({"op": op});
+                    match *op {
+                        "next" => {
+                            let v: Value = data
+                                .first()
+                                .and_then(|d| serde_json::from_str(d).ok())
+                                .unwrap_or_default();
+                            for k in ["step", "kind", "prompt"] {
+                                rec[k] = v[k].clone();
+                            }
+                            t.next = Some(v);
+                        }
+                        "hold" => t.hold = true,
+                        "release" => t.hold = false,
+                        "steer" => t.steering = true,
+                        "unsteer" => t.steering = false,
+                        "reset" => {
+                            (t.next, t.step, t.kind) = (None, None, None);
+                            (t.reported, t.nudged, t.asked) = (None, None, None);
+                            (t.hold, t.steering) = (false, false);
+                        }
+                        _ => {}
+                    }
+                    t.controls.push(rec);
+                    t.fire();
+                    exec_reply(0, "", "")
+                }))
+            }
+            _ => None,
+        }
+    }
+}

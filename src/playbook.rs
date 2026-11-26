@@ -200,7 +200,7 @@ const CLEANUP_LOCK: &str = cleanup_lock!();
 // released, Claude Code's first-run state is seeded for the worktree
 // (`session_ctl::seed_snippet`). A new run (not a follow-up) also removes the ticket's
 // event file.
-const PREPARE_SCRIPT: &str = concat!(
+pub(crate) const PREPARE_SCRIPT: &str = concat!(
     r#"set -eu
 mkdir -p /sandbox/.millhouse
 cat > /sandbox/.millhouse/settings.json <<'EOF'
