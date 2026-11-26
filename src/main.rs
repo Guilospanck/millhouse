@@ -450,6 +450,7 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
         millhouse::agent_setup::AgentSetup::new(
             cfg.osh.program.clone(),
             Duration::from_secs(cfg.osh.agent_sync_secs),
+            home.join(millhouse::agent_setup::WORK_DIR),
         )
     });
     let mut projects = millhouse::projects::Projects::new(

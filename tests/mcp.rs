@@ -766,7 +766,8 @@ async fn refresh_agent_setup_tool_is_listed_and_calls_projects() {
     )
     .unwrap();
     std::fs::set_permissions(&osh, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let setup = millhouse::agent_setup::AgentSetup::new(osh, Duration::from_secs(10));
+    let setup =
+        millhouse::agent_setup::AgentSetup::new(osh, Duration::from_secs(10), d.path().join("cwd"));
     let s = start_with_sync("exit 0", Some((setup, vec!["mh-p-bar".to_string()]))).await;
     let c = connect(&s).await;
     let tools = c.list_all_tools().await.unwrap();

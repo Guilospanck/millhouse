@@ -494,7 +494,7 @@ fn fake_osh(dir: &Path) -> AgentSetup {
     )
     .unwrap();
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    AgentSetup::new(p, Duration::from_secs(10))
+    AgentSetup::new(p, Duration::from_secs(10), dir.join("cwd"))
 }
 
 /// The fake osh's folder (its log is `osh-log`) lives as long as the returned handle.

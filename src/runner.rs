@@ -62,6 +62,8 @@ const MAX_BAD_IN_A_ROW: u32 = 10;
 /// The longest wait between polls of a step that reads an inbox, so the owner's messages
 /// and its end are noticed soon.
 const INBOX_POLL: Duration = Duration::from_secs(5);
+/// How often a run waiting on a sandbox's apply lock looks whether a Claude setup sync holds it.
+const APPLY_WAIT_POLL: Duration = Duration::from_millis(100);
 /// The most time a message's recount takes, after osh's reply to its append was lost.
 const MESSAGE_COUNT_BUDGET: Duration = Duration::from_secs(30);
 /// The most tries of that recount, within `MESSAGE_COUNT_BUDGET`.
@@ -930,6 +932,9 @@ struct Inner<T: OshTransport> {
     /// second waits for the first, then gets `unchanged`. A name's lock is dropped once no
     /// run holds or waits on it.
     applying: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Sandbox names whose Claude setup sync runs now, under their apply lock: a run that
+    /// waits on that lock tells why.
+    syncing: Mutex<HashSet<String>>,
     /// The inbox of each ticket whose Claude step runs now, while the runner follows its
     /// job. Its lock is held to write a message and to note what claude has read, never
     /// while a job is cancelled.
@@ -1216,6 +1221,7 @@ impl<T: OshTransport> Runner<T> {
                 answering: Default::default(),
                 routing: Default::default(),
                 applying: Default::default(),
+                syncing: Default::default(),
                 inboxes: Default::default(),
                 creating: Default::default(),
                 stays: Default::default(),
@@ -3147,7 +3153,7 @@ impl<T: OshTransport> Runner<T> {
                 .entry(sandbox.clone())
                 .or_default()
                 .clone();
-            let one = applying.lock().await;
+            let one = self.lock_apply(&t.id, &sandbox, &applying).await;
             // A create that timed out while this run waited for the lock marked the name.
             if lock(&self.inner.creating).contains_key(&sandbox) {
                 drop(one);
@@ -3196,6 +3202,43 @@ impl<T: OshTransport> Runner<T> {
         end
     }
 
+    /// Take sandbox `name`'s apply lock for ticket `id`. While another run's Claude setup
+    /// sync holds it (up to `agent_sync_secs`), the ticket's status says so.
+    async fn lock_apply<'a>(
+        &self,
+        id: &str,
+        name: &str,
+        applying: &'a tokio::sync::Mutex<()>,
+    ) -> tokio::sync::MutexGuard<'a, ()> {
+        if let Ok(g) = applying.try_lock() {
+            return g;
+        }
+        let take = applying.lock();
+        tokio::pin!(take);
+        let mut tick = tokio::time::interval(APPLY_WAIT_POLL);
+        let mut shown = false;
+        let g = loop {
+            tokio::select! {
+                biased;
+                g = &mut take => break g,
+                _ = tick.tick() => {
+                    let syncing = lock(&self.inner.syncing).contains(name);
+                    if syncing && !shown {
+                        let why = format!("waiting for Claude setup in {name}");
+                        self.inner.status.set_pre_wait(id, &why);
+                    } else if !syncing && shown {
+                        self.inner.status.clear_pre_wait(id);
+                    }
+                    shown = syncing;
+                }
+            }
+        };
+        if shown {
+            self.inner.status.clear_pre_wait(id);
+        }
+        g
+    }
+
     /// Install the owner's Claude setup into the sandbox just created, and tell the ticket
     /// what did not apply. Never fails the run: a ticket without the setup still works.
     async fn sync_agent_setup(&self, id: &str, sandbox: &str) {
@@ -3205,7 +3248,9 @@ impl<T: OshTransport> Runner<T> {
         self.inner
             .status
             .set_pre_wait(id, &format!("setting up Claude in {sandbox}"));
+        lock(&self.inner.syncing).insert(sandbox.to_string());
         let report = setup.sync(sandbox).await;
+        lock(&self.inner.syncing).remove(sandbox);
         self.inner.status.clear_pre_wait(id);
         if let Some(text) = crate::agent_setup::notice(&report) {
             self.comment(id, &text).await;

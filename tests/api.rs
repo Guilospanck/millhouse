@@ -2039,7 +2039,11 @@ repo_url_template = "https://github.com/acme/{project}.git"
         )
         .unwrap();
         std::fs::set_permissions(&osh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let setup = millhouse::agent_setup::AgentSetup::new(osh, Duration::from_secs(10));
+        let setup = millhouse::agent_setup::AgentSetup::new(
+            osh,
+            Duration::from_secs(10),
+            d.path().join("cwd"),
+        );
         let a = app_with_sync("exit 0", Some((setup, vec!["mh-p-foo".to_string()])));
         let ok = serde_json::json!({"name":"foo","context":"personal"});
         let (s, _) = send_json(&a.app, json_req("POST", "/api/projects/existing", ok)).await;

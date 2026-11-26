@@ -1,6 +1,7 @@
 //! Run a program with a hard time limit and capture what it prints.
 use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -52,7 +53,21 @@ fn text(buf: &Mutex<Vec<u8>>) -> String {
 /// group) is killed and reaped and `timed_out` is set. A program that does not exist is
 /// the `io::Error` of `spawn` (`NotFound`).
 pub fn run_limited(program: &str, args: &[String], limit: Duration) -> io::Result<Captured> {
-    let mut child = Command::new(program)
+    run_limited_in(program, args, limit, None)
+}
+
+/// [`run_limited`] with the working directory `cwd` (`None`: this process's).
+pub fn run_limited_in(
+    program: &str,
+    args: &[String],
+    limit: Duration,
+    cwd: Option<&Path>,
+) -> io::Result<Captured> {
+    let mut cmd = Command::new(program);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

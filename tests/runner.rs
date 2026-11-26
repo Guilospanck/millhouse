@@ -9841,7 +9841,7 @@ fn fake_osh(dir: &std::path::Path, body: &str) -> AgentSetup {
     )
     .unwrap();
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    AgentSetup::new(p, Duration::from_secs(10))
+    AgentSetup::new(p, Duration::from_secs(10), dir.join("cwd"))
 }
 
 fn sync_calls(dir: &std::path::Path) -> Vec<String> {
@@ -10010,5 +10010,61 @@ async fn second_ticket_waits_for_the_sync() {
         .script("sandbox_exec", vec![Err(OshError::Refused("stop".into()))]);
     run_once(&env).await;
     assert_eq!(*seen.lock().unwrap(), [false, true]);
+    assert_eq!(sync_calls(osh_dir.path()).len(), 1);
+}
+
+#[tokio::test]
+async fn ticket_waiting_on_another_sync_says_so() {
+    let osh_dir = tempfile::tempdir().unwrap();
+    let release = osh_dir.path().join("release");
+    let setup_prog = fake_osh(
+        osh_dir.path(),
+        &format!(
+            "n=0; while [ ! -f {} ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done\n\
+             echo '{{\"sandbox\":\"s\",\"status\":\"nothing\"}}'",
+            release.display()
+        ),
+    );
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (m, sn) = (release.clone(), seen.clone());
+    let env = setup_agent(
+        2,
+        PERSONAL,
+        false,
+        RunnerStatus::default(),
+        POLL,
+        CreateWait::default(),
+        Some(setup_prog),
+        move |fake, _| Ordered {
+            fake,
+            marker: m,
+            seen: sn,
+        },
+    );
+    let a = queued(&env, Priority::Normal, Context::Personal);
+    let b = queued(&env, Priority::Normal, Context::Personal);
+    env.fake.script("sandbox_apply", vec![Ok(json!({}))]);
+    env.fake
+        .script("sandbox_exec", vec![Err(OshError::Refused("stop".into()))]);
+    env.runner.tick().await;
+    let sandbox = sandbox_of(&a);
+    let syncing = format!("setting up Claude in {sandbox}");
+    let waiting = format!("waiting for Claude setup in {sandbox}");
+    eventually(|| {
+        let w = env.status.pre_waits();
+        w.iter().any(|(_, t)| *t == syncing) && w.iter().any(|(_, t)| *t == waiting)
+    })
+    .await;
+    let mut ids: Vec<String> = env.status.pre_waits().into_iter().map(|(i, _)| i).collect();
+    ids.sort();
+    let mut want = vec![a, b];
+    want.sort();
+    assert_eq!(ids, want);
+    std::fs::write(&release, "").unwrap();
+    env.runner.wait_idle().await;
+    assert!(
+        env.status.pre_waits().is_empty(),
+        "cleared once the lock is free"
+    );
     assert_eq!(sync_calls(osh_dir.path()).len(), 1);
 }
