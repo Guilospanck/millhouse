@@ -54,8 +54,18 @@ pub struct SessionRun {
     /// The session file's size when the current step was given (0 before a
     /// `session_start` named the file).
     pub step_start: u64,
+    /// Seconds the step's clock has run (not while the owner steers or a question is
+    /// pending).
     pub step_secs: u64,
+    /// The step's usage so far, sub-agents included.
     pub tally: Tally,
+    /// How far each session file (the main one and each sub-agent's) is counted in
+    /// `tally`: path to byte offset.
+    #[serde(default)]
+    pub tally_offsets: BTreeMap<String, u64>,
+    /// The plan index `step_start`, `step_secs`, `tally` and `tally_offsets` belong to.
+    #[serde(default)]
+    pub counted_step: Option<usize>,
     /// The event-file offset `tail_job` started at: its output byte `n` is file byte
     /// `tail_from + n`.
     #[serde(default)]
@@ -567,6 +577,8 @@ mod tests {
             step_start: 4096,
             step_secs: 30,
             tally: Tally::default(),
+            tally_offsets: BTreeMap::from([("/p/s.jsonl".to_string(), 77)]),
+            counted_step: Some(3),
             tail_from: 100,
         });
         let state = RunnerState::open(p.clone()).unwrap();

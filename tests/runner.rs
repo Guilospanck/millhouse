@@ -267,7 +267,7 @@ fn session_call(tool: &str, args: &Value) -> bool {
         "sandbox_exec" => {
             (a[0] == "tmux" && a[1] == "has-session")
                 || (a[0] == "tail" && a[3] == "-F")
-                || (a[0] == "python3" && a[1] == MH_PATH && a[2] == "slice")
+                || (a[0] == "python3" && a[1] == MH_PATH && (a[2] == "slice" || a[2] == "files"))
                 || (a[0] == "sh"
                     && [START_SCRIPT, TYPE_SCRIPT, CONTROL_SCRIPT]
                         .iter()
@@ -7669,5 +7669,309 @@ mod steering {
         env.runner.wait_idle().await;
         assert_eq!(ticket(&env, &id).status, Status::InReview);
         assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND]);
+    }
+}
+
+mod budgets {
+    use super::*;
+    use millhouse::playbook::continue_prompt;
+    use millhouse::session_ctl::NEXT_COMMAND;
+
+    const REVIEW: &str =
+        "[[after]]\nname = \"review\"\ninstruction = \"Review the diff.\"\nmax_secs = 60\n";
+
+    fn with_playbooks(files: &[(&str, &str)]) -> Env {
+        let env = setup_full(1, PERSONAL, true, RunnerStatus::default(), POLL, |f, _| f);
+        let dir = env.dir.path().join("playbooks");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        env
+    }
+
+    fn nexts(env: &Env, id: &str) -> Vec<Value> {
+        env.fake
+            .sim()
+            .controls(id)
+            .into_iter()
+            .filter(|c| c["op"] == "next")
+            .collect()
+    }
+
+    fn kills(env: &Env) -> usize {
+        calls_of(&env.fake, "sandbox_exec")
+            .into_iter()
+            .filter(|c| c.to_string().contains("kill-session"))
+            .count()
+    }
+
+    fn given_is(env: &Env, id: &str, step: &str) -> bool {
+        env.state
+            .get(id)
+            .and_then(|r| r.session)
+            .is_some_and(|s| s.view.given.as_deref() == Some(step))
+    }
+
+    /// The run has read the owner's typing into the session (and the stop after it).
+    async fn steered(env: &Env, id: &str) {
+        eventually(|| {
+            env.state
+                .get(id)
+                .and_then(|r| r.session)
+                .is_some_and(|s| s.view.steering && s.view.idle)
+        })
+        .await;
+    }
+
+    fn now() -> String {
+        use time::format_description::well_known::Rfc3339;
+        time::OffsetDateTime::now_utc()
+            .replace_nanosecond(0)
+            .unwrap()
+            .format(&Rfc3339)
+            .unwrap()
+    }
+
+    /// An `assistant` session line of one API message that cost `input` million input
+    /// tokens of Sonnet 4.5 ($3 each).
+    fn usage(msg: &str, at: &str, input: u64) -> String {
+        json!({"type": "assistant", "timestamp": at, "message": {
+            "id": msg, "model": "claude-sonnet-4-5",
+            "usage": {"input_tokens": input * 1_000_000, "output_tokens": 0}}})
+        .to_string()
+    }
+
+    fn notes(t: &Ticket, part: &str) -> Vec<String> {
+        t.history
+            .iter()
+            .filter(|h| h.actor == "runner" && h.text.contains(part))
+            .map(|h| h.text.clone())
+            .collect()
+    }
+
+    fn the_note(t: &Ticket, part: &str) -> String {
+        let n = notes(t, part);
+        assert_eq!(n.len(), 1, "{part}: {:#?}", t.history);
+        n[0].clone()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn max_secs_blocks_and_leaves_the_session() {
+        let env = with_playbooks(&[("base.toml", REVIEW)]);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake.sim().replies(&id, vec![done(), AutoReply::Hang]);
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(blocked_reason(&t), "stage review ran out of time (60 s)");
+        // Nothing was typed or killed, and no step was given again.
+        assert!(env.fake.sim().typed(&id).is_empty());
+        assert_eq!(kills(&env), 0);
+        assert_eq!(env.fake.sim().starts(&id).len(), 1);
+        assert_eq!(nexts(&env, &id).len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_clock_stops_while_steering_or_asked() {
+        // Steering: 200 s pass with a limit of 60.
+        let env = with_playbooks(&[("base.toml", REVIEW)]);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake
+            .sim()
+            .replies(&id, vec![done(), AutoReply::Hang, done()]);
+        env.runner.tick().await;
+        eventually(|| nexts(&env, &id).len() == 2).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        env.fake.sim().owner_types(&id, "look at the diff first");
+        tokio::time::sleep(Duration::from_secs(200)).await;
+        assert_eq!(ticket(&env, &id).status, Status::Working);
+        let secs = env.state.get(&id).unwrap().session.unwrap().step_secs;
+        assert!((30..45).contains(&secs), "{secs}");
+        env.runner.hand_back(&id).await.unwrap();
+        env.runner.wait_idle().await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+
+        // Asked: the same.
+        let env = with_playbooks(&[("base.toml", REVIEW)]);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake
+            .sim()
+            .replies(&id, vec![done(), AutoReply::Ask("which one?".into())]);
+        env.runner.tick().await;
+        eventually(|| ticket(&env, &id).status == Status::NeedsYou).await;
+        tokio::time::sleep(Duration::from_secs(200)).await;
+        assert_eq!(ticket(&env, &id).status, Status::NeedsYou);
+        env.runner.answer(&id, "this one").await.unwrap();
+        env.runner.wait_idle().await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn step_budget_counts_usage_without_steering_turns() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake.sim().replies(&id, vec![AutoReply::Hang, done()]);
+        env.runner.tick().await;
+        eventually(|| given_is(&env, &id, "2")).await;
+        let (a, b) = (
+            usage("m1", "2020-01-01T00:00:00Z", 1),
+            usage("m2", &now(), 1),
+        );
+        env.fake.sim().session_file(&id, &[&a]);
+        env.fake.sim().owner_types(&id, "wait");
+        // The line written while the owner steers is not counted.
+        env.fake.sim().session_file(&id, &[&a, &b]);
+        steered(&env, &id).await;
+        env.runner.hand_back(&id).await.unwrap();
+        env.runner.wait_idle().await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert_eq!(
+            the_note(&t, "turns, ~$"),
+            "comment: runner: agent: 1 turns, ~$3.00 (estimate, with sub-agents)"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sub_agent_files_are_tallied_with_their_own_offsets() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake.sim().replies(&id, vec![AutoReply::Hang, done()]);
+        env.runner.tick().await;
+        eventually(|| given_is(&env, &id, "2")).await;
+        let sim = env.fake.sim();
+        sim.session_file(&id, &[&usage("m1", "2020-01-01T00:00:00Z", 1)]);
+        let first = usage("s1", "2020-01-01T00:00:00Z", 1);
+        sim.subagent_file(&id, "agent-a1.jsonl", &[&first]);
+        sim.subagent_file(&id, "agent-a1.meta.json", &["{\"agentType\":\"x\"}"]);
+        tokio::time::sleep(Duration::from_secs(35)).await;
+        let offsets = |env: &Env| env.state.get(&id).unwrap().session.unwrap().tally_offsets;
+        let got = offsets(&env);
+        assert!(
+            got.iter()
+                .any(|(p, n)| p.ends_with("/subagents/agent-a1.jsonl")
+                    && *n == first.len() as u64 + 1),
+            "{got:?}"
+        );
+        assert!(!got.keys().any(|p| p.ends_with(".meta.json")), "{got:?}");
+        // A second line, and the first again (the same message): counted once each.
+        let second = usage("s2", "2020-01-01T00:00:00Z", 1);
+        sim.subagent_file(&id, "agent-a1.jsonl", &[&first, &second, &first]);
+        sim.owner_types(&id, "go on");
+        steered(&env, &id).await;
+        env.runner.hand_back(&id).await.unwrap();
+        env.runner.wait_idle().await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert_eq!(
+            the_note(&t, "turns, ~$"),
+            "comment: runner: agent: 3 turns, ~$9.00 (estimate, with sub-agents)"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn budget_passed_blocks_and_gives_no_more_steps() {
+        let env = with_playbooks(&[(
+            "base.toml",
+            "[budget]\nmax_usd = 1.0\n[[after]]\nname = \"review\"\ninstruction = \"Review.\"\n",
+        )]);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake
+            .sim()
+            .session_file(&id, &[&usage("m1", "2020-01-01T00:00:00Z", 1)]);
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(
+            blocked_reason(&t),
+            "agent hit its budget (~$3.00, estimate)"
+        );
+        assert_eq!(nexts(&env, &id).len(), 1);
+        assert!(env.fake.sim().typed(&id).is_empty());
+        assert_eq!(kills(&env), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn usage_limit_pauses_the_context_then_gives_the_step_again() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake.sim().replies(
+            &id,
+            vec![AutoReply::ApiError(json!({"error": "rate_limit"})), done()],
+        );
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert!(notes(&t, "Claude usage limit reached; waiting until").len() == 1);
+        let n = nexts(&env, &id);
+        assert_eq!(n.len(), 2, "{n:?}");
+        assert!(
+            n[0]["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("Millhouse step 2")
+        );
+        assert_eq!(n[1]["step"], "2");
+        assert_eq!(n[1]["prompt"], continue_prompt("2"));
+        // The session was started once; the step is given again with `/next`.
+        assert_eq!(env.fake.sim().starts(&id).len(), 1);
+        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_api_error_that_is_no_limit_waits_for_the_owner() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake.sim().replies(
+            &id,
+            vec![AutoReply::ApiError(json!({"error": "model_not_found"}))],
+        );
+        env.runner.tick().await;
+        eventually(|| !notes(&ticket(&env, &id), "Claude API error").is_empty()).await;
+        assert_eq!(
+            the_note(&ticket(&env, &id), "Claude API error"),
+            "comment: runner: agent: Claude API error, the step waits for the owner"
+        );
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::Working);
+        assert_eq!(notes(&t, "Claude API error").len(), 1);
+        assert_eq!(nexts(&env, &id).len(), 1);
+        assert!(env.fake.sim().typed(&id).is_empty());
+        // The owner hands back: the agent is nudged and reports.
+        env.runner.hand_back(&id).await.unwrap();
+        env.runner.wait_idle().await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spent_usd_reaches_the_run_budget_check() {
+        let env = with_playbooks(&[(
+            "base.toml",
+            "[budget]\nrun_max_usd = 1.0\n[roadblock]\nattempts = 2\n",
+        )]);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake
+            .sim()
+            .replies(&id, vec![AutoReply::Fail("nope".into()), done()]);
+        env.fake
+            .sim()
+            .session_file(&id, &[&usage("m1", "2020-01-01T00:00:00Z", 1)]);
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert!(
+            blocked_reason(&t).starts_with("run budget used (~$3.00 of $1.00, estimate): "),
+            "{:#?}",
+            t.history
+        );
+        assert_eq!(nexts(&env, &id).len(), 1);
     }
 }

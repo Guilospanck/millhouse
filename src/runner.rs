@@ -21,11 +21,12 @@ use crate::osh::{
 };
 use crate::playbook::{
     Action, AttachmentNote, CLEANUP_SCRIPT, ClaudeReport, FOLLOW_UP, Phase, PlanStep, PromptKind,
-    QUICK_TURN, SavedPlan, TicketFiles, Usage, answer_argv, build_plan, classify, follow_up_plan,
-    judge_verdict, legacy_plan, parse_question, parse_report, prompt_of, quick_plan, step_id,
-    takes_messages, usage_line, with_first_images,
+    QUICK_TURN, SavedPlan, TicketFiles, Usage, answer_argv, build_plan, classify, continue_prompt,
+    follow_up_plan, judge_verdict, legacy_plan, parse_question, parse_report, prompt_of,
+    quick_plan, step_id, takes_messages, usage_line, with_first_images,
 };
 use crate::playbooks::{self, PlaybookFile};
+use crate::pricing::is_usage_limit;
 use crate::projects::{PROJECTS_DIR, check_repo_url, read_project};
 use crate::runner_state::{
     Asked, Chat, ImageRef, KeptSession, Message, Mode, Queued, QuickTurn, RunRecord, RunnerState,
@@ -170,6 +171,10 @@ pub const FOLLOW_UP_LOST: &str = "could not continue the agent's session for the
 pub const SESSION_START_LOST: &str = "could not start the agent's session";
 /// How long after a start the session must still be there.
 const START_GRACE: Duration = Duration::from_secs(10);
+/// How often a prompt step's usage is read from the session files while it runs.
+const TALLY_EVERY: Duration = Duration::from_secs(30);
+/// How much of a session file one tally read takes.
+const TALLY_SLICE_BYTES: u64 = 1024 * 1024;
 /// How much of the event file one fold read takes.
 const EVENT_SLICE_BYTES: u64 = 1024 * 1024;
 /// History note when a pending follow-up has no session or message to resume with: the
@@ -556,6 +561,34 @@ struct LiveSession {
 }
 
 type LiveSessions = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<LiveSession>>>>>;
+
+/// What a prompt step's follow loop watches besides its events.
+struct Watch {
+    context: Option<Context>,
+    /// The step's budget, estimated dollars.
+    max_usd: Option<f64>,
+    /// When the step was given this time (for the context's usage-limit pause).
+    run_started: Instant,
+}
+
+/// The directory of the sub-agent transcripts that go with a session file.
+fn subagent_dir(transcript: &str) -> String {
+    format!(
+        "{}/subagents",
+        transcript.strip_suffix(".jsonl").unwrap_or(transcript)
+    )
+}
+
+/// The end of a step whose usage has reached its budget.
+fn over_budget(name: &str, sess: &SessionRun, watch: &Watch) -> Option<StepFail> {
+    let max = watch.max_usd?;
+    (sess.tally.usd >= max).then(|| {
+        StepFail::Fatal(End::Blocked(format!(
+            "{name} hit its budget (~${:.2}, estimate)",
+            sess.tally.usd
+        )))
+    })
+}
 
 /// How a ticket's run ends.
 #[derive(Debug, Clone, PartialEq)]
@@ -3884,6 +3917,8 @@ impl<T: OshTransport> Runner<T> {
             step_start: 0,
             step_secs: 0,
             tally: Default::default(),
+            tally_offsets: Default::default(),
+            counted_step: None,
             tail_from: from,
         })
     }
@@ -3902,19 +3937,31 @@ impl<T: OshTransport> Runner<T> {
         plan: &mut SavedPlan,
         sess: &mut SessionRun,
     ) -> Result<(), StepFail> {
-        // The usage-limit pause of a prompt step comes with its clock and tally.
-        let _ = context;
+        let run_started = Instant::now();
         let step = plan.steps[plan.index].clone();
-        let Action::Prompt { kind, .. } = &step.action else {
+        let Action::Prompt { kind, budget, .. } = &step.action else {
             return Err(StepFail::Fatal(End::Blocked(format!(
                 "stage {} is not a prompt step",
                 step.name
             ))));
         };
         let kind = *kind;
+        let watch = Watch {
+            context,
+            max_usd: budget.max_usd,
+            run_started,
+        };
         let name = step.name.as_str();
         let sid = step_id(plan.index);
-        let prompt = prompt_of(plan, plan.index).unwrap_or_default();
+        // After a usage-limit pause the same step is given again, with the short prompt.
+        let again = sess.view.api_error.is_some() && sess.view.given.as_deref() == Some(&sid);
+        let prompt = if again {
+            sess.view.given = None;
+            sess.view.api_error = None;
+            continue_prompt(&sid)
+        } else {
+            prompt_of(plan, plan.index).unwrap_or_default()
+        };
         let f = plan.files();
         let ctl = &self.inner.ctl;
         let cut = |what: &str, e: OshError| {
@@ -3960,16 +4007,34 @@ impl<T: OshTransport> Runner<T> {
             .map_err(|e| cut("cannot give the step", e))?;
         }
         let kept = self.inner.state.ticket(id);
-        sess.step_start = match kept.session.as_ref().and_then(|k| k.transcript.clone()) {
-            Some(t) => match self
-                .osh_retried(|| ctl.slice(sandbox, &t, sess.step_start, 1))
-                .await
-            {
-                Ok((_, _, size)) => size,
-                Err(_) => 0,
-            },
-            None => 0,
-        };
+        if sess.counted_step != Some(plan.index) {
+            // A new step: its clock and tally start from what the session files hold now.
+            sess.counted_step = Some(plan.index);
+            sess.step_secs = 0;
+            sess.tally = Default::default();
+            sess.tally_offsets.clear();
+            sess.step_start = 0;
+            if let Some(t) = kept.session.as_ref().and_then(|k| k.transcript.clone()) {
+                let mut sizes = Vec::new();
+                match self.osh_retried(|| ctl.slice(sandbox, &t, 0, 1)).await {
+                    Ok((_, _, size)) => sizes.push((t.clone(), size)),
+                    Err(e) => {
+                        eprintln!("millhouse: runner: {id}: cannot size the session file: {e}")
+                    }
+                }
+                let dir = subagent_dir(&t);
+                match self.osh_retried(|| ctl.files(sandbox, &dir)).await {
+                    Ok(files) => {
+                        sizes.extend(files.into_iter().map(|(n, s)| (format!("{dir}/{n}"), s)))
+                    }
+                    Err(e) => {
+                        eprintln!("millhouse: runner: {id}: cannot list sub-agent files: {e}")
+                    }
+                }
+                sess.step_start = sizes.first().map_or(0, |(_, s)| *s);
+                sess.tally_offsets.extend(sizes);
+            }
+        }
         let alive = self
             .osh_retried(|| ctl.alive(sandbox, id))
             .await
@@ -4021,8 +4086,10 @@ impl<T: OshTransport> Runner<T> {
                 self.live_of(id, sandbox, &f).lock().await.bare_start = first.is_none();
             }
         }
-        self.follow_prompt(id, sandbox, plan, sess, &step, &sid, kind, started_at)
-            .await
+        self.follow_prompt(
+            id, sandbox, plan, sess, &step, &sid, kind, started_at, &watch,
+        )
+        .await
     }
 
     /// The follow loop of [`Self::run_prompt`]. While a question of the step is pending
@@ -4039,6 +4106,7 @@ impl<T: OshTransport> Runner<T> {
         sid: &str,
         kind: PromptKind,
         started_at: Option<Instant>,
+        watch: &Watch,
     ) -> Result<(), StepFail> {
         let mut pending = None;
         let r = self
@@ -4051,6 +4119,7 @@ impl<T: OshTransport> Runner<T> {
                 sid,
                 kind,
                 started_at,
+                watch,
                 &mut pending,
             )
             .await;
@@ -4078,6 +4147,7 @@ impl<T: OshTransport> Runner<T> {
         sid: &str,
         kind: PromptKind,
         mut started_at: Option<Instant>,
+        watch: &Watch,
         pending: &mut Option<Asked>,
     ) -> Result<(), StepFail> {
         let name = step.name.as_str();
@@ -4092,12 +4162,57 @@ impl<T: OshTransport> Runner<T> {
         // The answer saved by `Runner::answer` has been typed (its prompt event follows).
         let mut typed = false;
         let live = self.live_of(id, sandbox, &f);
+        // The step's clock: the time of the last poll, and the part of a second not yet
+        // added to `step_secs`.
+        let mut polled = Instant::now();
+        let mut part = Duration::ZERO;
+        let mut tallied = polled;
+        // The last session line flagged as an API error, and the error already dealt with.
+        let mut api_line: Option<Value> = None;
+        let mut noted_error: Option<Value> = None;
         loop {
             if let Some(r) = sess.view.reported(sid).cloned() {
                 if let Some(a) = pending.take() {
                     self.drop_question(id, sandbox, plan, sess, &a).await?;
                 }
+                self.tally_now(id, sandbox, sess, &mut api_line).await;
+                plan.spent_usd += sess.tally.usd;
+                let note = format!(
+                    "runner: {name}: {} turns, ~${:.2} (estimate, with sub-agents)",
+                    sess.tally.turns, sess.tally.usd
+                );
+                self.comment(id, &note).await;
+                if let Some(end) = over_budget(name, sess, watch) {
+                    return Err(end);
+                }
+                if let Some(c) = watch.context {
+                    self.pause_clean(c, watch.run_started);
+                }
                 return judge_report(plan, step, kind, r);
+            }
+            if let Some(error) = sess.view.api_error.clone()
+                && sess.view.given.as_deref() == Some(sid)
+                && noted_error.as_ref() != Some(&error)
+            {
+                noted_error = Some(error.clone());
+                self.tally_now(id, sandbox, sess, &mut api_line).await;
+                if is_usage_limit(Some(&error), api_line.take().as_ref()) {
+                    return Err(self
+                        .limit_hit(
+                            id,
+                            sandbox,
+                            watch.context,
+                            plan,
+                            None,
+                            watch.run_started,
+                            None,
+                            Some(sess),
+                        )
+                        .await);
+                }
+                let note =
+                    format!("runner: {name}: Claude API error, the step waits for the owner");
+                self.comment(id, &note).await;
             }
             if sess.view.given.as_deref() == Some(sid) && sess.view.nudged_stop {
                 return Err(StepFail::Fatal(End::Blocked(format!(
@@ -4156,6 +4271,41 @@ impl<T: OshTransport> Runner<T> {
             };
             if left {
                 return Err(StepFail::Fatal(End::Cancelled));
+            }
+            let now = Instant::now();
+            // The clock runs while the step is the given one and the owner neither steers
+            // nor is asked.
+            if sess.view.given.as_deref() == Some(sid)
+                && !sess.view.steering
+                && sess.view.asked.is_none()
+                && pending.is_none()
+            {
+                part += now - polled;
+                let whole = part.as_secs();
+                part -= Duration::from_secs(whole);
+                sess.step_secs += whole;
+            }
+            polled = now;
+            if let Some(max) = step.max_secs
+                && sess.step_secs >= max
+            {
+                return Err(StepFail::Fatal(End::Blocked(format!(
+                    "stage {name} ran out of time ({max} s)"
+                ))));
+            }
+            if now - tallied >= TALLY_EVERY {
+                tallied = now;
+                self.tally_now(id, sandbox, sess, &mut api_line).await;
+                if let Some(end) = over_budget(name, sess, watch) {
+                    return Err(end);
+                }
+                // The clock and the offsets reached are kept for a restart.
+                if let Err(end) = self
+                    .save_asking(id, sandbox, plan, sess, pending.as_ref())
+                    .await
+                {
+                    return Err(StepFail::Fatal(end));
+                }
             }
             if let Some(at) = started_at
                 && at.elapsed() >= START_GRACE
@@ -4272,6 +4422,81 @@ impl<T: OshTransport> Runner<T> {
                 return Err(StepFail::Fatal(end));
             }
         }
+    }
+
+    /// The new lines of the session's files (the main one and the sub-agents') counted
+    /// into the step's tally. A failure is only logged: the next read goes on from the
+    /// offsets that were reached. `api_line`: the last line flagged as an API error.
+    async fn tally_now(
+        &self,
+        id: &str,
+        sandbox: &str,
+        sess: &mut SessionRun,
+        api_line: &mut Option<Value>,
+    ) {
+        let main = match sess.view.transcript.clone() {
+            Some(t) => Some(t),
+            None => self
+                .inner
+                .state
+                .ticket(id)
+                .session
+                .and_then(|k| k.transcript),
+        };
+        let Some(main) = main else { return };
+        if let Err(e) = self.read_tally(sandbox, &main, sess, api_line).await {
+            eprintln!("millhouse: runner: {id}: cannot read the session's usage: {e}");
+        }
+    }
+
+    async fn read_tally(
+        &self,
+        sandbox: &str,
+        main: &str,
+        sess: &mut SessionRun,
+        api_line: &mut Option<Value>,
+    ) -> Result<(), OshError> {
+        let ctl = &self.inner.ctl;
+        // Owner steering is not counted; a window still open ends now.
+        let mut windows = sess.view.steer_windows.clone();
+        if let Some(since) = sess.view.steering_since {
+            windows.push((since, OffsetDateTime::now_utc()));
+        }
+        let dir = subagent_dir(main);
+        let mut paths = vec![main.to_string()];
+        let listed = self.osh_retried(|| ctl.files(sandbox, &dir)).await;
+        if let Ok(files) = &listed {
+            paths.extend(
+                files
+                    .iter()
+                    .filter(|(n, _)| n.ends_with(".jsonl"))
+                    .map(|(n, _)| format!("{dir}/{n}")),
+            );
+        }
+        for path in paths {
+            let mut at = *sess.tally_offsets.entry(path.clone()).or_insert(0);
+            loop {
+                let (lines, next, size) = self
+                    .osh_retried(|| ctl.slice(sandbox, &path, at, TALLY_SLICE_BYTES))
+                    .await?;
+                for l in &lines {
+                    if l.contains("isApiErrorMessage")
+                        && let Ok(v) = serde_json::from_str::<Value>(l)
+                        && v.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true)
+                    {
+                        *api_line = Some(v);
+                    }
+                    sess.tally.add_line(l, &windows);
+                }
+                let progressed = next > at;
+                at = next;
+                sess.tally_offsets.insert(path.clone(), at);
+                if !progressed || at >= size {
+                    break;
+                }
+            }
+        }
+        listed.map(|_| ())
     }
 
     /// After an event of prompt step `sid` was applied: an `ask_owner` with no question
@@ -4574,7 +4799,16 @@ impl<T: OshTransport> Runner<T> {
                 }
                 if *usage == Usage::LimitHit {
                     return Err(self
-                        .limit_hit(id, sandbox, context, plan, job, started, asked.as_ref())
+                        .limit_hit(
+                            id,
+                            sandbox,
+                            context,
+                            plan,
+                            Some(job),
+                            started,
+                            asked.as_ref(),
+                            None,
+                        )
                         .await);
                 }
                 if let Some(c) = context {
@@ -5116,9 +5350,10 @@ impl<T: OshTransport> Runner<T> {
         sandbox: &str,
         context: Option<Context>,
         plan: &SavedPlan,
-        job: &str,
+        job: Option<&str>,
         started: Instant,
         asked: Option<&Asked>,
+        session: Option<&SessionRun>,
     ) -> StepFail {
         let step = &plan.steps[plan.index].name;
         let Some(c) = context else {
@@ -5131,9 +5366,9 @@ impl<T: OshTransport> Runner<T> {
                 id,
                 sandbox,
                 plan,
-                Some(job.to_string()),
+                job.map(String::from),
                 asked,
-                None,
+                session,
             ))
             .await
         {

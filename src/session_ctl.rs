@@ -426,6 +426,12 @@ pub fn slice_argv(path: &str, offset: u64, max: u64) -> Vec<String> {
     .into()
 }
 
+/// `mh.py files`: one `<name> <size>` line for each regular file in `dir`, sorted, the
+/// `.meta.json` ones left out.
+pub fn files_argv(dir: &str) -> Vec<String> {
+    ["python3", MH_PATH, "files", dir].map(String::from).into()
+}
+
 /// What a script printed to stderr, cut short, for an error.
 fn failed(what: &str, r: &ExecResult) -> OshError {
     let err: String = r.stderr.trim().chars().take(300).collect();
@@ -573,6 +579,22 @@ impl<T: OshTransport> SessionCtl<T> {
                 return Ok(out);
             }
         }
+    }
+
+    /// The files of directory `dir` as (name, size in bytes) pairs, the `.meta.json` ones
+    /// left out; none when the directory is not there.
+    pub async fn files(&self, sandbox: &str, dir: &str) -> Result<Vec<(String, u64)>, OshError> {
+        if !dir.starts_with('/') || dir.contains(['\n', '\r']) || dir.contains("/../") {
+            return Err(refuse("bad directory path"));
+        }
+        let out = self.run(sandbox, "files", &files_argv(dir)).await?;
+        out.lines()
+            .map(|l| {
+                l.rsplit_once(' ')
+                    .and_then(|(n, size)| Some((n.to_string(), size.parse().ok()?)))
+                    .ok_or_else(|| OshError::Bad(format!("files printed a bad line: {l}")))
+            })
+            .collect()
     }
 
     /// A slice of a session file: its complete lines from `offset`, the offset after
@@ -771,6 +793,31 @@ mod tests {
                 "100"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn files_lists_sub_agent_transcripts_without_meta() {
+        assert_eq!(
+            files_argv("/sandbox/.claude/projects/x/u/subagents"),
+            [
+                "python3",
+                MH_PATH,
+                "files",
+                "/sandbox/.claude/projects/x/u/subagents"
+            ]
+        );
+        let (fake, ctl) = ctl();
+        let dir = "/sandbox/.claude/projects/-sandbox-tickets-T-7-repo/u/subagents";
+        assert_eq!(ctl.files("s", dir).await.unwrap(), []);
+        let line = r#"{"type":"user"}"#;
+        fake.sim().subagent_file("T-7", "agent-a.jsonl", &[line]);
+        fake.sim()
+            .subagent_file("T-7", "agent-a.meta.json", &["{}"]);
+        assert_eq!(
+            ctl.files("s", dir).await.unwrap(),
+            [("agent-a.jsonl".to_string(), line.len() as u64 + 1)]
+        );
+        assert!(ctl.files("s", "relative/dir").await.is_err());
     }
 
     /// A temp root standing in for `/sandbox`, with a stub `tmux` that logs each call's

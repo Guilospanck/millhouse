@@ -23,6 +23,11 @@ pub enum AutoReply {
     Stuck(String),
     /// `ask_owner` with this question.
     Ask(String),
+    /// The turn never ends (a step that runs for a long time): no report, no stop.
+    Hang,
+    /// The turn ends with an API error (`StopFailure`, which replaces the stop): mh.py
+    /// `hook_stop_failure` writes `api_error` with this object.
+    ApiError(Value),
     /// No report: the Stop hook nudges once, then the second stop is let through.
     Silent,
     /// The owner types into the turn first (mh.py `hook_prompt`: the `steering` marker and
@@ -62,6 +67,8 @@ struct SimTicket {
     /// so the server can write `next.json` first (the Stop-hook hand-over).
     stop_due: bool,
     session: Vec<u8>,
+    /// The sub-agent transcripts beside the session file, by file name.
+    subagents: std::collections::BTreeMap<String, Vec<u8>>,
 }
 
 fn now() -> String {
@@ -136,7 +143,7 @@ impl SimTicket {
                 self.emit("ask_owner", json!({"step": step, "question": q}));
                 self.asked = Some(step);
             }
-            AutoReply::Silent => return false,
+            AutoReply::Silent | AutoReply::Hang | AutoReply::ApiError(_) => return false,
             AutoReply::Steered(then) => {
                 self.steering = true;
                 self.emit("prompt", json!({"steering": true, "answer": false}));
@@ -150,6 +157,19 @@ impl SimTicket {
     /// One turn of Claude's: when `work`, it works on the current step (the auto reply).
     /// A turn that reported stops later ([`Self::fire`]); any other stops at once.
     fn turn(&mut self, work: bool) {
+        if work {
+            // A reply of the turn's own is used up by it; the standing one stays.
+            let reply = self.replies.front().or(self.auto.as_ref()).cloned();
+            if matches!(reply, Some(AutoReply::Hang | AutoReply::ApiError(_))) {
+                if !self.replies.is_empty() {
+                    self.replies.pop_front();
+                }
+                if let Some(AutoReply::ApiError(error)) = reply {
+                    self.emit("api_error", json!({"error": error}));
+                }
+                return;
+            }
+        }
         if work && self.report() {
             self.stop_due = true;
         } else {
@@ -266,7 +286,7 @@ impl SimTicket {
 
 /// The simulation itself. While `on`, it answers the session scripts (`START_SCRIPT`,
 /// `TYPE_SCRIPT`, `CONTROL_SCRIPT`), the `tmux has-session` probe, `mh.py slice` (of a
-/// session file or the event file) and the event tail job (`events-<ticket>`); those calls are not recorded in
+/// session file, a sub-agent file or the event file), `mh.py files` and the event tail job (`events-<ticket>`); those calls are not recorded in
 /// [`super::FakeTransport::calls`]. A new run's `prepare` removes the event file, as the
 /// real one does.
 ///
@@ -390,6 +410,18 @@ impl SessionSim {
         self.with(ticket, |t| t.session = text.as_bytes().to_vec());
     }
 
+    /// The ticket's sub-agent transcript `name` (`agent-<id>.jsonl`, beside the main
+    /// session file, under `<uuid>/subagents/`) is `lines`.
+    pub fn subagent_file(&self, ticket: &str, name: &str, lines: &[&str]) {
+        self.with(ticket, |t| {
+            let data = lines
+                .iter()
+                .flat_map(|l| format!("{l}\n").into_bytes())
+                .collect();
+            t.subagents.insert(name.to_string(), data);
+        });
+    }
+
     /// Notes calls the sim does not answer but the sandbox would act on: a new run's
     /// `prepare` removes the ticket's event file.
     pub(super) fn observe(&self, tool: &str, args: &Value) {
@@ -476,8 +508,9 @@ impl SessionSim {
                 let (offset, max): (usize, usize) = (offset.parse().ok()?, max.parse().ok()?);
                 let tickets = self.tickets.lock().unwrap();
                 let events = |id: &str| *path == format!("/sandbox/tickets/{id}/events.jsonl");
+                let dir = |id: &str| format!("/-sandbox-tickets-{id}-repo/");
                 let session = |id: &str| {
-                    let dir = format!("/-sandbox-tickets-{id}-repo/");
+                    let dir = dir(id);
                     path.find(&dir)
                         .is_some_and(|i| !path[i + dir.len()..].contains('/'))
                 };
@@ -487,10 +520,33 @@ impl SessionSim {
                     } else if session(id) {
                         Some(&t.session)
                     } else {
-                        None
+                        // `<uuid>/subagents/<name>` under the project folder.
+                        let at = path.find(&dir(id))? + dir(id).len();
+                        let (_, name) = path[at..].split_once("/subagents/")?;
+                        t.subagents.get(name)
                     }
                 });
                 let out = SimTicket::slice(data.map_or(&[][..], |d| &d[..]), offset, max);
+                Some(exec_reply(0, &out, ""))
+            }
+            ["python3", mh, "files", dir] if *mh == MH_PATH => {
+                // mh.py `files`: `<name> <size>` of each file but the `.meta.json` ones.
+                let tickets = self.tickets.lock().unwrap();
+                let out: String = tickets
+                    .iter()
+                    .find_map(|(id, _)| {
+                        let at = dir.find(&format!("/-sandbox-tickets-{id}-repo/"))?;
+                        dir.ends_with("/subagents").then_some((id, at))
+                    })
+                    .map(|(id, _)| {
+                        tickets[id]
+                            .subagents
+                            .iter()
+                            .filter(|(n, _)| !n.ends_with(".meta.json"))
+                            .map(|(n, d)| format!("{n} {}\n", d.len()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 Some(exec_reply(0, &out, ""))
             }
             ["sh", "-c", script, "sh", rest @ ..] if *script == START_SCRIPT => {
