@@ -61,6 +61,10 @@ export const messageAgent = (id: string, text: string, mode?: Mode, agent?: stri
     ...(agent ? { agent } : {}),
     ...(images && images.length > 0 ? { images } : {}),
   })
+/** Hand the steered session back to the pipeline (`/next`). */
+export const handBack = (id: string) => post<{ handed_back: 'typed' | 'cleared' }>(`${base(id)}/next`)
+/** Switch "ask before each step" for the ticket. */
+export const setAskBefore = (id: string, on: boolean) => post<{ ask_before: boolean }>(`${base(id)}/ask-before`, { on })
 export const addComment = (id: string, text: string) =>
   post<Ticket>(`${base(id)}/comments`, { text })
 

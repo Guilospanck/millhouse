@@ -8662,3 +8662,74 @@ mod messages {
         end(&env, &id).await;
     }
 }
+
+// ---- Attaching to the session (the terminal app's enter) ----
+
+mod attach {
+    use super::*;
+    use millhouse::runner::HandBackError;
+
+    #[tokio::test(start_paused = true)]
+    async fn ensure_session_resumes_a_gone_session_once_and_only_names_a_live_one() {
+        let env = setup(1);
+        let id = after_a_run(&env, Status::InReview);
+        let (sandbox, tmux) = env.runner.ensure_session(&id).await.unwrap();
+        assert!(sandbox.starts_with("mh-p-"), "{sandbox}");
+        assert_eq!(tmux, id);
+        assert!(
+            resumed_s1(&env.fake, &id),
+            "{:?}",
+            env.fake.sim().starts(&id)
+        );
+        // No step is given: no first prompt, no control change.
+        assert!(env.fake.sim().typed(&id).is_empty());
+        // It is alive now: named again, never started a second time.
+        assert_eq!(
+            env.runner.ensure_session(&id).await,
+            Ok((sandbox, id.clone()))
+        );
+        assert_eq!(env.fake.sim().starts(&id).len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_never_began_is_started_under_a_fresh_uuid() {
+        let env = setup(1);
+        let id = after_a_run(&env, Status::InReview);
+        env.state
+            .update_ticket(&id, |s| {
+                s.session = Some(KeptSession {
+                    started: false,
+                    ..kept_s1()
+                })
+            })
+            .unwrap();
+        env.runner.ensure_session(&id).await.unwrap();
+        let starts = env.fake.sim().starts(&id);
+        assert_eq!(starts.len(), 1, "{starts:?}");
+        assert_eq!(starts[0][4], "new");
+        assert_ne!(starts[0][3], S1);
+        // Kept under the new id, still not started: never resumed, never reused.
+        let k = env.state.ticket(&id).session.unwrap();
+        assert_eq!(k.id, starts[0][3]);
+        assert!(!k.started);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ensure_session_is_refused_for_done_and_for_no_kept_session() {
+        let env = setup(1);
+        let id = after_a_run(&env, Status::Done);
+        assert_eq!(
+            env.runner.ensure_session(&id).await,
+            Err(HandBackError::Done)
+        );
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        env.store
+            .set_status(&id, Status::InReview, None, "runner")
+            .unwrap();
+        assert_eq!(
+            env.runner.ensure_session(&id).await,
+            Err(HandBackError::NoSession)
+        );
+        assert!(env.fake.sim().starts(&id).is_empty());
+    }
+}

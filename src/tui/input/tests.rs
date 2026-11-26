@@ -123,30 +123,41 @@ fn ctrl_hjkl_focus_parts() {
 }
 
 #[test]
-fn big_l_is_the_claude_session_in_the_live_part_and_f_the_feed_split() {
-    assert_eq!(key_action(k('L'), ctx(Part::Live)), Some(Action::Claude));
-    for p in [Part::Live, Part::Board] {
-        assert_eq!(key_action(k('F'), ctx(p)), Some(Action::LiveSplit));
-    }
+fn enter_in_live_attaches_and_l_f_are_gone() {
+    let enter = key(KeyCode::Enter, KeyModifiers::NONE);
+    // the live part, not zoomed: the agent's session
     assert_eq!(
-        key_action(k('L'), ctx(Part::Board)),
-        Some(Action::MoveCard(Dir::Right))
+        key_action(enter, ctx(Part::Live)),
+        Some(Action::AttachSession)
     );
+    // zoomed, it still expands a tool box; elsewhere it opens the ticket
+    let zoomed = KeyCtx {
+        focus: Part::Live,
+        zoomed: true,
+    };
+    assert_eq!(key_action(enter, zoomed), Some(Action::Open));
+    assert_eq!(key_action(enter, ctx(Part::Board)), Some(Action::Open));
+    // `L` moves the card everywhere, `F` is unbound, `p` and `a` hand back and ask
+    for p in [Part::Live, Part::Board] {
+        assert_eq!(
+            key_action(k('L'), ctx(p)),
+            Some(Action::MoveCard(Dir::Right))
+        );
+        assert_eq!(key_action(k('F'), ctx(p)), None);
+        assert_eq!(key_action(k('p'), ctx(p)), Some(Action::HandBack));
+        assert_eq!(key_action(k('a'), ctx(p)), Some(Action::ToggleAskBefore));
+    }
     assert_eq!(
         key_action(k('H'), ctx(Part::Live)),
         Some(Action::MoveCard(Dir::Left))
     );
-}
-
-#[test]
-fn esc_leaves_zoom_only() {
-    let esc = key(KeyCode::Esc, KeyModifiers::NONE);
-    assert_eq!(key_action(esc, ctx(Part::Board)), None);
-    let z = KeyCtx {
-        focus: Part::Board,
-        zoomed: true,
-    };
-    assert_eq!(key_action(esc, z), Some(Action::Zoom));
+    let help: Vec<&str> = KEYS.iter().map(|(k, _)| *k).collect();
+    assert!(!help.contains(&"F") && !help.contains(&"L"), "{help:?}");
+    let text = KEYS.iter().map(|(_, d)| *d).collect::<String>();
+    assert!(
+        text.contains("back to the pipeline") && text.contains("ask before"),
+        "{text}"
+    );
 }
 
 #[test]

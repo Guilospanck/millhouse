@@ -1,5 +1,6 @@
 use super::*;
 use crate::live::Event;
+use crate::tui::agents::AgentKey;
 use crate::tui::forms::tests::ticket;
 use crate::tui::state::LiveFocus;
 use crate::tui::view::Hit;
@@ -18,6 +19,8 @@ struct Fake {
     fail: RefCell<Option<ApiErr>>,
     reply: RefCell<Option<Sent>>,
     rows: RefCell<Vec<Value>>,
+    /// What a hand-back answers (default `typed`).
+    handed: RefCell<Option<String>>,
 }
 
 impl Fake {
@@ -112,6 +115,21 @@ impl ApiLike for &Fake {
     async fn add_comment(&self, id: &str, text: &str) -> Result<(), ApiErr> {
         self.log(format!("add_comment {id} {text}"))
     }
+    async fn ensure_session(&self, id: &str) -> Result<(String, String), ApiErr> {
+        self.log(format!("ensure_session {id}"))?;
+        Ok(("mh-p-proj".into(), id.into()))
+    }
+    async fn hand_back(&self, id: &str) -> Result<String, ApiErr> {
+        self.log(format!("hand_back {id}"))?;
+        Ok(self
+            .handed
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| "typed".into()))
+    }
+    async fn ask_before(&self, id: &str, on: bool) -> Result<(), ApiErr> {
+        self.log(format!("ask_before {id} {on}"))
+    }
 }
 
 #[derive(Default)]
@@ -119,27 +137,14 @@ struct FakeTmux {
     calls: RefCell<Vec<String>>,
 }
 impl Tmux for &FakeTmux {
-    fn split_live(&self, t: &str, agent: Option<usize>, narrow: bool) -> std::io::Result<()> {
-        self.calls
-            .borrow_mut()
-            .push(format!("split {t} {agent:?} {narrow}"));
-        Ok(())
-    }
     fn shell(&self, t: &str, p: &str, c: Context) -> Result<(), String> {
         self.calls.borrow_mut().push(format!("shell {t} {p} {c:?}"));
         Err("needs tmux".into())
     }
-    fn claude(
-        &self,
-        t: &str,
-        p: &str,
-        c: Context,
-        session: &str,
-        narrow: bool,
-    ) -> Result<(), String> {
+    fn attach(&self, sandbox: &str, t: &str, narrow: bool) -> Result<(), String> {
         self.calls
             .borrow_mut()
-            .push(format!("claude {t} {p} {c:?} {session} {narrow}"));
+            .push(format!("attach {sandbox} {t} {narrow}"));
         Ok(())
     }
 }
@@ -222,6 +227,13 @@ impl Fix {
                 Job::Project { .. } | Job::RefreshAgents { .. } => {
                     run_api_job(&&self.fake, &job).await
                 }
+                Job::Attach { .. } => match resolve_attach(&&self.fake, &job).await {
+                    Ok(next) => run_tmux_job(&&self.tmux, &next),
+                    Err(why) => Msg::Done {
+                        kind: DoneKind::Tmux,
+                        result: Err(why),
+                    },
+                },
                 _ => run_tmux_job(&&self.tmux, &job),
             };
             if let Msg::Done { kind, result } = m {
@@ -924,7 +936,7 @@ async fn alt_keys_change_nothing() {
 // ---- tmux
 
 #[tokio::test]
-async fn shell_and_live_split_go_through_tmux() {
+async fn shell_and_attach_go_through_tmux() {
     let mut f = fix();
     f.select("T-1");
     f.key(KeyCode::Char('t')).await;
@@ -934,9 +946,13 @@ async fn shell_and_live_split_go_through_tmux() {
     f.layout.focus = Part::Live;
     f.app.followed = Some("T-1".into());
     f.ui.narrow = true;
-    f.key(KeyCode::Char('F')).await;
+    f.app.runner = Some(json!({"tickets": [], "chat": {
+        "T-1": {"session": true, "session_id": "s-1", "queued": [], "start": null}}}));
+    f.key(KeyCode::Enter).await;
+    assert_eq!(f.flash().as_deref(), Some("opening the agent's session..."));
     f.run_jobs().await;
-    assert_eq!(f.tmux.calls.borrow()[1], "split T-1 None true");
+    assert_eq!(f.fake.calls(), ["ensure_session T-1"]);
+    assert_eq!(f.tmux.calls.borrow()[1], "attach mh-p-proj T-1 true");
     // a ticket without a context cannot have a shell (the board's selection: board focused)
     f.layout.focus = Part::Board;
     f.select("T-7");
@@ -944,30 +960,6 @@ async fn shell_and_live_split_go_through_tmux() {
     f.run_jobs().await;
     assert_eq!(f.tmux.calls.borrow().len(), 2);
     assert!(f.flash().unwrap().contains("context"));
-}
-
-#[tokio::test]
-async fn live_split_names_the_sub_agent() {
-    let mut f = fix();
-    f.app.followed = Some("T-1".into());
-    f.app.apply_live(
-        "T-1",
-        &Event::Tool {
-            seq: 1,
-            id: "h1".into(),
-            parent: None,
-            tool: "Task".into(),
-            summary: String::new(),
-            diff: None,
-            todos: None,
-            to: None,
-            description: None,
-        },
-    );
-    f.app.agent = AgentKey::SubAgent("h1".into());
-    f.act(Action::LiveSplit).await;
-    f.run_jobs().await;
-    assert_eq!(f.tmux.calls.borrow()[0], "split T-1 Some(1) false");
 }
 
 /// The runner's chat for `id` with a kept session `session`.
@@ -978,46 +970,86 @@ fn kept(f: &mut Fix, id: &str, session: Option<&str>) {
 }
 
 #[tokio::test]
-async fn capital_l_in_the_live_part_opens_the_kept_claude_session() {
+async fn enter_in_the_live_part_attaches_to_the_session_the_server_made_sure_of() {
     let mut f = fix();
     kept(&mut f, "T-5", Some("4f1c-sess"));
     f.layout.focus = Part::Live;
     f.ui.narrow = true;
-    f.key(KeyCode::Char('L')).await;
-    assert_eq!(f.flash().as_deref(), Some("opening claude..."));
+    f.key(KeyCode::Enter).await;
+    assert_eq!(f.flash().as_deref(), Some("opening the agent's session..."));
+    f.run_jobs().await;
+    assert_eq!(f.fake.calls(), ["ensure_session T-5"]);
+    assert_eq!(f.tmux.calls.borrow().clone(), ["attach mh-p-proj T-5 true"]);
+    // the server refuses (a done ticket, no session): its reason is flashed, no pane opens
+    f.fake
+        .fail_with(Some(409), "the ticket has no agent session yet");
+    f.key(KeyCode::Enter).await;
     f.run_jobs().await;
     assert_eq!(
-        f.tmux.calls.borrow().clone(),
-        ["claude T-5 proj Work 4f1c-sess true"]
+        f.flash().as_deref(),
+        Some("the ticket has no agent session yet")
     );
-    // zoomed too
-    f.key(KeyCode::Char('z')).await;
-    f.key(KeyCode::Char('L')).await;
-    f.run_jobs().await;
-    assert_eq!(f.tmux.calls.borrow().len(), 2);
+    assert_eq!(f.tmux.calls.borrow().len(), 1);
 }
 
 #[tokio::test]
-async fn capital_l_without_a_kept_session_or_on_a_done_ticket_opens_nothing() {
+async fn enter_with_no_kept_session_or_on_a_done_ticket_opens_nothing() {
     let mut f = fix();
     kept(&mut f, "T-5", None);
     f.layout.focus = Part::Live;
-    f.key(KeyCode::Char('L')).await;
+    f.key(KeyCode::Enter).await;
     assert_eq!(f.flash().as_deref(), Some("no agent session yet"));
-    // a done ticket's worktree is gone, even with a session kept
     kept(&mut f, "T-8", Some("4f1c-sess"));
-    f.key(KeyCode::Char('L')).await;
+    f.key(KeyCode::Enter).await;
     assert_eq!(
         f.flash().as_deref(),
-        Some("the ticket is done; its worktree is gone")
+        Some("the ticket is done; its session is gone")
     );
-    // no runner status at all
     f.app.runner = None;
     f.app.followed = Some("T-5".into());
-    f.key(KeyCode::Char('L')).await;
+    f.key(KeyCode::Enter).await;
     assert_eq!(f.flash().as_deref(), Some("no agent session yet"));
     f.run_jobs().await;
     assert!(f.ui.jobs.is_empty() && f.tmux.calls.borrow().is_empty());
+    assert!(f.fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn p_hands_the_session_back_and_says_how() {
+    let mut f = fix();
+    f.layout.focus = Part::Live;
+    f.app.followed = Some("T-1".into());
+    f.key(KeyCode::Char('p')).await;
+    assert_eq!(f.fake.calls(), ["hand_back T-1"]);
+    assert_eq!(f.flash().as_deref(), Some("handed back: /next typed"));
+    *f.fake.handed.borrow_mut() = Some("cleared".into());
+    f.key(KeyCode::Char('p')).await;
+    assert_eq!(
+        f.flash().as_deref(),
+        Some("handed back: the next step starts when the agent stops")
+    );
+    f.fake
+        .fail_with(Some(409), "no run follows a session of this ticket");
+    f.key(KeyCode::Char('p')).await;
+    assert_eq!(
+        f.flash().as_deref(),
+        Some("no run follows a session of this ticket")
+    );
+}
+
+#[tokio::test]
+async fn a_toggles_ask_before_each_step_from_what_the_runner_shows() {
+    let mut f = fix();
+    f.layout.focus = Part::Live;
+    f.app.followed = Some("T-1".into());
+    f.app.runner = Some(json!({"tickets": [{"id": "T-1", "held": false}], "chat": {}}));
+    f.key(KeyCode::Char('a')).await;
+    assert_eq!(f.fake.calls(), ["ask_before T-1 true"]);
+    assert_eq!(f.flash().as_deref(), Some("ask before each step: on"));
+    f.app.runner = Some(json!({"tickets": [{"id": "T-1", "held": true}], "chat": {}}));
+    f.key(KeyCode::Char('a')).await;
+    assert_eq!(f.fake.calls()[1], "ask_before T-1 false");
+    assert_eq!(f.flash().as_deref(), Some("ask before each step: off"));
 }
 
 #[tokio::test]
@@ -1228,9 +1260,11 @@ async fn tmux_actions_flash_at_once_and_queue_a_job() {
     assert!(matches!(f.ui.jobs[..], [Job::Shell { .. }]));
     f.ui.jobs.clear();
     f.app.followed = Some("T-1".into());
-    f.act(Action::LiveSplit).await;
-    assert_eq!(f.flash().as_deref(), Some("opening pane..."));
-    assert!(matches!(f.ui.jobs[..], [Job::Split { .. }]));
+    f.app.runner = Some(json!({"tickets": [], "chat": {
+        "T-1": {"session": true, "session_id": "s-1", "queued": [], "start": null}}}));
+    f.act(Action::AttachSession).await;
+    assert_eq!(f.flash().as_deref(), Some("opening the agent's session..."));
+    assert!(matches!(f.ui.jobs[..], [Job::Attach { .. }]));
     // q and Q keep working while a job runs
     f.key(KeyCode::Char('Q')).await;
     assert!(f.ui.quit);
@@ -1864,7 +1898,10 @@ async fn tab_switches_to_a_quick_turn() {
     *f.fake.reply.borrow_mut() = Some(Sent::Started);
     f.key(KeyCode::Enter).await;
     assert_eq!(f.fake.calls(), ["message T-5 why quick -"]);
-    assert_eq!(f.app.flash_text(f.now), Some("quick turn started"));
+    assert_eq!(
+        f.app.flash_text(f.now),
+        Some("message typed into the session")
+    );
 }
 
 #[tokio::test]
@@ -2314,10 +2351,10 @@ async fn the_focused_live_part_takes_its_keys_without_a_zoom() {
         Some("T-5"),
         "the board did not move"
     );
-    // j / enter: the agents list
+    // j / open: the agents list (`enter` in the unzoomed live part attaches instead)
     f.key(KeyCode::Char('j')).await;
     assert_eq!(f.app.agent_cursor, 1);
-    f.key(KeyCode::Enter).await;
+    f.act(Action::Open).await;
     assert_eq!(f.app.agent, AgentKey::SubAgent("h1".into()));
     assert_eq!(
         f.layout.focus,
@@ -2332,7 +2369,7 @@ async fn the_focused_live_part_takes_its_keys_without_a_zoom() {
     f.app.live_height.set(10);
     f.key(KeyCode::Char('{')).await;
     assert_eq!(f.app.live_cursor, Some(3));
-    f.key(KeyCode::Enter).await;
+    f.act(Action::Open).await;
     assert!(f.app.live_open.contains(&3));
     f.key(KeyCode::Char('G')).await;
     assert_eq!(f.app.live_cursor, None);
@@ -2412,6 +2449,9 @@ async fn enter_in_the_zoomed_live_part_opens_the_picked_box() {
             job: None,
             claude: true,
             first_line: Default::default(),
+            steering: false,
+            held: false,
+            ready: None,
         },
         job: None,
     });
@@ -2448,24 +2488,4 @@ async fn k_and_the_wheel_stop_once_the_first_line_is_at_the_top() {
     assert_eq!(f.app.live_scroll, 29);
     f.act(Action::Scroll(Part::Live, -50)).await;
     assert_eq!(f.app.live_scroll, 30);
-}
-
-#[tokio::test]
-async fn live_split_of_a_ticket_with_no_run_says_so_and_opens_nothing() {
-    let mut f = fix();
-    f.layout.focus = Part::Live;
-    for (id, words) in [("T-5", "in review"), ("T-8", "done"), ("T-6", "backlog")] {
-        f.app.followed = Some(id.into());
-        f.act(Action::LiveSplit).await;
-        assert!(f.ui.jobs.is_empty(), "{id}");
-        let fl = f.flash().unwrap();
-        assert!(
-            fl.contains(id) && fl.contains(words) && fl.contains("no run"),
-            "{fl}"
-        );
-    }
-    // a ticket that waits for an answer still runs: its feed goes on after the answer
-    f.app.followed = Some("T-2".into());
-    f.act(Action::LiveSplit).await;
-    assert!(matches!(f.ui.jobs[..], [Job::Split { .. }]));
 }

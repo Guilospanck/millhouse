@@ -109,7 +109,7 @@ export interface Chat {
   /** Whether a Claude session is kept to follow up. */
   session: boolean
   queued: QueuedMessage[]
-  /** A follow-up run or quick turn about to start. */
+  /** A follow-up run or a message to type to the session, about to start. */
   start: Mode | null
   /** A note the runner left for the owner, such as why a message did not go in. */
   notice?: string | null
@@ -135,7 +135,7 @@ export type LiveEvent =
   | { kind: 'end'; seq: number; turns: number | null; cost_usd: number | null; outcome: string; duration_ms?: number }
   | { kind: 'note'; seq: number; text: string }
   | { kind: 'user'; seq: number; text: string; at?: string; to?: { agent: string; name: string }; images?: { name: string; bytes: number }[] }
-  | { kind: 'step'; index: number; total: number; name: string; attempt: number; job: string | null; claude: boolean; first_line: 'prompt' | 'owner' }
+  | { kind: 'step'; index: number; total: number; name: string; attempt: number; job: string | null; claude: boolean; first_line: 'prompt' | 'owner'; steering?: boolean; held?: boolean; ready?: string | null }
   | { kind: 'waiting'; why: string }
 
 /** One saved step in a run (a run's `run.json`). */

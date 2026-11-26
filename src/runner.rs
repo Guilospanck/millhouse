@@ -1977,6 +1977,70 @@ impl<T: OshTransport> Runner<T> {
         Ok(())
     }
 
+    /// Make sure ticket `id`'s tmux session is there for a client to attach to, and say
+    /// where: `(sandbox name, tmux session name)`. A live session is only named, never
+    /// started a second time. A gone one is started bare (no step is given): resumed when
+    /// its kept session began, else under a fresh UUID. Refused for a `done` ticket and
+    /// for one with no kept session.
+    pub async fn ensure_session(&self, id: &str) -> Result<(String, String), HandBackError> {
+        let store = |e: String| HandBackError::Store(e);
+        let id2 = id.to_string();
+        let t = self
+            .with_store(move |s| s.get(&id2))
+            .await
+            .map_err(|e| store(e.to_string()))?;
+        if t.status == Status::Done {
+            return Err(HandBackError::Done);
+        }
+        let Some(kept) = self.inner.state.ticket(id).session else {
+            return Err(HandBackError::NoSession);
+        };
+        let (_, project) = self.settings(&t).map_err(store)?;
+        let Some(context) = t.context else {
+            return Err(store("the ticket has no context".into()));
+        };
+        let sandbox = sandbox_name(context, &project);
+        let f = TicketFiles::for_ticket(id);
+        // Under the session's lock, as every start is, so none starts it twice.
+        let live = self.live_of(id, &sandbox, &f);
+        let _l = live.lock().await;
+        let ctl = &self.inner.ctl;
+        let alive = self
+            .osh_retried(|| ctl.alive(&sandbox, id))
+            .await
+            .map_err(|e| store(e.to_string()))?;
+        if alive {
+            return Ok((sandbox, id.to_string()));
+        }
+        let (uuid, how) = if kept.started {
+            (kept.id.clone(), Start::Resume)
+        } else {
+            // One millhouse chose that never began: never `--session-id` it again.
+            let fresh = KeptSession {
+                id: new_uuid(),
+                transcript: None,
+                ..kept
+            };
+            let uuid = fresh.id.clone();
+            self.keep(id, move |t| t.session = Some(fresh))
+                .await
+                .map_err(|e| store(format!("cannot keep the session: {e}")))?;
+            (uuid, Start::New)
+        };
+        let budget = match self.load_playbooks().await {
+            Ok(files) => playbooks::select(&files, &t).budget,
+            Err(_) => Default::default(),
+        };
+        let new = matches!(how, Start::New);
+        self.osh_retried(|| {
+            let how = if new { Start::New } else { Start::Resume };
+            ctl.start(&sandbox, id, &f, &uuid, how, &budget, None)
+        })
+        .await
+        .map_err(|e| store(format!("cannot start the session: {e}")))?;
+        Ok((sandbox, id.to_string()))
+    }
+
     /// The live session entry of ticket `id`'s run, made on its first call.
     fn live_of(
         &self,
@@ -7342,6 +7406,11 @@ pub async fn start_with<T: OshTransport, F: OshTransport>(
     status.set_ask_before_setter(Some(Arc::new(move |id, on| {
         let r = switching.clone();
         Box::pin(async move { r.set_ask_before(&id, on).await })
+    })));
+    let attaching = runner.clone();
+    status.set_sessioner(Some(Arc::new(move |id| {
+        let r = attaching.clone();
+        Box::pin(async move { r.ensure_session(&id).await })
     })));
     let followers = Followers::new(follow_osh, FOLLOW_EVERY);
     status.set_live(Some(Arc::new(move |job, claude| {

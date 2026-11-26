@@ -241,7 +241,7 @@ pub enum Hint {
     Running(String),
     /// It can be sent and waits in the queue; the line to show.
     Send(String),
-    /// No Claude step runs: the owner chooses a follow-up run or a quick turn.
+    /// No Claude step runs: the owner chooses a follow-up run or typing into the session.
     Choose(crate::runner_state::Mode),
     /// The ticket waits for an answer: the answer box.
     Answer,
@@ -255,8 +255,8 @@ impl Hint {
         use crate::runner_state::Mode;
         match self {
             Hint::Running(s) | Hint::Send(s) | Hint::Refused(s) => s.clone(),
-            Hint::Choose(Mode::FollowUp) => "> follow-up run (tab: quick turn)".into(),
-            Hint::Choose(Mode::Quick) => "> quick turn (tab: follow-up run)".into(),
+            Hint::Choose(Mode::FollowUp) => "> follow-up run (tab: type to the session)".into(),
+            Hint::Choose(Mode::Quick) => "> type to the session (tab: follow-up run)".into(),
             Hint::Answer => "> answer the question".into(),
         }
     }
@@ -266,7 +266,7 @@ impl Hint {
     pub fn idle_line(&self) -> String {
         match self {
             Hint::Refused(s) => s.clone(),
-            Hint::Choose(_) => "> i to type · a follow-up run or a quick turn".into(),
+            Hint::Choose(_) => "> i to type · a follow-up run, or typed to the session".into(),
             Hint::Answer => "> i to answer the question".into(),
             Hint::Running(s) | Hint::Send(s) => match s.strip_prefix("> ").unwrap_or(s) {
                 "type to the agent" => "> i to type to the agent".into(),

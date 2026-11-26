@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte'
-  import { listRuns, messageAgent, readSavedStep } from './api'
+  import { handBack, listRuns, messageAgent, readSavedStep, setAskBefore } from './api'
   import {
     agentsOf,
     applyEvent,
@@ -12,12 +12,14 @@
     hhmm,
     inputHint,
     isBlank,
+    messageNotice,
     messageStatus,
     pendingSent,
     restartSends,
     promptRows,
     rowKey,
     stepKey,
+    steeringText,
     submitDraft,
     TODO_GLYPH,
     took,
@@ -113,6 +115,42 @@
   const subLabel = (agentId: string | null): string | undefined =>
     agentId === null ? undefined : (agents.find((a) => a.agentId === agentId)?.label ?? 'sub-agent')
 
+  // What the last message did when it did not simply go in (a held one).
+  let notice = $state<string | null>(null)
+  // The steering banner and the controls of the session, from the step event.
+  const banner = $derived(steeringText(view.step))
+  const askShown = $derived(view.step?.held ?? false)
+  let askOverride = $state<boolean | null>(null)
+  let handing = $state(false)
+  let controlError = $state<string | null>(null)
+  // The server's word (a new step event) replaces what the checkbox was set to.
+  $effect(() => {
+    void view.step?.held
+    askOverride = null
+  })
+  const handBackNow = async () => {
+    handing = true
+    controlError = null
+    try {
+      await handBack(id)
+      onsent()
+    } catch (e) {
+      controlError = e instanceof Error ? e.message : String(e)
+    } finally {
+      handing = false
+    }
+  }
+  const toggleAsk = async (on: boolean) => {
+    askOverride = on
+    controlError = null
+    try {
+      await setAskBefore(id, on)
+    } catch (e) {
+      askOverride = null
+      controlError = e instanceof Error ? e.message : String(e)
+    }
+  }
+
   const send = async () => {
     const text = isBlank(composer.draft) ? '' : composer.draft.trim()
     const images = notesOf(composer.images)
@@ -125,6 +163,7 @@
     )
     if (!reply) return
     // A queued or held message shows from the runner's chat; the others show as sent until replayed.
+    notice = messageNotice(reply)
     if (reply.status !== 'queued' && reply.status !== 'held' && composer.id === id) sent = [...sent, { text, images, at: Date.now(), to: to?.label, agent: to?.agentId, after: view.added }]
     // The runner's queue and the ticket's state changed: fetch them now.
     onsent()
@@ -426,6 +465,20 @@
     {#if view.waiting}
       <p class="muted" role="status">{waitingText(view.waiting)}</p>
     {/if}
+    {#if banner || view.step?.steering || view.step?.held}
+      <p class="banner" role="status">
+        {banner ?? ''}
+        <button type="button" disabled={handing} onclick={handBackNow}>Hand back (/next)</button>
+      </p>
+    {/if}
+    {#if view.step?.claude && following}
+      <p class="muted">The agent works in its own Claude Code session. Open it from the terminal app (enter on the live part).</p>
+      <label class="ask">
+        <input type="checkbox" checked={askOverride ?? askShown} onchange={(e) => toggleAsk(e.currentTarget.checked)} />
+        ask before each step
+      </label>
+    {/if}
+    {#if controlError}<p class="error" role="alert">{controlError}</p>{/if}
     {#if stopped === 'not_running'}
       <p class="muted">The runner is not running, so there is nothing to follow.</p>
     {:else if stopped === 'not_found'}
@@ -471,7 +524,7 @@
         <fieldset class="mode">
           <legend class="muted">A message to a ticket nobody is working on</legend>
           <label><input type="radio" name="mode-{id}" value="follow_up" bind:group={mode} /> follow-up run</label>
-          <label><input type="radio" name="mode-{id}" value="quick" bind:group={mode} /> quick turn</label>
+          <label><input type="radio" name="mode-{id}" value="quick" bind:group={mode} /> type to the session</label>
         </fieldset>
       {/if}
       <textarea
@@ -502,6 +555,7 @@
       </label>
       <button type="submit" disabled={!canType || composer.sending || (isBlank(composer.draft) && composer.images.length === 0)}>Send</button>
       {#if composer.error}<p class="error" role="alert">{composer.error}</p>{/if}
+      {#if notice}<p class="muted" role="status">{notice}</p>{/if}
     </form>
   </div>
 </section>
@@ -521,6 +575,20 @@
   }
   p {
     margin: 0;
+  }
+  .banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    margin: 0;
+    font-weight: 600;
+  }
+  .ask {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 0.85rem;
   }
   .muted {
     font-size: 0.78rem;

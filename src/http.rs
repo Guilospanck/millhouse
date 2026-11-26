@@ -410,6 +410,7 @@ pub fn router_with_calls(
         .route("/tickets/{id}/answer", post(answer_ticket))
         .route("/tickets/{id}/next", post(hand_back))
         .route("/tickets/{id}/ask-before", post(set_ask_before))
+        .route("/tickets/{id}/session", post(ensure_session))
         .route(
             "/tickets/{id}/message",
             post(message_agent).layer(DefaultBodyLimit::max(crate::inbox::MESSAGE_BODY_BYTES)),
@@ -843,6 +844,36 @@ async fn hand_back(
         }
         Err(HandBackError::Store(m)) => {
             eprintln!("millhouse: hand-back failed: {m}");
+            Err(ApiError::internal())
+        }
+    }
+}
+
+/// Make sure the ticket's tmux session is there and say where, for a client that attaches
+/// to it (the terminal app): `{"sandbox": ..., "tmux": ...}`. The session is started bare
+/// when it is gone, never a second time when it is alive.
+async fn ensure_session(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let id2 = id.clone();
+    let store = s.store.clone();
+    blocking(move || store.get(&id2)).await?;
+    let ensure = s
+        .runner
+        .sessioner()
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "the runner is not running"))?;
+    match ensure(id).await {
+        Ok((sandbox, tmux)) => Ok(Json(
+            serde_json::json!({ "sandbox": sandbox, "tmux": tmux }),
+        )),
+        Err(HandBackError::NoSession) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "the ticket has no agent session yet",
+        )),
+        Err(e @ HandBackError::Done) => Err(ApiError::new(StatusCode::CONFLICT, e.to_string())),
+        Err(HandBackError::Store(m)) => {
+            eprintln!("millhouse: session start failed: {m}");
             Err(ApiError::internal())
         }
     }
@@ -1312,7 +1343,17 @@ fn step_event(p: &crate::runner_state::StepProgress) -> LiveEvent {
         job: p.job.clone(),
         claude: p.claude,
         first_line: p.first_line,
+        steering: p.steering,
+        held: p.held,
+        ready: p.ready.clone(),
     }
+}
+
+/// What a step event says of the session's steering: (steering, held, ready).
+type Steer = (bool, bool, Option<String>);
+
+fn steer_of(p: &crate::runner_state::StepProgress) -> Steer {
+    (p.steering, p.held, p.ready.clone())
 }
 
 /// What one live client's feed reads from.
@@ -1429,6 +1470,12 @@ impl Feed {
                         w.followed = None;
                         w.again_at = None;
                         w.told_wait = None;
+                        w.steer = steer_of(p);
+                    } else if w.steer != steer_of(p) {
+                        // The owner took the session or handed it back: the same step,
+                        // announced again with the new banner.
+                        put(tx, step_event(p)).await?;
+                        w.steer = steer_of(p);
                     }
                     self.show_job(&mut w, p, tx).await?;
                 }
@@ -1484,6 +1531,7 @@ impl Feed {
                     if again || w.announced.as_ref() != Some(j) {
                         put(tx, step_event(p)).await?;
                         w.announced = Some(j.clone());
+                        w.steer = steer_of(p);
                     }
                     w.skip = w.skip_next.take().unwrap_or(0);
                 }
@@ -1537,6 +1585,8 @@ struct Shown {
     /// event is not read again and again (one extra read at most).
     retry_idle: bool,
     told_wait: Option<WaitReason>,
+    /// The steering the last `step` event told.
+    steer: Steer,
 }
 
 impl Shown {

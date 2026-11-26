@@ -162,6 +162,15 @@ pub enum Event {
         /// What the step's first line is: its prompt, or the owner's message.
         #[serde(default)]
         first_line: FirstLine,
+        /// The owner is steering the session: the pipeline gives nothing new.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        steering: bool,
+        /// "Ask before each step" is on for the ticket.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        held: bool,
+        /// The step's name while it waits for the owner's `/next`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ready: Option<String>,
     },
     Waiting {
         why: String,
@@ -1602,6 +1611,9 @@ mod tests {
                     job: Some("j7".into()),
                     claude: true,
                     first_line: Default::default(),
+                    steering: false,
+                    held: false,
+                    ready: None,
                 },
                 json!({"kind":"step","index":1,"total":4,"name":"build","attempt":2,"job":"j7","claude":true,"first_line":"prompt"}),
             ),

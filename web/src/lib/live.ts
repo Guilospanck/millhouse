@@ -162,6 +162,24 @@ export function headerRight(step: StepEvent | null, tookMs: number | null, cost:
   return parts.join(' · ')
 }
 
+/**
+ * The steering banner of a step, the same three lines the server's `steering_line` gives:
+ * while the owner steers, or while a step waits for `/next` because "ask before each step"
+ * is on. `null` when there is none.
+ */
+export function steeringText(step: StepEvent | null): string | null {
+  if (!step) return null
+  const ready = step.ready ?? null
+  if (step.steering) return ready !== null ? `◆ you're steering · step ${step.index} ready: ${ready}` : "◆ you're steering"
+  if (ready !== null && step.held) return `◆ step ${step.index} ready: ${ready} · /next to start it`
+  return null
+}
+
+/** What to tell the owner about a message that went in, when it did not simply go in. */
+export function messageNotice(reply: MessageReply): string | null {
+  return reply.status === 'held' ? 'held: it will be typed when the agent stops' : null
+}
+
 /** A message the owner sent that the transcript has not shown yet. */
 export interface SentMsg {
   text: string
@@ -179,7 +197,7 @@ export interface SentMsg {
 /** The sends of a stream that starts over: its rows begin again, so every send point goes back to the start. */
 export const restartSends = (sent: SentMsg[]): SentMsg[] => sent.map((m) => ({ ...m, after: 0 }))
 
-/** The first line of a follow-up or quick turn, before the owner's text. */
+/** The first line of a follow-up run or a message typed to the session, before the owner's text. */
 const OWNER_LINE = 'The owner sent you a message after your work ended: '
 
 /**
@@ -296,7 +314,7 @@ export function inputHint(status: Status, step: StepEvent | null, chat: Chat | n
       if (pending) return afterStart()
       if (status === 'queued') return whenRunStarts()
       if (!chat?.session) return { kind: 'refused', text: 'no agent has worked on this ticket yet; queue it' }
-      return { kind: 'choose', text: mode === 'quick' ? '> quick turn (tab: follow-up run)' : '> follow-up run (tab: quick turn)' }
+      return { kind: 'choose', text: mode === 'quick' ? '> type to the session (tab: follow-up run)' : '> follow-up run (tab: type to the session)' }
   }
 }
 

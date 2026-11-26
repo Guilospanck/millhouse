@@ -1283,6 +1283,9 @@ fn step_ev(first_line: crate::live::FirstLine) -> Event {
         job: None,
         claude: true,
         first_line,
+        steering: false,
+        held: false,
+        ready: None,
     }
 }
 
@@ -2106,6 +2109,9 @@ fn plain_step(name: &str, claude: bool) -> Event {
         job: None,
         claude,
         first_line: Default::default(),
+        steering: false,
+        held: false,
+        ready: None,
     }
 }
 
@@ -2344,7 +2350,7 @@ fn the_input_line_says_how_to_start_typing() {
     // `tab` does not switch the mode until the box is open: the line does not offer it
     assert!(!line.contains("tab"), "{line}");
     assert!(
-        line.contains("follow-up run") && line.contains("quick turn"),
+        line.contains("follow-up run") && line.contains("the session"),
         "{line}"
     );
 }
@@ -2359,6 +2365,9 @@ fn a_step_announced_again_with_its_job_draws_one_separator() {
         job: job.map(String::from),
         claude: true,
         first_line: FirstLine::Prompt,
+        steering: false,
+        held: false,
+        ready: None,
     };
     // the server announces a step before its job is known, then again with the job
     let ev = [
@@ -2379,4 +2388,53 @@ fn a_step_announced_again_with_its_job_draws_one_separator() {
         2,
         "{t:?}"
     );
+}
+
+#[test]
+fn live_border_shows_the_steering_line() {
+    let mut a = app(vec![ticket("T-1", Status::Working)]);
+    a.followed = Some("T-1".into());
+    let entry = |steering: bool, held: bool, ready: Value| {
+        json!({"tickets": [{"id": "T-1", "step": "tests", "index": 3, "total": 5,
+            "claude": true, "job": "j", "steering": steering, "held": held, "ready": ready}]})
+    };
+    // steering with a step ready: the line is on the border, the keys in the body
+    a.runner = Some(entry(true, false, json!("tests")));
+    let (b, _) = render(&a, &zoom(Part::Live), 120, 20);
+    assert!(
+        row(&b, 0).contains("◆ you're steering · step 3 ready: tests"),
+        "{}",
+        row(&b, 0)
+    );
+    let text = body(&b);
+    assert!(
+        text.contains(
+            "enter: open the agent's session · p: hand back (/next) · a: ask before each step [off]"
+        ),
+        "{text}"
+    );
+    // held (ask before each step on): the other line, and the switch reads on
+    a.runner = Some(entry(false, true, json!("tests")));
+    let (b, _) = render(&a, &zoom(Part::Live), 140, 20);
+    assert!(
+        row(&b, 0).contains("◆ step 3 ready: tests · /next to start it"),
+        "{}",
+        row(&b, 0)
+    );
+    assert!(
+        body(&b).contains("a: ask before each step [on]"),
+        "{}",
+        body(&b)
+    );
+    // neither: no line on the border
+    a.runner = Some(entry(false, false, Value::Null));
+    let (b, _) = render(&a, &zoom(Part::Live), 120, 20);
+    assert!(!row(&b, 0).contains("◆ "), "{}", row(&b, 0));
+    // a step that is not Claude's has no keys line
+    a.runner = Some(
+        json!({"tickets": [{"id": "T-1", "step": "cargo test", "index": 3,
+        "total": 5, "claude": false, "job": "j"}]}),
+    );
+    let (b, _) = render(&a, &zoom(Part::Live), 120, 20);
+    assert!(!body(&b).contains("hand back (/next)"), "{}", body(&b));
 }

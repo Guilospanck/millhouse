@@ -604,7 +604,7 @@ impl TicketTools {
     }
 
     #[tool(
-        description = "Send a message to the agent of a ticket at any time before done. While a run is under way it is typed into the ticket's session when the agent is idle (it steers: the next step waits for /next), else held and typed when the agent stops (with a question pending, it is the answer). When no run is under way it starts a follow-up run (mode \"follow_up\", default) or is typed into the session without a run (mode \"quick\"). It may start with /. 1 to 4000 characters (may be empty with images). images: up to 4 PNG, JPEG, GIF or WebP files as base64 `data` (each at most 3840 KB, optional `name`), given to the agent as file paths. Returns {\"status\":\"sent\"|\"started\"}, \"held: it will be typed when the agent stops\", or why not."
+        description = "Send a message to the agent of a ticket at any time before done. While a run is under way it is typed into the ticket's session when the agent is idle (it steers: the next step waits for /next), else held and typed when the agent stops (with a question pending, it is the answer). When no run is under way it starts a follow-up run (mode \"follow_up\", default) or is typed into the session without a run (mode \"quick\"). It may start with /. 1 to 4000 characters (may be empty with images). images: up to 4 PNG, JPEG, GIF or WebP files as base64 `data` (each at most 3840 KB, optional `name`), given to the agent as file paths. Returns {\"status\":\"sent\"|\"queued\"|\"started\"}, \"held: it will be typed when the agent stops\", or why not."
     )]
     async fn message_agent(&self, Parameters(p): Parameters<MessageParams>) -> CallToolResult {
         let id = p.id.clone();

@@ -354,6 +354,9 @@ mod tests {
             job: None,
             claude: false,
             first_line: Default::default(),
+            steering: false,
+            held: false,
+            ready: None,
         };
         let failed = Event::End {
             seq: 4,

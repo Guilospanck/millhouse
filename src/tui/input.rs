@@ -51,10 +51,12 @@ pub enum Action {
     Unqueue,
     Hide(Part),
     Zoom,
-    /// `F`: a tmux split that follows the live feed (`millhouse follow`).
-    LiveSplit,
-    /// `L` in the live part: a tmux split with the ticket's kept Claude session.
-    Claude,
+    /// `enter` in the live part: a tmux split attached to the ticket's Claude session.
+    AttachSession,
+    /// `p`: hand the steered session back to the pipeline (`/next`).
+    HandBack,
+    /// `a`: toggle "ask before each step" for the ticket.
+    ToggleAskBefore,
     Shell,
     Search,
     Keys,
@@ -95,7 +97,7 @@ pub const KEYS: &[(&str, &str)] = &[
     (":q + enter", "quit"),
     (
         "{ / }, enter",
-        "in the live part: pick a tool box, expand or collapse it",
+        "in the zoomed live part: pick a tool box, expand or collapse it",
     ),
     (
         "i",
@@ -116,10 +118,11 @@ pub const KEYS: &[(&str, &str)] = &[
     ("z", "zoom the focused part (z or esc goes back)"),
     ("esc", "leave zoom"),
     (
-        "L",
-        "the ticket's claude session, resumed in a tmux split (live part)",
+        "enter",
+        "in the live part: open the agent's session in a tmux split",
     ),
-    ("F", "split a tmux pane with a running ticket's live feed"),
+    ("p", "hand the session back to the pipeline (/next)"),
+    ("a", "toggle ask before each step"),
     ("t", "shell in the ticket's worktree (tmux)"),
     ("G", "follow the end of the live feed"),
     ("/", "search"),
@@ -188,6 +191,7 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
     }
     match k.code {
         KeyCode::Tab => Some(NextTab),
+        KeyCode::Enter if ctx.focus == Part::Live && !ctx.zoomed => Some(AttachSession),
         KeyCode::Enter => Some(Open),
         KeyCode::Esc => ctx.zoomed.then_some(Zoom),
         KeyCode::Char(c) => Some(match c {
@@ -203,9 +207,9 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
             'N' => NewProject,
             'R' => RefreshAgents,
             'H' => MoveCard(Dir::Left),
-            'L' if ctx.focus == Part::Live => Claude,
-            'F' => LiveSplit,
             'L' => MoveCard(Dir::Right),
+            'p' => HandBack,
+            'a' => ToggleAskBefore,
             'e' => Edit,
             'q' => Queue,
             'u' => Unqueue,

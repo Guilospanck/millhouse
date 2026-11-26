@@ -1,10 +1,9 @@
-//! Live panes, the shell and the kept Claude session in tmux. Every command is built as an argument list and run
+//! The shell and the attach to the agent's session in tmux. Every command is built as an argument list and run
 //! without a shell; the ticket id is checked first; nothing secret is passed on.
 
 use crate::playbook::TicketFiles;
 use crate::runner::sandbox_name;
 use crate::ticket::Context;
-use std::io;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -25,33 +24,6 @@ fn check(id: &str) -> Result<(), String> {
         return Err("needs tmux".into());
     }
     Ok(())
-}
-
-/// The argument list that splits the window: beside, or below when `narrow`. The caller
-/// has checked `ticket`. A new pane gets the tmux server's environment, not ours, so a
-/// `home` (our `MILLHOUSE_HOME`, a path and no secret) is passed with `-e` (tmux 3.0+).
-pub fn split_argv(
-    exe: &str,
-    ticket: &str,
-    agent: Option<usize>,
-    narrow: bool,
-    home: Option<&str>,
-) -> Vec<String> {
-    let mut v: Vec<String> = ["tmux", "split-window", if narrow { "-v" } else { "-h" }]
-        .map(String::from)
-        .to_vec();
-    if let Some(h) = home {
-        v.push("-e".into());
-        v.push(format!("MILLHOUSE_HOME={h}"));
-    }
-    v.extend([exe, "follow", ticket].map(String::from));
-    if let Some(n) = agent {
-        v.push("--agent".into());
-        v.push(n.to_string());
-    }
-    // the pane stays open after the feed ends, until a key: it shows why it ended
-    v.push("--hold".into());
-    v
 }
 
 /// The argument list that asks whether the project's sandbox exists.
@@ -93,31 +65,21 @@ pub fn shell_argv(ticket: &str, project: &str, context: Context) -> Vec<String> 
     .to_vec()
 }
 
-/// A Claude session id as Claude Code writes it: letters, digits, `-` and `_`, not starting
-/// with `-` (so it is never read as a flag), at most 128 characters.
-pub fn session_id_ok(id: &str) -> bool {
-    (1..=128).contains(&id.len())
-        && !id.starts_with('-')
-        && id
+/// A sandbox name as millhouse builds it: letters, digits, `-` and `_`, not starting with
+/// `-` (so it is never read as a flag), at most 128 characters.
+pub fn sandbox_ok(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && !name.starts_with('-')
+        && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// The argument list that splits the window (beside, or below when `narrow`) with an
-/// interactive `claude --resume <session>` in the project's sandbox, started in the
-/// ticket's worktree: the folder the runner's Claude steps start in, which Claude Code
-/// files the session under. It runs without permission prompts as those steps do (the
-/// sandbox is the boundary), and without the dialog that asks to accept that mode; the
-/// credentials are the sandbox's own. The caller has checked
-/// `ticket` and `session`.
-pub fn claude_argv(
-    ticket: &str,
-    project: &str,
-    context: Context,
-    session: &str,
-    narrow: bool,
-) -> Vec<String> {
-    let worktree = TicketFiles::for_ticket(ticket).worktree();
+/// attach to the ticket's tmux session inside the sandbox, which the server has made sure
+/// is there. The session is named exactly (`=<ticket>`), never a pane by index. The caller
+/// has checked `ticket` and `sandbox`.
+pub fn attach_argv(sandbox: &str, ticket: &str, narrow: bool) -> Vec<String> {
     [
         "tmux",
         "split-window",
@@ -126,45 +88,25 @@ pub fn claude_argv(
         "sandbox",
         "exec",
         "-n",
-        &sandbox_name(context, project),
+        sandbox,
         "--tty",
-        "--workdir",
-        &worktree,
         "--",
-        "claude",
-        "--resume",
-        session,
-        "--dangerously-skip-permissions",
-        "--settings",
-        SKIP_BYPASS_PROMPT,
+        "tmux",
+        "attach",
+        "-t",
+        &format!("={ticket}"),
     ]
     .map(String::from)
     .to_vec()
 }
 
-/// Settings for the interactive claude of `L`: no "accept bypass permissions mode?" dialog
-/// first (the runner's `-p` calls never show it). The sandbox is the boundary, as for them.
-const SKIP_BYPASS_PROMPT: &str = r#"{"skipDangerousModePermissionPrompt":true}"#;
-
-/// Split the tmux window with the ticket's kept Claude session, resumed interactively.
-pub fn claude(
-    ticket: &str,
-    project: &str,
-    context: Context,
-    session: &str,
-    narrow: bool,
-) -> Result<(), String> {
-    if !session_id_ok(session) {
-        return Err(format!("not a session id: {session}"));
+/// Split the tmux window with an attach to ticket `ticket`'s session in `sandbox`.
+pub fn attach(sandbox: &str, ticket: &str, narrow: bool) -> Result<(), String> {
+    if !sandbox_ok(sandbox) {
+        return Err(format!("not a sandbox name: {sandbox}"));
     }
     check(ticket)?;
-    if !succeeds_within(&get_argv(project, context), GET_LIMIT) {
-        return Err(format!("no sandbox for {project}"));
-    }
-    if succeeds_within(
-        &claude_argv(ticket, project, context, session, narrow),
-        GET_LIMIT,
-    ) {
+    if succeeds_within(&attach_argv(sandbox, ticket, narrow), GET_LIMIT) {
         Ok(())
     } else {
         Err("tmux could not split the window".into())
@@ -202,27 +144,6 @@ fn succeeds_within(argv: &[String], limit: Duration) -> bool {
     }
 }
 
-/// Split the tmux window with `millhouse follow <ticket> [--agent <n>] --hold`.
-pub fn split_live(ticket: &str, agent: Option<usize>, narrow: bool) -> io::Result<()> {
-    check(ticket).map_err(io::Error::other)?;
-    let exe = std::env::current_exe()?;
-    let home = std::env::var("MILLHOUSE_HOME")
-        .ok()
-        .filter(|h| !h.is_empty());
-    let argv = split_argv(
-        &exe.to_string_lossy(),
-        ticket,
-        agent,
-        narrow,
-        home.as_deref(),
-    );
-    if succeeds_within(&argv, GET_LIMIT) {
-        Ok(())
-    } else {
-        Err(io::Error::other("tmux could not split the window"))
-    }
-}
-
 /// Open a tmux window with a shell in the project's sandbox.
 pub fn shell(ticket: &str, project: &str, context: Context) -> Result<(), String> {
     check(ticket)?;
@@ -248,57 +169,6 @@ mod tests {
         assert!(!ticket_id_ok("T-12345678901"));
         assert!(!ticket_id_ok("X-1"));
         assert!(!ticket_id_ok("T-1; rm"));
-    }
-
-    #[test]
-    fn split_argv_uses_follow_and_validated_id() {
-        let v = split_argv("/bin/millhouse", "T-0031", None, false, None);
-        assert_eq!(
-            v,
-            [
-                "tmux",
-                "split-window",
-                "-h",
-                "/bin/millhouse",
-                "follow",
-                "T-0031",
-                "--hold"
-            ]
-        );
-        let v = split_argv("/bin/millhouse", "T-0031", Some(2), true, None);
-        assert_eq!(
-            v,
-            [
-                "tmux",
-                "split-window",
-                "-v",
-                "/bin/millhouse",
-                "follow",
-                "T-0031",
-                "--agent",
-                "2",
-                "--hold"
-            ]
-        );
-    }
-
-    #[test]
-    fn split_argv_passes_the_home_with_a_space() {
-        let v = split_argv("/bin/millhouse", "T-1", None, false, Some("/tmp/my home"));
-        assert_eq!(
-            v,
-            [
-                "tmux",
-                "split-window",
-                "-h",
-                "-e",
-                "MILLHOUSE_HOME=/tmp/my home",
-                "/bin/millhouse",
-                "follow",
-                "T-1",
-                "--hold"
-            ]
-        );
     }
 
     #[test]
@@ -328,8 +198,8 @@ mod tests {
     }
 
     #[test]
-    fn claude_argv_resumes_the_session_in_the_sandbox_and_the_worktree() {
-        let v = claude_argv("T-0008", "millhouse", Context::Personal, "4f1c-9a", false);
+    fn attach_argv_targets_the_ticket_session_exactly() {
+        let v = attach_argv("mh-p-millhouse", "T-1", false);
         assert_eq!(
             v,
             [
@@ -342,42 +212,31 @@ mod tests {
                 "-n",
                 "mh-p-millhouse",
                 "--tty",
-                "--workdir",
-                "/sandbox/tickets/T-0008/repo",
                 "--",
-                "claude",
-                "--resume",
-                "4f1c-9a",
-                "--dangerously-skip-permissions",
-                "--settings",
-                r#"{"skipDangerousModePermissionPrompt":true}"#
+                "tmux",
+                "attach",
+                "-t",
+                "=T-1"
             ]
         );
-        let v = claude_argv("T-1", "app", Context::Work, "s", true);
-        assert_eq!(v[2], "-v");
-        // an interactive claude: no -p, no stream-json, no inbox
+        assert_eq!(attach_argv("mh-w-app", "T-0031", true)[2], "-v");
+        // an attach: no new Claude, no pane by index
         assert!(
             !v.iter()
-                .any(|a| a == "-p" || a.contains("stream-json") || a.contains("inbox"))
+                .any(|a| a == "claude" || a == "-p" || a.contains("pane"))
         );
     }
 
     #[test]
-    fn a_session_id_that_is_not_one_is_refused_before_any_command() {
-        assert!(session_id_ok("8a1d2f3c-4b5e-6f70-8192-a3b4c5d6e7f8"));
-        for bad in [
-            "",
-            "-p",
-            "--settings",
-            "a b",
-            "a;b",
-            "a/b",
-            &"x".repeat(129),
-        ] {
-            assert!(!session_id_ok(bad), "{bad}");
-            let e = claude("T-1", "app", Context::Work, bad, false).unwrap_err();
-            assert!(e.starts_with("not a session id"), "{e}");
+    fn a_bad_ticket_or_sandbox_is_refused_before_any_command() {
+        for bad in ["../x", "T-1 2", "T-1;ls", "-n", "T-", "", "=T-1"] {
+            assert!(attach("mh-p-app", bad, false).is_err(), "{bad}");
         }
+        for bad in ["", "-n", "a b", "a;b", "a/b", &"x".repeat(129)] {
+            let e = attach(bad, "T-1", false).unwrap_err();
+            assert!(e.starts_with("not a sandbox name"), "{e}");
+        }
+        assert!(sandbox_ok("mh-p-millhouse"));
     }
 
     #[test]
@@ -396,7 +255,7 @@ mod tests {
         for bad in ["../x", "T-1 2", "T-1;ls", "-n", "T-"] {
             let e = shell(bad, "app", Context::Work).unwrap_err();
             assert!(e.starts_with("not a ticket id"), "{e}");
-            assert!(split_live(bad, None, false).is_err());
+            assert!(attach("mh-p-app", bad, false).is_err());
         }
     }
 
@@ -409,10 +268,7 @@ mod tests {
             shell("T-1", "app", Context::Work).unwrap_err(),
             "needs tmux"
         );
-        assert_eq!(
-            split_live("T-1", None, false).unwrap_err().to_string(),
-            "needs tmux"
-        );
+        assert_eq!(attach("mh-p-app", "T-1", false).unwrap_err(), "needs tmux");
     }
 
     #[test]
@@ -422,9 +278,8 @@ mod tests {
         let token = "not-a-ticket";
         assert!(!ticket_id_ok(token));
         let all: Vec<String> = [
-            split_argv("/x/millhouse", "T-1", Some(1), false, None),
+            attach_argv("mh-w-app", "T-1", false),
             shell_argv("T-1", "app", Context::Work),
-            claude_argv("T-1", "app", Context::Work, "s-1", false),
             get_argv("app", Context::Work),
         ]
         .concat();

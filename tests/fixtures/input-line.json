@@ -368,7 +368,7 @@
   "target": null,
   "expect": {
    "kind": "choose",
-   "text": "> follow-up run (tab: quick turn)"
+   "text": "> follow-up run (tab: type to the session)"
   }
  },
  {
@@ -384,7 +384,7 @@
   "target": null,
   "expect": {
    "kind": "choose",
-   "text": "> quick turn (tab: follow-up run)"
+   "text": "> type to the session (tab: follow-up run)"
   }
  },
  {
@@ -400,7 +400,7 @@
   "target": null,
   "expect": {
    "kind": "choose",
-   "text": "> follow-up run (tab: quick turn)"
+   "text": "> follow-up run (tab: type to the session)"
   }
  },
  {
@@ -416,7 +416,7 @@
   "target": null,
   "expect": {
    "kind": "choose",
-   "text": "> follow-up run (tab: quick turn)"
+   "text": "> follow-up run (tab: type to the session)"
   }
  },
  {
@@ -438,7 +438,7 @@
   "target": null,
   "expect": {
    "kind": "choose",
-   "text": "> follow-up run (tab: quick turn)"
+   "text": "> follow-up run (tab: type to the session)"
   }
  }
 ]

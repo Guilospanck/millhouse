@@ -330,6 +330,9 @@ mod tests {
             job: None,
             claude: false,
             first_line: Default::default(),
+            steering: false,
+            held: false,
+            ready: None,
         }
     }
 
@@ -342,6 +345,9 @@ mod tests {
             job: Some("j".into()),
             claude: true,
             first_line: Default::default(),
+            steering: false,
+            held: false,
+            ready: None,
         }
     }
 

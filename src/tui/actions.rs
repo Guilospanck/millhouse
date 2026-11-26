@@ -3,7 +3,6 @@
 //! The server is reached through [`ApiLike`] so tests use a fake; tmux through [`Tmux`].
 //! Only `ApiErr::message` is ever shown: the client has already kept the token out of it.
 
-use super::agents::AgentKey;
 use super::client::{Api, ApiErr, DoneKind, Msg};
 use super::computers::Computer;
 use super::editor::Editor;
@@ -20,7 +19,6 @@ use crate::store::{NewTicket, TicketPatch};
 use crate::ticket::{Context, Status, Ticket};
 use crossterm::event::{KeyEvent, KeyEventKind, MouseEvent};
 use serde_json::Value;
-use std::io;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -50,6 +48,11 @@ pub trait ApiLike {
     async fn add_project(&self, p: &Value) -> Result<Value, ApiErr>;
     async fn refresh_agent_setup(&self, project: &str) -> Result<Vec<Value>, ApiErr>;
     async fn add_comment(&self, id: &str, text: &str) -> Result<(), ApiErr>;
+    /// The sandbox and tmux session name of the ticket's session, started when gone.
+    async fn ensure_session(&self, id: &str) -> Result<(String, String), ApiErr>;
+    /// `typed` or `cleared`.
+    async fn hand_back(&self, id: &str) -> Result<String, ApiErr>;
+    async fn ask_before(&self, id: &str, on: bool) -> Result<(), ApiErr>;
 }
 
 impl ApiLike for Api {
@@ -93,41 +96,32 @@ impl ApiLike for Api {
     async fn add_comment(&self, id: &str, text: &str) -> Result<(), ApiErr> {
         Api::add_comment(self, id, text).await
     }
+    async fn ensure_session(&self, id: &str) -> Result<(String, String), ApiErr> {
+        Api::ensure_session(self, id).await
+    }
+    async fn hand_back(&self, id: &str) -> Result<String, ApiErr> {
+        Api::hand_back(self, id).await
+    }
+    async fn ask_before(&self, id: &str, on: bool) -> Result<(), ApiErr> {
+        Api::ask_before(self, id, on).await
+    }
 }
 
 /// What the app asks of tmux.
 pub trait Tmux {
-    fn split_live(&self, ticket: &str, agent: Option<usize>, narrow: bool) -> io::Result<()>;
     fn shell(&self, ticket: &str, project: &str, context: Context) -> Result<(), String>;
-    /// A split with an interactive `claude --resume <session>` in the ticket's sandbox.
-    fn claude(
-        &self,
-        ticket: &str,
-        project: &str,
-        context: Context,
-        session: &str,
-        narrow: bool,
-    ) -> Result<(), String>;
+    /// A split attached to the ticket's tmux session in `sandbox`.
+    fn attach(&self, sandbox: &str, ticket: &str, narrow: bool) -> Result<(), String>;
 }
 
 pub struct RealTmux;
 
 impl Tmux for RealTmux {
-    fn split_live(&self, ticket: &str, agent: Option<usize>, narrow: bool) -> io::Result<()> {
-        tmux::split_live(ticket, agent, narrow)
-    }
     fn shell(&self, ticket: &str, project: &str, context: Context) -> Result<(), String> {
         tmux::shell(ticket, project, context)
     }
-    fn claude(
-        &self,
-        ticket: &str,
-        project: &str,
-        context: Context,
-        session: &str,
-        narrow: bool,
-    ) -> Result<(), String> {
-        tmux::claude(ticket, project, context, session, narrow)
+    fn attach(&self, sandbox: &str, ticket: &str, narrow: bool) -> Result<(), String> {
+        tmux::attach(sandbox, ticket, narrow)
     }
 }
 
@@ -208,23 +202,19 @@ pub enum Job {
         project: String,
         ticket: Option<String>,
     },
-    Split {
+    /// `enter` in the live part, first the server's part: make sure the ticket's session
+    /// is there (see [`resolve_attach`]).
+    Attach { ticket: String, narrow: bool },
+    /// Then the tmux part: a split attached to the session in the sandbox.
+    AttachPane {
+        sandbox: String,
         ticket: String,
-        agent: Option<usize>,
         narrow: bool,
     },
     Shell {
         ticket: String,
         project: String,
         context: Context,
-    },
-    /// `L`: the ticket's kept Claude session in a split.
-    Claude {
-        ticket: String,
-        project: String,
-        context: Context,
-        session: String,
-        narrow: bool,
     },
     /// `serve --detach` on the named computer (the board's).
     StartServer { computer: String },
@@ -288,18 +278,23 @@ pub async fn run_api_job<A: ApiLike>(api: &A, job: &Job) -> Msg {
     }
 }
 
-/// Run a [`Job::Split`], [`Job::Shell`] or [`Job::Claude`] (blocking: call it off the UI
-/// loop).
+/// The server's part of a [`Job::Attach`]: the ticket's session is made sure of (started
+/// when gone, never a second time when alive). The tmux job to run next, or why not.
+pub async fn resolve_attach<A: ApiLike>(api: &A, job: &Job) -> Result<Job, String> {
+    let Job::Attach { ticket, narrow } = job else {
+        return Err("not an attach job".into());
+    };
+    let (sandbox, tmux) = api.ensure_session(ticket).await.map_err(|e| e.message)?;
+    Ok(Job::AttachPane {
+        sandbox,
+        ticket: tmux,
+        narrow: *narrow,
+    })
+}
+
+/// Run a [`Job::Shell`] or [`Job::AttachPane`] (blocking: call it off the UI loop).
 pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
     let result = match job {
-        Job::Split {
-            ticket,
-            agent,
-            narrow,
-        } => tmux
-            .split_live(ticket, *agent, *narrow)
-            .map(|()| String::new())
-            .map_err(|e| e.to_string()),
         Job::Shell {
             ticket,
             project,
@@ -307,17 +302,16 @@ pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
         } => tmux
             .shell(ticket, project, *context)
             .map(|()| String::new()),
-        Job::Claude {
+        Job::AttachPane {
+            sandbox,
             ticket,
-            project,
-            context,
-            session,
             narrow,
         } => tmux
-            .claude(ticket, project, *context, session, *narrow)
+            .attach(sandbox, ticket, *narrow)
             .map(|()| String::new()),
         Job::Project { .. }
         | Job::RefreshAgents { .. }
+        | Job::Attach { .. }
         | Job::StartServer { .. }
         | Job::Mcp { .. } => Err("not a tmux job".into()),
     };
@@ -720,62 +714,56 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 save_layout(app, layout, ui, now);
             }
             Action::Zoom => layout.zoom_toggle(),
-            Action::LiveSplit => {
-                let Some(id) = app.followed.clone().or_else(|| selected_id(app)) else {
-                    return app.set_flash("no agent to follow", now);
-                };
-                // `millhouse follow` ends at once when the ticket has no run: the pane
-                // would close as it opens
-                if let Some(t) = app.find(&id)
-                    && !matches!(t.status, Status::Working | Status::NeedsYou)
-                {
-                    let words = serde_json::to_value(t.status)
-                        .ok()
-                        .and_then(|v| v.as_str().map(|s| s.replace('_', " ")))
-                        .unwrap_or_default();
-                    return app.set_flash(format!("{id} is {words}: no run to follow"), now);
-                }
-                let idx = app.agents.get(&id).and_then(|a| {
-                    let l = a.list();
-                    l.iter()
-                        .position(|v| v.key == app.agent && v.key != AgentKey::Main)
-                });
-                app.set_flash("opening pane...", now);
-                ui.jobs.push(Job::Split {
-                    ticket: id,
-                    agent: idx,
-                    narrow: ui.narrow,
-                });
-            }
-            Action::Claude => {
-                let Some(t) = app
-                    .followed
-                    .clone()
-                    .or_else(|| selected_id(app))
-                    .and_then(|id| app.find(&id).cloned())
-                else {
+            Action::AttachSession => {
+                let Some(t) = live_ticket(app) else {
                     return app.set_flash("no ticket in the live part", now);
                 };
                 if t.status == Status::Done {
-                    return app.set_flash("the ticket is done; its worktree is gone", now);
+                    return app.set_flash("the ticket is done; its session is gone", now);
                 }
-                let Some(session) = kept_session(app, &t.id) else {
+                if kept_session(app, &t.id).is_none() {
                     return app.set_flash("no agent session yet", now);
-                };
-                let Some(context) = t.context else {
-                    return app.set_flash("the ticket has no context; edit it first", now);
-                };
-                let Some(project) = t.project else {
-                    return app.set_flash("ticket has no project", now);
-                };
-                app.set_flash("opening claude...", now);
-                ui.jobs.push(Job::Claude {
+                }
+                app.set_flash("opening the agent's session...", now);
+                ui.jobs.push(Job::Attach {
                     ticket: t.id,
-                    project,
-                    context,
-                    session,
                     narrow: ui.narrow,
                 });
+            }
+            Action::HandBack => {
+                let Some(t) = live_ticket(app) else {
+                    return app.set_flash("no ticket in the live part", now);
+                };
+                match self.api.hand_back(&t.id).await {
+                    Ok(how) if how == "typed" => app.set_flash("handed back: /next typed", now),
+                    Ok(_) => app.set_flash(
+                        "handed back: the next step starts when the agent stops",
+                        now,
+                    ),
+                    Err(e) => app.set_flash(e.message, now),
+                }
+                app.needs_reload = true;
+            }
+            Action::ToggleAskBefore => {
+                let Some(t) = live_ticket(app) else {
+                    return app.set_flash("no ticket in the live part", now);
+                };
+                let on = !crate::tui::view::runner_entry(app, &t.id)
+                    .and_then(|e| e.get("held"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                match self.api.ask_before(&t.id, on).await {
+                    Ok(()) => app.set_flash(
+                        if on {
+                            "ask before each step: on"
+                        } else {
+                            "ask before each step: off"
+                        },
+                        now,
+                    ),
+                    Err(e) => app.set_flash(e.message, now),
+                }
+                app.needs_reload = true;
             }
             Action::Shell => {
                 // the live part's keys act on the ticket it shows
@@ -904,6 +892,14 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
             Err(e) => app.set_flash(e.message, now),
         }
     }
+}
+
+/// The ticket the live part shows: the followed one, else the selected one.
+fn live_ticket(app: &App) -> Option<Ticket> {
+    app.followed
+        .clone()
+        .or_else(|| selected_id(app))
+        .and_then(|id| app.find(&id).cloned())
 }
 
 /// The id of the Claude session the runner keeps for ticket `id` (`/api/runner`

@@ -763,6 +763,9 @@ pub struct RunnerStatus(
     /// How to set a ticket's "ask before each step" switch; unset while the runner is not
     /// running.
     Arc<RwLock<Option<AskBeforeSetter>>>,
+    /// How to make sure a ticket's tmux session is there to attach to; unset while the
+    /// runner is not running.
+    Arc<RwLock<Option<Sessioner>>>,
 );
 
 /// A ticket's chat, as the board shows it.
@@ -770,8 +773,8 @@ pub struct RunnerStatus(
 pub struct Chat {
     /// Whether a Claude session is kept to follow up.
     pub session: bool,
-    /// The kept session's id: the terminal app's `L` resumes it interactively in the
-    /// sandbox (`claude --resume`). Left out when none is kept.
+    /// The kept session's id: the terminal app's `enter` in the live part attaches to the
+    /// ticket's session (started again when gone). Left out when none is kept.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     pub queued: Vec<Queued>,
@@ -797,6 +800,11 @@ pub type HandBacker = Arc<dyn Fn(String) -> HandBackFuture + Send + Sync>;
 /// `(ticket id, on)`.
 pub type AskBeforeFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 pub type AskBeforeSetter = Arc<dyn Fn(String, bool) -> AskBeforeFuture + Send + Sync>;
+/// What a running runner does when a client wants to attach to ticket `id`'s session: it
+/// is started if gone, and `(sandbox name, tmux session name)` is answered.
+pub type SessionFuture =
+    Pin<Box<dyn Future<Output = Result<(String, String), HandBackError>> + Send>>;
+pub type Sessioner = Arc<dyn Fn(String) -> SessionFuture + Send + Sync>;
 /// Follow a job's events: `(job id, whether it is a Claude step's job)`.
 pub type LiveSource = Arc<dyn Fn(String, bool) -> Subscription + Send + Sync>;
 
@@ -811,6 +819,7 @@ impl Default for RunnerStatus {
             Arc::new(watch::Sender::new(())),
             Arc::default(),
             Arc::new(RwLock::new(NO_RUN_LIMIT)),
+            Arc::default(),
             Arc::default(),
             Arc::default(),
             Arc::default(),
@@ -1087,6 +1096,7 @@ impl RunnerStatus {
         self.set_messenger(None);
         self.set_hand_backer(None);
         self.set_ask_before_setter(None);
+        self.set_sessioner(None);
         self.set_live(None);
         *self.0.write().unwrap_or_else(|e| e.into_inner()) = (false, Some(reason.into()));
     }
@@ -1132,6 +1142,17 @@ impl RunnerStatus {
     /// runner is not running.
     pub fn ask_before_setter(&self) -> Option<AskBeforeSetter> {
         self.12.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Set (or clear) the function that makes sure a ticket's session is there to attach to.
+    pub fn set_sessioner(&self, a: Option<Sessioner>) {
+        *self.13.write().unwrap_or_else(|e| e.into_inner()) = a;
+    }
+
+    /// The function that makes sure a ticket's session is there to attach to; `None`
+    /// while the runner is not running.
+    pub fn sessioner(&self) -> Option<Sessioner> {
+        self.13.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Set (or clear) the function that follows a job's events.

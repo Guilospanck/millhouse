@@ -28,6 +28,8 @@ const CALL_WAIT: Duration = Duration::from_secs(30);
 /// A message to the agent: longer than the server's longest wait for it, so the reply
 /// (sent or not) is seen rather than a timeout.
 pub const MESSAGE_WAIT: Duration = Duration::from_secs(180);
+/// Starting a gone session in the sandbox can take a while.
+const SESSION_WAIT: Duration = Duration::from_secs(90);
 /// Creating a repository runs `gh` on the server, which has its own 60 second limit.
 const PROJECT_WAIT: Duration = Duration::from_secs(90);
 /// The server allows 1200 s to sync one sandbox (`agent_sync_secs`) and a refresh syncs one
@@ -95,10 +97,23 @@ impl std::fmt::Display for ApiErr {
 
 impl std::error::Error for ApiErr {}
 
-/// The server's answer to a message: `{"status": "sent" | "queued" | "started"}`.
+/// The server's answer to a message: `{"status": "sent" | "held" | "queued" | "started"}`.
 #[derive(serde::Deserialize)]
 struct MessageReply {
     status: Sent,
+}
+
+/// The server's answer to `POST /api/tickets/{id}/session`.
+#[derive(serde::Deserialize)]
+struct SessionReply {
+    sandbox: String,
+    tmux: String,
+}
+
+/// The server's answer to `POST /api/tickets/{id}/next`.
+#[derive(serde::Deserialize)]
+struct HandBackReply {
+    handed_back: String,
 }
 
 impl ApiErr {
@@ -445,6 +460,40 @@ impl Api {
         Ok(reply.status)
     }
 
+    /// Make sure the ticket's tmux session is there (started when gone) and say where:
+    /// `(sandbox name, tmux session name)`.
+    pub async fn ensure_session(&self, id: &str) -> Result<(String, String), ApiErr> {
+        check_id(id)?;
+        let r: SessionReply = self
+            .post(&format!("/api/tickets/{id}/session"), None, SESSION_WAIT)
+            .await?;
+        Ok((r.sandbox, r.tmux))
+    }
+
+    /// Hand the steered session back to the pipeline (`/next`): `typed` when `/next` went
+    /// into an idle session, `cleared` when a busy one gets the next step at its stop.
+    pub async fn hand_back(&self, id: &str) -> Result<String, ApiErr> {
+        check_id(id)?;
+        let r: HandBackReply = self
+            .post(&format!("/api/tickets/{id}/next"), None, CALL_WAIT)
+            .await?;
+        Ok(r.handed_back)
+    }
+
+    /// Switch the ticket's "ask before each step" on or off.
+    pub async fn ask_before(&self, id: &str, on: bool) -> Result<(), ApiErr> {
+        check_id(id)?;
+        let body = serde_json::json!({ "on": on });
+        let _: Value = self
+            .post(
+                &format!("/api/tickets/{id}/ask-before"),
+                Some(&body),
+                CALL_WAIT,
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn set_status(&self, id: &str, status: Status) -> Result<Ticket, ApiErr> {
         check_id(id)?;
         let body = serde_json::json!({ "status": status });
@@ -633,10 +682,13 @@ struct Resume {
 impl Resume {
     /// Note an event; whether it is to be passed on (a repeat of one already seen is not).
     fn take(&mut self, e: &LiveEvent) -> bool {
-        if let LiveEvent::Step { job, .. } = e {
-            // A step event starts a job's numbering over.
-            self.job = job.clone();
-            self.after = 0;
+        if let LiveEvent::Step { job, claude, .. } = e {
+            // A step event starts a job's numbering over; a Claude step's job told again
+            // (the steering changed) goes on with its numbers.
+            if !(*claude && job.is_some() && self.job == *job) {
+                self.job = job.clone();
+                self.after = 0;
+            }
             return true;
         }
         match crate::follow::seq_of(e) {
@@ -949,6 +1001,9 @@ mod tests {
             job: Some(job.into()),
             claude: false,
             first_line: Default::default(),
+            steering: false,
+            held: false,
+            ready: None,
         };
         let mut r = Resume::default();
         assert!(r.take(&step("j1")));
@@ -964,6 +1019,34 @@ mod tests {
         assert!(r.take(&step("j2")));
         assert_eq!((r.job.as_deref(), r.after), (Some("j2"), 0));
         assert!(r.take(&text(1)));
+    }
+
+    #[test]
+    fn a_claude_step_told_again_keeps_the_numbers_of_its_job() {
+        let step = |steering| LiveEvent::Step {
+            index: 1,
+            total: 1,
+            name: "a".into(),
+            attempt: 1,
+            job: Some("j1".into()),
+            claude: true,
+            first_line: Default::default(),
+            steering,
+            held: false,
+            ready: None,
+        };
+        let mut r = Resume::default();
+        assert!(r.take(&step(false)));
+        r.after = 7;
+        // The owner steers: the same job is announced again, its numbers go on.
+        assert!(r.take(&step(true)));
+        assert_eq!((r.job.as_deref(), r.after), (Some("j1"), 7));
+    }
+
+    #[test]
+    fn the_message_reply_parser_accepts_held() {
+        let r: MessageReply = serde_json::from_str(r#"{"status":"held"}"#).unwrap();
+        assert_eq!(r.status, Sent::Held);
     }
 
     #[test]

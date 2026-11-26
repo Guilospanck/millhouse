@@ -925,6 +925,24 @@ fn fake_ask_before(store: Store) -> millhouse::runner_state::AskBeforeSetter {
     })
 }
 
+/// A fake session start: by the ticket's title (`found`, `done`), else no session.
+fn fake_sessioner(store: Store) -> millhouse::runner_state::Sessioner {
+    use millhouse::runner::HandBackError;
+    std::sync::Arc::new(move |id: String| {
+        let store = store.clone();
+        Box::pin(async move {
+            let t = store
+                .get(&id)
+                .map_err(|e| HandBackError::Store(e.to_string()))?;
+            match t.title.as_deref() {
+                Some("found") => Ok(("mh-p-app".to_string(), id)),
+                Some("done") => Err(HandBackError::Done),
+                _ => Err(HandBackError::NoSession),
+            }
+        })
+    })
+}
+
 fn app_with_runner() -> (App, RunnerStatus) {
     let a = app();
     let status = RunnerStatus::default();
@@ -933,6 +951,7 @@ fn app_with_runner() -> (App, RunnerStatus) {
     status.set_messenger(Some(fake_messenger(a.store.clone())));
     status.set_hand_backer(Some(fake_hand_backer(a.store.clone())));
     status.set_ask_before_setter(Some(fake_ask_before(a.store.clone())));
+    status.set_sessioner(Some(fake_sessioner(a.store.clone())));
     let app = router_with_status(
         a.store.clone(),
         TOKEN.to_string(),
@@ -1077,6 +1096,33 @@ async fn next_endpoint_hands_back_and_refuses_without_a_session() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     status.set_stopped("off");
     let (s, v) = send_json(&a.app, next(&id)).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(v["error"].as_str().unwrap().contains("not running"), "{v}");
+}
+
+#[tokio::test]
+async fn session_endpoint_starts_or_finds_the_session() {
+    let (a, status) = app_with_runner();
+    let session = |id: &str| req("POST", &format!("/api/tickets/{id}/session"), Body::empty());
+    let id = mk_titled(&a, "found");
+    let (s, v) = send_json(&a.app, session(&id)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v, json!({"sandbox": "mh-p-app", "tmux": id}));
+    let id = mk_titled(&a, "none");
+    let (s, v) = send_json(&a.app, session(&id)).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(
+        v["error"].as_str().unwrap().contains("no agent session"),
+        "{v}"
+    );
+    let id = mk_titled(&a, "done");
+    let (s, v) = send_json(&a.app, session(&id)).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(v["error"].as_str().unwrap().contains("done"), "{v}");
+    let (s, _) = send_json(&a.app, session("nope-1")).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    status.set_stopped("off");
+    let (s, v) = send_json(&a.app, session(&id)).await;
     assert_eq!(s, StatusCode::CONFLICT);
     assert!(v["error"].as_str().unwrap().contains("not running"), "{v}");
 }
@@ -1472,6 +1518,35 @@ mod live {
             json!({"kind": "step", "index": 1, "total": 3, "name": "follow-up", "attempt": 1,
                 "job": "j1", "claude": true, "first_line": "owner"})
         );
+    }
+
+    #[tokio::test]
+    async fn the_live_step_event_carries_the_steering_and_is_sent_again_when_it_changes() {
+        let (a, status, f, id) = live_app();
+        f.job("j1", vec![text(1, "one")], 16);
+        let mut p = step(2, "agent", Some("j1"), true);
+        p.steering = true;
+        p.ready = Some("tests".into());
+        status.set_step(&id, p);
+        let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live")).await;
+        assert_eq!(
+            s.next().await.unwrap(),
+            json!({"kind": "step", "index": 2, "total": 3, "name": "agent", "attempt": 1,
+                "job": "j1", "claude": true, "first_line": "prompt",
+                "steering": true, "ready": "tests"})
+        );
+        assert_eq!(s.kind().await, "text:1");
+        // The owner hands back: the step is announced again, with no steering.
+        status.set_steering(&id, false, true, Some("tests".into()));
+        assert_eq!(
+            s.next().await.unwrap(),
+            json!({"kind": "step", "index": 2, "total": 3, "name": "agent", "attempt": 1,
+                "job": "j1", "claude": true, "first_line": "prompt",
+                "held": true, "ready": "tests"})
+        );
+        // A change nobody sees is not announced twice.
+        f.send("j1", text(2, "two"));
+        assert_eq!(s.kind().await, "text:2");
     }
 
     #[tokio::test]

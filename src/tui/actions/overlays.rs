@@ -21,9 +21,9 @@ fn sent_message(app: &mut App, b: &MessageBox, text: String, sent: Sent, now: In
     let flash = match (sent, b.mode) {
         (Sent::Sent, _) => "message sent",
         (Sent::Queued, _) => "message queued",
-        (Sent::Held, _) => "message held: typed when the agent stops",
+        (Sent::Held, _) => "held: it will be typed when the agent stops",
         (Sent::Started, Mode::FollowUp) => "follow-up run started",
-        (Sent::Started, Mode::Quick) => "quick turn started",
+        (Sent::Started, Mode::Quick) => "message typed into the session",
     };
     app.set_flash(flash, now);
     // the runner's chat (queue, pending start) changed: fetch it now
@@ -133,7 +133,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                     return;
                 }
                 if k.code == KeyCode::Tab {
-                    // follow-up run / quick turn, only where there is a choice
+                    // follow-up run / type to the session, only where there is a choice
                     if matches!(crate::tui::view::box_hint(app, &b), Hint::Choose(_)) {
                         b.mode = match b.mode {
                             Mode::FollowUp => Mode::Quick,

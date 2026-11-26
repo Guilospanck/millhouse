@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { agentsOf, headerRight, restartSends, hhmm, pendingSent, type SentMsg, applyEvent, emptyLive, followLive, inputHint, MAX_ROWS, messageStatus, promptRows, waitingText, emptyComposer, submitDraft, isBlank, collapse, TODO_GLYPH, rowKey, stepKey, type AgentItem, type Composer } from './live'
+import { agentsOf, headerRight, restartSends, hhmm, pendingSent, type SentMsg, applyEvent, emptyLive, followLive, inputHint, MAX_ROWS, messageStatus, promptRows, waitingText, emptyComposer, submitDraft, isBlank, collapse, TODO_GLYPH, rowKey, stepKey, steeringText, messageNotice, type AgentItem, type Composer } from './live'
 import type { Chat, LiveEvent, Mode, Status } from './types'
 import inputLine from '../../../tests/fixtures/input-line.json'
 
@@ -18,6 +18,37 @@ const tool = (seq: number, id: string): LiveEvent => ({
   summary: 'ls',
 })
 const run = (events: LiveEvent[]) => events.reduce(applyEvent, emptyLive())
+
+const stepAt = (more: Partial<Extract<LiveEvent, { kind: 'step' }>> = {}): Extract<LiveEvent, { kind: 'step' }> => ({
+  kind: 'step',
+  index: 3,
+  total: 5,
+  name: 'tests',
+  attempt: 1,
+  job: 'j1',
+  claude: true,
+  first_line: 'prompt',
+  ...more,
+})
+
+describe('steeringText', () => {
+  it('steeringText matches the server copy', () => {
+    expect(steeringText(stepAt({ steering: true, ready: 'tests' }))).toBe("◆ you're steering · step 3 ready: tests")
+    expect(steeringText(stepAt({ steering: true }))).toBe("◆ you're steering")
+    expect(steeringText(stepAt({ held: true, ready: 'tests' }))).toBe('◆ step 3 ready: tests · /next to start it')
+    // neither: no banner; held with no step waiting: none either
+    expect(steeringText(stepAt())).toBeNull()
+    expect(steeringText(stepAt({ held: true }))).toBeNull()
+    expect(steeringText(null)).toBeNull()
+  })
+})
+
+describe('messageNotice', () => {
+  it('says what a held message waits for and nothing for the others', () => {
+    expect(messageNotice({ status: 'held' })).toBe('held: it will be typed when the agent stops')
+    for (const status of ['sent', 'queued', 'started'] as const) expect(messageNotice({ status })).toBeNull()
+  })
+})
 
 describe('applyEvent', () => {
   it('events_append_in_order_and_duplicates_are_ignored', () => {
@@ -355,8 +386,8 @@ describe('inputHint', () => {
     expect(hint('working', { job: null, name: 'tests' }, none).text).toBe('> queued: goes in after "tests"')
     expect(hint('working', null, none).text).toBe('> queued: goes in when the run starts')
     expect(hint('queued', null, none).text).toBe('> queued: goes in when the run starts')
-    expect(hint('in_review', null, { ...none, session: true }).text).toBe('> follow-up run (tab: quick turn)')
-    expect(hint('in_review', null, { ...none, session: true }, 'quick').text).toBe('> quick turn (tab: follow-up run)')
+    expect(hint('in_review', null, { ...none, session: true }).text).toBe('> follow-up run (tab: type to the session)')
+    expect(hint('in_review', null, { ...none, session: true }, 'quick').text).toBe('> type to the session (tab: follow-up run)')
     expect(hint('needs_you', null, none)).toEqual({ kind: 'answer', text: '> answer the question' })
     expect(hint('done', null, none)).toEqual({ kind: 'refused', text: 'the ticket is done; its worktree is gone' })
     expect(hint('backlog', null, null)).toEqual({ kind: 'refused', text: 'no agent has worked on this ticket yet; queue it' })

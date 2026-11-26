@@ -192,7 +192,7 @@ fn message_head(hint: &Hint) -> Line<'static> {
                 Span::styled("> ", theme::bold(theme::YOU)),
                 option(*mode == Mode::FollowUp, "follow-up run"),
                 Span::raw("  "),
-                option(*mode == Mode::Quick, "quick turn"),
+                option(*mode == Mode::Quick, "type to the session"),
                 Span::raw("   "),
                 Span::styled("tab", theme::bold(theme::BRIGHT)),
                 Span::styled(" switch", theme::faint()),
@@ -673,12 +673,12 @@ mod tests {
         // no step runs: both options, the chosen one marked, and tab
         let s = message_screen(&Hint::Choose(Mode::FollowUp));
         assert!(
-            s.contains("● follow-up run  ○ quick turn   tab switch"),
+            s.contains("● follow-up run  ○ type to the session   tab switch"),
             "{s}"
         );
         let s = message_screen(&Hint::Choose(Mode::Quick));
         assert!(
-            s.contains("○ follow-up run  ● quick turn   tab switch"),
+            s.contains("○ follow-up run  ● type to the session   tab switch"),
             "{s}"
         );
         // a queued message says when it goes in, and offers no tab

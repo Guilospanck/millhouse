@@ -587,6 +587,9 @@ mod tests {
             job: None,
             claude: true,
             first_line: crate::live::FirstLine::Prompt,
+            steering: false,
+            held: false,
+            ready: None,
         }));
         assert!(a.live_open.contains(&4) && a.live_cursor == Some(4));
     }

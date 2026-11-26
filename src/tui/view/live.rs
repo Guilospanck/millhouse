@@ -13,7 +13,7 @@ use super::{
 };
 use crate::inbox::size_text;
 use crate::live::{Event, FirstLine, ImageNote};
-use crate::runner_state::Mode;
+use crate::runner_state::{Mode, StepProgress, steering_line};
 use crate::ticket::Status;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -80,6 +80,15 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
     let inner = if inner.height >= 3 {
         let row = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
         draw_input(f, app, &t.id, row);
+        Rect::new(inner.x, inner.y, inner.width, inner.height - 1)
+    } else {
+        inner
+    };
+    // a Claude step's keys: the agent works in its own session, which enter opens
+    let inner = if inner.height >= 5 && claude_step(app, &t.id) {
+        let row = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
+        let text = truncate(&session_keys(held(app, &t.id)), row.width as usize);
+        f.render_widget(Paragraph::new(Line::styled(text, theme::faint())), row);
         Rect::new(inner.x, inner.y, inner.width, inner.height - 1)
     } else {
         inner
@@ -323,6 +332,43 @@ fn draw_list(
     }
 }
 
+/// Whether the runner says the ticket's current step is a Claude step.
+fn claude_step(app: &App, id: &str) -> bool {
+    runner_entry(app, id)
+        .and_then(|e| e.get("claude"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Whether "ask before each step" is on for the ticket, as the runner says.
+fn held(app: &App, id: &str) -> bool {
+    runner_entry(app, id)
+        .and_then(|e| e.get("held"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// What the keys of a Claude step do; `held` is the switch's state.
+fn session_keys(held: bool) -> String {
+    format!(
+        "enter: open the agent's session · p: hand back (/next) · a: ask before each step [{}]",
+        if held { "on" } else { "off" }
+    )
+}
+
+/// The steering banner of the ticket's step, from the runner's entry for it.
+fn steering_banner(app: &App, id: &str) -> Option<String> {
+    let e = runner_entry(app, id)?;
+    let p = StepProgress {
+        index: usize::try_from(e.get("index")?.as_u64()?).ok()?,
+        steering: e.get("steering").and_then(Value::as_bool).unwrap_or(false),
+        held: e.get("held").and_then(Value::as_bool).unwrap_or(false),
+        ready: e.get("ready").and_then(Value::as_str).map(str::to_string),
+        ..StepProgress::default()
+    };
+    steering_line(&p)
+}
+
 fn live_title(app: &App, id: &str, name: Option<&str>) -> String {
     // the spinner only while the ticket works; afterwards the glyph of where it ended up
     let glyph = match app.find(id).map(|t| t.status) {
@@ -338,6 +384,10 @@ fn live_title(app: &App, id: &str, name: Option<&str>) -> String {
     if let Some(n) = name {
         s.push(' ');
         s.push_str(n);
+    }
+    if let Some(line) = steering_banner(app, id) {
+        s.push_str(" · ");
+        s.push_str(&line);
     }
     if app.live_scroll > 0 {
         s.push_str(" · scrolled (G follows)");
