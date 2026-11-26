@@ -25,6 +25,9 @@ pub enum AutoReply {
     Ask(String),
     /// No report: the Stop hook nudges once, then the second stop is let through.
     Silent,
+    /// The owner types into the turn first (mh.py `hook_prompt`: the `steering` marker and
+    /// `prompt{steering:true}`), then Claude makes this report.
+    Steered(Box<AutoReply>),
 }
 
 /// One ticket: its event file, the tail job following it, and the control files.
@@ -134,6 +137,12 @@ impl SimTicket {
                 self.asked = Some(step);
             }
             AutoReply::Silent => return false,
+            AutoReply::Steered(then) => {
+                self.steering = true;
+                self.emit("prompt", json!({"steering": true, "answer": false}));
+                self.replies.push_front(*then);
+                return self.report();
+            }
         }
         true
     }
@@ -213,7 +222,10 @@ impl SimTicket {
                     self.emit("handed_back", json!({}));
                     self.turn(true);
                 }
-                None => self.turn(false),
+                None => {
+                    self.emit("handed_back", json!({}));
+                    self.turn(false);
+                }
             }
         } else if text.starts_with("<task-notification>") {
             self.emit("prompt", json!({"steering": false, "answer": false}));
@@ -559,7 +571,11 @@ impl SessionSim {
                         _ => {}
                     }
                     t.controls.push(rec);
-                    t.fire();
+                    // The `hold` marker is written just before `next.json`: the stop
+                    // comes after both, so the Stop hook sees them together.
+                    if !matches!(*op, "hold" | "release") {
+                        t.fire();
+                    }
                     exec_reply(0, "", "")
                 }))
             }

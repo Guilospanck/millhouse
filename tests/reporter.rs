@@ -496,6 +496,9 @@ fn next_with_nothing_waiting_says_so() {
     assert_eq!(code, 0);
     assert!(out.contains("No step is waiting"), "{out}");
     assert_eq!(get(d.path(), "steering"), None);
+    let ev = events(d.path());
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert_eq!(ev[0]["kind"], "handed_back");
 }
 
 #[test]

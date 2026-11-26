@@ -2724,6 +2724,35 @@ mod playbooks {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_report_made_while_steering_is_judged_at_once() {
+        let env = sim(
+            &[(
+                "base.toml",
+                "[[after]]\nrun = \"cargo test\"\n[[after]]\nname = \"review\"\ninstruction = \"Review the diff.\"\n",
+            )],
+            passing(Count::default()),
+        );
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        env.fake
+            .sim()
+            .replies(&id, vec![AutoReply::Steered(Box::new(super::done()))]);
+        env.runner.tick().await;
+        let ready = || env.status.step_of(&id).and_then(|p| p.ready);
+        eventually(|| ready().as_deref() == Some("review")).await;
+        // Judged at once: the after step's shell job ran; only the next prompt waits.
+        assert!(cmds(&env).contains(&Cmd::Run("cargo test".into())));
+        assert!(env.fake.sim().typed(&id).is_empty());
+        assert_eq!(ticket(&env, &id).status, Status::Working);
+        env.runner.hand_back(&id).await.unwrap();
+        env.runner.wait_idle().await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        assert_eq!(
+            env.fake.sim().typed(&id),
+            [millhouse::session_ctl::NEXT_COMMAND]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn after_steps_run_after_the_result_check_in_order() {
         let env = sim(&[("base.toml", CARGO_TEST)], passing(Count::default()));
         let id = queued(&env, Priority::Normal, Context::Personal);
@@ -7198,5 +7227,294 @@ mod questions {
             Err(AnswerError::NotWaiting)
         ));
         assert!(env.fake.sim().typed(&id).is_empty());
+    }
+}
+
+// ---- Steering, hand-back and "ask before each step" ----
+
+mod steering {
+    use super::*;
+    use millhouse::runner::{HandBack, HandBackError};
+    use millhouse::runner_state::{StepProgress, steering_line};
+    use millhouse::session_ctl::NEXT_COMMAND;
+
+    const REVIEW: &str = "[[after]]\nname = \"review\"\ninstruction = \"Review the diff.\"\n";
+
+    /// A runner whose playbook ends with a `review` instruction step (step 4).
+    fn with_review() -> Env {
+        let env = setup_full(1, PERSONAL, true, RunnerStatus::default(), POLL, |f, _| f);
+        let dir = env.dir.path().join("playbooks");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("base.toml"), REVIEW).unwrap();
+        env
+    }
+
+    fn line(kind: &str, fields: Value) -> Value {
+        let mut l = json!({"v": 1, "at": "2026-11-26T10:00:00Z", "kind": kind});
+        l.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        l
+    }
+
+    fn ops(env: &Env, id: &str) -> Vec<String> {
+        env.fake
+            .sim()
+            .controls(id)
+            .iter()
+            .map(|c| c["op"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn ready(env: &Env, id: &str) -> Option<String> {
+        env.status.step_of(id).and_then(|p| p.ready)
+    }
+
+    /// The session's view as the run record last saved it.
+    fn view_idle(env: &Env, id: &str) -> Option<bool> {
+        env.state
+            .get(id)
+            .and_then(|r| r.session)
+            .map(|s| s.view.idle)
+    }
+
+    async fn polls(n: usize) {
+        for _ in 0..n {
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// A run whose agent step the owner steers before the agent reports: the session
+    /// stops idle, steered, with `review` ready.
+    async fn steered_at_review(env: &Env) -> String {
+        let id = queued(env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake
+            .sim()
+            .replies(&id, vec![AutoReply::Steered(Box::new(done()))]);
+        env.runner.tick().await;
+        eventually(|| ready(env, &id).as_deref() == Some("review")).await;
+        eventually(|| view_idle(env, &id) == Some(true)).await;
+        id
+    }
+
+    #[test]
+    fn steering_line_texts() {
+        let p = |steering, held, ready: Option<&str>| StepProgress {
+            step: "review".into(),
+            index: 4,
+            steering,
+            held,
+            ready: ready.map(String::from),
+            ..Default::default()
+        };
+        assert_eq!(
+            steering_line(&p(true, false, Some("run review"))).as_deref(),
+            Some("◆ you're steering · step 4 ready: run review")
+        );
+        assert_eq!(
+            steering_line(&p(true, true, None)).as_deref(),
+            Some("◆ you're steering")
+        );
+        assert_eq!(
+            steering_line(&p(false, true, Some("run review"))).as_deref(),
+            Some("◆ step 4 ready: run review · /next to start it")
+        );
+        assert_eq!(steering_line(&p(false, true, None)), None);
+        assert_eq!(steering_line(&p(false, false, Some("run review"))), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_prompt_event_during_a_step_pauses_the_next_give() {
+        let env = with_review();
+        let id = steered_at_review(&env).await;
+        polls(20).await;
+        // The next step is written, and waits: nothing typed, the Stop hook let Claude stop.
+        let next = env
+            .fake
+            .sim()
+            .controls(&id)
+            .into_iter()
+            .rfind(|c| c["op"] == "next")
+            .unwrap();
+        assert_eq!(next["step"], "4");
+        assert!(
+            !env.fake.sim().typed(&id).iter().any(|t| t == NEXT_COMMAND),
+            "{:?}",
+            env.fake.sim().typed(&id)
+        );
+        let p = env.status.step_of(&id).unwrap();
+        assert!(p.steering && !p.held, "{p:?}");
+        assert_eq!(p.ready.as_deref(), Some("review"));
+        assert_eq!(
+            steering_line(&p).as_deref(),
+            Some("◆ you're steering · step 4 ready: review")
+        );
+        assert_eq!(ticket(&env, &id).status, Status::Working);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hand_back_types_next_into_an_idle_session() {
+        let env = with_review();
+        let id = steered_at_review(&env).await;
+        assert_eq!(env.runner.hand_back(&id).await, Ok(HandBack::Typed));
+        env.runner.wait_idle().await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND]);
+        assert!(ops(&env, &id).contains(&"unsteer".to_string()));
+        // No run follows the session any more; a done ticket is refused first.
+        assert_eq!(
+            env.runner.hand_back(&id).await,
+            Err(HandBackError::NoSession)
+        );
+        env.store
+            .set_status(&id, Status::Done, None, "owner")
+            .unwrap();
+        assert_eq!(env.runner.hand_back(&id).await, Err(HandBackError::Done));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hand_back_while_busy_only_clears_steering() {
+        let env = with_review();
+        let id = steered_at_review(&env).await;
+        // A turn Claude starts itself (a sub-agent reporting back): busy.
+        env.fake.sim().emit(
+            &id,
+            line("prompt", json!({"steering": false, "answer": false})),
+        );
+        eventually(|| view_idle(&env, &id) == Some(false)).await;
+        assert_eq!(env.runner.hand_back(&id).await, Ok(HandBack::Cleared));
+        assert_eq!(ops(&env, &id).last().map(String::as_str), Some("unsteer"));
+        polls(20).await;
+        assert!(env.fake.sim().typed(&id).is_empty());
+        // At its stop the waiting step is typed.
+        env.fake.sim().emit(
+            &id,
+            line(
+                "stop",
+                json!({"reported": true, "nudged": false, "blocked": false}),
+            ),
+        );
+        env.runner.wait_idle().await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ask_before_holds_every_step_until_next() {
+        let env = with_review();
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        env.state
+            .update_ticket(&id, |t| t.ask_before = true)
+            .unwrap();
+        script_run(&env.fake, done());
+        env.runner.tick().await;
+        // Started bare; idle once its start is read, and the agent step waits.
+        eventually(|| ready(&env, &id).as_deref() == Some("agent")).await;
+        eventually(|| view_idle(&env, &id) == Some(true)).await;
+        polls(20).await;
+        let starts = env.fake.sim().starts(&id);
+        assert_eq!(starts.len(), 1);
+        assert_ne!(starts[0].last().unwrap(), NEXT_COMMAND);
+        assert!(env.fake.sim().typed(&id).is_empty());
+        let given = env
+            .state
+            .get(&id)
+            .and_then(|r| r.session)
+            .unwrap()
+            .view
+            .given;
+        assert_eq!(given, None);
+        let p = env.status.step_of(&id).unwrap();
+        assert!(p.held && !p.steering, "{p:?}");
+        assert_eq!(
+            steering_line(&p).as_deref(),
+            Some("◆ step 2 ready: agent · /next to start it")
+        );
+        assert_eq!(env.runner.hand_back(&id).await, Ok(HandBack::Typed));
+        // The next step waits too, though the agent reported unsteered.
+        eventually(|| ready(&env, &id).as_deref() == Some("review")).await;
+        eventually(|| view_idle(&env, &id) == Some(true)).await;
+        polls(20).await;
+        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND]);
+        assert_eq!(ticket(&env, &id).status, Status::Working);
+        assert_eq!(env.runner.hand_back(&id).await, Ok(HandBack::Typed));
+        env.runner.wait_idle().await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND, NEXT_COMMAND]);
+        // `hold` right before each step written.
+        let ops = ops(&env, &id);
+        let nexts: Vec<usize> = (0..ops.len()).filter(|&i| ops[i] == "next").collect();
+        assert_eq!(nexts.len(), 2, "{ops:?}");
+        for i in nexts {
+            assert_eq!(ops[i - 1], "hold", "{ops:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn set_ask_before_on_a_live_run_writes_the_marker() {
+        let env = with_review();
+        let id = steered_at_review(&env).await;
+        env.runner.set_ask_before(&id, true).await.unwrap();
+        assert!(env.state.ticket(&id).ask_before);
+        assert_eq!(ops(&env, &id).last().map(String::as_str), Some("hold"));
+        eventually(|| env.status.step_of(&id).is_some_and(|p| p.held)).await;
+        env.runner.set_ask_before(&id, false).await.unwrap();
+        assert!(!env.state.ticket(&id).ask_before);
+        assert_eq!(ops(&env, &id).last().map(String::as_str), Some("release"));
+        // Without a run, only the switch.
+        let other = queued(&env, Priority::Low, Context::Work);
+        env.store
+            .set_status(&other, Status::Backlog, None, "owner")
+            .unwrap();
+        env.runner.set_ask_before(&other, true).await.unwrap();
+        assert!(env.state.ticket(&other).ask_before);
+        assert!(env.fake.sim().controls(&other).is_empty());
+        assert_eq!(env.runner.hand_back(&id).await, Ok(HandBack::Typed));
+        env.runner.wait_idle().await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn typing_waits_for_a_stop_after_the_last_prompt() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        run_once(&env).await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        env.fake.sim().finish(&id);
+        // A prompt after the last stop (one Claude started itself): busy at the next run.
+        env.fake.sim().emit(
+            &id,
+            line("prompt", json!({"steering": false, "answer": false})),
+        );
+        env.store
+            .set_status(&id, Status::Backlog, None, "owner")
+            .unwrap();
+        env.store.queue(&id, "owner").unwrap();
+        env.runner.tick().await;
+        eventually(|| {
+            env.fake
+                .sim()
+                .controls(&id)
+                .iter()
+                .filter(|c| c["op"] == "next")
+                .count()
+                == 2
+        })
+        .await;
+        polls(20).await;
+        assert!(env.fake.sim().typed(&id).is_empty());
+        env.fake.sim().emit(
+            &id,
+            line(
+                "stop",
+                json!({"reported": false, "nudged": false, "blocked": false}),
+            ),
+        );
+        env.runner.wait_idle().await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND]);
     }
 }

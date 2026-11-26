@@ -1185,13 +1185,14 @@ mod tests {
             fake.sim().controls("T-7"),
             [json!({"op": "next", "step": "3", "kind": "agent", "prompt": "do it"})]
         );
-        // /next again with nothing waiting: the prompt, and a stop for the reported step.
+        // /next again with nothing waiting: the prompt, steering ended (mh.py says so),
+        // and a stop for the reported step.
         ctl.type_text("s", "T-7", &f, NEXT_COMMAND_PLUGIN)
             .await
             .unwrap();
         let v = read(&ctl, &job, &mut at).await;
-        assert_eq!(kinds(&v), ["prompt", "stop"]);
-        assert_eq!(stop_of(&v[1]), (true, false, false));
+        assert_eq!(kinds(&v), ["prompt", "handed_back", "stop"]);
+        assert_eq!(stop_of(&v[2]), (true, false, false));
         // A killed session is gone, and typing into it fails.
         fake.sim().kill("T-7");
         assert!(!ctl.alive("s", "T-7").await.unwrap());

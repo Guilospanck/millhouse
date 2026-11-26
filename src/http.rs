@@ -6,7 +6,7 @@ use crate::live::Event as LiveEvent;
 use crate::mcp::{HostPaths, TicketTools};
 use crate::mcp_calls::McpCalls;
 use crate::projects::{ExistingProject, NewProject, ProjectError, Projects};
-use crate::runner::AnswerError;
+use crate::runner::{AnswerError, HandBack, HandBackError};
 use crate::runner_state::{LiveSource, RunnerStatus, WaitReason};
 use crate::store::{Filter, NewTicket, Store, StoreError, TicketPatch};
 use crate::ticket::{Attachment, Status};
@@ -408,6 +408,8 @@ pub fn router_with_calls(
         .route("/tickets/{id}/unqueue", post(unqueue))
         .route("/tickets/{id}/comments", post(add_comment))
         .route("/tickets/{id}/answer", post(answer_ticket))
+        .route("/tickets/{id}/next", post(hand_back))
+        .route("/tickets/{id}/ask-before", post(set_ask_before))
         .route(
             "/tickets/{id}/message",
             post(message_agent).layer(DefaultBodyLimit::max(crate::inbox::MESSAGE_BODY_BYTES)),
@@ -815,6 +817,64 @@ async fn answer_ticket(
     }
 }
 
+/// The owner hands the ticket's steered session back to the pipeline (the web's button
+/// for `/next`).
+async fn hand_back(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let id2 = id.clone();
+    let store = s.store.clone();
+    blocking(move || store.get(&id2)).await?;
+    let hand_back = s
+        .runner
+        .hand_backer()
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "the runner is not running"))?;
+    match hand_back(id).await {
+        Ok(h) => {
+            let how = match h {
+                HandBack::Typed => "typed",
+                HandBack::Cleared => "cleared",
+            };
+            Ok(Json(serde_json::json!({ "handed_back": how })))
+        }
+        Err(e @ (HandBackError::NoSession | HandBackError::Done)) => {
+            Err(ApiError::new(StatusCode::CONFLICT, e.to_string()))
+        }
+        Err(HandBackError::Store(m)) => {
+            eprintln!("millhouse: hand-back failed: {m}");
+            Err(ApiError::internal())
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct AskBeforeBody {
+    on: bool,
+}
+
+/// The ticket's "ask before each step" switch.
+async fn set_ask_before(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(body): ApiJson<AskBeforeBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let id2 = id.clone();
+    let store = s.store.clone();
+    blocking(move || store.get(&id2)).await?;
+    let set = s
+        .runner
+        .ask_before_setter()
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "the runner is not running"))?;
+    match set(id, body.on).await {
+        Ok(()) => Ok(Json(serde_json::json!({ "ask_before": body.on }))),
+        Err(m) => {
+            eprintln!("millhouse: ask-before switch failed: {m}");
+            Err(ApiError::internal())
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct MessageBody {
     text: String,
@@ -992,7 +1052,8 @@ async fn runner_status(State(s): State<AppState>) -> Json<serde_json::Value> {
             let mut v = serde_json::json!({
                 "id": id, "step": p.step, "index": p.index, "total": p.total, "attempt": p.attempt,
                 "spent_usd": p.spent_usd, "waiting_until": p.waiting_until.and_then(rfc3339),
-                "job": p.job, "claude": p.claude, "waiting": p.waiting.map(WaitReason::as_str)
+                "job": p.job, "claude": p.claude, "waiting": p.waiting.map(WaitReason::as_str),
+                "steering": p.steering, "held": p.held, "ready": p.ready
             });
             // Only while the ticket waits for the owner.
             if let Some(q) = p.question {

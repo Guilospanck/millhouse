@@ -411,6 +411,8 @@ def cmd_next():
     remove_ctl("steering")
     nxt = load_next()
     if nxt is None:
+        # Steering ends all the same: the server's view must see it (no `given` follows).
+        emit("handed_back")
         print(NOTHING_WAITING)
         return
     give(nxt)

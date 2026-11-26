@@ -506,6 +506,57 @@ impl std::fmt::Display for AnswerError {
     }
 }
 
+/// What [`Runner::hand_back`] did once steering was cleared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandBack {
+    /// The session was idle: `NEXT_COMMAND` was typed into it.
+    Typed,
+    /// The session was busy: at its next stop the Stop hook hands the waiting step over,
+    /// or the run types `NEXT_COMMAND`.
+    Cleared,
+}
+
+/// Why [`Runner::hand_back`] did nothing.
+#[derive(Debug, PartialEq)]
+pub enum HandBackError {
+    /// No run of this runner follows a session of the ticket.
+    NoSession,
+    /// The ticket is `done`.
+    Done,
+    Store(String),
+}
+
+impl std::fmt::Display for HandBackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HandBackError::NoSession => write!(f, "no run follows a session of this ticket"),
+            HandBackError::Done => write!(f, "the ticket is done"),
+            HandBackError::Store(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// What a run knows of its ticket's session, shared with [`Runner::hand_back`] and
+/// [`Runner::set_ask_before`]. Its lock is held around every `NEXT_COMMAND` or answer
+/// typed and every give, so two of them never go into one idle stop.
+struct LiveSession {
+    sandbox: String,
+    files: TicketFiles,
+    /// The session is idle, as the run last read it (busy until the run's first read).
+    idle: bool,
+    /// `hand_back` typed `NEXT_COMMAND`: the session is busy until its next stop.
+    typed: bool,
+    /// `hand_back` found the session busy: at its next unblocked stop the run clears
+    /// steering in its view and types `NEXT_COMMAND` for a waiting step (held or not).
+    /// The owner prompting again, or a step given, drops it.
+    release: bool,
+    /// The run started the session with no first prompt: once its `session_start` is
+    /// read, it waits at its input (idle), though no stop says so.
+    bare_start: bool,
+}
+
+type LiveSessions = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<LiveSession>>>>>;
+
 /// How a ticket's run ends.
 #[derive(Debug, Clone, PartialEq)]
 enum End {
@@ -882,12 +933,14 @@ struct RunningGuard {
     running: Arc<Mutex<HashSet<String>>>,
     admitted: Arc<Mutex<HashSet<String>>>,
     waiting: Arc<Mutex<HashSet<String>>>,
+    live: LiveSessions,
     status: RunnerStatus,
     id: String,
 }
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
+        lock(&self.live).remove(&self.id);
         lock(&self.waiting).remove(&self.id);
         lock(&self.admitted).remove(&self.id);
         self.status.clear_pre_wait(&self.id);
@@ -942,6 +995,8 @@ struct Inner<T: OshTransport> {
     /// `running` holding no slot, and not counted against `max_concurrent` when `tick`
     /// claims tickets.
     waiting: Arc<Mutex<HashSet<String>>>,
+    /// The session of each run that gave a prompt step, until the run ends.
+    live: LiveSessions,
     /// When this runner was made: the start taken, for the pause rules, of a job started
     /// before it (one followed again after a restart).
     born: Instant,
@@ -1244,6 +1299,7 @@ impl<T: OshTransport> Runner<T> {
                 save_osh: Mutex::new(None),
                 pauses: Default::default(),
                 waiting: Default::default(),
+                live: Default::default(),
                 born: Instant::now(),
                 answering: Default::default(),
                 routing: Default::default(),
@@ -1624,6 +1680,7 @@ impl<T: OshTransport> Runner<T> {
             running: self.inner.running.clone(),
             admitted: self.inner.admitted.clone(),
             waiting: self.inner.waiting.clone(),
+            live: self.inner.live.clone(),
             status: self.inner.status.clone(),
             id: id.clone(),
         };
@@ -1719,6 +1776,78 @@ impl<T: OshTransport> Runner<T> {
             Ok(_) => Err(AnswerError::NotWaiting),
             Err(e) => Err(store_err(e)),
         }
+    }
+
+    /// The owner hands ticket `id`'s session back to the pipeline (a web button, a key in
+    /// the terminal app): steering is cleared, then `NEXT_COMMAND` is typed into an idle
+    /// session (`Typed`, the waiting step starts); a busy one is left to its next stop
+    /// (`Cleared`). Only a session a run of this runner follows is handed back.
+    pub async fn hand_back(&self, id: &str) -> Result<HandBack, HandBackError> {
+        let id2 = id.to_string();
+        let t = self
+            .with_store(move |s| s.get(&id2))
+            .await
+            .map_err(|e| HandBackError::Store(e.to_string()))?;
+        if t.status == Status::Done {
+            return Err(HandBackError::Done);
+        }
+        let Some(live) = lock(&self.inner.live).get(id).cloned() else {
+            return Err(HandBackError::NoSession);
+        };
+        let mut l = live.lock().await;
+        let ctl = &self.inner.ctl;
+        let (sandbox, f) = (l.sandbox.clone(), l.files.clone());
+        self.osh_retried(|| ctl.control(&sandbox, &f, Control::ClearSteering))
+            .await
+            .map_err(|e| HandBackError::Store(e.to_string()))?;
+        if !l.idle {
+            l.release = true;
+            return Ok(HandBack::Cleared);
+        }
+        ctl.type_text(&sandbox, id, &f, NEXT_COMMAND)
+            .await
+            .map_err(|e| HandBackError::Store(e.to_string()))?;
+        (l.idle, l.typed, l.release) = (false, true, false);
+        Ok(HandBack::Typed)
+    }
+
+    /// Set ticket `id`'s "ask before each step" switch; with a session a run follows, the
+    /// `hold` marker too, so the Stop hook hands over no waiting step while it is on.
+    pub async fn set_ask_before(&self, id: &str, on: bool) -> Result<(), String> {
+        self.keep(id, move |t| t.ask_before = on)
+            .await
+            .map_err(|e| format!("cannot save the switch: {e}"))?;
+        let live = lock(&self.inner.live).get(id).cloned();
+        if let Some(live) = live {
+            let l = live.lock().await;
+            let ctl = &self.inner.ctl;
+            self.osh_retried(|| ctl.control(&l.sandbox, &l.files, Control::Hold(on)))
+                .await
+                .map_err(|e| format!("cannot tell the session: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// The live session entry of ticket `id`'s run, made on its first call.
+    fn live_of(
+        &self,
+        id: &str,
+        sandbox: &str,
+        files: &TicketFiles,
+    ) -> Arc<tokio::sync::Mutex<LiveSession>> {
+        lock(&self.inner.live)
+            .entry(id.to_string())
+            .or_insert_with(|| {
+                Arc::new(tokio::sync::Mutex::new(LiveSession {
+                    sandbox: sandbox.to_string(),
+                    files: files.clone(),
+                    idle: false,
+                    typed: false,
+                    release: false,
+                    bare_start: false,
+                }))
+            })
+            .clone()
     }
 
     /// The owner's message `m` to ticket `id`'s agent: 1 to `ANSWER_MAX_CHARS`
@@ -3514,6 +3643,7 @@ impl<T: OshTransport> Runner<T> {
 
     /// Report the step at `plan.index` on the runner status; `waiting_until`: it waits for
     /// Claude's usage limit until then; `question`: it waits for the owner's answer to it.
+    /// Whether the owner steers carries over from the step before (it is the session's).
     fn show_step(
         &self,
         id: &str,
@@ -3528,9 +3658,13 @@ impl<T: OshTransport> Runner<T> {
             } else {
                 waiting_until.map(|_| WaitReason::UsageLimit)
             };
+            let steering = self.inner.status.step_of(id).is_some_and(|p| p.steering);
             self.inner.status.set_step(
                 id,
                 StepProgress {
+                    steering,
+                    held: self.inner.state.ticket(id).ask_before,
+                    ready: None,
                     step: s.name.clone(),
                     index: plan.index + 1,
                     total: plan.steps.len(),
@@ -3806,16 +3940,25 @@ impl<T: OshTransport> Runner<T> {
                 );
             }
         }
-        self.osh_retried(|| {
-            let next = Control::Next {
-                step: &sid,
-                kind: kind.as_str(),
-                prompt: &prompt,
-            };
-            ctl.control(sandbox, &f, next)
-        })
-        .await
-        .map_err(|e| cut("cannot give the step", e))?;
+        {
+            // Under the live lock: `set_ask_before` writes the switch, then its marker.
+            let live = self.live_of(id, sandbox, &f);
+            let _l = live.lock().await;
+            let held = self.inner.state.ticket(id).ask_before;
+            self.osh_retried(|| ctl.control(sandbox, &f, Control::Hold(held)))
+                .await
+                .map_err(|e| cut("cannot give the step", e))?;
+            self.osh_retried(|| {
+                let next = Control::Next {
+                    step: &sid,
+                    kind: kind.as_str(),
+                    prompt: &prompt,
+                };
+                ctl.control(sandbox, &f, next)
+            })
+            .await
+            .map_err(|e| cut("cannot give the step", e))?;
+        }
         let kept = self.inner.state.ticket(id);
         sess.step_start = match kept.session.as_ref().and_then(|k| k.transcript.clone()) {
             Some(t) => match self
@@ -3872,8 +4015,10 @@ impl<T: OshTransport> Runner<T> {
                 .map_err(|e| cut("cannot start the agent's session", e))?;
             if started {
                 started_at = Some(Instant::now());
-                // Busy with its first prompt, or bare: never typed into before it stops.
+                // Busy with its first prompt; a bare one is idle once its `session_start`
+                // is read, never before.
                 sess.view.idle = false;
+                self.live_of(id, sandbox, &f).lock().await.bare_start = first.is_none();
             }
         }
         self.follow_prompt(id, sandbox, plan, sess, &step, &sid, kind, started_at)
@@ -3940,6 +4085,7 @@ impl<T: OshTransport> Runner<T> {
         let mut caught_up = false;
         // The answer saved by `Runner::answer` has been typed (its prompt event follows).
         let mut typed = false;
+        let live = self.live_of(id, sandbox, &f);
         loop {
             if let Some(r) = sess.view.reported(sid).cloned() {
                 if let Some(a) = pending.take() {
@@ -3952,26 +4098,49 @@ impl<T: OshTransport> Runner<T> {
                     "stage {name}: the agent stopped without reporting step {sid}"
                 ))));
             }
-            let held = self.inner.state.ticket(id).ask_before;
-            if caught_up && sess.view.given.as_deref() != Some(sid) && sess.view.can_type() && !held
             {
-                match ctl.type_text(sandbox, id, &f, NEXT_COMMAND).await {
-                    // Its prompt event follows: busy until the next stop.
-                    Ok(()) => sess.view.idle = false,
-                    Err(e) => eprintln!("millhouse: runner: {id}: cannot type {NEXT_COMMAND}: {e}"),
+                let mut l = live.lock().await;
+                if std::mem::take(&mut l.typed) {
+                    sess.view.idle = false;
                 }
-            }
-            if caught_up
-                && !typed
-                && sess.view.idle
-                && pending.is_some()
-                && let Some(text) = self.saved_answer(id, sid).await
-            {
-                match ctl.type_text(sandbox, id, &f, &text).await {
-                    // Its prompt event (an answer) sets the ticket working.
-                    Ok(()) => (typed, sess.view.idle) = (true, false),
-                    Err(e) => eprintln!("millhouse: runner: {id}: cannot type the answer: {e}"),
+                // The owner's hand-back, at the first unblocked stop after it.
+                let released = caught_up && sess.view.idle && std::mem::take(&mut l.release);
+                if released {
+                    sess.view.apply(&Stamped {
+                        at: OffsetDateTime::now_utc(),
+                        event: SessionEvent::HandedBack,
+                    });
                 }
+                let held = self.inner.state.ticket(id).ask_before;
+                let waiting = sess.view.given.as_deref() != Some(sid);
+                // `/next` only into an idle, unsteered session, and with "ask before each
+                // step" only on the owner's hand-back.
+                if caught_up && waiting && sess.view.can_type() && (!held || released) {
+                    match ctl.type_text(sandbox, id, &f, NEXT_COMMAND).await {
+                        // Its prompt event follows: busy until the next stop.
+                        Ok(()) => sess.view.idle = false,
+                        Err(e) => {
+                            eprintln!("millhouse: runner: {id}: cannot type {NEXT_COMMAND}: {e}")
+                        }
+                    }
+                }
+                if caught_up
+                    && !typed
+                    && sess.view.idle
+                    && pending.is_some()
+                    && let Some(text) = self.saved_answer(id, sid).await
+                {
+                    match ctl.type_text(sandbox, id, &f, &text).await {
+                        // Its prompt event (an answer) sets the ticket working.
+                        Ok(()) => (typed, sess.view.idle) = (true, false),
+                        Err(e) => eprintln!("millhouse: runner: {id}: cannot type the answer: {e}"),
+                    }
+                }
+                l.idle = caught_up && sess.view.idle;
+                let ready = (waiting && (sess.view.steering || held)).then(|| name.to_string());
+                self.inner
+                    .status
+                    .set_steering(id, sess.view.steering, held, ready);
             }
             tokio::time::sleep(retry.wait(self.inner.poll)).await;
             let left = if pending.is_some() {
@@ -4019,10 +4188,35 @@ impl<T: OshTransport> Runner<T> {
                     retry.ok();
                     caught_up = true;
                     let quiet = events.is_empty();
+                    // The owner prompting again, or a step given, ends a pending hand-back.
+                    let unrelease = events.iter().any(|e| {
+                        matches!(
+                            e,
+                            Ok(Stamped {
+                                event: SessionEvent::Prompt { steering: true, .. }
+                                    | SessionEvent::Given { .. },
+                                ..
+                            })
+                        )
+                    });
+                    let starts = events.iter().any(|e| {
+                        matches!(
+                            e,
+                            Ok(Stamped {
+                                event: SessionEvent::SessionStart { .. },
+                                ..
+                            })
+                        )
+                    });
+                    let mut bare = starts && std::mem::take(&mut live.lock().await.bare_start);
                     for e in events {
                         match e {
                             Ok(e) => {
+                                let start = matches!(e.event, SessionEvent::SessionStart { .. });
                                 self.apply_event(id, sess, e).await;
+                                if start && std::mem::take(&mut bare) {
+                                    sess.view.idle = true;
+                                }
                                 self.question_event(id, sandbox, plan, sess, sid, pending)
                                     .await?;
                                 if pending.is_none() {
@@ -4036,6 +4230,11 @@ impl<T: OshTransport> Runner<T> {
                         }
                     }
                     sess.events_offset = sess.tail_from + read_to;
+                    let mut l = live.lock().await;
+                    if unrelease {
+                        l.release = false;
+                    }
+                    l.idle = sess.view.idle;
                     quiet
                 }
                 Err(e) => {
@@ -6091,6 +6290,16 @@ pub async fn start_with<T: OshTransport, F: OshTransport>(
     status.set_messenger(Some(Arc::new(move |id, m| {
         let r = messaging.clone();
         Box::pin(async move { r.message(&id, m).await })
+    })));
+    let handing = runner.clone();
+    status.set_hand_backer(Some(Arc::new(move |id| {
+        let r = handing.clone();
+        Box::pin(async move { r.hand_back(&id).await })
+    })));
+    let switching = runner.clone();
+    status.set_ask_before_setter(Some(Arc::new(move |id, on| {
+        let r = switching.clone();
+        Box::pin(async move { r.set_ask_before(&id, on).await })
     })));
     let followers = Followers::new(follow_osh, FOLLOW_EVERY);
     status.set_live(Some(Arc::new(move |job, claude| {

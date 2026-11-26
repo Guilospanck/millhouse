@@ -747,7 +747,8 @@ async fn runner_status_lists_ticket_steps() {
         json!({"running": true, "reason": null, "paused": [], "chat": {}, "tickets": [
             {"id": "b-2", "step": "cargo test", "index": 6, "total": 7, "attempt": 2,
              "spent_usd": 0.0, "waiting_until": null,
-             "job": null, "claude": false, "waiting": null}
+             "job": null, "claude": false, "waiting": null,
+             "steering": false, "held": false, "ready": null}
         ]})
     );
 }
@@ -825,7 +826,8 @@ async fn runner_status_lists_pauses_and_spend() {
             "chat": {}, "paused": [{"context": "ctx-a", "until": "2099-11-20T15:30:00Z"}],
             "tickets": [{"id": "b-3", "step": "agent", "index": 1, "total": 3, "attempt": 1,
                 "spent_usd": 1.5, "waiting_until": "2099-11-20T15:30:00Z",
-                "job": null, "claude": false, "waiting": null}]})
+                "job": null, "claude": false, "waiting": null,
+                "steering": false, "held": false, "ready": null}]})
     );
 }
 
@@ -890,12 +892,46 @@ fn fake_messenger(store: Store) -> millhouse::runner_state::Messenger {
     })
 }
 
+/// A fake hand-back: by the ticket's title (`typed`, `cleared`, `done`), else no session.
+fn fake_hand_backer(store: Store) -> millhouse::runner_state::HandBacker {
+    use millhouse::runner::{HandBack, HandBackError};
+    std::sync::Arc::new(move |id: String| {
+        let store = store.clone();
+        Box::pin(async move {
+            let t = store
+                .get(&id)
+                .map_err(|e| HandBackError::Store(e.to_string()))?;
+            match t.title.as_deref() {
+                Some("typed") => Ok(HandBack::Typed),
+                Some("cleared") => Ok(HandBack::Cleared),
+                Some("done") => Err(HandBackError::Done),
+                _ => Err(HandBackError::NoSession),
+            }
+        })
+    })
+}
+
+/// A fake switch: each call is noted on the ticket as `ask_before <on>`.
+fn fake_ask_before(store: Store) -> millhouse::runner_state::AskBeforeSetter {
+    std::sync::Arc::new(move |id: String, on: bool| {
+        let store = store.clone();
+        Box::pin(async move {
+            store
+                .comment(&id, &format!("ask_before {on}"), "owner")
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+    })
+}
+
 fn app_with_runner() -> (App, RunnerStatus) {
     let a = app();
     let status = RunnerStatus::default();
     status.set_running();
     status.set_answerer(Some(fake_answerer(a.store.clone())));
     status.set_messenger(Some(fake_messenger(a.store.clone())));
+    status.set_hand_backer(Some(fake_hand_backer(a.store.clone())));
+    status.set_ask_before_setter(Some(fake_ask_before(a.store.clone())));
     let app = router_with_status(
         a.store.clone(),
         TOKEN.to_string(),
@@ -1016,6 +1052,65 @@ async fn message_route_refuses_images_it_cannot_send_with_400() {
         "{:#?}",
         t.history
     );
+}
+
+#[tokio::test]
+async fn next_endpoint_hands_back_and_refuses_without_a_session() {
+    let (a, status) = app_with_runner();
+    let next = |id: &str| req("POST", &format!("/api/tickets/{id}/next"), Body::empty());
+    for how in ["typed", "cleared"] {
+        let id = mk_titled(&a, how);
+        let (s, v) = send_json(&a.app, next(&id)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v, json!({"handed_back": how}));
+    }
+    let id = mk_titled(&a, "none");
+    let (s, v) = send_json(&a.app, next(&id)).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(v["error"].as_str().unwrap().contains("no run"), "{v}");
+    let id = mk_titled(&a, "done");
+    let (s, v) = send_json(&a.app, next(&id)).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(v["error"].as_str().unwrap().contains("done"), "{v}");
+    let (s, _) = send_json(&a.app, next("nope-1")).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    status.set_stopped("off");
+    let (s, v) = send_json(&a.app, next(&id)).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(v["error"].as_str().unwrap().contains("not running"), "{v}");
+}
+
+#[tokio::test]
+async fn ask_before_endpoint_sets_the_switch() {
+    let (a, status) = app_with_runner();
+    let id = mk_ticket(&a);
+    let uri = format!("/api/tickets/{id}/ask-before");
+    for on in [true, false] {
+        let (s, v) = send_json(&a.app, json_req("POST", &uri, json!({"on": on}))).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v, json!({"ask_before": on}));
+        let t = a.store.get(&id).unwrap();
+        assert_eq!(
+            t.history.last().unwrap().text,
+            format!("comment: ask_before {on}")
+        );
+    }
+    let (s, _) = send_json(&a.app, json_req("POST", &uri, json!({"on": "yes"}))).await;
+    assert!(s.is_client_error(), "{s}");
+    let (s, _) = send_json(
+        &a.app,
+        json_req(
+            "POST",
+            "/api/tickets/nope-1/ask-before",
+            json!({"on": true}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    status.set_stopped("off");
+    let (s, v) = send_json(&a.app, json_req("POST", &uri, json!({"on": true}))).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(v["error"].as_str().unwrap().contains("not running"), "{v}");
 }
 
 #[tokio::test]

@@ -18,7 +18,7 @@ use crate::follow::Subscription;
 use crate::inbox::Sent;
 use crate::playbook::SavedPlan;
 use crate::pricing::Tally;
-use crate::runner::{AnswerError, MessageError};
+use crate::runner::{AnswerError, HandBack, HandBackError, MessageError};
 use crate::session_events::SessionView;
 use crate::ticket::Ticket;
 
@@ -221,8 +221,9 @@ pub struct TicketState {
     /// How many sub-agents were ever seen: the next unnamed one is `sub-agent <this + 1>`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub agents_seen: u32,
-    /// "Ask before each step": the session is started bare and `/next` is never typed for
-    /// it, so each step waits for the owner.
+    /// "Ask before each step": every step is given with the `hold` marker (the Stop hook
+    /// hands nothing over), the session is started bare and `/next` is never typed for
+    /// it, so each step waits for the owner's `/next`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub ask_before: bool,
 }
@@ -738,6 +739,12 @@ pub struct RunnerStatus(
     Arc<RwLock<Option<Messenger>>>,
     /// What the owner can do with each ticket's chat: session kept, messages queued.
     Arc<RwLock<BTreeMap<String, Chat>>>,
+    /// How to hand a steered session back to the pipeline; unset while the runner is not
+    /// running.
+    Arc<RwLock<Option<HandBacker>>>,
+    /// How to set a ticket's "ask before each step" switch; unset while the runner is not
+    /// running.
+    Arc<RwLock<Option<AskBeforeSetter>>>,
 );
 
 /// A ticket's chat, as the board shows it.
@@ -765,6 +772,13 @@ pub type Answerer = Arc<dyn Fn(String, String) -> AnswerFuture + Send + Sync>;
 /// `(ticket id, message)`.
 pub type MessageFuture = Pin<Box<dyn Future<Output = Result<Sent, MessageError>> + Send>>;
 pub type Messenger = Arc<dyn Fn(String, Message) -> MessageFuture + Send + Sync>;
+/// What a running runner does when the owner hands ticket `id`'s session back.
+pub type HandBackFuture = Pin<Box<dyn Future<Output = Result<HandBack, HandBackError>> + Send>>;
+pub type HandBacker = Arc<dyn Fn(String) -> HandBackFuture + Send + Sync>;
+/// What a running runner does with ticket `id`'s "ask before each step" switch:
+/// `(ticket id, on)`.
+pub type AskBeforeFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+pub type AskBeforeSetter = Arc<dyn Fn(String, bool) -> AskBeforeFuture + Send + Sync>;
 /// Follow a job's events: `(job id, whether it is a Claude step's job)`.
 pub type LiveSource = Arc<dyn Fn(String, bool) -> Subscription + Send + Sync>;
 
@@ -779,6 +793,8 @@ impl Default for RunnerStatus {
             Arc::new(watch::Sender::new(())),
             Arc::default(),
             Arc::new(RwLock::new(NO_RUN_LIMIT)),
+            Arc::default(),
+            Arc::default(),
             Arc::default(),
             Arc::default(),
             Arc::default(),
@@ -831,6 +847,29 @@ pub struct StepProgress {
     /// What the step's first line is: its prompt, or the owner's message.
     #[serde(default)]
     pub first_line: crate::live::FirstLine,
+    /// The owner is steering the ticket's session: the pipeline gives nothing new.
+    pub steering: bool,
+    /// The ticket's "ask before each step" switch is on: every step waits for `/next`.
+    pub held: bool,
+    /// The step's name while it waits for the owner's `/next` (steering or held).
+    pub ready: Option<String>,
+}
+
+/// The steering banner for a ticket's step progress: shown while the owner steers, or
+/// while a step waits for `/next` because "ask before each step" is on.
+pub fn steering_line(p: &StepProgress) -> Option<String> {
+    match (&p.ready, p.steering, p.held) {
+        (Some(name), true, _) => Some(format!(
+            "◆ you're steering · step {} ready: {name}",
+            p.index
+        )),
+        (None, true, _) => Some("◆ you're steering".into()),
+        (Some(name), false, true) => Some(format!(
+            "◆ step {} ready: {name} · /next to start it",
+            p.index
+        )),
+        _ => None,
+    }
 }
 
 impl RunnerStatus {
@@ -860,6 +899,21 @@ impl RunnerStatus {
         {
             f(p);
         }
+        self.5.send_replace(());
+    }
+
+    /// Set ticket `ticket`'s steering part of its step progress, if it has one; watchers
+    /// are told only of a change.
+    pub fn set_steering(&self, ticket: &str, steering: bool, held: bool, ready: Option<String>) {
+        let mut g = self.1.write().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = g.get_mut(ticket) else {
+            return;
+        };
+        if (p.steering, p.held, &p.ready) == (steering, held, &ready) {
+            return;
+        }
+        (p.steering, p.held, p.ready) = (steering, held, ready);
+        drop(g);
         self.5.send_replace(());
     }
 
@@ -1013,6 +1067,8 @@ impl RunnerStatus {
         // drops the runner they hold.
         self.set_answerer(None);
         self.set_messenger(None);
+        self.set_hand_backer(None);
+        self.set_ask_before_setter(None);
         self.set_live(None);
         *self.0.write().unwrap_or_else(|e| e.into_inner()) = (false, Some(reason.into()));
     }
@@ -1036,6 +1092,28 @@ impl RunnerStatus {
     /// not running.
     pub fn messenger(&self) -> Option<Messenger> {
         self.9.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Set (or clear) the function that hands a steered session back.
+    pub fn set_hand_backer(&self, h: Option<HandBacker>) {
+        *self.11.write().unwrap_or_else(|e| e.into_inner()) = h;
+    }
+
+    /// The function that hands a steered session back; `None` while the runner is not
+    /// running.
+    pub fn hand_backer(&self) -> Option<HandBacker> {
+        self.11.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Set (or clear) the function that sets a ticket's "ask before each step" switch.
+    pub fn set_ask_before_setter(&self, a: Option<AskBeforeSetter>) {
+        *self.12.write().unwrap_or_else(|e| e.into_inner()) = a;
+    }
+
+    /// The function that sets a ticket's "ask before each step" switch; `None` while the
+    /// runner is not running.
+    pub fn ask_before_setter(&self) -> Option<AskBeforeSetter> {
+        self.12.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Set (or clear) the function that follows a job's events.
