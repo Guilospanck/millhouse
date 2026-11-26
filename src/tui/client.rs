@@ -30,8 +30,10 @@ const CALL_WAIT: Duration = Duration::from_secs(30);
 pub const MESSAGE_WAIT: Duration = Duration::from_secs(180);
 /// Creating a repository runs `gh` on the server, which has its own 60 second limit.
 const PROJECT_WAIT: Duration = Duration::from_secs(90);
-/// Refreshing the setup of every sandbox of a project can take minutes.
-const AGENT_SETUP_WAIT: Duration = Duration::from_secs(600);
+/// The server allows 1200 s to sync one sandbox (`agent_sync_secs`) and a refresh syncs one
+/// sandbox for each context (two), so a legitimate refresh can pass 2400 s; 3600 s leaves a
+/// margin so the real row messages are not lost to a client timeout.
+const AGENT_SETUP_WAIT: Duration = Duration::from_secs(3600);
 /// The most a plain reply may hold.
 const REPLY_MAX: usize = 32 << 20;
 /// The most one SSE line or event may hold before the stream is given up and reopened.
