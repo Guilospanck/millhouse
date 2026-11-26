@@ -53,7 +53,7 @@ impl ApiLike for &Fake {
         text: &str,
         mode: Mode,
         agent: Option<&str>,
-        images: &[crate::inbox::ImageIn],
+        images: &[crate::images::ImageIn],
     ) -> Result<Sent, ApiErr> {
         let mode = match mode {
             Mode::FollowUp => "follow_up",
@@ -1870,7 +1870,6 @@ async fn i_focuses_the_input_and_enter_sends() {
     assert_eq!(f.app.flash_text(f.now), Some("message sent"));
     let sent = &f.app.sent["T-1"];
     assert_eq!((sent.len(), sent[0].text.as_str()), (1, "hi"));
-    assert!(sent[0].to.is_none());
     let age = (time::OffsetDateTime::now_utc() - sent[0].at).whole_seconds();
     assert!((0..60).contains(&age), "a real timestamp: {age}");
 }
@@ -1889,7 +1888,7 @@ async fn i_works_for_a_queued_message_and_a_pending_follow_up() {
 }
 
 #[tokio::test]
-async fn tab_switches_to_a_quick_turn() {
+async fn tab_switches_to_typing_into_the_session() {
     let mut f = fix();
     chat(&mut f, "T-5", true, json!(null));
     f.key(KeyCode::Char('i')).await;
@@ -2080,12 +2079,7 @@ async fn h_l_and_j_k_pick_a_sub_agent_in_the_zoomed_live_part() {
         f.fake.calls(),
         ["message T-1 psst follow_up a6f2fde616f365df0"]
     );
-    let sent = &f.app.sent["T-1"][0];
-    let to = sent.to.as_ref().unwrap();
-    assert_eq!(
-        (to.agent.as_str(), to.name.as_str()),
-        ("a6f2fde616f365df0", "find auth code")
-    );
+    assert_eq!(f.app.sent["T-1"][0].text, "psst");
 }
 
 #[tokio::test]

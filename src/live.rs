@@ -62,13 +62,6 @@ pub enum FirstLine {
     Owner,
 }
 
-/// The sub-agent an owner's relayed message is for.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RelayTo {
-    pub agent: String,
-    pub name: String,
-}
-
 /// An image an owner's message carries, as a client shows it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImageNote {
@@ -142,9 +135,6 @@ pub enum Event {
         /// When claude replayed it (its `timestamp`, cleaned).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<String>,
-        /// The sub-agent a relay is for.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        to: Option<RelayTo>,
         /// The images it carries: their names and sizes, never their data.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageNote>,
@@ -314,14 +304,10 @@ fn cut_marked(s: &str) -> String {
 }
 
 /// An owner's message as the replay carries it: without the follow-up lead and the rules
-/// after it; a relay reduced to its text, with the sub-agent it is for.
-fn owner_text(raw: &str) -> (String, Option<RelayTo>) {
+/// after it.
+fn owner_text(raw: &str) -> String {
     let s = raw.strip_prefix(FOLLOW_UP_LEAD).unwrap_or(raw);
-    let s = s.split(RULE_TAIL).next().unwrap_or(s);
-    match parse_relay(s) {
-        Some((name, agent, text)) => (text, Some(RelayTo { agent, name })),
-        None => (s.to_string(), None),
-    }
+    s.split(RULE_TAIL).next().unwrap_or(s).to_string()
 }
 
 /// What the line splitter hands back.
@@ -541,7 +527,7 @@ impl ClaudeParser {
                     };
                     // Every replay is one message claude read, and the runner counts
                     // them: one with no text left still gives an event.
-                    let (text, to) = owner_text(&clean(&raw, true));
+                    let text = owner_text(&clean(&raw, true));
                     let mut text = cut_chars(&text, TEXT_CHARS).to_string();
                     if text.is_empty() && images.is_empty() {
                         text = NO_TEXT.into();
@@ -556,7 +542,6 @@ impl ClaudeParser {
                         seq,
                         text,
                         at,
-                        to,
                         images,
                     });
                 }
@@ -632,30 +617,6 @@ pub fn outcome_of(subtype: &str, is_error: bool) -> String {
     }
 }
 
-const RELAY_HEAD: &str = "The owner says to sub-agent \"";
-const RELAY_ID: &str = "\" (agent id ";
-const RELAY_TAIL: &str =
-    ". Forward it to that sub-agent with SendMessage, unchanged, then continue.";
-
-/// The line main reads for an owner's message to sub-agent `name` (agent id `id`); a `"`
-/// in `name` becomes `'`, so the name always ends at the first `"`.
-pub fn relay_text(name: &str, id: &str, text: &str) -> String {
-    let name = name.replace('"', "'");
-    format!("{RELAY_HEAD}{name}{RELAY_ID}{id}): {text}{RELAY_TAIL}")
-}
-
-/// The name, agent id and text of a [`relay_text`] line; `None` for any other text.
-pub fn parse_relay(s: &str) -> Option<(String, String, String)> {
-    let rest = s.strip_prefix(RELAY_HEAD)?.strip_suffix(RELAY_TAIL)?;
-    let (name, rest) = rest.split_once(RELAY_ID)?;
-    let (id, text) = rest.split_once("): ")?;
-    let id_ok = !id.is_empty()
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-    (id_ok && !name.contains('"')).then(|| (name.into(), id.into(), text.into()))
-}
-
 /// Whether a session-file `user` line carries text or an image (a line of tool results
 /// only does not).
 fn has_user_text(v: &Value) -> bool {
@@ -675,7 +636,7 @@ fn has_user_text(v: &Value) -> bool {
 const IMAGES_MAX: usize = 20;
 
 /// The text and the images of a replayed message's content blocks: its text blocks
-/// joined, but for the [`image_label`](crate::inbox::image_label) right before an image,
+/// joined, but for the [`image_label`](crate::images::image_label) right before an image,
 /// which names that image (else `image N`). An image's size comes from its base64's
 /// length; its data is never copied.
 fn replay_blocks(items: &[Value]) -> (String, Vec<ImageNote>) {
@@ -686,7 +647,7 @@ fn replay_blocks(items: &[Value]) -> (String, Vec<ImageNote>) {
         (kind(i) == Some("text"))
             .then(|| i.get("text").and_then(Value::as_str))
             .flatten()
-            .and_then(crate::inbox::label_name)
+            .and_then(crate::images::label_name)
     }
     let mut texts = Vec::new();
     let mut images = Vec::new();
@@ -821,7 +782,6 @@ mod tests {
                 seq: 1,
                 text: "stop and\nrun the tests".into(),
                 at: None,
-                to: None,
                 images: vec![],
             }]
         );
@@ -844,7 +804,6 @@ mod tests {
                     seq: 1,
                     text: NO_TEXT.into(),
                     at: None,
-                    to: None,
                     images: vec![],
                 }],
                 "{content}"
@@ -872,7 +831,6 @@ mod tests {
                 seq: 1,
                 text: "[image: not before an image]\nwhat is this?".into(),
                 at: None,
-                to: None,
                 images: vec![
                     ImageNote {
                         name: "shot.png".into(),
@@ -1044,33 +1002,7 @@ mod tests {
         );
         let line = json!({"type":"user","message":{"role":"user","content":raw},"isReplay":true})
             .to_string();
-        assert!(
-            matches!(&parse(&line)[0], Event::User { text, to: None, .. } if text == "fix the typo")
-        );
-    }
-
-    #[test]
-    fn a_relay_replay_names_its_sub_agent() {
-        let raw = format!(
-            "{FOLLOW_UP_LEAD}{}\n\nWhen finished, write /x/r.json as {{}}.",
-            relay_text("finder", "a1", "look at auth")
-        );
-        let line = json!({"type":"user","message":{"role":"user","content":raw},"isReplay":true})
-            .to_string();
-        match &parse(&line)[0] {
-            Event::User {
-                text, to: Some(to), ..
-            } => {
-                assert_eq!(text, "look at auth");
-                assert_eq!((to.agent.as_str(), to.name.as_str()), ("a1", "finder"));
-            }
-            e => panic!("{e:?}"),
-        }
-        // A quick turn's relay has no rules after it.
-        let raw = format!("{FOLLOW_UP_LEAD}{}", relay_text("f", "a2", "go"));
-        let line = json!({"type":"user","message":{"role":"user","content":raw},"isReplay":true})
-            .to_string();
-        assert!(matches!(&parse(&line)[0], Event::User { text, to: Some(_), .. } if text == "go"));
+        assert!(matches!(&parse(&line)[0], Event::User { text, .. } if text == "fix the typo"));
     }
 
     #[test]
@@ -1622,7 +1554,6 @@ mod tests {
                     seq: 7,
                     text: "hi".into(),
                     at: None,
-                    to: None,
                     images: vec![],
                 },
                 json!({"seq":7,"kind":"user","text":"hi"}),
@@ -1747,39 +1678,6 @@ mod tests {
                 .unwrap()
                 .get("description")
                 .is_none()
-        );
-    }
-
-    #[test]
-    fn relay_text_reads_as_specified() {
-        assert_eq!(
-            relay_text("find \"auth\"", "a6f2fde616f365df0", "use the cookie"),
-            "The owner says to sub-agent \"find 'auth'\" (agent id a6f2fde616f365df0): \
-             use the cookie. Forward it to that sub-agent with SendMessage, unchanged, \
-             then continue."
-        );
-    }
-
-    #[test]
-    fn relay_text_round_trips_through_parse_relay() {
-        for text in [
-            "use the cookie",
-            "say \"hi\"",
-            "two\nlines",
-            "odd). Forward it to that sub-agent with SendMessage, unchanged, then continue.",
-            "",
-        ] {
-            let line = relay_text("find \"auth\"", "a6f2-x_9", text);
-            assert_eq!(
-                parse_relay(&line),
-                Some(("find 'auth'".into(), "a6f2-x_9".into(), text.into())),
-                "{line}"
-            );
-        }
-        assert_eq!(parse_relay("use the cookie"), None);
-        assert_eq!(
-            parse_relay("The owner says to sub-agent \"n\" (agent id a b): t."),
-            None
         );
     }
 

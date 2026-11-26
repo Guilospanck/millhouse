@@ -3,7 +3,7 @@
 //! killed process.
 
 use millhouse::http::{guard_host, router_with_status};
-use millhouse::inbox::{MessageError, Sent};
+use millhouse::images::{MessageError, Sent};
 use millhouse::live::Event as LiveEvent;
 use millhouse::runner::AnswerError;
 use millhouse::runner_state::{Mode, RunnerStatus, StepProgress};
@@ -38,7 +38,7 @@ impl Server {
         let status = RunnerStatus::default();
         status.set_running();
         let (h, tx) = (history.clone(), live_tx.clone());
-        status.set_live(Some(Arc::new(move |_job, _claude| {
+        status.set_live(Some(Arc::new(move |_job| {
             // Past and receiver taken under one lock: nothing is missed or doubled.
             let past = h.lock().unwrap();
             millhouse::follow::Subscription {
@@ -768,8 +768,8 @@ async fn a_message_carries_its_images_to_the_runner() {
         }
         Box::pin(async { Ok(Sent::Sent) })
     })));
-    let png = millhouse::inbox::sample_png(2, 2, false);
-    let image = millhouse::inbox::ImageIn {
+    let png = millhouse::images::sample_png(2, 2, false);
+    let image = millhouse::images::ImageIn {
         name: Some("shot.png".into()),
         media_type: Some("image/png".into()),
         data: base64::engine::general_purpose::STANDARD.encode(&png),
@@ -785,7 +785,7 @@ async fn a_message_carries_its_images_to_the_runner() {
         [("shot.png".to_string(), "image/png", png)]
     );
     // A file that is not an image: the server's reason.
-    let bad = millhouse::inbox::ImageIn {
+    let bad = millhouse::images::ImageIn {
         data: base64::engine::general_purpose::STANDARD.encode(b"text"),
         ..Default::default()
     };

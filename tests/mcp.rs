@@ -505,7 +505,7 @@ async fn start_with_answerer() -> Server {
         move |id: String, m: millhouse::runner_state::Message| {
             let st = st.clone();
             Box::pin(async move {
-                use millhouse::inbox::{MessageError, Sent};
+                use millhouse::images::{MessageError, Sent};
                 if m.text.trim().is_empty() {
                     return Err(MessageError::Empty);
                 }
@@ -598,7 +598,7 @@ async fn mcp_message_agent_takes_images_as_base64() {
     let c = connect(&s).await;
     let t = json_of(&call(&c, "create_ticket", new_ticket("a", "p", "personal")).await);
     let id = t["id"].as_str().unwrap();
-    let bytes = millhouse::inbox::sample_png(3, 3, false);
+    let bytes = millhouse::images::sample_png(3, 3, false);
     let png = b64(&bytes);
     let args = json!({"id": id, "text": "see", "images": [{"name": "s.png", "data": png}]});
     let r = call(&c, "message_agent", args).await;

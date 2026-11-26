@@ -204,7 +204,7 @@
   }
  },
  {
-  "name": "a quick turn is about to start",
+  "name": "a message typed into the session is about to start",
   "status": "blocked",
   "entry": null,
   "chat": {
@@ -372,7 +372,7 @@
   }
  },
  {
-  "name": "in_review with a session, quick turn chosen",
+  "name": "in_review with a session, typing to the session chosen",
   "status": "in_review",
   "entry": null,
   "chat": {

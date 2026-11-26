@@ -30,7 +30,7 @@ pub struct AgentView {
     pub key: AgentKey,
     pub label: String,
     pub state: AgentState,
-    /// The sub-agent's own id, from its result; the target of a message to it.
+    /// The sub-agent's own id, from its result.
     pub agent_id: Option<String>,
     pub tool_calls: usize,
     /// First event to last event; `None` while the agent is still working.
@@ -479,7 +479,6 @@ mod tests {
             seq: 100,
             text: "go on".into(),
             at: None,
-            to: None,
             images: vec![],
         });
         assert_eq!(a.list()[0].state, AgentState::Working);

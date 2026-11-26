@@ -4,7 +4,7 @@ pub mod exec;
 pub mod follow;
 pub mod gh;
 pub mod http;
-pub mod inbox;
+pub mod images;
 pub mod live;
 pub mod mcp;
 pub mod mcp_admin;

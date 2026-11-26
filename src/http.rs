@@ -396,7 +396,7 @@ pub fn router_with_calls(
     )
     .unwrap_or(usize::MAX)
     // a message's images, as `message_agent` takes them
-    .max(crate::inbox::MESSAGE_BODY_BYTES);
+    .max(crate::images::MESSAGE_BODY_BYTES);
     let mcp_store = store.clone();
     let mcp_projects = projects.clone();
     let mcp_calls = calls.clone();
@@ -413,7 +413,7 @@ pub fn router_with_calls(
         .route("/tickets/{id}/session", post(ensure_session))
         .route(
             "/tickets/{id}/message",
-            post(message_agent).layer(DefaultBodyLimit::max(crate::inbox::MESSAGE_BODY_BYTES)),
+            post(message_agent).layer(DefaultBodyLimit::max(crate::images::MESSAGE_BODY_BYTES)),
         )
         .route("/tickets/{id}/plan", get(ticket_plan))
         .route("/tickets/{id}/live", get(live_ticket))
@@ -918,7 +918,7 @@ struct MessageBody {
     agent: Option<String>,
     /// Images sent with it, base64 encoded.
     #[serde(default)]
-    images: Vec<crate::inbox::ImageIn>,
+    images: Vec<crate::images::ImageIn>,
 }
 
 /// Send a message to the agent of a ticket; the runner checks everything and routes it
@@ -929,13 +929,13 @@ async fn message_agent(
     ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<MessageBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    use crate::inbox::MessageError;
+    use crate::images::MessageError;
     let id2 = id.clone();
     let store = s.store.clone();
     blocking(move || store.get(&id2)).await?;
     // Decoding an image is CPU work: off the async threads.
     let given = body.images;
-    let images = tokio::task::spawn_blocking(move || crate::inbox::check_images(&given))
+    let images = tokio::task::spawn_blocking(move || crate::images::check_images(&given))
         .await
         .map_err(|_| ApiError::internal())?
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -958,7 +958,6 @@ async fn message_agent(
             MessageError::Empty
             | MessageError::TooLong
             | MessageError::BadAgent
-            | MessageError::SlashCommand
             | MessageError::Reserved
             | MessageError::Image(_) => ApiError::new(StatusCode::BAD_REQUEST, e.to_string()),
             // The detail may name files; log it here, never send it.
@@ -1372,8 +1371,8 @@ impl Feed {
         let _ = self.follow(q, &tx).await;
     }
 
-    /// Whether the ticket still has a run that may show a step: one is active (a quick
-    /// turn keeps the ticket's status), or it is `working` or `needs_you` (an unreadable
+    /// Whether the ticket still has a run that may show a step: one is active (a follow-up
+    /// run on a ticket not yet moved to `working`), or it is `working` or `needs_you` (an unreadable
     /// store counts as yes, and is looked at again).
     async fn ticket_runs(&self) -> bool {
         if self.status.is_active(&self.id) {
@@ -1537,7 +1536,7 @@ impl Feed {
                 }
                 w.sent = w.skip;
                 w.ended = false;
-                let sub = (self.source)(j.clone(), p.claude).since(w.skip);
+                let sub = (self.source)(j.clone()).since(w.skip);
                 for e in sub.past {
                     if unseen(&e, w.skip) {
                         w.send(tx, e).await?;

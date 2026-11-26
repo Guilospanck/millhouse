@@ -9,27 +9,21 @@ use crate::agent_setup::AgentSetup;
 use crate::config::{Config, ContextConfig, read_osh_token};
 use crate::follow::{FOLLOW_EVERY, Followers};
 use crate::gh::github_slug;
-use crate::inbox::{
-    COUNT_SCRIPT, Closed, Inbox, InboxScan, LineImage, MAX_IMAGE_BYTES, MAX_IMAGES, NewImage,
-    append_argv, image_ext, image_type, relay_text,
-};
-pub use crate::inbox::{MessageError, Sent};
-use crate::live::{FirstLine, is_blank, outcome_of};
+use crate::images::{LineImage, MAX_IMAGE_BYTES, MAX_IMAGES, NewImage, image_ext, image_type};
+pub use crate::images::{MessageError, Sent};
+use crate::live::{FirstLine, is_blank};
 use crate::osh::{
-    ExecResult, HttpTransport, JobInfo, JobState, OshClient, OshError, OshTransport, OutputReader,
-    PROBE_OFFSET, last_line_matching,
+    HttpTransport, JobInfo, JobState, OshClient, OshError, OshTransport, OutputReader,
 };
 use crate::playbook::{
-    Action, AttachmentNote, CLEANUP_SCRIPT, ClaudeReport, FOLLOW_UP, Phase, PlanStep, PromptKind,
-    QUICK_TURN, SavedPlan, TicketFiles, Usage, answer_argv, build_plan, classify, continue_prompt,
-    follow_up_plan, judge_verdict, legacy_plan, parse_question, parse_report, prompt_of,
-    quick_plan, step_id, takes_messages, usage_line, with_first_images,
+    Action, AttachmentNote, CLEANUP_SCRIPT, FOLLOW_UP, Phase, PlanStep, PromptKind, SavedPlan,
+    TicketFiles, build_plan, continue_prompt, follow_up_plan, prompt_of, step_id,
 };
 use crate::playbooks::{self, PlaybookFile};
 use crate::pricing::is_usage_limit;
 use crate::projects::{PROJECTS_DIR, check_repo_url, read_project};
 use crate::runner_state::{
-    Asked, Chat, ImageRef, KeptSession, Message, Mode, Queued, QuickTurn, RunRecord, RunnerState,
+    Asked, Chat, ImageRef, KeptSession, Message, Mode, Queued, RunRecord, RunnerState,
     RunnerStatus, SessionRun, StepProgress, TicketState, WaitReason,
 };
 use crate::session_ctl::{
@@ -38,7 +32,7 @@ use crate::session_ctl::{
 use crate::session_events::{Report, SessionEvent, SessionView, Stamped, Verdict, parse_line};
 use crate::store::{self, Filter, IfStatus, Store, StoreError, TicketEntry};
 use crate::ticket::{Context, Priority, Question, Status, Ticket};
-use crate::transcripts::{FORMAT_SESSION, FORMAT_STREAM, StepMeta, Transcripts};
+use crate::transcripts::{FORMAT_SESSION, StepMeta, Transcripts};
 use crate::usage::Usage as WindowUsage;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -64,35 +58,17 @@ const TAIL_BYTES: usize = REASON_MAX_CHARS * 4;
 const MAX_BACKOFF_STEPS: u32 = 4;
 /// Bad replies in a row before a run gives up: one is transient, this many are not.
 const MAX_BAD_IN_A_ROW: u32 = 10;
-/// The longest wait between polls of a step that reads an inbox, so the owner's messages
-/// and its end are noticed soon.
-const INBOX_POLL: Duration = Duration::from_secs(5);
 /// How often a run waiting on a sandbox's apply lock looks whether a Claude setup sync holds it.
 const APPLY_WAIT_POLL: Duration = Duration::from_millis(100);
-/// The most time a message's recount takes, after osh's reply to its append was lost.
-const MESSAGE_COUNT_BUDGET: Duration = Duration::from_secs(30);
-/// The most tries of that recount, within `MESSAGE_COUNT_BUDGET`.
-#[expect(dead_code, reason = "removed in Task 15")]
-const MESSAGE_COUNT_TRIES: u32 = 3;
-/// The longest `Runner::message` takes once it holds the inbox: the append (one osh call)
-/// and the recount. A client waits longer than this.
-pub const MESSAGE_MAX_WAIT: Duration =
-    Duration::from_secs(crate::osh::CALL_TIMEOUT.as_secs() + MESSAGE_COUNT_BUDGET.as_secs());
-/// Polls with no new stdout after a result, while a message counted as written is not
-/// replayed, before the inbox is counted again (see `wait_job`).
-const RECOUNT_IDLE_POLLS: u32 = 2;
+/// The longest `Runner::message` takes: one osh call and the wait for the session to take
+/// what it is typed. A client waits longer than this.
+pub const MESSAGE_MAX_WAIT: Duration = Duration::from_secs(crate::osh::CALL_TIMEOUT.as_secs() + 30);
 /// Longest runner-wide pause after failed reachability checks.
 const MAX_OSH_BACKOFF: Duration = Duration::from_secs(300);
 /// The first pause of a context after a Claude usage-limit hit.
 const PAUSE_FIRST: Duration = Duration::from_secs(15 * 60);
 /// The longest such pause; further hits double it up to this.
 const PAUSE_MAX: Duration = Duration::from_secs(60 * 60);
-/// Most bytes of a Claude step's stdout read from the start, by an osh that cannot tell
-/// the output's size (the rest is not looked at); lines too long to keep do not count.
-const REPORT_MAX_BYTES: usize = 128 * 1024 * 1024;
-/// Most bytes kept of a line still open (no newline yet) while reading stdout, and how far
-/// back from the end the report is looked for.
-const LINE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Most chars of a panic message kept in a `runner crashed` reason.
 const PANIC_TEXT_CHARS: usize = 200;
 /// The tag of a project's first ticket: its failed `prepare` step gets `setup_hint`.
@@ -162,14 +138,6 @@ pub const CLEANED_NOTE: &str = "runner: cleaned up";
 /// Most `done` tickets cleaned in one tick, so a tick stays short.
 const CLEAN_PER_TICK: usize = 3;
 
-/// Roadblock reason when a step's question file cannot be used.
-pub const QUESTION_UNREADABLE: &str = "asked a question the runner could not read";
-/// Roadblock reason when a step asked but its report names no session to resume.
-pub const QUESTION_NO_SESSION: &str = "asked a question, but its report has no session id";
-/// Roadblock reason when the step resumed with the owner's answer did not get going.
-pub const SESSION_LOST: &str = "could not continue the session after the answer";
-/// Roadblock reason when a follow-up's kept session could not be resumed.
-pub const FOLLOW_UP_LOST: &str = "could not continue the agent's session for the owner's message";
 /// Why a step blocked whose session was gone [`START_GRACE`] after its start.
 pub const SESSION_START_LOST: &str = "could not start the agent's session";
 /// How long after a start the session must still be there.
@@ -189,8 +157,6 @@ const FOLLOW_UP_DROPPED: &str = "runner: follow-up dropped: no agent session";
 pub const ANSWER_MAX_CHARS: usize = 4000;
 /// Characters of a question quoted in a history line.
 const QUOTE_CHARS: usize = 200;
-/// Characters each of the question and the answer keep in a retry's failure detail.
-const DETAIL_PART_CHARS: usize = 900;
 /// The actor of an answer.
 const OWNER: &str = "owner";
 /// The history note of a ticket sent back to `queued` for a follow-up run.
@@ -198,27 +164,6 @@ const OWNER: &str = "owner";
 /// moving between `backlog`, `blocked` and `in_review`.
 const FOLLOW_UP_MOVE_TRIES: usize = 3;
 const FOLLOW_UP_NOTE: &str = "runner: follow-up run for the owner's message";
-/// What the live part says after a quick turn that left changes in the worktree.
-#[expect(dead_code, reason = "removed in Task 15")]
-const QUICK_CHANGED: &str = "files changed; a follow-up run would check and push them";
-/// History note when a quick turn in flight was cut by a restart.
-const QUICK_CUT: &str = "runner: quick turn cut by a restart";
-/// What a quick turn osh may have started unknown to the runner leaves.
-const QUICK_UNWATCHED: &str = "it may be running unwatched in the sandbox, check it";
-#[expect(dead_code, reason = "removed in Task 15")]
-const QUICK_UNCLEAR: &str = "runner: quick turn: lost contact with osh while starting it; \
-     it may be running unwatched in the sandbox, check it";
-const QUICK_UNCLEAR_RESTART: &str = "runner: quick turn: the runner restarted while starting \
-     it; it may be running unwatched in the sandbox, check it";
-/// History note when a quick turn's kept session could not be resumed.
-#[expect(dead_code, reason = "removed in Task 15")]
-const QUICK_LOST: &str = "runner: quick turn: could not continue the agent's session";
-/// History note when a pending quick turn has no session to resume.
-#[expect(dead_code, reason = "removed in Task 15")]
-const QUICK_DROPPED: &str = "runner: quick turn dropped: no agent session";
-
-/// Tries of a resumed run's first ticket read before a store IO error counts as a failure.
-const STORE_READ_TRIES: u32 = 3;
 
 /// Prints `<size>\t<name>` for each regular file (no links, no folders) of the folder
 /// `$1`, one per line; a missing folder prints nothing. Fixed text: the folder is only
@@ -236,25 +181,6 @@ const SCREENSHOT_READ: &str = r#"base64 < "$1/$2""#;
 const SCREENSHOT_MAX_FILES: usize = 20;
 /// Time limit of one screenshot read.
 const SCREENSHOT_READ_SECS: u64 = 300;
-
-/// `f` until it succeeds or fails with a non-IO error, at most `tries` times, waiting
-/// `wait` between tries. A store IO error may be transient; the others are not.
-async fn retry_io<R, F, Fut>(tries: u32, wait: Duration, mut f: F) -> store::Result<R>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = store::Result<R>>,
-{
-    let mut n = 1;
-    loop {
-        match f().await {
-            Err(StoreError::Io(_)) if n < tries => {
-                n += 1;
-                tokio::time::sleep(wait).await;
-            }
-            r => return r,
-        }
-    }
-}
 
 /// Reason when a sandbox create got no answer in time: osh may still be creating it, and a
 /// second create would collide with it.
@@ -291,14 +217,6 @@ fn still_creating(name: &str) -> String {
 /// again could run a second copy.
 fn may_have_started(e: &OshError) -> bool {
     matches!(e, OshError::Unreachable(_) | OshError::TimedOut(_))
-}
-
-/// How a quick turn ended without being followed to its end.
-#[derive(Clone, Copy)]
-enum Cut<'a> {
-    Restart,
-    /// A crash: the note says `runner crashed…`.
-    Crash(&'a str),
 }
 
 fn lost_contact(stage: &str) -> String {
@@ -632,15 +550,6 @@ enum Followed {
     Moved,
 }
 
-/// How an inbox step the runner ended after its result is judged: as an exit, 0 for a
-/// `success` result and 1 for any other.
-fn ended_by_result(ok: bool) -> JobInfo {
-    JobInfo {
-        state: JobState::Exited,
-        exit_code: Some(if ok { 0 } else { 1 }),
-    }
-}
-
 /// The result of a guarded status write.
 #[derive(Debug, PartialEq)]
 enum Wrote {
@@ -664,46 +573,18 @@ enum StepFail {
     /// A fresh agent may get past it: a retry starts if any remain. The reason is cut to
     /// length already.
     Roadblock(String),
-    /// A roadblock whose retry is told more than its reason: (reason, detail).
-    RoadblockTold(String, String),
     /// The run ends here.
     Fatal(End),
     /// Claude's usage limit stopped the step: run it again once its context's pause ends.
     Again,
     /// The step did not start: its context was paused just before.
     Paused,
-    /// The step asked the owner this question; the ticket is `needs_you` and the record
-    /// holds it. The same step runs again, resumed, once the owner answers.
-    Asked(Box<Asked>),
     /// The step's session went away mid-step: it is resumed and the step given again
     /// (`run_prompt`), with the question still pending, if any.
     Gone(Option<Box<Asked>>),
-    /// A step that resumed a session did not get going: a roadblock with reason `why`
-    /// (`SESSION_LOST` after an answer, `FOLLOW_UP_LOST` for a follow-up), whose retry is
-    /// told `detail` (the question and the answer, or the session).
+    /// A session did not get going: a roadblock with reason `why` (`SESSION_START_LOST`),
+    /// whose retry is told `detail`.
     SessionLost { why: &'static str, detail: String },
-}
-
-impl StepFail {
-    /// The step resumed with the owner's answer `a` did not get going.
-    fn answer_lost(a: &Asked) -> Self {
-        StepFail::SessionLost {
-            why: SESSION_LOST,
-            detail: session_detail(a),
-        }
-    }
-}
-
-/// What claude says when `--resume` names a session it does not have.
-const NO_SESSION_TEXT: &str = "No conversation found with session ID";
-
-/// Whether a resumed call's report shows its session never began: no turn, or claude's
-/// "no such session" text.
-fn never_began(r: &ClaudeReport) -> bool {
-    r.num_turns == 0
-        || r.result
-            .as_deref()
-            .is_some_and(|t| t.contains(NO_SESSION_TEXT))
 }
 
 /// A follow-up run's start: the kept session it resumes and the queued message it
@@ -714,31 +595,18 @@ struct FollowUpStart {
     first: String,
 }
 
-/// Whether `step` resumes `plan`'s kept session (a follow-up or a quick turn).
-fn resumes_kept(plan: &SavedPlan, step: &PlanStep) -> bool {
-    plan.resumed.is_some() && step.claude && matches!(step.name.as_str(), FOLLOW_UP | QUICK_TURN)
-}
-
 /// What the first line of `plan`'s current step is: the owner's message for a follow-up,
-/// a quick turn or a step resumed with the owner's answer, else its prompt.
+/// or a step resumed with the owner's answer, else its prompt.
 fn first_line_of(plan: &SavedPlan, asked: Option<&Asked>) -> FirstLine {
     let kept = plan
         .steps
         .get(plan.index)
-        .is_some_and(|s| s.claude && matches!(s.name.as_str(), FOLLOW_UP | QUICK_TURN));
-    if kept || answered(asked).is_some() {
+        .is_some_and(|s| s.claude && matches!(s.name.as_str(), FOLLOW_UP));
+    if kept || asked.is_some_and(|a| a.answer.is_some()) {
         FirstLine::Owner
     } else {
         FirstLine::Prompt
     }
-}
-
-/// A sub-agent id as claude gives them: 1 to 64 ASCII letters, digits, `_` or `-`.
-#[expect(dead_code, reason = "removed in Task 15")]
-fn valid_agent_id(a: &str) -> bool {
-    (1..=64).contains(&a.len())
-        && a.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Whether `kept` holds a message for the session besides `plan`'s follow-up message
@@ -769,61 +637,12 @@ fn typed_line(text: &str, images: &[LineImage]) -> String {
     parts.join("\n")
 }
 
-/// The line a queued message goes in as: its text, or the relay wording when it is for a
-/// sub-agent (named as [`TicketState::agent_name`] names it).
-fn queued_line(kept: &TicketState, q: &Queued) -> String {
-    match &q.target {
-        Some(to) => relay_text(&kept.agent_name(to), to, &q.text),
-        None => q.text.clone(),
-    }
-}
-
-/// `kept` with the sub-agents the running step's `inbox` saw so far, which the ticket
-/// keeps only once the step ends.
-fn with_live_agents(kept: &TicketState, inbox: &Inbox) -> TicketState {
-    let mut k = kept.clone();
-    k.note_agents(inbox.seen_agents());
-    k
-}
-
-/// What a retry is told after `SESSION_LOST`: the question and the answer.
-fn session_detail(a: &Asked) -> String {
-    let head = |t: &str| t.chars().take(DETAIL_PART_CHARS).collect::<String>();
-    format!(
-        "question: {} / answer: {}",
-        head(&a.text),
-        head(a.answer.as_deref().unwrap_or(""))
-    )
-}
-
-/// `a` when it holds an answer: the step at the saved index then resumes its session.
-fn answered(a: Option<&Asked>) -> Option<&Asked> {
-    a.filter(|a| a.answer.is_some())
-}
-
 /// How a failed step counts: a failed `prepare` or `before` step blocks at once (a fresh
 /// agent cannot fix a failed clone); any other is a roadblock.
 fn failed(step: &PlanStep, why: String) -> StepFail {
     match step.phase {
         Phase::Prepare | Phase::Before => StepFail::Fatal(End::Blocked(why)),
         Phase::Agent | Phase::After | Phase::OnRoadblock => StepFail::Roadblock(why),
-    }
-}
-
-/// As [`failed`], but a retry is told `detail` instead of the reason `why`.
-fn failed_told(step: &PlanStep, why: &str, detail: String) -> StepFail {
-    match failed(step, why.to_string()) {
-        StepFail::Roadblock(why) => StepFail::RoadblockTold(why, detail),
-        fatal => fatal,
-    }
-}
-
-/// The result file a step's job writes: the verdict file for a step with a verdict, else
-/// the agent's result file.
-fn step_result_file(step: &PlanStep, f: &TicketFiles) -> String {
-    match step.action {
-        Action::Exec { verdict: true, .. } => f.step_result(),
-        _ => f.result(),
     }
 }
 
@@ -872,115 +691,28 @@ fn record(
     }
 }
 
-/// Whether `rec` waits for the answer to its question: an interactive record's current
-/// step is the one that asked; a headless one's job is the one that asked.
+/// Whether `rec` waits for the answer to its question: its current step is the one that
+/// asked.
 fn waits_for_answer(rec: &RunRecord) -> bool {
     rec.asked
         .as_ref()
-        .is_some_and(|a| match rec.plan.as_ref().filter(|p| p.interactive) {
-            Some(p) => step_id(p.index) == a.job,
-            None => rec.job.as_deref() == Some(a.job.as_str()),
-        })
+        .is_some_and(|a| rec.plan.as_ref().is_some_and(|p| step_id(p.index) == a.job))
 }
 
-/// The name of `rec`'s current step when it is a Claude step run as a `claude -p` job (a
-/// record saved before steps were prompts to a session), which no runner follows now.
-fn headless_claude_step(rec: &RunRecord) -> Option<&str> {
-    let p = rec.plan.as_ref()?;
-    p.steps
-        .get(p.index)
-        .filter(|s| s.claude && matches!(s.action, Action::Exec { .. }))
-        .map(|s| s.name.as_str())
+/// The stage of `rec` when its run is not an interactive one (a record saved before steps
+/// were prompts to a session): its Claude steps were `claude -p` jobs, which no runner
+/// follows now, so such a record is blocked, never resumed.
+fn headless_run(rec: &RunRecord) -> Option<&str> {
+    match &rec.plan {
+        Some(p) if p.interactive => None,
+        _ => Some(rec.stage.as_str()),
+    }
 }
 
 /// Wait between polls, growing with consecutive transient errors. Never below `poll`, so
 /// a failing osh is never spun on.
 fn delay(poll: Duration, errors: u32) -> Duration {
     poll * (1u32 << errors.min(MAX_BACKOFF_STEPS))
-}
-
-/// Whether `line` (blanks around it aside) is Claude's `result` object.
-fn is_result_line(line: &str) -> bool {
-    let line = line.trim();
-    // Cheap test first: most lines are not the report.
-    line.contains("\"result\"")
-        && serde_json::from_str::<Value>(line)
-            .is_ok_and(|v| v.get("type").and_then(Value::as_str) == Some("result"))
-}
-
-/// Reads a stdout in pieces and keeps only the text since the last newline and the last
-/// complete line that is a `result` object. A line that grows past `line_max` bytes
-/// (`LINE_MAX_BYTES` in use) without a newline is dropped up to the next newline.
-struct ReportScan {
-    line_max: usize,
-    open: String,
-    skipping: bool,
-    report: Option<String>,
-    /// Bytes of the lines longer than `line_max`, with their newlines: never kept.
-    dropped: usize,
-}
-
-impl ReportScan {
-    fn new(line_max: usize) -> Self {
-        ReportScan {
-            line_max,
-            open: String::new(),
-            skipping: false,
-            report: None,
-            dropped: 0,
-        }
-    }
-
-    fn feed(&mut self, chunk: &str) {
-        let mut rest = chunk;
-        if self.skipping {
-            match rest.find('\n') {
-                Some(i) => {
-                    rest = &rest[i + 1..];
-                    self.dropped += i + 1;
-                    self.skipping = false;
-                }
-                None => {
-                    self.dropped += rest.len();
-                    return;
-                }
-            }
-        }
-        self.open.push_str(rest);
-        if let Some(last) = self.open.rfind('\n') {
-            for line in self.open[..last].split('\n') {
-                if line.len() > self.line_max {
-                    self.dropped += line.len() + 1;
-                }
-                Self::keep(&mut self.report, line);
-            }
-            self.open.drain(..=last);
-        }
-        if self.open.len() > self.line_max {
-            self.dropped += self.open.len();
-            self.open = String::new();
-            self.skipping = true;
-        }
-    }
-
-    /// How many bytes fed so far were of lines too long to keep.
-    fn dropped(&self) -> usize {
-        self.dropped
-    }
-
-    fn keep(report: &mut Option<String>, line: &str) {
-        if is_result_line(line) {
-            *report = Some(line.trim().to_string());
-        }
-    }
-
-    /// The last `result` line, the open one (the output may end without a newline) included.
-    fn finish(mut self) -> Option<String> {
-        if !self.skipping {
-            Self::keep(&mut self.report, &self.open);
-        }
-        self.report
-    }
 }
 
 /// Counts transient osh errors for one retried call.
@@ -1093,9 +825,6 @@ struct Inner<T: OshTransport> {
     waiting: Arc<Mutex<HashSet<String>>>,
     /// The session of each run that gave a prompt step, until the run ends.
     live: LiveSessions,
-    /// When this runner was made: the start taken, for the pause rules, of a job started
-    /// before it (one followed again after a restart).
-    born: Instant,
     /// Held while an answer is saved to a record and the ticket, and while a waiting run
     /// looks at both, so the run never sees one without the other.
     answering: tokio::sync::Mutex<()>,
@@ -1111,18 +840,10 @@ struct Inner<T: OshTransport> {
     /// Sandbox names whose Claude setup sync runs now, under their apply lock: a run that
     /// waits on that lock tells why.
     syncing: Mutex<HashSet<String>>,
-    /// The inbox of each ticket whose Claude step runs now, while the runner follows its
-    /// job. Its lock is held to write a message and to note what claude has read, never
-    /// while a job is cancelled.
-    inboxes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Inbox>>>>,
     /// Sandbox names whose `sandbox_apply` timed out, with when: osh may still be
     /// creating them, so a run of one waits (see `wait_created`) instead of applying.
     creating: Mutex<HashMap<String, Instant>>,
     create_wait: CreateWait,
-    /// The status a run keeps its ticket in, when not `working`: a quick turn's ticket
-    /// stays in the status it had when the turn started. Moving it out of that status
-    /// cancels the run.
-    stays: Mutex<HashMap<String, Status>>,
     /// Notes on how a step was judged, written once the record shows the judgement (see
     /// [`Runner::note_later`]).
     later: Mutex<HashMap<String, Vec<String>>>,
@@ -1415,14 +1136,11 @@ impl<T: OshTransport> Runner<T> {
                 pauses: Default::default(),
                 waiting: Default::default(),
                 live: Default::default(),
-                born: Instant::now(),
                 answering: Default::default(),
                 routing: Default::default(),
                 applying: Default::default(),
                 syncing: Default::default(),
-                inboxes: Default::default(),
                 creating: Default::default(),
-                stays: Default::default(),
                 later: Default::default(),
                 before_follow_up_move: Default::default(),
                 images: Default::default(),
@@ -1441,7 +1159,7 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// Start runs for `queued` tickets, most urgent first and then oldest id first, then
-    /// the pending quick turns in the same order, until `max_concurrent` are running.
+    /// until `max_concurrent` are running.
     /// Returns without waiting for them. A ticket already in the running set (started by
     /// an earlier wake, or resumed) is skipped.
     ///
@@ -1485,47 +1203,6 @@ impl<T: OshTransport> Runner<T> {
             }
             self.spawn_run(t.id, |me, id| async move { me.run_ticket(&id).await });
         }
-    }
-
-    /// Take a running slot for ticket `id` if one is free and it has no run: whether it
-    /// was taken.
-    #[expect(dead_code, reason = "removed in Task 15")]
-    fn claim(&self, id: &str, max: usize) -> bool {
-        let mut running = lock(&self.inner.running);
-        if self.busy(&running) >= max || !running.insert(id.to_string()) {
-            return false;
-        }
-        lock(&self.inner.admitted).insert(id.to_string());
-        true
-    }
-
-    /// The tickets with a pending quick turn and no run, whose context is not paused, most
-    /// urgent first and then oldest id first.
-    #[expect(dead_code, reason = "removed in Task 15")]
-    async fn quick_starts(&self) -> Vec<Ticket> {
-        let ids: Vec<String> = self
-            .inner
-            .state
-            .tickets()
-            .into_iter()
-            .filter(|(_, t)| t.start == Some(Mode::Quick))
-            .map(|(id, _)| id)
-            .filter(|id| !lock(&self.inner.running).contains(id))
-            .collect();
-        let mut out = Vec::new();
-        for id in ids {
-            if let Ok(t) = self.with_store(move |s| s.get(&id)).await
-                && t.context.is_none_or(|c| self.pause_until(c).is_none())
-            {
-                out.push(t);
-            }
-        }
-        out.sort_by(|a, b| {
-            rank(a.priority)
-                .cmp(&rank(b.priority))
-                .then(a.id.cmp(&b.id))
-        });
-        out
     }
 
     /// Clean up after `done` tickets the runner worked on (see [`needs_cleanup`]), at most
@@ -1681,11 +1358,6 @@ impl<T: OshTransport> Runner<T> {
         // Before any run is resumed, so none moves meanwhile.
         self.prune_kept_images().await;
         self.drop_stale_starts().await;
-        for (id, t) in self.inner.state.tickets() {
-            if let Some(q) = t.quick {
-                self.cut_quick(&id, q).await;
-            }
-        }
         let mut live = Vec::new();
         for rec in self.inner.state.all() {
             if lock(&self.inner.running).contains(&rec.ticket) {
@@ -1697,8 +1369,8 @@ impl<T: OshTransport> Runner<T> {
                     if t.status == Status::Working
                         || (t.status == Status::NeedsYou && waits_for_answer(&rec)) =>
                 {
-                    if let Some(name) = headless_claude_step(&rec) {
-                        // A `claude -p` job this runner no longer follows.
+                    if let Some(name) = headless_run(&rec) {
+                        // A run of `claude -p` jobs this runner no longer follows.
                         if let Some(job) = &rec.job {
                             self.cancel(job).await;
                         }
@@ -1784,7 +1456,7 @@ impl<T: OshTransport> Runner<T> {
         }
     }
 
-    /// At a start: the kept images of every ticket with no run record and no quick turn
+    /// At a start: the kept images of every ticket with no run record
     /// lose those no queued message holds (a restart or a crash may have kept them as
     /// comments, or written them, without the run's end that removes them). A run resumed
     /// prunes its own at its end.
@@ -1805,9 +1477,7 @@ impl<T: OshTransport> Runner<T> {
             _ => return,
         };
         for id in ids {
-            let busy =
-                self.inner.state.get(&id).is_some() || self.inner.state.ticket(&id).quick.is_some();
-            if !busy {
+            if self.inner.state.get(&id).is_none() {
                 self.prune_images(&id).await;
             }
         }
@@ -2194,24 +1864,6 @@ impl<T: OshTransport> Runner<T> {
         drop(handle);
         if map.get(id).is_some_and(|m| Arc::strong_count(m) == 1) {
             map.remove(id);
-        }
-    }
-
-    /// Remove the share copies (see `stage_images`) of `refs` of ticket `id` from
-    /// `sandbox`'s share: once a line carrying them is written, the sandbox does not need
-    /// them again.
-    async fn unshare_images(&self, id: &str, sandbox: &str, refs: &[ImageRef]) {
-        let Some(share) = self.share_dir(sandbox) else {
-            return;
-        };
-        let dir = share.join(id).join(SHARE_IMAGES);
-        let files: Vec<PathBuf> = refs.iter().map(|r| dir.join(&r.file)).collect();
-        let r = tokio::task::spawn_blocking(move || {
-            files.iter().try_for_each(|f| remove_share_entry(f))
-        })
-        .await;
-        if !matches!(r, Ok(Ok(()))) {
-            eprintln!("millhouse: runner: {id}: cannot remove a shared image");
         }
     }
 
@@ -2641,101 +2293,6 @@ impl<T: OshTransport> Runner<T> {
         }
     }
 
-    /// Run a `tick` in a task of its own, kept with the runs so `wait_idle` sees it.
-    #[expect(dead_code, reason = "removed in Task 15")]
-    fn spawn_tick(&self) {
-        let me = self.clone();
-        let h = tokio::spawn(async move { me.tick().await });
-        let mut tasks = lock(&self.inner.tasks);
-        tasks.retain(|h| !h.is_finished());
-        tasks.push(h);
-    }
-
-    /// Append `m` with its kept `images` to the running step's `inbox`, admitted by the
-    /// caller: its text, or the relay wording when it is for a sub-agent. The images are
-    /// put in the sandbox's share first; the line is built there from their files.
-    #[expect(dead_code, reason = "removed in Task 15")]
-    async fn append_message(
-        &self,
-        id: &str,
-        inbox: &mut Inbox,
-        kept: &TicketState,
-        m: Message,
-        images: Vec<ImageRef>,
-    ) -> Result<Sent, MessageError> {
-        let staged = self
-            .stage_images(id, &inbox.sandbox, &images)
-            .await
-            .map_err(|e| MessageError::Unsent(format!("cannot share the images: {e}")))?;
-        let q = Queued {
-            text: m.text,
-            target: m.agent,
-            queued_at: OffsetDateTime::now_utc(),
-            images,
-        };
-        let argv = append_argv(
-            &inbox.path,
-            &queued_line(&with_live_agents(kept, inbox), &q),
-            &staged,
-        );
-        let shown = q.shown();
-        match self.inner.osh.exec_wait(&inbox.sandbox, &argv).await {
-            Ok(r) if r.exit_code == 0 => {
-                self.unshare_images(id, &inbox.sandbox, &q.images).await;
-                inbox.wrote(shown, q.target);
-                Ok(Sent::Sent)
-            }
-            Ok(r) => {
-                let why: String = r.stderr.trim().chars().take(200).collect();
-                Err(MessageError::Unsent(if why.is_empty() {
-                    format!("exit code {}", r.exit_code)
-                } else {
-                    why
-                }))
-            }
-            Err(e) => {
-                let count = tokio::time::timeout(
-                    MESSAGE_COUNT_BUDGET,
-                    self.count_inbox(&inbox.sandbox, &inbox.path, MESSAGE_COUNT_TRIES),
-                )
-                .await
-                .ok()
-                .flatten();
-                match count {
-                    Some(n) if n > inbox.written() => {
-                        inbox.wrote(shown, q.target);
-                        Ok(Sent::Sent)
-                    }
-                    Some(_) => Err(MessageError::Unsent(e.to_string())),
-                    None => {
-                        inbox.wrote(shown, q.target);
-                        Err(MessageError::MaybeUnsent(e.to_string()))
-                    }
-                }
-            }
-        }
-    }
-
-    /// The inbox `path`'s line count, in at most `tries` tries (transient osh errors are
-    /// retried with the usual wait); `None` if it cannot be told.
-    async fn count_inbox(&self, sandbox: &str, path: &str, tries: u32) -> Option<u32> {
-        let argv = ["sh", "-c", COUNT_SCRIPT, "sh", path].map(String::from);
-        let mut retry = Retry::default();
-        for n in 1..=tries {
-            match self.inner.osh.exec_wait(sandbox, &argv).await {
-                Ok(r) if r.exit_code == 0 => return r.stdout.trim().parse::<u32>().ok(),
-                Ok(_) => return None,
-                Err(e) => {
-                    if retry.on_error(e).is_err() || n == tries {
-                        return None;
-                    }
-                    tokio::time::sleep(retry.wait(self.inner.poll)).await;
-                }
-            }
-        }
-        None
-    }
-
     /// Call `hook` with the ticket id right before a message's follow-up start moves the
     /// ticket to `queued`; for tests.
     #[doc(hidden)]
@@ -2851,390 +2408,6 @@ impl<T: OshTransport> Runner<T> {
         self.prune_images(id).await;
     }
 
-    /// A quick turn for ticket `id`, whose slot the caller has taken: its kept session
-    /// resumed with the first queued message, as one Claude step that never writes the
-    /// ticket's status and saves no record. The ticket stays in the status it had (see
-    /// `stays`); moving it cancels the turn. A `working`, `needs_you`, `queued` or `done`
-    /// ticket gets no turn: the pending start goes, the queue stays. Once the turn ends,
-    /// changes in the worktree are noted, and messages still queued start the next turn.
-    #[expect(dead_code, reason = "removed in Task 15")]
-    async fn run_quick(&self, id: &str) {
-        let t = {
-            let id2 = id.to_string();
-            match self.with_store(move |s| s.get(&id2)).await {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("millhouse: runner: {id}: {e}");
-                    return;
-                }
-            }
-        };
-        let kept = self.inner.state.ticket(id);
-        if kept.start != Some(Mode::Quick) {
-            return;
-        }
-        let s0 = t.status;
-        let ready = !matches!(
-            s0,
-            Status::Working | Status::NeedsYou | Status::Queued | Status::Done
-        );
-        let (session, q) = match (ready, &kept.session, kept.queue.first()) {
-            (true, Some(s), Some(q)) => (s.clone(), q.clone()),
-            (r, s, _) => {
-                if r && s.is_none() {
-                    self.comment(id, QUICK_DROPPED).await;
-                }
-                self.drop_quick_start(id).await;
-                return;
-            }
-        };
-        let loaded = match self.settings(&t) {
-            Ok(v) => self.load_playbooks().await.map(|files| (v, files)),
-            Err(r) => Err(r),
-        };
-        let ((ctx, project), files) = match loaded {
-            Ok(v) => v,
-            Err(r) => {
-                self.comment(id, &reason("runner: quick turn: ", &r)).await;
-                self.drop_quick_start(id).await;
-                return;
-            }
-        };
-        // `settings` has checked the context.
-        let Some(context) = t.context else { return };
-        // A hit by another ticket since `tick` looked: the next tick tries again.
-        if self.pause_until(context).is_some() {
-            return;
-        }
-        let sandbox = sandbox_name(context, &project);
-        let sel = playbooks::select(&files, &t);
-        let first = queued_line(&kept, &q);
-        let mut plan = quick_plan(&sel, &t, ctx.stage_max_secs, utc_stamp(), &session, &first);
-        if let Err(e) = self
-            .first_images(id, &sandbox, &mut plan, QUICK_TURN, &q)
-            .await
-        {
-            let why = format!("cannot share the images: {e}");
-            self.comment(id, &reason("runner: quick turn: ", &why))
-                .await;
-            self.drop_quick_start(id).await;
-            return;
-        }
-        lock(&self.inner.stays).insert(id.to_string(), s0);
-        self.inner.status.set_notice(id, None);
-        self.show_step(id, &plan, None, None, FirstLine::Owner);
-        let r = self.quick_turn(id, &sandbox, context, &mut plan, &q).await;
-        let _g = self.inner.routing.lock().await;
-        let again = r.is_some_and(|ok| ok);
-        let cleared = self
-            .keep(id, move |t| {
-                t.quick = None;
-                if !again {
-                    return;
-                }
-                // Messages that never went in start the next turn.
-                if !t.queue.is_empty() && t.session.is_some() && t.start.is_none() {
-                    t.start = Some(Mode::Quick);
-                }
-            })
-            .await;
-        if let Err(e) = cleared {
-            eprintln!("millhouse: runner: {id}: cannot end the quick turn: {e}");
-        }
-        lock(&self.inner.stays).remove(id);
-        self.inner.status.clear_step(id);
-        drop(_g);
-        self.prune_images(id).await;
-    }
-
-    /// The job of a quick turn for ticket `id`, answering queued message `q`, followed to
-    /// its end. `None`: it did not start (the start is dropped, the message stays first in
-    /// the queue, or after a move nothing is done), or osh may have started it unknown to
-    /// the runner (see `quick_unclear`); `Some(passed)` once it ran.
-    #[expect(dead_code, reason = "removed in Task 15")]
-    async fn quick_turn(
-        &self,
-        id: &str,
-        sandbox: &str,
-        context: Context,
-        plan: &mut SavedPlan,
-        q: &Queued,
-    ) -> Option<bool> {
-        let step = plan.steps[plan.index].clone();
-        let Action::Exec { argv, .. } = &step.action else {
-            return None;
-        };
-        // Never start once the owner has moved the ticket.
-        if self.left_working(id).await {
-            self.drop_quick_start(id).await;
-            return None;
-        }
-        // Marked before osh is asked, with the message off the queue: a restart that finds
-        // a turn without a job knows osh may have started it, and never sends it again.
-        let q2 = q.clone();
-        let marked = self
-            .keep(id, move |t| {
-                t.quick = Some(QuickTurn {
-                    job: None,
-                    text: q2.shown(),
-                    typed: Vec::new(),
-                });
-                t.start = None;
-                if let Some(at) = t.queue.iter().position(|e| *e == q2) {
-                    t.queue.remove(at);
-                }
-            })
-            .await;
-        if let Err(e) = marked {
-            let why = format!("cannot record it: {e}");
-            self.comment(
-                id,
-                &reason_head("runner: quick turn could not start: ", &why),
-            )
-            .await;
-            self.drop_quick_start(id).await;
-            return None;
-        }
-        let started = Instant::now();
-        let job = match self
-            .inner
-            .osh
-            .exec_start(sandbox, argv, step.max_secs)
-            .await
-        {
-            Ok(j) => j,
-            // As for a stage (`start_stage`): starting it again could run a second copy.
-            Err(e) if may_have_started(&e) => {
-                self.quick_unclear(id, &q.shown(), QUICK_UNCLEAR).await;
-                return None;
-            }
-            Err(e) => {
-                let note = reason_head("runner: quick turn could not start: ", &e.to_string());
-                self.comment(id, &note).await;
-                // Not started: the message goes back first in the queue.
-                let q2 = q.clone();
-                let back = self
-                    .keep(id, move |t| {
-                        t.quick = None;
-                        if !t.queue.contains(&q2) {
-                            t.queue.insert(0, q2);
-                        }
-                    })
-                    .await;
-                if let Err(e) = back {
-                    eprintln!("millhouse: runner: {id}: cannot keep the quick turn's message: {e}");
-                }
-                return None;
-            }
-        };
-        let job2 = job.clone();
-        let taken = self
-            .keep(id, move |t| {
-                if let Some(k) = t.quick.as_mut() {
-                    k.job = Some(job2);
-                }
-            })
-            .await;
-        if let Err(e) = taken {
-            eprintln!("millhouse: runner: {id}: cannot record the quick turn's job: {e}");
-        }
-        let r = self
-            .end_exec(
-                id,
-                sandbox,
-                Some(context),
-                plan,
-                &job,
-                Some(started),
-                &mut None,
-            )
-            .await;
-        // A usage-limit hit saves a record for a restart to follow; a quick turn has none.
-        if self.inner.state.get(id).is_some() {
-            self.forget(id).await;
-        }
-        match &r {
-            Ok(()) => self.quick_question(id, sandbox, plan).await,
-            // The owner moved the ticket: its job is cancelled and no status is written.
-            Err(StepFail::Fatal(End::Cancelled)) => {
-                self.keep_cancelled(id, &job, q).await;
-                return Some(false);
-            }
-            Err(StepFail::SessionLost { .. }) => {
-                self.comment(id, QUICK_LOST).await;
-                let note = format!("message to the agent, not read: {}", q.shown());
-                self.comment_as(id, &note, OWNER).await;
-                return Some(false);
-            }
-            // Noted by `limit_hit`. The message goes back first in the queue, and the
-            // turn starts again once the pause is over.
-            Err(StepFail::Again) => {
-                let q2 = q.clone();
-                let back = self
-                    .keep(id, move |t| {
-                        if !t.queue.contains(&q2) {
-                            t.queue.insert(0, q2);
-                        }
-                        t.start = Some(Mode::Quick);
-                    })
-                    .await;
-                if let Err(e) = back {
-                    eprintln!("millhouse: runner: {id}: cannot keep the quick turn's message: {e}");
-                }
-            }
-            Err(
-                StepFail::Roadblock(why)
-                | StepFail::RoadblockTold(why, _)
-                | StepFail::Fatal(End::Blocked(why)),
-            ) => self.comment(id, &reason("runner: ", why)).await,
-            Err(_) => {}
-        }
-        self.quick_changes(id, sandbox, plan).await;
-        Some(r.is_ok())
-    }
-
-    /// After a quick turn that passed: a question the agent left (no hook files, so the
-    /// ticket is never `needs_you`) becomes a runner note the owner sees.
-    #[expect(dead_code, reason = "removed in Task 15")]
-    async fn quick_question(&self, id: &str, sandbox: &str, plan: &SavedPlan) {
-        let Ok(out) = self.read_file(sandbox, &plan.files().question()).await else {
-            return;
-        };
-        if out.exit_code != 0 {
-            return;
-        }
-        let text = match parse_question(out.stdout.as_bytes()) {
-            Ok((t, _)) => t,
-            Err(_) => "(unreadable)".to_string(),
-        };
-        let note = format!("runner: quick turn: the agent asked: {text}");
-        self.comment(id, &note).await;
-    }
-
-    /// After a quick turn: changes in the worktree are noted and shown on the live part.
-    #[expect(dead_code, reason = "removed in Task 15")]
-    async fn quick_changes(&self, id: &str, sandbox: &str, plan: &SavedPlan) {
-        let tree = plan.files().worktree();
-        let argv = ["git", "-C", &tree, "status", "--porcelain"].map(String::from);
-        match self.exec_retried(sandbox, &argv, &tree).await {
-            Ok(r) if r.exit_code == 0 && !r.stdout.trim().is_empty() => {
-                self.comment(id, &format!("runner: quick turn: {QUICK_CHANGED}"))
-                    .await;
-                self.inner
-                    .status
-                    .set_notice(id, Some(QUICK_CHANGED.to_string()));
-            }
-            Ok(_) => {}
-            Err(e) => eprintln!("millhouse: runner: {id}: quick turn: git status: {e}"),
-        }
-    }
-
-    /// Clear ticket `id`'s pending quick turn; its queue stays.
-    #[expect(dead_code, reason = "removed in Task 15")]
-    async fn drop_quick_start(&self, id: &str) {
-        if let Err(e) = self.keep(id, |t| t.start = None).await {
-            eprintln!("millhouse: runner: {id}: cannot clear the quick turn start: {e}");
-        }
-    }
-
-    /// At a restart, a quick turn still in flight ends (see `end_quick`).
-    async fn cut_quick(&self, id: &str, q: QuickTurn) {
-        self.end_quick(id, q, Cut::Restart).await;
-        // Its messages are comments now: their images go.
-        self.prune_images(id).await;
-    }
-
-    /// A quick turn that ends without being followed to its end, by a restart or a crash.
-    /// With a job: the job is cancelled, a note says so, and each message claude had not
-    /// read (its first line, then those typed into it) becomes an owner comment. Without
-    /// one, osh may have started it: see `quick_unclear`.
-    async fn end_quick(&self, id: &str, q: QuickTurn, cut: Cut<'_>) {
-        let Some(job) = q.job.clone() else {
-            let note = match cut {
-                Cut::Restart => QUICK_UNCLEAR_RESTART.to_string(),
-                Cut::Crash(r) => format!("runner: quick turn: {r}; {QUICK_UNWATCHED}"),
-            };
-            self.quick_unclear(id, &q.text, &note).await;
-            return;
-        };
-        self.cancel(&job).await;
-        let (mut scan, mut at) = (InboxScan::new(), 0u64);
-        self.scan_output(&job, &mut at, &mut scan).await;
-        let (note, how) = match cut {
-            Cut::Restart => (QUICK_CUT.to_string(), "was cut by a restart"),
-            Cut::Crash(r) => (format!("runner: quick turn: {r}"), "crashed"),
-        };
-        self.comment(id, &note).await;
-        let lines = std::iter::once(&q.text).chain(&q.typed);
-        for text in lines.skip(scan.replayed() as usize) {
-            let note =
-                format!("message to the agent, not read before the quick turn {how}: {text}");
-            self.comment_as(id, &note, OWNER).await;
-        }
-        if let Err(e) = self.keep(id, |t| t.quick = None).await {
-            eprintln!("millhouse: runner: {id}: cannot clear the cut quick turn: {e}");
-        }
-    }
-
-    /// A quick turn osh may have started without the runner knowing its job: nothing can
-    /// follow or cancel it, so it is never started again. `note` says so, its message
-    /// `text` becomes an owner comment, and the turn is cleared.
-    async fn quick_unclear(&self, id: &str, text: &str, note: &str) {
-        self.comment(id, note).await;
-        let kept = format!(
-            "message to the agent, maybe read (the quick turn may be running unwatched): {text}"
-        );
-        self.comment_as(id, &kept, OWNER).await;
-        if let Err(e) = self.keep(id, |t| t.quick = None).await {
-            eprintln!("millhouse: runner: {id}: cannot clear the quick turn: {e}");
-        }
-    }
-
-    /// Whether `job`'s output shows claude read its first line (replayed it).
-    #[expect(dead_code, reason = "removed in Task 15")]
-    async fn first_line_read(&self, job: &str) -> bool {
-        let (mut scan, mut at) = (InboxScan::new(), 0u64);
-        self.scan_output(job, &mut at, &mut scan).await;
-        scan.replayed() > 0
-    }
-
-    /// A quick turn cancelled by the owner's move, answering `q`, whose `job` claude may
-    /// not have read yet. Unread, the message goes back first in the queue of a ticket now
-    /// `queued`, so its coming run takes it; for any other status it is kept as an owner
-    /// comment.
-    #[expect(dead_code, reason = "removed in Task 15")]
-    async fn keep_cancelled(&self, id: &str, job: &str, q: &Queued) {
-        if self.first_line_read(job).await {
-            return;
-        }
-        let id2 = id.to_string();
-        let queued = matches!(
-            self.with_store(move |s| s.get(&id2)).await,
-            Ok(t) if t.status == Status::Queued
-        );
-        if queued {
-            let q2 = q.clone();
-            let back = self
-                .keep(id, move |t| {
-                    if !t.queue.contains(&q2) {
-                        t.queue.insert(0, q2);
-                    }
-                })
-                .await;
-            match back {
-                Ok(()) => return,
-                Err(e) => {
-                    eprintln!("millhouse: runner: {id}: cannot keep the quick turn's message: {e}")
-                }
-            }
-        }
-        let note = format!(
-            "message to the agent, not read before the quick turn was cancelled: {}",
-            q.shown()
-        );
-        self.comment_as(id, &note, OWNER).await;
-    }
-
     /// A claimed run's pending follow-up, from the ticket's kept state read before the
     /// claim: its session and its first queued message. The pending start is cleared
     /// either way; one without a session or a message is noted, and the run is an ordinary
@@ -3250,7 +2423,7 @@ impl<T: OshTransport> Runner<T> {
             (Some(session), Some(q)) => Some(FollowUpStart {
                 session: session.clone(),
                 message: q.clone(),
-                first: queued_line(kept, q),
+                first: q.text.clone(),
             }),
             _ => {
                 self.comment(id, FOLLOW_UP_DROPPED).await;
@@ -3324,12 +2497,12 @@ impl<T: OshTransport> Runner<T> {
 
     /// Under `routing`: clear ticket `id`'s pending follow-up start when its ticket, now
     /// `status`, is not `queued` and no run of it is under way, so no run would claim it,
-    /// and a quick-turn start an older runner left. Its queue stays. Whether it was
+    /// and a quick start an older runner left. Its queue stays. Whether it was
     /// cleared.
     async fn drop_stale_start(&self, id: &str, status: Status) -> bool {
         let stale = match self.inner.state.ticket(id).start {
             None => false,
-            // Quick turns are gone: one an older runner left never starts.
+            // Typed-in messages need no start: one an older runner left never starts.
             Some(Mode::Quick) => true,
             Some(Mode::FollowUp) => {
                 status != Status::Queued && !lock(&self.inner.running).contains(id)
@@ -3367,49 +2540,31 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// Follow the record's job (if any) as the step at the saved index, then run the
-    /// steps after it. The saved list is used as it is; a record from before playbooks
-    /// gets today's list rebuilt. Every path that gives up before following the job
-    /// cancels it first: it may still be running in the kept sandbox, and a later run
-    /// there would work beside it.
+    /// steps after it. The saved list is used as it is. Every path that gives up before
+    /// following the job cancels it first: it may still be running in the kept sandbox, and
+    /// a later run there would work beside it.
     async fn resumed(&self, rec: &RunRecord, context: Option<Context>) -> End {
         let id = rec.ticket.as_str();
-        let mut plan = match &rec.plan {
-            Some(p) => p.clone(),
-            None => match self.legacy_resume(rec).await {
-                Ok(p) => p,
-                Err(end) => {
-                    if let Some(job) = &rec.job {
-                        self.cancel(job).await;
-                    }
-                    return end;
-                }
-            },
+        let Some(mut plan) = rec.plan.clone() else {
+            // `resume` blocks a record with no plan; one that gets here anyway is lost.
+            if let Some(job) = &rec.job {
+                self.cancel(job).await;
+            }
+            return End::Blocked(LOST_RUN.into());
         };
-        // A job belongs to the exec step at the saved index; a result check (or the end
-        // of the list) has none and is simply run again.
+        // A job belongs to the exec step at the saved index; a result check, a prompt step
+        // or the end of the list has none and is simply run again.
         let exec = plan
             .steps
             .get(plan.index)
             .is_some_and(|s| matches!(s.action, Action::Exec { .. }));
         let mut asked = rec.asked.clone();
-        // An interactive step's question is pending in its session: its follow loop waits.
-        if let Some(a) = asked.clone()
-            && waits_for_answer(rec)
-            && !plan.interactive
-        {
-            // Its job asked and has been judged: wait for the answer again.
-            match self.wait_answer(id, &plan, a).await {
-                Ok(a) => asked = Some(a),
-                Err(end) => return end,
-            }
-        } else if let Some(job) = &rec.job
+        if let Some(job) = &rec.job
             && exec
         {
             self.show_step(id, &plan, None, None, first_line_of(&plan, asked.as_ref()));
             // Started before this process: its start is taken as the runner's own.
-            let r = self
-                .end_exec(id, &rec.sandbox, context, &mut plan, job, None, &mut asked)
-                .await;
+            let r = self.end_exec(id, &plan, job, None).await;
             if let Err(end) = self.settle(id, &mut plan, r, &mut asked).await {
                 self.write_notes(id).await;
                 let end = self.resume_hinted(id, &plan, end).await;
@@ -3437,9 +2592,6 @@ impl<T: OshTransport> Runner<T> {
         plan: &SavedPlan,
     ) -> (Option<SessionRun>, Seed) {
         let id = rec.ticket.as_str();
-        if !plan.interactive {
-            return (rec.session.clone(), Seed::default());
-        }
         let f = plan.files();
         let Some(mut sess) = rec.session.clone() else {
             let (view, end) = self.session_seen(id, &rec.sandbox, &f).await;
@@ -3486,33 +2638,6 @@ impl<T: OshTransport> Runner<T> {
             .await
             .is_ok_and(|t| is_setup(&t));
         setup_hinted(end, setup, plan, &url)
-    }
-
-    /// Today's list for a record written before playbooks, at the record's stage (found
-    /// by name: such a list has each name once).
-    async fn legacy_resume(&self, rec: &RunRecord) -> Result<SavedPlan, End> {
-        let read = retry_io(STORE_READ_TRIES, self.inner.poll, || {
-            let id = rec.ticket.clone();
-            self.with_store(move |s| s.get(&id))
-        })
-        .await;
-        let t = read.map_err(|e| End::Blocked(reason(&format!("{LOST_RUN}: "), &e.to_string())))?;
-        let (ctx, project) = self.settings(&t).map_err(End::Blocked)?;
-        let repo_url = self.repo_url(&ctx, &project).await.map_err(End::Blocked)?;
-        let note = Self::attachment_note(&t);
-        let mut plan = legacy_plan(&t, &repo_url, &project, &note, ctx.stage_max_secs);
-        plan.started = utc_stamp();
-        plan.index = plan
-            .steps
-            .iter()
-            .position(|s| s.name == rec.stage)
-            .ok_or_else(|| {
-                End::Blocked(reason(
-                    &format!("{LOST_RUN}: "),
-                    &format!("its stage {} is not in this runner's playbook", rec.stage),
-                ))
-            })?;
-        Ok(plan)
     }
 
     /// The ticket's context section and project, or why the ticket cannot run.
@@ -3691,10 +2816,10 @@ impl<T: OshTransport> Runner<T> {
         }
     }
 
-    /// The images of message `q`, put where `sandbox` sees them, on the first line of the
-    /// plan's step `step` (a follow-up's or a quick turn's), or named at the end of its
-    /// prompt to the session; a retry's prompt names them.
-    async fn first_images(
+    /// The images of message `q`, put where `sandbox` sees them, and named at the end of the
+    /// prompt of the plan's step `step` (a follow-up's) and of the plan's agent prompt, which
+    /// a retry's prompt extends.
+    async fn name_images(
         &self,
         id: &str,
         sandbox: &str,
@@ -3708,14 +2833,8 @@ impl<T: OshTransport> Runner<T> {
         }
         let paths: Vec<&str> = images.iter().map(|i| i.path.as_str()).collect();
         for s in plan.steps.iter_mut().filter(|s| s.name == step) {
-            match &mut s.action {
-                Action::Exec { argv, .. } => {
-                    *argv = with_first_images(std::mem::take(argv), &images);
-                }
-                Action::Prompt { prompt, .. } => {
-                    prompt.push_str(&format!("\nThe owner's images: {}", paths.join(", ")));
-                }
-                Action::CheckResult => {}
+            if let Action::Prompt { prompt, .. } = &mut s.action {
+                prompt.push_str(&format!("\nThe owner's images: {}", paths.join(", ")));
             }
         }
         plan.agent_prompt
@@ -3825,7 +2944,7 @@ impl<T: OshTransport> Runner<T> {
                     r.message = Some(f.message.clone());
                 }
                 if let Err(e) = self
-                    .first_images(&t.id, &sandbox, &mut p, FOLLOW_UP, &f.message)
+                    .name_images(&t.id, &sandbox, &mut p, FOLLOW_UP, &f.message)
                     .await
                 {
                     return End::Blocked(reason(
@@ -4228,7 +3347,7 @@ impl<T: OshTransport> Runner<T> {
         let step = plan.steps[plan.index].clone();
         match &step.action {
             // The agent's report, held since its step passed.
-            Action::CheckResult if plan.interactive => match &plan.report {
+            Action::CheckResult => match &plan.report {
                 Some(Report::Done {
                     result: Verdict::Pass,
                     pr_url: Some(url),
@@ -4238,14 +3357,6 @@ impl<T: OshTransport> Runner<T> {
                     Ok(())
                 }
                 _ => Err(StepFail::Roadblock("the agent gave no pull request".into())),
-            },
-            Action::CheckResult => match self.read_result(sandbox, &plan.files()).await {
-                End::Review(url) => {
-                    plan.pr_url = Some(url);
-                    Ok(())
-                }
-                End::Blocked(why) => Err(StepFail::Roadblock(why)),
-                end => Err(StepFail::Fatal(end)),
             },
             Action::Prompt { .. } => {
                 // The question this step asked before a restart, still pending.
@@ -4280,36 +3391,19 @@ impl<T: OshTransport> Runner<T> {
                 }
             }
             Action::Exec { argv, .. } => {
-                // A hit by another ticket since `wait_pause` looked: do not start.
-                if step.claude
-                    && let Some(c) = context
-                    && self.pause_until(c).is_some()
-                {
-                    return Err(StepFail::Paused);
-                }
-                // Always from the saved argv, so `--resume` is added once.
-                let argv = match answered(asked.as_ref()) {
-                    None => argv.clone(),
-                    Some(a) => {
-                        let answer = a.answer.as_deref().unwrap_or_default();
-                        answer_argv(argv, &a.session_id, answer)
-                            .ok_or_else(|| StepFail::answer_lost(a))?
-                    }
-                };
                 let started = Instant::now();
                 let job = self
                     .start_stage(
                         id,
                         sandbox,
                         plan,
-                        &argv,
+                        argv,
                         step.max_secs,
                         asked.as_ref(),
                         sess.as_ref(),
                     )
                     .await?;
-                self.end_exec(id, sandbox, context, plan, &job, Some(started), asked)
-                    .await
+                self.end_exec(id, plan, &job, Some(started)).await
             }
         }
     }
@@ -4803,7 +3897,6 @@ impl<T: OshTransport> Runner<T> {
         };
         let outcome = match r {
             Ok(()) => "success",
-            Err(StepFail::Asked(_)) => "asked",
             Err(_) => "error",
         };
         let meta = StepMeta {
@@ -5485,356 +4578,19 @@ impl<T: OshTransport> Runner<T> {
         sess.view.apply(&e);
     }
 
-    /// Follow the job of the exec step at `plan.index` to its end, read a Claude step's
-    /// usage report, then judge the exit code and the verdict file if it has one.
-    /// `started`: when the job was started in this process; `None` for a job followed
-    /// again after a restart (its start is then taken as the runner's own, `born`).
-    ///
-    /// After a Claude step's job: a usage-limit hit wins; then a question it left without
-    /// its result file; then the step is judged. `asked` holds an answer when this job
-    /// resumed a session: only what it adds to the session's cost is counted, and a job that
-    /// did not get going is `SessionLost`.
-    ///
-    /// A Claude step that reads an inbox has it in `inboxes` while its job is followed; the
-    /// runner ends that job once its result follows every message (see `wait_job`).
-    #[allow(clippy::too_many_arguments)]
+    /// After a shell step's job: follow it to its end and judge how it ended.
     async fn end_exec(
         &self,
         id: &str,
-        sandbox: &str,
-        context: Option<Context>,
-        plan: &mut SavedPlan,
+        plan: &SavedPlan,
         job: &str,
         started: Option<Instant>,
-        asked: &mut Option<Asked>,
     ) -> Result<(), StepFail> {
         let step = plan.steps[plan.index].clone();
-        let verdict = matches!(step.action, Action::Exec { verdict: true, .. });
         // Known now, after a start or a restart: a viewer can follow it.
         self.inner.status.set_job(id, job);
-        let kept = resumes_kept(plan, &step)
-            .then(|| plan.resumed.clone())
-            .flatten();
-        // Its job has its first line now: the message comes off the queue, so the inbox
-        // never gets it a second time.
-        if let Some(q) = kept.as_ref().and_then(|k| k.message.clone()) {
-            let taken = self
-                .keep(id, move |t| {
-                    if let Some(at) = t.queue.iter().position(|e| *e == q) {
-                        t.queue.remove(at);
-                    }
-                })
-                .await;
-            if let Err(e) = taken {
-                eprintln!(
-                    "millhouse: runner: {id}: cannot take the follow-up's message off the queue: {e}"
-                );
-            }
-        }
-        let inbox = match &step.action {
-            Action::Exec { argv, .. } if step.claude && takes_messages(argv) => Some(
-                self.open_inbox(id, sandbox, plan, &step, started.is_none())
-                    .await,
-            ),
-            _ => None,
-        };
-        let followed = self
-            .follow_stage(id, &step, job, started.is_none(), inbox.as_ref())
-            .await;
-        if let Some(inbox) = &inbox {
-            self.close_inbox(id, inbox).await;
-        }
-        let info = followed?;
-        let started = started.unwrap_or(self.inner.born);
-        let resumed = answered(asked.as_ref()).cloned();
-        // How a resumed session that did not get going is reported.
-        let lost = || match (&resumed, &kept) {
-            (Some(a), _) => Some(StepFail::answer_lost(a)),
-            (None, Some(k)) => Some(StepFail::SessionLost {
-                why: FOLLOW_UP_LOST,
-                detail: format!("the kept session {} could not be resumed", k.session_id),
-            }),
-            (None, None) => None,
-        };
-        let mut said = None;
-        if step.claude && info.state == JobState::Exited {
-            // A resumed session reports its whole total: only what this job adds counts.
-            let base = match (&resumed, &kept) {
-                (Some(a), _) => a.session_cost_usd,
-                (None, Some(k)) => k.base_usd,
-                (None, None) => 0.0,
-            };
-            let report = self.read_report(id, plan, job, base).await;
-            if let Some((report, usage, own)) = &report {
-                plan.spent_usd += own;
-                // The session kept is the one that did the ticket's work: the agent step (and
-                // its tries), a follow-up or a quick turn; never an instruction or skill step
-                // around it, so a message resumes the agent the owner watched.
-                if step.phase == Phase::Agent
-                    && let Some(sid) = report
-                        .session_id
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                {
-                    let kept = KeptSession {
-                        id: sid.to_string(),
-                        step: step.name.clone(),
-                        cost_usd: report.cost_usd,
-                        transcript: None,
-                        started: true,
-                    };
-                    if let Err(e) = self.keep(id, move |t| t.session = Some(kept)).await {
-                        eprintln!("millhouse: runner: {id}: cannot keep the session: {e}");
-                    }
-                }
-                if let Some(a) = asked.as_mut()
-                    && resumed.is_some()
-                {
-                    a.session_cost_usd = a.session_cost_usd.max(report.cost_usd);
-                }
-                if *usage == Usage::LimitHit {
-                    return Err(self
-                        .limit_hit(
-                            id,
-                            sandbox,
-                            context,
-                            plan,
-                            Some(job),
-                            started,
-                            asked.as_ref(),
-                            None,
-                        )
-                        .await);
-                }
-                if let Some(c) = context {
-                    self.pause_clean(c, started);
-                }
-            }
-            // A plan saved before questions existed has no hook files and no question
-            // rule: a question file there is not read.
-            if plan.hooks {
-                let report_only = report.as_ref().map(|(r, _, _)| r);
-                self.check_question(id, sandbox, plan, job, report_only)
-                    .await?;
-            }
-            if let Some((report, usage, _)) = &report {
-                match usage {
-                    Usage::MaxTurns(n) => {
-                        let why = format!("{} hit its turn limit ({n} turns)", step.name);
-                        return Err(failed(&step, reason("", &why)));
-                    }
-                    Usage::MaxBudget(x) => {
-                        let why = format!("{} hit its budget (~${x:.2}, estimate)", step.name);
-                        return Err(failed(&step, reason("", &why)));
-                    }
-                    Usage::Ok | Usage::LimitHit => {}
-                }
-                // A follow-up's error counts as its session gone only on evidence that the
-                // session never began; one that worked and then failed is a failed step.
-                if let Some(lost) = lost()
-                    && report.is_error
-                    && (resumed.is_some() || never_began(report))
-                {
-                    return Err(lost);
-                }
-                said = report.result.clone().filter(|r| !r.trim().is_empty());
-            }
-            // A resumed job that failed and left neither a result nor a question did not
-            // get going (no such session, say). A timeout is judged as one.
-            let timed_out = info.exit_code == Some(124) && step.max_secs.is_some();
-            if let Some(lost) = lost()
-                && info.exit_code != Some(0)
-                && !timed_out
-            {
-                let out = self
-                    .read_file(sandbox, &step_result_file(&step, &plan.files()))
-                    .await
-                    .map_err(|why| failed(&step, why))?;
-                // A follow-up needs evidence its session never began: its report says
-                // so, or, with none, its output does.
-                let gone = resumed.is_some()
-                    || match &report {
-                        Some((r, _, _)) => never_began(r),
-                        None => self
-                            .inner
-                            .osh
-                            .job_tail(job, TAIL_BYTES)
-                            .await
-                            .is_ok_and(|t| t.contains(NO_SESSION_TEXT)),
-                    };
-                if out.exit_code != 0 && gone {
-                    return Err(lost);
-                }
-            }
-        }
-        self.judge_job(&step, job, &info, said.as_deref()).await?;
-        if !verdict {
-            return Ok(());
-        }
-        let prefix = format!("stage {}: ", step.name);
-        let out = self
-            .read_file(sandbox, &plan.files().step_result())
-            .await
-            .map_err(|why| failed(&step, why))?;
-        judge_verdict(&out, &plan.files().step_result())
-            .map_err(|why| failed(&step, reason(&prefix, &why)))
-    }
-
-    /// The inbox of `step`, put in `inboxes` for ticket `id`. Claude has the prompt alone
-    /// to read, unless the job was started before a restart: then the inbox's lines are
-    /// counted (the prompt, if they cannot be, with a note).
-    async fn open_inbox(
-        &self,
-        id: &str,
-        sandbox: &str,
-        plan: &SavedPlan,
-        step: &PlanStep,
-        restarted: bool,
-    ) -> Arc<tokio::sync::Mutex<Inbox>> {
-        let path = plan.files().inbox();
-        let mut written = 1;
-        if restarted {
-            let argv = ["sh", "-c", COUNT_SCRIPT, "sh", &path].map(String::from);
-            let count = self
-                .exec_retried(sandbox, &argv, &path)
-                .await
-                .ok()
-                .filter(|r| r.exit_code == 0)
-                .and_then(|r| r.stdout.trim().parse::<u32>().ok());
-            match count {
-                Some(n) => written = n.max(1),
-                None => {
-                    let note = format!(
-                        "runner: {}: could not count the inbox after a restart",
-                        step.name
-                    );
-                    self.comment(id, &note).await;
-                }
-            }
-        }
-        let inbox = Arc::new(tokio::sync::Mutex::new(Inbox::new(
-            sandbox.to_string(),
-            path,
-            step.name.clone(),
-            written,
-        )));
-        lock(&self.inner.inboxes).insert(id.to_string(), inbox.clone());
-        inbox
-    }
-
-    /// Take ticket `id`'s inbox out of `inboxes` and close it once its job is followed to
-    /// the end: no message is taken after this. The sub-agents the step showed are kept
-    /// with the ticket. Each message for a sub-agent that main read but never forwarded,
-    /// and each message claude never read, is kept as an owner comment; those whose text
-    /// is unknown (written before a restart) get one runner note.
-    async fn close_inbox(&self, id: &str, inbox: &Arc<tokio::sync::Mutex<Inbox>>) {
-        {
-            let mut map = lock(&self.inner.inboxes);
-            if map.get(id).is_some_and(|i| Arc::ptr_eq(i, inbox)) {
-                map.remove(id);
-            }
-        }
-        let (step, closed, seen) = {
-            let mut i = inbox.lock().await;
-            (i.step.clone(), i.close(), i.seen_agents().to_vec())
-        };
-        let Closed {
-            unread,
-            texts,
-            unforwarded,
-        } = closed;
-        if !seen.is_empty() {
-            let s2 = seen.clone();
-            if let Err(e) = self.keep(id, move |t| t.note_agents(&s2)).await {
-                eprintln!("millhouse: runner: {id}: cannot keep the sub-agents' names: {e}");
-            }
-        }
-        let mut named = self.inner.state.ticket(id);
-        named.note_agents(&seen);
-        for (agent, text) in &unforwarded {
-            let note = format!(
-                "message to sub-agent {}, not forwarded before the step ended: {text}",
-                named.agent_name(agent)
-            );
-            self.comment_as(id, &note, OWNER).await;
-        }
-        for text in &texts {
-            let note = format!("message to the agent, not read before the step ended: {text}");
-            self.comment_as(id, &note, OWNER).await;
-        }
-        let unknown = (unread as usize).saturating_sub(texts.len());
-        if unknown > 0 {
-            let note = format!("runner: {step} ended with {unknown} message(s) unread");
-            self.comment(id, &note).await;
-        }
-    }
-
-    /// After a Claude step's job exited: did it leave a question in the ticket's question file? Not
-    /// when its result file exists too: then a history line says the question was
-    /// ignored, and the step is judged as usual. A question is saved on the record (with
-    /// `job`, the job that asked) and then on the ticket, which goes to `needs_you`:
-    /// `Err(StepFail::Asked)`. The question file is read now, before any other job in the
-    /// sandbox, since the next step's job removes it.
-    async fn check_question(
-        &self,
-        id: &str,
-        sandbox: &str,
-        plan: &SavedPlan,
-        job: &str,
-        report: Option<&ClaudeReport>,
-    ) -> Result<(), StepFail> {
-        let step = &plan.steps[plan.index];
-        let q = self
-            .read_file(sandbox, &plan.files().question())
-            .await
-            .map_err(|why| failed(step, why))?;
-        if q.exit_code != 0 {
-            return Ok(());
-        }
-        let result = self
-            .read_file(sandbox, &step_result_file(step, &plan.files()))
-            .await
-            .map_err(|why| failed(step, why))?;
-        let parsed = parse_question(q.stdout.as_bytes());
-        if result.exit_code == 0 {
-            let text = parsed.map_or_else(|_| "(unreadable)".to_string(), |(t, _)| t);
-            let quote: String = text.chars().take(QUOTE_CHARS).collect();
-            let note = format!(
-                "runner: {} left a question but finished; question ignored: {quote}",
-                step.name
-            );
-            self.comment(id, &note).await;
-            return Ok(());
-        }
-        // The parse errors name the limit broken, never the file's text.
-        let (text, choices) = parsed.map_err(|e| {
-            failed_told(
-                step,
-                QUESTION_UNREADABLE,
-                format!("{QUESTION_UNREADABLE}: {e}"),
-            )
-        })?;
-        let session_id = report
-            .and_then(|r| r.session_id.clone())
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| failed(step, QUESTION_NO_SESSION.into()))?;
-        let asked = Asked {
-            job: job.to_string(),
-            session_id,
-            text,
-            choices,
-            answer: None,
-            session_cost_usd: report.map_or(0.0, |r| r.cost_usd),
-        };
-        let rec = record(id, sandbox, plan, Some(job.to_string()), Some(&asked), None);
-        self.save(rec).await.map_err(StepFail::Fatal)?;
-        Err(match self.ask(id, &step.name, &asked).await {
-            Wrote::Done => StepFail::Asked(Box::new(asked)),
-            Wrote::Moved(_) => StepFail::Fatal(End::Cancelled),
-            Wrote::Failed => StepFail::Fatal(End::Blocked(
-                "cannot save the question on the ticket".into(),
-            )),
-        })
+        let info = self.follow_stage(id, &step, job, started.is_none()).await?;
+        self.judge_job(&step, job, &info).await
     }
 
     /// Put question `a` of step `step` on ticket `id` and set it `needs_you`, if it is
@@ -5850,174 +4606,6 @@ impl<T: OshTransport> Runner<T> {
             s.ask_if(id, expect, q, ACTOR)
         })
         .await
-    }
-
-    /// Wait, without a slot, for the owner's answer to question `a` of the step at
-    /// `plan.index`, checking the ticket every poll interval. `Ok`: the question with its
-    /// answer, read from the record (`Runner::answer` saves it there before it sets the
-    /// ticket `working`). The owner moving the ticket out of `needs_you` (other than to
-    /// `working` by answering) ends the run as cancelled.
-    async fn wait_answer(&self, id: &str, plan: &SavedPlan, a: Asked) -> Result<Asked, End> {
-        lock(&self.inner.admitted).remove(id);
-        lock(&self.inner.waiting).insert(id.to_string());
-        let r = self.wait_answer_inner(id, plan, a).await;
-        lock(&self.inner.waiting).remove(id);
-        r
-    }
-
-    async fn wait_answer_inner(&self, id: &str, plan: &SavedPlan, a: Asked) -> Result<Asked, End> {
-        let step = plan.steps[plan.index].name.clone();
-        {
-            // An answer saved before a restart that never reached the ticket did not take
-            // effect: drop it, so the owner can answer again.
-            let _g = self.inner.answering.lock().await;
-            let id2 = id.to_string();
-            let needs_you = matches!(
-                self.with_store(move |s| s.get(&id2)).await,
-                Ok(t) if t.status == Status::NeedsYou
-            );
-            if needs_you
-                && let Some(mut rec) = self.inner.state.get(id)
-                && let Some(x) = rec.asked.as_mut()
-                && x.answer.take().is_some()
-            {
-                self.save(rec).await?;
-            }
-        }
-        loop {
-            self.show_step(id, plan, None, Some(a.text.clone()), FirstLine::Owner);
-            if let Some(r) = self.answer_seen(id, &step, &a).await {
-                return r;
-            }
-            tokio::time::sleep(self.inner.poll).await;
-        }
-    }
-
-    /// One look of the wait for an answer: `Some` ends the wait. Done under the
-    /// `answering` lock, so an answer `Runner::answer` is still writing is never seen half
-    /// done (saved on the record, but refused for the ticket).
-    async fn answer_seen(&self, id: &str, step: &str, a: &Asked) -> Option<Result<Asked, End>> {
-        let _g = self.inner.answering.lock().await;
-        let id2 = id.to_string();
-        match self.with_store(move |s| s.get(&id2)).await {
-            Ok(t) if t.status == Status::NeedsYou => None,
-            Ok(t) if t.status == Status::Working => {
-                let saved = self.inner.state.get(id).and_then(|r| r.asked);
-                if let Some(x) = saved.filter(|x| x.answer.is_some()) {
-                    return Some(Ok(x));
-                }
-                // Working with no answer: a restart came between saving the question and
-                // putting it on the ticket, or the owner moved the ticket back. Ask again.
-                self.ask(id, step, a).await;
-                None
-            }
-            Err(StoreError::Io(_)) => None,
-            Ok(_) | Err(_) => Some(Err(End::Cancelled)),
-        }
-    }
-
-    /// The usage report on `job`'s stdout and what it says, and the cost to count: the
-    /// report's cost less `base`, what the session had cost before (never below zero).
-    /// That cost is in the history line with its turns. None, after a history note, when
-    /// there is no readable report.
-    ///
-    /// The report is the last `result` line, read from the end of the output (see
-    /// `report_line`). The transcript is then saved by a task of its own (`spawn_save`),
-    /// which the run does not wait for.
-    async fn read_report(
-        &self,
-        id: &str,
-        plan: &SavedPlan,
-        job: &str,
-        base: f64,
-    ) -> Option<(ClaudeReport, Usage, f64)> {
-        let step = plan.steps[plan.index].name.as_str();
-        let parsed = self
-            .report_line(job)
-            .await
-            .map(|line| line.and_then(|l| parse_report(&l)));
-        let own = |r: &ClaudeReport| (r.cost_usd - base).max(0.0);
-        if let Some(t) = &self.inner.transcripts {
-            let report = parsed
-                .as_ref()
-                .ok()
-                .and_then(|p| p.as_ref())
-                .map(|(r, _)| r);
-            let meta = StepMeta {
-                // Counted from 1, like the live view's `step` event.
-                index: plan.index + 1,
-                name: step.to_string(),
-                attempt: plan.attempt,
-                job: job.to_string(),
-                file: String::new(),
-                bytes: 0,
-                turns: report.map(|r| r.num_turns),
-                cost_usd: report.map(own),
-                outcome: report.map(|r| outcome_of(&r.subtype, r.is_error)),
-                marks: Vec::new(),
-                format: FORMAT_STREAM.into(),
-            };
-            self.spawn_save(t.clone(), id, &plan.started, plan.index, meta, None);
-        }
-        let why = match parsed {
-            Ok(Some((report, raw))) => {
-                let usage = classify(&report, &raw);
-                let own = own(&report);
-                let shown = ClaudeReport {
-                    cost_usd: own,
-                    ..report.clone()
-                };
-                self.comment(id, &usage_line(step, &shown)).await;
-                return Some((report, usage, own));
-            }
-            Ok(None) => "no JSON report in its output".to_string(),
-            Err(e) => e.to_string(),
-        };
-        let note = reason_head(&format!("runner: {step}: no usage report ("), &why);
-        self.comment(id, &format!("{note})")).await;
-        None
-    }
-
-    /// The last `result` line of `job`'s stdout, if one starts within `LINE_MAX_BYTES` of
-    /// the end: the stdout's size from one probe, then pieces read backwards from the end
-    /// (usually one). An osh that refuses the probe or gives no size (an older one), or
-    /// whose pieces do not fit together, is read from the start instead, as before.
-    async fn report_line(&self, job: &str) -> Result<Option<String>, OshError> {
-        let osh = &self.inner.osh;
-        let Ok(size) = self.osh_retried(|| osh.job_stdout_size(job)).await else {
-            return self.report_line_forward(job).await;
-        };
-        let read = |at| self.osh_retried(move || osh.job_output_from(job, at, PROBE_OFFSET));
-        match last_line_matching(read, size, LINE_MAX_BYTES as u64, is_result_line).await {
-            Err(OshError::Bad(_)) => self.report_line_forward(job).await,
-            r => r.map(|line| line.map(|l| l.trim().to_string())),
-        }
-    }
-
-    /// `report_line` by reading the whole stdout once, in order, up to `REPORT_MAX_BYTES`.
-    /// Only the open line and the last `result` line are kept in memory.
-    async fn report_line_forward(&self, job: &str) -> Result<Option<String>, OshError> {
-        let mut scan = ReportScan::new(LINE_MAX_BYTES);
-        let (mut out_off, mut err_off, mut total) = (0u64, 0u64, 0usize);
-        loop {
-            let osh = &self.inner.osh;
-            let c = self
-                .osh_retried(|| osh.job_output_from(job, out_off, err_off))
-                .await?;
-            total += c.stdout.len();
-            scan.feed(&c.stdout);
-            // Lines too long to keep (a replayed message's images) cost no memory here
-            // and do not count.
-            if total - scan.dropped() > REPORT_MAX_BYTES {
-                return Err(OshError::Bad(format!(
-                    "output over {REPORT_MAX_BYTES} bytes"
-                )));
-            }
-            if !c.more || (c.stdout_offset == out_off && c.stderr_offset == err_off) {
-                return Ok(scan.finish());
-            }
-            (out_off, err_off) = (c.stdout_offset, c.stderr_offset);
-        }
     }
 
     /// `call` until it answers: `Unreachable` and `TimedOut` are tried again after a wait
@@ -6325,50 +4913,9 @@ impl<T: OshTransport> Runner<T> {
         Ok(waited)
     }
 
-    /// Move `plan` on after a step: past it when it passed; on a roadblock, to a freshly
-    /// appended retry while any remain; after a question, nowhere once the owner answers
-    /// (the same step then resumes). `asked` is the question of the step at the index: set
-    /// by a question, kept while the same step runs again, and cleared once it is judged.
-    /// `Err` ends the run.
+    /// Settle the outcome `r` of the step at `plan.index`: on to the next step, a retry, or
+    /// the end of the run.
     async fn settle(
-        &self,
-        id: &str,
-        plan: &mut SavedPlan,
-        r: Result<(), StepFail>,
-        asked: &mut Option<Asked>,
-    ) -> Result<(), End> {
-        // A follow-up whose session is gone never read the owner's message.
-        let unread = matches!(
-            &r,
-            Err(StepFail::SessionLost {
-                why: FOLLOW_UP_LOST,
-                ..
-            })
-        )
-        .then(|| plan.resumed.as_ref().and_then(|k| k.message.clone()))
-        .flatten();
-        let settled = self.settle_step(id, plan, r, asked).await;
-        // The run ends here, with no retry to give the message to: it waits on the queue
-        // for the ticket's next run.
-        if settled.is_err()
-            && let Some(q) = unread
-        {
-            let back = self
-                .keep(id, move |t| {
-                    if !t.queue.contains(&q) {
-                        t.queue.insert(0, q);
-                    }
-                })
-                .await;
-            if let Err(e) = back {
-                eprintln!("millhouse: runner: {id}: cannot keep the follow-up's message: {e}");
-            }
-        }
-        settled
-    }
-
-    /// [`Self::settle`] without keeping an unread follow-up message.
-    async fn settle_step(
         &self,
         id: &str,
         plan: &mut SavedPlan,
@@ -6379,10 +4926,6 @@ impl<T: OshTransport> Runner<T> {
             // The same step runs again, after the pause.
             // `run_step` gives a gone session's step again; never seen here.
             Err(StepFail::Again | StepFail::Paused | StepFail::Gone(_)) => return Ok(()),
-            Err(StepFail::Asked(a)) => {
-                *asked = Some(self.wait_answer(id, plan, *a).await?);
-                return Ok(());
-            }
             Ok(()) => {
                 *asked = None;
                 plan.index += 1;
@@ -6390,7 +4933,6 @@ impl<T: OshTransport> Runner<T> {
             }
             Err(StepFail::Fatal(end)) => return Err(end),
             Err(StepFail::Roadblock(why)) => (why.clone(), why),
-            Err(StepFail::RoadblockTold(why, detail)) => (why, detail),
             // As any failed `prepare` or `before` step, it blocks at once.
             Err(StepFail::SessionLost { why, .. })
                 if matches!(plan.steps[plan.index].phase, Phase::Prepare | Phase::Before) =>
@@ -6442,8 +4984,7 @@ impl<T: OshTransport> Runner<T> {
 
     /// Start the step at `plan.index` as an osh job and record its job id (with `asked`).
     /// The caller has saved the record without a job first, so a crash between the
-    /// request and its reply is seen after a restart. A resumed step (`asked` holds an
-    /// answer) that osh refuses to start is `SessionLost`.
+    /// request and its reply is seen after a restart.
     #[allow(clippy::too_many_arguments)]
     async fn start_stage(
         &self,
@@ -6463,9 +5004,6 @@ impl<T: OshTransport> Runner<T> {
             // by stage, so starting it again could run a second copy. Leave it to the owner.
             Err(e) if may_have_started(&e) => {
                 return Err(blocked(lost_contact(name)));
-            }
-            Err(_) if let Some(a) = answered(asked) => {
-                return Err(StepFail::answer_lost(a));
             }
             Err(e) => {
                 return Err(blocked(reason_head(
@@ -6487,32 +5025,23 @@ impl<T: OshTransport> Runner<T> {
 
     /// Follow a step's job to its end. `resumed`: the job was started before a restart,
     /// so a job osh does not know (or lost) before any good reply means the run was lost.
-    /// `inbox`: the step's, when it reads one (see `wait_job`).
     async fn follow_stage(
         &self,
         id: &str,
         step: &PlanStep,
         job: &str,
         resumed: bool,
-        inbox: Option<&Arc<tokio::sync::Mutex<Inbox>>>,
     ) -> Result<JobInfo, StepFail> {
         let name = step.name.as_str();
         let fatal = |r: String| StepFail::Fatal(End::Blocked(r));
         let lost =
             |detail: &str| fatal(reason_head(&format!("{LOST_RUN} (stage {name}): "), detail));
-        let info = match self.wait_job(id, job, inbox).await {
+        let info = match self.wait_job(id, job).await {
             Followed::Moved => {
                 self.cancel(job).await;
                 return Err(StepFail::Fatal(End::Cancelled));
             }
             Followed::Failed(e, seen) => {
-                // A claude reading an inbox never ends by itself: stop it, once, so it
-                // cannot live on next to the steps that follow.
-                if inbox.is_some()
-                    && let Err(c) = self.inner.osh.job_cancel(job).await
-                {
-                    eprintln!("millhouse: runner: cannot cancel job {job}: {c}");
-                }
                 if resumed && !seen {
                     return Err(lost(&e.to_string()));
                 }
@@ -6531,15 +5060,9 @@ impl<T: OshTransport> Runner<T> {
         Ok(info)
     }
 
-    /// Judge how a step's job ended. A failure's reason ends with `said` (a Claude step's
-    /// report text) or else the end of the job's output.
-    async fn judge_job(
-        &self,
-        step: &PlanStep,
-        job: &str,
-        info: &JobInfo,
-        said: Option<&str>,
-    ) -> Result<(), StepFail> {
+    /// Judge how a step's job ended; a failure's reason ends with the end of the job's
+    /// output.
+    async fn judge_job(&self, step: &PlanStep, job: &str, info: &JobInfo) -> Result<(), StepFail> {
         let name = step.name.as_str();
         // An exit code is the step's own verdict (a roadblock or a block by its phase); any
         // other end is osh's and blocks.
@@ -6555,12 +5078,9 @@ impl<T: OshTransport> Runner<T> {
             (JobState::Lost, _) => ("was lost".to_string(), false),
             (JobState::Running, _) => ("is still running".to_string(), false),
         };
-        let tail = match said {
-            Some(s) => s.to_string(),
-            None => match self.inner.osh.job_tail(job, TAIL_BYTES).await {
-                Ok(t) => t,
-                Err(e) => format!("(no output: {e})"),
-            },
+        let tail = match self.inner.osh.job_tail(job, TAIL_BYTES).await {
+            Ok(t) => t,
+            Err(e) => format!("(no output: {e})"),
         };
         let why = reason(&format!("stage {name} {what}: "), tail.trim_end());
         Err(if exited {
@@ -6588,33 +5108,11 @@ impl<T: OshTransport> Runner<T> {
     /// before each poll: once the owner moves it out of `working`, stop with `Moved`.
     /// Transient errors are retried with a growing wait; only a refusal or a run of bad
     /// replies gives up.
-    ///
-    /// With an `inbox` (a Claude step reading one), polls come at least every `INBOX_POLL`
-    /// and each `running` reply also reads the job's new stdout: once a result follows
-    /// every message written to the inbox, the runner cancels the job and it ends as an
-    /// exit, 0 for a `success` result and 1 for any other: claude does not exit after a
-    /// result while its stdin stays open. On any other end the new stdout is read once
-    /// more; a job found cancelled after such a result (the runner restarted after
-    /// cancelling it) is judged the same way. When a result came but a message counted as
-    /// written is not replayed and claude prints nothing for `RECOUNT_IDLE_POLLS` polls,
-    /// the inbox is counted again: holding no more lines than were replayed, the message
-    /// never landed and the step ends by that result (the message is kept as unread).
-    async fn wait_job(
-        &self,
-        id: &str,
-        job: &str,
-        inbox: Option<&Arc<tokio::sync::Mutex<Inbox>>>,
-    ) -> Followed {
+    async fn wait_job(&self, id: &str, job: &str) -> Followed {
         let mut retry = Retry::default();
         let mut seen = false;
-        let poll = match inbox {
-            Some(_) => self.inner.poll.min(INBOX_POLL),
-            None => self.inner.poll,
-        };
-        let (mut scan, mut read_to) = (InboxScan::new(), 0u64);
-        let mut idle = 0u32;
         loop {
-            tokio::time::sleep(retry.wait(poll)).await;
+            tokio::time::sleep(retry.wait(self.inner.poll)).await;
             if self.left_working(id).await {
                 return Followed::Moved;
             }
@@ -6622,124 +5120,13 @@ impl<T: OshTransport> Runner<T> {
                 Ok(i) if i.state == JobState::Running => {
                     retry.ok();
                     seen = true;
-                    let Some(inbox) = inbox else { continue };
-                    let before = read_to;
-                    self.scan_output(job, &mut read_to, &mut scan).await;
-                    let mut i = inbox.lock().await;
-                    if i.accept(&scan) && !self.inner.state.ticket(id).queue.is_empty() {
-                        self.flush_queue(id, &mut i).await;
-                    }
-                    let mut ended = i.seen(&scan);
-                    // A result came but a message counted as written is not replayed, and
-                    // claude prints nothing: count the inbox (under its lock, so no append
-                    // is in flight). If it holds no more lines than were replayed, that
-                    // message never landed and nothing is left to wait for.
-                    idle = if ended.is_none() && scan.result_came() && read_to == before {
-                        idle + 1
-                    } else {
-                        0
-                    };
-                    if idle >= RECOUNT_IDLE_POLLS {
-                        idle = 0;
-                        if let Some(n) = self.count_inbox(&i.sandbox, &i.path, 1).await {
-                            ended = i.recounted(&scan, n);
-                        }
-                    }
-                    drop(i);
-                    if let Some(ok) = ended {
-                        self.cancel(job).await;
-                        return Followed::Ended(ended_by_result(ok), true);
-                    }
                 }
-                Ok(i) => {
-                    let Some(inbox) = inbox else {
-                        return Followed::Ended(i, seen);
-                    };
-                    // What claude read since the last poll counts, so none of it is kept
-                    // as unread. A job cancelled after its result (by this runner before a
-                    // restart) is judged by that result, as when the end was decided here.
-                    self.scan_output(job, &mut read_to, &mut scan).await;
-                    let ended = inbox.lock().await.seen(&scan);
-                    return match ended {
-                        Some(ok) if i.state == JobState::Cancelled => {
-                            Followed::Ended(ended_by_result(ok), seen)
-                        }
-                        _ => Followed::Ended(i, seen),
-                    };
-                }
+                Ok(i) => return Followed::Ended(i, seen),
                 Err(e) => {
                     if let Err(e) = retry.on_error(e) {
                         return Followed::Failed(e, seen);
                     }
                 }
-            }
-        }
-    }
-
-    /// Append ticket `id`'s queued messages to `inbox`, oldest first, each as a message
-    /// typed to the agent would be (the relay wording for one to a sub-agent). Each is
-    /// taken off the queue once written; one written to this inbox before but still
-    /// queued (its removal failed) is only taken off again, never written twice. The
-    /// first failure stops the flush, and the next poll tries again; it is logged once
-    /// per message and step. One whose reply was lost is looked for in the inbox as
-    /// `deliver` does, and taken as written when that cannot be told.
-    async fn flush_queue(&self, id: &str, inbox: &mut Inbox) {
-        let kept = self.inner.state.ticket(id);
-        let named = with_live_agents(&kept, inbox);
-        for q in kept.queue.clone() {
-            if !inbox.flushed(&q) {
-                let line = queued_line(&named, &q);
-                let failed = match self.stage_images(id, &inbox.sandbox, &q.images).await {
-                    Err(e) => Some(format!("cannot share the images: {e}")),
-                    Ok(staged) => {
-                        let argv = append_argv(&inbox.path, &line, &staged);
-                        match self.inner.osh.exec_wait(&inbox.sandbox, &argv).await {
-                            Ok(r) if r.exit_code == 0 => {
-                                self.unshare_images(id, &inbox.sandbox, &q.images).await;
-                                None
-                            }
-                            Ok(r) => {
-                                let why: String = r.stderr.trim().chars().take(200).collect();
-                                Some(format!("exit code {}: {why}", r.exit_code))
-                            }
-                            Err(e) => {
-                                match self.count_inbox(&inbox.sandbox, &inbox.path, 1).await {
-                                    Some(n) if n <= inbox.written() => Some(e.to_string()),
-                                    _ => None,
-                                }
-                            }
-                        }
-                    }
-                };
-                if let Some(why) = failed {
-                    if inbox.first_note(&q) {
-                        eprintln!(
-                            "millhouse: runner: {id}: {}: cannot write a queued message: {why}",
-                            inbox.step
-                        );
-                    }
-                    return;
-                }
-                inbox.flush_wrote(q.clone());
-            }
-            let (q2, quick) = (q.clone(), inbox.step == QUICK_TURN);
-            let taken = self
-                .keep(id, move |t| {
-                    if let Some(at) = t.queue.iter().position(|e| *e == q2) {
-                        t.queue.remove(at);
-                        // Kept with a quick turn it went into, as a typed message is.
-                        if quick && let Some(k) = t.quick.as_mut() {
-                            k.typed.push(q2.shown());
-                        }
-                    }
-                })
-                .await;
-            if let Err(e) = taken {
-                // Written but still queued: the next poll only tries to take it off.
-                if inbox.first_note(&q) {
-                    eprintln!("millhouse: runner: {id}: cannot take a message off the queue: {e}");
-                }
-                return;
             }
         }
     }
@@ -6788,28 +5175,6 @@ impl<T: OshTransport> Runner<T> {
             && let Err(e) = self.keep(id, |t| t.start = None).await
         {
             eprintln!("millhouse: runner: {id}: cannot drop the follow-up start: {e}");
-        }
-    }
-
-    /// Feed `scan` with `job`'s stdout from `read_to` up to what osh has now, moving
-    /// `read_to` on. An osh error ends this read; the next one goes on from there.
-    async fn scan_output(&self, job: &str, read_to: &mut u64, scan: &mut InboxScan) {
-        loop {
-            // Stderr is not wanted: asked from past any end, osh sends none of it.
-            let Ok(c) = self
-                .inner
-                .osh
-                .job_output_from(job, *read_to, PROBE_OFFSET)
-                .await
-            else {
-                return;
-            };
-            scan.feed(&c.stdout);
-            let moved = c.stdout_offset != *read_to;
-            *read_to = c.stdout_offset;
-            if !c.more || !moved {
-                return;
-            }
         }
     }
 
@@ -6940,7 +5305,7 @@ impl<T: OshTransport> Runner<T> {
             .exec_start(sandbox, &argv, Some(SCREENSHOT_READ_SECS))
             .await
             .map_err(|e| e.to_string())?;
-        match self.wait_job(id, &job, None).await {
+        match self.wait_job(id, &job).await {
             Followed::Moved => {
                 self.cancel(&job).await;
                 return Ok(None);
@@ -6967,8 +5332,6 @@ impl<T: OshTransport> Runner<T> {
             .map_err(|e| format!("not base64: {e}"))
     }
 
-    /// Whether ticket `id` is gone or no longer in the status its run keeps it in
-    /// (`stays`; `working` when absent). A store IO error is not taken as an owner change.
     /// Whether the owner has moved ticket `id`, whose question is pending, out of
     /// `needs_you` (other than to `working`, as an answer does).
     async fn left_asking(&self, id: &str) -> bool {
@@ -6980,14 +5343,12 @@ impl<T: OshTransport> Runner<T> {
         }
     }
 
+    /// Whether ticket `id` is gone or no longer `working`. A store IO error is not taken as
+    /// an owner change.
     async fn left_working(&self, id: &str) -> bool {
         let id2 = id.to_string();
-        let stays = lock(&self.inner.stays)
-            .get(id)
-            .copied()
-            .unwrap_or(Status::Working);
         match self.with_store(move |s| s.get(&id2)).await {
-            Ok(t) => t.status != stays,
+            Ok(t) => t.status != Status::Working,
             Err(StoreError::Io(_)) => false,
             Err(_) => true,
         }
@@ -7011,65 +5372,17 @@ impl<T: OshTransport> Runner<T> {
         }
     }
 
-    /// Read and judge the agent's result file.
-    async fn read_result(&self, sandbox: &str, f: &TicketFiles) -> End {
-        let file = f.result();
-        match self.read_file(sandbox, &file).await {
-            Ok(out) => judge_result(&out, &file),
-            Err(r) => End::Blocked(r),
-        }
-    }
-
-    /// `cat path` in the sandbox, riding out transient osh errors; `Err` is a reason.
-    async fn read_file(&self, sandbox: &str, path: &str) -> Result<ExecResult, String> {
-        self.exec_retried(sandbox, &["cat", path].map(String::from), path)
-            .await
-    }
-
-    /// `argv` through `exec_wait`, riding out transient osh errors; `Err` is a reason that
-    /// names `path`, the file it reads.
-    async fn exec_retried(
-        &self,
-        sandbox: &str,
-        argv: &[String],
-        path: &str,
-    ) -> Result<ExecResult, String> {
-        let mut retry = Retry::default();
-        loop {
-            match self.inner.osh.exec_wait(sandbox, argv).await {
-                Ok(r) => return Ok(r),
-                Err(e) => {
-                    if let Err(e) = retry.on_error(e) {
-                        return Err(reason_head(
-                            &format!("cannot read {path}: "),
-                            &e.to_string(),
-                        ));
-                    }
-                    tokio::time::sleep(retry.wait(self.inner.poll)).await;
-                }
-            }
-        }
-    }
-
     /// A run ended by a panic: block the ticket (if still `working`) and drop its record, so
     /// the slot can go to other tickets. The panic message is cut to `PANIC_TEXT_CHARS`.
     async fn crashed(&self, id: &str, e: JoinError) {
         eprintln!("millhouse: runner: {id}: run crashed");
         self.inner.status.clear_step(id);
-        lock(&self.inner.stays).remove(id);
-        // Its step's inbox takes no more messages: nothing would read them.
-        lock(&self.inner.inboxes).remove(id);
         let text = panic_text(e);
         let r = if text.trim().is_empty() {
             "runner crashed".to_string()
         } else {
             format!("runner crashed: {}", text.trim())
         };
-        // A quick turn's ticket is not `working`: the turn ends here, or every later
-        // message would wait for it.
-        if let Some(q) = self.inner.state.ticket(id).quick {
-            self.end_quick(id, q, Cut::Crash(&r)).await;
-        }
         self.guarded(id, Status::Working, move |s, id, expect| {
             s.set_status_if(id, expect, Status::Blocked, Some(&r), ACTOR)
         })
@@ -7307,46 +5620,6 @@ fn judge_report(
     }
 }
 
-fn judge_result(out: &ExecResult, file: &str) -> End {
-    if out.exit_code != 0 {
-        return End::Blocked(reason(
-            &format!("result file {file} is missing: "),
-            out.stderr.trim(),
-        ));
-    }
-    let v: Value = match serde_json::from_str(&out.stdout) {
-        Ok(v) => v,
-        Err(e) => {
-            return End::Blocked(format!("result file {file} is not valid JSON: {e}"));
-        }
-    };
-    match v.get("status").and_then(Value::as_str) {
-        Some("done") => match v.get("pr_url").and_then(Value::as_str).map(str::trim) {
-            Some(u) if u.starts_with("https://") && !u.contains(['\n', '\r']) => {
-                End::Review(u.to_string())
-            }
-            Some(_) => End::Blocked(
-                "result file says done but its pr_url is not a one-line https:// URL".into(),
-            ),
-            None => End::Blocked("result file says done but has no pr_url".into()),
-        },
-        Some("stuck") => {
-            let why = v.get("reason").and_then(Value::as_str).unwrap_or("");
-            let why = if why.trim().is_empty() {
-                "(no reason given)"
-            } else {
-                why.trim()
-            };
-            End::Blocked(reason("agent stuck: ", why))
-        }
-        Some(other) => End::Blocked(reason(
-            &format!("result file {file} has unknown status: "),
-            other,
-        )),
-        None => End::Blocked(format!("result file {file} has no status")),
-    }
-}
-
 /// Start the runner for `serve`: connect to osh with the token file named in the config,
 /// open `<home>/runner-state.json`, resume recorded runs once, then tick on every change
 /// message and every `poll_secs`. `Err` is a reason fit to show the owner (it never
@@ -7454,9 +5727,7 @@ pub async fn start_with<T: OshTransport, F: OshTransport>(
         Box::pin(async move { r.ensure_session(&id).await })
     })));
     let followers = Followers::new(follow_osh, FOLLOW_EVERY);
-    status.set_live(Some(Arc::new(move |job, claude| {
-        followers.subscribe(&job, claude)
-    })));
+    status.set_live(Some(Arc::new(move |job| followers.subscribe(&job))));
     status.set_running();
     tokio::spawn(async move {
         let mut timer = tokio::time::interval(poll);
@@ -7480,8 +5751,6 @@ pub async fn start_with<T: OshTransport, F: OshTransport>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const RESULT: &str = r#"{"type":"result","subtype":"success"}"#;
 
     #[test]
     fn extras_default_has_no_agent_setup() {
@@ -7573,59 +5842,6 @@ mod tests {
         assert!(needs_cleanup(&with_history(&[STARTED, DONE, fake])));
         let chatter = ("owner", "comment: moved → done soon");
         assert!(!needs_cleanup(&with_history(&[STARTED, chatter])));
-    }
-
-    #[test]
-    fn report_scan_skips_a_long_line_then_finds_the_result() {
-        let mut s = ReportScan::new(16);
-        s.feed(&"x".repeat(40));
-        s.feed(&"y".repeat(40));
-        s.feed(&format!("z\n{RESULT}\n"));
-        assert_eq!(s.finish().as_deref(), Some(RESULT));
-    }
-
-    #[test]
-    fn report_scan_joins_a_result_split_across_two_feeds() {
-        let mut s = ReportScan::new(64);
-        let (a, b) = RESULT.split_at(10);
-        s.feed(&format!("{{\"type\":\"assistant\"}}\n{a}"));
-        s.feed(&format!("{b}\n"));
-        assert_eq!(s.finish().as_deref(), Some(RESULT));
-    }
-
-    #[test]
-    fn report_scan_reads_a_result_left_open_at_the_end() {
-        let mut s = ReportScan::new(64);
-        s.feed("text\n");
-        s.feed(RESULT);
-        assert_eq!(s.finish().as_deref(), Some(RESULT));
-    }
-
-    #[test]
-    fn report_scan_counts_the_bytes_of_long_lines_it_drops() {
-        let mut s = ReportScan::new(16);
-        // A long line whole in one piece, one over several pieces, and short ones.
-        s.feed(&format!("{}\nab\n", "x".repeat(40)));
-        assert_eq!(s.dropped(), 41);
-        s.feed(&"y".repeat(20));
-        s.feed(&"y".repeat(20));
-        s.feed("y\ncd\n");
-        assert_eq!(s.dropped(), 41 + 42);
-        // What a cap counts: the bytes read but for those dropped.
-        let read = 44 + 40 + 5;
-        assert_eq!(read - s.dropped(), 6);
-    }
-
-    #[test]
-    fn report_scan_drops_a_long_open_line_at_the_end() {
-        let mut s = ReportScan::new(16);
-        s.feed(&format!("{RESULT}\n"));
-        s.feed(&"x".repeat(40));
-        // The earlier result stays; the long open line gives nothing.
-        assert_eq!(s.finish().as_deref(), Some(RESULT));
-        let mut s = ReportScan::new(16);
-        s.feed(&format!("{{{}", "x".repeat(40)));
-        assert_eq!(s.finish(), None);
     }
 
     #[test]
@@ -7769,54 +5985,5 @@ mod tests {
     fn hh_mm_is_utc() {
         let t = time::macros::datetime!(2026-11-20 14:05:59 +02:00);
         assert_eq!(hh_mm(t), "12:05");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn store_io_errors_are_retried_a_bounded_number_of_times() {
-        let wait = Duration::from_millis(10);
-        let counter = std::cell::Cell::new(0);
-        let calls = &counter;
-        let flaky = |fails: u32| {
-            calls.set(0);
-            move || {
-                calls.set(calls.get() + 1);
-                let n = calls.get();
-                async move {
-                    if n <= fails {
-                        Err(StoreError::Io("busy".into()))
-                    } else {
-                        Ok(n)
-                    }
-                }
-            }
-        };
-        let start = Instant::now();
-        assert_eq!(retry_io(3, wait, flaky(2)).await, Ok(3));
-        assert_eq!(start.elapsed(), wait * 2);
-        assert_eq!(
-            retry_io(3, wait, flaky(5)).await,
-            Err(StoreError::Io("busy".into()))
-        );
-        assert_eq!(calls.get(), 3);
-        let not_io = || {
-            calls.set(calls.get() + 1);
-            async { Err::<(), _>(StoreError::NotFound("T-1".into())) }
-        };
-        calls.set(0);
-        assert!(retry_io(3, wait, not_io).await.is_err());
-        assert_eq!(calls.get(), 1);
-    }
-
-    #[test]
-    fn result_with_multiline_url_is_refused() {
-        let out = ExecResult {
-            exit_code: 0,
-            stdout: r#"{"status":"done","pr_url":"https://a\nb"}"#.into(),
-            stderr: String::new(),
-        };
-        assert!(matches!(
-            judge_result(&out, "/sandbox/result.json"),
-            End::Blocked(_)
-        ));
     }
 }

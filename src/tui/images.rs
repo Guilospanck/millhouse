@@ -1,7 +1,7 @@
 //! Images added to the message box: a pasted or typed path to an image file (dragging a
 //! file into the terminal pastes its path) becomes an image chip.
 
-use crate::inbox::{ImageIn, MAX_IMAGE_BYTES, MAX_IMAGES, image_name, image_type, size_text};
+use crate::images::{ImageIn, MAX_IMAGE_BYTES, MAX_IMAGES, image_name, image_type, size_text};
 use crate::live::ImageNote;
 use std::path::{Path, PathBuf};
 
@@ -163,7 +163,7 @@ mod tests {
 
     fn png(dir: &Path, name: &str) -> PathBuf {
         let p = dir.join(name);
-        std::fs::write(&p, crate::inbox::sample_png(4, 3, false)).unwrap();
+        std::fs::write(&p, crate::images::sample_png(4, 3, false)).unwrap();
         p
     }
 
@@ -213,7 +213,7 @@ mod tests {
         assert_eq!(c.note().bytes, c.data.len() as u64);
         let api = c.to_api();
         assert_eq!(api.media_type.as_deref(), Some("image/png"));
-        assert_eq!(crate::inbox::check_images(&[api]).unwrap()[0].data, c.data);
+        assert_eq!(crate::images::check_images(&[api]).unwrap()[0].data, c.data);
         let fake = d.path().join("fake.png");
         std::fs::write(&fake, "not an image").unwrap();
         assert_eq!(

@@ -5,7 +5,7 @@
 //! (marked sensitive); it is in no URL, no argument list, no error text and no `Debug`
 //! output. Requests go straight to 127.0.0.1: no proxy, no redirect.
 
-use crate::inbox::Sent;
+use crate::images::Sent;
 use crate::live::Event as LiveEvent;
 use crate::runner_state::Mode;
 use crate::store::{NewTicket, TicketPatch};
@@ -440,7 +440,7 @@ impl Api {
         text: &str,
         mode: Mode,
         agent: Option<&str>,
-        images: &[crate::inbox::ImageIn],
+        images: &[crate::images::ImageIn],
     ) -> Result<Sent, ApiErr> {
         check_id(id)?;
         let mut body = serde_json::json!({ "text": text, "mode": mode });

@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use tokio::sync::broadcast;
 
-use crate::live::{ClaudeParser, Event, OutputParser};
+use crate::live::{Event, OutputParser};
 use crate::osh::{JobInfo, JobState, OshClient, OshError, OshTransport};
 
 /// How often a follower reads a job's output.
@@ -176,10 +176,9 @@ impl<T: OshTransport> Followers<T> {
     }
 
     /// Every event of `job` so far, then new ones. The first subscriber of a job starts
-    /// its follower; `claude`: the job is a Claude step's (stdout is Claude's stream),
-    /// else a `run` step's (both streams, one `output` event per line). Must be called
-    /// within a Tokio runtime.
-    pub fn subscribe(&self, job: &str, claude: bool) -> Subscription {
+    /// its follower. The job is a `run` step's (both streams, one `output` event per
+    /// line). Must be called within a Tokio runtime.
+    pub fn subscribe(&self, job: &str) -> Subscription {
         let mut jobs = lock(&self.inner.jobs);
         if let Some(j) = jobs.get(job) {
             return j.subscribe();
@@ -188,7 +187,7 @@ impl<T: OshTransport> Followers<T> {
         let sub = j.subscribe();
         jobs.insert(job.to_string(), j.clone());
         drop(jobs);
-        tokio::spawn(follow(self.inner.clone(), job.to_string(), claude, j));
+        tokio::spawn(follow(self.inner.clone(), job.to_string(), j));
         sub
     }
 
@@ -215,37 +214,21 @@ impl<T: OshTransport> Inner<T> {
     }
 }
 
-/// Turns a job's output into numbered events. One `seq` counter for the job, so the
-/// numbers are the same on every read of the same output.
-enum Reader {
-    Claude(ClaudeParser),
-    Run(OutputParser, OutputParser),
-}
-
-/// Numbers a job's events with one counter.
-///
-/// For a Claude step (stdout only) the numbers depend only on the output, so they are
-/// the same on every read: a client can resume after a `seq`. For a `run` step the
+/// Turns a `run` step's output into numbered events. One `seq` counter for the job; the
 /// events of a read are stdout's then stderr's, so the numbers depend on where the reads
-/// fell; such a job is always sent again from its start (see the live route).
+/// fell, and such a job is always sent again from its start (see the live route).
 struct Numbered {
-    reader: Reader,
+    out: OutputParser,
+    err: OutputParser,
     seq: u64,
-    /// An `end` event was made (a Claude step's result line).
-    ended: bool,
 }
 
 impl Numbered {
-    fn new(claude: bool) -> Self {
-        let reader = if claude {
-            Reader::Claude(ClaudeParser::new())
-        } else {
-            Reader::Run(OutputParser::new("stdout"), OutputParser::new("stderr"))
-        };
+    fn new() -> Self {
         Numbered {
-            reader,
+            out: OutputParser::new("stdout"),
+            err: OutputParser::new("stderr"),
             seq: 0,
-            ended: false,
         }
     }
 
@@ -253,62 +236,30 @@ impl Numbered {
         for e in &mut events {
             self.seq += 1;
             set_seq(e, self.seq);
-            self.ended |= matches!(e, Event::End { .. });
         }
         events
     }
 
-    /// The events of one read: stdout's, then stderr's (a Claude step reads stdout only).
+    /// The events of one read: stdout's, then stderr's.
     fn feed(&mut self, stdout: &str, stderr: &str) -> Vec<Event> {
-        let events = match &mut self.reader {
-            Reader::Claude(p) => p.feed(stdout),
-            Reader::Run(out, err) => {
-                let mut v = out.feed(stdout);
-                v.extend(err.feed(stderr));
-                v
-            }
-        };
-        self.number(events)
+        let mut v = self.out.feed(stdout);
+        v.extend(self.err.feed(stderr));
+        self.number(v)
     }
 
-    /// The job has ended and all of its output is read: the partial last lines, and for a
-    /// `run` step an `end` event from how the job ended.
+    /// The job has ended and all of its output is read: the partial last lines, then an
+    /// `end` event from how the job ended.
     fn finish(&mut self, info: &JobInfo) -> Vec<Event> {
-        let events = match &mut self.reader {
-            Reader::Claude(p) => {
-                let mut v = p.finish();
-                // No result line (the job crashed, was cancelled or lost): its end, from
-                // how the job ended, so a viewer sees it and knows the job is over.
-                if !self.ended && !v.iter().any(|e| matches!(e, Event::End { .. })) {
-                    let mut o = outcome(info);
-                    // Exit 0 with no `result` line is not a success: nothing was reported.
-                    if (info.state, info.exit_code) == (JobState::Exited, Some(0)) {
-                        o = "no report".into();
-                    }
-                    v.push(Event::End {
-                        seq: 0,
-                        turns: None,
-                        cost_usd: None,
-                        outcome: o,
-                        duration_ms: None,
-                    });
-                }
-                v
-            }
-            Reader::Run(out, err) => {
-                let mut v = out.finish();
-                v.extend(err.finish());
-                v.push(Event::End {
-                    seq: 0,
-                    turns: None,
-                    cost_usd: None,
-                    outcome: outcome(info),
-                    duration_ms: None,
-                });
-                v
-            }
-        };
-        self.number(events)
+        let mut v = self.out.finish();
+        v.extend(self.err.finish());
+        v.push(Event::End {
+            seq: 0,
+            turns: None,
+            cost_usd: None,
+            outcome: outcome(info),
+            duration_ms: None,
+        });
+        self.number(v)
     }
 }
 
@@ -332,7 +283,7 @@ struct Offsets {
 
 /// The follower of `job`: a look now, then one every interval, until the job has ended
 /// or nobody is subscribed.
-async fn follow<T: OshTransport>(inner: Arc<Inner<T>>, job: String, claude: bool, j: Arc<Job>) {
+async fn follow<T: OshTransport>(inner: Arc<Inner<T>>, job: String, j: Arc<Job>) {
     // However the task ends, a panic included, the job leaves the map, so its channel
     // closes and a later subscriber starts a new follower instead of joining a dead one.
     let _leave = Leave {
@@ -340,7 +291,7 @@ async fn follow<T: OshTransport>(inner: Arc<Inner<T>>, job: String, claude: bool
         job: job.clone(),
         j: j.clone(),
     };
-    let mut numbered = Numbered::new(claude);
+    let mut numbered = Numbered::new();
     let mut at = Offsets::default();
     loop {
         if inner.leave(&job, &j, true) {
@@ -477,11 +428,9 @@ mod tests {
         (g, f)
     }
 
+    /// A line of a shell step's output.
     fn text_line(t: &str) -> String {
-        json!({"type":"assistant","parent_tool_use_id":null,
-            "message":{"content":[{"type":"text","text":t}]}})
-        .to_string()
-            + "\n"
+        format!("{t}\n")
     }
 
     async fn next(rx: &mut broadcast::Receiver<Event>) -> Event {
@@ -512,9 +461,9 @@ mod tests {
         let one = text_line("one");
         // The first line, and half of the second (still being written).
         let two = text_line("two");
-        let (a, b) = two.split_at(10);
+        let (a, b) = two.split_at(2);
         g.write(&format!("{one}{a}"), "");
-        let mut sub = f.subscribe("j1", true);
+        let mut sub = f.subscribe("j1");
         assert!(sub.past.is_empty());
         assert_eq!(text_of(&next(&mut sub.rx).await), (1, "one".into()));
         tokio::time::sleep(EVERY * 3).await;
@@ -523,8 +472,8 @@ mod tests {
         assert_eq!(text_of(&next(&mut sub.rx).await), (2, "two".into()));
         g.write(&text_line("three"), "");
         assert_eq!(text_of(&next(&mut sub.rx).await), (3, "three".into()));
-        // The job ends: its end (no result line, so from how it ended), then the
-        // follower stops and the channel closes.
+        // The job ends: its end, from how it ended, then the follower stops and the
+        // channel closes.
         g.end(0);
         assert!(matches!(next(&mut sub.rx).await, Event::End { seq: 4, .. }));
         let r = recv(&mut sub.rx).await;
@@ -536,71 +485,20 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_ended_claude_job_without_a_result_line_gets_one_end() {
-        let (g, f) = setup();
-        g.write(&text_line("working"), "");
-        g.end(2);
-        let mut sub = f.subscribe("j1", true);
-        let mut got = Vec::new();
-        while let Ok(e) = recv(&mut sub.rx).await {
-            got.push(e);
-        }
-        assert_eq!(got.len(), 2, "{got:?}");
-        assert_eq!(
-            got[1],
-            Event::End {
-                seq: 2,
-                turns: None,
-                cost_usd: None,
-                outcome: "exit code 2".into(),
-                duration_ms: None,
-            }
-        );
-        // With a result line, its own end is the only one.
-        let (g, f) = setup();
-        g.write(r#"{"type":"result","subtype":"success","num_turns":1}"#, "");
-        g.write("\n", "");
-        g.end(1);
-        let mut sub = f.subscribe("j1", true);
-        let mut got = Vec::new();
-        while let Ok(e) = recv(&mut sub.rx).await {
-            got.push(e);
-        }
-        assert_eq!(got.len(), 1, "{got:?}");
-        assert!(matches!(&got[0], Event::End { outcome, .. } if outcome == "success"));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn claude_job_exit_0_without_result_ends_no_report() {
-        let (g, f) = setup();
-        g.write(&text_line("working"), "");
-        g.end(0);
-        let mut sub = f.subscribe("j1", true);
-        let mut got = Vec::new();
-        while let Ok(e) = recv(&mut sub.rx).await {
-            got.push(e);
-        }
-        assert!(
-            matches!(got.last(), Some(Event::End { outcome, .. }) if outcome == "no report"),
-            "{got:?}"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn a_late_subscriber_gets_the_past_then_the_new() {
         let (g, f) = setup();
         g.write(&(text_line("a") + &text_line("b")), "");
-        let mut first = f.subscribe("j1", true);
+        let mut first = f.subscribe("j1");
         next(&mut first.rx).await;
         next(&mut first.rx).await;
-        let mut late = f.subscribe("j1", true);
+        let mut late = f.subscribe("j1");
         let past: Vec<_> = late.past.iter().map(text_of).collect();
         assert_eq!(past, vec![(1, "a".into()), (2, "b".into())]);
         g.write(&text_line("c"), "");
         assert_eq!(text_of(&next(&mut late.rx).await), (3, "c".into()));
         assert_eq!(text_of(&next(&mut first.rx).await), (3, "c".into()));
         // Asked for after seq 1: only what follows it.
-        let since = f.subscribe("j1", true).since(1);
+        let since = f.subscribe("j1").since(1);
         let past: Vec<_> = since.past.iter().map(text_of).collect();
         assert_eq!(past, vec![(2, "b".into()), (3, "c".into())]);
     }
@@ -609,8 +507,8 @@ mod tests {
     async fn two_subscribers_share_one_follower() {
         let (g, f) = setup();
         g.write(&text_line("a"), "");
-        let mut one = f.subscribe("j1", true);
-        let mut two = f.subscribe("j1", true);
+        let mut one = f.subscribe("j1");
+        let mut two = f.subscribe("j1");
         assert_eq!(f.followed(), 1);
         next(&mut one.rx).await;
         assert!(two.past.is_empty());
@@ -626,7 +524,7 @@ mod tests {
     async fn no_subscriber_no_reads() {
         let (g, f) = setup();
         g.write(&text_line("a"), "");
-        let mut sub = f.subscribe("j1", true);
+        let mut sub = f.subscribe("j1");
         next(&mut sub.rx).await;
         drop(sub);
         tokio::time::sleep(EVERY * 3).await;
@@ -636,7 +534,7 @@ mod tests {
         assert_eq!(g.outputs(), reads, "reads went on with nobody watching");
         // A later subscriber starts again from offset 0: the same numbers.
         g.write(&text_line("b"), "");
-        let mut again = f.subscribe("j1", true);
+        let mut again = f.subscribe("j1");
         assert!(again.past.is_empty());
         assert_eq!(text_of(&next(&mut again.rx).await), (1, "a".into()));
         assert_eq!(text_of(&next(&mut again.rx).await), (2, "b".into()));
@@ -646,7 +544,7 @@ mod tests {
     async fn an_osh_error_sends_a_note_and_the_follower_tries_again() {
         let (g, f) = setup();
         g.failing.store(true, Ordering::SeqCst);
-        let mut sub = f.subscribe("j1", true);
+        let mut sub = f.subscribe("j1");
         assert_eq!(text_of(&next(&mut sub.rx).await), (0, OSH_NOTE.into()));
         g.write(&text_line("a"), "");
         g.failing.store(false, Ordering::SeqCst);
@@ -660,7 +558,7 @@ mod tests {
             break;
         }
         // Notes are passing: a new subscriber does not get them.
-        let late = f.subscribe("j1", true);
+        let late = f.subscribe("j1");
         assert_eq!(late.past.len(), 1);
     }
 
@@ -669,14 +567,14 @@ mod tests {
         let (g, f) = setup();
         g.write(&text_line("a"), "");
         g.panics.store(true, Ordering::SeqCst);
-        let mut sub = f.subscribe("j1", true);
+        let mut sub = f.subscribe("j1");
         let r = recv(&mut sub.rx).await;
         assert!(
             matches!(r, Err(broadcast::error::RecvError::Closed)),
             "{r:?}"
         );
         assert_eq!(f.followed(), 0);
-        let mut again = f.subscribe("j1", true);
+        let mut again = f.subscribe("j1");
         assert_eq!(text_of(&next(&mut again.rx).await), (1, "a".into()));
     }
 
@@ -684,7 +582,7 @@ mod tests {
     async fn a_run_step_gets_output_events_and_an_end() {
         let (g, f) = setup();
         g.write("out 1\nout 2\n", "err 1\n");
-        let mut sub = f.subscribe("j1", false);
+        let mut sub = f.subscribe("j1");
         let mut got = Vec::new();
         for _ in 0..3 {
             got.push(next(&mut sub.rx).await);
@@ -730,7 +628,7 @@ mod tests {
         *lock(&g.chunk) = Some(7);
         g.write("line one\nline two\nline three\n", "");
         g.end(0);
-        let mut sub = f.subscribe("j1", false);
+        let mut sub = f.subscribe("j1");
         let mut got = Vec::new();
         while let Ok(e) = recv(&mut sub.rx).await {
             got.push(e);
@@ -744,7 +642,7 @@ mod tests {
         let (g, f) = setup();
         let lines: String = (1..=KEEP_EVENTS + 10).map(|i| format!("l{i}\n")).collect();
         g.write(&lines, "");
-        let mut sub = f.subscribe("j1", false);
+        let mut sub = f.subscribe("j1");
         // Wait until the follower has read it all.
         loop {
             match recv(&mut sub.rx).await {
@@ -753,15 +651,15 @@ mod tests {
                 Err(e) => panic!("{e}"),
             }
         }
-        let late = f.subscribe("j1", false);
+        let late = f.subscribe("j1");
         assert_eq!(late.past.len(), KEEP_EVENTS + 1);
         assert_eq!(text_of(&late.past[0]), (0, DROPPED_NOTE.into()));
         assert_eq!(seq_of(&late.past[1]), Some(11));
         // After a seq still kept: no note. After one dropped: the note, then what is kept.
-        let since = f.subscribe("j1", false).since(10);
+        let since = f.subscribe("j1").since(10);
         assert_eq!(since.past.len(), KEEP_EVENTS);
         assert_eq!(seq_of(&since.past[0]), Some(11));
-        let since = f.subscribe("j1", false).since(5);
+        let since = f.subscribe("j1").since(5);
         assert_eq!(since.past.len(), KEEP_EVENTS + 1);
         assert_eq!(text_of(&since.past[0]), (0, DROPPED_NOTE.into()));
     }

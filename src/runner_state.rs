@@ -15,7 +15,7 @@ use time::OffsetDateTime;
 use tokio::sync::watch;
 
 use crate::follow::Subscription;
-use crate::inbox::Sent;
+use crate::images::Sent;
 use crate::playbook::SavedPlan;
 use crate::pricing::Tally;
 use crate::runner::{AnswerError, HandBack, HandBackError, MessageError};
@@ -156,7 +156,7 @@ pub fn noted(text: &str, images: &[ImageRef]) -> String {
         out.push_str(&format!(
             "[image: {} {}]",
             i.name,
-            crate::inbox::size_text(i.bytes)
+            crate::images::size_text(i.bytes)
         ));
     }
     out
@@ -192,23 +192,24 @@ pub enum Mode {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Message {
     pub text: String,
-    /// How it is handled when no Claude step runs: a follow-up run or a quick turn.
+    /// How it is handled when no Claude step runs: a follow-up run, or only typed into the
+    /// session.
     pub mode: Mode,
     /// A sub-agent id it is for, relayed by the main agent.
     pub agent: Option<String>,
-    /// The images it carries, checked (see [`crate::inbox::check_images`]).
-    pub images: Vec<crate::inbox::NewImage>,
+    /// The images it carries, checked (see [`crate::images::check_images`]).
+    pub images: Vec<crate::images::NewImage>,
 }
 
-/// A quick turn in flight: the job running it and the message it answers.
+/// A quick turn that was in flight when an older version saved the state: read, then
+/// dropped on load (quick turns are typed into the session now).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuickTurn {
     /// `None` while it is being started: osh may or may not have started the job.
     #[serde(default)]
     pub job: Option<String>,
     pub text: String,
-    /// The messages written into its inbox after the first line, in order: kept here, so
-    /// one claude had not read is not lost when the turn is cut.
+    /// The messages typed into it after its first line, in order (read from an older file).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub typed: Vec<String>,
 }
@@ -224,7 +225,8 @@ pub struct TicketState {
     pub queue: Vec<Queued>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<Mode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Read from a state file an older version wrote and dropped on load; never written.
+    #[serde(default, skip_serializing)]
     pub quick: Option<QuickTurn>,
     /// The sub-agents seen (id, name), oldest first, the newest `AGENTS_KEPT` of them.
     /// Older state files hold an id-to-name map.
@@ -345,6 +347,11 @@ impl RunnerState {
                     FileForm::Runs(runs) => (runs, BTreeMap::new()),
                     FileForm::Object { runs, tickets } => (runs, tickets),
                 };
+                let mut tickets = tickets;
+                for t in tickets.values_mut() {
+                    t.quick = None;
+                }
+                tickets.retain(|_, t| *t != TicketState::default());
                 Data {
                     runs: runs.into_iter().map(|r| (r.ticket.clone(), r)).collect(),
                     tickets,
@@ -675,6 +682,33 @@ mod tests {
     }
 
     #[test]
+    fn a_quick_turn_in_an_older_state_file_is_dropped_on_load() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("state.json");
+        std::fs::write(
+            &p,
+            r#"{"runs":[],"tickets":{
+                "T-1":{"quick":{"job":"j-q","text":"why X?"}},
+                "T-2":{"start":"quick","quick":{"text":"hm"}}}}"#,
+        )
+        .unwrap();
+        let s = RunnerState::open(p.clone()).unwrap();
+        // A ticket with nothing else to keep is gone; the other keeps what it had.
+        assert_eq!(s.ticket("T-1"), TicketState::default());
+        assert_eq!(s.ticket("T-2").quick, None);
+        assert_eq!(s.ticket("T-2").start, Some(Mode::Quick));
+        assert_eq!(s.tickets().len(), 1);
+        // And it is never written again.
+        s.update_ticket("T-3", |t| t.start = Some(Mode::FollowUp))
+            .unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            !text.contains("quick\":{") && !text.contains("why X"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn an_empty_ticket_state_is_dropped() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("state.json");
@@ -806,7 +840,7 @@ pub type SessionFuture =
     Pin<Box<dyn Future<Output = Result<(String, String), HandBackError>> + Send>>;
 pub type Sessioner = Arc<dyn Fn(String) -> SessionFuture + Send + Sync>;
 /// Follow a job's events: `(job id, whether it is a Claude step's job)`.
-pub type LiveSource = Arc<dyn Fn(String, bool) -> Subscription + Send + Sync>;
+pub type LiveSource = Arc<dyn Fn(String) -> Subscription + Send + Sync>;
 
 impl Default for RunnerStatus {
     fn default() -> Self {
@@ -1306,7 +1340,7 @@ mod status_tests {
     #[tokio::test]
     async fn set_stopped_clears_the_live_source() {
         let s = RunnerStatus::default();
-        s.set_live(Some(Arc::new(|_, _| {
+        s.set_live(Some(Arc::new(|_| {
             let (tx, rx) = tokio::sync::broadcast::channel(1);
             drop(tx);
             Subscription { past: vec![], rx }

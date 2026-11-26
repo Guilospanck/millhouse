@@ -11,7 +11,7 @@ use super::{
     Hint, Hit, HitMap, frame_with, input_hint, input_target, runner_entry, ticket_agent_glyph,
     title,
 };
-use crate::inbox::size_text;
+use crate::images::size_text;
 use crate::live::{Event, FirstLine, ImageNote};
 use crate::runner_state::{Mode, StepProgress, steering_line};
 use crate::ticket::Status;
@@ -637,38 +637,6 @@ fn hm(t: OffsetDateTime, off: Option<i32>) -> String {
     format!("{:02}:{:02}", t.hour(), t.minute())
 }
 
-/// Status of each relayed message (by the `User` event's `seq`): read by main, then
-/// forwarded by a later `SendMessage` to its sub-agent (one forward each), or not
-/// forwarded when the step ended first.
-fn relay_statuses(events: &[&Event]) -> BTreeMap<u64, &'static str> {
-    let mut m = BTreeMap::new();
-    let mut waiting: Vec<(u64, &str)> = vec![];
-    for e in events {
-        match e {
-            Event::User {
-                seq, to: Some(t), ..
-            } => {
-                m.insert(*seq, "read by main");
-                waiting.push((*seq, t.agent.as_str()));
-            }
-            Event::Tool {
-                tool, to: Some(to), ..
-            } if tool == "SendMessage" => {
-                if let Some(i) = waiting.iter().position(|(_, a)| a == to) {
-                    m.insert(waiting.remove(i).0, "forwarded");
-                }
-            }
-            Event::End { .. } => {
-                for (s, _) in waiting.drain(..) {
-                    m.insert(s, "not forwarded");
-                }
-            }
-            _ => {}
-        }
-    }
-    m
-}
-
 /// The owner's message on a shaded row, then its status line.
 fn owner_rows(
     out: &mut Vec<Line<'static>>,
@@ -880,7 +848,6 @@ fn build(agents: &Agents, key: &AgentKey, v: &FeedView) -> (Vec<Line<'static>>, 
             results.entry(r#for.as_str()).or_insert(e);
         }
     }
-    let relays = relay_statuses(&events);
     let highlight = Style::default().bg(theme::paint(theme::SELECTION));
     let mut out: Vec<Line<'static>> = vec![];
     let mut spans = Spans::new();
@@ -1076,7 +1043,6 @@ fn build(agents: &Agents, key: &AgentKey, v: &FeedView) -> (Vec<Line<'static>>, 
                 seq,
                 text,
                 at,
-                to,
                 images,
             } => {
                 if prompt {
@@ -1102,19 +1068,14 @@ fn build(agents: &Agents, key: &AgentKey, v: &FeedView) -> (Vec<Line<'static>>, 
                     }
                     spans.insert(*seq, (top, out.len()));
                 } else {
-                    let status = if to.is_some() {
-                        relays.get(seq).copied().unwrap_or("read by main")
-                    } else {
-                        "read"
-                    };
                     owner_rows(
                         &mut out,
                         width,
                         text,
-                        to.as_ref().map(|t| t.name.as_str()),
+                        None,
                         images,
                         at.as_deref().and_then(|t| hhmm(t, v.offset_secs)),
-                        status,
+                        "read",
                     );
                 }
             }
@@ -1172,9 +1133,8 @@ fn build(agents: &Agents, key: &AgentKey, v: &FeedView) -> (Vec<Line<'static>>, 
     }
     if *key == AgentKey::Main {
         for m in v.sent {
-            let to = m.to.as_ref().map(|t| t.name.as_str());
             let at = Some(hm(m.at, v.offset_secs));
-            owner_rows(&mut out, width, &m.text, to, &m.images, at, "sent");
+            owner_rows(&mut out, width, &m.text, None, &m.images, at, "sent");
         }
         for q in v.queued {
             let text = q.get("text").and_then(Value::as_str).unwrap_or_default();

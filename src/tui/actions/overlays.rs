@@ -1,8 +1,7 @@
 //! Keys while an overlay is open.
 
 use super::{Actor, ApiLike, Job, MessageBox, Overlay, Tmux, Ui, select, store};
-use crate::inbox::Sent;
-use crate::live::RelayTo;
+use crate::images::Sent;
 use crate::runner_state::Mode;
 use crate::tui::editor::{Editor, EditorOut};
 use crate::tui::forms::{FormOut, JumpCmd, JumpItem, JumpOut};
@@ -29,14 +28,9 @@ fn sent_message(app: &mut App, b: &MessageBox, text: String, sent: Sent, now: In
     // the runner's chat (queue, pending start) changed: fetch it now
     app.needs_reload = true;
     if !matches!(sent, Sent::Queued | Sent::Held) {
-        let to = b.target.as_ref().map(|agent| RelayTo {
-            agent: agent.clone(),
-            name: b.label.clone().unwrap_or_else(|| "sub-agent".into()),
-        });
         app.sent.entry(b.ticket.clone()).or_default().push(SentMsg {
             text,
             at: time::OffsetDateTime::now_utc(),
-            to,
             images: b.images.iter().map(|c| c.note()).collect(),
         });
     }

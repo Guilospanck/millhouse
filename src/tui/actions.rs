@@ -13,7 +13,7 @@ use super::mcp_panel::{self, McpPanel, McpWhat, PanelOut};
 use super::state::{App, LiveFocus, Saved};
 use super::tmux;
 use super::view::{Hint, Hit, HitMap, project_names};
-use crate::inbox::Sent;
+use crate::images::Sent;
 use crate::runner_state::Mode;
 use crate::store::{NewTicket, TicketPatch};
 use crate::ticket::{Context, Status, Ticket};
@@ -37,7 +37,7 @@ pub trait ApiLike {
         text: &str,
         mode: Mode,
         agent: Option<&str>,
-        images: &[crate::inbox::ImageIn],
+        images: &[crate::images::ImageIn],
     ) -> Result<Sent, ApiErr>;
     async fn set_status(&self, id: &str, status: Status) -> Result<Ticket, ApiErr>;
     async fn queue(&self, id: &str) -> Result<Ticket, ApiErr>;
@@ -65,7 +65,7 @@ impl ApiLike for Api {
         text: &str,
         mode: Mode,
         agent: Option<&str>,
-        images: &[crate::inbox::ImageIn],
+        images: &[crate::images::ImageIn],
     ) -> Result<Sent, ApiErr> {
         Api::message(self, id, text, mode, agent, images).await
     }

@@ -686,7 +686,6 @@ pub struct FakeTransport {
     /// Jobs whose `job_output` is answered from a whole stdout, as osh would.
     outputs: Mutex<HashMap<String, Arc<[u8]>>>,
     no_screenshots: std::sync::atomic::AtomicBool,
-    no_question: std::sync::atomic::AtomicBool,
     sim: SessionSim,
 }
 
@@ -709,14 +708,6 @@ impl FakeTransport {
     /// scripts and call counts.
     pub fn answer_no_screenshots(&self, on: bool) {
         self.no_screenshots
-            .store(on, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Answer the runner's read of the question file (`cat <ticket folder>/question.json`) with
-    /// "no such file" without recording it or using up a scripted reply, so tests that
-    /// are not about questions keep their scripts and call counts.
-    pub fn answer_no_question(&self, on: bool) {
-        self.no_question
             .store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -755,20 +746,6 @@ impl OshTransport for FakeTransport {
                 .load(std::sync::atomic::Ordering::SeqCst)
         {
             return Ok(json!({"exit_code": 0, "stdout": "", "stderr": ""}));
-        }
-        if tool == "sandbox_exec"
-            && argv.as_array().map(Vec::len) == Some(2)
-            && argv[0] == "cat"
-            && argv[1]
-                .as_str()
-                .is_some_and(|p| p.starts_with("/sandbox/") && p.ends_with("/question.json"))
-            && self.no_question.load(std::sync::atomic::Ordering::SeqCst)
-        {
-            let e = format!(
-                "cat: {}: No such file or directory",
-                argv[1].as_str().unwrap()
-            );
-            return Ok(json!({"exit_code": 1, "stdout": "", "stderr": e}));
         }
         self.calls
             .lock()

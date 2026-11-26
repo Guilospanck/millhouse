@@ -257,8 +257,8 @@ pub async fn follow_with<W: Write>(
     Ok(code)
 }
 
-/// `millhouse follow`: the live feed of `ticket` on stdout. `hold` (what `L` passes): at
-/// the end, wait for enter before exiting, so the tmux pane stays until it is read.
+/// `millhouse follow`: the live feed of `ticket` on stdout. `hold`: at the end, wait for
+/// enter before exiting, so a tmux pane stays until it is read.
 pub async fn run(ticket: &str, agent: Option<usize>, hold: bool) -> io::Result<ExitCode> {
     if !ticket_id_ok(ticket) {
         return Err(io::Error::other(format!("not a ticket id: {ticket}")));

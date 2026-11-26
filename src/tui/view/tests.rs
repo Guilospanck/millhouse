@@ -1294,7 +1294,6 @@ fn user_ev(seq: u64, text: &str) -> Event {
         seq,
         text: text.into(),
         at: Some("2026-11-25T14:06:12.000Z".into()),
-        to: None,
         images: vec![],
     }
 }
@@ -1524,7 +1523,6 @@ fn a_message_with_images_shows_each_by_name_and_size() {
         seq: 2,
         text: "what is this?".into(),
         at: Some("2026-11-25T14:06:12.000Z".into()),
-        to: None,
         images: vec![img("shot.png", 120 * 1024), img("b.gif", 2_516_582)],
     };
     let t = Feed::new().text(&[step_ev(FirstLine::Prompt), user_ev(1, "p"), with_images]);
@@ -1536,7 +1534,6 @@ fn a_message_with_images_shows_each_by_name_and_size() {
         seq: 2,
         text: String::new(),
         at: None,
-        to: None,
         images: vec![img("a.png", 1000)],
     };
     let t = Feed::new().text(&[step_ev(FirstLine::Prompt), user_ev(1, "p"), only]);
@@ -1546,7 +1543,6 @@ fn a_message_with_images_shows_each_by_name_and_size() {
     f.sent = vec![crate::tui::state::SentMsg {
         text: "sent".into(),
         at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
-        to: None,
         images: vec![img("s.png", 2048)],
     }];
     f.queued = vec![json!({"text": "later", "target": null,
@@ -1559,16 +1555,6 @@ fn a_message_with_images_shows_each_by_name_and_size() {
 
 #[test]
 fn message_statuses_follow_the_events() {
-    let relay = |seq| Event::User {
-        seq,
-        text: "use X".into(),
-        at: Some("2026-11-25T14:06:12.000Z".into()),
-        to: Some(crate::live::RelayTo {
-            agent: "a1".into(),
-            name: "find".into(),
-        }),
-        images: vec![],
-    };
     let step = || step_ev(FirstLine::Prompt);
     let has = |t: &[String], s: &str| t.iter().any(|l| l == s);
     // a plain message: read (the first user event is the prompt)
@@ -1577,32 +1563,11 @@ fn message_statuses_follow_the_events() {
         has(&t, "> again") && has(&t, "  you · 14:06 · read"),
         "{t:?}"
     );
-    // a relay: read by main, then forwarded by a later SendMessage to its id
-    let t = Feed::new().text(&[step(), user_ev(1, "p"), relay(2)]);
-    assert!(has(&t, "> to find: use X"), "{t:?}");
-    assert!(has(&t, "  you · 14:06 · read by main"), "{t:?}");
-    let mut send = tool_ev(3, "s1", "SendMessage");
-    if let Event::Tool { to, .. } = &mut send {
-        *to = Some("a1".into());
-    }
-    let t = Feed::new().text(&[step(), user_ev(1, "p"), relay(2), send]);
-    assert!(has(&t, "  you · 14:06 · forwarded"), "{t:?}");
-    // the step ended without the forward
-    let end = Event::End {
-        seq: 3,
-        turns: None,
-        cost_usd: None,
-        outcome: "success".into(),
-        duration_ms: None,
-    };
-    let t = Feed::new().text(&[step(), user_ev(1, "p"), relay(2), end]);
-    assert!(has(&t, "  you · 14:06 · not forwarded"), "{t:?}");
     // sent (not read yet), queued, and the notice last
     let mut f = Feed::new();
     f.sent = vec![crate::tui::state::SentMsg {
         text: "just sent".into(),
         at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
-        to: None,
         images: vec![],
     }];
     f.queued = vec![json!({"text": "later", "target": null,
@@ -1730,7 +1695,6 @@ fn message_times_show_in_the_viewers_offset() {
     f.sent = vec![crate::tui::state::SentMsg {
         text: "s".into(),
         at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
-        to: None,
         images: vec![],
     }];
     f.queued = vec![json!({"text": "q", "target": null, "queued_at": "2026-11-25T23:30:00Z"})];
@@ -1920,7 +1884,6 @@ fn the_feed_at_100x30_draws_boxes() {
             seq: 1,
             text: "fix the thing\nsecond line".into(),
             at: None,
-            to: None,
             images: vec![],
         },
         edit,

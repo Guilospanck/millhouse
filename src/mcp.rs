@@ -147,7 +147,7 @@ pub struct MessageParams {
     /// Images for the main agent, each base64 `data` of a PNG, JPEG, GIF or WebP file
     /// (at most 4, each at most 3840 KB), with an optional `name`.
     #[serde(default)]
-    pub images: Vec<crate::inbox::ImageIn>,
+    pub images: Vec<crate::images::ImageIn>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -613,7 +613,7 @@ impl TicketTools {
     }
 
     async fn message(&self, p: MessageParams) -> CallToolResult {
-        use crate::inbox::MessageError;
+        use crate::images::MessageError;
         let Some(send) = self.runner.messenger() else {
             return fail("the runner is not running");
         };
@@ -626,7 +626,7 @@ impl TicketTools {
         // Decoding an image is CPU work: off the async threads.
         let given = p.images;
         let images =
-            match tokio::task::spawn_blocking(move || crate::inbox::check_images(&given)).await {
+            match tokio::task::spawn_blocking(move || crate::images::check_images(&given)).await {
                 Ok(Ok(i)) => i,
                 Ok(Err(e)) => return fail(e.to_string()),
                 Err(_) => return fail("internal error"),
@@ -638,7 +638,7 @@ impl TicketTools {
             images,
         };
         match send(p.id, m).await {
-            Ok(crate::inbox::Sent::Held) => {
+            Ok(crate::images::Sent::Held) => {
                 CallToolResult::success(vec![ContentBlock::text(HELD_TEXT)])
             }
             Ok(sent) => ok_json(&serde_json::json!({ "status": sent })),

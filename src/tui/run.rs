@@ -57,7 +57,7 @@ const TICK: Duration = Duration::from_millis(100);
 const NARROW_BELOW: u16 = 100;
 
 /// The tickets that get a live stream: `working` or `needs_you`, or with an entry in the
-/// runner's status (a quick turn on an `in_review` ticket); the followed one and the
+/// runner's status (a run it holds for an `in_review` ticket); the followed one and the
 /// selected one first, then the oldest, at most [`MAX_STREAMS`].
 pub fn want_streams(
     tickets: &[Ticket],
@@ -939,7 +939,7 @@ mod tests {
 
     #[test]
     fn a_ticket_with_a_runner_entry_gets_a_stream() {
-        // a quick turn runs on an in_review ticket
+        // the runner holds a run for an in_review ticket
         let v = vec![
             ticket("T-1", Status::InReview, 0),
             ticket("T-2", Status::InReview, 1),

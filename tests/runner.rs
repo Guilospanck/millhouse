@@ -120,8 +120,6 @@ fn setup_agent<T: OshTransport>(
     let fake = Arc::new(FakeTransport::new());
     // Only the screenshot tests look at the listing.
     fake.answer_no_screenshots(true);
-    // Only the question tests leave a question file.
-    fake.answer_no_question(true);
     // The sandbox's sessions are simulated; their calls stay out of `calls()`.
     fake.sim().on();
     let state = RunnerState::open(dir.path().join("runner-state.json")).unwrap();
@@ -1079,9 +1077,20 @@ fn queued_with<T: OshTransport>(env: &Env<T>, tags: &[&str], attach: bool) -> St
 }
 
 /// A ticket left `working` by an earlier runner process, with its record if `stage` is
-/// given.
+/// given: an interactive plan of today's list (`prepare`, `agent`, `check-result`), at that
+/// stage, with `job`.
 fn working_with_record<T: OshTransport>(
     env: &Env<T>,
+    stage: Option<&str>,
+    job: Option<&str>,
+) -> String {
+    working_with_plan(env, &millhouse::playbooks::Selection::default(), stage, job)
+}
+
+/// [`working_with_record`] for the list `sel` makes (no retries).
+fn working_with_plan<T: OshTransport>(
+    env: &Env<T>,
+    sel: &millhouse::playbooks::Selection,
     stage: Option<&str>,
     job: Option<&str>,
 ) -> String {
@@ -1090,13 +1099,31 @@ fn working_with_record<T: OshTransport>(
         .set_status(&id, Status::Working, Some("runner: started"), "runner")
         .unwrap();
     if let Some(stage) = stage {
+        let sel = millhouse::playbooks::Selection {
+            attempts: 0,
+            ..sel.clone()
+        };
+        let mut plan = millhouse::playbook::build_plan(
+            &sel,
+            &ticket(env, &id),
+            "https://example.com/app.git",
+            "app",
+            &AttachmentNote::None,
+            None,
+            "20261124T100000".into(),
+        );
+        plan.index = plan
+            .steps
+            .iter()
+            .position(|s| s.name == stage)
+            .unwrap_or_else(|| panic!("no step {stage}"));
         env.state
             .put(RunRecord {
                 ticket: id.clone(),
                 sandbox: sandbox_of(&id),
                 stage: stage.into(),
                 job: job.map(String::from),
-                plan: None,
+                plan: Some(plan),
                 asked: None,
                 session: None,
             })
@@ -1411,7 +1438,7 @@ fn entries_after_owner_move(t: &Ticket, to: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The prompt of the first agent started: its inbox's first line.
+/// The prompt of the first agent started: the one given to its session.
 fn agent_prompt_sent(fake: &FakeTransport, id: &str) -> String {
     let next = fake
         .sim()
@@ -1710,40 +1737,46 @@ async fn resume_continues_a_running_job() {
     let env = setup(1);
     let id = working_with_record(&env, Some("prepare"), Some("j-prepare"));
     env.fake.script("job_status", vec![running(), exited(0)]);
-    env.fake
-        .script("sandbox_exec", vec![job("j-agent"), result_file(DONE)]);
+    env.fake.sim().auto_all(done());
     env.runner.resume().await;
     env.runner.wait_idle().await;
     let t = ticket(&env, &id);
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
     assert_eq!(t.pr_url.as_deref(), Some("https://github.com/o/app/pull/7"));
-    // The sandbox is not created again and prepare does not run again.
+    // The sandbox is not created again and prepare does not run again; the agent step is
+    // a prompt to the ticket's session.
     assert!(calls_of(&env.fake, "sandbox_apply").is_empty());
-    let execs = calls_of(&env.fake, "sandbox_exec");
-    assert_eq!(execs.len(), 2, "{execs:#?}");
-    assert_eq!(execs[0]["argv"][7], "claude");
-    assert_eq!(execs[0]["name"], json!(sandbox_of(&id)));
+    assert!(calls_of(&env.fake, "sandbox_exec").is_empty());
+    assert_eq!(env.fake.sim().starts(&id).len(), 1);
     let polled: Vec<Value> = calls_of(&env.fake, "job_status")
         .into_iter()
         .map(|a| a["job"].clone())
         .collect();
-    assert_eq!(
-        polled,
-        vec![json!("j-prepare"), json!("j-prepare"), json!("j-agent")]
-    );
+    assert_eq!(polled, vec![json!("j-prepare"), json!("j-prepare")]);
     assert!(env.state.all().is_empty());
 
-    // A job that ended while the runner was down: carry on from the next stage.
+    // A shell step's job that ended while the runner was down: carry on from the next stage.
+    let sel = millhouse::playbooks::Selection {
+        after: vec![millhouse::playbooks::StepDef {
+            name: "cargo test".into(),
+            kind: millhouse::playbooks::StepKind::Run("cargo test".into()),
+            max_secs: None,
+            budget: Default::default(),
+        }],
+        ..Default::default()
+    };
     let env = setup(1);
-    let id = working_with_record(&env, Some("agent"), Some("j-agent"));
+    let id = working_with_plan(&env, &sel, Some("cargo test"), Some("j-test"));
+    let mut rec = env.state.get(&id).unwrap();
+    rec.plan.as_mut().unwrap().pr_url = Some(PR.into());
+    env.state.put(rec).unwrap();
     env.fake.script("job_status", vec![exited(0)]);
-    env.fake.script("sandbox_exec", vec![result_file(DONE)]);
     env.runner.resume().await;
     env.runner.wait_idle().await;
-    assert_eq!(ticket(&env, &id).status, Status::InReview);
-    let execs = calls_of(&env.fake, "sandbox_exec");
-    assert_eq!(execs.len(), 1);
-    assert_eq!(execs[0]["argv"], json!(["cat", "/sandbox/result.json"]));
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert_eq!(t.pr_url.as_deref(), Some(PR));
+    assert!(calls_of(&env.fake, "sandbox_exec").is_empty());
     assert_eq!(calls_of(&env.fake, "job_status").len(), 1);
 
     // A job that failed while the runner was down blocks with the stage and its tail.
@@ -1926,12 +1959,12 @@ async fn lost_reply_at_exec_start_blocks_and_never_starts_a_second_copy() {
 #[tokio::test(start_paused = true)]
 async fn resume_with_jobless_record_blocks() {
     let env = setup(1);
-    let id = working_with_record(&env, Some("agent"), None);
-    env.fake.script("sandbox_exec", vec![job("j-agent")]);
+    let id = working_with_record(&env, Some("prepare"), None);
+    env.fake.script("sandbox_exec", vec![job("j-prepare")]);
     env.fake.script("job_status", vec![exited(0)]);
     env.runner.resume().await;
     env.runner.wait_idle().await;
-    assert_eq!(blocked_reason(&ticket(&env, &id)), lost_contact("agent"));
+    assert_eq!(blocked_reason(&ticket(&env, &id)), lost_contact("prepare"));
     assert!(env.fake.calls().is_empty(), "{:?}", env.fake.calls());
     assert!(env.state.all().is_empty());
     // And no later wake starts it.
@@ -1992,7 +2025,7 @@ async fn working_ticket_without_record_is_blocked_on_resume() {
 #[tokio::test(start_paused = true)]
 async fn resume_counts_resumed_tickets_against_max_concurrent() {
     let env = setup(1);
-    let a = working_with_record(&env, Some("agent"), Some("j-agent"));
+    let a = working_with_record(&env, Some("prepare"), Some("j-prepare"));
     let b = queued(&env, Priority::Urgent, Context::Personal);
     env.fake.script("sandbox_list", vec![Ok(json!({}))]);
     env.fake.script("job_status", vec![running()]);
@@ -2005,9 +2038,8 @@ async fn resume_counts_resumed_tickets_against_max_concurrent() {
     assert_eq!(ticket(&env, &b).status, Status::Queued);
 
     env.fake.script("job_status", vec![exited(0)]);
-    // The resumed run's legacy agent reads its result file; the next one is a session.
-    env.fake
-        .script("sandbox_exec", vec![result_file(DONE), job("j-b1")]);
+    // The resumed run goes on to its session; the next ticket's prepare is a job.
+    env.fake.script("sandbox_exec", vec![job("j-b1")]);
     env.fake.sim().auto_all(done());
     env.fake.script("sandbox_apply", vec![Ok(json!({}))]);
     env.runner.wait_idle().await;
@@ -2018,41 +2050,26 @@ async fn resume_counts_resumed_tickets_against_max_concurrent() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn resume_past_a_lowered_limit_follows_every_job_but_waits_to_start_stages() {
+async fn resume_past_a_lowered_limit_follows_every_job_but_waits_to_start_sessions() {
     // Two runs were left going by a runner with a higher limit; this one allows one.
     let env = setup(1);
     let a = working_with_record(&env, Some("prepare"), Some("j-pa"));
     let b = working_with_record(&env, Some("prepare"), Some("j-pb"));
-    env.fake.script(
-        "job_status",
-        vec![exited(0), exited(0), running(), exited(0), exited(0)],
-    );
-    env.fake.script(
-        "sandbox_exec",
-        vec![
-            job("j-a-agent"),
-            result_file(DONE),
-            job("j-b-agent"),
-            result_file(DONE),
-        ],
-    );
+    env.fake.script("job_status", vec![exited(0), exited(0)]);
+    env.fake.sim().auto_all(done());
     env.runner.resume().await;
     env.runner.wait_idle().await;
     assert_eq!(ticket(&env, &a).status, Status::InReview);
     assert_eq!(ticket(&env, &b).status, Status::InReview);
-    // Both prepare jobs were followed at once, but b's agent started only after a's run.
+    // Both prepare jobs were followed, and each ticket got its own session.
     let polled: Vec<Value> = calls_of(&env.fake, "job_status")
         .into_iter()
         .map(|a| a["job"].clone())
         .collect();
-    assert!(polled[..2].contains(&json!("j-pa")), "{polled:?}");
-    assert!(polled[..2].contains(&json!("j-pb")), "{polled:?}");
-    let names: Vec<Value> = calls_of(&env.fake, "sandbox_exec")
-        .into_iter()
-        .map(|e| e["name"].clone())
-        .collect();
-    let (sa, sb) = (json!(sandbox_of(&a)), json!(sandbox_of(&b)));
-    assert_eq!(names, [sa.clone(), sa, sb.clone(), sb]);
+    assert!(polled.contains(&json!("j-pa")), "{polled:?}");
+    assert!(polled.contains(&json!("j-pb")), "{polled:?}");
+    assert_eq!(env.fake.sim().starts(&a).len(), 1);
+    assert_eq!(env.fake.sim().starts(&b).len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2060,23 +2077,16 @@ async fn resumed_run_waiting_for_a_slot_stops_when_the_owner_moves_it() {
     let env = setup(1);
     let a = working_with_record(&env, Some("prepare"), Some("j-pa"));
     let b = working_with_record(&env, Some("prepare"), Some("j-pb"));
-    // a's agent stays running, so b keeps waiting for the slot.
+    env.fake.sim().auto_all(done());
+    // a's prepare stays running, so b, whose prepare is done, keeps waiting for the slot.
     env.fake
-        .script("job_status", vec![exited(0), exited(0), running()]);
-    env.fake.script("sandbox_exec", vec![job("j-a-agent")]);
+        .script("job_status", vec![running(), exited(0), running()]);
     env.runner.resume().await;
-    // a's agent has been polled, so both prepare jobs are done and b is waiting.
-    eventually(|| {
-        calls_of(&env.fake, "job_status")
-            .iter()
-            .any(|c| c["job"] == "j-a-agent")
-    })
-    .await;
+    eventually(|| calls_of(&env.fake, "job_status").len() >= 4).await;
     env.store
         .set_status(&b, Status::Backlog, None, "owner")
         .unwrap();
     env.fake.script("job_status", vec![exited(0)]);
-    env.fake.script("sandbox_exec", vec![result_file(DONE)]);
     env.runner.wait_idle().await;
     let tb = ticket(&env, &b);
     assert_eq!(tb.status, Status::Backlog);
@@ -2085,95 +2095,7 @@ async fn resumed_run_waiting_for_a_slot_stops_when_the_owner_moves_it() {
         format!("comment: {CANCELLED_NOTE}")
     );
     assert_eq!(ticket(&env, &a).status, Status::InReview);
-    assert!(env.state.all().is_empty());
-}
-
-/// A `working` ticket of `context` with a record for `stage` and job `j-agent`.
-fn working_record_for<T: OshTransport>(env: &Env<T>, context: Context, stage: &str) -> String {
-    let id = queued(env, Priority::Normal, context);
-    env.store
-        .set_status(&id, Status::Working, Some("runner: started"), "runner")
-        .unwrap();
-    env.state
-        .put(RunRecord {
-            ticket: id.clone(),
-            sandbox: sandbox_of(&id),
-            stage: stage.into(),
-            job: Some("j-agent".into()),
-            plan: None,
-            asked: None,
-            session: None,
-        })
-        .unwrap();
-    id
-}
-
-fn script_cancel(fake: &FakeTransport) {
-    fake.script(
-        "job_cancel",
-        vec![Ok(json!({"job": "j-agent", "state": "cancelled"}))],
-    );
-    fake.script("job_status", vec![running()]);
-}
-
-/// The recorded job was cancelled before anything else touched it; the sandbox is kept.
-fn assert_only_cancelled(fake: &FakeTransport) {
-    let tools: Vec<String> = fake.calls().into_iter().map(|(t, _)| t).collect();
-    assert_eq!(tools, ["job_cancel"], "{tools:?}");
-    assert_eq!(
-        calls_of(fake, "job_cancel"),
-        vec![json!({"job": "j-agent"})]
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn resume_with_unknown_stage_cancels_the_recorded_job() {
-    let env = setup(1);
-    let id = working_record_for(&env, Context::Personal, "lint-from-an-old-playbook");
-    script_cancel(&env.fake);
-    env.runner.resume().await;
-    env.runner.wait_idle().await;
-    let r = blocked_reason(&ticket(&env, &id));
-    assert!(r.starts_with(LOST_RUN), "{r}");
-    assert!(r.contains("lint-from-an-old-playbook"), "{r}");
-    assert_only_cancelled(&env.fake);
-    assert!(env.state.all().is_empty());
-}
-
-#[tokio::test(start_paused = true)]
-async fn resume_with_missing_context_section_cancels_the_recorded_job() {
-    let env = setup(1);
-    let id = working_record_for(&env, Context::Work, "agent");
-    script_cancel(&env.fake);
-    env.runner.resume().await;
-    env.runner.wait_idle().await;
-    assert_eq!(
-        blocked_reason(&ticket(&env, &id)),
-        "no [contexts.work] in config"
-    );
-    assert_only_cancelled(&env.fake);
-    assert!(env.state.all().is_empty());
-}
-
-#[tokio::test(start_paused = true)]
-async fn resume_store_read_failure_is_retried_then_cancels() {
-    use std::os::unix::fs::PermissionsExt;
-    let env = setup(1);
-    let id = working_record_for(&env, Context::Personal, "agent");
-    script_cancel(&env.fake);
-    let file = env.dir.path().join(format!("tickets/{id}.md"));
-    let mode = |m| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(m)).unwrap();
-    // `resume` has checked the ticket and spawned its run, which has not polled yet:
-    // from here every read of the ticket file fails with an IO error.
-    env.runner.resume().await;
-    mode(0o000);
-    let start = tokio::time::Instant::now();
-    env.runner.wait_idle().await;
-    let waited = start.elapsed();
-    mode(0o600);
-    // Three tries, a poll interval apart, before giving up.
-    assert!(waited >= POLL * 2, "{waited:?}");
-    assert_only_cancelled(&env.fake);
+    assert!(env.fake.sim().starts(&b).is_empty());
     assert!(env.state.all().is_empty());
 }
 
@@ -2361,7 +2283,7 @@ mod start {
 mod playbooks {
     use super::*;
     use millhouse::osh::{PROBE_OFFSET, osh_output_reply};
-    use millhouse::playbook::{CLAUDE_STEP_SCRIPT, STEP_SCRIPT};
+    use millhouse::playbook::STEP_SCRIPT;
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
@@ -2372,16 +2294,10 @@ mod playbooks {
         Prepare,
         /// A `run` step: its shell text.
         Run(String),
-        /// The agent (`result.json`): its prompt.
+        /// A step the session was given as an agent or follow-up prompt: its prompt.
         Agent(String),
-        /// An instruction or skill step (`step-result.json`): its prompt.
+        /// A step the session was given as a verdict prompt: its prompt.
         Claude(String),
-        /// `cat <file>`.
-        Cat(String),
-        /// The inbox's line count, read when a Claude step is followed after a restart.
-        Count,
-        /// An owner's message appended to the inbox: its line.
-        Append(String),
     }
 
     fn strs(v: &Value) -> Vec<String> {
@@ -2393,43 +2309,18 @@ mod playbooks {
     }
 
     fn cmd(argv: &[String]) -> Cmd {
-        if argv[0] == "cat" {
-            return Cmd::Cat(argv[1].clone());
-        }
-        if argv[2] == millhouse::inbox::COUNT_SCRIPT {
-            return Cmd::Count;
-        }
-        if argv[2] == millhouse::inbox::APPEND_SCRIPT {
-            return Cmd::Append(argv[5].clone());
-        }
-        if argv[2] == CLAUDE_STEP_SCRIPT {
-            assert_eq!(argv[9], "claude", "{argv:?}");
-            let first: Value = serde_json::from_str(&argv[8]).unwrap();
-            let prompt = first["message"]["content"].as_str().unwrap().to_string();
-            return if argv[4].ends_with("/result.json") {
-                Cmd::Agent(prompt)
-            } else {
-                Cmd::Claude(prompt)
-            };
-        }
         if argv[2] != STEP_SCRIPT {
             assert!(argv[2].contains("git clone"), "{argv:?}");
             return Cmd::Prepare;
         }
-        match argv[7].as_str() {
-            "sh" => Cmd::Run(argv[9].clone()),
-            "claude" if argv[4].ends_with("/result.json") => Cmd::Agent(argv[9].clone()),
-            "claude" => Cmd::Claude(argv[9].clone()),
-            _ => panic!("unknown command {argv:?}"),
-        }
+        assert_eq!(argv[5], "sh", "{argv:?}");
+        Cmd::Run(argv[7].clone())
     }
 
     type ExecFn = Box<dyn Fn(&Cmd) -> (i64, String) + Send + Sync>;
     /// Runs before each call; true: the call never answers (a runner that went away).
     type BeforeFn = Box<dyn Fn(&Sim, &str, &Value) -> bool + Send + Sync>;
     type Jobs = Arc<Mutex<HashMap<String, (i64, String)>>>;
-    /// The entry of `Jobs` that holds the sandbox's question file (exit code 0: present).
-    const QUESTION_KEY: &str = "question";
     /// An entry of `Jobs` with this key makes `job_output` refuse the size probe.
     const NO_PROBE: &str = "no-probe";
 
@@ -2476,42 +2367,9 @@ mod playbooks {
                 let out = if shots { "9\tshot.png\n" } else { "" };
                 return Ok(json!({"exit_code": 0, "stdout": out, "stderr": ""}));
             }
-            // The question file: the "question" entry of `jobs`, once a job wrote one.
-            if tool == "sandbox_exec"
-                && args["argv"][0] == "cat"
-                && args["argv"][1]
-                    .as_str()
-                    .is_some_and(|f| f.ends_with("/question.json"))
-            {
-                let q = self.jobs.lock().unwrap().get(QUESTION_KEY).cloned();
-                return Ok(match q {
-                    Some((0, text)) => json!({"exit_code": 0, "stdout": text, "stderr": ""}),
-                    _ => json!({"exit_code": 1, "stdout": "", "stderr": "cat: no such file"}),
-                });
-            }
             match tool {
-                // The prompt alone in the inbox.
-                "sandbox_exec" if cmd(&strs(&args["argv"])) == Cmd::Count => {
-                    Ok(json!({"exit_code": 0, "stdout": "1\n", "stderr": ""}))
-                }
                 "sandbox_exec" => {
-                    let (code, mut out) = (self.exec)(&cmd(&strs(&args["argv"])));
-                    // A step's job removes the question file first; output starting
-                    // `question:<json>` writes `<json>` to it and is the rest after that line.
-                    let step = [STEP_SCRIPT, CLAUDE_STEP_SCRIPT].map(|s| json!(s));
-                    if args["wait_secs"] == 0 && step.contains(&args["argv"][2]) {
-                        let mut jobs = self.jobs.lock().unwrap();
-                        let written = out
-                            .strip_prefix("question:")
-                            .map(|r| r.split_once('\n').unwrap_or((r, "")))
-                            .map(|(q, rest)| (q.to_string(), rest.to_string()));
-                        if let Some((q, rest)) = written {
-                            jobs.insert(QUESTION_KEY.into(), (0, q));
-                            out = rest;
-                        } else if let Some(q) = jobs.get_mut(QUESTION_KEY) {
-                            *q = (1, String::new());
-                        }
-                    }
+                    let (code, out) = (self.exec)(&cmd(&strs(&args["argv"])));
                     // 999: osh itself refuses the call.
                     if code == 999 {
                         return Err(OshError::Refused(out));
@@ -2614,10 +2472,6 @@ mod playbooks {
         }
     }
 
-    fn done(n: u32) -> String {
-        format!(r#"{{"status":"done","pr_url":"https://github.com/o/app/pull/{n}"}}"#)
-    }
-
     /// Counts calls; `n()` is 1 on the first call.
     #[derive(Clone, Default)]
     struct Count(Arc<AtomicUsize>);
@@ -2631,13 +2485,9 @@ mod playbooks {
         }
     }
 
-    /// Every command passes; the result file reads `done(7)`, then `done(8)`, ...
-    fn passing(results: Count) -> impl Fn(&Cmd) -> (i64, String) + Send + Sync + 'static {
-        move |c| match c {
-            Cmd::Cat(f) if f.ends_with("/result.json") => (0, done(6 + results.n() as u32)),
-            Cmd::Cat(_) => (0, r#"{"status":"pass"}"#.into()),
-            _ => (0, String::new()),
-        }
+    /// Every command passes.
+    fn passing() -> impl Fn(&Cmd) -> (i64, String) + Send + Sync + 'static {
+        |_| (0, String::new())
     }
 
     /// The commands osh ran and the steps the session was given, in order: a step of
@@ -2685,10 +2535,9 @@ mod playbooks {
     fn flaky_tests(
         fails: usize,
         out: &'static str,
-        results: Count,
     ) -> impl Fn(&Cmd) -> (i64, String) + Send + Sync + 'static {
         let runs = Count::default();
-        let pass = passing(results);
+        let pass = passing();
         move |c| match c {
             Cmd::Run(t) if t == "cargo test" && runs.n() <= fails => (1, out.into()),
             c => pass(c),
@@ -2698,7 +2547,7 @@ mod playbooks {
     #[tokio::test(start_paused = true)]
     async fn no_playbooks_runs_exactly_as_step_2() {
         // The folder does not exist.
-        let env = sim(&[], passing(Count::default()));
+        let env = sim(&[], passing());
         let id = queued(&env, Priority::Normal, Context::Personal);
         run_once(&env).await;
         let t = ticket(&env, &id);
@@ -2709,7 +2558,7 @@ mod playbooks {
         assert!(matches!(&c[1], Cmd::Agent(_)));
 
         // No retries: a stuck agent blocks with today's reason and no roadblock note.
-        let env = sim(&[], passing(Count::default()));
+        let env = sim(&[], passing());
         env.fake
             .sim()
             .auto_all(AutoReply::Stuck("needs a db".into()));
@@ -2729,7 +2578,7 @@ mod playbooks {
                 "base.toml",
                 "[[after]]\nrun = \"cargo test\"\n[[after]]\nname = \"review\"\ninstruction = \"Review the diff.\"\n",
             )],
-            passing(Count::default()),
+            passing(),
         );
         let id = queued(&env, Priority::Normal, Context::Personal);
         env.fake
@@ -2826,7 +2675,7 @@ mod playbooks {
 
     #[tokio::test(start_paused = true)]
     async fn after_steps_run_after_the_result_check_in_order() {
-        let env = sim(&[("base.toml", CARGO_TEST)], passing(Count::default()));
+        let env = sim(&[("base.toml", CARGO_TEST)], passing());
         let id = queued(&env, Priority::Normal, Context::Personal);
         run_once(&env).await;
         let t = ticket(&env, &id);
@@ -2844,7 +2693,7 @@ mod playbooks {
     async fn failing_after_step_retries_with_a_fresh_agent_then_succeeds() {
         let env = sim(
             &[("base.toml", CARGO_TEST)],
-            flaky_tests(1, "test login::works FAILED\n", Count::default()),
+            flaky_tests(1, "test login::works FAILED\n"),
         );
         let id = queued(&env, Priority::Normal, Context::Personal);
         env.fake.sim().replies(
@@ -2883,11 +2732,42 @@ mod playbooks {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn stuck_agent_retries_and_blocks_after_attempts() {
+    async fn no_headless_flags_are_ever_sent() {
         let env = sim(
-            &[("base.toml", "[roadblock]\nattempts = 1\n")],
-            passing(Count::default()),
+            &[("base.toml", CARGO_TEST)],
+            flaky_tests(1, "test login::works FAILED\n"),
         );
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        run_once(&env).await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        assert_eq!(agents(&cmds(&env)).len(), 2, "a retry happened");
+        let mut argvs: Vec<String> = env
+            .fake
+            .calls()
+            .into_iter()
+            .filter(|(t, _)| t == "sandbox_exec")
+            .map(|(_, a)| a["argv"].to_string())
+            .collect();
+        argvs.extend(env.fake.sim().starts(&id).iter().map(|s| format!("{s:?}")));
+        assert!(argvs.len() >= 3, "{argvs:?}");
+        for a in &argvs {
+            for banned in [
+                "\"-p\"",
+                "--input-format",
+                "--replay-user-messages",
+                "--max-turns",
+                "--max-budget-usd",
+                "result.json",
+                "question.json",
+            ] {
+                assert!(!a.contains(banned), "{banned} in {a}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stuck_agent_retries_and_blocks_after_attempts() {
+        let env = sim(&[("base.toml", "[roadblock]\nattempts = 1\n")], passing());
         env.fake
             .sim()
             .auto_all(AutoReply::Stuck("needs a db".into()));
@@ -2907,7 +2787,7 @@ mod playbooks {
 
     #[tokio::test(start_paused = true)]
     async fn instruction_verdict_fail_is_a_roadblock() {
-        let env = sim(&[("base.toml", REVIEW)], passing(Count::default()));
+        let env = sim(&[("base.toml", REVIEW)], passing());
         let id = queued(&env, Priority::Normal, Context::Personal);
         env.fake.sim().replies(
             &id,
@@ -2931,7 +2811,7 @@ mod playbooks {
     async fn instruction_stuck_is_a_roadblock() {
         let env = sim(
             &[("base.toml", &format!("{REVIEW}[roadblock]\nattempts = 1\n"))],
-            passing(Count::default()),
+            passing(),
         );
         let id = queued(&env, Priority::Normal, Context::Personal);
         let stuck = || AutoReply::Stuck("no reviewer".into());
@@ -2948,7 +2828,7 @@ mod playbooks {
 
     #[tokio::test(start_paused = true)]
     async fn failing_before_step_blocks_without_retry() {
-        let pass = passing(Count::default());
+        let pass = passing();
         let env = sim(
             &[("base.toml", "[[before]]\nrun = \"make deps\"\n")],
             move |c| match c {
@@ -2977,7 +2857,7 @@ mod playbooks {
                 "base.toml",
                 "[[before]]\ninstruction = \"Check the setup.\"\n[roadblock]\nattempts = 2\n",
             )],
-            passing(Count::default()),
+            passing(),
         );
         env.fake
             .sim()
@@ -2994,21 +2874,27 @@ mod playbooks {
 
     #[tokio::test(start_paused = true)]
     async fn resumed_run_that_gives_up_still_saves_screenshots() {
+        use millhouse::playbooks::{Selection, StepDef, StepKind};
         let jobs = Jobs::default();
         {
             let mut j = jobs.lock().unwrap();
-            // The in-flight agent job ended badly while the runner was down; screenshots exist.
-            j.insert("j-agent".into(), (1, "agent crashed".into()));
+            // The in-flight shell job ended badly while the runner was down; screenshots exist.
+            j.insert("j-test".into(), (1, "tests crashed".into()));
             j.insert("shots".into(), (0, String::new()));
         }
-        let env = sim_full(
-            &[],
-            RunnerStatus::default(),
-            jobs,
-            passing(Count::default()),
-            |_, _, _| false,
-        );
-        let id = working_with_record(&env, Some("agent"), Some("j-agent"));
+        let env = sim_full(&[], RunnerStatus::default(), jobs, passing(), |_, _, _| {
+            false
+        });
+        let sel = Selection {
+            after: vec![StepDef {
+                name: "cargo test".into(),
+                kind: StepKind::Run("cargo test".into()),
+                max_secs: None,
+                budget: Default::default(),
+            }],
+            ..Selection::default()
+        };
+        let id = working_with_plan(&env, &sel, Some("cargo test"), Some("j-test"));
         env.runner.resume().await;
         env.runner.wait_idle().await;
         let t = ticket(&env, &id);
@@ -3020,7 +2906,7 @@ mod playbooks {
 
     #[tokio::test(start_paused = true)]
     async fn failing_on_roadblock_step_is_noted_and_the_retry_runs() {
-        let tests = flaky_tests(1, "boom", Count::default());
+        let tests = flaky_tests(1, "boom");
         let env = sim(
             &[(
                 "base.toml",
@@ -3059,7 +2945,7 @@ mod playbooks {
             &[("base.toml", CARGO_TEST)],
             status.clone(),
             Jobs::default(),
-            passing(Count::default()),
+            passing(),
             move |_, tool, args| {
                 if tool == "job_status" {
                     let polled = args["job"].as_str().unwrap();
@@ -3100,7 +2986,7 @@ mod playbooks {
         type Subs = Arc<Mutex<Vec<(String, Subscription)>>>;
         let subs: Subs = Default::default();
         let (st, sb) = (status.clone(), subs.clone());
-        let pass = passing(Count::default());
+        let pass = passing();
         let jobs = Jobs::default();
         let env = sim_full(
             &[("base.toml", CARGO_TEST)],
@@ -3120,7 +3006,7 @@ mod playbooks {
                         if let Some(job) = p.job
                             && !sb.iter().any(|(j, _)| *j == job)
                         {
-                            let sub = live(job.clone(), p.claude);
+                            let sub = live(job.clone());
                             sb.push((job, sub));
                         }
                     }
@@ -3189,7 +3075,7 @@ mod playbooks {
     #[tokio::test(start_paused = true)]
     async fn timeout_exit_124_is_a_roadblock_named_out_of_time() {
         let runs = Count::default();
-        let pass = passing(Count::default());
+        let pass = passing();
         let env = sim(
             &[(
                 "base.toml",
@@ -3220,10 +3106,7 @@ mod playbooks {
 
     #[tokio::test(start_paused = true)]
     async fn broken_playbook_blocks_from_queued_naming_the_file() {
-        let env = sim(
-            &[("bad.toml", "[[atfer]]\nrun = \"x\"\n")],
-            passing(Count::default()),
-        );
+        let env = sim(&[("bad.toml", "[[atfer]]\nrun = \"x\"\n")], passing());
         let id = queued(&env, Priority::Normal, Context::Personal);
         run_once(&env).await;
         let t = ticket(&env, &id);
@@ -3238,7 +3121,7 @@ mod playbooks {
     async fn editing_playbooks_mid_run_does_not_change_the_run() {
         let dir: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::default();
         let d = dir.clone();
-        let pass = passing(Count::default());
+        let pass = passing();
         let env = sim(&[("base.toml", CARGO_TEST)], move |c| {
             if matches!(c, Cmd::Agent(_)) {
                 let p = d.lock().unwrap().clone().unwrap();
@@ -3259,8 +3142,8 @@ mod playbooks {
     }
 
     /// A second runner over the same store, state file and osh jobs: a restarted process.
-    fn restarted(env: &Env<Sim>, jobs: Jobs, results: Count, tests: Count) -> Env<Sim> {
-        let pass = passing(results);
+    fn restarted(env: &Env<Sim>, jobs: Jobs, tests: Count) -> Env<Sim> {
+        let pass = passing();
         restarted_with(env, jobs, POLL, move |c| match c {
             Cmd::Run(_) => {
                 tests.n();
@@ -3279,7 +3162,6 @@ mod playbooks {
     ) -> Env<Sim> {
         let fake = Arc::new(FakeTransport::new());
         fake.answer_no_screenshots(true);
-        fake.answer_no_question(true);
         fake.sim().on();
         let state = RunnerState::open(env.dir.path().join("runner-state.json")).unwrap();
         let sim = Sim {
@@ -3316,11 +3198,10 @@ mod playbooks {
     #[tokio::test(start_paused = true)]
     async fn restart_after_roadblock_resumes_the_appended_retry() {
         let jobs = Jobs::default();
-        let results = Count::default();
         let test_runs = Count::default();
         let frozen = Arc::new(AtomicBool::new(false));
         let (f1, f2, n) = (frozen.clone(), frozen.clone(), test_runs.clone());
-        let tests = flaky_tests(1, "boom", results.clone());
+        let tests = flaky_tests(1, "boom");
         let env = sim_full(
             &[("base.toml", CARGO_TEST)],
             RunnerStatus::default(),
@@ -3358,7 +3239,7 @@ mod playbooks {
         // Playbooks edited while the runner was down never reach the resumed run.
         write_playbooks(&env, &[("base.toml", "[[after]]\nrun = \"make lint\"\n")]);
         let tests_after = Count::default();
-        let env2 = restarted(&env, jobs, results, tests_after.clone());
+        let env2 = restarted(&env, jobs, tests_after.clone());
         env2.runner.resume().await;
         env2.runner.wait_idle().await;
         let t = ticket(&env2, &id);
@@ -3376,7 +3257,7 @@ mod playbooks {
     #[tokio::test(start_paused = true)]
     async fn restart_at_check_result_judges_the_saved_report() {
         use millhouse::playbooks::{Selection, StepDef, StepKind};
-        let env = sim(&[("base.toml", CARGO_TEST)], passing(Count::default()));
+        let env = sim(&[("base.toml", CARGO_TEST)], passing());
         let id = working_with_record(&env, None, None);
         let sel = Selection {
             after: vec![StepDef {
@@ -3427,50 +3308,44 @@ mod playbooks {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn step_2_record_resumes_with_the_legacy_list() {
+    async fn a_record_with_no_plan_is_blocked_as_lost_and_its_job_cancelled() {
         let jobs = Jobs::default();
         jobs.lock()
             .unwrap()
             .insert("j-agent".into(), (0, String::new()));
-        let seen: Arc<Mutex<Option<RunRecord>>> = Arc::default();
-        let (s, state_slot): (_, Arc<Mutex<Option<RunnerState>>>) = (seen.clone(), Arc::default());
-        let st = state_slot.clone();
         let env = sim_full(
-            // Playbooks are never read on resume.
             &[("base.toml", CARGO_TEST)],
             RunnerStatus::default(),
             jobs,
-            passing(Count::default()),
-            move |_, tool, args| {
-                if tool == "sandbox_exec" && args["argv"][0] == "cat" {
-                    let state = st.lock().unwrap().clone().unwrap();
-                    *s.lock().unwrap() = state.all().into_iter().next();
-                }
-                false
-            },
+            passing(),
+            |_, _, _| false,
         );
-        *state_slot.lock().unwrap() = Some(env.state.clone());
-        let id = working_with_record(&env, Some("agent"), Some("j-agent"));
+        // A record from before playbooks: no plan, a `claude -p` job nobody follows.
+        let id = working_with_record(&env, None, None);
+        env.state
+            .put(RunRecord {
+                ticket: id.clone(),
+                sandbox: sandbox_of(&id),
+                stage: "agent".into(),
+                job: Some("j-agent".into()),
+                plan: None,
+                asked: None,
+                session: None,
+            })
+            .unwrap();
         env.runner.resume().await;
         env.runner.wait_idle().await;
         let t = ticket(&env, &id);
-        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-        // A record without a plan is rebuilt in the sandbox root, where its run began.
-        assert_eq!(cmds(&env), [Cmd::Cat(TicketFiles::legacy().result())]);
-        // While it ran, the record held the rebuilt list, with a start time.
-        let rec = seen.lock().unwrap().clone().expect("record during the run");
-        let plan = rec.plan.expect("rebuilt plan");
-        let names: Vec<&str> = plan.steps.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["prepare", "agent", "check-result"]);
-        assert_eq!(plan.index, 2);
-        assert_eq!(plan.started.len(), 15, "{}", plan.started);
-        assert_eq!(&plan.started[8..9], "T");
+        let r = blocked_reason(&t);
+        assert!(r.starts_with(LOST_RUN), "{r}");
         assert!(
-            plan.started
-                .chars()
-                .enumerate()
-                .all(|(i, c)| i == 8 || c.is_ascii_digit())
+            r.contains("(stage agent)") && r.contains("queue the ticket again"),
+            "{r}"
         );
+        // Nothing was rebuilt or run: the job was cancelled, and the record is gone.
+        assert!(cmds(&env).is_empty(), "{:?}", cmds(&env));
+        assert_eq!(calls_of(&env.fake, "job_cancel").len(), 1);
+        assert!(env.state.all().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -3482,7 +3357,7 @@ mod playbooks {
             &[("base.toml", CARGO_TEST)],
             RunnerStatus::default(),
             Jobs::default(),
-            flaky_tests(1, "boom", Count::default()),
+            flaky_tests(1, "boom"),
             // The owner moves the ticket as the retry agent's step is given.
             move |sim, tool, args| {
                 let a = &args["argv"];
@@ -3532,7 +3407,7 @@ mod playbooks {
             &[("base.toml", CARGO_TEST)],
             status,
             Jobs::default(),
-            flaky_tests(1, "boom", Count::default()),
+            flaky_tests(1, "boom"),
             // At each poll of a job, and as each step is given to the session.
             move |_, tool, args| {
                 let given = tool == "sandbox_exec"
@@ -3574,7 +3449,7 @@ mod playbooks {
 
     #[tokio::test(start_paused = true)]
     async fn the_kept_session_is_the_tickets_one_session() {
-        let env = sim(&[("base.toml", README_AFTER)], passing(Count::default()));
+        let env = sim(&[("base.toml", README_AFTER)], passing());
         let id = queued(&env, Priority::Normal, Context::Personal);
         run_once(&env).await;
         let t = ticket(&env, &id);
@@ -3961,13 +3836,23 @@ async fn resumed_setup_prepare_failure_gets_the_project_hint() {
     env.store
         .set_status(&id, Status::Working, Some("runner: started"), "runner")
         .unwrap();
+    // The saved plan's `prepare` carries the repository it was given.
+    let plan = millhouse::playbook::build_plan(
+        &millhouse::playbooks::Selection::default(),
+        &ticket(&env, &id),
+        "https://github.com/own/foo.git",
+        "foo",
+        &AttachmentNote::None,
+        None,
+        "20261124T100000".into(),
+    );
     env.state
         .put(RunRecord {
             ticket: id.clone(),
             sandbox: sandbox_of(&id),
             stage: "prepare".into(),
             job: Some("j-prepare".into()),
-            plan: None,
+            plan: Some(plan),
             asked: None,
             session: None,
         })
@@ -4365,14 +4250,6 @@ async fn a_done_ticket_still_running_is_cleaned_only_after_its_run_ends() {
 
 // ---- Type to the agent ----
 
-/// A replayed stream-json user message, as claude echoes one it read from its inbox.
-fn replay(text: &str) -> String {
-    format!(
-        "{}\n",
-        json!({"type":"user","isReplay":true,"message":{"role":"user","content":text}})
-    )
-}
-
 /// A `working` ticket whose record follows job `j-agent` as today's agent step, the
 /// argv of that step changed by `edit`.
 fn working_at_agent<T: OshTransport>(
@@ -4419,7 +4296,6 @@ fn has_note(t: &Ticket, text: &str) -> bool {
 
 // ---- Typing to the running agent ----
 
-use millhouse::inbox::APPEND_SCRIPT;
 use millhouse::runner::{MessageError, Sent};
 use millhouse::runner_state::Message;
 use std::sync::atomic::AtomicBool;
@@ -4434,7 +4310,7 @@ fn say(text: &str) -> Message {
     }
 }
 
-/// The owner's message `text` asking for a quick turn.
+/// The owner's message `text`, only to be typed into the session (mode `quick`).
 fn quick(text: &str) -> Message {
     Message {
         mode: Mode::Quick,
@@ -4452,26 +4328,11 @@ fn queue_texts<T: OshTransport>(env: &Env<T>, id: &str) -> Vec<String> {
         .collect()
 }
 
-/// The argv of every inbox append sent to the sandbox.
-fn appends(fake: &FakeTransport) -> Vec<Value> {
-    calls_of(fake, "sandbox_exec")
-        .into_iter()
-        .filter(|a| a["argv"][2] == APPEND_SCRIPT)
-        .map(|a| a["argv"].clone())
-        .collect()
-}
-
 /// Whether `t` has the owner comment `text`.
 fn has_owner_note(t: &Ticket, text: &str) -> bool {
     t.history
         .iter()
         .any(|h| h.actor == "owner" && h.text == format!("comment: {text}"))
-}
-
-fn mentions_messages(t: &Ticket) -> bool {
-    t.history
-        .iter()
-        .any(|h| h.text.contains("message to the agent"))
 }
 
 #[tokio::test]
@@ -4538,7 +4399,6 @@ async fn a_message_is_checked_before_it_is_routed() {
     ));
     // the 4000-character one and the two with `/`; nothing refused was kept
     assert_eq!(env.state.ticket(&id).queue.len(), 3);
-    assert!(appends(&env.fake).is_empty());
 }
 
 /// A ticket after an earlier run, now `from`, with the kept session `S1`.
@@ -4608,7 +4468,7 @@ const PNG: &[u8] = b"\x89PNG\r\n\x1a\n-the-image-bytes-0123456789";
 /// `m` with one PNG image named `shot.png`.
 fn with_image(m: Message) -> Message {
     Message {
-        images: vec![millhouse::inbox::NewImage {
+        images: vec![millhouse::images::NewImage {
             name: "shot.png".into(),
             media_type: "image/png",
             data: PNG.to_vec(),
@@ -5243,7 +5103,7 @@ async fn queued_messages_left_when_the_ticket_is_done_become_comments() {
 
 // ---- Follow-up runs ----
 
-/// The kept session's UUID in the follow-up and quick-turn tests.
+/// The kept session's UUID in the follow-up and message tests.
 const S1: &str = "5b1d1f6e-2c3a-4d4e-9f00-0a1b2c3d4e51";
 
 fn kept_s1() -> KeptSession {
@@ -5477,153 +5337,6 @@ async fn a_stale_follow_up_start_is_cleared_at_a_restart() {
     assert_eq!(s.start, None);
     assert_eq!(s.queue, vec![q("fix the typo")]);
     assert_eq!(env.status.chat_of(&id).unwrap().start, None);
-}
-
-// ---- Quick turns ----
-
-use millhouse::runner_state::QuickTurn;
-
-const QUICK_FIRST: &str = "The owner sent you a message after your work ended: why X?";
-
-/// An `in_review` ticket after an earlier run: the kept session `S1` (~$0.40 so far),
-/// "why X?" queued, `start = Quick`.
-fn quick_ticket<T: OshTransport>(env: &Env<T>) -> String {
-    let id = queued(env, Priority::Normal, Context::Personal);
-    env.store
-        .set_status(&id, Status::InReview, None, "runner")
-        .unwrap();
-    env.store
-        .set_pr_url(&id, "https://github.com/o/app/pull/7", "runner")
-        .unwrap();
-    env.state
-        .update_ticket(&id, |s| {
-            s.session = Some(kept_s1());
-            s.queue.push(q("why X?"));
-            s.start = Some(Mode::Quick);
-        })
-        .unwrap();
-    id
-}
-
-/// A ticket whose quick turn, job `j-q`, was in flight when the runner stopped; `out`
-/// is that job's output.
-async fn quick_cut(out: &str) -> (Env, String) {
-    quick_cut_with(Some("j-q"), &[], out).await
-}
-
-/// As `quick_cut`, for a turn with job `job` (none: osh may or may not have started it)
-/// and the messages `typed` into it after its first line.
-async fn quick_cut_with(job: Option<&str>, typed: &[&str], out: &str) -> (Env, String) {
-    let env = setup(1);
-    let id = quick_ticket(&env);
-    let turn = QuickTurn {
-        job: job.map(String::from),
-        text: "why X?".into(),
-        typed: typed.iter().map(|t| t.to_string()).collect(),
-    };
-    env.state
-        .update_ticket(&id, |s| {
-            s.queue.clear();
-            s.start = None;
-            s.quick = Some(turn);
-        })
-        .unwrap();
-    env.fake.output("j-q", out);
-    env.fake.script(
-        "job_cancel",
-        vec![Ok(json!({"job": "j-q", "state": "cancelled"}))],
-    );
-    env.runner.resume().await;
-    bounded(env.runner.wait_idle()).await;
-    (env, id)
-}
-
-const QUICK_UNREAD: &str =
-    "message to the agent, not read before the quick turn was cut by a restart: why X?";
-
-#[tokio::test(start_paused = true)]
-async fn a_quick_turn_cut_by_a_restart_keeps_an_unread_message() {
-    let (env, id) = quick_cut("").await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert!(has_owner_note(&t, QUICK_UNREAD), "{:#?}", t.history);
-    assert!(
-        has_note(&t, "comment: runner: quick turn cut by a restart"),
-        "{:#?}",
-        t.history
-    );
-    let cancels = calls_of(&env.fake, "job_cancel");
-    assert_eq!(cancels.len(), 1, "{cancels:#?}");
-    assert_eq!(cancels[0]["job"], "j-q");
-    assert_eq!(env.state.ticket(&id).quick, None);
-
-    let (env, id) = quick_cut(&replay(QUICK_FIRST)).await;
-    let t = ticket(&env, &id);
-    assert!(!mentions_messages(&t), "{:#?}", t.history);
-    assert!(has_note(&t, "comment: runner: quick turn cut by a restart"));
-    assert_eq!(calls_of(&env.fake, "job_cancel").len(), 1);
-    assert_eq!(env.state.ticket(&id).quick, None);
-}
-
-const QUICK_UNCLEAR_RESTART: &str = "runner: quick turn: the runner restarted while starting \
-     it; it may be running unwatched in the sandbox, check it";
-const QUICK_MAYBE_READ: &str =
-    "message to the agent, maybe read (the quick turn may be running unwatched): why X?";
-
-#[tokio::test(start_paused = true)]
-async fn a_quick_turn_cut_by_a_restart_while_starting_is_never_started_again() {
-    let (env, id) = quick_cut_with(None, &[], "").await;
-    let t = ticket(&env, &id);
-    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert!(
-        has_note(&t, &format!("comment: {QUICK_UNCLEAR_RESTART}")),
-        "{:#?}",
-        t.history
-    );
-    assert!(has_owner_note(&t, QUICK_MAYBE_READ), "{:#?}", t.history);
-    assert!(calls_of(&env.fake, "job_cancel").is_empty());
-    assert!(calls_of(&env.fake, "sandbox_exec").is_empty());
-    let s = env.state.ticket(&id);
-    assert_eq!((s.start, s.quick), (None, None));
-    assert!(s.queue.is_empty(), "{:?}", s.queue);
-}
-
-fn cut_unread(text: &str) -> String {
-    format!("message to the agent, not read before the quick turn was cut by a restart: {text}")
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_quick_turn_cut_by_a_restart_keeps_unread_messages_typed_into_it() {
-    let typed = ["and Y?", "and Z?"];
-    let out = format!("{}{}", replay(QUICK_FIRST), replay("and Y?"));
-    let (env, id) = quick_cut_with(Some("j-q"), &typed, &out).await;
-    let t = ticket(&env, &id);
-    assert!(
-        has_owner_note(&t, &cut_unread("and Z?")),
-        "{:#?}",
-        t.history
-    );
-    assert!(
-        !has_owner_note(&t, &cut_unread("and Y?")),
-        "{:#?}",
-        t.history
-    );
-    assert!(
-        !has_owner_note(&t, &cut_unread("why X?")),
-        "{:#?}",
-        t.history
-    );
-    assert_eq!(env.state.ticket(&id).quick, None);
-
-    let (env, id) = quick_cut_with(Some("j-q"), &typed, "").await;
-    let t = ticket(&env, &id);
-    for text in ["why X?", "and Y?", "and Z?"] {
-        assert!(
-            has_owner_note(&t, &cut_unread(text)),
-            "{text}: {:#?}",
-            t.history
-        );
-    }
 }
 
 // ---- Messages to a sub-agent ----
@@ -6039,7 +5752,7 @@ mod session {
         let execs = calls_of(&env.fake, "sandbox_exec");
         assert_eq!(execs.len(), 2, "{execs:#?}");
         assert!(execs[0]["argv"][2].as_str().unwrap().contains("git clone"));
-        assert_eq!(execs[1]["argv"][9], "cargo test");
+        assert_eq!(execs[1]["argv"][7], "cargo test");
         assert_eq!(nexts(&env, &id).len(), 1);
     }
 

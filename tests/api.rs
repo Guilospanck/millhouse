@@ -858,7 +858,7 @@ fn fake_answerer(store: Store) -> millhouse::runner_state::Answerer {
 /// (`sent`, `queued`, `started`, `held`, `done`), else no session. Each message it takes is
 /// noted on the ticket as `mode agent`.
 fn fake_messenger(store: Store) -> millhouse::runner_state::Messenger {
-    use millhouse::inbox::{MessageError, Sent};
+    use millhouse::images::{MessageError, Sent};
     std::sync::Arc::new(move |id: String, m: millhouse::runner_state::Message| {
         let store = store.clone();
         Box::pin(async move {
@@ -1000,7 +1000,7 @@ async fn message_route_takes_images_as_base64() {
     let (a, _) = app_with_runner();
     let id = mk_titled(&a, "sent");
     let uri = format!("/api/tickets/{id}/message");
-    let png = millhouse::inbox::sample_png(30, 20, false);
+    let png = millhouse::images::sample_png(30, 20, false);
     let mut gif = std::io::Cursor::new(Vec::new());
     image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255]))
         .write_to(&mut gif, image::ImageFormat::Gif)
@@ -1020,8 +1020,8 @@ async fn message_route_takes_images_as_base64() {
     );
     assert!(seen.ends_with(&want), "{seen}");
     // An image alone; four near the largest (noise does not compress) fit in one request.
-    let big = millhouse::inbox::sample_png(1100, 1100, true);
-    assert!(big.len() > 3_500_000 && big.len() <= millhouse::inbox::MAX_IMAGE_BYTES);
+    let big = millhouse::images::sample_png(1100, 1100, true);
+    assert!(big.len() > 3_500_000 && big.len() <= millhouse::images::MAX_IMAGE_BYTES);
     let body = json!({"text": "", "images": vec![json!({"data": b64(&big)}); 4]});
     let (s, v) = send_json(&a.app, json_req("POST", &uri, body)).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{v}");
@@ -1032,7 +1032,7 @@ async fn message_route_refuses_images_it_cannot_send_with_400() {
     let (a, _) = app_with_runner();
     let id = mk_titled(&a, "sent");
     let uri = format!("/api/tickets/{id}/message");
-    let png = b64(&millhouse::inbox::sample_png(5, 5, false));
+    let png = b64(&millhouse::images::sample_png(5, 5, false));
     let cases = [
         (
             json!([{"data": b64(&png_of(50))}]),
@@ -1051,7 +1051,7 @@ async fn message_route_refuses_images_it_cannot_send_with_400() {
             "image 1: the data is image/png, not image/jpeg",
         ),
         (
-            json!([{"data": b64(&png_of(millhouse::inbox::MAX_IMAGE_BYTES + 1))}]),
+            json!([{"data": b64(&png_of(millhouse::images::MAX_IMAGE_BYTES + 1))}]),
             "image 1: larger than 3840 KB",
         ),
         (
@@ -1355,14 +1355,14 @@ mod live {
     use std::time::Duration;
 
     /// A live source the test drives: each job has its past and a channel the test sends
-    /// on. `subscribed` records `(job, claude)` per subscription.
+    /// on. `subscribed` records the job of each subscription.
     /// A job's past events and the channel for its new ones.
     type FakeJob = (Vec<Event>, broadcast::Sender<Event>);
 
     #[derive(Default)]
     struct FakeLive {
         jobs: Mutex<HashMap<String, FakeJob>>,
-        subscribed: Mutex<Vec<(String, bool)>>,
+        subscribed: Mutex<Vec<String>>,
     }
 
     impl FakeLive {
@@ -1377,14 +1377,14 @@ mod live {
         fn end(&self, job: &str) {
             self.jobs.lock().unwrap().remove(job);
         }
-        fn subscribed(&self) -> Vec<(String, bool)> {
+        fn subscribed(&self) -> Vec<String> {
             self.subscribed.lock().unwrap().clone()
         }
     }
 
     fn source(f: Arc<FakeLive>) -> LiveSource {
-        Arc::new(move |job: String, claude: bool| {
-            f.subscribed.lock().unwrap().push((job.clone(), claude));
+        Arc::new(move |job: String| {
+            f.subscribed.lock().unwrap().push(job.clone());
             let jobs = f.jobs.lock().unwrap();
             match jobs.get(&job) {
                 Some((past, tx)) => Subscription {
@@ -1586,10 +1586,7 @@ mod live {
                 "job": "j2", "claude": false, "first_line": "prompt"})
         );
         assert_eq!(s.kind().await, "output:1");
-        assert_eq!(
-            f.subscribed(),
-            vec![("j1".to_string(), true), ("j2".to_string(), false)]
-        );
+        assert_eq!(f.subscribed(), vec!["j1".to_string(), "j2".to_string()]);
     }
 
     #[tokio::test]
@@ -1866,12 +1863,12 @@ mod live {
     }
 
     #[tokio::test]
-    async fn live_follows_a_quick_turn_on_a_ticket_in_review() {
+    async fn live_follows_a_run_on_a_ticket_in_review() {
         let (a, status, f, id) = live_app();
         a.store
             .set_status(&id, millhouse::ticket::Status::InReview, None, "owner")
             .unwrap();
-        // A quick turn keeps the ticket in review: the run being active keeps it open.
+        // A run held for a ticket in review: its being active keeps the stream open.
         status.set_active(&id, true);
         let mut s = Stream::open(&a, &format!("/api/tickets/{id}/live")).await;
         assert_eq!(
@@ -1879,7 +1876,7 @@ mod live {
             json!({"kind": "waiting", "why": "starting"})
         );
         f.job("j1", vec![text(1, "a")], 16);
-        status.set_step(&id, step(1, "quick turn", Some("j1"), true));
+        status.set_step(&id, step(1, "follow-up", Some("j1"), true));
         assert_eq!(s.kind().await, "step:null");
         assert_eq!(s.kind().await, "text:1");
         f.end("j1");

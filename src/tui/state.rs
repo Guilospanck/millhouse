@@ -3,7 +3,7 @@
 use super::agents::{AgentKey, Agents};
 use super::client::Msg;
 use super::view;
-use crate::live::{Event, RelayTo};
+use crate::live::Event;
 use crate::ticket::{Status, Ticket};
 use crate::transcripts::RunInfo;
 use serde_json::Value;
@@ -49,7 +49,6 @@ impl Saved {
 pub struct SentMsg {
     pub text: String,
     pub at: OffsetDateTime,
-    pub to: Option<RelayTo>,
     /// The images it carried.
     pub images: Vec<crate::live::ImageNote>,
 }
@@ -559,7 +558,6 @@ mod tests {
         let sent = |text: &str| SentMsg {
             text: text.into(),
             at: time::OffsetDateTime::UNIX_EPOCH,
-            to: None,
             images: vec![],
         };
         a.sent.insert("T".into(), vec![sent("one"), sent("two")]);
@@ -574,7 +572,6 @@ mod tests {
             seq: 1,
             text: "two".into(),
             at: None,
-            to: None,
             images: vec![],
         }));
         assert_eq!(a.sent["T"].len(), 1);
