@@ -2753,6 +2753,79 @@ mod playbooks {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_hand_back_during_the_after_step_job_of_a_steered_report_waits_for_a_stop() {
+        use millhouse::runner::HandBack;
+        use millhouse::session_ctl::NEXT_COMMAND;
+        let line = |kind: &str, fields: Value| {
+            let mut l = json!({"v": 1, "at": "2026-11-26T10:00:00Z", "kind": kind});
+            l.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            l
+        };
+        // Claude stops right after its report: the stop is read with it.
+        let env = sim_full(
+            &[(
+                "base.toml",
+                "[[after]]\nrun = \"cargo test\"\n[[after]]\nname = \"review\"\ninstruction = \"Review the diff.\"\n",
+            )],
+            RunnerStatus::default(),
+            Jobs::default(),
+            |c| match c {
+                Cmd::Run(t) if t == "cargo test" => (0, "slow:40\n".into()),
+                _ => (0, String::new()),
+            },
+            |s, tool, args| {
+                if tool == "job_output"
+                    && let Some(t) = args["job"].as_str().and_then(|j| j.strip_prefix("events-"))
+                {
+                    s.fake.sim().finish(t);
+                }
+                false
+            },
+        );
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        env.fake
+            .sim()
+            .replies(&id, vec![AutoReply::Steered(Box::new(super::done()))]);
+        env.runner.tick().await;
+        eventually(|| {
+            env.status
+                .step_of(&id)
+                .is_some_and(|p| p.step == "cargo test")
+        })
+        .await;
+        // The owner goes on steering while the shell job runs: Claude is busy.
+        env.fake.sim().emit(
+            &id,
+            line("prompt", json!({"steering": true, "answer": false})),
+        );
+        assert_eq!(env.runner.hand_back(&id).await, Ok(HandBack::Cleared));
+        assert!(env.fake.sim().typed(&id).is_empty());
+        let ready = || env.status.step_of(&id).and_then(|p| p.ready);
+        eventually(|| ready().as_deref() == Some("review")).await;
+        assert!(env.fake.sim().typed(&id).is_empty());
+        // Its stop; the owner hands back again.
+        env.fake.sim().emit(
+            &id,
+            line(
+                "stop",
+                json!({"reported": true, "nudged": false, "blocked": false}),
+            ),
+        );
+        // Read by the review step's loop (the record saved at the step's start still
+        // holds the agent step's view).
+        for _ in 0..10 {
+            tokio::time::sleep(POLL).await;
+        }
+        assert!(env.fake.sim().typed(&id).is_empty());
+        assert_eq!(env.runner.hand_back(&id).await, Ok(HandBack::Typed));
+        env.runner.wait_idle().await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn after_steps_run_after_the_result_check_in_order() {
         let env = sim(&[("base.toml", CARGO_TEST)], passing(Count::default()));
         let id = queued(&env, Priority::Normal, Context::Personal);
@@ -7372,6 +7445,86 @@ mod steering {
             .set_status(&id, Status::Done, None, "owner")
             .unwrap();
         assert_eq!(env.runner.hand_back(&id).await, Err(HandBackError::Done));
+    }
+
+    /// The sim behind a gate: typing into the session is counted but Claude has not
+    /// taken it yet (no event), and once armed, the next check of the event tail waits
+    /// for `go` (after the run's read of an empty slice).
+    struct Gate {
+        fake: Arc<FakeTransport>,
+        typed: Arc<AtomicUsize>,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+        reached: Arc<tokio::sync::Notify>,
+        go: Arc<tokio::sync::Notify>,
+    }
+
+    impl OshTransport for Gate {
+        async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+            if tool == "sandbox_exec" && args["argv"][2] == millhouse::session_ctl::TYPE_SCRIPT {
+                self.typed.fetch_add(1, Ordering::SeqCst);
+                return Ok(json!({"exit_code": 0, "stdout": "", "stderr": ""}));
+            }
+            if tool == "job_status"
+                && args["job"]
+                    .as_str()
+                    .is_some_and(|j| j.starts_with("events-"))
+                && self.armed.swap(false, Ordering::SeqCst)
+            {
+                self.reached.notify_one();
+                self.go.notified().await;
+            }
+            self.fake.call(tool, args).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_hand_backs_in_a_row_type_next_once() {
+        let typed = Arc::new(AtomicUsize::new(0));
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let go = Arc::new(tokio::sync::Notify::new());
+        let (t, a, r, g) = (typed.clone(), armed.clone(), reached.clone(), go.clone());
+        let env = setup_full(
+            1,
+            PERSONAL,
+            true,
+            RunnerStatus::default(),
+            POLL,
+            move |fake, _| Gate {
+                fake,
+                typed: t,
+                armed: a,
+                reached: r,
+                go: g,
+            },
+        );
+        let dir = env.dir.path().join("playbooks");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("base.toml"), REVIEW).unwrap();
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake
+            .sim()
+            .replies(&id, vec![AutoReply::Steered(Box::new(done()))]);
+        env.runner.tick().await;
+        let idle = || {
+            env.state
+                .get(&id)
+                .and_then(|r| r.session)
+                .is_some_and(|s| s.view.idle)
+        };
+        eventually(|| env.status.step_of(&id).and_then(|p| p.ready).as_deref() == Some("review"))
+            .await;
+        eventually(idle).await;
+        polls(2).await;
+        armed.store(true, Ordering::SeqCst);
+        assert_eq!(env.runner.hand_back(&id).await, Ok(HandBack::Typed));
+        // The run read the tail since (nothing yet): a second click finds it busy.
+        reached.notified().await;
+        assert_eq!(env.runner.hand_back(&id).await, Ok(HandBack::Cleared));
+        go.notify_one();
+        polls(10).await;
+        assert_eq!(typed.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(start_paused = true)]

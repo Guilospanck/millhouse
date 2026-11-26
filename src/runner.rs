@@ -4057,6 +4057,12 @@ impl<T: OshTransport> Runner<T> {
         if pending.is_some() {
             lock(&self.inner.waiting).remove(id);
         }
+        // No one reads the session until the next prompt step: never idle for `hand_back`
+        // meanwhile (it then leaves the step to that step's loop).
+        let live = lock(&self.inner.live).get(id).cloned();
+        if let Some(live) = live {
+            live.lock().await.idle = false;
+        }
         r
     }
 
@@ -4234,7 +4240,8 @@ impl<T: OshTransport> Runner<T> {
                     if unrelease {
                         l.release = false;
                     }
-                    l.idle = sess.view.idle;
+                    // `hand_back` typed after the view's last stop: busy until its prompt.
+                    l.idle = sess.view.idle && !l.typed;
                     quiet
                 }
                 Err(e) => {
