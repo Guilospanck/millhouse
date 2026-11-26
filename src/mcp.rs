@@ -117,6 +117,12 @@ pub struct CreateParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct ProjectParams {
+    /// The project's name.
+    pub project: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct IdParams {
     pub id: String,
 }
@@ -682,6 +688,25 @@ impl TicketTools {
             }
         };
         self.tracked("add_project", None, fut).await
+    }
+
+    #[tool(
+        description = "Re-run the owner's Claude setup sync (skills, plugins, CLAUDE.md, tmux/git config) into the project's existing sandboxes. Takes minutes. A missing network policy is reported, not changed."
+    )]
+    async fn refresh_agent_setup(
+        &self,
+        Parameters(p): Parameters<ProjectParams>,
+    ) -> CallToolResult {
+        let fut = async {
+            match self.projects() {
+                Ok(s) => match s.refresh_agent_setup_listed(&p.project).await {
+                    Ok(rows) => ok_json(&rows),
+                    Err(e) => project_fail(e),
+                },
+                Err(e) => e,
+            }
+        };
+        self.tracked("refresh_agent_setup", None, fut).await
     }
 
     #[tool(description = "Tickets an agent is working on (status working).")]

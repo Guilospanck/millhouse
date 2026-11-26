@@ -98,7 +98,8 @@ impl From<ProjectError> for ApiError {
         match e {
             ProjectError::Invalid(m) => Self::new(StatusCode::BAD_REQUEST, m),
             ProjectError::Exists(m) => Self::new(StatusCode::CONFLICT, m),
-            ProjectError::Gh(m) => Self::new(StatusCode::BAD_GATEWAY, m),
+            ProjectError::Gh(m) | ProjectError::Osh(m) => Self::new(StatusCode::BAD_GATEWAY, m),
+            ProjectError::NotFound(m) => Self::new(StatusCode::NOT_FOUND, m),
             ProjectError::Partial(m) => Self::new(StatusCode::INTERNAL_SERVER_ERROR, m),
             // The detail may name files; log it here, never send it.
             ProjectError::Io(m) => {
@@ -425,6 +426,7 @@ pub fn router_with_calls(
         )
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/existing", post(add_project))
+        .route("/projects/{name}/agent-setup", post(refresh_agent_setup))
         .route("/events", get(events))
         .route("/runner", get(runner_status))
         .route("/usage", get(usage_readings))
@@ -562,6 +564,14 @@ async fn add_project(
 ) -> Result<Response, ApiError> {
     let a = projects_of(&s)?.add(a).await?;
     Ok((StatusCode::CREATED, Json(a)).into_response())
+}
+
+async fn refresh_agent_setup(
+    State(s): State<AppState>,
+    ApiPath(name): ApiPath<String>,
+) -> Result<Response, ApiError> {
+    let rows = projects_of(&s)?.refresh_agent_setup_listed(&name).await?;
+    Ok(Json(rows).into_response())
 }
 
 async fn create_ticket(

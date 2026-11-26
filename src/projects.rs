@@ -1,6 +1,7 @@
 //! Registered projects: one `<name>.toml` file per project in the projects directory, plus
 //! the unregistered project names that only tickets mention.
 
+use crate::agent_setup::AgentSetup;
 use crate::config::{Config, ContextConfig};
 use crate::gh::{Gh, create_args, github_slug, template_owner, view_args};
 use crate::store::{Filter, NewTicket, Store, TicketEntry};
@@ -10,9 +11,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
+use std::future::Future;
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use time::OffsetDateTime;
 use tokio::sync::broadcast;
@@ -365,6 +368,10 @@ pub enum ProjectError {
     Partial(String),
     /// Reading or writing the projects or tickets failed.
     Io(String),
+    /// No project of that name is registered or used by a ticket.
+    NotFound(String),
+    /// osh could not list its sandboxes.
+    Osh(String),
 }
 
 impl fmt::Display for ProjectError {
@@ -374,12 +381,18 @@ impl fmt::Display for ProjectError {
             | ProjectError::Exists(m)
             | ProjectError::Gh(m)
             | ProjectError::Partial(m)
-            | ProjectError::Io(m) => f.write_str(m),
+            | ProjectError::Io(m)
+            | ProjectError::NotFound(m)
+            | ProjectError::Osh(m) => f.write_str(m),
         }
     }
 }
 
 impl std::error::Error for ProjectError {}
+
+fn sync_off() -> ProjectError {
+    ProjectError::Invalid("agent setup sync is turned off ([osh] agent_sync)".into())
+}
 
 fn check_name(name: &str) -> Result<(), ProjectError> {
     if valid_name(name) {
@@ -457,6 +470,23 @@ struct Inner {
     /// Held from the name check to the last write of a create or add, so two requests
     /// for one name cannot both pass the check (and both run `gh repo create`).
     lock: tokio::sync::Mutex<()>,
+    /// The owner's agent setup; `None` when `[osh] agent_sync` is off.
+    agent_setup: Option<AgentSetup>,
+    /// Names of the sandboxes osh has; `None` when this server has no osh connection.
+    sandboxes: Option<SandboxLister>,
+}
+
+/// Asks osh which sandboxes exist.
+pub type SandboxLister = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send>> + Send + Sync,
+>;
+
+/// One sandbox a refresh of the agent setup ran for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SandboxSync {
+    pub sandbox: String,
+    pub context: String,
+    pub message: String,
 }
 
 /// Creating, adding and listing projects; one writer at a time.
@@ -481,8 +511,94 @@ impl Projects {
                 gh,
                 changes,
                 lock: tokio::sync::Mutex::new(()),
+                agent_setup: None,
+                sandboxes: None,
             }),
         }
+    }
+
+    /// Turns on `refresh_agent_setup`. Call it before the handle is cloned.
+    pub fn with_agent_setup(mut self, setup: AgentSetup) -> Projects {
+        Arc::get_mut(&mut self.inner)
+            .expect("with_agent_setup is called before Projects is cloned")
+            .agent_setup = Some(setup);
+        self
+    }
+
+    /// How `refresh_agent_setup_listed` learns which sandboxes exist.
+    pub fn with_sandbox_lister(mut self, lister: SandboxLister) -> Projects {
+        Arc::get_mut(&mut self.inner)
+            .expect("with_sandbox_lister is called before Projects is cloned")
+            .sandboxes = Some(lister);
+        self
+    }
+
+    /// `refresh_agent_setup` against osh's current sandbox list.
+    pub async fn refresh_agent_setup_listed(
+        &self,
+        project: &str,
+    ) -> Result<Vec<SandboxSync>, ProjectError> {
+        if self.inner.agent_setup.is_none() {
+            return Err(sync_off());
+        }
+        let lister = self
+            .inner
+            .sandboxes
+            .as_ref()
+            .ok_or_else(|| ProjectError::Osh("osh is not available on this server".into()))?;
+        let existing = lister().await.map_err(ProjectError::Osh)?;
+        self.refresh_agent_setup(project, &existing).await
+    }
+
+    /// Re-runs the agent setup sync in each of the project's sandboxes that is in
+    /// `existing`; a context without a sandbox gets no row. Takes as long as the syncs do.
+    pub async fn refresh_agent_setup(
+        &self,
+        project: &str,
+        existing: &[String],
+    ) -> Result<Vec<SandboxSync>, ProjectError> {
+        let setup = self.inner.agent_setup.as_ref().ok_or_else(sync_off)?;
+        let this = self.clone();
+        let name = project.to_string();
+        let known = blocking(move || this.knows(&name)).await??;
+        if !known {
+            return Err(ProjectError::NotFound(format!("no project {project}")));
+        }
+        let mut rows = vec![];
+        for key in self.inner.contexts.keys() {
+            let context = match key.as_str() {
+                "personal" => Context::Personal,
+                "work" => Context::Work,
+                _ => continue,
+            };
+            let sandbox = crate::runner::sandbox_name(context, project);
+            if !existing.contains(&sandbox) {
+                continue;
+            }
+            let report = setup.sync(&sandbox).await;
+            let message = crate::agent_setup::notice(&report)
+                .unwrap_or_else(|| format!("agent setup applied ({} items)", report.applied.len()));
+            rows.push(SandboxSync {
+                sandbox,
+                context: key.clone(),
+                message,
+            });
+        }
+        Ok(rows)
+    }
+
+    /// Whether `name` is a registered project or one a ticket uses.
+    fn knows(&self, name: &str) -> Result<bool, ProjectError> {
+        if read_project(&self.inner.dir, name)
+            .map_err(ProjectError::Io)?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        let tickets = self.inner.store.list(&crate::store::Filter::default());
+        Ok(ok_tickets(&tickets)
+            .filter_map(ticket_project)
+            .any(|p| p == name))
     }
 
     pub async fn list(&self) -> Vec<ProjectEntry> {

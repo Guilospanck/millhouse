@@ -444,13 +444,42 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
             None
         }
     };
-    let projects = millhouse::projects::Projects::new(
+    // The owner's agent setup, installed into each sandbox; off when `agent_sync` is false.
+    // Kept whole so `Projects` can take a clone too.
+    let agent_setup = cfg.osh.agent_sync.then(|| {
+        millhouse::agent_setup::AgentSetup::new(
+            cfg.osh.program.clone(),
+            Duration::from_secs(cfg.osh.agent_sync_secs),
+        )
+    });
+    let mut projects = millhouse::projects::Projects::new(
         &home,
         store.clone(),
         &cfg,
         millhouse::gh::Gh::new(cfg.gh.program.clone()),
         changes.clone(),
     );
+    if let Some(setup) = &agent_setup {
+        // One connection per refresh: it is a rare, slow action.
+        let url = cfg.osh.url.clone();
+        let token_path = home.join(&cfg.osh.token_file);
+        projects = projects
+            .with_agent_setup(setup.clone())
+            .with_sandbox_lister(std::sync::Arc::new(move || {
+                let url = url.clone();
+                let token_path = token_path.clone();
+                Box::pin(async move {
+                    let token = config::read_osh_token(&token_path)
+                        .map_err(|e| format!("osh token file {}: {e}", token_path.display()))?;
+                    let transport = millhouse::osh::HttpTransport::connect(&url, &token)
+                        .map_err(|e| e.to_string())?;
+                    millhouse::osh::OshClient::new(transport)
+                        .sandbox_names()
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+            }));
+    }
     let app = http::guard_host(
         http::router_with_calls(
             store.clone(),
@@ -474,14 +503,6 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
     let listener = tokio::net::TcpListener::bind(addr).await?;
     // Keep the handle alive for the whole process; a runner that cannot start leaves
     // the board and MCP running.
-    // The owner's agent setup, installed into each sandbox; off when `agent_sync` is false.
-    // Kept whole so `Projects` can take a clone too.
-    let agent_setup = cfg.osh.agent_sync.then(|| {
-        millhouse::agent_setup::AgentSetup::new(
-            cfg.osh.program.clone(),
-            Duration::from_secs(cfg.osh.agent_sync_secs),
-        )
-    });
     let _runner = match runner::start(
         store,
         &cfg,

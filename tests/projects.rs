@@ -1,5 +1,6 @@
 //! The `Projects` service: create and add, with a fake `gh` program.
 
+use millhouse::agent_setup::AgentSetup;
 use millhouse::config::Config;
 use millhouse::gh::Gh;
 use millhouse::projects::{
@@ -76,6 +77,10 @@ fn record(dir: &Path) -> String {
 }
 
 fn setup_with(cfg: &str, body: impl FnOnce(&Path) -> String) -> T {
+    setup_full(cfg, body, None)
+}
+
+fn setup_full(cfg: &str, body: impl FnOnce(&Path) -> String, sync: Option<AgentSetup>) -> T {
     let h = tempfile::tempdir().unwrap();
     let store = Store::open(h.path().join("tickets"), 1024).unwrap();
     let cfg: Config = toml::from_str(cfg).unwrap();
@@ -86,7 +91,10 @@ fn setup_with(cfg: &str, body: impl FnOnce(&Path) -> String) -> T {
         view_limit: Duration::from_secs(2),
     };
     let (tx, rx) = broadcast::channel(16);
-    let p = Projects::new(h.path(), store.clone(), &cfg, gh, tx);
+    let mut p = Projects::new(h.path(), store.clone(), &cfg, gh, tx);
+    if let Some(a) = sync {
+        p = p.with_agent_setup(a);
+    }
     T {
         dir: h.path().join(PROJECTS_DIR),
         h,
@@ -469,4 +477,115 @@ async fn unconfigured_context_is_refused() {
     let e = invalid(t.p.add(existing("foo", Context::Work, None)).await);
     assert!(e.contains("no [contexts.work] in config"), "{e}");
     assert!(!t.gh_called());
+}
+
+/// A fake `osh` that logs `start <sandbox>` / `end <sandbox>` around a pause and reports
+/// two applied items.
+fn fake_osh(dir: &Path) -> AgentSetup {
+    let p = dir.join("osh");
+    let log = dir.join("osh-log");
+    std::fs::write(
+        &p,
+        format!(
+            "#!/bin/sh\necho \"start $3\" >> '{0}'\nsleep 0.3\necho \"end $3\" >> '{0}'\n\
+             echo '{{\"status\":\"applied\",\"applied\":[\"a\",\"b\"]}}'",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    AgentSetup::new(p, Duration::from_secs(10))
+}
+
+/// The fake osh's folder (its log is `osh-log`) lives as long as the returned handle.
+fn refresh_setup() -> (T, AgentSetup, TempDir) {
+    let d = tempfile::tempdir().unwrap();
+    let a = fake_osh(d.path());
+    (setup_full(BOTH, record, Some(a.clone())), a, d)
+}
+
+fn names(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+#[tokio::test]
+async fn refresh_runs_each_context_with_a_sandbox() {
+    let (t, _a, _d) = refresh_setup();
+    ticket(&t.store, "foo");
+    let rows =
+        t.p.refresh_agent_setup("foo", &names(&["mh-p-foo", "mh-w-foo", "other"]))
+            .await
+            .unwrap();
+    let got: Vec<_> = rows
+        .iter()
+        .map(|r| (r.sandbox.as_str(), r.context.as_str(), r.message.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("mh-p-foo", "personal", "agent setup applied (2 items)"),
+            ("mh-w-foo", "work", "agent setup applied (2 items)"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn refresh_skips_a_context_without_a_sandbox() {
+    let (t, _a, _d) = refresh_setup();
+    ticket(&t.store, "foo");
+    let rows =
+        t.p.refresh_agent_setup("foo", &names(&["mh-w-foo"]))
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].sandbox, "mh-w-foo");
+    assert!(
+        t.p.refresh_agent_setup("foo", &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn refresh_when_sync_is_off_is_invalid() {
+    let t = setup();
+    ticket(&t.store, "foo");
+    let e = invalid(t.p.refresh_agent_setup("foo", &names(&["mh-p-foo"])).await);
+    assert_eq!(e, "agent setup sync is turned off ([osh] agent_sync)");
+}
+
+#[tokio::test]
+async fn refresh_unknown_project_is_not_found() {
+    let (t, _a, _d) = refresh_setup();
+    match t
+        .p
+        .refresh_agent_setup("nope", &names(&["mh-p-nope"]))
+        .await
+    {
+        Err(ProjectError::NotFound(m)) => assert!(m.contains("nope"), "{m}"),
+        other => panic!("expected NotFound, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn refresh_while_creating_waits() {
+    let (t, a, d) = refresh_setup();
+    ticket(&t.store, "foo");
+    // The runner's sync of a sandbox just created holds the per-sandbox lock.
+    let creating = tokio::spawn({
+        let a = a.clone();
+        async move { a.sync("mh-p-foo").await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let rows =
+        t.p.refresh_agent_setup("foo", &names(&["mh-p-foo"]))
+            .await
+            .unwrap();
+    creating.await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(d.path().join("osh-log")).unwrap(),
+        "start mh-p-foo\nend mh-p-foo\nstart mh-p-foo\nend mh-p-foo\n"
+    );
 }

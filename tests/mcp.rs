@@ -129,6 +129,7 @@ async fn lists_all_tools() {
         "list_projects",
         "create_project",
         "add_project",
+        "refresh_agent_setup",
     ];
     want.sort();
     assert_eq!(names, want);
@@ -668,6 +669,13 @@ async fn show_blocked_lists_tickets_that_need_you_with_their_question() {
 }
 
 async fn start_with_projects(gh_body: &str) -> Server {
+    start_with_sync(gh_body, None).await
+}
+
+async fn start_with_sync(
+    gh_body: &str,
+    sync: Option<(millhouse::agent_setup::AgentSetup, Vec<String>)>,
+) -> Server {
     use millhouse::config::Config;
     use millhouse::gh::Gh;
     use millhouse::http::router_with_projects;
@@ -690,7 +698,15 @@ async fn start_with_projects(gh_body: &str) -> Server {
         view_limit: Duration::from_secs(2),
     };
     let (changes, _) = broadcast::channel(16);
-    let projects = Projects::new(&home, store.clone(), &cfg, gh, changes.clone());
+    let mut projects = Projects::new(&home, store.clone(), &cfg, gh, changes.clone());
+    if let Some((setup, existing)) = sync {
+        projects = projects
+            .with_agent_setup(setup)
+            .with_sandbox_lister(std::sync::Arc::new(move || {
+                let existing = existing.clone();
+                Box::pin(async move { Ok(existing) })
+            }));
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = guard_host(
@@ -737,6 +753,46 @@ async fn create_and_list_projects_over_mcp() {
         .await,
     );
     assert_eq!(a["project"]["name"], "bar");
+}
+
+#[tokio::test]
+async fn refresh_agent_setup_tool_is_listed_and_calls_projects() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let osh = d.path().join("osh");
+    std::fs::write(
+        &osh,
+        "#!/bin/sh\necho '{\"status\":\"applied\",\"applied\":[\"a\",\"b\",\"c\"]}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&osh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let setup = millhouse::agent_setup::AgentSetup::new(osh, Duration::from_secs(10));
+    let s = start_with_sync("exit 0", Some((setup, vec!["mh-p-bar".to_string()]))).await;
+    let c = connect(&s).await;
+    let tools = c.list_all_tools().await.unwrap();
+    let t = tools
+        .iter()
+        .find(|t| t.name == "refresh_agent_setup")
+        .unwrap();
+    assert_eq!(
+        t.description.as_deref(),
+        Some(
+            "Re-run the owner's Claude setup sync (skills, plugins, CLAUDE.md, tmux/git config) into the project's existing sandboxes. Takes minutes. A missing network policy is reported, not changed."
+        )
+    );
+    json_of(
+        &call(
+            &c,
+            "add_project",
+            json!({"name": "bar", "context": "personal"}),
+        )
+        .await,
+    );
+    let v = json_of(&call(&c, "refresh_agent_setup", json!({"project": "bar"})).await);
+    assert_eq!(v[0]["sandbox"], "mh-p-bar");
+    assert_eq!(v[0]["message"], "agent setup applied (3 items)");
+    let r = call(&c, "refresh_agent_setup", json!({"project": "nope"})).await;
+    assert_eq!(r.is_error, Some(true));
 }
 
 #[tokio::test]

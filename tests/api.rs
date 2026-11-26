@@ -1988,6 +1988,13 @@ repo_url_template = "https://github.com/acme/{project}.git"
 "#;
 
     fn app_with_projects(gh_body: &str) -> App {
+        app_with_sync(gh_body, None)
+    }
+
+    fn app_with_sync(
+        gh_body: &str,
+        sync: Option<(millhouse::agent_setup::AgentSetup, Vec<String>)>,
+    ) -> App {
         let a = app();
         let home = a._dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -2000,7 +2007,15 @@ repo_url_template = "https://github.com/acme/{project}.git"
             create_limit: Duration::from_secs(2),
             view_limit: Duration::from_secs(2),
         };
-        let projects = Projects::new(&home, a.store.clone(), &cfg, gh, a.changes.clone());
+        let mut projects = Projects::new(&home, a.store.clone(), &cfg, gh, a.changes.clone());
+        if let Some((setup, existing)) = sync {
+            projects = projects
+                .with_agent_setup(setup)
+                .with_sandbox_lister(std::sync::Arc::new(move || {
+                    let existing = existing.clone();
+                    Box::pin(async move { Ok(existing) })
+                }));
+        }
         let app = millhouse::http::router_with_projects(
             a.store.clone(),
             TOKEN.to_string(),
@@ -2012,6 +2027,49 @@ repo_url_template = "https://github.com/acme/{project}.git"
             Some(projects),
         );
         App { app, ..a }
+    }
+
+    #[tokio::test]
+    async fn post_agent_setup_returns_rows() {
+        let d = tempfile::tempdir().unwrap();
+        let osh = d.path().join("osh");
+        std::fs::write(
+            &osh,
+            "#!/bin/sh\necho '{\"status\":\"applied\",\"applied\":[\"a\"]}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&osh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let setup = millhouse::agent_setup::AgentSetup::new(osh, Duration::from_secs(10));
+        let a = app_with_sync("exit 0", Some((setup, vec!["mh-p-foo".to_string()])));
+        let ok = serde_json::json!({"name":"foo","context":"personal"});
+        let (s, _) = send_json(&a.app, json_req("POST", "/api/projects/existing", ok)).await;
+        assert_eq!(s, StatusCode::CREATED);
+        let (s, v) = send_json(
+            &a.app,
+            req("POST", "/api/projects/foo/agent-setup", Body::empty()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(
+            v,
+            serde_json::json!([{"sandbox":"mh-p-foo","context":"personal",
+                "message":"agent setup applied (1 items)"}])
+        );
+        let (s, _) = send_json(
+            &a.app,
+            req("POST", "/api/projects/nope/agent-setup", Body::empty()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        // Sync off: a 400 with the reason.
+        let b = app_with_projects("exit 0");
+        let (s, v) = send_json(
+            &b.app,
+            req("POST", "/api/projects/foo/agent-setup", Body::empty()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(v.to_string().contains("agent_sync"), "{v}");
     }
 
     #[tokio::test]
