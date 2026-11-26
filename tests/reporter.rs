@@ -517,10 +517,10 @@ fn session_start_and_stop_failure_are_recorded() {
     assert_eq!(ev[0]["source"], "startup");
     assert_eq!(ev[1]["source"], "clear");
     assert_eq!(ev[2]["kind"], "api_error");
-    let e = ev[2]["error"].as_str().unwrap();
-    assert!(e.contains("model_not_found"));
-    assert!(!e.contains("transcript_path"));
-    assert!(e.len() <= 4096);
+    assert_eq!(ev[2]["error"]["error"], "model_not_found");
+    assert!(ev[2]["error"].get("transcript_path").is_none());
+    let (_, _) = mh(d.path(), &["hook", "stop-failure"], "not json");
+    assert_eq!(events(d.path())[3]["error"]["raw"], "not json");
 }
 
 #[test]
@@ -597,4 +597,111 @@ fn slice_skips_a_line_over_the_limit() {
         l[3]["next"].as_u64().unwrap(),
         l[3]["size"].as_u64().unwrap()
     );
+}
+
+#[test]
+fn a_new_give_of_the_same_step_id_resets_the_nudge() {
+    let d = setup("3", "agent");
+    put(d.path(), "nudged", "3");
+    put(d.path(), "asked", "3");
+    put(d.path(), "reported", "3");
+    write_next(d.path(), "3", "agent", "P");
+    mh(d.path(), &["next"], "");
+    assert_eq!(get(d.path(), "nudged"), None);
+    assert_eq!(get(d.path(), "asked"), None);
+    let (out, _) = stop(d.path(), &stop_input(false));
+    assert!(out.contains("Report step 3"), "{out}");
+    let d = setup("2", "agent");
+    put(d.path(), "reported", "2");
+    put(d.path(), "nudged", "3");
+    write_next(d.path(), "3", "agent", "P");
+    stop(d.path(), &stop_input(false));
+    assert_eq!(get(d.path(), "nudged"), None);
+}
+
+#[test]
+fn surrogate_in_tool_argument_is_an_error_not_a_crash() {
+    let d = setup("3", "verdict");
+    let bad = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"step_done","arguments":{"step":"3\ud800","result":"fail","summary":"a"}}}"#;
+    let bad2 = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"step_done","arguments":{"step":"3","result":"fail","summary":"a\ud800b"}}}"#;
+    let ok = json!({"jsonrpc":"2.0","id":3,"method":"tools/list"});
+    let (out, code) = mh(d.path(), &["mcp"], &format!("{bad}\n{bad2}\n{ok}\n"));
+    assert_eq!(code, 0);
+    let l: Vec<Value> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(l.len(), 3, "{out}");
+    assert_eq!(l[0]["result"]["isError"], true);
+    assert_eq!(events(d.path())[0]["summary"], "ab");
+    assert!(l[2]["result"]["tools"].is_array());
+}
+
+#[test]
+fn non_object_params_is_an_error_not_a_crash() {
+    let d = setup("3", "verdict");
+    let input = format!(
+        "{}\n{}\n{}\n",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":[1]}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"step_done","arguments":[1]}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
+    );
+    let (out, code) = mh(d.path(), &["mcp"], &input);
+    assert_eq!(code, 0);
+    let l: Vec<Value> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(l.len(), 3, "{out}");
+    assert!(l[0].get("error").is_some());
+    assert_eq!(l[1]["result"]["isError"], true);
+    assert!(l[2]["result"]["tools"].is_array());
+}
+
+#[test]
+fn overlong_pr_url_is_refused() {
+    let d = setup("3", "agent");
+    let url = format!("https://x/{}", "a".repeat(40_000));
+    let r = call(
+        d.path(),
+        "step_done",
+        json!({"step":"3","result":"pass","summary":"ok","pr_url":url}),
+    );
+    assert_eq!(r["isError"], true);
+    assert!(events(d.path()).is_empty());
+    assert_eq!(get(d.path(), "reported"), None);
+    let r = call(
+        d.path(),
+        "step_done",
+        json!({"step":"3","result":"pass","summary":"ok","pr_url":"https://x/é"}),
+    );
+    assert_eq!(r["isError"], true);
+}
+
+#[test]
+fn stop_events_say_whether_the_hook_blocked() {
+    // nudge
+    let d = setup("3", "agent");
+    stop(d.path(), &stop_input(false));
+    assert_eq!(events(d.path())[0]["blocked"], true);
+    // hand-over
+    let d = setup("3", "agent");
+    put(d.path(), "reported", "3");
+    write_next(d.path(), "4", "verdict", "P");
+    stop(d.path(), &stop_input(false));
+    assert_eq!(events(d.path())[0]["blocked"], true);
+    // real stops
+    let d = setup("3", "agent");
+    put(d.path(), "reported", "3");
+    stop(d.path(), &stop_input(false));
+    put(d.path(), "nudged", "3");
+    remove(d.path(), "reported");
+    stop(d.path(), &stop_input(false));
+    let ev = events(d.path());
+    assert_eq!(ev[0]["blocked"], false);
+    assert_eq!(ev[1]["blocked"], false);
+}
+
+fn remove(dir: &Path, name: &str) {
+    fs::remove_file(sess(dir, name)).unwrap();
 }

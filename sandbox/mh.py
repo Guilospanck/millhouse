@@ -87,6 +87,8 @@ def emit(kind, **fields):
             over = len(line) - EVENT_MAX_BYTES
             obj[key] = obj[key][: max(0, len(obj[key]) - max(over // 4, 1))]
             line = encode(obj)
+    if len(line) > EVENT_MAX_BYTES:
+        raise ToolError("the report is too large")
     os.makedirs(ticket_dir(), exist_ok=True)
     fd = os.open(os.path.join(ticket_dir(), "events.jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
     try:
@@ -97,9 +99,9 @@ def emit(kind, **fields):
 
 
 def clean_text(s):
-    """Same as Rust's clean_text: newline and tab to a space, drop Cc, trim."""
+    """Rust's clean_text (newline and tab to a space, drop Cc, trim); also drops lone surrogates."""
     s = s.replace("\n", " ").replace("\t", " ")
-    return "".join(c for c in s if unicodedata.category(c) != "Cc").strip()
+    return "".join(c for c in s if unicodedata.category(c) not in ("Cc", "Cs")).strip()
 
 
 # ---------------------------------------------------------------- MCP server
@@ -171,14 +173,15 @@ def check_step(args):
     if isinstance(given, int) and not isinstance(given, bool):
         given = str(given)
     if given != cur:
-        raise ToolError(f"current step is {cur}, not {given}")
+        raise ToolError(f"current step is {cur}, not {clean_text(str(given))[:40]}")
     return cur
 
 
 def valid_url(u):
     return (
         u.startswith("https://")
-        and len(u) > len("https://")
+        and len("https://") < len(u) <= TEXT_MAX_CHARS
+        and u.isascii()
         and not any(c.isspace() or unicodedata.category(c) == "Cc" for c in u)
     )
 
@@ -192,7 +195,7 @@ def tool_step_done(args):
     pr_url = args.get("pr_url")
     if pr_url is not None:
         if not isinstance(pr_url, str) or not valid_url(pr_url):
-            raise ToolError("`pr_url` must be a one-line https:// URL")
+            raise ToolError("`pr_url` must be a one-line https:// URL of at most 2000 ASCII characters")
     kind = read_ctl("kind")
     if result == "pass" and kind in ("agent", "follow_up") and not pr_url:
         raise ToolError(f"`pass` on the {kind} step needs `pr_url`")
@@ -229,7 +232,7 @@ def reply(id_, result=None, error=None):
         msg["error"] = error
     else:
         msg["result"] = result
-    sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
+    sys.stdout.write(json.dumps(msg) + "\n")
     sys.stdout.flush()
 
 
@@ -240,7 +243,12 @@ def handle_rpc(msg):
     id_ = msg.get("id")
     if id_ is None:
         return  # notification: no reply
-    params = msg.get("params") or {}
+    params = msg.get("params")
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        reply(id_, error={"code": -32602, "message": "params must be an object"})
+        return
     if method == "initialize":
         reply(id_, {
             "protocolVersion": PROTOCOL,
@@ -253,7 +261,9 @@ def handle_rpc(msg):
         reply(id_, {"tools": TOOLS})
     elif method == "tools/call":
         name = params.get("name")
-        args = params.get("arguments") or {}
+        args = params.get("arguments")
+        if args is None:
+            args = {}
         try:
             if name not in HANDLERS or not isinstance(args, dict):
                 raise ToolError(f"unknown tool {name}")
@@ -261,11 +271,14 @@ def handle_rpc(msg):
             reply(id_, {"content": [{"type": "text", "text": out}]})
         except ToolError as e:
             reply(id_, {"content": [{"type": "text", "text": str(e)}], "isError": True})
+        except Exception as e:  # never let a bad input kill the server
+            reply(id_, {"content": [{"type": "text", "text": f"internal error: {type(e).__name__}"}], "isError": True})
     else:
         reply(id_, error={"code": -32601, "message": f"method not found: {method}"})
 
 
 def cmd_mcp():
+    sys.stdin.reconfigure(errors="replace")
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -275,18 +288,15 @@ def cmd_mcp():
         except ValueError:
             reply(None, error={"code": -32700, "message": "parse error"})
             continue
-        handle_rpc(msg)
+        try:
+            handle_rpc(msg)
+        except Exception as e:
+            id_ = msg.get("id") if isinstance(msg, dict) else None
+            if isinstance(id_, (int, str)):
+                reply(id_, error={"code": -32603, "message": f"internal error: {type(e).__name__}"})
 
 
 # --------------------------------------------------------------------- hooks
-
-def read_input():
-    try:
-        v = json.loads(sys.stdin.read() or "{}")
-    except ValueError:
-        return {}
-    return v if isinstance(v, dict) else {}
-
 
 def hook_session_start(inp):
     emit(
@@ -311,23 +321,27 @@ def hook_prompt(inp):
         emit("prompt", steering=True, answer=False)
 
 
-def take_next():
-    """Move next.json into session/step and kind; return its prompt, or None."""
+def load_next():
+    """The waiting step from next.json as (step, kind, prompt), or None."""
     raw = read_ctl("next.json")
     if raw is None:
         return None
     try:
         nxt = json.loads(raw)
-        step, kind, prompt = str(nxt["step"]), str(nxt["kind"]), str(nxt["prompt"])
+        return str(nxt["step"]), str(nxt["kind"]), str(nxt["prompt"])
     except (ValueError, KeyError, TypeError):
         remove_ctl("next.json")
         return None
+
+
+def give(nxt):
+    """Make the loaded step current. Step IDs repeat across runs, so per-step state is reset."""
+    step, kind, _prompt = nxt
     write_ctl("step", step)
     write_ctl("kind", kind)
-    remove_ctl("reported")
-    remove_ctl("next.json")
+    for name in ("reported", "nudged", "asked", "next.json"):
+        remove_ctl(name)
     emit("given", step=step)
-    return prompt
 
 
 def hook_stop(_inp):
@@ -338,49 +352,68 @@ def hook_stop(_inp):
         return
     reported = read_ctl("reported") == step
     if exists("steering") or read_ctl("asked") == step:
-        emit("stop", reported=reported, nudged=False)
+        emit("stop", reported=reported, nudged=False, blocked=False)
         return
     if reported:
-        emit("stop", reported=True, nudged=False)
-        if exists("hold"):
-            return
-        prompt = take_next()
-        if prompt is not None:
-            sys.stdout.write(json.dumps({"decision": "block", "reason": prompt}, ensure_ascii=False))
+        nxt = None if exists("hold") else load_next()
+        emit("stop", reported=True, nudged=False, blocked=nxt is not None)
+        if nxt is not None:
+            give(nxt)
+            sys.stdout.write(json.dumps({"decision": "block", "reason": nxt[2]}, ensure_ascii=False))
         return
     if read_ctl("nudged") == step:
-        emit("stop", reported=False, nudged=True)
+        emit("stop", reported=False, nudged=True, blocked=False)
         return
     write_ctl("nudged", step)
-    emit("stop", reported=False, nudged=False)
+    emit("stop", reported=False, nudged=False, blocked=True)
     reason = f"Report step {step} with step_done, ask_owner or step_stuck before you stop."
     sys.stdout.write(json.dumps({"decision": "block", "reason": reason}))
 
 
-def hook_stop_failure(inp):
-    rest = {k: v for k, v in inp.items() if k != "transcript_path"}
-    raw = json.dumps(rest, ensure_ascii=False).encode("utf-8")[:ERROR_MAX_BYTES]
-    emit("api_error", error=raw.decode("utf-8", errors="ignore"))
+def hook_stop_failure(raw):
+    try:
+        inp = json.loads(raw)
+        if not isinstance(inp, dict):
+            raise ValueError("not an object")
+    except ValueError:
+        emit("api_error", error={"raw": cut_bytes(raw, ERROR_MAX_BYTES)})
+        return
+    err = {k: v for k, v in inp.items() if k != "transcript_path"}
+    if len(json.dumps(err, ensure_ascii=False).encode("utf-8")) > ERROR_MAX_BYTES:
+        err.pop("last_assistant_message", None)
+    if len(json.dumps(err, ensure_ascii=False).encode("utf-8")) > ERROR_MAX_BYTES:
+        err = {"raw": cut_bytes(json.dumps(err, ensure_ascii=False), ERROR_MAX_BYTES)}
+    emit("api_error", error=err)
+
+
+def cut_bytes(text, n):
+    return text.encode("utf-8", errors="replace")[:n].decode("utf-8", errors="ignore")
 
 
 def cmd_hook(which):
-    inp = read_input()
-    {
-        "session-start": hook_session_start,
-        "prompt": hook_prompt,
-        "stop": hook_stop,
-        "stop-failure": hook_stop_failure,
-    }[which](inp)
+    sys.stdin.reconfigure(errors="replace")
+    raw = sys.stdin.read()
+    if which == "stop-failure":
+        hook_stop_failure(raw)
+        return
+    try:
+        inp = json.loads(raw or "{}")
+    except ValueError:
+        inp = {}
+    if not isinstance(inp, dict):
+        inp = {}
+    {"session-start": hook_session_start, "prompt": hook_prompt, "stop": hook_stop}[which](inp)
 
 
 def cmd_next():
     remove_ctl("steering")
-    prompt = take_next()
-    if prompt is None:
+    nxt = load_next()
+    if nxt is None:
         print(NOTHING_WAITING)
         return
+    give(nxt)
     emit("handed_back")
-    sys.stdout.write(prompt)
+    sys.stdout.write(nxt[2])
 
 
 # ------------------------------------------------------------- slice / files
