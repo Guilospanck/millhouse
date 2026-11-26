@@ -36,7 +36,7 @@ use crate::session_ctl::{Control, NEXT_COMMAND, SessionCtl, Start, events_path, 
 use crate::session_events::{Report, SessionEvent, SessionView, Stamped, Verdict, parse_line};
 use crate::store::{self, Filter, IfStatus, Store, StoreError, TicketEntry};
 use crate::ticket::{Context, Priority, Question, Status, Ticket};
-use crate::transcripts::{StepMeta, Transcripts};
+use crate::transcripts::{FORMAT_SESSION, FORMAT_STREAM, StepMeta, Transcripts};
 use crate::usage::Usage as WindowUsage;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -1348,8 +1348,10 @@ impl<T: OshTransport> Runner<T> {
         }
     }
 
-    /// Read the output of the jobs whose transcripts are saved through `osh`, a client of
-    /// its own (the followers' in `start_with`), so a save never waits on the runner's.
+    /// Read the output of the exec jobs whose transcripts are saved through `osh`, a client
+    /// of its own (the followers' in `start_with`), so a save never waits on the runner's.
+    /// A prompt step's history is not read this way: `OutputReader` has no exec, so its
+    /// session-file slices go through the runner's own `SessionCtl`.
     pub fn set_save_osh(&self, osh: Arc<dyn OutputReader>) {
         *lock(&self.inner.save_osh) = Some(osh);
     }
@@ -4126,6 +4128,9 @@ impl<T: OshTransport> Runner<T> {
         if pending.is_some() {
             lock(&self.inner.waiting).remove(id);
         }
+        if !matches!(&r, Err(StepFail::Fatal(End::Cancelled))) {
+            self.save_step_history(id, sandbox, plan, sess, step, sid, &r);
+        }
         // No one reads the session until the next prompt step: never idle for `hand_back`
         // meanwhile (it then leaves the step to that step's loop).
         let live = lock(&self.inner.live).get(id).cloned();
@@ -4133,6 +4138,56 @@ impl<T: OshTransport> Runner<T> {
             live.lock().await.idle = false;
         }
         r
+    }
+
+    /// Start saving prompt step `sid`'s history: Claude's session file from where the
+    /// step began (`SessionRun::step_start`, the file's size when the step was given, as
+    /// the tally's start), in a task of its own. Nothing is saved without a session file
+    /// named by a `session_start` or without a transcript store. `r` is how the step
+    /// went.
+    #[allow(clippy::too_many_arguments)]
+    fn save_step_history(
+        &self,
+        id: &str,
+        sandbox: &str,
+        plan: &SavedPlan,
+        sess: &SessionRun,
+        step: &PlanStep,
+        sid: &str,
+        r: &Result<(), StepFail>,
+    ) {
+        let Some(t) = &self.inner.transcripts else {
+            return;
+        };
+        let Some(path) = self
+            .inner
+            .state
+            .ticket(id)
+            .session
+            .and_then(|k| k.transcript)
+        else {
+            return;
+        };
+        let outcome = match r {
+            Ok(()) => "success",
+            Err(StepFail::Asked(_)) => "asked",
+            Err(_) => "error",
+        };
+        let meta = StepMeta {
+            index: plan.index + 1,
+            name: step.name.clone(),
+            attempt: plan.attempt,
+            job: sid.to_string(),
+            file: String::new(),
+            bytes: 0,
+            turns: Some(sess.tally.turns),
+            cost_usd: Some(sess.tally.usd),
+            outcome: Some(outcome.to_string()),
+            marks: Vec::new(),
+            format: FORMAT_SESSION.into(),
+        };
+        let from = Some((sandbox.to_string(), path, sess.step_start));
+        self.spawn_save(t.clone(), id, &plan.started, plan.index, meta, from);
     }
 
     /// [`Self::follow_prompt`] with the step's pending question in `pending`.
@@ -5160,8 +5215,9 @@ impl<T: OshTransport> Runner<T> {
                 cost_usd: report.map(own),
                 outcome: report.map(|r| outcome_of(&r.subtype, r.is_error)),
                 marks: Vec::new(),
+                format: FORMAT_STREAM.into(),
             };
-            self.spawn_save(t.clone(), id, &plan.started, plan.index, meta);
+            self.spawn_save(t.clone(), id, &plan.started, plan.index, meta, None);
         }
         let why = match parsed {
             Ok(Some((report, raw))) => {
@@ -5244,9 +5300,11 @@ impl<T: OshTransport> Runner<T> {
         }
     }
 
-    /// Save the transcript of step `index`'s `job` in a task of its own, listed with
-    /// `meta` once whole. It holds no slot and changes nothing of the run: a failure is a
-    /// history note naming its kind only. `wait_idle` waits for it.
+    /// Save the transcript of step `index` in a task of its own, listed with `meta` once
+    /// whole: the job's stdout (`meta.job`), or with `session` (sandbox, session file
+    /// path, byte offset) the file's slice from that offset. It holds no slot and changes
+    /// nothing of the run: a failure is a history note naming its kind only. `wait_idle`
+    /// waits for it.
     fn spawn_save(
         &self,
         transcripts: Transcripts,
@@ -5254,15 +5312,32 @@ impl<T: OshTransport> Runner<T> {
         run_start: &str,
         index: usize,
         meta: StepMeta,
+        session: Option<(String, String, u64)>,
     ) {
         let me = self.clone();
         let (id, run_start) = (id.to_string(), run_start.to_string());
         let h = tokio::spawn(async move {
             let step = meta.name.clone();
-            if let Err(kind) = me
-                .save_transcript(&transcripts, &id, &run_start, index, meta)
-                .await
-            {
+            let saved = match session {
+                None => {
+                    me.save_transcript(&transcripts, &id, &run_start, index, meta)
+                        .await
+                }
+                Some((sandbox, path, from)) => {
+                    me.save_session_slice(
+                        &transcripts,
+                        &sandbox,
+                        &id,
+                        &run_start,
+                        index,
+                        &path,
+                        from,
+                        meta,
+                    )
+                    .await
+                }
+            };
+            if let Err(kind) = saved {
                 let note = format!("runner: {step}: transcript not saved ({kind})");
                 me.comment(&id, &note).await;
             }
@@ -5270,6 +5345,46 @@ impl<T: OshTransport> Runner<T> {
         let mut saves = lock(&self.inner.saves);
         saves.retain(|h| !h.is_finished());
         saves.push(h);
+    }
+
+    /// Copy Claude's session file `path` in the sandbox, from byte `from`, into the step's
+    /// file (`meta.format` is `session`, `meta.job` the step ID): `slice` chunks of
+    /// `TALLY_SLICE_BYTES` until the offset reaches the file's size. `Err`: the kind of
+    /// what went wrong.
+    #[allow(clippy::too_many_arguments)]
+    async fn save_session_slice(
+        &self,
+        transcripts: &Transcripts,
+        sandbox: &str,
+        id: &str,
+        run_start: &str,
+        index: usize,
+        path: &str,
+        from: u64,
+        meta: StepMeta,
+    ) -> Result<(), String> {
+        let kind = |e: io::Error| e.kind().to_string();
+        let ctl = &self.inner.ctl;
+        let mut w = transcripts
+            .writer(id, run_start, index, &meta.job)
+            .map_err(kind)?;
+        let mut at = from;
+        loop {
+            let (lines, next, size) = self
+                .osh_retried(|| ctl.slice(sandbox, path, at, TALLY_SLICE_BYTES))
+                .await
+                .map_err(|e| e.kind().to_string())?;
+            for l in &lines {
+                w.write(l).map_err(kind)?;
+                w.write("\n").map_err(kind)?;
+            }
+            let progressed = next > at;
+            at = next;
+            if !progressed || at >= size {
+                break;
+            }
+        }
+        w.finish(meta).map_err(kind)
     }
 
     /// Read the job's whole stdout from the start, through the save client if one is set,
@@ -6508,7 +6623,7 @@ pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
 /// The part of [`start`] that does not touch the network: resume, mark running, spawn
 /// the loop. The board can then hand answers to the runner and follow its jobs' events
 /// (every `FOLLOW_EVERY`, only while someone watches) through `follow_osh`, a client of
-/// their own, never the runner's; the runner's transcript saves read through it too.
+/// their own, never the runner's; the runner's saves of exec output read through it too.
 pub async fn start_with<T: OshTransport, F: OshTransport>(
     runner: Runner<T>,
     poll: Duration,
@@ -6518,7 +6633,8 @@ pub async fn start_with<T: OshTransport, F: OshTransport>(
 ) -> JoinHandle<()> {
     let mut rx = changes.subscribe();
     drop(changes);
-    // Transcript saves read through the followers' client too, never the runner's; set
+    // Saves of exec jobs' output read through the followers' client too, never the
+    // runner's (prompt steps' session-file slices use the runner's `SessionCtl`); set
     // before `resume`, which can start a save.
     let follow_osh = Arc::new(follow_osh);
     runner.set_save_osh(follow_osh.clone());

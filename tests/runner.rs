@@ -7837,6 +7837,63 @@ mod budgets {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn each_prompt_step_saves_its_slice_of_the_session_file() {
+        let env = with_playbooks(&[("base.toml", REVIEW)]);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        let text = |t: &str| {
+            json!({"type": "assistant", "isSidechain": false, "timestamp": now(),
+                "message": {"id": format!("m-{t}"), "model": "claude-sonnet-4-5",
+                "content": [{"type": "text", "text": t}],
+                "usage": {"input_tokens": 1, "output_tokens": 1}}})
+            .to_string()
+        };
+        let (a, b, c) = (text("agent work"), text("review one"), text("review two"));
+        let sim = env.fake.sim();
+        sim.session_file(&id, &[&a]);
+        sim.replies(&id, vec![done(), AutoReply::Hang, done()]);
+        env.runner.tick().await;
+        eventually(|| nexts(&env, &id).len() == 2).await;
+        let ts = Transcripts::new(&env.dir.path().join(TRANSCRIPTS_HOME));
+        let step_of = |name: &str| {
+            ts.runs(&id).into_iter().next().and_then(|r| {
+                r.steps
+                    .into_iter()
+                    .map(|s| (r.started.clone(), s))
+                    .find(|(_, s)| s.name == name)
+            })
+        };
+        eventually(|| step_of("agent").is_some()).await;
+        // The review step began when the file held `a`: its slice is what follows.
+        sim.session_file(&id, &[&a, &b, &c]);
+        sim.owner_types(&id, "wait");
+        steered(&env, &id).await;
+        env.runner.hand_back(&id).await.unwrap();
+        env.runner.wait_idle().await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        let texts_of = |name: &str| {
+            let (started, step) = step_of(name).unwrap_or_else(|| panic!("no {name} step"));
+            assert_eq!(step.format, "session");
+            let (events, _) = ts.read_page(&id, &started, &step.file, 0, 10).unwrap();
+            let texts: Vec<_> = events
+                .iter()
+                .filter_map(|e| match e {
+                    millhouse::live::Event::Text { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+            (step.job, texts)
+        };
+        assert_eq!(
+            texts_of("agent"),
+            ("2".into(), vec!["agent work".to_string()])
+        );
+        let (job, texts) = texts_of("review");
+        assert_ne!(job, "2");
+        assert_eq!(texts, ["review one", "review two"]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn sub_agent_files_are_tallied_with_their_own_offsets() {
         let env = setup(1);
         let id = queued(&env, Priority::Normal, Context::Personal);

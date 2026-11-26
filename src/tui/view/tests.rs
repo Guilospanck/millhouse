@@ -470,6 +470,7 @@ fn details_zoom_lists_runs_and_history() {
                 cost_usd: Some(0.5),
                 outcome: Some("ok".into()),
                 marks: vec![],
+                format: "stream".into(),
             }],
         }],
     );
@@ -663,6 +664,7 @@ fn the_zoomed_details_show_the_saved_transcript_and_ask_for_more_at_the_end() {
                 cost_usd: None,
                 outcome: None,
                 marks: vec![],
+                format: "stream".into(),
             }],
         }],
     );

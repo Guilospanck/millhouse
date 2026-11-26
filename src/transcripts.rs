@@ -67,6 +67,20 @@ pub struct StepMeta {
     /// Where a read-back can start; empty in entries saved before marks (read from the top).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub marks: Vec<Mark>,
+    /// What the file holds: `"stream"` (old headless stdout, the default of entries saved
+    /// before this field) or `"session"` (a slice of Claude's own session file; `job` is
+    /// then the step ID). Both are read through `ClaudeParser`.
+    #[serde(default = "stream")]
+    pub format: String,
+}
+
+/// `StepMeta::format` of a copy of headless stdout.
+pub const FORMAT_STREAM: &str = "stream";
+/// `StepMeta::format` of a copy of Claude's session file.
+pub const FORMAT_SESSION: &str = "session";
+
+fn stream() -> String {
+    FORMAT_STREAM.into()
 }
 
 /// The last mark at or before event `after`: reading from it misses nothing past `after`.
@@ -572,6 +586,7 @@ mod tests {
             cost_usd: Some(0.5),
             outcome: Some("success".into()),
             marks: Vec::new(),
+            format: FORMAT_STREAM.into(),
         }
     }
 
@@ -960,5 +975,100 @@ mod tests {
             t.read_page("T-1", "20260101T000000", "../x", 0, 5)
                 .is_none()
         );
+    }
+
+    const SESSION_FIXTURE: &str = include_str!("../tests/fixtures/session/session-2.1.332.jsonl");
+
+    fn kinds(events: &[Event]) -> Vec<&'static str> {
+        events
+            .iter()
+            .map(|e| match e {
+                Event::Text { .. } => "text",
+                Event::Tool { .. } => "tool",
+                Event::ToolResult { .. } => "tool_result",
+                Event::User { .. } => "user",
+                Event::Note { .. } => "note",
+                _ => "other",
+            })
+            .collect()
+    }
+
+    #[test]
+    fn session_fixture_parses_to_text_tool_and_user_events() {
+        let events = crate::live::events_of(SESSION_FIXTURE);
+        let k = kinds(&events);
+        // Three owner prompts, the Stop-hook block (isMeta) and the command body (isMeta)
+        // are no events; system lines and thinking blocks neither. The `thinking` and
+        // `text` lines of one API message give one text event, the text once.
+        assert_eq!(
+            k,
+            [
+                "user",
+                "text",
+                "user",
+                "text",
+                "tool",
+                "tool_result",
+                "text",
+                "user",
+                "tool",
+                "tool_result",
+                "text"
+            ]
+        );
+        let texts: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.len(), 4);
+        assert!(
+            texts[0].starts_with("`/millhouse:next` loaded"),
+            "{texts:?}"
+        );
+        assert!(events.iter().all(|e| !matches!(e, Event::User { text, .. } if text.contains("NEXT-BODY") || text.contains("Stop hook feedback"))));
+    }
+
+    #[test]
+    fn old_stream_json_copies_still_read() {
+        let d = tempfile::tempdir().unwrap();
+        let t = Transcripts::new(d.path());
+        let line = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"old"}]}}"#;
+        save(&t, "20260101T000000", 1, "j", &format!("{line}\n"));
+        // An entry saved before `format` existed has none in its run.json.
+        let run = d.path().join("runs/T-1/20260101T000000/run.json");
+        let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&run).unwrap()).unwrap();
+        v["steps"][0].as_object_mut().unwrap().remove("format");
+        fs::write(&run, serde_json::to_vec(&v).unwrap()).unwrap();
+        let steps = &t.runs("T-1")[0].steps;
+        assert_eq!(steps[0].format, "stream");
+        let (events, _) = t
+            .read_page("T-1", "20260101T000000", &steps[0].file, 0, 10)
+            .unwrap();
+        assert!(matches!(&events[..], [Event::Text { text, .. }] if text == "old"));
+    }
+
+    #[test]
+    fn a_session_copy_reads_through_read_page() {
+        let d = tempfile::tempdir().unwrap();
+        let t = Transcripts::new(d.path());
+        let mut w = t.writer("T-1", "20260101T000000", 2, "2").unwrap();
+        w.write(SESSION_FIXTURE).unwrap();
+        let mut m = meta(2, "2");
+        m.format = FORMAT_SESSION.into();
+        w.finish(m).unwrap();
+        let step = &t.runs("T-1")[0].steps[0];
+        assert_eq!(step.format, "session");
+        let (events, next) = t
+            .read_page("T-1", "20260101T000000", &step.file, 0, 100)
+            .unwrap();
+        assert_eq!(events.len(), 11);
+        assert_eq!(next, None);
+        let (page, next) = t
+            .read_page("T-1", "20260101T000000", &step.file, 0, 4)
+            .unwrap();
+        assert_eq!((page.len(), next), (4, Some(4)));
     }
 }

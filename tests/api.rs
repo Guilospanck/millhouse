@@ -1917,6 +1917,7 @@ mod read_back {
             cost_usd: Some(0.5),
             outcome: Some("success".into()),
             marks: Vec::new(),
+            format: "stream".into(),
         })
         .unwrap();
         format!("{index:02}-job1.jsonl")
@@ -2491,6 +2492,7 @@ mod cockpit {
             cost_usd: Some(cost),
             outcome: Some("success".into()),
             marks: Vec::new(),
+            format: "stream".into(),
         })
         .unwrap();
     }

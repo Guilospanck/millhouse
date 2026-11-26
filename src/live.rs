@@ -377,7 +377,9 @@ impl LineSplitter {
     }
 }
 
-/// Parses `claude -p --output-format stream-json --verbose` output.
+/// Parses `claude -p --output-format stream-json --verbose` output, and lines of Claude's
+/// own session file (told apart by `isSidechain`). One API message spans several session
+/// lines with the same message id, one per content block, so each block is seen once.
 #[derive(Default)]
 pub struct ClaudeParser {
     lines: LineSplitter,
@@ -452,9 +454,26 @@ impl ClaudeParser {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             return;
         };
+        // A line of Claude's own session file (not of stream-json) has `isSidechain`.
+        let session = v.get("isSidechain").is_some();
+        let sidechain = v.get("isSidechain").and_then(Value::as_bool) == Some(true);
+        if session
+            && (v.get("isMeta").and_then(Value::as_bool) == Some(true)
+                || matches!(
+                    v.get("type").and_then(Value::as_str),
+                    Some("summary" | "file-history-snapshot" | "system")
+                ))
+        {
+            return;
+        }
         let parent = v
             .get("parent_tool_use_id")
             .and_then(Value::as_str)
+            .or_else(|| {
+                sidechain
+                    .then(|| v.get("agentId").and_then(Value::as_str))
+                    .flatten()
+            })
             .map(ident);
         match v.get("type").and_then(Value::as_str) {
             Some("assistant") => {
@@ -502,7 +521,10 @@ impl ClaudeParser {
                 }
             }
             Some("user") => {
-                if v.get("isReplay").and_then(Value::as_bool) == Some(true) {
+                let replay = v.get("isReplay").and_then(Value::as_bool) == Some(true);
+                // In a session file, what the owner typed (or a hook or notification
+                // sent) is a `user` line with text; a sub-agent's own prompt is not shown.
+                if replay || (session && !sidechain && has_user_text(&v)) {
                     let (raw, images) = match v.pointer("/message/content") {
                         Some(Value::String(s)) => (s.clone(), Vec::new()),
                         Some(Value::Array(items)) => replay_blocks(items),
@@ -623,6 +645,21 @@ pub fn parse_relay(s: &str) -> Option<(String, String, String)> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
     (id_ok && !name.contains('"')).then(|| (name.into(), id.into(), text.into()))
+}
+
+/// Whether a session-file `user` line carries text or an image (a line of tool results
+/// only does not).
+fn has_user_text(v: &Value) -> bool {
+    match v.pointer("/message/content") {
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Array(items)) => items.iter().any(|i| {
+            matches!(
+                i.get("type").and_then(Value::as_str),
+                Some("text" | "image")
+            )
+        }),
+        _ => false,
+    }
 }
 
 /// Most images noted of one message.
@@ -1732,5 +1769,29 @@ mod tests {
             parse_relay("The owner says to sub-agent \"n\" (agent id a b): t."),
             None
         );
+    }
+
+    #[test]
+    fn session_lines_skip_bookkeeping_meta_and_map_sidechains_to_their_agent() {
+        let mut p = ClaudeParser::new();
+        let lines = [
+            json!({"type":"summary","summary":"s"}),
+            json!({"type":"file-history-snapshot","snapshot":{}}),
+            json!({"type":"system","subtype":"informational","content":"hi"}),
+            json!({"type":"user","isSidechain":false,"isMeta":true,
+                "message":{"role":"user","content":[{"type":"text","text":"body"}]}}),
+            json!({"type":"user","isSidechain":false,
+                "message":{"role":"user","content":"do it"}}),
+            json!({"type":"assistant","isSidechain":true,"agentId":"a1",
+                "message":{"id":"m","content":[{"type":"text","text":"sub"}]}}),
+            json!({"type":"user","isSidechain":true,"agentId":"a1",
+                "message":{"role":"user","content":"sub prompt"}}),
+        ];
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let ev = p.feed(&text);
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        assert!(matches!(&ev[0], Event::User { text, .. } if text == "do it"));
+        assert!(matches!(&ev[1], Event::Text { parent: Some(a), text, .. }
+            if a == "a1" && text == "sub"));
     }
 }
