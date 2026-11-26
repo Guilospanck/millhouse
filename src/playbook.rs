@@ -1297,14 +1297,19 @@ pub fn prompt_step(
     }
 }
 
+/// The ID a step is reported under: its position in the plan, counted from 1.
+pub fn step_id(index: usize) -> String {
+    (index + 1).to_string()
+}
+
 /// What to type for step `index`: its header, the model note when needed, its prompt.
-/// The step's ID is its index. `None` when the step is not a prompt step.
+/// The step's ID is [`step_id`]. `None` when the step is not a prompt step.
 pub fn prompt_of(plan: &SavedPlan, index: usize) -> Option<String> {
     let step = plan.steps.get(index)?;
     let Action::Prompt { prompt, budget, .. } = &step.action else {
         return None;
     };
-    let mut t = step_header(&index.to_string(), &step.name);
+    let mut t = step_header(&step_id(index), &step.name);
     if let Some(n) = model_note(budget, &plan.agent_budget) {
         t.push_str(&n);
         t.push_str("\n\n");
@@ -4382,9 +4387,12 @@ mod tests {
     fn prompt_of_starts_with_the_step_id_and_name() {
         let p = prompt_plan(Budget::default(), Budget::default());
         let t = prompt_of(&p, 3).unwrap();
-        assert!(t.starts_with("Millhouse step 3 (agent). Report it with the millhouse reporter tools using step ID \"3\".\n\n"), "{t}");
+        assert!(t.starts_with("Millhouse step 4 (agent). Report it with the millhouse reporter tools using step ID \"4\".\n\n"), "{t}");
         assert!(t.ends_with("BODY"), "{t}");
-        assert_eq!(step_header("3", "agent"), t[..t.find("BODY").unwrap()]);
+        assert_eq!(
+            step_header(&step_id(3), "agent"),
+            t[..t.find("BODY").unwrap()]
+        );
         assert!(prompt_of(&p, 9).is_none());
         let exec = full();
         assert!(prompt_of(&exec, 0).is_none());
@@ -4424,6 +4432,22 @@ mod tests {
                 .contains("Do this step in a sub-agent using `haiku`.")
         );
         assert_eq!(model_note(&Budget::default(), &Budget::default()), None);
+    }
+
+    #[test]
+    fn first_prompt_step_id_is_one() {
+        let p = prompt_plan(Budget::default(), Budget::default());
+        assert_eq!(step_id(0), "1");
+        let t = prompt_of(&p, 0).unwrap();
+        assert!(t.contains("using step ID \"1\""), "{t}");
+        for i in 0..4 {
+            let t = prompt_of(&p, i).unwrap();
+            assert!(
+                t.starts_with(&format!("Millhouse step {} (", step_id(i))),
+                "{t}"
+            );
+            assert!(t.contains(&format!("step ID \"{}\"", step_id(i))), "{t}");
+        }
     }
 
     #[test]
