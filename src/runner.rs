@@ -146,6 +146,23 @@ const START_GRACE: Duration = Duration::from_secs(10);
 const HELD_WAIT: Duration = Duration::from_secs(60 * 60);
 /// How often a prompt step's usage is read from the session files while it runs.
 const TALLY_EVERY: Duration = Duration::from_secs(30);
+/// How often a prompt step's follow loop (and the no-run typer) reads the session's
+/// events, at most: about 2 s (spec), whatever `poll_secs` is.
+const SESSION_POLL: Duration = Duration::from_secs(2);
+/// How often `wait_started` looks for the `session_start` of a session it just started.
+const START_POLL: Duration = Duration::from_millis(500);
+/// How many times one step's session is resumed after it went away, before the ticket
+/// blocks (a session that dies on every resume would re-read the whole conversation).
+const MAX_SESSION_RESTARTS: usize = 3;
+/// Ruling C23: a step offered to an idle, unsteered session that has taken nothing since
+/// (no prompt event) is offered once more after this long...
+const RETYPE_AFTER: Duration = Duration::from_secs(60);
+/// ...and the ticket blocks this long after that.
+const UNTAKEN_AFTER_RETYPE: Duration = Duration::from_secs(240);
+/// The longest paste of held messages, in bytes: well under Linux's 128 KiB limit on
+/// one argument (the text is one argument of the typing script). What does not fit is
+/// typed at the next stop.
+const PASTE_MAX_BYTES: usize = 64 * 1024;
 /// How much of a session file one tally read takes.
 const TALLY_SLICE_BYTES: u64 = 1024 * 1024;
 /// How much of the event file one fold read takes.
@@ -487,6 +504,9 @@ struct LiveSession {
     /// `hand_back` typed `NEXT_COMMAND_PLUGIN`, or a message was typed: the session is busy until
     /// its next stop (a prompt event read clears it).
     typed: bool,
+    /// What `hand_back` typed was `NEXT_COMMAND_PLUGIN`: the run's bound on a step not
+    /// taken (ruling C23) counts from it.
+    typed_next: bool,
     /// `hand_back` found the session busy: at its next unblocked stop the run clears
     /// steering in its view and types `NEXT_COMMAND_PLUGIN` for a waiting step (held or not).
     /// The owner prompting again, or a step given, drops it.
@@ -635,6 +655,13 @@ fn typed_line(text: &str, images: &[LineImage]) -> String {
     }
     parts.extend(images.iter().map(|i| format!("[image: {}]", i.path)));
     parts.join("\n")
+}
+
+/// Whether `next` still goes into a paste of `parts` (joined by a blank line) within
+/// [`PASTE_MAX_BYTES`]; the first part always does.
+fn fits_paste(parts: &[String], next: &str) -> bool {
+    let len: usize = parts.iter().map(|p| p.len() + 2).sum();
+    parts.is_empty() || len + next.len() <= PASTE_MAX_BYTES
 }
 
 /// How a failed step counts: a failed `prepare` or `before` step blocks at once (a fresh
@@ -1626,7 +1653,7 @@ impl<T: OshTransport> Runner<T> {
         ctl.type_text(&sandbox, id, &f, NEXT_COMMAND_PLUGIN)
             .await
             .map_err(|e| HandBackError::Store(e.to_string()))?;
-        (l.idle, l.typed, l.release) = (false, true, false);
+        (l.idle, l.typed, l.typed_next, l.release) = (false, true, true, false);
         Ok(HandBack::Typed)
     }
 
@@ -1673,7 +1700,7 @@ impl<T: OshTransport> Runner<T> {
         let f = TicketFiles::for_ticket(id);
         // Under the session's lock, as every start is, so none starts it twice.
         let live = self.live_of(id, &sandbox, &f);
-        let _l = live.lock().await;
+        let mut l = live.lock().await;
         let ctl = &self.inner.ctl;
         let alive = self
             .osh_retried(|| ctl.alive(&sandbox, id))
@@ -1715,6 +1742,9 @@ impl<T: OshTransport> Runner<T> {
             })
             .await
             .map_err(|e| store(format!("cannot start the session: {e}")))?;
+        // Started bare: a run that follows it sees it idle at its `session_start`, and a
+        // step it had under way (the session was gone mid-step) is given again.
+        l.bare_start |= started;
         if started
             && let Ok(seen) = self.wait_started(&sandbox, &f, size).await
             && let Some(sid) = seen.session_id
@@ -1752,6 +1782,7 @@ impl<T: OshTransport> Runner<T> {
                     files: files.clone(),
                     idle: false,
                     typed: false,
+                    typed_next: false,
                     release: false,
                     bare_start: false,
                     quiet_mark: None,
@@ -1916,7 +1947,7 @@ impl<T: OshTransport> Runner<T> {
             return Err(MessageError::NoSession);
         };
         match m.mode {
-            Mode::FollowUp => self.start_follow_up(id, t.status, &m, &images).await,
+            Mode::FollowUp => self.start_follow_up(&t, &m, &images).await,
             Mode::Quick => {
                 // Only typed or held: nothing a run's end decides depends on it.
                 drop(routing);
@@ -2056,10 +2087,13 @@ impl<T: OshTransport> Runner<T> {
             .with_store(move |s| s.get(&id2))
             .await
             .map_err(|e| MessageError::Store(e.to_string()))?;
+        // One read of the ticket's state for the start and the queue: a follow-up start
+        // writes both at once.
+        let kept = self.inner.state.ticket(id);
         let run_comes = matches!(
             now.status,
             Status::Working | Status::Queued | Status::NeedsYou | Status::Done
-        ) || self.inner.state.ticket(id).start.is_some();
+        ) || kept.start.is_some();
         if run_comes || !idle {
             let Some((m, images)) = m else {
                 return Ok(Sent::Held);
@@ -2071,18 +2105,29 @@ impl<T: OshTransport> Runner<T> {
             }
             return Ok(Sent::Held);
         }
-        let held = self.inner.state.ticket(id).queue;
+        let mut held = kept.queue;
+        let kept_len = held.len();
         let mut parts = Vec::new();
-        for (text, refs) in held
+        // As many as fit in one paste (`PASTE_MAX_BYTES`), in order; the rest are held
+        // for the next idle stop.
+        let mut cut = false;
+        for (n, (text, refs)) in held
             .iter()
             .map(|q| (q.text.as_str(), q.images.as_slice()))
             .chain(m.map(|(m, i)| (m.text.as_str(), i)))
+            .enumerate()
         {
             let staged = self
                 .stage_images(id, &sandbox, refs)
                 .await
                 .map_err(|e| unsent(format!("cannot share the images: {e}")))?;
-            parts.push(typed_line(text, &staged));
+            let line = typed_line(text, &staged);
+            if !fits_paste(&parts, &line) {
+                held.truncate(n);
+                cut = true;
+                break;
+            }
+            parts.push(line);
         }
         if parts.is_empty() {
             return Ok(Sent::Sent);
@@ -2103,6 +2148,16 @@ impl<T: OshTransport> Runner<T> {
                 .await
         {
             eprintln!("millhouse: runner: {id}: cannot take typed messages off the queue: {e}");
+        }
+        if cut {
+            // `m` did not fit, or held ones before it: typed at the next idle stop.
+            if let Some((m, images)) = m.filter(|_| parts.len() <= kept_len) {
+                self.enqueue(id, m, images, None).await?;
+                self.steer_held(id, &l).await;
+                self.spawn_held_typer(id);
+                return Ok(Sent::Held);
+            }
+            self.spawn_held_typer(id);
         }
         Ok(Sent::Sent)
     }
@@ -2129,7 +2184,7 @@ impl<T: OshTransport> Runner<T> {
     async fn type_held_later(&self, id: &str) {
         let since = Instant::now();
         loop {
-            tokio::time::sleep(self.inner.poll).await;
+            tokio::time::sleep(self.session_poll()).await;
             let id2 = id.to_string();
             let Ok(t) = self.with_store(move |s| s.get(&id2)).await else {
                 return;
@@ -2153,7 +2208,8 @@ impl<T: OshTransport> Runner<T> {
                     "the session was not idle for {} minutes",
                     HELD_WAIT.as_secs() / 60
                 ),
-                Ok(_) => return,
+                // Typed; any that did not fit in the paste go at the next idle stop.
+                Ok(_) => continue,
                 Err(e) => e.to_string(),
             };
             let n = kept.queue.len();
@@ -2189,7 +2245,7 @@ impl<T: OshTransport> Runner<T> {
                     START_GRACE.as_secs()
                 )));
             }
-            tokio::time::sleep(self.inner.poll).await;
+            tokio::time::sleep(self.inner.poll.min(START_POLL)).await;
         }
     }
 
@@ -2228,14 +2284,21 @@ impl<T: OshTransport> Runner<T> {
     /// refused as it would be. A move that cannot be written takes the message back too.
     async fn start_follow_up(
         &self,
-        id: &str,
-        from: Status,
+        t: &Ticket,
         m: &Message,
         images: &[ImageRef],
     ) -> Result<Sent, MessageError> {
+        let (id, from) = (t.id.as_str(), t.status);
         // Under the live session's lock, which no-run typing holds (`type_now`): it never
-        // types the follow-up's message, and sees the start once it is written.
-        let live = lock(&self.inner.live).get(id).cloned();
+        // types the follow-up's message, and sees the start once it is written. The entry
+        // is made here when none is there yet, so a typer starting meanwhile waits too.
+        let live = match (self.settings(t), t.context) {
+            (Ok((_, project)), Some(c)) => {
+                let sandbox = sandbox_name(c, &project);
+                Some(self.live_of(id, &sandbox, &TicketFiles::for_ticket(id)))
+            }
+            _ => lock(&self.inner.live).get(id).cloned(),
+        };
         let _typing = match &live {
             Some(l) => Some(l.lock().await),
             None => None,
@@ -3380,12 +3443,23 @@ impl<T: OshTransport> Runner<T> {
                     }
                 };
                 let mut pending = pending;
+                let mut restarts = 0;
                 loop {
                     match self
                         .run_prompt(id, sandbox, context, plan, s, pending)
                         .await
                     {
-                        Err(StepFail::Gone(p)) => pending = p.map(|a| *a),
+                        Err(StepFail::Gone(p)) => {
+                            restarts += 1;
+                            if restarts > MAX_SESSION_RESTARTS {
+                                return Err(StepFail::Fatal(End::Blocked(format!(
+                                    "stage {}: the agent's session keeps stopping ({MAX_SESSION_RESTARTS} restarts)",
+                                    step.name
+                                ))));
+                            }
+                            pending = p.map(|a| *a);
+                            tokio::time::sleep(self.session_poll()).await;
+                        }
                         r => return r,
                     }
                 }
@@ -3475,6 +3549,7 @@ impl<T: OshTransport> Runner<T> {
                     answer: None,
                     nudged_stop: false,
                     api_error: None,
+                    restarted: false,
                     ..v
                 },
                 Some(end),
@@ -3591,7 +3666,8 @@ impl<T: OshTransport> Runner<T> {
     ///
     /// After a restart the step may be under way already: it is given again only when the
     /// events (the saved view and the lines after its offset) show it neither given nor
-    /// reported nor asking, or when its session is gone mid-step (then resumed with it).
+    /// reported nor asking, or when its session is gone mid-step (then resumed with it) or
+    /// was started again since it was given (a client attaching: `SessionView::restarted`).
     /// `pending`: the step's question saved before the restart, which the loop still
     /// waits on; its session, if gone, is resumed with no prompt.
     async fn run_prompt(
@@ -3670,9 +3746,11 @@ impl<T: OshTransport> Runner<T> {
             .await
             .map_err(|e| cut("cannot find the agent's session", e))?;
         let asking = pending.is_some() || seen.asked.as_ref().is_some_and(|(s, _)| *s == sid);
+        // Given before, but its session started again since (a client attaching after a
+        // sandbox restart): the step is lost to it, and given again.
         let give = seen.reported(&sid).is_none()
             && !asking
-            && (seen.given.as_deref() != Some(sid.as_str()) || !alive);
+            && (seen.given.as_deref() != Some(sid.as_str()) || !alive || seen.restarted);
         // Messages held for the session (not a follow-up's own one, which is its prompt):
         // the step is given behind them, and they are typed first. A step given before a
         // restart gets the session held for them all the same.
@@ -3711,6 +3789,8 @@ impl<T: OshTransport> Runner<T> {
             })
             .await
             .map_err(|e| cut("cannot give the step", e))?;
+            // Waiting to be taken from here on, whatever an earlier give showed.
+            (sess.view.given, sess.view.restarted) = (None, false);
         }
         let kept = self.inner.state.ticket(id);
         if sess.counted_step != Some(plan.index) {
@@ -3742,6 +3822,8 @@ impl<T: OshTransport> Runner<T> {
             }
         }
         let mut started_at = None;
+        // When the step went in as the start's first prompt (ruling C23 counts from it).
+        let mut offered = None;
         // A reported step needs no session; the next step starts it.
         // Under the session's lock, as a bare start is: one that began since `alive` was read
         // (a client attaching) is found alive here and left alone, its UUID kept.
@@ -3798,6 +3880,7 @@ impl<T: OshTransport> Runner<T> {
                 .map_err(|e| cut("cannot start the agent's session", e))?;
             if started {
                 started_at = Some(Instant::now());
+                offered = first.map(|_| Instant::now());
                 // Busy with its first prompt; a bare one is idle once its `session_start`
                 // is read, never before.
                 sess.view.idle = false;
@@ -3815,14 +3898,16 @@ impl<T: OshTransport> Runner<T> {
             self.show_step(id, plan, None, Some(a.text.clone()), FirstLine::Owner);
         }
         self.follow_prompt(
-            id, sandbox, plan, sess, &step, &sid, kind, started_at, &watch, pending,
+            id, sandbox, plan, sess, &step, &sid, kind, started_at, offered, &watch, pending,
         )
         .await
     }
 
     /// The follow loop of [`Self::run_prompt`]. While a question of the step is pending
     /// the run gives up its slot (it counts as waiting, which it no longer is once the
-    /// loop ends).
+    /// loop ends). `offered`: when the step went in as the session start's first prompt;
+    /// a step offered and not taken is offered once more after [`RETYPE_AFTER`], then the
+    /// ticket blocks (ruling C23).
     #[allow(clippy::too_many_arguments)]
     async fn follow_prompt(
         &self,
@@ -3834,6 +3919,7 @@ impl<T: OshTransport> Runner<T> {
         sid: &str,
         kind: PromptKind,
         started_at: Option<Instant>,
+        offered: Option<Instant>,
         watch: &Watch,
         mut pending: Option<Asked>,
     ) -> Result<(), StepFail> {
@@ -3847,6 +3933,7 @@ impl<T: OshTransport> Runner<T> {
                 sid,
                 kind,
                 started_at,
+                offered,
                 watch,
                 &mut pending,
             )
@@ -3934,6 +4021,7 @@ impl<T: OshTransport> Runner<T> {
         sid: &str,
         kind: PromptKind,
         mut started_at: Option<Instant>,
+        mut offered: Option<Instant>,
         watch: &Watch,
         pending: &mut Option<Asked>,
     ) -> Result<(), StepFail> {
@@ -3945,7 +4033,20 @@ impl<T: OshTransport> Runner<T> {
         let mut carry = String::new();
         // Typed only on a view caught up with the event file: the session may have
         // changed since the view was last saved (the owner steering during `prepare`).
+        // Caught up once the tail has read up to the file's size now (an empty read of
+        // a slow tail is not enough).
         let mut caught_up = false;
+        let path = events_path(&f);
+        let end_now = match self.osh_retried(|| ctl.slice(sandbox, &path, 0, 1)).await {
+            Ok((_, _, size)) => size,
+            Err(e) => {
+                eprintln!("millhouse: runner: {id}: cannot size the event file: {e}");
+                0
+            }
+        };
+        // Ruling C23: the step was offered (`offered`, the first offer) and typed once
+        // more (`retyped`) to a session that has taken no prompt since.
+        let mut retyped = false;
         // The answer saved by `Runner::answer` has been typed (its prompt event follows).
         let mut typed = false;
         let live = self.live_of(id, sandbox, &f);
@@ -4042,6 +4143,9 @@ impl<T: OshTransport> Runner<T> {
                 if std::mem::take(&mut l.typed) {
                     sess.view.idle = false;
                 }
+                if std::mem::take(&mut l.typed_next) {
+                    offered.get_or_insert_with(Instant::now);
+                }
                 // The owner's hand-back, at the first unblocked stop after it.
                 let released = caught_up && sess.view.idle && std::mem::take(&mut l.release);
                 if released {
@@ -4058,7 +4162,10 @@ impl<T: OshTransport> Runner<T> {
                 {
                     match ctl.type_text(sandbox, id, &f, NEXT_COMMAND_PLUGIN).await {
                         // Its prompt event follows: busy until the next stop.
-                        Ok(()) => sess.view.idle = false,
+                        Ok(()) => {
+                            sess.view.idle = false;
+                            offered.get_or_insert_with(Instant::now);
+                        }
                         Err(e) => {
                             eprintln!(
                                 "millhouse: runner: {id}: cannot type {NEXT_COMMAND_PLUGIN}: {e}"
@@ -4066,17 +4173,47 @@ impl<T: OshTransport> Runner<T> {
                         }
                     }
                 }
+                // A step offered and not taken: only while it is the pipeline's to give
+                // (never held, steered, asked or behind held messages), typed once more,
+                // then the ticket blocks.
+                if !waiting || sess.view.steering || held || held_left || pending.is_some() {
+                    (offered, retyped) = (None, false);
+                }
+                if let Some(at) = offered {
+                    if at.elapsed() >= RETYPE_AFTER + UNTAKEN_AFTER_RETYPE {
+                        return Err(StepFail::Fatal(End::Blocked(format!(
+                            "stage {name}: the session did not take step {sid}"
+                        ))));
+                    }
+                    if at.elapsed() >= RETYPE_AFTER && !std::mem::replace(&mut retyped, true) {
+                        match ctl.type_text(sandbox, id, &f, NEXT_COMMAND_PLUGIN).await {
+                            Ok(()) => sess.view.idle = false,
+                            Err(e) => eprintln!(
+                                "millhouse: runner: {id}: cannot type {NEXT_COMMAND_PLUGIN} again: {e}"
+                            ),
+                        }
+                    }
+                }
+                // An answer saved by `Runner::answer` goes in once the run holds a slot
+                // (ruling C15): no free one, it waits, and the loop reads on meanwhile.
                 if caught_up
                     && !typed
                     && !held_left
                     && sess.view.idle
                     && pending.is_some()
                     && let Some(text) = self.saved_answer(id, sid).await
+                    && self.try_slot(id)
                 {
                     match ctl.type_text(sandbox, id, &f, &text).await {
                         // Its prompt event (an answer) sets the ticket working.
-                        Ok(()) => (typed, sess.view.idle) = (true, false),
-                        Err(e) => eprintln!("millhouse: runner: {id}: cannot type the answer: {e}"),
+                        Ok(()) => {
+                            (typed, sess.view.idle) = (true, false);
+                            lock(&self.inner.waiting).remove(id);
+                        }
+                        Err(e) => {
+                            lock(&self.inner.admitted).remove(id);
+                            eprintln!("millhouse: runner: {id}: cannot type the answer: {e}")
+                        }
                     }
                 }
                 l.idle = caught_up && sess.view.idle;
@@ -4085,7 +4222,7 @@ impl<T: OshTransport> Runner<T> {
                     .status
                     .set_steering(id, sess.view.steering, held, ready);
             }
-            tokio::time::sleep(retry.wait(self.inner.poll)).await;
+            tokio::time::sleep(retry.wait(self.session_poll())).await;
             let left = if pending.is_some() {
                 self.left_asking(id).await
             } else {
@@ -4186,7 +4323,7 @@ impl<T: OshTransport> Runner<T> {
             let quiet = match read {
                 Ok(events) => {
                     retry.ok();
-                    caught_up = true;
+                    caught_up |= sess.tail_from + read_to >= end_now;
                     let quiet = events.is_empty();
                     // The owner prompting again, or a step given, ends a pending hand-back.
                     let unrelease = events.iter().any(|e| {
@@ -4246,10 +4383,25 @@ impl<T: OshTransport> Runner<T> {
                     }
                     // What was typed has been taken: the view's stops count again.
                     if prompted {
-                        l.typed = false;
+                        (l.typed, l.typed_next) = (false, false);
+                        (offered, retyped) = (None, false);
                     }
                     // `hand_back` typed after the view's last stop: busy until its prompt.
                     l.idle = sess.view.idle && !l.typed;
+                    // The session started again after the step was given, and nothing
+                    // since: it lost the step (a client attached after a sandbox restart).
+                    // It is given again.
+                    if sess.view.restarted
+                        && sess.view.given.as_deref() == Some(sid)
+                        && sess.view.reported(sid).is_none()
+                        && pending.is_none()
+                    {
+                        drop(l);
+                        self.save_asking(id, sandbox, plan, sess, None)
+                            .await
+                            .map_err(StepFail::Fatal)?;
+                        return Err(StepFail::Gone(None));
+                    }
                     quiet
                 }
                 Err(e) => {
@@ -4283,22 +4435,28 @@ impl<T: OshTransport> Runner<T> {
         }
     }
 
-    /// Type every message held for ticket `id`'s idle session as one paste, joined by a
-    /// blank line, each with its images' lines; whether there were any. Typed messages
-    /// come off the queue (one held meanwhile stays for the next stop). An error: they
-    /// could not be typed, and stay held.
+    /// Type the messages held for ticket `id`'s idle session as one paste, joined by a
+    /// blank line, each with its images' lines; whether there were any. The paste holds
+    /// as many as fit in [`PASTE_MAX_BYTES`], in order; the rest wait for the next stop.
+    /// Typed messages come off the queue (one held meanwhile stays for the next stop). An
+    /// error: they could not be typed, and stay held.
     async fn type_held(&self, id: &str, sandbox: &str, f: &TicketFiles) -> Result<bool, String> {
-        let held = self.inner.state.ticket(id).queue;
+        let mut held = self.inner.state.ticket(id).queue;
         if held.is_empty() {
             return Ok(false);
         }
         let mut parts = Vec::new();
-        for q in &held {
+        for (n, q) in held.iter().enumerate() {
             let staged = self
                 .stage_images(id, sandbox, &q.images)
                 .await
                 .map_err(|e| format!("cannot share a held message's images: {e}"))?;
-            parts.push(typed_line(&q.text, &staged));
+            let line = typed_line(&q.text, &staged);
+            if !fits_paste(&parts, &line) {
+                held.truncate(n);
+                break;
+            }
+            parts.push(line);
         }
         self.inner
             .ctl
@@ -4392,8 +4550,8 @@ impl<T: OshTransport> Runner<T> {
     /// After an event of prompt step `sid` was applied: an `ask_owner` with no question
     /// pending puts the question on the record and the ticket (`needs_you`, the run's
     /// slot given up); an answer to a pending one (typed by the owner, or the one the run
-    /// typed for `Runner::answer`) sets the ticket `working` with it and takes a slot
-    /// again. An answer typed by the owner before the saved one was typed wins: the saved
+    /// typed for `Runner::answer`) sets the ticket `working` with it and holds a slot
+    /// again, at once. An answer typed by the owner before the saved one was typed wins: the saved
     /// one goes with the question.
     async fn question_event(
         &self,
@@ -4453,7 +4611,10 @@ impl<T: OshTransport> Runner<T> {
                     eprintln!("millhouse: runner: {id}: cannot save the answer on the ticket: {e}");
                 }
             }
-            self.wait_slot(id).await.map_err(StepFail::Fatal)?;
+            // Claude works on the answer already: it holds a slot from now on, past the
+            // limit if need be (ruling C15; the next step waits for one, `wait_slot`). No
+            // waiting here, which would stop the loop following the session.
+            lock(&self.inner.admitted).insert(id.to_string());
             self.show_step(id, plan, None, None, FirstLine::Owner);
         }
         Ok(())
@@ -4485,7 +4646,9 @@ impl<T: OshTransport> Runner<T> {
         let note =
             format!("runner: {name} reported with a question pending; question dropped: {quote}");
         self.comment(id, &note).await;
-        self.wait_slot(id).await.map_err(StepFail::Fatal)
+        // As for an answer (`question_event`): Claude is at work, so no wait here.
+        lock(&self.inner.admitted).insert(id.to_string());
+        Ok(())
     }
 
     /// The answer `Runner::answer` saved for the pending question of step `sid`.
@@ -5181,19 +5344,21 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// Return once run `id` holds a `max_concurrent` slot, taking a free one if it has
-    /// none (only a resumed run past the limit lacks one). While it waits, the owner moving
+    /// none (a resumed run past the limit lacks one; one let in past the limit gives its
+    /// slot up here, so the limit holds again from its next step). While it waits, the owner moving
     /// the ticket out of `working` ends the run as cancelled; there is no job to cancel.
     async fn wait_slot(&self, id: &str) -> Result<(), End> {
+        {
+            // Let in past the limit (an answer Claude took at once, `question_event`): a
+            // new step waits for a slot like any other.
+            let mut admitted = lock(&self.inner.admitted);
+            if admitted.contains(id) && admitted.len() > self.inner.cfg.runner.max_concurrent {
+                admitted.remove(id);
+            }
+        }
         loop {
-            {
-                let mut admitted = lock(&self.inner.admitted);
-                if admitted.contains(id) {
-                    return Ok(());
-                }
-                if admitted.len() < self.inner.cfg.runner.max_concurrent {
-                    admitted.insert(id.to_string());
-                    return Ok(());
-                }
+            if self.try_slot(id) {
+                return Ok(());
             }
             self.inner.status.set_waiting(id, WaitReason::Slot);
             if self.left_working(id).await {
@@ -5201,6 +5366,26 @@ impl<T: OshTransport> Runner<T> {
             }
             tokio::time::sleep(self.inner.poll).await;
         }
+    }
+
+    /// Take one of the `max_concurrent` slots for ticket `id` if it holds none and one is
+    /// free; whether it holds one now.
+    fn try_slot(&self, id: &str) -> bool {
+        let mut admitted = lock(&self.inner.admitted);
+        if admitted.contains(id) {
+            return true;
+        }
+        if admitted.len() < self.inner.cfg.runner.max_concurrent {
+            admitted.insert(id.to_string());
+            return true;
+        }
+        false
+    }
+
+    /// How long a prompt step's follow loop waits between reads: [`SESSION_POLL`], or the
+    /// runner's poll when it is shorter.
+    fn session_poll(&self) -> Duration {
+        self.inner.poll.min(SESSION_POLL)
     }
 
     /// Save the sandbox's screenshots, unless no step ran there (`Requeue`) or the owner

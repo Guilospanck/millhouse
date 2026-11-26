@@ -6174,6 +6174,174 @@ mod session {
         assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND_PLUGIN]);
     }
 
+    /// A ticket that went to review, its session alive and idle, queued again: the new
+    /// run gives its agent step by typing `NEXT_COMMAND_PLUGIN` into that session.
+    async fn second_run(env: &Env) -> String {
+        let id = queued(env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        run_once(env).await;
+        assert_eq!(ticket(env, &id).status, Status::InReview);
+        env.fake.sim().finish(&id);
+        env.store
+            .set_status(&id, Status::Backlog, None, "owner")
+            .unwrap();
+        env.store.queue(&id, "owner").unwrap();
+        id
+    }
+
+    /// The follow loop polls about every 2 s (spec), not every `poll_secs`: with a 30 s
+    /// poll, a run of four prompt steps does not cost 30 s or more per step boundary.
+    #[tokio::test(start_paused = true)]
+    async fn the_session_is_polled_every_two_seconds_whatever_the_poll() {
+        let env = setup_full(
+            1,
+            PERSONAL,
+            true,
+            RunnerStatus::default(),
+            Duration::from_secs(30),
+            |f, _| f,
+        );
+        let dir = env.dir.path().join("playbooks");
+        std::fs::create_dir_all(&dir).unwrap();
+        let after = (1..=3)
+            .map(|n| format!("[[after]]\nname = \"look{n}\"\ninstruction = \"Look {n}.\"\n"))
+            .collect::<String>();
+        std::fs::write(dir.join("base.toml"), after).unwrap();
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.runner.tick().await;
+        // `prepare` is an exec job, followed every poll: its two polls.
+        eventually(|| !nexts(&env, &id).is_empty()).await;
+        let given = tokio::time::Instant::now();
+        env.runner.wait_idle().await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert_eq!(nexts(&env, &id).len(), 4);
+        let took = given.elapsed();
+        assert!(took < Duration::from_secs(30), "four steps took {took:?}");
+    }
+
+    /// A tail read that comes back empty though the file has more (slow osh output) does
+    /// not count as caught up: nothing is typed from the view of the run's start while
+    /// the owner's lines written since are still unread.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_typed_before_the_tail_reaches_the_files_end() {
+        let env = setup(1);
+        let id = second_run(&env).await;
+        // Right after the run's start looked at the session (idle), the owner types
+        // into it, and the tail is slow to show it.
+        let (fake, id2) = (env.fake.clone(), id.clone());
+        env.fake.sim().on_probe(&id, move || {
+            fake.sim().owner_types(&id2, "wait, look at this first");
+            fake.sim().lag_tail(&id2, 1);
+        });
+        env.runner.tick().await;
+        eventually(|| nexts(&env, &id).len() == 2).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(
+            env.fake.sim().typed(&id).is_empty(),
+            "{:?}",
+            env.fake.sim().typed(&id)
+        );
+        let view = env.state.get(&id).and_then(|r| r.session).unwrap().view;
+        assert!(view.steering && view.idle, "{view:?}");
+        assert_eq!(ticket(&env, &id).status, Status::Working);
+    }
+
+    /// A session that dies after every start is resumed three times for its step, then
+    /// the ticket blocks: no endless resume loop that re-reads the conversation each time.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_keeps_dying_is_resumed_three_times_then_blocks() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake.sim().die_after_every_start(&id);
+        env.runner.tick().await;
+        eventually(|| ticket(&env, &id).status == Status::Blocked).await;
+        let t = ticket(&env, &id);
+        assert_eq!(
+            blocked_reason(&t),
+            "stage agent: the agent's session keeps stopping (3 restarts)"
+        );
+        let starts = env.fake.sim().starts(&id);
+        assert_eq!(starts.len(), 4, "{starts:?}");
+        assert!(starts[1..].iter().all(|s| s[4] == "resume"), "{starts:?}");
+    }
+
+    /// Ruling C23: `/next` typed into an idle session that never takes it (an unknown
+    /// command, a dialog in the way) is typed once more after 60 s, and 240 s later the
+    /// ticket blocks instead of waiting for ever.
+    /// A runner polling every second: minutes of (paused) time pass in few polls.
+    fn slow_poll() -> Env {
+        setup_full(
+            1,
+            PERSONAL,
+            false,
+            RunnerStatus::default(),
+            Duration::from_secs(1),
+            |f, _| f,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_step_the_session_never_takes_is_typed_again_once_then_blocks() {
+        let env = slow_poll();
+        let id = second_run(&env).await;
+        env.fake.sim().defer_typing(&id);
+        let started = tokio::time::Instant::now();
+        env.runner.tick().await;
+        eventually(|| env.fake.sim().typed(&id).len() == 1).await;
+        let first = started.elapsed();
+        tokio::time::sleep(Duration::from_secs(50)).await;
+        assert_eq!(env.fake.sim().typed(&id).len(), 1);
+        eventually(|| env.fake.sim().typed(&id).len() == 2).await;
+        let again = started.elapsed() - first;
+        assert!(
+            again >= Duration::from_secs(60) && again < Duration::from_secs(70),
+            "{again:?}"
+        );
+        assert_eq!(
+            env.fake.sim().typed(&id),
+            [NEXT_COMMAND_PLUGIN, NEXT_COMMAND_PLUGIN]
+        );
+        // (`eventually` polls every 5 ms: most of the wait in one sleep.)
+        tokio::time::sleep(Duration::from_secs(225)).await;
+        assert_eq!(ticket(&env, &id).status, Status::Working);
+        eventually(|| ticket(&env, &id).status == Status::Blocked).await;
+        let blocked = started.elapsed() - first;
+        assert!(
+            blocked >= Duration::from_secs(300) && blocked < Duration::from_secs(310),
+            "{blocked:?}"
+        );
+        assert_eq!(
+            blocked_reason(&ticket(&env, &id)),
+            "stage agent: the session did not take step 2"
+        );
+        assert_eq!(env.fake.sim().typed(&id).len(), 2);
+    }
+
+    /// The bound of C23 never runs while the step waits on the owner ("ask before each
+    /// step").
+    #[tokio::test(start_paused = true)]
+    async fn a_held_step_is_never_blocked_as_not_taken() {
+        let env = slow_poll();
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        env.state
+            .update_ticket(&id, |t| t.ask_before = true)
+            .unwrap();
+        script_run(&env.fake, done());
+        env.runner.tick().await;
+        eventually(|| {
+            env.status
+                .step_of(&id)
+                .is_some_and(|p| p.held && p.ready.is_some())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(330)).await;
+        assert_eq!(ticket(&env, &id).status, Status::Working);
+        assert!(env.fake.sim().typed(&id).is_empty());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn needs_you_tickets_are_not_claimed() {
         let env = setup(1);
@@ -6371,6 +6539,72 @@ mod questions {
             "comment: runner: agent reported with a question pending; question dropped: which db?";
         assert!(t.history.iter().any(|h| h.text == note), "{:#?}", t.history);
         assert!(answered(&t).is_empty());
+    }
+
+    /// With one slot: ticket A asks (giving its slot up), ticket B takes the slot and
+    /// works on. Returns (env, a, b).
+    async fn asking_beside_a_busy_run() -> (Env, String, String) {
+        let env = setup(1);
+        let a = queued(&env, Priority::Urgent, Context::Personal);
+        let b = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake
+            .sim()
+            .replies(&a, vec![AutoReply::Ask("which db?".into())]);
+        env.fake.sim().auto(&b, AutoReply::Hang);
+        env.runner.tick().await;
+        eventually(|| ticket(&env, &a).status == Status::NeedsYou).await;
+        env.runner.tick().await;
+        eventually(|| {
+            env.state
+                .get(&b)
+                .and_then(|r| r.session)
+                .is_some_and(|s| s.view.given.as_deref() == Some("2"))
+        })
+        .await;
+        (env, a, b)
+    }
+
+    /// Ruling C15: an answer given through the API waits for a run slot before it is
+    /// typed; once B's run ends, it is typed and A goes on.
+    #[tokio::test(start_paused = true)]
+    async fn an_api_answer_waits_for_a_run_slot_before_it_is_typed() {
+        let (env, a, b) = asking_beside_a_busy_run().await;
+        eventually(|| view_idle(&env, &a) == Some(true)).await;
+        env.runner.answer(&a, "postgres").await.unwrap();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert!(env.fake.sim().typed(&a).is_empty(), "typed with no slot");
+        assert_eq!(ticket(&env, &a).status, Status::NeedsYou);
+        env.store
+            .set_status(&b, Status::Backlog, None, "owner")
+            .unwrap();
+        eventually(|| ticket(&env, &a).status == Status::InReview).await;
+        assert_eq!(env.fake.sim().typed(&a), ["postgres"]);
+        assert_eq!(answered(&ticket(&env, &a)), ["answered: postgres"]);
+    }
+
+    /// An answer the owner types into the session is taken at once, slot or not (Claude
+    /// is already working on it): the run does not stop following its session to wait
+    /// for a slot, so the step's report is read and judged while B runs. Only its next
+    /// step waits for a slot.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_typed_in_the_session_goes_on_without_waiting_for_a_slot() {
+        let (env, a, b) = asking_beside_a_busy_run().await;
+        env.fake.sim().owner_types(&a, "postgres");
+        eventually(|| {
+            ticket(&env, &a)
+                .history
+                .iter()
+                .any(|h| h.text.contains("runner: agent: ") && h.text.contains(" turns, ~$"))
+        })
+        .await;
+        assert_eq!(ticket(&env, &a).status, Status::Working);
+        assert_eq!(ticket(&env, &b).status, Status::Working);
+        env.store
+            .set_status(&b, Status::Backlog, None, "owner")
+            .unwrap();
+        eventually(|| ticket(&env, &a).status == Status::InReview).await;
+        assert_eq!(answered(&ticket(&env, &a)), ["answered: postgres"]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -8032,6 +8266,36 @@ mod messages {
         end(&env, &id).await;
     }
 
+    /// Ruling C24 (M5): held messages go in as pastes well under Linux's 128 KiB limit
+    /// for one argument; what does not fit is typed at the next stop.
+    #[tokio::test(start_paused = true)]
+    async fn a_large_held_paste_is_cut_and_the_rest_typed_at_the_next_stop() {
+        let env = setup(1);
+        let id = busy(&env).await;
+        let texts: Vec<String> = (0..30)
+            .map(|n| format!("{n:02}{}", "x".repeat(3998)))
+            .collect();
+        for t in &texts {
+            assert_eq!(env.runner.message(&id, say(t)).await, Ok(Sent::Held));
+        }
+        env.fake.sim().emit(&id, stop_line());
+        eventually(|| env.state.ticket(&id).queue.is_empty()).await;
+        polls(10).await;
+        let typed = env.fake.sim().typed(&id);
+        assert!(typed.len() >= 2, "{}", typed.len());
+        assert!(
+            typed.iter().all(|p| p.len() <= 64 * 1024),
+            "{:?}",
+            typed.iter().map(String::len).collect::<Vec<_>>()
+        );
+        let all: Vec<String> = typed
+            .iter()
+            .flat_map(|p| p.split("\n\n").map(String::from))
+            .collect();
+        assert_eq!(all, texts);
+        end(&env, &id).await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn held_messages_typed_while_asked_are_the_answer() {
         let env = setup(1);
@@ -8450,6 +8714,41 @@ mod attach {
             Ok((sandbox, id.clone()))
         );
         assert_eq!(env.fake.sim().starts(&id).len(), 1);
+    }
+
+    /// A client attaching after a sandbox restart killed the session mid-step resumes it
+    /// bare; the run sees that start and gives the step again (Review Focus 4), instead
+    /// of waiting for a report from a session that has forgotten the step.
+    #[tokio::test(start_paused = true)]
+    async fn attaching_after_a_sandbox_restart_mid_step_gives_the_step_again() {
+        use millhouse::session_ctl::NEXT_COMMAND_PLUGIN;
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake.sim().replies(&id, vec![AutoReply::Hang]);
+        env.runner.tick().await;
+        eventually(|| {
+            env.state
+                .get(&id)
+                .and_then(|r| r.session)
+                .is_some_and(|s| s.view.given.as_deref() == Some("2"))
+        })
+        .await;
+        env.fake.sim().kill(&id);
+        env.runner.ensure_session(&id).await.unwrap();
+        eventually(|| ticket(&env, &id).status == Status::InReview).await;
+        let starts = env.fake.sim().starts(&id);
+        assert_eq!(starts.len(), 2, "{starts:?}");
+        assert_eq!(starts[1][4], "resume");
+        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND_PLUGIN]);
+        let nexts = env
+            .fake
+            .sim()
+            .controls(&id)
+            .into_iter()
+            .filter(|c| c["op"] == "next")
+            .count();
+        assert_eq!(nexts, 2);
     }
 
     #[tokio::test(start_paused = true)]

@@ -50,6 +50,10 @@ struct SimTicket {
     replies: std::collections::VecDeque<AutoReply>,
     /// The next start prints `started` but the session dies before its first hook.
     die_at_start: bool,
+    /// Every start says `session_start`, then the session dies before its first prompt.
+    die_after_start: bool,
+    /// The tail's next reads find nothing new (slow osh output), this many times.
+    lag_reads: usize,
     /// The arguments of every start (after `sh -c <script> sh`), in order.
     starts: Vec<Vec<String>>,
     typed: Vec<String>,
@@ -374,6 +378,18 @@ impl SessionSim {
         self.with(ticket, |t| t.die_at_start = true);
     }
 
+    /// From now on, every start of the ticket's session says `session_start`, then the
+    /// session dies before it takes its first prompt (a session that keeps crashing).
+    pub fn die_after_every_start(&self, ticket: &str) {
+        self.with(ticket, |t| t.die_after_start = true);
+    }
+
+    /// The next `reads` reads of the ticket's event tail find nothing new, though the
+    /// file has more (osh slow to hand the job's output on).
+    pub fn lag_tail(&self, ticket: &str, reads: usize) {
+        self.with(ticket, |t| t.lag_reads = reads);
+    }
+
     /// The arguments of every start of the ticket's session, after `sh -c <script> sh`:
     /// ticket, worktree, folder, UUID, `new` or `resume`, then Claude's extra arguments.
     pub fn starts(&self, ticket: &str) -> Vec<Vec<String>> {
@@ -543,7 +559,13 @@ impl SessionSim {
                 let ticket = events_job()?;
                 let at = |k: &str| args[k].as_u64().unwrap_or(0);
                 let out = self.with(&ticket, |t| {
-                    if at("stdout_offset") >= t.tail.as_ref().map_or(0, |o| o.len() as u64) {
+                    let tail = t.tail.clone().unwrap_or_default();
+                    if t.lag_reads > 0 {
+                        t.lag_reads -= 1;
+                        let seen = (at("stdout_offset") as usize).min(tail.len());
+                        return tail[..seen].to_vec();
+                    }
+                    if at("stdout_offset") >= tail.len() as u64 {
                         t.fire();
                     }
                     t.tail.clone().unwrap_or_default()
@@ -692,6 +714,10 @@ impl SessionSim {
                             "source": source,
                         }),
                     );
+                    if t.die_after_start {
+                        (t.alive, t.stop_due) = (false, false);
+                        return exec_reply(0, "started\n", "");
+                    }
                     if let Some(p) = first {
                         t.prompt(p);
                     }

@@ -193,6 +193,11 @@ pub struct SessionView {
     pub steering_since: Option<OffsetDateTime>,
     pub steer_windows: Vec<(OffsetDateTime, OffsetDateTime)>,
     pub api_error: Option<Value>,
+    /// The session started again (`startup` or `resume`) after the given step, and has
+    /// taken no prompt and made no report or question since: it lost the step (killed
+    /// mid-step, then started by a client attaching). A `given` or a prompt clears it.
+    #[serde(default)]
+    pub restarted: bool,
 }
 
 impl SessionView {
@@ -214,12 +219,20 @@ impl SessionView {
             SessionEvent::SessionStart {
                 session_id,
                 transcript,
-                ..
+                source,
             } => {
                 self.session_id = Some(session_id.clone());
                 self.transcript = Some(transcript.clone());
+                if matches!(source.as_str(), "startup" | "resume")
+                    && self.given.is_some()
+                    && self.report.is_none()
+                    && self.asked.is_none()
+                {
+                    self.restarted = true;
+                }
             }
             SessionEvent::Given { step } => {
+                self.restarted = false;
                 self.given = Some(step.clone());
                 self.report = None;
                 self.nudged_stop = false;
@@ -236,6 +249,7 @@ impl SessionView {
             } => {
                 // Any prompt starts a turn (ruling C11): busy until its unblocked stop.
                 self.idle = false;
+                self.restarted = false;
                 if *steering {
                     self.steering = true;
                     self.steering_since.get_or_insert(e.at);
@@ -397,6 +411,49 @@ mod tests {
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         o
+    }
+
+    #[test]
+    fn a_start_after_the_given_step_marks_it_lost_until_a_prompt_or_given() {
+        let start = |source: &str| SessionEvent::SessionStart {
+            session_id: SID.into(),
+            transcript: "/t.jsonl".into(),
+            source: source.into(),
+        };
+        let given = SessionEvent::Given { step: "2".into() };
+        // The run's own first start comes before any given: nothing lost.
+        assert!(!view(vec![st(0, start("startup"))]).restarted);
+        for source in ["resume", "startup"] {
+            let v = view(vec![st(0, given.clone()), st(1, start(source))]);
+            assert!(v.restarted, "{source}");
+        }
+        // `/clear` and `compact` keep the conversation's step going.
+        for source in ["clear", "compact"] {
+            assert!(!view(vec![st(0, given.clone()), st(1, start(source))]).restarted);
+        }
+        let v = view(vec![
+            st(0, given.clone()),
+            st(1, start("resume")),
+            st(2, steer()),
+        ]);
+        assert!(!v.restarted);
+        let v = view(vec![
+            st(0, given.clone()),
+            st(1, start("resume")),
+            st(2, given.clone()),
+        ]);
+        assert!(!v.restarted);
+        // Asked: the answer is what it waits for, not the step.
+        let ask = SessionEvent::AskOwner {
+            step: "2".into(),
+            question: "q".into(),
+        };
+        let v = view(vec![
+            st(0, given.clone()),
+            st(1, ask),
+            st(2, start("resume")),
+        ]);
+        assert!(!v.restarted);
     }
 
     #[test]
