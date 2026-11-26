@@ -631,7 +631,7 @@ enum Wrote {
 
 /// The session as a run's start found it: the view its events gave, and the event-file
 /// offset the run's events are applied from (`None`: the file's size at the first prompt
-/// step, for a run resumed after a restart).
+/// step).
 #[derive(Default)]
 struct Seed {
     view: SessionView,
@@ -828,6 +828,16 @@ fn waits_for_answer(rec: &RunRecord) -> bool {
             Some(p) => step_id(p.index) == a.job,
             None => rec.job.as_deref() == Some(a.job.as_str()),
         })
+}
+
+/// The name of `rec`'s current step when it is a Claude step run as a `claude -p` job (a
+/// record saved before steps were prompts to a session), which no runner follows now.
+fn headless_claude_step(rec: &RunRecord) -> Option<&str> {
+    let p = rec.plan.as_ref()?;
+    p.steps
+        .get(p.index)
+        .filter(|s| s.claude && matches!(s.action, Action::Exec { .. }))
+        .map(|s| s.name.as_str())
 }
 
 /// Wait between polls, growing with consecutive transient errors. Never below `poll`, so
@@ -1592,6 +1602,11 @@ impl<T: OshTransport> Runner<T> {
     /// A record whose job is the one that asked its question waits for the answer again
     /// (its ticket `needs_you`, or `working` once answered): no job is followed and no slot
     /// is taken. A record with a question and another job follows that job, the resumed one.
+    ///
+    /// An interactive record at a prompt step has no job: its session follows its event
+    /// file again from the saved offset and goes on with the saved step (still waiting for
+    /// the answer to a question that step asked, without a slot). A record at a Claude step
+    /// run as a `claude -p` job (saved before sessions) is blocked as lost.
     pub async fn resume(&self) {
         for (id, t) in self.inner.state.tickets() {
             self.publish_chat(&id, &t);
@@ -1615,6 +1630,21 @@ impl<T: OshTransport> Runner<T> {
                     if t.status == Status::Working
                         || (t.status == Status::NeedsYou && waits_for_answer(&rec)) =>
                 {
+                    if let Some(name) = headless_claude_step(&rec) {
+                        // A `claude -p` job this runner no longer follows.
+                        if let Some(job) = &rec.job {
+                            self.cancel(job).await;
+                        }
+                        let r = format!(
+                            "{LOST_RUN} (stage {name}): millhouse was upgraded while the step ran; queue the ticket again"
+                        );
+                        self.guarded(&rec.ticket, t.status, move |s, id, expect| {
+                            s.set_status_if(id, expect, Status::Blocked, Some(&r), ACTOR)
+                        })
+                        .await;
+                        self.forget(&rec.ticket).await;
+                        continue;
+                    }
                     live.push((rank(t.priority), t.context, rec));
                 }
                 // Unreadable for now: keep the record for the next start.
@@ -1643,11 +1673,13 @@ impl<T: OshTransport> Runner<T> {
         for (_, context, rec) in live {
             let id = rec.ticket.clone();
             // Without a job, only a step that starts no job can be picked up again: a
-            // result check (a read is safe to repeat), or the end of the list.
+            // result check (a read is safe to repeat), a prompt step (its session and
+            // events outlive the runner), or the end of the list.
             let rereadable = rec.plan.as_ref().is_some_and(|p| {
-                p.steps
-                    .get(p.index)
-                    .is_none_or(|s| s.action == Action::CheckResult)
+                p.steps.get(p.index).is_none_or(|s| {
+                    s.action == Action::CheckResult
+                        || (p.interactive && matches!(s.action, Action::Prompt { .. }))
+                })
             });
             if rec.job.is_none() && !rereadable {
                 let r = lost_contact(&rec.stage);
@@ -2947,8 +2979,10 @@ impl<T: OshTransport> Runner<T> {
             .get(plan.index)
             .is_some_and(|s| matches!(s.action, Action::Exec { .. }));
         let mut asked = rec.asked.clone();
+        // An interactive step's question is pending in its session: its follow loop waits.
         if let Some(a) = asked.clone()
             && waits_for_answer(rec)
+            && !plan.interactive
         {
             // Its job asked and has been judged: wait for the answer again.
             match self.wait_answer(id, &plan, a).await {
@@ -2969,20 +3003,52 @@ impl<T: OshTransport> Runner<T> {
                 return end;
             }
         }
+        let (sess, seed) = self.resumed_session(rec, &plan).await;
         let end = self
-            .run_from(
-                id,
-                &rec.sandbox,
-                context,
-                &mut plan,
-                asked,
-                rec.session.clone(),
-                Seed::default(),
-            )
+            .run_from(id, &rec.sandbox, context, &mut plan, asked, sess, seed)
             .await;
         let end = self.resume_hinted(id, &plan, end).await;
         self.collect_for(id, &rec.sandbox, &plan, &end).await;
         end
+    }
+
+    /// An interactive run's session after a restart. The saved one follows its event
+    /// file again from the saved offset, through a new tail (the old one cancelled), which
+    /// goes on the record at once. With none saved (no prompt step reached yet), the run's
+    /// first prompt step starts from the events as they are now; before `prepare` has
+    /// removed the file, from its start.
+    async fn resumed_session(
+        &self,
+        rec: &RunRecord,
+        plan: &SavedPlan,
+    ) -> (Option<SessionRun>, Seed) {
+        let id = rec.ticket.as_str();
+        if !plan.interactive {
+            return (rec.session.clone(), Seed::default());
+        }
+        let f = plan.files();
+        let Some(mut sess) = rec.session.clone() else {
+            let (view, end) = self.session_seen(id, &rec.sandbox, &f).await;
+            let from = if plan.index == 0 && removes_events(plan) {
+                Some(0)
+            } else {
+                end
+            };
+            return (None, Seed { view, from });
+        };
+        // On failure no tail is left: the follow loop starts one.
+        if let Err(e) = self.restart_tail(&rec.sandbox, &f, &mut sess).await {
+            eprintln!("millhouse: runner: {id}: cannot follow the event file: {e}");
+        }
+        // Under the lock `Runner::answer` saves under, so an answer saved meanwhile stays.
+        let _g = self.inner.answering.lock().await;
+        if let Some(mut now) = self.inner.state.get(id) {
+            now.session = Some(sess.clone());
+            if let Err(e) = self.save(now).await {
+                eprintln!("millhouse: runner: {id}: cannot save the new event tail: {e:?}");
+            }
+        }
+        (Some(sess), Seed::default())
     }
 
     /// As [`setup_hinted`] for a resumed run: the ticket's tags are read again, and the
@@ -3622,32 +3688,44 @@ impl<T: OshTransport> Runner<T> {
         seed: &Seed,
     ) -> End {
         while plan.index < plan.steps.len() {
-            loop {
-                if let Err(end) = self.wait_slot(id).await {
-                    return end;
+            // A prompt step resumed after a restart while its question waits for the
+            // owner: it goes on waiting, without a slot, and its record stays as it is.
+            let asking =
+                plan.interactive && asked.as_ref().is_some_and(|a| a.job == step_id(plan.index));
+            if asking {
+                if self.left_asking(id).await {
+                    return End::Cancelled;
                 }
-                match self.wait_pause(id, context, plan, asked.as_ref()).await {
-                    Err(end) => return end,
-                    // It gave up its slot while it waited: take one again, and look again.
-                    Ok(true) => {}
-                    Ok(false) => break,
+            } else {
+                loop {
+                    if let Err(end) = self.wait_slot(id).await {
+                        return end;
+                    }
+                    match self.wait_pause(id, context, plan, asked.as_ref()).await {
+                        Err(end) => return end,
+                        // It gave up its slot while it waited: take one again, and look
+                        // again.
+                        Ok(true) => {}
+                        Ok(false) => break,
+                    }
                 }
-            }
-            // Never start a step once the owner has moved the ticket.
-            if self.left_working(id).await {
-                return End::Cancelled;
+                // Never start a step once the owner has moved the ticket.
+                if self.left_working(id).await {
+                    return End::Cancelled;
+                }
             }
             let before = self.inner.state.get(id);
-            if let Err(end) = self
-                .save(record(
-                    id,
-                    sandbox,
-                    plan,
-                    None,
-                    asked.as_ref(),
-                    sess.as_ref(),
-                ))
-                .await
+            if !asking
+                && let Err(end) = self
+                    .save(record(
+                        id,
+                        sandbox,
+                        plan,
+                        None,
+                        asked.as_ref(),
+                        sess.as_ref(),
+                    ))
+                    .await
             {
                 return end;
             }
@@ -3752,17 +3830,28 @@ impl<T: OshTransport> Runner<T> {
                 end => Err(StepFail::Fatal(end)),
             },
             Action::Prompt { .. } => {
+                // The question this step asked before a restart, still pending.
+                let pending = asked.take().filter(|a| a.job == step_id(plan.index));
                 // A hit by another ticket since `wait_pause` looked: do not give it.
-                if let Some(c) = context
+                if pending.is_none()
+                    && let Some(c) = context
                     && self.pause_until(c).is_some()
                 {
                     return Err(StepFail::Paused);
                 }
                 let s = match sess {
                     Some(s) => s,
-                    None => sess.insert(self.open_session(id, sandbox, plan, seed).await?),
+                    None => {
+                        let s = sess.insert(self.open_session(id, sandbox, plan, seed).await?);
+                        // On record from here on: a restart follows this tail.
+                        self.save(record(id, sandbox, plan, None, None, Some(s)))
+                            .await
+                            .map_err(StepFail::Fatal)?;
+                        s
+                    }
                 };
-                self.run_prompt(id, sandbox, context, plan, s).await
+                self.run_prompt(id, sandbox, context, plan, s, pending)
+                    .await
             }
             Action::Exec { argv, .. } => {
                 // A hit by another ticket since `wait_pause` looked: do not start.
@@ -3819,7 +3908,27 @@ impl<T: OshTransport> Runner<T> {
         if let Err(e) = r {
             eprintln!("millhouse: runner: {id}: cannot reset the session's controls: {e}");
         }
-        let (view, end) = match self.fold_events(sandbox, &f).await {
+        let (view, end) = self.session_seen(id, sandbox, &f).await;
+        // Everything the session writes from here on is applied: a new run's `prepare`
+        // removes the file, so its events start at 0 (no old report can match: the reset
+        // removed the current step); a follow-up's go on where the fold stopped.
+        let from = if removes_events(plan) { Some(0) } else { end };
+        Seed { view, from }
+    }
+
+    /// The session as its whole event file shows it, every step-bound part cleared, and
+    /// the offset after the last line read (`None`, and a fresh view, when the file cannot
+    /// be read).
+    async fn session_seen(
+        &self,
+        id: &str,
+        sandbox: &str,
+        f: &TicketFiles,
+    ) -> (SessionView, Option<u64>) {
+        match self
+            .fold_events(sandbox, f, SessionView::default(), 0)
+            .await
+        {
             Ok((v, end)) => (
                 SessionView {
                     given: None,
@@ -3836,25 +3945,20 @@ impl<T: OshTransport> Runner<T> {
                 eprintln!("millhouse: runner: {id}: cannot read the session's events: {e}");
                 (SessionView::default(), None)
             }
-        };
-        // Everything the session writes from here on is applied: a new run's `prepare`
-        // removes the file, so its events start at 0 (no old report can match: the reset
-        // removed the current step); a follow-up's go on where the fold stopped.
-        let from = if removes_events(plan) { Some(0) } else { end };
-        Seed { view, from }
+        }
     }
 
-    /// Every event line of the ticket's event file applied to a fresh view, and the offset
-    /// after the last line read.
+    /// The event lines of the ticket's event file from offset `at` applied to `view`, and
+    /// the offset after the last line read.
     async fn fold_events(
         &self,
         sandbox: &str,
         f: &TicketFiles,
+        mut view: SessionView,
+        mut at: u64,
     ) -> Result<(SessionView, u64), OshError> {
         let path = events_path(f);
         let ctl = &self.inner.ctl;
-        let mut view = SessionView::default();
-        let mut at = 0;
         loop {
             let (lines, next, size) = self
                 .osh_retried(|| ctl.slice(sandbox, &path, at, EVENT_SLICE_BYTES))
@@ -3931,6 +4035,12 @@ impl<T: OshTransport> Runner<T> {
     /// steers or asked to be asked before each step), and an idle, unsteered one gets
     /// `NEXT_COMMAND` typed; a busy one is handed it by its Stop hook. Moving the ticket
     /// away cancels the step and leaves the session alone.
+    ///
+    /// After a restart the step may be under way already: it is given again only when the
+    /// events (the saved view and the lines after its offset) show it neither given nor
+    /// reported nor asking, or when its session is gone mid-step (then resumed with it).
+    /// `pending`: the step's question saved before the restart, which the loop still
+    /// waits on; its session, if gone, is resumed with no prompt.
     async fn run_prompt(
         &self,
         id: &str,
@@ -3938,6 +4048,7 @@ impl<T: OshTransport> Runner<T> {
         context: Option<Context>,
         plan: &mut SavedPlan,
         sess: &mut SessionRun,
+        pending: Option<Asked>,
     ) -> Result<(), StepFail> {
         let run_started = Instant::now();
         let step = plan.steps[plan.index].clone();
@@ -3989,7 +4100,27 @@ impl<T: OshTransport> Runner<T> {
                 );
             }
         }
+        // The view with the lines after its offset, which only a restart leaves unread: a
+        // step taken, reported or asking meanwhile is not given again.
+        let seen = match self
+            .fold_events(sandbox, &f, sess.view.clone(), sess.events_offset)
+            .await
         {
+            Ok((v, _)) => v,
+            Err(e) => {
+                eprintln!("millhouse: runner: {id}: cannot read the session's events: {e}");
+                sess.view.clone()
+            }
+        };
+        let alive = self
+            .osh_retried(|| ctl.alive(sandbox, id))
+            .await
+            .map_err(|e| cut("cannot find the agent's session", e))?;
+        let asking = pending.is_some() || seen.asked.as_ref().is_some_and(|(s, _)| *s == sid);
+        let give = seen.reported(&sid).is_none()
+            && !asking
+            && (seen.given.as_deref() != Some(sid.as_str()) || !alive);
+        if give {
             // Under the live lock: `set_ask_before` writes the switch, then its marker.
             let live = self.live_of(id, sandbox, &f);
             let _l = live.lock().await;
@@ -4037,12 +4168,9 @@ impl<T: OshTransport> Runner<T> {
                 sess.tally_offsets.extend(sizes);
             }
         }
-        let alive = self
-            .osh_retried(|| ctl.alive(sandbox, id))
-            .await
-            .map_err(|e| cut("cannot find the agent's session", e))?;
         let mut started_at = None;
-        if !alive {
+        // A reported step needs no session; the next step starts it.
+        if !alive && (give || asking) {
             let (uuid, how) = match &kept.session {
                 Some(k) if k.started => (k.id.clone(), Start::Resume),
                 // None yet, or one millhouse chose that never began (in this run or an
@@ -4066,12 +4194,12 @@ impl<T: OshTransport> Runner<T> {
             }
             sess.uuid = uuid.clone();
             if let Err(end) = self
-                .save(record(id, sandbox, plan, None, None, Some(sess)))
+                .save_asking(id, sandbox, plan, sess, pending.as_ref())
                 .await
             {
                 return Err(StepFail::Fatal(end));
             }
-            let first = (!sess.view.steering && !kept.ask_before).then_some(NEXT_COMMAND);
+            let first = (give && !sess.view.steering && !kept.ask_before).then_some(NEXT_COMMAND);
             let new = matches!(how, Start::New);
             let started = self
                 .osh_retried(|| {
@@ -4088,8 +4216,17 @@ impl<T: OshTransport> Runner<T> {
                 self.live_of(id, sandbox, &f).lock().await.bare_start = first.is_none();
             }
         }
+        if let Some(a) = &pending {
+            // Back on the ticket if a restart came between the record and the ticket.
+            if let Wrote::Failed = self.ask(id, name, a).await {
+                return Err(StepFail::Fatal(End::Blocked(
+                    "cannot save the question on the ticket".into(),
+                )));
+            }
+            self.show_step(id, plan, None, Some(a.text.clone()), FirstLine::Owner);
+        }
         self.follow_prompt(
-            id, sandbox, plan, sess, &step, &sid, kind, started_at, &watch,
+            id, sandbox, plan, sess, &step, &sid, kind, started_at, &watch, pending,
         )
         .await
     }
@@ -4109,8 +4246,8 @@ impl<T: OshTransport> Runner<T> {
         kind: PromptKind,
         started_at: Option<Instant>,
         watch: &Watch,
+        mut pending: Option<Asked>,
     ) -> Result<(), StepFail> {
-        let mut pending = None;
         let r = self
             .follow_prompt_inner(
                 id,
@@ -4384,12 +4521,19 @@ impl<T: OshTransport> Runner<T> {
                     });
                 }
             }
-            let before = sess.events_offset;
+            // The offset and the tail reached, saved when they move: a restart cancels
+            // the tail on record and applies no line twice.
+            let before = (sess.events_offset, sess.tail_job.clone());
             let job = match sess.tail_job.clone() {
                 Some(j) => j,
                 None => {
                     match self.restart_tail(sandbox, &f, sess).await {
-                        Ok(()) => (read_to, carry) = (0, String::new()),
+                        Ok(()) => {
+                            (read_to, carry) = (0, String::new());
+                            self.save_asking(id, sandbox, plan, sess, pending.as_ref())
+                                .await
+                                .map_err(StepFail::Fatal)?;
+                        }
                         Err(e) => retry.on_error(e).map_err(|e| {
                             StepFail::Fatal(End::Blocked(reason_head(
                                 &format!("stage {name}: cannot follow the agent's session: "),
@@ -4476,7 +4620,7 @@ impl<T: OshTransport> Runner<T> {
                 }
                 (read_to, carry) = (0, String::new());
             }
-            if sess.events_offset != before
+            if (sess.events_offset, &sess.tail_job) != (before.0, &before.1)
                 && let Err(end) = self
                     .save_asking(id, sandbox, plan, sess, pending.as_ref())
                     .await

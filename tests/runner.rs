@@ -8072,3 +8072,494 @@ mod budgets {
         assert_eq!(nexts(&env, &id).len(), 1);
     }
 }
+
+// ---- Restart recovery of interactive sessions ----
+
+mod restart {
+    use super::*;
+    use millhouse::runner::LOST_RUN as LOST_RUN_TEXT;
+    use millhouse::session_ctl::{MH_PATH, NEXT_COMMAND};
+    use std::sync::Mutex;
+
+    type When = Box<dyn Fn() -> bool + Send + Sync>;
+
+    /// The first runner's osh. Once `when` holds (looked at on each call), that call and
+    /// every later one hang: the runner process is gone, its last saves on disk.
+    struct Frozen {
+        fake: Arc<FakeTransport>,
+        when: Arc<Mutex<Option<When>>>,
+        gone: Arc<AtomicBool>,
+    }
+
+    impl OshTransport for Frozen {
+        async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+            let now = self.when.lock().unwrap().as_ref().is_some_and(|f| f());
+            if now || self.gone.load(Ordering::SeqCst) {
+                self.gone.store(true, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            }
+            self.fake.call(tool, args).await
+        }
+    }
+
+    struct Down {
+        env: Env<Frozen>,
+        when: Arc<Mutex<Option<When>>>,
+        gone: Arc<AtomicBool>,
+    }
+
+    impl Down {
+        /// The first runner goes away at its next osh call once `f` holds.
+        fn when(&self, f: impl Fn() -> bool + Send + Sync + 'static) {
+            *self.when.lock().unwrap() = Some(Box::new(f));
+        }
+
+        /// The first runner goes away at its next osh call; once it is gone.
+        async fn now(&self) {
+            self.when(|| true);
+            self.went().await;
+        }
+
+        async fn went(&self) {
+            eventually(|| self.gone.load(Ordering::SeqCst)).await;
+        }
+    }
+
+    /// A runner whose playbooks are `files`, which a restart can stop.
+    fn down(files: &[(&str, &str)]) -> Down {
+        let when: Arc<Mutex<Option<When>>> = Arc::default();
+        let gone = Arc::new(AtomicBool::new(false));
+        let (w, g) = (when.clone(), gone.clone());
+        let env = setup_full(
+            1,
+            PERSONAL,
+            true,
+            RunnerStatus::default(),
+            POLL,
+            |fake, _| Frozen {
+                fake,
+                when: w,
+                gone: g,
+            },
+        );
+        let dir = env.dir.path().join("playbooks");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        Down { env, when, gone }
+    }
+
+    /// A second runner over the same store, state file and sandbox: the restarted process.
+    fn restarted<T: OshTransport>(env: &Env<T>) -> (Runner<Arc<FakeTransport>>, RunnerState) {
+        let state = RunnerState::open(env.dir.path().join("runner-state.json")).unwrap();
+        let runner = Runner::new_with(
+            env.store.clone(),
+            OshClient::new(env.fake.clone()),
+            env.cfg.clone(),
+            state.clone(),
+            POLL,
+            RunnerExtras {
+                status: RunnerStatus::default(),
+                playbooks_dir: Some(env.dir.path().join("playbooks")),
+                ..Default::default()
+            },
+        );
+        (runner, state)
+    }
+
+    fn line(kind: &str, fields: Value) -> Value {
+        let mut l = json!({"v": 1, "at": "2026-11-26T10:00:00Z", "kind": kind});
+        l.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        l
+    }
+
+    fn passed(step: &str) -> Value {
+        line(
+            "step_done",
+            json!({"step": step, "result": "pass", "summary": "ok", "pr_url": PR}),
+        )
+    }
+
+    /// The steps written as waiting (`next.json`), by step ID.
+    fn nexts<T: OshTransport>(env: &Env<T>, id: &str) -> Vec<String> {
+        env.fake
+            .sim()
+            .controls(id)
+            .into_iter()
+            .filter(|c| c["op"] == "next")
+            .map(|c| c["step"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Every line of the ticket's event file.
+    async fn events<T: OshTransport>(env: &Env<T>, id: &str) -> Vec<Value> {
+        let path = format!("/sandbox/tickets/{id}/events.jsonl");
+        let argv = json!(["python3", MH_PATH, "slice", path, "0", "10000000"]);
+        let r = env
+            .fake
+            .call("sandbox_exec", json!({"name": "mh-p-app", "argv": argv}))
+            .await
+            .unwrap();
+        r["stdout"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|v| v.get("kind").is_some())
+            .collect()
+    }
+
+    /// How often step `step` was given to the session.
+    async fn gives<T: OshTransport>(env: &Env<T>, id: &str, step: &str) -> usize {
+        events(env, id)
+            .await
+            .iter()
+            .filter(|e| e["kind"] == "given" && e["step"] == step)
+            .count()
+    }
+
+    /// The history entries that contain `text`.
+    fn entries(t: &Ticket, text: &str) -> usize {
+        t.history.iter().filter(|h| h.text.contains(text)).count()
+    }
+
+    /// The ticket's first prompt step has been given (and its events read).
+    async fn given<T: OshTransport>(env: &Env<T>, id: &str) {
+        env.runner.tick().await;
+        eventually(|| {
+            env.state
+                .get(id)
+                .and_then(|r| r.session)
+                .is_some_and(|s| s.view.given.is_some())
+        })
+        .await;
+    }
+
+    fn offset<T: OshTransport>(env: &Env<T>, id: &str) -> u64 {
+        env.state
+            .get(id)
+            .and_then(|r| r.session)
+            .map_or(0, |s| s.events_offset)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_mid_step_follows_events_from_the_saved_offset() {
+        let d = down(&[]);
+        let env = &d.env;
+        let id = queued(env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, AutoReply::Hang);
+        given(env, &id).await;
+        // A bad line read (and saved past) before the restart is never read again.
+        let at = offset(env, &id);
+        env.fake.sim().emit(
+            &id,
+            line("step_done", json!({"step": "2", "result": "maybe"})),
+        );
+        eventually(|| offset(env, &id) > at).await;
+        d.now().await;
+        // The agent reports while millhouse is down.
+        env.fake.sim().emit(&id, passed("2"));
+        let (runner, state) = restarted(env);
+        runner.resume().await;
+        runner.wait_idle().await;
+        let t = ticket(env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert_eq!(entries(&t, "runner: bad session event: "), 1);
+        // The step was neither given again nor its session started again.
+        assert_eq!(nexts(env, &id), ["2"]);
+        assert_eq!(env.fake.sim().starts(&id).len(), 1);
+        assert!(env.fake.sim().typed(&id).is_empty());
+        assert!(state.all().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_after_report_judges_it_once() {
+        let d = down(&[]);
+        let env = &d.env;
+        let id = queued(env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        // Gone right after the report was saved, before it was judged.
+        let (state, id2) = (env.state.clone(), id.clone());
+        d.when(move || {
+            state
+                .get(&id2)
+                .and_then(|r| r.session)
+                .is_some_and(|s| s.view.report.is_some())
+        });
+        env.runner.tick().await;
+        d.went().await;
+        assert_eq!(entries(&ticket(env, &id), "turns, ~$"), 0);
+        let (runner, _) = restarted(env);
+        runner.resume().await;
+        runner.wait_idle().await;
+        let t = ticket(env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert_eq!(entries(&t, "→ in_review"), 1, "{:#?}", t.history);
+        assert_eq!(entries(&t, "turns, ~$"), 1, "{:#?}", t.history);
+        assert_eq!(nexts(env, &id), ["2"]);
+        assert_eq!(gives(env, &id, "2").await, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_with_next_written_types_next_once() {
+        let d = down(&[(
+            "base.toml",
+            "[[after]]\nname = \"review\"\ninstruction = \"Review the diff.\"\n",
+        )]);
+        let env = &d.env;
+        let id = queued(env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, AutoReply::Hang);
+        given(env, &id).await;
+        // Gone once the review step waits in `next.json`, before `/next` is typed.
+        let (fake, id2) = (env.fake.clone(), id.clone());
+        d.when(move || {
+            fake.sim()
+                .controls(&id2)
+                .iter()
+                .any(|c| c["op"] == "next" && c["step"] == "4")
+        });
+        // The agent reports and its turn stops: the session is idle.
+        env.fake.sim().emit(&id, passed("2"));
+        env.fake.sim().emit(
+            &id,
+            line(
+                "stop",
+                json!({"reported": true, "nudged": false, "blocked": false}),
+            ),
+        );
+        d.went().await;
+        assert!(env.fake.sim().typed(&id).is_empty());
+        env.fake.sim().auto(&id, done());
+        let (runner, _) = restarted(env);
+        runner.resume().await;
+        runner.wait_idle().await;
+        let t = ticket(env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND]);
+        assert_eq!(gives(env, &id, "4").await, 1);
+        assert_eq!(entries(&t, "runner: review: "), 1, "{:#?}", t.history);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_step_taken_while_millhouse_was_down_is_not_given_again() {
+        let d = down(&[(
+            "base.toml",
+            "[[after]]\nname = \"review\"\ninstruction = \"Review the diff.\"\n",
+        )]);
+        let env = &d.env;
+        let id = queued(env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, AutoReply::Hang);
+        given(env, &id).await;
+        let (fake, id2) = (env.fake.clone(), id.clone());
+        d.when(move || {
+            fake.sim()
+                .controls(&id2)
+                .iter()
+                .any(|c| c["op"] == "next" && c["step"] == "4")
+        });
+        env.fake.sim().emit(&id, passed("2"));
+        env.fake.sim().emit(
+            &id,
+            line(
+                "stop",
+                json!({"reported": true, "nudged": false, "blocked": false}),
+            ),
+        );
+        d.went().await;
+        // The owner types `/next` while millhouse is down: the review step is taken and
+        // reported, and none of it has been read.
+        env.fake.sim().auto(&id, done());
+        env.fake.sim().owner_types(&id, NEXT_COMMAND);
+        let (runner, _) = restarted(env);
+        runner.resume().await;
+        runner.wait_idle().await;
+        let t = ticket(env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert_eq!(nexts(env, &id), ["2", "4"]);
+        assert_eq!(gives(env, &id, "4").await, 1);
+        assert!(env.fake.sim().typed(&id).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gone_session_is_resumed_and_the_step_given_again() {
+        let d = down(&[]);
+        let env = &d.env;
+        let id = queued(env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, AutoReply::Hang);
+        given(env, &id).await;
+        d.now().await;
+        // The sandbox restarted too: tmux is gone, mid-step.
+        env.fake.sim().kill(&id);
+        env.fake.sim().auto(&id, done());
+        let (runner, _) = restarted(env);
+        runner.resume().await;
+        runner.wait_idle().await;
+        let t = ticket(env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        let starts = env.fake.sim().starts(&id);
+        assert_eq!(starts.len(), 2, "{starts:?}");
+        assert_eq!(starts[0][4], "new");
+        assert_eq!(
+            (&starts[1][3], starts[1][4].as_str()),
+            (&starts[0][3], "resume")
+        );
+        assert_eq!(starts[1].last().unwrap(), NEXT_COMMAND);
+        assert_eq!(nexts(env, &id), ["2", "2"]);
+        assert_eq!(gives(env, &id, "2").await, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_record_from_the_headless_runner_is_blocked_as_lost() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        env.store
+            .set_status(&id, Status::Working, Some("runner: started"), "runner")
+            .unwrap();
+        let mut plan = millhouse::playbook::build_plan(
+            &Default::default(),
+            &ticket(&env, &id),
+            "https://example.com/app.git",
+            "app",
+            &AttachmentNote::None,
+            None,
+            "20261124T100000".into(),
+        );
+        // Saved before sessions: the agent step was a `claude -p` job.
+        plan.interactive = false;
+        plan.index = 1;
+        plan.steps[1].action = Action::Exec {
+            argv: vec!["claude".into(), "-p".into()],
+            verdict: false,
+        };
+        assert!(plan.steps[1].claude);
+        env.state
+            .put(RunRecord {
+                ticket: id.clone(),
+                sandbox: sandbox_of(&id),
+                stage: "agent".into(),
+                job: Some("j-agent".into()),
+                plan: Some(plan),
+                asked: None,
+                session: None,
+            })
+            .unwrap();
+        env.fake.script("job_cancel", vec![Ok(json!({}))]);
+        env.runner.resume().await;
+        env.runner.wait_idle().await;
+        assert_eq!(
+            blocked_reason(&ticket(&env, &id)),
+            format!(
+                "{LOST_RUN_TEXT} (stage agent): millhouse was upgraded while the step ran; queue the ticket again"
+            )
+        );
+        assert!(env.state.all().is_empty());
+        assert!(calls_of(&env.fake, "job_status").is_empty());
+        assert_eq!(
+            calls_of(&env.fake, "job_cancel"),
+            [json!({"job": "j-agent"})]
+        );
+    }
+
+    /// A ticket whose agent asked "which db?"; the first runner is gone, the ticket
+    /// `needs_you`.
+    async fn asked_and_gone(d: &Down) -> String {
+        let env = &d.env;
+        let id = queued(env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, AutoReply::Ask("which db?".into()));
+        env.runner.tick().await;
+        eventually(|| {
+            env.store.get(&id).unwrap().status == Status::NeedsYou
+                && env.state.get(&id).is_some_and(|r| r.asked.is_some())
+        })
+        .await;
+        d.now().await;
+        env.fake.sim().auto(&id, done());
+        id
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_while_asked_keeps_the_ticket_needs_you() {
+        let d = down(&[]);
+        let env = &d.env;
+        let id = asked_and_gone(&d).await;
+        let (runner, state) = restarted(env);
+        runner.resume().await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let t = ticket(env, &id);
+        assert_eq!(t.status, Status::NeedsYou, "{:#?}", t.history);
+        let rec = state.get(&id).expect("the record stays");
+        assert_eq!(rec.asked.unwrap().job, "2");
+        assert!(env.fake.sim().typed(&id).is_empty());
+        // The answer, given after the restart, is typed into the session once.
+        runner.answer(&id, "postgres").await.unwrap();
+        runner.wait_idle().await;
+        let t = ticket(env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert_eq!(env.fake.sim().typed(&id), ["postgres"]);
+        assert_eq!(nexts(env, &id), ["2"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_saved_before_a_restart_is_typed_once() {
+        let d = down(&[]);
+        let env = &d.env;
+        let id = asked_and_gone(&d).await;
+        // Saved on the record by the first runner, never typed by it.
+        env.runner.answer(&id, "postgres").await.unwrap();
+        let (runner, _) = restarted(env);
+        runner.resume().await;
+        runner.wait_idle().await;
+        let t = ticket(env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert_eq!(env.fake.sim().typed(&id), ["postgres"]);
+        assert_eq!(entries(&t, "answered: postgres"), 1, "{:#?}", t.history);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_the_owner_typed_while_millhouse_was_down_is_the_only_one() {
+        let d = down(&[]);
+        let env = &d.env;
+        let id = asked_and_gone(&d).await;
+        env.runner.answer(&id, "postgres").await.unwrap();
+        env.fake.sim().owner_types(&id, "mysql");
+        let (runner, _) = restarted(env);
+        runner.resume().await;
+        runner.wait_idle().await;
+        let t = ticket(env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert!(env.fake.sim().typed(&id).is_empty());
+    }
+
+    #[tokio::test]
+    async fn done_ticket_cleanup_kills_its_session() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        run_once(&env).await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        assert!(env.state.ticket(&id).session.is_some());
+        env.store
+            .set_status(&id, Status::Done, None, "owner")
+            .unwrap();
+        env.fake
+            .script("sandbox_list", vec![Ok(json!([{"name": "mh-p-app"}]))]);
+        env.fake.script(
+            "sandbox_exec",
+            vec![Ok(json!({"exit_code": 0, "stdout": "", "stderr": ""}))],
+        );
+        run_once(&env).await;
+        let cleanups: Vec<Value> = calls_of(&env.fake, "sandbox_exec")
+            .into_iter()
+            .filter(|a| a["argv"][2] == millhouse::playbook::CLEANUP_SCRIPT)
+            .collect();
+        assert_eq!(cleanups.len(), 1);
+        // The script kills the tmux session named by its last argument, the ticket id.
+        let argv = cleanups[0]["argv"].as_array().unwrap();
+        assert_eq!(argv.last().unwrap(), &json!(id));
+        assert!(millhouse::playbook::CLEANUP_SCRIPT.contains("tmux kill-session -t \"=$4\""));
+        assert_eq!(env.state.ticket(&id), TicketState::default());
+    }
+}
