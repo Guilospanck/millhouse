@@ -1222,7 +1222,7 @@ const CHOICES_MAX: usize = 6;
 const CHOICE_MAX_CHARS: usize = 200;
 
 /// Control characters removed, except that a newline or tab becomes one space; trimmed.
-fn clean_text(t: &str) -> String {
+pub(crate) fn clean_text(t: &str) -> String {
     let s: String = t
         .chars()
         .filter_map(|c| match c {
