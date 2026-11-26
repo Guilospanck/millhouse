@@ -43,6 +43,8 @@ pub enum Action {
     Message,
     NewTicket,
     NewProject,
+    /// `R`: refresh the owner's Claude setup in the project's sandboxes.
+    RefreshAgents,
     MoveCard(Dir),
     Edit,
     Queue,
@@ -102,6 +104,10 @@ pub const KEYS: &[(&str, &str)] = &[
     ("h / l", "in the live part: agents list / transcript"),
     ("c", "new ticket"),
     ("N", "new project"),
+    (
+        "R",
+        "refresh the Claude setup (skills, plugins, CLAUDE.md) in the project's sandboxes",
+    ),
     ("H / L", "move the card to the previous / next lane"),
     ("e", "edit the ticket"),
     ("q", "queue the ticket"),
@@ -195,6 +201,7 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
             'i' => Message,
             'c' => NewTicket,
             'N' => NewProject,
+            'R' => RefreshAgents,
             'H' => MoveCard(Dir::Left),
             'L' if ctx.focus == Part::Live => Claude,
             'F' => LiveSplit,

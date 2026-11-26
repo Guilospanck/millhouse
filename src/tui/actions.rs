@@ -48,6 +48,8 @@ pub trait ApiLike {
     async fn create(&self, n: &NewTicket) -> Result<Ticket, ApiErr>;
     async fn create_project(&self, p: &Value) -> Result<Value, ApiErr>;
     async fn add_project(&self, p: &Value) -> Result<Value, ApiErr>;
+    async fn refresh_agent_setup(&self, project: &str) -> Result<Vec<Value>, ApiErr>;
+    async fn add_comment(&self, id: &str, text: &str) -> Result<(), ApiErr>;
 }
 
 impl ApiLike for Api {
@@ -84,6 +86,12 @@ impl ApiLike for Api {
     }
     async fn add_project(&self, p: &Value) -> Result<Value, ApiErr> {
         Api::add_project(self, p).await
+    }
+    async fn refresh_agent_setup(&self, project: &str) -> Result<Vec<Value>, ApiErr> {
+        Api::refresh_agent_setup(self, project).await
+    }
+    async fn add_comment(&self, id: &str, text: &str) -> Result<(), ApiErr> {
+        Api::add_comment(self, id, text).await
     }
 }
 
@@ -194,6 +202,12 @@ pub enum Job {
         body: Value,
         name: String,
     },
+    /// `R`: refresh the Claude setup in a project's sandboxes; it can take minutes. A
+    /// failed sandbox is also left as a comment on `ticket`.
+    RefreshAgents {
+        project: String,
+        ticket: Option<String>,
+    },
     Split {
         ticket: String,
         agent: Option<usize>,
@@ -218,8 +232,40 @@ pub enum Job {
     Mcp { computer: String, what: McpWhat },
 }
 
-/// Run a [`Job::Project`] against the server.
+/// What `R` flashes for the rows the server answered, and the first failure to keep as a
+/// comment (a message that starts `runner: agent setup:`).
+fn refresh_summary(rows: &[Value]) -> (String, Option<String>) {
+    let msg = |r: &Value| r["message"].as_str().map(clean).filter(|m| !m.is_empty());
+    let flash = rows
+        .first()
+        .and_then(msg)
+        .unwrap_or_else(|| format!("{} sandboxes refreshed", rows.len()));
+    let failed = rows
+        .iter()
+        .filter_map(msg)
+        .find(|m| m.starts_with("runner: agent setup:"));
+    (flash, failed)
+}
+
+/// Run a [`Job::Project`] or [`Job::RefreshAgents`] against the server.
 pub async fn run_api_job<A: ApiLike>(api: &A, job: &Job) -> Msg {
+    if let Job::RefreshAgents { project, ticket } = job {
+        let result = match api.refresh_agent_setup(project).await {
+            Ok(rows) => {
+                let (flash, failed) = refresh_summary(&rows);
+                if let (Some(id), Some(text)) = (ticket, failed) {
+                    // the flash already says it; the comment is a bonus
+                    let _ = api.add_comment(id, &text).await;
+                }
+                Ok(flash)
+            }
+            Err(e) => Err(e.message),
+        };
+        return Msg::Done {
+            kind: DoneKind::Refresh,
+            result,
+        };
+    }
     let Job::Project {
         existing,
         body,
@@ -270,9 +316,10 @@ pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
         } => tmux
             .claude(ticket, project, *context, session, *narrow)
             .map(|()| String::new()),
-        Job::Project { .. } | Job::StartServer { .. } | Job::Mcp { .. } => {
-            Err("not a tmux job".into())
-        }
+        Job::Project { .. }
+        | Job::RefreshAgents { .. }
+        | Job::StartServer { .. }
+        | Job::Mcp { .. } => Err("not a tmux job".into()),
     };
     Msg::Done {
         kind: DoneKind::Tmux,
@@ -302,6 +349,7 @@ pub fn finish(
             }
             _ => app.set_flash(m, now),
         },
+        (DoneKind::Refresh, r) => app.set_flash(clean(&r.unwrap_or_else(|m| m)), now),
         (DoneKind::Server, r) => {
             app.starting = false;
             match r {
@@ -599,6 +647,21 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
             Action::StartServer => start_server(app, ui, now),
             Action::Mcp => open_mcp(app, ui, now),
             Action::NewProject => ui.overlay = Some(Overlay::Project(ProjectForm::new())),
+            Action::RefreshAgents => {
+                let ticket = selected_id(app);
+                let project = ticket
+                    .as_ref()
+                    .and_then(|id| app.find(id).and_then(|t| t.project.clone()))
+                    .or_else(|| app.project.clone());
+                let Some(project) = project else {
+                    return app.set_flash("no project selected", now);
+                };
+                app.set_flash(
+                    format!("Refreshing the Claude setup in {project}'s sandboxes..."),
+                    now,
+                );
+                ui.jobs.push(Job::RefreshAgents { project, ticket });
+            }
             Action::Edit => match selected_id(app).and_then(|id| app.find(&id).cloned()) {
                 Some(t) => {
                     let f = TicketForm::edit(&t, project_names(app), None);

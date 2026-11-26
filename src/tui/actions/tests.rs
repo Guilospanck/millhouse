@@ -17,6 +17,7 @@ struct Fake {
     calls: RefCell<Vec<String>>,
     fail: RefCell<Option<ApiErr>>,
     reply: RefCell<Option<Sent>>,
+    rows: RefCell<Vec<Value>>,
 }
 
 impl Fake {
@@ -103,6 +104,13 @@ impl ApiLike for &Fake {
     async fn add_project(&self, p: &Value) -> Result<Value, ApiErr> {
         self.log(format!("add_project {p}"))?;
         Ok(json!({}))
+    }
+    async fn refresh_agent_setup(&self, project: &str) -> Result<Vec<Value>, ApiErr> {
+        self.log(format!("refresh_agent_setup {project}"))?;
+        Ok(self.rows.borrow().clone())
+    }
+    async fn add_comment(&self, id: &str, text: &str) -> Result<(), ApiErr> {
+        self.log(format!("add_comment {id} {text}"))
     }
 }
 
@@ -211,7 +219,9 @@ impl Fix {
     async fn run_jobs(&mut self) {
         for job in std::mem::take(&mut self.ui.jobs) {
             let m = match job {
-                Job::Project { .. } => run_api_job(&&self.fake, &job).await,
+                Job::Project { .. } | Job::RefreshAgents { .. } => {
+                    run_api_job(&&self.fake, &job).await
+                }
                 _ => run_tmux_job(&&self.tmux, &job),
             };
             if let Msg::Done { kind, result } = m {
@@ -672,6 +682,77 @@ async fn new_project_form_creates_or_adds() {
     f.key(KeyCode::Enter).await;
     f.run_jobs().await;
     assert!(f.fake.calls()[1].starts_with("add_project "));
+}
+
+// ---- R: refresh the agent setup
+
+#[tokio::test]
+async fn refresh_without_a_project_flashes() {
+    let mut f = fix();
+    f.app.project = None;
+    f.app.ticket = None;
+    f.key(KeyCode::Char('R')).await;
+    assert_eq!(f.flash().as_deref(), Some("no project selected"));
+    assert!(f.ui.jobs.is_empty() && f.fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn refresh_calls_the_server_with_the_project() {
+    let mut f = fix();
+    f.select("T-9"); // a ticket of the project "other"
+    *f.fake.rows.borrow_mut() =
+        vec![json!({"sandbox": "s", "context": "local", "message": "synced 3 items"})];
+    f.key(KeyCode::Char('R')).await;
+    assert_eq!(
+        f.flash().as_deref(),
+        Some("Refreshing the Claude setup in other's sandboxes...")
+    );
+    assert!(f.fake.calls().is_empty(), "the call runs as a job");
+    f.run_jobs().await;
+    assert_eq!(f.fake.calls(), ["refresh_agent_setup other"]);
+    assert_eq!(f.flash().as_deref(), Some("synced 3 items"));
+    f.app.ticket = None;
+    f.key(KeyCode::Char('R')).await; // no ticket: the current project
+    f.run_jobs().await;
+    assert_eq!(f.fake.calls()[1], "refresh_agent_setup proj");
+}
+
+#[tokio::test]
+async fn refresh_failure_is_flashed_not_fatal() {
+    let mut f = fix();
+    f.fake.fail_with(
+        Some(400),
+        "agent setup sync is turned off ([osh] agent_sync)",
+    );
+    f.key(KeyCode::Char('R')).await;
+    f.run_jobs().await;
+    assert_eq!(
+        f.flash().as_deref(),
+        Some("agent setup sync is turned off ([osh] agent_sync)")
+    );
+}
+
+#[tokio::test]
+async fn refresh_failed_rows_become_a_comment_and_empty_counts_sandboxes() {
+    let mut f = fix();
+    f.select("T-6");
+    *f.fake.rows.borrow_mut() = vec![
+        json!({"sandbox": "a", "context": "local", "message": "runner: agent setup: sync failed"}),
+        json!({"sandbox": "b", "context": "local", "message": "ok"}),
+    ];
+    f.key(KeyCode::Char('R')).await;
+    f.run_jobs().await;
+    assert_eq!(
+        f.fake.calls(),
+        [
+            "refresh_agent_setup proj",
+            "add_comment T-6 runner: agent setup: sync failed"
+        ]
+    );
+    *f.fake.rows.borrow_mut() = vec![json!({"sandbox": "a", "context": "local"}); 2];
+    f.key(KeyCode::Char('R')).await;
+    f.run_jobs().await;
+    assert_eq!(f.flash().as_deref(), Some("2 sandboxes refreshed"));
 }
 
 // ---- keys that move the selection

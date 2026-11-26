@@ -83,7 +83,7 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
     let area = f.area();
     // the key list has long lines
     let w = if matches!(o, Overlay::Keys) {
-        area.width.saturating_sub(4).clamp(1, 90)
+        area.width.saturating_sub(4).clamp(1, 96)
     } else {
         box_w(area)
     };

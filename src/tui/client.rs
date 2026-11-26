@@ -30,6 +30,8 @@ const CALL_WAIT: Duration = Duration::from_secs(30);
 pub const MESSAGE_WAIT: Duration = Duration::from_secs(180);
 /// Creating a repository runs `gh` on the server, which has its own 60 second limit.
 const PROJECT_WAIT: Duration = Duration::from_secs(90);
+/// Refreshing the setup of every sandbox of a project can take minutes.
+const AGENT_SETUP_WAIT: Duration = Duration::from_secs(600);
 /// The most a plain reply may hold.
 const REPLY_MAX: usize = 32 << 20;
 /// The most one SSE line or event may hold before the stream is given up and reopened.
@@ -162,6 +164,8 @@ pub enum Msg {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DoneKind {
     Project,
+    /// `R`: the Claude setup refresh; its text is what to flash.
+    Refresh,
     Tmux,
     /// `serve --detach` on the board's computer.
     Server,
@@ -478,6 +482,30 @@ impl Api {
     /// Make a project with a new repository.
     pub async fn create_project(&self, p: &Value) -> Result<Value, ApiErr> {
         self.post("/api/projects", Some(p), PROJECT_WAIT).await
+    }
+
+    /// Bring the owner's Claude setup up to date in the project's sandboxes. The server
+    /// answers one row (`sandbox`, `context`, `message`) for each; it can take minutes.
+    pub async fn refresh_agent_setup(&self, project: &str) -> Result<Vec<Value>, ApiErr> {
+        if !file_name_ok(project) {
+            return Err(ApiErr::local(format!("not a project name: {project}")));
+        }
+        let path = format!("/api/projects/{project}/agent-setup");
+        self.post(&path, None, AGENT_SETUP_WAIT).await
+    }
+
+    /// Add a comment to a ticket.
+    pub async fn add_comment(&self, id: &str, text: &str) -> Result<(), ApiErr> {
+        check_id(id)?;
+        let body = serde_json::json!({ "text": text });
+        let _: Value = self
+            .post(
+                &format!("/api/tickets/{id}/comments"),
+                Some(&body),
+                CALL_WAIT,
+            )
+            .await?;
+        Ok(())
     }
 
     /// Add a project that already has a repository.

@@ -488,7 +488,7 @@ fn parse_detached(stdout: &str) -> Result<String, String> {
 fn spawn_job(api: Api, job: Job, tx: mpsc::Sender<Msg>) {
     tokio::spawn(async move {
         let m = match job {
-            Job::Project { .. } => run_api_job(&api, &job).await,
+            Job::Project { .. } | Job::RefreshAgents { .. } => run_api_job(&api, &job).await,
             _ => tokio::task::spawn_blocking(move || run_tmux_job(&RealTmux, &job))
                 .await
                 .unwrap_or_else(|_| Msg::Done {

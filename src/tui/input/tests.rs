@@ -157,11 +157,20 @@ fn releases_are_ignored() {
 }
 
 #[test]
+fn r_capital_is_refresh_agents() {
+    assert_eq!(
+        key_action(k('R'), ctx(Part::Board)),
+        Some(Action::RefreshAgents)
+    );
+    assert_eq!(key_action(k('r'), ctx(Part::Board)), None);
+}
+
+#[test]
 fn help_table_lists_every_bound_key() {
     let all: String = KEYS.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(" ");
     for needle in [
         "j", "k", "h", "l", "J", "K", "tab", "ctrl-h", "n", "enter", "c", "N", "H", "e", "q", "u",
-        "[", "-", "]", "z", "esc", "L", "t", "/", "?", ":", "Q", "G",
+        "[", "-", "]", "z", "esc", "L", "t", "/", "?", ":", "Q", "G", "R",
     ] {
         assert!(all.contains(needle), "help lacks {needle}");
     }
