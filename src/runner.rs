@@ -1772,6 +1772,16 @@ impl<T: OshTransport> Runner<T> {
                 me.resume_ticket(rec, context).await
             });
         }
+        // Held messages of a ticket no run follows: the typer an earlier process had.
+        for (id, t) in self.inner.state.tickets() {
+            if !t.queue.is_empty()
+                && t.start.is_none()
+                && t.session.as_ref().is_some_and(|k| k.started)
+                && !lock(&self.inner.running).contains(&id)
+            {
+                self.spawn_held_typer(&id);
+            }
+        }
     }
 
     /// At a start: the kept images of every ticket with no run record and no quick turn
@@ -2297,13 +2307,26 @@ impl<T: OshTransport> Runner<T> {
             }
             true
         };
-        if !idle {
+        // Read again under the lock, which `start_follow_up` holds too: a run on its way
+        // (or a follow-up start, whose message is in the queue) takes the messages.
+        let id2 = id.to_string();
+        let now = self
+            .with_store(move |s| s.get(&id2))
+            .await
+            .map_err(|e| MessageError::Store(e.to_string()))?;
+        let run_comes = matches!(
+            now.status,
+            Status::Working | Status::Queued | Status::NeedsYou | Status::Done
+        ) || self.inner.state.ticket(id).start.is_some();
+        if run_comes || !idle {
             let Some((m, images)) = m else {
                 return Ok(Sent::Held);
             };
             self.enqueue(id, m, images, None).await?;
             self.steer_held(id, &l).await;
-            self.spawn_held_typer(id);
+            if !run_comes {
+                self.spawn_held_typer(id);
+            }
             return Ok(Sent::Held);
         }
         let held = self.inner.state.ticket(id).queue;
@@ -2330,7 +2353,8 @@ impl<T: OshTransport> Runner<T> {
         ctl.type_text(&sandbox, id, &f, &parts.join("\n\n"))
             .await
             .map_err(|e| unsent(e.to_string()))?;
-        l.quiet_mark = Some(size);
+        // Busy until its prompt is read, for a run that starts now (see `reset_session`).
+        (l.quiet_mark, l.idle, l.typed) = (Some(size), false, true);
         if !held.is_empty()
             && let Err(e) = self
                 .keep(id, move |t| t.queue.retain(|q| !held.contains(q)))
@@ -2378,7 +2402,7 @@ impl<T: OshTransport> Runner<T> {
             let Some(session) = kept.session.clone() else {
                 return;
             };
-            if kept.queue.is_empty() {
+            if kept.queue.is_empty() || kept.start.is_some() {
                 return;
             }
             let why = match self.type_now(&t, &session, None).await {
@@ -2467,6 +2491,13 @@ impl<T: OshTransport> Runner<T> {
         m: &Message,
         images: &[ImageRef],
     ) -> Result<Sent, MessageError> {
+        // Under the live session's lock, which no-run typing holds (`type_now`): it never
+        // types the follow-up's message, and sees the start once it is written.
+        let live = lock(&self.inner.live).get(id).cloned();
+        let _typing = match &live {
+            Some(l) => Some(l.lock().await),
+            None => None,
+        };
         let q = self.enqueue(id, m, images, Some(Mode::FollowUp)).await?;
         let mut from = from;
         let refused = 'tries: {
@@ -4214,6 +4245,21 @@ impl<T: OshTransport> Runner<T> {
             eprintln!("millhouse: runner: {id}: cannot reset the session's controls: {e}");
         }
         let (mut view, end) = self.session_seen(id, sandbox, &f).await;
+        // A message typed with no run (`type_now`): busy until its prompt is read. One the
+        // fold has seen the prompt of needs no more waiting.
+        let live = lock(&self.inner.live).get(id).cloned();
+        if let Some(live) = live {
+            let mut l = live.lock().await;
+            if let Some(mark) = l.quiet_mark.take() {
+                let seen = self
+                    .fold_events(sandbox, &f, SessionView::default(), mark)
+                    .await
+                    .is_ok_and(|(v, _)| v.steering || v.idle);
+                if seen {
+                    l.typed = false;
+                }
+            }
+        }
         // The reset took the `steering` marker away: the session no longer steers, whatever
         // its old events said (a held message sets it again when typed).
         (view.steering, view.steering_since) = (false, None);

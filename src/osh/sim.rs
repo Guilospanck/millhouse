@@ -72,6 +72,10 @@ struct SimTicket {
     grow_after_probe: Option<Vec<u8>>,
     /// The sub-agent transcripts beside the session file, by file name.
     subagents: std::collections::BTreeMap<String, Vec<u8>>,
+    /// Typed texts whose prompt hook has not run yet ([`SessionSim::defer_typing`]).
+    deferred: Option<Vec<String>>,
+    /// Run at the next `tmux has-session` probe of the ticket, before it is answered.
+    on_probe: Option<Box<dyn FnOnce() + Send>>,
 }
 
 fn now() -> String {
@@ -394,6 +398,28 @@ impl SessionSim {
         });
     }
 
+    /// From now on, a text typed into the ticket's session is pasted but its prompt hook
+    /// waits for [`Self::deliver_typed`]: Claude Code is slow to submit it.
+    pub fn defer_typing(&self, ticket: &str) {
+        self.with(ticket, |t| t.deferred = Some(Vec::new()));
+    }
+
+    /// The texts typed since [`Self::defer_typing`] are submitted now (mh.py's prompt rules
+    /// and the turn), and typing is no longer deferred.
+    pub fn deliver_typed(&self, ticket: &str) {
+        self.with(ticket, |t| {
+            for text in t.deferred.take().unwrap_or_default() {
+                t.prompt(&text);
+            }
+        });
+    }
+
+    /// `f` runs at the next `tmux has-session` probe of the ticket's session, before the
+    /// probe is answered: something that happens meanwhile, for tests.
+    pub fn on_probe(&self, ticket: &str, f: impl FnOnce() + Send + 'static) {
+        self.with(ticket, |t| t.on_probe = Some(Box::new(f)));
+    }
+
     /// Every text typed into the ticket's session, in order.
     pub fn typed(&self, ticket: &str) -> Vec<String> {
         self.with(ticket, |t| t.typed.clone())
@@ -515,6 +541,10 @@ impl SessionSim {
         match argv.as_slice() {
             ["tmux", "has-session", "-t", target] => {
                 let ticket = target.strip_prefix('=')?;
+                // Outside the sim's lock: the hook may act on the runner's state.
+                if let Some(f) = self.with(ticket, |t| t.on_probe.take()) {
+                    f();
+                }
                 let alive = self.with(ticket, |t| t.alive);
                 Some(exec_reply(if alive { 0 } else { 1 }, "", ""))
             }
@@ -628,7 +658,10 @@ impl SessionSim {
                     }
                     t.fire();
                     t.typed.push(text.to_string());
-                    t.prompt(text);
+                    match &mut t.deferred {
+                        Some(d) => d.push(text.to_string()),
+                        None => t.prompt(text),
+                    }
                     exec_reply(0, "", "")
                 }))
             }

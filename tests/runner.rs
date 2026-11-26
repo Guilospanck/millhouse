@@ -8031,6 +8031,35 @@ mod restart {
         bounded(runner.wait_idle()).await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn held_messages_of_a_ticket_with_no_run_are_typed_after_a_restart() {
+        let d = down(&[]);
+        let env = &d.env;
+        let id = after_a_run(env, Status::InReview);
+        assert_eq!(
+            env.runner.message(&id, quick("hello")).await,
+            Ok(Sent::Sent)
+        );
+        env.fake.sim().emit(
+            &id,
+            line("prompt", json!({"steering": true, "answer": false})),
+        );
+        assert_eq!(env.runner.message(&id, quick("more")).await, Ok(Sent::Held));
+        d.now().await;
+        let (runner, _) = restarted(env);
+        runner.resume().await;
+        env.fake.sim().emit(
+            &id,
+            line(
+                "stop",
+                json!({"reported": false, "nudged": false, "blocked": false}),
+            ),
+        );
+        bounded(runner.wait_idle()).await;
+        assert_eq!(env.fake.sim().typed(&id), ["hello", "more"]);
+        assert!(state_queue_empty(env, &id));
+    }
+
     fn state_queue_empty<T: OshTransport>(env: &Env<T>, id: &str) -> bool {
         RunnerState::open(env.dir.path().join("runner-state.json"))
             .unwrap()
@@ -8481,6 +8510,83 @@ mod messages {
         assert!(env.state.ticket(&id).queue.is_empty());
         let t = ticket(&env, &id);
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_run_starting_after_a_typer_paste_types_nothing_into_that_stop() {
+        let env = setup(1);
+        let id = in_review_busy(&env).await;
+        assert_eq!(env.runner.message(&id, quick("more")).await, Ok(Sent::Held));
+        // Claude Code is slow to submit the paste: its prompt event comes late.
+        env.fake.sim().defer_typing(&id);
+        env.fake.sim().emit(&id, stop_line());
+        eventually(|| env.fake.sim().typed(&id).len() == 2).await;
+        bounded(env.runner.wait_idle()).await;
+        // A run starts before the paste's prompt is read: the old stop is used up.
+        env.store.queue(&id, "owner").unwrap();
+        script_run(&env.fake, done());
+        env.runner.tick().await;
+        eventually(|| nexts(&env, &id) == 1).await;
+        polls(30).await;
+        assert_eq!(env.fake.sim().typed(&id), ["hello", "more"]);
+        // The paste goes in (steering); the owner hands back at its stop.
+        env.fake.sim().deliver_typed(&id);
+        eventually(|| env.status.step_of(&id).is_some_and(|p| p.steering)).await;
+        polls(20).await;
+        assert_eq!(
+            env.runner.hand_back(&id).await,
+            Ok(millhouse::runner::HandBack::Typed)
+        );
+        bounded(env.runner.wait_idle()).await;
+        assert_eq!(env.fake.sim().typed(&id), ["hello", "more", NEXT_COMMAND]);
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_follow_up_started_while_a_typer_waits_keeps_its_message() {
+        let env = setup(1);
+        let id = in_review_busy(&env).await;
+        assert_eq!(env.runner.message(&id, quick("more")).await, Ok(Sent::Held));
+        // As the typer looks at the session, now idle, a follow-up starts (as
+        // `start_follow_up` writes it: its message queued, the start, `queued`).
+        let (state, store, id2) = (env.state.clone(), env.store.clone(), id.clone());
+        env.fake.sim().on_probe(&id, move || {
+            state
+                .update_ticket(&id2, |s| {
+                    s.queue.push(q("fix it"));
+                    s.start = Some(Mode::FollowUp);
+                })
+                .unwrap();
+            store
+                .set_status(&id2, Status::Queued, Some(FOLLOW_UP_NOTE), "runner")
+                .unwrap();
+        });
+        env.fake.sim().emit(&id, stop_line());
+        bounded(env.runner.wait_idle()).await;
+        assert_eq!(env.fake.sim().typed(&id), ["hello"]);
+        assert_eq!(queue_texts(&env, &id), ["more", "fix it"]);
+        // The follow-up run gives the first queued message; nothing was dropped.
+        script_run(&env.fake, done());
+        bounded(run_once(&env)).await;
+        let t = ticket(&env, &id);
+        assert!(
+            !t.history
+                .iter()
+                .any(|h| h.text.contains("follow-up dropped")),
+            "{:#?}",
+            t.history
+        );
+        let p = given_prompts(&env.fake, &id);
+        assert!(p[0].contains("more"), "{p:?}");
+        assert!(
+            !env.fake
+                .sim()
+                .typed(&id)
+                .iter()
+                .any(|t| t.contains("fix it")),
+            "{:?}",
+            env.fake.sim().typed(&id)
+        );
     }
 
     #[tokio::test(start_paused = true)]
