@@ -82,6 +82,10 @@ pub struct OshConfig {
     pub token_file: PathBuf,
     /// The `osh` program, looked up on `PATH` unless it has a folder part.
     pub program: PathBuf,
+    /// Install the owner's agent setup into a sandbox when it is created or reused.
+    pub agent_sync: bool,
+    /// Hard limit, in seconds, for one `osh sync-agents --apply` run.
+    pub agent_sync_secs: u64,
 }
 
 impl Default for OshConfig {
@@ -90,6 +94,8 @@ impl Default for OshConfig {
             url: "http://127.0.0.1:17800/mcp".into(),
             token_file: PathBuf::new(),
             program: PathBuf::from("osh"),
+            agent_sync: true,
+            agent_sync_secs: 1200,
         }
     }
 }
@@ -599,6 +605,13 @@ mod tests {
 
     fn ctx(template: &str) -> ContextConfig {
         toml::from_str(&format!("repo_url_template = {template:?}")).unwrap()
+    }
+
+    #[test]
+    fn osh_agent_sync_defaults() {
+        let o = OshConfig::default();
+        assert!(o.agent_sync);
+        assert_eq!(o.agent_sync_secs, 1200);
     }
 
     #[test]
