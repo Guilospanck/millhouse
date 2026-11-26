@@ -5,6 +5,7 @@
 //! deletes a sandbox and never handles a token: the repository token is named by its
 //! environment variable only, and osh's bearer token lives inside the transport.
 
+use crate::agent_setup::AgentSetup;
 use crate::config::{Config, ContextConfig, read_osh_token};
 use crate::follow::{FOLLOW_EVERY, Followers};
 use crate::gh::github_slug;
@@ -903,6 +904,10 @@ struct Inner<T: OshTransport> {
     transcripts: Option<Transcripts>,
     /// Where a saved Claude step's rate limit windows are recorded.
     usage: Option<WindowUsage>,
+    /// Installs the owner's agent setup into a sandbox; `None` installs nothing.
+    /// Nothing reads it yet: the sandbox step that installs it comes in a later task.
+    #[allow(dead_code)]
+    agent_setup: Option<AgentSetup>,
     /// Saves a transcript reads through, when set (the followers' own osh client in
     /// `start_with`); else the runner's.
     save_osh: Mutex<Option<Arc<dyn OutputReader>>>,
@@ -1148,6 +1153,8 @@ pub struct RunnerExtras {
     pub usage: Option<WindowUsage>,
     /// How a run waits for a sandbox osh may still be creating.
     pub create_wait: CreateWait,
+    /// Installs the owner's agent setup into a sandbox; `None` installs nothing.
+    pub agent_setup: Option<AgentSetup>,
 }
 
 impl<T: OshTransport> Clone for Runner<T> {
@@ -1203,6 +1210,7 @@ impl<T: OshTransport> Runner<T> {
                 shares_dir: extras.shares_dir,
                 transcripts: extras.transcripts,
                 usage: extras.usage,
+                agent_setup: extras.agent_setup,
                 save_osh: Mutex::new(None),
                 pauses: Default::default(),
                 waiting: Default::default(),
@@ -5086,6 +5094,7 @@ pub async fn start(
     changes: broadcast::Sender<()>,
     status: RunnerStatus,
     usage: Option<WindowUsage>,
+    agent_setup: Option<AgentSetup>,
 ) -> Result<JoinHandle<()>, String> {
     let token_path = home.join(&cfg.osh.token_file);
     let token = read_osh_token(&token_path).map_err(|e| match e.kind() {
@@ -5113,6 +5122,7 @@ pub async fn start(
         shares_dir: Some(shares_dir(home)),
         usage,
         create_wait: CreateWait::default(),
+        agent_setup,
     };
     let runner = Runner::new_with(
         store,
@@ -5191,6 +5201,11 @@ mod tests {
     use super::*;
 
     const RESULT: &str = r#"{"type":"result","subtype":"success"}"#;
+
+    #[test]
+    fn extras_default_has_no_agent_setup() {
+        assert!(RunnerExtras::default().agent_setup.is_none());
+    }
 
     #[test]
     fn shares_leave_a_home_under_a_folder_osh_refuses() {

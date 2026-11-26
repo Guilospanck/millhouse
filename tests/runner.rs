@@ -107,6 +107,7 @@ fn setup_waits<T: OshTransport>(
         shares_dir: Some(dir.path().join("shares")),
         usage: Some(millhouse::usage::Usage::open(dir.path()).unwrap()),
         create_wait,
+        agent_setup: None,
     };
     let runner = Runner::new_with(
         store.clone(),
@@ -2379,7 +2380,7 @@ mod start {
         let (changes, _) = broadcast::channel(8);
         let status = RunnerStatus::default();
         let app = board(store.clone(), &changes, &status);
-        let err = start(store, &cfg, dir.path(), changes, status.clone(), None)
+        let err = start(store, &cfg, dir.path(), changes, status.clone(), None, None)
             .await
             .unwrap_err();
         assert!(err.contains("osh-token"), "{err}");
@@ -2407,6 +2408,7 @@ mod start {
             changes,
             RunnerStatus::default(),
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -2433,7 +2435,7 @@ mod start {
         let store = Store::open(dir.path().join("tickets"), 1024).unwrap();
         let (changes, _) = broadcast::channel(8);
         let status = RunnerStatus::default();
-        let h = start(store, &cfg, &home, changes, status.clone(), None)
+        let h = start(store, &cfg, &home, changes, status.clone(), None, None)
             .await
             .unwrap();
         let mode = std::fs::metadata(&home).unwrap().permissions().mode();

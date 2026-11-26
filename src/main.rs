@@ -474,7 +474,25 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
     let listener = tokio::net::TcpListener::bind(addr).await?;
     // Keep the handle alive for the whole process; a runner that cannot start leaves
     // the board and MCP running.
-    let _runner = match runner::start(store, &cfg, &home, changes, status.clone(), usage).await {
+    // The owner's agent setup, installed into each sandbox; off when `agent_sync` is false.
+    // Kept whole so `Projects` can take a clone too.
+    let agent_setup = cfg.osh.agent_sync.then(|| {
+        millhouse::agent_setup::AgentSetup::new(
+            cfg.osh.program.clone(),
+            Duration::from_secs(cfg.osh.agent_sync_secs),
+        )
+    });
+    let _runner = match runner::start(
+        store,
+        &cfg,
+        &home,
+        changes,
+        status.clone(),
+        usage,
+        agent_setup,
+    )
+    .await
+    {
         Ok(h) => Some(h),
         Err(reason) => {
             eprintln!("runner off: {reason}");
