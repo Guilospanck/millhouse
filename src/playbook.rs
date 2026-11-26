@@ -4256,6 +4256,7 @@ mod tests {
             step: "agent".into(),
             cost_usd: 0.4,
             transcript: None,
+            started: true,
         }
     }
 

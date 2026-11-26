@@ -545,6 +545,15 @@ enum Wrote {
     Failed,
 }
 
+/// The session as a run's start found it: the view its events gave, and the event-file
+/// offset the run's events are applied from (`None`: the file's size at the first prompt
+/// step, for a run resumed after a restart).
+#[derive(Default)]
+struct Seed {
+    view: SessionView,
+    from: Option<u64>,
+}
+
 /// Why a step did not pass.
 enum StepFail {
     /// A fresh agent may get past it: a retry starts if any remain. The reason is cut to
@@ -2780,7 +2789,7 @@ impl<T: OshTransport> Runner<T> {
                 &mut plan,
                 asked,
                 rec.session.clone(),
-                SessionView::default(),
+                Seed::default(),
             )
             .await;
         let end = self.resume_hinted(id, &plan, end).await;
@@ -3227,7 +3236,7 @@ impl<T: OshTransport> Runner<T> {
         let seed = if plan.interactive {
             self.reset_session(&t.id, &sandbox, &plan).await
         } else {
-            SessionView::default()
+            Seed::default()
         };
         let end = self
             .run_from(&t.id, &sandbox, Some(context), &mut plan, None, None, seed)
@@ -3401,7 +3410,7 @@ impl<T: OshTransport> Runner<T> {
         plan: &mut SavedPlan,
         asked: Option<Asked>,
         mut sess: Option<SessionRun>,
-        seed: SessionView,
+        seed: Seed,
     ) -> End {
         let end = self
             .run_steps(id, sandbox, context, plan, asked, &mut sess, &seed)
@@ -3422,7 +3431,7 @@ impl<T: OshTransport> Runner<T> {
         plan: &mut SavedPlan,
         mut asked: Option<Asked>,
         sess: &mut Option<SessionRun>,
-        seed: &SessionView,
+        seed: &Seed,
     ) -> End {
         while plan.index < plan.steps.len() {
             loop {
@@ -3525,7 +3534,7 @@ impl<T: OshTransport> Runner<T> {
         plan: &mut SavedPlan,
         asked: &mut Option<Asked>,
         sess: &mut Option<SessionRun>,
-        seed: &SessionView,
+        seed: &Seed,
     ) -> Result<(), StepFail> {
         let step = plan.steps[plan.index].clone();
         match &step.action {
@@ -3603,7 +3612,7 @@ impl<T: OshTransport> Runner<T> {
     /// for the steps. A failure is only logged: the run's own controls follow. Then the
     /// session as its events show it, every step-bound part cleared, which tells whether
     /// a live session is idle or steered.
-    async fn reset_session(&self, id: &str, sandbox: &str, plan: &SavedPlan) -> SessionView {
+    async fn reset_session(&self, id: &str, sandbox: &str, plan: &SavedPlan) -> Seed {
         let f = plan.files();
         let ctl = &self.inner.ctl;
         let mut r = self
@@ -3617,25 +3626,38 @@ impl<T: OshTransport> Runner<T> {
         if let Err(e) = r {
             eprintln!("millhouse: runner: {id}: cannot reset the session's controls: {e}");
         }
-        match self.fold_events(sandbox, &f).await {
-            Ok(v) => SessionView {
-                given: None,
-                report: None,
-                asked: None,
-                answer: None,
-                nudged_stop: false,
-                api_error: None,
-                ..v
-            },
+        let (view, end) = match self.fold_events(sandbox, &f).await {
+            Ok((v, end)) => (
+                SessionView {
+                    given: None,
+                    report: None,
+                    asked: None,
+                    answer: None,
+                    nudged_stop: false,
+                    api_error: None,
+                    ..v
+                },
+                Some(end),
+            ),
             Err(e) => {
                 eprintln!("millhouse: runner: {id}: cannot read the session's events: {e}");
-                SessionView::default()
+                (SessionView::default(), None)
             }
-        }
+        };
+        // Everything the session writes from here on is applied: a new run's `prepare`
+        // removes the file, so its events start at 0 (no old report can match: the reset
+        // removed the current step); a follow-up's go on where the fold stopped.
+        let from = if removes_events(plan) { Some(0) } else { end };
+        Seed { view, from }
     }
 
-    /// Every event line of the ticket's event file applied to a fresh view.
-    async fn fold_events(&self, sandbox: &str, f: &TicketFiles) -> Result<SessionView, OshError> {
+    /// Every event line of the ticket's event file applied to a fresh view, and the offset
+    /// after the last line read.
+    async fn fold_events(
+        &self,
+        sandbox: &str,
+        f: &TicketFiles,
+    ) -> Result<(SessionView, u64), OshError> {
         let path = events_path(f);
         let ctl = &self.inner.ctl;
         let mut view = SessionView::default();
@@ -3650,21 +3672,21 @@ impl<T: OshTransport> Runner<T> {
                 }
             }
             if next <= at || next >= size {
-                return Ok(view);
+                return Ok((view, next.max(at)));
             }
             at = next;
         }
     }
 
-    /// A run's first prompt step: the events are followed from the event file's size now
-    /// (step IDs repeat across runs, so older reports must not count), and the view starts
-    /// as `seed`, the run's start found it.
+    /// A run's first prompt step: the events are followed from where `seed` says (else from
+    /// the event file's size now: step IDs repeat across runs, so older reports must not
+    /// count), and the view starts as the run's start found it.
     async fn open_session(
         &self,
         id: &str,
         sandbox: &str,
         plan: &SavedPlan,
-        seed: &SessionView,
+        seed: &Seed,
     ) -> Result<SessionRun, StepFail> {
         let name = plan.steps[plan.index].name.as_str();
         let fail = |e: OshError| {
@@ -3676,12 +3698,17 @@ impl<T: OshTransport> Runner<T> {
         let f = plan.files();
         let path = events_path(&f);
         let ctl = &self.inner.ctl;
-        let (_, _, size) = self
-            .osh_retried(|| ctl.slice(sandbox, &path, 0, 1))
-            .await
-            .map_err(fail)?;
+        let from = match seed.from {
+            Some(from) => from,
+            None => {
+                self.osh_retried(|| ctl.slice(sandbox, &path, 0, 1))
+                    .await
+                    .map_err(fail)?
+                    .2
+            }
+        };
         let job = self
-            .osh_retried(|| ctl.start_tail(sandbox, &f, size))
+            .osh_retried(|| ctl.start_tail(sandbox, &f, from))
             .await
             .map_err(fail)?;
         let uuid = self
@@ -3693,14 +3720,13 @@ impl<T: OshTransport> Runner<T> {
             .unwrap_or_default();
         Ok(SessionRun {
             uuid,
-            events_offset: size,
+            events_offset: from,
             tail_job: Some(job),
-            view: seed.clone(),
+            view: seed.view.clone(),
             step_start: 0,
             step_secs: 0,
             tally: Default::default(),
-            tail_from: size,
-            unseen: false,
+            tail_from: from,
         })
     }
 
@@ -3784,9 +3810,9 @@ impl<T: OshTransport> Runner<T> {
         let mut started_at = None;
         if !alive {
             let (uuid, how) = match &kept.session {
-                Some(k) if !(sess.unseen && sess.uuid == k.id) => (k.id.clone(), Start::Resume),
-                // None yet, or one this run started that never began: never the same UUID
-                // twice with `--session-id`.
+                Some(k) if k.started => (k.id.clone(), Start::Resume),
+                // None yet, or one millhouse chose that never began (in this run or an
+                // earlier one): never the same UUID twice with `--session-id`.
                 _ => (new_uuid(), Start::New),
             };
             if matches!(how, Start::New) {
@@ -3795,6 +3821,7 @@ impl<T: OshTransport> Runner<T> {
                     step: step.name.clone(),
                     cost_usd: 0.0,
                     transcript: None,
+                    started: false,
                 };
                 if let Err(e) = self.keep(id, move |t| t.session = Some(k)).await {
                     return Err(StepFail::Fatal(End::Blocked(reason(
@@ -3802,7 +3829,6 @@ impl<T: OshTransport> Runner<T> {
                         &e.to_string(),
                     ))));
                 }
-                sess.unseen = true;
             }
             sess.uuid = uuid.clone();
             if let Err(end) = self
@@ -3849,6 +3875,9 @@ impl<T: OshTransport> Runner<T> {
         let mut retry = Retry::default();
         let mut read_to = sess.events_offset.saturating_sub(sess.tail_from);
         let mut carry = String::new();
+        // Typed only on a view caught up with the event file: the session may have
+        // changed since the view was last saved (the owner steering during `prepare`).
+        let mut caught_up = false;
         loop {
             if let Some(r) = sess.view.reported(sid).cloned() {
                 return judge_report(plan, step, kind, r);
@@ -3859,7 +3888,8 @@ impl<T: OshTransport> Runner<T> {
                 ))));
             }
             let held = self.inner.state.ticket(id).ask_before;
-            if sess.view.given.as_deref() != Some(sid) && sess.view.can_type() && !held {
+            if caught_up && sess.view.given.as_deref() != Some(sid) && sess.view.can_type() && !held
+            {
                 match ctl.type_text(sandbox, id, &f, NEXT_COMMAND).await {
                     // Its prompt event follows: busy until the next stop.
                     Ok(()) => sess.view.idle = false,
@@ -3905,6 +3935,7 @@ impl<T: OshTransport> Runner<T> {
             let quiet = match read {
                 Ok(events) => {
                     retry.ok();
+                    caught_up = true;
                     let quiet = events.is_empty();
                     for e in events {
                         match e {
@@ -3982,7 +4013,6 @@ impl<T: OshTransport> Runner<T> {
                 sess.uuid = session_id.clone();
                 sess.step_start = 0;
             }
-            sess.unseen = false;
             let (sid, path) = (session_id.clone(), transcript.clone());
             let kept = self
                 .keep(id, move |t| {
@@ -3991,9 +4021,11 @@ impl<T: OshTransport> Runner<T> {
                         step: String::new(),
                         cost_usd: 0.0,
                         transcript: None,
+                        started: true,
                     });
                     k.id = sid;
                     k.transcript = Some(path);
+                    k.started = true;
                 })
                 .await;
             if let Err(e) = kept {
@@ -4099,6 +4131,7 @@ impl<T: OshTransport> Runner<T> {
                         step: step.name.clone(),
                         cost_usd: report.cost_usd,
                         transcript: None,
+                        started: true,
                     };
                     if let Err(e) = self.keep(id, move |t| t.session = Some(kept)).await {
                         eprintln!("millhouse: runner: {id}: cannot keep the session: {e}");
@@ -5630,6 +5663,15 @@ impl<T: OshTransport> Runner<T> {
 }
 
 /// What the result file says: a pull request, or why the ticket is blocked.
+/// Whether `plan`'s `prepare` removes the ticket's event file (a new run, not a
+/// follow-up): its last argument is `new`.
+fn removes_events(plan: &SavedPlan) -> bool {
+    matches!(
+        plan.steps.first().map(|s| &s.action),
+        Some(Action::Exec { argv, .. }) if argv.last().is_some_and(|a| a == "new")
+    )
+}
+
 /// How a prompt step's report counts. The agent (or a follow-up) passes only with a pull
 /// request, which is held for `check-result`; its failure or "stuck" is a roadblock. A
 /// verdict step fails as any failed step of its phase does.

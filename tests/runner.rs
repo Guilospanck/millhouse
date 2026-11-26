@@ -5055,6 +5055,7 @@ async fn run_with_session(env: &Env) -> (String, KeptSession) {
         id: uuid,
         step: "agent".into(),
         cost_usd: 0.0,
+        started: true,
     };
     (id, kept)
 }
@@ -5065,6 +5066,7 @@ fn kept_s9() -> KeptSession {
         step: "agent".into(),
         cost_usd: 0.5,
         transcript: None,
+        started: true,
     }
 }
 
@@ -5255,6 +5257,7 @@ fn kept_s1() -> KeptSession {
         step: "agent".into(),
         cost_usd: 0.4,
         transcript: None,
+        started: true,
     }
 }
 
@@ -6414,7 +6417,7 @@ mod session {
     }
 
     /// The steps given to the ticket's session (`next.json` writes), in order.
-    fn nexts(env: &Env, id: &str) -> Vec<Value> {
+    fn nexts<T: OshTransport>(env: &Env<T>, id: &str) -> Vec<Value> {
         env.fake
             .sim()
             .controls(id)
@@ -6700,6 +6703,7 @@ mod session {
                     step: "agent".into(),
                     cost_usd: 0.0,
                     transcript: Some(transcript),
+                    started: true,
                 });
                 s.queue.push(Queued {
                     text: "fix the typo".into(),
@@ -6817,6 +6821,7 @@ mod session {
                     step: "agent".into(),
                     cost_usd: 0.0,
                     transcript: Some(transcript),
+                    started: true,
                 });
             })
             .unwrap();
@@ -6850,6 +6855,118 @@ mod session {
         env.fake.sim().emit(&id, passed("2", PR));
         env.runner.wait_idle().await;
         assert_eq!(ticket(&env, &id).status, Status::InReview);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_lost_in_one_run_gets_a_fresh_uuid_in_the_next() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        // No retries: the lost start ends the run.
+        env.fake.sim().die_at_start(&id);
+        run_once(&env).await;
+        assert_eq!(blocked_reason(&ticket(&env, &id)), SESSION_START_LOST);
+        let lost = env.state.ticket(&id).session.unwrap();
+        assert!(!lost.started);
+        env.store.queue(&id, "owner").unwrap();
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        let starts = env.fake.sim().starts(&id);
+        assert_eq!(starts.len(), 2, "{starts:?}");
+        // Claude never made the first UUID: never `--resume` it, never reuse it.
+        assert_eq!(starts[1][4], "new");
+        assert_ne!(starts[1][3], starts[0][3]);
+        let kept = env.state.ticket(&id).session.unwrap();
+        assert_eq!(kept.id, starts[1][3]);
+        assert!(kept.started);
+    }
+
+    /// The owner's transport, with `f` run right after `prepare`'s job is started.
+    struct AfterPrepare {
+        fake: Arc<FakeTransport>,
+        f: Box<dyn Fn(&FakeTransport) + Send + Sync>,
+    }
+
+    impl OshTransport for AfterPrepare {
+        async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+            let prepare = tool == "sandbox_exec"
+                && args["argv"][2]
+                    .as_str()
+                    .is_some_and(|a| a.contains("git clone"));
+            let r = self.fake.call(tool, args).await;
+            if prepare {
+                (self.f)(&self.fake);
+            }
+            r
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn events_written_during_prepare_reach_the_view() {
+        let steer = line("prompt", json!({"steering": true, "answer": false}));
+        // The ticket to steer, once armed.
+        let armed: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+        let (a, s) = (armed.clone(), steer.clone());
+        let env = setup_transport(1, PERSONAL, move |fake, _| AfterPrepare {
+            fake,
+            f: Box::new(move |fake| {
+                if let Some(id) = a.lock().unwrap().clone() {
+                    fake.sim().emit(&id, s.clone());
+                }
+            }),
+        });
+        // A first run leaves the session alive and idle.
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        run_once(&env).await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        // Queued again; the owner steers the live session while `prepare` runs.
+        *armed.lock().unwrap() = Some(id.clone());
+        env.store
+            .set_status(&id, Status::Backlog, None, "owner")
+            .unwrap();
+        env.store.queue(&id, "owner").unwrap();
+        env.runner.tick().await;
+        eventually(|| nexts(&env, &id).len() == 2).await;
+        for _ in 0..20 {
+            tokio::time::sleep(POLL).await;
+        }
+        // Steered: `/next` is never typed; the owner hands back.
+        assert!(
+            env.fake.sim().typed(&id).is_empty(),
+            "{:?}",
+            env.fake.sim().typed(&id)
+        );
+        env.fake
+            .sim()
+            .emit(&id, line("given", json!({"step": "2"})));
+        env.fake.sim().emit(&id, passed("2", PR));
+        env.runner.wait_idle().await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn needs_you_tickets_are_not_claimed() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        env.store
+            .set_status(&id, Status::Working, None, "runner")
+            .unwrap();
+        let q = millhouse::ticket::Question {
+            text: "Which database?".into(),
+            choices: vec![],
+            step: "agent".into(),
+            asked_at: time::OffsetDateTime::now_utc(),
+        };
+        env.store.ask_if(&id, Status::Working, q, "runner").unwrap();
+        script_run(&env.fake, done());
+        for _ in 0..3 {
+            run_once(&env).await;
+        }
+        assert_eq!(ticket(&env, &id).status, Status::NeedsYou);
+        assert!(env.fake.calls().is_empty(), "{:?}", env.fake.calls());
+        assert!(env.fake.sim().starts(&id).is_empty());
     }
 
     #[tokio::test(start_paused = true)]

@@ -60,10 +60,6 @@ pub struct SessionRun {
     /// `tail_from + n`.
     #[serde(default)]
     pub tail_from: u64,
-    /// This run started `uuid` with `--session-id` and has seen no `session_start` for it
-    /// yet: a start again must not reuse the UUID.
-    #[serde(default)]
-    pub unseen: bool,
 }
 
 /// A question a Claude step asked, and the owner's answer once given.
@@ -104,6 +100,15 @@ pub struct KeptSession {
     /// The session file, once a `session_start` named it.
     #[serde(default)]
     pub transcript: Option<String>,
+    /// Claude made this session: a `session_start` named it (a headless run's always was).
+    /// A UUID millhouse chose that never began is started anew under a fresh UUID, never
+    /// `--resume`d and never given to `--session-id` again.
+    #[serde(default = "yes")]
+    pub started: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// A message the owner left for a ticket that no run can take yet.
@@ -559,7 +564,6 @@ mod tests {
             step_secs: 30,
             tally: Tally::default(),
             tail_from: 100,
-            unseen: true,
         });
         let state = RunnerState::open(p.clone()).unwrap();
         state.put(r.clone()).unwrap();
@@ -567,7 +571,8 @@ mod tests {
         assert_eq!(RunnerState::open(p.clone()).unwrap().get("a"), Some(r));
         let text = std::fs::read_to_string(&p).unwrap();
         assert_eq!(text.matches("\"session\"").count(), 1, "{text}");
-        // A kept session from before sessions has no transcript; ask-before is off.
+        // A kept session from before sessions has no transcript, was started by Claude,
+        // and ask-before is off.
         let t: TicketState =
             serde_json::from_str(r#"{"session":{"id":"s-1","step":"agent","cost_usd":0.4}}"#)
                 .unwrap();
@@ -582,6 +587,7 @@ mod tests {
             step: "agent".into(),
             cost_usd: 0.4,
             transcript: None,
+            started: true,
         }
     }
 
