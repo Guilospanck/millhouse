@@ -4129,7 +4129,8 @@ impl<T: OshTransport> Runner<T> {
             lock(&self.inner.waiting).remove(id);
         }
         if !matches!(&r, Err(StepFail::Fatal(End::Cancelled))) {
-            self.save_step_history(id, sandbox, plan, sess, step, sid, &r);
+            self.save_step_history(id, sandbox, plan, sess, step, sid, &r)
+                .await;
         }
         // No one reads the session until the next prompt step: never idle for `hand_back`
         // meanwhile (it then leaves the step to that step's loop).
@@ -4146,7 +4147,7 @@ impl<T: OshTransport> Runner<T> {
     /// named by a `session_start` or without a transcript store. `r` is how the step
     /// went.
     #[allow(clippy::too_many_arguments)]
-    fn save_step_history(
+    async fn save_step_history(
         &self,
         id: &str,
         sandbox: &str,
@@ -4186,7 +4187,13 @@ impl<T: OshTransport> Runner<T> {
             marks: Vec::new(),
             format: FORMAT_SESSION.into(),
         };
-        let from = Some((sandbox.to_string(), path, sess.step_start));
+        // The file's end now, before the next step is given: the copy stops there.
+        let ctl = &self.inner.ctl;
+        let end = match self.osh_retried(|| ctl.slice(sandbox, &path, 0, 1)).await {
+            Ok((_, _, size)) => size,
+            Err(_) => u64::MAX,
+        };
+        let from = Some((sandbox.to_string(), path, sess.step_start, end));
         self.spawn_save(t.clone(), id, &plan.started, plan.index, meta, from);
     }
 
@@ -5312,7 +5319,7 @@ impl<T: OshTransport> Runner<T> {
         run_start: &str,
         index: usize,
         meta: StepMeta,
-        session: Option<(String, String, u64)>,
+        session: Option<(String, String, u64, u64)>,
     ) {
         let me = self.clone();
         let (id, run_start) = (id.to_string(), run_start.to_string());
@@ -5323,7 +5330,7 @@ impl<T: OshTransport> Runner<T> {
                     me.save_transcript(&transcripts, &id, &run_start, index, meta)
                         .await
                 }
-                Some((sandbox, path, from)) => {
+                Some((sandbox, path, from, end)) => {
                     me.save_session_slice(
                         &transcripts,
                         &sandbox,
@@ -5332,6 +5339,7 @@ impl<T: OshTransport> Runner<T> {
                         index,
                         &path,
                         from,
+                        end,
                         meta,
                     )
                     .await
@@ -5361,6 +5369,7 @@ impl<T: OshTransport> Runner<T> {
         index: usize,
         path: &str,
         from: u64,
+        end: u64,
         meta: StepMeta,
     ) -> Result<(), String> {
         let kind = |e: io::Error| e.kind().to_string();
@@ -5374,13 +5383,22 @@ impl<T: OshTransport> Runner<T> {
                 .osh_retried(|| ctl.slice(sandbox, path, at, TALLY_SLICE_BYTES))
                 .await
                 .map_err(|e| e.kind().to_string())?;
+            // Whole lines up to `end`: the step's part of the file, not what the next
+            // step wrote while this save waited to run.
+            let mut pos = at;
+            let mut cut = false;
             for l in &lines {
+                pos += l.len() as u64 + 1;
+                if pos > end {
+                    cut = true;
+                    break;
+                }
                 w.write(l).map_err(kind)?;
                 w.write("\n").map_err(kind)?;
             }
             let progressed = next > at;
             at = next;
-            if !progressed || at >= size {
+            if cut || !progressed || at >= size.min(end) {
                 break;
             }
         }

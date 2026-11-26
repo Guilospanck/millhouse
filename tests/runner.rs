@@ -7894,6 +7894,46 @@ mod budgets {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_steps_copy_stops_where_the_step_ended() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        let text = |t: &str| {
+            json!({"type": "assistant", "isSidechain": false, "timestamp": now(),
+                "message": {"id": format!("m-{t}"), "model": "claude-sonnet-4-5",
+                "content": [{"type": "text", "text": t}],
+                "usage": {"input_tokens": 1, "output_tokens": 1}}})
+            .to_string()
+        };
+        let sim = env.fake.sim();
+        sim.replies(&id, vec![AutoReply::Hang, done()]);
+        env.runner.tick().await;
+        eventually(|| given_is(&env, &id, "2")).await;
+        let (mine, next) = (text("this step"), text("the next step"));
+        sim.session_file(&id, &[&mine]);
+        sim.owner_types(&id, "wait");
+        steered(&env, &id).await;
+        // The next step's first line is written right after the step's end is read.
+        sim.grow_session_after_size_probe(&id, &[&next]);
+        env.runner.hand_back(&id).await.unwrap();
+        env.runner.wait_idle().await;
+        let ts = Transcripts::new(&env.dir.path().join(TRANSCRIPTS_HOME));
+        let runs = ts.runs(&id);
+        let step = runs[0].steps.iter().find(|s| s.name == "agent").unwrap();
+        let (events, _) = ts
+            .read_page(&id, &runs[0].started, &step.file, 0, 10)
+            .unwrap();
+        let texts: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                millhouse::live::Event::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["this step"]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn sub_agent_files_are_tallied_with_their_own_offsets() {
         let env = setup(1);
         let id = queued(&env, Priority::Normal, Context::Personal);

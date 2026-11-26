@@ -67,6 +67,9 @@ struct SimTicket {
     /// so the server can write `next.json` first (the Stop-hook hand-over).
     stop_due: bool,
     session: Vec<u8>,
+    /// Appended to the session file right after the next one-byte `slice` of it (a size
+    /// probe): what the next step writes while a save waits to run.
+    grow_after_probe: Option<Vec<u8>>,
     /// The sub-agent transcripts beside the session file, by file name.
     subagents: std::collections::BTreeMap<String, Vec<u8>>,
 }
@@ -410,6 +413,16 @@ impl SessionSim {
         self.with(ticket, |t| t.session = text.as_bytes().to_vec());
     }
 
+    /// Right after the next size probe of the main session file (a `slice` of one byte),
+    /// `lines` are appended to it.
+    pub fn grow_session_after_size_probe(&self, ticket: &str, lines: &[&str]) {
+        let data = lines
+            .iter()
+            .flat_map(|l| format!("{l}\n").into_bytes())
+            .collect();
+        self.with(ticket, |t| t.grow_after_probe = Some(data));
+    }
+
     /// The ticket's sub-agent transcript `name` (`agent-<id>.jsonl`, beside the main
     /// session file, under `<uuid>/subagents/`) is `lines`.
     pub fn subagent_file(&self, ticket: &str, name: &str, lines: &[&str]) {
@@ -527,6 +540,17 @@ impl SessionSim {
                     }
                 });
                 let out = SimTicket::slice(data.map_or(&[][..], |d| &d[..]), offset, max);
+                let probed = (max == 1)
+                    .then(|| tickets.keys().find(|id| session(id)).cloned())
+                    .flatten();
+                drop(tickets);
+                if let Some(id) = probed {
+                    self.with(&id, |t| {
+                        if let Some(more) = t.grow_after_probe.take() {
+                            t.session.extend(more);
+                        }
+                    });
+                }
                 Some(exec_reply(0, &out, ""))
             }
             ["python3", mh, "files", dir] if *mh == MH_PATH => {
