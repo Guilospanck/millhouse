@@ -43,6 +43,14 @@ describe('steeringText', () => {
   })
 })
 
+describe('a step event told again', () => {
+  it('does_not_make_the_ended_main_agent_work_again', () => {
+    const s = run([stepAt(), { kind: 'end', seq: 1, turns: null, cost_usd: null, outcome: 'success' }, stepAt({ steering: true, ready: 'tests' })])
+    expect(agentsOf(s, 0, false)[0].state).toBe('done')
+    expect(s.step?.steering).toBe(true)
+  })
+})
+
 describe('messageNotice', () => {
   it('says what a held message waits for and nothing for the others', () => {
     expect(messageNotice({ status: 'held' })).toBe('held: it will be typed when the agent stops')

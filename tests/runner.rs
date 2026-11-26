@@ -8708,10 +8708,10 @@ mod attach {
         assert_eq!(starts.len(), 1, "{starts:?}");
         assert_eq!(starts[0][4], "new");
         assert_ne!(starts[0][3], S1);
-        // Kept under the new id, still not started: never resumed, never reused.
+        // Kept under the new id; Claude began it (its `session_start` was seen).
         let k = env.state.ticket(&id).session.unwrap();
         assert_eq!(k.id, starts[0][3]);
-        assert!(!k.started);
+        assert!(k.started);
     }
 
     #[tokio::test(start_paused = true)]
@@ -8731,5 +8731,69 @@ mod attach {
             Err(HandBackError::NoSession)
         );
         assert!(env.fake.sim().starts(&id).is_empty());
+    }
+
+    fn start_scripts(env: &Env, id: &str) -> usize {
+        env.fake.sim().start_calls(id)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ensure_session_finds_a_live_session_without_running_the_start_script() {
+        let env = setup(1);
+        let id = after_a_run(&env, Status::InReview);
+        env.runner.ensure_session(&id).await.unwrap();
+        assert_eq!(start_scripts(&env, &id), 1);
+        let again = env.runner.ensure_session(&id).await.unwrap();
+        assert_eq!(again.1, id);
+        // alive: its names come back, and no start script (not even a finding one) runs
+        assert_eq!(start_scripts(&env, &id), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bare_start_is_kept_as_started_so_a_later_give_resumes_it() {
+        let env = setup(1);
+        let id = after_a_run(&env, Status::InReview);
+        env.state
+            .update_ticket(&id, |s| {
+                s.session = Some(KeptSession {
+                    started: false,
+                    ..kept_s1()
+                })
+            })
+            .unwrap();
+        env.runner.ensure_session(&id).await.unwrap();
+        let first = env.fake.sim().starts(&id);
+        assert_eq!(first[0][4], "new");
+        let k = env.state.ticket(&id).session.unwrap();
+        assert!(k.started, "its session_start was seen");
+        assert_eq!(k.id, first[0][3]);
+        assert!(k.transcript.is_some());
+        // the session goes; the next start resumes that UUID, never `--session-id` again
+        env.fake.sim().kill(&id);
+        env.runner.ensure_session(&id).await.unwrap();
+        let starts = env.fake.sim().starts(&id);
+        assert_eq!(
+            (starts[1][3].as_str(), starts[1][4].as_str()),
+            (k.id.as_str(), "resume")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pipeline_start_racing_a_bare_start_starts_no_second_claude() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        // The run reads "no session" first; a client starts one before the run's start.
+        env.fake.sim().start_after_probes(&id, 1, "bare-uuid-1");
+        let _ = tokio::time::timeout(Duration::from_secs(60), run_once(&env)).await;
+        assert!(
+            env.fake.sim().starts(&id).is_empty(),
+            "{:?}",
+            env.fake.sim().starts(&id)
+        );
+        assert_eq!(start_scripts(&env, &id), 0);
+        // the kept UUID is the live session's, not a fresh one the run chose
+        let k = env.state.ticket(&id).session;
+        assert!(k.is_none_or(|k| k.id == "bare-uuid-1"));
     }
 }

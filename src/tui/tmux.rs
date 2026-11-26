@@ -230,7 +230,8 @@ mod tests {
     #[test]
     fn a_bad_ticket_or_sandbox_is_refused_before_any_command() {
         for bad in ["../x", "T-1 2", "T-1;ls", "-n", "T-", "", "=T-1"] {
-            assert!(attach("mh-p-app", bad, false).is_err(), "{bad}");
+            let e = attach("mh-p-app", bad, false).unwrap_err();
+            assert!(e.starts_with("not a ticket id"), "{bad}: {e}");
         }
         for bad in ["", "-n", "a b", "a;b", "a/b", &"x".repeat(129)] {
             let e = attach(bad, "T-1", false).unwrap_err();

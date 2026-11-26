@@ -2032,12 +2032,38 @@ impl<T: OshTransport> Runner<T> {
             Err(_) => Default::default(),
         };
         let new = matches!(how, Start::New);
-        self.osh_retried(|| {
-            let how = if new { Start::New } else { Start::Resume };
-            ctl.start(&sandbox, id, &f, &uuid, how, &budget, None)
-        })
-        .await
-        .map_err(|e| store(format!("cannot start the session: {e}")))?;
+        let path = events_path(&f);
+        let size = self
+            .osh_retried(|| ctl.slice(&sandbox, &path, 0, 1))
+            .await
+            .map_err(|e| store(e.to_string()))?
+            .2;
+        let started = self
+            .osh_retried(|| {
+                let how = if new { Start::New } else { Start::Resume };
+                ctl.start(&sandbox, id, &f, &uuid, how, &budget, None)
+            })
+            .await
+            .map_err(|e| store(format!("cannot start the session: {e}")))?;
+        if started
+            && let Ok(seen) = self.wait_started(&sandbox, &f, size).await
+            && let Some(sid) = seen.session_id
+        {
+            // Claude made it: from now on it is resumed, never given `--session-id` again.
+            let transcript = seen.transcript;
+            let kept = self
+                .keep(id, move |t| {
+                    if let Some(k) = t.session.as_mut() {
+                        k.id = sid;
+                        k.started = true;
+                        k.transcript = transcript.or(k.transcript.take());
+                    }
+                })
+                .await;
+            if let Err(e) = kept {
+                eprintln!("millhouse: runner: {id}: cannot keep the session: {e}");
+            }
+        }
         Ok((sandbox, id.to_string()))
     }
 
@@ -2494,7 +2520,7 @@ impl<T: OshTransport> Runner<T> {
         sandbox: &str,
         f: &TicketFiles,
         from: u64,
-    ) -> Result<(), MessageError> {
+    ) -> Result<SessionView, MessageError> {
         let since = Instant::now();
         loop {
             let seen = self
@@ -2503,7 +2529,7 @@ impl<T: OshTransport> Runner<T> {
                 .map_err(|e| MessageError::Unsent(e.to_string()))?
                 .0;
             if seen.session_id.is_some() {
-                return Ok(());
+                return Ok(seen);
             }
             if since.elapsed() >= START_GRACE {
                 return Err(MessageError::Unsent(format!(
@@ -4623,7 +4649,21 @@ impl<T: OshTransport> Runner<T> {
         }
         let mut started_at = None;
         // A reported step needs no session; the next step starts it.
-        if !alive && (give || asking) {
+        // Under the session's lock, as a bare start is: one that began since `alive` was read
+        // (a client attaching) is found alive here and left alone, its UUID kept.
+        let starting = (!alive && (give || asking)).then(|| self.live_of(id, sandbox, &f));
+        let mut guard = match &starting {
+            Some(l) => Some(l.lock().await),
+            None => None,
+        };
+        let up_now = match guard {
+            Some(_) => self
+                .osh_retried(|| ctl.alive(sandbox, id))
+                .await
+                .map_err(|e| cut("cannot look at the agent's session", e))?,
+            None => false,
+        };
+        if let Some(live) = guard.as_mut().filter(|_| !up_now) {
             let (uuid, how) = match &kept.session {
                 Some(k) if k.started => (k.id.clone(), Start::Resume),
                 // None yet, or one millhouse chose that never began (in this run or an
@@ -4667,9 +4707,10 @@ impl<T: OshTransport> Runner<T> {
                 // Busy with its first prompt; a bare one is idle once its `session_start`
                 // is read, never before.
                 sess.view.idle = false;
-                self.live_of(id, sandbox, &f).lock().await.bare_start = first.is_none();
+                live.bare_start = first.is_none();
             }
         }
+        drop(guard);
         if let Some(a) = &pending {
             // Back on the ticket if a restart came between the record and the ticket.
             if let Wrote::Failed = self.ask(id, name, a).await {

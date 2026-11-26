@@ -76,6 +76,10 @@ struct SimTicket {
     deferred: Option<Vec<String>>,
     /// Run at the next `tmux has-session` probe of the ticket, before it is answered.
     on_probe: Option<Box<dyn FnOnce() + Send>>,
+    /// How many times the start script ran, alive or not.
+    start_calls: usize,
+    /// After this many more probes, someone else starts the session with this UUID.
+    start_after: Option<(usize, String)>,
 }
 
 fn now() -> String {
@@ -420,6 +424,33 @@ impl SessionSim {
         self.with(ticket, |t| t.on_probe = Some(Box::new(f)));
     }
 
+    /// After `probes` more `tmux has-session` probes of the ticket, the session is started
+    /// by someone else with `uuid` (see `start_meanwhile`), before that probe is answered.
+    pub fn start_after_probes(&self, ticket: &str, probes: usize, uuid: &str) {
+        self.with(ticket, |t| t.start_after = Some((probes, uuid.to_string())));
+    }
+
+    /// The ticket's session is started by someone else (a client attaching) with `uuid`: it
+    /// is alive and says `session_start`, but no start is recorded in `starts`.
+    pub fn start_meanwhile(&self, ticket: &str, uuid: &str) {
+        self.with(ticket, |t| {
+            t.alive = true;
+            t.emit(
+                "session_start",
+                json!({
+                    "session_id": uuid,
+                    "transcript": format!("/sandbox/.claude/projects/-sandbox-tickets-{ticket}-repo/{uuid}.jsonl"),
+                    "source": "startup",
+                }),
+            );
+        });
+    }
+
+    /// How many times the start script ran for the ticket, finding it alive or not.
+    pub fn start_calls(&self, ticket: &str) -> usize {
+        self.with(ticket, |t| t.start_calls)
+    }
+
     /// Every text typed into the ticket's session, in order.
     pub fn typed(&self, ticket: &str) -> Vec<String> {
         self.with(ticket, |t| t.typed.clone())
@@ -545,6 +576,17 @@ impl SessionSim {
                 if let Some(f) = self.with(ticket, |t| t.on_probe.take()) {
                     f();
                 }
+                let due = self.with(ticket, |t| match t.start_after.take() {
+                    Some((0, uuid)) => Some(uuid),
+                    Some((n, uuid)) => {
+                        t.start_after = Some((n - 1, uuid));
+                        None
+                    }
+                    None => None,
+                });
+                if let Some(uuid) = due {
+                    self.start_meanwhile(ticket, &uuid);
+                }
                 let alive = self.with(ticket, |t| t.alive);
                 Some(exec_reply(if alive { 0 } else { 1 }, "", ""))
             }
@@ -628,6 +670,7 @@ impl SessionSim {
                     }
                 }
                 Some(self.with(ticket, |t| {
+                    t.start_calls += 1;
                     if t.alive {
                         return exec_reply(0, "alive\n", "");
                     }

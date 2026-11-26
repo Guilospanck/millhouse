@@ -58,7 +58,12 @@ pub struct Agents {
     main_tool_calls: usize,
     /// Events that carry no real timing (a saved transcript): no durations are shown.
     untimed: bool,
+    /// The last Claude step event: (index, attempt, name, job, steering, held, ready). The
+    /// same step and job told again with other steering is an update, not a new start.
+    last_step: Option<StepKey>,
 }
+
+type StepKey = (u32, u32, String, String, (bool, bool, Option<String>));
 
 /// `38s`, `2m14s`.
 pub fn took(d: Duration) -> String {
@@ -95,9 +100,33 @@ impl Agents {
         self.main_start.get_or_insert(now);
         match e {
             // Only a Claude step runs the main agent; `prepare` and the checks leave it as it was.
-            Event::Step { claude: true, .. } => {
-                self.main_state = Some(AgentState::Working);
-                self.main_end = None;
+            Event::Step {
+                claude: true,
+                index,
+                attempt,
+                name,
+                job,
+                steering,
+                held,
+                ready,
+                ..
+            } => {
+                let steer = (*steering, *held, ready.clone());
+                let this = job
+                    .as_ref()
+                    .map(|j| (*index, *attempt, name.clone(), j.clone(), steer.clone()));
+                // The same step and job told again with other steering is an update.
+                let update = this
+                    .as_ref()
+                    .zip(self.last_step.as_ref())
+                    .is_some_and(|(t, l)| {
+                        t.0 == l.0 && t.1 == l.1 && t.2 == l.2 && t.3 == l.3 && t.4 != l.4
+                    });
+                if !update {
+                    self.main_state = Some(AgentState::Working);
+                    self.main_end = None;
+                }
+                self.last_step = this;
             }
             Event::Tool {
                 id,
@@ -358,6 +387,27 @@ mod tests {
         assert!(a.list().is_empty());
         assert_eq!(a.active_count(), 0);
         a.apply(&claude_step());
+        assert_eq!(a.list()[0].state, AgentState::Working);
+    }
+
+    #[test]
+    fn a_claude_step_told_again_does_not_restart_main() {
+        let mut a = Agents::new();
+        a.apply(&claude_step());
+        a.apply(&end());
+        // the steering changed: the same step and job are announced again
+        let mut steered = claude_step();
+        if let Event::Step { steering, .. } = &mut steered {
+            *steering = true;
+        }
+        a.apply(&steered);
+        assert_eq!(a.list()[0].state, AgentState::Done);
+        // a new job for the step is a new start
+        let mut again = claude_step();
+        if let Event::Step { job, .. } = &mut again {
+            *job = Some("j2".into());
+        }
+        a.apply(&again);
         assert_eq!(a.list()[0].state, AgentState::Working);
     }
 
