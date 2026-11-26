@@ -38,6 +38,12 @@ struct SimTicket {
     /// the new file.
     tail: Option<Vec<u8>>,
     auto: Option<AutoReply>,
+    /// One-shot replies, used in order before `auto`.
+    replies: std::collections::VecDeque<AutoReply>,
+    /// The next start prints `started` but the session dies before its first hook.
+    die_at_start: bool,
+    /// The arguments of every start (after `sh -c <script> sh`), in order.
+    starts: Vec<Vec<String>>,
     typed: Vec<String>,
     controls: Vec<Value>,
     // The control files under `session/`.
@@ -102,7 +108,8 @@ impl SimTicket {
         let Some(step) = self.step.clone() else {
             return false;
         };
-        match self.auto.clone().unwrap_or(AutoReply::Silent) {
+        let reply = self.replies.pop_front().or_else(|| self.auto.clone());
+        match reply.unwrap_or(AutoReply::Silent) {
             AutoReply::Done(pr) => {
                 let mut f = json!({"step": step, "result": "pass", "summary": "done"});
                 if let Some(u) = pr {
@@ -220,9 +227,8 @@ impl SimTicket {
         }
     }
 
-    /// mh.py `slice` over the session file.
-    fn slice(&self, offset: usize, max: usize) -> String {
-        let data = &self.session;
+    /// mh.py `slice` over `data` (the session file or the event file).
+    fn slice(data: &[u8], offset: usize, max: usize) -> String {
         let (mut out, mut next) = (String::new(), offset);
         if offset < data.len() {
             for line in data[offset..].split_inclusive(|b| *b == b'\n') {
@@ -242,8 +248,8 @@ impl SimTicket {
 }
 
 /// The simulation itself. While `on`, it answers the session scripts (`START_SCRIPT`,
-/// `TYPE_SCRIPT`, `CONTROL_SCRIPT`), the `tmux has-session` probe, `mh.py slice` and the
-/// event tail job (`events-<ticket>`); those calls are not recorded in
+/// `TYPE_SCRIPT`, `CONTROL_SCRIPT`), the `tmux has-session` probe, `mh.py slice` (of a
+/// session file or the event file) and the event tail job (`events-<ticket>`); those calls are not recorded in
 /// [`super::FakeTransport::calls`]. A new run's `prepare` removes the event file, as the
 /// real one does.
 ///
@@ -259,6 +265,8 @@ impl SimTicket {
 pub struct SessionSim {
     on: std::sync::atomic::AtomicBool,
     tickets: Mutex<HashMap<String, SimTicket>>,
+    /// The reply of every ticket that has none of its own ([`SessionSim::auto_all`]).
+    auto_all: Mutex<Option<AutoReply>>,
 }
 
 fn exec_reply(code: i64, stdout: &str, stderr: &str) -> Result<Value, OshError> {
@@ -276,12 +284,13 @@ impl SessionSim {
     }
 
     fn with<R>(&self, ticket: &str, f: impl FnOnce(&mut SimTicket) -> R) -> R {
-        f(self
-            .tickets
-            .lock()
-            .unwrap()
-            .entry(ticket.to_string())
-            .or_default())
+        let all = self.auto_all.lock().unwrap().clone();
+        let mut tickets = self.tickets.lock().unwrap();
+        let t = tickets.entry(ticket.to_string()).or_default();
+        if t.auto.is_none() {
+            t.auto = all;
+        }
+        f(t)
     }
 
     /// Appends `line` as given (one line, a newline added) to the ticket's event file.
@@ -294,6 +303,29 @@ impl SessionSim {
     /// What the ticket's session does in every turn with a step to work on, from now on.
     pub fn auto(&self, ticket: &str, reply: AutoReply) {
         self.with(ticket, |t| t.auto = Some(reply));
+    }
+
+    /// What every ticket's session does that has no [`Self::auto`] of its own.
+    pub fn auto_all(&self, reply: AutoReply) {
+        *self.auto_all.lock().unwrap() = Some(reply);
+    }
+
+    /// One-shot replies for the ticket's next turns with a step to work on, in order;
+    /// once they are used up, [`Self::auto`] answers again.
+    pub fn replies(&self, ticket: &str, replies: Vec<AutoReply>) {
+        self.with(ticket, |t| t.replies.extend(replies));
+    }
+
+    /// The ticket's next start prints `started`, but its session dies before any hook
+    /// runs: no event, and `tmux has-session` finds nothing.
+    pub fn die_at_start(&self, ticket: &str) {
+        self.with(ticket, |t| t.die_at_start = true);
+    }
+
+    /// The arguments of every start of the ticket's session, after `sh -c <script> sh`:
+    /// ticket, worktree, folder, UUID, `new` or `resume`, then Claude's extra arguments.
+    pub fn starts(&self, ticket: &str) -> Vec<Vec<String>> {
+        self.with(ticket, |t| t.starts.clone())
     }
 
     /// Claude stops now after its report, if it has not yet.
@@ -417,17 +449,22 @@ impl SessionSim {
             ["python3", mh, "slice", path, offset, max] if *mh == MH_PATH => {
                 let (offset, max): (usize, usize) = (offset.parse().ok()?, max.parse().ok()?);
                 let tickets = self.tickets.lock().unwrap();
-                let out = tickets
-                    .iter()
-                    .find(|(id, _)| {
-                        let dir = format!("/-sandbox-tickets-{id}-repo/");
-                        path.find(&dir)
-                            .is_some_and(|i| !path[i + dir.len()..].contains('/'))
-                    })
-                    .map_or_else(
-                        || SimTicket::default().slice(offset, max),
-                        |(_, t)| t.slice(offset, max),
-                    );
+                let events = |id: &str| *path == format!("/sandbox/tickets/{id}/events.jsonl");
+                let session = |id: &str| {
+                    let dir = format!("/-sandbox-tickets-{id}-repo/");
+                    path.find(&dir)
+                        .is_some_and(|i| !path[i + dir.len()..].contains('/'))
+                };
+                let data = tickets.iter().find_map(|(id, t)| {
+                    if events(id) {
+                        Some(&t.file)
+                    } else if session(id) {
+                        Some(&t.session)
+                    } else {
+                        None
+                    }
+                });
+                let out = SimTicket::slice(data.map_or(&[][..], |d| &d[..]), offset, max);
                 Some(exec_reply(0, &out, ""))
             }
             ["sh", "-c", script, "sh", rest @ ..] if *script == START_SCRIPT => {
@@ -445,6 +482,10 @@ impl SessionSim {
                 Some(self.with(ticket, |t| {
                     if t.alive {
                         return exec_reply(0, "alive\n", "");
+                    }
+                    t.starts.push(rest.iter().map(|a| a.to_string()).collect());
+                    if std::mem::take(&mut t.die_at_start) {
+                        return exec_reply(0, "started\n", "");
                     }
                     t.alive = true;
                     let source = if how == "resume" { "resume" } else { "startup" };

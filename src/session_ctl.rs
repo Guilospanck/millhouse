@@ -1406,6 +1406,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sim_knobs_for_the_runner_tests() {
+        let (fake, ctl) = ctl();
+        let f = tf();
+        // A sim-wide reply answers a ticket without one; one-shot replies come first.
+        fake.sim().auto_all(AutoReply::Stuck("all".into()));
+        fake.sim()
+            .replies("T-7", vec![AutoReply::Fail("once".into())]);
+        // A start that dies: `started`, no event, and nothing alive.
+        fake.sim().die_at_start("T-7");
+        assert!(
+            ctl.start("s", "T-7", &f, UUID, Start::New, &budget(), None)
+                .await
+                .unwrap()
+        );
+        assert!(!ctl.alive("s", "T-7").await.unwrap());
+        next(&ctl, "2").await;
+        assert!(
+            ctl.start(
+                "s",
+                "T-7",
+                &f,
+                UUID,
+                Start::Resume,
+                &budget(),
+                Some(NEXT_COMMAND)
+            )
+            .await
+            .unwrap()
+        );
+        let starts = fake.sim().starts("T-7");
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[0][3..5], [UUID.to_string(), "new".into()]);
+        assert_eq!(starts[1][4], "resume");
+        assert_eq!(starts[1].last().map(String::as_str), Some(NEXT_COMMAND));
+        let job = ctl.start_tail("s", &f, 0).await.unwrap();
+        let mut at = (0, String::new());
+        let v = read(&ctl, &job, &mut at).await;
+        assert_eq!(
+            kinds(&v),
+            [
+                "session_start",
+                "prompt",
+                "given",
+                "handed_back",
+                "step_done"
+            ]
+        );
+        assert_eq!(v[4]["summary"], "once");
+        next(&ctl, "3").await;
+        let v = read(&ctl, &job, &mut at).await;
+        assert_eq!(kinds(&v), ["stop", "given", "step_stuck"]);
+        assert_eq!(v[2]["reason"], "all");
+        // `slice` reads the event file too: its size is what the tail printed so far.
+        let (_, _, size) = ctl.slice("s", &events_path(&f), 0, 1).await.unwrap();
+        assert_eq!(size, at.0);
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    }
+
+    #[tokio::test]
     async fn sim_slice_gives_mh_pys_offsets() {
         // The same file and expectations as reporter.rs
         // slice_returns_whole_lines_and_the_next_offset.
