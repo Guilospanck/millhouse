@@ -65,11 +65,14 @@ pub struct SessionRun {
 /// A question a Claude step asked, and the owner's answer once given.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Asked {
-    /// The job that asked. A record whose job is this one waits for the answer; a record
-    /// with another job follows that job, the resumed one.
+    /// What asked. For an interactive record, the step ID (`playbook::step_id`) of the
+    /// step whose `ask_owner` this is: a record at that step waits for the answer. For a
+    /// headless one, the job that asked: a record whose job is this one waits for the
+    /// answer; a record with another job follows that job, the resumed one.
     #[serde(default)]
     pub job: String,
-    /// The Claude session to resume.
+    /// The Claude session that asked (an interactive one: the ticket's session); a
+    /// headless one is resumed with the answer.
     pub session_id: String,
     pub text: String,
     #[serde(default)]

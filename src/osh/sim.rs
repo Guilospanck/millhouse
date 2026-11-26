@@ -338,6 +338,15 @@ impl SessionSim {
         self.with(ticket, SimTicket::fire);
     }
 
+    /// The owner types `text` into the ticket's session (not one of [`Self::typed`]): the
+    /// turn before stops, then mh.py's prompt rules apply, as for a typed text.
+    pub fn owner_types(&self, ticket: &str, text: &str) {
+        self.with(ticket, |t| {
+            t.fire();
+            t.prompt(text);
+        });
+    }
+
     /// Every text typed into the ticket's session, in order.
     pub fn typed(&self, ticket: &str) -> Vec<String> {
         self.with(ticket, |t| t.typed.clone())

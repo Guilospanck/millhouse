@@ -7039,3 +7039,164 @@ mod session {
         assert_eq!(env.fake.sim().controls(&id), [json!({"op": "reset"})]);
     }
 }
+
+// ---- Questions through `ask_owner`, answers in the session ----
+
+mod questions {
+    use super::*;
+    use millhouse::runner::AnswerError;
+
+    fn line(kind: &str, fields: Value) -> Value {
+        let mut l = json!({"v": 1, "at": "2026-11-26T10:00:00Z", "kind": kind});
+        l.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        l
+    }
+
+    /// A run whose agent step asks `q` first, then reports done; the ticket waits on it.
+    async fn asking(q: &str) -> (Env, String) {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake.sim().replies(&id, vec![AutoReply::Ask(q.into())]);
+        env.runner.tick().await;
+        eventually(|| ticket(&env, &id).status == Status::NeedsYou).await;
+        (env, id)
+    }
+
+    /// The session's view as the run record last saved it.
+    fn view_idle(env: &Env, id: &str) -> Option<bool> {
+        env.state
+            .get(id)
+            .and_then(|r| r.session)
+            .map(|s| s.view.idle)
+    }
+
+    /// The session turns busy: a prompt Claude starts itself (ruling C11), so no answer
+    /// is typed until its stop.
+    async fn busy(env: &Env, id: &str) {
+        eventually(|| view_idle(env, id) == Some(true)).await;
+        env.fake.sim().emit(
+            id,
+            line("prompt", json!({"steering": false, "answer": false})),
+        );
+        eventually(|| view_idle(env, id) == Some(false)).await;
+    }
+
+    fn answered(t: &Ticket) -> Vec<&str> {
+        t.history
+            .iter()
+            .filter(|h| h.text.starts_with("answered: "))
+            .map(|h| h.text.as_str())
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ask_owner_sets_needs_you_with_the_question() {
+        let (env, id) = asking("which db?").await;
+        let t = ticket(&env, &id);
+        let q = t.question.as_ref().expect("question");
+        assert_eq!((q.text.as_str(), q.step.as_str()), ("which db?", "agent"));
+        let rec = env.state.get(&id).expect("record");
+        let a = rec.asked.expect("asked");
+        assert_eq!((a.job.as_str(), a.text.as_str()), ("2", "which db?"));
+        assert_eq!(a.session_id, env.state.ticket(&id).session.unwrap().id);
+        assert!(a.answer.is_none() && a.choices.is_empty());
+        env.store
+            .set_status(&id, Status::Backlog, None, "owner")
+            .unwrap();
+        env.runner.wait_idle().await;
+        assert_eq!(ticket(&env, &id).status, Status::Backlog);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_typed_in_the_session_resumes_and_is_in_history() {
+        let (env, id) = asking("which db?").await;
+        env.fake.sim().owner_types(&id, "postgres");
+        env.runner.wait_idle().await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert_eq!(answered(&t), ["answered: postgres"]);
+        let a = t.history.iter().find(|h| h.text == "answered: postgres");
+        assert_eq!(a.unwrap().actor, "owner");
+        assert!(env.fake.sim().typed(&id).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn answer_from_the_api_is_typed_once_the_session_is_idle() {
+        let (env, id) = asking("which db?").await;
+        busy(&env, &id).await;
+        env.runner.answer(&id, "yes, use v2").await.unwrap();
+        tokio::time::sleep(POLL * 20).await;
+        assert!(env.fake.sim().typed(&id).is_empty(), "typed while busy");
+        assert_eq!(ticket(&env, &id).status, Status::NeedsYou);
+        env.fake.sim().emit(
+            &id,
+            line(
+                "stop",
+                json!({"reported": false, "nudged": false, "blocked": false}),
+            ),
+        );
+        env.runner.wait_idle().await;
+        assert_eq!(env.fake.sim().typed(&id), ["yes, use v2"]);
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert_eq!(answered(&t), ["answered: yes, use v2"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn answer_given_twice_is_typed_once() {
+        let (env, id) = asking("which db?").await;
+        busy(&env, &id).await;
+        env.runner.answer(&id, "v2").await.unwrap();
+        assert!(matches!(
+            env.runner.answer(&id, "v4").await,
+            Err(AnswerError::NotWaiting | AnswerError::NoRun)
+        ));
+        // The owner types too, before the session is idle: theirs is the answer.
+        env.fake.sim().owner_types(&id, "v3");
+        env.runner.wait_idle().await;
+        assert!(env.fake.sim().typed(&id).is_empty());
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert_eq!(answered(&t), ["answered: v3"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_report_with_a_question_pending_drops_the_question() {
+        let (env, id) = asking("which db?").await;
+        env.fake.sim().emit(
+            &id,
+            line(
+                "step_done",
+                json!({"step": "2", "result": "pass", "summary": "ok", "pr_url": PR}),
+            ),
+        );
+        env.runner.wait_idle().await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert!(t.question.is_none());
+        let note =
+            "comment: runner: agent reported with a question pending; question dropped: which db?";
+        assert!(t.history.iter().any(|h| h.text == note), "{:#?}", t.history);
+        assert!(answered(&t).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn done_ticket_refuses_an_answer() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        run_once(&env).await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        env.store
+            .set_status(&id, Status::Done, None, "owner")
+            .unwrap();
+        assert!(matches!(
+            env.runner.answer(&id, "yes").await,
+            Err(AnswerError::NotWaiting)
+        ));
+        assert!(env.fake.sim().typed(&id).is_empty());
+    }
+}

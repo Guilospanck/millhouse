@@ -735,11 +735,15 @@ fn record(
     }
 }
 
-/// Whether `rec` waits for the answer to its question: its job is the one that asked.
+/// Whether `rec` waits for the answer to its question: an interactive record's current
+/// step is the one that asked; a headless one's job is the one that asked.
 fn waits_for_answer(rec: &RunRecord) -> bool {
     rec.asked
         .as_ref()
-        .is_some_and(|a| rec.job.as_deref() == Some(a.job.as_str()))
+        .is_some_and(|a| match rec.plan.as_ref().filter(|p| p.interactive) {
+            Some(p) => step_id(p.index) == a.job,
+            None => rec.job.as_deref() == Some(a.job.as_str()),
+        })
 }
 
 /// Wait between polls, growing with consecutive transient errors. Never below `poll`, so
@@ -1641,7 +1645,11 @@ impl<T: OshTransport> Runner<T> {
     /// The owner's answer to the question ticket `id` waits on: 1 to `ANSWER_MAX_CHARS`
     /// characters, not only blanks. It is saved on the run's record first, then the
     /// ticket is set `working` (history `answered: …`); the waiting run sees both on its
-    /// next poll and resumes the step's session with it.
+    /// next poll and resumes the step's session with it. An interactive run's answer is
+    /// only saved on the record: the run types it into the idle session, and sets the
+    /// ticket `working` when the session takes it (the returned ticket is still
+    /// `needs_you`). If the owner types an answer in the session first, that one is the
+    /// answer and the saved one is dropped.
     pub async fn answer(&self, id: &str, text: &str) -> Result<Ticket, AnswerError> {
         if text.trim().is_empty() {
             return Err(AnswerError::Empty);
@@ -1671,6 +1679,22 @@ impl<T: OshTransport> Runner<T> {
         let mut rec = before.clone();
         if let Some(a) = rec.asked.as_mut() {
             a.answer = Some(text.to_string());
+        }
+        // In a session, the run types the answer once the session is idle, and its prompt
+        // event sets the ticket `working`: only the record is written here.
+        if rec.plan.as_ref().is_some_and(|p| p.interactive) {
+            let id2 = id.to_string();
+            let t = self
+                .with_store(move |s| s.get(&id2))
+                .await
+                .map_err(store_err)?;
+            if t.status != Status::NeedsYou {
+                return Err(AnswerError::NotWaiting);
+            }
+            self.with_state(move |s| s.put(rec))
+                .await
+                .map_err(|e| AnswerError::Store(e.to_string()))?;
+            return Ok(t);
         }
         let written = rec.clone();
         self.with_state(move |s| s.put(rec))
@@ -3856,7 +3880,9 @@ impl<T: OshTransport> Runner<T> {
             .await
     }
 
-    /// The follow loop of [`Self::run_prompt`].
+    /// The follow loop of [`Self::run_prompt`]. While a question of the step is pending
+    /// the run gives up its slot (it counts as waiting, which it no longer is once the
+    /// loop ends).
     #[allow(clippy::too_many_arguments)]
     async fn follow_prompt(
         &self,
@@ -3867,7 +3893,41 @@ impl<T: OshTransport> Runner<T> {
         step: &PlanStep,
         sid: &str,
         kind: PromptKind,
+        started_at: Option<Instant>,
+    ) -> Result<(), StepFail> {
+        let mut pending = None;
+        let r = self
+            .follow_prompt_inner(
+                id,
+                sandbox,
+                plan,
+                sess,
+                step,
+                sid,
+                kind,
+                started_at,
+                &mut pending,
+            )
+            .await;
+        if pending.is_some() {
+            lock(&self.inner.waiting).remove(id);
+        }
+        r
+    }
+
+    /// [`Self::follow_prompt`] with the step's pending question in `pending`.
+    #[allow(clippy::too_many_arguments)]
+    async fn follow_prompt_inner(
+        &self,
+        id: &str,
+        sandbox: &str,
+        plan: &mut SavedPlan,
+        sess: &mut SessionRun,
+        step: &PlanStep,
+        sid: &str,
+        kind: PromptKind,
         mut started_at: Option<Instant>,
+        pending: &mut Option<Asked>,
     ) -> Result<(), StepFail> {
         let name = step.name.as_str();
         let f = plan.files();
@@ -3878,8 +3938,13 @@ impl<T: OshTransport> Runner<T> {
         // Typed only on a view caught up with the event file: the session may have
         // changed since the view was last saved (the owner steering during `prepare`).
         let mut caught_up = false;
+        // The answer saved by `Runner::answer` has been typed (its prompt event follows).
+        let mut typed = false;
         loop {
             if let Some(r) = sess.view.reported(sid).cloned() {
+                if let Some(a) = pending.take() {
+                    self.drop_question(id, sandbox, plan, sess, &a).await?;
+                }
                 return judge_report(plan, step, kind, r);
             }
             if sess.view.given.as_deref() == Some(sid) && sess.view.nudged_stop {
@@ -3896,8 +3961,25 @@ impl<T: OshTransport> Runner<T> {
                     Err(e) => eprintln!("millhouse: runner: {id}: cannot type {NEXT_COMMAND}: {e}"),
                 }
             }
+            if caught_up
+                && !typed
+                && sess.view.idle
+                && pending.is_some()
+                && let Some(text) = self.saved_answer(id, sid).await
+            {
+                match ctl.type_text(sandbox, id, &f, &text).await {
+                    // Its prompt event (an answer) sets the ticket working.
+                    Ok(()) => (typed, sess.view.idle) = (true, false),
+                    Err(e) => eprintln!("millhouse: runner: {id}: cannot type the answer: {e}"),
+                }
+            }
             tokio::time::sleep(retry.wait(self.inner.poll)).await;
-            if self.left_working(id).await {
+            let left = if pending.is_some() {
+                self.left_asking(id).await
+            } else {
+                self.left_working(id).await
+            };
+            if left {
                 return Err(StepFail::Fatal(End::Cancelled));
             }
             if let Some(at) = started_at
@@ -3939,7 +4021,14 @@ impl<T: OshTransport> Runner<T> {
                     let quiet = events.is_empty();
                     for e in events {
                         match e {
-                            Ok(e) => self.apply_event(id, sess, e).await,
+                            Ok(e) => {
+                                self.apply_event(id, sess, e).await;
+                                self.question_event(id, sandbox, plan, sess, sid, pending)
+                                    .await?;
+                                if pending.is_none() {
+                                    typed = false;
+                                }
+                            }
                             Err(why) => {
                                 self.comment(id, &format!("runner: bad session event: {why}"))
                                     .await
@@ -3971,12 +4060,147 @@ impl<T: OshTransport> Runner<T> {
             }
             if sess.events_offset != before
                 && let Err(end) = self
-                    .save(record(id, sandbox, plan, None, None, Some(sess)))
+                    .save_asking(id, sandbox, plan, sess, pending.as_ref())
                     .await
             {
                 return Err(StepFail::Fatal(end));
             }
         }
+    }
+
+    /// After an event of prompt step `sid` was applied: an `ask_owner` with no question
+    /// pending puts the question on the record and the ticket (`needs_you`, the run's
+    /// slot given up); an answer to a pending one (typed by the owner, or the one the run
+    /// typed for `Runner::answer`) sets the ticket `working` with it and takes a slot
+    /// again. An answer typed by the owner before the saved one was typed wins: the saved
+    /// one goes with the question.
+    async fn question_event(
+        &self,
+        id: &str,
+        sandbox: &str,
+        plan: &SavedPlan,
+        sess: &mut SessionRun,
+        sid: &str,
+        pending: &mut Option<Asked>,
+    ) -> Result<(), StepFail> {
+        if pending.is_none()
+            && let Some((step, text)) = sess.view.asked.clone()
+            && step == sid
+        {
+            let a = Asked {
+                job: step,
+                session_id: sess.uuid.clone(),
+                text,
+                choices: vec![],
+                answer: None,
+                session_cost_usd: 0.0,
+            };
+            self.save(record(id, sandbox, plan, None, Some(&a), Some(sess)))
+                .await
+                .map_err(StepFail::Fatal)?;
+            let name = &plan.steps[plan.index].name;
+            match self.ask(id, name, &a).await {
+                Wrote::Done => {}
+                Wrote::Moved(_) => return Err(StepFail::Fatal(End::Cancelled)),
+                Wrote::Failed => {
+                    return Err(StepFail::Fatal(End::Blocked(
+                        "cannot save the question on the ticket".into(),
+                    )));
+                }
+            }
+            lock(&self.inner.admitted).remove(id);
+            lock(&self.inner.waiting).insert(id.to_string());
+            self.show_step(id, plan, None, Some(a.text.clone()), FirstLine::Owner);
+            *pending = Some(a);
+            return Ok(());
+        }
+        if pending.is_some()
+            && let Some(text) = sess.view.answer.take()
+        {
+            *pending = None;
+            lock(&self.inner.waiting).remove(id);
+            {
+                let _g = self.inner.answering.lock().await;
+                self.save(record(id, sandbox, plan, None, None, Some(sess)))
+                    .await
+                    .map_err(StepFail::Fatal)?;
+                let (id2, text2) = (id.to_string(), text);
+                if let Err(e) = self
+                    .with_store(move |s| s.answer_if(&id2, &text2, OWNER))
+                    .await
+                {
+                    eprintln!("millhouse: runner: {id}: cannot save the answer on the ticket: {e}");
+                }
+            }
+            self.wait_slot(id).await.map_err(StepFail::Fatal)?;
+            self.show_step(id, plan, None, None, FirstLine::Owner);
+        }
+        Ok(())
+    }
+
+    /// A step that reported with question `a` still pending: the question goes (from the
+    /// record, and from the ticket, which is `working` again), with a history note.
+    async fn drop_question(
+        &self,
+        id: &str,
+        sandbox: &str,
+        plan: &SavedPlan,
+        sess: &SessionRun,
+        a: &Asked,
+    ) -> Result<(), StepFail> {
+        lock(&self.inner.waiting).remove(id);
+        {
+            let _g = self.inner.answering.lock().await;
+            self.save(record(id, sandbox, plan, None, None, Some(sess)))
+                .await
+                .map_err(StepFail::Fatal)?;
+            self.guarded(id, Status::NeedsYou, |s, id, expect| {
+                s.set_status_if(id, expect, Status::Working, None, ACTOR)
+            })
+            .await;
+        }
+        let name = &plan.steps[plan.index].name;
+        let quote: String = a.text.chars().take(QUOTE_CHARS).collect();
+        let note =
+            format!("runner: {name} reported with a question pending; question dropped: {quote}");
+        self.comment(id, &note).await;
+        self.wait_slot(id).await.map_err(StepFail::Fatal)
+    }
+
+    /// The answer `Runner::answer` saved for the pending question of step `sid`.
+    async fn saved_answer(&self, id: &str, sid: &str) -> Option<String> {
+        let _g = self.inner.answering.lock().await;
+        self.inner
+            .state
+            .get(id)
+            .and_then(|r| r.asked)
+            .filter(|a| a.job == sid)
+            .and_then(|a| a.answer)
+    }
+
+    /// Save a prompt step's record with its pending question, keeping the answer
+    /// `Runner::answer` saved for it meanwhile.
+    async fn save_asking(
+        &self,
+        id: &str,
+        sandbox: &str,
+        plan: &SavedPlan,
+        sess: &SessionRun,
+        pending: Option<&Asked>,
+    ) -> Result<(), End> {
+        let _g = self.inner.answering.lock().await;
+        let asked = pending.map(|p| Asked {
+            answer: self
+                .inner
+                .state
+                .get(id)
+                .and_then(|r| r.asked)
+                .filter(|a| a.job == p.job)
+                .and_then(|a| a.answer),
+            ..p.clone()
+        });
+        self.save(record(id, sandbox, plan, None, asked.as_ref(), Some(sess)))
+            .await
     }
 
     /// A new tail of the event file from `sess.events_offset`, the old one cancelled.
@@ -5418,6 +5642,17 @@ impl<T: OshTransport> Runner<T> {
 
     /// Whether ticket `id` is gone or no longer in the status its run keeps it in
     /// (`stays`; `working` when absent). A store IO error is not taken as an owner change.
+    /// Whether the owner has moved ticket `id`, whose question is pending, out of
+    /// `needs_you` (other than to `working`, as an answer does).
+    async fn left_asking(&self, id: &str) -> bool {
+        let id2 = id.to_string();
+        match self.with_store(move |s| s.get(&id2)).await {
+            Ok(t) => !matches!(t.status, Status::NeedsYou | Status::Working),
+            Err(StoreError::Io(_)) => false,
+            Err(_) => true,
+        }
+    }
+
     async fn left_working(&self, id: &str) -> bool {
         let id2 = id.to_string();
         let stays = lock(&self.inner.stays)
