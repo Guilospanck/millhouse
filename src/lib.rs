@@ -15,6 +15,7 @@ pub mod playbooks;
 pub mod projects;
 pub mod runner;
 pub mod runner_state;
+pub mod session_ctl;
 pub mod session_events;
 pub mod setup;
 pub mod store;

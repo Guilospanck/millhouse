@@ -178,9 +178,13 @@ const PREPARE_LOCK: &str = prepare_lock!();
 const CLEANUP_LOCK: &str = cleanup_lock!();
 
 // Positional arguments: $1 project, $2 repository URL, $3 branch, $4 the ticket's folder
-// (`/sandbox/tickets/<id>`), or empty for a run recorded before per-ticket folders.
-// Ticket-derived values are never part of this text. The two hook files make Claude Code
-// refuse to stop until it has written the result file or a question. Under the git lock
+// (`/sandbox/tickets/<id>`), or empty for a run recorded before per-ticket folders, $5
+// `new` or `follow` (a follow-up run). Ticket-derived values are never part of this text.
+// The two hook files make Claude Code refuse to stop until it has written the result file
+// or a question. Then the interactive session's files (`session_ctl::install_snippet`:
+// mh.py, its settings, MCP config, the plugin and the `/next` user command), each written
+// to a temp file and renamed, since other tickets' hooks run them; exit 3 without python3.
+// Under the git lock
 // (several tickets of the project prepare in one sandbox): one clone per project at
 // `/sandbox/$1`, cloned or fetched (and `origin/HEAD` set again, in case the remote's
 // default branch changed); a fresh sandbox has no git identity, so one is set in the clone
@@ -192,7 +196,10 @@ const CLEANUP_LOCK: &str = cleanup_lock!();
 // out in one place only. With an
 // empty `$4`, the old layout: `$3` checked out in the clone itself. Last, the ticket's
 // earlier result, verdict, question and screenshots are removed, so only this run's agent
-// can write what the runner reads; no other ticket's files are touched.
+// can write what the runner reads; no other ticket's files are touched. Before the lock is
+// released, Claude Code's first-run state is seeded for the worktree
+// (`session_ctl::seed_snippet`). A new run (not a follow-up) also removes the ticket's
+// event file.
 const PREPARE_SCRIPT: &str = concat!(
     r#"set -eu
 mkdir -p /sandbox/.millhouse
@@ -210,12 +217,15 @@ echo "Write $MILLHOUSE_RESULT_FILE, or $question if you need the owner's decisio
 exit 2
 EOF
 chmod +x /sandbox/.millhouse/stop-hook.sh
-case "$1" in ""|.*|*/*) echo "bad project name" >&2; exit 2;; esac
+"#,
+    crate::session_ctl::install_snippet!(),
+    r#"case "$1" in ""|.*|*/*) echo "bad project name" >&2; exit 2;; esac
 case "$4" in
   */..|*/../*) echo "bad ticket folder" >&2; exit 2;;
   ""|/sandbox/tickets/?*) ;;
   *) echo "bad ticket folder" >&2; exit 2;;
 esac
+case "${5-}" in new|follow) ;; *) echo "bad run mode" >&2; exit 2;; esac
 "#,
     prepare_lock!(),
     r#"dir="/sandbox/$1"
@@ -252,16 +262,22 @@ elif [ ! -e "$4/repo/.git" ]; then
     git worktree add --orphan -b "$3" "$4/repo"
   fi
 fi
-trap - EXIT
+if [ -n "$4" ]; then wt="$4/repo"; else wt="$dir"; fi
+"#,
+    crate::session_ctl::seed_snippet!(),
+    r#"trap - EXIT
 unlock
 files="${4:-/sandbox}"
 rm -f -- "$files/result.json" "$files/step-result.json" "$files/question.json"
 rm -rf -- "$files/screenshots" && mkdir -p "$files/screenshots"
+if [ "$5" = new ]; then rm -f -- "$files/events.jsonl"; fi
 "#
 );
 
 // Positional arguments: $1 project, $2 branch, $3 the ticket's folder
-// (`/sandbox/tickets/<id>`). Ticket-derived values are never part of this text. Under the
+// (`/sandbox/tickets/<id>`), $4 the ticket id (its folder must be `/sandbox/tickets/$4`).
+// Ticket-derived values are never part of this text. First the ticket's tmux session (its
+// Claude) is killed, gone already being fine. Under the
 // same git lock as prepare: the worktree `$3/repo` is removed (one already gone is fine),
 // then the folder `$3`, stale worktree entries are pruned, and the local branch `$2` is
 // deleted (missing is fine; the worktree goes first, since git refuses to delete a branch
@@ -279,6 +295,9 @@ case "$3" in
   /sandbox/tickets/?*) ;;
   *) echo "bad ticket folder" >&2; exit 2;;
 esac
+case "$4" in ""|.*|*/*|-*) echo "bad ticket id" >&2; exit 2;; esac
+[ "$3" = "/sandbox/tickets/$4" ] || { echo "bad ticket folder" >&2; exit 2; }
+tmux kill-session -t "=$4" 2>/dev/null || :
 mkdir -p /sandbox/.millhouse
 "#,
     cleanup_lock!(),
@@ -759,6 +778,7 @@ pub fn build_plan(
                 repo_url,
                 &branch,
                 &files.dir,
+                "new",
             ]
             .map(String::from)
             .to_vec(),
@@ -831,6 +851,9 @@ pub fn follow_up_plan(
         default_max_secs,
         started,
     );
+    if let Some(Action::Exec { argv, .. }) = p.steps.first_mut().map(|s| &mut s.action) {
+        *argv.last_mut().expect("prepare has arguments") = "follow".into();
+    }
     let files = p.files();
     let mut line = format!("{FOLLOW_UP_LEAD}{first}\n\n{}", rule_result(&files));
     if let Some(url) = &t.pr_url {
@@ -1483,7 +1506,7 @@ mod tests {
         assert!(a[2].contains("checkout -b"));
         assert!(a[2].contains("git worktree add"));
         // A legacy run has no ticket folder: the old layout.
-        assert_eq!(&a[3..], ["sh", "app", URL, "millhouse/t-1", ""]);
+        assert_eq!(&a[3..], ["sh", "app", URL, "millhouse/t-1", "", "new"]);
         assert!(!a[2].contains("t-1") && !a[2].contains("example.com"));
         assert!(legacy().after.is_empty());
     }
@@ -1493,7 +1516,14 @@ mod tests {
         let p = full();
         assert_eq!(
             &argv(&p.steps[0])[3..],
-            ["sh", "app", URL, "millhouse/t-1", "/sandbox/tickets/t-1"]
+            [
+                "sh",
+                "app",
+                URL,
+                "millhouse/t-1",
+                "/sandbox/tickets/t-1",
+                "new"
+            ]
         );
     }
 
@@ -2241,6 +2271,176 @@ mod tests {
         );
     }
 
+    /// The body of the quoted heredoc that writes `path` through `$f.tmp.$$` and `mv -f`.
+    fn installed(path: &str, marker: &str) -> &'static str {
+        let head = format!("f={path}\ncat > \"$f.tmp.$$\" <<'{marker}'\n");
+        let at = PREPARE_SCRIPT
+            .find(&head)
+            .unwrap_or_else(|| panic!("no heredoc for {path}"))
+            + head.len();
+        let tail = format!("\n{marker}\nmv -f \"$f.tmp.$$\" \"$f\"\n");
+        let end = PREPARE_SCRIPT[at - 1..]
+            .find(&tail)
+            .unwrap_or_else(|| panic!("no end for {path}"))
+            + at
+            - 1;
+        &PREPARE_SCRIPT[at..end + 1]
+    }
+
+    #[test]
+    fn prepare_writes_mh_py_settings_mcp_and_plugin() {
+        use crate::session_ctl::{
+            CLAUDE_CONFIG, MCP_CONFIG, MCP_JSON, MH_PATH, MH_PY, NEXT_COMMAND_MD, PLUGIN_DIR,
+            SESSION_SETTINGS, SETTINGS_JSON, USER_NEXT_COMMAND_FILE,
+        };
+        assert!(!MH_PY.contains("MILLHOUSE_MH_PY_END"));
+        assert!(MH_PY.ends_with('\n'));
+        assert_eq!(installed(MH_PATH, "MILLHOUSE_MH_PY_END"), MH_PY);
+        for (path, body) in [
+            (SESSION_SETTINGS.to_string(), SETTINGS_JSON),
+            (MCP_CONFIG.to_string(), MCP_JSON),
+            (format!("{PLUGIN_DIR}/commands/next.md"), NEXT_COMMAND_MD),
+            (USER_NEXT_COMMAND_FILE.into(), NEXT_COMMAND_MD),
+        ] {
+            assert!(!body.contains("MILLHOUSE_EOF"), "{path}");
+            assert_eq!(
+                installed(&path, "MILLHOUSE_EOF"),
+                format!("{body}\n"),
+                "{path}"
+            );
+        }
+        let plugin: Value = serde_json::from_str(installed(
+            &format!("{PLUGIN_DIR}/.claude-plugin/plugin.json"),
+            "MILLHOUSE_EOF",
+        ))
+        .unwrap();
+        assert_eq!(plugin["name"], "millhouse");
+        assert!(PREPARE_SCRIPT.contains(&format!("python3 - {CLAUDE_CONFIG} \"$wt\"")));
+        // The files are installed before any ticket value is looked at.
+        let first_case = PREPARE_SCRIPT.find("case \"$1\"").unwrap();
+        assert!(PREPARE_SCRIPT.find("command -v python3").unwrap() < first_case);
+        assert!(PREPARE_SCRIPT.find(MH_PY).unwrap() < first_case);
+    }
+
+    #[test]
+    fn prepare_without_python3_exits_3() {
+        let check = PREPARE_SCRIPT
+            .lines()
+            .find(|l| l.starts_with("command -v python3"))
+            .expect("python check");
+        let empty = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", check])
+            .env("PATH", empty.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "the sandbox image has no python3\n"
+        );
+    }
+
+    #[test]
+    fn prepare_installs_the_files_and_seeds_claudes_first_run_state() {
+        use crate::session_ctl::{MH_PY, SETTINGS_JSON};
+        let f = GitFixture::new();
+        let root = f.root();
+        // What the owner's agent-setup sync or an earlier Claude left is kept.
+        let cfg = root.join(".claude.json");
+        std::fs::write(
+            &cfg,
+            r#"{"theme":"light","oauthAccount":{"x":1},"projects":{"/elsewhere":{"hasTrustDialogAccepted":false,"k":2}}}"#,
+        )
+        .unwrap();
+        f.prepare("T-1");
+        let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
+        assert_eq!(read(".millhouse/mh.py"), MH_PY);
+        let at_root = |t: &str| t.replace("/sandbox", root.to_str().unwrap());
+        assert_eq!(
+            read(".millhouse/session-settings.json"),
+            format!("{}\n", at_root(SETTINGS_JSON))
+        );
+        assert!(root.join(".claude/commands/next.md").is_file());
+        assert!(
+            root.join(".millhouse/plugin/.claude-plugin/plugin.json")
+                .is_file()
+        );
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(v["theme"], "light");
+        assert_eq!(v["oauthAccount"], serde_json::json!({"x":1}));
+        assert_eq!(v["hasCompletedOnboarding"], true);
+        assert_eq!(v["bypassPermissionsModeAccepted"], true);
+        assert_eq!(v["projects"]["/elsewhere"]["k"], 2);
+        let wt = f.worktree("T-1");
+        assert_eq!(
+            v["projects"][wt.to_str().unwrap()]["hasTrustDialogAccepted"],
+            true
+        );
+        // A fresh home gets a theme too, so no picker shows; no temp file is left.
+        std::fs::remove_file(&cfg).unwrap();
+        f.prepare("T-2");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(v["theme"], "dark");
+        assert_eq!(
+            v["projects"][f.worktree("T-2").to_str().unwrap()]["hasTrustDialogAccepted"],
+            true
+        );
+        for d in [
+            root.clone(),
+            root.join(".millhouse"),
+            root.join(".claude/commands"),
+        ] {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let name = e.unwrap().file_name();
+                assert!(!name.to_string_lossy().contains(".tmp."), "{name:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_removes_the_event_file_only_on_a_new_run() {
+        let f = GitFixture::new();
+        f.prepare("T-1");
+        let ev = f.ticket_dir("T-1").join("events.jsonl");
+        std::fs::write(&ev, "old\n").unwrap();
+        let mut c = f.prepare_cmd("T-1");
+        // As follow_up_plan gives it.
+        let mut args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into()).collect();
+        assert_eq!(args.last().map(String::as_str), Some("new"));
+        *args.last_mut().unwrap() = "follow".into();
+        c = std::process::Command::new("sh");
+        c.args(&args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        ok(c.output().unwrap());
+        assert!(ev.exists());
+        f.prepare("T-1");
+        assert!(!ev.exists());
+        args.pop();
+        args.push("other".into());
+        let out = std::process::Command::new("sh")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+    }
+
+    #[test]
+    fn cleanup_kills_the_ticket_session_first() {
+        let f = GitFixture::new();
+        f.prepare("T-1");
+        ok(f.cleanup("T-1"));
+        // The stub tmux saw the ticket folder still there.
+        assert_eq!(f.tmux_log(), "kill-session -t =T-1 dir-present\n");
+        for id in ["", "../x", "-x", "T-2", "a/b"] {
+            f.prepare("T-1");
+            let out = f.cleanup_with("app", "millhouse/T-1", "/sandbox/tickets/T-1", id);
+            assert_eq!(out.status.code(), Some(2), "{id:?}");
+        }
+        assert_eq!(f.tmux_log(), "kill-session -t =T-1 dir-present\n");
+    }
+
     /// A bare repository standing in for the remote, its `HEAD` on `main` with one commit,
     /// and a temp root standing in for `/sandbox`.
     struct GitFixture {
@@ -2380,7 +2580,9 @@ mod tests {
         fn bin_without_flock(&self) -> std::path::PathBuf {
             let bin = self.tmp.path().join("bin");
             std::fs::create_dir(&bin).unwrap();
-            for tool in ["sh", "git", "mkdir", "cat", "chmod", "rm", "find", "sleep"] {
+            for tool in [
+                "sh", "git", "mkdir", "cat", "chmod", "rm", "find", "sleep", "mv", "python3",
+            ] {
                 let out = std::process::Command::new("sh")
                     .args(["-c", "command -v \"$1\"", "sh", tool])
                     .output()
@@ -2403,15 +2605,57 @@ mod tests {
     }
 
     impl GitFixture {
+        /// A folder holding a stub `tmux` that logs its arguments (and whether the ticket
+        /// folder `$TICKET_DIR` still exists) to `tmux.log`, so no test reaches the host's
+        /// tmux server.
+        fn stub_tmux(&self) -> std::path::PathBuf {
+            let bin = self.tmp.path().join("stub-bin");
+            if !bin.exists() {
+                std::fs::create_dir(&bin).unwrap();
+                let log = self.tmp.path().join("tmux.log");
+                let script = format!(
+                    "#!/bin/sh\nif [ -d \"$TICKET_DIR\" ]; then d=dir-present; else d=dir-gone; fi\necho \"$* $d\" >> '{}'\nexit 1\n",
+                    log.display()
+                );
+                let tmux = bin.join("tmux");
+                std::fs::write(&tmux, script).unwrap();
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            bin
+        }
+
+        fn tmux_log(&self) -> String {
+            std::fs::read_to_string(self.tmp.path().join("tmux.log")).unwrap_or_default()
+        }
+
+        /// `PATH` with the stub `tmux` first.
+        fn stub_path(&self) -> String {
+            format!(
+                "{}:{}",
+                self.stub_tmux().display(),
+                std::env::var("PATH").unwrap_or_default()
+            )
+        }
+
         /// `CLEANUP_SCRIPT` for ticket `id` with the given arguments, under the temp root.
-        fn cleanup_with(&self, project: &str, branch: &str, dir: &str) -> std::process::Output {
+        fn cleanup_with(
+            &self,
+            project: &str,
+            branch: &str,
+            dir: &str,
+            id: &str,
+        ) -> std::process::Output {
             let root = self.root();
             let root = root.to_str().unwrap();
+            let dir = dir.replace("/sandbox", root);
             std::process::Command::new("sh")
                 .args(["-c", &CLEANUP_SCRIPT.replace("/sandbox", root), "sh"])
-                .args([project, branch, &dir.replace("/sandbox", root)])
+                .args([project, branch, &dir, id])
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("PATH", self.stub_path())
+                .env("TICKET_DIR", &dir)
                 .output()
                 .unwrap()
         }
@@ -2421,6 +2665,7 @@ mod tests {
                 "app",
                 &format!("millhouse/{id}"),
                 &format!("/sandbox/tickets/{id}"),
+                id,
             )
         }
 
@@ -2568,8 +2813,10 @@ mod tests {
             let mut c = std::process::Command::new("sh");
             c.args(["-c", &script, "sh", "app", "millhouse/T-1"])
                 .arg(f.ticket_dir("T-1"))
+                .arg("T-1")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1");
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("PATH", f.stub_path());
             if let Some(bin) = &bin {
                 c.env("PATH", bin);
             }
@@ -2602,7 +2849,7 @@ mod tests {
             ("app", "millhouse/T-1", "/sandbox/tickets/../x"),
             ("app", "millhouse/T-1", "/etc"),
         ] {
-            let out = f.cleanup_with(p, b, d);
+            let out = f.cleanup_with(p, b, d, "T-1");
             assert_eq!(out.status.code(), Some(2), "{p:?} {b:?} {d:?}");
         }
         assert!(f.worktree("T-1").join(".git").exists());
@@ -3793,6 +4040,8 @@ mod tests {
         };
         let p = follow_up(&sel, &ticket());
         assert_eq!(names(&p), ["prepare", FOLLOW_UP, "check-result", "a1"]);
+        // A follow-up keeps the ticket's event file.
+        assert_eq!(argv(&p.steps[0]).last().map(String::as_str), Some("follow"));
         let s = &p.steps[1];
         assert!(s.claude);
         assert_eq!(s.phase, Phase::Agent);

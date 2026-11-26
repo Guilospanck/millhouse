@@ -123,6 +123,8 @@ fn setup_agent<T: OshTransport>(
     fake.answer_no_screenshots(true);
     // Only the question tests leave a question file.
     fake.answer_no_question(true);
+    // The sandbox's sessions are simulated; their calls stay out of `calls()`.
+    fake.sim().on();
     let state = RunnerState::open(dir.path().join("runner-state.json")).unwrap();
     let extras = RunnerExtras {
         status: status.clone(),
@@ -2017,10 +2019,12 @@ async fn stale_result_file_in_a_reused_sandbox_never_counts() {
     assert_eq!(prepare[7], files(&id).dir);
 }
 
-/// Whether `argv` is `prepare` given a ticket folder (`$4`), whose result file it removes.
+/// Whether `argv` is a new run's `prepare` given a ticket folder (`$4`), whose result file
+/// it removes.
 fn removes_ticket_result(argv: &[String]) -> bool {
-    argv.len() == 8
+    argv.len() == 9
         && argv[7].starts_with("/sandbox/tickets/")
+        && argv[8] == "new"
         && argv[2].lines().any(|l| {
             l == r#"rm -f -- "$files/result.json" "$files/step-result.json" "$files/question.json""#
         })
@@ -6135,7 +6139,7 @@ async fn done_ticket_is_cleaned_once() {
     let calls = cleanup_calls(&env);
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0]["name"], json!("mh-p-app"));
-    // Positional arguments only: project, branch, ticket folder.
+    // Positional arguments only: project, branch, ticket folder, ticket id.
     assert_eq!(
         calls[0]["argv"],
         json!([
@@ -6145,7 +6149,8 @@ async fn done_ticket_is_cleaned_once() {
             "sh",
             "app",
             format!("millhouse/{id}"),
-            format!("/sandbox/tickets/{id}")
+            format!("/sandbox/tickets/{id}"),
+            id
         ])
     );
     let t = ticket(&env, &id);

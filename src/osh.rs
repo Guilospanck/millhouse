@@ -684,6 +684,307 @@ pub struct FakeTransport {
     outputs: Mutex<HashMap<String, Arc<[u8]>>>,
     no_screenshots: std::sync::atomic::AtomicBool,
     no_question: std::sync::atomic::AtomicBool,
+    sim: SessionSim,
+}
+
+/// What the simulated session does when it is handed a step: the report it makes.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum AutoReply {
+    /// `step_done` with `result: pass` (and the pull request, when given).
+    Done(Option<String>),
+    /// `step_done` with `result: fail` and this summary.
+    Fail(String),
+    /// `step_stuck` with this reason.
+    Stuck(String),
+    /// `ask_owner` with this question.
+    Ask(String),
+    /// No report: only the stop.
+    Silent,
+}
+
+#[derive(Default)]
+struct SimTicket {
+    alive: bool,
+    events: Vec<u8>,
+    /// Where the tail job's output starts in `events`.
+    tail_from: usize,
+    auto: Option<AutoReply>,
+    typed: Vec<String>,
+    controls: Vec<Value>,
+    /// The step of the waiting `next.json`.
+    next: Option<String>,
+    session: Vec<u8>,
+}
+
+/// A simulation of the tickets' Claude sessions in the sandbox, for tests. While `on`, it
+/// answers the session scripts (`START_SCRIPT`, `TYPE_SCRIPT`, `CONTROL_SCRIPT`), the
+/// `tmux has-session` probe, `mh.py slice` and the event tail job (`events-<ticket>`);
+/// those calls are not recorded in [`FakeTransport::calls`]. A waiting step
+/// (`Control::Next`) is given when `NEXT_COMMAND` (or the plugin form) is typed or is the
+/// first prompt of a start: the sim then emits `given`, the ticket's [`AutoReply`] and a
+/// `stop` (`reported` true after a `step_done` or `step_stuck`).
+#[doc(hidden)]
+#[derive(Default)]
+pub struct SessionSim {
+    on: std::sync::atomic::AtomicBool,
+    tickets: Mutex<HashMap<String, SimTicket>>,
+}
+
+fn sim_line(mut line: Value) -> Vec<u8> {
+    use time::format_description::well_known::Rfc3339;
+    let at = time::OffsetDateTime::now_utc()
+        .replace_nanosecond(0)
+        .ok()
+        .and_then(|t| t.format(&Rfc3339).ok())
+        .unwrap_or_default();
+    line["v"] = json!(1);
+    line["at"] = json!(at);
+    let mut b = serde_json::to_vec(&line).unwrap_or_default();
+    b.push(b'\n');
+    b
+}
+
+fn exec_reply(code: i64, stdout: &str, stderr: &str) -> Result<Value, OshError> {
+    Ok(json!({"exit_code": code, "stdout": stdout, "stderr": stderr}))
+}
+
+fn is_next_command(s: &str) -> bool {
+    let s = s.trim();
+    s == crate::session_ctl::NEXT_COMMAND || s == crate::session_ctl::NEXT_COMMAND_PLUGIN
+}
+
+#[doc(hidden)]
+impl SessionSim {
+    pub fn on(&self) {
+        self.on.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn with<R>(&self, ticket: &str, f: impl FnOnce(&mut SimTicket) -> R) -> R {
+        f(self
+            .tickets
+            .lock()
+            .unwrap()
+            .entry(ticket.to_string())
+            .or_default())
+    }
+
+    /// Appends `line` as given (one line, a newline added) to the ticket's event file.
+    pub fn emit(&self, ticket: &str, line: Value) {
+        self.with(ticket, |t| {
+            t.events
+                .extend(serde_json::to_vec(&line).unwrap_or_default());
+            t.events.push(b'\n');
+        });
+    }
+
+    /// The report the ticket's session makes for every step given from now on.
+    pub fn auto(&self, ticket: &str, reply: AutoReply) {
+        self.with(ticket, |t| t.auto = Some(reply));
+    }
+
+    /// Every text typed into the ticket's session, in order.
+    pub fn typed(&self, ticket: &str) -> Vec<String> {
+        self.with(ticket, |t| t.typed.clone())
+    }
+
+    /// Every control change, in order: `{"op": "next", "step", "kind", "prompt"}`,
+    /// `{"op": "hold" | "release" | "steer" | "unsteer" | "reset"}`.
+    pub fn controls(&self, ticket: &str) -> Vec<Value> {
+        self.with(ticket, |t| t.controls.clone())
+    }
+
+    /// The ticket's tmux session goes away (a sandbox restart).
+    pub fn kill(&self, ticket: &str) {
+        self.with(ticket, |t| t.alive = false);
+    }
+
+    /// The ticket's main session file (under `-sandbox-tickets-<id>-repo/`) is `lines`.
+    pub fn session_file(&self, ticket: &str, lines: &[&str]) {
+        self.with(ticket, |t| {
+            t.session = lines
+                .iter()
+                .flat_map(|l| format!("{l}\n").into_bytes())
+                .collect();
+        });
+    }
+
+    fn give(t: &mut SimTicket) {
+        let Some(step) = t.next.take() else {
+            return;
+        };
+        t.events
+            .extend(sim_line(json!({"kind": "given", "step": step})));
+        let reply = t.auto.clone().unwrap_or(AutoReply::Silent);
+        let report = match &reply {
+            AutoReply::Done(pr) => {
+                let mut v =
+                    json!({"kind": "step_done", "step": step, "result": "pass", "summary": "done"});
+                if let Some(u) = pr {
+                    v["pr_url"] = json!(u);
+                }
+                Some(v)
+            }
+            AutoReply::Fail(s) => {
+                Some(json!({"kind": "step_done", "step": step, "result": "fail", "summary": s}))
+            }
+            AutoReply::Stuck(r) => Some(json!({"kind": "step_stuck", "step": step, "reason": r})),
+            AutoReply::Ask(q) => Some(json!({"kind": "ask_owner", "step": step, "question": q})),
+            AutoReply::Silent => None,
+        };
+        if let Some(r) = report {
+            t.events.extend(sim_line(r));
+        }
+        let reported = matches!(
+            reply,
+            AutoReply::Done(_) | AutoReply::Fail(_) | AutoReply::Stuck(_)
+        );
+        t.events.extend(sim_line(
+            json!({"kind": "stop", "reported": reported, "nudged": false, "blocked": false}),
+        ));
+    }
+
+    /// The sim's answer to a call it handles, `None` for any other call.
+    fn answer(&self, tool: &str, args: &Value) -> Option<Result<Value, OshError>> {
+        use crate::session_ctl::{CONTROL_SCRIPT, MH_PATH, START_SCRIPT, TYPE_SCRIPT};
+        if !self.on.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        let events_job = |a: &Value| {
+            a["job"]
+                .as_str()
+                .and_then(|j| j.strip_prefix("events-"))
+                .map(String::from)
+        };
+        match tool {
+            "job_output" => {
+                let ticket = events_job(args)?;
+                let at = |k: &str| args[k].as_u64().unwrap_or(0);
+                let out = self.with(&ticket, |t| {
+                    t.events[t.tail_from.min(t.events.len())..].to_vec()
+                });
+                return Some(osh_output_reply(
+                    &out,
+                    at("stdout_offset"),
+                    at("stderr_offset"),
+                ));
+            }
+            "job_status" => {
+                events_job(args)?;
+                return Some(Ok(json!({"state": "running"})));
+            }
+            "job_cancel" => {
+                events_job(args)?;
+                return Some(Ok(json!({})));
+            }
+            "sandbox_exec" => {}
+            _ => return None,
+        }
+        let argv: Vec<&str> = args["argv"]
+            .as_array()?
+            .iter()
+            .map(|v| v.as_str().unwrap_or(""))
+            .collect();
+        match argv.as_slice() {
+            ["tmux", "has-session", "-t", target] => {
+                let ticket = target.strip_prefix('=')?;
+                let alive = self.with(ticket, |t| t.alive);
+                Some(exec_reply(if alive { 0 } else { 1 }, "", ""))
+            }
+            ["tail", "-c", from, "-F", "--", path] => {
+                let ticket = path
+                    .strip_prefix("/sandbox/tickets/")?
+                    .strip_suffix("/events.jsonl")?;
+                let from: usize = from.strip_prefix('+')?.parse().ok()?;
+                self.with(ticket, |t| t.tail_from = from.saturating_sub(1));
+                Some(Ok(json!({"job": format!("events-{ticket}")})))
+            }
+            ["python3", mh, "slice", path, offset, max] if *mh == MH_PATH => {
+                let (offset, max): (usize, usize) = (offset.parse().ok()?, max.parse().ok()?);
+                let tickets = self.tickets.lock().unwrap();
+                let data = tickets
+                    .iter()
+                    .find(|(id, _)| {
+                        let dir = format!("/-sandbox-tickets-{id}-repo/");
+                        path.find(&dir)
+                            .is_some_and(|i| !path[i + dir.len()..].contains('/'))
+                    })
+                    .map(|(_, t)| t.session.clone())
+                    .unwrap_or_default();
+                let (mut out, mut next) = (String::new(), offset.min(data.len()));
+                for line in data[next..].split_inclusive(|b| *b == b'\n') {
+                    if !line.ends_with(b"\n") || (!out.is_empty() && out.len() + line.len() > max) {
+                        break;
+                    }
+                    out.push_str(&String::from_utf8_lossy(line));
+                    next += line.len();
+                }
+                out.push_str(&format!(
+                    "{}\n",
+                    json!({"type": "millhouse_slice", "next": next, "size": data.len()})
+                ));
+                Some(exec_reply(0, &out, ""))
+            }
+            ["sh", "-c", script, "sh", rest @ ..] if *script == START_SCRIPT => {
+                let ticket = rest.first()?;
+                let mut extra = rest.get(5..).unwrap_or_default();
+                let mut first = None;
+                while let Some((head, tail)) = extra.split_first() {
+                    if matches!(*head, "--model" | "--effort") && !tail.is_empty() {
+                        extra = &tail[1..];
+                    } else {
+                        first = Some(*head);
+                        extra = tail;
+                    }
+                }
+                Some(self.with(ticket, |t| {
+                    if t.alive {
+                        return exec_reply(0, "alive\n", "");
+                    }
+                    t.alive = true;
+                    if first.is_some_and(is_next_command) {
+                        Self::give(t);
+                    }
+                    exec_reply(0, "started\n", "")
+                }))
+            }
+            ["sh", "-c", script, "sh", ticket, _dir, text] if *script == TYPE_SCRIPT => {
+                Some(self.with(ticket, |t| {
+                    if !t.alive {
+                        return exec_reply(1, "", &format!("can't find session: {ticket}"));
+                    }
+                    t.typed.push(text.to_string());
+                    if is_next_command(text) {
+                        Self::give(t);
+                    }
+                    exec_reply(0, "", "")
+                }))
+            }
+            ["sh", "-c", script, "sh", dir, op, data @ ..] if *script == CONTROL_SCRIPT => {
+                let ticket = dir.strip_prefix("/sandbox/tickets/")?;
+                Some(self.with(ticket, |t| {
+                    let mut rec = json!({"op": op});
+                    match *op {
+                        "next" => {
+                            let v: Value = data
+                                .first()
+                                .and_then(|d| serde_json::from_str(d).ok())
+                                .unwrap_or_default();
+                            t.next = v["step"].as_str().map(String::from);
+                            for k in ["step", "kind", "prompt"] {
+                                rec[k] = v[k].clone();
+                            }
+                        }
+                        "reset" => t.next = None,
+                        _ => {}
+                    }
+                    t.controls.push(rec);
+                    exec_reply(0, "", "")
+                }))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[doc(hidden)]
@@ -716,6 +1017,10 @@ impl FakeTransport {
             .store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
+    pub fn sim(&self) -> &SessionSim {
+        &self.sim
+    }
+
     pub fn calls(&self) -> Vec<(String, Value)> {
         self.calls.lock().unwrap().clone()
     }
@@ -732,6 +1037,9 @@ impl FakeTransport {
 
 impl OshTransport for FakeTransport {
     async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+        if let Some(r) = self.sim.answer(tool, &args) {
+            return r;
+        }
         let argv = &args["argv"];
         if tool == "sandbox_exec"
             && argv.as_array().map(Vec::len) == Some(5)
