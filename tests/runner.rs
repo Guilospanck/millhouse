@@ -2596,14 +2596,14 @@ mod playbooks {
         assert_eq!(ticket(&env, &id).status, Status::InReview);
         assert_eq!(
             env.fake.sim().typed(&id),
-            [millhouse::session_ctl::NEXT_COMMAND]
+            [millhouse::session_ctl::NEXT_COMMAND_PLUGIN]
         );
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_hand_back_during_the_after_step_job_of_a_steered_report_waits_for_a_stop() {
         use millhouse::runner::HandBack;
-        use millhouse::session_ctl::NEXT_COMMAND;
+        use millhouse::session_ctl::NEXT_COMMAND_PLUGIN;
         let line = |kind: &str, fields: Value| {
             let mut l = json!({"v": 1, "at": "2026-11-26T10:00:00Z", "kind": kind});
             l.as_object_mut()
@@ -2670,7 +2670,7 @@ mod playbooks {
         assert_eq!(env.runner.hand_back(&id).await, Ok(HandBack::Typed));
         env.runner.wait_idle().await;
         assert_eq!(ticket(&env, &id).status, Status::InReview);
-        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND]);
+        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND_PLUGIN]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -5590,7 +5590,7 @@ async fn ticket_waiting_on_another_sync_says_so() {
 mod session {
     use super::*;
     use millhouse::runner::SESSION_START_LOST;
-    use millhouse::session_ctl::NEXT_COMMAND;
+    use millhouse::session_ctl::NEXT_COMMAND_PLUGIN;
 
     /// A runner whose playbooks are `files` (name, text).
     fn with_playbooks(files: &[(&str, &str)]) -> Env {
@@ -5666,7 +5666,7 @@ mod session {
         let starts = env.fake.sim().starts(&id);
         assert_eq!(starts.len(), 1);
         assert_eq!(starts[0][4], "new");
-        assert_eq!(starts[0].last().unwrap(), NEXT_COMMAND);
+        assert_eq!(starts[0].last().unwrap(), NEXT_COMMAND_PLUGIN);
         assert!(env.fake.sim().typed(&id).is_empty());
         assert_eq!(env.state.ticket(&id).session.unwrap().id, starts[0][3]);
         assert!(env.state.all().is_empty());
@@ -5685,7 +5685,10 @@ mod session {
         let starts = env.fake.sim().starts(&id);
         assert_eq!(starts.len(), 1, "{starts:?}");
         let extra = &starts[0][5..];
-        assert_eq!(extra, ["--model", "opus", "--effort", "high", NEXT_COMMAND]);
+        assert_eq!(
+            extra,
+            ["--model", "opus", "--effort", "high", NEXT_COMMAND_PLUGIN]
+        );
         let n = nexts(&env, &id);
         assert_eq!(n.len(), 2);
         assert_eq!(
@@ -6168,7 +6171,7 @@ mod session {
         let t = ticket(&env, &id);
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
         // Typed once that stop came, with no `/next` from the owner.
-        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND]);
+        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND_PLUGIN]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -6394,7 +6397,7 @@ mod steering {
     use super::*;
     use millhouse::runner::{HandBack, HandBackError};
     use millhouse::runner_state::{StepProgress, steering_line};
-    use millhouse::session_ctl::NEXT_COMMAND;
+    use millhouse::session_ctl::NEXT_COMMAND_PLUGIN;
 
     const REVIEW: &str = "[[after]]\nname = \"review\"\ninstruction = \"Review the diff.\"\n";
 
@@ -6497,7 +6500,11 @@ mod steering {
             .unwrap();
         assert_eq!(next["step"], "4");
         assert!(
-            !env.fake.sim().typed(&id).iter().any(|t| t == NEXT_COMMAND),
+            !env.fake
+                .sim()
+                .typed(&id)
+                .iter()
+                .any(|t| t == NEXT_COMMAND_PLUGIN),
             "{:?}",
             env.fake.sim().typed(&id)
         );
@@ -6519,7 +6526,7 @@ mod steering {
         env.runner.wait_idle().await;
         let t = ticket(&env, &id);
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND]);
+        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND_PLUGIN]);
         assert!(ops(&env, &id).contains(&"unsteer".to_string()));
         // No run follows the session any more; a done ticket is refused first.
         assert_eq!(
@@ -6665,7 +6672,7 @@ mod steering {
         );
         env.runner.wait_idle().await;
         assert_eq!(ticket(&env, &id).status, Status::InReview);
-        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND]);
+        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND_PLUGIN]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -6683,7 +6690,7 @@ mod steering {
         polls(20).await;
         let starts = env.fake.sim().starts(&id);
         assert_eq!(starts.len(), 1);
-        assert_ne!(starts[0].last().unwrap(), NEXT_COMMAND);
+        assert_ne!(starts[0].last().unwrap(), NEXT_COMMAND_PLUGIN);
         assert!(env.fake.sim().typed(&id).is_empty());
         let given = env
             .state
@@ -6704,12 +6711,15 @@ mod steering {
         eventually(|| ready(&env, &id).as_deref() == Some("review")).await;
         eventually(|| view_idle(&env, &id) == Some(true)).await;
         polls(20).await;
-        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND]);
+        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND_PLUGIN]);
         assert_eq!(ticket(&env, &id).status, Status::Working);
         assert_eq!(env.runner.hand_back(&id).await, Ok(HandBack::Typed));
         env.runner.wait_idle().await;
         assert_eq!(ticket(&env, &id).status, Status::InReview);
-        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND, NEXT_COMMAND]);
+        assert_eq!(
+            env.fake.sim().typed(&id),
+            [NEXT_COMMAND_PLUGIN, NEXT_COMMAND_PLUGIN]
+        );
         // `hold` right before each step written.
         let ops = ops(&env, &id);
         let nexts: Vec<usize> = (0..ops.len()).filter(|&i| ops[i] == "next").collect();
@@ -6782,14 +6792,14 @@ mod steering {
         );
         env.runner.wait_idle().await;
         assert_eq!(ticket(&env, &id).status, Status::InReview);
-        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND]);
+        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND_PLUGIN]);
     }
 }
 
 mod budgets {
     use super::*;
     use millhouse::playbook::continue_prompt;
-    use millhouse::session_ctl::NEXT_COMMAND;
+    use millhouse::session_ctl::NEXT_COMMAND_PLUGIN;
 
     const REVIEW: &str =
         "[[after]]\nname = \"review\"\ninstruction = \"Review the diff.\"\nmax_secs = 60\n";
@@ -7132,7 +7142,7 @@ mod budgets {
         assert_eq!(n[1]["prompt"], continue_prompt("2"));
         // The session was started once; the step is given again with `/next`.
         assert_eq!(env.fake.sim().starts(&id).len(), 1);
-        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND]);
+        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND_PLUGIN]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -7192,7 +7202,7 @@ mod budgets {
 mod restart {
     use super::*;
     use millhouse::runner::LOST_RUN as LOST_RUN_TEXT;
-    use millhouse::session_ctl::{MH_PATH, NEXT_COMMAND};
+    use millhouse::session_ctl::{MH_PATH, NEXT_COMMAND, NEXT_COMMAND_PLUGIN};
     use std::sync::Mutex;
 
     type When = Box<dyn Fn() -> bool + Send + Sync>;
@@ -7452,7 +7462,7 @@ mod restart {
         runner.wait_idle().await;
         let t = ticket(env, &id);
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND]);
+        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND_PLUGIN]);
         assert_eq!(gives(env, &id, "4").await, 1);
         assert_eq!(entries(&t, "runner: review: "), 1, "{:#?}", t.history);
     }
@@ -7520,7 +7530,7 @@ mod restart {
             (&starts[1][3], starts[1][4].as_str()),
             (&starts[0][3], "resume")
         );
-        assert_eq!(starts[1].last().unwrap(), NEXT_COMMAND);
+        assert_eq!(starts[1].last().unwrap(), NEXT_COMMAND_PLUGIN);
         assert_eq!(nexts(env, &id), ["2", "2"]);
         assert_eq!(gives(env, &id, "2").await, 2);
     }
@@ -7544,7 +7554,7 @@ mod restart {
             (&starts[1][3], starts[1][4].as_str()),
             (&starts[0][3], "resume")
         );
-        assert_eq!(starts[1].last().unwrap(), NEXT_COMMAND);
+        assert_eq!(starts[1].last().unwrap(), NEXT_COMMAND_PLUGIN);
         assert_eq!(nexts(&env, &id), ["2", "2"]);
         assert_eq!(gives(&env, &id, "2").await, 2);
     }
@@ -7846,7 +7856,7 @@ mod restart {
 mod messages {
     use super::*;
     use millhouse::runner::AnswerError;
-    use millhouse::session_ctl::NEXT_COMMAND;
+    use millhouse::session_ctl::{NEXT_COMMAND, NEXT_COMMAND_PLUGIN};
 
     fn line(kind: &str, fields: Value) -> Value {
         let mut l = json!({"v": 1, "at": "2026-11-26T10:00:00Z", "kind": kind});
@@ -7996,13 +8006,16 @@ mod messages {
         assert_eq!(env.fake.sim().typed(&id), ["a\n\nb"]);
         let starts = env.fake.sim().starts(&id);
         assert_eq!(starts.len(), 1);
-        assert!(!starts[0].iter().any(|a| a == NEXT_COMMAND), "{starts:?}");
+        assert!(
+            !starts[0].iter().any(|a| a == NEXT_COMMAND_PLUGIN),
+            "{starts:?}"
+        );
         assert!(env.state.ticket(&id).queue.is_empty());
         assert_eq!(ticket(&env, &id).status, Status::Working);
         env.runner.hand_back(&id).await.unwrap();
         bounded(env.runner.wait_idle()).await;
         assert_eq!(ticket(&env, &id).status, Status::InReview);
-        assert_eq!(env.fake.sim().typed(&id), ["a\n\nb", NEXT_COMMAND]);
+        assert_eq!(env.fake.sim().typed(&id), ["a\n\nb", NEXT_COMMAND_PLUGIN]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -8104,7 +8117,7 @@ mod messages {
         script_run(&env.fake, done());
         bounded(run_once(&env)).await;
         // The reset ended the old steering: `/next` gives the follow-up at once.
-        assert_eq!(env.fake.sim().typed(&id), ["hello", NEXT_COMMAND]);
+        assert_eq!(env.fake.sim().typed(&id), ["hello", NEXT_COMMAND_PLUGIN]);
         let p = given_prompts(&env.fake, &id);
         assert_eq!(p.len(), 1);
         assert!(p[0].contains("fix the typo") && !p[0].contains("and the docs"));
@@ -8130,7 +8143,10 @@ mod messages {
             (starts[0][3].as_str(), starts[0][4].as_str()),
             (S1, "resume")
         );
-        assert!(!starts[0].iter().any(|a| a == NEXT_COMMAND), "{starts:?}");
+        assert!(
+            !starts[0].iter().any(|a| a == NEXT_COMMAND_PLUGIN),
+            "{starts:?}"
+        );
         bounded(env.runner.wait_idle()).await;
         let t = ticket(&env, &id);
         assert_eq!(t.status, Status::InReview);
@@ -8280,7 +8296,10 @@ mod messages {
             Ok(millhouse::runner::HandBack::Typed)
         );
         bounded(env.runner.wait_idle()).await;
-        assert_eq!(env.fake.sim().typed(&id), ["hello", "more", NEXT_COMMAND]);
+        assert_eq!(
+            env.fake.sim().typed(&id),
+            ["hello", "more", NEXT_COMMAND_PLUGIN]
+        );
         assert_eq!(ticket(&env, &id).status, Status::InReview);
     }
 

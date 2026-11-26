@@ -423,7 +423,7 @@ pub enum AnswerError {
     /// Over `ANSWER_MAX_CHARS` characters.
     TooLong,
     Empty,
-    /// `NEXT_COMMAND` or text starting with `<task-notification>`: the session would not
+    /// `NEXT_COMMAND` (either form) or text starting with `<task-notification>`: the session would not
     /// take it as the answer.
     Reserved,
     Store(String),
@@ -448,10 +448,10 @@ impl std::fmt::Display for AnswerError {
 /// What [`Runner::hand_back`] did once steering was cleared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandBack {
-    /// The session was idle: `NEXT_COMMAND` was typed into it.
+    /// The session was idle: `NEXT_COMMAND_PLUGIN` was typed into it.
     Typed,
     /// The session was busy: at its next stop the Stop hook hands the waiting step over,
-    /// or the run types `NEXT_COMMAND`.
+    /// or the run types `NEXT_COMMAND_PLUGIN`.
     Cleared,
 }
 
@@ -477,18 +477,18 @@ impl std::fmt::Display for HandBackError {
 
 /// What a run knows of its ticket's session, shared with [`Runner::hand_back`],
 /// [`Runner::set_ask_before`] and owner messages. Its lock is held around every
-/// `NEXT_COMMAND`, answer or message typed and every give, so two of them never go into
+/// `NEXT_COMMAND_PLUGIN`, answer or message typed and every give, so two of them never go into
 /// one idle stop.
 struct LiveSession {
     sandbox: String,
     files: TicketFiles,
     /// The session is idle, as the run last read it (busy until the run's first read).
     idle: bool,
-    /// `hand_back` typed `NEXT_COMMAND`, or a message was typed: the session is busy until
+    /// `hand_back` typed `NEXT_COMMAND_PLUGIN`, or a message was typed: the session is busy until
     /// its next stop (a prompt event read clears it).
     typed: bool,
     /// `hand_back` found the session busy: at its next unblocked stop the run clears
-    /// steering in its view and types `NEXT_COMMAND` for a waiting step (held or not).
+    /// steering in its view and types `NEXT_COMMAND_PLUGIN` for a waiting step (held or not).
     /// The owner prompting again, or a step given, drops it.
     release: bool,
     /// The run started the session with no first prompt: once its `session_start` is
@@ -1598,7 +1598,7 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// The owner hands ticket `id`'s session back to the pipeline (a web button, a key in
-    /// the terminal app): steering is cleared, then `NEXT_COMMAND` is typed into an idle
+    /// the terminal app): steering is cleared, then `NEXT_COMMAND_PLUGIN` is typed into an idle
     /// session (`Typed`, the waiting step starts); a busy one is left to its next stop
     /// (`Cleared`). Only a session a run of this runner follows is handed back.
     pub async fn hand_back(&self, id: &str) -> Result<HandBack, HandBackError> {
@@ -1623,7 +1623,7 @@ impl<T: OshTransport> Runner<T> {
             l.release = true;
             return Ok(HandBack::Cleared);
         }
-        ctl.type_text(&sandbox, id, &f, NEXT_COMMAND)
+        ctl.type_text(&sandbox, id, &f, NEXT_COMMAND_PLUGIN)
             .await
             .map_err(|e| HandBackError::Store(e.to_string()))?;
         (l.idle, l.typed, l.release) = (false, true, false);
@@ -3586,7 +3586,7 @@ impl<T: OshTransport> Runner<T> {
     /// until its report. The step is written as the waiting one (`next.json`); a session
     /// that is not there is started (with the step as its first prompt, unless the owner
     /// steers or asked to be asked before each step), and an idle, unsteered one gets
-    /// `NEXT_COMMAND` typed; a busy one is handed it by its Stop hook. Moving the ticket
+    /// `NEXT_COMMAND_PLUGIN` typed; a busy one is handed it by its Stop hook. Moving the ticket
     /// away cancels the step and leaves the session alone.
     ///
     /// After a restart the step may be under way already: it is given again only when the
@@ -3787,7 +3787,7 @@ impl<T: OshTransport> Runner<T> {
                 return Err(StepFail::Fatal(end));
             }
             let first = (give && !sess.view.steering && !kept.ask_before && !messages)
-                .then_some(NEXT_COMMAND);
+                .then_some(NEXT_COMMAND_PLUGIN);
             let new = matches!(how, Start::New);
             let started = self
                 .osh_retried(|| {
@@ -4056,11 +4056,13 @@ impl<T: OshTransport> Runner<T> {
                 // step" only on the owner's hand-back.
                 if caught_up && waiting && !held_left && sess.view.can_type() && (!held || released)
                 {
-                    match ctl.type_text(sandbox, id, &f, NEXT_COMMAND).await {
+                    match ctl.type_text(sandbox, id, &f, NEXT_COMMAND_PLUGIN).await {
                         // Its prompt event follows: busy until the next stop.
                         Ok(()) => sess.view.idle = false,
                         Err(e) => {
-                            eprintln!("millhouse: runner: {id}: cannot type {NEXT_COMMAND}: {e}")
+                            eprintln!(
+                                "millhouse: runner: {id}: cannot type {NEXT_COMMAND_PLUGIN}: {e}"
+                            )
                         }
                     }
                 }

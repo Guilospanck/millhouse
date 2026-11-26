@@ -29,12 +29,13 @@ pub const USER_NEXT_COMMAND_FILE: &str = "/sandbox/.claude/commands/next.md";
 /// state (ruling C7).
 pub const CLAUDE_CONFIG: &str = "/sandbox/.claude.json";
 
-/// What hands the session the waiting step: the user command [`USER_NEXT_COMMAND_FILE`].
-/// Task 1 proved only the plugin form ([`NEXT_COMMAND_PLUGIN`]) runs as a positional
-/// prompt; the end-to-end task must confirm this one does too, else switch to that.
+/// What the owner types to hand the session the waiting step: the user command
+/// [`USER_NEXT_COMMAND_FILE`]. Task 1 did not prove it runs as a positional prompt, so
+/// millhouse itself never types it (ruling C22).
 pub const NEXT_COMMAND: &str = "/next";
-/// The same command shipped by the plugin at [`PLUGIN_DIR`]: the fallback. `mh.py`
-/// treats both as "not steering".
+/// The same command shipped by the plugin at [`PLUGIN_DIR`] (the session starts with
+/// `--plugin-dir`): what millhouse types and gives as a start's first prompt, the form
+/// Task 1 proved runs (ruling C22). `mh.py` treats both as "not steering".
 pub const NEXT_COMMAND_PLUGIN: &str = "/millhouse:next";
 
 /// The session's `--settings`: the four hooks, each through `mh.py` with a 10 s limit, and
@@ -293,7 +294,7 @@ pub enum Start {
 }
 
 /// The argv that starts the ticket's session (or finds it alive): see [`START_SCRIPT`].
-/// `first` is the positional first prompt, given only as [`NEXT_COMMAND`] for a step that
+/// `first` is the positional first prompt, given only as [`NEXT_COMMAND_PLUGIN`] for a step that
 /// would be typed anyway; `None` starts the session bare.
 pub fn start_argv(
     ticket: &str,
@@ -351,9 +352,19 @@ pub fn alive_argv(ticket: &str) -> Vec<String> {
 }
 
 /// The argv that types `text` into the ticket's session and submits it: see
-/// [`TYPE_SCRIPT`]. The text is one argument, never script text.
+/// [`TYPE_SCRIPT`]. The text is one argument, never script text, and goes in with its
+/// control characters dropped but newline and tab ([`typeable`]).
 pub fn type_argv(ticket: &str, f: &TicketFiles, text: &str) -> Vec<String> {
-    sh(TYPE_SCRIPT, &[ticket, &f.dir, text])
+    sh(TYPE_SCRIPT, &[ticket, &f.dir, &typeable(text)])
+}
+
+/// `text` as it may be typed into a pane: every control character (Unicode `Cc`) but
+/// newline and tab is dropped. An escape would end tmux's bracketed paste early
+/// (`ESC[201~`) and turn what follows into keystrokes; a carriage return would submit.
+pub fn typeable(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
 }
 
 /// A change to the control files `mh.py` reads.
@@ -772,6 +783,14 @@ mod tests {
         ] {
             assert!(TYPE_SCRIPT.contains(want), "{want}");
         }
+    }
+
+    #[test]
+    fn typed_text_loses_its_control_characters_but_newline_and_tab() {
+        let text = "a\u{1b}[201~b\rc\u{7}\u{0}d\u{9b}e\n\tf";
+        let a = type_argv("T-7", &tf(), text);
+        assert_eq!(a.last().map(String::as_str), Some("a[201~bcde\n\tf"));
+        assert_eq!(typeable("plain\ntext"), "plain\ntext");
     }
 
     #[test]
