@@ -116,7 +116,7 @@ export interface Chat {
 }
 
 /** The answer to a message: what happened to it. */
-export type MessageReply = { status: 'sent' | 'queued' | 'started' }
+export type MessageReply = { status: 'sent' | 'queued' | 'started' | 'held' }
 
 export interface RunnerStatus {
   running: boolean

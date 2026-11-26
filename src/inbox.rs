@@ -623,17 +623,23 @@ pub enum Sent {
     Queued,
     /// It started a follow-up run or a quick turn.
     Started,
+    /// Queued while the session is busy: typed at its next idle stop.
+    Held,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MessageError {
     Empty,
     TooLong,
+    /// A message for a sub-agent: they are reached through the session.
     BadAgent,
     /// The text starts with `/`: claude would take it as one of its commands.
     SlashCommand,
     /// An image is not one that can be sent, or there are too many.
     Image(String),
+    /// The text starts with `<task-notification>`: the session would take it as Claude's
+    /// own sub-agent turn, neither steering nor an answer.
+    Reserved,
     NeedsYou,
     NoSession,
     Done,
@@ -649,12 +655,16 @@ impl fmt::Display for MessageError {
         match self {
             Self::Empty => write!(f, "the message is empty"),
             Self::TooLong => write!(f, "a message is at most {ANSWER_MAX_CHARS} characters"),
-            Self::BadAgent => write!(f, "the sub-agent id is not valid"),
+            Self::BadAgent => write!(f, "sub-agents are reached through the session"),
             Self::SlashCommand => write!(
                 f,
                 "a message cannot start with /: claude commands do not work for an agent run by millhouse"
             ),
             Self::Image(why) => write!(f, "{why}"),
+            Self::Reserved => write!(
+                f,
+                "a message cannot start with <task-notification>: the session takes it as Claude's own"
+            ),
             Self::NeedsYou => write!(f, "the agent waits for your answer; use the answer box"),
             Self::NoSession => write!(f, "no agent has worked on this ticket yet; queue it"),
             Self::Done => write!(f, "the ticket is done; its worktree is gone"),
@@ -1319,7 +1329,7 @@ mod tests {
         );
         assert_eq!(
             MessageError::BadAgent.to_string(),
-            "the sub-agent id is not valid"
+            "sub-agents are reached through the session"
         );
         assert_eq!(
             MessageError::Unsent("x".into()).to_string(),

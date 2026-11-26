@@ -382,6 +382,18 @@ impl SessionSim {
         });
     }
 
+    /// Claude asks the owner in the turn under way (mh.py `ask_owner` on the current
+    /// step: the `asked` marker and `ask_owner`), then stops (`hook_stop`).
+    pub fn asks(&self, ticket: &str, question: &str) {
+        self.with(ticket, |t| {
+            if let Some(step) = t.step.clone() {
+                t.emit("ask_owner", json!({"step": step, "question": question}));
+                t.asked = Some(step);
+            }
+            t.stop();
+        });
+    }
+
     /// Every text typed into the ticket's session, in order.
     pub fn typed(&self, ticket: &str) -> Vec<String> {
         self.with(ticket, |t| t.typed.clone())

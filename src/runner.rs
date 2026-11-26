@@ -30,9 +30,11 @@ use crate::pricing::is_usage_limit;
 use crate::projects::{PROJECTS_DIR, check_repo_url, read_project};
 use crate::runner_state::{
     Asked, Chat, ImageRef, KeptSession, Message, Mode, Queued, QuickTurn, RunRecord, RunnerState,
-    RunnerStatus, SessionRun, StepProgress, TicketState, WaitReason, noted,
+    RunnerStatus, SessionRun, StepProgress, TicketState, WaitReason,
 };
-use crate::session_ctl::{Control, NEXT_COMMAND, SessionCtl, Start, events_path, new_uuid};
+use crate::session_ctl::{
+    Control, NEXT_COMMAND, NEXT_COMMAND_PLUGIN, SessionCtl, Start, events_path, new_uuid,
+};
 use crate::session_events::{Report, SessionEvent, SessionView, Stamped, Verdict, parse_line};
 use crate::store::{self, Filter, IfStatus, Store, StoreError, TicketEntry};
 use crate::ticket::{Context, Priority, Question, Status, Ticket};
@@ -70,6 +72,7 @@ const APPLY_WAIT_POLL: Duration = Duration::from_millis(100);
 /// The most time a message's recount takes, after osh's reply to its append was lost.
 const MESSAGE_COUNT_BUDGET: Duration = Duration::from_secs(30);
 /// The most tries of that recount, within `MESSAGE_COUNT_BUDGET`.
+#[expect(dead_code, reason = "removed in Task 15")]
 const MESSAGE_COUNT_TRIES: u32 = 3;
 /// The longest `Runner::message` takes once it holds the inbox: the append (one osh call)
 /// and the recount. A client waits longer than this.
@@ -194,18 +197,22 @@ const OWNER: &str = "owner";
 const FOLLOW_UP_MOVE_TRIES: usize = 3;
 const FOLLOW_UP_NOTE: &str = "runner: follow-up run for the owner's message";
 /// What the live part says after a quick turn that left changes in the worktree.
+#[expect(dead_code, reason = "removed in Task 15")]
 const QUICK_CHANGED: &str = "files changed; a follow-up run would check and push them";
 /// History note when a quick turn in flight was cut by a restart.
 const QUICK_CUT: &str = "runner: quick turn cut by a restart";
 /// What a quick turn osh may have started unknown to the runner leaves.
 const QUICK_UNWATCHED: &str = "it may be running unwatched in the sandbox, check it";
+#[expect(dead_code, reason = "removed in Task 15")]
 const QUICK_UNCLEAR: &str = "runner: quick turn: lost contact with osh while starting it; \
      it may be running unwatched in the sandbox, check it";
 const QUICK_UNCLEAR_RESTART: &str = "runner: quick turn: the runner restarted while starting \
      it; it may be running unwatched in the sandbox, check it";
 /// History note when a quick turn's kept session could not be resumed.
+#[expect(dead_code, reason = "removed in Task 15")]
 const QUICK_LOST: &str = "runner: quick turn: could not continue the agent's session";
 /// History note when a pending quick turn has no session to resume.
+#[expect(dead_code, reason = "removed in Task 15")]
 const QUICK_DROPPED: &str = "runner: quick turn dropped: no agent session";
 
 /// Tries of a resumed run's first ticket read before a store IO error counts as a failure.
@@ -496,6 +503,9 @@ pub enum AnswerError {
     /// Over `ANSWER_MAX_CHARS` characters.
     TooLong,
     Empty,
+    /// `NEXT_COMMAND` or text starting with `<task-notification>`: the session would not
+    /// take it as the answer.
+    Reserved,
     Store(String),
 }
 
@@ -506,6 +516,10 @@ impl std::fmt::Display for AnswerError {
             AnswerError::NoRun => write!(f, "no run waits for an answer on this ticket"),
             AnswerError::TooLong => write!(f, "an answer is at most {ANSWER_MAX_CHARS} characters"),
             AnswerError::Empty => write!(f, "the answer is empty"),
+            AnswerError::Reserved => write!(
+                f,
+                "an answer cannot be /next or start with <task-notification>: the session would not take it as the answer"
+            ),
             AnswerError::Store(e) => write!(f, "{e}"),
         }
     }
@@ -541,15 +555,17 @@ impl std::fmt::Display for HandBackError {
     }
 }
 
-/// What a run knows of its ticket's session, shared with [`Runner::hand_back`] and
-/// [`Runner::set_ask_before`]. Its lock is held around every `NEXT_COMMAND` or answer
-/// typed and every give, so two of them never go into one idle stop.
+/// What a run knows of its ticket's session, shared with [`Runner::hand_back`],
+/// [`Runner::set_ask_before`] and owner messages. Its lock is held around every
+/// `NEXT_COMMAND`, answer or message typed and every give, so two of them never go into
+/// one idle stop.
 struct LiveSession {
     sandbox: String,
     files: TicketFiles,
     /// The session is idle, as the run last read it (busy until the run's first read).
     idle: bool,
-    /// `hand_back` typed `NEXT_COMMAND`: the session is busy until its next stop.
+    /// `hand_back` typed `NEXT_COMMAND`, or a message was typed: the session is busy until
+    /// its next stop (a prompt event read clears it).
     typed: bool,
     /// `hand_back` found the session busy: at its next unblocked stop the run clears
     /// steering in its view and types `NEXT_COMMAND` for a waiting step (held or not).
@@ -713,10 +729,39 @@ fn first_line_of(plan: &SavedPlan, asked: Option<&Asked>) -> FirstLine {
 }
 
 /// A sub-agent id as claude gives them: 1 to 64 ASCII letters, digits, `_` or `-`.
+#[expect(dead_code, reason = "removed in Task 15")]
 fn valid_agent_id(a: &str) -> bool {
     (1..=64).contains(&a.len())
         && a.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Whether `kept` holds a message for the session besides `plan`'s follow-up message
+/// (which is that run's prompt).
+fn held_besides(kept: &TicketState, plan: &SavedPlan) -> bool {
+    let own = plan.resumed.as_ref().and_then(|r| r.message.as_ref());
+    kept.queue.iter().any(|q| Some(q) != own)
+}
+
+/// What the session's prompt hook takes as Claude's own turn (`<task-notification>`):
+/// typed for the owner, it would be neither steering nor an answer.
+const TASK_NOTIFICATION: &str = "<task-notification>";
+
+/// Whether owner text typed into a session would not be taken as the owner's: it starts
+/// with [`TASK_NOTIFICATION`].
+fn reserved(text: &str) -> bool {
+    text.trim_start().starts_with(TASK_NOTIFICATION)
+}
+
+/// What an owner message is typed as: its text, then one `[image: <path>]` line per image
+/// as the sandbox sees it.
+fn typed_line(text: &str, images: &[LineImage]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !text.is_empty() {
+        parts.push(text.to_string());
+    }
+    parts.extend(images.iter().map(|i| format!("[image: {}]", i.path)));
+    parts.join("\n")
 }
 
 /// The line a queued message goes in as: its text, or the relay wording when it is for a
@@ -1392,13 +1437,10 @@ impl<T: OshTransport> Runner<T> {
         queued.retain(|t| t.context.is_none_or(|c| self.pause_until(c).is_none()));
         // `list` is in id order and the sort is stable, so equal priorities stay oldest first.
         queued.sort_by_key(|t| rank(t.priority));
-        let quick = self.quick_starts().await;
         let max = self.inner.cfg.runner.max_concurrent;
         {
             let running = lock(&self.inner.running);
-            if self.busy(&running) >= max
-                || queued.iter().chain(&quick).all(|t| running.contains(&t.id))
-            {
+            if self.busy(&running) >= max || queued.iter().all(|t| running.contains(&t.id)) {
                 return;
             }
         }
@@ -1421,16 +1463,11 @@ impl<T: OshTransport> Runner<T> {
             }
             self.spawn_run(t.id, |me, id| async move { me.run_ticket(&id).await });
         }
-        for t in quick {
-            if !self.claim(&t.id, max) {
-                continue;
-            }
-            self.spawn_run(t.id, |me, id| async move { me.run_quick(&id).await });
-        }
     }
 
     /// Take a running slot for ticket `id` if one is free and it has no run: whether it
     /// was taken.
+    #[expect(dead_code, reason = "removed in Task 15")]
     fn claim(&self, id: &str, max: usize) -> bool {
         let mut running = lock(&self.inner.running);
         if self.busy(&running) >= max || !running.insert(id.to_string()) {
@@ -1442,6 +1479,7 @@ impl<T: OshTransport> Runner<T> {
 
     /// The tickets with a pending quick turn and no run, whose context is not paused, most
     /// urgent first and then oldest id first.
+    #[expect(dead_code, reason = "removed in Task 15")]
     async fn quick_starts(&self) -> Vec<Ticket> {
         let ids: Vec<String> = self
             .inner
@@ -1788,6 +1826,11 @@ impl<T: OshTransport> Runner<T> {
         if text.chars().count() > ANSWER_MAX_CHARS {
             return Err(AnswerError::TooLong);
         }
+        // Typed, these would not be the answer: the question would wait on an answer
+        // already taken.
+        if reserved(text) || [NEXT_COMMAND, NEXT_COMMAND_PLUGIN].contains(&text.trim()) {
+            return Err(AnswerError::Reserved);
+        }
         let store_err = |e: StoreError| AnswerError::Store(e.to_string());
         // The waiting run reads the ticket and the record under this lock too, so it never
         // sees an answer that `answer_if` then refuses.
@@ -1924,30 +1967,26 @@ impl<T: OshTransport> Runner<T> {
             .clone()
     }
 
-    /// The owner's message `m` to ticket `id`'s agent: 1 to `ANSWER_MAX_CHARS`
-    /// characters, not only blanks; `m.agent`, when set, a sub-agent id the main agent
-    /// relays it to. It is routed by where the ticket is, under `routing`, so no run's
-    /// end or follow-up start is decided in between:
+    /// The owner's message `m` to ticket `id`'s session: 1 to `ANSWER_MAX_CHARS`
+    /// characters, not only blanks (none with images), never for a sub-agent (they are
+    /// reached through the session) and never starting with `<task-notification>` (the
+    /// session would take it as Claude's own). It may start with `/`. It is routed by
+    /// where the ticket is, under `routing`, so no run's end or follow-up start is decided
+    /// in between:
     ///
-    /// - into the running Claude step, once its prompt is replayed and while its end is
-    ///   not decided, when no queued message waits before it (`Sent`);
-    /// - queued while a run, a pending start or a quick turn is under way, and while the
-    ///   ticket is `queued`: the next Claude step takes it after its prompt, or the run's
-    ///   end starts a follow-up for it (`Queued`);
-    /// - refused for a `needs_you` ticket (the answer box), a `done` one, and one no agent
-    ///   has worked on (no kept session);
-    /// - otherwise it starts what `m.mode` asks (`Started`): a follow-up run (the ticket
-    ///   goes `queued`) or a quick turn (the status stays).
-    ///
-    /// Into a step it is appended to the inbox with one exec, never retried: claude reads
-    /// it when its turn ends. When osh's reply to it is lost, the inbox's lines are counted
-    /// to tell whether it landed; a message that cannot be told is counted as written, so
-    /// the step never ends before it is read (`MaybeUnsent`). The inbox is locked from the
-    /// check to the count, so the end decision sees the message either written and counted
-    /// or queued.
+    /// - refused for a `done` ticket and a `needs_you` one (the answer box);
+    /// - for a `working` or `queued` ticket, typed into its session when the run follows
+    ///   it idle and nothing is held before it (`Sent`, it steers); else held: queued, and
+    ///   the session told the owner steers, so its Stop hook hands nothing over; the run
+    ///   types every held message as one paste at the session's next idle stop (`Held`).
+    ///   A ticket with no session yet (`prepare`, or not started) holds it too;
+    /// - for any other ticket: held when a follow-up is pending, refused when no agent
+    ///   has worked on it (no kept session), else what `m.mode` asks: a follow-up run
+    ///   (`Started`, the ticket goes `queued`), or only typed into the session, started
+    ///   again if it is gone (`Sent`, the status stays).
     ///
     /// The work runs in a task of its own, so a caller that stops waiting (a dropped HTTP
-    /// request) cannot cut it between the append and the count.
+    /// request) cannot cut it between the queue and the steering marker.
     pub async fn message(&self, id: &str, m: Message) -> Result<Sent, MessageError> {
         let (r, id) = (self.clone(), id.to_string());
         tokio::spawn(async move { r.deliver(&id, m).await })
@@ -1968,13 +2007,11 @@ impl<T: OshTransport> Runner<T> {
         if m.text.chars().count() > ANSWER_MAX_CHARS {
             return Err(MessageError::TooLong);
         }
-        if m.agent.as_deref().is_some_and(|a| !valid_agent_id(a)) {
+        if m.agent.is_some() {
             return Err(MessageError::BadAgent);
         }
-        if !images.is_empty() && m.agent.is_some() {
-            return Err(MessageError::Image(
-                "images go to the main agent only; send them without a sub-agent".into(),
-            ));
+        if reserved(&m.text) {
+            return Err(MessageError::Reserved);
         }
         if images.len() > MAX_IMAGES {
             return Err(MessageError::Image(format!(
@@ -1988,12 +2025,6 @@ impl<T: OshTransport> Runner<T> {
             return Err(MessageError::Image(
                 "an image is not one that can be sent".into(),
             ));
-        }
-        // claude runs a line starting with `/` as a command and never replays it, so the
-        // step would wait for that replay forever. (Relayed text is not the first thing on
-        // its line, so only a message to main is concerned.) Kept with images too.
-        if m.agent.is_none() && m.text.trim_start().starts_with('/') {
-            return Err(MessageError::SlashCommand);
         }
         if images.is_empty() {
             return self.route(id, m, Vec::new()).await;
@@ -2084,47 +2115,6 @@ impl<T: OshTransport> Runner<T> {
         images: Vec<ImageRef>,
     ) -> Result<Sent, MessageError> {
         let routing = self.inner.routing.lock().await;
-        let inbox = lock(&self.inner.inboxes).get(id).cloned();
-        if let Some(inbox) = inbox {
-            let mut inbox = inbox.lock().await;
-            // Read under the inbox's lock, which a flush holds too.
-            let kept = self.inner.state.ticket(id);
-            // A queued message goes in first, so the order holds.
-            if !inbox.admit() || !kept.queue.is_empty() {
-                self.enqueue(id, &m, &images, None).await?;
-                return Ok(Sent::Queued);
-            }
-            // The step's end waits on the inbox's lock held here, not on `routing`.
-            drop(routing);
-            // Into a quick turn, kept first, so a restart that cuts it knows the text.
-            let typed =
-                (kept.quick.is_some() && inbox.step == QUICK_TURN).then(|| noted(&m.text, &images));
-            if let Some(text) = typed.clone() {
-                self.keep(id, move |t| {
-                    if let Some(k) = t.quick.as_mut() {
-                        k.typed.push(text);
-                    }
-                })
-                .await
-                .map_err(|e| MessageError::Store(format!("cannot keep the message: {e}")))?;
-            }
-            let r = self.append_message(id, &mut inbox, &kept, m, images).await;
-            if let (Some(text), Err(MessageError::Unsent(_))) = (typed, &r) {
-                let gone = self
-                    .keep(id, move |t| {
-                        if let Some(k) = t.quick.as_mut()
-                            && let Some(at) = k.typed.iter().rposition(|e| *e == text)
-                        {
-                            k.typed.remove(at);
-                        }
-                    })
-                    .await;
-                if let Err(e) = gone {
-                    eprintln!("millhouse: runner: {id}: cannot drop an unsent message: {e}");
-                }
-            }
-            return r;
-        }
         let id2 = id.to_string();
         let t = self
             .with_store(move |s| s.get(&id2))
@@ -2133,33 +2123,189 @@ impl<T: OshTransport> Runner<T> {
         match t.status {
             Status::NeedsYou => return Err(MessageError::NeedsYou),
             Status::Done => return Err(MessageError::Done),
-            // A run is under way, or comes: its first Claude step takes the message.
-            Status::Working | Status::Queued => {
-                self.enqueue(id, &m, &images, None).await?;
-                return Ok(Sent::Queued);
-            }
+            // A run is under way, or comes: into its session.
+            Status::Working | Status::Queued => return self.steer(id, &m, &images).await,
             _ => {}
         }
         // A follow-up start left on a ticket the owner moved away from `queued` would hold
         // every message: it goes, and the queue is taken in order by what starts now.
         self.drop_stale_start(id, t.status).await;
         let kept = self.inner.state.ticket(id);
-        // A follow-up or quick turn is on its way: the message joins it.
-        if kept.start.is_some() || kept.quick.is_some() {
+        // A follow-up is on its way (its run not yet claimed, or ending): the message
+        // waits in the queue with its first one.
+        if kept.start == Some(Mode::FollowUp) {
             self.enqueue(id, &m, &images, None).await?;
-            return Ok(Sent::Queued);
+            return Ok(Sent::Held);
         }
-        if kept.session.is_none() {
+        let Some(session) = kept.session.clone() else {
             return Err(MessageError::NoSession);
-        }
+        };
         match m.mode {
             Mode::FollowUp => self.start_follow_up(id, t.status, &m, &images).await,
             Mode::Quick => {
-                self.enqueue(id, &m, &images, Some(Mode::Quick)).await?;
-                // Nothing on the board changes to wake a tick.
-                self.spawn_tick();
-                Ok(Sent::Started)
+                // Only typed: nothing a run's end decides depends on it.
+                drop(routing);
+                self.type_quick(&t, &session, &m, &images).await
             }
+        }
+    }
+
+    /// Message `m` with its kept `images` to `working` or `queued` ticket `id`, under
+    /// `routing` (see `message`). Read under the live session's lock, which the run holds
+    /// to give a step and to type, so the run either sees the held message when it gives
+    /// a step, or this sees the session it gives it to.
+    async fn steer(
+        &self,
+        id: &str,
+        m: &Message,
+        images: &[ImageRef],
+    ) -> Result<Sent, MessageError> {
+        let live = lock(&self.inner.live).get(id).cloned();
+        if let Some(live) = &live {
+            let mut l = live.lock().await;
+            if l.idle && self.inner.state.ticket(id).queue.is_empty() {
+                let staged = self
+                    .stage_images(id, &l.sandbox, images)
+                    .await
+                    .map_err(|e| MessageError::Unsent(format!("cannot share the images: {e}")))?;
+                let text = typed_line(&m.text, &staged);
+                self.inner
+                    .ctl
+                    .type_text(&l.sandbox, id, &l.files, &text)
+                    .await
+                    .map_err(|e| MessageError::Unsent(e.to_string()))?;
+                // Its prompt event follows: busy until the next stop.
+                (l.idle, l.typed) = (false, true);
+                return Ok(Sent::Sent);
+            }
+            self.enqueue(id, m, images, None).await?;
+            self.steer_held(id, &l).await;
+            return Ok(Sent::Held);
+        }
+        self.enqueue(id, m, images, None).await?;
+        // A run that made its session meanwhile may have looked at the queue before the
+        // message was in it.
+        let live = lock(&self.inner.live).get(id).cloned();
+        if let Some(live) = live {
+            let l = live.lock().await;
+            self.steer_held(id, &l).await;
+        }
+        Ok(Sent::Held)
+    }
+
+    /// Tell the session `l` of ticket `id` that the owner steers, for a held message: its
+    /// Stop hook then hands no step over, and Claude stops for the message to be typed.
+    /// Only logged when it fails: the message stays held all the same.
+    async fn steer_held(&self, id: &str, l: &LiveSession) {
+        let ctl = &self.inner.ctl;
+        if let Err(e) = self
+            .osh_retried(|| ctl.control(&l.sandbox, &l.files, Control::SetSteering))
+            .await
+        {
+            eprintln!("millhouse: runner: {id}: cannot hold the session for a message: {e}");
+        }
+    }
+
+    /// Type message `m` with its kept `images` into ticket `t`'s kept `session`, with no
+    /// run, after the messages still held for it, as one paste: a session that is gone is
+    /// resumed first (with no prompt), and typed into once its `session_start` is read. A
+    /// session that never began is not there to resume.
+    async fn type_quick(
+        &self,
+        t: &Ticket,
+        session: &KeptSession,
+        m: &Message,
+        images: &[ImageRef],
+    ) -> Result<Sent, MessageError> {
+        let id = t.id.as_str();
+        let unsent = |e: String| MessageError::Unsent(e);
+        let (_, project) = self.settings(t).map_err(unsent)?;
+        let Some(context) = t.context else {
+            return Err(unsent("the ticket has no context".into()));
+        };
+        let sandbox = sandbox_name(context, &project);
+        let f = TicketFiles::for_ticket(id);
+        let ctl = &self.inner.ctl;
+        let alive = self
+            .osh_retried(|| ctl.alive(&sandbox, id))
+            .await
+            .map_err(|e| unsent(e.to_string()))?;
+        if !alive {
+            if !session.started {
+                return Err(MessageError::NoSession);
+            }
+            let path = events_path(&f);
+            let from = self
+                .osh_retried(|| ctl.slice(&sandbox, &path, 0, 1))
+                .await
+                .map_err(|e| unsent(e.to_string()))?
+                .2;
+            let budget = match self.load_playbooks().await {
+                Ok(files) => playbooks::select(&files, t).budget,
+                Err(_) => Default::default(),
+            };
+            let started = self
+                .osh_retried(|| {
+                    ctl.start(&sandbox, id, &f, &session.id, Start::Resume, &budget, None)
+                })
+                .await
+                .map_err(|e| unsent(format!("cannot start the session: {e}")))?;
+            if started {
+                self.wait_started(&sandbox, &f, from).await?;
+            }
+        }
+        // Messages a run left held go in first, in the same paste.
+        let held = self.inner.state.ticket(id).queue;
+        let mut parts = Vec::new();
+        for (text, refs) in held
+            .iter()
+            .map(|q| (q.text.as_str(), q.images.as_slice()))
+            .chain([(m.text.as_str(), images)])
+        {
+            let staged = self
+                .stage_images(id, &sandbox, refs)
+                .await
+                .map_err(|e| unsent(format!("cannot share the images: {e}")))?;
+            parts.push(typed_line(text, &staged));
+        }
+        ctl.type_text(&sandbox, id, &f, &parts.join("\n\n"))
+            .await
+            .map_err(|e| unsent(e.to_string()))?;
+        if !held.is_empty()
+            && let Err(e) = self
+                .keep(id, move |t| t.queue.retain(|q| !held.contains(q)))
+                .await
+        {
+            eprintln!("millhouse: runner: {id}: cannot take typed messages off the queue: {e}");
+        }
+        Ok(Sent::Sent)
+    }
+
+    /// Wait (at most `START_GRACE`) for a `session_start` in the ticket's event file after
+    /// offset `from`: the session just started waits at its input from then on.
+    async fn wait_started(
+        &self,
+        sandbox: &str,
+        f: &TicketFiles,
+        from: u64,
+    ) -> Result<(), MessageError> {
+        let since = Instant::now();
+        loop {
+            let seen = self
+                .fold_events(sandbox, f, SessionView::default(), from)
+                .await
+                .map_err(|e| MessageError::Unsent(e.to_string()))?
+                .0;
+            if seen.session_id.is_some() {
+                return Ok(());
+            }
+            if since.elapsed() >= START_GRACE {
+                return Err(MessageError::Unsent(format!(
+                    "the session did not start in {} s",
+                    START_GRACE.as_secs()
+                )));
+            }
+            tokio::time::sleep(self.inner.poll).await;
         }
     }
 
@@ -2257,6 +2403,7 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// Run a `tick` in a task of its own, kept with the runs so `wait_idle` sees it.
+    #[expect(dead_code, reason = "removed in Task 15")]
     fn spawn_tick(&self) {
         let me = self.clone();
         let h = tokio::spawn(async move { me.tick().await });
@@ -2268,6 +2415,7 @@ impl<T: OshTransport> Runner<T> {
     /// Append `m` with its kept `images` to the running step's `inbox`, admitted by the
     /// caller: its text, or the relay wording when it is for a sub-agent. The images are
     /// put in the sandbox's share first; the line is built there from their files.
+    #[expect(dead_code, reason = "removed in Task 15")]
     async fn append_message(
         &self,
         id: &str,
@@ -2469,6 +2617,7 @@ impl<T: OshTransport> Runner<T> {
     /// `stays`); moving it cancels the turn. A `working`, `needs_you`, `queued` or `done`
     /// ticket gets no turn: the pending start goes, the queue stays. Once the turn ends,
     /// changes in the worktree are noted, and messages still queued start the next turn.
+    #[expect(dead_code, reason = "removed in Task 15")]
     async fn run_quick(&self, id: &str) {
         let t = {
             let id2 = id.to_string();
@@ -2562,6 +2711,7 @@ impl<T: OshTransport> Runner<T> {
     /// its end. `None`: it did not start (the start is dropped, the message stays first in
     /// the queue, or after a move nothing is done), or osh may have started it unknown to
     /// the runner (see `quick_unclear`); `Some(passed)` once it ran.
+    #[expect(dead_code, reason = "removed in Task 15")]
     async fn quick_turn(
         &self,
         id: &str,
@@ -2705,6 +2855,7 @@ impl<T: OshTransport> Runner<T> {
 
     /// After a quick turn that passed: a question the agent left (no hook files, so the
     /// ticket is never `needs_you`) becomes a runner note the owner sees.
+    #[expect(dead_code, reason = "removed in Task 15")]
     async fn quick_question(&self, id: &str, sandbox: &str, plan: &SavedPlan) {
         let Ok(out) = self.read_file(sandbox, &plan.files().question()).await else {
             return;
@@ -2721,6 +2872,7 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// After a quick turn: changes in the worktree are noted and shown on the live part.
+    #[expect(dead_code, reason = "removed in Task 15")]
     async fn quick_changes(&self, id: &str, sandbox: &str, plan: &SavedPlan) {
         let tree = plan.files().worktree();
         let argv = ["git", "-C", &tree, "status", "--porcelain"].map(String::from);
@@ -2738,6 +2890,7 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// Clear ticket `id`'s pending quick turn; its queue stays.
+    #[expect(dead_code, reason = "removed in Task 15")]
     async fn drop_quick_start(&self, id: &str) {
         if let Err(e) = self.keep(id, |t| t.start = None).await {
             eprintln!("millhouse: runner: {id}: cannot clear the quick turn start: {e}");
@@ -2798,6 +2951,7 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// Whether `job`'s output shows claude read its first line (replayed it).
+    #[expect(dead_code, reason = "removed in Task 15")]
     async fn first_line_read(&self, job: &str) -> bool {
         let (mut scan, mut at) = (InboxScan::new(), 0u64);
         self.scan_output(job, &mut at, &mut scan).await;
@@ -2808,6 +2962,7 @@ impl<T: OshTransport> Runner<T> {
     /// not have read yet. Unread, the message goes back first in the queue of a ticket now
     /// `queued`, so its coming run takes it; for any other status it is kept as an owner
     /// comment.
+    #[expect(dead_code, reason = "removed in Task 15")]
     async fn keep_cancelled(&self, id: &str, job: &str, q: &Queued) {
         if self.first_line_read(job).await {
             return;
@@ -2917,7 +3072,7 @@ impl<T: OshTransport> Runner<T> {
 
     async fn drop_stale_starts_locked(&self) {
         for (id, t) in self.inner.state.tickets() {
-            if t.start != Some(Mode::FollowUp) {
+            if t.start.is_none() {
                 continue;
             }
             let id2 = id.clone();
@@ -2928,13 +3083,19 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// Under `routing`: clear ticket `id`'s pending follow-up start when its ticket, now
-    /// `status`, is not `queued` and no run of it is under way, so no run would claim it.
-    /// Its queue stays. Whether it was cleared.
+    /// `status`, is not `queued` and no run of it is under way, so no run would claim it,
+    /// and a quick-turn start an older runner left. Its queue stays. Whether it was
+    /// cleared.
     async fn drop_stale_start(&self, id: &str, status: Status) -> bool {
-        if status == Status::Queued
-            || self.inner.state.ticket(id).start != Some(Mode::FollowUp)
-            || lock(&self.inner.running).contains(id)
-        {
+        let stale = match self.inner.state.ticket(id).start {
+            None => false,
+            // Quick turns are gone: one an older runner left never starts.
+            Some(Mode::Quick) => true,
+            Some(Mode::FollowUp) => {
+                status != Status::Queued && !lock(&self.inner.running).contains(id)
+            }
+        };
+        if !stale {
             return false;
         }
         match self.keep(id, |t| t.start = None).await {
@@ -3238,13 +3399,13 @@ impl<T: OshTransport> Runner<T> {
         self.drop_image_lock(id, held);
     }
 
-    /// `prune_images` under the ticket's image lock. The copies in the share folders go
-    /// too, but for those of queued messages.
+    /// `prune_images` under the ticket's image lock. The copies in the share folders stay
+    /// until the ticket is done: a typed message names them, and the session may read
+    /// them later.
     async fn prune_images_locked(&self, id: &str) {
         let Some(dir) = self.images_dir(id) else {
             return;
         };
-        let shares = self.inner.shares_dir.clone();
         let keep: HashSet<String> = self
             .inner
             .state
@@ -3253,7 +3414,6 @@ impl<T: OshTransport> Runner<T> {
             .iter()
             .flat_map(|q| q.images.iter().map(|i| i.file.clone()))
             .collect();
-        let id2 = id.to_string();
         let r = tokio::task::spawn_blocking(move || {
             // Keeps what `keep` names in `d`, removes the rest; `d` goes once empty.
             let prune = |d: &Path| -> io::Result<()> {
@@ -3276,18 +3436,7 @@ impl<T: OshTransport> Runner<T> {
                 }
                 Ok(())
             };
-            prune(&dir)?;
-            let Some(shares) = shares else { return Ok(()) };
-            let sandboxes = match std::fs::read_dir(&shares) {
-                Ok(d) => d,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(e),
-            };
-            for sb in sandboxes {
-                let copies = sb?.path().join(SHARE_FOLDER).join(&id2).join(SHARE_IMAGES);
-                prune(&copies)?;
-            }
-            Ok(())
+            prune(&dir)
         })
         .await
         .map_err(io::Error::other)
@@ -3932,7 +4081,7 @@ impl<T: OshTransport> Runner<T> {
         let mut r = self
             .osh_retried(|| ctl.control(sandbox, &f, Control::Reset))
             .await;
-        if r.is_ok() && !self.inner.state.ticket(id).queue.is_empty() {
+        if r.is_ok() && held_besides(&self.inner.state.ticket(id), plan) {
             r = self
                 .osh_retried(|| ctl.control(sandbox, &f, Control::SetSteering))
                 .await;
@@ -3940,7 +4089,10 @@ impl<T: OshTransport> Runner<T> {
         if let Err(e) = r {
             eprintln!("millhouse: runner: {id}: cannot reset the session's controls: {e}");
         }
-        let (view, end) = self.session_seen(id, sandbox, &f).await;
+        let (mut view, end) = self.session_seen(id, sandbox, &f).await;
+        // The reset took the `steering` marker away: the session no longer steers, whatever
+        // its old events said (a held message sets it again when typed).
+        (view.steering, view.steering_since) = (false, None);
         // Everything the session writes from here on is applied: a new run's `prepare`
         // removes the file, so its events start at 0 (no old report can match: the reset
         // removed the current step); a follow-up's go on where the fold stopped.
@@ -4152,14 +4304,26 @@ impl<T: OshTransport> Runner<T> {
         let give = seen.reported(&sid).is_none()
             && !asking
             && (seen.given.as_deref() != Some(sid.as_str()) || !alive);
+        // Messages held for the session (not a follow-up's own one, which is its prompt):
+        // the step is given behind them, and they are typed first.
+        let mut messages = false;
         if give {
-            // Under the live lock: `set_ask_before` writes the switch, then its marker.
+            // Under the live lock: `set_ask_before` writes the switch, then its marker; a
+            // message is held, then the session told so (see `steer`).
             let live = self.live_of(id, sandbox, &f);
             let _l = live.lock().await;
-            let held = self.inner.state.ticket(id).ask_before;
+            let kept = self.inner.state.ticket(id);
+            let held = kept.ask_before;
+            messages = kind != PromptKind::FollowUp && !kept.queue.is_empty();
             self.osh_retried(|| ctl.control(sandbox, &f, Control::Hold(held)))
                 .await
                 .map_err(|e| cut("cannot give the step", e))?;
+            // Before the step: a busy session's Stop hook must not hand it over first.
+            if messages {
+                self.osh_retried(|| ctl.control(sandbox, &f, Control::SetSteering))
+                    .await
+                    .map_err(|e| cut("cannot give the step", e))?;
+            }
             self.osh_retried(|| {
                 let next = Control::Next {
                     step: &sid,
@@ -4231,7 +4395,8 @@ impl<T: OshTransport> Runner<T> {
             {
                 return Err(StepFail::Fatal(end));
             }
-            let first = (give && !sess.view.steering && !kept.ask_before).then_some(NEXT_COMMAND);
+            let first = (give && !sess.view.steering && !kept.ask_before && !messages)
+                .then_some(NEXT_COMMAND);
             let new = matches!(how, Start::New);
             let started = self
                 .osh_retried(|| {
@@ -4404,6 +4569,19 @@ impl<T: OshTransport> Runner<T> {
         // A `session_start` was read since the loop began; the liveness check is due.
         let (mut began, mut probe) = (false, false);
         loop {
+            // Messages held for the session go in first at an idle stop, as one paste (the
+            // answer, with a question pending); nothing else is typed into that stop. A
+            // follow-up's own message goes first: the rest wait until it is given.
+            let after_own = kind == PromptKind::FollowUp && sess.view.given.as_deref() != Some(sid);
+            if caught_up && !after_own {
+                let mut l = live.lock().await;
+                if std::mem::take(&mut l.typed) {
+                    sess.view.idle = false;
+                }
+                if sess.view.idle && self.type_held(id, sandbox, &f).await {
+                    (sess.view.idle, l.idle) = (false, false);
+                }
+            }
             if let Some(r) = sess.view.reported(sid).cloned() {
                 if let Some(a) = pending.take() {
                     self.drop_question(id, sandbox, plan, sess, &a).await?;
@@ -4610,6 +4788,15 @@ impl<T: OshTransport> Runner<T> {
                             })
                         )
                     });
+                    let prompted = events.iter().any(|e| {
+                        matches!(
+                            e,
+                            Ok(Stamped {
+                                event: SessionEvent::Prompt { .. },
+                                ..
+                            })
+                        )
+                    });
                     let starts = events.iter().any(|e| {
                         matches!(
                             e,
@@ -4646,6 +4833,10 @@ impl<T: OshTransport> Runner<T> {
                     if unrelease {
                         l.release = false;
                     }
+                    // What was typed has been taken: the view's stops count again.
+                    if prompted {
+                        l.typed = false;
+                    }
                     // `hand_back` typed after the view's last stop: busy until its prompt.
                     l.idle = sess.view.idle && !l.typed;
                     quiet
@@ -4679,6 +4870,42 @@ impl<T: OshTransport> Runner<T> {
                 return Err(StepFail::Fatal(end));
             }
         }
+    }
+
+    /// Type every message held for ticket `id`'s idle session as one paste, joined by a
+    /// blank line, each with its images' lines; whether it was typed. Typed messages come
+    /// off the queue (one held meanwhile stays for the next stop).
+    async fn type_held(&self, id: &str, sandbox: &str, f: &TicketFiles) -> bool {
+        let held = self.inner.state.ticket(id).queue;
+        if held.is_empty() {
+            return false;
+        }
+        let mut parts = Vec::new();
+        for q in &held {
+            match self.stage_images(id, sandbox, &q.images).await {
+                Ok(staged) => parts.push(typed_line(&q.text, &staged)),
+                Err(e) => {
+                    eprintln!("millhouse: runner: {id}: cannot share a held message's images: {e}");
+                    return false;
+                }
+            }
+        }
+        if let Err(e) = self
+            .inner
+            .ctl
+            .type_text(sandbox, id, f, &parts.join("\n\n"))
+            .await
+        {
+            eprintln!("millhouse: runner: {id}: cannot type the held messages: {e}");
+            return false;
+        }
+        let taken = self
+            .keep(id, move |t| t.queue.retain(|q| !held.contains(q)))
+            .await;
+        if let Err(e) = taken {
+            eprintln!("millhouse: runner: {id}: cannot take typed messages off the queue: {e}");
+        }
+        true
     }
 
     /// The new lines of the session's files (the main one and the sub-agents') counted

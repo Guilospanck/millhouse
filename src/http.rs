@@ -805,7 +805,7 @@ async fn answer_ticket(
             AnswerError::NotWaiting | AnswerError::NoRun => {
                 ApiError::new(StatusCode::CONFLICT, e.to_string())
             }
-            AnswerError::Empty | AnswerError::TooLong => {
+            AnswerError::Empty | AnswerError::TooLong | AnswerError::Reserved => {
                 ApiError::new(StatusCode::BAD_REQUEST, e.to_string())
             }
             // The detail may name files; log it here, never send it.
@@ -878,10 +878,11 @@ async fn set_ask_before(
 #[derive(Deserialize)]
 struct MessageBody {
     text: String,
-    /// What starts when no Claude step runs: a follow-up run or a quick turn.
+    /// What a message does when no run is under way: start a follow-up run, or
+    /// (`quick`) only be typed into the session.
     #[serde(default)]
     mode: crate::runner_state::Mode,
-    /// A sub-agent id the main agent relays the message to.
+    /// Refused when set: sub-agents are reached through the session.
     #[serde(default)]
     agent: Option<String>,
     /// Images sent with it, base64 encoded.
@@ -890,7 +891,8 @@ struct MessageBody {
 }
 
 /// Send a message to the agent of a ticket; the runner checks everything and routes it
-/// by the ticket's state. 202 with where it went: `sent`, `queued` or `started`.
+/// by the ticket's state. 202 with where it went: `sent` (typed into the session),
+/// `held` (typed when the agent stops), `started` (a follow-up run) or `queued`.
 async fn message_agent(
     State(s): State<AppState>,
     ApiPath(id): ApiPath<String>,
@@ -926,6 +928,7 @@ async fn message_agent(
             | MessageError::TooLong
             | MessageError::BadAgent
             | MessageError::SlashCommand
+            | MessageError::Reserved
             | MessageError::Image(_) => ApiError::new(StatusCode::BAD_REQUEST, e.to_string()),
             // The detail may name files; log it here, never send it.
             MessageError::Store(m) => {

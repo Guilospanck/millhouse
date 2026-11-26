@@ -855,7 +855,7 @@ fn fake_answerer(store: Store) -> millhouse::runner_state::Answerer {
 }
 
 /// A fake runner messenger: checks like the real one; answers by the ticket's title
-/// (`sent`, `queued`, `started`, `done`), else no session. Each message it takes is
+/// (`sent`, `queued`, `started`, `held`, `done`), else no session. Each message it takes is
 /// noted on the ticket as `mode agent`.
 fn fake_messenger(store: Store) -> millhouse::runner_state::Messenger {
     use millhouse::inbox::{MessageError, Sent};
@@ -885,6 +885,7 @@ fn fake_messenger(store: Store) -> millhouse::runner_state::Messenger {
                 Some("sent") => Ok(Sent::Sent),
                 Some("queued") => Ok(Sent::Queued),
                 Some("started") => Ok(Sent::Started),
+                Some("held") => Ok(Sent::Held),
                 Some("done") => Err(MessageError::Done),
                 _ => Err(MessageError::NoSession),
             }
@@ -1173,6 +1174,16 @@ async fn message_route_answers_the_status() {
         assert_eq!(s, StatusCode::ACCEPTED, "{v}");
         assert_eq!(v, json!({ "status": status }));
     }
+}
+
+#[tokio::test]
+async fn message_to_a_busy_session_is_202_held() {
+    let (a, _) = app_with_runner();
+    let id = mk_titled(&a, "held");
+    let uri = format!("/api/tickets/{id}/message");
+    let (s, v) = send_json(&a.app, json_req("POST", &uri, json!({"text": "/compact"}))).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    assert_eq!(v, json!({ "status": "held" }));
 }
 
 #[tokio::test]

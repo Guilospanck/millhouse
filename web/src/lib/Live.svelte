@@ -124,8 +124,8 @@
       { mode, agent: to?.agentId },
     )
     if (!reply) return
-    // A queued message shows from the runner's chat; the others show as sent until replayed.
-    if (reply.status !== 'queued' && composer.id === id) sent = [...sent, { text, images, at: Date.now(), to: to?.label, agent: to?.agentId, after: view.added }]
+    // A queued or held message shows from the runner's chat; the others show as sent until replayed.
+    if (reply.status !== 'queued' && reply.status !== 'held' && composer.id === id) sent = [...sent, { text, images, at: Date.now(), to: to?.label, agent: to?.agentId, after: view.added }]
     // The runner's queue and the ticket's state changed: fetch them now.
     onsent()
   }

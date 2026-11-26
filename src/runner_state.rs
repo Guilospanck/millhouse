@@ -124,7 +124,8 @@ fn yes() -> bool {
     true
 }
 
-/// A message the owner left for a ticket that no run can take yet.
+/// A message the owner left for a ticket whose session cannot take it yet: held until the
+/// session's next idle stop, or the first message of a pending follow-up run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Queued {
     pub text: String,
@@ -179,8 +180,11 @@ pub struct ImageRef {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
+    /// A follow-up run gives the message to the session, then checks the result again.
     #[default]
     FollowUp,
+    /// The message is only typed into the session, without a run (the name kept for API
+    /// compatibility).
     Quick,
 }
 
@@ -214,6 +218,8 @@ pub struct QuickTurn {
 pub struct TicketState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<KeptSession>,
+    /// The held messages and a pending follow-up's first one, oldest first; one comes off
+    /// when it is typed or given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queue: Vec<Queued>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

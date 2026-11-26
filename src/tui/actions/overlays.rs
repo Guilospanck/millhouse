@@ -16,18 +16,19 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::time::Instant;
 
 /// What a message did: flash it, and remember a sent or started one until the transcript
-/// replays it (a queued one shows from the runner's queue instead).
+/// replays it (a queued or held one shows from the runner's queue instead).
 fn sent_message(app: &mut App, b: &MessageBox, text: String, sent: Sent, now: Instant) {
     let flash = match (sent, b.mode) {
         (Sent::Sent, _) => "message sent",
         (Sent::Queued, _) => "message queued",
+        (Sent::Held, _) => "message held: typed when the agent stops",
         (Sent::Started, Mode::FollowUp) => "follow-up run started",
         (Sent::Started, Mode::Quick) => "quick turn started",
     };
     app.set_flash(flash, now);
     // the runner's chat (queue, pending start) changed: fetch it now
     app.needs_reload = true;
-    if sent != Sent::Queued {
+    if !matches!(sent, Sent::Queued | Sent::Held) {
         let to = b.target.as_ref().map(|agent| RelayTo {
             agent: agent.clone(),
             name: b.label.clone().unwrap_or_else(|| "sub-agent".into()),

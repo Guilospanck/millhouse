@@ -137,11 +137,11 @@ pub struct AnswerParams {
 pub struct MessageParams {
     pub id: String,
     pub text: String,
-    /// When no Claude step runs: "follow_up" (default) starts a follow-up run, "quick" a
-    /// quick turn.
+    /// When no run is under way: "follow_up" (default) starts a follow-up run, "quick"
+    /// types the message into the session without a run.
     #[serde(default)]
     pub mode: Option<crate::runner_state::Mode>,
-    /// A sub-agent's id; the main agent relays the message to it.
+    /// Refused when set: sub-agents are reached through the session.
     #[serde(default)]
     pub agent: Option<String>,
     /// Images for the main agent, each base64 `data` of a PNG, JPEG, GIF or WebP file
@@ -225,6 +225,9 @@ fn first_text(r: &CallToolResult) -> Option<String> {
         .iter()
         .find_map(|c| c.as_text().map(|t| t.text.clone()))
 }
+
+/// What `message_agent` answers for a message held while the agent is busy.
+pub const HELD_TEXT: &str = "held: it will be typed when the agent stops";
 
 fn ok_json<T: Serialize>(v: &T) -> CallToolResult {
     match serde_json::to_string(v) {
@@ -601,7 +604,7 @@ impl TicketTools {
     }
 
     #[tool(
-        description = "Send a message to the agent of a ticket at any time before done: into the running Claude step, queued for the next one, or (when none runs) as a follow-up run (mode \"follow_up\", default) or a quick turn (mode \"quick\"). agent: a sub-agent's id, relayed by the main agent. 1 to 4000 characters (may be empty with images). images: up to 4 PNG, JPEG, GIF or WebP files as base64 `data` (each at most 3840 KB, optional `name`), given to the main agent as images. Returns {\"status\":\"sent\"|\"queued\"|\"started\"}, or why not."
+        description = "Send a message to the agent of a ticket at any time before done. While a run is under way it is typed into the ticket's session when the agent is idle (it steers: the next step waits for /next), else held and typed when the agent stops (with a question pending, it is the answer). When no run is under way it starts a follow-up run (mode \"follow_up\", default) or is typed into the session without a run (mode \"quick\"). It may start with /. 1 to 4000 characters (may be empty with images). images: up to 4 PNG, JPEG, GIF or WebP files as base64 `data` (each at most 3840 KB, optional `name`), given to the agent as file paths. Returns {\"status\":\"sent\"|\"started\"}, \"held: it will be typed when the agent stops\", or why not."
     )]
     async fn message_agent(&self, Parameters(p): Parameters<MessageParams>) -> CallToolResult {
         let id = p.id.clone();
@@ -635,6 +638,9 @@ impl TicketTools {
             images,
         };
         match send(p.id, m).await {
+            Ok(crate::inbox::Sent::Held) => {
+                CallToolResult::success(vec![ContentBlock::text(HELD_TEXT)])
+            }
             Ok(sent) => ok_json(&serde_json::json!({ "status": sent })),
             Err(MessageError::Store(m)) => {
                 // The detail may name files; log it here, never send it.

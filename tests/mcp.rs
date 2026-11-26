@@ -513,8 +513,12 @@ async fn start_with_answerer() -> Server {
                 for i in &m.images {
                     seen.push_str(&format!(" [{} {} {}]", i.name, i.media_type, i.data.len()));
                 }
+                // A ticket titled `held` has a busy session.
                 st.comment(&id, &seen, "owner")
-                    .map(|_| Sent::Queued)
+                    .map(|t| match t.title.as_deref() {
+                        Some("held") => Sent::Held,
+                        _ => Sent::Queued,
+                    })
                     .map_err(|e| MessageError::Store(e.to_string()))
             })
         },
@@ -572,6 +576,18 @@ async fn mcp_message_agent_sends_and_refuses() {
     let r = call(&c2, "message_agent", json!({"id": "T-0001", "text": "hi"})).await;
     assert_eq!(r.is_error, Some(true));
     assert!(text(&r).contains("not running"), "{}", text(&r));
+}
+
+#[tokio::test]
+async fn mcp_message_to_a_busy_session_says_it_is_held() {
+    let s = start_with_answerer().await;
+    let c = connect(&s).await;
+    let t = json_of(&call(&c, "create_ticket", new_ticket("held", "p", "personal")).await);
+    let id = t["id"].as_str().unwrap();
+    let r = call(&c, "message_agent", json!({"id": id, "text": "hi"})).await;
+    assert_ne!(r.is_error, Some(true));
+    assert_eq!(text(&r), "held: it will be typed when the agent stops");
+    assert_eq!(text(&r), millhouse::mcp::HELD_TEXT);
 }
 
 #[tokio::test]
