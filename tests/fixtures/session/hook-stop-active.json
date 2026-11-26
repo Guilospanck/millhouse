@@ -1,0 +1,16 @@
+{
+  "session_id": "7d16c633-3ed5-4199-a350-1671f307ab35",
+  "transcript_path": "/sandbox/.claude/projects/-sandbox-work/7d16c633-3ed5-4199-a350-1671f307ab35.jsonl",
+  "cwd": "/sandbox/work",
+  "scratchpad_dir": "/tmp/claude-1000/-sandbox-work/7d16c633-3ed5-4199-a350-1671f307ab35/scratchpad",
+  "prompt_id": "4c8e26bf-1a28-4dd7-869f-30bbe7d4b6ba",
+  "permission_mode": "bypassPermissions",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "Stop",
+  "stop_hook_active": true,
+  "last_assistant_message": "done",
+  "background_tasks": [],
+  "session_crons": []
+}

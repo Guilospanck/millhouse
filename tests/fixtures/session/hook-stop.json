@@ -1,0 +1,16 @@
+{
+  "session_id": "7d16c633-3ed5-4199-a350-1671f307ab35",
+  "transcript_path": "/sandbox/.claude/projects/-sandbox-work/7d16c633-3ed5-4199-a350-1671f307ab35.jsonl",
+  "cwd": "/sandbox/work",
+  "scratchpad_dir": "/tmp/claude-1000/-sandbox-work/7d16c633-3ed5-4199-a350-1671f307ab35/scratchpad",
+  "prompt_id": "632b6537-248c-450b-9acf-b0d5842f0eac",
+  "permission_mode": "bypassPermissions",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "Stop",
+  "stop_hook_active": false,
+  "last_assistant_message": "`/millhouse:next` loaded, but its body is only the placeholder text `NEXT-BODY`, so I have no instructions to follow. No `millhouse` skill appears in my available skills either, so the plugin's template may not have expanded.\n\nWhat should \"next\" mean here? For example, should I pick up the next step of a plan, or the next task in a list? If you point me at the file or plan, I'll continue from there.",
+  "background_tasks": [],
+  "session_crons": []
+}

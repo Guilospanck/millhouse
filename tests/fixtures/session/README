@@ -1,0 +1,25 @@
+Claude Code 2.1.332 behaviour, observed 2026-11-26 in sandbox mh-synctest-spike (Task 1 spike). Full report: .superpowers/sdd/2026-11-26-interactive-sessions-core/task-1-report.md
+
+ANSWERS
+NEXT_COMMAND = "/millhouse:next".
+(a) Plugin commands are namespaced. Positional `/next` (and typed `/next`) -> "Unknown command: /next. Did you mean /new?", no turn, no UserPromptSubmit. Positional `/millhouse:next` runs the command (its !`echo NEXT-BODY` expanded to NEXT-BODY).
+(b) UserPromptSubmit sees the raw line "/millhouse:next" (no expansion). It is NOT fired again for a Stop-hook block: one prompt, Stop, Stop; both Stops carry the same prompt_id. Claude's transcript records the block as a user line with rowSource "hook" ("Stop hook feedback:\n<reason>").
+(c) Session file: <claude home>/projects/<cwd with / as ->/<session-id>.jsonl (here /sandbox/.claude/projects/-sandbox-work/<uuid>.jsonl); the path is also `transcript_path` in every hook input. One API message is written as several `assistant` lines (one per content block: thinking, text, tool_use), all with the same message.id and the same full usage: count usage once per message.id. API error = an `assistant` line with message.model "<synthetic>", isApiErrorMessage true, `error` (e.g. "model_not_found"), apiErrorStatus, apiErrorType, usage all zero.
+(d) /clear fires SessionStart with source "clear" and a NEW session_id (and a new transcript file). No UserPromptSubmit for /clear. (The clear SessionStart input has no `model` field; startup has.)
+(e) tmux set-buffer + paste-buffer -p + send-keys Enter submits ONE prompt with the embedded newlines (UserPromptSubmit.prompt = "line1\nline2\nline3").
+(f) UserPromptSubmit input has no field marking a non-owner turn: keys are session_id, transcript_path, cwd, scratchpad_dir, prompt_id, permission_mode, hook_event_name, prompt. A turn from a background sub-agent finishing fires it, with prompt starting "<task-notification>". The session file does mark it: user line origin.kind "task-notification" (owner typing: origin.kind "human", promptSource "typed", also for pasted text).
+(g) Sub-agent transcript: <session dir>/<session-id>/subagents/agent-<agentId>.jsonl plus agent-<agentId>.meta.json (agentType, description, toolUseId, model, finished). Lines have isSidechain true, agentId, and the PARENT's sessionId.
+(h) stop_hook_active is TRUE at the stop of a block-handed turn that made a tool call (hook-stop-active.json). It is false again for the next owner prompt. So mh.py ignores stop_hook_active and uses its own `nudged` file.
+
+FILES
+hook-session-start.json          SessionStart input, source startup (real)
+hook-session-start-clear.json    SessionStart input after /clear, source clear, new session_id (real)
+hook-prompt-next.json            UserPromptSubmit for the command line "/millhouse:next" (real)
+hook-prompt-text.json            UserPromptSubmit for an owner prompt; prompt text replaced by <PROMPT> (otherwise real)
+hook-prompt-task-notification.json  UserPromptSubmit for a turn Claude started itself (background sub-agent finished) (real)
+hook-stop.json                   Stop input, stop_hook_active false (real)
+hook-stop-active.json            Stop input at the end of a block-handed turn with a tool call, stop_hook_active true (real)
+hook-stop-failure.json           StopFailure input, error "model_not_found", from a deliberately wrong --model (real; a rate_limit / usage-limit one was not produced)
+session-2.1.332.jsonl            session file, only user/assistant/system lines kept, prompt texts replaced by <PROMPT>: /millhouse:next, a Stop-hook block with a tool call, a plain tool turn (real, Claude Code 2.1.332)
+session-api-error-2.1.332.jsonl  user + API-error assistant line (real, model_not_found)
+subagent-2.1.332.jsonl           sub-agent transcript, user/assistant lines only (real)

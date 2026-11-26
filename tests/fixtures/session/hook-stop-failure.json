@@ -1,0 +1,13 @@
+{
+  "session_id": "11111111-2222-4333-8444-555555555555",
+  "transcript_path": "/sandbox/.claude/projects/-sandbox-work/11111111-2222-4333-8444-555555555555.jsonl",
+  "cwd": "/sandbox/work",
+  "scratchpad_dir": "/tmp/claude-1000/-sandbox-work/11111111-2222-4333-8444-555555555555/scratchpad",
+  "prompt_id": "92f1f563-8ac2-493d-b8b5-6e36bbeb9f68",
+  "effort": {
+    "level": "high"
+  },
+  "hook_event_name": "StopFailure",
+  "error": "model_not_found",
+  "last_assistant_message": "There's an issue with the selected model (claude-nonexistent-9). It may not exist or you may not have access to it. Run /model to pick a different model."
+}

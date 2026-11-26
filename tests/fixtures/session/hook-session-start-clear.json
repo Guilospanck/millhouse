@@ -1,0 +1,8 @@
+{
+  "session_id": "3f9c66de-0f44-434c-b6e9-c82984011ef2",
+  "transcript_path": "/sandbox/.claude/projects/-sandbox-work/3f9c66de-0f44-434c-b6e9-c82984011ef2.jsonl",
+  "cwd": "/sandbox/work",
+  "scratchpad_dir": "/tmp/claude-1000/-sandbox-work/3f9c66de-0f44-434c-b6e9-c82984011ef2/scratchpad",
+  "hook_event_name": "SessionStart",
+  "source": "clear"
+}
