@@ -21,8 +21,11 @@ pub type ArgvFn = Arc<dyn Fn(&str, &str) -> Vec<String> + Send + Sync>;
 
 /// The command that attaches to ticket `ticket`'s tmux session inside `sandbox`. `;` is its
 /// own element so tmux runs both commands (no shell); `=` makes tmux match the name exactly.
+/// `set-option` takes a pane target, which needs the trailing `:` (`=T-1:`; a bare `=T-1` is
+/// "no such window" and the `;` chain stops before `attach`), while `attach` takes a session.
 pub fn attach_argv(sandbox: &str, ticket: &str) -> Vec<String> {
     let t = format!("={ticket}");
+    let pane = format!("={ticket}:");
     [
         "openshell",
         "sandbox",
@@ -34,7 +37,7 @@ pub fn attach_argv(sandbox: &str, ticket: &str) -> Vec<String> {
         "tmux",
         "set-option",
         "-t",
-        &t,
+        &pane,
         "mouse",
         "on",
         ";",
@@ -316,7 +319,7 @@ mod tests {
                 "tmux",
                 "set-option",
                 "-t",
-                "=T-1",
+                "=T-1:",
                 "mouse",
                 "on",
                 ";",

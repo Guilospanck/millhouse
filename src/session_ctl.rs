@@ -217,7 +217,7 @@ if tmux has-session -t "=$1" 2>/dev/null; then echo alive; exit 0; fi
 id=$1 wt=$2 dir=$3 uuid=$4
 shift 5
 tmux new-session -d -s "$id" -x 200 -y 50 -c "$wt" -e MILLHOUSE_TICKET_DIR="$dir" -- claude "$how" "$uuid" --dangerously-skip-permissions --settings /sandbox/.millhouse/session-settings.json --mcp-config /sandbox/.millhouse/mcp.json --plugin-dir /sandbox/.millhouse/plugin "$@"
-tmux set-option -t "=$id" window-size latest
+tmux set-option -t "=$id:" window-size latest
 echo started
 "#
 );
@@ -234,9 +234,9 @@ f="$2/session/typed.txt"
 printf '%s' "$3" > "$f.tmp.$$"
 mv -f "$f.tmp.$$" "$f"
 tmux load-buffer -b "mh-$1" "$f"
-tmux paste-buffer -p -d -b "mh-$1" -t "=$1"
+tmux paste-buffer -p -d -b "mh-$1" -t "=$1:"
 sleep 0.2
-tmux send-keys -t "=$1" Enter
+tmux send-keys -t "=$1:" Enter
 "#
 );
 
@@ -963,7 +963,7 @@ mod tests {
         );
         assert_eq!(
             calls[3],
-            ["set-option", "-t", "=T-7", "window-size", "latest"]
+            ["set-option", "-t", "=T-7:", "window-size", "latest"]
         );
         let r = start_argv("T-7", &f, UUID, Start::Resume, &Budget::default(), None);
         assert!(sh.run(&r, 1).status.success());
@@ -1018,8 +1018,8 @@ mod tests {
                     "mh-T-7",
                     "/sandbox/tickets/T-7/session/typed.txt"
                 ],
-                vec!["paste-buffer", "-p", "-d", "-b", "mh-T-7", "-t", "=T-7"],
-                vec!["send-keys", "-t", "=T-7", "Enter"],
+                vec!["paste-buffer", "-p", "-d", "-b", "mh-T-7", "-t", "=T-7:"],
+                vec!["send-keys", "-t", "=T-7:", "Enter"],
             ]
         );
         let bad = sh_argv(TYPE_SCRIPT, &["T-7", "/sandbox/tickets/T-8", "x"]);
@@ -1600,5 +1600,79 @@ mod tests {
         fake.sim().session_file("T-7", &["{\"b\":1}"]);
         assert_eq!(s(0, 100).await.unwrap(), (vec!["{\"b\":1}".into()], 8, 8));
         assert!(fake.calls().is_empty());
+    }
+
+    /// Our scripts' pane-targeting tmux lines, run against a real tmux server of the test's own
+    /// (TMUX_TMPDIR in a temp dir, so the owner's tmux is never touched). A fake tmux cannot
+    /// tell a session target (`=T-7`) from a pane target (`=T-7:`); real tmux refuses the former
+    /// for set-option, paste-buffer and send-keys.
+    #[test]
+    fn real_tmux_accepts_our_pane_targets() {
+        if std::process::Command::new("tmux")
+            .arg("-V")
+            .output()
+            .is_err()
+        {
+            eprintln!("tmux not installed; skipped");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let run = |script: &str| {
+            std::process::Command::new("sh")
+                .args(["-c", script])
+                .env("TMUX_TMPDIR", dir.path())
+                .env_remove("TMUX")
+                .output()
+                .unwrap()
+        };
+        // Stops the test's tmux server even when an assertion below fails.
+        struct Server<'a>(&'a std::path::Path);
+        impl Drop for Server<'_> {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("tmux")
+                    .arg("kill-server")
+                    .env("TMUX_TMPDIR", self.0)
+                    .env_remove("TMUX")
+                    .output();
+            }
+        }
+        assert!(
+            run("tmux new-session -d -s T-7 -x 40 -y 5 cat")
+                .status
+                .success()
+        );
+        let _server = Server(dir.path());
+        let lines: Vec<String> = [START_SCRIPT, TYPE_SCRIPT]
+            .iter()
+            .flat_map(|s| s.lines())
+            .filter(|l| {
+                ["tmux set-option", "tmux paste-buffer", "tmux send-keys"]
+                    .iter()
+                    .any(|p| l.starts_with(p))
+            })
+            .map(|l| l.replace("$1", "T-7").replace("$id", "T-7"))
+            .collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        let load =
+            run("printf hi > \"$TMUX_TMPDIR/b\" && tmux load-buffer -b mh-T-7 \"$TMUX_TMPDIR/b\"");
+        assert!(load.status.success(), "{load:?}");
+        for l in &lines {
+            let o = run(l);
+            assert!(
+                o.status.success(),
+                "{l}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        }
+        let attach = crate::terminal::attach_argv("sb", "T-7");
+        let i = attach.iter().position(|a| a == "tmux").unwrap();
+        let end = attach.iter().position(|a| a == ";").unwrap();
+        let o = std::process::Command::new(&attach[i])
+            .args(&attach[i + 1..end])
+            .env("TMUX_TMPDIR", dir.path())
+            .env_remove("TMUX")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     }
 }
