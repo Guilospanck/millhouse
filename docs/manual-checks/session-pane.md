@@ -10,5 +10,9 @@ Before you start: `millhouse serve` is running, the ticket has an agent session 
 - [ ] 4. The terminal app's pane and the web page attached to the same ticket keep both alive: open the session in the terminal app and the same ticket on the web page; work in both for a few minutes; neither drops, and the agent keeps working.
 - [ ] 5. Sleep the laptop for 2 minutes, then wake it: the agent kept working while the laptop slept, and the pane reconnects on its own (within about 10 seconds of waking).
 - [ ] 6. A remote computer over the ssh tunnel shows the pane: with a ticket on a computer listed in `computers.toml`, switch the board to it (`:` then `computer <name>`), open the session with `enter` on the `claude` tab, and check the pane shows that computer's session.
+- [ ] 7. The web terminal and the terminal app attached to the same ticket both stay alive, and the most recent one sets the size: open the session in both, resize one, then the other, and check neither drops and the size follows the one you touched last.
+- [ ] 8. Switching tickets does not leak connections: switch tickets in the drawer five times, then `lsof -i :7878 | grep -c ESTABLISHED` stays at the expected count (one per open view).
+- [ ] 9. `esc` and `ctrl-c` in the browser terminal reach Claude: open the session on the web page, give Claude a long task, press `esc` and check Claude stops the step; give it another long task, press `ctrl-c` and check it reacts the same way. Note which shortcuts the browser keeps (such as `ctrl-w`), since they cannot reach Claude.
+- [ ] 10. The wheel scrolls tmux history and a click lands where it points, in both the browser and the terminal app: scroll up in the session and check older output appears; click a line of output or a prompt and check the cursor or selection lands there.
 
 Record the result of each check here, with the date and the Claude Code and tmux versions.
