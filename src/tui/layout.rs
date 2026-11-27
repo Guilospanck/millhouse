@@ -41,7 +41,7 @@ struct File {
 
 impl Layout {
     /// Hide or show a part. The Live part cannot be hidden. Hiding the focused part
-    /// moves focus to the Board (or Live when the Board is the one hidden).
+    /// moves focus to the Board, or to Live when the Board is hidden too.
     /// While a part is zoomed, pressing another part's key leaves the zoom and shows
     /// the zoomed part beside that one (a tiling window manager): every other part
     /// is hidden except Live, and focus goes to the part just pressed.
@@ -66,10 +66,10 @@ impl Layout {
                 self.zoom = None;
             }
             if self.focus == p {
-                self.focus = if p == Part::Board {
-                    Part::Live
-                } else {
+                self.focus = if self.visible(Part::Board) {
                     Part::Board
+                } else {
+                    Part::Live
                 };
             }
         }
@@ -215,8 +215,8 @@ mod tests {
         l.toggle(Part::Left);
         assert!(!l.visible(Part::Left));
         assert_eq!(l.zoom, None);
-        // the focused part was hidden, so focus moves to the Board (as in toggle)
-        assert_eq!(l.focus, Part::Board);
+        // the focused part was hidden and the Board is hidden too, so focus goes to Live
+        assert_eq!(l.focus, Part::Live);
     }
 
     #[test]

@@ -1294,6 +1294,49 @@ async fn click_on_live_hide_key_zooms_it() {
 }
 
 #[tokio::test]
+async fn live_key_while_board_zoomed_tiles_live_beside_it() {
+    let mut f = fix();
+    f.layout.zoom = Some(Part::Board);
+    f.act(Action::Hide(Part::Live)).await;
+    assert_eq!(f.layout.zoom, None);
+    assert!(f.layout.visible(Part::Board));
+    assert!(f.layout.visible(Part::Live));
+    assert!(!f.layout.visible(Part::Left));
+    assert!(!f.layout.visible(Part::Details));
+    assert_eq!(f.layout.focus, Part::Live);
+}
+
+#[tokio::test]
+async fn click_live_hide_key_while_board_zoomed_tiles_live_beside_it() {
+    let mut f = fix();
+    f.layout.zoom = Some(Part::Board);
+    let mut h = HitMap::default();
+    h.push(Rect::new(10, 10, 3, 1), Hit::HideKey(Part::Live));
+    f.mouse(MouseEventKind::Down(MouseButton::Left), 11, 10, &h)
+        .await;
+    assert_eq!(f.layout.zoom, None);
+    assert!(f.layout.visible(Part::Board));
+    assert!(f.layout.visible(Part::Live));
+    assert!(!f.layout.visible(Part::Details));
+    assert_eq!(f.layout.focus, Part::Live);
+}
+
+#[tokio::test]
+async fn details_key_twice_while_live_zoomed_shows_then_hides_it() {
+    let mut f = fix();
+    f.layout.zoom = Some(Part::Live);
+    f.act(Action::Hide(Part::Details)).await;
+    assert_eq!(f.layout.zoom, None);
+    assert!(f.layout.visible(Part::Details));
+    assert!(f.layout.visible(Part::Live));
+    assert_eq!(f.layout.focus, Part::Details);
+    f.act(Action::Hide(Part::Details)).await;
+    assert!(!f.layout.visible(Part::Details));
+    assert!(f.layout.visible(Part::Live));
+    assert_eq!(f.layout.focus, Part::Live);
+}
+
+#[tokio::test]
 async fn double_click_title_zooms() {
     let mut f = fix();
     let h = hits();
