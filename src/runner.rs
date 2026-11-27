@@ -4084,7 +4084,7 @@ impl<T: OshTransport> Runner<T> {
             Err(_) => u64::MAX,
         };
         let from = Some((sandbox.to_string(), path, sess.step_start, end));
-        self.spawn_save(t.clone(), id, &plan.started, plan.index, meta, from);
+        self.spawn_save(t.clone(), id, &plan.started, plan.index, meta, from, false);
     }
 
     /// Seconds since the step try began, from the runner status.
@@ -4847,13 +4847,24 @@ impl<T: OshTransport> Runner<T> {
         // Saved whenever the job has an id: how it ended (even a cancel or a lost
         // connection) does not matter, its output so far is kept.
         let ok = matches!(&info, Ok(i) if i.state == JobState::Exited && i.exit_code == Some(0));
-        self.save_shell_step(id, plan, &step, job, ok);
+        // A cancelled or lost job's save that fails is only logged: no history note.
+        let quiet = !matches!(&info, Ok(i) if i.state == JobState::Exited);
+        self.save_shell_step(id, plan, &step, job, ok, quiet);
         self.judge_job(&step, job, &info?).await
     }
 
     /// Start saving the plain output of shell step `step` (job `job`; `ok`: it exited 0) in a task of its own, so a reader can show it afterwards. Nothing is saved
     /// without a transcript store.
-    fn save_shell_step(&self, id: &str, plan: &SavedPlan, step: &PlanStep, job: &str, ok: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn save_shell_step(
+        &self,
+        id: &str,
+        plan: &SavedPlan,
+        step: &PlanStep,
+        job: &str,
+        ok: bool,
+        quiet: bool,
+    ) {
         let Some(t) = &self.inner.transcripts else {
             return;
         };
@@ -4871,7 +4882,7 @@ impl<T: OshTransport> Runner<T> {
             format: FORMAT_SHELL.into(),
             secs: self.step_secs(id, plan.index + 1, plan.attempt),
         };
-        self.spawn_save(t.clone(), id, &plan.started, plan.index, meta, None);
+        self.spawn_save(t.clone(), id, &plan.started, plan.index, meta, None, quiet);
     }
 
     /// Put question `a` of step `step` on ticket `id` and set it `needs_you`, if it is
@@ -4914,6 +4925,7 @@ impl<T: OshTransport> Runner<T> {
     /// path, byte offset) the file's slice from that offset. It holds no slot and changes
     /// nothing of the run: a failure is a history note naming its kind only. `wait_idle`
     /// waits for it.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_save(
         &self,
         transcripts: Transcripts,
@@ -4922,6 +4934,7 @@ impl<T: OshTransport> Runner<T> {
         index: usize,
         meta: StepMeta,
         session: Option<(String, String, u64, u64)>,
+        quiet: bool,
     ) {
         let me = self.clone();
         let (id, run_start) = (id.to_string(), run_start.to_string());
@@ -4949,7 +4962,11 @@ impl<T: OshTransport> Runner<T> {
             };
             if let Err(kind) = saved {
                 let note = format!("runner: {step}: transcript not saved ({kind})");
-                me.comment(&id, &note).await;
+                if quiet {
+                    eprintln!("millhouse: {id}: {note}");
+                } else {
+                    me.comment(&id, &note).await;
+                }
             }
         });
         let mut saves = lock(&self.inner.saves);

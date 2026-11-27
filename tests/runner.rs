@@ -3755,7 +3755,14 @@ async fn cancelled_run_collects_no_screenshots() {
     let t = ticket(&env, &id);
     assert!(t.attachments.is_empty());
     assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 1);
-    assert!(calls_of(&env.fake, "job_output").is_empty());
+    // The cancelled job's own output may be read to save it; the screenshot is not.
+    assert!(
+        calls_of(&env.fake, "job_output")
+            .iter()
+            .all(|a| a["job"] != "j-shot"),
+        "{:?}",
+        calls_of(&env.fake, "job_output")
+    );
 }
 
 #[tokio::test]
