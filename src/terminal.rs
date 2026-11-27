@@ -23,6 +23,9 @@ pub type ArgvFn = Arc<dyn Fn(&str, &str) -> Vec<String> + Send + Sync>;
 /// own element so tmux runs both commands (no shell); `=` makes tmux match the name exactly.
 /// `set-option` takes a pane target, which needs the trailing `:` (`=T-1:`; a bare `=T-1` is
 /// "no such window" and the `;` chain stops before `attach`), while `attach` takes a session.
+/// `-u`: the sandbox's shell sets no `LANG`/`LC_*`, so without it the tmux client assumes a
+/// terminal without UTF-8 and draws lines as DEC graphics (`qqqq` in the pane) and other
+/// symbols as `_`.
 pub fn attach_argv(sandbox: &str, ticket: &str) -> Vec<String> {
     let t = format!("={ticket}");
     let pane = format!("={ticket}:");
@@ -35,6 +38,7 @@ pub fn attach_argv(sandbox: &str, ticket: &str) -> Vec<String> {
         "--tty",
         "--",
         "tmux",
+        "-u",
         "set-option",
         "-t",
         &pane,
@@ -317,6 +321,7 @@ mod tests {
                 "--tty",
                 "--",
                 "tmux",
+                "-u",
                 "set-option",
                 "-t",
                 "=T-1:",
