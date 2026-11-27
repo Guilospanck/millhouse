@@ -172,9 +172,12 @@ into an idle, unsteered session.
 
 ### 6. Terminal app live part
 
-- The client spawns, in a pseudo-terminal it owns, `openshell sandbox exec -n <sandbox> --tty
-  -- tmux attach -t <ticket-id>`, parses output with `vt100`, draws with `tui-term`, and writes
-  keys back. The pane takes the live part's size; `z` (zoom) gives Claude the full screen.
+- **Amended 2026-11-27 (owner's decision):** the terminal app does not spawn `openshell` itself.
+  It connects to the same server websocket bridge as the web page (§7), so one attach path serves
+  both clients and a terminal app driving another computer's server over its ssh tunnel still gets
+  the pane. The server spawns `openshell sandbox exec -n <sandbox> --tty -- tmux attach -t
+  =<ticket-id>` in a pseudo-terminal per connection. The terminal app parses the bytes with
+  `vt100`, draws with `tui-term`, and writes keys back over the websocket. The pane takes the live part's size; `z` (zoom) gives Claude the full screen.
 - Two focus levels: **part focused** — millhouse keys work (`tab` between tickets' sessions,
   `ctrl-h/j/k/l` between parts); **in the session** (`enter` or `i`) — every key, `esc`
   included, goes to Claude. One reserved key leaves; the border shows the level.
