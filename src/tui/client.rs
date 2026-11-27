@@ -28,8 +28,6 @@ const CALL_WAIT: Duration = Duration::from_secs(30);
 /// A message to the agent: longer than the server's longest wait for it, so the reply
 /// (sent or not) is seen rather than a timeout.
 pub const MESSAGE_WAIT: Duration = Duration::from_secs(180);
-/// Starting a gone session in the sandbox can take a while.
-const SESSION_WAIT: Duration = Duration::from_secs(90);
 /// Creating a repository runs `gh` on the server, which has its own 60 second limit.
 const PROJECT_WAIT: Duration = Duration::from_secs(90);
 /// The server allows 1200 s to sync one sandbox (`agent_sync_secs`) and a refresh syncs one
@@ -109,13 +107,6 @@ struct TerminalReply {
     path: String,
 }
 
-/// The server's answer to `POST /api/tickets/{id}/session`.
-#[derive(serde::Deserialize)]
-struct SessionReply {
-    sandbox: String,
-    tmux: String,
-}
-
 /// The server's answer to `POST /api/tickets/{id}/next`.
 #[derive(serde::Deserialize)]
 struct HandBackReply {
@@ -172,8 +163,6 @@ pub enum Msg {
         state: super::mcp_panel::BlockState,
         calls: Option<Vec<Value>>,
     },
-    /// A page of a saved step's events: `Ok` is the events and the `after` for the next
-    /// page when more remain.
     /// Something happened to a ticket's session pane connection.
     Pane {
         ticket: String,
@@ -181,6 +170,8 @@ pub enum Msg {
         conn: u64,
         ev: super::pane::PaneEv,
     },
+    /// A page of a saved step's events: `Ok` is the events and the `after` for the next
+    /// page when more remain.
     SavedPage {
         ticket: String,
         run: usize,
@@ -471,16 +462,6 @@ impl Api {
             )
             .await?;
         Ok(reply.status)
-    }
-
-    /// Make sure the ticket's tmux session is there (started when gone) and say where:
-    /// `(sandbox name, tmux session name)`.
-    pub async fn ensure_session(&self, id: &str) -> Result<(String, String), ApiErr> {
-        check_id(id)?;
-        let r: SessionReply = self
-            .post(&format!("/api/tickets/{id}/session"), None, SESSION_WAIT)
-            .await?;
-        Ok((r.sandbox, r.tmux))
     }
 
     /// Ask for a terminal bridge of the ticket's session at `size` (`cols`, `rows`): the

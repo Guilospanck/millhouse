@@ -116,10 +116,6 @@ impl ApiLike for &Fake {
     async fn add_comment(&self, id: &str, text: &str) -> Result<(), ApiErr> {
         self.log(format!("add_comment {id} {text}"))
     }
-    async fn ensure_session(&self, id: &str) -> Result<(String, String), ApiErr> {
-        self.log(format!("ensure_session {id}"))?;
-        Ok(("mh-p-proj".into(), id.into()))
-    }
     async fn hand_back(&self, id: &str) -> Result<String, ApiErr> {
         self.log(format!("hand_back {id}"))?;
         Ok(self
@@ -2743,10 +2739,11 @@ fn stale_connection_events_are_ignored() {
 }
 
 #[tokio::test]
-async fn a_dead_pane_ends_the_session_and_enter_reopens() {
+async fn a_dead_pane_keeps_the_session_and_enter_reopens() {
     use crate::tui::pane::PaneEv;
     let mut f = fix();
     let _rx = live_pane(&mut f, "T-1", b"");
+    f.app.runner = Some(json!({"tickets": [], "chat": {"T-1": {"session_id": "s-1"}}}));
     f.app.in_session = true;
     let now = f.now;
     f.app
@@ -2754,27 +2751,102 @@ async fn a_dead_pane_ends_the_session_and_enter_reopens() {
         .get_mut("T-1")
         .unwrap()
         .apply_at(PaneEv::Exit(Some(0)), now);
+    sync_panes(&mut f.app, now);
+    assert!(f.app.in_session, "an ended pane does not leave the session");
+    f.key(KeyCode::Char('p')).await;
+    assert!(f.fake.calls().is_empty(), "{:?}", f.fake.calls());
     f.key(KeyCode::Enter).await;
-    assert!(!f.app.in_session);
+    assert!(f.app.in_session);
     assert!(
         f.app.panes.is_empty(),
         "enter reopened: the pane is gone for a fresh one"
     );
-    // lost
-    let _rx = live_pane(&mut f, "T-1", b"");
+    // the fresh pane is connecting: keys stay paused, ctrl-] leaves
+    assert_eq!(sync_panes(&mut f.app, now).len(), 1);
+    f.key(KeyCode::Char('q')).await;
+    assert!(f.fake.calls().is_empty() && f.app.in_session);
+    f.key_mod(KeyCode::Char(']'), KeyModifiers::CONTROL).await;
+    assert!(!f.app.in_session);
+    // followed ticket without a pane: still in the session, keys paused
     f.app.in_session = true;
+    f.app.followed = Some("T-2".into());
+    sync_panes(&mut f.app, now);
+    assert!(f.app.in_session && f.app.session_paused());
+}
+
+#[test]
+fn a_selected_ticket_nobody_follows_gets_no_pane() {
+    let mut f = fix();
+    f.app.runner = Some(json!({"tickets": [], "chat": {"T-1": {"session_id": "s-1"}}}));
+    f.app.live_tab = LiveTab::Claude;
+    f.app.followed = None;
+    f.select("T-1");
+    let now = f.now;
+    assert!(sync_panes(&mut f.app, now).is_empty() && f.app.panes.is_empty());
+    f.app.followed = Some("T-1".into());
+    assert_eq!(sync_panes(&mut f.app, now).len(), 1);
+}
+
+/// In the session with T-1's pane lost (the websocket dropped).
+fn lost_in_session() -> (Fix, tokio::sync::mpsc::Receiver<crate::tui::pane::Frame>) {
+    use crate::tui::pane::PaneEv;
+    let mut f = fix();
+    let rx = live_pane(&mut f, "T-1", b"\x1b[?2004h\x1b[?1000h");
+    f.app.in_session = true;
+    let now = f.now;
     f.app
         .panes
         .get_mut("T-1")
         .unwrap()
         .apply_at(PaneEv::Lost("x".into()), now);
     sync_panes(&mut f.app, now);
-    assert!(!f.app.in_session);
-    // followed ticket without a pane
-    f.app.in_session = true;
-    f.app.followed = Some("T-2".into());
-    sync_panes(&mut f.app, now);
-    assert!(!f.app.in_session);
+    (f, rx)
+}
+
+#[tokio::test]
+async fn ctrl_c_after_the_pane_is_lost_does_not_quit() {
+    let (mut f, mut rx) = lost_in_session();
+    assert!(f.app.in_session);
+    f.key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL).await;
+    assert!(!f.ui.quit && f.app.in_session);
+    assert!(bytes(&mut rx).is_empty());
+    f.key_mod(KeyCode::Char(']'), KeyModifiers::CONTROL).await;
+    assert!(!f.app.in_session, "ctrl-] leaves");
+}
+
+#[tokio::test]
+async fn p_after_the_pane_is_lost_does_not_hand_back() {
+    let (mut f, mut rx) = lost_in_session();
+    f.select("T-1");
+    f.layout.focus = Part::Board;
+    let before = f.app.find("T-1").unwrap().status;
+    for c in ['p', 'H', 'L', 'q', 'a', 'c', 'e', 'Q'] {
+        f.key(KeyCode::Char(c)).await;
+    }
+    f.key(KeyCode::Enter).await;
+    assert!(f.fake.calls().is_empty(), "{:?}", f.fake.calls());
+    assert!(f.ui.overlay.is_none() && !f.ui.quit && f.ui.jobs.is_empty());
+    assert_eq!(f.app.find("T-1").unwrap().status, before);
+    assert!(
+        f.app.in_session && !f.app.panes.is_empty(),
+        "enter only reopens an ended pane"
+    );
+    assert!(bytes(&mut rx).is_empty());
+    // pastes and mouse events over the pane are dropped too
+    f.paste("hi\n").await;
+    f.app.pane_origin.set((10, 12));
+    f.app.pane_size.set((40, 15));
+    f.mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        12,
+        14,
+        &pane_hits(),
+    )
+    .await;
+    f.mouse(MouseEventKind::ScrollUp, 12, 14, &pane_hits())
+        .await;
+    assert!(bytes(&mut rx).is_empty());
+    assert!(f.fake.calls().is_empty() && f.app.in_session);
 }
 
 #[tokio::test]

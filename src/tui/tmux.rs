@@ -1,4 +1,4 @@
-//! The shell and the attach to the agent's session in tmux. Every command is built as an argument list and run
+//! The shell in the ticket's worktree (a tmux window). Every command is built as an argument list and run
 //! without a shell; the ticket id is checked first; nothing secret is passed on.
 
 use crate::playbook::TicketFiles;

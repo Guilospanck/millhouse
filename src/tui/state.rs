@@ -350,6 +350,17 @@ impl App {
         self.tickets.iter().find(|t| t.id == id)
     }
 
+    /// In the session but the followed ticket's pane is not live (lost, ended, connecting or
+    /// gone): the keys are paused, never taken as millhouse keys, until `ctrl-]` leaves.
+    pub fn session_paused(&self) -> bool {
+        self.in_session
+            && !self
+                .followed
+                .as_ref()
+                .and_then(|id| self.panes.get(id))
+                .is_some_and(|p| p.state == super::pane::PaneState::Live)
+    }
+
     /// Lanes of a project: needs you (with blocked), working, queued, in review, backlog, done.
     /// Cards that do not match the search are left out.
     pub fn lanes(&self, project: &str) -> [Vec<&Ticket>; 6] {

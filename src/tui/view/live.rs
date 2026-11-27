@@ -59,7 +59,9 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
         None => "live".to_string(),
     };
     if followed.is_some() && app.live_tab == LiveTab::Claude {
-        if app.in_session {
+        if app.session_paused() {
+            name = format!("● in session · keys paused · ctrl-] leaves · {name}");
+        } else if app.in_session {
             name = format!("● in session · ctrl-] leaves · {name}");
         } else if focused {
             name.push_str(" · enter: go in · v: steps");
@@ -253,7 +255,10 @@ fn draw_claude(f: &mut Frame, hits: &mut HitMap, app: &App, id: &str, area: Rect
     hits.push(area, Hit::Pane);
     let kept = super::super::actions::kept_session(app, id).is_some();
     let Some(pane) = app.panes.get(id) else {
-        let text = if kept {
+        let done = app.find(id).is_some_and(|t| t.status == Status::Done);
+        let text = if done {
+            "the ticket is done: its worktree is gone"
+        } else if kept {
             "connecting to the agent's session…"
         } else {
             "no agent session yet"

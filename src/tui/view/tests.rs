@@ -2471,6 +2471,25 @@ fn border_shows_in_session() {
     let text = all(&b);
     assert!(text.contains("● in session · ctrl-] leaves"), "{text}");
     assert!(!text.contains("enter: go in"), "{text}");
+    // the pane drops: still in the session, the keys are paused
+    a.panes
+        .get_mut("T-1")
+        .unwrap()
+        .apply_at(crate::tui::pane::PaneEv::Lost("x".into()), Instant::now());
+    let (b, _) = render(
+        &a,
+        &Layout {
+            focus: Part::Live,
+            ..Layout::default()
+        },
+        140,
+        30,
+    );
+    let text = all(&b);
+    assert!(
+        text.contains("● in session · keys paused · ctrl-] leaves"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -2508,6 +2527,13 @@ fn pane_states_without_a_screen_say_why() {
             .contains("the session's terminal closed · enter to reopen")
     );
     a.panes.clear();
+    // done with a kept session id: no pane is ever opened for it, so it must not say connecting
+    a.tickets[0].status = Status::Done;
+    assert!(
+        body(&render(&a, &zoom(Part::Live), 100, 20).0)
+            .contains("the ticket is done: its worktree is gone")
+    );
+    a.tickets[0].status = Status::Working;
     a.runner = None;
     assert!(body(&render(&a, &zoom(Part::Live), 100, 20).0).contains("no agent session yet"));
 }

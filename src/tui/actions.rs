@@ -19,7 +19,7 @@ use crate::images::Sent;
 use crate::runner_state::Mode;
 use crate::store::{NewTicket, TicketPatch};
 use crate::ticket::{Context, Status, Ticket};
-use crossterm::event::{KeyEvent, KeyEventKind, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseEvent, MouseEventKind};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -50,8 +50,6 @@ pub trait ApiLike {
     async fn add_project(&self, p: &Value) -> Result<Value, ApiErr>;
     async fn refresh_agent_setup(&self, project: &str) -> Result<Vec<Value>, ApiErr>;
     async fn add_comment(&self, id: &str, text: &str) -> Result<(), ApiErr>;
-    /// The sandbox and tmux session name of the ticket's session, started when gone.
-    async fn ensure_session(&self, id: &str) -> Result<(String, String), ApiErr>;
     /// `typed` or `cleared`.
     async fn hand_back(&self, id: &str) -> Result<String, ApiErr>;
     async fn ask_before(&self, id: &str, on: bool) -> Result<(), ApiErr>;
@@ -99,9 +97,6 @@ impl ApiLike for Api {
     }
     async fn add_comment(&self, id: &str, text: &str) -> Result<(), ApiErr> {
         Api::add_comment(self, id, text).await
-    }
-    async fn ensure_session(&self, id: &str) -> Result<(String, String), ApiErr> {
-        Api::ensure_session(self, id).await
     }
     async fn hand_back(&self, id: &str) -> Result<String, ApiErr> {
         Api::hand_back(self, id).await
@@ -177,8 +172,6 @@ pub struct Ui {
     pub pending_project: Option<ProjectForm>,
     /// Where the layout is saved; None keeps it in memory only.
     pub home: Option<PathBuf>,
-    /// The window is narrow: split tmux panes below instead of beside.
-    pub narrow: bool,
     pub mouse: Mouse,
     /// The computers of `computers.toml` (this Mac first), set by the UI loop; the MCP panel
     /// has one block for each. Empty means just this Mac.
@@ -441,7 +434,6 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
         if k.kind == KeyEventKind::Release {
             return;
         }
-        settle_session(app);
         if ui.overlay.is_some() {
             return self.overlay_key(app, layout, ui, k, now).await;
         }
@@ -471,7 +463,6 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
             overlays::paste_into(b, text);
             return;
         }
-        settle_session(app);
         // in the session, or the live part focused on the `claude` tab: one paste for the
         // pane (never replayed as keys); with no live pane it is dropped
         if app.in_session || (layout.focus == Part::Live && app.live_tab == LiveTab::Claude) {
@@ -510,7 +501,6 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
         if ui.overlay.is_some() && !matches!(ui.overlay, Some(Overlay::Mcp(_))) {
             return;
         }
-        settle_session(app);
         if pane_mouse(app, layout, &e, hits) {
             return;
         }
@@ -733,10 +723,26 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
             }
             Action::LeaveSession => app.in_session = false,
             Action::SessionKey(k) => {
-                if let Some(p) = app.followed.as_ref().and_then(|id| app.panes.get(id))
-                    && let Some(bytes) = encode_key(&k, p.modes())
-                {
-                    p.send(bytes);
+                let Some(id) = app.followed.clone() else {
+                    return;
+                };
+                match app.panes.get(&id) {
+                    Some(p) if p.state == PaneState::Live => {
+                        if let Some(bytes) = encode_key(&k, p.modes()) {
+                            p.send(bytes);
+                        }
+                    }
+                    // the one key that acts while paused: `enter` reopens an ended session
+                    Some(p)
+                        if p.state == PaneState::Ended
+                            && k.code == KeyCode::Enter
+                            && k.modifiers.is_empty() =>
+                    {
+                        app.panes.remove(&id);
+                        app.set_flash("reopening the agent's session...", now);
+                    }
+                    // not live: the key is dropped, never taken as a millhouse key
+                    _ => app.set_flash("the agent's session is not connected · ctrl-] leaves", now),
                 }
             }
             Action::ToggleLiveTab => {
@@ -941,20 +947,6 @@ pub(crate) fn on_follow(app: &mut App) {
     };
 }
 
-/// Being in the session needs the followed ticket's pane to be live: when it is lost, ended or
-/// gone, the keys go back to millhouse (so `enter` can reopen).
-pub(crate) fn settle_session(app: &mut App) {
-    if app.in_session
-        && !app
-            .followed
-            .as_ref()
-            .and_then(|id| app.panes.get(id))
-            .is_some_and(|p| p.state == PaneState::Live)
-    {
-        app.in_session = false;
-    }
-}
-
 /// A mouse event over the session pane (or a click elsewhere that leaves the session).
 /// True when the pane took it. A click on a live pane enters the session; what the pane
 /// gets is what its program asked for (`encode_mouse`), the wheel included.
@@ -968,6 +960,10 @@ fn pane_mouse(app: &mut App, layout: &mut Layout, e: &MouseEvent, hits: &HitMap)
         if !in_live {
             app.in_session = false;
         }
+    }
+    // paused: only a click off the pane goes on (it may leave the session); the rest is dropped
+    if app.session_paused() {
+        return !click || over;
     }
     if !over {
         return false;
@@ -994,21 +990,25 @@ fn pane_mouse(app: &mut App, layout: &mut Layout, e: &MouseEvent, hits: &HitMap)
 /// Most session panes kept connected at once.
 pub const MAX_PANES: usize = 4;
 
-/// Decide which session panes to have, after each draw: the ticket the live part shows,
-/// when it shows the `claude` tab, has a kept session and is not done, gets a pane (the
+/// Decide which session panes to have, after each draw: the followed ticket (the only one
+/// the live part draws), when it shows the `claude` tab, has a kept session and is not done, gets a pane (the
 /// least recently used one is closed past `MAX_PANES`) sized to `app.pane_size`; a lost
 /// pane of it is due again after its backoff; panes of done tickets are closed. Returns
 /// the `(ticket, connection id, size)` the caller must `pane::connect` and attach with `set_input`.
 pub fn sync_panes(app: &mut App, now: Instant) -> Vec<(String, u64, (u16, u16))> {
-    settle_session(app);
     let done = |app: &App, id: &str| app.find(id).is_some_and(|t| t.status == Status::Done);
-    let wanted = live_ticket(app)
+    // only the followed ticket: the live part draws no other, so a pane for the selected
+    // one would be a hidden bridge holding a slot
+    let wanted = app
+        .followed
+        .as_deref()
+        .and_then(|id| app.find(id))
         .filter(|t| {
             app.live_tab == LiveTab::Claude
                 && t.status != Status::Done
                 && kept_session(app, &t.id).is_some()
         })
-        .map(|t| t.id);
+        .map(|t| t.id.clone());
     let gone: Vec<String> = app
         .panes
         .iter()

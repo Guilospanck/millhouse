@@ -170,6 +170,15 @@ pub fn encode_key(k: &KeyEvent, m: Modes) -> Option<Vec<u8>> {
                     ']' => vec![0x1d],
                     '^' => vec![0x1e],
                     '_' => vec![0x1f],
+                    // the legacy forms crossterm parses without the kitty protocol (ctrl-5 is
+                    // 0x1d, the leave key, which never reaches here in the session)
+                    '2' => vec![0x00],
+                    '3' => vec![0x1b],
+                    '4' => vec![0x1c],
+                    '5' => vec![0x1d],
+                    '6' => vec![0x1e],
+                    '7' => vec![0x1f],
+                    '8' => vec![0x7f],
                     _ => c.to_string().into_bytes(),
                 }
             } else {
@@ -273,6 +282,15 @@ mod tests {
             (key(Char('^'), ctrl), modes(), vec![0x1e]),
             (key(Char('_'), ctrl), modes(), vec![0x1f]),
             (key(Char(' '), ctrl), modes(), vec![0x00]),
+            // legacy terminals (no kitty protocol): crossterm reports 0x00, 0x1b..0x1f, 0x7f
+            // as ctrl with a digit (xterm's ctrl-2..ctrl-8)
+            (key(Char('2'), ctrl), modes(), vec![0x00]),
+            (key(Char('3'), ctrl), modes(), vec![0x1b]),
+            (key(Char('4'), ctrl), modes(), vec![0x1c]),
+            (key(Char('5'), ctrl), modes(), vec![0x1d]),
+            (key(Char('6'), ctrl), modes(), vec![0x1e]),
+            (key(Char('7'), ctrl), modes(), vec![0x1f]),
+            (key(Char('8'), ctrl), modes(), vec![0x7f]),
             (key(Char('x'), alt), modes(), vec![0x1b, b'x']),
             (key(Char('c'), ctrl | alt), modes(), vec![0x1b, 0x03]),
             (key(Enter, n), modes(), b"\r".to_vec()),

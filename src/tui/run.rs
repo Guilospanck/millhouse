@@ -54,8 +54,6 @@ const RELOAD_EVERY: Duration = Duration::from_millis(250);
 const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// The animation step and redraw interval.
 const TICK: Duration = Duration::from_millis(100);
-/// Below this many columns, tmux panes are split below instead of beside.
-const NARROW_BELOW: u16 = 100;
 
 /// The tickets that get a live stream: `working` or `needs_you`, or with an entry in the
 /// runner's status (a run it holds for an `in_review` ticket); the followed one and the
@@ -119,10 +117,6 @@ impl Debounce {
     pub fn hold(&mut self, now: Instant, d: Duration) {
         self.next = Some(now + d);
     }
-}
-
-pub fn is_narrow(width: u16) -> bool {
-    width < NARROW_BELOW
 }
 
 // ---- the terminal
@@ -781,9 +775,8 @@ async fn event_loop(
         sync_streams(&api, &app, &tx, &mut streams, reloaded);
         fetch_missing(&api, &mut app, &mut tried, layout.zoom.is_some()).await;
         fetch_saved(&api, &mut app, &tx);
-        match terminal.size() {
-            Ok(size) => ui.narrow = is_narrow(size.width),
-            Err(e) => break Err(e),
+        if let Err(e) = terminal.size() {
+            break Err(e);
         }
         let drawn = terminal.draw(|f| {
             match &ui.overlay {
@@ -1001,12 +994,6 @@ mod tests {
             assert!(!push_enhancement(&mut out, || probe));
             assert!(out.is_empty());
         }
-    }
-
-    #[test]
-    fn narrow_is_under_a_hundred_columns() {
-        assert!(is_narrow(99));
-        assert!(!is_narrow(100));
     }
 
     #[tokio::test]
