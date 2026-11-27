@@ -5,9 +5,7 @@
 //! (marked sensitive); it is in no URL, no argument list, no error text and no `Debug`
 //! output. Requests go straight to 127.0.0.1: no proxy, no redirect.
 
-use crate::images::Sent;
 use crate::live::Event as LiveEvent;
-use crate::runner_state::Mode;
 use crate::store::{NewTicket, TicketPatch};
 use crate::ticket::{Status, Ticket};
 use crate::transcripts::RunInfo;
@@ -94,12 +92,6 @@ impl std::fmt::Display for ApiErr {
 }
 
 impl std::error::Error for ApiErr {}
-
-/// The server's answer to a message: `{"status": "sent" | "held" | "queued" | "started"}`.
-#[derive(serde::Deserialize)]
-struct MessageReply {
-    status: Sent,
-}
 
 /// The server's answer to `POST /api/tickets/{id}/pane-image`.
 #[derive(serde::Deserialize)]
@@ -466,39 +458,22 @@ impl Api {
         Ok(reply.path)
     }
 
-    /// Send `text` to the ticket's agent (or to the sub-agent `agent`, through main) and say
-    /// what the server did with it. `mode` matters only when no Claude step runs.
-    pub async fn message(
-        &self,
-        id: &str,
-        text: &str,
-        mode: Mode,
-        agent: Option<&str>,
-        images: &[crate::images::ImageIn],
-    ) -> Result<Sent, ApiErr> {
-        check_id(id)?;
-        let mut body = serde_json::json!({ "text": text, "mode": mode });
-        if let Some(a) = agent {
-            body["agent"] = a.into();
-        }
-        if !images.is_empty() {
-            body["images"] = serde_json::to_value(images).unwrap_or_default();
-        }
-        let reply: MessageReply = self
-            .post(
-                &format!("/api/tickets/{id}/message"),
-                Some(&body),
-                MESSAGE_WAIT,
-            )
-            .await?;
-        Ok(reply.status)
-    }
-
     /// Ask for a terminal bridge of the ticket's session at `size` (`cols`, `rows`): the
     /// websocket path, good for one connection within 30 s.
     pub async fn open_terminal(&self, id: &str, size: (u16, u16)) -> Result<String, ApiErr> {
+        self.open_terminal_with(id, size, true).await
+    }
+
+    /// [`Api::open_terminal`]; with `start` false a session that is not running is not
+    /// started: the server answers 410 instead.
+    pub async fn open_terminal_with(
+        &self,
+        id: &str,
+        size: (u16, u16),
+        start: bool,
+    ) -> Result<String, ApiErr> {
         check_id(id)?;
-        let body = serde_json::json!({ "cols": size.0, "rows": size.1 });
+        let body = serde_json::json!({ "cols": size.0, "rows": size.1, "start": start });
         let r: TerminalReply = self
             .post(
                 &format!("/api/tickets/{id}/terminal"),
@@ -1098,12 +1073,6 @@ mod tests {
         // The owner steers: the same job is announced again, its numbers go on.
         assert!(r.take(&step(true)));
         assert_eq!((r.job.as_deref(), r.after), (Some("j1"), 7));
-    }
-
-    #[test]
-    fn the_message_reply_parser_accepts_held() {
-        let r: MessageReply = serde_json::from_str(r#"{"status":"held"}"#).unwrap();
-        assert_eq!(r.status, Sent::Held);
     }
 
     #[test]

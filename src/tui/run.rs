@@ -432,17 +432,29 @@ pub fn judge(tickets_ok: bool, errs: &[ApiErr]) -> Verdict {
     }
 }
 
+/// A ticket's live stream, with the status the ticket had when it was opened.
+type Streams = BTreeMap<String, (Status, JoinHandle<()>)>;
+
+/// Whether the finished live stream of ticket `id`, opened while it was `was`, is opened
+/// again (after a reload): when its status changed, or while the runner has it (its run
+/// goes on). An in-review ticket with no run ends its stream at once; it is not reopened
+/// on every reload.
+pub fn reopen_stream(app: &App, id: &str, was: Status) -> bool {
+    app.find(id).is_some_and(|t| t.status != was) || view::runner_entry(app, id).is_some()
+}
+
 /// Open the streams that are wanted, stop the others. A finished stream whose ticket is
-/// still wanted is opened again only when `restart` is set (after a reload).
+/// still wanted is opened again only when `restart` is set (after a reload) and
+/// `reopen_stream` says so.
 fn sync_streams(
     api: &Api,
     app: &App,
     tx: &mpsc::Sender<Msg>,
-    streams: &mut BTreeMap<String, JoinHandle<()>>,
+    streams: &mut Streams,
     restart: bool,
 ) {
     let want = want_streams(&app.tickets);
-    streams.retain(|id, h| {
+    streams.retain(|id, (_, h)| {
         let keep = want.contains(id);
         if !keep {
             h.abort();
@@ -450,12 +462,15 @@ fn sync_streams(
         keep
     });
     for id in want {
-        let stale = streams.get(&id).is_some_and(|h| h.is_finished());
-        if stale && !restart {
+        let Some(status) = app.find(&id).map(|t| t.status) else {
             continue;
-        }
+        };
+        let stale = streams
+            .get(&id)
+            .is_some_and(|(was, h)| h.is_finished() && restart && reopen_stream(app, &id, *was));
         if !streams.contains_key(&id) || stale {
-            streams.insert(id.clone(), spawn_live(api.clone(), id, tx.clone()));
+            let h = spawn_live(api.clone(), id.clone(), tx.clone());
+            streams.insert(id, (status, h));
         }
     }
 }
@@ -651,7 +666,7 @@ async fn event_loop(
     let mut api = conn.api.clone();
     let (tx, mut rx) = mpsc::channel::<Msg>(1024);
     let mut events = spawn_events(api.clone(), tx.clone());
-    let mut streams: BTreeMap<String, JoinHandle<()>> = BTreeMap::new();
+    let mut streams: Streams = BTreeMap::new();
     let mut app = App::new();
     app.computer = conn.name.clone();
     app.computer_names = computers.iter().map(|c| c.name.clone()).collect();
@@ -713,7 +728,7 @@ async fn event_loop(
                 match built {
                     Ok(Ok(c)) => {
                         events.abort();
-                        for h in streams.values() {
+                        for (_, h) in streams.values() {
                             h.abort();
                         }
                         streams.clear();
@@ -842,14 +857,15 @@ async fn event_loop(
         }
         sync_streams(&api, &app, &tx, &mut streams, reloaded);
         app.note_run_ends();
-        // the reader looks again at where its step's transcript is, and asks for the runs
-        // while a step's save is on its way
+        // the reader looks again at where its step's transcript is (and waits for its save)
         let reading = if let Some(Overlay::Reader(r)) = &mut ui.overlay {
-            r.refresh(&mut app, Instant::now());
+            r.refresh(&mut app);
             true
         } else {
             false
         };
+        // the runs are asked for again while an ended step's save is on its way
+        app.retry_saves(Instant::now());
         fetch_missing(
             &api,
             &mut app,
@@ -879,13 +895,14 @@ async fn event_loop(
         if let Err(e) = drawn {
             break Err(e);
         }
-        for (id, conn_id, size) in sync_panes(&mut app, Instant::now()) {
-            let input = pane::connect(
+        for (id, conn_id, size, start) in sync_panes(&mut app, Instant::now()) {
+            let input = pane::connect_with(
                 api.clone(),
                 conn.port,
                 id.clone(),
                 conn_id,
                 size,
+                start,
                 tx.clone(),
             );
             if let Some(p) = app.panes.get_mut(&id) {
@@ -894,7 +911,7 @@ async fn event_loop(
         }
     };
     events.abort();
-    for h in streams.values() {
+    for (_, h) in streams.values() {
         h.abort();
     }
     if let Some(p) = pending {
@@ -1008,6 +1025,24 @@ mod tests {
         t.status = status;
         t.created_at = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(age_secs);
         t
+    }
+
+    #[test]
+    fn an_ended_stream_is_reopened_only_when_its_status_changed_or_it_runs() {
+        let mut app = App::new();
+        app.set_tickets(vec![ticket("R-1", Status::InReview, 0)]);
+        app.set_runner(serde_json::json!({"tickets": []}));
+        let id = app.tickets[0].id.clone();
+        assert!(
+            !reopen_stream(&app, &id, Status::InReview),
+            "same status, no run: not reopened"
+        );
+        assert!(reopen_stream(&app, &id, Status::Working), "status changed");
+        app.set_runner(serde_json::json!({"tickets": [{"id": id, "step": "a"}]}));
+        assert!(
+            reopen_stream(&app, &id, Status::InReview),
+            "its run goes on"
+        );
     }
 
     #[test]

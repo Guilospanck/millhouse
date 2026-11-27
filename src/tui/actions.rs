@@ -17,8 +17,6 @@ use super::state::App;
 use super::tmux;
 use super::token_box::{Secret, TokenBox, TokenState};
 use super::view::{Hit, HitMap, project_names};
-use crate::images::Sent;
-use crate::runner_state::Mode;
 use crate::store::{NewTicket, TicketPatch};
 use crate::ticket::{Context, Status, Ticket};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
@@ -35,14 +33,6 @@ pub use select::{after_reload, follow_working, initial_selection, select_ticket}
 #[allow(async_fn_in_trait)]
 pub trait ApiLike {
     async fn answer(&self, id: &str, text: &str) -> Result<Ticket, ApiErr>;
-    async fn message(
-        &self,
-        id: &str,
-        text: &str,
-        mode: Mode,
-        agent: Option<&str>,
-        images: &[crate::images::ImageIn],
-    ) -> Result<Sent, ApiErr>;
     async fn set_status(&self, id: &str, status: Status) -> Result<Ticket, ApiErr>;
     async fn queue(&self, id: &str) -> Result<Ticket, ApiErr>;
     async fn unqueue(&self, id: &str) -> Result<Ticket, ApiErr>;
@@ -66,16 +56,6 @@ pub trait ApiLike {
 impl ApiLike for Api {
     async fn answer(&self, id: &str, text: &str) -> Result<Ticket, ApiErr> {
         Api::answer(self, id, text).await
-    }
-    async fn message(
-        &self,
-        id: &str,
-        text: &str,
-        mode: Mode,
-        agent: Option<&str>,
-        images: &[crate::images::ImageIn],
-    ) -> Result<Sent, ApiErr> {
-        Api::message(self, id, text, mode, agent, images).await
     }
     async fn set_status(&self, id: &str, status: Status) -> Result<Ticket, ApiErr> {
         Api::set_status(self, id, status).await
@@ -891,6 +871,12 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                         app.panes.remove(&id);
                         app.set_flash("reopening the agent's session...", now);
                     }
+                    Some(PaneState::Closed) => {
+                        // the session is not running: the next sync resumes it
+                        app.panes.remove(&id);
+                        app.resume.insert(id);
+                        app.set_flash("resuming the agent's session...", now);
+                    }
                     _ => app.set_flash("the agent's session is not connected yet", now),
                 }
             }
@@ -1109,9 +1095,12 @@ pub(crate) fn kept_session(app: &App, id: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The followed ticket changed: the session is left.
+/// The followed ticket changed: the session is left, unless the followed ticket is the
+/// session's own agent.
 pub(crate) fn on_follow(app: &mut App) {
-    app.in_session = false;
+    if app.followed != app.agent_sel {
+        app.in_session = false;
+    }
 }
 
 /// A mouse event over the session pane (or a click elsewhere that leaves the session).
@@ -1158,9 +1147,15 @@ fn pane_mouse(app: &mut App, layout: &mut Layout, e: &MouseEvent, hits: &HitMap)
 /// kept session and is not done, gets a pane sized to `app.pane_size`;
 /// a lost pane of it is due again after its backoff. There is no cap: a pane is never evicted
 /// while its ticket is listed (an agent row with a session, see `agent_rows`); panes of
-/// tickets that left the list are closed. Returns the `(ticket, connection id, size)` the
-/// caller must `pane::connect` and attach with `set_input`.
-pub fn sync_panes(app: &mut App, now: Instant) -> Vec<(String, u64, (u16, u16))> {
+/// tickets that left the list are closed. A new pane connects only once the selection has
+/// rested `PANE_REST` on its agent, so moving the cursor across the board connects nothing.
+/// An `in_review` session that is closed is not resumed on its own (the pane says so, and
+/// `enter` resumes it). Returns the `(ticket, connection id, size, start)` the caller must
+/// `pane::connect` (`start`: the server may start the session) and attach with `set_input`.
+pub fn sync_panes(app: &mut App, now: Instant) -> Vec<(String, u64, (u16, u16), bool)> {
+    if std::mem::take(&mut app.sel_moved) {
+        app.sel_since = Some(now);
+    }
     let listed: std::collections::BTreeSet<String> = super::agents_view::agent_rows(app)
         .into_iter()
         .filter(|r| r.has_session)
@@ -1178,8 +1173,13 @@ pub fn sync_panes(app: &mut App, now: Instant) -> Vec<(String, u64, (u16, u16))>
         .panes
         .iter()
         .filter(|(id, p)| {
+            let in_review = app.find(id).is_some_and(|t| t.status == Status::InReview);
             !listed.contains(id.as_str())
                 || (p.state == PaneState::Ended && wanted.as_deref() != Some(id))
+                // a closed session is looked at again when selected again, or once the
+                // ticket left review (the runner may have started it)
+                || (p.state == PaneState::Closed
+                    && (wanted.as_deref() != Some(id) || !in_review))
         })
         .map(|(id, _)| id.clone())
         .collect();
@@ -1189,6 +1189,8 @@ pub fn sync_panes(app: &mut App, now: Instant) -> Vec<(String, u64, (u16, u16))>
     let Some(id) = wanted else { return vec![] };
     let size = app.pane_size.get();
     let size = clamp_size(size);
+    // a closed in-review session starts only when `enter` asked for it
+    let in_review = app.find(&id).is_some_and(|t| t.status == Status::InReview);
     if let Some(p) = app.panes.get_mut(&id) {
         p.touch(now);
         p.resize(size.0, size.1);
@@ -1196,16 +1198,27 @@ pub fn sync_panes(app: &mut App, now: Instant) -> Vec<(String, u64, (u16, u16))>
             p.state = PaneState::Connecting;
             let conn = next_conn();
             p.begin(conn);
-            return vec![(id, conn, size)];
+            return vec![(id, conn, size, !in_review)];
         }
+        return vec![];
+    }
+    let resume = app.resume.remove(&id);
+    if !resume
+        && app
+            .sel_since
+            .is_some_and(|t| now.saturating_duration_since(t) < PANE_REST)
+    {
         return vec![];
     }
     let conn = next_conn();
     let mut p = Pane::new(size, now);
     p.begin(conn);
     app.panes.insert(id.clone(), p);
-    vec![(id, conn, size)]
+    vec![(id, conn, size, resume || !in_review)]
 }
+
+/// How long the selection rests on an agent before its pane connects.
+pub const PANE_REST: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// Put a ticket the server returned into the board and ask for a reload.
 pub(crate) fn store(app: &mut App, new: Ticket) {

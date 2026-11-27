@@ -7,8 +7,12 @@ use crate::tui::layout::{Layout, Part};
 use crate::tui::state::App;
 use crate::tui::view::project_names;
 
-/// Select a ticket (and its project); a new choice resets the details scroll.
+/// Select a ticket (and its project); a new choice resets the details scroll. Choosing
+/// another ticket than the session's agent leaves the session.
 pub fn select_ticket(app: &mut App, id: &str) {
+    if app.in_session && app.agent_sel.as_deref() != Some(id) {
+        app.in_session = false;
+    }
     if app.ticket.as_deref() != Some(id) {
         app.details_scroll = 0;
         app.details_step = None;
@@ -29,8 +33,12 @@ pub fn after_reload(app: &mut App) {
 
 /// When the followed ticket is not active (none, or it left `working` and `needs_you`),
 /// follow a working ticket: the chosen project's first, else any. With nothing working, a
-/// finished followed ticket stays, so its transcript can still be read.
+/// finished followed ticket stays, so its transcript can still be read. In the session
+/// nothing changes: a reload never takes the owner out of it.
 pub fn follow_working(app: &mut App) {
+    if app.in_session {
+        return;
+    }
     let active = |s: &Status| matches!(s, Status::Working | Status::NeedsYou);
     if app
         .followed

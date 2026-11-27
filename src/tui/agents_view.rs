@@ -76,7 +76,7 @@ fn current_step(app: &App, id: &str) -> Option<Current> {
 
 /// The last non-empty line of the latest `Output` event after the last step event, control
 /// characters removed.
-fn last_output_line(app: &App, id: &str) -> Option<String> {
+pub fn last_output_line(app: &App, id: &str) -> Option<String> {
     let events: Vec<&Event> = app
         .agents
         .get(id)?
@@ -171,13 +171,23 @@ pub fn agent_rows(app: &App) -> Vec<AgentRow> {
 }
 
 /// The board cursor moved: the list selects that ticket when it is an agent, else nothing.
-/// The agents view shows `agent_sel`, so the followed ticket is kept the same.
+/// The agents view shows `agent_sel`, so the followed ticket is kept the same. In the
+/// session the selection stays on the session's agent while it is listed (a reload never
+/// takes the owner out of it); once that agent leaves the list, the session is left.
 pub fn select_from_board(app: &mut App) {
-    let sel = app
-        .ticket
-        .clone()
-        .filter(|id| agent_rows(app).iter().any(|r| &r.ticket == id));
-    app.agent_sel = sel;
+    let rows = agent_rows(app);
+    let listed = |id: &String| rows.iter().any(|r| &r.ticket == id);
+    if app.in_session {
+        if app.agent_sel.as_ref().is_some_and(listed) {
+            return reveal(app);
+        }
+        app.in_session = false;
+    }
+    let sel = app.ticket.clone().filter(listed);
+    let old = std::mem::replace(&mut app.agent_sel, sel);
+    if old != app.agent_sel {
+        app.sel_moved = true;
+    }
     if let Some(id) = app.agent_sel.clone()
         && app.followed.as_deref() != Some(id.as_str())
     {

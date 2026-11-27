@@ -935,7 +935,7 @@ async fn hand_back(
             };
             Ok(Json(serde_json::json!({ "handed_back": how })))
         }
-        Err(e @ (HandBackError::NoSession | HandBackError::Done)) => {
+        Err(e @ (HandBackError::NoSession | HandBackError::Done | HandBackError::Closed)) => {
             Err(ApiError::new(StatusCode::CONFLICT, e.to_string()))
         }
         Err(HandBackError::Store(m)) => {
@@ -952,14 +952,15 @@ async fn ensure_session(
     State(s): State<AppState>,
     ApiPath(id): ApiPath<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (sandbox, tmux) = session_of(&s, id).await?;
+    let (sandbox, tmux) = session_of(&s, id, true).await?;
     Ok(Json(
         serde_json::json!({ "sandbox": sandbox, "tmux": tmux }),
     ))
 }
 
-/// The ticket's kept agent session `(sandbox, tmux)`, started if needed.
-async fn session_of(s: &AppState, id: String) -> Result<(String, String), ApiError> {
+/// The ticket's kept agent session `(sandbox, tmux)`, started if needed and `start` is set
+/// (else a gone session is 410 Gone).
+async fn session_of(s: &AppState, id: String, start: bool) -> Result<(String, String), ApiError> {
     let id2 = id.clone();
     let store = s.store.clone();
     blocking(move || store.get(&id2)).await?;
@@ -967,8 +968,9 @@ async fn session_of(s: &AppState, id: String) -> Result<(String, String), ApiErr
         .runner
         .sessioner()
         .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "the runner is not running"))?;
-    match ensure(id).await {
+    match ensure(id, start).await {
         Ok(found) => Ok(found),
+        Err(e @ HandBackError::Closed) => Err(ApiError::new(StatusCode::GONE, e.to_string())),
         Err(HandBackError::NoSession) => Err(ApiError::new(
             StatusCode::CONFLICT,
             "the ticket has no agent session yet",
@@ -981,26 +983,43 @@ async fn session_of(s: &AppState, id: String) -> Result<(String, String), ApiErr
     }
 }
 
+/// The body of `POST /api/tickets/{id}/terminal`.
+#[derive(serde::Deserialize)]
+struct TerminalBody {
+    cols: u16,
+    rows: u16,
+    /// Whether a session that is not running is started (the default); when false, such a
+    /// session is 410 Gone.
+    #[serde(default = "yes")]
+    start: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
 /// Hands out a one-time websocket path to the ticket's session. The body, optional, is
-/// the starting size `{"cols":…,"rows":…}`.
+/// the starting size `{"cols":…,"rows":…}`, with `"start": false` to not start a session
+/// that is not running.
 async fn open_terminal(
     State(s): State<AppState>,
     ApiPath(id): ApiPath<String>,
     ApiBytes(body): ApiBytes,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let size = if body.is_empty() {
-        Size::default()
+    let (size, start) = if body.is_empty() {
+        (Size::default(), true)
     } else {
-        let Size { cols, rows } = serde_json::from_slice(&body)
+        let TerminalBody { cols, rows, start } = serde_json::from_slice(&body)
             .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
-        Size::checked(cols, rows).ok_or_else(|| {
+        let size = Size::checked(cols, rows).ok_or_else(|| {
             ApiError::new(
                 StatusCode::BAD_REQUEST,
                 "cols must be 2..=500 and rows 2..=200",
             )
-        })?
+        })?;
+        (size, start)
     };
-    let (sandbox, tmux) = session_of(&s, id.clone()).await?;
+    let (sandbox, tmux) = session_of(&s, id.clone(), start).await?;
     match s.terminals.issue(&id, &sandbox, &tmux, size) {
         Ok(nonce) => Ok(Json(
             serde_json::json!({ "path": format!("/ws/terminal/{nonce}") }),

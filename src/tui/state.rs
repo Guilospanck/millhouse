@@ -11,6 +11,23 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 const FLASH: Duration = Duration::from_secs(5);
+/// How often the runs are asked for again while an ended step's save is not listed.
+pub const SAVE_RETRY_EVERY: Duration = Duration::from_secs(2);
+/// How many times they are asked for, at most, for one ended step.
+pub const SAVE_RETRIES: u8 = 15;
+
+/// An ended step try whose saved file the runs do not list yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SaveWait {
+    /// The run's start stamp, when the runner gave it.
+    pub run: Option<String>,
+    pub index: u64,
+    pub attempt: u64,
+    /// Times the runs were marked out of date for it.
+    pub tries: u8,
+    /// When it is due again (`None`: now).
+    pub next: Option<Instant>,
+}
 pub struct App {
     /// The computer whose board this is: `this Mac` or a name from `computers.toml`.
     pub computer: String,
@@ -54,8 +71,9 @@ pub struct App {
     pub runs_stale: std::collections::BTreeSet<String>,
     /// Tickets the runner held at the last check, to see a run end.
     pub running_seen: std::collections::BTreeSet<String>,
-    /// The (step, try) the runner had each ticket in at the last check, to see a step end.
-    pub step_seen: BTreeMap<String, (u64, u64)>,
+    /// The (step, try, run start) the runner had each ticket in at the last check, to see a
+    /// step end.
+    pub step_seen: BTreeMap<String, (u64, u64, Option<String>)>,
     /// The steps summary's row the details have selected (an index into `step_rows`).
     pub details_step: Option<usize>,
     /// Earlier runs (their start stamps) shown expanded in the steps summary.
@@ -78,6 +96,14 @@ pub struct App {
     pub in_session: bool,
     /// Ticket id -> its session pane (one per listed ticket, no cap).
     pub panes: BTreeMap<String, super::pane::Pane>,
+    /// Set when `agent_sel` changed: the next `sync_panes` starts the rest (`sel_since`).
+    pub sel_moved: bool,
+    /// When the selection last moved: a pane connects once it has rested (`PANE_REST`).
+    pub sel_since: Option<Instant>,
+    /// Tickets whose closed session `enter` asked to resume: their next pane may start it.
+    pub resume: std::collections::BTreeSet<String>,
+    /// Ticket id -> the ended step whose saved file the runs do not list yet.
+    pub save_waits: BTreeMap<String, SaveWait>,
     /// Columns and rows the session pane was last drawn with (set by the drawing).
     pub pane_size: Cell<(u16, u16)>,
     /// The top-left cell of the session pane on the screen (set by the drawing).
@@ -124,6 +150,10 @@ impl Default for App {
             search: None,
             in_session: false,
             panes: BTreeMap::new(),
+            sel_moved: false,
+            sel_since: None,
+            resume: Default::default(),
+            save_waits: BTreeMap::new(),
             pane_size: Cell::new((120, 40)),
             pane_origin: Cell::new((0, 0)),
             shift_enter: false,
@@ -175,21 +205,90 @@ impl App {
         self.running_seen = now;
         // A step ends when the runner has the ticket in another step (or none): its saved
         // transcript is listed now.
-        let steps: BTreeMap<String, (u64, u64)> = self
+        let steps: BTreeMap<String, (u64, u64, Option<String>)> = self
             .tickets
             .iter()
             .filter_map(|t| {
                 let e = super::view::runner_entry(self, &t.id)?;
                 let at = |k: &str| e.get(k).and_then(Value::as_u64);
-                Some((t.id.clone(), (at("index")?, at("attempt").unwrap_or(1))))
+                let run = e
+                    .get("run_start")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                Some((
+                    t.id.clone(),
+                    (at("index")?, at("attempt").unwrap_or(1), run),
+                ))
             })
             .collect();
-        for (id, was) in &self.step_seen {
-            if steps.get(id) != Some(was) {
+        for (id, (index, attempt, run)) in &self.step_seen {
+            if steps.get(id).map(|(i, a, _)| (i, a)) != Some((index, attempt)) {
                 self.runs_stale.insert(id.clone());
+                // its save runs on its own after it: asked for again until it is listed
+                self.save_waits.insert(
+                    id.clone(),
+                    SaveWait {
+                        run: run.clone(),
+                        index: *index,
+                        attempt: *attempt,
+                        tries: 0,
+                        next: None,
+                    },
+                );
             }
         }
         self.step_seen = steps;
+    }
+
+    /// Wait for the saved file of step try (`index`, `attempt`) of ticket `id`'s run `run`
+    /// (any run when `None`), unless that step is already waited for.
+    pub fn expect_save(&mut self, id: &str, run: Option<String>, index: u64, attempt: u64) {
+        let same = self
+            .save_waits
+            .get(id)
+            .is_some_and(|w| (w.index, w.attempt) == (index, attempt));
+        if !same {
+            self.save_waits.insert(
+                id.to_string(),
+                SaveWait {
+                    run,
+                    index,
+                    attempt,
+                    tries: 0,
+                    next: None,
+                },
+            );
+        }
+    }
+
+    /// For each ended step whose saved file the runs do not list yet, mark its ticket's
+    /// runs out of date: now, then every `SAVE_RETRY_EVERY`, at most `SAVE_RETRIES` times.
+    /// A step's save runs on its own after it, so the runs fetched at the step change
+    /// often miss it.
+    pub fn retry_saves(&mut self, now: Instant) {
+        let runs = &self.runs;
+        let stale = &mut self.runs_stale;
+        self.save_waits.retain(|id, w| {
+            let listed = runs.get(id).is_some_and(|rs| {
+                rs.iter()
+                    .filter(|r| w.run.as_ref().is_none_or(|s| *s == r.started))
+                    .any(|r| {
+                        r.steps
+                            .iter()
+                            .any(|s| (s.index as u64, u64::from(s.attempt)) == (w.index, w.attempt))
+                    })
+            });
+            if listed || w.tries >= SAVE_RETRIES {
+                return false;
+            }
+            if w.next.is_none_or(|t| now >= t) {
+                stale.insert(id.clone());
+                w.tries += 1;
+                w.next = Some(now + SAVE_RETRY_EVERY);
+            }
+            true
+        });
     }
 
     /// Whether the selected ticket's saved runs are wanted: not fetched yet, or out of date.
@@ -514,6 +613,74 @@ mod tests {
         a.set_runner(entry(2));
         a.note_run_ends();
         assert!(a.runs_stale.contains("T-1"), "step 1 ended");
+    }
+
+    #[test]
+    fn an_ended_steps_save_is_asked_for_until_it_is_listed() {
+        use crate::transcripts::StepMeta;
+        let mut a = App::new();
+        a.set_tickets(vec![crate::tui::forms::tests::ticket(
+            "T-1",
+            "x",
+            Status::Working,
+        )]);
+        let entry = |i: u64| {
+            serde_json::json!({"tickets": [{"id": "T-1", "index": i, "attempt": 1,
+                "run_start": "20261121T101010"}]})
+        };
+        let t0 = Instant::now();
+        a.set_runner(entry(1));
+        a.note_run_ends();
+        a.set_runner(entry(2));
+        a.note_run_ends();
+        a.retry_saves(t0);
+        // fetched at the step change: the save of step 1 is not there yet
+        a.set_runs(
+            "T-1",
+            vec![RunInfo {
+                started: "20261121T101010".into(),
+                steps: vec![],
+            }],
+        );
+        a.retry_saves(t0 + Duration::from_secs(1));
+        assert!(a.runs_stale.is_empty(), "not again at once");
+        a.retry_saves(t0 + Duration::from_secs(2));
+        assert!(a.runs_stale.contains("T-1"), "asked again 2 s later");
+        // now listed: no more asking
+        let step = StepMeta {
+            index: 1,
+            name: "a".into(),
+            attempt: 1,
+            job: "j".into(),
+            file: "00-j.jsonl".into(),
+            bytes: 0,
+            turns: None,
+            cost_usd: None,
+            outcome: None,
+            marks: vec![],
+            format: "session".into(),
+            secs: None,
+        };
+        a.set_runs(
+            "T-1",
+            vec![RunInfo {
+                started: "20261121T101010".into(),
+                steps: vec![step],
+            }],
+        );
+        a.retry_saves(t0 + Duration::from_secs(4));
+        assert!(a.runs_stale.is_empty() && a.save_waits.is_empty());
+        // the run ends with its last step's save missing: bounded tries
+        a.set_runner(serde_json::json!({"tickets": []}));
+        a.note_run_ends();
+        let mut n = 0;
+        for k in 0..40 {
+            a.runs_stale.clear();
+            a.retry_saves(t0 + Duration::from_secs(10 + 2 * k));
+            n += usize::from(a.runs_stale.contains("T-1"));
+        }
+        assert_eq!(n, usize::from(SAVE_RETRIES));
+        assert!(a.save_waits.is_empty());
     }
 
     #[test]

@@ -359,20 +359,25 @@ fn a_just_ended_shell_step_shows_its_live_lines_until_the_saved_file_is_listed()
         "{screen}"
     );
     assert!(!screen.contains("belongs to the next step"), "{screen}");
-    // the step has ended: the runs are asked for again, now and every 2 seconds
+    // the step has ended: the model waits for its save, asking for the runs now and
+    // every 2 seconds
     let t0 = Instant::now();
-    r.refresh(&mut a, t0);
+    r.refresh(&mut a);
+    a.retry_saves(t0);
     assert!(a.runs_stale.contains("W-1"));
     a.runs_stale.clear();
-    r.refresh(&mut a, t0 + std::time::Duration::from_secs(1));
+    r.refresh(&mut a);
+    a.retry_saves(t0 + std::time::Duration::from_secs(1));
     assert!(a.runs_stale.is_empty(), "not again at once");
-    r.refresh(&mut a, t0 + std::time::Duration::from_secs(2));
+    a.retry_saves(t0 + std::time::Duration::from_secs(2));
     assert!(a.runs_stale.contains("W-1"));
     // the runs now list its file: the reader switches to the saved transcript
     let mut runs = app().runs.remove("W-1").unwrap();
     runs[0].steps[0].index = 2;
     a.set_runs("W-1", runs);
-    r.refresh(&mut a, t0 + std::time::Duration::from_secs(3));
+    a.retry_saves(t0 + std::time::Duration::from_secs(3));
+    assert!(a.save_waits.is_empty(), "listed: no longer waited for");
+    r.refresh(&mut a);
     assert!(matches!(&r.source, Source::Saved { file, shell: true, .. } if file == "01-j.jsonl"));
     assert_eq!(r.next, Some(0));
     assert_eq!(r.wanted().map(|w| w.3), Some(0));

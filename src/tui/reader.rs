@@ -124,9 +124,8 @@ pub struct Reader {
     /// The current match's number among the matches, from 1.
     pub rank: Cell<Option<usize>>,
     store: RefCell<Store>,
-    /// When the runs were last asked for again (a step's save may be on its way).
-    retry_at: Option<Instant>,
-    tries: u8,
+    /// The model was told to wait for this step's save (`App::expect_save`).
+    asked: bool,
 }
 
 /// The output events of step `row`, from its `Step` event to the next other step's.
@@ -279,16 +278,15 @@ impl Reader {
             found: Cell::new(0),
             rank: Cell::new(None),
             store: RefCell::default(),
-            retry_at: None,
-            tries: 0,
+            asked: false,
         }
     }
 
     /// Re-resolve the source after the runs changed: a step shown from the live stream
     /// switches to its saved file once that is listed. Until then, for a step that has
-    /// ended, the runs are asked for again every 2 seconds (a few times): its save runs on
-    /// its own after it.
-    pub fn refresh(&mut self, app: &mut App, now: Instant) {
+    /// ended, the model is told to wait for its save (`App::expect_save`), which asks for
+    /// the runs again every 2 seconds, a few times: the save runs on its own after it.
+    pub fn refresh(&mut self, app: &mut App) {
         let new = resolve(app, &self.ticket, &self.row);
         if new != self.source {
             let live = new == Source::Live;
@@ -302,13 +300,14 @@ impl Reader {
             self.scroll.set(0);
             self.near_end.set(false);
         }
-        let due = self
-            .retry_at
-            .is_none_or(|t| now.duration_since(t).as_secs() >= 2);
-        if self.source == Source::Live && self.tries < 15 && due && !self.still_running(app) {
-            self.retry_at = Some(now);
-            self.tries += 1;
-            app.runs_stale.insert(self.ticket.clone());
+        if self.source == Source::Live && !self.asked && !self.still_running(app) {
+            self.asked = true;
+            let run = match &self.row.run {
+                RunRef::Earlier(s) => Some(s.clone()),
+                _ => super::steps::run_start(app, &self.ticket).map(String::from),
+            };
+            let (index, attempt) = (self.row.index as u64, u64::from(self.row.attempt));
+            app.expect_save(&self.ticket, run, index, attempt);
         }
     }
 

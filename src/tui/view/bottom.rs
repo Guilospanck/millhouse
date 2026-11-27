@@ -47,6 +47,8 @@ const BOARD: Hint = &[
     ("j/k", "card"),
 ];
 const DETAILS: Hint = &[("e", "edit"), ("enter", "open"), ("j/k", "scroll")];
+/// The details with a steps summary: `j/k` walks its steps (the wheel scrolls).
+const DETAILS_STEPS: Hint = &[("e", "edit"), ("enter", "open"), ("j/k", "step")];
 /// The agents view, the part focused (not in the session).
 const LIVE: Hint = &[
     ("enter/i", "go in"),
@@ -69,10 +71,16 @@ const MCP: Hint = &[
 const MCP_CONFIRM: Hint = &[("y", "yes"), ("n/esc", "cancel")];
 
 /// The keys of a part: the same zoomed or focused.
-fn part_keys(p: Part) -> Hint {
+fn part_keys(p: Part, app: &App) -> Hint {
+    let steps = || {
+        app.ticket
+            .as_deref()
+            .is_some_and(|id| !crate::tui::steps::step_rows(app, id).is_empty())
+    };
     match p {
         Part::Left => LEFT,
         Part::Board => BOARD,
+        Part::Details if steps() => DETAILS_STEPS,
         Part::Details => DETAILS,
         Part::Live => LIVE,
     }
@@ -82,8 +90,8 @@ fn hint_for(screen: Screen, app: &App) -> Vec<(&'static str, &'static str)> {
     let live = |p| p == Part::Live && app.in_session;
     match screen {
         Screen::Focus(p) | Screen::Zoom(p) if live(p) => IN_SESSION.to_vec(),
-        Screen::Focus(p) => [GLOBAL, part_keys(p), TAIL_FOCUS].concat(),
-        Screen::Zoom(p) => [part_keys(p), TAIL_ZOOM].concat(),
+        Screen::Focus(p) => [GLOBAL, part_keys(p, app), TAIL_FOCUS].concat(),
+        Screen::Zoom(p) => [part_keys(p, app), TAIL_ZOOM].concat(),
         Screen::Mcp { confirming: false } => MCP.to_vec(),
         Screen::Mcp { confirming: true } => MCP_CONFIRM.to_vec(),
     }

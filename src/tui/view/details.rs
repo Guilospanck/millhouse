@@ -135,8 +135,13 @@ fn rows(app: &App, t: &Ticket, w: usize, zoomed: bool, focused: bool) -> Vec<Row
         ])));
     }
 
-    // steps: the current run, then the earlier runs
+    // steps: the current run, then the earlier runs; the selected step's line counts from
+    // the top of the whole list
+    let before = rows.len();
     rows.extend(steps_section(app, t, focused));
+    if let Some(l) = app.details_step_line.get() {
+        app.details_step_line.set(Some(before + l));
+    }
 
     // agents
     if let Some(agents) = app.agents.get(&t.id).filter(|a| !a.list().is_empty()) {
@@ -289,6 +294,7 @@ fn steps_section(app: &App, t: &Ticket, focused: bool) -> Vec<Row> {
             spans.push(Span::styled(format!("  {}", usd(c)), theme::faint()));
         }
         if Some(k) == sel {
+            // within this section; `rows` adds the lines above it
             app.details_step_line.set(Some(out.len()));
         }
         out.push(Row::new(Line::from(spans)).selected(focused && Some(k) == sel));

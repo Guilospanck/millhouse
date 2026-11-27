@@ -17,7 +17,6 @@ use std::time::Duration;
 struct Fake {
     calls: RefCell<Vec<String>>,
     fail: RefCell<Option<ApiErr>>,
-    reply: RefCell<Option<Sent>>,
     rows: RefCell<Vec<Value>>,
     /// What a hand-back answers (default `typed`).
     handed: RefCell<Option<String>>,
@@ -48,35 +47,6 @@ impl ApiLike for &Fake {
     async fn answer(&self, id: &str, text: &str) -> Result<Ticket, ApiErr> {
         self.log(format!("answer {id} {text}"))?;
         Ok(ticket(id, "answered", Status::Working))
-    }
-    async fn message(
-        &self,
-        id: &str,
-        text: &str,
-        mode: Mode,
-        agent: Option<&str>,
-        images: &[crate::images::ImageIn],
-    ) -> Result<Sent, ApiErr> {
-        let mode = match mode {
-            Mode::FollowUp => "follow_up",
-            Mode::Quick => "quick",
-        };
-        let images: String = images
-            .iter()
-            .map(|i| {
-                format!(
-                    " [{} {} {}]",
-                    i.name.as_deref().unwrap_or("-"),
-                    i.media_type.as_deref().unwrap_or("-"),
-                    i.data
-                )
-            })
-            .collect();
-        self.log(format!(
-            "message {id} {text} {mode} {}{images}",
-            agent.unwrap_or("-")
-        ))?;
-        Ok(self.reply.borrow().unwrap_or(Sent::Sent))
     }
     async fn set_status(&self, id: &str, s: Status) -> Result<Ticket, ApiErr> {
         self.log(format!("set_status {id} {s:?}"))?;
@@ -2657,4 +2627,88 @@ async fn esc_returns_focus_and_not_into_the_session() {
     .await;
     f.key(KeyCode::Char('q')).await;
     assert!(f.ui.overlay.is_none() && !f.app.in_session);
+}
+
+#[tokio::test]
+async fn a_reload_keeps_the_session_of_an_in_review_agent() {
+    let mut f = fix();
+    // T-5 is in review (the session), T-1 works
+    with_sessions(&mut f, &["T-1", "T-5"]);
+    let mut rx = live_pane(&mut f, "T-5", b"");
+    f.app.ticket = Some("T-5".into());
+    f.app.in_session = true;
+    for _ in 0..2 {
+        crate::tui::actions::after_reload(&mut f.app);
+        assert!(f.app.in_session, "a reload does not leave the session");
+        assert_eq!(f.app.agent_sel.as_deref(), Some("T-5"));
+        assert_eq!(f.app.followed.as_deref(), Some("T-5"));
+    }
+    for c in ['q', 'Q', 'p'] {
+        f.key(KeyCode::Char(c)).await;
+    }
+    assert_eq!(bytes(&mut rx).concat(), b"qQp");
+    assert!(f.fake.calls().is_empty(), "{:?}", f.fake.calls());
+    assert!(!f.ui.quit && f.ui.overlay.is_none() && f.app.in_session);
+    // the agent leaves the list: the session is left
+    f.app
+        .tickets
+        .iter_mut()
+        .find(|t| t.id == "T-5")
+        .unwrap()
+        .status = Status::Done;
+    crate::tui::actions::after_reload(&mut f.app);
+    assert!(!f.app.in_session);
+}
+
+#[tokio::test]
+async fn a_pane_connects_only_once_the_selection_rests() {
+    let mut f = fix();
+    with_sessions(&mut f, &["T-1", "T-2", "T-5"]);
+    f.layout.focus = Part::Live;
+    let t0 = f.now;
+    let ms = Duration::from_millis;
+    // moving across the list quickly connects nothing
+    for k in 0..3u64 {
+        f.key(KeyCode::Char('j')).await;
+        assert!(sync_panes(&mut f.app, t0 + ms(100 * k)).is_empty());
+    }
+    assert!(
+        sync_panes(&mut f.app, t0 + ms(500)).is_empty(),
+        "rested 300 ms"
+    );
+    let got = sync_panes(&mut f.app, t0 + ms(600));
+    assert_eq!(got.len(), 1, "rested 400 ms");
+    assert_eq!(Some(got[0].0.as_str()), f.app.agent_sel.as_deref());
+    assert_eq!(f.app.panes.len(), 1);
+}
+
+#[tokio::test]
+async fn a_closed_in_review_session_is_resumed_only_by_enter() {
+    use crate::tui::pane::PaneEv;
+    let mut f = fix();
+    with_sessions(&mut f, &["T-1", "T-5"]);
+    f.layout.focus = Part::Live;
+    let now = f.now;
+    // a working agent's pane may start its session
+    f.app.agent_sel = Some("T-1".into());
+    assert!(sync_panes(&mut f.app, now)[0].3);
+    // an in-review agent's pane does not
+    f.app.agent_sel = Some("T-5".into());
+    let got = sync_panes(&mut f.app, now);
+    assert_eq!((got[0].0.as_str(), got[0].3), ("T-5", false));
+    f.app
+        .panes
+        .get_mut("T-5")
+        .unwrap()
+        .apply_at(PaneEv::Closed, now);
+    // closed: it stays so, nothing retries it
+    for s in [1, 5, 30] {
+        assert!(sync_panes(&mut f.app, now + Duration::from_secs(s)).is_empty());
+    }
+    assert_eq!(f.app.panes["T-5"].state, PaneState::Closed);
+    // enter resumes it
+    f.key(KeyCode::Enter).await;
+    let got = sync_panes(&mut f.app, now + Duration::from_secs(31));
+    assert_eq!((got[0].0.as_str(), got[0].3), ("T-5", true));
+    assert!(f.app.resume.is_empty());
 }

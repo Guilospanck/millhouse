@@ -69,7 +69,7 @@ pub struct StepMeta {
     pub marks: Vec<Mark>,
     /// What the file holds: `"stream"` (old headless stdout, the default of entries saved
     /// before this field), `"session"` (a slice of Claude's own session file; `job` is
-    /// then the step ID) or `"shell"` (the plain stdout of a shell step). The first two
+    /// then the step ID) or `"shell"` (the plain stdout and stderr of a shell step). The first two
     /// are read through `ClaudeParser`, `shell` one `Output` event per line.
     #[serde(default = "stream")]
     pub format: String,
@@ -82,7 +82,8 @@ pub struct StepMeta {
 pub const FORMAT_STREAM: &str = "stream";
 /// `StepMeta::format` of a copy of Claude's session file.
 pub const FORMAT_SESSION: &str = "session";
-/// `StepMeta::format` of a shell step's plain stdout.
+/// `StepMeta::format` of a shell step's plain output: stdout and stderr, line by line in
+/// the order the live view shows them.
 pub const FORMAT_SHELL: &str = "shell";
 
 fn stream() -> String {

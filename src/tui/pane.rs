@@ -19,6 +19,9 @@ pub enum PaneEv {
     Exit(Option<i32>),
     /// The connection could not be made or was cut; the reason is for the owner.
     Lost(String),
+    /// The session is not running and was not to be started (an in-review session that
+    /// closed): nothing is retried until the owner asks to resume it.
+    Closed,
 }
 
 /// What the pane sends to the server.
@@ -34,7 +37,13 @@ pub enum PaneState {
     Live,
     Lost(String),
     Ended,
+    /// The session is not running; `enter` resumes it.
+    Closed,
 }
+
+/// The status the server answers a terminal with when the session is not running and was
+/// not to be started (410 Gone).
+pub const SESSION_CLOSED: u16 = 410;
 
 /// The sizes the server accepts for a terminal.
 pub fn clamp_size(size: (u16, u16)) -> (u16, u16) {
@@ -123,6 +132,11 @@ impl Pane {
                 self.retry_at = None;
             }
             PaneEv::Output(b) => self.parser.process(&b),
+            PaneEv::Closed => {
+                self.state = PaneState::Closed;
+                self.input = None;
+                self.retry_at = None;
+            }
             PaneEv::Exit(_) => {
                 self.state = PaneState::Ended;
                 self.input = None;
@@ -180,6 +194,20 @@ pub fn connect(
     size: (u16, u16),
     tx: mpsc::Sender<Msg>,
 ) -> mpsc::Sender<Frame> {
+    connect_with(api, port, ticket, conn, size, true, tx)
+}
+
+/// [`connect`], where `start` says whether the server may start the session when it is not
+/// running; when not, such a session ends the attempt with `PaneEv::Closed`.
+pub fn connect_with(
+    api: Api,
+    port: u16,
+    ticket: String,
+    conn: u64,
+    size: (u16, u16),
+    start: bool,
+    tx: mpsc::Sender<Msg>,
+) -> mpsc::Sender<Frame> {
     let size = clamp_size(size);
     let (input, rx) = mpsc::channel(256);
     tokio::spawn(async move {
@@ -187,7 +215,7 @@ pub fn connect(
             let (tx, ticket) = (tx.clone(), ticket.clone());
             async move { tx.send(Msg::Pane { ticket, conn, ev }).await.is_ok() }
         };
-        match run(&api, port, &ticket, size, rx, &send).await {
+        match run(&api, port, &ticket, size, start, rx, &send).await {
             Ok(Some(ev)) => {
                 send(ev).await;
             }
@@ -207,6 +235,7 @@ async fn run<F, Fut>(
     port: u16,
     ticket: &str,
     size: (u16, u16),
+    start: bool,
     mut rx: mpsc::Receiver<Frame>,
     send: &F,
 ) -> Result<Option<PaneEv>, String>
@@ -214,10 +243,11 @@ where
     F: Fn(PaneEv) -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    let path = api
-        .open_terminal(ticket, size)
-        .await
-        .map_err(|e| e.message)?;
+    let path = match api.open_terminal_with(ticket, size, start).await {
+        Ok(p) => p,
+        Err(e) if e.status == Some(SESSION_CLOSED) => return Ok(Some(PaneEv::Closed)),
+        Err(e) => return Err(e.message),
+    };
     let mut req = format!("ws://127.0.0.1:{port}{path}")
         .into_client_request()
         .map_err(|e| e.to_string())?;

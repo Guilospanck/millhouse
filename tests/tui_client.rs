@@ -3,10 +3,9 @@
 //! killed process.
 
 use millhouse::http::{guard_host, router_with_status};
-use millhouse::images::{MessageError, Sent};
 use millhouse::live::Event as LiveEvent;
 use millhouse::runner::AnswerError;
-use millhouse::runner_state::{Mode, RunnerStatus, StepProgress};
+use millhouse::runner_state::{RunnerStatus, StepProgress};
 use millhouse::store::{NewTicket, Store, TicketPatch};
 use millhouse::ticket::{Context, Status};
 use millhouse::tui::client::{Api, Backoff, Msg, spawn_events_with, spawn_live_with};
@@ -646,158 +645,6 @@ async fn a_new_token_after_401_is_picked_up() {
     assert!(fresh.api.tickets().await.unwrap().is_empty());
 }
 
-/// A one-shot server that records the request it gets and answers with `status` and `body`.
-fn recording_server(
-    status: &'static str,
-    body: &'static str,
-) -> (u16, std::sync::mpsc::Receiver<String>) {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = l.local_addr().unwrap().port();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        use std::io::{Read, Write};
-        let Ok((mut c, _)) = l.accept() else { return };
-        let mut buf = [0u8; 4096];
-        let n = c.read(&mut buf).unwrap_or(0);
-        let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
-        let _ = write!(
-            c,
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-    });
-    (port, rx)
-}
-
-#[tokio::test]
-async fn message_posts_the_text() {
-    let (port, rx) = recording_server("202 Accepted", r#"{"status":"sent"}"#);
-    let sent = Api::new(port, TOKEN.into())
-        .message("T-1", "hi", Mode::FollowUp, None, &[])
-        .await
-        .unwrap();
-    assert_eq!(sent, Sent::Sent);
-    let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(req.starts_with("POST /api/tickets/T-1/message "), "{req}");
-    let body: serde_json::Value =
-        serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-    assert_eq!(body, serde_json::json!({"text": "hi", "mode": "follow_up"}));
-
-    let (port, _rx) = recording_server(
-        "409 Conflict",
-        r#"{"error":"the agent just finished; your message is kept as a comment"}"#,
-    );
-    let e = Api::new(port, TOKEN.into())
-        .message("T-1", "hi", Mode::FollowUp, None, &[])
-        .await
-        .unwrap_err();
-    assert_eq!(e.status, Some(409));
-    assert_eq!(
-        e.message,
-        "the agent just finished; your message is kept as a comment"
-    );
-}
-
-#[tokio::test]
-async fn message_posts_mode_and_agent_and_reads_the_status() {
-    let s = Server::new();
-    let id = s.ticket();
-    type Seen = Vec<(String, Mode, Option<String>)>;
-    let seen: Arc<Mutex<Seen>> = Arc::default();
-    let log = seen.clone();
-    s.status.set_messenger(Some(Arc::new(move |_, m| {
-        log.lock().unwrap().push((m.text, m.mode, m.agent));
-        let reply = match m.mode {
-            Mode::FollowUp => Sent::Queued,
-            Mode::Quick => Sent::Started,
-        };
-        Box::pin(async move { Ok(reply) })
-    })));
-    let api = s.api();
-    let a = api
-        .message(&id, "hi", Mode::FollowUp, Some("a6f2fde616f365df0"), &[])
-        .await
-        .unwrap();
-    assert_eq!(a, Sent::Queued);
-    assert_eq!(
-        api.message(&id, "why", Mode::Quick, None, &[])
-            .await
-            .unwrap(),
-        Sent::Started
-    );
-    assert_eq!(
-        *seen.lock().unwrap(),
-        [
-            (
-                "hi".to_string(),
-                Mode::FollowUp,
-                Some("a6f2fde616f365df0".to_string())
-            ),
-            ("why".to_string(), Mode::Quick, None),
-        ]
-    );
-}
-
-#[tokio::test]
-async fn a_refused_message_carries_the_reason() {
-    let s = Server::new();
-    let id = s.ticket();
-    s.status.set_messenger(Some(Arc::new(|_, _| {
-        Box::pin(async { Err(MessageError::Done) })
-    })));
-    let e = s
-        .api()
-        .message(&id, "hi", Mode::FollowUp, None, &[])
-        .await
-        .unwrap_err();
-    assert_eq!(e.status, Some(409));
-    assert_eq!(e.message, MessageError::Done.to_string());
-}
-
-#[tokio::test]
-async fn a_message_carries_its_images_to_the_runner() {
-    use base64::Engine;
-    let s = Server::new();
-    let id = s.ticket();
-    type Seen = Vec<(String, &'static str, Vec<u8>)>;
-    let seen: Arc<Mutex<Seen>> = Arc::default();
-    let log = seen.clone();
-    s.status.set_messenger(Some(Arc::new(move |_, m| {
-        for i in m.images {
-            log.lock().unwrap().push((i.name, i.media_type, i.data));
-        }
-        Box::pin(async { Ok(Sent::Sent) })
-    })));
-    let png = millhouse::images::sample_png(2, 2, false);
-    let image = millhouse::images::ImageIn {
-        name: Some("shot.png".into()),
-        media_type: Some("image/png".into()),
-        data: base64::engine::general_purpose::STANDARD.encode(&png),
-    };
-    let sent = s
-        .api()
-        .message(&id, "", Mode::FollowUp, None, &[image])
-        .await
-        .unwrap();
-    assert_eq!(sent, Sent::Sent);
-    assert_eq!(
-        *seen.lock().unwrap(),
-        [("shot.png".to_string(), "image/png", png)]
-    );
-    // A file that is not an image: the server's reason.
-    let bad = millhouse::images::ImageIn {
-        data: base64::engine::general_purpose::STANDARD.encode(b"text"),
-        ..Default::default()
-    };
-    let e = s
-        .api()
-        .message(&id, "hi", Mode::FollowUp, None, &[bad])
-        .await
-        .unwrap_err();
-    assert_eq!(e.status, Some(400));
-    assert_eq!(e.message, "image 1: not a PNG, JPEG, GIF or WebP image");
-}
-
 #[tokio::test]
 async fn follow_says_why_when_the_ticket_has_no_run() {
     let s = Server::new();
@@ -841,7 +688,7 @@ mod pane {
         let (changes, _) = broadcast::channel(16);
         let status = RunnerStatus::default();
         status.set_running();
-        status.set_sessioner(Some(Arc::new(|_id: String| {
+        status.set_sessioner(Some(Arc::new(|_id: String, _start: bool| {
             Box::pin(async { Ok::<_, HandBackError>(("sb".to_string(), "T-1".to_string())) })
         })));
         let terminals = Terminals::new(Arc::new(move |_, _| {

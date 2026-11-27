@@ -930,7 +930,7 @@ fn fake_ask_before(store: Store) -> millhouse::runner_state::AskBeforeSetter {
 /// A fake session start: by the ticket's title (`found`, `done`), else no session.
 fn fake_sessioner(store: Store) -> millhouse::runner_state::Sessioner {
     use millhouse::runner::HandBackError;
-    std::sync::Arc::new(move |id: String| {
+    std::sync::Arc::new(move |id: String, _start: bool| {
         let store = store.clone();
         Box::pin(async move {
             let t = store

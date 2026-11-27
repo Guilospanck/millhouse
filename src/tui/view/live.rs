@@ -2,7 +2,7 @@
 //! agent's session on the right (spec §1).
 
 use super::super::agents_view::{
-    AgentMark, AgentRow, ListLine, agent_rows, list_lines, scroll_for,
+    AgentMark, AgentRow, ListLine, agent_rows, last_output_line, list_lines, scroll_for,
 };
 use super::super::pane::PaneState;
 use super::super::state::App;
@@ -79,11 +79,7 @@ fn draw_list(f: &mut Frame, hits: &mut HitMap, app: &App, rows: &[AgentRow], r: 
     let h = r.height as usize;
     app.agents_height.set(r.height);
     if rows.is_empty() {
-        let text = match &app.project {
-            Some(p) => format!("no agents in {p}"),
-            None => "no agents".to_string(),
-        };
-        let text = truncate(&text, r.width as usize);
+        let text = truncate("no agents", r.width as usize);
         f.render_widget(Paragraph::new(Line::styled(text, theme::faint())), r);
         return;
     }
@@ -208,7 +204,21 @@ fn draw_session(f: &mut Frame, hits: &mut HitMap, app: &App, rows: &[AgentRow], 
         .as_deref()
         .and_then(|id| rows.iter().find(|a| a.ticket == id))
     else {
-        return centred(f, r, "no agent selected");
+        // a board ticket that is not an agent says so (with its prepare line, if any)
+        let Some(id) = app.ticket.as_deref() else {
+            return centred(f, r, "no agent selected");
+        };
+        let head = Rect::new(r.x, r.y, r.width, 1);
+        let text = ell(&format!(" {id} · no agent"), r.width as usize);
+        f.render_widget(
+            Paragraph::new(Line::styled(text, theme::bold(theme::BRIGHT))),
+            head,
+        );
+        if let Some(l) = last_output_line(app, id) {
+            let body = Rect::new(r.x, r.y + 1, r.width, r.height - 1);
+            centred(f, body, &ell(&format!("prepare · {l}"), r.width as usize));
+        }
+        return;
     };
     let head = Rect::new(r.x, r.y, r.width, 1);
     let body = Rect::new(r.x, r.y + 1, r.width, r.height - 1);
@@ -278,6 +288,7 @@ fn draw_session(f: &mut Frame, hits: &mut HitMap, app: &App, rows: &[AgentRow], 
     match &pane.state {
         PaneState::Connecting => centred(f, body, "connecting to the agent's session…"),
         PaneState::Ended => centred(f, body, "the session's terminal closed · enter to reopen"),
+        PaneState::Closed => centred(f, body, "session closed · enter to resume"),
         state => {
             let cursor = Cursor::default().visibility(app.in_session);
             f.render_widget(

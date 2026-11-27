@@ -51,7 +51,7 @@ impl Server {
         let (changes, _) = broadcast::channel(16);
         let status = RunnerStatus::default();
         status.set_running();
-        status.set_sessioner(Some(Arc::new(|_id: String| {
+        status.set_sessioner(Some(Arc::new(|_id: String, _start: bool| {
             Box::pin(async { Ok::<_, HandBackError>(("sb".to_string(), "T-1".to_string())) })
         })));
         let terminals = Terminals::new(Arc::new(move |_, _| {

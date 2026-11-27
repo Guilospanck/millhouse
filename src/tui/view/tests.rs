@@ -1929,6 +1929,14 @@ fn pane_states_without_a_screen_say_why() {
         body(&render(&a, &zoom(Part::Live), 100, 20).0)
             .contains("the session's terminal closed · enter to reopen")
     );
+    a.panes
+        .get_mut("T-1")
+        .unwrap()
+        .apply_at(PaneEv::Closed, std::time::Instant::now());
+    assert!(
+        body(&render(&a, &zoom(Part::Live), 100, 20).0)
+            .contains("session closed · enter to resume")
+    );
     a.panes.clear();
     assert!(
         body(&render(&a, &zoom(Part::Live), 100, 20).0)
@@ -2190,6 +2198,34 @@ fn no_session_says_when_the_agent_starts() {
 }
 
 #[test]
+fn a_board_ticket_that_is_not_an_agent_says_no_agent() {
+    let mut a = agents_app(&[("T-1", Status::Working, true)]);
+    let mut t = a.tickets.clone();
+    t.push(ticket("T-6", Status::Backlog));
+    a.set_tickets(t);
+    a.ticket = Some("T-6".into());
+    a.agent_sel = None;
+    let (b, _) = render(&a, &zoom(Part::Live), 120, 20);
+    let t = body(&b);
+    assert!(t.contains("T-6 · no agent"), "{t}");
+    assert!(!t.contains("no agent selected"), "{t}");
+    // with a prepare line in its feed, that line shows
+    let mut ag = crate::tui::agents::Agents::new();
+    ag.apply(&Event::Output {
+        seq: 1,
+        stream: "stdout".into(),
+        text: "cloning repo".into(),
+    });
+    a.agents.insert("T-6".into(), ag);
+    let (b, _) = render(&a, &zoom(Part::Live), 120, 20);
+    assert!(body(&b).contains("prepare · cloning repo"), "{}", body(&b));
+    // nothing selected at all
+    a.ticket = None;
+    let (b, _) = render(&a, &zoom(Part::Live), 120, 20);
+    assert!(body(&b).contains("no agent selected"), "{}", body(&b));
+}
+
+#[test]
 fn the_selection_is_on_screen_on_the_first_draw_and_after_a_resize() {
     let ids: Vec<String> = (1..=30).map(|i| format!("T-{i}")).collect();
     let rows: Vec<(&str, Status, bool)> = ids
@@ -2236,6 +2272,26 @@ fn a_held_or_ready_step_shows_its_banner_in_the_header() {
     let head = row(&b, 1);
     assert!(!head.contains("enter: go in"), "{head}");
     assert!(head.contains("T-1 · claude"), "{head}");
+}
+
+#[test]
+fn a_step_move_scrolls_a_short_details_part_to_the_selected_step() {
+    let mut a = app(vec![ticket("W-1", Status::Working)]);
+    a.ticket = Some("W-1".into());
+    a.runner = Some(json!({"tickets": [
+        {"id": "W-1", "step": "agent", "index": 2, "total": 3, "attempt": 1, "claude": true, "run_start": "20261127T100000"}
+    ]}));
+    a.set_plan("W-1", plan(json!(null)));
+    let n = crate::tui::steps::step_rows(&a, "W-1").len();
+    assert!(n >= 3, "{n}");
+    a.details_step = Some(n - 1);
+    a.details_follow.set(true);
+    let (b, _) = render(&a, &zoom(Part::Details), 100, 10);
+    let t = all(&b);
+    assert!(
+        t.contains("· check-result"),
+        "the last step is on screen\n{t}"
+    );
 }
 
 #[test]

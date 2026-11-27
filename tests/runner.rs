@@ -2436,12 +2436,18 @@ mod playbooks {
                     if jobs.contains_key(NO_PROBE) && at("stdout_offset") >= PROBE_OFFSET {
                         return Err(OshError::Refused("offset too large".into()));
                     }
-                    // Like osh: at most 64 KB a reply, from the offset asked for.
-                    osh_output_reply(
-                        jobs[j].1.as_bytes(),
-                        at("stdout_offset"),
-                        at("stderr_offset"),
-                    )
+                    // Like osh: at most 64 KB a reply, from the offset asked for. Output
+                    // with a `STDERR_SPLIT` line has the rest on stderr (one reply).
+                    let (out, err) = match jobs[j].1.split_once(STDERR_SPLIT) {
+                        Some((o, e)) => (o.to_string(), e.to_string()),
+                        None => (jobs[j].1.clone(), String::new()),
+                    };
+                    let mut v =
+                        osh_output_reply(out.as_bytes(), at("stdout_offset"), at("stderr_offset"))?;
+                    let from = (at("stderr_offset") as usize).min(err.len());
+                    v["stderr"] = err[from..].into();
+                    v["stderr_offset"] = err.len().into();
+                    Ok(v)
                 }
                 "sandbox_apply" => Ok(json!({"name": "x", "action": "created"})),
                 _ => Ok(json!({})),
@@ -2585,6 +2591,48 @@ mod playbooks {
             events.iter().any(|e| matches!(e,
                 millhouse::live::Event::Output { text, .. } if text == "halfway there")),
             "{events:?}"
+        );
+    }
+
+    /// In a scripted job's output, what follows this line is written to stderr.
+    const STDERR_SPLIT: &str = "--stderr--\n";
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shell_steps_saved_output_keeps_stderr_after_stdout() {
+        let env = sim(&[("base.toml", CARGO_TEST)], |c| match c {
+            Cmd::Run(t) if t == "cargo test" => (
+                0,
+                "compiling\nrunning 2 tests\n--stderr--\nerror: test b failed\npanicked".into(),
+            ),
+            _ => (0, String::new()),
+        });
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        run_once(&env).await;
+        let ts = Transcripts::new(&env.dir.path().join(TRANSCRIPTS_HOME));
+        let runs = ts.runs(&id);
+        let step = runs[0]
+            .steps
+            .iter()
+            .find(|s| s.name == "cargo test")
+            .unwrap_or_else(|| panic!("not saved: {:?}", runs[0].steps));
+        let (events, _) = ts
+            .read_page(&id, &runs[0].started, &step.file, 0, 10)
+            .unwrap();
+        let lines: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e {
+                millhouse::live::Event::Output { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "compiling",
+                "running 2 tests",
+                "error: test b failed",
+                "panicked"
+            ]
         );
     }
 
@@ -8935,6 +8983,22 @@ mod attach {
             env.runner.ensure_session(&id).await,
             Ok((sandbox, id.clone()))
         );
+        assert_eq!(env.fake.sim().starts(&id).len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_start_a_gone_session_is_closed_and_not_resumed() {
+        let env = setup(1);
+        let id = after_a_run(&env, Status::InReview);
+        assert_eq!(
+            env.runner.ensure_session_with(&id, false).await,
+            Err(HandBackError::Closed)
+        );
+        assert!(env.fake.sim().starts(&id).is_empty());
+        // asked to start (the owner's enter): resumed; alive, it is named without start
+        env.runner.ensure_session_with(&id, true).await.unwrap();
+        assert_eq!(env.fake.sim().starts(&id).len(), 1);
+        assert!(env.runner.ensure_session_with(&id, false).await.is_ok());
         assert_eq!(env.fake.sim().starts(&id).len(), 1);
     }
 

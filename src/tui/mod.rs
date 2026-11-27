@@ -9,7 +9,6 @@ pub mod computers;
 pub mod editor;
 pub mod follow;
 pub mod forms;
-pub mod images;
 pub mod input;
 pub mod layout;
 pub mod markdown;

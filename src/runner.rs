@@ -479,6 +479,8 @@ pub enum HandBackError {
     NoSession,
     /// The ticket is `done`.
     Done,
+    /// The session is not running, and it was not to be started.
+    Closed,
     Store(String),
 }
 
@@ -487,6 +489,7 @@ impl std::fmt::Display for HandBackError {
         match self {
             HandBackError::NoSession => write!(f, "no run follows a session of this ticket"),
             HandBackError::Done => write!(f, "the ticket is done"),
+            HandBackError::Closed => write!(f, "the agent's session is closed"),
             HandBackError::Store(e) => write!(f, "{e}"),
         }
     }
@@ -1727,6 +1730,16 @@ impl<T: OshTransport> Runner<T> {
     /// its kept session began, else under a fresh UUID. Refused for a `done` ticket and
     /// for one with no kept session.
     pub async fn ensure_session(&self, id: &str) -> Result<(String, String), HandBackError> {
+        self.ensure_session_with(id, true).await
+    }
+
+    /// [`Runner::ensure_session`]; with `start` false a gone session is not started:
+    /// `HandBackError::Closed`.
+    pub async fn ensure_session_with(
+        &self,
+        id: &str,
+        start: bool,
+    ) -> Result<(String, String), HandBackError> {
         let store = |e: String| HandBackError::Store(e);
         let id2 = id.to_string();
         let t = self
@@ -1755,6 +1768,9 @@ impl<T: OshTransport> Runner<T> {
             .map_err(|e| store(e.to_string()))?;
         if alive {
             return Ok((sandbox, id.to_string()));
+        }
+        if !start {
+            return Err(HandBackError::Closed);
         }
         let (uuid, how) = if kept.started {
             (kept.id.clone(), Start::Resume)
@@ -5024,9 +5040,9 @@ impl<T: OshTransport> Runner<T> {
         w.finish(meta).map_err(kind)
     }
 
-    /// Read the job's whole stdout from the start, through the save client if one is set,
-    /// into the step's file, up to the save limit (the rest is read on only for the newest
-    /// rate limit reading). `Err`: the kind of what went wrong.
+    /// Read the job's whole stdout (and a shell step's stderr) from the start, through the
+    /// save client if one is set, into the step's file, up to the save limit (the rest is
+    /// read on only for the newest rate limit reading). `Err`: the kind of what went wrong.
     async fn save_transcript(
         &self,
         transcripts: &Transcripts,
@@ -5039,9 +5055,13 @@ impl<T: OshTransport> Runner<T> {
         let mut w = transcripts
             .writer(id, run_start, index, &meta.job)
             .map_err(kind)?;
-        if meta.format == FORMAT_SHELL {
+        let shell = meta.format == FORMAT_SHELL;
+        if shell {
             w = w.plain();
         }
+        // A shell step keeps stderr too, in the live view's order: each read's whole lines
+        // of stdout, then of stderr (a partial line waits for the rest of its stream).
+        let mut parts = [String::new(), String::new()];
         let reader = lock(&self.inner.save_osh).clone();
         let reader: &dyn OutputReader = match &reader {
             Some(r) => r.as_ref(),
@@ -5068,11 +5088,25 @@ impl<T: OshTransport> Runner<T> {
                 }
             };
             errors = 0;
-            w.write(&c.stdout).map_err(kind)?;
+            if shell {
+                for (part, new) in parts.iter_mut().zip([&c.stdout, &c.stderr]) {
+                    part.push_str(new);
+                    if let Some(n) = part.rfind('\n') {
+                        w.write(&part[..=n]).map_err(kind)?;
+                        part.drain(..=n);
+                    }
+                }
+            } else {
+                w.write(&c.stdout).map_err(kind)?;
+            }
             if !c.more || (c.stdout_offset == out_off && c.stderr_offset == err_off) {
                 break;
             }
             (out_off, err_off) = (c.stdout_offset, c.stderr_offset);
+        }
+        for part in parts.iter().filter(|p| !p.is_empty()) {
+            w.write(part).map_err(kind)?;
+            w.write("\n").map_err(kind)?;
         }
         let info = w.rate_limit();
         self.record_rate_limit(id, info).await;
@@ -6074,9 +6108,9 @@ pub async fn start_with<T: OshTransport, F: OshTransport>(
         Box::pin(async move { r.set_ask_before(&id, on).await })
     })));
     let attaching = runner.clone();
-    status.set_sessioner(Some(Arc::new(move |id| {
+    status.set_sessioner(Some(Arc::new(move |id, start| {
         let r = attaching.clone();
-        Box::pin(async move { r.ensure_session(&id).await })
+        Box::pin(async move { r.ensure_session_with(&id, start).await })
     })));
     let pasting = runner.clone();
     status.set_pane_imager(Some(Arc::new(move |id, image| {

@@ -838,10 +838,11 @@ pub type HandBacker = Arc<dyn Fn(String) -> HandBackFuture + Send + Sync>;
 pub type AskBeforeFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 pub type AskBeforeSetter = Arc<dyn Fn(String, bool) -> AskBeforeFuture + Send + Sync>;
 /// What a running runner does when a client wants to attach to ticket `id`'s session: it
-/// is started if gone, and `(sandbox name, tmux session name)` is answered.
+/// is started if gone (only when the `bool`, start, is true; else `HandBackError::Closed`),
+/// and `(sandbox name, tmux session name)` is answered.
 pub type SessionFuture =
     Pin<Box<dyn Future<Output = Result<(String, String), HandBackError>> + Send>>;
-pub type Sessioner = Arc<dyn Fn(String) -> SessionFuture + Send + Sync>;
+pub type Sessioner = Arc<dyn Fn(String, bool) -> SessionFuture + Send + Sync>;
 /// What a running runner does with an image pasted into ticket `id`'s session: it is put
 /// into the ticket's share folder and its path in the sandbox answered.
 pub type PaneImageFuture =
