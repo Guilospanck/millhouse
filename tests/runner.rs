@@ -4077,6 +4077,8 @@ async fn cleanup_removes_the_attachments_copy_and_follows_no_link() {
     let mine = share.join(&id);
     std::fs::create_dir_all(&mine).unwrap();
     std::fs::write(mine.join("a.txt"), "x").unwrap();
+    std::fs::create_dir_all(mine.join("pane")).unwrap();
+    std::fs::write(mine.join("pane/p.png"), "x").unwrap();
     let other = share.join("T-9999");
     std::fs::create_dir_all(&other).unwrap();
     std::fs::write(other.join("b.txt"), "y").unwrap();
@@ -4551,6 +4553,65 @@ async fn a_queued_message_keeps_its_image_for_its_follow_up() {
     no_image_data(&env.fake);
     assert!(env.state.ticket(&id).queue.is_empty());
     assert!(kept_images(&env, &id).is_empty());
+}
+
+fn pane_png() -> millhouse::images::NewImage {
+    millhouse::images::NewImage {
+        name: "image 1".into(),
+        media_type: "image/png",
+        data: PNG.to_vec(),
+    }
+}
+
+/// Where a sandbox path `/sandbox/attachments/...` is in `sandbox`'s share folder.
+fn share_path<T: OshTransport>(env: &Env<T>, sandbox: &str, path: &str) -> std::path::PathBuf {
+    share_of(env, sandbox).join(path.strip_prefix("/sandbox/attachments/").unwrap())
+}
+
+#[tokio::test(start_paused = true)]
+async fn pane_image_is_written_to_the_share_and_survives_a_run_start() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    let path = env.runner.pane_image(&id, pane_png()).await.unwrap();
+    assert!(
+        path.starts_with(&format!("/sandbox/attachments/{id}/pane/")) && path.ends_with(".png"),
+        "{path}"
+    );
+    let file = share_path(&env, "mh-p-app", &path);
+    assert_eq!(std::fs::read(&file).unwrap(), PNG);
+    // A run starting empties the ticket's share folder, but not the pasted images.
+    script_run(&env.fake, done());
+    run_once(&env).await;
+    assert_eq!(std::fs::read(&file).unwrap(), PNG);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pane_image_goes_to_the_tickets_context_share() {
+    let env = setup_with(1, &format!("{PERSONAL}{WORK}"));
+    let id = queued(&env, Priority::Normal, Context::Work);
+    let path = env.runner.pane_image(&id, pane_png()).await.unwrap();
+    assert!(share_path(&env, "mh-w-app", &path).is_file());
+    assert!(!share_of(&env, "mh-p-app").join(&id).exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn pane_image_refuses_a_done_ticket_and_the_no_attachments_tag() {
+    use millhouse::runner::MessageError;
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    env.store
+        .set_status(&id, Status::Done, None, "runner")
+        .unwrap();
+    assert_eq!(
+        env.runner.pane_image(&id, pane_png()).await,
+        Err(MessageError::Done)
+    );
+    let id = queued_with(&env, &["no-attachments"], false);
+    assert!(matches!(
+        env.runner.pane_image(&id, pane_png()).await,
+        Err(MessageError::Unsent(_))
+    ));
+    assert!(!share_of(&env, "mh-p-app").join(&id).exists());
 }
 
 /// A runner on `env`'s files, as a restart makes it.

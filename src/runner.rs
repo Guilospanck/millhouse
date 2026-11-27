@@ -1039,19 +1039,22 @@ fn needs_cleanup(t: &Ticket) -> bool {
 }
 
 /// The folder `<share>/<id>` holds exactly the regular files of `from` (none when `None`),
-/// besides the message images kept there until the ticket is done.
+/// besides the message images and the images pasted into the session (`SHARE_IMAGES`,
+/// `SHARE_PANE`), kept there until the ticket is done (its whole folder goes then).
 /// Symlinks and sub-folders are skipped: a link could point at a host file outside the
 /// ticket's folder. Folders are made with the default mode, as the store's are, so the
 /// sandbox user can read them through the share.
 fn stage_files(share: &Path, id: &str, from: Option<&PathBuf>) -> io::Result<()> {
     let to = share.join(id);
-    // Everything goes but the message images (`SHARE_IMAGES`), kept until done; a link is
-    // removed, never followed.
+    // Everything goes but the message and pasted images (`SHARE_IMAGES`, `SHARE_PANE`),
+    // kept until done; a link is removed, never followed.
     match std::fs::symlink_metadata(&to) {
         Ok(m) if m.is_dir() => {
             for e in std::fs::read_dir(&to)? {
                 let e = e?;
-                if e.file_name() == SHARE_IMAGES && e.file_type()?.is_dir() {
+                if (e.file_name() == SHARE_IMAGES || e.file_name() == SHARE_PANE)
+                    && e.file_type()?.is_dir()
+                {
                     continue;
                 }
                 remove_share_entry(&e.path())?;
