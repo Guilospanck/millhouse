@@ -175,8 +175,8 @@ into an idle, unsteered session.
 - **Amended 2026-11-27 (owner's decision):** the terminal app does not spawn `openshell` itself.
   It connects to the same server websocket bridge as the web page (§7), so one attach path serves
   both clients and a terminal app driving another computer's server over its ssh tunnel still gets
-  the pane. The server spawns `openshell sandbox exec -n <sandbox> --tty -- tmux attach -t
-  =<ticket-id>` in a pseudo-terminal per connection. The terminal app parses the bytes with
+  the pane. The server spawns `openshell sandbox exec -n <sandbox> --tty -- tmux set-option -t
+  =<ticket-id> mouse on ; attach -t =<ticket-id>` in a pseudo-terminal per connection. The terminal app parses the bytes with
   `vt100`, draws with `tui-term`, and writes keys back over the websocket. The pane takes the live part's size; `z` (zoom) gives Claude the full screen.
 - Two focus levels: **part focused** — millhouse keys work (`tab` between tickets' sessions,
   `ctrl-h/j/k/l` between parts); **in the session** (`enter` or `i`) — every key, `esc`
@@ -190,8 +190,13 @@ into an idle, unsteered session.
 ### 7. Web page
 
 - A websocket endpoint per ticket on the server bridges a browser terminal (xterm.js) to a
-  pseudo-terminal running the same `openshell … tmux attach` command. Same auth as the rest of
-  the web API. Same steering banner and hand-back button.
+  pseudo-terminal running the same `openshell … tmux attach` command. Same steering banner and
+  hand-back button.
+- **Amended 2026-11-27:** the websocket is not behind the bearer token (browsers cannot set
+  headers on a websocket). A client asks for it with the token (`POST
+  /api/tickets/{id}/terminal`) and gets a single-use nonce good for 30 s; `GET
+  /ws/terminal/{nonce}` redeems it, under the same Host check as the API, and a foreign `Origin`
+  is refused.
 
 ### 8. Status, cost, limits
 
