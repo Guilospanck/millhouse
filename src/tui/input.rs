@@ -149,7 +149,8 @@ pub const KEYS: &[(&str, &str)] = &[
 ];
 
 /// The key that adds a new line in the message and answer boxes in this terminal:
-/// `shift-enter` where the terminal reports it (the keyboard enhancement is on), else
+/// `shift-enter` where the terminal reports it (the keyboard enhancement or, in tmux,
+/// modifyOtherKeys is on), else
 /// `alt-enter` (which always works; most terminals send shift-enter as a plain enter).
 pub fn newline_key(shift_enter: bool) -> &'static str {
     if shift_enter {

@@ -35,7 +35,7 @@ use ratatui::layout::Rect;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::ExitCode;
@@ -123,6 +123,19 @@ impl Debounce {
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static ENHANCED: AtomicBool = AtomicBool::new(false);
+static MODIFY_OTHER_KEYS: AtomicBool = AtomicBool::new(false);
+
+/// xterm modifyOtherKeys level 2: tmux (with `extended-keys on`) then sends shift-enter
+/// as `CSI 13;2u`, which crossterm reads as Enter with SHIFT.
+const MODIFY_OTHER_KEYS_ON: &[u8] = b"\x1b[>4;2m";
+/// Resets modifyOtherKeys to the terminal's default.
+const MODIFY_OTHER_KEYS_OFF: &[u8] = b"\x1b[>4m";
+
+/// Whether to ask for modifyOtherKeys: only inside tmux, which does not pass the kitty
+/// keyboard protocol through, and only when the enhancement is not on.
+fn modify_other_keys(enhanced: bool, in_tmux: bool) -> bool {
+    !enhanced && in_tmux
+}
 
 /// Put the terminal back. Safe to call twice and from a panic hook.
 fn restore() {
@@ -130,9 +143,20 @@ fn restore() {
         return;
     }
     let _ = disable_raw_mode();
-    let mut out = io::stdout();
-    if ENHANCED.swap(false, Ordering::SeqCst) {
+    restore_modes(
+        &mut io::stdout(),
+        ENHANCED.swap(false, Ordering::SeqCst),
+        MODIFY_OTHER_KEYS.swap(false, Ordering::SeqCst),
+    );
+}
+
+/// Writes what undoes [`enter`]'s terminal modes (not raw mode).
+fn restore_modes(out: &mut impl io::Write, enhanced: bool, modify_other_keys: bool) {
+    if enhanced {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
+    if modify_other_keys {
+        let _ = out.write_all(MODIFY_OTHER_KEYS_OFF);
     }
     let _ = execute!(
         out,
@@ -194,7 +218,17 @@ fn enter() -> io::Result<(TermGuard, bool)> {
     )?;
     let enhanced = push_enhancement(&mut out, supports_keyboard_enhancement);
     ENHANCED.store(enhanced, Ordering::SeqCst);
-    Ok((guard, enhanced))
+    let in_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
+    let mok = modify_other_keys(enhanced, in_tmux);
+    if mok
+        && out
+            .write_all(MODIFY_OTHER_KEYS_ON)
+            .and_then(|()| out.flush())
+            .is_ok()
+    {
+        MODIFY_OTHER_KEYS.store(true, Ordering::SeqCst);
+    }
+    Ok((guard, enhanced || MODIFY_OTHER_KEYS.load(Ordering::SeqCst)))
 }
 
 // ---- connections
@@ -994,6 +1028,24 @@ mod tests {
             assert!(!push_enhancement(&mut out, || probe));
             assert!(out.is_empty());
         }
+    }
+
+    #[test]
+    fn modify_other_keys_is_written_only_in_tmux_without_enhancement() {
+        assert!(modify_other_keys(false, true));
+        assert!(!modify_other_keys(true, true));
+        assert!(!modify_other_keys(false, false));
+        assert!(!modify_other_keys(true, false));
+    }
+
+    #[test]
+    fn restore_resets_modify_other_keys() {
+        let mut out = Vec::new();
+        restore_modes(&mut out, false, true);
+        assert!(out.starts_with(b"\x1b[>4m"), "{out:?}");
+        let mut out = Vec::new();
+        restore_modes(&mut out, false, false);
+        assert!(!out.windows(5).any(|w| w == b"\x1b[>4m"));
     }
 
     #[tokio::test]
