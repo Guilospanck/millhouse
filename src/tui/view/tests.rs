@@ -2546,3 +2546,11 @@ fn pane_size_is_the_inner_area() {
     );
     assert_eq!(hits.area_of(&Hit::Pane).unwrap().width, live.width - 2);
 }
+
+#[test]
+fn the_in_session_notice_survives_a_narrow_border() {
+    let mut a = claude_app(b"hi");
+    a.in_session = true;
+    let (b, _) = render(&a, &zoom(Part::Live), 40, 20);
+    assert!(all(&b).contains("ctrl-] leaves"), "{}", all(&b));
+}

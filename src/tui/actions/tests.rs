@@ -2741,3 +2741,54 @@ fn stale_connection_events_are_ignored() {
             .contains("fresh")
     );
 }
+
+#[tokio::test]
+async fn a_dead_pane_ends_the_session_and_enter_reopens() {
+    use crate::tui::pane::PaneEv;
+    let mut f = fix();
+    let _rx = live_pane(&mut f, "T-1", b"");
+    f.app.in_session = true;
+    let now = f.now;
+    f.app
+        .panes
+        .get_mut("T-1")
+        .unwrap()
+        .apply_at(PaneEv::Exit(Some(0)), now);
+    f.key(KeyCode::Enter).await;
+    assert!(!f.app.in_session);
+    assert!(
+        f.app.panes.is_empty(),
+        "enter reopened: the pane is gone for a fresh one"
+    );
+    // lost
+    let _rx = live_pane(&mut f, "T-1", b"");
+    f.app.in_session = true;
+    f.app
+        .panes
+        .get_mut("T-1")
+        .unwrap()
+        .apply_at(PaneEv::Lost("x".into()), now);
+    sync_panes(&mut f.app, now);
+    assert!(!f.app.in_session);
+    // followed ticket without a pane
+    f.app.in_session = true;
+    f.app.followed = Some("T-2".into());
+    sync_panes(&mut f.app, now);
+    assert!(!f.app.in_session);
+}
+
+#[tokio::test]
+async fn paste_on_the_claude_tab_is_one_paste_never_keys() {
+    let mut f = fix();
+    let mut rx = live_pane(&mut f, "T-1", b"\x1b[?2004h");
+    f.paste("ix\n").await;
+    assert_eq!(bytes(&mut rx), [b"\x1b[200~ix\n\x1b[201~".to_vec()]);
+    assert!(f.app.in_session);
+    // no live pane: dropped, nothing acts as a key
+    let mut g = fix();
+    g.app.followed = Some("T-1".into());
+    g.app.live_tab = LiveTab::Claude;
+    g.layout.focus = Part::Live;
+    g.paste("ix\n").await;
+    assert!(!g.app.in_session && g.flash().is_none());
+}

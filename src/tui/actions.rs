@@ -441,6 +441,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
         if k.kind == KeyEventKind::Release {
             return;
         }
+        settle_session(app);
         if ui.overlay.is_some() {
             return self.overlay_key(app, layout, ui, k, now).await;
         }
@@ -470,9 +471,18 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
             overlays::paste_into(b, text);
             return;
         }
-        if app.in_session {
-            if let Some(p) = app.followed.as_ref().and_then(|id| app.panes.get(id)) {
+        settle_session(app);
+        // in the session, or the live part focused on the `claude` tab: one paste for the
+        // pane (never replayed as keys); with no live pane it is dropped
+        if app.in_session || (layout.focus == Part::Live && app.live_tab == LiveTab::Claude) {
+            if let Some(p) = app
+                .followed
+                .as_ref()
+                .and_then(|id| app.panes.get(id))
+                .filter(|p| p.state == PaneState::Live)
+            {
                 p.send(encode_paste(text, p.modes()));
+                app.in_session = true;
             }
             return;
         }
@@ -500,6 +510,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
         if ui.overlay.is_some() && !matches!(ui.overlay, Some(Overlay::Mcp(_))) {
             return;
         }
+        settle_session(app);
         if pane_mouse(app, layout, &e, hits) {
             return;
         }
@@ -930,6 +941,20 @@ pub(crate) fn on_follow(app: &mut App) {
     };
 }
 
+/// Being in the session needs the followed ticket's pane to be live: when it is lost, ended or
+/// gone, the keys go back to millhouse (so `enter` can reopen).
+pub(crate) fn settle_session(app: &mut App) {
+    if app.in_session
+        && !app
+            .followed
+            .as_ref()
+            .and_then(|id| app.panes.get(id))
+            .is_some_and(|p| p.state == PaneState::Live)
+    {
+        app.in_session = false;
+    }
+}
+
 /// A mouse event over the session pane (or a click elsewhere that leaves the session).
 /// True when the pane took it. A click on a live pane enters the session; what the pane
 /// gets is what its program asked for (`encode_mouse`), the wheel included.
@@ -975,6 +1000,7 @@ pub const MAX_PANES: usize = 4;
 /// pane of it is due again after its backoff; panes of done tickets are closed. Returns
 /// the `(ticket, connection id, size)` the caller must `pane::connect` and attach with `set_input`.
 pub fn sync_panes(app: &mut App, now: Instant) -> Vec<(String, u64, (u16, u16))> {
+    settle_session(app);
     let done = |app: &App, id: &str| app.find(id).is_some_and(|t| t.status == Status::Done);
     let wanted = live_ticket(app)
         .filter(|t| {

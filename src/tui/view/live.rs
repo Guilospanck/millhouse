@@ -60,7 +60,7 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
     };
     if followed.is_some() && app.live_tab == LiveTab::Claude {
         if app.in_session {
-            name.push_str(" · ● in session · ctrl-] leaves");
+            name = format!("● in session · ctrl-] leaves · {name}");
         } else if focused {
             name.push_str(" · enter: go in · v: steps");
         }
