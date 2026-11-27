@@ -402,7 +402,6 @@ mod tests {
             .split("pid=")
             .nth(1)
             .unwrap()
-            .trim()
             .split_whitespace()
             .next()
             .unwrap()
