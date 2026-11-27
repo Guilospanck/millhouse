@@ -1,7 +1,6 @@
 //! Details part: the selected ticket, its plan as a timeline, agents, budget; zoomed it adds
 //! the saved runs and the history.
 
-use super::super::agents::{AgentKey, AgentState};
 use super::super::layout::Part;
 use super::super::state::App;
 use super::super::theme::{self, meter_cells, meter_color, usd, usd_short, wrap};
@@ -26,11 +25,24 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
         let rows = vec![Row::new(Line::styled("no ticket selected", theme::faint()))];
         return paint_rows(f, hits, inner, rows, 0);
     };
-    let rows = rows(app, t, inner.width as usize, zoomed);
+    let rows = rows(app, t, inner.width as usize, zoomed, focused);
+    // A step move scrolls the selected row into view; otherwise the scroll is the owner's.
+    let mut scroll = app.details_scroll;
+    if app.details_follow.replace(false)
+        && let Some(line) = app.details_step_line.get()
+    {
+        let h = inner.height as usize;
+        if line < scroll {
+            scroll = line;
+        } else if line >= scroll + h {
+            scroll = line + 1 - h;
+        }
+        app.details_shown.set(Some(scroll));
+    }
     // The saved step asks for its next page once its last line is on screen.
     app.saved_at_end
-        .set(app.details_scroll + inner.height as usize >= rows.len());
-    paint_rows(f, hits, inner, rows, app.details_scroll);
+        .set(scroll + inner.height as usize >= rows.len());
+    paint_rows(f, hits, inner, rows, scroll);
 }
 
 fn kv(label: &str, value: impl Into<String>) -> Row {
@@ -59,7 +71,7 @@ fn date(t: time::OffsetDateTime) -> String {
     )
 }
 
-fn rows(app: &App, t: &Ticket, w: usize, zoomed: bool) -> Vec<Row> {
+fn rows(app: &App, t: &Ticket, w: usize, zoomed: bool, focused: bool) -> Vec<Row> {
     let mut rows = vec![];
     let entry = runner_entry(app, &t.id);
     let plan = app.plans.get(&t.id);
@@ -126,50 +138,8 @@ fn rows(app: &App, t: &Ticket, w: usize, zoomed: bool) -> Vec<Row> {
         ])));
     }
 
-    // steps timeline
-    let steps: Vec<String> = plan
-        .and_then(|p| p.get("steps"))
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|s| s.get("name").and_then(Value::as_str).map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    if !steps.is_empty() {
-        let current = entry
-            .and_then(|e| e.get("index"))
-            .and_then(Value::as_u64)
-            .map(|i| i as usize);
-        let finished = t.status == crate::ticket::Status::Done;
-        let sub_agents = app.agents.get(&t.id).map_or(0, |a| {
-            a.list().iter().filter(|v| v.key != AgentKey::Main).count()
-        });
-        rows.push(blank());
-        rows.push(head("steps"));
-        for (i, s) in steps.iter().enumerate() {
-            let n = i + 1;
-            let line = match current {
-                _ if finished => timeline_done(s),
-                Some(c) if n < c => timeline_done(s),
-                Some(c) if n == c => {
-                    let who = if sub_agents > 0 {
-                        format!("main + {sub_agents} sub-agents")
-                    } else {
-                        "main".into()
-                    };
-                    let (g, c) = ticket_agent_glyph(app, &t.id, AgentState::Working);
-                    Line::from(vec![
-                        Span::styled(format!("{g} "), theme::fg(c)),
-                        Span::styled(s.clone(), theme::bright()),
-                        Span::styled(format!("  {who}"), theme::faint()),
-                    ])
-                }
-                _ => Line::styled(format!("· {s}"), theme::faint()),
-            };
-            rows.push(Row::new(line));
-        }
-    }
+    // steps: the current run, then the earlier runs
+    rows.extend(steps_section(app, t, focused));
 
     // agents
     if let Some(agents) = app.agents.get(&t.id).filter(|a| !a.list().is_empty()) {
@@ -327,9 +297,72 @@ fn blocked_box(kind: Option<&str>, reason: &str, w: usize) -> Vec<Row> {
     rows
 }
 
-fn timeline_done(s: &str) -> Line<'static> {
-    Line::from(vec![
-        Span::styled("✓ ", theme::fg(theme::DONE)),
-        Span::styled(s.to_string(), theme::text()),
-    ])
+/// The `steps` section: `steps · run N (now)` with the current run's steps, then
+/// `earlier runs` with one line per run (its steps under it when expanded).
+fn steps_section(app: &App, t: &Ticket, focused: bool) -> Vec<Row> {
+    use super::super::steps::{RunRef, StepState, current_run_number, step_rows};
+    let list = step_rows(app, &t.id);
+    app.details_step_line.set(None);
+    if list.is_empty() {
+        return vec![];
+    }
+    let sel = app.details_step.min(list.len() - 1);
+    let mut out = vec![blank()];
+    let (mut cur_head, mut old_head) = (false, false);
+    for (k, r) in list.iter().enumerate() {
+        match &r.run {
+            RunRef::Current if !cur_head => {
+                cur_head = true;
+                out.push(head(&format!(
+                    "steps · run {} (now)",
+                    current_run_number(app, &t.id)
+                )));
+            }
+            RunRef::Earlier(_) if !old_head => {
+                old_head = true;
+                out.push(head("earlier runs"));
+            }
+            _ => {}
+        }
+        let (mark, color) = match r.state {
+            StepState::Done => ("✓", theme::DONE),
+            StepState::Failed => ("✗", theme::FAILED),
+            StepState::Running => ("●", theme::WORKING),
+            StepState::NotStarted => ("·", theme::FAINT),
+        };
+        let indent = if matches!(r.run, RunRef::Earlier(_)) && r.index > 0 {
+            "   "
+        } else {
+            " "
+        };
+        let name_style = match r.state {
+            StepState::NotStarted => theme::faint(),
+            StepState::Running => theme::bright(),
+            _ => theme::text(),
+        };
+        let mut spans = vec![
+            Span::styled(format!("{indent}{mark} "), theme::fg(color)),
+            Span::styled(r.name.clone(), name_style),
+        ];
+        if r.attempt > 1 {
+            spans.push(Span::styled(format!("  ↻ t{}", r.attempt), theme::faint()));
+        }
+        if let Some(s) = r.secs {
+            spans.push(Span::styled(
+                format!(
+                    "  {}",
+                    super::super::agents::took(std::time::Duration::from_secs(s))
+                ),
+                theme::faint(),
+            ));
+        }
+        if let Some(c) = r.cost_usd {
+            spans.push(Span::styled(format!("  {}", usd(c)), theme::faint()));
+        }
+        if k == sel {
+            app.details_step_line.set(Some(out.len()));
+        }
+        out.push(Row::new(Line::from(spans)).selected(focused && k == sel));
+    }
+    out
 }

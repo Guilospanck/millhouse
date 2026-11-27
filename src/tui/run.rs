@@ -14,7 +14,7 @@ use super::client::{
 };
 use super::clipboard::MacClipboard;
 use super::computers::{self, Computer, Outcome, Runner, fetch_token, outcome_text};
-use super::layout::Layout;
+use super::layout::{Layout, Part};
 use super::mcp_panel::{Limits, done_text, run_job_with_calls};
 use super::pane;
 use super::state::{App, SAVED_PAGE};
@@ -460,7 +460,7 @@ fn sync_streams(
 }
 
 /// Fetch what the selected ticket's screens need and the app does not have yet.
-async fn fetch_missing(api: &Api, app: &mut App, tried: &mut Vec<String>, zoomed: bool) {
+async fn fetch_missing(api: &Api, app: &mut App, tried: &mut Vec<String>, details: bool) {
     let Some(id) = app.ticket.clone() else { return };
     if !app.plans.contains_key(&id) && !tried.contains(&format!("plan {id}")) {
         tried.push(format!("plan {id}"));
@@ -468,8 +468,11 @@ async fn fetch_missing(api: &Api, app: &mut App, tried: &mut Vec<String>, zoomed
             app.set_plan(&id, p);
         }
     }
-    if zoomed && !app.runs.contains_key(&id) && !tried.contains(&format!("runs {id}")) {
+    // the saved runs: when the details show the ticket, and again when its run ended
+    let stale = app.runs_stale.contains(&id);
+    if details && app.runs_wanted() && (stale || !tried.contains(&format!("runs {id}"))) {
         tried.push(format!("runs {id}"));
+        app.runs_stale.remove(&id);
         if let Ok(r) = api.runs(&id).await {
             app.set_runs(&id, r);
         }
@@ -824,7 +827,14 @@ async fn event_loop(
             reloaded = true;
         }
         sync_streams(&api, &app, &tx, &mut streams, reloaded);
-        fetch_missing(&api, &mut app, &mut tried, layout.zoom.is_some()).await;
+        app.note_run_ends();
+        fetch_missing(
+            &api,
+            &mut app,
+            &mut tried,
+            layout.visible(Part::Details) && layout.zoom.is_none_or(|z| z == Part::Details),
+        )
+        .await;
         auto_open_token(&app, &mut ui);
         fetch_saved(&api, &mut app, &tx);
         if let Err(e) = terminal.size() {

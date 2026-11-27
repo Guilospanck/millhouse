@@ -17,6 +17,7 @@ pub mod mcp_panel;
 pub mod pane;
 pub mod run;
 pub mod state;
+pub mod steps;
 pub mod theme;
 pub mod tmux;
 pub mod token_box;

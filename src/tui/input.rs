@@ -37,6 +37,10 @@ pub enum Action {
     FocusPart(Dir),
     NextNeedsYou,
     Open,
+    /// `enter` on the details part: act on the selected row of the steps summary.
+    StepEnter,
+    /// The reader of a step's transcript (Task 6 gives it a screen).
+    OpenReader(crate::tui::steps::StepRow),
     NewTicket,
     NewProject,
     /// `R`: refresh the owner's Claude setup in the project's sandboxes.
@@ -200,6 +204,7 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
         KeyCode::Tab if on_live => Some(NextTab),
         KeyCode::Tab => None,
         KeyCode::Enter if on_live => Some(EnterSession),
+        KeyCode::Enter if ctx.focus == Part::Details => Some(StepEnter),
         KeyCode::Enter => Some(Open),
         KeyCode::Esc => ctx.zoomed.then_some(Zoom),
         KeyCode::Char(c) => Some(match c {

@@ -11,6 +11,7 @@ use crate::tui::view::project_names;
 pub fn select_ticket(app: &mut App, id: &str) {
     if app.ticket.as_deref() != Some(id) {
         app.details_scroll = 0;
+        app.details_step = 0;
         app.run_sel = None;
         app.saved = None;
     }
@@ -165,6 +166,7 @@ pub fn step_project(app: &mut App, down: bool) {
     let name = names[next].clone();
     app.ticket = first_card(app, &name);
     app.details_scroll = 0;
+    app.details_step = 0;
     app.run_sel = None;
     app.saved = None;
     app.project = Some(name);

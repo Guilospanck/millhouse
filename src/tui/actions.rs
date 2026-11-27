@@ -742,13 +742,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 match layout.focus {
                     Part::Board => select::step_card(app, down, 1),
                     Part::Left => select::step_left(app, down, 1),
-                    Part::Details => {
-                        app.details_scroll = if down {
-                            app.details_scroll + 1
-                        } else {
-                            app.details_scroll.saturating_sub(1)
-                        }
-                    }
+                    Part::Details => details_move(app, down),
                     Part::Live => super::agents_view::select_agent(app, if down { 1 } else { -1 }),
                 }
             }
@@ -771,6 +765,13 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 None => app.set_flash("nothing needs you", now),
             },
             Action::Open => self.open(app, layout, ui),
+            Action::StepEnter => {
+                if let Some(a) = step_enter(app, now) {
+                    Box::pin(self.perform(app, layout, ui, a, now)).await;
+                }
+            }
+            // The reader is Task 6's: until it exists the row only asks for it.
+            Action::OpenReader(_) => {}
             Action::NewTicket => {
                 let f = TicketForm::new_ticket(project_names(app), app.project.as_deref());
                 ui.overlay = Some(Overlay::Ticket(Box::new(f)));
@@ -986,6 +987,9 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 let n = n.unsigned_abs() as usize;
                 match p {
                     Part::Details => {
+                        if let Some(s) = app.details_shown.take() {
+                            app.details_scroll = s;
+                        }
                         app.details_scroll = if down {
                             app.details_scroll + n
                         } else {
@@ -1260,6 +1264,66 @@ fn click(app: &mut App, layout: &mut Layout, ui: &mut Ui, h: Hit, now: Instant) 
             app.saved = Some(Saved::new(&id, run, step));
             layout.focus = Part::Details;
         }
+    }
+}
+
+/// `j`/`k` in the details: over the steps summary's rows, else scroll.
+fn details_move(app: &mut App, down: bool) {
+    if let Some(s) = app.details_shown.take() {
+        app.details_scroll = s;
+    }
+    let n = app
+        .ticket
+        .as_deref()
+        .map_or(0, |id| crate::tui::steps::step_rows(app, id).len());
+    if n == 0 {
+        app.details_scroll = if down {
+            app.details_scroll + 1
+        } else {
+            app.details_scroll.saturating_sub(1)
+        };
+        return;
+    }
+    let at = app.details_step.min(n - 1);
+    app.details_step = if down {
+        (at + 1).min(n - 1)
+    } else {
+        at.saturating_sub(1)
+    };
+    app.details_follow.set(true);
+}
+
+/// `enter` on a row of the steps summary: an earlier run expands or folds; a step asks for
+/// its reader; a Claude step that is running points to its session instead.
+fn step_enter(app: &mut App, now: Instant) -> Option<Action> {
+    use crate::tui::steps::{StepState, step_rows};
+    let id = app.ticket.clone()?;
+    let rows = step_rows(app, &id);
+    let row = rows
+        .get(app.details_step.min(rows.len().checked_sub(1)?))?
+        .clone();
+    if let crate::tui::steps::RunRef::Earlier(started) = &row.run
+        && row.index == 0
+    {
+        if !app.runs_open.remove(started) {
+            app.runs_open.insert(started.clone());
+        }
+        return None;
+    }
+    match row.state {
+        StepState::Running if row.claude => {
+            app.set_flash(
+                "this step is running: go into its session (enter on the agents view)",
+                now,
+            );
+            crate::tui::agents_view::select_from_board(app);
+            None
+        }
+        StepState::NotStarted => {
+            app.set_flash("this step has not started", now);
+            None
+        }
+        _ => Some(Action::OpenReader(row)),
     }
 }
 

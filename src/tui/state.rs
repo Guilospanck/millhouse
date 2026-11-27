@@ -77,8 +77,24 @@ pub struct App {
     pub loaded_once: bool,
     /// Animation step for spinners; the UI loop bumps it.
     pub tick: usize,
-    /// Ticket id -> its saved runs, fetched when the details are zoomed.
+    /// Ticket id -> its saved runs, fetched when the details show the ticket and again when
+    /// its run ends.
     pub runs: BTreeMap<String, Vec<RunInfo>>,
+    /// Tickets whose cached runs are out of date (their run ended): fetched again.
+    pub runs_stale: std::collections::BTreeSet<String>,
+    /// Tickets the runner held at the last check, to see a run end.
+    pub running_seen: std::collections::BTreeSet<String>,
+    /// The steps summary's row the details have selected (an index into `step_rows`).
+    pub details_step: usize,
+    /// Earlier runs (their start stamps) shown expanded in the steps summary.
+    pub runs_open: std::collections::BTreeSet<String>,
+    /// Set by a step move: the next drawing scrolls the details to the selected row.
+    pub details_follow: Cell<bool>,
+    /// The scroll the drawing moved the details to (to show the selected step); the next
+    /// scroll or step move takes it as its start.
+    pub details_shown: Cell<Option<usize>>,
+    /// The line of the selected step row in the details (set by the drawing).
+    pub details_step_line: Cell<Option<usize>>,
     /// The saved step chosen in the zoomed details: (run, step).
     pub run_sel: Option<(usize, usize)>,
     /// Lines the details part is scrolled down.
@@ -131,6 +147,13 @@ impl Default for App {
             loaded_once: false,
             tick: 0,
             runs: BTreeMap::new(),
+            runs_stale: Default::default(),
+            running_seen: Default::default(),
+            details_step: 0,
+            runs_open: Default::default(),
+            details_follow: Cell::new(false),
+            details_shown: Cell::new(None),
+            details_step_line: Cell::new(None),
             run_sel: None,
             details_scroll: 0,
             search: None,
@@ -169,7 +192,31 @@ impl App {
         self.usage = Some(u);
     }
     pub fn set_runs(&mut self, id: &str, r: Vec<RunInfo>) {
+        self.runs_stale.remove(id);
         self.runs.insert(id.to_string(), r);
+    }
+
+    /// Mark the saved runs of every ticket whose run just ended as out of date. A run ends
+    /// when the runner held the ticket (or it was `working`) at the last check and does not
+    /// now.
+    pub fn note_run_ends(&mut self) {
+        let now: std::collections::BTreeSet<String> = self
+            .tickets
+            .iter()
+            .filter(|t| super::view::ticket_runs(self, &t.id))
+            .map(|t| t.id.clone())
+            .collect();
+        for id in self.running_seen.difference(&now) {
+            self.runs_stale.insert(id.clone());
+        }
+        self.running_seen = now;
+    }
+
+    /// Whether the selected ticket's saved runs are wanted: not fetched yet, or out of date.
+    pub fn runs_wanted(&self) -> bool {
+        self.ticket
+            .as_ref()
+            .is_some_and(|id| !self.runs.contains_key(id) || self.runs_stale.contains(id))
     }
     pub fn set_plan(&mut self, id: &str, p: Value) {
         self.plans.insert(id.to_string(), p);

@@ -2252,3 +2252,45 @@ fn a_held_or_ready_step_shows_its_banner_in_the_header() {
     assert!(!head.contains("enter: go in"), "{head}");
     assert!(head.contains("T-1 · claude"), "{head}");
 }
+
+#[test]
+fn details_steps_summary_draws_current_and_earlier_runs() {
+    let mut a = app(vec![ticket("W-1", Status::Working)]);
+    a.ticket = Some("W-1".into());
+    a.runner = Some(json!({"tickets": [
+        {"id": "W-1", "step": "agent", "index": 2, "total": 3, "attempt": 2, "claude": true}
+    ]}));
+    a.set_plan("W-1", plan(json!(null)));
+    a.set_runs(
+        "W-1",
+        vec![RunInfo {
+            started: "20261120T090000".into(),
+            steps: vec![StepMeta {
+                index: 1,
+                name: "prepare".into(),
+                attempt: 1,
+                job: "j".into(),
+                file: "f".into(),
+                bytes: 1,
+                turns: None,
+                cost_usd: None,
+                outcome: Some("blocked".into()),
+                marks: vec![],
+                format: "stream".into(),
+            }],
+        }],
+    );
+    let (b, _) = render(&a, &zoom(Part::Details), 100, 40);
+    let t = all(&b);
+    for want in [
+        "steps · run 2 (now)",
+        "✓ prepare",
+        "● agent",
+        "↻ t2",
+        "· check-result",
+        "earlier runs",
+        "✗ run 1 · 2026-11-20 09:00 · failed at prepare",
+    ] {
+        assert!(t.contains(want), "missing {want}\n{t}");
+    }
+}

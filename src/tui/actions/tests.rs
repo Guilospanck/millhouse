@@ -2520,3 +2520,68 @@ fn token_seen_is_forgotten_when_the_ticket_leaves_the_token_block() {
     auto_open_token(&f.app, &mut f.ui);
     assert!(matches!(f.ui.overlay, Some(Overlay::Token(_))));
 }
+
+fn steps_fix() -> Fix {
+    let mut f = fix();
+    f.select("T-1");
+    f.layout.focus = Part::Details;
+    f.app.set_plan(
+        "T-1",
+        json!({"steps": [{"name": "prepare"}, {"name": "agent"}, {"name": "after"}]}),
+    );
+    f.app.set_runner(json!({"tickets": [
+        {"id": "T-1", "step": "agent", "index": 2, "total": 3, "attempt": 1, "claude": true}
+    ]}));
+    f
+}
+
+#[tokio::test]
+async fn running_claude_step_points_to_the_session() {
+    let mut f = steps_fix();
+    f.key(KeyCode::Char('j')).await;
+    assert_eq!(f.app.details_step, 1);
+    f.key(KeyCode::Enter).await;
+    assert_eq!(
+        f.flash().as_deref(),
+        Some("this step is running: go into its session (enter on the agents view)")
+    );
+    assert_eq!(f.app.agent_sel.as_deref(), Some("T-1"));
+}
+
+#[tokio::test]
+async fn enter_on_a_finished_step_asks_for_the_reader_and_on_a_run_expands_it() {
+    let mut f = steps_fix();
+    let step = crate::tui::steps::step_rows(&f.app, "T-1")[0].clone();
+    assert_eq!(step.name, "prepare");
+    assert_eq!(
+        step_enter(&mut f.app, f.now),
+        Some(Action::OpenReader(step))
+    );
+    f.app.set_runs(
+        "T-1",
+        vec![crate::transcripts::RunInfo {
+            started: "20250101T000000".into(),
+            steps: vec![],
+        }],
+    );
+    // an earlier run with no steps saved is not listed; one with a step is
+    f.app.runs.get_mut("T-1").unwrap()[0]
+        .steps
+        .push(crate::transcripts::StepMeta {
+            index: 1,
+            name: "prepare".into(),
+            attempt: 1,
+            job: "j".into(),
+            file: "01-j.jsonl".into(),
+            bytes: 1,
+            turns: None,
+            cost_usd: None,
+            outcome: Some("blocked".into()),
+            marks: vec![],
+            format: "stream".into(),
+        });
+    f.app.details_step = 3;
+    assert_eq!(step_enter(&mut f.app, f.now), None);
+    assert!(f.app.runs_open.contains("20250101T000000"));
+    assert_eq!(crate::tui::steps::step_rows(&f.app, "T-1").len(), 5);
+}
