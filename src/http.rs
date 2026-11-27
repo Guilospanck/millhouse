@@ -1079,8 +1079,7 @@ async fn bridge_socket(mut ws: WebSocket, mut bridge: Bridge) {
             msg = ws.recv(), if writing.is_none() => match msg {
                 Some(Ok(Message::Binary(b))) => {
                     if b.len() > MAX_INPUT {
-                        let _ = ws.send(close(1009)).await;
-                        return;
+                        return too_big(ws).await;
                     }
                     let br = bridge.clone();
                     writing = Some(tokio::task::spawn_blocking(move || br.write(&b)));
@@ -1093,11 +1092,33 @@ async fn bridge_socket(mut ws: WebSocket, mut bridge: Bridge) {
                         let _ = bridge.resize(size);
                     }
                 }
+                // Past tungstenite's own cap the frame is refused unread; still a 1009.
+                Some(Err(e)) if is_capacity(&e) => return too_big(ws).await,
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
                 Some(Ok(_)) => {}
             },
         }
     }
+}
+
+fn is_capacity(e: &axum::Error) -> bool {
+    use tokio_tungstenite::tungstenite::Error;
+    matches!(
+        std::error::Error::source(e).and_then(|e| e.downcast_ref::<Error>()),
+        Some(Error::Capacity(_))
+    )
+}
+
+/// Closes with 1009 for an input frame over [`MAX_INPUT`], then reads off what the client
+/// still sends (bounded), so the close frame is not lost to a TCP reset.
+async fn too_big(mut ws: WebSocket) {
+    if ws.send(close(1009)).await.is_err() {
+        return;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        while ws.recv().await.is_some() {}
+    })
+    .await;
 }
 
 fn close(code: u16) -> Message {

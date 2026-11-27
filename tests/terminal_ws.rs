@@ -307,6 +307,17 @@ async fn oversized_input_closes_1009() {
 }
 
 #[tokio::test]
+async fn far_oversized_input_closes_1009() {
+    // Past tungstenite's own frame cap, too.
+    let s = Server::new(ECHO);
+    let path = s.path(&s.ticket()).await;
+    let mut ws = s.connect(&path, None).await.unwrap();
+    ws.send(Message::binary(vec![b'a'; 300000])).await.unwrap();
+    let (_, code) = close_code(&mut ws).await;
+    assert_eq!(code, Some(CloseCode::Size));
+}
+
+#[tokio::test]
 async fn exit_frame_then_close() {
     let s = Server::new("exit 0");
     let path = s.path(&s.ticket()).await;
