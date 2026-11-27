@@ -218,7 +218,11 @@ const PASTE_END: &str = "\x1b[201~";
 /// it, otherwise newlines become carriage returns. Any end-of-paste marker
 /// inside the text is removed so a paste cannot close its own bracket.
 pub fn encode_paste(text: &str, m: Modes) -> Vec<u8> {
-    let clean = text.replace(PASTE_END, "");
+    // Repeat: removing one marker can join the bytes around it into a new one.
+    let mut clean = text.to_string();
+    while clean.contains(PASTE_END) {
+        clean = clean.replace(PASTE_END, "");
+    }
     if m.bracketed_paste {
         let mut out = Vec::with_capacity(clean.len() + 12);
         out.extend_from_slice(PASTE_START.as_bytes());
@@ -349,6 +353,14 @@ mod tests {
             encode_paste("a\x1b[201~b", bracketed()),
             b"\x1b[200~ab\x1b[201~".to_vec()
         );
+    }
+
+    #[test]
+    fn paste_strips_a_marker_that_reforms_after_removal() {
+        let out = encode_paste("\x1b[2\x1b[201~01~x", bracketed());
+        assert_eq!(out, b"\x1b[200~x\x1b[201~".to_vec());
+        let n = out.windows(6).filter(|w| *w == b"\x1b[201~").count();
+        assert_eq!(n, 1);
     }
 
     #[test]
