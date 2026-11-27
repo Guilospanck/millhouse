@@ -427,9 +427,14 @@ mod tests {
         let base = format!("http://{}", l.local_addr().unwrap());
         let (tx, rx) = std::sync::mpsc::channel();
         tokio::spawn(async move {
-            let (mut c, _) = l.accept().await.unwrap();
+            let five = Duration::from_secs(5);
+            let Ok(Ok((mut c, _))) = tokio::time::timeout(five, l.accept()).await else {
+                return;
+            };
             let mut buf = vec![0u8; 8192];
-            let n = c.read(&mut buf).await.unwrap();
+            let Ok(Ok(n)) = tokio::time::timeout(five, c.read(&mut buf)).await else {
+                return;
+            };
             tx.send(String::from_utf8_lossy(&buf[..n]).into_owned())
                 .unwrap();
             let r = format!(
@@ -460,7 +465,10 @@ mod tests {
             if let Err(m) = &got {
                 assert!(!m.contains("tok-test"));
             }
-            let req = rx.recv().unwrap().to_lowercase();
+            let req = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the stub saw no request within 5 s")
+                .to_lowercase();
             assert!(req.starts_with("get /repos/o/r "), "{req}");
             assert!(req.contains("authorization: bearer tok-test"), "{req}");
         }
