@@ -40,6 +40,10 @@ pub enum Hit {
     Ticket(String),
     Agent(String, AgentKey),
     Tab(AgentKey),
+    /// A tab of the live part's top row.
+    LiveTab(super::state::LiveTab),
+    /// The session pane's area (mouse goes into the session).
+    Pane,
     /// A saved step of a run in the zoomed details: ticket, run index, step index.
     RunStep(String, usize, usize),
     /// A block of the MCP panel (by index).

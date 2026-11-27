@@ -1,4 +1,5 @@
 use super::*;
+use crate::tui::state::LiveTab;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, MouseButton, MouseEvent};
 use ratatui::layout::Rect;
 
@@ -17,6 +18,20 @@ fn ctx(focus: Part) -> KeyCtx {
     KeyCtx {
         focus,
         zoomed: false,
+        in_session: false,
+        live_tab: LiveTab::Claude,
+    }
+}
+fn steps(focus: Part) -> KeyCtx {
+    KeyCtx {
+        live_tab: LiveTab::Steps,
+        ..ctx(focus)
+    }
+}
+fn in_session() -> KeyCtx {
+    KeyCtx {
+        in_session: true,
+        ..ctx(Part::Live)
     }
 }
 fn act(c: char) -> Option<Action> {
@@ -92,6 +107,16 @@ fn every_key_of_the_map() {
         key_action(key(KeyCode::Enter, KeyModifiers::NONE), ctx(Part::Board)),
         Some(Action::Open)
     );
+    // the live part's own keys
+    for (c, a) in [
+        ('v', Action::ToggleLiveTab),
+        ('i', Action::EnterSession),
+        ('p', Action::HandBack),
+        ('a', Action::ToggleAskBefore),
+    ] {
+        assert_eq!(key_action(k(c), ctx(Part::Live)), Some(a), "key {c}");
+    }
+    assert_eq!(act('v'), None);
     assert_eq!(act('x'), None);
 }
 
@@ -123,20 +148,94 @@ fn ctrl_hjkl_focus_parts() {
 }
 
 #[test]
-fn enter_in_live_attaches_and_l_f_are_gone() {
+fn enter_and_i_go_in_on_the_claude_tab() {
     let enter = key(KeyCode::Enter, KeyModifiers::NONE);
-    // the live part, not zoomed: the agent's session
     assert_eq!(
         key_action(enter, ctx(Part::Live)),
-        Some(Action::AttachSession)
+        Some(Action::EnterSession)
     );
-    // zoomed, it still expands a tool box; elsewhere it opens the ticket
+    assert_eq!(
+        key_action(k('i'), ctx(Part::Live)),
+        Some(Action::EnterSession)
+    );
+    // zoomed, the live part still goes in; elsewhere enter opens and `i` messages
     let zoomed = KeyCtx {
-        focus: Part::Live,
         zoomed: true,
+        ..ctx(Part::Live)
     };
-    assert_eq!(key_action(enter, zoomed), Some(Action::Open));
+    assert_eq!(key_action(enter, zoomed), Some(Action::EnterSession));
     assert_eq!(key_action(enter, ctx(Part::Board)), Some(Action::Open));
+    assert_eq!(key_action(k('i'), ctx(Part::Board)), Some(Action::Message));
+}
+
+#[test]
+fn steps_tab_keeps_open_and_message() {
+    let enter = key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(key_action(enter, steps(Part::Live)), Some(Action::Open));
+    assert_eq!(key_action(k('i'), steps(Part::Live)), Some(Action::Message));
+}
+
+#[test]
+fn v_toggles_the_live_tab() {
+    assert_eq!(
+        key_action(k('v'), ctx(Part::Live)),
+        Some(Action::ToggleLiveTab)
+    );
+    assert_eq!(
+        key_action(k('v'), steps(Part::Live)),
+        Some(Action::ToggleLiveTab)
+    );
+    assert_eq!(key_action(k('v'), ctx(Part::Board)), None);
+    let all: Vec<&str> = KEYS.iter().map(|(k, _)| *k).collect();
+    assert!(all.contains(&"v") && all.contains(&"ctrl-]"));
+    assert!(KEYS.contains(&(
+        "v",
+        "switch the live part between the agent's session and step output"
+    )));
+    assert!(KEYS.contains(&("enter/i", "go into the agent's session (ctrl-] leaves)")));
+}
+
+#[test]
+fn in_session_forwards_everything_but_ctrl_close_bracket() {
+    let cases = [
+        key(KeyCode::Esc, KeyModifiers::NONE),
+        key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        key(KeyCode::Char('d'), KeyModifiers::CONTROL),
+        key(KeyCode::Char('h'), KeyModifiers::CONTROL),
+        key(KeyCode::Tab, KeyModifiers::NONE),
+        k('q'),
+        k('?'),
+        key(KeyCode::Char('x'), KeyModifiers::ALT),
+        key(KeyCode::Enter, KeyModifiers::NONE),
+    ];
+    for e in cases {
+        assert_eq!(
+            key_action(e, in_session()),
+            Some(Action::SessionKey(e)),
+            "{e:?}"
+        );
+    }
+    for e in [
+        key(KeyCode::Char(']'), KeyModifiers::CONTROL),
+        key(KeyCode::Char('5'), KeyModifiers::CONTROL),
+        key(KeyCode::Char('\u{1d}'), KeyModifiers::NONE),
+    ] {
+        assert_eq!(
+            key_action(e, in_session()),
+            Some(Action::LeaveSession),
+            "{e:?}"
+        );
+    }
+    // a repeat is forwarded, a release is not
+    let mut e = k('a');
+    e.kind = KeyEventKind::Repeat;
+    assert_eq!(key_action(e, in_session()), Some(Action::SessionKey(e)));
+    e.kind = KeyEventKind::Release;
+    assert_eq!(key_action(e, in_session()), None);
+}
+
+#[test]
+fn l_f_p_and_a_keep_their_meaning_in_the_live_part() {
     // `L` moves the card everywhere, `F` is unbound, `p` and `a` hand back and ask
     for p in [Part::Live, Part::Board] {
         assert_eq!(

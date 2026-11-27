@@ -50,6 +50,7 @@ pub fn follow_working(app: &mut App) {
         app.agent = AgentKey::Main;
         app.live_scroll = 0;
         app.clear_boxes();
+        super::on_follow(app);
     }
 }
 
@@ -224,24 +225,43 @@ pub fn step_left(app: &mut App, down: bool, n: usize) {
     }
 }
 
-/// `tab`: the next agent tab of the followed ticket.
+/// `tab`: follow the next ticket of the current project that has a kept session and is
+/// working, needs you or is in review, in board order (wrapping).
 pub fn next_tab(app: &mut App) {
-    let Some(id) = app.followed.clone().or_else(|| app.ticket.clone()) else {
-        return;
+    let project = app.project.clone().or_else(|| {
+        app.followed
+            .as_deref()
+            .and_then(|id| app.find(id))
+            .and_then(|t| t.project.clone())
+    });
+    let live = |t: &&crate::ticket::Ticket| {
+        t.project == project
+            && matches!(
+                t.status,
+                Status::Working | Status::NeedsYou | Status::InReview
+            )
+            && super::kept_session(app, &t.id).is_some()
     };
-    let Some(agents) = app.agents.get(&id) else {
-        return;
-    };
-    let list = agents.list();
-    if list.is_empty() {
-        return;
-    }
-    let i = list
+    let at = app
+        .followed
+        .as_deref()
+        .or(app.ticket.as_deref())
+        .and_then(|id| app.tickets.iter().position(|t| t.id == id));
+    let after = at.map_or(0, |i| i + 1);
+    let next = app
+        .tickets
         .iter()
-        .position(|a| a.key == app.agent)
-        .map_or(0, |i| i + 1);
-    app.agent = list[i % list.len()].key.clone();
-    app.live_scroll = 0;
+        .skip(after)
+        .find(live)
+        .or_else(|| app.tickets.iter().find(live))
+        .map(|t| t.id.clone());
+    if let Some(id) = next
+        && app.followed.as_deref() != Some(id.as_str())
+    {
+        app.followed = Some(id);
+        app.agent = AgentKey::Main;
+        app.live_scroll = 0;
+    }
 }
 
 /// `ctrl-h/j/k/l`: the visible part in that direction. Nothing while a part is zoomed.

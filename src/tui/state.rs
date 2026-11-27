@@ -129,6 +129,8 @@ pub struct App {
     pub shift_enter: bool,
     /// The tab of the live part.
     pub live_tab: LiveTab,
+    /// Every key goes to the session pane (`ctrl-]` leaves).
+    pub in_session: bool,
     /// Ticket id -> its session pane (at most `actions::MAX_PANES`).
     pub panes: BTreeMap<String, super::pane::Pane>,
     /// Columns and rows the session pane was last drawn with (set by the drawing).
@@ -170,6 +172,7 @@ impl Default for App {
             sent: BTreeMap::new(),
             live_focus: LiveFocus::Transcript,
             live_tab: LiveTab::Claude,
+            in_session: false,
             panes: BTreeMap::new(),
             pane_size: Cell::new((120, 40)),
             pane_origin: Cell::new((0, 0)),

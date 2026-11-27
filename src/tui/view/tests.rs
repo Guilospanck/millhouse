@@ -4,7 +4,7 @@ use crate::ticket::{HistoryEntry, Priority, Question, Status, Ticket};
 use crate::transcripts::{RunInfo, StepMeta};
 use crate::tui::actions::Overlay;
 use crate::tui::agents::AgentKey;
-use crate::tui::state::LiveFocus;
+use crate::tui::state::{LiveFocus, LiveTab};
 use crate::tui::theme::{self, paint};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -45,6 +45,8 @@ fn app(tickets: Vec<Ticket>) -> App {
     a.set_tickets(tickets);
     a.loaded();
     a.project = Some("proj".into());
+    // the feed tests read the step output; the `claude` tab has its own tests
+    a.live_tab = LiveTab::Steps;
     a
 }
 
@@ -1635,7 +1637,7 @@ fn the_agents_list_is_on_the_left_when_wide_and_hidden_when_narrow() {
         top.contains("T-1") && top.contains("agent 2/5 · try 1 · $0.41"),
         "{top}"
     );
-    // narrow: tabs on the first row, no list
+    // narrow: tabs on the first row below the `claude │ steps` row, no list
     let (b, hits) = render(&a, &zoom(Part::Live), 59, 30);
     let t = all(&b);
     assert!(
@@ -1646,7 +1648,11 @@ fn the_agents_list_is_on_the_left_when_wide_and_hidden_when_narrow() {
     let s = hits
         .area_of(&Hit::Tab(AgentKey::SubAgent("h1".into())))
         .unwrap();
-    assert_eq!((m.y, s.y), (1, 1), "tabs share the row below the frame");
+    assert_eq!(
+        (m.y, s.y),
+        (2, 2),
+        "tabs share the row below the live tabs row"
+    );
 }
 
 #[test]
@@ -2371,9 +2377,7 @@ fn live_border_shows_the_steering_line() {
     );
     let text = body(&b);
     assert!(
-        text.contains(
-            "enter: open the agent's session · p: hand back (/next) · a: ask before each step [off]"
-        ),
+        text.contains("p: hand back (/next) · a: ask before each step [off]"),
         "{text}"
     );
     // held (ask before each step on): the other line, and the switch reads on
@@ -2400,4 +2404,145 @@ fn live_border_shows_the_steering_line() {
     );
     let (b, _) = render(&a, &zoom(Part::Live), 120, 20);
     assert!(!body(&b).contains("hand back (/next)"), "{}", body(&b));
+}
+
+// ---- the live part's session tabs
+
+/// An app following T-1 on the `claude` tab with a live pane that printed `screen`.
+fn claude_app(screen: &[u8]) -> App {
+    use crate::tui::pane::{Pane, PaneEv};
+    let mut a = app(vec![ticket("T-1", Status::Working)]);
+    a.followed = Some("T-1".into());
+    a.live_tab = LiveTab::Claude;
+    a.runner = Some(json!({"tickets": [], "chat": {"T-1": {"session_id": "s-1"}}}));
+    let now = std::time::Instant::now();
+    let mut p = Pane::new((60, 10), now);
+    p.apply_at(PaneEv::Connected, now);
+    p.apply_at(PaneEv::Output(screen.to_vec()), now);
+    a.panes.insert("T-1".into(), p);
+    a
+}
+
+#[test]
+fn claude_tab_draws_the_pane_screen() {
+    let a = claude_app(b"\x1b[1mREADY\x1b[0m");
+    let (b, hits) = render(&a, &zoom(Part::Live), 100, 20);
+    let text = body(&b);
+    assert!(text.contains("READY"), "{text}");
+    assert!(
+        row(&b, 1).contains("claude") && row(&b, 1).contains("steps"),
+        "{}",
+        row(&b, 1)
+    );
+    assert!(hits.area_of(&Hit::LiveTab(LiveTab::Steps)).is_some());
+    assert!(hits.area_of(&Hit::Pane).is_some());
+    // the feed's input row is not there: the keys go to the session
+    assert!(!text.contains("transcript"), "{text}");
+}
+
+#[test]
+fn border_shows_in_session() {
+    let mut a = claude_app(b"hi");
+    let (b, _) = render(
+        &a,
+        &Layout {
+            focus: Part::Live,
+            ..Layout::default()
+        },
+        140,
+        30,
+    );
+    let top = row(&b, 0) + &all(&b);
+    assert!(
+        top.contains("enter: go in") && top.contains("v: steps"),
+        "{top}"
+    );
+    assert!(!top.contains("in session"));
+    a.in_session = true;
+    let (b, _) = render(
+        &a,
+        &Layout {
+            focus: Part::Live,
+            ..Layout::default()
+        },
+        140,
+        30,
+    );
+    let text = all(&b);
+    assert!(text.contains("● in session · ctrl-] leaves"), "{text}");
+    assert!(!text.contains("enter: go in"), "{text}");
+}
+
+#[test]
+fn lost_pane_keeps_screen_and_says_retrying() {
+    use crate::tui::pane::PaneEv;
+    let mut a = claude_app(b"STILL HERE");
+    a.panes.get_mut("T-1").unwrap().apply_at(
+        PaneEv::Lost("tunnel down".into()),
+        std::time::Instant::now(),
+    );
+    let (b, _) = render(&a, &zoom(Part::Live), 100, 20);
+    let text = body(&b);
+    assert!(text.contains("STILL HERE"), "{text}");
+    assert!(
+        text.contains("connection lost (tunnel down) · retrying"),
+        "{text}"
+    );
+}
+
+#[test]
+fn pane_states_without_a_screen_say_why() {
+    use crate::tui::pane::PaneEv;
+    let mut a = claude_app(b"x");
+    a.panes.get_mut("T-1").unwrap().state = crate::tui::pane::PaneState::Connecting;
+    assert!(
+        body(&render(&a, &zoom(Part::Live), 100, 20).0)
+            .contains("connecting to the agent's session")
+    );
+    a.panes
+        .get_mut("T-1")
+        .unwrap()
+        .apply_at(PaneEv::Exit(Some(0)), std::time::Instant::now());
+    assert!(
+        body(&render(&a, &zoom(Part::Live), 100, 20).0)
+            .contains("the session's terminal closed · enter to reopen")
+    );
+    a.panes.clear();
+    a.runner = None;
+    assert!(body(&render(&a, &zoom(Part::Live), 100, 20).0).contains("no agent session yet"));
+}
+
+#[test]
+fn steps_tab_shows_the_feed() {
+    let mut a = claude_app(b"SCREEN");
+    a.live_tab = LiveTab::Steps;
+    a.apply_live(
+        "T-1",
+        &Event::Note {
+            seq: 1,
+            text: "a note of the feed".into(),
+        },
+    );
+    let (b, hits) = render(&a, &zoom(Part::Live), 100, 20);
+    let text = body(&b);
+    assert!(
+        text.contains("a note of the feed") && text.contains("transcript"),
+        "{text}"
+    );
+    assert!(!text.contains("SCREEN"), "{text}");
+    assert!(hits.area_of(&Hit::LiveTab(LiveTab::Claude)).is_some());
+    assert!(hits.area_of(&Hit::Pane).is_none());
+}
+
+#[test]
+fn pane_size_is_the_inner_area() {
+    let a = claude_app(b"x");
+    let (_, hits) = render(&a, &Layout::default(), 100, 30);
+    let live = hits.part(Part::Live).unwrap();
+    // inside the border, below the tab row
+    assert_eq!(
+        (a.pane_origin.get(), a.pane_size.get()),
+        ((live.x + 1, live.y + 2), (live.width - 2, live.height - 3))
+    );
+    assert_eq!(hits.area_of(&Hit::Pane).unwrap().width, live.width - 2);
 }

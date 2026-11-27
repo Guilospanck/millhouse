@@ -6,7 +6,7 @@
 
 use super::actions::{
     Actor, Job, Overlay, RealTmux, Ui, apply_mcp, clean, finish, follow_working, initial_selection,
-    mcp_tick, resolve_attach, run_api_job, run_tmux_job, sync_panes,
+    mcp_tick, run_api_job, run_tmux_job, sync_panes,
 };
 use super::client::{
     Api, ApiErr, DoneKind, Msg, server_port, server_token, spawn_events, spawn_live,
@@ -490,29 +490,12 @@ fn spawn_job(api: Api, job: Job, tx: mpsc::Sender<Msg>) {
     tokio::spawn(async move {
         let m = match job {
             Job::Project { .. } | Job::RefreshAgents { .. } => run_api_job(&api, &job).await,
-            _ => {
-                // an attach asks the server first; the tmux part is blocking
-                let job = match job {
-                    Job::Attach { .. } => match resolve_attach(&api, &job).await {
-                        Ok(next) => next,
-                        Err(why) => {
-                            let done = Msg::Done {
-                                kind: DoneKind::Tmux,
-                                result: Err(why),
-                            };
-                            let _ = tx.send(done).await;
-                            return;
-                        }
-                    },
-                    other => other,
-                };
-                tokio::task::spawn_blocking(move || run_tmux_job(&RealTmux, &job))
-                    .await
-                    .unwrap_or_else(|_| Msg::Done {
-                        kind: DoneKind::Tmux,
-                        result: Err("the tmux task failed".into()),
-                    })
-            }
+            _ => tokio::task::spawn_blocking(move || run_tmux_job(&RealTmux, &job))
+                .await
+                .unwrap_or_else(|_| Msg::Done {
+                    kind: DoneKind::Tmux,
+                    result: Err("the tmux task failed".into()),
+                }),
         };
         let _ = tx.send(m).await;
     });

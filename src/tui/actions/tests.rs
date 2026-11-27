@@ -2,7 +2,8 @@ use super::*;
 use crate::live::Event;
 use crate::tui::agents::AgentKey;
 use crate::tui::forms::tests::ticket;
-use crate::tui::state::LiveFocus;
+use crate::tui::pane::{Pane, PaneState};
+use crate::tui::state::{LiveFocus, LiveTab};
 use crate::tui::view::Hit;
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent,
@@ -145,12 +146,6 @@ impl Tmux for &FakeTmux {
         self.calls.borrow_mut().push(format!("shell {t} {p} {c:?}"));
         Err("needs tmux".into())
     }
-    fn attach(&self, sandbox: &str, t: &str, narrow: bool) -> Result<(), String> {
-        self.calls
-            .borrow_mut()
-            .push(format!("attach {sandbox} {t} {narrow}"));
-        Ok(())
-    }
 }
 
 struct Fix {
@@ -183,6 +178,8 @@ fn fix() -> Fix {
     ]);
     app.loaded();
     app.project = Some("proj".into());
+    // the live-part tests below are about the step output; the session has its own
+    app.live_tab = LiveTab::Steps;
     Fix {
         fake: Fake::default(),
         tmux: FakeTmux::default(),
@@ -231,13 +228,6 @@ impl Fix {
                 Job::Project { .. } | Job::RefreshAgents { .. } => {
                     run_api_job(&&self.fake, &job).await
                 }
-                Job::Attach { .. } => match resolve_attach(&&self.fake, &job).await {
-                    Ok(next) => run_tmux_job(&&self.tmux, &next),
-                    Err(why) => Msg::Done {
-                        kind: DoneKind::Tmux,
-                        result: Err(why),
-                    },
-                },
                 _ => run_tmux_job(&&self.tmux, &job),
             };
             if let Msg::Done { kind, result } = m {
@@ -848,30 +838,6 @@ async fn ctrl_hjkl_moves_focus_between_visible_parts() {
 }
 
 #[tokio::test]
-async fn tab_walks_the_agent_tabs_of_the_followed_ticket() {
-    let mut f = fix();
-    f.app.followed = Some("T-1".into());
-    f.app.apply_live(
-        "T-1",
-        &Event::Tool {
-            seq: 1,
-            id: "h1".into(),
-            parent: None,
-            tool: "Task".into(),
-            summary: String::new(),
-            diff: None,
-            todos: None,
-            to: None,
-            description: None,
-        },
-    );
-    f.key(KeyCode::Tab).await;
-    assert_eq!(f.app.agent, AgentKey::SubAgent("h1".into()));
-    f.key(KeyCode::Tab).await;
-    assert_eq!(f.app.agent, AgentKey::Main);
-}
-
-#[tokio::test]
 async fn left_part_moves_over_projects_and_agents() {
     let mut f = fix();
     f.layout.focus = Part::Left;
@@ -940,29 +906,19 @@ async fn alt_keys_change_nothing() {
 // ---- tmux
 
 #[tokio::test]
-async fn shell_and_attach_go_through_tmux() {
+async fn shell_goes_through_tmux() {
     let mut f = fix();
     f.select("T-1");
     f.key(KeyCode::Char('t')).await;
     f.run_jobs().await;
     assert_eq!(f.tmux.calls.borrow().clone(), ["shell T-1 proj Work"]);
     assert_eq!(f.flash().as_deref(), Some("needs tmux"));
-    f.layout.focus = Part::Live;
-    f.app.followed = Some("T-1".into());
-    f.ui.narrow = true;
-    f.app.runner = Some(json!({"tickets": [], "chat": {
-        "T-1": {"session": true, "session_id": "s-1", "queued": [], "start": null}}}));
-    f.key(KeyCode::Enter).await;
-    assert_eq!(f.flash().as_deref(), Some("opening the agent's session..."));
-    f.run_jobs().await;
-    assert_eq!(f.fake.calls(), ["ensure_session T-1"]);
-    assert_eq!(f.tmux.calls.borrow()[1], "attach mh-p-proj T-1 true");
     // a ticket without a context cannot have a shell (the board's selection: board focused)
     f.layout.focus = Part::Board;
     f.select("T-7");
     f.key(KeyCode::Char('t')).await;
     f.run_jobs().await;
-    assert_eq!(f.tmux.calls.borrow().len(), 2);
+    assert_eq!(f.tmux.calls.borrow().len(), 1);
     assert!(f.flash().unwrap().contains("context"));
 }
 
@@ -973,49 +929,199 @@ fn kept(f: &mut Fix, id: &str, session: Option<&str>) {
         id: {"session": session.is_some(), "session_id": session, "queued": [], "start": null}}}));
 }
 
-#[tokio::test]
-async fn enter_in_the_live_part_attaches_to_the_session_the_server_made_sure_of() {
-    let mut f = fix();
-    kept(&mut f, "T-5", Some("4f1c-sess"));
+/// A live pane for `id` whose frames arrive on the returned receiver; the app follows `id`.
+fn live_pane(
+    f: &mut Fix,
+    id: &str,
+    feed: &[u8],
+) -> tokio::sync::mpsc::Receiver<crate::tui::pane::Frame> {
+    use crate::tui::pane::PaneEv;
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let mut p = Pane::new((80, 24), f.now);
+    p.set_input(tx);
+    p.apply_at(PaneEv::Connected, f.now);
+    p.apply_at(PaneEv::Output(feed.to_vec()), f.now);
+    f.app.panes.insert(id.into(), p);
+    f.app.followed = Some(id.into());
+    f.app.live_tab = LiveTab::Claude;
     f.layout.focus = Part::Live;
-    f.ui.narrow = true;
-    f.key(KeyCode::Enter).await;
-    assert_eq!(f.flash().as_deref(), Some("opening the agent's session..."));
-    f.run_jobs().await;
-    assert_eq!(f.fake.calls(), ["ensure_session T-5"]);
-    assert_eq!(f.tmux.calls.borrow().clone(), ["attach mh-p-proj T-5 true"]);
-    // the server refuses (a done ticket, no session): its reason is flashed, no pane opens
-    f.fake
-        .fail_with(Some(409), "the ticket has no agent session yet");
-    f.key(KeyCode::Enter).await;
-    f.run_jobs().await;
-    assert_eq!(
-        f.flash().as_deref(),
-        Some("the ticket has no agent session yet")
-    );
-    assert_eq!(f.tmux.calls.borrow().len(), 1);
+    rx
+}
+
+fn bytes(rx: &mut tokio::sync::mpsc::Receiver<crate::tui::pane::Frame>) -> Vec<Vec<u8>> {
+    let mut v = vec![];
+    while let Ok(crate::tui::pane::Frame::Bytes(b)) = rx.try_recv() {
+        v.push(b);
+    }
+    v
 }
 
 #[tokio::test]
-async fn enter_with_no_kept_session_or_on_a_done_ticket_opens_nothing() {
+async fn enter_session_needs_a_live_pane() {
+    use crate::tui::pane::PaneEv;
     let mut f = fix();
-    kept(&mut f, "T-5", None);
+    f.app.followed = Some("T-1".into());
+    f.app.live_tab = LiveTab::Claude;
     f.layout.focus = Part::Live;
-    f.key(KeyCode::Enter).await;
-    assert_eq!(f.flash().as_deref(), Some("no agent session yet"));
-    kept(&mut f, "T-8", Some("4f1c-sess"));
     f.key(KeyCode::Enter).await;
     assert_eq!(
         f.flash().as_deref(),
-        Some("the ticket is done; its session is gone")
+        Some("the agent's session is not connected yet")
     );
-    f.app.runner = None;
-    f.app.followed = Some("T-5".into());
+    assert!(!f.app.in_session);
+    let now = f.now;
+    f.app.panes.insert("T-1".into(), Pane::new((80, 24), now));
+    f.key(KeyCode::Char('i')).await;
+    assert!(!f.app.in_session);
+    f.app
+        .panes
+        .get_mut("T-1")
+        .unwrap()
+        .apply_at(PaneEv::Lost("no route".into()), now);
     f.key(KeyCode::Enter).await;
-    assert_eq!(f.flash().as_deref(), Some("no agent session yet"));
-    f.run_jobs().await;
-    assert!(f.ui.jobs.is_empty() && f.tmux.calls.borrow().is_empty());
-    assert!(f.fake.calls().is_empty());
+    assert!(f.flash().unwrap().contains("no route"));
+    assert!(!f.app.in_session);
+    f.app
+        .panes
+        .get_mut("T-1")
+        .unwrap()
+        .apply_at(PaneEv::Connected, now);
+    f.layout.focus = Part::Board;
+    f.app.live_tab = LiveTab::Claude;
+    f.act(Action::EnterSession).await;
+    assert!(f.app.in_session);
+    assert_eq!(f.layout.focus, Part::Live);
+    f.key_mod(KeyCode::Char(']'), KeyModifiers::CONTROL).await;
+    assert!(!f.app.in_session);
+}
+
+#[tokio::test]
+async fn ctrl_c_in_session_does_not_quit() {
+    let mut f = fix();
+    let mut rx = live_pane(&mut f, "T-1", b"");
+    f.app.in_session = true;
+    f.key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL).await;
+    assert!(!f.ui.quit);
+    assert_eq!(bytes(&mut rx), [vec![0x03]]);
+    f.key(KeyCode::Esc).await;
+    f.key(KeyCode::Char('q')).await;
+    assert_eq!(bytes(&mut rx), [vec![0x1b], vec![b'q']]);
+    assert!(f.app.in_session && !f.ui.quit);
+}
+
+#[tokio::test]
+async fn paste_in_session_is_one_bracketed_send() {
+    let mut f = fix();
+    let mut rx = live_pane(&mut f, "T-1", b"\x1b[?2004h");
+    f.app.in_session = true;
+    f.paste("line one\nline two").await;
+    assert_eq!(
+        bytes(&mut rx),
+        [b"\x1b[200~line one\nline two\x1b[201~".to_vec()]
+    );
+}
+
+#[tokio::test]
+async fn tab_cycles_session_tickets() {
+    let mut f = fix();
+    // T-1 working, T-2 needs you, T-3 blocked, T-5 in review, T-9 is another project
+    with_sessions(&mut f, &["T-1", "T-3", "T-5", "T-8", "T-9"]);
+    f.app.followed = Some("T-1".into());
+    f.key(KeyCode::Tab).await;
+    assert_eq!(
+        f.app.followed.as_deref(),
+        Some("T-5"),
+        "blocked and done are skipped"
+    );
+    f.key(KeyCode::Tab).await;
+    assert_eq!(f.app.followed.as_deref(), Some("T-1"), "wraps");
+    assert_eq!(f.app.live_tab, LiveTab::Claude);
+    // no kept session: stays
+    with_sessions(&mut f, &[]);
+    f.key(KeyCode::Tab).await;
+    assert_eq!(f.app.followed.as_deref(), Some("T-1"));
+}
+
+#[tokio::test]
+async fn following_picks_the_default_tab_and_leaves_the_session() {
+    let mut f = fix();
+    with_sessions(&mut f, &["T-1", "T-5"]);
+    f.app.followed = Some("T-1".into());
+    f.app.in_session = true;
+    f.app.live_tab = LiveTab::Steps;
+    f.act(Action::NextTab).await;
+    assert_eq!(f.app.followed.as_deref(), Some("T-5"));
+    assert_eq!(f.app.live_tab, LiveTab::Claude);
+    assert!(!f.app.in_session);
+    with_sessions(&mut f, &["T-1"]);
+    f.act(Action::Click(Hit::Agent("T-2".into(), AgentKey::Main)))
+        .await;
+    assert_eq!(f.app.live_tab, LiveTab::Steps, "no kept session");
+}
+
+#[tokio::test]
+async fn focus_change_leaves_the_session() {
+    let mut f = fix();
+    f.app.in_session = true;
+    f.layout.focus = Part::Live;
+    f.act(Action::FocusPart(Dir::Up)).await;
+    assert!(!f.app.in_session);
+    f.app.in_session = true;
+    f.app.live_tab = LiveTab::Claude;
+    f.act(Action::ToggleLiveTab).await;
+    assert_eq!(f.app.live_tab, LiveTab::Steps);
+    assert!(!f.app.in_session);
+}
+
+fn pane_hits() -> HitMap {
+    let mut h = HitMap::default();
+    h.push(Rect::new(0, 0, 60, 10), Hit::Part(Part::Board));
+    h.push(Rect::new(0, 10, 60, 20), Hit::Part(Part::Live));
+    h.push(Rect::new(10, 12, 40, 15), Hit::Pane);
+    h
+}
+
+#[tokio::test]
+async fn wheel_over_the_pane_goes_to_the_pane() {
+    let mut f = fix();
+    let mut rx = live_pane(&mut f, "T-1", b"\x1b[?1000h\x1b[?1006h");
+    f.app.pane_origin.set((10, 12));
+    f.app.pane_size.set((40, 15));
+    notes(&mut f, 20);
+    f.mouse(MouseEventKind::ScrollUp, 12, 14, &pane_hits())
+        .await;
+    assert_eq!(bytes(&mut rx), [b"\x1b[<64;3;3M".to_vec()]);
+    f.mouse(MouseEventKind::ScrollDown, 12, 14, &pane_hits())
+        .await;
+    assert_eq!(bytes(&mut rx), [b"\x1b[<65;3;3M".to_vec()]);
+    assert_eq!(f.app.live_scroll, 0, "the feed did not scroll");
+    // over the board it is the old behaviour
+    f.mouse(MouseEventKind::ScrollUp, 5, 3, &pane_hits()).await;
+    assert!(bytes(&mut rx).is_empty());
+}
+
+#[tokio::test]
+async fn click_on_the_pane_enters_and_forwards() {
+    let mut f = fix();
+    let mut rx = live_pane(&mut f, "T-1", b"\x1b[?1000h\x1b[?1006h");
+    f.layout.focus = Part::Board;
+    f.app.pane_origin.set((10, 12));
+    f.app.pane_size.set((40, 15));
+    f.mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        10,
+        12,
+        &pane_hits(),
+    )
+    .await;
+    assert!(f.app.in_session);
+    assert_eq!(f.layout.focus, Part::Live);
+    assert_eq!(bytes(&mut rx), [b"\x1b[<0;1;1M".to_vec()]);
+    // a click outside the live part leaves it
+    f.mouse(MouseEventKind::Down(MouseButton::Left), 5, 3, &pane_hits())
+        .await;
+    assert!(!f.app.in_session);
+    assert!(bytes(&mut rx).is_empty());
 }
 
 #[tokio::test]
@@ -1266,9 +1372,6 @@ async fn tmux_actions_flash_at_once_and_queue_a_job() {
     f.app.followed = Some("T-1".into());
     f.app.runner = Some(json!({"tickets": [], "chat": {
         "T-1": {"session": true, "session_id": "s-1", "queued": [], "start": null}}}));
-    f.act(Action::AttachSession).await;
-    assert_eq!(f.flash().as_deref(), Some("opening the agent's session..."));
-    assert!(matches!(f.ui.jobs[..], [Job::Attach { .. }]));
     // q and Q keep working while a job runs
     f.key(KeyCode::Char('Q')).await;
     assert!(f.ui.quit);
@@ -1929,8 +2032,9 @@ async fn tab_in_the_input_switches_back_and_never_changes_the_agent() {
     g.key(KeyCode::Enter).await;
     assert_eq!(g.fake.calls(), ["message T-1 x follow_up -"]);
     assert_eq!(g.app.agent, AgentKey::Main);
-    // without the input, tab cycles the agents as before
-    g.key(KeyCode::Tab).await;
+    // the agent tabs are picked by a click now; tab walks the tickets
+    g.act(Action::Click(Hit::Tab(AgentKey::SubAgent("h1".into()))))
+        .await;
     assert_eq!(g.app.agent, AgentKey::SubAgent("h1".into()));
 }
 
@@ -2496,6 +2600,7 @@ fn with_sessions(f: &mut Fix, ids: &[&str]) {
         .map(|id| (id.to_string(), json!({"session_id": format!("s-{id}")})))
         .collect();
     f.app.runner = Some(json!({"tickets": [], "chat": chat}));
+    f.app.live_tab = LiveTab::Claude;
 }
 
 #[test]

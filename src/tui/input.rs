@@ -3,6 +3,7 @@
 //! The app never binds Alt+hjkl, Alt+arrows, Alt+f or C-a: tmux owns them.
 
 use super::layout::Part;
+use super::state::LiveTab;
 use super::view::{Hit, HitMap};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -51,8 +52,14 @@ pub enum Action {
     Unqueue,
     Hide(Part),
     Zoom,
-    /// `enter` in the live part: a tmux split attached to the ticket's Claude session.
-    AttachSession,
+    /// `enter` / `i` on the live part's `claude` tab: every key goes to the agent's session.
+    EnterSession,
+    /// `ctrl-]` in the session.
+    LeaveSession,
+    /// A key pressed in the session, for the pane.
+    SessionKey(KeyEvent),
+    /// `v`: switch the live part between the `claude` and `steps` tabs.
+    ToggleLiveTab,
     /// `p`: hand the steered session back to the pipeline (`/next`).
     HandBack,
     /// `a`: toggle "ask before each step" for the ticket.
@@ -80,6 +87,9 @@ pub enum Action {
 pub struct KeyCtx {
     pub focus: Part,
     pub zoomed: bool,
+    /// Every key goes to the session pane.
+    pub in_session: bool,
+    pub live_tab: LiveTab,
 }
 
 /// Every bound key and what it does, for the `?` overlay.
@@ -87,7 +97,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("j / k", "move down / up in the focused part"),
     ("h / l", "previous / next lane of the board"),
     ("J / K", "next / previous project"),
-    ("tab", "next agent tab"),
+    ("tab", "next ticket with an agent session"),
     (
         "ctrl-h/j/k/l",
         "focus the part to the left / below / above / right",
@@ -117,9 +127,11 @@ pub const KEYS: &[(&str, &str)] = &[
     ("[ / - / ]", "hide or show the left part / board / details"),
     ("z", "zoom the focused part (z or esc goes back)"),
     ("esc", "leave zoom"),
+    ("enter/i", "go into the agent's session (ctrl-] leaves)"),
+    ("ctrl-]", "leave the agent's session"),
     (
-        "enter",
-        "in the live part: open the agent's session in a tmux split",
+        "v",
+        "switch the live part between the agent's session and step output",
     ),
     ("p", "hand the session back to the pipeline (/next)"),
     ("a", "toggle ask before each step"),
@@ -175,6 +187,13 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
         return None;
     }
     let m = k.modifiers;
+    if ctx.in_session {
+        // ctrl-] arrives as `]` with control, or as the legacy byte 0x1d (`5` with control)
+        let leave = (m.contains(KeyModifiers::CONTROL)
+            && matches!(k.code, KeyCode::Char(']' | '5')))
+            || k.code == KeyCode::Char('\u{1d}');
+        return Some(if leave { LeaveSession } else { SessionKey(k) });
+    }
     if m.contains(KeyModifiers::CONTROL) {
         let only = m == KeyModifiers::CONTROL;
         return match k.code {
@@ -189,9 +208,10 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
     if m.intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META) {
         return None;
     }
+    let on_claude = ctx.focus == Part::Live && ctx.live_tab == LiveTab::Claude;
     match k.code {
         KeyCode::Tab => Some(NextTab),
-        KeyCode::Enter if ctx.focus == Part::Live && !ctx.zoomed => Some(AttachSession),
+        KeyCode::Enter if on_claude => Some(EnterSession),
         KeyCode::Enter => Some(Open),
         KeyCode::Esc => ctx.zoomed.then_some(Zoom),
         KeyCode::Char(c) => Some(match c {
@@ -202,7 +222,9 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
             'J' => Project(Dir::Down),
             'K' => Project(Dir::Up),
             'n' => NextNeedsYou,
+            'i' if on_claude => EnterSession,
             'i' => Message,
+            'v' if ctx.focus == Part::Live => ToggleLiveTab,
             'c' => NewTicket,
             'N' => NewProject,
             'R' => RefreshAgents,

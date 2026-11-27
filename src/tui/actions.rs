@@ -10,6 +10,7 @@ use super::forms::{JumpBox, ProjectForm, TicketForm};
 use super::input::{Action, Dir, KeyCtx, Mouse, key_action};
 use super::layout::{Layout, Part};
 use super::mcp_panel::{self, McpPanel, McpWhat, PanelOut};
+use super::pane::keys::{encode_key, encode_mouse, encode_paste};
 use super::pane::{Pane, PaneState, clamp_size, next_conn};
 use super::state::{App, LiveFocus, LiveTab, Saved};
 use super::tmux;
@@ -18,7 +19,7 @@ use crate::images::Sent;
 use crate::runner_state::Mode;
 use crate::store::{NewTicket, TicketPatch};
 use crate::ticket::{Context, Status, Ticket};
-use crossterm::event::{KeyEvent, KeyEventKind, MouseEvent};
+use crossterm::event::{KeyEvent, KeyEventKind, MouseEvent, MouseEventKind};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -116,8 +117,6 @@ impl ApiLike for Api {
 /// What the app asks of tmux.
 pub trait Tmux {
     fn shell(&self, ticket: &str, project: &str, context: Context) -> Result<(), String>;
-    /// A split attached to the ticket's tmux session in `sandbox`.
-    fn attach(&self, sandbox: &str, ticket: &str, narrow: bool) -> Result<(), String>;
 }
 
 pub struct RealTmux;
@@ -125,9 +124,6 @@ pub struct RealTmux;
 impl Tmux for RealTmux {
     fn shell(&self, ticket: &str, project: &str, context: Context) -> Result<(), String> {
         tmux::shell(ticket, project, context)
-    }
-    fn attach(&self, sandbox: &str, ticket: &str, narrow: bool) -> Result<(), String> {
-        tmux::attach(sandbox, ticket, narrow)
     }
 }
 
@@ -208,15 +204,6 @@ pub enum Job {
         project: String,
         ticket: Option<String>,
     },
-    /// `enter` in the live part, first the server's part: make sure the ticket's session
-    /// is there (see [`resolve_attach`]).
-    Attach { ticket: String, narrow: bool },
-    /// Then the tmux part: a split attached to the session in the sandbox.
-    AttachPane {
-        sandbox: String,
-        ticket: String,
-        narrow: bool,
-    },
     Shell {
         ticket: String,
         project: String,
@@ -284,21 +271,7 @@ pub async fn run_api_job<A: ApiLike>(api: &A, job: &Job) -> Msg {
     }
 }
 
-/// The server's part of a [`Job::Attach`]: the ticket's session is made sure of (started
-/// when gone, never a second time when alive). The tmux job to run next, or why not.
-pub async fn resolve_attach<A: ApiLike>(api: &A, job: &Job) -> Result<Job, String> {
-    let Job::Attach { ticket, narrow } = job else {
-        return Err("not an attach job".into());
-    };
-    let (sandbox, tmux) = api.ensure_session(ticket).await.map_err(|e| e.message)?;
-    Ok(Job::AttachPane {
-        sandbox,
-        ticket: tmux,
-        narrow: *narrow,
-    })
-}
-
-/// Run a [`Job::Shell`] or [`Job::AttachPane`] (blocking: call it off the UI loop).
+/// Run a [`Job::Shell`] (blocking: call it off the UI loop).
 pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
     let result = match job {
         Job::Shell {
@@ -308,16 +281,8 @@ pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
         } => tmux
             .shell(ticket, project, *context)
             .map(|()| String::new()),
-        Job::AttachPane {
-            sandbox,
-            ticket,
-            narrow,
-        } => tmux
-            .attach(sandbox, ticket, *narrow)
-            .map(|()| String::new()),
         Job::Project { .. }
         | Job::RefreshAgents { .. }
-        | Job::Attach { .. }
         | Job::StartServer { .. }
         | Job::Mcp { .. } => Err("not a tmux job".into()),
     };
@@ -482,6 +447,8 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
         let ctx = KeyCtx {
             focus: layout.focus,
             zoomed: layout.zoom.is_some(),
+            in_session: app.in_session,
+            live_tab: app.live_tab,
         };
         if let Some(a) = key_action(k, ctx) {
             self.perform(app, layout, ui, a, now).await;
@@ -501,6 +468,12 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
     ) {
         if let Some(Overlay::Message(b)) = ui.overlay.as_mut() {
             overlays::paste_into(b, text);
+            return;
+        }
+        if app.in_session {
+            if let Some(p) = app.followed.as_ref().and_then(|id| app.panes.get(id)) {
+                p.send(encode_paste(text, p.modes()));
+            }
             return;
         }
         for c in text.chars() {
@@ -527,6 +500,9 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
         if ui.overlay.is_some() && !matches!(ui.overlay, Some(Overlay::Mcp(_))) {
             return;
         }
+        if pane_mouse(app, layout, &e, hits) {
+            return;
+        }
         if let Some(a) = ui.mouse.event(e, hits, now) {
             self.perform(app, layout, ui, a, now).await;
         }
@@ -544,6 +520,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
         self.perform_inner(app, layout, ui, a, now).await;
         if app.followed != followed {
             app.clear_boxes();
+            on_follow(app);
         }
     }
 
@@ -590,7 +567,10 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
             Action::Lane(d) => select::step_lane(app, d),
             Action::Project(d) => select::step_project(app, d == Dir::Down),
             Action::NextTab => select::next_tab(app),
-            Action::FocusPart(d) => select::focus_part(layout, d),
+            Action::FocusPart(d) => {
+                app.in_session = false;
+                select::focus_part(layout, d)
+            }
             Action::NextNeedsYou => match app.next_needs_you() {
                 Some(id) => {
                     select_ticket(app, &id);
@@ -720,21 +700,40 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 save_layout(app, layout, ui, now);
             }
             Action::Zoom => layout.zoom_toggle(),
-            Action::AttachSession => {
-                let Some(t) = live_ticket(app) else {
+            Action::EnterSession => {
+                let Some(id) = app.followed.clone() else {
                     return app.set_flash("no ticket in the live part", now);
                 };
-                if t.status == Status::Done {
-                    return app.set_flash("the ticket is done; its session is gone", now);
+                match app.panes.get(&id).map(|p| p.state.clone()) {
+                    Some(PaneState::Live) => {
+                        app.in_session = true;
+                        layout.focus = Part::Live;
+                    }
+                    Some(PaneState::Lost(why)) => {
+                        app.set_flash(format!("the agent's session is not connected: {why}"), now)
+                    }
+                    Some(PaneState::Ended) => {
+                        // gone: the next sync opens a fresh one
+                        app.panes.remove(&id);
+                        app.set_flash("reopening the agent's session...", now);
+                    }
+                    _ => app.set_flash("the agent's session is not connected yet", now),
                 }
-                if kept_session(app, &t.id).is_none() {
-                    return app.set_flash("no agent session yet", now);
+            }
+            Action::LeaveSession => app.in_session = false,
+            Action::SessionKey(k) => {
+                if let Some(p) = app.followed.as_ref().and_then(|id| app.panes.get(id))
+                    && let Some(bytes) = encode_key(&k, p.modes())
+                {
+                    p.send(bytes);
                 }
-                app.set_flash("opening the agent's session...", now);
-                ui.jobs.push(Job::Attach {
-                    ticket: t.id,
-                    narrow: ui.narrow,
-                });
+            }
+            Action::ToggleLiveTab => {
+                app.live_tab = match app.live_tab {
+                    LiveTab::Claude => LiveTab::Steps,
+                    LiveTab::Steps => LiveTab::Claude,
+                };
+                app.in_session = false;
             }
             Action::HandBack => {
                 let Some(t) = live_ticket(app) else {
@@ -910,7 +909,7 @@ fn live_ticket(app: &App) -> Option<Ticket> {
 
 /// The id of the Claude session the runner keeps for ticket `id` (`/api/runner`
 /// `chat[id].session_id`).
-fn kept_session(app: &App, id: &str) -> Option<String> {
+pub(crate) fn kept_session(app: &App, id: &str) -> Option<String> {
     app.runner
         .as_ref()?
         .get("chat")?
@@ -919,6 +918,52 @@ fn kept_session(app: &App, id: &str) -> Option<String> {
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+/// The followed ticket changed: the `claude` tab if it has a kept session, else `steps`; the
+/// session is left.
+pub(crate) fn on_follow(app: &mut App) {
+    app.in_session = false;
+    app.live_tab = match app.followed.as_deref() {
+        Some(id) if kept_session(app, id).is_some() => LiveTab::Claude,
+        _ => LiveTab::Steps,
+    };
+}
+
+/// A mouse event over the session pane (or a click elsewhere that leaves the session).
+/// True when the pane took it. A click on a live pane enters the session; what the pane
+/// gets is what its program asked for (`encode_mouse`), the wheel included.
+fn pane_mouse(app: &mut App, layout: &mut Layout, e: &MouseEvent, hits: &HitMap) -> bool {
+    let click = matches!(e.kind, MouseEventKind::Down(_));
+    let over = matches!(hits.at(e.column, e.row), Some(Hit::Pane));
+    if click && !over {
+        let in_live = hits.part(Part::Live).is_some_and(|r| {
+            e.column >= r.x && e.column < r.right() && e.row >= r.y && e.row < r.bottom()
+        });
+        if !in_live {
+            app.in_session = false;
+        }
+    }
+    if !over {
+        return false;
+    }
+    let Some(id) = app.followed.clone() else {
+        return false;
+    };
+    let Some(pane) = app.panes.get(&id) else {
+        return false;
+    };
+    if click && pane.state == PaneState::Live {
+        app.in_session = true;
+        layout.focus = Part::Live;
+    }
+    if !(app.in_session || layout.focus == Part::Live) {
+        return false;
+    }
+    if let Some(bytes) = encode_mouse(e, app.pane_origin.get(), app.pane_size.get(), pane.modes()) {
+        pane.send(bytes);
+    }
+    true
 }
 
 /// Most session panes kept connected at once.
@@ -1076,6 +1121,12 @@ fn save_layout(app: &mut App, layout: &Layout, ui: &Ui, now: Instant) {
 
 fn click(app: &mut App, layout: &mut Layout, ui: &mut Ui, h: Hit, now: Instant) {
     match h {
+        Hit::LiveTab(tab) => {
+            app.live_tab = tab;
+            app.in_session = false;
+            layout.focus = Part::Live;
+        }
+        Hit::Pane => layout.focus = Part::Live,
         Hit::Part(p) | Hit::PartTitle(p) => {
             if layout.visible(p) {
                 layout.focus = p;

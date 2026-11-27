@@ -65,44 +65,6 @@ pub fn shell_argv(ticket: &str, project: &str, context: Context) -> Vec<String> 
     .to_vec()
 }
 
-/// The argument list that splits the window (beside, or below when `narrow`) with an
-/// attach to the ticket's tmux session inside the sandbox, which the server has made sure
-/// is there. The session is named exactly (`=<ticket>`), never a pane by index. The caller
-/// has checked `ticket` and `sandbox`.
-pub fn attach_argv(sandbox: &str, ticket: &str, narrow: bool) -> Vec<String> {
-    [
-        "tmux",
-        "split-window",
-        if narrow { "-v" } else { "-h" },
-        "openshell",
-        "sandbox",
-        "exec",
-        "-n",
-        sandbox,
-        "--tty",
-        "--",
-        "tmux",
-        "attach",
-        "-t",
-        &format!("={ticket}"),
-    ]
-    .map(String::from)
-    .to_vec()
-}
-
-/// Split the tmux window with an attach to ticket `ticket`'s session in `sandbox`.
-pub fn attach(sandbox: &str, ticket: &str, narrow: bool) -> Result<(), String> {
-    if !crate::session_ctl::valid_sandbox(sandbox) {
-        return Err(format!("not a sandbox name: {sandbox}"));
-    }
-    check(ticket)?;
-    if succeeds_within(&attach_argv(sandbox, ticket, narrow), GET_LIMIT) {
-        Ok(())
-    } else {
-        Err("tmux could not split the window".into())
-    }
-}
-
 fn command(argv: &[String]) -> Command {
     let mut c = Command::new(&argv[0]);
     c.args(&argv[1..]);
@@ -188,49 +150,6 @@ mod tests {
     }
 
     #[test]
-    fn attach_argv_targets_the_ticket_session_exactly() {
-        let v = attach_argv("mh-p-millhouse", "T-1", false);
-        assert_eq!(
-            v,
-            [
-                "tmux",
-                "split-window",
-                "-h",
-                "openshell",
-                "sandbox",
-                "exec",
-                "-n",
-                "mh-p-millhouse",
-                "--tty",
-                "--",
-                "tmux",
-                "attach",
-                "-t",
-                "=T-1"
-            ]
-        );
-        assert_eq!(attach_argv("mh-w-app", "T-0031", true)[2], "-v");
-        // an attach: no new Claude, no pane by index
-        assert!(
-            !v.iter()
-                .any(|a| a == "claude" || a == "-p" || a.contains("pane"))
-        );
-    }
-
-    #[test]
-    fn a_bad_ticket_or_sandbox_is_refused_before_any_command() {
-        for bad in ["../x", "T-1 2", "T-1;ls", "-n", "T-", "", "=T-1"] {
-            let e = attach("mh-p-app", bad, false).unwrap_err();
-            assert!(e.starts_with("not a ticket id"), "{bad}: {e}");
-        }
-        for bad in ["", "-n", "a b", "a;b", "a/b", &"x".repeat(129)] {
-            let e = attach(bad, "T-1", false).unwrap_err();
-            assert!(e.starts_with("not a sandbox name"), "{e}");
-        }
-        assert!(crate::session_ctl::valid_sandbox("mh-p-millhouse"));
-    }
-
-    #[test]
     fn shell_argv_uses_sandbox_name_of_the_project() {
         let v = shell_argv("T-0007", "millhouse", Context::Personal);
         assert_eq!(v[8], "mh-p-millhouse");
@@ -246,7 +165,6 @@ mod tests {
         for bad in ["../x", "T-1 2", "T-1;ls", "-n", "T-"] {
             let e = shell(bad, "app", Context::Work).unwrap_err();
             assert!(e.starts_with("not a ticket id"), "{e}");
-            assert!(attach("mh-p-app", bad, false).is_err());
         }
     }
 
@@ -259,7 +177,6 @@ mod tests {
             shell("T-1", "app", Context::Work).unwrap_err(),
             "needs tmux"
         );
-        assert_eq!(attach("mh-p-app", "T-1", false).unwrap_err(), "needs tmux");
     }
 
     #[test]
@@ -269,7 +186,6 @@ mod tests {
         let token = "not-a-ticket";
         assert!(!ticket_id_ok(token));
         let all: Vec<String> = [
-            attach_argv("mh-w-app", "T-1", false),
             shell_argv("T-1", "app", Context::Work),
             get_argv("app", Context::Work),
         ]

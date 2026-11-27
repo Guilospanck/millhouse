@@ -5,7 +5,8 @@ use super::super::agents::{AgentKey, AgentState, AgentView, Agents, took};
 use super::super::layout::Part;
 use super::super::markdown::{Block, Inline, blocks};
 use super::super::mcp_panel::local_offset_secs;
-use super::super::state::{App, LiveFocus, SentMsg};
+use super::super::pane::PaneState;
+use super::super::state::{App, LiveFocus, LiveTab, SentMsg};
 use super::super::theme::{self, truncate, usd};
 use super::{
     Hint, Hit, HitMap, frame_with, input_hint, input_target, runner_entry, ticket_agent_glyph,
@@ -19,12 +20,13 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
+use ratatui::widgets::{Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
+use tui_term::widget::{Cursor, PseudoTerminal};
 
 /// The live part is at least this wide (columns) for the agents list to show.
 pub const LIST_MIN_WIDTH: u16 = 60;
@@ -52,10 +54,17 @@ fn heading(text: String, on: bool) -> Line<'static> {
 /// that takes them has its heading in the accent.
 pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bool) {
     let followed = app.followed.as_deref().and_then(|id| app.find(id));
-    let name = match followed {
+    let mut name = match followed {
         Some(t) => live_title(app, &t.id, t.title.as_deref()),
         None => "live".to_string(),
     };
+    if followed.is_some() && app.live_tab == LiveTab::Claude {
+        if app.in_session {
+            name.push_str(" · ● in session · ctrl-] leaves");
+        } else if focused {
+            name.push_str(" · enter: go in · v: steps");
+        }
+    }
     let empty = Agents::new();
     let agents = followed
         .and_then(|t| app.agents.get(&t.id))
@@ -76,6 +85,22 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
         f.render_widget(Paragraph::new(Line::styled(text, theme::faint())), inner);
         return;
     };
+    let (tabs, inner) = (
+        Rect::new(inner.x, inner.y, inner.width, 1),
+        Rect::new(
+            inner.x,
+            inner.y + 1,
+            inner.width,
+            inner.height.saturating_sub(1),
+        ),
+    );
+    draw_live_tabs(f, hits, app.live_tab, tabs);
+    if inner.height == 0 {
+        return;
+    }
+    if app.live_tab == LiveTab::Claude {
+        return draw_claude(f, hits, app, &t.id, inner);
+    }
     // the input line takes the bottom row: it always says what a message would do now
     let inner = if inner.height >= 3 {
         let row = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
@@ -84,7 +109,7 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
     } else {
         inner
     };
-    // a Claude step's keys: the agent works in its own session, which enter opens
+    // a Claude step's keys: the agent works in its own session
     let inner = if inner.height >= 5 && claude_step(app, &t.id) {
         let row = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
         let text = truncate(&session_keys(held(app, &t.id)), row.width as usize);
@@ -169,6 +194,94 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
             .viewport_content_length(h)
             .position(start);
         f.render_stateful_widget(bar, feed, &mut state);
+    }
+}
+
+/// The row `claude │ steps`: the active tab bold, each one clickable.
+fn draw_live_tabs(f: &mut Frame, hits: &mut HitMap, active: LiveTab, row: Rect) {
+    let mut x = row.x;
+    for (i, (tab, label)) in [(LiveTab::Claude, " claude "), (LiveTab::Steps, " steps ")]
+        .into_iter()
+        .enumerate()
+    {
+        if i == 1 {
+            f.render_widget(
+                Paragraph::new(Line::styled("│", theme::fg(theme::FRAME))),
+                Rect::new(x, row.y, 1.min(row.right().saturating_sub(x)), 1),
+            );
+            x += 1;
+        }
+        let w = (label.len() as u16).min(row.right().saturating_sub(x));
+        if w == 0 {
+            return;
+        }
+        let style = if tab == active {
+            theme::bold(theme::BRIGHT)
+        } else {
+            theme::faint()
+        };
+        let r = Rect::new(x, row.y, w, 1);
+        f.render_widget(Paragraph::new(Line::styled(label, style)), r);
+        hits.push(r, Hit::LiveTab(tab));
+        x += w;
+    }
+}
+
+/// A line of text in the middle of `area`.
+fn centred(f: &mut Frame, area: Rect, text: &str) {
+    let y = area.y + area.height / 2;
+    f.render_widget(
+        Paragraph::new(Line::styled(text.to_string(), theme::faint()))
+            .alignment(ratatui::layout::Alignment::Center),
+        Rect::new(area.x, y, area.width, 1),
+    );
+}
+
+/// The `claude` tab: the ticket's session pane fills `area`; its size is kept in
+/// `app.pane_size` for the connection. The cursor shows only while in the session.
+fn draw_claude(f: &mut Frame, hits: &mut HitMap, app: &App, id: &str, area: Rect) {
+    let area = if area.height >= 5 && claude_step(app, id) {
+        let row = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+        let text = truncate(&session_keys(held(app, id)), row.width as usize);
+        f.render_widget(Paragraph::new(Line::styled(text, theme::faint())), row);
+        Rect::new(area.x, area.y, area.width, area.height - 1)
+    } else {
+        area
+    };
+    app.pane_size.set((area.width, area.height));
+    app.pane_origin.set((area.x, area.y));
+    hits.push(area, Hit::Pane);
+    let kept = super::super::actions::kept_session(app, id).is_some();
+    let Some(pane) = app.panes.get(id) else {
+        let text = if kept {
+            "connecting to the agent's session…"
+        } else {
+            "no agent session yet"
+        };
+        return centred(f, area, text);
+    };
+    match &pane.state {
+        PaneState::Connecting => centred(f, area, "connecting to the agent's session…"),
+        PaneState::Ended => centred(f, area, "the session's terminal closed · enter to reopen"),
+        state => {
+            let cursor = Cursor::default().visibility(app.in_session);
+            f.render_widget(
+                PseudoTerminal::new(pane.parser.screen()).cursor(cursor),
+                area,
+            );
+            if let PaneState::Lost(why) = state {
+                let row = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+                let text = truncate(
+                    &format!("connection lost ({why}) · retrying"),
+                    row.width as usize,
+                );
+                f.render_widget(Clear, row);
+                f.render_widget(
+                    Paragraph::new(Line::styled(text, theme::fg(theme::FAILED))),
+                    row,
+                );
+            }
+        }
     }
 }
 
@@ -351,7 +464,7 @@ fn held(app: &App, id: &str) -> bool {
 /// What the keys of a Claude step do; `held` is the switch's state.
 fn session_keys(held: bool) -> String {
     format!(
-        "enter: open the agent's session · p: hand back (/next) · a: ask before each step [{}]",
+        "p: hand back (/next) · a: ask before each step [{}]",
         if held { "on" } else { "off" }
     )
 }
@@ -389,7 +502,7 @@ fn live_title(app: &App, id: &str, name: Option<&str>) -> String {
         s.push_str(" · ");
         s.push_str(&line);
     }
-    if app.live_scroll > 0 {
+    if app.live_tab == LiveTab::Steps && app.live_scroll > 0 {
         s.push_str(" · scrolled (G follows)");
     }
     s
