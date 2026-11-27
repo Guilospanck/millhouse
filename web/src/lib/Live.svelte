@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte'
+  import Terminal from './Terminal.svelte'
   import { handBack, listRuns, messageAgent, readSavedStep, setAskBefore } from './api'
   import {
     agentsOf,
@@ -59,6 +60,9 @@
   const following = $derived(status === 'working' || status === 'needs_you' || active)
 
   let view = $state<LiveState>(emptyLive())
+  // The Claude Code session beside the steps: a Claude step, or a kept session (the runner has a chat).
+  const hasSession = $derived(following && (!!view.step?.claude || chat != null))
+  let tab = $state<'claude' | 'steps'>('claude')
   let stopped = $state<string | null>(null)
   let runs = $state<SavedRun[]>([])
   let opened = $state<{ run: string; step: SavedStep } | null>(null)
@@ -472,7 +476,6 @@
       </p>
     {/if}
     {#if view.step?.claude && following}
-      <p class="muted">The agent works in its own Claude Code session. Open it from the terminal app (enter on the live part).</p>
       <label class="ask">
         <input type="checkbox" checked={askOverride ?? askShown} onchange={(e) => toggleAsk(e.currentTarget.checked)} />
         ask before each step
@@ -486,6 +489,19 @@
     {:else if stopped === 'unauthorized'}
       <p class="muted">No access token.</p>
     {/if}
+    {#if hasSession}
+      <div class="tabs" role="tablist">
+        <button type="button" role="tab" aria-selected={tab === 'claude'} onclick={() => (tab = 'claude')}>claude</button>
+        <button type="button" role="tab" aria-selected={tab === 'steps'} onclick={() => (tab = 'steps')}>steps</button>
+      </div>
+    {/if}
+    {#if hasSession && tab === 'claude'}
+      {#if status === 'done'}
+        <p class="muted">The ticket is done: its session is gone.</p>
+      {:else}
+        <Terminal {id} active={active && tab === 'claude'} />
+      {/if}
+    {:else}
     <div class="body">
       <nav class="agents" aria-label="Agents">
         <span class="muted">agents</span>
@@ -557,6 +573,7 @@
       {#if composer.error}<p class="error" role="alert">{composer.error}</p>{/if}
       {#if notice}<p class="muted" role="status">{notice}</p>{/if}
     </form>
+    {/if}
   </div>
 </section>
 
@@ -583,6 +600,14 @@
     gap: 0.5rem;
     margin: 0;
     font-weight: 600;
+  }
+  .tabs {
+    display: flex;
+    gap: 0.3rem;
+  }
+  .tabs button[aria-selected='true'] {
+    border-color: var(--accent);
+    color: var(--accent);
   }
   .ask {
     display: flex;
