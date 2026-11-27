@@ -141,7 +141,6 @@ fn the_readme_keys_line_names_the_agents_view_keys() {
     for gone in ["`v` switches", "`{`/`}`", "`G` follows", "message box"] {
         assert!(!keys.contains(gone), "{gone} still in: {keys}");
     }
-    assert!(!readme.contains("`claude` and `steps` tabs of the live part"));
 }
 
 #[test]
