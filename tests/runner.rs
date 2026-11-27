@@ -3730,8 +3730,29 @@ async fn project_without_repo_url_uses_the_template() {
 }
 
 #[tokio::test]
+async fn sandbox_spec_names_the_repo_secret() {
+    let env = setup(1);
+    project_file(
+        &env,
+        "foo",
+        &format!(
+            "context = \"personal\"\nrepo_url = \"https://github.com/Guilospanck/millhouse.git\"\n{CREATED}"
+        ),
+    );
+    let id = queued_project(&env, "foo", Context::Personal, &[]);
+    script_run(&env.fake, done());
+    run_once(&env).await;
+    assert_eq!(ticket(&env, &id).status, Status::InReview);
+    let spec = &calls_of(&env.fake, "sandbox_apply")[0]["spec"];
+    assert_eq!(
+        spec["repo"],
+        json!({"url": "https://github.com/Guilospanck/millhouse.git", "env_var": "MILLHOUSE_GITHUB_TOKEN"})
+    );
+}
+
+#[tokio::test]
 async fn ticket_context_wins_over_the_project_file() {
-    let work = "[contexts.work]\nrepo_url_template = \"https://work.example.com/{project}.git\"\ntoken_env_var = \"WORK_TOKEN\"\n";
+    let work = "[contexts.work]\nrepo_url_template = \"https://work.example.com/{project}.git\"\n";
     let env = setup_with(1, &format!("{PERSONAL}{work}"));
     project_file(&env, "foo", &format!("context = \"work\"\n{CREATED}"));
     let id = queued_project(&env, "foo", Context::Personal, &[]);

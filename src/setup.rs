@@ -530,19 +530,30 @@ fn secret_names(cfg: &Config, shell: &dyn Shell) -> Result<BTreeSet<String>, Str
     }
 }
 
-fn check_secrets(cfg: &Config, shell: &dyn Shell, opts: &SetupOpts) -> Check {
+/// The secret of every registered project whose repository is on github.com. Projects that
+/// only tickets mention are not known to setup (it has no ticket store).
+fn needed_secrets(cfg: &Config, home: &Path) -> BTreeSet<String> {
+    crate::projects::list(
+        &home.join(crate::projects::PROJECTS_DIR),
+        &[],
+        &cfg.contexts,
+    )
+    .iter()
+    .filter_map(|p| p.repo_url.as_deref())
+    .filter_map(crate::gh::github_slug)
+    .map(|(_, repo)| crate::gh::repo_secret(&repo))
+    .collect()
+}
+
+fn check_secrets(cfg: &Config, home: &Path, shell: &dyn Shell, opts: &SetupOpts) -> Check {
     const N: &str = "repo_secret";
-    let needed: BTreeSet<&str> = cfg
-        .contexts
-        .values()
-        .map(|c| c.token_env_var.as_str())
-        .collect();
+    let needed = needed_secrets(cfg, home);
     let have = match secret_names(cfg, shell) {
         Ok(h) => h,
         Err(e) => return Check::failed(N, e),
     };
     let mut set_any = false;
-    for name in needed.iter().filter(|n| !have.contains(**n)) {
+    for name in needed.iter().filter(|n| !have.contains(*n)) {
         let manual = format!("run: osh mcp secret set {name}");
         if !opts.interactive {
             return Check::needs_you(N, manual);
@@ -554,7 +565,7 @@ fn check_secrets(cfg: &Config, shell: &dyn Shell, opts: &SetupOpts) -> Check {
         }
         // An aborted prompt can still exit 0: trust the list, not the exit code.
         match secret_names(cfg, shell) {
-            Ok(h) if h.contains(*name) => set_any = true,
+            Ok(h) if h.contains(name) => set_any = true,
             Ok(_) => return Check::needs_you(N, manual),
             Err(e) => return Check::failed(N, e),
         }
@@ -836,7 +847,7 @@ pub async fn run_setup<O: OptionsSource>(
     if stop {
         return out;
     }
-    let c = check_secrets(cfg, shell, opts);
+    let c = check_secrets(cfg, home, shell, opts);
     let stop = failed(&c);
     out.push(c);
     if stop {
@@ -874,7 +885,23 @@ mod tests {
 
     const TOKEN: &str = "s3cr3t-osh-token-value";
 
+    fn add_project(home: &Path, name: &str, repo_url: &str) {
+        let dir = home.join(crate::projects::PROJECTS_DIR);
+        let f = crate::projects::ProjectFile {
+            context: crate::ticket::Context::Personal,
+            repo_url: Some(repo_url.into()),
+            description: None,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        crate::projects::write_project(&dir, name, &f).unwrap();
+    }
+    /// A config in `home` with one registered project, `millhouse`.
     fn cfg(home: &Path) -> Config {
+        add_project(
+            home,
+            "millhouse",
+            "https://github.com/Guilospanck/millhouse.git",
+        );
         let mut c = Config::load_or_init(home, Some(home.join("tickets"))).unwrap();
         c.osh.token_file = home.join("osh-token");
         c.osh.program = "osh".into();
@@ -1295,6 +1322,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn setup_checks_each_projects_secret() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        add_project(d.path(), "my-app", "https://github.com/acme/my-app.v2.git");
+        add_project(d.path(), "other", "https://example.com/other.git");
+        write_token(&c, 0o600);
+        let sh = healthy();
+        sh.script("mcp secret list", vec![out("MILLHOUSE_GITHUB_TOKEN\n")]);
+        let mut o = opts(false, false);
+        o.interactive = false;
+        let cs = run_setup(&c, d.path(), &sh, &o, &good_options()).await;
+        assert_eq!(state(&cs, "repo_secret"), &CheckState::NeedsYou);
+        let fix = &cs.iter().find(|x| x.name == "repo_secret").unwrap().fix;
+        assert_eq!(fix, "run: osh mcp secret set MY_APP_V2_GITHUB_TOKEN");
+    }
+
+    #[tokio::test]
     async fn runs_secret_set_interactively_when_missing() {
         let d = tempfile::tempdir().unwrap();
         let c = cfg(d.path());
@@ -1460,6 +1504,11 @@ mod tests {
             ),
         )
         .unwrap();
+        add_project(
+            d.path(),
+            "millhouse",
+            "https://github.com/Guilospanck/millhouse.git",
+        );
         let mut c = Config::load_or_init(d.path(), None).unwrap();
         c.osh.program = "osh".into();
         write_token(&c, 0o600);

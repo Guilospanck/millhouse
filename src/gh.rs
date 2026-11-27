@@ -116,6 +116,38 @@ pub fn github_slug(url: &str) -> Option<(String, String)> {
     (valid_owner(owner) && ok).then(|| (owner.to_string(), repo.to_string()))
 }
 
+/// The osh secret that holds the GitHub token of repo `repo` (osh's `suggested_var` rule):
+/// the name upper-cased, every non-alphanumeric as `_`, `R_` before a leading digit, then
+/// `_GITHUB_TOKEN`.
+pub fn repo_secret(repo: &str) -> String {
+    let name: String = repo
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if name.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("R_{name}_GITHUB_TOKEN")
+    } else {
+        format!("{name}_GITHUB_TOKEN")
+    }
+}
+
+/// The secret for a repo URL; osh needs a name even for a URL that is not on github.com,
+/// so such a URL keeps the shared `MILLHOUSE_GITHUB_TOKEN`.
+pub fn url_secret(url: &str) -> String {
+    github_slug(url).map_or_else(
+        || FALLBACK_SECRET.to_string(),
+        |(_, repo)| repo_secret(&repo),
+    )
+}
+
+pub const FALLBACK_SECRET: &str = "MILLHOUSE_GITHUB_TOKEN";
+
 /// The last non-blank stderr line, control characters removed, at most `GH_ERROR_MAX_CHARS`.
 pub fn last_stderr_line(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
@@ -129,6 +161,23 @@ pub fn last_stderr_line(stderr: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repo_secret_follows_osh() {
+        use super::{repo_secret, url_secret};
+        assert_eq!(repo_secret("millhouse"), "MILLHOUSE_GITHUB_TOKEN");
+        assert_eq!(repo_secret("elyria"), "ELYRIA_GITHUB_TOKEN");
+        assert_eq!(repo_secret("my-app.v2"), "MY_APP_V2_GITHUB_TOKEN");
+        assert_eq!(repo_secret("3d"), "R_3D_GITHUB_TOKEN");
+        assert_eq!(
+            url_secret("https://github.com/Guilospanck/millhouse.git"),
+            "MILLHOUSE_GITHUB_TOKEN"
+        );
+        assert_eq!(
+            url_secret("https://example.com/app.git"),
+            "MILLHOUSE_GITHUB_TOKEN"
+        );
+    }
+
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};

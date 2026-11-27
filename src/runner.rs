@@ -2772,7 +2772,7 @@ impl<T: OshTransport> Runner<T> {
             "name": sandbox,
             "image": ctx.image,
             "providers": ctx.providers,
-            "repo": { "url": repo_url, "env_var": ctx.token_env_var },
+            "repo": { "url": repo_url, "env_var": crate::gh::url_secret(repo_url) },
         });
         if !ctx.toolchains.is_empty() {
             spec["toolchains"] = json!(ctx.toolchains);

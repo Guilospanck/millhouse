@@ -140,8 +140,6 @@ impl Default for RunnerConfig {
 pub struct ContextConfig {
     /// Clone URL with a `{project}` placeholder.
     pub repo_url_template: String,
-    #[serde(default = "default_token_env_var")]
-    pub token_env_var: String,
     #[serde(default = "default_image")]
     pub image: String,
     #[serde(default = "default_providers")]
@@ -156,10 +154,6 @@ fn default_contexts() -> BTreeMap<String, ContextConfig> {
     BTreeMap::from([("personal".to_string(), ContextConfig::personal_default())])
 }
 
-fn default_token_env_var() -> String {
-    "MILLHOUSE_GITHUB_TOKEN".into()
-}
-
 fn default_image() -> String {
     "claude-code:latest".into()
 }
@@ -168,11 +162,29 @@ fn default_providers() -> Vec<String> {
     vec!["claude-code".into()]
 }
 
+/// Removes the retired `token_env_var` key from every `[contexts.*]` table and returns one
+/// warning per context that still had it. A token is now one osh secret per repo.
+fn drop_token_env_var(table: &mut toml::Table) -> Vec<String> {
+    let Some(toml::Value::Table(contexts)) = table.get_mut("contexts") else {
+        return Vec::new();
+    };
+    let mut warnings = Vec::new();
+    for (name, ctx) in contexts.iter_mut() {
+        if let toml::Value::Table(t) = ctx
+            && t.remove("token_env_var").is_some()
+        {
+            warnings.push(format!(
+                "[contexts.{name}] token_env_var is ignored: each project now uses the osh secret named after its repo (for example MILLHOUSE_GITHUB_TOKEN for millhouse)"
+            ));
+        }
+    }
+    warnings
+}
+
 impl ContextConfig {
     fn personal_default() -> Self {
         ContextConfig {
             repo_url_template: "https://github.com/Guilospanck/{project}.git".into(),
-            token_env_var: default_token_env_var(),
             image: default_image(),
             providers: default_providers(),
             toolchains: Vec::new(),
@@ -213,12 +225,17 @@ impl Config {
         let arg = tickets_dir_arg.map(std::path::absolute).transpose()?;
         match fs::read_to_string(&path) {
             Ok(text) => {
-                let mut c: Config = toml::from_str(&text).map_err(|e| {
+                let bad = |e: &dyn std::fmt::Display| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("{}: {e}", path.display()),
                     )
-                })?;
+                };
+                let mut table: toml::Table = toml::from_str(&text).map_err(|e| bad(&e))?;
+                for w in drop_token_env_var(&mut table) {
+                    eprintln!("millhouse: {}: {w}", path.display());
+                }
+                let mut c: Config = table.try_into().map_err(|e: toml::de::Error| bad(&e))?;
                 if let Some(dir) = arg {
                     c.tickets_dir = dir;
                 }
@@ -662,6 +679,21 @@ mod tests {
     }
 
     #[test]
+    fn old_token_env_var_is_ignored_with_a_warning() {
+        let text = "tickets_dir = \"/t\"\n[contexts.work]\nrepo_url_template = \"x/{project}\"\ntoken_env_var = \"X\"\n";
+        let mut table: toml::Table = toml::from_str(text).unwrap();
+        let w = drop_token_env_var(&mut table);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].contains("[contexts.work] token_env_var is ignored"),
+            "{w:?}"
+        );
+        let c: Config = table.try_into().unwrap();
+        assert_eq!(c.contexts["work"].repo_url_template, "x/{project}");
+        assert!(drop_token_env_var(&mut toml::Table::new()).is_empty());
+    }
+
+    #[test]
     fn new_config_contains_personal_context() {
         let d = tempfile::tempdir().unwrap();
         let c = Config::load_or_init(d.path(), Some(d.path().join("t"))).unwrap();
@@ -670,7 +702,6 @@ mod tests {
             p.repo_url_template,
             "https://github.com/Guilospanck/{project}.git"
         );
-        assert_eq!(p.token_env_var, "MILLHOUSE_GITHUB_TOKEN");
         assert_eq!(p.image, "claude-code:latest");
         assert_eq!(p.providers, vec!["claude-code".to_string()]);
         assert!(p.toolchains.is_empty());
