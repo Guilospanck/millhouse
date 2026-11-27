@@ -961,6 +961,8 @@ const IMAGES_DIR: &str = ".message-images";
 /// The folder of a ticket's share folder (`<share>/<id>/`) that a message's images are
 /// copied to.
 const SHARE_IMAGES: &str = "messages";
+/// The folder of a ticket's share folder that images pasted into its session go to.
+const SHARE_PANE: &str = "pane";
 
 /// Copy each of `refs` from `from` into `to` (made if missing), unless a file of that
 /// name and size is there already. One gone from `from` is skipped (and returned).
@@ -1672,6 +1674,46 @@ impl<T: OshTransport> Runner<T> {
                 .map_err(|e| format!("cannot tell the session: {e}"))?;
         }
         Ok(())
+    }
+
+    /// Put an image pasted into ticket `id`'s session into the ticket's share folder, at
+    /// `<share>/<id>/pane/`, and give its path as the sandbox sees it. Refused for a `done`
+    /// ticket and for one tagged `no-attachments`.
+    pub async fn pane_image(&self, id: &str, image: NewImage) -> Result<String, MessageError> {
+        let id2 = id.to_string();
+        let t = self
+            .with_store(move |s| s.get(&id2))
+            .await
+            .map_err(|e| MessageError::Store(e.to_string()))?;
+        if t.status == Status::Done {
+            return Err(MessageError::Done);
+        }
+        if t.tags.iter().any(|g| g == NO_ATTACHMENTS_TAG) {
+            return Err(MessageError::Unsent(format!(
+                "the ticket is tagged {NO_ATTACHMENTS_TAG}"
+            )));
+        }
+        let (_, project) = self.settings(&t).map_err(MessageError::Store)?;
+        let context = t
+            .context
+            .ok_or_else(|| MessageError::Store("the ticket has no context".into()))?;
+        let sandbox = sandbox_name(context, &project);
+        let Some(share) = self.share_dir(&sandbox) else {
+            return Err(MessageError::Unsent(
+                "the runner has no shares folder".into(),
+            ));
+        };
+        let name = format!("{}.{}", new_uuid(), image_ext(image.media_type));
+        let dir = share.join(id).join(SHARE_PANE);
+        let (file, data) = (dir.join(&name), image.data);
+        tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(file, data)
+        })
+        .await
+        .map_err(|e| MessageError::Store(e.to_string()))?
+        .map_err(|e| MessageError::Store(format!("cannot keep the image: {e}")))?;
+        Ok(format!("/sandbox/{SHARE_FOLDER}/{id}/{SHARE_PANE}/{name}"))
     }
 
     /// Make sure ticket `id`'s tmux session is there for a client to attach to, and say
@@ -5912,6 +5954,11 @@ pub async fn start_with<T: OshTransport, F: OshTransport>(
     status.set_sessioner(Some(Arc::new(move |id| {
         let r = attaching.clone();
         Box::pin(async move { r.ensure_session(&id).await })
+    })));
+    let pasting = runner.clone();
+    status.set_pane_imager(Some(Arc::new(move |id, image| {
+        let r = pasting.clone();
+        Box::pin(async move { r.pane_image(&id, image).await })
     })));
     let followers = Followers::new(follow_osh, FOLLOW_EVERY);
     status.set_live(Some(Arc::new(move |job| followers.subscribe(&job))));

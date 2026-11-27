@@ -277,7 +277,7 @@ impl App {
             }
             Msg::StreamDown { .. } | Msg::StreamUp { .. } => {}
             // The UI loop handles these with the overlay state (see `actions::finish`).
-            Msg::Done { .. } | Msg::McpStatus { .. } => {}
+            Msg::Done { .. } | Msg::McpStatus { .. } | Msg::PanePaste { .. } => {}
             Msg::SavedPage {
                 ticket,
                 run,

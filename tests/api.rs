@@ -943,6 +943,29 @@ fn fake_sessioner(store: Store) -> millhouse::runner_state::Sessioner {
     })
 }
 
+/// A fake pane image keeper: refuses by the ticket's title (`done` → 409), else writes
+/// the image under `share` as the runner does and answers its sandbox path.
+fn fake_pane_imager(store: Store, share: PathBuf) -> millhouse::runner_state::PaneImager {
+    use millhouse::images::MessageError;
+    std::sync::Arc::new(move |id: String, image: millhouse::images::NewImage| {
+        let (store, share) = (store.clone(), share.clone());
+        Box::pin(async move {
+            let t = store
+                .get(&id)
+                .map_err(|e| MessageError::Store(e.to_string()))?;
+            if t.title.as_deref() == Some("done") {
+                return Err(MessageError::Done);
+            }
+            let dir = share.join(&id).join("pane");
+            std::fs::create_dir_all(&dir).map_err(|e| MessageError::Store(e.to_string()))?;
+            let name = format!("1.{}", millhouse::images::image_ext(image.media_type));
+            std::fs::write(dir.join(&name), &image.data)
+                .map_err(|e| MessageError::Store(e.to_string()))?;
+            Ok(format!("/sandbox/attachments/{id}/pane/{name}"))
+        })
+    })
+}
+
 fn app_with_runner() -> (App, RunnerStatus) {
     let a = app();
     let status = RunnerStatus::default();
@@ -952,6 +975,10 @@ fn app_with_runner() -> (App, RunnerStatus) {
     status.set_hand_backer(Some(fake_hand_backer(a.store.clone())));
     status.set_ask_before_setter(Some(fake_ask_before(a.store.clone())));
     status.set_sessioner(Some(fake_sessioner(a.store.clone())));
+    status.set_pane_imager(Some(fake_pane_imager(
+        a.store.clone(),
+        a._dir.path().join("share"),
+    )));
     let app = router_with_status(
         a.store.clone(),
         TOKEN.to_string(),
@@ -993,6 +1020,60 @@ fn png_of(len: usize) -> Vec<u8> {
     let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
     b.resize(len, 1);
     b
+}
+
+#[tokio::test]
+async fn pane_image_lands_in_the_attachments_share() {
+    let (a, _) = app_with_runner();
+    let id = mk_titled(&a, "found");
+    let png = millhouse::images::sample_png(30, 20, false);
+    let uri = format!("/api/tickets/{id}/pane-image");
+    let body = json!({"image": {"data": b64(&png)}});
+    let (s, v) = send_json(&a.app, json_req("POST", &uri, body)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let path = v["path"].as_str().unwrap();
+    let rel = path.strip_prefix("/sandbox/attachments/").unwrap();
+    assert!(
+        rel.starts_with(&format!("{id}/pane/")) && rel.ends_with(".png"),
+        "{path}"
+    );
+    let kept = std::fs::read(a._dir.path().join("share").join(rel)).unwrap();
+    assert_eq!(kept, png);
+    let (s, _) = send_json(
+        &a.app,
+        json_req(
+            "POST",
+            "/api/tickets/T-9999/pane-image",
+            json!({"image": {"data": b64(&png)}}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn pane_image_refuses_a_non_image() {
+    let (a, _) = app_with_runner();
+    let id = mk_titled(&a, "found");
+    let uri = format!("/api/tickets/{id}/pane-image");
+    let body = json!({"image": {"data": b64(b"%PDF-1.7")}});
+    let (s, v) = send_json(&a.app, json_req("POST", &uri, body)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("not a PNG"));
+}
+
+#[tokio::test]
+async fn pane_image_refuses_a_done_ticket() {
+    let (a, _) = app_with_runner();
+    let id = mk_titled(&a, "done");
+    let uri = format!("/api/tickets/{id}/pane-image");
+    let png = millhouse::images::sample_png(5, 5, false);
+    let (s, v) = send_json(
+        &a.app,
+        json_req("POST", &uri, json!({"image": {"data": b64(&png)}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
 }
 
 #[tokio::test]

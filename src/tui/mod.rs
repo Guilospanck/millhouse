@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod agents;
 pub mod client;
+pub mod clipboard;
 pub mod computers;
 pub mod editor;
 pub mod follow;

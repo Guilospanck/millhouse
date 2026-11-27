@@ -6,11 +6,12 @@
 
 use super::actions::{
     Actor, Job, Overlay, RealTmux, Ui, apply_mcp, clean, finish, follow_working, initial_selection,
-    mcp_tick, run_api_job, run_tmux_job, sync_panes,
+    mcp_tick, paste_step, run_api_job, run_pane_paste, run_tmux_job, sync_panes,
 };
 use super::client::{
     Api, ApiErr, DoneKind, Msg, server_port, server_token, spawn_events, spawn_live,
 };
+use super::clipboard::MacClipboard;
 use super::computers::{self, Computer, Outcome, Runner, fetch_token, outcome_text};
 use super::layout::{Layout, Part};
 use super::mcp_panel::{Limits, done_text, run_job_with_calls};
@@ -590,6 +591,7 @@ fn apply_msg(app: &mut App, ui: &mut Ui, m: Msg) {
     match m {
         Msg::Done { kind, result } => finish(app, ui, kind, result, Instant::now()),
         m @ Msg::McpStatus { .. } => apply_mcp(ui, m, Instant::now()),
+        Msg::PanePaste { ticket, step } => paste_step(app, &ticket, step, Instant::now()),
         m => app.apply(m),
     }
 }
@@ -774,6 +776,13 @@ async fn event_loop(
                             result,
                         })
                         .await;
+                });
+                continue;
+            }
+            if let Job::PanePaste { ticket } = job {
+                let (api, tx) = (api.clone(), tx.clone());
+                tokio::spawn(async move {
+                    run_pane_paste(&api, &MacClipboard, &ticket, &tx).await;
                 });
                 continue;
             }

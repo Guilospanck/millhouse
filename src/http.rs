@@ -457,6 +457,10 @@ pub fn router_with_terminals(
             "/tickets/{id}/message",
             post(message_agent).layer(DefaultBodyLimit::max(crate::images::MESSAGE_BODY_BYTES)),
         )
+        .route(
+            "/tickets/{id}/pane-image",
+            post(pane_image).layer(DefaultBodyLimit::max(crate::images::MESSAGE_BODY_BYTES)),
+        )
         .route("/tickets/{id}/plan", get(ticket_plan))
         .route("/tickets/{id}/live", get(live_ticket))
         .route("/tickets/{id}/runs", get(list_runs))
@@ -1216,6 +1220,42 @@ async fn message_agent(
             }
             _ => ApiError::new(StatusCode::CONFLICT, e.to_string()),
         }),
+    }
+}
+
+#[derive(Deserialize)]
+struct PaneImageBody {
+    image: crate::images::ImageIn,
+}
+
+/// Keep an image pasted into the ticket's session in its attachments share; answers
+/// `{"path": ...}`, the file as the sandbox sees it.
+async fn pane_image(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(body): ApiJson<PaneImageBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    use crate::images::MessageError;
+    let id2 = id.clone();
+    let store = s.store.clone();
+    blocking(move || store.get(&id2)).await?;
+    let given = [body.image];
+    let mut images = tokio::task::spawn_blocking(move || crate::images::check_images(&given))
+        .await
+        .map_err(|_| ApiError::internal())?
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let keep = s
+        .runner
+        .pane_imager()
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "the runner is not running"))?;
+    let image = images.pop().ok_or_else(ApiError::internal)?;
+    match keep(id, image).await {
+        Ok(path) => Ok(Json(serde_json::json!({ "path": path }))),
+        Err(MessageError::Store(m)) => {
+            eprintln!("millhouse: pane image failed: {m}");
+            Err(ApiError::internal())
+        }
+        Err(e) => Err(ApiError::new(StatusCode::CONFLICT, e.to_string())),
     }
 }
 

@@ -800,6 +800,9 @@ pub struct RunnerStatus(
     /// How to make sure a ticket's tmux session is there to attach to; unset while the
     /// runner is not running.
     Arc<RwLock<Option<Sessioner>>>,
+    /// How to put an image pasted into a ticket's session into its attachments share;
+    /// unset while the runner is not running.
+    Arc<RwLock<Option<PaneImager>>>,
 );
 
 /// A ticket's chat, as the board shows it.
@@ -839,6 +842,11 @@ pub type AskBeforeSetter = Arc<dyn Fn(String, bool) -> AskBeforeFuture + Send + 
 pub type SessionFuture =
     Pin<Box<dyn Future<Output = Result<(String, String), HandBackError>> + Send>>;
 pub type Sessioner = Arc<dyn Fn(String) -> SessionFuture + Send + Sync>;
+/// What a running runner does with an image pasted into ticket `id`'s session: it is put
+/// into the ticket's share folder and its path in the sandbox answered.
+pub type PaneImageFuture =
+    Pin<Box<dyn Future<Output = Result<String, crate::images::MessageError>> + Send>>;
+pub type PaneImager = Arc<dyn Fn(String, crate::images::NewImage) -> PaneImageFuture + Send + Sync>;
 /// Follow a job's events: `(job id, whether it is a Claude step's job)`.
 pub type LiveSource = Arc<dyn Fn(String) -> Subscription + Send + Sync>;
 
@@ -853,6 +861,7 @@ impl Default for RunnerStatus {
             Arc::new(watch::Sender::new(())),
             Arc::default(),
             Arc::new(RwLock::new(NO_RUN_LIMIT)),
+            Arc::default(),
             Arc::default(),
             Arc::default(),
             Arc::default(),
@@ -1131,6 +1140,7 @@ impl RunnerStatus {
         self.set_hand_backer(None);
         self.set_ask_before_setter(None);
         self.set_sessioner(None);
+        self.set_pane_imager(None);
         self.set_live(None);
         *self.0.write().unwrap_or_else(|e| e.into_inner()) = (false, Some(reason.into()));
     }
@@ -1187,6 +1197,17 @@ impl RunnerStatus {
     /// while the runner is not running.
     pub fn sessioner(&self) -> Option<Sessioner> {
         self.13.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Set (or clear) the function that keeps an image pasted into a session.
+    pub fn set_pane_imager(&self, a: Option<PaneImager>) {
+        *self.14.write().unwrap_or_else(|e| e.into_inner()) = a;
+    }
+
+    /// The function that keeps an image pasted into a session; `None` while the runner is
+    /// not running.
+    pub fn pane_imager(&self) -> Option<PaneImager> {
+        self.14.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Set (or clear) the function that follows a job's events.

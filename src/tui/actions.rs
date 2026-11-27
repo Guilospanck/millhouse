@@ -4,6 +4,7 @@
 //! Only `ApiErr::message` is ever shown: the client has already kept the token out of it.
 
 use super::client::{Api, ApiErr, DoneKind, Msg};
+use super::clipboard::Clipboard;
 use super::computers::Computer;
 use super::editor::Editor;
 use super::forms::{JumpBox, ProjectForm, TicketForm};
@@ -19,7 +20,7 @@ use crate::images::Sent;
 use crate::runner_state::Mode;
 use crate::store::{NewTicket, TicketPatch};
 use crate::ticket::{Context, Status, Ticket};
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -55,6 +56,8 @@ pub trait ApiLike {
     async fn ask_before(&self, id: &str, on: bool) -> Result<(), ApiErr>;
     /// The websocket path of a terminal bridge for the ticket's session.
     async fn open_terminal(&self, id: &str, size: (u16, u16)) -> Result<String, ApiErr>;
+    /// Upload an image pasted into the session; its path in the sandbox.
+    async fn pane_image(&self, id: &str, image: &[u8]) -> Result<String, ApiErr>;
 }
 
 impl ApiLike for Api {
@@ -106,6 +109,9 @@ impl ApiLike for Api {
     }
     async fn open_terminal(&self, id: &str, size: (u16, u16)) -> Result<String, ApiErr> {
         Api::open_terminal(self, id, size).await
+    }
+    async fn pane_image(&self, id: &str, image: &[u8]) -> Result<String, ApiErr> {
+        Api::pane_image(self, id, image).await
     }
 }
 
@@ -206,6 +212,67 @@ pub enum Job {
     StartServer { computer: String },
     /// A command of the MCP panel on the named computer.
     Mcp { computer: String, what: McpWhat },
+    /// `ctrl-v` in the session: an image on the clipboard goes up to the ticket's share and
+    /// its path is typed; with none, the key goes to Claude as it is.
+    PanePaste { ticket: String },
+}
+
+/// How a `ctrl-v` in the session goes on (see [`Job::PanePaste`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PasteStep {
+    /// An image was found and goes up.
+    Uploading,
+    /// No image: send `ctrl-v` to the pane as it was.
+    Plain,
+    /// The image is kept; type its path.
+    Path(String),
+    Failed(String),
+}
+
+/// Run a [`Job::PanePaste`]: read the clipboard off the UI loop, upload an image, and tell
+/// `tx` each step; the last message is the result.
+pub async fn run_pane_paste<A: ApiLike, C: Clipboard + Clone + Send + 'static>(
+    api: &A,
+    clip: &C,
+    ticket: &str,
+    tx: &tokio::sync::mpsc::Sender<Msg>,
+) {
+    let say = |step| Msg::PanePaste {
+        ticket: ticket.to_string(),
+        step,
+    };
+    let clip = clip.clone();
+    let image = tokio::task::spawn_blocking(move || clip.image())
+        .await
+        .ok()
+        .flatten();
+    let Some(image) = image else {
+        let _ = tx.send(say(PasteStep::Plain)).await;
+        return;
+    };
+    let _ = tx.send(say(PasteStep::Uploading)).await;
+    let last = match api.pane_image(ticket, &image).await {
+        Ok(path) => PasteStep::Path(path),
+        Err(e) => PasteStep::Failed(e.message),
+    };
+    let _ = tx.send(say(last)).await;
+}
+
+/// Apply a step of a paste: type into the ticket's pane if it is still live, else flash.
+pub fn paste_step(app: &mut App, ticket: &str, step: PasteStep, now: Instant) {
+    let bytes = |p: &Pane, step: &PasteStep| match step {
+        PasteStep::Plain => vec![0x16],
+        PasteStep::Path(path) => encode_paste(&format!("{path} "), p.modes()),
+        _ => Vec::new(),
+    };
+    match step {
+        PasteStep::Uploading => app.set_flash("uploading the image...", now),
+        PasteStep::Failed(why) => app.set_flash(format!("image paste failed: {why}"), now),
+        step => match app.panes.get(ticket) {
+            Some(p) if p.state == PaneState::Live => p.send(bytes(p, &step)),
+            _ => app.set_flash("the agent's session is no longer connected", now),
+        },
+    }
 }
 
 /// What `R` flashes for the rows the server answered, and the first failure to keep as a
@@ -277,6 +344,7 @@ pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
         Job::Project { .. }
         | Job::RefreshAgents { .. }
         | Job::StartServer { .. }
+        | Job::PanePaste { .. }
         | Job::Mcp { .. } => Err("not a tmux job".into()),
     };
     Msg::Done {
@@ -727,6 +795,13 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                     return;
                 };
                 match app.panes.get(&id) {
+                    Some(p)
+                        if p.state == PaneState::Live
+                            && k.code == KeyCode::Char('v')
+                            && k.modifiers == KeyModifiers::CONTROL =>
+                    {
+                        ui.jobs.push(Job::PanePaste { ticket: id });
+                    }
                     Some(p) if p.state == PaneState::Live => {
                         if let Some(bytes) = encode_key(&k, p.modes()) {
                             p.send(bytes);

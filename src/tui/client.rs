@@ -101,6 +101,12 @@ struct MessageReply {
     status: Sent,
 }
 
+/// The server's answer to `POST /api/tickets/{id}/pane-image`.
+#[derive(serde::Deserialize)]
+struct PaneImageReply {
+    path: String,
+}
+
 /// The server's answer to `POST /api/tickets/{id}/terminal`.
 #[derive(serde::Deserialize)]
 struct TerminalReply {
@@ -172,6 +178,11 @@ pub enum Msg {
     },
     /// A page of a saved step's events: `Ok` is the events and the `after` for the next
     /// page when more remain.
+    /// A step of pasting the clipboard into a ticket's session (see `actions::PasteStep`).
+    PanePaste {
+        ticket: String,
+        step: super::actions::PasteStep,
+    },
     SavedPage {
         ticket: String,
         run: usize,
@@ -438,6 +449,23 @@ impl Api {
 
     /// Send `text` to the ticket's agent (or to the sub-agent `agent`, through main) and say
     /// what the server did with it. `mode` matters only when no Claude step runs.
+    /// Upload a pasted image (its bytes) to the ticket's attachments share; answers its
+    /// path in the sandbox.
+    pub async fn pane_image(&self, id: &str, image: &[u8]) -> Result<String, ApiErr> {
+        use base64::Engine;
+        check_id(id)?;
+        let body = serde_json::json!({ "image": {
+            "data": base64::engine::general_purpose::STANDARD.encode(image) } });
+        let reply: PaneImageReply = self
+            .post(
+                &format!("/api/tickets/{id}/pane-image"),
+                Some(&body),
+                MESSAGE_WAIT,
+            )
+            .await?;
+        Ok(reply.path)
+    }
+
     pub async fn message(
         &self,
         id: &str,

@@ -131,6 +131,18 @@ impl ApiLike for &Fake {
         self.log(format!("open_terminal {id} {size:?}"))?;
         Ok(format!("/ws/terminal/{id}"))
     }
+    async fn pane_image(&self, id: &str, image: &[u8]) -> Result<String, ApiErr> {
+        self.log(format!("pane_image {id} {}", image.len()))?;
+        Ok(format!("/sandbox/attachments/{id}/pane/x.png"))
+    }
+}
+
+#[derive(Clone)]
+struct FakeClip(Option<Vec<u8>>);
+impl crate::tui::clipboard::Clipboard for FakeClip {
+    fn image(&self) -> Option<Vec<u8>> {
+        self.0.clone()
+    }
 }
 
 #[derive(Default)]
@@ -1003,6 +1015,70 @@ async fn ctrl_c_in_session_does_not_quit() {
     f.key(KeyCode::Char('q')).await;
     assert_eq!(bytes(&mut rx), [vec![0x1b], vec![b'q']]);
     assert!(f.app.in_session && !f.ui.quit);
+}
+
+/// Press ctrl-v in the session, run the paste job against `clip`, and apply every step.
+async fn ctrl_v(f: &mut Fix, clip: Option<Vec<u8>>) {
+    f.key_mod(KeyCode::Char('v'), KeyModifiers::CONTROL).await;
+    let jobs = std::mem::take(&mut f.ui.jobs);
+    assert_eq!(jobs.len(), 1, "one paste job");
+    let Job::PanePaste { ticket } = &jobs[0] else {
+        panic!("not a paste job");
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    run_pane_paste(&&f.fake, &FakeClip(clip), ticket, &tx).await;
+    drop(tx);
+    while let Some(Msg::PanePaste { ticket, step }) = rx.recv().await {
+        paste_step(&mut f.app, &ticket, step, f.now);
+    }
+}
+
+#[tokio::test]
+async fn ctrl_v_with_text_clipboard_goes_to_claude() {
+    let mut f = fix();
+    let mut rx = live_pane(&mut f, "T-1", b"");
+    f.app.in_session = true;
+    ctrl_v(&mut f, None).await;
+    assert_eq!(bytes(&mut rx), [vec![0x16]]);
+    assert!(f.fake.calls().is_empty(), "nothing uploaded");
+}
+
+#[tokio::test]
+async fn ctrl_v_with_an_image_types_its_path() {
+    let mut f = fix();
+    let mut rx = live_pane(&mut f, "T-1", b"\x1b[?2004h");
+    f.app.in_session = true;
+    ctrl_v(&mut f, Some(vec![1, 2, 3])).await;
+    assert_eq!(f.fake.calls(), ["pane_image T-1 3"]);
+    assert_eq!(
+        bytes(&mut rx),
+        [b"\x1b[200~/sandbox/attachments/T-1/pane/x.png \x1b[201~".to_vec()]
+    );
+}
+
+#[tokio::test]
+async fn failed_upload_flashes_and_types_nothing() {
+    let mut f = fix();
+    let mut rx = live_pane(&mut f, "T-1", b"");
+    f.app.in_session = true;
+    f.fake.fail_with(Some(409), "the ticket is done");
+    ctrl_v(&mut f, Some(vec![1])).await;
+    assert_eq!(
+        f.flash().as_deref(),
+        Some("image paste failed: the ticket is done")
+    );
+    assert!(bytes(&mut rx).is_empty());
+}
+
+#[tokio::test]
+async fn a_paste_for_a_pane_that_is_gone_is_dropped() {
+    let mut f = fix();
+    let mut rx = live_pane(&mut f, "T-1", b"");
+    paste_step(&mut f.app, "T-1", PasteStep::Path("/p".into()), f.now);
+    assert_eq!(bytes(&mut rx).len(), 1);
+    f.app.panes.remove("T-1");
+    paste_step(&mut f.app, "T-1", PasteStep::Path("/p".into()), f.now);
+    assert!(f.flash().unwrap().contains("no longer connected"));
 }
 
 #[tokio::test]
