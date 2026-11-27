@@ -30,7 +30,7 @@ mod moves;
 mod overlays;
 mod select;
 
-pub use select::{follow_working, initial_selection, select_ticket};
+pub use select::{after_reload, follow_working, initial_selection, select_ticket};
 
 #[allow(async_fn_in_trait)]
 pub trait ApiLike {
@@ -1399,6 +1399,7 @@ fn click(app: &mut App, layout: &mut Layout, ui: &mut Ui, h: Hit, now: Instant) 
         Hit::Project(p) => {
             app.project = Some(p);
             app.ticket = None;
+            app.agent_sel = None;
             app.details_scroll = 0;
             layout.focus = Part::Left;
         }

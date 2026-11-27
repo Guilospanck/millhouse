@@ -412,17 +412,30 @@ mod tests {
         select_ticket(&mut a, "P1");
         assert_eq!(a.agent_sel.as_deref(), Some("P1"));
         assert!(!agent_rows(&a)[1].has_session);
-        // the session appears
-        a.runner = Some(runner(&[
+        // the session appears: a reload brings new runner data
+        a.set_runner(runner(&[
             ("W1", "agent", true, true),
             ("P1", "agent", true, true),
         ]));
+        crate::tui::actions::after_reload(&mut a);
         let rows = agent_rows(&a);
         assert_eq!(rows[1].ticket, "P1");
         assert_eq!(rows[1].mark, AgentMark::Working);
         assert!(rows[1].has_session);
-        select_from_board(&mut a);
         assert_eq!(a.agent_sel.as_deref(), Some("P1"));
         assert_eq!(a.followed.as_deref(), Some("P1"));
+    }
+
+    #[test]
+    fn a_selected_ticket_that_becomes_done_is_dropped_on_reload() {
+        let mut a = App::new();
+        a.tickets = vec![t("W1", "p", Status::Working)];
+        a.set_runner(runner(&[("W1", "agent", true, true)]));
+        select_ticket(&mut a, "W1");
+        assert_eq!(a.agent_sel.as_deref(), Some("W1"));
+        a.set_tickets(vec![t("W1", "p", Status::Done)]);
+        crate::tui::actions::after_reload(&mut a);
+        assert_eq!(a.agent_sel, None);
+        assert_eq!(a.ticket.as_deref(), Some("W1"));
     }
 }

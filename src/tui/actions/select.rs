@@ -21,7 +21,14 @@ pub fn select_ticket(app: &mut App, id: &str) {
     crate::tui::agents_view::select_from_board(app);
 }
 
-/// On every reload: when the followed ticket is not active (none, or it left `working` and
+/// On every reload, after the board data is in: follow a working ticket, then drop an
+/// agent selection that is no longer listed.
+pub fn after_reload(app: &mut App) {
+    follow_working(app);
+    crate::tui::agents_view::select_from_board(app);
+}
+
+/// When the followed ticket is not active (see `after_reload`): when the followed ticket is not active (none, or it left `working` and
 /// `needs_you`), follow a working ticket, the chosen project's first, else any. With nothing
 /// working, a finished followed ticket stays, so its transcript can still be read.
 pub fn follow_working(app: &mut App) {

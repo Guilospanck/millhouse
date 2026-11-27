@@ -5,7 +5,7 @@
 //! reloads) are separate functions with tests.
 
 use super::actions::{
-    Actor, Job, Overlay, RealTmux, Ui, apply_mcp, auto_open_token, clean, finish, follow_working,
+    Actor, Job, Overlay, RealTmux, Ui, after_reload, apply_mcp, auto_open_token, clean, finish,
     initial_selection, mcp_tick, paste_step, run_api_job, run_open_job, run_pane_paste,
     run_tmux_job, sync_panes,
 };
@@ -818,7 +818,7 @@ async fn event_loop(
                     app.plans.remove(id);
                 }
                 initial_selection(&mut app);
-                follow_working(&mut app);
+                after_reload(&mut app);
             } else {
                 debounce.hold(now, RETRY_AFTER);
             }

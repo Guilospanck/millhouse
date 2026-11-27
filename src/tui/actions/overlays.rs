@@ -309,6 +309,7 @@ fn run_jump(app: &mut App, layout: &mut Layout, ui: &mut Ui, item: JumpItem, now
         JumpItem::Project(p) => {
             app.project = Some(p);
             app.ticket = None;
+            app.agent_sel = None;
             layout.focus = if layout.visible(Part::Board) {
                 Part::Board
             } else {
