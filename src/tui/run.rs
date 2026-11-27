@@ -34,7 +34,6 @@ use crossterm::{cursor, execute};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
-use serde_json::Value;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::{self, IsTerminal, Write};
@@ -48,8 +47,6 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_stream::StreamExt;
 
-/// The most live streams kept open at once.
-pub const MAX_STREAMS: usize = 8;
 /// The board reloads at most four times a second.
 const RELOAD_EVERY: Duration = Duration::from_millis(250);
 /// After a failed reload, wait this long before trying again.
@@ -57,42 +54,20 @@ const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// The animation step and redraw interval.
 const TICK: Duration = Duration::from_millis(100);
 
-/// The tickets that get a live stream: `working` or `needs_you`, or with an entry in the
-/// runner's status (a run it holds for an `in_review` ticket); the followed one and the
-/// selected one first, then the oldest, at most [`MAX_STREAMS`].
-pub fn want_streams(
-    tickets: &[Ticket],
-    followed: Option<&str>,
-    selected: Option<&str>,
-    runner: Option<&Value>,
-) -> Vec<String> {
-    let in_runner = |id: &str| {
-        runner
-            .and_then(|r| r.get("tickets"))
-            .and_then(Value::as_array)
-            .is_some_and(|a| {
-                a.iter()
-                    .any(|t| t.get("id").and_then(Value::as_str) == Some(id))
-            })
-    };
+/// The tickets that get a live stream: every one that is `working`, `needs_you` or
+/// `in_review`, oldest first. There is no cap.
+pub fn want_streams(tickets: &[Ticket]) -> Vec<String> {
     let mut v: Vec<&Ticket> = tickets
         .iter()
-        .filter(|t| matches!(t.status, Status::Working | Status::NeedsYou) || in_runner(&t.id))
+        .filter(|t| {
+            matches!(
+                t.status,
+                Status::Working | Status::NeedsYou | Status::InReview
+            )
+        })
         .collect();
-    let rank = |t: &Ticket| {
-        if Some(t.id.as_str()) == followed {
-            0
-        } else if Some(t.id.as_str()) == selected {
-            1
-        } else {
-            2
-        }
-    };
-    v.sort_by(|a, b| (rank(a), a.created_at, &a.id).cmp(&(rank(b), b.created_at, &b.id)));
-    v.into_iter()
-        .take(MAX_STREAMS)
-        .map(|t| t.id.clone())
-        .collect()
+    v.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+    v.into_iter().map(|t| t.id.clone()).collect()
 }
 
 /// Lets a reload through at most once per interval.
@@ -466,12 +441,7 @@ fn sync_streams(
     streams: &mut BTreeMap<String, JoinHandle<()>>,
     restart: bool,
 ) {
-    let want = want_streams(
-        &app.tickets,
-        app.followed.as_deref(),
-        app.ticket.as_deref(),
-        app.runner.as_ref(),
-    );
+    let want = want_streams(&app.tickets);
     streams.retain(|id, h| {
         let keep = want.contains(id);
         if !keep {
@@ -983,43 +953,27 @@ mod tests {
     }
 
     #[test]
-    fn streams_for_working_and_needs_you_oldest_first_at_most_eight() {
+    fn streams_follow_every_active_ticket() {
         let mut v = vec![
-            ticket("T-100", Status::Backlog, 0),
-            ticket("T-101", Status::Done, 1),
-            ticket("T-102", Status::NeedsYou, 5),
-            ticket("T-103", Status::Working, 3),
+            ticket("T-b", Status::Backlog, 0),
+            ticket("T-q", Status::Queued, 0),
+            ticket("T-d", Status::Done, 0),
         ];
-        assert_eq!(want_streams(&v, None, None, None), ["T-103", "T-102"]);
-        for i in 0..12 {
-            v.push(ticket(&format!("T-{}", 200 + i), Status::Working, 10 + i));
+        for i in 0..10 {
+            v.push(ticket(&format!("T-w{i}"), Status::Working, 10 + i));
         }
-        let w = want_streams(&v, None, None, None);
-        assert_eq!(w.len(), 8);
-        assert_eq!(w[0], "T-103");
-        assert_eq!(w[1], "T-102");
-        assert_eq!(w[2], "T-200");
-        // The followed and the selected ticket come first, even when they are young.
-        let w = want_streams(&v, Some("T-211"), Some("T-210"), None);
-        assert_eq!(&w[..2], ["T-211", "T-210"]);
-        assert_eq!(w.len(), 8);
-        // ...but only while they are working or asking.
-        assert!(!want_streams(&v, Some("T-101"), None, None).contains(&"T-101".to_string()));
-        // A ticket that left the statuses drops out.
-        v[3].status = Status::InReview;
-        assert!(!want_streams(&v, None, None, None).contains(&"T-103".to_string()));
-    }
-
-    #[test]
-    fn a_ticket_with_a_runner_entry_gets_a_stream() {
-        // the runner holds a run for an in_review ticket
-        let v = vec![
-            ticket("T-1", Status::InReview, 0),
-            ticket("T-2", Status::InReview, 1),
-        ];
-        assert!(want_streams(&v, None, None, None).is_empty());
-        let runner = serde_json::json!({"tickets": [{"id": "T-1", "claude": true}]});
-        assert_eq!(want_streams(&v, None, None, Some(&runner)), ["T-1"]);
+        for i in 0..3 {
+            v.push(ticket(&format!("T-n{i}"), Status::NeedsYou, 30 + i));
+        }
+        for i in 0..2 {
+            v.push(ticket(&format!("T-r{i}"), Status::InReview, 40 + i));
+        }
+        let w = want_streams(&v);
+        assert_eq!(w.len(), 15);
+        assert_eq!(w[0], "T-w0");
+        assert!(!w.contains(&"T-b".to_string()));
+        assert!(!w.contains(&"T-q".to_string()));
+        assert!(!w.contains(&"T-d".to_string()));
     }
 
     #[test]

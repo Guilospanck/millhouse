@@ -7,7 +7,7 @@ use millhouse::http::{guard_host, router_with_terminals};
 use millhouse::runner::HandBackError;
 use millhouse::runner_state::RunnerStatus;
 use millhouse::store::{NewTicket, Store};
-use millhouse::terminal::{MAX_TERMINALS, Terminals};
+use millhouse::terminal::Terminals;
 use millhouse::ticket::Context;
 use std::sync::Arc;
 use std::time::Duration;
@@ -224,16 +224,13 @@ async fn post_needs_the_bearer_token() {
 }
 
 #[tokio::test]
-async fn too_many_terminals_answers_503() {
+async fn many_terminals_can_be_open() {
     let s = Server::new(ECHO);
     let id = s.ticket();
-    for _ in 0..MAX_TERMINALS {
-        s.path(&id).await;
+    for _ in 0..20 {
+        let res = s.post(&id, true).await;
+        assert_eq!(res.status(), 200);
     }
-    let res = s.post(&id, true).await;
-    assert_eq!(res.status(), 503);
-    let v: serde_json::Value = res.json().await.unwrap();
-    assert_eq!(v, serde_json::json!({"error": "too many terminals open"}));
 }
 
 #[tokio::test]
@@ -380,7 +377,7 @@ async fn dropping_the_socket_frees_the_slot() {
     })
     .await;
     assert!(freed.is_ok(), "slot not freed");
-    for _ in 0..MAX_TERMINALS {
+    for _ in 0..20 {
         s.path(&id).await;
     }
 }

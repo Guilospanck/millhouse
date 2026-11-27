@@ -1224,16 +1224,21 @@ fn pane_mouse(app: &mut App, layout: &mut Layout, e: &MouseEvent, hits: &HitMap)
     true
 }
 
-/// Most session panes kept connected at once.
-pub const MAX_PANES: usize = 4;
-
 /// Decide which session panes to have, after each draw: the followed ticket (the only one
-/// the live part draws), when it shows the `claude` tab, has a kept session and is not done, gets a pane (the
-/// least recently used one is closed past `MAX_PANES`) sized to `app.pane_size`; a lost
-/// pane of it is due again after its backoff; panes of done tickets are closed. Returns
+/// the live part draws), when it shows the `claude` tab, has a kept session and is not done, gets a pane
+/// sized to `app.pane_size`; a lost pane of it is due again after its backoff. There is no
+/// cap: a pane is never evicted while its ticket is listed (working, needs_you or in_review
+/// with a kept session); panes of tickets that left that list are closed. Returns
 /// the `(ticket, connection id, size)` the caller must `pane::connect` and attach with `set_input`.
 pub fn sync_panes(app: &mut App, now: Instant) -> Vec<(String, u64, (u16, u16))> {
-    let done = |app: &App, id: &str| app.find(id).is_some_and(|t| t.status == Status::Done);
+    let listed = |app: &App, id: &str| {
+        app.find(id).is_some_and(|t| {
+            matches!(
+                t.status,
+                Status::Working | Status::NeedsYou | Status::InReview
+            ) && kept_session(app, id).is_some()
+        })
+    };
     // only the followed ticket: the live part draws no other, so a pane for the selected
     // one would be a hidden bridge holding a slot
     let wanted = app
@@ -1250,7 +1255,7 @@ pub fn sync_panes(app: &mut App, now: Instant) -> Vec<(String, u64, (u16, u16))>
         .panes
         .iter()
         .filter(|(id, p)| {
-            done(app, id) || (p.state == PaneState::Ended && wanted.as_deref() != Some(id))
+            !listed(app, id) || (p.state == PaneState::Ended && wanted.as_deref() != Some(id))
         })
         .map(|(id, _)| id.clone())
         .collect();
@@ -1270,17 +1275,6 @@ pub fn sync_panes(app: &mut App, now: Instant) -> Vec<(String, u64, (u16, u16))>
             return vec![(id, conn, size)];
         }
         return vec![];
-    }
-    while app.panes.len() >= MAX_PANES {
-        let oldest = app
-            .panes
-            .iter()
-            .min_by_key(|(_, p)| p.last_used())
-            .map(|(k, _)| k.clone());
-        match oldest {
-            Some(k) => app.panes.remove(&k),
-            None => break,
-        };
     }
     let conn = next_conn();
     let mut p = Pane::new(size, now);

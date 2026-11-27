@@ -131,7 +131,7 @@ pub struct App {
     pub live_tab: LiveTab,
     /// Every key goes to the session pane (`ctrl-]` leaves).
     pub in_session: bool,
-    /// Ticket id -> its session pane (at most `actions::MAX_PANES`).
+    /// Ticket id -> its session pane (one per listed ticket, no cap).
     pub panes: BTreeMap<String, super::pane::Pane>,
     /// Columns and rows the session pane was last drawn with (set by the drawing).
     pub pane_size: Cell<(u16, u16)>,

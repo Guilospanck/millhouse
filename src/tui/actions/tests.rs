@@ -2771,17 +2771,43 @@ fn lost_pane_is_connected_again_after_its_wait() {
 }
 
 #[test]
-fn fifth_pane_closes_the_least_recent() {
+fn panes_are_never_evicted_while_listed() {
     let mut f = fix();
-    let ids = ["T-1", "T-2", "T-3", "T-4", "T-5"];
+    let mut all = f.app.tickets.clone();
+    for i in 11..14 {
+        all.push(ticket(&format!("T-{i}"), "extra", Status::Working));
+    }
+    f.app.set_tickets(all);
+    let ids = ["T-1", "T-2", "T-5", "T-11", "T-12", "T-13"];
     with_sessions(&mut f, &ids);
     for (i, id) in ids.iter().enumerate() {
         f.app.followed = Some((*id).into());
         let now = f.now + Duration::from_secs(i as u64);
         assert_eq!(sync_panes(&mut f.app, now).len(), 1);
     }
-    let kept: Vec<&str> = f.app.panes.keys().map(String::as_str).collect();
-    assert_eq!(kept, ["T-2", "T-3", "T-4", "T-5"]);
+    assert_eq!(f.app.panes.len(), 6);
+}
+
+#[test]
+fn pane_closes_when_its_ticket_leaves_the_list() {
+    let mut f = fix();
+    with_sessions(&mut f, &["T-1", "T-2"]);
+    let now = f.now;
+    f.app.followed = Some("T-1".into());
+    sync_panes(&mut f.app, now);
+    f.app.followed = Some("T-2".into());
+    sync_panes(&mut f.app, now);
+    assert_eq!(f.app.panes.len(), 2);
+    // T-1 is blocked now: no longer listed
+    f.app
+        .tickets
+        .iter_mut()
+        .find(|t| t.id == "T-1")
+        .unwrap()
+        .status = Status::Blocked;
+    sync_panes(&mut f.app, now);
+    assert!(!f.app.panes.contains_key("T-1"));
+    assert!(f.app.panes.contains_key("T-2"));
 }
 
 #[test]
@@ -2917,6 +2943,7 @@ fn a_selected_ticket_nobody_follows_gets_no_pane() {
 fn lost_in_session() -> (Fix, tokio::sync::mpsc::Receiver<crate::tui::pane::Frame>) {
     use crate::tui::pane::PaneEv;
     let mut f = fix();
+    with_sessions(&mut f, &["T-1"]);
     let rx = live_pane(&mut f, "T-1", b"\x1b[?2004h\x1b[?1000h");
     f.app.in_session = true;
     let now = f.now;

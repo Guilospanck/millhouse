@@ -9,7 +9,7 @@ use crate::projects::{ExistingProject, NewProject, ProjectError, Projects};
 use crate::runner::{AnswerError, HandBack, HandBackError};
 use crate::runner_state::{LiveSource, RunnerStatus, WaitReason};
 use crate::store::{Filter, NewTicket, Store, StoreError, TicketPatch};
-use crate::terminal::{Bridge, Size, TerminalError, Terminals};
+use crate::terminal::{Bridge, Size, Terminals};
 use crate::ticket::{Attachment, Status};
 use crate::transcripts::{RunInfo, Transcripts};
 use crate::usage::Usage;
@@ -1004,10 +1004,6 @@ async fn open_terminal(
     match s.terminals.issue(&id, &sandbox, &tmux, size) {
         Ok(nonce) => Ok(Json(
             serde_json::json!({ "path": format!("/ws/terminal/{nonce}") }),
-        )),
-        Err(e @ TerminalError::TooMany) => Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            e.to_string(),
         )),
         Err(e) => {
             eprintln!("millhouse: terminal for {id} refused: {e}");

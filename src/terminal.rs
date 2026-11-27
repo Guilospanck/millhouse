@@ -13,7 +13,6 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::session_ctl::{valid_sandbox, valid_ticket};
 
-pub const MAX_TERMINALS: usize = 16;
 pub const NONCE_TTL: Duration = Duration::from_secs(30);
 const CHUNK: usize = 65536;
 
@@ -86,7 +85,6 @@ impl Size {
 
 #[derive(Debug, PartialEq)]
 pub enum TerminalError {
-    TooMany,
     BadName,
     Spawn(String),
 }
@@ -94,7 +92,6 @@ pub enum TerminalError {
 impl std::fmt::Display for TerminalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            TerminalError::TooMany => write!(f, "too many terminals open"),
             TerminalError::BadName => write!(f, "bad sandbox or ticket name"),
             TerminalError::Spawn(e) => write!(f, "could not start the terminal: {e}"),
         }
@@ -158,9 +155,6 @@ impl Terminals {
         let mut st = self.state.lock().unwrap();
         st.pending
             .retain(|_, p| now.duration_since(p.issued) < NONCE_TTL);
-        if st.open + st.pending.len() >= MAX_TERMINALS {
-            return Err(TerminalError::TooMany);
-        }
         st.pending.insert(
             nonce.clone(),
             Pending {
@@ -359,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_refuses_bad_names_and_the_seventeenth() {
+    fn issue_refuses_bad_names_and_has_no_cap() {
         let t = Terminals::openshell();
         let s = Size::default();
         assert_eq!(t.issue("T-1", "-x", "T-1", s), Err(TerminalError::BadName));
@@ -367,13 +361,9 @@ mod tests {
             t.issue("T-1;rm", "mh-p-x", "T-1", s),
             Err(TerminalError::BadName)
         );
-        for _ in 0..MAX_TERMINALS {
+        for _ in 0..40 {
             t.issue("T-1", "mh-p-x", "T-1", s).unwrap();
         }
-        assert_eq!(
-            t.issue("T-1", "mh-p-x", "T-1", s),
-            Err(TerminalError::TooMany)
-        );
     }
 
     #[test]
