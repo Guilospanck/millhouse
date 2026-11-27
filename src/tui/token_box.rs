@@ -4,7 +4,7 @@
 //! zeroed when the box is cancelled, sent or dropped. Nothing here prints it: `Debug` of
 //! the field and of [`Secret`] show no text.
 
-use super::forms::{FormOut, type_text};
+use super::forms::FormOut;
 use super::input::typable;
 use super::state::App;
 use crate::github_token::GITHUB_TOKEN_KIND;
@@ -87,22 +87,21 @@ impl Masked {
     pub fn dots(&self, max: usize) -> String {
         "•".repeat(self.len().min(max))
     }
-    /// Pasted text: its control characters (the line break a copy often ends with) are left out.
-    /// All of it or none: text that would pass [`MAX_TOKEN`] bytes is refused.
+    /// Pasted text replaces what the field holds (a paste is the whole token); its control
+    /// characters (the line break a copy often ends with) are left out. Text that would pass
+    /// [`MAX_TOKEN`] bytes is refused and the field is left empty.
     pub fn paste(&mut self, text: &str) {
-        let add: usize = text
-            .chars()
-            .filter(|c| !c.is_control() && typable(*c))
-            .map(char::len_utf8)
-            .sum();
-        if self.text.len() + add > MAX_TOKEN {
+        let keep = |c: &char| !c.is_control() && typable(*c);
+        let add: usize = text.chars().filter(keep).map(char::len_utf8).sum();
+        self.clear();
+        if add > MAX_TOKEN {
             self.refused = true;
             return;
         }
-        self.text
-            .extend(text.chars().filter(|c| !c.is_control() && typable(*c)));
+        self.text.extend(text.chars().filter(keep));
     }
-    /// A key: text goes in, `esc` zeroes the field and cancels, `enter` submits.
+    /// A key. The field takes no typing (only a paste fills it, so a stray key can never end up
+    /// in the token): `esc` zeroes it and cancels, `enter` submits, `backspace` clears it.
     pub fn key(&mut self, k: KeyEvent) -> FormOut {
         match k.code {
             KeyCode::Esc => {
@@ -110,14 +109,11 @@ impl Masked {
                 FormOut::Cancel
             }
             KeyCode::Enter => FormOut::Submit,
-            KeyCode::Char(c) if self.text.len() + c.len_utf8() > MAX_TOKEN => {
-                self.refused = true;
+            KeyCode::Backspace => {
+                self.clear();
                 FormOut::None
             }
-            _ => {
-                type_text(&mut self.text, k);
-                FormOut::None
-            }
+            _ => FormOut::None,
         }
     }
     /// Take the text out as a [`Secret`], leaving the field empty.
@@ -280,11 +276,38 @@ mod tests {
     }
 
     #[test]
+    fn typing_is_ignored_only_a_paste_fills_the_field() {
+        let mut f = Masked::default();
+        for c in ['o', 'x', '1'] {
+            assert_eq!(f.key(key(KeyCode::Char(c))), FormOut::None);
+        }
+        assert!(f.is_empty());
+        f.paste("tok-test\n");
+        f.key(key(KeyCode::Char('o')));
+        assert_eq!(f.len(), 8);
+    }
+
+    #[test]
+    fn a_paste_replaces_what_is_there() {
+        let mut f = Masked::default();
+        f.paste("tok-old");
+        f.paste("tok-new");
+        assert_eq!(f.take().expose(), "tok-new");
+    }
+
+    #[test]
+    fn backspace_clears_the_whole_field() {
+        let mut f = Masked::default();
+        f.paste("tok-test");
+        assert_eq!(f.key(key(KeyCode::Backspace)), FormOut::None);
+        assert!(f.is_empty());
+    }
+
+    #[test]
     fn esc_zeroes_and_closes() {
         let mut f = Masked::default();
         f.paste("tok-test\n");
-        f.key(key(KeyCode::Char('x')));
-        assert_eq!(f.len(), 9);
+        assert_eq!(f.len(), 8);
         assert_eq!(f.key(key(KeyCode::Esc)), FormOut::Cancel);
         assert!(f.is_empty());
         assert!(!format!("{f:?}").contains("tok"));
@@ -297,17 +320,13 @@ mod tests {
         assert!(cap >= MAX_TOKEN);
         f.paste(&"a".repeat(400));
         assert_eq!((f.len(), f.capacity()), (400, cap));
-        f.paste(&"b".repeat(200));
+        f.paste(&"b".repeat(600));
         assert!(f.take_refused());
-        assert_eq!(f.len(), 400);
+        assert!(f.is_empty(), "a refused paste leaves the field empty");
+        f.paste(&"d".repeat(512));
+        assert_eq!((f.len(), f.capacity()), (512, cap));
         f.clear();
         assert_eq!(f.capacity(), cap);
-        f.paste(&"c".repeat(600));
-        assert!(f.is_empty() && f.take_refused());
-        f.paste(&"d".repeat(512));
-        f.key(key(KeyCode::Char('x')));
-        assert_eq!((f.len(), f.capacity()), (512, cap));
-        assert!(f.take_refused());
     }
 
     #[test]

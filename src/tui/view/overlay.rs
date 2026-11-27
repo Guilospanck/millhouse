@@ -253,7 +253,7 @@ fn token_lines(b: &TokenBox, w: usize) -> Vec<Line<'static>> {
         }
     }
     v.push(Line::styled(
-        "o opens the page (empty field) · enter stores the token · esc cancels",
+        "o opens the page · paste only (typing is off) · backspace clears · enter stores · esc cancels",
         theme::faint(),
     ));
     v

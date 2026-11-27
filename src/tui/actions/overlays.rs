@@ -115,7 +115,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                     }
                     return;
                 }
-                if k.code == KeyCode::Char('o') && k.modifiers.is_empty() && b.field.is_empty() {
+                if k.code == KeyCode::Char('o') && k.modifiers.is_empty() {
                     let link = b.link.clone();
                     open_link(app, ui, &link, cfg!(target_os = "macos"), now);
                     ui.overlay = Some(Overlay::Token(b));

@@ -3026,7 +3026,7 @@ async fn failure_keeps_the_box_with_the_reason_and_an_empty_field() {
 }
 
 #[tokio::test]
-async fn o_opens_the_link_only_with_an_empty_field() {
+async fn o_opens_the_link_and_never_types_into_the_field() {
     let mut f = token_fix();
     f.key(KeyCode::Char('t')).await;
     f.key(KeyCode::Char('o')).await;
@@ -3045,11 +3045,20 @@ async fn o_opens_the_link_only_with_an_empty_field() {
                 .starts_with("https://github.com/")
         );
     }
+    assert!(
+        token_box(&f).field.is_empty(),
+        "o is not typed into the field"
+    );
     f.ui.jobs.clear();
     f.key(KeyCode::Char('g')).await;
+    assert!(token_box(&f).field.is_empty(), "typing is ignored");
+    f.paste("tok-test").await;
     f.key(KeyCode::Char('o')).await;
-    assert!(f.ui.jobs.is_empty());
-    assert_eq!(token_box(&f).field.len(), 2);
+    assert_eq!(
+        token_box(&f).field.len(),
+        8,
+        "o after a paste opens the page, keeps the token"
+    );
 }
 
 #[test]
