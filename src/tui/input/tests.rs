@@ -120,6 +120,31 @@ fn every_key_of_the_map() {
 }
 
 #[test]
+fn the_readme_keys_line_names_the_agents_view_keys() {
+    let readme = include_str!("../../../README.md");
+    let keys = readme
+        .lines()
+        .find(|l| l.starts_with("- Keys: "))
+        .expect("a Keys line");
+    for k in [
+        "`j/k` choose an agent",
+        "`tab` the next agent",
+        "`enter` or `i` goes into",
+        "`ctrl-]` leaves",
+        "`t` opens a shell",
+        "`p` hands",
+        "`a` switches",
+        "`z` zoom",
+    ] {
+        assert!(keys.contains(k), "{k} missing from: {keys}");
+    }
+    for gone in ["`v` switches", "`{`/`}`", "`G` follows", "message box"] {
+        assert!(!keys.contains(gone), "{gone} still in: {keys}");
+    }
+    assert!(!readme.contains("`claude` and `steps` tabs of the live part"));
+}
+
+#[test]
 fn shifted_letters_arrive_with_shift() {
     let e = key(KeyCode::Char('J'), KeyModifiers::SHIFT);
     assert_eq!(
