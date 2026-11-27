@@ -2168,7 +2168,7 @@ fn thirty_agents_scroll_and_keep_the_selection_visible() {
         let (b, hits) = render(&a, &l, 150, 46);
         let r = hits
             .area_of(&Hit::AgentRow(want.clone()))
-            .unwrap_or_else(|| panic!("{want} not drawn at scroll {}", a.agents_scroll));
+            .unwrap_or_else(|| panic!("{want} not drawn at scroll {}", a.agents_scroll.get()));
         assert!(r.height >= 1, "{want}");
         let t = body(&b);
         assert!(
@@ -2183,7 +2183,7 @@ fn thirty_agents_scroll_and_keep_the_selection_visible() {
         crate::tui::agents_view::select_agent(&mut a, -1);
     }
     let (b, _) = render(&a, &l, 150, 46);
-    assert_eq!(a.agents_scroll, 0);
+    assert_eq!(a.agents_scroll.get(), 0);
     assert!(body(&b).contains("this Mac › proj"));
     // a scrollbar shows while the list overflows
     assert!(body(&b).contains('┃'), "{}", body(&b));
@@ -2202,4 +2202,53 @@ fn no_session_says_when_the_agent_starts() {
     a.agent_sel = None;
     let (b, _) = render(&a, &zoom(Part::Live), 120, 20);
     assert!(body(&b).contains("no agent selected"), "{}", body(&b));
+}
+
+#[test]
+fn the_selection_is_on_screen_on_the_first_draw_and_after_a_resize() {
+    let ids: Vec<String> = (1..=30).map(|i| format!("T-{i}")).collect();
+    let rows: Vec<(&str, Status, bool)> = ids
+        .iter()
+        .map(|s| (s.as_str(), Status::Working, true))
+        .collect();
+    let mut a = agents_app(&rows);
+    a.agent_sel = Some("T-25".into());
+    let l = zoom(Part::Live);
+    for (w, h) in [(150, 46), (150, 20), (150, 12)] {
+        let (b, hits) = render(&a, &l, w, h);
+        let r = hits
+            .area_of(&Hit::AgentRow("T-25".into()))
+            .unwrap_or_else(|| panic!("T-25 off screen at {h} rows\n{}", body(&b)));
+        assert!(r.height >= 1);
+        assert!(body(&b).contains("◌") || body(&b).contains("T-25 title of T-25"));
+    }
+}
+
+#[test]
+fn a_held_or_ready_step_shows_its_banner_in_the_header() {
+    let mut a = claude_app(b"hi");
+    a.runner = Some(
+        json!({"tickets": [{"id": "T-1", "index": 2, "total": 5, "claude": true,
+        "held": true, "ready": "agent", "steering": true}],
+        "chat": {"T-1": {"session_id": "s-1"}}}),
+    );
+    let (b, _) = render(&a, &zoom(Part::Live), 140, 20);
+    let head = row(&b, 1);
+    let want = crate::runner_state::steering_line(&crate::runner_state::StepProgress {
+        index: 2,
+        steering: true,
+        held: true,
+        ready: Some("agent".into()),
+        ..Default::default()
+    })
+    .expect("a banner");
+    assert!(
+        head.contains("T-1 · claude · ") && head.contains(&want),
+        "{head}"
+    );
+    // short: the banner wins over the hint
+    let (b, _) = render(&a, &zoom(Part::Live), 90, 20);
+    let head = row(&b, 1);
+    assert!(!head.contains("enter: go in"), "{head}");
+    assert!(head.contains("T-1 · claude"), "{head}");
 }

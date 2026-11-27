@@ -93,7 +93,7 @@ fn every_key_of_the_map() {
         assert_eq!(act(c), Some(a), "key {c}");
     }
     assert_eq!(
-        key_action(key(KeyCode::Tab, KeyModifiers::NONE), ctx(Part::Board)),
+        key_action(key(KeyCode::Tab, KeyModifiers::NONE), ctx(Part::Live)),
         Some(Action::NextTab)
     );
     assert_eq!(
@@ -420,4 +420,13 @@ fn t_is_the_token_dialog_on_a_token_ticket_and_the_shell_elsewhere() {
     };
     assert_eq!(key_action(k('t'), token), Some(Action::TokenDialog));
     assert_eq!(act('t'), Some(Action::Shell));
+}
+
+#[test]
+fn tab_is_the_next_agent_only_in_the_agents_view() {
+    let tab = key(KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(key_action(tab, ctx(Part::Live)), Some(Action::NextTab));
+    for p in [Part::Board, Part::Left, Part::Details] {
+        assert_eq!(key_action(tab, ctx(p)), None, "{p:?}");
+    }
 }

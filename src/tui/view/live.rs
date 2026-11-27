@@ -1,16 +1,20 @@
 //! The live part is the agents view: every agent on the left (scrolling), the selected
 //! agent's session on the right (spec §1).
 
-use super::super::agents_view::{AgentMark, AgentRow, ListLine, agent_rows, list_lines};
+use super::super::agents_view::{
+    AgentMark, AgentRow, ListLine, agent_rows, list_lines, scroll_for,
+};
 use super::super::pane::PaneState;
 use super::super::state::App;
 use super::super::theme::{self, truncate};
-use super::{Hit, HitMap, frame, title};
+use super::{Hit, HitMap, frame, runner_entry, title};
+use crate::runner_state::{StepProgress, steering_line};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
+use serde_json::Value;
 use tui_term::widget::{Cursor, PseudoTerminal};
 
 /// Columns of the agents list.
@@ -87,7 +91,16 @@ fn draw_list(f: &mut Frame, hits: &mut HitMap, app: &App, rows: &[AgentRow], r: 
     let overflow = lines.len() > h;
     // the last column is the scrollbar's, so the text does not move when it shows
     let w = (r.width as usize).saturating_sub(usize::from(overflow));
-    let scroll = app.agents_scroll.min(lines.len().saturating_sub(h));
+    // the selection is shown whenever it or the height changed (first draw, resize, unzoom);
+    // the wheel moves the view freely in between
+    let key = (app.agent_sel.clone(), r.height);
+    let mut scroll = app.agents_scroll.get();
+    if *app.agents_seen.borrow() != key {
+        scroll = scroll_for(rows, app.agent_sel.as_deref(), h, scroll);
+        *app.agents_seen.borrow_mut() = key;
+    }
+    let scroll = scroll.min(lines.len().saturating_sub(h));
+    app.agents_scroll.set(scroll);
     for (k, l) in lines.iter().skip(scroll).take(h).enumerate() {
         let y = r.y + k as u16;
         let row_rect = Rect::new(r.x, y, w as u16, 1);
@@ -163,6 +176,19 @@ fn centred(f: &mut Frame, area: Rect, text: &str) {
     );
 }
 
+/// The steering banner of the ticket's step, from the runner's entry for it.
+fn steering_banner(app: &App, id: &str) -> Option<String> {
+    let e = runner_entry(app, id)?;
+    let p = StepProgress {
+        index: usize::try_from(e.get("index")?.as_u64()?).ok()?,
+        steering: e.get("steering").and_then(Value::as_bool).unwrap_or(false),
+        held: e.get("held").and_then(Value::as_bool).unwrap_or(false),
+        ready: e.get("ready").and_then(Value::as_str).map(str::to_string),
+        ..StepProgress::default()
+    };
+    steering_line(&p)
+}
+
 /// The step a row is on, without its count or last output line.
 fn step_name(step_line: &str) -> &str {
     let head = step_line.split(" · ").next().unwrap_or(step_line);
@@ -191,7 +217,11 @@ fn draw_session(f: &mut Frame, hits: &mut HitMap, app: &App, rows: &[AgentRow], 
     } else {
         "no session yet"
     };
-    let left = format!(" {} · {name}", row.ticket);
+    let mut left = format!(" {} · {name}", row.ticket);
+    if let Some(b) = steering_banner(app, &row.ticket) {
+        left.push_str(" · ");
+        left.push_str(&b);
+    }
     let note = if !row.has_session {
         String::new()
     } else if app.session_paused() {
@@ -202,23 +232,29 @@ fn draw_session(f: &mut Frame, hits: &mut HitMap, app: &App, rows: &[AgentRow], 
         "enter: go in".to_string()
     };
     let room = head.width as usize;
-    // in the session the note says how to leave: where it does not fit, the short form does
-    let note = if app.in_session && note.chars().count() > room {
-        "ctrl-] leaves".to_string()
+    let in_session = app.in_session;
+    // the banner wins over the `enter: go in` hint; in the session the note says how to leave
+    let note = if (in_session && note.chars().count() > room)
+        || (!in_session && left.chars().count() + 1 + note.chars().count() > room)
+    {
+        if in_session {
+            "ctrl-] leaves".to_string()
+        } else {
+            String::new()
+        }
     } else {
         note
     };
     let note_w = note.chars().count();
-    // the note takes its room first: in the session it says how to leave
-    let left = ell(&left, room.saturating_sub(note_w + 1));
+    let left = ell(&left, room.saturating_sub(note_w + usize::from(note_w > 0)));
     let pad = room.saturating_sub(left.chars().count() + note_w);
-    let note_style = if app.in_session {
+    let note_style = if in_session {
         theme::bold(theme::YOU)
     } else {
         theme::faint()
     };
     let mut spans = vec![Span::styled(left, theme::bold(theme::BRIGHT))];
-    if note_w <= room {
+    if note_w > 0 && note_w <= room {
         spans.push(Span::raw(" ".repeat(pad)));
         spans.push(Span::styled(note, note_style));
     }

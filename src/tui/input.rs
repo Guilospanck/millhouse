@@ -196,7 +196,9 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
     }
     let on_live = ctx.focus == Part::Live;
     match k.code {
-        KeyCode::Tab => Some(NextTab),
+        // the agents view's: the next agent
+        KeyCode::Tab if on_live => Some(NextTab),
+        KeyCode::Tab => None,
         KeyCode::Enter if on_live => Some(EnterSession),
         KeyCode::Enter => Some(Open),
         KeyCode::Esc => ctx.zoomed.then_some(Zoom),

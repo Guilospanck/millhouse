@@ -1101,6 +1101,7 @@ async fn tab_cycles_the_agents_and_wraps() {
     // T-1 working, T-2 needs you, T-3 blocked, T-5 in review, T-9 is another project
     with_sessions(&mut f, &["T-1", "T-2", "T-3", "T-5", "T-8", "T-9"]);
     let mut seen = vec![];
+    f.layout.focus = Part::Live;
     for _ in 0..4 {
         f.key(KeyCode::Tab).await;
         seen.push(f.app.agent_sel.clone().unwrap());
@@ -1110,6 +1111,7 @@ async fn tab_cycles_the_agents_and_wraps() {
     // no kept session and nothing working: nothing to pick
     let mut g = fix();
     g.app.tickets.retain(|t| t.id != "T-1");
+    g.layout.focus = Part::Live;
     g.key(KeyCode::Tab).await;
     assert_eq!(g.app.agent_sel, None);
 }
@@ -1154,7 +1156,7 @@ async fn wheel_over_the_pane_goes_to_the_pane() {
     f.mouse(MouseEventKind::ScrollDown, 12, 14, &pane_hits())
         .await;
     assert_eq!(bytes(&mut rx), [b"\x1b[<65;3;3M".to_vec()]);
-    assert_eq!(f.app.agents_scroll, 0, "the list did not scroll");
+    assert_eq!(f.app.agents_scroll.get(), 0, "the list did not scroll");
     // over the board it is the old behaviour
     f.mouse(MouseEventKind::ScrollUp, 5, 3, &pane_hits()).await;
     assert!(bytes(&mut rx).is_empty());
@@ -2012,9 +2014,13 @@ async fn clicking_a_row_selects_it_and_the_wheel_scrolls_the_list() {
     assert_eq!(f.layout.focus, Part::Live);
     f.app.agents_height.set(2);
     f.act(Action::Scroll(Part::Live, 1)).await;
-    assert_eq!(f.app.agents_scroll, 3, "three lines, bounded by the list");
+    assert_eq!(
+        f.app.agents_scroll.get(),
+        3,
+        "three lines, bounded by the list"
+    );
     f.act(Action::Scroll(Part::Live, -1)).await;
-    assert_eq!(f.app.agents_scroll, 0);
+    assert_eq!(f.app.agents_scroll.get(), 0);
 }
 
 #[test]

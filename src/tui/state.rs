@@ -62,7 +62,9 @@ pub struct App {
     /// The ticket the agents view has selected (always one of `agent_rows`), or none.
     pub agent_sel: Option<String>,
     /// Rows the agents list is scrolled down.
-    pub agents_scroll: usize,
+    pub agents_scroll: Cell<usize>,
+    /// The selection and list height the list was last scrolled for (set by the drawing).
+    pub agents_seen: std::cell::RefCell<(Option<String>, u16)>,
     /// Rows the agents list was last drawn in (set by the drawing).
     pub agents_height: Cell<u16>,
     pub reachable: bool,
@@ -119,7 +121,8 @@ impl Default for App {
             agent: AgentKey::Main,
             followed: None,
             agent_sel: None,
-            agents_scroll: 0,
+            agents_scroll: Cell::new(0),
+            agents_seen: Default::default(),
             agents_height: Cell::new(0),
             reachable: true,
             starting: false,

@@ -243,47 +243,50 @@ pub fn max_scroll(lines: usize, height: usize) -> usize {
 pub fn scroll_list(app: &mut App, down: bool, n: usize) {
     let lines = list_lines(&agent_rows(app)).len();
     let max = max_scroll(lines, app.agents_height.get() as usize);
-    let at = app.agents_scroll.min(max);
-    app.agents_scroll = if down {
+    let at = app.agents_scroll.get().min(max);
+    app.agents_scroll.set(if down {
         (at + n).min(max)
     } else {
         at.saturating_sub(n)
-    };
+    });
 }
 
-/// Scroll the list so the selected agent's two lines are shown (its header too when that
-/// fits), using the height the list was last drawn at.
+/// `scroll` moved the least that shows the selected agent's two lines (its header too when
+/// that fits) in `h` rows, and within the list.
+pub fn scroll_for(rows: &[AgentRow], sel: Option<&str>, h: usize, scroll: usize) -> usize {
+    let lines = list_lines(rows);
+    let mut scroll = scroll;
+    if h > 0
+        && let Some(i) = sel.and_then(|id| rows.iter().position(|r| r.ticket == id))
+    {
+        let at = lines
+            .iter()
+            .position(|l| *l == ListLine::Title(i))
+            .unwrap_or(0);
+        // the header sits just above the first agent of its group
+        let top = match at.checked_sub(1).and_then(|p| lines.get(p)) {
+            Some(ListLine::Header(_)) if h >= 3 => at - 1,
+            _ => at,
+        };
+        let bottom = at + 1; // its step line
+        if top < scroll {
+            scroll = top;
+        } else if bottom >= scroll + h {
+            scroll = bottom + 1 - h;
+        }
+    }
+    scroll.min(max_scroll(lines.len(), h))
+}
+
+/// Scroll the list so the selected agent is shown, using the height it was last drawn at.
 pub fn reveal(app: &mut App) {
     let h = app.agents_height.get() as usize;
     if h == 0 {
         return;
     }
     let rows = agent_rows(app);
-    let lines = list_lines(&rows);
-    let Some(i) = app
-        .agent_sel
-        .as_deref()
-        .and_then(|id| rows.iter().position(|r| r.ticket == id))
-    else {
-        app.agents_scroll = app.agents_scroll.min(max_scroll(lines.len(), h));
-        return;
-    };
-    let at = lines
-        .iter()
-        .position(|l| *l == ListLine::Title(i))
-        .unwrap_or(0);
-    // the header sits just above the first agent of its group
-    let top = match at.checked_sub(1).and_then(|p| lines.get(p)) {
-        Some(ListLine::Header(_)) if h >= 3 => at - 1,
-        _ => at,
-    };
-    let bottom = at + 1; // its step line
-    if top < app.agents_scroll {
-        app.agents_scroll = top;
-    } else if bottom >= app.agents_scroll + h {
-        app.agents_scroll = bottom + 1 - h;
-    }
-    app.agents_scroll = app.agents_scroll.min(max_scroll(lines.len(), h));
+    let to = scroll_for(&rows, app.agent_sel.as_deref(), h, app.agents_scroll.get());
+    app.agents_scroll.set(to);
 }
 
 #[cfg(test)]
