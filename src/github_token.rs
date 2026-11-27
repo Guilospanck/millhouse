@@ -268,13 +268,18 @@ pub fn read_stored(home: &Path) -> Vec<StoredToken> {
 
 /// Records (or replaces) the token of `project`, as a 0600 file via a rename.
 pub fn record_stored(home: &Path, t: StoredToken) -> io::Result<()> {
+    // One read-modify-write at a time in this process, so no entry is lost.
+    static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = read_stored(home);
     all.retain(|x| x.project != t.project);
     all.push(t);
     let text =
         toml::to_string(&TokensFile { token: all }).map_err(|e| io::Error::other(e.to_string()))?;
     let path: PathBuf = home.join(TOKENS_FILE);
-    let tmp = home.join(format!("{TOKENS_FILE}.tmp-{}", std::process::id()));
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let tmp = home.join(format!("{TOKENS_FILE}.tmp-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let r = (|| {
         let mut f = std::fs::OpenOptions::new()
@@ -412,5 +417,77 @@ mod tests {
         let e = s.set("X_GITHUB_TOKEN", "tok-test").unwrap_err();
         assert!(e.contains("did not finish"), "{e}");
         assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A one-shot stub of GitHub's API: answers `status` to every request and sends each
+    /// request's text back through the channel.
+    async fn stub(status: u16) -> (String, std::sync::mpsc::Receiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = c.read(&mut buf).await.unwrap();
+            tx.send(String::from_utf8_lossy(&buf[..n]).into_owned())
+                .unwrap();
+            let r = format!(
+                "HTTP/1.1 {status} X\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}"
+            );
+            c.write_all(r.as_bytes()).await.unwrap();
+        });
+        (base, rx)
+    }
+
+    #[tokio::test]
+    async fn github_check_maps_statuses_to_the_messages() {
+        for (status, want) in [
+            (200, Ok(())),
+            (
+                401,
+                Err("GitHub says the token is wrong or expired".to_string()),
+            ),
+            (
+                404,
+                Err("the token cannot see o/r: pick it under Repository access".to_string()),
+            ),
+            (403, Err("403 Forbidden".to_string())),
+        ] {
+            let (base, rx) = stub(status).await;
+            let got = GithubCheck { base }.check("o", "r", "tok-test").await;
+            assert_eq!(got, want, "{status}");
+            if let Err(m) = &got {
+                assert!(!m.contains("tok-test"));
+            }
+            let req = rx.recv().unwrap().to_lowercase();
+            assert!(req.starts_with("get /repos/o/r "), "{req}");
+            assert!(req.contains("authorization: bearer tok-test"), "{req}");
+        }
+    }
+
+    #[test]
+    fn concurrent_records_keep_every_project() {
+        let d = tempfile::tempdir().unwrap();
+        let hs: Vec<_> = (0..8)
+            .map(|i| {
+                let h = d.path().to_path_buf();
+                std::thread::spawn(move || {
+                    record_stored(
+                        &h,
+                        StoredToken {
+                            project: format!("p{i}"),
+                            secret: "S".into(),
+                            stored_at: OffsetDateTime::UNIX_EPOCH,
+                        },
+                    )
+                    .unwrap()
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        assert_eq!(read_stored(d.path()).len(), 8);
     }
 }

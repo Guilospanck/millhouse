@@ -669,8 +669,8 @@ async fn store_github_token(
     ApiPath(name): ApiPath<String>,
     ApiJson(b): ApiJson<TokenBody>,
 ) -> Result<Response, ApiError> {
-    let queued = projects_of(&s)?.store_github_token(&name, &b.token).await?;
-    Ok(Json(serde_json::json!({ "queued": queued })).into_response())
+    let done = projects_of(&s)?.store_github_token(&name, &b.token).await?;
+    Ok(Json(done).into_response())
 }
 
 async fn create_ticket(

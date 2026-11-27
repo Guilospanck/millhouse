@@ -204,6 +204,19 @@ pub struct ProjectEntry {
     pub github_token: Option<GithubTokenInfo>,
 }
 
+/// What storing a token did to the project's blocked tickets.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct TokenStored {
+    pub queued: Vec<String>,
+    pub not_queued: Vec<NotQueued>,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct NotQueued {
+    pub id: String,
+    pub error: String,
+}
+
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct GithubTokenInfo {
     pub link: String,
@@ -579,7 +592,7 @@ impl Projects {
         &self,
         project: &str,
         token: &str,
-    ) -> Result<Vec<String>, ProjectError> {
+    ) -> Result<TokenStored, ProjectError> {
         let token = token.trim();
         let r = self.store_github_token_inner(project, token).await;
         r.map_err(|e| match e {
@@ -595,12 +608,18 @@ impl Projects {
         &self,
         project: &str,
         token: &str,
-    ) -> Result<Vec<String>, ProjectError> {
+    ) -> Result<TokenStored, ProjectError> {
         let hooks = self.inner.github.clone().ok_or_else(|| {
             ProjectError::Invalid("GitHub tokens are not available on this server".into())
         })?;
         if token.is_empty() {
             return Err(ProjectError::Invalid("token: the token is empty".into()));
+        }
+        if token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(ProjectError::Invalid(
+                "check: the pasted text is not a token (it has spaces or line breaks inside)"
+                    .into(),
+            ));
         }
         let entry = self
             .list()
@@ -644,24 +663,38 @@ impl Projects {
             .map_err(|e| ProjectError::Io(format!("record: {e}")))?;
         if let Some(context) = entry.context {
             let sandbox = crate::runner::sandbox_name(context, project);
-            (hooks.grant)(sandbox, url, secret)
+            let grant = (hooks.grant)(sandbox, url, secret);
+            tokio::time::timeout(std::time::Duration::from_secs(30), grant)
                 .await
+                .map_err(|_| ProjectError::Osh("grant: osh did not answer in 30 s".into()))?
                 .map_err(|e| ProjectError::Osh(format!("grant: {e}")))?;
         }
         let store = self.inner.store.clone();
         let project = project.to_string();
         let queued = blocking(move || {
             let mut ids = vec![];
+            let mut failed = vec![];
             for t in ok_tickets(&store.list(&Filter::default())) {
                 if ticket_project(t) == Some(project.as_str())
                     && t.status == Status::Blocked
                     && t.blocked_kind.as_deref() == Some(github_token::GITHUB_TOKEN_KIND)
-                    && store.queue(&t.id, "owner").is_ok()
                 {
-                    ids.push(t.id.clone());
+                    match store.queue(&t.id, "owner") {
+                        Ok(_) => ids.push(t.id.clone()),
+                        Err(e) => {
+                            eprintln!("millhouse: could not re-queue {}: {e}", t.id);
+                            failed.push(NotQueued {
+                                id: t.id.clone(),
+                                error: e.to_string(),
+                            });
+                        }
+                    }
                 }
             }
-            ids
+            TokenStored {
+                queued: ids,
+                not_queued: failed,
+            }
         })
         .await?;
         let _ = self.inner.changes.send(());

@@ -2491,6 +2491,7 @@ repo_url_template = "https://github.com/acme/{project}.git"
         want.sort();
         assert_eq!(got, want);
         assert!(!v.to_string().contains("tok-test"));
+        assert_eq!(v["not_queued"], json!([]));
         for id in [&one, &two] {
             assert_eq!(a.store.get(id).unwrap().status, Status::Queued);
         }
@@ -2532,6 +2533,13 @@ repo_url_template = "https://github.com/acme/{project}.git"
         ticket(&t.app, "foo", Some("github_token"));
         let (s, v) = send_json(&t.app.app, token_post("foo", "  \n ")).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        let (s, v) = send_json(&t.app.app, token_post("foo", "tok-a tok-b\nx")).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(
+            v["error"],
+            "check: the pasted text is not a token (it has spaces or line breaks inside)"
+        );
+        assert!(!v.to_string().contains("tok-a"));
         assert!(t.store.sets.lock().unwrap().is_empty());
         let (s, _) = send_json(&t.app.app, token_post("foo", " tok-test\n")).await;
         assert_eq!(s, StatusCode::OK);

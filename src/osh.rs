@@ -238,6 +238,18 @@ impl OshTransport for HttpTransport {
     }
 }
 
+/// Whether `msg` is osh's "no sandbox named <sandbox>" for exactly this sandbox, not a
+/// longer name that starts with it.
+fn names_missing(msg: &str, sandbox: &str) -> bool {
+    let key = format!("no sandbox named {sandbox}");
+    msg.match_indices(&key).any(|(i, _)| {
+        !msg[i + key.len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    })
+}
+
 /// osh sends a failed tool call as the text `{"ok":false,"error":"<message>"}`
 /// (`ops::envelope`); the message is what the owner needs. Any other text is kept whole.
 fn refusal_text(text: String) -> String {
@@ -388,9 +400,7 @@ impl<T: OshTransport> OshClient<T> {
         let args = json!({ "name": sandbox, "repo": { "url": url, "env_var": env_var } });
         match self.transport.call("sandbox_repo_grant", args).await {
             Ok(_) => Ok(()),
-            Err(OshError::Refused(m)) if m.contains(&format!("no sandbox named {sandbox}")) => {
-                Ok(())
-            }
+            Err(OshError::Refused(m)) if names_missing(&m, sandbox) => Ok(()),
             Err(e) => Err(e),
         }
     }
@@ -831,6 +841,12 @@ mod tests {
         t.script(
             "sandbox_repo_grant",
             vec![Err(OshError::Refused("something else".into()))],
+        );
+        assert!(client(t).repo_grant("mh-p-app", "u", "V").await.is_err());
+        let t = FakeTransport::new();
+        t.script(
+            "sandbox_repo_grant",
+            vec![Err(OshError::Refused("no sandbox named mh-p-app2".into()))],
         );
         assert!(client(t).repo_grant("mh-p-app", "u", "V").await.is_err());
     }
