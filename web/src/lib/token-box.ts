@@ -4,10 +4,10 @@ import type { ProjectEntry, TokenStored } from './types'
 export const GITHUB_TOKEN_KIND = 'github_token'
 const LINK_PREFIX = 'https://github.com/'
 
-/** The steps, as the terminal app shows them (src/tui/token_box.rs); keep both in step. */
+/** The steps; 2-4 match the terminal app (src/tui/token_box.rs), step 1 points at the button. */
 export function steps(ownerRepo: string): string[] {
   return [
-    "1. o: open GitHub's page (filled in: 30 days, Contents, Pull requests and Workflows read and write)",
+    "1. open GitHub's page with the button below (filled in: 30 days, Contents, Pull requests and Workflows read and write)",
     `2. under Repository access pick Only select repositories and choose ${ownerRepo}`,
     '3. create it and copy it',
     '4. paste it here and press enter',

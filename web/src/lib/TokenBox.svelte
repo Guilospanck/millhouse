@@ -30,9 +30,10 @@
   const link = $derived(safeLink(entry?.github_token?.link))
 
   async function save() {
+    if (busy) return
     const token = tokenToSend(field)
     field = ''
-    if (token === null || busy) return
+    if (token === null) return
     busy = true
     failed = false
     result = CHECKING

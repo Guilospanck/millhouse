@@ -3,9 +3,9 @@ import { storeGithubToken } from './api'
 import { errorText, ownerRepo, safeLink, steps, summary, tokenToSend } from './token-box'
 
 describe('steps copy', () => {
-  it('steps copy matches the terminal app', () => {
+  it('steps copy matches the terminal app (step 1 names the button)', () => {
     expect(steps('o/r')).toEqual([
-      "1. o: open GitHub's page (filled in: 30 days, Contents, Pull requests and Workflows read and write)",
+      "1. open GitHub's page with the button below (filled in: 30 days, Contents, Pull requests and Workflows read and write)",
       '2. under Repository access pick Only select repositories and choose o/r',
       '3. create it and copy it',
       '4. paste it here and press enter',

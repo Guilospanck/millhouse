@@ -318,7 +318,9 @@
   {#if error}<p class="error" role="alert">{error}</p>{/if}
 
   {#if current.status === 'blocked' && current.blocked_kind === GITHUB_TOKEN_KIND && current.project}
-    <TokenBox project={current.project} reason={current.history.at(-1)?.text} ondone={onchange} />
+    {#key `${current.id}/${current.project}`}
+      <TokenBox project={current.project} reason={current.history.at(-1)?.text} ondone={onchange} />
+    {/key}
   {/if}
 
   <section>
