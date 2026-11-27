@@ -235,8 +235,10 @@ impl App {
     pub fn apply(&mut self, m: Msg) {
         match m {
             Msg::Changed => self.needs_reload = true,
-            Msg::Pane { ticket, ev } => {
-                if let Some(p) = self.panes.get_mut(&ticket) {
+            Msg::Pane { ticket, conn, ev } => {
+                if let Some(p) = self.panes.get_mut(&ticket)
+                    && p.conn() == conn
+                {
                     p.apply(ev);
                 }
             }

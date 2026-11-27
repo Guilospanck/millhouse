@@ -959,7 +959,7 @@ mod pane {
         let (rt, store) = serve("stty raw -echo; cat", port, dir.path());
         let id = new_ticket(&store);
         let (tx, mut rx) = mpsc::channel(64);
-        let input = connect(Api::new(port, TOKEN.into()), port, id, (80, 24), tx);
+        let input = connect(Api::new(port, TOKEN.into()), port, id, 1, (80, 24), tx);
         until_event(&mut rx, |e| *e == PaneEv::Connected).await;
         input.send(Frame::Bytes(b"x".to_vec())).await.unwrap();
         until_output(&mut rx, "x").await;
@@ -974,7 +974,7 @@ mod pane {
         let id = new_ticket(&store);
         let api = Api::new(port, TOKEN.into());
         let (tx, mut rx) = mpsc::channel(64);
-        let _input = connect(api.clone(), port, id.clone(), (80, 24), tx.clone());
+        let _input = connect(api.clone(), port, id.clone(), 1, (80, 24), tx.clone());
         until_event(&mut rx, |e| *e == PaneEv::Connected).await;
         // The server dies: the socket drops.
         rt.shutdown_background();
@@ -982,7 +982,7 @@ mod pane {
         // Back, on the same port and store; the owner's loop connects again with a
         // fresh nonce.
         let (rt2, _) = serve("stty raw -echo; cat", port, dir.path());
-        let input = connect(api, port, id, (80, 24), tx);
+        let input = connect(api, port, id, 2, (80, 24), tx);
         until_event(&mut rx, |e| *e == PaneEv::Connected).await;
         input.send(Frame::Bytes(b"again".to_vec())).await.unwrap();
         until_output(&mut rx, "again").await;

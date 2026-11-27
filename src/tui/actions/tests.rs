@@ -2505,10 +2505,10 @@ fn followed_session_ticket_gets_one_pane() {
     f.app.followed = Some("T-1".into());
     f.app.pane_size.set((100, 30));
     let now = f.now;
-    assert_eq!(
-        sync_panes(&mut f.app, now),
-        vec![("T-1".to_string(), (100, 30))]
-    );
+    let got = sync_panes(&mut f.app, now);
+    assert_eq!(got.len(), 1);
+    assert_eq!((got[0].0.as_str(), got[0].2), ("T-1", (100, 30)));
+    assert_eq!(got[0].1, f.app.panes["T-1"].conn());
     assert_eq!(f.app.panes.len(), 1);
     // already there: nothing to connect again, but it follows the size
     f.app.pane_size.set((90, 20));
@@ -2579,4 +2579,60 @@ fn no_pane_without_a_kept_session() {
     let now = f.now;
     assert!(sync_panes(&mut f.app, now).is_empty());
     assert!(f.app.panes.is_empty());
+}
+
+#[test]
+fn a_huge_pane_connects_at_the_server_bounds() {
+    let mut f = fix();
+    with_sessions(&mut f, &["T-1"]);
+    f.app.followed = Some("T-1".into());
+    f.app.pane_size.set((600, 250));
+    let now = f.now;
+    let got = sync_panes(&mut f.app, now);
+    assert_eq!(got[0].2, (500, 200));
+    assert_eq!(f.app.panes["T-1"].parser.screen().size(), (200, 500));
+}
+
+#[test]
+fn stale_connection_events_are_ignored() {
+    use crate::tui::pane::PaneEv;
+    let mut f = fix();
+    with_sessions(&mut f, &["T-1"]);
+    f.app.followed = Some("T-1".into());
+    let now = f.now;
+    let old = sync_panes(&mut f.app, now)[0].1;
+    f.app
+        .panes
+        .get_mut("T-1")
+        .unwrap()
+        .apply_at(PaneEv::Lost("x".into()), now);
+    let new = sync_panes(&mut f.app, now + Duration::from_secs(1))[0].1;
+    assert_ne!(old, new);
+    for ev in [
+        PaneEv::Connected,
+        PaneEv::Output(b"stale".to_vec()),
+        PaneEv::Exit(None),
+        PaneEv::Lost("old".into()),
+    ] {
+        f.app.apply(Msg::Pane {
+            ticket: "T-1".into(),
+            conn: old,
+            ev,
+        });
+    }
+    let p = &f.app.panes["T-1"];
+    assert_eq!(p.state, PaneState::Connecting);
+    assert!(!p.parser.screen().contents().contains("stale"));
+    f.app.apply(Msg::Pane {
+        ticket: "T-1".into(),
+        conn: new,
+        ev: PaneEv::Output(b"fresh".to_vec()),
+    });
+    assert!(
+        f.app.panes["T-1"]
+            .parser
+            .screen()
+            .contents()
+            .contains("fresh")
+    );
 }

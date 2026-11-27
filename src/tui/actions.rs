@@ -10,7 +10,7 @@ use super::forms::{JumpBox, ProjectForm, TicketForm};
 use super::input::{Action, Dir, KeyCtx, Mouse, key_action};
 use super::layout::{Layout, Part};
 use super::mcp_panel::{self, McpPanel, McpWhat, PanelOut};
-use super::pane::{Pane, PaneState};
+use super::pane::{Pane, PaneState, clamp_size, next_conn};
 use super::state::{App, LiveFocus, LiveTab, Saved};
 use super::tmux;
 use super::view::{Hint, Hit, HitMap, project_names};
@@ -928,8 +928,8 @@ pub const MAX_PANES: usize = 4;
 /// when it shows the `claude` tab, has a kept session and is not done, gets a pane (the
 /// least recently used one is closed past `MAX_PANES`) sized to `app.pane_size`; a lost
 /// pane of it is due again after its backoff; panes of done tickets are closed. Returns
-/// the `(ticket, size)` the caller must `pane::connect` and attach with `set_input`.
-pub fn sync_panes(app: &mut App, now: Instant) -> Vec<(String, (u16, u16))> {
+/// the `(ticket, connection id, size)` the caller must `pane::connect` and attach with `set_input`.
+pub fn sync_panes(app: &mut App, now: Instant) -> Vec<(String, u64, (u16, u16))> {
     let done = |app: &App, id: &str| app.find(id).is_some_and(|t| t.status == Status::Done);
     let wanted = live_ticket(app)
         .filter(|t| {
@@ -951,13 +951,15 @@ pub fn sync_panes(app: &mut App, now: Instant) -> Vec<(String, (u16, u16))> {
     }
     let Some(id) = wanted else { return vec![] };
     let size = app.pane_size.get();
-    let size = (size.0.max(2), size.1.max(2));
+    let size = clamp_size(size);
     if let Some(p) = app.panes.get_mut(&id) {
         p.touch(now);
         p.resize(size.0, size.1);
         if p.due(now) {
             p.state = PaneState::Connecting;
-            return vec![(id, size)];
+            let conn = next_conn();
+            p.begin(conn);
+            return vec![(id, conn, size)];
         }
         return vec![];
     }
@@ -972,8 +974,11 @@ pub fn sync_panes(app: &mut App, now: Instant) -> Vec<(String, (u16, u16))> {
             None => break,
         };
     }
-    app.panes.insert(id.clone(), Pane::new(size, now));
-    vec![(id, size)]
+    let conn = next_conn();
+    let mut p = Pane::new(size, now);
+    p.begin(conn);
+    app.panes.insert(id.clone(), p);
+    vec![(id, conn, size)]
 }
 
 /// Put a ticket the server returned into the board and ask for a reload.

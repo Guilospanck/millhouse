@@ -36,6 +36,18 @@ pub enum PaneState {
     Ended,
 }
 
+/// The sizes the server accepts for a terminal.
+pub fn clamp_size(size: (u16, u16)) -> (u16, u16) {
+    (size.0.clamp(2, 500), size.1.clamp(2, 200))
+}
+
+static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A fresh id for one connection attempt of a pane.
+pub fn next_conn() -> u64 {
+    NEXT_CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The first retry waits this long; each next one twice as long, up to `RETRY_MAX`.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(10);
@@ -48,12 +60,16 @@ pub struct Pane {
     /// Failed attempts since the last good connection.
     attempts: u32,
     last_used: Instant,
+    /// The connection whose events count; others are late and ignored.
+    conn: u64,
 }
 
 impl Pane {
     /// A pane that is connecting; `size` is `(cols, rows)`. No scrollback: tmux keeps it.
     pub fn new(size: (u16, u16), now: Instant) -> Pane {
+        let size = clamp_size(size);
         Pane {
+            conn: 0,
             parser: vt100::Parser::new(size.1, size.0, 0),
             state: PaneState::Connecting,
             input: None,
@@ -66,6 +82,15 @@ impl Pane {
     /// The channel of the connection just spawned by [`connect`].
     pub fn set_input(&mut self, input: mpsc::Sender<Frame>) {
         self.input = Some(input);
+    }
+
+    /// Start a new connection: its events are the only ones taken from now on.
+    pub fn begin(&mut self, conn: u64) {
+        self.conn = conn;
+    }
+
+    pub fn conn(&self) -> u64 {
+        self.conn
     }
 
     pub fn touch(&mut self, now: Instant) {
@@ -122,6 +147,7 @@ impl Pane {
 
     /// Resize the screen, and tell the server when the size changed.
     pub fn resize(&mut self, cols: u16, rows: u16) {
+        let (cols, rows) = clamp_size((cols, rows));
         let (r, c) = self.parser.screen().size();
         if (c, r) == (cols, rows) {
             return;
@@ -150,14 +176,16 @@ pub fn connect(
     api: Api,
     port: u16,
     ticket: String,
+    conn: u64,
     size: (u16, u16),
     tx: mpsc::Sender<Msg>,
 ) -> mpsc::Sender<Frame> {
+    let size = clamp_size(size);
     let (input, rx) = mpsc::channel(256);
     tokio::spawn(async move {
         let send = |ev| {
             let (tx, ticket) = (tx.clone(), ticket.clone());
-            async move { tx.send(Msg::Pane { ticket, ev }).await.is_ok() }
+            async move { tx.send(Msg::Pane { ticket, conn, ev }).await.is_ok() }
         };
         match run(&api, port, &ticket, size, rx, &send).await {
             Ok(Some(ev)) => {
@@ -251,6 +279,14 @@ mod tests {
         let mut p = pane();
         p.apply(PaneEv::Output(b"hello".to_vec()));
         assert!(p.parser.screen().contents().contains("hello"));
+    }
+
+    #[test]
+    fn size_is_clamped_to_what_the_server_accepts() {
+        assert_eq!(clamp_size((600, 250)), (500, 200));
+        assert_eq!(clamp_size((0, 1)), (2, 2));
+        let p = Pane::new((600, 250), Instant::now());
+        assert_eq!(p.parser.screen().size(), (200, 500));
     }
 
     #[test]

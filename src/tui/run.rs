@@ -824,8 +824,15 @@ async fn event_loop(
         if let Err(e) = drawn {
             break Err(e);
         }
-        for (id, size) in sync_panes(&mut app, Instant::now()) {
-            let input = pane::connect(api.clone(), conn.port, id.clone(), size, tx.clone());
+        for (id, conn_id, size) in sync_panes(&mut app, Instant::now()) {
+            let input = pane::connect(
+                api.clone(),
+                conn.port,
+                id.clone(),
+                conn_id,
+                size,
+                tx.clone(),
+            );
             if let Some(p) = app.panes.get_mut(&id) {
                 p.set_input(input);
             }

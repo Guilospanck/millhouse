@@ -177,6 +177,8 @@ pub enum Msg {
     /// Something happened to a ticket's session pane connection.
     Pane {
         ticket: String,
+        /// The connection it comes from (see `Pane::begin`).
+        conn: u64,
         ev: super::pane::PaneEv,
     },
     SavedPage {
