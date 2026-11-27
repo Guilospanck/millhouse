@@ -1,0 +1,14 @@
+# Session pane: manual checks
+
+Run these by hand against a real sandbox, with your own tmux and terminal app. Automated tests use fakes and never touch a real sandbox, so these checks are the only proof that the pane works with Claude Code itself.
+
+Before you start: `millhouse serve` is running, the ticket has an agent session (it has been worked on), and `millhouse tui` runs inside tmux.
+
+- [ ] 1. `ctrl-]` is not bound by Claude Code 2.1.332: start a bare `claude` in a terminal and press `ctrl-]`. Nothing should happen. If Claude Code takes the key, the pane cannot leave with `ctrl-]`; stop and report it.
+- [ ] 2. `esc` interrupts Claude from inside the pane: open the ticket's session with `enter` on the `claude` tab, give Claude a long task, press `esc`. Claude stops the current step, and the pane still shows the session.
+- [ ] 3. `/clear`, `@file` completion and an image paste work inside the pane: type `/clear` and check the conversation resets; type `@` and a file name and check the completion list appears; paste a screenshot (`ctrl-v` in the session) and check Claude reports the image.
+- [ ] 4. The terminal app's pane and the web page attached to the same ticket keep both alive: open the session in the terminal app and the same ticket on the web page; work in both for a few minutes; neither drops, and the agent keeps working.
+- [ ] 5. Sleep the laptop for 2 minutes, then wake it: the agent kept working while the laptop slept, and the pane reconnects on its own (within about 10 seconds of waking).
+- [ ] 6. A remote computer over the ssh tunnel shows the pane: with a ticket on a computer listed in `computers.toml`, switch the board to it (`:` then `computer <name>`), open the session with `enter` on the `claude` tab, and check the pane shows that computer's session.
+
+Record the result of each check here, with the date and the Claude Code and tmux versions.
