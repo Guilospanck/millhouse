@@ -3,7 +3,6 @@
 //! The app never binds Alt+hjkl, Alt+arrows, Alt+f or C-a: tmux owns them.
 
 use super::layout::Part;
-use super::state::LiveTab;
 use super::view::{Hit, HitMap};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -32,16 +31,12 @@ pub enum Dir {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Move(Dir),
-    /// `{` / `}`: pick the older / newer tool box in the live part.
-    PickBox(Dir),
     Lane(Dir),
     Project(Dir),
     NextTab,
     FocusPart(Dir),
     NextNeedsYou,
     Open,
-    /// Type to the running agent.
-    Message,
     NewTicket,
     NewProject,
     /// `R`: refresh the owner's Claude setup in the project's sandboxes.
@@ -52,14 +47,12 @@ pub enum Action {
     Unqueue,
     Hide(Part),
     Zoom,
-    /// `enter` / `i` on the live part's `claude` tab: every key goes to the agent's session.
+    /// `enter` / `i` on the agents view: every key goes to the selected agent's session.
     EnterSession,
     /// `ctrl-]` in the session.
     LeaveSession,
     /// A key pressed in the session, for the pane.
     SessionKey(KeyEvent),
-    /// `v`: switch the live part between the `claude` and `steps` tabs.
-    ToggleLiveTab,
     /// `p`: hand the steered session back to the pipeline (`/next`).
     HandBack,
     /// `a`: toggle "ask before each step" for the ticket.
@@ -75,8 +68,6 @@ pub enum Action {
     StartServer,
     /// Open the MCP panel.
     Mcp,
-    /// Follow the end of the live feed.
-    FollowEnd,
     Click(Hit),
     DoubleClick(Hit),
     Scroll(Part, i32),
@@ -91,7 +82,6 @@ pub struct KeyCtx {
     pub zoomed: bool,
     /// Every key goes to the session pane.
     pub in_session: bool,
-    pub live_tab: LiveTab,
     /// `t` acts on a ticket that is blocked on the GitHub token.
     pub token_blocked: bool,
     /// The left part is on a project row whose token is expiring or not recorded.
@@ -100,10 +90,16 @@ pub struct KeyCtx {
 
 /// Every bound key and what it does, for the `?` overlay.
 pub const KEYS: &[(&str, &str)] = &[
-    ("j / k", "move down / up in the focused part"),
-    ("h / l", "previous / next lane of the board"),
+    (
+        "j / k",
+        "move down / up in the focused part (the agents view: agent)",
+    ),
+    (
+        "h / l",
+        "previous / next lane of the board (not in the agents view)",
+    ),
     ("J / K", "next / previous project"),
-    ("tab", "next ticket with an agent session"),
+    ("tab", "next agent"),
     (
         "ctrl-h/j/k/l",
         "focus the part to the left / below / above / right",
@@ -111,15 +107,6 @@ pub const KEYS: &[(&str, &str)] = &[
     ("n", "next ticket that needs you"),
     ("enter", "open the ticket, or answer its question"),
     (":q + enter", "quit"),
-    (
-        "{ / }, enter",
-        "in the zoomed live part: pick a tool box, expand or collapse it",
-    ),
-    (
-        "i",
-        "type to the agent (live part); no step running: tab follow-up / quick",
-    ),
-    ("h / l", "in the live part: agents list / transcript"),
     ("c", "new ticket"),
     ("N", "new project"),
     (
@@ -128,7 +115,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "H / L",
-        "move the card to the previous / next lane (not in the live part)",
+        "move the card to the previous / next lane (not in the agents view)",
     ),
     ("e", "edit the ticket"),
     ("q", "queue the ticket"),
@@ -136,19 +123,17 @@ pub const KEYS: &[(&str, &str)] = &[
     ("[ / - / ]", "hide or show the left part / board / details"),
     ("z", "zoom the focused part (z or esc goes back)"),
     ("esc", "leave zoom"),
-    ("enter/i", "go into the agent's session (ctrl-] leaves)"),
-    ("ctrl-]", "leave the agent's session"),
     (
-        "v",
-        "switch the live part between the agent's session and step output",
+        "enter/i",
+        "agents view: go into the selected agent's session (ctrl-] leaves)",
     ),
+    ("ctrl-]", "leave the agent's session"),
     ("p", "hand the session back to the pipeline (/next)"),
     ("a", "toggle ask before each step"),
     (
         "t",
         "shell in the ticket's worktree (tmux); on a token-blocked ticket, the token box",
     ),
-    ("G", "follow the end of the live feed"),
     ("/", "search"),
     ("?", "this list"),
     (": or cmd-k", "jump box: a ticket, a project or a command"),
@@ -169,27 +154,15 @@ pub fn newline_key(shift_enter: bool) -> &'static str {
     }
 }
 
-/// [`KEYS`] with the new-line key of this terminal after the `i` row, for the `?` overlay.
+/// [`KEYS`] with the new-line key of this terminal after the `enter` row, for the `?`
+/// overlay.
 pub fn keys(shift_enter: bool) -> Vec<(&'static str, &'static str)> {
     let mut v = KEYS.to_vec();
     let at = v
         .iter()
-        .position(|(k, _)| *k == "i")
+        .position(|(k, _)| *k == "enter")
         .map_or(v.len(), |i| i + 1);
-    v.insert(
-        at,
-        (
-            newline_key(shift_enter),
-            "new line in the message and answer boxes",
-        ),
-    );
-    v.insert(
-        at + 1,
-        (
-            "paste a path",
-            "message box: an image file's path (or a dragged file) adds the image",
-        ),
-    );
+    v.insert(at, (newline_key(shift_enter), "new line in the answer box"));
     v
 }
 
@@ -221,28 +194,28 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
     if m.intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META) {
         return None;
     }
-    let on_claude = ctx.focus == Part::Live && ctx.live_tab == LiveTab::Claude;
+    let on_live = ctx.focus == Part::Live;
     match k.code {
         KeyCode::Tab => Some(NextTab),
-        KeyCode::Enter if on_claude => Some(EnterSession),
+        KeyCode::Enter if on_live => Some(EnterSession),
         KeyCode::Enter => Some(Open),
         KeyCode::Esc => ctx.zoomed.then_some(Zoom),
         KeyCode::Char(c) => Some(match c {
             'j' => Move(Dir::Down),
             'k' => Move(Dir::Up),
+            // the agents view has no lanes
+            'h' | 'l' if on_live => return None,
             'h' => Lane(Dir::Left),
             'l' => Lane(Dir::Right),
             'J' => Project(Dir::Down),
             'K' => Project(Dir::Up),
             'n' => NextNeedsYou,
-            'i' if on_claude => EnterSession,
-            'i' => Message,
-            'v' if ctx.focus == Part::Live => ToggleLiveTab,
+            'i' if on_live => EnterSession,
             'c' => NewTicket,
             'N' => NewProject,
             'R' => RefreshAgents,
-            // the live part's keys are its own: `H`/`L` move cards from the other parts only
-            'H' | 'L' if ctx.focus == Part::Live => return None,
+            // the agents view's keys are its own: `H`/`L` move cards from the other parts only
+            'H' | 'L' if on_live => return None,
             'H' => MoveCard(Dir::Left),
             'L' => MoveCard(Dir::Right),
             'p' => HandBack,
@@ -262,9 +235,6 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
             'Q' => Quit,
             'S' => StartServer,
             'M' => Mcp,
-            'G' => FollowEnd,
-            '{' => PickBox(Dir::Up),
-            '}' => PickBox(Dir::Down),
             _ => return None,
         }),
         _ => None,

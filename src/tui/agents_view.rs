@@ -183,9 +183,9 @@ pub fn select_from_board(app: &mut App) {
     {
         app.followed = Some(id);
         app.agent = super::agents::AgentKey::Main;
-        app.live_scroll = 0;
         on_follow(app);
     }
+    reveal(app);
 }
 
 /// `j/k` in the list: the next or previous agent (no wrapping; with none selected, the first
@@ -206,6 +206,84 @@ pub fn select_agent(app: &mut App, dir: i32) {
         (Some(i), false) => i.saturating_sub(1),
     };
     select_ticket(app, &rows[i].ticket.clone());
+    reveal(app);
+}
+
+/// One display line of the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListLine {
+    /// `<computer> › <project>` of the agent row `n` (the first of its group).
+    Header(usize),
+    /// The ` <mark> <id> <title>` line of agent row `n`.
+    Title(usize),
+    /// The step line of agent row `n`.
+    Step(usize),
+}
+
+/// The lines of the list for `rows`: a header at the start of each computer and project
+/// group, then two lines for each agent.
+pub fn list_lines(rows: &[AgentRow]) -> Vec<ListLine> {
+    let mut out = vec![];
+    for (i, r) in rows.iter().enumerate() {
+        if i == 0 || (&rows[i - 1].computer, &rows[i - 1].project) != (&r.computer, &r.project) {
+            out.push(ListLine::Header(i));
+        }
+        out.push(ListLine::Title(i));
+        out.push(ListLine::Step(i));
+    }
+    out
+}
+
+/// The most the list can scroll with `height` rows to show it in.
+pub fn max_scroll(lines: usize, height: usize) -> usize {
+    lines.saturating_sub(height)
+}
+
+/// The wheel: scroll the list `n` lines down (or up), within its lines.
+pub fn scroll_list(app: &mut App, down: bool, n: usize) {
+    let lines = list_lines(&agent_rows(app)).len();
+    let max = max_scroll(lines, app.agents_height.get() as usize);
+    let at = app.agents_scroll.min(max);
+    app.agents_scroll = if down {
+        (at + n).min(max)
+    } else {
+        at.saturating_sub(n)
+    };
+}
+
+/// Scroll the list so the selected agent's two lines are shown (its header too when that
+/// fits), using the height the list was last drawn at.
+pub fn reveal(app: &mut App) {
+    let h = app.agents_height.get() as usize;
+    if h == 0 {
+        return;
+    }
+    let rows = agent_rows(app);
+    let lines = list_lines(&rows);
+    let Some(i) = app
+        .agent_sel
+        .as_deref()
+        .and_then(|id| rows.iter().position(|r| r.ticket == id))
+    else {
+        app.agents_scroll = app.agents_scroll.min(max_scroll(lines.len(), h));
+        return;
+    };
+    let at = lines
+        .iter()
+        .position(|l| *l == ListLine::Title(i))
+        .unwrap_or(0);
+    // the header sits just above the first agent of its group
+    let top = match at.checked_sub(1).and_then(|p| lines.get(p)) {
+        Some(ListLine::Header(_)) if h >= 3 => at - 1,
+        _ => at,
+    };
+    let bottom = at + 1; // its step line
+    if top < app.agents_scroll {
+        app.agents_scroll = top;
+    } else if bottom >= app.agents_scroll + h {
+        app.agents_scroll = bottom + 1 - h;
+    }
+    app.agents_scroll = app.agents_scroll.min(max_scroll(lines.len(), h));
 }
 
 #[cfg(test)]

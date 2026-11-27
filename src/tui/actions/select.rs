@@ -28,9 +28,9 @@ pub fn after_reload(app: &mut App) {
     crate::tui::agents_view::select_from_board(app);
 }
 
-/// When the followed ticket is not active (see `after_reload`): when the followed ticket is not active (none, or it left `working` and
-/// `needs_you`), follow a working ticket, the chosen project's first, else any. With nothing
-/// working, a finished followed ticket stays, so its transcript can still be read.
+/// When the followed ticket is not active (none, or it left `working` and `needs_you`),
+/// follow a working ticket: the chosen project's first, else any. With nothing working, a
+/// finished followed ticket stays, so its transcript can still be read.
 pub fn follow_working(app: &mut App) {
     let active = |s: &Status| matches!(s, Status::Working | Status::NeedsYou);
     if app
@@ -56,8 +56,6 @@ pub fn follow_working(app: &mut App) {
     {
         app.followed = Some(id);
         app.agent = AgentKey::Main;
-        app.live_scroll = 0;
-        app.clear_boxes();
         super::on_follow(app);
     }
 }
@@ -230,48 +228,22 @@ pub fn step_left(app: &mut App, down: bool, n: usize) {
         LeftRow::Agent(id, key) => {
             select_ticket(app, &id);
             app.agent = key;
-            app.live_scroll = 0;
         }
     }
 }
 
-/// `tab`: follow the next ticket of the current project that has a kept session and is
-/// working, needs you or is in review, in board order (wrapping).
+/// `tab`: select the next agent of the agents view, wrapping at the end.
 pub fn next_tab(app: &mut App) {
-    let project = app.project.clone().or_else(|| {
-        app.followed
-            .as_deref()
-            .and_then(|id| app.find(id))
-            .and_then(|t| t.project.clone())
-    });
-    let live = |t: &&crate::ticket::Ticket| {
-        t.project == project
-            && matches!(
-                t.status,
-                Status::Working | Status::NeedsYou | Status::InReview
-            )
-            && super::kept_session(app, &t.id).is_some()
-    };
-    let at = app
-        .followed
-        .as_deref()
-        .or(app.ticket.as_deref())
-        .and_then(|id| app.tickets.iter().position(|t| t.id == id));
-    let after = at.map_or(0, |i| i + 1);
-    let next = app
-        .tickets
-        .iter()
-        .skip(after)
-        .find(live)
-        .or_else(|| app.tickets.iter().find(live))
-        .map(|t| t.id.clone());
-    if let Some(id) = next
-        && app.followed.as_deref() != Some(id.as_str())
-    {
-        app.followed = Some(id);
-        app.agent = AgentKey::Main;
-        app.live_scroll = 0;
+    let rows = crate::tui::agents_view::agent_rows(app);
+    if rows.is_empty() {
+        return;
     }
+    let at = app
+        .agent_sel
+        .as_deref()
+        .and_then(|id| rows.iter().position(|r| r.ticket == id));
+    let next = at.map_or(0, |i| (i + 1) % rows.len());
+    select_ticket(app, &rows[next].ticket.clone());
 }
 
 /// `ctrl-h/j/k/l`: the visible part in that direction. Nothing while a part is zoomed.

@@ -1,9 +1,7 @@
 use super::*;
-use crate::live::Event;
 use crate::tui::agents::AgentKey;
 use crate::tui::forms::tests::ticket;
 use crate::tui::pane::{Pane, PaneState};
-use crate::tui::state::{LiveFocus, LiveTab};
 use crate::tui::token_box::{TokenBox, TokenWhy};
 use crate::tui::view::Hit;
 use crossterm::event::{
@@ -193,8 +191,6 @@ fn fix() -> Fix {
     ]);
     app.loaded();
     app.project = Some("proj".into());
-    // the live-part tests below are about the step output; the session has its own
-    app.live_tab = LiveTab::Steps;
     Fix {
         fake: Fake::default(),
         tmux: FakeTmux::default(),
@@ -940,6 +936,7 @@ async fn shell_goes_through_tmux() {
 /// The runner's chat for `id` with a kept session `session`.
 fn kept(f: &mut Fix, id: &str, session: Option<&str>) {
     f.app.followed = Some(id.into());
+    f.app.agent_sel = Some(id.into());
     f.app.runner = Some(json!({"tickets": [], "chat": {
         id: {"session": session.is_some(), "session_id": session, "queued": [], "start": null}}}));
 }
@@ -958,7 +955,7 @@ fn live_pane(
     p.apply_at(PaneEv::Output(feed.to_vec()), f.now);
     f.app.panes.insert(id.into(), p);
     f.app.followed = Some(id.into());
-    f.app.live_tab = LiveTab::Claude;
+    f.app.agent_sel = Some(id.into());
     f.layout.focus = Part::Live;
     rx
 }
@@ -975,8 +972,7 @@ fn bytes(rx: &mut tokio::sync::mpsc::Receiver<crate::tui::pane::Frame>) -> Vec<V
 async fn enter_session_needs_a_live_pane() {
     use crate::tui::pane::PaneEv;
     let mut f = fix();
-    f.app.followed = Some("T-1".into());
-    f.app.live_tab = LiveTab::Claude;
+    f.app.agent_sel = Some("T-1".into());
     f.layout.focus = Part::Live;
     f.key(KeyCode::Enter).await;
     assert_eq!(
@@ -1002,7 +998,6 @@ async fn enter_session_needs_a_live_pane() {
         .unwrap()
         .apply_at(PaneEv::Connected, now);
     f.layout.focus = Part::Board;
-    f.app.live_tab = LiveTab::Claude;
     f.act(Action::EnterSession).await;
     assert!(f.app.in_session);
     assert_eq!(f.layout.focus, Part::Live);
@@ -1101,41 +1096,33 @@ async fn paste_in_session_is_one_bracketed_send() {
 }
 
 #[tokio::test]
-async fn tab_cycles_session_tickets() {
+async fn tab_cycles_the_agents_and_wraps() {
     let mut f = fix();
     // T-1 working, T-2 needs you, T-3 blocked, T-5 in review, T-9 is another project
-    with_sessions(&mut f, &["T-1", "T-3", "T-5", "T-8", "T-9"]);
-    f.app.followed = Some("T-1".into());
-    f.key(KeyCode::Tab).await;
-    assert_eq!(
-        f.app.followed.as_deref(),
-        Some("T-5"),
-        "blocked and done are skipped"
-    );
-    f.key(KeyCode::Tab).await;
-    assert_eq!(f.app.followed.as_deref(), Some("T-1"), "wraps");
-    assert_eq!(f.app.live_tab, LiveTab::Claude);
-    // no kept session: stays
-    with_sessions(&mut f, &[]);
-    f.key(KeyCode::Tab).await;
-    assert_eq!(f.app.followed.as_deref(), Some("T-1"));
+    with_sessions(&mut f, &["T-1", "T-2", "T-3", "T-5", "T-8", "T-9"]);
+    let mut seen = vec![];
+    for _ in 0..4 {
+        f.key(KeyCode::Tab).await;
+        seen.push(f.app.agent_sel.clone().unwrap());
+    }
+    assert_eq!(seen, ["T-2", "T-1", "T-5", "T-2"], "needs you first; wraps");
+    assert_eq!(f.app.ticket.as_deref(), Some("T-2"), "the board follows");
+    // no kept session and nothing working: nothing to pick
+    let mut g = fix();
+    g.app.tickets.retain(|t| t.id != "T-1");
+    g.key(KeyCode::Tab).await;
+    assert_eq!(g.app.agent_sel, None);
 }
 
 #[tokio::test]
-async fn following_picks_the_default_tab_and_leaves_the_session() {
+async fn selecting_another_agent_leaves_the_session() {
     let mut f = fix();
     with_sessions(&mut f, &["T-1", "T-5"]);
-    f.app.followed = Some("T-1".into());
+    f.app.agent_sel = Some("T-1".into());
     f.app.in_session = true;
-    f.app.live_tab = LiveTab::Steps;
     f.act(Action::NextTab).await;
     assert_eq!(f.app.followed.as_deref(), Some("T-5"));
-    assert_eq!(f.app.live_tab, LiveTab::Claude);
     assert!(!f.app.in_session);
-    with_sessions(&mut f, &["T-1"]);
-    f.act(Action::Click(Hit::Agent("T-2".into(), AgentKey::Main)))
-        .await;
-    assert_eq!(f.app.live_tab, LiveTab::Steps, "no kept session");
 }
 
 #[tokio::test]
@@ -1144,11 +1131,6 @@ async fn focus_change_leaves_the_session() {
     f.app.in_session = true;
     f.layout.focus = Part::Live;
     f.act(Action::FocusPart(Dir::Up)).await;
-    assert!(!f.app.in_session);
-    f.app.in_session = true;
-    f.app.live_tab = LiveTab::Claude;
-    f.act(Action::ToggleLiveTab).await;
-    assert_eq!(f.app.live_tab, LiveTab::Steps);
     assert!(!f.app.in_session);
 }
 
@@ -1166,14 +1148,13 @@ async fn wheel_over_the_pane_goes_to_the_pane() {
     let mut rx = live_pane(&mut f, "T-1", b"\x1b[?1000h\x1b[?1006h");
     f.app.pane_origin.set((10, 12));
     f.app.pane_size.set((40, 15));
-    notes(&mut f, 20);
     f.mouse(MouseEventKind::ScrollUp, 12, 14, &pane_hits())
         .await;
     assert_eq!(bytes(&mut rx), [b"\x1b[<64;3;3M".to_vec()]);
     f.mouse(MouseEventKind::ScrollDown, 12, 14, &pane_hits())
         .await;
     assert_eq!(bytes(&mut rx), [b"\x1b[<65;3;3M".to_vec()]);
-    assert_eq!(f.app.live_scroll, 0, "the feed did not scroll");
+    assert_eq!(f.app.agents_scroll, 0, "the list did not scroll");
     // over the board it is the old behaviour
     f.mouse(MouseEventKind::ScrollUp, 5, 3, &pane_hits()).await;
     assert!(bytes(&mut rx).is_empty());
@@ -1207,7 +1188,7 @@ async fn click_on_the_pane_enters_and_forwards() {
 async fn p_hands_the_session_back_and_says_how() {
     let mut f = fix();
     f.layout.focus = Part::Live;
-    f.app.followed = Some("T-1".into());
+    f.app.agent_sel = Some("T-1".into());
     f.key(KeyCode::Char('p')).await;
     assert_eq!(f.fake.calls(), ["hand_back T-1"]);
     assert_eq!(f.flash().as_deref(), Some("handed back: /next typed"));
@@ -1230,7 +1211,7 @@ async fn p_hands_the_session_back_and_says_how() {
 async fn a_toggles_ask_before_each_step_from_what_the_runner_shows() {
     let mut f = fix();
     f.layout.focus = Part::Live;
-    f.app.followed = Some("T-1".into());
+    f.app.agent_sel = Some("T-1".into());
     f.app.runner = Some(json!({"tickets": [{"id": "T-1", "held": false}], "chat": {}}));
     f.key(KeyCode::Char('a')).await;
     assert_eq!(f.fake.calls(), ["ask_before T-1 true"]);
@@ -1268,10 +1249,7 @@ fn hits() -> HitMap {
         Rect::new(0, 61, 10, 1),
         Hit::Agent("T-1".into(), AgentKey::Main),
     );
-    h.push(
-        Rect::new(0, 62, 10, 1),
-        Hit::Tab(AgentKey::SubAgent("h".into())),
-    );
+    h.push(Rect::new(0, 62, 10, 1), Hit::AgentRow("T-5".into()));
     h.push(Rect::new(0, 63, 10, 1), Hit::RunStep("T-8".into(), 1, 2));
     h
 }
@@ -1387,9 +1365,11 @@ async fn other_clicks_select_and_focus() {
         (f.app.ticket.as_deref(), f.app.followed.as_deref()),
         (Some("T-1"), Some("T-1"))
     );
-    f.act(Action::Click(Hit::Tab(AgentKey::SubAgent("h".into()))))
-        .await;
-    assert_eq!(f.app.agent, AgentKey::SubAgent("h".into()));
+    f.app.in_session = true;
+    f.act(Action::Click(Hit::AgentRow("T-5".into()))).await;
+    assert_eq!(f.app.agent_sel, None, "no kept session: not listed");
+    assert_eq!(f.app.ticket.as_deref(), Some("T-5"));
+    assert!(!f.app.in_session);
     assert_eq!(f.layout.focus, Part::Live);
     f.act(Action::Click(Hit::RunStep("T-8".into(), 1, 2))).await;
     assert_eq!(f.app.run_sel, Some((1, 2)));
@@ -1532,39 +1512,6 @@ async fn the_search_box_ignores_private_use_characters() {
     assert_eq!(f.app.search.as_deref(), Some("a"));
 }
 
-fn notes(f: &mut Fix, n: u64) {
-    for i in 1..=n {
-        f.app.apply_live(
-            "T-1",
-            &Event::Note {
-                seq: i,
-                text: format!("line {i}"),
-            },
-        );
-    }
-}
-
-#[tokio::test]
-async fn wheel_up_on_live_leaves_the_end_and_g_follows_again() {
-    let mut f = fix();
-    f.app.followed = Some("T-1".into());
-    notes(&mut f, 20);
-    f.act(Action::Scroll(Part::Live, -1)).await;
-    assert_eq!(f.app.live_scroll, 3);
-    f.act(Action::Scroll(Part::Live, 1)).await;
-    assert_eq!(f.app.live_scroll, 0);
-    f.act(Action::Scroll(Part::Live, -100)).await;
-    assert_eq!(f.app.live_scroll, 19, "bounded by the feed");
-    f.act(Action::FollowEnd).await;
-    assert_eq!(f.app.live_scroll, 0);
-    // j and k scroll one line when the live part has the focus
-    f.layout.focus = Part::Live;
-    f.key(KeyCode::Char('k')).await;
-    assert_eq!(f.app.live_scroll, 1);
-    f.key(KeyCode::Char('j')).await;
-    assert_eq!(f.app.live_scroll, 0);
-}
-
 #[tokio::test]
 async fn clicking_a_saved_step_starts_its_transcript_and_a_new_ticket_drops_it() {
     let mut f = fix();
@@ -1603,10 +1550,8 @@ fn a_ticket_that_starts_working_later_is_followed() {
     assert_eq!(f.app.followed.as_deref(), Some("T-1"));
     // the followed ticket finished (in review): the working one takes its place
     f.app.followed = Some("T-5".into());
-    f.app.live_scroll = 7;
     crate::tui::actions::follow_working(&mut f.app);
     assert_eq!(f.app.followed.as_deref(), Some("T-1"));
-    assert_eq!(f.app.live_scroll, 0);
     // an active followed ticket (one that asks) is kept
     f.app.followed = Some("T-2".into());
     crate::tui::actions::follow_working(&mut f.app);
@@ -2036,700 +1981,47 @@ async fn enter_with_the_details_hidden_shows_them() {
     assert_eq!(f.layout.focus, Part::Details);
 }
 
-// ---- message box
-
-fn running(f: &mut Fix, claude: bool, job: Value) {
-    f.app.followed = Some("T-1".into());
-    f.app.runner = Some(json!({"tickets": [{"id": "T-1", "claude": claude, "job": job}]}));
-}
-
-fn chat(f: &mut Fix, id: &str, session: bool, start: Value) {
-    f.app.followed = Some(id.into());
-    f.app.runner = Some(json!({"tickets": [], "chat": {
-        id: {"session": session, "queued": [], "start": start}}}));
-}
-
-fn sub_with_id(f: &mut Fix, call: &str, agent_id: &str) {
-    f.app.apply_live(
-        "T-1",
-        &Event::Tool {
-            seq: 1,
-            id: call.into(),
-            parent: None,
-            tool: "Agent".into(),
-            summary: String::new(),
-            diff: None,
-            todos: None,
-            to: None,
-            description: Some("find auth code".into()),
-        },
-    );
-    f.app.apply_live(
-        "T-1",
-        &Event::ToolResult {
-            seq: 2,
-            r#for: call.into(),
-            parent: None,
-            ok: true,
-            head: String::new(),
-            lines: 0,
-            agent_id: Some(agent_id.into()),
-        },
-    );
-}
-
-#[tokio::test]
-async fn i_focuses_the_input_and_enter_sends() {
-    let mut f = fix();
-    running(&mut f, true, json!("j"));
-    f.key(KeyCode::Char('i')).await;
-    match &f.ui.overlay {
-        Some(Overlay::Message(b)) => {
-            assert_eq!(
-                (b.ticket.as_str(), b.mode, b.target.as_deref()),
-                ("T-1", Mode::FollowUp, None)
-            )
-        }
-        _ => panic!("no message box"),
-    }
-    f.type_str("hi").await;
-    f.key(KeyCode::Enter).await;
-    assert_eq!(f.fake.calls(), ["message T-1 hi follow_up -"]);
-    assert!(f.ui.overlay.is_none());
-    assert_eq!(f.app.flash_text(f.now), Some("message sent"));
-    let sent = &f.app.sent["T-1"];
-    assert_eq!((sent.len(), sent[0].text.as_str()), (1, "hi"));
-    let age = (time::OffsetDateTime::now_utc() - sent[0].at).whole_seconds();
-    assert!((0..60).contains(&age), "a real timestamp: {age}");
-}
-
-#[tokio::test]
-async fn i_works_for_a_queued_message_and_a_pending_follow_up() {
-    for (id, session, start) in [
-        ("T-4", false, json!(null)),
-        ("T-5", true, json!("follow_up")),
-    ] {
-        let mut f = fix();
-        chat(&mut f, id, session, start);
-        f.key(KeyCode::Char('i')).await;
-        assert!(matches!(f.ui.overlay, Some(Overlay::Message(_))), "{id}");
-    }
-}
-
-#[tokio::test]
-async fn tab_switches_to_typing_into_the_session() {
-    let mut f = fix();
-    chat(&mut f, "T-5", true, json!(null));
-    f.key(KeyCode::Char('i')).await;
-    f.key(KeyCode::Tab).await;
-    f.type_str("why").await;
-    *f.fake.reply.borrow_mut() = Some(Sent::Started);
-    f.key(KeyCode::Enter).await;
-    assert_eq!(f.fake.calls(), ["message T-5 why quick -"]);
-    assert_eq!(
-        f.app.flash_text(f.now),
-        Some("message typed into the session")
-    );
-}
-
-#[tokio::test]
-async fn tab_in_the_input_switches_back_and_never_changes_the_agent() {
-    let mut f = fix();
-    chat(&mut f, "T-5", true, json!(null));
-    f.key(KeyCode::Char('i')).await;
-    f.key(KeyCode::Tab).await;
-    f.key(KeyCode::Tab).await;
-    f.type_str("go").await;
-    *f.fake.reply.borrow_mut() = Some(Sent::Started);
-    f.key(KeyCode::Enter).await;
-    assert_eq!(f.fake.calls(), ["message T-5 go follow_up -"]);
-    assert_eq!(f.app.flash_text(f.now), Some("follow-up run started"));
-    // a running agent has no choice: tab does nothing, and the agent stays put
-    let mut g = fix();
-    running(&mut g, true, json!("j"));
-    sub_with_id(&mut g, "h1", "a6f2");
-    g.key(KeyCode::Char('i')).await;
-    g.key(KeyCode::Tab).await;
-    g.type_str("x").await;
-    g.key(KeyCode::Enter).await;
-    assert_eq!(g.fake.calls(), ["message T-1 x follow_up -"]);
-    assert_eq!(g.app.agent, AgentKey::Main);
-    // the agent tabs are picked by a click now; tab walks the tickets
-    g.act(Action::Click(Hit::Tab(AgentKey::SubAgent("h1".into()))))
-        .await;
-    assert_eq!(g.app.agent, AgentKey::SubAgent("h1".into()));
-}
-
-#[tokio::test]
-async fn tab_reaches_the_box_zoomed_and_not_zoomed() {
-    for zoomed in [false, true] {
-        let mut f = fix();
-        chat(&mut f, "T-5", true, json!(null));
-        f.layout.focus = Part::Live;
-        if zoomed {
-            f.key(KeyCode::Char('z')).await;
-            assert_eq!(f.layout.zoom, Some(Part::Live));
-        }
-        f.key(KeyCode::Char('i')).await;
-        f.key(KeyCode::Tab).await;
-        match &f.ui.overlay {
-            Some(Overlay::Message(b)) => assert_eq!(b.mode, Mode::Quick, "zoomed {zoomed}"),
-            _ => panic!("no message box, zoomed {zoomed}"),
-        }
-    }
-}
-
-#[tokio::test]
-async fn a_queued_reply_flashes_queued_and_leaves_no_sent_row() {
-    let mut f = fix();
-    chat(&mut f, "T-4", false, json!(null));
-    *f.fake.reply.borrow_mut() = Some(Sent::Queued);
-    f.key(KeyCode::Char('i')).await;
-    f.type_str("later").await;
-    f.key(KeyCode::Enter).await;
-    assert_eq!(f.app.flash_text(f.now), Some("message queued"));
-    assert!(f.app.sent.get("T-4").is_none_or(Vec::is_empty));
-}
-
-#[tokio::test]
-async fn every_successful_send_asks_for_a_reload() {
-    for reply in [Sent::Sent, Sent::Queued, Sent::Started] {
-        let mut f = fix();
-        chat(&mut f, "T-4", false, json!(null));
-        *f.fake.reply.borrow_mut() = Some(reply);
-        f.app.needs_reload = false;
-        f.key(KeyCode::Char('i')).await;
-        f.type_str("x").await;
-        f.key(KeyCode::Enter).await;
-        assert!(f.app.needs_reload, "{reply:?}");
-    }
-    // a refused send changes nothing on the server
-    let mut g = fix();
-    running(&mut g, true, json!("j"));
-    g.app.needs_reload = false;
-    g.key(KeyCode::Char('i')).await;
-    g.type_str("x").await;
-    g.fake.fail_with(Some(409), "no");
-    g.key(KeyCode::Enter).await;
-    assert!(!g.app.needs_reload);
-}
-
-#[tokio::test]
-async fn a_refusal_shows_the_servers_reason_in_the_box() {
-    let mut f = fix();
-    running(&mut f, true, json!("j"));
-    f.key(KeyCode::Char('i')).await;
-    f.type_str("hi").await;
-    f.fake
-        .fail_with(Some(409), "the ticket is done; its worktree is gone");
-    f.key(KeyCode::Enter).await;
-    match &f.ui.overlay {
-        Some(Overlay::Message(b)) => assert_eq!(
-            b.error.as_deref(),
-            Some("the ticket is done; its worktree is gone")
-        ),
-        _ => panic!("the box closed"),
-    }
-    assert!(f.app.sent.get("T-1").is_none_or(Vec::is_empty));
-}
-
-#[tokio::test]
-async fn i_while_needs_you_opens_the_answer_box() {
-    let mut f = fix();
-    chat(&mut f, "T-2", true, json!(null));
-    f.key(KeyCode::Char('i')).await;
-    assert!(matches!(f.ui.overlay, Some(Overlay::Answer(ref b)) if b.ticket == "T-2"));
-}
-
-#[tokio::test]
-async fn i_on_a_done_ticket_flashes_the_reason() {
-    let mut f = fix();
-    chat(&mut f, "T-8", true, json!(null));
-    f.key(KeyCode::Char('i')).await;
-    assert!(f.ui.overlay.is_none());
-    assert_eq!(
-        f.app.flash_text(f.now),
-        Some("the ticket is done; its worktree is gone")
-    );
-    let mut g = fix();
-    chat(&mut g, "T-6", false, json!(null));
-    g.key(KeyCode::Char('i')).await;
-    assert_eq!(
-        g.app.flash_text(g.now),
-        Some("no agent has worked on this ticket yet; queue it")
-    );
-}
-
-#[tokio::test]
-async fn i_needs_the_live_part_to_be_visible() {
-    let mut f = fix();
-    running(&mut f, true, json!("j"));
-    f.layout.zoom = Some(Part::Board);
-    f.key(KeyCode::Char('i')).await;
-    assert!(f.ui.overlay.is_none());
-    assert_eq!(
-        f.app.flash_text(f.now),
-        Some("no agent running in the live part")
-    );
-    let mut g = fix();
-    g.key(KeyCode::Char('i')).await;
-    assert!(g.ui.overlay.is_none());
-}
-
-#[tokio::test]
-async fn h_l_and_j_k_pick_a_sub_agent_in_the_zoomed_live_part() {
-    let mut f = fix();
-    running(&mut f, true, json!("j"));
-    sub_with_id(&mut f, "h1", "a6f2fde616f365df0");
-    f.layout.focus = Part::Live;
-    f.layout.zoom = Some(Part::Live);
-    assert_eq!(f.app.live_focus, LiveFocus::Transcript);
-    f.key(KeyCode::Char('h')).await;
-    assert_eq!(f.app.live_focus, LiveFocus::List);
-    f.key(KeyCode::Char('j')).await;
-    assert_eq!(f.app.agent_cursor, 1);
-    f.key(KeyCode::Char('j')).await;
-    assert_eq!(f.app.agent_cursor, 1, "the last row stops it");
-    assert_eq!(
-        f.app.agent,
-        AgentKey::Main,
-        "moving the cursor selects nothing"
-    );
-    f.key(KeyCode::Enter).await;
-    assert_eq!(f.app.agent, AgentKey::SubAgent("h1".into()));
-    f.key(KeyCode::Char('k')).await;
-    assert_eq!(f.app.agent_cursor, 0);
-    f.key(KeyCode::Char('j')).await;
-    f.key(KeyCode::Char('l')).await;
-    assert_eq!(f.app.live_focus, LiveFocus::Transcript);
-    f.key(KeyCode::Char('i')).await;
-    f.type_str("psst").await;
-    f.key(KeyCode::Enter).await;
-    assert_eq!(
-        f.fake.calls(),
-        ["message T-1 psst follow_up a6f2fde616f365df0"]
-    );
-    assert_eq!(f.app.sent["T-1"][0].text, "psst");
-}
-
-#[tokio::test]
-async fn the_transcript_keys_are_unchanged_when_the_transcript_is_focused() {
-    let mut f = fix();
-    running(&mut f, true, json!("j"));
-    sub_with_id(&mut f, "h1", "a6f2");
-    f.layout.focus = Part::Live;
-    f.layout.zoom = Some(Part::Live);
-    f.key(KeyCode::Char('j')).await;
-    f.key(KeyCode::Char('k')).await;
-    assert_eq!(f.app.agent_cursor, 0);
-    assert_eq!(f.app.agent, AgentKey::Main);
-}
-
-#[tokio::test]
-async fn a_sub_agent_without_an_id_is_sent_to_main() {
-    let mut f = fix();
-    running(&mut f, true, json!("j"));
-    sub_with_id(&mut f, "h1", "a6f2");
-    // a second sub-agent whose result has not come yet
-    f.app.apply_live(
-        "T-1",
-        &Event::Tool {
-            seq: 5,
-            id: "h2".into(),
-            parent: None,
-            tool: "Agent".into(),
-            summary: String::new(),
-            diff: None,
-            todos: None,
-            to: None,
-            description: None,
-        },
-    );
-    f.app.agent = AgentKey::SubAgent("h2".into());
-    f.key(KeyCode::Char('i')).await;
-    f.type_str("hey").await;
-    f.key(KeyCode::Enter).await;
-    assert_eq!(f.fake.calls(), ["message T-1 hey follow_up -"]);
-}
-
-async fn open_box(f: &mut Fix) {
-    running(f, true, json!("j"));
-    f.key(KeyCode::Char('i')).await;
-}
-
-#[tokio::test]
-async fn shift_enter_adds_a_line() {
-    let mut f = fix();
-    open_box(&mut f).await;
-    f.type_str("hi").await;
-    f.key_mod(KeyCode::Enter, KeyModifiers::SHIFT).await;
-    f.type_str("there").await;
-    f.key(KeyCode::Enter).await;
-    assert_eq!(f.fake.calls(), ["message T-1 hi\nthere follow_up -"]);
-}
-
-#[tokio::test]
-async fn alt_enter_adds_a_line() {
-    let mut f = fix();
-    open_box(&mut f).await;
-    f.type_str("hi").await;
-    f.key_mod(KeyCode::Enter, KeyModifiers::ALT).await;
-    f.type_str("there").await;
-    f.key(KeyCode::Enter).await;
-    assert_eq!(f.fake.calls(), ["message T-1 hi\nthere follow_up -"]);
-}
-
-#[tokio::test]
-async fn a_message_of_control_characters_only_is_not_sent() {
-    let mut f = fix();
-    open_box(&mut f).await;
-    f.type_str("\u{1b} \u{7}").await;
-    f.key(KeyCode::Enter).await;
-    assert!(f.fake.calls().is_empty());
-    assert!(matches!(f.ui.overlay, Some(Overlay::Message(_))));
-}
-
-/// A PNG file in a fresh folder: the folder (kept alive) and the path.
-fn png_file(name: &str) -> (tempfile::TempDir, String) {
-    let d = tempfile::tempdir().unwrap();
-    let p = d.path().join(name);
-    std::fs::write(&p, b"\x89PNG\r\n\x1a\nxy").unwrap();
-    let s = p.display().to_string();
-    (d, s)
-}
-
-fn box_images(f: &Fix) -> Vec<String> {
-    match &f.ui.overlay {
-        Some(Overlay::Message(b)) => b.images.iter().map(|c| c.label()).collect(),
-        _ => panic!("box closed"),
-    }
-}
-
-#[tokio::test]
-async fn a_pasted_image_path_becomes_an_image_and_is_sent() {
-    let mut f = fix();
-    open_box(&mut f).await;
-    let (_d, p) = png_file("shot one.png");
-    f.type_str("look").await;
-    // a drag pastes the path, its blank escaped
-    f.paste(&p.replace(' ', "\\ ")).await;
-    assert_eq!(box_images(&f), ["[image: shot one.png]"]);
-    f.key(KeyCode::Enter).await;
-    // "\x89PNG\r\n\x1a\nxy" as base64
-    assert_eq!(
-        f.fake.calls(),
-        ["message T-1 look follow_up - [shot one.png image/png iVBORw0KGgp4eQ==]"]
-    );
-    let sent = &f.app.sent["T-1"][0];
-    assert_eq!(
-        (sent.images[0].name.as_str(), sent.images[0].bytes),
-        ("shot one.png", 10)
-    );
-}
-
-#[tokio::test]
-async fn a_typed_image_path_becomes_an_image_and_backspace_removes_it() {
-    let mut f = fix();
-    open_box(&mut f).await;
-    let (_d, p) = png_file("a.png");
-    f.type_str(&p).await;
-    // typed, it is text until enter, which makes it an image and sends nothing
-    assert!(box_images(&f).is_empty());
-    f.key(KeyCode::Enter).await;
-    assert!(f.fake.calls().is_empty());
-    assert_eq!(box_images(&f), ["[image: a.png]"]);
-    match &f.ui.overlay {
-        Some(Overlay::Message(b)) => assert_eq!(b.editor.lines(), [""]),
-        _ => panic!("box closed"),
-    }
-    // an image alone is a message; backspace in the empty box removes it first
-    f.key(KeyCode::Backspace).await;
-    assert!(box_images(&f).is_empty());
-    f.key(KeyCode::Enter).await;
-    assert!(f.fake.calls().is_empty());
-    f.paste(&p).await;
-    f.key(KeyCode::Enter).await;
-    assert_eq!(f.fake.calls().len(), 1);
-    assert!(f.fake.calls()[0].starts_with("message T-1  follow_up - [a.png image/png "));
-}
-
-#[tokio::test]
-async fn a_typed_path_that_only_starts_with_an_image_path_stays_text() {
-    let mut f = fix();
-    open_box(&mut f).await;
-    let (_d, p) = png_file("a.png");
-    // `a.png` exists; `a.png.png` does not: no image on the way
-    f.type_str(&format!("{p}.png")).await;
-    assert!(box_images(&f).is_empty());
-    f.key(KeyCode::Enter).await;
-    assert_eq!(f.fake.calls(), [format!("message T-1 {p}.png follow_up -")]);
-}
-
-#[tokio::test]
-async fn pasted_line_breaks_of_any_kind_are_kept() {
-    let mut f = fix();
-    open_box(&mut f).await;
-    f.paste("one\r\ntwo\rthree\nfour").await;
-    match &f.ui.overlay {
-        Some(Overlay::Message(b)) => {
-            assert_eq!(b.editor.lines(), ["one", "two", "three", "four"])
-        }
-        _ => panic!("box closed"),
-    }
-}
-
-#[tokio::test]
-async fn pasted_text_goes_in_whole_and_a_bad_image_says_why() {
-    let mut f = fix();
-    open_box(&mut f).await;
-    f.paste("two\nlines").await;
-    assert!(f.fake.calls().is_empty());
-    match &f.ui.overlay {
-        Some(Overlay::Message(b)) => assert_eq!(b.editor.lines(), ["two", "lines"]),
-        _ => panic!("box closed"),
-    }
-    let d = tempfile::tempdir().unwrap();
-    let fake = d.path().join("fake.png");
-    std::fs::write(&fake, "text").unwrap();
-    f.paste(&fake.display().to_string()).await;
-    match &f.ui.overlay {
-        Some(Overlay::Message(b)) => {
-            assert!(b.images.is_empty());
-            assert_eq!(
-                b.error.as_deref(),
-                Some("fake.png is not a PNG, JPEG, GIF or WebP image")
-            );
-        }
-        _ => panic!("box closed"),
-    }
-}
-
-#[tokio::test]
-async fn a_paste_outside_the_message_box_is_keys() {
-    let mut f = fix();
-    running(&mut f, true, json!("j"));
-    // `i` opens the box, then the rest is typed into it
-    f.paste("ihello").await;
-    match &f.ui.overlay {
-        Some(Overlay::Message(b)) => assert_eq!(b.editor.lines(), ["hello"]),
-        _ => panic!("no box"),
-    }
-}
-
-#[tokio::test]
-async fn esc_closes_the_message_box() {
-    let mut f = fix();
-    open_box(&mut f).await;
-    f.type_str("hi").await;
-    f.key(KeyCode::Esc).await;
-    assert!(f.ui.overlay.is_none());
-    assert!(f.fake.calls().is_empty());
-}
-
-#[tokio::test]
-async fn a_refused_message_stays_open_with_the_reason() {
-    let mut f = fix();
-    open_box(&mut f).await;
-    f.type_str("hi").await;
-    let why = "the agent just finished; your message is kept as a comment";
-    f.fake.fail_with(Some(409), why);
-    f.key(KeyCode::Enter).await;
-    match &f.ui.overlay {
-        Some(Overlay::Message(b)) => assert_eq!(b.error.as_deref(), Some(why)),
-        _ => panic!("box closed"),
-    }
-}
-
-fn boxes(f: &mut Fix, n: u64) {
-    for i in 1..=n {
-        f.app.apply_live(
-            "T-1",
-            &Event::Tool {
-                seq: i,
-                id: format!("t{i}"),
-                parent: None,
-                tool: "Bash".into(),
-                summary: "ls".into(),
-                diff: None,
-                todos: None,
-                to: None,
-                description: None,
-            },
-        );
-    }
-}
-
-#[tokio::test]
-async fn the_focused_live_part_takes_its_keys_without_a_zoom() {
-    let mut f = fix();
-    running(&mut f, true, json!("j"));
-    sub_with_id(&mut f, "h1", "a6f2fde616f365df0");
-    f.select("T-5");
-    f.layout.focus = Part::Live;
-    assert_eq!(f.layout.zoom, None);
-    // h / l: the sides of the live part, not the board's lanes
-    f.key(KeyCode::Char('h')).await;
-    assert_eq!(f.app.live_focus, LiveFocus::List);
-    assert_eq!(
-        f.app.ticket.as_deref(),
-        Some("T-5"),
-        "the board did not move"
-    );
-    // j / open: the agents list (`enter` in the unzoomed live part attaches instead)
-    f.key(KeyCode::Char('j')).await;
-    assert_eq!(f.app.agent_cursor, 1);
-    f.act(Action::Open).await;
-    assert_eq!(f.app.agent, AgentKey::SubAgent("h1".into()));
-    assert_eq!(
-        f.layout.focus,
-        Part::Live,
-        "enter did not open the board's ticket"
-    );
-    f.key(KeyCode::Char('l')).await;
-    assert_eq!(f.app.live_focus, LiveFocus::Transcript);
-    // { } enter G: the boxes of the transcript
-    f.app.agent = AgentKey::Main;
-    boxes(&mut f, 3);
-    f.app.live_height.set(10);
-    f.key(KeyCode::Char('{')).await;
-    assert_eq!(f.app.live_cursor, Some(3));
-    f.act(Action::Open).await;
-    assert!(f.app.live_open.contains(&3));
-    f.key(KeyCode::Char('G')).await;
-    assert_eq!(f.app.live_cursor, None);
-    assert_eq!(f.app.ticket.as_deref(), Some("T-5"));
-    // t: a shell for the ticket the live part shows, not the board's
-    f.key(KeyCode::Char('t')).await;
-    f.run_jobs().await;
-    assert_eq!(f.tmux.calls.borrow().clone(), ["shell T-1 proj Work"]);
-    // the part keys still work from here
-    f.key(KeyCode::Char('-')).await;
-    assert!(!f.layout.visible(Part::Board));
-    f.key(KeyCode::Char('-')).await;
-    f.key(KeyCode::Char('z')).await;
-    assert_eq!(f.layout.zoom, Some(Part::Live));
-}
-
-#[tokio::test]
-async fn braces_in_the_zoomed_live_part_pick_boxes_from_the_screen() {
-    let mut f = fix();
-    f.app.followed = Some("T-1".into());
-    boxes(&mut f, 30);
-    f.layout.focus = Part::Live;
-    f.layout.zoom = Some(Part::Live);
-    f.app.live_height.set(10);
-    // the screen shows the last 10 lines: boxes 21..30
-    f.key(KeyCode::Char('{')).await;
-    assert_eq!(f.app.live_cursor, Some(30), "newest above the view bottom");
-    f.key(KeyCode::Char('{')).await;
-    assert_eq!(f.app.live_cursor, Some(29));
-    f.key(KeyCode::Char('}')).await;
-    f.key(KeyCode::Char('}')).await;
-    assert_eq!(f.app.live_cursor, Some(30), "stays on the newest");
-    f.key(KeyCode::Char('G')).await;
-    assert_eq!(f.app.live_cursor, None);
-    f.key(KeyCode::Char('}')).await;
-    assert_eq!(f.app.live_cursor, Some(21), "oldest on screen");
-}
-
-#[tokio::test]
-async fn j_k_in_the_zoomed_live_part_still_scroll_lines() {
-    let mut f = fix();
-    f.app.followed = Some("T-1".into());
-    notes(&mut f, 20);
-    f.layout.focus = Part::Live;
-    f.layout.zoom = Some(Part::Live);
-    f.key(KeyCode::Char('k')).await;
-    assert_eq!(f.app.live_scroll, 1);
-    f.key(KeyCode::Char('j')).await;
-    assert_eq!(f.app.live_scroll, 0);
-    boxes(&mut f, 3);
-    f.key(KeyCode::Char('k')).await;
-    assert_eq!(f.app.live_scroll, 1);
-    assert_eq!(f.app.live_cursor, None);
-}
-
-#[tokio::test]
-async fn enter_in_the_zoomed_live_part_opens_the_picked_box() {
-    let mut f = fix();
-    f.app.followed = Some("T-1".into());
-    boxes(&mut f, 2);
-    f.layout.focus = Part::Live;
-    f.layout.zoom = Some(Part::Live);
-    f.key(KeyCode::Char('{')).await;
-    f.key(KeyCode::Enter).await;
-    assert!(f.app.live_open.contains(&2));
-    f.key(KeyCode::Enter).await;
-    assert!(f.app.live_open.is_empty());
-    // a new step keeps the boxes: the feed keeps every step's events
-    f.key(KeyCode::Enter).await;
-    f.app.apply(crate::tui::client::Msg::Live {
-        ticket: "T-1".into(),
-        event: Event::Step {
-            index: 2,
-            total: 2,
-            name: "s".into(),
-            attempt: 1,
-            job: None,
-            claude: true,
-            first_line: Default::default(),
-            steering: false,
-            held: false,
-            ready: None,
-        },
-        job: None,
-    });
-    assert!(f.app.live_open.contains(&2) && f.app.live_cursor == Some(2));
-}
-
-#[tokio::test]
-async fn enter_outside_the_zoom_still_opens_the_ticket() {
-    let mut f = fix();
-    f.app.followed = Some("T-1".into());
-    boxes(&mut f, 2);
-    f.app.live_cursor = Some(2);
-    f.select("T-1");
-    f.layout.focus = Part::Board;
-    f.key(KeyCode::Enter).await;
-    assert!(f.app.live_open.is_empty());
-    assert_eq!(f.layout.focus, Part::Live, "followed the working ticket");
-}
-
-#[tokio::test]
-async fn k_and_the_wheel_stop_once_the_first_line_is_at_the_top() {
-    let mut f = fix();
-    f.app.followed = Some("T-1".into());
-    notes(&mut f, 40);
-    f.layout.focus = Part::Live;
-    f.layout.zoom = Some(Part::Live);
-    f.app.live_height.set(10);
-    for _ in 0..100 {
-        f.key(KeyCode::Char('k')).await;
-    }
-    assert_eq!(f.app.live_scroll, 30, "40 lines in a view of 10");
-    // one `j` moves the view at once: no presses are lost past the top
-    f.key(KeyCode::Char('j')).await;
-    assert_eq!(f.app.live_scroll, 29);
-    f.act(Action::Scroll(Part::Live, -50)).await;
-    assert_eq!(f.app.live_scroll, 30);
-}
-
-// ---- session panes
-
 fn with_sessions(f: &mut Fix, ids: &[&str]) {
     let chat: serde_json::Map<String, serde_json::Value> = ids
         .iter()
         .map(|id| (id.to_string(), json!({"session_id": format!("s-{id}")})))
         .collect();
     f.app.runner = Some(json!({"tickets": [], "chat": chat}));
-    f.app.live_tab = LiveTab::Claude;
+}
+
+#[tokio::test]
+async fn j_k_in_the_agents_view_move_the_agent_and_the_board_together() {
+    let mut f = fix();
+    with_sessions(&mut f, &["T-1", "T-2", "T-5"]);
+    f.layout.focus = Part::Live;
+    f.key(KeyCode::Char('j')).await;
+    assert_eq!(f.app.agent_sel.as_deref(), Some("T-2"));
+    f.key(KeyCode::Char('j')).await;
+    assert_eq!(f.app.agent_sel.as_deref(), Some("T-1"));
+    assert_eq!(f.app.ticket.as_deref(), Some("T-1"));
+    f.key(KeyCode::Char('k')).await;
+    assert_eq!(f.app.agent_sel.as_deref(), Some("T-2"));
+}
+
+#[tokio::test]
+async fn clicking_a_row_selects_it_and_the_wheel_scrolls_the_list() {
+    let mut f = fix();
+    with_sessions(&mut f, &["T-1", "T-2", "T-5"]);
+    f.act(Action::Click(Hit::AgentRow("T-5".into()))).await;
+    assert_eq!(f.app.agent_sel.as_deref(), Some("T-5"));
+    assert_eq!(f.layout.focus, Part::Live);
+    f.app.agents_height.set(2);
+    f.act(Action::Scroll(Part::Live, 1)).await;
+    assert_eq!(f.app.agents_scroll, 3, "three lines, bounded by the list");
+    f.act(Action::Scroll(Part::Live, -1)).await;
+    assert_eq!(f.app.agents_scroll, 0);
 }
 
 #[test]
-fn followed_session_ticket_gets_one_pane() {
+fn the_selected_agent_gets_one_pane() {
     let mut f = fix();
     with_sessions(&mut f, &["T-1"]);
-    f.app.followed = Some("T-1".into());
+    f.app.agent_sel = Some("T-1".into());
     f.app.pane_size.set((100, 30));
     let now = f.now;
     let got = sync_panes(&mut f.app, now);
@@ -2741,11 +2033,9 @@ fn followed_session_ticket_gets_one_pane() {
     f.app.pane_size.set((90, 20));
     assert!(sync_panes(&mut f.app, now).is_empty());
     assert_eq!(f.app.panes["T-1"].parser.screen().size(), (20, 90));
-    // the steps tab does not connect
+    // nothing selected: nothing connects
     let mut g = fix();
     with_sessions(&mut g, &["T-1"]);
-    g.app.followed = Some("T-1".into());
-    g.app.live_tab = LiveTab::Steps;
     assert!(sync_panes(&mut g.app, now).is_empty());
     assert!(g.app.panes.is_empty());
 }
@@ -2754,7 +2044,7 @@ fn followed_session_ticket_gets_one_pane() {
 fn lost_pane_is_connected_again_after_its_wait() {
     let mut f = fix();
     with_sessions(&mut f, &["T-1"]);
-    f.app.followed = Some("T-1".into());
+    f.app.agent_sel = Some("T-1".into());
     let now = f.now;
     sync_panes(&mut f.app, now);
     f.app
@@ -2781,7 +2071,7 @@ fn panes_are_never_evicted_while_listed() {
     let ids = ["T-1", "T-2", "T-5", "T-11", "T-12", "T-13"];
     with_sessions(&mut f, &ids);
     for (i, id) in ids.iter().enumerate() {
-        f.app.followed = Some((*id).into());
+        f.app.agent_sel = Some((*id).into());
         let now = f.now + Duration::from_secs(i as u64);
         assert_eq!(sync_panes(&mut f.app, now).len(), 1);
     }
@@ -2793,9 +2083,9 @@ fn pane_closes_when_its_ticket_leaves_the_list() {
     let mut f = fix();
     with_sessions(&mut f, &["T-1", "T-2"]);
     let now = f.now;
-    f.app.followed = Some("T-1".into());
+    f.app.agent_sel = Some("T-1".into());
     sync_panes(&mut f.app, now);
-    f.app.followed = Some("T-2".into());
+    f.app.agent_sel = Some("T-2".into());
     sync_panes(&mut f.app, now);
     assert_eq!(f.app.panes.len(), 2);
     // T-1 is blocked now: no longer listed
@@ -2814,11 +2104,11 @@ fn pane_closes_when_its_ticket_leaves_the_list() {
 fn done_ticket_pane_is_closed() {
     let mut f = fix();
     with_sessions(&mut f, &["T-1", "T-8"]);
-    f.app.followed = Some("T-1".into());
+    f.app.agent_sel = Some("T-1".into());
     let now = f.now;
     sync_panes(&mut f.app, now);
     f.app.panes.insert("T-8".into(), Pane::new((80, 24), now));
-    f.app.followed = Some("T-8".into());
+    f.app.agent_sel = Some("T-8".into());
     assert!(sync_panes(&mut f.app, now).is_empty());
     assert!(!f.app.panes.contains_key("T-8"));
     assert!(f.app.panes.contains_key("T-1"));
@@ -2828,7 +2118,7 @@ fn done_ticket_pane_is_closed() {
 fn no_pane_without_a_kept_session() {
     let mut f = fix();
     with_sessions(&mut f, &["T-2"]);
-    f.app.followed = Some("T-1".into());
+    f.app.agent_sel = Some("T-1".into());
     let now = f.now;
     assert!(sync_panes(&mut f.app, now).is_empty());
     assert!(f.app.panes.is_empty());
@@ -2838,7 +2128,7 @@ fn no_pane_without_a_kept_session() {
 fn a_huge_pane_connects_at_the_server_bounds() {
     let mut f = fix();
     with_sessions(&mut f, &["T-1"]);
-    f.app.followed = Some("T-1".into());
+    f.app.agent_sel = Some("T-1".into());
     f.app.pane_size.set((600, 250));
     let now = f.now;
     let got = sync_panes(&mut f.app, now);
@@ -2851,7 +2141,7 @@ fn stale_connection_events_are_ignored() {
     use crate::tui::pane::PaneEv;
     let mut f = fix();
     with_sessions(&mut f, &["T-1"]);
-    f.app.followed = Some("T-1".into());
+    f.app.agent_sel = Some("T-1".into());
     let now = f.now;
     let old = sync_panes(&mut f.app, now)[0].1;
     f.app
@@ -2927,15 +2217,14 @@ async fn a_dead_pane_keeps_the_session_and_enter_reopens() {
 }
 
 #[test]
-fn a_selected_ticket_nobody_follows_gets_no_pane() {
+fn a_followed_ticket_that_is_not_selected_gets_no_pane() {
     let mut f = fix();
     f.app.runner = Some(json!({"tickets": [], "chat": {"T-1": {"session_id": "s-1"}}}));
-    f.app.live_tab = LiveTab::Claude;
-    f.app.followed = None;
-    f.select("T-1");
+    f.app.agent_sel = None;
+    f.app.followed = Some("T-1".into());
     let now = f.now;
     assert!(sync_panes(&mut f.app, now).is_empty() && f.app.panes.is_empty());
-    f.app.followed = Some("T-1".into());
+    f.app.agent_sel = Some("T-1".into());
     assert_eq!(sync_panes(&mut f.app, now).len(), 1);
 }
 
@@ -3003,7 +2292,7 @@ async fn p_after_the_pane_is_lost_does_not_hand_back() {
 }
 
 #[tokio::test]
-async fn paste_on_the_claude_tab_is_one_paste_never_keys() {
+async fn paste_on_the_agents_view_is_one_paste_never_keys() {
     let mut f = fix();
     let mut rx = live_pane(&mut f, "T-1", b"\x1b[?2004h");
     f.paste("ix\n").await;
@@ -3011,8 +2300,7 @@ async fn paste_on_the_claude_tab_is_one_paste_never_keys() {
     assert!(f.app.in_session);
     // no live pane: dropped, nothing acts as a key
     let mut g = fix();
-    g.app.followed = Some("T-1".into());
-    g.app.live_tab = LiveTab::Claude;
+    g.app.agent_sel = Some("T-1".into());
     g.layout.focus = Part::Live;
     g.paste("ix\n").await;
     assert!(!g.app.in_session && g.flash().is_none());

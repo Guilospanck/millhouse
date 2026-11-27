@@ -13,10 +13,10 @@ use super::layout::{Layout, Part};
 use super::mcp_panel::{self, McpPanel, McpWhat, PanelOut};
 use super::pane::keys::{encode_key, encode_mouse, encode_paste};
 use super::pane::{Pane, PaneState, clamp_size, next_conn};
-use super::state::{App, LiveFocus, LiveTab, Saved};
+use super::state::{App, Saved};
 use super::tmux;
 use super::token_box::{Secret, TokenBox, TokenState};
-use super::view::{Hint, Hit, HitMap, project_names};
+use super::view::{Hit, HitMap, project_names};
 use crate::images::Sent;
 use crate::runner_state::Mode;
 use crate::store::{NewTicket, TicketPatch};
@@ -143,25 +143,8 @@ pub struct AnswerBox {
     pub error: Option<String>,
 }
 
-/// The box that types to the running agent, over the live part.
-pub struct MessageBox {
-    pub ticket: String,
-    /// What a message does when no Claude step runs; `tab` switches it.
-    pub mode: Mode,
-    /// The sub-agent id the message is for (through main); `None` is the main agent.
-    pub target: Option<String>,
-    /// The sub-agent's name, for the input line.
-    pub label: Option<String>,
-    pub editor: Editor,
-    pub error: Option<String>,
-    /// Images to send with it: a pasted or typed path to an image file adds one;
-    /// backspace in an empty box removes the last.
-    pub images: Vec<super::images::Chip>,
-}
-
 pub enum Overlay {
     Answer(AnswerBox),
-    Message(MessageBox),
     Ticket(Box<TicketForm>),
     Project(ProjectForm),
     Jump(JumpBox),
@@ -576,9 +559,9 @@ fn selected_id(app: &App) -> Option<String> {
 /// The ticket `t` acts on: the live part's keys act on the ticket it shows.
 fn shell_ticket(app: &App, zoomed_live: bool) -> Option<Ticket> {
     let (first, then) = if zoomed_live {
-        (app.followed.clone(), selected_id(app))
+        (app.agent_sel.clone(), selected_id(app))
     } else {
-        (selected_id(app), app.followed.clone())
+        (selected_id(app), app.agent_sel.clone())
     };
     first.or(then).and_then(|id| app.find(&id).cloned())
 }
@@ -656,16 +639,14 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
             focus: layout.focus,
             zoomed: layout.zoom.is_some(),
             in_session: app.in_session,
-            live_tab: app.live_tab,
         };
         if let Some(a) = key_action(k, ctx) {
             self.perform(app, layout, ui, a, now).await;
         }
     }
 
-    /// Text the terminal pasted (bracketed paste). Into the message box it goes as
-    /// [`overlays::paste_into`] puts it, where paths to image files become images; anywhere
-    /// else it is the keys it would have been without bracketed paste.
+    /// Text the terminal pasted (bracketed paste). Into the session it is one paste for the
+    /// pane; anywhere else it is the keys it would have been without bracketed paste.
     pub async fn paste(
         &self,
         app: &mut App,
@@ -674,10 +655,6 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
         text: &str,
         now: Instant,
     ) {
-        if let Some(Overlay::Message(b)) = ui.overlay.as_mut() {
-            overlays::paste_into(b, text);
-            return;
-        }
         if let Some(Overlay::Token(b)) = ui.overlay.as_mut() {
             if b.state != TokenState::Checking {
                 b.field.paste(text);
@@ -688,11 +665,11 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
             }
             return;
         }
-        // in the session, or the live part focused on the `claude` tab: one paste for the
-        // pane (never replayed as keys); with no live pane it is dropped
-        if app.in_session || (layout.focus == Part::Live && app.live_tab == LiveTab::Claude) {
+        // in the session, or the agents view focused: one paste for the pane (never replayed
+        // as keys); with no live pane it is dropped
+        if app.in_session || layout.focus == Part::Live {
             if let Some(p) = app
-                .followed
+                .agent_sel
                 .as_ref()
                 .and_then(|id| app.panes.get(id))
                 .filter(|p| p.state == PaneState::Live)
@@ -745,7 +722,6 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
         let followed = app.followed.clone();
         self.perform_inner(app, layout, ui, a, now).await;
         if app.followed != followed {
-            app.clear_boxes();
             on_follow(app);
         }
     }
@@ -761,20 +737,6 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
         // the live part has the keys when it is zoomed, or focused with nothing zoomed
         let zoomed_live = layout.zoom.unwrap_or(layout.focus) == Part::Live;
         match a {
-            Action::PickBox(d) if zoomed_live => pick_box(app, d == Dir::Down),
-            Action::PickBox(_) => {}
-            Action::Open if zoomed_live && app.live_focus == LiveFocus::List => pick_agent(app),
-            Action::Open if zoomed_live => toggle_box(app),
-            Action::Lane(d) if zoomed_live => {
-                app.live_focus = if d == Dir::Left {
-                    LiveFocus::List
-                } else {
-                    LiveFocus::Transcript
-                };
-            }
-            Action::Move(d) if zoomed_live && app.live_focus == LiveFocus::List => {
-                step_agent(app, d == Dir::Down)
-            }
             Action::Move(d) => {
                 let down = d == Dir::Down;
                 match layout.focus {
@@ -787,7 +749,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                             app.details_scroll.saturating_sub(1)
                         }
                     }
-                    Part::Live => scroll_live(app, down, 1),
+                    Part::Live => super::agents_view::select_agent(app, if down { 1 } else { -1 }),
                 }
             }
             Action::Lane(d) => select::step_lane(app, d),
@@ -809,43 +771,6 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 None => app.set_flash("nothing needs you", now),
             },
             Action::Open => self.open(app, layout, ui),
-            Action::Message => {
-                let id = app.followed.clone().filter(|_| {
-                    layout.visible(Part::Live) && layout.zoom.is_none_or(|z| z == Part::Live)
-                });
-                let Some(ticket) = id else {
-                    return app.set_flash("no agent running in the live part", now);
-                };
-                let target = super::view::input_target(app, &ticket);
-                match super::view::input_hint(app, &ticket, Mode::FollowUp, target.as_ref()) {
-                    Hint::Answer => match app.find(&ticket).and_then(|t| t.question.clone()) {
-                        Some(q) => {
-                            ui.overlay = Some(Overlay::Answer(AnswerBox {
-                                ticket,
-                                question: q.text,
-                                choices: q.choices,
-                                editor: Editor::new(),
-                                error: None,
-                            }))
-                        }
-                        None => app.set_flash("the ticket has no question", now),
-                    },
-                    Hint::Refused(why) => app.set_flash(why, now),
-                    Hint::Running(_) | Hint::Send(_) | Hint::Choose(_) => {
-                        // a sub-agent is a target only once its id is known
-                        let sub = target.filter(|a| a.agent_id.is_some());
-                        ui.overlay = Some(Overlay::Message(MessageBox {
-                            ticket,
-                            mode: Mode::FollowUp,
-                            label: sub.as_ref().map(|a| a.label.clone()),
-                            target: sub.and_then(|a| a.agent_id),
-                            editor: Editor::new(),
-                            error: None,
-                            images: vec![],
-                        }))
-                    }
-                }
-            }
             Action::NewTicket => {
                 let f = TicketForm::new_ticket(project_names(app), app.project.as_deref());
                 ui.overlay = Some(Overlay::Ticket(Box::new(f)));
@@ -929,8 +854,8 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
             }
             Action::Zoom => layout.zoom_toggle(),
             Action::EnterSession => {
-                let Some(id) = app.followed.clone() else {
-                    return app.set_flash("no ticket in the live part", now);
+                let Some(id) = app.agent_sel.clone() else {
+                    return app.set_flash("no agent selected", now);
                 };
                 match app.panes.get(&id).map(|p| p.state.clone()) {
                     Some(PaneState::Live) => {
@@ -950,7 +875,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
             }
             Action::LeaveSession => app.in_session = false,
             Action::SessionKey(k) => {
-                let Some(id) = app.followed.clone() else {
+                let Some(id) = app.agent_sel.clone() else {
                     return;
                 };
                 match app.panes.get(&id) {
@@ -978,13 +903,6 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                     // not live: the key is dropped, never taken as a millhouse key
                     _ => app.set_flash("the agent's session is not connected · ctrl-] leaves", now),
                 }
-            }
-            Action::ToggleLiveTab => {
-                app.live_tab = match app.live_tab {
-                    LiveTab::Claude => LiveTab::Steps,
-                    LiveTab::Steps => LiveTab::Claude,
-                };
-                app.in_session = false;
             }
             Action::HandBack => {
                 let Some(t) = live_ticket(app) else {
@@ -1051,12 +969,6 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
             Action::Keys => ui.overlay = Some(Overlay::Keys),
             Action::Jump => ui.overlay = Some(Overlay::Jump(JumpBox::default())),
             Action::Quit => ui.quit = true,
-            Action::FollowEnd => {
-                app.live_scroll = 0;
-                if zoomed_live {
-                    app.live_cursor = None;
-                }
-            }
             Action::Click(h) => click(app, layout, ui, h, now),
             Action::DoubleClick(h) => match h {
                 Hit::Ticket(id) => {
@@ -1082,7 +994,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                     }
                     Part::Board => select::step_card(app, down, n),
                     Part::Left => select::step_left(app, down, n),
-                    Part::Live => scroll_live(app, down, n * WHEEL_LINES),
+                    Part::Live => super::agents_view::scroll_list(app, down, n * WHEEL_LINES),
                 }
             }
         }
@@ -1109,7 +1021,6 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
             }
             (Status::Working, _) => {
                 app.followed = Some(t.id.clone());
-                app.live_scroll = 0;
                 if layout.zoom.is_some() {
                     // the zoom hides the live part: zoom it instead
                     layout.focus = Part::Live;
@@ -1153,9 +1064,9 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
     }
 }
 
-/// The ticket the live part shows: the followed one, else the selected one.
+/// The ticket the agents view shows: the selected agent, else the board's selected ticket.
 fn live_ticket(app: &App) -> Option<Ticket> {
-    app.followed
+    app.agent_sel
         .clone()
         .or_else(|| selected_id(app))
         .and_then(|id| app.find(&id).cloned())
@@ -1174,14 +1085,9 @@ pub(crate) fn kept_session(app: &App, id: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The followed ticket changed: the `claude` tab if it has a kept session, else `steps`; the
-/// session is left.
+/// The followed ticket changed: the session is left.
 pub(crate) fn on_follow(app: &mut App) {
     app.in_session = false;
-    app.live_tab = match app.followed.as_deref() {
-        Some(id) if kept_session(app, id).is_some() => LiveTab::Claude,
-        _ => LiveTab::Steps,
-    };
 }
 
 /// A mouse event over the session pane (or a click elsewhere that leaves the session).
@@ -1205,7 +1111,7 @@ fn pane_mouse(app: &mut App, layout: &mut Layout, e: &MouseEvent, hits: &HitMap)
     if !over {
         return false;
     }
-    let Some(id) = app.followed.clone() else {
+    let Some(id) = app.agent_sel.clone() else {
         return false;
     };
     let Some(pane) = app.panes.get(&id) else {
@@ -1224,8 +1130,8 @@ fn pane_mouse(app: &mut App, layout: &mut Layout, e: &MouseEvent, hits: &HitMap)
     true
 }
 
-/// Decide which session panes to have, after each draw. The followed ticket, when it shows
-/// the `claude` tab, has a kept session and is not done, gets a pane sized to `app.pane_size`;
+/// Decide which session panes to have, after each draw. The selected agent, when it has a
+/// kept session and is not done, gets a pane sized to `app.pane_size`;
 /// a lost pane of it is due again after its backoff. There is no cap: a pane is never evicted
 /// while its ticket is listed (an agent row with a session, see `agent_rows`); panes of
 /// tickets that left the list are closed. Returns the `(ticket, connection id, size)` the
@@ -1236,17 +1142,13 @@ pub fn sync_panes(app: &mut App, now: Instant) -> Vec<(String, u64, (u16, u16))>
         .filter(|r| r.has_session)
         .map(|r| r.ticket)
         .collect();
-    // only the followed ticket: the live part draws no other, so a pane for the selected
-    // one would be a hidden bridge holding a slot
+    // connect on first selection; the pane then stays while the agent is listed
     let wanted = app
-        .followed
+        .agent_sel
         .as_deref()
+        .filter(|id| listed.contains(*id))
         .and_then(|id| app.find(id))
-        .filter(|t| {
-            app.live_tab == LiveTab::Claude
-                && t.status != Status::Done
-                && kept_session(app, &t.id).is_some()
-        })
+        .filter(|t| t.status != Status::Done)
         .map(|t| t.id.clone());
     let gone: Vec<String> = app
         .panes
@@ -1290,81 +1192,8 @@ pub(crate) fn store(app: &mut App, new: Ticket) {
     app.needs_reload = true;
 }
 
-/// Lines the wheel moves the live feed.
+/// Lines the wheel moves the agents list.
 const WHEEL_LINES: usize = 3;
-
-/// Scroll the live feed `n` lines: up leaves the end, down goes back toward it.
-/// `j`/`k` with the agents list focused: the cursor moves, nothing is selected yet.
-fn step_agent(app: &mut App, down: bool) {
-    let Some(id) = app.followed.clone() else {
-        return;
-    };
-    let last = app
-        .agents
-        .get(&id)
-        .map_or(0, |a| super::view::list_or_main(a).len() - 1);
-    let at = app.agent_cursor.min(last);
-    app.agent_cursor = if down {
-        (at + 1).min(last)
-    } else {
-        at.saturating_sub(1)
-    };
-}
-
-/// `enter` with the agents list focused: the agent under the cursor becomes the one shown,
-/// and the target of the input line.
-fn pick_agent(app: &mut App) {
-    let Some(id) = app.followed.clone() else {
-        return;
-    };
-    let list = app.agents.get(&id).map_or_else(
-        || super::view::list_or_main(&Default::default()),
-        super::view::list_or_main,
-    );
-    if let Some(a) = list.get(app.agent_cursor) {
-        app.agent = a.key.clone();
-        app.live_scroll = 0;
-    }
-}
-
-/// It stops once the first line is at the top of the view: further up there is nothing to
-/// show, and every press past it would have to be undone before the view moved again.
-fn scroll_live(app: &mut App, down: bool, n: usize) {
-    let max = super::view::max_scroll(app);
-    let at = app.live_scroll.min(max);
-    app.live_scroll = if down {
-        at.saturating_sub(n)
-    } else {
-        (at + n).min(max)
-    };
-}
-
-/// `}` / `{` in the live part: pick the newer / older tool box (with none picked,
-/// the first one on screen in that direction) and keep it in view.
-fn pick_box(app: &mut App, newer: bool) {
-    let boxes = super::view::box_seqs(app);
-    let at = app
-        .live_cursor
-        .and_then(|c| boxes.iter().position(|&s| s == c));
-    let next = match at {
-        None => super::view::first_visible_box(app, newer),
-        Some(i) if newer => boxes.get(i + 1).or(boxes.get(i)).copied(),
-        Some(i) => boxes.get(i.saturating_sub(1)).copied(),
-    };
-    if let Some(seq) = next {
-        app.live_cursor = Some(seq);
-        super::view::keep_box_in_view(app, seq);
-    }
-}
-
-/// `enter` in the live part: expand or collapse the picked box.
-fn toggle_box(app: &mut App) {
-    let Some(c) = app.live_cursor else { return };
-    if !app.live_open.remove(&c) {
-        app.live_open.insert(c);
-    }
-    super::view::keep_box_in_view(app, c);
-}
 
 fn save_layout(app: &mut App, layout: &Layout, ui: &Ui, now: Instant) {
     if let Some(home) = &ui.home
@@ -1376,9 +1205,9 @@ fn save_layout(app: &mut App, layout: &Layout, ui: &Ui, now: Instant) {
 
 fn click(app: &mut App, layout: &mut Layout, ui: &mut Ui, h: Hit, now: Instant) {
     match h {
-        Hit::LiveTab(tab) => {
-            app.live_tab = tab;
+        Hit::AgentRow(id) => {
             app.in_session = false;
+            select_ticket(app, &id);
             layout.focus = Part::Live;
         }
         Hit::Pane => layout.focus = Part::Live,
@@ -1423,13 +1252,7 @@ fn click(app: &mut App, layout: &mut Layout, ui: &mut Ui, h: Hit, now: Instant) 
             select_ticket(app, &id);
             app.agent = key;
             app.followed = Some(id);
-            app.live_scroll = 0;
             layout.focus = Part::Left;
-        }
-        Hit::Tab(key) => {
-            app.agent = key;
-            app.live_scroll = 0;
-            layout.focus = Part::Live;
         }
         Hit::McpBlock(_) | Hit::McpKey(..) => mcp_click(ui, &h),
         Hit::RunStep(id, run, step) => {

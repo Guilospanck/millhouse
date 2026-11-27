@@ -1,6 +1,6 @@
 //! The boxes drawn over the screen: answer box, forms, jump box, search and the key list.
 
-use crate::tui::actions::{AnswerBox, MessageBox, Overlay};
+use crate::tui::actions::{AnswerBox, Overlay};
 use crate::tui::editor::{Editor, Mode};
 use crate::tui::forms::{
     COMPUTER_NOTE, JumpBox, JumpItem, ProjectField, ProjectForm, TicketField, TicketForm,
@@ -10,7 +10,7 @@ use crate::tui::input::{keys, newline_key};
 use crate::tui::state::App;
 use crate::tui::theme;
 use crate::tui::token_box::{TokenBox, TokenState};
-use crate::tui::view::{Hint, HitMap};
+use crate::tui::view::HitMap;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -30,8 +30,7 @@ pub fn draw(f: &mut Frame, app: &App, o: &Overlay) -> HitMap {
 
 fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
     let (title, lines) = match o {
-        // drawn by `draw_message`, over the live part
-        Overlay::Mcp(_) | Overlay::Message(_) => return,
+        Overlay::Mcp(_) => return,
         Overlay::Keys => (
             "keys".to_string(),
             keys(app.shift_enter)
@@ -108,100 +107,6 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
     let inner = block.inner(r);
     f.render_widget(block, r);
     f.render_widget(Paragraph::new(lines), inner);
-}
-
-/// The message box: over the bottom of the live part, as high as its lines, at most half of it.
-pub fn draw_message(f: &mut Frame, app: &App, b: &MessageBox, hint: &Hint, live: Rect) {
-    let mut lines = vec![message_head(hint)];
-    if !b.images.is_empty() {
-        let mut chips = vec![];
-        for (i, c) in b.images.iter().enumerate() {
-            if i > 0 {
-                chips.push(Span::raw(" "));
-            }
-            chips.push(Span::styled(c.label(), theme::bold(theme::YOU)));
-        }
-        lines.push(Line::from(chips));
-    }
-    lines.extend(editor_lines(&b.editor, true));
-    lines.pop(); // the mode line: esc closes, there is no normal mode to show
-    if let Some(e) = &b.error {
-        lines.push(Line::styled(e.clone(), theme::fg(theme::FAILED)));
-    }
-    lines.push(Line::styled(
-        format!(
-            "enter sends · {} new line · esc closes",
-            newline_key(app.shift_enter)
-        ),
-        theme::faint(),
-    ));
-    lines.push(Line::styled(
-        if b.images.is_empty() {
-            IMAGE_HINT
-        } else {
-            IMAGE_REMOVE_HINT
-        },
-        theme::faint(),
-    ));
-    let h = (lines.len() as u16 + 2).min((live.height / 2).max(1));
-    let r = Rect::new(
-        live.x,
-        live.bottom().saturating_sub(h),
-        live.width,
-        h.min(live.height),
-    );
-    f.render_widget(Clear, r);
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(theme::fg(theme::FRAME_FOCUS))
-        .style(theme::text().bg(theme::paint(theme::BG)))
-        .title_top(Line::styled(
-            format!(" message {} ", b.ticket),
-            theme::bold(theme::BRIGHT),
-        ));
-    let inner = block.inner(r);
-    f.render_widget(block, r);
-    // a long text shows its end, where the cursor is
-    let skip = (lines.len() as u16).saturating_sub(inner.height);
-    f.render_widget(Paragraph::new(lines).scroll((skip, 0)), inner);
-}
-
-/// How the message box takes an image.
-pub const IMAGE_HINT: &str = "paste or drag in an image path (or type it, then enter) to add it";
-/// The same, once it has one.
-pub const IMAGE_REMOVE_HINT: &str = "backspace in an empty box removes the last image";
-
-/// The first line of the message box: where the message goes. A running Claude step takes
-/// it at once (no choice, no `tab`); with no step running both choices show, the chosen one
-/// marked, and `tab` switches them.
-fn message_head(hint: &Hint) -> Line<'static> {
-    use crate::runner_state::Mode;
-    match hint {
-        Hint::Running(s) => Line::from(vec![
-            Span::styled(s.clone(), theme::bold(theme::YOU)),
-            Span::styled(" · goes into the running step", theme::faint()),
-        ]),
-        Hint::Choose(mode) => {
-            let option = |on: bool, text: &str| {
-                let (dot, style) = if on {
-                    ("●", theme::bold(theme::YOU))
-                } else {
-                    ("○", theme::faint())
-                };
-                Span::styled(format!("{dot} {text}"), style)
-            };
-            Line::from(vec![
-                Span::styled("> ", theme::bold(theme::YOU)),
-                option(*mode == Mode::FollowUp, "follow-up run"),
-                Span::raw("  "),
-                option(*mode == Mode::Quick, "type to the session"),
-                Span::raw("   "),
-                Span::styled("tab", theme::bold(theme::BRIGHT)),
-                Span::styled(" switch", theme::faint()),
-            ])
-        }
-        h => Line::styled(h.line(), theme::bold(theme::YOU)),
-    }
 }
 
 /// Cut `text` into lines of at most `w` characters at spaces; later lines start with `indent`.
@@ -518,10 +423,6 @@ mod tests {
             assert!(s.contains(k), "missing key {k}");
             assert!(s.contains(d), "missing text {d}");
         }
-        assert!(
-            s.contains("paste a path") && s.contains("adds the image"),
-            "{s}"
-        );
     }
 
     #[test]
@@ -573,82 +474,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_message_box_sits_in_the_live_part() {
-        let b = MessageBox {
-            ticket: "T-1".into(),
-            mode: crate::runner_state::Mode::FollowUp,
-            target: None,
-            label: None,
-            editor: Editor::with_text("hi"),
-            error: None,
-            images: vec![],
-        };
-        let live = Rect::new(5, 2, 70, 16);
-        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        let app = App::new();
-        term.draw(|f| draw_message(f, &app, &b, &Hint::Send("> type to the agent".into()), live))
-            .unwrap();
-        let buf = term.backend().buffer().clone();
-        let mut rows = vec![];
-        for y in 0..24 {
-            let s: String = (0..80).map(|x| buf[(x, y)].symbol().to_string()).collect();
-            if !s.trim().is_empty() {
-                rows.push(y);
-            }
-        }
-        assert!(
-            rows.iter().all(|y| *y >= live.y && *y < live.bottom()),
-            "{rows:?}"
-        );
-        let all: String = (0..24)
-            .map(|y| {
-                (0..80)
-                    .map(|x| buf[(x, y)].symbol().to_string())
-                    .collect::<String>()
-            })
-            .collect();
-        assert!(all.contains(" message T-1 ") && all.contains("hi"));
-        assert!(
-            all.contains("enter sends · alt-enter new line · esc closes"),
-            "{all}"
-        );
-        assert!(all.contains(IMAGE_HINT), "{all}");
-    }
-
-    #[test]
-    fn the_message_box_shows_its_images_and_how_to_remove_them() {
-        let chip = |n: &str| crate::tui::images::Chip {
-            name: n.into(),
-            media_type: "image/png",
-            data: vec![1],
-        };
-        let b = MessageBox {
-            ticket: "T-1".into(),
-            mode: crate::runner_state::Mode::FollowUp,
-            target: None,
-            label: None,
-            editor: Editor::new(),
-            error: None,
-            images: vec![chip("a.png"), chip("b.png")],
-        };
-        let live = Rect::new(0, 0, 70, 16);
-        let mut term = Terminal::new(TestBackend::new(70, 16)).unwrap();
-        let app = App::new();
-        term.draw(|f| draw_message(f, &app, &b, &Hint::Send("> type".into()), live))
-            .unwrap();
-        let buf = term.backend().buffer().clone();
-        let all: String = (0..16)
-            .map(|y| {
-                (0..70)
-                    .map(|x| buf[(x, y)].symbol().to_string())
-                    .collect::<String>()
-            })
-            .collect();
-        assert!(all.contains("[image: a.png] [image: b.png]"), "{all}");
-        assert!(all.contains(IMAGE_REMOVE_HINT), "{all}");
-    }
-
     fn screen_of(app: &App, o: &Overlay, w: u16, h: u16) -> String {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| {
@@ -674,29 +499,6 @@ mod tests {
         ] {
             let mut app = App::new();
             app.shift_enter = shift;
-            // the message box
-            let b = MessageBox {
-                ticket: "T-1".into(),
-                mode: crate::runner_state::Mode::FollowUp,
-                target: None,
-                label: None,
-                editor: Editor::with_text("hi"),
-                error: None,
-                images: vec![],
-            };
-            let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
-            let hint = Hint::Send("> type to the agent".into());
-            term.draw(|f| draw_message(f, &app, &b, &hint, Rect::new(0, 4, 80, 20)))
-                .unwrap();
-            let buf = term.backend().buffer().clone();
-            let msg: String = (0..24)
-                .map(|y| {
-                    (0..80)
-                        .map(|x| buf[(x, y)].symbol().to_string())
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
             // the answer box and the key list
             let answer = AnswerBox {
                 ticket: "T-2".into(),
@@ -709,7 +511,6 @@ mod tests {
             let keys = screen_of(&app, &Overlay::Keys, 100, 45);
             let row = format!("{want:<14}new line");
             for (what, s, want) in [
-                ("message", &msg, format!("{want} new line")),
                 ("answer", &ans, format!("{want} new line")),
                 ("keys", &keys, row),
             ] {
@@ -717,55 +518,6 @@ mod tests {
                 assert!(!s.contains(other), "{what} {shift} names {other}:\n{s}");
             }
         }
-    }
-
-    fn message_screen(hint: &Hint) -> String {
-        let b = MessageBox {
-            ticket: "T-1".into(),
-            mode: crate::runner_state::Mode::FollowUp,
-            target: None,
-            label: None,
-            editor: Editor::with_text("hi"),
-            error: None,
-            images: vec![],
-        };
-        let app = App::new();
-        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        term.draw(|f| draw_message(f, &app, &b, hint, Rect::new(0, 4, 80, 20)))
-            .unwrap();
-        let buf = term.backend().buffer().clone();
-        (0..24)
-            .map(|y| {
-                (0..80)
-                    .map(|x| buf[(x, y)].symbol().to_string())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    #[test]
-    fn the_message_box_says_where_a_message_goes_and_shows_the_choice() {
-        use crate::runner_state::Mode;
-        // a Claude step runs: no choice, the message goes into it
-        let s = message_screen(&Hint::Running("> type to the agent".into()));
-        assert!(s.contains("goes into the running step"), "{s}");
-        assert!(!s.contains("tab"), "{s}");
-        // no step runs: both options, the chosen one marked, and tab
-        let s = message_screen(&Hint::Choose(Mode::FollowUp));
-        assert!(
-            s.contains("● follow-up run  ○ type to the session   tab switch"),
-            "{s}"
-        );
-        let s = message_screen(&Hint::Choose(Mode::Quick));
-        assert!(
-            s.contains("○ follow-up run  ● type to the session   tab switch"),
-            "{s}"
-        );
-        // a queued message says when it goes in, and offers no tab
-        let s = message_screen(&Hint::Send("> queued: goes in after \"tests\"".into()));
-        assert!(s.contains("queued: goes in after \"tests\""), "{s}");
-        assert!(!s.contains("tab") && !s.contains("running step"), "{s}");
     }
 
     #[test]

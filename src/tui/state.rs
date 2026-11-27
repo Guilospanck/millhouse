@@ -2,15 +2,13 @@
 
 use super::agents::{AgentKey, Agents};
 use super::client::Msg;
-use super::view;
 use crate::live::Event;
 use crate::ticket::{Status, Ticket};
 use crate::transcripts::RunInfo;
 use serde_json::Value;
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
-use time::OffsetDateTime;
 
 const FLASH: Duration = Duration::from_secs(5);
 /// Events fetched per page of a saved step.
@@ -43,32 +41,6 @@ impl Saved {
     }
 }
 
-/// A message the owner sent that the transcript has not shown yet (claude has not replayed
-/// it): drawn with the status `sent` until a `User` event with the same text arrives.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SentMsg {
-    pub text: String,
-    pub at: OffsetDateTime,
-    /// The images it carried.
-    pub images: Vec<crate::live::ImageNote>,
-}
-
-/// Which side of the live part takes `j`/`k` while the live part has the keys.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum LiveFocus {
-    #[default]
-    Transcript,
-    List,
-}
-
-/// Which tab the live part shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum LiveTab {
-    #[default]
-    Claude,
-    Steps,
-}
-
 pub struct App {
     /// The computer whose board this is: `this Mac` or a name from `computers.toml`.
     pub computer: String,
@@ -91,6 +63,8 @@ pub struct App {
     pub agent_sel: Option<String>,
     /// Rows the agents list is scrolled down.
     pub agents_scroll: usize,
+    /// Rows the agents list was last drawn in (set by the drawing).
+    pub agents_height: Cell<u16>,
     pub reachable: bool,
     /// `serve --detach` is running for this board (set by `S`, cleared when it ends).
     pub starting: bool,
@@ -107,22 +81,8 @@ pub struct App {
     pub run_sel: Option<(usize, usize)>,
     /// Lines the details part is scrolled down.
     pub details_scroll: usize,
-    /// The feed filter kept by `/` then enter (case-insensitive); None shows everything.
+    /// The board filter kept by `/` then enter (case-insensitive); None shows everything.
     pub search: Option<String>,
-    /// Lines the live feed is scrolled up from its end; 0 follows the end.
-    pub live_scroll: usize,
-    /// Tool boxes (by the tool event's `seq`) opened to show all of their output.
-    pub live_open: BTreeSet<u64>,
-    /// The tool box picked in the live part.
-    pub live_cursor: Option<u64>,
-    /// Ticket id -> the messages sent to it that the feed has not replayed yet.
-    pub sent: BTreeMap<String, Vec<SentMsg>>,
-    pub live_focus: LiveFocus,
-    /// The row of the agents list under the cursor while the list has the focus.
-    pub agent_cursor: usize,
-    /// Width and height of the live feed as last drawn (set by the drawing).
-    pub live_width: Cell<u16>,
-    pub live_height: Cell<u16>,
     /// The saved step shown in the zoomed details.
     pub saved: Option<Saved>,
     /// Set by the drawing when the zoomed details show their last line: the next page of
@@ -131,8 +91,6 @@ pub struct App {
     /// The terminal reports shift-enter apart from enter (the keyboard enhancement is on):
     /// the hints name `shift-enter` for a new line, else `alt-enter`.
     pub shift_enter: bool,
-    /// The tab of the live part.
-    pub live_tab: LiveTab,
     /// Every key goes to the session pane (`ctrl-]` leaves).
     pub in_session: bool,
     /// Ticket id -> its session pane (one per listed ticket, no cap).
@@ -162,6 +120,7 @@ impl Default for App {
             followed: None,
             agent_sel: None,
             agents_scroll: 0,
+            agents_height: Cell::new(0),
             reachable: true,
             starting: false,
             flash: None,
@@ -172,19 +131,10 @@ impl Default for App {
             run_sel: None,
             details_scroll: 0,
             search: None,
-            live_scroll: 0,
-            live_open: BTreeSet::new(),
-            live_cursor: None,
-            sent: BTreeMap::new(),
-            live_focus: LiveFocus::Transcript,
-            live_tab: LiveTab::Claude,
             in_session: false,
             panes: BTreeMap::new(),
             pane_size: Cell::new((120, 40)),
             pane_origin: Cell::new((0, 0)),
-            agent_cursor: 0,
-            live_width: Cell::new(0),
-            live_height: Cell::new(0),
             saved: None,
             saved_at_end: Cell::new(false),
             shift_enter: false,
@@ -229,12 +179,6 @@ impl App {
         self.needs_reload = false;
     }
 
-    /// Forget the picked and opened tool boxes.
-    pub fn clear_boxes(&mut self) {
-        self.live_open.clear();
-        self.live_cursor = None;
-    }
-
     pub fn apply_live(&mut self, ticket: &str, e: &Event) {
         self.agents.entry(ticket.to_string()).or_default().apply(e);
     }
@@ -252,27 +196,7 @@ impl App {
                 }
             }
             Msg::Live { ticket, event, .. } => {
-                // The boxes outlive steps (the feed keeps every step's events); they are
-                // forgotten when the followed ticket changes (see `actions`).
-                if let Event::User { text, .. } = &event
-                    && let Some(v) = self.sent.get_mut(&ticket)
-                {
-                    if let Some(i) = v.iter().position(|m| &m.text == text) {
-                        v.remove(i);
-                    }
-                    if v.is_empty() {
-                        self.sent.remove(&ticket);
-                    }
-                }
-                // A feed scrolled up stays where it is while lines arrive below it.
-                let keep = self.live_scroll > 0
-                    && self.search.is_none()
-                    && self.followed.as_deref() == Some(ticket.as_str());
-                let before = if keep { view::feed_len(self) } else { 0 };
                 self.apply_live(&ticket, &event);
-                if keep {
-                    self.live_scroll += view::feed_len(self).saturating_sub(before);
-                }
             }
             // Only the board's own stream tells whether the server is there: a live
             // stream can fail by itself (it answers 409 while the runner is off).
@@ -356,12 +280,12 @@ impl App {
         self.tickets.iter().find(|t| t.id == id)
     }
 
-    /// In the session but the followed ticket's pane is not live (lost, ended, connecting or
+    /// In the session but the selected agent's pane is not live (lost, ended, connecting or
     /// gone): the keys are paused, never taken as millhouse keys, until `ctrl-]` leaves.
     pub fn session_paused(&self) -> bool {
         self.in_session
             && !self
-                .followed
+                .agent_sel
                 .as_ref()
                 .and_then(|id| self.panes.get(id))
                 .is_some_and(|p| p.state == super::pane::PaneState::Live)
@@ -578,65 +502,6 @@ mod tests {
             what: "live T-1".into(),
         });
         assert!(!a.reachable, "only the events stream brings it back");
-    }
-
-    #[test]
-    fn a_feed_scrolled_up_keeps_its_place_when_lines_arrive() {
-        let mut a = App::new();
-        a.followed = Some("T".into());
-        let note = |seq| Msg::Live {
-            ticket: "T".into(),
-            event: Event::Note {
-                seq,
-                text: "x".into(),
-            },
-            job: None,
-        };
-        a.apply(note(1));
-        assert_eq!(a.live_scroll, 0, "following: nothing to keep");
-        a.live_scroll = 4;
-        a.apply(note(2));
-        assert_eq!(a.live_scroll, 5);
-    }
-
-    #[test]
-    fn a_replayed_message_drops_its_sent_entry_and_a_step_keeps_the_boxes() {
-        let mut a = App::new();
-        a.followed = Some("T".into());
-        let sent = |text: &str| SentMsg {
-            text: text.into(),
-            at: time::OffsetDateTime::UNIX_EPOCH,
-            images: vec![],
-        };
-        a.sent.insert("T".into(), vec![sent("one"), sent("two")]);
-        a.live_open.insert(4);
-        a.live_cursor = Some(4);
-        let live = |event| Msg::Live {
-            ticket: "T".into(),
-            event,
-            job: None,
-        };
-        a.apply(live(Event::User {
-            seq: 1,
-            text: "two".into(),
-            at: None,
-            images: vec![],
-        }));
-        assert_eq!(a.sent["T"].len(), 1);
-        assert_eq!(a.sent["T"][0].text, "one");
-        a.apply(live(Event::Step {
-            index: 1,
-            total: 2,
-            name: "agent".into(),
-            attempt: 1,
-            job: None,
-            claude: true,
-            first_line: crate::live::FirstLine::Prompt,
-            steering: false,
-            held: false,
-            ready: None,
-        }));
-        assert!(a.live_open.contains(&4) && a.live_cursor == Some(4));
     }
 
     #[test]

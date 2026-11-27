@@ -1,5 +1,4 @@
 use super::*;
-use crate::tui::state::LiveTab;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, MouseButton, MouseEvent};
 use ratatui::layout::Rect;
 
@@ -19,15 +18,8 @@ fn ctx(focus: Part) -> KeyCtx {
         focus,
         zoomed: false,
         in_session: false,
-        live_tab: LiveTab::Claude,
         token_blocked: false,
         token_project: false,
-    }
-}
-fn steps(focus: Part) -> KeyCtx {
-    KeyCtx {
-        live_tab: LiveTab::Steps,
-        ..ctx(focus)
     }
 }
 fn in_session() -> KeyCtx {
@@ -96,7 +88,6 @@ fn every_key_of_the_map() {
         ('/', Search),
         ('?', Keys),
         ('Q', Quit),
-        ('G', FollowEnd),
     ];
     for (c, a) in cases {
         assert_eq!(act(c), Some(a), "key {c}");
@@ -109,16 +100,22 @@ fn every_key_of_the_map() {
         key_action(key(KeyCode::Enter, KeyModifiers::NONE), ctx(Part::Board)),
         Some(Action::Open)
     );
-    // the live part's own keys
+    // the agents view's own keys
     for (c, a) in [
-        ('v', Action::ToggleLiveTab),
+        ('j', Action::Move(Dir::Down)),
+        ('k', Action::Move(Dir::Up)),
         ('i', Action::EnterSession),
+        ('t', Action::Shell),
+        ('z', Action::Zoom),
         ('p', Action::HandBack),
         ('a', Action::ToggleAskBefore),
     ] {
         assert_eq!(key_action(k(c), ctx(Part::Live)), Some(a), "key {c}");
     }
     assert_eq!(act('v'), None);
+    assert_eq!(act('i'), None);
+    assert_eq!(act('G'), None);
+    assert_eq!(act('{'), None);
     assert_eq!(act('x'), None);
 }
 
@@ -150,7 +147,7 @@ fn ctrl_hjkl_focus_parts() {
 }
 
 #[test]
-fn enter_and_i_go_in_on_the_claude_tab() {
+fn keys_follow_the_new_map() {
     let enter = key(KeyCode::Enter, KeyModifiers::NONE);
     assert_eq!(
         key_action(enter, ctx(Part::Live)),
@@ -160,41 +157,34 @@ fn enter_and_i_go_in_on_the_claude_tab() {
         key_action(k('i'), ctx(Part::Live)),
         Some(Action::EnterSession)
     );
-    // zoomed, the live part still goes in; elsewhere enter opens and `i` messages
+    // zoomed, the agents view still goes in; elsewhere enter opens and `i` is unbound
     let zoomed = KeyCtx {
         zoomed: true,
         ..ctx(Part::Live)
     };
     assert_eq!(key_action(enter, zoomed), Some(Action::EnterSession));
     assert_eq!(key_action(enter, ctx(Part::Board)), Some(Action::Open));
-    assert_eq!(key_action(k('i'), ctx(Part::Board)), Some(Action::Message));
-}
-
-#[test]
-fn steps_tab_keeps_open_and_message() {
-    let enter = key(KeyCode::Enter, KeyModifiers::NONE);
-    assert_eq!(key_action(enter, steps(Part::Live)), Some(Action::Open));
-    assert_eq!(key_action(k('i'), steps(Part::Live)), Some(Action::Message));
-}
-
-#[test]
-fn v_toggles_the_live_tab() {
+    assert_eq!(key_action(k('i'), ctx(Part::Board)), None);
+    // no tabs, no transcript, no message box, no lanes in the agents view
+    for c in ['v', 'G', '{', '}', 'h', 'l', 'H', 'L'] {
+        assert_eq!(key_action(k(c), ctx(Part::Live)), None, "key {c}");
+    }
+    // `ctrl-]` leaves the session
     assert_eq!(
-        key_action(k('v'), ctx(Part::Live)),
-        Some(Action::ToggleLiveTab)
+        key_action(key(KeyCode::Char(']'), KeyModifiers::CONTROL), in_session()),
+        Some(Action::LeaveSession)
     );
-    assert_eq!(
-        key_action(k('v'), steps(Part::Live)),
-        Some(Action::ToggleLiveTab)
-    );
-    assert_eq!(key_action(k('v'), ctx(Part::Board)), None);
     let all: Vec<&str> = KEYS.iter().map(|(k, _)| *k).collect();
-    assert!(all.contains(&"v") && all.contains(&"ctrl-]"));
+    assert!(all.contains(&"ctrl-]") && !all.contains(&"v") && !all.contains(&"i"));
     assert!(KEYS.contains(&(
-        "v",
-        "switch the live part between the agent's session and step output"
+        "enter/i",
+        "agents view: go into the selected agent's session (ctrl-] leaves)"
     )));
-    assert!(KEYS.contains(&("enter/i", "go into the agent's session (ctrl-] leaves)")));
+    assert!(
+        !KEYS
+            .iter()
+            .any(|(_, d)| d.contains("transcript") || d.contains("message box"))
+    );
 }
 
 #[test]
@@ -274,7 +264,7 @@ fn help_table_lists_every_bound_key() {
     let all: String = KEYS.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(" ");
     for needle in [
         "j", "k", "h", "l", "J", "K", "tab", "ctrl-h", "n", "enter", "c", "N", "H", "e", "q", "u",
-        "[", "-", "]", "z", "esc", "L", "t", "/", "?", ":", "Q", "G", "R",
+        "[", "-", "]", "z", "esc", "L", "t", "/", "?", ":", "Q", "R",
     ] {
         assert!(all.contains(needle), "help lacks {needle}");
     }
@@ -406,35 +396,10 @@ fn click_on_nothing_and_other_buttons_do_nothing() {
 }
 
 #[test]
-fn i_is_message() {
-    assert_eq!(act('i'), Some(Action::Message));
-    assert!(KEYS.contains(&(
-        "i",
-        "type to the agent (live part); no step running: tab follow-up / quick"
-    )));
-    assert!(KEYS.contains(&("h / l", "in the live part: agents list / transcript")));
-    assert!(!KEYS.iter().any(|(_, d)| d.contains("while it runs")));
-}
-
-#[test]
-fn the_readme_keys_line_names_the_message_and_box_keys() {
-    let readme = include_str!("../../../README.md");
-    let keys = readme
-        .lines()
-        .find(|l| l.starts_with("- Keys: "))
-        .expect("a Keys line");
-    for k in ["`i`", "`{`/`}`", "`enter` expands"] {
-        assert!(keys.contains(k), "{k} missing from: {keys}");
-    }
-    assert!(!readme.contains("You cannot type to the agent"));
-}
-
-#[test]
 fn l_and_h_do_not_move_cards_from_the_live_part() {
-    for c in [ctx(Part::Live), steps(Part::Live)] {
-        assert_eq!(key_action(k('L'), c), None);
-        assert_eq!(key_action(k('H'), c), None);
-    }
+    let c = ctx(Part::Live);
+    assert_eq!(key_action(k('L'), c), None);
+    assert_eq!(key_action(k('H'), c), None);
     for p in [Part::Board, Part::Left, Part::Details] {
         assert_eq!(
             key_action(k('L'), ctx(p)),

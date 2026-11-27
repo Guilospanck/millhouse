@@ -246,18 +246,17 @@ fn rows(app: &App, t: &Ticket, w: usize, zoomed: bool) -> Vec<Row> {
                 agents.apply(e);
             }
             let none = std::collections::BTreeSet::new();
-            let view = super::live::FeedView {
+            let view = super::feed::FeedView {
                 width: w,
                 open: &none,
                 cursor: None,
                 now: std::time::Instant::now(),
-                sent: &[],
                 queued: &[],
                 notice: None,
                 offset_secs: None,
             };
             rows.extend(
-                super::live::feed_lines(&agents, &crate::tui::agents::AgentKey::Main, &view)
+                super::feed::feed_lines(&agents, &crate::tui::agents::AgentKey::Main, &view)
                     .into_iter()
                     .map(Row::new),
             );

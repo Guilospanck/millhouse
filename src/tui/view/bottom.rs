@@ -2,7 +2,7 @@
 //! background.
 
 use super::super::layout::Part;
-use super::super::state::{App, LiveFocus, LiveTab};
+use super::super::state::App;
 use super::super::theme;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -47,36 +47,16 @@ const BOARD: Hint = &[
     ("j/k", "card"),
 ];
 const DETAILS: Hint = &[("e", "edit"), ("enter", "open"), ("j/k", "scroll")];
-/// The live part, `claude` tab, the part focused (not in the session).
-const LIVE_CLAUDE: Hint = &[
+/// The agents view, the part focused (not in the session).
+const LIVE: Hint = &[
     ("enter/i", "go in"),
-    ("v", "steps"),
-    ("tab", "next session"),
+    ("j/k", "agent"),
     ("t", "shell"),
     ("p", "hand back"),
+    ("a", "ask before each step"),
 ];
 /// In the session every key but `ctrl-]` goes to Claude.
 const IN_SESSION: Hint = &[("ctrl-]", "leave the session")];
-/// The live part, `steps` tab, with the keys on the transcript.
-const LIVE: Hint = &[
-    ("v", "claude"),
-    ("t", "shell"),
-    ("i", "type"),
-    ("G", "follow end"),
-    ("enter", "fold"),
-    ("{/}", "block"),
-    ("j/k", "scroll"),
-    ("h", "agents"),
-];
-/// The live part, `steps` tab, with the keys on the agents list.
-const LIVE_LIST: Hint = &[
-    ("v", "claude"),
-    ("i", "type"),
-    ("enter", "open"),
-    ("j/k", "agent"),
-    ("l", "transcript"),
-    ("t", "shell"),
-];
 const MCP: Hint = &[
     ("o", "osh stop"),
     ("s", "osh start"),
@@ -89,13 +69,11 @@ const MCP: Hint = &[
 const MCP_CONFIRM: Hint = &[("y", "yes"), ("n/esc", "cancel")];
 
 /// The keys of a part: the same zoomed or focused.
-fn part_keys(p: Part, app: &App) -> Hint {
+fn part_keys(p: Part) -> Hint {
     match p {
         Part::Left => LEFT,
         Part::Board => BOARD,
         Part::Details => DETAILS,
-        Part::Live if app.live_tab == LiveTab::Claude => LIVE_CLAUDE,
-        Part::Live if app.live_focus == LiveFocus::List => LIVE_LIST,
         Part::Live => LIVE,
     }
 }
@@ -104,8 +82,8 @@ fn hint_for(screen: Screen, app: &App) -> Vec<(&'static str, &'static str)> {
     let live = |p| p == Part::Live && app.in_session;
     match screen {
         Screen::Focus(p) | Screen::Zoom(p) if live(p) => IN_SESSION.to_vec(),
-        Screen::Focus(p) => [GLOBAL, part_keys(p, app), TAIL_FOCUS].concat(),
-        Screen::Zoom(p) => [part_keys(p, app), TAIL_ZOOM].concat(),
+        Screen::Focus(p) => [GLOBAL, part_keys(p), TAIL_FOCUS].concat(),
+        Screen::Zoom(p) => [part_keys(p), TAIL_ZOOM].concat(),
         Screen::Mcp { confirming: false } => MCP.to_vec(),
         Screen::Mcp { confirming: true } => MCP_CONFIRM.to_vec(),
     }

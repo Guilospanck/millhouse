@@ -1,85 +1,15 @@
 //! Keys while an overlay is open.
 
-use super::{Actor, ApiLike, Job, MessageBox, Overlay, Tmux, Ui, open_link, select, store};
-use crate::images::Sent;
-use crate::runner_state::Mode;
-use crate::tui::editor::{Editor, EditorOut};
+use super::{Actor, ApiLike, Job, Overlay, Tmux, Ui, open_link, select, store};
+use crate::tui::editor::EditorOut;
 use crate::tui::forms::{FormOut, JumpCmd, JumpItem, JumpOut};
-use crate::tui::images;
 use crate::tui::input::typable;
 use crate::tui::layout::{Layout, Part};
 use crate::tui::mcp_panel::PanelOut;
-use crate::tui::state::{App, SentMsg};
+use crate::tui::state::App;
 use crate::tui::token_box::TokenState;
-use crate::tui::view::Hint;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::time::Instant;
-
-/// What a message did: flash it, and remember a sent or started one until the transcript
-/// replays it (a queued or held one shows from the runner's queue instead).
-fn sent_message(app: &mut App, b: &MessageBox, text: String, sent: Sent, now: Instant) {
-    let flash = match (sent, b.mode) {
-        (Sent::Sent, _) => "message sent",
-        (Sent::Queued, _) => "message queued",
-        (Sent::Held, _) => "held: it will be typed when the agent stops",
-        (Sent::Started, Mode::FollowUp) => "follow-up run started",
-        (Sent::Started, Mode::Quick) => "message typed into the session",
-    };
-    app.set_flash(flash, now);
-    // the runner's chat (queue, pending start) changed: fetch it now
-    app.needs_reload = true;
-    if !matches!(sent, Sent::Queued | Sent::Held) {
-        app.sent.entry(b.ticket.clone()).or_default().push(SentMsg {
-            text,
-            at: time::OffsetDateTime::now_utc(),
-            images: b.images.iter().map(|c| c.note()).collect(),
-        });
-    }
-}
-
-/// The user's home folder, for a `~/` path.
-fn home() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME").map(Into::into)
-}
-
-/// At `enter`: when the whole text of the box is paths to image files (typed, or dragged
-/// in by a terminal without bracketed paste, which types it), they become images, the
-/// text goes, and true is returned (nothing is sent yet). Only then, so a path being
-/// typed never turns into an image early.
-fn take_typed_images(b: &mut MessageBox) -> bool {
-    let text = b.editor.lines().join("\n");
-    let Some(paths) = images::image_paths(&text, home().as_deref()) else {
-        return false;
-    };
-    match images::add_chips(&mut b.images, &paths) {
-        Ok(()) => {
-            b.editor = Editor::new();
-            b.error = None;
-        }
-        Err(e) => b.error = Some(e),
-    }
-    true
-}
-
-/// Text pasted into the message box: paths to image files become images; any other text
-/// goes in as typed, its line breaks as new lines.
-pub(super) fn paste_into(b: &mut MessageBox, text: &str) {
-    if let Some(paths) = images::image_paths(text, home().as_deref()) {
-        b.error = images::add_chips(&mut b.images, &paths).err();
-        return;
-    }
-    // A terminal may break lines with CR LF or a lone CR: each is one new line.
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    for c in text.chars() {
-        match c {
-            '\n' => b.editor.newline(),
-            c => {
-                b.editor
-                    .key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
-            }
-        }
-    }
-}
 
 impl<A: ApiLike, T: Tmux> Actor<A, T> {
     pub(super) async fn overlay_key(
@@ -158,56 +88,6 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 JumpOut::Cancel => {}
                 JumpOut::Run(item) => run_jump(app, layout, ui, item, now),
             },
-            Overlay::Message(mut b) => {
-                let line_break = k.code == KeyCode::Enter
-                    && k.modifiers
-                        .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
-                if k.code == KeyCode::Esc {
-                    return;
-                }
-                if k.code == KeyCode::Tab {
-                    // follow-up run / type to the session, only where there is a choice
-                    if matches!(crate::tui::view::box_hint(app, &b), Hint::Choose(_)) {
-                        b.mode = match b.mode {
-                            Mode::FollowUp => Mode::Quick,
-                            Mode::Quick => Mode::FollowUp,
-                        };
-                    }
-                } else if line_break {
-                    b.editor.newline();
-                } else if k.code == KeyCode::Enter && take_typed_images(&mut b) {
-                    // typed paths became images; the next enter sends
-                } else if k.code == KeyCode::Enter {
-                    let mut text = b.editor.lines().join("\n");
-                    if crate::live::is_blank(&text) {
-                        text.clear();
-                    }
-                    if !text.is_empty() || !b.images.is_empty() {
-                        let images: Vec<_> = b.images.iter().map(|c| c.to_api()).collect();
-                        match self
-                            .api
-                            .message(&b.ticket, &text, b.mode, b.target.as_deref(), &images)
-                            .await
-                        {
-                            Ok(sent) => {
-                                sent_message(app, &b, text, sent, now);
-                                return;
-                            }
-                            Err(e) => b.error = Some(e.message),
-                        }
-                    }
-                } else if k.code == KeyCode::Backspace
-                    && !b.images.is_empty()
-                    && b.editor.lines().iter().all(|l| l.is_empty())
-                {
-                    // backspace in an empty box removes the last image
-                    b.images.pop();
-                    b.error = None;
-                } else {
-                    b.editor.key(k);
-                }
-                ui.overlay = Some(Overlay::Message(b));
-            }
             Overlay::Answer(mut b) => {
                 // a new line, as in the message box (alt-enter always; shift-enter where
                 // the terminal reports it)

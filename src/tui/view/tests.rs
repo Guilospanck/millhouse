@@ -4,7 +4,6 @@ use crate::ticket::{HistoryEntry, Priority, Question, Status, Ticket};
 use crate::transcripts::{RunInfo, StepMeta};
 use crate::tui::actions::Overlay;
 use crate::tui::agents::AgentKey;
-use crate::tui::state::{LiveFocus, LiveTab};
 use crate::tui::theme::{self, paint};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -46,8 +45,6 @@ fn app(tickets: Vec<Ticket>) -> App {
     a.set_tickets(tickets);
     a.loaded();
     a.project = Some("proj".into());
-    // the feed tests read the step output; the `claude` tab has its own tests
-    a.live_tab = LiveTab::Steps;
     a
 }
 
@@ -115,7 +112,7 @@ fn default_layout_shows_four_parts() {
     let a = app(vec![]);
     let (b, hits) = render(&a, &Layout::default(), 100, 30);
     let text = body(&b);
-    for t in ["projects", "board", "live", "details"] {
+    for t in ["projects", "board", "agents", "details"] {
         assert!(text.contains(t), "missing {t}\n{text}");
     }
     for p in [Part::Left, Part::Board, Part::Live, Part::Details] {
@@ -145,7 +142,7 @@ fn zoom_live_fills_and_keeps_needs_you_count() {
     ]);
     let (b, hits) = render(&a, &zoom(Part::Live), 100, 30);
     let text = body(&b);
-    assert!(text.contains("live"));
+    assert!(text.contains("agents"));
     for t in ["board", "projects", "details"] {
         assert!(!text.contains(t), "{t} shown while live is zoomed");
     }
@@ -204,44 +201,6 @@ fn needs_you_card_shows_question_start() {
     let a = app(vec![ticket("N-1", Status::NeedsYou)]);
     let (b, _) = render(&a, &Layout::default(), 140, 30);
     assert!(body(&b).contains("which branch"));
-}
-
-#[test]
-fn sub_agent_tab_done_has_green_check() {
-    let mut a = app(vec![ticket("T-1", Status::Working)]);
-    a.followed = Some("T-1".into());
-    a.apply_live(
-        "T-1",
-        &Event::Tool {
-            seq: 1,
-            id: "h1".into(),
-            parent: None,
-            tool: "Task".into(),
-            summary: "review".into(),
-            diff: None,
-            todos: None,
-            to: None,
-            description: None,
-        },
-    );
-    a.apply_live(
-        "T-1",
-        &Event::ToolResult {
-            seq: 2,
-            r#for: "h1".into(),
-            parent: None,
-            ok: true,
-            head: "ok".into(),
-            lines: 0,
-            agent_id: None,
-        },
-    );
-    let (b, hits) = render(&a, &Layout::default(), 120, 30);
-    let tab = hits
-        .area_of(&Hit::Tab(AgentKey::SubAgent("h1".into())))
-        .unwrap();
-    assert_eq!(fgs(&b, tab, "✓"), vec![paint(theme::DONE)]);
-    assert!(hits.area_of(&Hit::Tab(AgentKey::Main)).is_some());
 }
 
 #[test]
@@ -375,7 +334,7 @@ fn renders_at_80x24_without_panic() {
 }
 
 #[test]
-fn hitmap_has_cards_tabs_and_hide_keys() {
+fn hitmap_has_cards_agent_rows_and_hide_keys() {
     let mut a = app(vec![
         ticket("W-1", Status::Working),
         ticket("N-1", Status::NeedsYou),
@@ -386,7 +345,7 @@ fn hitmap_has_cards_tabs_and_hide_keys() {
     for h in [
         Hit::Ticket("W-1".into()),
         Hit::Ticket("N-1".into()),
-        Hit::Tab(AgentKey::Main),
+        Hit::AgentRow("W-1".into()),
         Hit::HideKey(Part::Left),
         Hit::HideKey(Part::Board),
         Hit::HideKey(Part::Details),
@@ -576,38 +535,6 @@ fn the_answer_box_wraps_a_long_multiline_question_and_its_choices() {
     let _ = draw_overlay(&a, &o, 30, 8);
 }
 
-fn notes(a: &mut App, n: u64) {
-    for i in 1..=n {
-        a.apply_live(
-            "T-1",
-            &Event::Note {
-                seq: i,
-                text: format!("line {i:02}"),
-            },
-        );
-    }
-}
-
-#[test]
-fn the_live_feed_honours_the_search_and_the_scroll() {
-    let mut a = app(vec![ticket("T-1", Status::Working)]);
-    a.followed = Some("T-1".into());
-    notes(&mut a, 40);
-    let (b, _) = render(&a, &Layout::default(), 120, 30);
-    assert!(all(&b).contains("line 40") && !all(&b).contains("line 01"));
-    // scrolled up: the end is out of sight, and the title says so
-    a.live_scroll = 30;
-    let (b, _) = render(&a, &Layout::default(), 120, 30);
-    assert!(!all(&b).contains("line 40") && all(&b).contains("line 10"));
-    assert!(all(&b).contains("scrolled"));
-    // a search shows only the lines that contain it, in any case
-    a.live_scroll = 0;
-    a.search = Some("LINE 0".into());
-    let (b, _) = render(&a, &Layout::default(), 120, 30);
-    assert!(all(&b).contains("line 05") && !all(&b).contains("line 15"));
-    assert!(row(&b, 29).contains("/ LINE 0"), "the filter is shown");
-}
-
 #[test]
 fn the_board_cards_follow_the_search() {
     let mut a = app(vec![
@@ -623,28 +550,20 @@ fn the_board_cards_follow_the_search() {
 #[test]
 fn a_failed_end_event_is_red_and_a_successful_one_green() {
     for (outcome, colour) in [("exit code 2", theme::FAILED), ("success", theme::DONE)] {
-        let mut a = app(vec![ticket("T-1", Status::Working)]);
-        a.followed = Some("T-1".into());
-        a.apply_live(
-            "T-1",
-            &Event::End {
-                seq: 1,
-                turns: None,
-                cost_usd: None,
-                outcome: outcome.into(),
-                duration_ms: None,
-            },
-        );
-        let (b, _) = render(&a, &Layout::default(), 120, 30);
-        let word = if outcome == "success" {
-            "step passed"
-        } else {
-            outcome
+        let end = Event::End {
+            seq: 1,
+            turns: None,
+            cost_usd: None,
+            outcome: outcome.into(),
+            duration_ms: None,
         };
-        let y = (0..30).find(|y| row(&b, *y).contains(word)).unwrap();
-        let x = row(&b, y).find('✓').or(row(&b, y).find('✕')).unwrap() as u16;
-        let x = row(&b, y)[..x as usize].chars().count() as u16;
-        assert_eq!(b[(x, y)].fg, paint(colour), "{outcome}");
+        let lines = Feed::new().lines(&[end]);
+        let line = lines
+            .iter()
+            .find(|l| text_of(l).contains('✓') || text_of(l).contains('✕'))
+            .unwrap_or_else(|| panic!("no end row: {lines:?}"));
+        let fg = fg_of(line);
+        assert_eq!(fg, Some(paint(colour)), "{outcome}");
     }
 }
 
@@ -1062,7 +981,7 @@ fn bottom_hint_follows_what_is_on_screen() {
     let (b, _) = render(&a, &zoom(Part::Live), 200, 24);
     let l = last(&b);
     assert!(
-        l.contains("G follow end") && l.contains("z/esc unzoom"),
+        l.contains("enter/i go in") && l.contains("z/esc unzoom"),
         "{l}"
     );
     assert!(!l.contains("next needs you"), "{l}");
@@ -1096,22 +1015,6 @@ fn the_summary_row_takes_drops_for_backlog_and_done() {
             .area_of(&Hit::Lane(lane))
             .unwrap_or_else(|| panic!("no drop region for lane {lane}"));
         assert_eq!(r.y, y, "lane {lane} region not on the summary line");
-    }
-}
-
-#[test]
-fn the_live_title_spins_only_while_the_ticket_works() {
-    for (s, spins) in [(Status::Working, true), (Status::InReview, false)] {
-        let mut a = app(vec![ticket("T-1", s)]);
-        a.followed = Some("T-1".into());
-        a.runner =
-            Some(json!({"tickets": [{"id": "T-1", "step": "work", "index": 1, "total": 3}]}));
-        notes(&mut a, 1);
-        let (b, hits) = render(&a, &Layout::default(), 120, 30);
-        let live = hits.area_of(&Hit::Part(Part::Live)).unwrap();
-        let top = row(&b, live.y);
-        let spinning = theme::SPINNER.iter().any(|c| top.contains(*c));
-        assert_eq!(spinning, spins, "{s:?}: {top}");
     }
 }
 
@@ -1206,7 +1109,6 @@ fn feed(events: &[Event], open: &[u64]) -> Vec<ratatui::text::Line<'static>> {
 struct Feed {
     width: usize,
     open: std::collections::BTreeSet<u64>,
-    sent: Vec<crate::tui::state::SentMsg>,
     queued: Vec<serde_json::Value>,
     notice: Option<String>,
     key: AgentKey,
@@ -1221,7 +1123,6 @@ impl Feed {
         Feed {
             width: 100,
             open: Default::default(),
-            sent: vec![],
             queued: vec![],
             notice: None,
             key: AgentKey::Main,
@@ -1269,7 +1170,6 @@ impl Feed {
                 open: &self.open,
                 cursor: None,
                 now: t0 + std::time::Duration::from_secs(self.now),
-                sent: &self.sent,
                 queued: &self.queued,
                 notice: self.notice.as_deref(),
                 offset_secs: Some(self.offset),
@@ -1545,18 +1445,12 @@ fn a_message_with_images_shows_each_by_name_and_size() {
     };
     let t = Feed::new().text(&[step_ev(FirstLine::Prompt), user_ev(1, "p"), only]);
     assert!(has(&t, "> [image: a.png 1 KB]"), "{t:?}");
-    // sent and queued ones too
+    // queued ones too
     let mut f = Feed::new();
-    f.sent = vec![crate::tui::state::SentMsg {
-        text: "sent".into(),
-        at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
-        images: vec![img("s.png", 2048)],
-    }];
     f.queued = vec![json!({"text": "later", "target": null,
         "queued_at": "2026-11-25T14:10:00Z",
         "images": [{"file": "1-1.png", "name": "q.png", "media_type": "image/png", "bytes": 4096}]})];
     let t = f.text(&[]);
-    assert!(has(&t, "  [image: s.png 2 KB]"), "{t:?}");
     assert!(has(&t, "  [image: q.png 4 KB]"), "{t:?}");
 }
 
@@ -1570,21 +1464,12 @@ fn message_statuses_follow_the_events() {
         has(&t, "> again") && has(&t, "  you · 14:06 · read"),
         "{t:?}"
     );
-    // sent (not read yet), queued, and the notice last
+    // queued, and the notice last
     let mut f = Feed::new();
-    f.sent = vec![crate::tui::state::SentMsg {
-        text: "just sent".into(),
-        at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
-        images: vec![],
-    }];
     f.queued = vec![json!({"text": "later", "target": null,
         "queued_at": "2026-11-25T14:10:00Z"})];
     f.notice = Some("files changed; a follow-up run would check and push them".into());
     let t = f.text(&[step(), user_ev(1, "p")]);
-    assert!(
-        has(&t, "> just sent") && has(&t, "  you · 22:13 · sent"),
-        "{t:?}"
-    );
     assert!(
         has(&t, "> later") && has(&t, "  you · 14:10 · queued"),
         "{t:?}"
@@ -1593,80 +1478,6 @@ fn message_statuses_follow_the_events() {
         t.last().unwrap(),
         "files changed; a follow-up run would check and push them"
     );
-}
-
-fn live_app(ids: &[&str]) -> App {
-    let mut a = app(vec![ticket("T-1", Status::Working)]);
-    a.followed = Some("T-1".into());
-    for (i, id) in ids.iter().enumerate() {
-        a.apply_live("T-1", &sub_call(i as u64 + 1, id, &format!("sub {id}")));
-    }
-    a
-}
-
-#[test]
-fn the_agents_list_is_on_the_left_when_wide_and_hidden_when_narrow() {
-    let mut a = live_app(&["h1"]);
-    a.runner = Some(json!({"tickets": [
-        {"id": "T-1", "step": "agent", "index": 2, "total": 5, "attempt": 1, "spent_usd": 0.41}
-    ]}));
-    let (b, hits) = render(&a, &zoom(Part::Live), 100, 30);
-    let t = all(&b);
-    let y = hits.area_of(&Hit::Tab(AgentKey::Main)).unwrap().y;
-    let r = row(&b, y);
-    let x = r.chars().position(|c| c == 'm').unwrap();
-    assert!((1..=20).contains(&x), "{r}");
-    assert!(r.contains("◐ main"), "{r}");
-    let m = hits.area_of(&Hit::Tab(AgentKey::Main)).unwrap();
-    assert!(m.x == 1 && m.right() <= 21, "{m:?}");
-    // main is the one shown: bold; the row is highlighted only while the list has the keys
-    assert!(
-        b[(3, m.y)]
-            .modifier
-            .contains(ratatui::style::Modifier::BOLD),
-        "{r}"
-    );
-    assert_ne!(b[(1, m.y)].bg, paint(theme::SELECTION));
-    let sub = hits
-        .area_of(&Hit::Tab(AgentKey::SubAgent("h1".into())))
-        .unwrap();
-    assert!(row(&b, sub.y).contains("  ◐ sub h1"), "{}", row(&b, sub.y));
-    assert!(
-        t.contains("sub-agents run") && t.contains("inside main"),
-        "{t}"
-    );
-    assert!(t.contains("j/k agent · enter"), "{t}");
-    // the header: left title, right step progress
-    let top = row(&b, 0);
-    assert!(
-        top.contains("T-1") && top.contains("agent 2/5 · try 1 · $0.41"),
-        "{top}"
-    );
-    // narrow: tabs on the first row below the `claude │ steps` row, no list
-    let (b, hits) = render(&a, &zoom(Part::Live), 59, 30);
-    let t = all(&b);
-    assert!(
-        !t.contains("sub-agents run") && !t.contains("j/k agent"),
-        "{t}"
-    );
-    let m = hits.area_of(&Hit::Tab(AgentKey::Main)).unwrap();
-    let s = hits
-        .area_of(&Hit::Tab(AgentKey::SubAgent("h1".into())))
-        .unwrap();
-    assert_eq!(
-        (m.y, s.y),
-        (2, 2),
-        "tabs share the row below the live tabs row"
-    );
-}
-
-#[test]
-fn a_running_agent_shows_its_elapsed_time_in_the_list() {
-    let a = live_app(&["h1"]);
-    let (b, hits) = render(&a, &zoom(Part::Live), 100, 30);
-    let m = hits.area_of(&Hit::Tab(AgentKey::Main)).unwrap();
-    assert!(row(&b, m.y).contains("main"), "{}", row(&b, m.y));
-    assert!(row(&b, m.y).contains("0s"), "{}", row(&b, m.y));
 }
 
 #[test]
@@ -1703,14 +1514,8 @@ fn message_times_show_in_the_viewers_offset() {
             .contains(&"  you · 09:06 · read".to_string())
     );
     let mut f = Feed::new().offset(7200);
-    f.sent = vec![crate::tui::state::SentMsg {
-        text: "s".into(),
-        at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
-        images: vec![],
-    }];
     f.queued = vec![json!({"text": "q", "target": null, "queued_at": "2026-11-25T23:30:00Z"})];
     let t = f.text(&[]);
-    assert!(t.contains(&"  you · 00:13 · sent".to_string()), "{t:?}");
     assert!(t.contains(&"  you · 01:30 · queued".to_string()), "{t:?}");
 }
 
@@ -1747,7 +1552,6 @@ fn saved_transcripts_show_no_made_up_times() {
         open: &Default::default(),
         cursor: None,
         now: t0,
-        sent: &[],
         queued: &[],
         notice: None,
         offset_secs: Some(0),
@@ -1773,20 +1577,6 @@ fn without_a_step_before_it_a_user_event_is_the_owners() {
     ]);
     assert!(t.contains(&"▸ step prompt (1 line)".to_string()));
     assert!(t.contains(&"> mine".to_string()));
-}
-
-#[test]
-fn the_prompt_row_is_a_block_next_to_the_tools() {
-    let mut a = app(vec![ticket("T-1", Status::Working)]);
-    a.followed = Some("T-1".into());
-    for e in [
-        step_ev(FirstLine::Prompt),
-        user_ev(5, "a\nb"),
-        tool_ev(6, "t1", "Bash"),
-    ] {
-        a.apply_live("T-1", &e);
-    }
-    assert_eq!(crate::tui::view::box_seqs(&a), [5, 6]);
 }
 
 #[test]
@@ -1867,9 +1657,7 @@ fn tool_output_is_collapsed_to_3_lines_until_opened() {
 }
 
 #[test]
-fn the_feed_at_100x30_draws_boxes() {
-    let mut a = app(vec![ticket("T-1", Status::Working)]);
-    a.followed = Some("T-1".into());
+fn the_feed_draws_boxes() {
     let mut edit = tool_ev(2, "t1", "Edit");
     if let Event::Tool { diff, .. } = &mut edit {
         *diff = Some(crate::live::Diff {
@@ -1890,7 +1678,7 @@ fn the_feed_at_100x30_draws_boxes() {
         .map(|i| format!("out {i}"))
         .collect::<Vec<_>>()
         .join("\n");
-    for e in [
+    let events = [
         Event::User {
             seq: 1,
             text: "fix the thing\nsecond line".into(),
@@ -1905,30 +1693,9 @@ fn the_feed_at_100x30_draws_boxes() {
         },
         tool_ev(4, "t2", "Bash"),
         result_ev(5, "t2", head, 25),
-    ] {
-        a.apply_live("T-1", &e);
-    }
-    let (b, _) = render(&a, &zoom(Part::Live), 100, 30);
-    println!("{}", body(&b));
-    assert!(all(&b).contains("+22 lines"));
-}
-
-#[test]
-fn an_opened_box_taller_than_the_window_keeps_its_header_in_view() {
-    let mut a = app(vec![ticket("T-1", Status::Working)]);
-    a.followed = Some("T-1".into());
-    let head = (1..=20)
-        .map(|i| format!("o{i}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    a.apply_live("T-1", &tool_ev(1, "t1", "Bash"));
-    a.apply_live("T-1", &result_ev(2, "t1", head, 20));
-    a.live_height.set(8);
-    a.live_open.insert(1);
-    a.live_cursor = Some(1);
-    crate::tui::view::keep_box_in_view(&mut a, 1);
-    // 21 box lines, window 8: the header is the first line shown
-    assert_eq!(a.live_scroll, 21 - 8);
+    ];
+    let t = Feed::new().text(&events);
+    assert!(t.iter().any(|l| l.contains("+22 lines")), "{t:?}");
 }
 
 #[test]
@@ -1942,137 +1709,6 @@ fn one_hidden_line_is_singular() {
 }
 
 // ---- the input line (spec §2)
-
-fn hint_app(case: &serde_json::Value) -> App {
-    let status: Status = serde_json::from_value(case["status"].clone()).unwrap();
-    let mut a = app(vec![ticket("T-1", status)]);
-    let mut tickets = vec![];
-    if let Some(entry) = case["entry"].as_object() {
-        let mut e = entry.clone();
-        e.insert("id".into(), json!("T-1"));
-        tickets.push(json!(e));
-    }
-    a.runner = Some(json!({"tickets": tickets, "chat": {"T-1": case["chat"].clone()}}));
-    a
-}
-
-fn hint_target(case: &serde_json::Value) -> Option<crate::tui::agents::AgentView> {
-    let t = case["target"].as_object()?;
-    Some(crate::tui::agents::AgentView {
-        key: AgentKey::SubAgent("c1".into()),
-        label: t["label"].as_str().unwrap().into(),
-        state: crate::tui::agents::AgentState::Working,
-        agent_id: t["id"].as_str().map(str::to_string),
-        tool_calls: 0,
-        took: None,
-    })
-}
-
-#[test]
-fn a_running_claude_step_is_its_own_hint() {
-    let a = working_app(None);
-    assert_eq!(
-        input_hint(&a, "T-1", crate::runner_state::Mode::FollowUp, None),
-        Hint::Running("> type to the agent".into())
-    );
-}
-
-#[test]
-fn input_hint_follows_the_ticket_state() {
-    let cases: Vec<serde_json::Value> =
-        serde_json::from_str(include_str!("../../../tests/fixtures/input-line.json")).unwrap();
-    assert!(cases.len() >= 20);
-    for case in &cases {
-        let a = hint_app(case);
-        let mode: crate::runner_state::Mode = serde_json::from_value(case["mode"].clone()).unwrap();
-        let target = hint_target(case);
-        let hint = input_hint(&a, "T-1", mode, target.as_ref());
-        let want = &case["expect"];
-        let kind = match &hint {
-            Hint::Send(_) | Hint::Running(_) => "send",
-            Hint::Choose(_) => "choose",
-            Hint::Answer => "answer",
-            Hint::Refused(_) => "refused",
-        };
-        assert_eq!(kind, want["kind"], "{}", case["name"]);
-        assert_eq!(
-            hint.line(),
-            want["text"].as_str().unwrap(),
-            "{}",
-            case["name"]
-        );
-    }
-}
-
-fn working_app(id: Option<&str>) -> App {
-    let mut a = live_app(&["h1"]);
-    a.runner = Some(
-        json!({"tickets": [{"id": "T-1", "step": "agent", "index": 1, "total": 2,
-        "attempt": 1, "claude": true, "job": "j1"}], "chat": {}}),
-    );
-    if let Some(id) = id {
-        a.apply_live(
-            "T-1",
-            &Event::ToolResult {
-                seq: 50,
-                r#for: "h1".into(),
-                parent: None,
-                ok: true,
-                head: "done".into(),
-                lines: 1,
-                agent_id: Some(id.into()),
-            },
-        );
-    }
-    a.agent = AgentKey::SubAgent("h1".into());
-    a
-}
-
-#[test]
-fn the_input_line_is_always_drawn_at_the_bottom_of_the_live_part() {
-    let a = working_app(None);
-    let (b, hits) = render(&a, &zoom(Part::Live), 100, 30);
-    let live = hits.area_of(&Hit::Part(Part::Live)).unwrap();
-    let last_inner = live.bottom() - 2;
-    assert!(
-        row(&b, last_inner).contains("> i to type to the agent"),
-        "{}",
-        row(&b, last_inner)
-    );
-    assert!(row(&b, live.bottom() - 1).contains('╰'));
-    // unzoomed too, and in a ticket that is not running
-    let (b, hits) = render(&a, &Layout::default(), 100, 30);
-    let live = hits.area_of(&Hit::Part(Part::Live)).unwrap();
-    assert!(row(&b, live.bottom() - 2).contains("> i to type to the agent"));
-    let mut done = app(vec![ticket("T-1", Status::Working)]);
-    done.followed = Some("T-1".into());
-    done.runner = Some(json!({"tickets": [], "chat": {"T-1": {"session": false, "queued": []}}}));
-    done.set_tickets(vec![ticket("T-1", Status::Working)]);
-    let (b, hits) = render(&done, &zoom(Part::Live), 100, 30);
-    let live = hits.area_of(&Hit::Part(Part::Live)).unwrap();
-    assert!(
-        row(&b, live.bottom() - 2).contains("> i to type · queued: goes in when the run starts"),
-        "{}",
-        row(&b, live.bottom() - 2)
-    );
-}
-
-#[test]
-fn a_sub_agent_without_an_id_is_not_offered_as_a_target() {
-    let a = working_app(None);
-    let (b, hits) = render(&a, &zoom(Part::Live), 100, 30);
-    let live = hits.area_of(&Hit::Part(Part::Live)).unwrap();
-    let line = row(&b, live.bottom() - 2);
-    assert!(line.contains("> i to type to the agent"), "{line}");
-    let a = working_app(Some("a6f2fde616f365df0"));
-    let (b, hits) = render(&a, &zoom(Part::Live), 100, 30);
-    let live = hits.area_of(&Hit::Part(Part::Live)).unwrap();
-    let line = row(&b, live.bottom() - 2);
-    assert!(
-        line.contains("> i to type · to sub h1 (via main)"),
-        "{line}"
-    );
-}
 
 fn plain_step(name: &str, claude: bool) -> Event {
     Event::Step {
@@ -2096,39 +1732,11 @@ fn a_blocked_ticket_that_only_prepared_shows_no_agents_and_no_spinner() {
     a.apply_live("B-1", &plain_step("prepare", false));
     let (b, _) = render(&a, &Layout::default(), 120, 30);
     let t = all(&b);
-    assert!(!t.contains("agents"), "{t}");
     for s in theme::SPINNER {
         assert!(!t.contains(s), "spinner {s} in {t}");
     }
     let (b, _) = render(&a, &zoom(Part::Details), 100, 30);
     assert!(!all(&b).contains("agents"));
-}
-
-#[test]
-fn main_does_not_spin_while_a_running_ticket_is_still_preparing() {
-    let mut a = app(vec![ticket("W-2", Status::Working)]);
-    a.ticket = Some("W-2".into());
-    a.followed = Some("W-2".into());
-    a.runner = Some(json!({"tickets": [{"id": "W-2", "step": "prepare", "index": 1, "total": 3}]}));
-    a.apply_live("W-2", &plain_step("prepare", false));
-    // wide (agents list) and narrow (tabs): the placeholder `main` is idle
-    for w in [140, 50] {
-        let (b, _) = render(&a, &zoom(Part::Live), w, 30);
-        let t = all(&b);
-        // The frame's title spins for a working ticket; the `main` row must not.
-        let row = t
-            .lines()
-            .find(|l| l.contains("main"))
-            .unwrap_or_else(|| panic!("{t}"));
-        assert!(!row.contains('◐'), "{row}");
-        for s in theme::SPINNER {
-            assert!(!row.contains(s), "spinner {s} in {row}");
-        }
-    }
-    // the Claude step starts: now it works
-    a.apply_live("W-2", &plain_step("agent", true));
-    let (b, _) = render(&a, &zoom(Part::Live), 140, 30);
-    assert!(all(&b).contains('◐'));
 }
 
 #[test]
@@ -2153,89 +1761,11 @@ fn a_working_agent_of_a_ticket_the_runner_does_not_run_does_not_spin() {
 
 // ---- the zoomed live part: focus, scroll, input line, separators (owner's review 2026-11-25)
 
-/// The zoomed live part of a working `T-1` with `n` note lines, the list wide enough to show.
-fn zoomed_feed(n: u64) -> App {
-    let mut a = app(vec![ticket("T-1", Status::Working)]);
-    a.followed = Some("T-1".into());
-    notes(&mut a, n);
-    a
-}
-
-/// The row whose text contains `s`.
-fn row_with(b: &Buffer, s: &str) -> u16 {
-    (0..b.area.height)
-        .find(|y| row(b, *y).contains(s))
-        .unwrap_or_else(|| panic!("no row with {s:?} in\n{}", all(b)))
-}
-
-/// The column (in cells) where `s` starts on row `y`.
-fn col_of(b: &Buffer, y: u16, s: &str) -> u16 {
-    let r = row(b, y);
-    let i = r.find(s).unwrap_or_else(|| panic!("no {s:?} in {r}"));
-    r[..i].chars().count() as u16
-}
-
-#[test]
-fn the_focused_side_of_the_zoomed_live_part_is_marked_and_the_other_faint() {
-    let mut a = live_app(&["h1"]);
-    a.live_focus = LiveFocus::Transcript;
-    let (b, hits) = render(&a, &zoom(Part::Live), 100, 30);
-    // the transcript has a heading too, naming the agent it shows
-    let y = row_with(&b, "agents");
-    assert!(row(&b, y).contains("transcript · main"), "{}", row(&b, y));
-    let agents = col_of(&b, y, "agents");
-    let feed = col_of(&b, y, "transcript");
-    assert_eq!(b[(agents, y)].fg, paint(theme::FAINT), "list not focused");
-    assert_eq!(b[(feed, y)].fg, paint(theme::YOU), "transcript focused");
-    // the list's row of the shown agent is not highlighted while the list has no focus
-    let m = hits.area_of(&Hit::Tab(AgentKey::Main)).unwrap().y;
-    assert_ne!(b[(1, m)].bg, paint(theme::SELECTION));
-    // the list focused: the other way round, and its cursor row highlighted
-    a.live_focus = LiveFocus::List;
-    let (b, _) = render(&a, &zoom(Part::Live), 100, 30);
-    assert_eq!(b[(agents, y)].fg, paint(theme::YOU), "list focused");
-    assert_eq!(b[(feed, y)].fg, paint(theme::FAINT));
-    assert_eq!(b[(1, m)].bg, paint(theme::SELECTION));
-}
-
 fn focused(p: Part) -> Layout {
     Layout {
         focus: p,
         ..Layout::default()
     }
-}
-
-#[test]
-fn the_live_part_focused_but_not_zoomed_marks_its_side_and_the_footer_lists_its_keys() {
-    let mut a = live_app(&["h1"]);
-    a.live_focus = LiveFocus::List;
-    let (b, _) = render(&a, &focused(Part::Live), 200, 40);
-    let y = row_with(&b, "transcript · main");
-    let agents = col_of(&b, y, "agents");
-    let feed = col_of(&b, y, "transcript");
-    assert_eq!(b[(agents, y)].fg, paint(theme::YOU), "list focused");
-    assert_eq!(b[(feed, y)].fg, paint(theme::FAINT));
-    let foot = row(&b, 39);
-    assert!(
-        foot.contains("j/k agent") && foot.contains("l transcript") && foot.contains("z zoom"),
-        "{foot}"
-    );
-    assert!(
-        !foot.contains("h/l lane") && !foot.contains("unzoom"),
-        "{foot}"
-    );
-    a.live_focus = LiveFocus::Transcript;
-    let (b, _) = render(&a, &focused(Part::Live), 200, 40);
-    assert_eq!(b[(feed, y)].fg, paint(theme::YOU), "transcript focused");
-    let foot = row(&b, 39);
-    assert!(
-        foot.contains("j/k scroll") && foot.contains("{/} block") && foot.contains("h agents"),
-        "{foot}"
-    );
-    assert!(
-        foot.contains("v claude") && !foot.contains("feed split"),
-        "{foot}"
-    );
 }
 
 #[test]
@@ -2256,77 +1786,6 @@ fn the_footer_lists_the_keys_of_the_focused_part_and_the_part_keys() {
         }
         assert!(!foot.contains("unzoom"), "{p:?}: {foot}");
     }
-}
-
-#[test]
-fn the_keys_of_the_zoomed_live_part_follow_its_focus() {
-    let mut a = live_app(&["h1"]);
-    a.live_focus = LiveFocus::Transcript;
-    let (b, _) = render(&a, &zoom(Part::Live), 160, 30);
-    let foot = row(&b, 29);
-    assert!(
-        foot.contains("j/k scroll") && foot.contains("{/} block") && foot.contains("h agents"),
-        "{foot}"
-    );
-    assert!(!foot.contains("tab agent"), "{foot}");
-    a.live_focus = LiveFocus::List;
-    let (b, _) = render(&a, &zoom(Part::Live), 160, 30);
-    let foot = row(&b, 29);
-    assert!(
-        foot.contains("j/k agent") && foot.contains("enter open") && foot.contains("l transcript"),
-        "{foot}"
-    );
-    assert!(!foot.contains("j/k scroll"), "{foot}");
-    // the list's own hint says how to move between the sides
-    assert!(all(&b).contains("h/l"), "{}", all(&b));
-}
-
-#[test]
-fn the_feed_scrolled_to_its_top_still_fills_the_view() {
-    let mut a = zoomed_feed(40);
-    // as far up as `k` could take it: one line short of the whole feed
-    a.live_scroll = 39;
-    let (b, _) = render(&a, &zoom(Part::Live), 100, 20);
-    let t = all(&b);
-    assert!(t.contains("line 01"), "{t}");
-    assert!(t.contains("line 10"), "the view stays full: {t}");
-}
-
-#[test]
-fn the_transcript_has_a_scrollbar_when_it_overflows() {
-    let mut a = zoomed_feed(40);
-    let (b, _) = render(&a, &zoom(Part::Live), 100, 20);
-    // the bar sits in the column left of the frame; its thumb at the bottom at the end
-    let x = 98;
-    let thumb: Vec<u16> = (1..18).filter(|y| b[(x, *y)].symbol() == "┃").collect();
-    assert!(!thumb.is_empty(), "no thumb in\n{}", all(&b));
-    assert!(*thumb.last().unwrap() >= 16, "{thumb:?}");
-    a.live_scroll = 39;
-    let (b, _) = render(&a, &zoom(Part::Live), 100, 20);
-    let thumb: Vec<u16> = (1..18).filter(|y| b[(x, *y)].symbol() == "┃").collect();
-    assert!(*thumb.first().unwrap() <= 3, "at the top: {thumb:?}");
-    // a feed that fits has none
-    let a = zoomed_feed(3);
-    let (b, _) = render(&a, &zoom(Part::Live), 100, 20);
-    assert!((1..18).all(|y| b[(x, y)].symbol() != "┃"), "{}", all(&b));
-}
-
-#[test]
-fn the_input_line_says_how_to_start_typing() {
-    let mut a = app(vec![ticket("T-1", Status::InReview)]);
-    a.followed = Some("T-1".into());
-    a.runner = Some(json!({"tickets": [], "chat": {
-        "T-1": {"session": true, "queued": [], "start": null}}}));
-    a.apply_live("T-1", &step_ev(FirstLine::Prompt));
-    let (b, _) = render(&a, &zoom(Part::Live), 100, 20);
-    let line = row(&b, 17);
-    assert!(line.contains("i to type"), "{line}");
-    // `tab` does not switch the mode until the box is open: the line does not offer it
-    assert!(!line.contains("tab"), "{line}");
-    assert!(
-        line.contains("follow-up run") && line.contains("the session"),
-        "{line}"
-    );
 }
 
 #[test]
@@ -2364,61 +1823,14 @@ fn a_step_announced_again_with_its_job_draws_one_separator() {
     );
 }
 
-#[test]
-fn live_border_shows_the_steering_line() {
-    let mut a = app(vec![ticket("T-1", Status::Working)]);
-    a.followed = Some("T-1".into());
-    let entry = |steering: bool, held: bool, ready: Value| {
-        json!({"tickets": [{"id": "T-1", "step": "tests", "index": 3, "total": 5,
-            "claude": true, "job": "j", "steering": steering, "held": held, "ready": ready}]})
-    };
-    // steering with a step ready: the line is on the border, the keys in the body
-    a.runner = Some(entry(true, false, json!("tests")));
-    let (b, _) = render(&a, &zoom(Part::Live), 120, 20);
-    assert!(
-        row(&b, 0).contains("◆ you're steering · step 3 ready: tests"),
-        "{}",
-        row(&b, 0)
-    );
-    let text = body(&b);
-    assert!(
-        text.contains("p: hand back (/next) · a: ask before each step [off]"),
-        "{text}"
-    );
-    // held (ask before each step on): the other line, and the switch reads on
-    a.runner = Some(entry(false, true, json!("tests")));
-    let (b, _) = render(&a, &zoom(Part::Live), 140, 20);
-    assert!(
-        row(&b, 0).contains("◆ step 3 ready: tests · /next to start it"),
-        "{}",
-        row(&b, 0)
-    );
-    assert!(
-        body(&b).contains("a: ask before each step [on]"),
-        "{}",
-        body(&b)
-    );
-    // neither: no line on the border
-    a.runner = Some(entry(false, false, Value::Null));
-    let (b, _) = render(&a, &zoom(Part::Live), 120, 20);
-    assert!(!row(&b, 0).contains("◆ "), "{}", row(&b, 0));
-    // a step that is not Claude's has no keys line
-    a.runner = Some(
-        json!({"tickets": [{"id": "T-1", "step": "cargo test", "index": 3,
-        "total": 5, "claude": false, "job": "j"}]}),
-    );
-    let (b, _) = render(&a, &zoom(Part::Live), 120, 20);
-    assert!(!body(&b).contains("hand back (/next)"), "{}", body(&b));
-}
-
 // ---- the live part's session tabs
 
-/// An app following T-1 on the `claude` tab with a live pane that printed `screen`.
+/// An app with T-1 selected in the agents view and a live pane that printed `screen`.
 fn claude_app(screen: &[u8]) -> App {
     use crate::tui::pane::{Pane, PaneEv};
     let mut a = app(vec![ticket("T-1", Status::Working)]);
     a.followed = Some("T-1".into());
-    a.live_tab = LiveTab::Claude;
+    a.agent_sel = Some("T-1".into());
     a.runner = Some(json!({"tickets": [], "chat": {"T-1": {"session_id": "s-1"}}}));
     let now = std::time::Instant::now();
     let mut p = Pane::new((60, 10), now);
@@ -2429,20 +1841,27 @@ fn claude_app(screen: &[u8]) -> App {
 }
 
 #[test]
-fn claude_tab_draws_the_pane_screen() {
+fn the_agents_view_draws_the_pane_screen() {
     let a = claude_app(b"\x1b[1mREADY\x1b[0m");
     let (b, hits) = render(&a, &zoom(Part::Live), 100, 20);
     let text = body(&b);
     assert!(text.contains("READY"), "{text}");
-    assert!(
-        row(&b, 1).contains("claude") && row(&b, 1).contains("steps"),
-        "{}",
-        row(&b, 1)
-    );
-    assert!(hits.area_of(&Hit::LiveTab(LiveTab::Steps)).is_some());
+    assert!(text.contains("T-1 · claude"), "{text}");
     assert!(hits.area_of(&Hit::Pane).is_some());
-    // the feed's input row is not there: the keys go to the session
-    assert!(!text.contains("transcript"), "{text}");
+    assert!(hits.area_of(&Hit::AgentRow("T-1".into())).is_some());
+}
+
+#[test]
+fn old_tabs_and_message_box_are_gone() {
+    let a = claude_app(b"hi");
+    for l in [zoom(Part::Live), Layout::default()] {
+        let (b, _) = render(&a, &l, 140, 30);
+        let text = all(&b);
+        assert!(!text.contains("claude │ steps"), "{text}");
+        assert!(!text.contains("i to type"), "{text}");
+        assert!(!text.contains("transcript"), "{text}");
+        assert!(!text.contains("v: steps"), "{text}");
+    }
 }
 
 #[test]
@@ -2458,10 +1877,7 @@ fn border_shows_in_session() {
         30,
     );
     let top = row(&b, 0) + &all(&b);
-    assert!(
-        top.contains("enter: go in") && top.contains("v: steps"),
-        "{top}"
-    );
+    assert!(top.contains("enter: go in"), "{top}");
     assert!(!top.contains("in session"));
     a.in_session = true;
     let (b, _) = render(
@@ -2491,10 +1907,7 @@ fn border_shows_in_session() {
         30,
     );
     let text = all(&b);
-    assert!(
-        text.contains("● in session · keys paused · ctrl-] leaves"),
-        "{text}"
-    );
+    assert!(text.contains("● keys paused · ctrl-] leaves"), "{text}");
 }
 
 #[test]
@@ -2532,56 +1945,35 @@ fn pane_states_without_a_screen_say_why() {
             .contains("the session's terminal closed · enter to reopen")
     );
     a.panes.clear();
-    // done with a kept session id: no pane is ever opened for it, so it must not say connecting
-    a.tickets[0].status = Status::Done;
     assert!(
         body(&render(&a, &zoom(Part::Live), 100, 20).0)
-            .contains("the ticket is done: its worktree is gone")
+            .contains("connecting to the agent's session")
     );
-    a.tickets[0].status = Status::Working;
-    a.runner = None;
-    assert!(body(&render(&a, &zoom(Part::Live), 100, 20).0).contains("no agent session yet"));
-}
-
-#[test]
-fn steps_tab_shows_the_feed() {
-    let mut a = claude_app(b"SCREEN");
-    a.live_tab = LiveTab::Steps;
-    a.apply_live(
-        "T-1",
-        &Event::Note {
-            seq: 1,
-            text: "a note of the feed".into(),
-        },
-    );
-    let (b, hits) = render(&a, &zoom(Part::Live), 100, 20);
-    let text = body(&b);
-    assert!(
-        text.contains("a note of the feed") && text.contains("transcript"),
-        "{text}"
-    );
-    assert!(!text.contains("SCREEN"), "{text}");
-    assert!(hits.area_of(&Hit::LiveTab(LiveTab::Claude)).is_some());
-    assert!(hits.area_of(&Hit::Pane).is_none());
 }
 
 #[test]
 fn pane_size_is_the_inner_area() {
     let a = claude_app(b"x");
-    let (_, hits) = render(&a, &Layout::default(), 100, 30);
+    let (_, hits) = render(&a, &zoom(Part::Live), 100, 30);
     let live = hits.part(Part::Live).unwrap();
-    // inside the border, below the tab row
+    // inside the border, right of the 30-column list and its rule, below the header line
     assert_eq!(
         (a.pane_origin.get(), a.pane_size.get()),
-        ((live.x + 1, live.y + 2), (live.width - 2, live.height - 3))
+        (
+            (live.x + 1 + 31, live.y + 2),
+            (live.width - 2 - 31, live.height - 3)
+        )
     );
-    assert_eq!(hits.area_of(&Hit::Pane).unwrap().width, live.width - 2);
+    assert_eq!(hits.area_of(&Hit::Pane).unwrap().width, live.width - 2 - 31);
 }
 
 #[test]
 fn the_in_session_notice_survives_a_narrow_border() {
     let mut a = claude_app(b"hi");
     a.in_session = true;
+    let (b, _) = render(&a, &zoom(Part::Live), 60, 20);
+    assert!(all(&b).contains("ctrl-] leaves"), "{}", all(&b));
+    // narrower still: the short form
     let (b, _) = render(&a, &zoom(Part::Live), 40, 20);
     assert!(all(&b).contains("ctrl-] leaves"), "{}", all(&b));
 }
@@ -2595,18 +1987,12 @@ fn hint_line(a: &App, l: &Layout) -> String {
 fn hint_states() -> Vec<(String, App, Layout)> {
     let mut out = vec![];
     for p in [Part::Left, Part::Board, Part::Details, Part::Live] {
-        for tab in [LiveTab::Claude, LiveTab::Steps] {
-            for lf in [LiveFocus::Transcript, LiveFocus::List] {
-                for in_session in [false, true] {
-                    for zoomed in [false, true] {
-                        let mut a = app(vec![ticket("A", Status::Working)]);
-                        a.live_tab = tab;
-                        a.live_focus = lf;
-                        a.in_session = in_session;
-                        let l = if zoomed { zoom(p) } else { focused(p) };
-                        out.push((format!("{p:?} {tab:?} {lf:?} {in_session} {zoomed}"), a, l));
-                    }
-                }
+        for in_session in [false, true] {
+            for zoomed in [false, true] {
+                let mut a = app(vec![ticket("A", Status::Working)]);
+                a.in_session = in_session;
+                let l = if zoomed { zoom(p) } else { focused(p) };
+                out.push((format!("{p:?} {in_session} {zoomed}"), a, l));
             }
         }
     }
@@ -2620,46 +2006,40 @@ fn hints_never_name_removed_keys() {
         assert!(!line.contains("feed split"), "{name}: {line}");
         assert!(!line.contains("L claude"), "{name}: {line}");
         assert!(!line.contains("enter show"), "{name}: {line}");
+        for gone in [
+            "v steps",
+            "v claude",
+            "i type",
+            "{/}",
+            "G follow",
+            "l transcript",
+        ] {
+            assert!(!line.contains(gone), "{name}: {line}");
+        }
     }
 }
 
 #[test]
-fn live_hints_follow_tab_and_level() {
-    let mut a = app(vec![ticket("A", Status::Working)]);
-    a.live_tab = LiveTab::Claude;
+fn hints_name_only_working_keys() {
+    let a = app(vec![ticket("A", Status::Working)]);
     let l = hint_line(&a, &focused(Part::Live));
     for w in [
         "enter/i go in",
-        "v steps",
-        "tab next session",
+        "j/k agent",
         "t shell",
         "p hand back",
+        "a ask before each step",
         "z zoom",
     ] {
         assert!(l.contains(w), "{w} not in {l}");
     }
 
+    let mut a = a;
     a.in_session = true;
     let l = hint_line(&a, &focused(Part::Live));
     assert!(l.contains("ctrl-] leave the session"), "{l}");
     for w in ["go in", "hand back", "shell", "z zoom", "next needs you"] {
         assert!(!l.contains(w), "{w} in {l}");
-    }
-
-    a.in_session = false;
-    a.live_tab = LiveTab::Steps;
-    a.live_focus = LiveFocus::List;
-    let l = hint_line(&a, &focused(Part::Live));
-    for w in [
-        "v claude",
-        "i type",
-        "enter open",
-        "j/k agent",
-        "l transcript",
-        "t shell",
-        "z zoom",
-    ] {
-        assert!(l.contains(w), "{w} not in {l}");
     }
 }
 
@@ -2705,4 +2085,121 @@ fn a_blocked_token_ticket_shows_the_token_hint_in_the_details() {
         "{}",
         body(&b)
     );
+}
+
+// ---- the agents view (spec §1)
+
+/// An app with the given (id, status, has a kept session) tickets in project `proj`.
+fn agents_app(rows: &[(&str, Status, bool)]) -> App {
+    let mut a = app(rows.iter().map(|(id, s, _)| ticket(id, *s)).collect());
+    let chat: serde_json::Map<String, serde_json::Value> = rows
+        .iter()
+        .filter(|(_, _, kept)| *kept)
+        .map(|(id, _, _)| (id.to_string(), json!({"session_id": format!("s-{id}")})))
+        .collect();
+    let entries: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|(id, _, kept)| {
+            json!({"id": id, "step": if *kept { "agent" } else { "prepare" },
+            "index": 2, "total": 5, "claude": kept, "attempt": 1})
+        })
+        .collect();
+    a.runner = Some(json!({"tickets": entries, "chat": chat}));
+    a
+}
+
+#[test]
+fn draws_rows_with_marks_and_step_lines() {
+    let mut a = agents_app(&[
+        ("T-1", Status::Working, true),
+        ("T-2", Status::NeedsYou, true),
+        ("T-3", Status::Working, false),
+        ("T-4", Status::InReview, true),
+    ]);
+    a.agent_sel = Some("T-1".into());
+    let (b, hits) = render(&a, &zoom(Part::Live), 120, 30);
+    let t = body(&b);
+    for want in [
+        "agents",
+        "this Mac › proj",
+        "◆ T-2 title of T-2",
+        "● T-1 title of T-1",
+        "◌ T-3 title of T-3",
+        "○ T-4 title of T-4",
+        "agent 2/5 · try 1",
+    ] {
+        assert!(t.contains(want), "missing {want}\n{t}");
+    }
+    // needs you first, then working, preparing, in review
+    let at = |s: &str| t.find(s).unwrap();
+    assert!(
+        at("◆ T-2") < at("● T-1") && at("● T-1") < at("◌ T-3") && at("◌ T-3") < at("○ T-4"),
+        "{t}"
+    );
+    // colours: marks follow the theme, the selected row sits on the selection background
+    let live = hits.area_of(&Hit::Part(Part::Live)).unwrap();
+    let all_fgs = |sym| fgs(&b, live, sym);
+    assert_eq!(all_fgs("◆"), vec![paint(theme::NEEDS_YOU)]);
+    assert_eq!(all_fgs("●"), vec![paint(theme::WORKING)]);
+    assert_eq!(all_fgs("◌"), vec![paint(theme::IN_REVIEW)]);
+    assert_eq!(all_fgs("○"), vec![paint(theme::FAINT)]);
+    let r = hits.area_of(&Hit::AgentRow("T-1".into())).unwrap();
+    assert_eq!(b[(r.x + 1, r.y)].bg, paint(theme::SELECTION));
+    let other = hits.area_of(&Hit::AgentRow("T-2".into())).unwrap();
+    assert_ne!(b[(other.x + 1, other.y)].bg, paint(theme::SELECTION));
+}
+
+#[test]
+fn thirty_agents_scroll_and_keep_the_selection_visible() {
+    let ids: Vec<String> = (1..=30).map(|i| format!("T-{i}")).collect();
+    let rows: Vec<(&str, Status, bool)> = ids
+        .iter()
+        .map(|s| (s.as_str(), Status::Working, true))
+        .collect();
+    let mut a = agents_app(&rows);
+    // a 46-row screen: 46 - bottom line - frame = 43 rows for 61 list lines
+    let l = zoom(Part::Live);
+    let (_, _) = render(&a, &l, 150, 46);
+    assert_eq!(a.agents_height.get(), 43);
+    for step in 0..30 {
+        crate::tui::agents_view::select_agent(&mut a, 1);
+        let want = format!("T-{}", step + 1);
+        assert_eq!(a.agent_sel.as_deref(), Some(want.as_str()));
+        let (b, hits) = render(&a, &l, 150, 46);
+        let r = hits
+            .area_of(&Hit::AgentRow(want.clone()))
+            .unwrap_or_else(|| panic!("{want} not drawn at scroll {}", a.agents_scroll));
+        assert!(r.height >= 1, "{want}");
+        let t = body(&b);
+        assert!(
+            t.contains(&format!("{want} title of {want}")),
+            "{want}\n{t}"
+        );
+        // both of its lines are on screen
+        assert!(t.contains("agent 2/5"), "{want}");
+    }
+    // back up to the first one: scrolled to the top again
+    for _ in 0..30 {
+        crate::tui::agents_view::select_agent(&mut a, -1);
+    }
+    let (b, _) = render(&a, &l, 150, 46);
+    assert_eq!(a.agents_scroll, 0);
+    assert!(body(&b).contains("this Mac › proj"));
+    // a scrollbar shows while the list overflows
+    assert!(body(&b).contains('┃'), "{}", body(&b));
+}
+
+#[test]
+fn no_session_says_when_the_agent_starts() {
+    let mut a = agents_app(&[("T-3", Status::Working, false)]);
+    a.agent_sel = Some("T-3".into());
+    let (b, hits) = render(&a, &zoom(Part::Live), 120, 20);
+    let t = body(&b);
+    assert!(t.contains("T-3 · no session yet"), "{t}");
+    assert!(t.contains("the agent starts when prepare is done"), "{t}");
+    assert!(hits.area_of(&Hit::Pane).is_none());
+    // nothing selected
+    a.agent_sel = None;
+    let (b, _) = render(&a, &zoom(Part::Live), 120, 20);
+    assert!(body(&b).contains("no agent selected"), "{}", body(&b));
 }

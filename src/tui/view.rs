@@ -16,12 +16,10 @@ mod bottom;
 mod details;
 mod left;
 pub use left::project_names;
+mod feed;
 mod live;
 pub mod mcp;
-pub use live::{
-    FeedView, LIST_MIN_WIDTH, LIST_WIDTH, box_seqs, feed_len, feed_lines, first_visible_box,
-    keep_box_in_view, list_or_main, max_scroll,
-};
+pub use feed::{FeedView, feed_lines};
 pub mod overlay;
 mod usage;
 
@@ -39,9 +37,8 @@ pub enum Hit {
     Lane(usize),
     Ticket(String),
     Agent(String, AgentKey),
-    Tab(AgentKey),
-    /// A tab of the live part's top row.
-    LiveTab(super::state::LiveTab),
+    /// A row of the agents view: the ticket.
+    AgentRow(String),
     /// The session pane's area (mouse goes into the session).
     Pane,
     /// A saved step of a run in the zoomed details: ticket, run index, step index.
@@ -225,128 +222,6 @@ pub(super) fn runner_entry<'a>(app: &'a App, id: &str) -> Option<&'a Value> {
         .as_array()?
         .iter()
         .find(|t| t.get("id").and_then(Value::as_str) == Some(id))
-}
-
-/// Whether the ticket's Claude step is running now: the ticket is `working` and the runner's
-/// entry for it says a Claude job runs.
-fn agent_runs(app: &App, id: &str) -> bool {
-    app.find(id)
-        .is_some_and(|t| t.status == crate::ticket::Status::Working)
-        && runner_entry(app, id).is_some_and(|e| {
-            e.get("claude").and_then(Value::as_bool) == Some(true)
-                && e.get("job").is_some_and(Value::is_string)
-        })
-}
-
-/// What a message typed now would do (spec §2); the input line says it.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Hint {
-    /// A Claude step runs: the message goes into it; the line to show.
-    Running(String),
-    /// It can be sent and waits in the queue; the line to show.
-    Send(String),
-    /// No Claude step runs: the owner chooses a follow-up run or typing into the session.
-    Choose(crate::runner_state::Mode),
-    /// The ticket waits for an answer: the answer box.
-    Answer,
-    /// It cannot be sent; why.
-    Refused(String),
-}
-
-impl Hint {
-    /// The text of the input line.
-    pub fn line(&self) -> String {
-        use crate::runner_state::Mode;
-        match self {
-            Hint::Running(s) | Hint::Send(s) | Hint::Refused(s) => s.clone(),
-            Hint::Choose(Mode::FollowUp) => "> follow-up run (tab: type to the session)".into(),
-            Hint::Choose(Mode::Quick) => "> type to the session (tab: follow-up run)".into(),
-            Hint::Answer => "> answer the question".into(),
-        }
-    }
-
-    /// The input line while it is not being typed in: how to start (`i`), and what a
-    /// message would do. `tab` is not offered: until `i` opens the box it picks agents.
-    pub fn idle_line(&self) -> String {
-        match self {
-            Hint::Refused(s) => s.clone(),
-            Hint::Choose(_) => "> i to type · a follow-up run, or typed to the session".into(),
-            Hint::Answer => "> i to answer the question".into(),
-            Hint::Running(s) | Hint::Send(s) => match s.strip_prefix("> ").unwrap_or(s) {
-                "type to the agent" => "> i to type to the agent".into(),
-                rest => format!("> i to type · {rest}"),
-            },
-        }
-    }
-}
-
-/// What a message to ticket `id` would do now, from the ticket's status and the runner's
-/// entry and chat for it. `target` is the sub-agent chosen in the agents list; it is
-/// offered only while its agent id is known and a Claude step runs.
-pub fn input_hint(
-    app: &App,
-    id: &str,
-    mode: crate::runner_state::Mode,
-    target: Option<&super::agents::AgentView>,
-) -> Hint {
-    use crate::ticket::Status;
-    let Some(t) = app.find(id) else {
-        return Hint::Refused("no such ticket".into());
-    };
-    let chat = app
-        .runner
-        .as_ref()
-        .and_then(|r| r.get("chat"))
-        .and_then(|c| c.get(id));
-    let session = chat.and_then(|c| c.get("session")).and_then(Value::as_bool) == Some(true);
-    let start_pending = chat
-        .and_then(|c| c.get("start"))
-        .is_some_and(|s| !s.is_null());
-    let after_start = || Hint::Send("> queued: goes in after the follow-up starts".into());
-    let when_run_starts = || Hint::Send("> queued: goes in when the run starts".into());
-    match t.status {
-        Status::Done => Hint::Refused("the ticket is done; its worktree is gone".into()),
-        Status::NeedsYou => Hint::Answer,
-        Status::Working if agent_runs(app, id) => {
-            let sub = target.filter(|a| a.key != AgentKey::Main && a.agent_id.is_some());
-            Hint::Running(match sub {
-                Some(a) => format!("> to {} (via main)", a.label),
-                None => "> type to the agent".into(),
-            })
-        }
-        Status::Working => {
-            let step = runner_entry(app, id)
-                .and_then(|e| e.get("step"))
-                .and_then(Value::as_str);
-            match step {
-                Some(s) => Hint::Send(format!("> queued: goes in after \"{s}\"")),
-                None if start_pending => after_start(),
-                None => when_run_starts(),
-            }
-        }
-        _ if start_pending => after_start(),
-        Status::Queued => when_run_starts(),
-        _ if !session => Hint::Refused("no agent has worked on this ticket yet; queue it".into()),
-        _ => Hint::Choose(mode),
-    }
-}
-
-/// The sub-agent chosen in the agents list, if the followed ticket has one chosen.
-pub fn input_target(app: &App, id: &str) -> Option<super::agents::AgentView> {
-    if app.agent == AgentKey::Main {
-        return None;
-    }
-    app.agents
-        .get(id)?
-        .list()
-        .into_iter()
-        .find(|a| a.key == app.agent)
-}
-
-/// The hint of an open message box, from its own mode and target.
-pub fn box_hint(app: &App, b: &super::actions::MessageBox) -> Hint {
-    let target = input_target(app, &b.ticket).filter(|a| a.agent_id == b.target);
-    input_hint(app, &b.ticket, b.mode, target.as_ref())
 }
 
 /// The name of the first computer, else "this Mac".
