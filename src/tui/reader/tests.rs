@@ -4,6 +4,7 @@ use crate::tui::view::overlay::draw_reader;
 use crossterm::event::KeyCode;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use serde_json::json;
 
 fn row(state: StepState, saved: bool, claude: bool) -> StepRow {
     StepRow {
@@ -205,7 +206,7 @@ fn running_shell_step_shows_live_output() {
     let mut a = App::new();
     let mut ag = Agents::new();
     ag.apply(&Event::Step {
-        index: 1,
+        index: 2,
         total: 3,
         name: "prepare".into(),
         attempt: 1,
@@ -272,11 +273,117 @@ fn a_session_step_goes_through_the_feed_renderer() {
 #[test]
 fn a_step_with_nothing_saved_says_so() {
     let a = App::new();
-    let r = Reader::open(&a, "W-1", &row(StepState::Done, false, false), Part::Board);
+    let mut earlier = row(StepState::Done, false, false);
+    earlier.run = RunRef::Earlier("20261101T000000".into());
+    let r = Reader::open(&a, "W-1", &earlier, Part::Board);
     assert_eq!(r.source, Source::Nothing);
     let screen = draw(&a, &r, 60, 8).join("\n");
     assert!(
         screen.contains("no transcript was saved for this step"),
         "{screen}"
     );
+}
+
+#[test]
+fn a_frame_renders_nothing_again_and_copies_only_what_is_visible() {
+    let a = app();
+    let mut r = saved(&a);
+    r.events = (1..=200_000)
+        .map(|i| output(i, &format!("line {i}")))
+        .collect();
+    r.next = None;
+    press(&mut r, KeyCode::Char('/'));
+    for c in "line 1999".chars() {
+        press(&mut r, KeyCode::Char(c));
+    }
+    press(&mut r, KeyCode::Enter);
+    let f = r.frame(&a, 80, 30);
+    assert_eq!(f.rows.len(), 30, "only the window is copied");
+    assert_eq!(r.renders(), 200_000);
+    assert_eq!(r.line_count(), 200_000);
+    // later frames, scrolled or searching on, render no event again
+    for _ in 0..5 {
+        press(&mut r, KeyCode::Char('j'));
+        press(&mut r, KeyCode::Char('n'));
+        let f = r.frame(&a, 80, 30);
+        assert_eq!(f.rows.len(), 30);
+    }
+    assert_eq!(r.renders(), 200_000);
+    // one more page renders the page alone
+    r.events
+        .extend((200_001..=200_200).map(|i| output(i, "more")));
+    let _ = r.frame(&a, 80, 30);
+    assert_eq!(r.renders(), 200_200);
+    // a new width renders the lot again
+    let _ = r.frame(&a, 60, 30);
+    assert_eq!(r.renders(), 400_400);
+}
+
+fn step_event(index: u32) -> Event {
+    Event::Step {
+        index,
+        total: 3,
+        name: "prepare".into(),
+        attempt: 1,
+        job: None,
+        claude: false,
+        first_line: Default::default(),
+        steering: false,
+        held: false,
+        ready: None,
+    }
+}
+
+#[test]
+fn a_just_ended_shell_step_shows_its_live_lines_until_the_saved_file_is_listed() {
+    let mut a = App::new();
+    a.set_runner(
+        json!({"tickets": [{"id": "W-1", "step": "cargo test", "index": 3, "total": 3,
+        "attempt": 1, "run_start": "20261121T101010"}]}),
+    );
+    let mut ag = Agents::new();
+    ag.apply(&step_event(2));
+    ag.apply(&output(1, "cloning repo"));
+    ag.apply(&output(2, "all cloned"));
+    ag.apply(&step_event(3));
+    ag.apply(&output(3, "belongs to the next step"));
+    a.agents.insert("W-1".into(), ag);
+    // step 2 ended; no saved file listed yet
+    let mut ended = row(StepState::Done, false, false);
+    ended.index = 2;
+    let mut r = Reader::open(&a, "W-1", &ended, Part::Details);
+    assert_eq!(r.source, Source::Live);
+    let screen = draw(&a, &r, 60, 8).join("\n");
+    assert!(
+        screen.contains("cloning repo") && screen.contains("all cloned"),
+        "{screen}"
+    );
+    assert!(!screen.contains("belongs to the next step"), "{screen}");
+    // the step has ended: the runs are asked for again, now and every 2 seconds
+    let t0 = Instant::now();
+    r.refresh(&mut a, t0);
+    assert!(a.runs_stale.contains("W-1"));
+    a.runs_stale.clear();
+    r.refresh(&mut a, t0 + std::time::Duration::from_secs(1));
+    assert!(a.runs_stale.is_empty(), "not again at once");
+    r.refresh(&mut a, t0 + std::time::Duration::from_secs(2));
+    assert!(a.runs_stale.contains("W-1"));
+    // the runs now list its file: the reader switches to the saved transcript
+    let mut runs = app().runs.remove("W-1").unwrap();
+    runs[0].steps[0].index = 2;
+    a.set_runs("W-1", runs);
+    r.refresh(&mut a, t0 + std::time::Duration::from_secs(3));
+    assert!(matches!(&r.source, Source::Saved { file, shell: true, .. } if file == "01-j.jsonl"));
+    assert_eq!(r.next, Some(0));
+    assert_eq!(r.wanted().map(|w| w.3), Some(0));
+    r.apply_page(
+        "W-1",
+        "20261121T101010",
+        "01-j.jsonl",
+        0,
+        Ok((vec![output(1, "from the saved file")], None)),
+    );
+    let screen = draw(&a, &r, 60, 8).join("\n");
+    assert!(screen.contains("from the saved file"), "{screen}");
+    assert!(!screen.contains("cloning repo"), "{screen}");
 }

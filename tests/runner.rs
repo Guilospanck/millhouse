@@ -2553,6 +2553,42 @@ mod playbooks {
     const CARGO_TEST: &str = "[[after]]\nrun = \"cargo test\"\n";
 
     #[tokio::test(start_paused = true)]
+    async fn a_cancelled_shell_step_still_saves_its_output() {
+        let env = sim(&[("base.toml", CARGO_TEST)], |c| match c {
+            Cmd::Run(t) if t == "cargo test" => (0, "slow:1000\nhalfway there\n".into()),
+            _ => (0, String::new()),
+        });
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        env.runner.tick().await;
+        eventually(|| {
+            env.status
+                .step_of(&id)
+                .is_some_and(|p| p.step == "cargo test")
+        })
+        .await;
+        env.store
+            .set_status(&id, Status::Backlog, None, "owner")
+            .unwrap();
+        env.runner.wait_idle().await;
+        let ts = Transcripts::new(&env.dir.path().join(TRANSCRIPTS_HOME));
+        let runs = ts.runs(&id);
+        let step = runs[0]
+            .steps
+            .iter()
+            .find(|s| s.name == "cargo test")
+            .unwrap_or_else(|| panic!("not saved: {:?}", runs[0].steps));
+        assert_eq!(step.outcome.as_deref(), Some("error"));
+        let (events, _) = ts
+            .read_page(&id, &runs[0].started, &step.file, 0, 10)
+            .unwrap();
+        assert!(
+            events.iter().any(|e| matches!(e,
+                millhouse::live::Event::Output { text, .. } if text == "halfway there")),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_finished_shell_step_is_saved_with_its_output() {
         let env = sim(&[("base.toml", CARGO_TEST)], |c| match c {
             Cmd::Prepare => (0, "cloning...\nready\n".into()),

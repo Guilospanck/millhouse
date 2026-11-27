@@ -4843,26 +4843,20 @@ impl<T: OshTransport> Runner<T> {
         let step = plan.steps[plan.index].clone();
         // Known now, after a start or a restart: a viewer can follow it.
         self.inner.status.set_job(id, job);
-        let info = self.follow_stage(id, &step, job, started.is_none()).await?;
-        self.save_shell_step(id, plan, &step, job, &info);
-        self.judge_job(&step, job, &info).await
+        let info = self.follow_stage(id, &step, job, started.is_none()).await;
+        // Saved whenever the job has an id: how it ended (even a cancel or a lost
+        // connection) does not matter, its output so far is kept.
+        let ok = matches!(&info, Ok(i) if i.state == JobState::Exited && i.exit_code == Some(0));
+        self.save_shell_step(id, plan, &step, job, ok);
+        self.judge_job(&step, job, &info?).await
     }
 
-    /// Start saving the plain output of shell step `step` (job `job`, which ended as `info`
-    /// says) in a task of its own, so a reader can show it afterwards. Nothing is saved
+    /// Start saving the plain output of shell step `step` (job `job`; `ok`: it exited 0) in a task of its own, so a reader can show it afterwards. Nothing is saved
     /// without a transcript store.
-    fn save_shell_step(
-        &self,
-        id: &str,
-        plan: &SavedPlan,
-        step: &PlanStep,
-        job: &str,
-        info: &JobInfo,
-    ) {
+    fn save_shell_step(&self, id: &str, plan: &SavedPlan, step: &PlanStep, job: &str, ok: bool) {
         let Some(t) = &self.inner.transcripts else {
             return;
         };
-        let ok = info.state == JobState::Exited && info.exit_code == Some(0);
         let meta = StepMeta {
             index: plan.index + 1,
             name: step.name.clone(),
@@ -5028,6 +5022,9 @@ impl<T: OshTransport> Runner<T> {
         let mut w = transcripts
             .writer(id, run_start, index, &meta.job)
             .map_err(kind)?;
+        if meta.format == FORMAT_SHELL {
+            w = w.plain();
+        }
         let reader = lock(&self.inner.save_osh).clone();
         let reader: &dyn OutputReader = match &reader {
             Some(r) => r.as_ref(),

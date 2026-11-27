@@ -6,7 +6,7 @@
 use super::agents::{AgentKey, Agents};
 use super::layout::Part;
 use super::state::App;
-use super::steps::{RunRef, StepRow, run_time};
+use super::steps::{RunRef, StepRow, StepState, run_time};
 use super::theme;
 use super::view::{FeedView, feed_lines};
 use crate::live::Event;
@@ -53,11 +53,50 @@ pub enum Out {
     Close,
 }
 
-type Rendered = (usize, usize, Vec<Line<'static>>);
+/// What the reader has drawn so far: rendered lines (built once per page or width change),
+/// their lowercase copy for the search, and the search's matches.
+#[derive(Default)]
+struct Store {
+    width: usize,
+    /// How many events (saved: of `Reader::events`; live: of the slice) are in `lines`.
+    done: usize,
+    /// The last event seq of a live slice that is in `lines`.
+    last: Option<u64>,
+    lines: Vec<Line<'static>>,
+    lower: Vec<String>,
+    /// Events rendered since the reader opened (what a frame must not grow).
+    renders: usize,
+    /// (query, lines it ran over, matching line numbers).
+    hits: Option<(String, usize, Vec<usize>)>,
+}
+
+impl Store {
+    fn reset(&mut self, width: usize) {
+        self.width = width;
+        self.done = 0;
+        self.last = None;
+        self.lines.clear();
+        self.lower.clear();
+        self.hits = None;
+    }
+
+    fn push(&mut self, lines: Vec<Line<'static>>) {
+        self.lower
+            .extend(lines.iter().map(|l| text_of(l).to_lowercase()));
+        self.lines.extend(lines);
+    }
+}
+
+/// One drawn frame: the visible lines (the search matches marked) and where they start.
+pub struct Frame {
+    pub rows: Vec<Line<'static>>,
+}
 
 pub struct Reader {
     pub ticket: String,
     pub title: String,
+    /// The step row it was opened on.
+    pub row: StepRow,
     pub source: Source,
     /// The part that had the focus when the reader opened; `esc` gives it back.
     pub focus: Part,
@@ -84,21 +123,30 @@ pub struct Reader {
     pub found: Cell<usize>,
     /// The current match's number among the matches, from 1.
     pub rank: Cell<Option<usize>>,
-    /// Lines for (width, events), kept while neither changes.
-    cache: RefCell<Option<Rendered>>,
+    store: RefCell<Store>,
+    /// When the runs were last asked for again (a step's save may be on its way).
+    retry_at: Option<Instant>,
+    tries: u8,
 }
 
-/// Events of the shell step running now: those after the step's own marker.
-fn live_events<'a>(app: &'a App, ticket: &str) -> Vec<&'a Event> {
+/// The output events of step `row`, from its `Step` event to the next other step's.
+fn live_events<'a>(app: &'a App, ticket: &str, row: &StepRow) -> Vec<&'a Event> {
     let Some(a) = app.agents.get(ticket) else {
         return vec![];
     };
     let events: Vec<&Event> = a.events_for(&AgentKey::Main).collect();
-    let from = events
+    let is_step = |e: &Event| {
+        matches!(e, Event::Step { index, attempt, .. }
+        if *index as usize == row.index && *attempt == row.attempt)
+    };
+    let Some(from) = events.iter().position(|e| is_step(e)) else {
+        return vec![];
+    };
+    events[from + 1..]
         .iter()
-        .rposition(|e| matches!(e, Event::Step { .. }))
-        .map_or(0, |i| i + 1);
-    events[from..].to_vec()
+        .take_while(|e| !matches!(e, Event::Step { .. }) || is_step(e))
+        .copied()
+        .collect()
 }
 
 /// An output line cut into rows of at most `w` characters.
@@ -114,7 +162,7 @@ fn rows_of(text: &str, w: usize, style: ratatui::style::Style) -> Vec<Line<'stat
         .collect()
 }
 
-fn plain_lines(events: &[&Event], w: usize) -> Vec<Line<'static>> {
+fn plain_lines<'a>(events: impl Iterator<Item = &'a Event>, w: usize) -> Vec<Line<'static>> {
     let mut out = vec![];
     for e in events {
         match e {
@@ -135,6 +183,8 @@ fn plain_lines(events: &[&Event], w: usize) -> Vec<Line<'static>> {
     out
 }
 
+/// The lines of one page of a Claude transcript (a tool and its result on different pages
+/// are shown apart).
 fn session_lines(events: &[Event], w: usize) -> Vec<Line<'static>> {
     let mut agents = Agents::untimed();
     for e in events {
@@ -158,6 +208,45 @@ fn text_of(l: &Line) -> String {
     l.spans.iter().map(|s| s.content.as_ref()).collect()
 }
 
+/// Where the transcript of `row` is now: its saved file (named by the row, or found in the
+/// runs by its step and try), else the live stream for a shell step, else nothing.
+fn resolve(app: &App, ticket: &str, row: &StepRow) -> Source {
+    let saved = row.saved.clone().or_else(|| {
+        if row.run != RunRef::Current {
+            return None;
+        }
+        let started = super::steps::run_start(app, ticket)?;
+        let r = app
+            .runs
+            .get(ticket)?
+            .iter()
+            .find(|r| r.started == started)?;
+        let s = r
+            .steps
+            .iter()
+            .find(|s| s.index == row.index && s.attempt == row.attempt)?;
+        Some((r.started.clone(), s.file.clone()))
+    });
+    if let Some((started, file)) = saved {
+        let shell = app
+            .runs
+            .get(ticket)
+            .and_then(|r| r.iter().find(|r| r.started == started))
+            .and_then(|r| r.steps.iter().find(|s| s.file == file))
+            .is_some_and(|s| s.format == FORMAT_SHELL);
+        return Source::Saved {
+            started,
+            file,
+            shell,
+        };
+    }
+    if row.run == RunRef::Current && !row.claude && row.state != StepState::NotStarted {
+        Source::Live
+    } else {
+        Source::Nothing
+    }
+}
+
 impl Reader {
     /// Open the reader on a step row (what the steps summary's `enter` asked for).
     pub fn open(app: &App, ticket: &str, row: &StepRow, focus: Part) -> Reader {
@@ -167,27 +256,12 @@ impl Reader {
         };
         let when = started.as_deref().map_or("now".into(), run_time);
         let title = format!("{ticket} · {} · try {} · {when}", row.name, row.attempt);
-        let source = match &row.saved {
-            Some((started, file)) => {
-                let shell = app
-                    .runs
-                    .get(ticket)
-                    .and_then(|r| r.iter().find(|r| &r.started == started))
-                    .and_then(|r| r.steps.iter().find(|s| &s.file == file))
-                    .is_some_and(|s| s.format == FORMAT_SHELL);
-                Source::Saved {
-                    started: started.clone(),
-                    file: file.clone(),
-                    shell,
-                }
-            }
-            None if row.state == super::steps::StepState::Running && !row.claude => Source::Live,
-            None => Source::Nothing,
-        };
+        let source = resolve(app, ticket, row);
         let live = source == Source::Live;
         Reader {
             ticket: ticket.to_string(),
             title,
+            row: row.clone(),
             next: matches!(source, Source::Saved { .. }).then_some(0),
             source,
             focus,
@@ -204,8 +278,47 @@ impl Reader {
             current: Cell::new(None),
             found: Cell::new(0),
             rank: Cell::new(None),
-            cache: RefCell::new(None),
+            store: RefCell::default(),
+            retry_at: None,
+            tries: 0,
         }
+    }
+
+    /// Re-resolve the source after the runs changed: a step shown from the live stream
+    /// switches to its saved file once that is listed. Until then, for a step that has
+    /// ended, the runs are asked for again every 2 seconds (a few times): its save runs on
+    /// its own after it.
+    pub fn refresh(&mut self, app: &mut App, now: Instant) {
+        let new = resolve(app, &self.ticket, &self.row);
+        if new != self.source {
+            let live = new == Source::Live;
+            self.next = matches!(new, Source::Saved { .. }).then_some(0);
+            self.source = new;
+            self.events.clear();
+            self.loading = false;
+            self.error = None;
+            self.store.borrow_mut().reset(0);
+            self.pin_end.set(live);
+            self.scroll.set(0);
+            self.near_end.set(false);
+        }
+        let due = self
+            .retry_at
+            .is_none_or(|t| now.duration_since(t).as_secs() >= 2);
+        if self.source == Source::Live && self.tries < 15 && due && !self.still_running(app) {
+            self.retry_at = Some(now);
+            self.tries += 1;
+            app.runs_stale.insert(self.ticket.clone());
+        }
+    }
+
+    fn still_running(&self, app: &App) -> bool {
+        super::steps::step_rows(app, &self.ticket).iter().any(|r| {
+            r.run == RunRef::Current
+                && r.index == self.row.index
+                && r.attempt == self.row.attempt
+                && r.state == StepState::Running
+        })
     }
 
     // ---- paging
@@ -242,10 +355,10 @@ impl Reader {
                 started: s,
                 file: f,
                 ..
-            } => (s == started && f == file).then_some(()),
-            _ => None,
+            } => s == started && f == file,
+            _ => false,
         };
-        if me.is_none() || self.ticket != ticket || self.next != Some(after) {
+        if !me || self.ticket != ticket || self.next != Some(after) {
             return;
         }
         self.loading = false;
@@ -263,43 +376,53 @@ impl Reader {
 
     // ---- text
 
-    /// The transcript as lines `w` wide (kept while the width and the events do not change).
-    pub fn lines(&self, app: &App, w: usize) -> Vec<Line<'static>> {
-        let live = match &self.source {
+    /// Bring the rendered lines up to date: only what is new since the last frame is
+    /// rendered (all of it when the width changed, or for a live slice that changed).
+    fn sync(&self, app: &App, w: usize) {
+        let mut st = self.store.borrow_mut();
+        if st.width != w {
+            st.reset(w);
+        }
+        match &self.source {
             Source::Nothing => {
-                return vec![Line::styled(
-                    "no transcript was saved for this step",
-                    theme::faint(),
-                )];
+                if st.lines.is_empty() {
+                    st.push(vec![Line::styled(
+                        "no transcript was saved for this step",
+                        theme::faint(),
+                    )]);
+                }
             }
-            Source::Live => live_events(app, &self.ticket),
-            Source::Saved { .. } => vec![],
-        };
-        let count = match &self.source {
-            Source::Live => live.len(),
-            _ => self.events.len(),
-        };
-        if let Some((cw, cn, l)) = &*self.cache.borrow()
-            && (*cw, *cn) == (w, count)
-        {
-            return l.clone();
-        }
-        let mut out = match &self.source {
-            Source::Live => plain_lines(&live, w),
-            Source::Saved { shell: true, .. } => {
-                plain_lines(&self.events.iter().collect::<Vec<_>>(), w)
+            Source::Live => {
+                let ev = live_events(app, &self.ticket, &self.row);
+                let last = ev.last().and_then(|e| crate::follow::seq_of(e));
+                if (st.done, st.last) != (ev.len(), last) {
+                    st.reset(w);
+                    st.renders += ev.len();
+                    let lines = plain_lines(ev.iter().copied(), w);
+                    st.push(lines);
+                    st.done = ev.len();
+                    st.last = last;
+                }
             }
-            _ => session_lines(&self.events, w),
-        };
-        *self.cache.borrow_mut() = Some((w, count, out.clone()));
-        if matches!(self.source, Source::Live) && out.is_empty() {
-            out.push(Line::styled("no output yet", theme::faint()));
+            Source::Saved { shell, .. } => {
+                let from = st.done;
+                if from < self.events.len() {
+                    let new = &self.events[from..];
+                    st.renders += new.len();
+                    let lines = if *shell {
+                        plain_lines(new.iter(), w)
+                    } else {
+                        session_lines(new, w)
+                    };
+                    st.push(lines);
+                    st.done = self.events.len();
+                }
+            }
         }
-        out
     }
 
     /// The line under the text: what is still to come, or what went wrong.
-    pub fn footer(&self, lines_empty: bool) -> Option<Line<'static>> {
+    fn footer(&self, lines_empty: bool) -> Option<Line<'static>> {
         if let Some(m) = &self.error {
             return Some(Line::styled(m.clone(), theme::fg(theme::FAILED)));
         }
@@ -310,7 +433,98 @@ impl Reader {
         if saved && self.next.is_some() {
             return Some(Line::styled("scroll for more", theme::faint()));
         }
+        if matches!(self.source, Source::Live) && lines_empty {
+            return Some(Line::styled("no output yet", theme::faint()));
+        }
         (saved && lines_empty).then(|| Line::styled("no events", theme::faint()))
+    }
+
+    /// How many events were rendered since the reader opened.
+    pub fn renders(&self) -> usize {
+        self.store.borrow().renders
+    }
+
+    /// Lines of the transcript rendered now (without the footer).
+    pub fn line_count(&self) -> usize {
+        self.store.borrow().lines.len()
+    }
+
+    /// The frame `h` rows high at width `w`: brings the text up to date, follows the end,
+    /// runs a pending search, clamps the scroll, and copies only the visible lines.
+    pub fn frame(&self, app: &App, w: usize, h: usize) -> Frame {
+        self.sync(app, w);
+        let mut st = self.store.borrow_mut();
+        let footer = self.footer(st.lines.is_empty());
+        let total = st.lines.len() + usize::from(footer.is_some());
+        self.height.set(h);
+        let max = total.saturating_sub(h);
+        let q = self.query.to_lowercase();
+        let n = st.lines.len();
+        if !q.is_empty()
+            && st
+                .hits
+                .as_ref()
+                .is_none_or(|(k, len, _)| *k != q || *len != n)
+        {
+            let hits = (0..n).filter(|i| st.lower[*i].contains(&q)).collect();
+            st.hits = Some((q.clone(), n, hits));
+        }
+        let hits: &[usize] = match (&st.hits, q.is_empty()) {
+            (Some((_, _, v)), false) => v,
+            _ => &[],
+        };
+        self.found.set(hits.len());
+        let top = self.scroll.get().min(max);
+        if let Some(nav) = self.nav.take() {
+            let cur = self.current.get();
+            let pick = match nav {
+                Nav::First => hits.iter().find(|i| **i >= top).or(hits.first()),
+                Nav::Next => {
+                    let from = cur.map_or(top, |c| c + 1);
+                    hits.iter().find(|i| **i >= from).or(hits.first())
+                }
+                Nav::Prev => {
+                    let from = cur.unwrap_or(top);
+                    hits.iter().rev().find(|i| **i < from).or(hits.last())
+                }
+            };
+            self.current.set(pick.copied());
+            if let Some(i) = pick {
+                self.pin_end.set(false);
+                self.scroll.set(i.saturating_sub(2).min(max));
+            }
+        }
+        self.rank.set(
+            self.current
+                .get()
+                .and_then(|c| hits.iter().position(|h| *h == c))
+                .map(|p| p + 1),
+        );
+        let scroll = if self.pin_end.get() {
+            max
+        } else {
+            self.scroll.get().min(max)
+        };
+        self.scroll.set(scroll);
+        if matches!(self.source, Source::Live) {
+            // reaching the end follows it again
+            self.pin_end.set(scroll >= max);
+        }
+        self.near_end.set(scroll + h + AHEAD >= total);
+        let current = self.current.get();
+        let rows = (scroll..(scroll + h).min(total))
+            .map(|i| match st.lines.get(i) {
+                Some(l) if current == Some(i) => {
+                    l.clone().patch_style(theme::selected(theme::BRIGHT))
+                }
+                Some(l) if hits.binary_search(&i).is_ok() => {
+                    l.clone().patch_style(theme::fg(theme::AMBER))
+                }
+                Some(l) => l.clone(),
+                None => footer.clone().unwrap_or_default(),
+            })
+            .collect();
+        Frame { rows }
     }
 
     // ---- keys
@@ -371,72 +585,6 @@ impl Reader {
         } else {
             -(WHEEL as isize)
         });
-    }
-
-    // ---- drawing support
-
-    /// Place the window over `lines`, `h` rows high: follow the end, search, clamp. Returns the
-    /// first line to show.
-    pub fn place(&self, lines: &[Line<'static>], h: usize) -> usize {
-        self.height.set(h);
-        let total = lines.len();
-        let max = total.saturating_sub(h);
-        let q = self.query.to_lowercase();
-        let hits: Vec<usize> = if q.is_empty() {
-            vec![]
-        } else {
-            (0..total)
-                .filter(|i| text_of(&lines[*i]).to_lowercase().contains(&q))
-                .collect()
-        };
-        self.found.set(hits.len());
-        let top = self.scroll.get().min(max);
-        if let Some(nav) = self.nav.take() {
-            let cur = self.current.get();
-            let pick = match nav {
-                Nav::First => hits.iter().find(|i| **i >= top).or(hits.first()),
-                Nav::Next => {
-                    let from = cur.map_or(top, |c| c + 1);
-                    hits.iter().find(|i| **i >= from).or(hits.first())
-                }
-                Nav::Prev => {
-                    let from = cur.unwrap_or(top);
-                    hits.iter().rev().find(|i| **i < from).or(hits.last())
-                }
-            };
-            self.current.set(pick.copied());
-            if let Some(i) = pick {
-                self.pin_end.set(false);
-                self.scroll.set(i.saturating_sub(2).min(max));
-            }
-        }
-        self.rank.set(
-            self.current
-                .get()
-                .and_then(|c| hits.iter().position(|h| *h == c))
-                .map(|p| p + 1),
-        );
-        let live = matches!(self.source, Source::Live);
-        let scroll = if self.pin_end.get() {
-            max
-        } else {
-            self.scroll.get().min(max)
-        };
-        self.scroll.set(scroll);
-        if live {
-            // reaching the end follows it again
-            self.pin_end.set(scroll >= max);
-        }
-        self.near_end.set(scroll + h + AHEAD >= total);
-        scroll
-    }
-
-    /// Whether line `i` holds the search text, and whether it is the current match.
-    pub fn matched(&self, line: &Line) -> bool {
-        !self.query.is_empty()
-            && text_of(line)
-                .to_lowercase()
-                .contains(&self.query.to_lowercase())
     }
 }
 

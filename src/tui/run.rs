@@ -842,11 +842,20 @@ async fn event_loop(
         }
         sync_streams(&api, &app, &tx, &mut streams, reloaded);
         app.note_run_ends();
+        // the reader looks again at where its step's transcript is, and asks for the runs
+        // while a step's save is on its way
+        let reading = if let Some(Overlay::Reader(r)) = &mut ui.overlay {
+            r.refresh(&mut app, Instant::now());
+            true
+        } else {
+            false
+        };
         fetch_missing(
             &api,
             &mut app,
             &mut tried,
-            layout.visible(Part::Details) && layout.zoom.is_none_or(|z| z == Part::Details),
+            reading
+                || layout.visible(Part::Details) && layout.zoom.is_none_or(|z| z == Part::Details),
         )
         .await;
         auto_open_token(&app, &mut ui);

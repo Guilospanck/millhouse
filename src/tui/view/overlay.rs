@@ -135,28 +135,7 @@ pub fn draw_reader(f: &mut Frame, app: &App, r: &crate::tui::reader::Reader) {
         Rect::new(area.x, area.y, area.width, 1),
     );
     let body = Rect::new(area.x, area.y + 1, area.width, area.height - 2);
-    let mut lines = r.lines(app, w);
-    let empty = lines.is_empty();
-    if let Some(l) = r.footer(empty) {
-        lines.push(l);
-    }
-    let top = r.place(&lines, body.height as usize);
-    let current = r.current.get();
-    let rows: Vec<Line> = lines
-        .into_iter()
-        .enumerate()
-        .skip(top)
-        .take(body.height as usize)
-        .map(|(i, l)| {
-            if current == Some(i) {
-                l.patch_style(theme::selected(theme::BRIGHT))
-            } else if r.matched(&l) {
-                l.patch_style(theme::fg(theme::AMBER))
-            } else {
-                l
-            }
-        })
-        .collect();
+    let rows = r.frame(app, w, body.height as usize).rows;
     f.render_widget(Paragraph::new(rows), body);
     let foot = match &r.typing {
         Some(t) => Line::from(vec![

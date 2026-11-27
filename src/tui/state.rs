@@ -54,6 +54,8 @@ pub struct App {
     pub runs_stale: std::collections::BTreeSet<String>,
     /// Tickets the runner held at the last check, to see a run end.
     pub running_seen: std::collections::BTreeSet<String>,
+    /// The (step, try) the runner had each ticket in at the last check, to see a step end.
+    pub step_seen: BTreeMap<String, (u64, u64)>,
     /// The steps summary's row the details have selected (an index into `step_rows`).
     pub details_step: Option<usize>,
     /// Earlier runs (their start stamps) shown expanded in the steps summary.
@@ -111,6 +113,7 @@ impl Default for App {
             tick: 0,
             runs: BTreeMap::new(),
             runs_stale: Default::default(),
+            step_seen: Default::default(),
             running_seen: Default::default(),
             details_step: None,
             runs_open: Default::default(),
@@ -170,6 +173,23 @@ impl App {
             self.runs_stale.insert(id.clone());
         }
         self.running_seen = now;
+        // A step ends when the runner has the ticket in another step (or none): its saved
+        // transcript is listed now.
+        let steps: BTreeMap<String, (u64, u64)> = self
+            .tickets
+            .iter()
+            .filter_map(|t| {
+                let e = super::view::runner_entry(self, &t.id)?;
+                let at = |k: &str| e.get(k).and_then(Value::as_u64);
+                Some((t.id.clone(), (at("index")?, at("attempt").unwrap_or(1))))
+            })
+            .collect();
+        for (id, was) in &self.step_seen {
+            if steps.get(id) != Some(was) {
+                self.runs_stale.insert(id.clone());
+            }
+        }
+        self.step_seen = steps;
     }
 
     /// Whether the selected ticket's saved runs are wanted: not fetched yet, or out of date.
@@ -474,6 +494,26 @@ mod tests {
             what: "live T-1".into(),
         });
         assert!(!a.reachable, "only the events stream brings it back");
+    }
+
+    #[test]
+    fn a_step_end_makes_the_saved_runs_out_of_date() {
+        let mut a = App::new();
+        a.set_tickets(vec![crate::tui::forms::tests::ticket(
+            "T-1",
+            "x",
+            Status::Working,
+        )]);
+        let entry =
+            |i: u64| serde_json::json!({"tickets": [{"id": "T-1", "index": i, "attempt": 1}]});
+        a.set_runner(entry(1));
+        a.note_run_ends();
+        a.set_runs("T-1", vec![]);
+        a.note_run_ends();
+        assert!(a.runs_stale.is_empty(), "same step: nothing changed");
+        a.set_runner(entry(2));
+        a.note_run_ends();
+        assert!(a.runs_stale.contains("T-1"), "step 1 ended");
     }
 
     #[test]

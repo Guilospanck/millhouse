@@ -237,6 +237,7 @@ impl Transcripts {
             cut: false,
             ends_in_newline: true,
             parser: ClaudeParser::new(),
+            plain: None,
             marks: Vec::new(),
             next_mark: MARK_EVERY,
         })
@@ -329,16 +330,13 @@ impl Transcripts {
         let run = load_run(&dir);
         let step = run.steps.iter().find(|s| s.file == file)?;
         let shell = step.format == FORMAT_SHELL;
-        // Marks count Claude events; plain output has none and is read from the top.
-        let mark = nearest_mark(&step.marks, after)
-            .filter(|m| m.byte <= step.bytes)
-            .filter(|_| !shell);
+        let mark = nearest_mark(&step.marks, after).filter(|m| m.byte <= step.bytes);
         let (seq, byte) = mark.map_or((0, 0), |m| (m.seq, m.byte));
         let mut f = fs::File::open(dir.join(file)).ok()?;
         f.seek(SeekFrom::Start(byte)).ok()?;
         let mut reader = BufReader::new(f);
         let mut parser = if shell {
-            PageParser::Plain(OutputParser::new("stdout"))
+            PageParser::Plain(OutputParser::starting_at("stdout", seq))
         } else {
             PageParser::Claude(ClaudeParser::starting_at(seq))
         };
@@ -488,11 +486,19 @@ pub struct TranscriptWriter {
     ends_in_newline: bool,
     /// Counts events as lines are written, to place marks.
     parser: ClaudeParser,
+    /// Set for a shell step's plain output: events are counted one per line.
+    plain: Option<OutputParser>,
     marks: Vec<Mark>,
     next_mark: u64,
 }
 
 impl TranscriptWriter {
+    /// The file is a shell step's plain output (`FORMAT_SHELL`): its marks count lines.
+    pub fn plain(mut self) -> Self {
+        self.plain = Some(OutputParser::new("stdout"));
+        self
+    }
+
     /// Append `chunk`. Past the save limit the rest is dropped, after one note line; it is
     /// still read for the newest `rate_limit_info` (see `rate_limit`).
     pub fn write(&mut self, chunk: &str) -> io::Result<()> {
@@ -540,10 +546,18 @@ impl TranscriptWriter {
     fn mark_lines(&mut self, text: &str) {
         let mut at = self.bytes;
         for piece in text.split_inclusive('\n') {
-            let _ = self.parser.feed(piece);
+            let seq = match self.plain.as_mut() {
+                Some(p) => {
+                    let _ = p.feed(piece);
+                    p.seq()
+                }
+                None => {
+                    let _ = self.parser.feed(piece);
+                    self.parser.seq()
+                }
+            };
             at += piece.len() as u64;
-            if piece.ends_with('\n') && self.parser.seq() >= self.next_mark {
-                let seq = self.parser.seq();
+            if piece.ends_with('\n') && seq >= self.next_mark {
                 self.marks.push(Mark { seq, byte: at });
                 self.next_mark = (seq / MARK_EVERY + 1) * MARK_EVERY;
             }
@@ -1103,7 +1117,7 @@ mod tests {
     fn a_shell_copy_pages_as_output_lines() {
         let d = tempfile::tempdir().unwrap();
         let t = Transcripts::new(d.path());
-        let mut w = t.writer("T-1", "20260101T000000", 1, "j").unwrap();
+        let mut w = t.writer("T-1", "20260101T000000", 1, "j").unwrap().plain();
         w.write("one\ntwo\nthree\nfour").unwrap();
         let mut m = meta(1, "j");
         m.format = FORMAT_SHELL.into();
@@ -1126,6 +1140,59 @@ mod tests {
             .unwrap();
         assert_eq!(page.iter().map(text).collect::<Vec<_>>(), ["four"]);
         assert_eq!(next, None);
+    }
+
+    #[test]
+    fn a_big_shell_copy_is_paged_from_a_mark_near_the_page() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().unwrap();
+        let t = Transcripts::new(d.path());
+        let mut w = t.writer("T-1", "20260101T000000", 1, "j").unwrap().plain();
+        // written in chunks that cut lines in two
+        let text: String = (1..=100_000).map(|i| format!("line {i}\n")).collect();
+        for chunk in text.as_bytes().chunks(10_007) {
+            w.write(std::str::from_utf8(chunk).unwrap()).unwrap();
+        }
+        let mut m = meta(1, "j");
+        m.format = FORMAT_SHELL.into();
+        w.finish(m).unwrap();
+        let step = t.runs("T-1")[0].steps[0].clone();
+        let file = d.path().join("runs/T-1/20260101T000000").join(&step.file);
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+        // the page after event 99_800 starts at a mark within one mark's distance of it
+        let mark = nearest_mark(&step.marks, 99_800).unwrap();
+        assert!(mark.seq > 99_800 - MARK_EVERY, "{mark:?}");
+        let before: u64 = text
+            .lines()
+            .take(mark.seq as usize)
+            .map(|l| l.len() as u64 + 1)
+            .sum();
+        assert_eq!(
+            mark.byte, before,
+            "a mark is a line start after `seq` lines"
+        );
+        assert!(
+            step.bytes - mark.byte < 800 * 12,
+            "at most a page and a mark's lines to read"
+        );
+        let (page, next) = t
+            .read_page("T-1", "20260101T000000", &step.file, 99_800, 200)
+            .unwrap();
+        assert_eq!(page.len(), 200);
+        assert_eq!(next, None);
+        assert!(
+            matches!(&page[0], Event::Output { seq: 99_801, text, .. } if text == "line 99801")
+        );
+        assert!(
+            matches!(&page[199], Event::Output { seq: 100_000, text, .. } if text == "line 100000")
+        );
+        let (page, next) = t
+            .read_page("T-1", "20260101T000000", &step.file, 50_000, 10)
+            .unwrap();
+        assert!(
+            matches!(&page[0], Event::Output { seq: 50_001, text, .. } if text == "line 50001")
+        );
+        assert_eq!(next, Some(50_010));
     }
 
     #[test]
