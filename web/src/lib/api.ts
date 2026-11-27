@@ -1,6 +1,13 @@
 import { getToken } from './token'
 import type { AddedProject, Attachment, CreatedProject, ExistingProject, ImageIn, MessageReply, Mode, NewProject, NewTicket, ProjectEntry, RunnerStatus, SavedEvents, SavedRun, Status, Ticket, TicketEntry, TicketPatch } from './types'
 
+/** An API failure; `status` is the HTTP status. */
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message)
+  }
+}
+
 async function request(path: string, init: RequestInit = {}): Promise<Response> {
   const token = getToken()
   if (!token) throw new Error('No access token. Open the URL printed by `millhouse serve`.')
@@ -15,7 +22,7 @@ async function request(path: string, init: RequestInit = {}): Promise<Response> 
     } catch {
       // body was not JSON; keep the status line
     }
-    throw new Error(message)
+    throw new ApiError(message, res.status)
   }
   return res
 }
@@ -86,3 +93,9 @@ export async function fetchAttachment(id: string, name: string): Promise<Blob> {
 export const listRuns = (id: string) => json<SavedRun[]>(`${base(id)}/runs`)
 export const readSavedStep = (id: string, started: string, file: string, after = 0) =>
   json<SavedEvents>(`${base(id)}/runs/${enc(started)}/${enc(file)}?after=${after}`)
+
+/** Ask for a one-time websocket path to the ticket's agent session. */
+export async function openTerminal(id: string, size: { cols: number; rows: number }): Promise<string> {
+  const reply = await post<{ path: string }>(`${base(id)}/terminal`, size)
+  return reply.path
+}
