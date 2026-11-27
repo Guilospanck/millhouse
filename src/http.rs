@@ -9,11 +9,13 @@ use crate::projects::{ExistingProject, NewProject, ProjectError, Projects};
 use crate::runner::{AnswerError, HandBack, HandBackError};
 use crate::runner_state::{LiveSource, RunnerStatus, WaitReason};
 use crate::store::{Filter, NewTicket, Store, StoreError, TicketPatch};
+use crate::terminal::{Bridge, Size, TerminalError, Terminals};
 use crate::ticket::{Attachment, Status};
 use crate::transcripts::{RunInfo, Transcripts};
 use crate::usage::Usage;
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Request, State};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, Extension, FromRequest, FromRequestParts, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -207,6 +209,8 @@ struct AppState {
     max_concurrent: usize,
     /// The last MCP tool calls.
     mcp_calls: McpCalls,
+    /// The open and pending ticket terminals.
+    terminals: Arc<Terminals>,
 }
 
 /// Run blocking store work off the async threads.
@@ -379,6 +383,43 @@ pub fn router_with_calls(
     max_concurrent: usize,
     calls: McpCalls,
 ) -> Router {
+    router_with_terminals(
+        store,
+        token,
+        web_dir,
+        changes,
+        host_paths,
+        runner,
+        transcripts,
+        projects,
+        usage,
+        playbooks_dir,
+        max_concurrent,
+        calls,
+        Terminals::openshell(),
+    )
+}
+
+/// [`router_with_calls`] whose ticket terminals come from `terminals`:
+/// `POST /api/tickets/{id}/terminal` hands out a one-time path, and
+/// `GET /ws/terminal/{nonce}` (outside the bearer token, which a browser cannot set on a
+/// websocket) bridges it to the ticket's tmux session.
+#[allow(clippy::too_many_arguments)]
+pub fn router_with_terminals(
+    store: Store,
+    token: String,
+    web_dir: PathBuf,
+    changes: broadcast::Sender<()>,
+    host_paths: HostPaths,
+    runner: RunnerStatus,
+    transcripts: Option<Transcripts>,
+    projects: Option<Projects>,
+    usage: Option<Usage>,
+    playbooks_dir: Option<PathBuf>,
+    max_concurrent: usize,
+    calls: McpCalls,
+    terminals: Arc<Terminals>,
+) -> Router {
     // One byte over the store's own limit, so an oversize body is cut off while it is
     // read and the store's check still sees a body that is too large.
     let upload_limit =
@@ -411,6 +452,7 @@ pub fn router_with_calls(
         .route("/tickets/{id}/next", post(hand_back))
         .route("/tickets/{id}/ask-before", post(set_ask_before))
         .route("/tickets/{id}/session", post(ensure_session))
+        .route("/tickets/{id}/terminal", post(open_terminal))
         .route(
             "/tickets/{id}/message",
             post(message_agent).layer(DefaultBodyLimit::max(crate::images::MESSAGE_BODY_BYTES)),
@@ -449,6 +491,7 @@ pub fn router_with_calls(
             playbooks_dir,
             max_concurrent,
             mcp_calls: calls,
+            terminals: terminals.clone(),
         });
     // Stateless: a fresh handler per request, no sessions kept.
     let mcp = StreamableHttpService::new(
@@ -471,9 +514,13 @@ pub fn router_with_calls(
         .nest_service("/mcp", mcp)
         .layer(middleware::from_fn_with_state(token.clone(), require_token));
     let index = web_dir.join("index.html");
+    let ws = Router::new()
+        .route("/ws/terminal/{nonce}", get(terminal_ws))
+        .with_state(terminals);
     Router::new()
         .nest("/api", api)
         .merge(mcp)
+        .merge(ws)
         .fallback_service(ServeDir::new(web_dir).fallback(ServeFile::new(index)))
 }
 
@@ -525,12 +572,37 @@ fn host_allowed(headers: &HeaderMap, authority: Option<&str>, allowed: &[String;
     }
 }
 
-async fn check_host(State(allowed): State<Arc<[String; 2]>>, req: Request, next: Next) -> Response {
+/// The `host:port` forms [`guard_host`] allows, handed to the routes that check `Origin`.
+#[derive(Clone)]
+struct AllowedHosts(Arc<[String; 2]>);
+
+async fn check_host(
+    State(allowed): State<Arc<[String; 2]>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
     let authority = req.uri().authority().map(|a| a.as_str());
     if !host_allowed(req.headers(), authority, &allowed) {
         return ApiError::new(StatusCode::FORBIDDEN, "unexpected Host header").into_response();
     }
+    req.extensions_mut().insert(AllowedHosts(allowed));
     next.run(req).await
+}
+
+/// A missing `Origin` (a non-browser client) is fine; a present one must be
+/// `http://<an allowed host:port>`. Without [`guard_host`] no `Origin` is allowed.
+fn origin_allowed(headers: &HeaderMap, allowed: Option<&AllowedHosts>) -> bool {
+    let origins: Vec<&HeaderValue> = headers.get_all(header::ORIGIN).iter().collect();
+    match origins[..] {
+        [] => true,
+        [o] => {
+            let Some(host) = o.to_str().ok().and_then(|o| o.strip_prefix("http://")) else {
+                return false;
+            };
+            allowed.is_some_and(|a| a.0.iter().any(|h| h.eq_ignore_ascii_case(host)))
+        }
+        _ => false,
+    }
 }
 
 async fn api_not_found() -> ApiError {
@@ -856,6 +928,14 @@ async fn ensure_session(
     State(s): State<AppState>,
     ApiPath(id): ApiPath<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let (sandbox, tmux) = session_of(&s, id).await?;
+    Ok(Json(
+        serde_json::json!({ "sandbox": sandbox, "tmux": tmux }),
+    ))
+}
+
+/// The ticket's kept agent session `(sandbox, tmux)`, started if needed.
+async fn session_of(s: &AppState, id: String) -> Result<(String, String), ApiError> {
     let id2 = id.clone();
     let store = s.store.clone();
     blocking(move || store.get(&id2)).await?;
@@ -864,9 +944,7 @@ async fn ensure_session(
         .sessioner()
         .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "the runner is not running"))?;
     match ensure(id).await {
-        Ok((sandbox, tmux)) => Ok(Json(
-            serde_json::json!({ "sandbox": sandbox, "tmux": tmux }),
-        )),
+        Ok(found) => Ok(found),
         Err(HandBackError::NoSession) => Err(ApiError::new(
             StatusCode::CONFLICT,
             "the ticket has no agent session yet",
@@ -877,6 +955,156 @@ async fn ensure_session(
             Err(ApiError::internal())
         }
     }
+}
+
+/// Hands out a one-time websocket path to the ticket's session. The body, optional, is
+/// the starting size `{"cols":…,"rows":…}`.
+async fn open_terminal(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+    ApiBytes(body): ApiBytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let size = if body.is_empty() {
+        Size::default()
+    } else {
+        let Size { cols, rows } = serde_json::from_slice(&body)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+        Size::checked(cols, rows).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "cols must be 2..=500 and rows 2..=200",
+            )
+        })?
+    };
+    let (sandbox, tmux) = session_of(&s, id.clone()).await?;
+    match s.terminals.issue(&id, &sandbox, &tmux, size) {
+        Ok(nonce) => Ok(Json(
+            serde_json::json!({ "path": format!("/ws/terminal/{nonce}") }),
+        )),
+        Err(e @ TerminalError::TooMany) => Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            e.to_string(),
+        )),
+        Err(e) => {
+            eprintln!("millhouse: terminal for {id} refused: {e}");
+            Err(ApiError::internal())
+        }
+    }
+}
+
+/// Bridges a redeemed terminal over a websocket (protocol in `crate::terminal`). Outside
+/// the bearer token: the one-time nonce is the credential, and `Origin` must be ours.
+async fn terminal_ws(
+    State(terminals): State<Arc<Terminals>>,
+    ApiPath(nonce): ApiPath<String>,
+    allowed: Option<Extension<AllowedHosts>>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    if !origin_allowed(&headers, allowed.as_ref().map(|Extension(a)| a)) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "unexpected Origin header",
+        ));
+    }
+    let pending = terminals
+        .redeem(&nonce, std::time::Instant::now())
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "unknown or expired terminal"))?;
+    let bridge = terminals
+        .spawn(pending)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    // Headroom over the input limit, so an oversize frame is read and closed with 1009.
+    Ok(upgrade
+        .max_frame_size(2 * MAX_INPUT)
+        .max_message_size(2 * MAX_INPUT)
+        .on_upgrade(move |ws| bridge_socket(ws, bridge)))
+}
+
+/// The largest binary frame a client may send.
+const MAX_INPUT: usize = 131072;
+
+#[derive(Deserialize)]
+struct Resize {
+    #[serde(rename = "type")]
+    kind: String,
+    cols: u16,
+    rows: u16,
+}
+
+/// Pumps bytes both ways until the socket goes or the child exits. Dropping the bridge
+/// kills only the attach client.
+async fn bridge_socket(mut ws: WebSocket, mut bridge: Bridge) {
+    let mut output = std::mem::replace(&mut bridge.output, mpsc::channel(1).1);
+    let mut exit = std::mem::replace(&mut bridge.exit, tokio::sync::oneshot::channel().1);
+    let bridge = Arc::new(bridge);
+    // A pty write blocks while the child is not reading; meanwhile output keeps flowing
+    // and no more input is taken.
+    let mut writing: Option<tokio::task::JoinHandle<io::Result<()>>> = None;
+    let mut output_open = true;
+    loop {
+        tokio::select! {
+            r = async { writing.as_mut().expect("guarded").await }, if writing.is_some() => {
+                writing = None;
+                if !matches!(r, Ok(Ok(()))) {
+                    return;
+                }
+            }
+            chunk = output.recv(), if output_open => match chunk {
+                Some(c) => {
+                    if ws.send(Message::Binary(c.into())).await.is_err() {
+                        return;
+                    }
+                }
+                None => output_open = false,
+            },
+            code = &mut exit => {
+                let code = code.ok().flatten();
+                // The last output before the exit, so it is not lost.
+                let drain = async {
+                    while let Some(c) = output.recv().await {
+                        ws.send(Message::Binary(c.into())).await?;
+                    }
+                    Ok::<_, axum::Error>(())
+                };
+                if let Ok(Err(_)) = tokio::time::timeout(Duration::from_millis(500), drain).await {
+                    return;
+                }
+                let code = code.map_or("null".to_string(), |c| c.to_string());
+                let text = format!(r#"{{"type":"exit","code":{code}}}"#);
+                if ws.send(Message::Text(text.into())).await.is_ok() {
+                    let _ = ws.send(close(1000)).await;
+                }
+                return;
+            }
+            msg = ws.recv(), if writing.is_none() => match msg {
+                Some(Ok(Message::Binary(b))) => {
+                    if b.len() > MAX_INPUT {
+                        let _ = ws.send(close(1009)).await;
+                        return;
+                    }
+                    let br = bridge.clone();
+                    writing = Some(tokio::task::spawn_blocking(move || br.write(&b)));
+                }
+                Some(Ok(Message::Text(t))) => {
+                    if let Ok(r) = serde_json::from_str::<Resize>(t.as_str())
+                        && r.kind == "resize"
+                        && let Some(size) = Size::checked(r.cols, r.rows)
+                    {
+                        let _ = bridge.resize(size);
+                    }
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                Some(Ok(_)) => {}
+            },
+        }
+    }
+}
+
+fn close(code: u16) -> Message {
+    Message::Close(Some(CloseFrame {
+        code,
+        reason: "".into(),
+    }))
 }
 
 #[derive(Deserialize)]

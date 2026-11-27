@@ -1128,6 +1128,42 @@ async fn session_endpoint_starts_or_finds_the_session() {
 }
 
 #[tokio::test]
+async fn terminal_post_maps_sessioner_errors() {
+    let (a, status) = app_with_runner();
+    let terminal = |id: &str| {
+        req(
+            "POST",
+            &format!("/api/tickets/{id}/terminal"),
+            Body::empty(),
+        )
+    };
+    let id = mk_titled(&a, "none");
+    let (s, v) = send_json(&a.app, terminal(&id)).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(
+        v["error"].as_str().unwrap().contains("no agent session"),
+        "{v}"
+    );
+    let id = mk_titled(&a, "done");
+    let (s, v) = send_json(&a.app, terminal(&id)).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(v["error"].as_str().unwrap().contains("done"), "{v}");
+    let (s, _) = send_json(&a.app, terminal("nope-1")).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let id = mk_titled(&a, "found");
+    let (s, v) = send_json(&a.app, terminal(&id)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(
+        v["path"].as_str().unwrap().starts_with("/ws/terminal/"),
+        "{v}"
+    );
+    status.set_stopped("off");
+    let (s, v) = send_json(&a.app, terminal(&id)).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(v["error"].as_str().unwrap().contains("not running"), "{v}");
+}
+
+#[tokio::test]
 async fn ask_before_endpoint_sets_the_switch() {
     let (a, status) = app_with_runner();
     let id = mk_ticket(&a);
