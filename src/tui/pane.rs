@@ -1,3 +1,290 @@
-//! The embedded session pane.
+//! The embedded session pane: one live websocket per ticket session to the server's
+//! terminal bridge, feeding a `vt100` screen. Drawing and keys are elsewhere.
 
 pub mod keys;
+
+use super::client::{Api, Msg};
+use futures_util::{SinkExt, StreamExt};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+/// What happens to a pane's connection.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PaneEv {
+    Connected,
+    Output(Vec<u8>),
+    /// The session's attach ended (the child's exit code, when known).
+    Exit(Option<i32>),
+    /// The connection could not be made or was cut; the reason is for the owner.
+    Lost(String),
+}
+
+/// What the pane sends to the server.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Frame {
+    Bytes(Vec<u8>),
+    Resize(u16, u16),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PaneState {
+    Connecting,
+    Live,
+    Lost(String),
+    Ended,
+}
+
+/// The first retry waits this long; each next one twice as long, up to `RETRY_MAX`.
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(10);
+
+pub struct Pane {
+    pub parser: vt100::Parser,
+    pub state: PaneState,
+    input: Option<mpsc::Sender<Frame>>,
+    retry_at: Option<Instant>,
+    /// Failed attempts since the last good connection.
+    attempts: u32,
+    last_used: Instant,
+}
+
+impl Pane {
+    /// A pane that is connecting; `size` is `(cols, rows)`. No scrollback: tmux keeps it.
+    pub fn new(size: (u16, u16), now: Instant) -> Pane {
+        Pane {
+            parser: vt100::Parser::new(size.1, size.0, 0),
+            state: PaneState::Connecting,
+            input: None,
+            retry_at: None,
+            attempts: 0,
+            last_used: now,
+        }
+    }
+
+    /// The channel of the connection just spawned by [`connect`].
+    pub fn set_input(&mut self, input: mpsc::Sender<Frame>) {
+        self.input = Some(input);
+    }
+
+    pub fn touch(&mut self, now: Instant) {
+        self.last_used = now;
+    }
+
+    pub fn last_used(&self) -> Instant {
+        self.last_used
+    }
+
+    /// A lost pane whose retry time has come.
+    pub fn due(&self, now: Instant) -> bool {
+        matches!(self.state, PaneState::Lost(_)) && self.retry_at.is_some_and(|t| t <= now)
+    }
+
+    pub fn retry_at(&self) -> Option<Instant> {
+        self.retry_at
+    }
+
+    pub fn apply(&mut self, ev: PaneEv) {
+        self.apply_at(ev, Instant::now());
+    }
+
+    /// `apply` with the time given (for tests). A lost pane keeps its screen.
+    pub fn apply_at(&mut self, ev: PaneEv, now: Instant) {
+        match ev {
+            PaneEv::Connected => {
+                self.state = PaneState::Live;
+                self.attempts = 0;
+                self.retry_at = None;
+            }
+            PaneEv::Output(b) => self.parser.process(&b),
+            PaneEv::Exit(_) => {
+                self.state = PaneState::Ended;
+                self.input = None;
+                self.retry_at = None;
+            }
+            PaneEv::Lost(why) => {
+                let wait = (RETRY_FIRST * 2u32.saturating_pow(self.attempts)).min(RETRY_MAX);
+                self.attempts = self.attempts.saturating_add(1);
+                self.state = PaneState::Lost(why);
+                self.input = None;
+                self.retry_at = Some(now + wait);
+            }
+        }
+    }
+
+    /// Bytes for the session; dropped when there is no connection.
+    pub fn send(&self, bytes: Vec<u8>) {
+        if let Some(i) = &self.input {
+            let _ = i.try_send(Frame::Bytes(bytes));
+        }
+    }
+
+    /// Resize the screen, and tell the server when the size changed.
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        let (r, c) = self.parser.screen().size();
+        if (c, r) == (cols, rows) {
+            return;
+        }
+        self.parser.screen_mut().set_size(rows, cols);
+        if let Some(i) = &self.input {
+            let _ = i.try_send(Frame::Resize(cols, rows));
+        }
+    }
+
+    pub fn modes(&self) -> keys::Modes {
+        let s = self.parser.screen();
+        keys::Modes {
+            app_cursor: s.application_cursor(),
+            bracketed_paste: s.bracketed_paste(),
+            mouse: s.mouse_protocol_mode(),
+            mouse_enc: s.mouse_protocol_encoding(),
+        }
+    }
+}
+
+/// Open a bridge for `ticket` at `size` (`cols`, `rows`) and keep it until the returned
+/// channel is dropped, the server ends it or it breaks (then `PaneEv::Lost`). `port` is
+/// the one `api` talks to, so a forwarded remote server works.
+pub fn connect(
+    api: Api,
+    port: u16,
+    ticket: String,
+    size: (u16, u16),
+    tx: mpsc::Sender<Msg>,
+) -> mpsc::Sender<Frame> {
+    let (input, rx) = mpsc::channel(256);
+    tokio::spawn(async move {
+        let send = |ev| {
+            let (tx, ticket) = (tx.clone(), ticket.clone());
+            async move { tx.send(Msg::Pane { ticket, ev }).await.is_ok() }
+        };
+        match run(&api, port, &ticket, size, rx, &send).await {
+            Ok(Some(ev)) => {
+                send(ev).await;
+            }
+            Ok(None) => {}
+            Err(why) => {
+                send(PaneEv::Lost(why)).await;
+            }
+        }
+    });
+    input
+}
+
+/// The connection's life. `Ok(Some(ev))` is an ending to report, `Ok(None)` the pane
+/// letting go (or the UI gone), `Err` a loss.
+async fn run<F, Fut>(
+    api: &Api,
+    port: u16,
+    ticket: &str,
+    size: (u16, u16),
+    mut rx: mpsc::Receiver<Frame>,
+    send: &F,
+) -> Result<Option<PaneEv>, String>
+where
+    F: Fn(PaneEv) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let path = api
+        .open_terminal(ticket, size)
+        .await
+        .map_err(|e| e.message)?;
+    let mut req = format!("ws://127.0.0.1:{port}{path}")
+        .into_client_request()
+        .map_err(|e| e.to_string())?;
+    if let Some(h) = api.host_header() {
+        req.headers_mut().insert("host", h);
+    }
+    let (mut ws, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !send(PaneEv::Connected).await {
+        return Ok(None);
+    }
+    loop {
+        tokio::select! {
+            m = ws.next() => match m {
+                Some(Ok(Message::Binary(b))) => {
+                    if !send(PaneEv::Output(b.to_vec())).await {
+                        return Ok(None);
+                    }
+                }
+                Some(Ok(Message::Text(t))) => {
+                    let v: serde_json::Value = serde_json::from_str(t.as_str()).unwrap_or_default();
+                    if v["type"] == "exit" {
+                        let code = v["code"].as_i64().and_then(|c| i32::try_from(c).ok());
+                        return Ok(Some(PaneEv::Exit(code)));
+                    }
+                }
+                Some(Ok(Message::Close(_))) | None => return Err("connection closed".into()),
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(e.to_string()),
+            },
+            f = rx.recv() => {
+                let Some(f) = f else {
+                    let _ = ws.close(None).await;
+                    return Ok(None);
+                };
+                let m = match f {
+                    Frame::Bytes(b) => Message::binary(b),
+                    Frame::Resize(cols, rows) => Message::text(
+                        serde_json::json!({"type": "resize", "cols": cols, "rows": rows}).to_string(),
+                    ),
+                };
+                ws.send(m).await.map_err(|e| e.to_string())?;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pane() -> Pane {
+        Pane::new((80, 24), Instant::now())
+    }
+
+    #[test]
+    fn output_updates_the_screen() {
+        let mut p = pane();
+        p.apply(PaneEv::Output(b"hello".to_vec()));
+        assert!(p.parser.screen().contents().contains("hello"));
+    }
+
+    #[test]
+    fn resize_sends_only_on_change() {
+        let mut p = pane();
+        let (tx, mut rx) = mpsc::channel(8);
+        p.set_input(tx);
+        p.resize(80, 24);
+        assert!(rx.try_recv().is_err());
+        p.resize(100, 30);
+        assert_eq!(rx.try_recv().unwrap(), Frame::Resize(100, 30));
+        assert_eq!(p.parser.screen().size(), (30, 100));
+        p.resize(100, 30);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn lost_keeps_the_screen_and_schedules_a_retry() {
+        let mut p = pane();
+        let t0 = Instant::now();
+        p.apply_at(PaneEv::Output(b"hello".to_vec()), t0);
+        p.apply_at(PaneEv::Lost("gone".into()), t0);
+        assert!(p.parser.screen().contents().contains("hello"));
+        assert_eq!(p.state, PaneState::Lost("gone".into()));
+        assert_eq!(p.retry_at(), Some(t0 + Duration::from_secs(1)));
+        assert!(!p.due(t0) && p.due(t0 + Duration::from_secs(1)));
+        p.apply_at(PaneEv::Lost("gone".into()), t0);
+        assert_eq!(p.retry_at(), Some(t0 + Duration::from_secs(2)));
+        for _ in 0..6 {
+            p.apply_at(PaneEv::Lost("gone".into()), t0);
+        }
+        assert_eq!(p.retry_at(), Some(t0 + Duration::from_secs(10)));
+        p.apply_at(PaneEv::Connected, t0);
+        p.apply_at(PaneEv::Lost("gone".into()), t0);
+        assert_eq!(p.retry_at(), Some(t0 + Duration::from_secs(1)));
+    }
+}

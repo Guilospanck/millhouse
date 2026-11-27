@@ -103,6 +103,12 @@ struct MessageReply {
     status: Sent,
 }
 
+/// The server's answer to `POST /api/tickets/{id}/terminal`.
+#[derive(serde::Deserialize)]
+struct TerminalReply {
+    path: String,
+}
+
 /// The server's answer to `POST /api/tickets/{id}/session`.
 #[derive(serde::Deserialize)]
 struct SessionReply {
@@ -168,6 +174,11 @@ pub enum Msg {
     },
     /// A page of a saved step's events: `Ok` is the events and the `after` for the next
     /// page when more remain.
+    /// Something happened to a ticket's session pane connection.
+    Pane {
+        ticket: String,
+        ev: super::pane::PaneEv,
+    },
     SavedPage {
         ticket: String,
         run: usize,
@@ -468,6 +479,27 @@ impl Api {
             .post(&format!("/api/tickets/{id}/session"), None, SESSION_WAIT)
             .await?;
         Ok((r.sandbox, r.tmux))
+    }
+
+    /// Ask for a terminal bridge of the ticket's session at `size` (`cols`, `rows`): the
+    /// websocket path, good for one connection within 30 s.
+    pub async fn open_terminal(&self, id: &str, size: (u16, u16)) -> Result<String, ApiErr> {
+        check_id(id)?;
+        let body = serde_json::json!({ "cols": size.0, "rows": size.1 });
+        let r: TerminalReply = self
+            .post(
+                &format!("/api/tickets/{id}/terminal"),
+                Some(&body),
+                CALL_WAIT,
+            )
+            .await?;
+        Ok(r.path)
+    }
+
+    /// The `Host` header set for a forwarded port (see `with_host_port`), for a websocket
+    /// request that must name the port the server checks.
+    pub fn host_header(&self) -> Option<HeaderValue> {
+        self.headers.get(HOST).cloned()
     }
 
     /// Hand the steered session back to the pipeline (`/next`): `typed` when `/next` went

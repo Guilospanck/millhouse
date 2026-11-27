@@ -6,7 +6,7 @@
 
 use super::actions::{
     Actor, Job, Overlay, RealTmux, Ui, apply_mcp, clean, finish, follow_working, initial_selection,
-    mcp_tick, resolve_attach, run_api_job, run_tmux_job,
+    mcp_tick, resolve_attach, run_api_job, run_tmux_job, sync_panes,
 };
 use super::client::{
     Api, ApiErr, DoneKind, Msg, server_port, server_token, spawn_events, spawn_live,
@@ -14,6 +14,7 @@ use super::client::{
 use super::computers::{self, Computer, Outcome, Runner, fetch_token, outcome_text};
 use super::layout::{Layout, Part};
 use super::mcp_panel::{Limits, done_text, run_job_with_calls};
+use super::pane;
 use super::state::{App, SAVED_PAGE};
 use super::tunnel::Tunnel;
 use super::view::{self, HitMap, overlay};
@@ -822,6 +823,12 @@ async fn event_loop(
         });
         if let Err(e) = drawn {
             break Err(e);
+        }
+        for (id, size) in sync_panes(&mut app, Instant::now()) {
+            let input = pane::connect(api.clone(), conn.port, id.clone(), size, tx.clone());
+            if let Some(p) = app.panes.get_mut(&id) {
+                p.set_input(input);
+            }
         }
     };
     events.abort();

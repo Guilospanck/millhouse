@@ -10,7 +10,8 @@ use super::forms::{JumpBox, ProjectForm, TicketForm};
 use super::input::{Action, Dir, KeyCtx, Mouse, key_action};
 use super::layout::{Layout, Part};
 use super::mcp_panel::{self, McpPanel, McpWhat, PanelOut};
-use super::state::{App, LiveFocus, Saved};
+use super::pane::{Pane, PaneState};
+use super::state::{App, LiveFocus, LiveTab, Saved};
 use super::tmux;
 use super::view::{Hint, Hit, HitMap, project_names};
 use crate::images::Sent;
@@ -53,6 +54,8 @@ pub trait ApiLike {
     /// `typed` or `cleared`.
     async fn hand_back(&self, id: &str) -> Result<String, ApiErr>;
     async fn ask_before(&self, id: &str, on: bool) -> Result<(), ApiErr>;
+    /// The websocket path of a terminal bridge for the ticket's session.
+    async fn open_terminal(&self, id: &str, size: (u16, u16)) -> Result<String, ApiErr>;
 }
 
 impl ApiLike for Api {
@@ -104,6 +107,9 @@ impl ApiLike for Api {
     }
     async fn ask_before(&self, id: &str, on: bool) -> Result<(), ApiErr> {
         Api::ask_before(self, id, on).await
+    }
+    async fn open_terminal(&self, id: &str, size: (u16, u16)) -> Result<String, ApiErr> {
+        Api::open_terminal(self, id, size).await
     }
 }
 
@@ -913,6 +919,61 @@ fn kept_session(app: &App, id: &str) -> Option<String> {
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+/// Most session panes kept connected at once.
+pub const MAX_PANES: usize = 4;
+
+/// Decide which session panes to have, after each draw: the ticket the live part shows,
+/// when it shows the `claude` tab, has a kept session and is not done, gets a pane (the
+/// least recently used one is closed past `MAX_PANES`) sized to `app.pane_size`; a lost
+/// pane of it is due again after its backoff; panes of done tickets are closed. Returns
+/// the `(ticket, size)` the caller must `pane::connect` and attach with `set_input`.
+pub fn sync_panes(app: &mut App, now: Instant) -> Vec<(String, (u16, u16))> {
+    let done = |app: &App, id: &str| app.find(id).is_some_and(|t| t.status == Status::Done);
+    let wanted = live_ticket(app)
+        .filter(|t| {
+            app.live_tab == LiveTab::Claude
+                && t.status != Status::Done
+                && kept_session(app, &t.id).is_some()
+        })
+        .map(|t| t.id);
+    let gone: Vec<String> = app
+        .panes
+        .iter()
+        .filter(|(id, p)| {
+            done(app, id) || (p.state == PaneState::Ended && wanted.as_deref() != Some(id))
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in gone {
+        app.panes.remove(&id);
+    }
+    let Some(id) = wanted else { return vec![] };
+    let size = app.pane_size.get();
+    let size = (size.0.max(2), size.1.max(2));
+    if let Some(p) = app.panes.get_mut(&id) {
+        p.touch(now);
+        p.resize(size.0, size.1);
+        if p.due(now) {
+            p.state = PaneState::Connecting;
+            return vec![(id, size)];
+        }
+        return vec![];
+    }
+    while app.panes.len() >= MAX_PANES {
+        let oldest = app
+            .panes
+            .iter()
+            .min_by_key(|(_, p)| p.last_used())
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => app.panes.remove(&k),
+            None => break,
+        };
+    }
+    app.panes.insert(id.clone(), Pane::new(size, now));
+    vec![(id, size)]
 }
 
 /// Put a ticket the server returned into the board and ask for a reload.

@@ -819,3 +819,173 @@ async fn follow_says_the_run_is_over_at_its_end() {
     let out = follow_text(&s, &id, None, false).await;
     assert!(out.trim_end().ends_with("the run is over"), "{out:?}");
 }
+
+// ---- session panes
+
+mod pane {
+    use super::*;
+    use millhouse::http::router_with_terminals;
+    use millhouse::runner::HandBackError;
+    use millhouse::terminal::Terminals;
+    use millhouse::tui::pane::{Frame, PaneEv, connect};
+
+    /// A server whose terminals run `sh -c cat`-like scripts; shutting down the runtime drops it.
+    fn serve(
+        script: &'static str,
+        port: u16,
+        dir: &std::path::Path,
+    ) -> (tokio::runtime::Runtime, Store) {
+        let store = Store::open(dir.join("tickets"), 1 << 20).unwrap();
+        let web = dir.join("web");
+        std::fs::create_dir_all(&web).unwrap();
+        let (changes, _) = broadcast::channel(16);
+        let status = RunnerStatus::default();
+        status.set_running();
+        status.set_sessioner(Some(Arc::new(|_id: String| {
+            Box::pin(async { Ok::<_, HandBackError>(("sb".to_string(), "T-1".to_string())) })
+        })));
+        let terminals = Terminals::new(Arc::new(move |_, _| {
+            ["sh", "-c", script].map(String::from).to_vec()
+        }));
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let app = guard_host(
+            router_with_terminals(
+                store.clone(),
+                TOKEN.to_string(),
+                web,
+                changes,
+                millhouse::mcp::HostPaths::default(),
+                status,
+                None,
+                None,
+                None,
+                None,
+                1,
+                Default::default(),
+                terminals,
+            ),
+            port,
+        );
+        let l = (0..100)
+            .find_map(|_| {
+                std::net::TcpListener::bind(("127.0.0.1", port))
+                    .ok()
+                    .or_else(|| {
+                        std::thread::sleep(Duration::from_millis(50));
+                        None
+                    })
+            })
+            .unwrap_or_else(|| panic!("cannot bind port {port}"));
+        l.set_nonblocking(true).unwrap();
+        let listener = {
+            let _enter = rt.enter();
+            tokio::net::TcpListener::from_std(l).unwrap()
+        };
+        rt.spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (rt, store)
+    }
+
+    fn free_port() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    fn new_ticket(store: &Store) -> String {
+        store
+            .create(
+                NewTicket {
+                    title: "Fix login".into(),
+                    project: "web".into(),
+                    context: Context::Work,
+                    tags: vec![],
+                    description: String::new(),
+                    priority: None,
+                },
+                "test",
+            )
+            .unwrap()
+            .id
+    }
+
+    /// Output events until one holds `needle`, or panic after `WAIT`.
+    async fn until_output(rx: &mut mpsc::Receiver<Msg>, needle: &str) {
+        let mut seen = Vec::new();
+        let r = tokio::time::timeout(WAIT, async {
+            while let Some(m) = rx.recv().await {
+                if let Msg::Pane {
+                    ev: PaneEv::Output(b),
+                    ..
+                } = m
+                {
+                    seen.extend(b);
+                    if String::from_utf8_lossy(&seen).contains(needle) {
+                        return;
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(
+            r.is_ok(),
+            "no {needle:?} in {:?}",
+            String::from_utf8_lossy(&seen)
+        );
+    }
+
+    async fn until_event(rx: &mut mpsc::Receiver<Msg>, want: impl Fn(&PaneEv) -> bool) {
+        let r = tokio::time::timeout(WAIT, async {
+            while let Some(m) = rx.recv().await {
+                if let Msg::Pane { ev, .. } = m
+                    && want(&ev)
+                {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(r.is_ok(), "the event did not come");
+    }
+
+    #[tokio::test]
+    async fn pane_connects_through_the_bridge() {
+        let port = free_port();
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, store) = serve("stty raw -echo; cat", port, dir.path());
+        let id = new_ticket(&store);
+        let (tx, mut rx) = mpsc::channel(64);
+        let input = connect(Api::new(port, TOKEN.into()), port, id, (80, 24), tx);
+        until_event(&mut rx, |e| *e == PaneEv::Connected).await;
+        input.send(Frame::Bytes(b"x".to_vec())).await.unwrap();
+        until_output(&mut rx, "x").await;
+        rt.shutdown_background();
+    }
+
+    #[tokio::test]
+    async fn pane_reconnects_after_the_server_drops_the_socket() {
+        let port = free_port();
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, store) = serve("stty raw -echo; cat", port, dir.path());
+        let id = new_ticket(&store);
+        let api = Api::new(port, TOKEN.into());
+        let (tx, mut rx) = mpsc::channel(64);
+        let _input = connect(api.clone(), port, id.clone(), (80, 24), tx.clone());
+        until_event(&mut rx, |e| *e == PaneEv::Connected).await;
+        // The server dies: the socket drops.
+        rt.shutdown_background();
+        until_event(&mut rx, |e| matches!(e, PaneEv::Lost(_))).await;
+        // Back, on the same port and store; the owner's loop connects again with a
+        // fresh nonce.
+        let (rt2, _) = serve("stty raw -echo; cat", port, dir.path());
+        let input = connect(api, port, id, (80, 24), tx);
+        until_event(&mut rx, |e| *e == PaneEv::Connected).await;
+        input.send(Frame::Bytes(b"again".to_vec())).await.unwrap();
+        until_output(&mut rx, "again").await;
+        rt2.shutdown_background();
+    }
+}

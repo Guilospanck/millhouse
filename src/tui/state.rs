@@ -61,6 +61,14 @@ pub enum LiveFocus {
     List,
 }
 
+/// Which tab the live part shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LiveTab {
+    #[default]
+    Claude,
+    Steps,
+}
+
 pub struct App {
     /// The computer whose board this is: `this Mac` or a name from `computers.toml`.
     pub computer: String,
@@ -119,6 +127,14 @@ pub struct App {
     /// The terminal reports shift-enter apart from enter (the keyboard enhancement is on):
     /// the hints name `shift-enter` for a new line, else `alt-enter`.
     pub shift_enter: bool,
+    /// The tab of the live part.
+    pub live_tab: LiveTab,
+    /// Ticket id -> its session pane (at most `actions::MAX_PANES`).
+    pub panes: BTreeMap<String, super::pane::Pane>,
+    /// Columns and rows the session pane was last drawn with (set by the drawing).
+    pub pane_size: Cell<(u16, u16)>,
+    /// The top-left cell of the session pane on the screen (set by the drawing).
+    pub pane_origin: Cell<(u16, u16)>,
 }
 
 impl Default for App {
@@ -153,6 +169,10 @@ impl Default for App {
             live_cursor: None,
             sent: BTreeMap::new(),
             live_focus: LiveFocus::Transcript,
+            live_tab: LiveTab::Claude,
+            panes: BTreeMap::new(),
+            pane_size: Cell::new((120, 40)),
+            pane_origin: Cell::new((0, 0)),
             agent_cursor: 0,
             live_width: Cell::new(0),
             live_height: Cell::new(0),
@@ -215,6 +235,11 @@ impl App {
     pub fn apply(&mut self, m: Msg) {
         match m {
             Msg::Changed => self.needs_reload = true,
+            Msg::Pane { ticket, ev } => {
+                if let Some(p) = self.panes.get_mut(&ticket) {
+                    p.apply(ev);
+                }
+            }
             Msg::Live { ticket, event, .. } => {
                 // The boxes outlive steps (the feed keeps every step's events); they are
                 // forgotten when the followed ticket changes (see `actions`).

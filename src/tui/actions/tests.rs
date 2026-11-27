@@ -130,6 +130,10 @@ impl ApiLike for &Fake {
     async fn ask_before(&self, id: &str, on: bool) -> Result<(), ApiErr> {
         self.log(format!("ask_before {id} {on}"))
     }
+    async fn open_terminal(&self, id: &str, size: (u16, u16)) -> Result<String, ApiErr> {
+        self.log(format!("open_terminal {id} {size:?}"))?;
+        Ok(format!("/ws/terminal/{id}"))
+    }
 }
 
 #[derive(Default)]
@@ -2482,4 +2486,97 @@ async fn k_and_the_wheel_stop_once_the_first_line_is_at_the_top() {
     assert_eq!(f.app.live_scroll, 29);
     f.act(Action::Scroll(Part::Live, -50)).await;
     assert_eq!(f.app.live_scroll, 30);
+}
+
+// ---- session panes
+
+fn with_sessions(f: &mut Fix, ids: &[&str]) {
+    let chat: serde_json::Map<String, serde_json::Value> = ids
+        .iter()
+        .map(|id| (id.to_string(), json!({"session_id": format!("s-{id}")})))
+        .collect();
+    f.app.runner = Some(json!({"tickets": [], "chat": chat}));
+}
+
+#[test]
+fn followed_session_ticket_gets_one_pane() {
+    let mut f = fix();
+    with_sessions(&mut f, &["T-1"]);
+    f.app.followed = Some("T-1".into());
+    f.app.pane_size.set((100, 30));
+    let now = f.now;
+    assert_eq!(
+        sync_panes(&mut f.app, now),
+        vec![("T-1".to_string(), (100, 30))]
+    );
+    assert_eq!(f.app.panes.len(), 1);
+    // already there: nothing to connect again, but it follows the size
+    f.app.pane_size.set((90, 20));
+    assert!(sync_panes(&mut f.app, now).is_empty());
+    assert_eq!(f.app.panes["T-1"].parser.screen().size(), (20, 90));
+    // the steps tab does not connect
+    let mut g = fix();
+    with_sessions(&mut g, &["T-1"]);
+    g.app.followed = Some("T-1".into());
+    g.app.live_tab = LiveTab::Steps;
+    assert!(sync_panes(&mut g.app, now).is_empty());
+    assert!(g.app.panes.is_empty());
+}
+
+#[test]
+fn lost_pane_is_connected_again_after_its_wait() {
+    let mut f = fix();
+    with_sessions(&mut f, &["T-1"]);
+    f.app.followed = Some("T-1".into());
+    let now = f.now;
+    sync_panes(&mut f.app, now);
+    f.app
+        .panes
+        .get_mut("T-1")
+        .unwrap()
+        .apply_at(crate::tui::pane::PaneEv::Lost("x".into()), now);
+    assert!(sync_panes(&mut f.app, now).is_empty());
+    assert_eq!(
+        sync_panes(&mut f.app, now + Duration::from_secs(1)).len(),
+        1
+    );
+    assert_eq!(f.app.panes["T-1"].state, PaneState::Connecting);
+}
+
+#[test]
+fn fifth_pane_closes_the_least_recent() {
+    let mut f = fix();
+    let ids = ["T-1", "T-2", "T-3", "T-4", "T-5"];
+    with_sessions(&mut f, &ids);
+    for (i, id) in ids.iter().enumerate() {
+        f.app.followed = Some((*id).into());
+        let now = f.now + Duration::from_secs(i as u64);
+        assert_eq!(sync_panes(&mut f.app, now).len(), 1);
+    }
+    let kept: Vec<&str> = f.app.panes.keys().map(String::as_str).collect();
+    assert_eq!(kept, ["T-2", "T-3", "T-4", "T-5"]);
+}
+
+#[test]
+fn done_ticket_pane_is_closed() {
+    let mut f = fix();
+    with_sessions(&mut f, &["T-1", "T-8"]);
+    f.app.followed = Some("T-1".into());
+    let now = f.now;
+    sync_panes(&mut f.app, now);
+    f.app.panes.insert("T-8".into(), Pane::new((80, 24), now));
+    f.app.followed = Some("T-8".into());
+    assert!(sync_panes(&mut f.app, now).is_empty());
+    assert!(!f.app.panes.contains_key("T-8"));
+    assert!(f.app.panes.contains_key("T-1"));
+}
+
+#[test]
+fn no_pane_without_a_kept_session() {
+    let mut f = fix();
+    with_sessions(&mut f, &["T-2"]);
+    f.app.followed = Some("T-1".into());
+    let now = f.now;
+    assert!(sync_panes(&mut f.app, now).is_empty());
+    assert!(f.app.panes.is_empty());
 }
