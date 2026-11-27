@@ -4,7 +4,7 @@ use crate::tui::agents::AgentKey;
 use crate::tui::forms::tests::ticket;
 use crate::tui::pane::{Pane, PaneState};
 use crate::tui::state::{LiveFocus, LiveTab};
-use crate::tui::token_box::TokenBox;
+use crate::tui::token_box::{TokenBox, TokenWhy};
 use crate::tui::view::Hit;
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent,
@@ -3083,4 +3083,67 @@ async fn t_opens_the_box_on_a_token_ticket_and_the_shell_elsewhere() {
     f.key(KeyCode::Char('t')).await;
     assert!(f.ui.overlay.is_none());
     assert!(matches!(&f.ui.jobs[..], [Job::Shell { ticket, .. }] if ticket == "T-1"));
+}
+
+#[tokio::test]
+async fn t_on_an_expiring_project_row_opens_the_box_and_a_plain_row_does_not() {
+    let mut f = token_fix();
+    f.app.set_projects(vec![
+        json!({"name": "proj", "repo_url": "https://github.com/acme/widgets.git",
+               "github_token": {"link": "https://github.com/settings/x", "days_left": 3}}),
+        json!({"name": "other"}),
+    ]);
+    f.app.ticket = None;
+    f.layout.focus = Part::Left;
+    f.key(KeyCode::Char('t')).await;
+    let b = token_box(&f);
+    assert_eq!((b.project.as_str(), b.why), ("proj", TokenWhy::Expiring(3)));
+    // a project that is not on GitHub keeps `t` as the shell (no ticket: a flash)
+    f.ui.overlay = None;
+    f.app.project = Some("other".into());
+    f.key(KeyCode::Char('t')).await;
+    assert!(f.ui.overlay.is_none() && f.ui.jobs.is_empty());
+    assert_eq!(f.app.flash.as_ref().unwrap().0, "no ticket selected");
+    // a GitHub project with a fresh token too
+    f.app.project = Some("proj".into());
+    f.app.set_projects(vec![
+        json!({"name": "proj", "repo_url": "https://github.com/acme/widgets.git",
+               "github_token": {"link": "l", "days_left": 20}}),
+    ]);
+    f.key(KeyCode::Char('t')).await;
+    assert!(f.ui.overlay.is_none());
+    // no token recorded: it is the missing case
+    f.app.set_projects(vec![
+        json!({"name": "proj", "repo_url": "https://github.com/acme/widgets.git",
+               "github_token": {"link": "l", "days_left": null}}),
+    ]);
+    f.key(KeyCode::Char('t')).await;
+    assert_eq!(token_box(&f).why, TokenWhy::Missing);
+}
+
+#[test]
+fn token_seen_is_forgotten_when_the_ticket_leaves_the_token_block() {
+    let mut f = token_fix();
+    auto_open_token(&f.app, &mut f.ui);
+    assert!(f.ui.token_seen.contains("T-3"));
+    f.ui.overlay = None;
+    let mut tickets = f.app.tickets.clone();
+    for t in &mut tickets {
+        if t.id == "T-3" {
+            t.status = Status::Queued;
+            t.blocked_kind = None;
+        }
+    }
+    f.app.set_tickets(tickets.clone());
+    auto_open_token(&f.app, &mut f.ui);
+    assert!(f.ui.token_seen.is_empty());
+    for t in &mut tickets {
+        if t.id == "T-3" {
+            t.status = Status::Blocked;
+            t.blocked_kind = Some("github_token".into());
+        }
+    }
+    f.app.set_tickets(tickets);
+    auto_open_token(&f.app, &mut f.ui);
+    assert!(matches!(f.ui.overlay, Some(Overlay::Token(_))));
 }

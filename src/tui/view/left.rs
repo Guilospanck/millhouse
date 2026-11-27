@@ -158,6 +158,14 @@ fn tree_rows(app: &App) -> Vec<Row> {
                 .selected(sel),
         );
 
+        if sel && app.ticket.is_none() {
+            if let Some(h) = crate::tui::token_box::project_hint(app, &name) {
+                rows.push(Row::new(Line::from(vec![
+                    Span::raw("    "),
+                    Span::styled(h, theme::faint()),
+                ])));
+            }
+        }
         if let Some(d) = app
             .projects
             .iter()

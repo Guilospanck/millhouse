@@ -17,7 +17,14 @@ fn zero(s: &mut String) {
     let mut bytes = std::mem::take(s).into_bytes();
     bytes.fill(0);
     std::hint::black_box(&bytes);
+    // keep the buffer: the field never reallocates
+    bytes.clear();
+    *s = String::from_utf8(bytes).unwrap_or_default();
 }
+
+/// The most bytes a token field holds; its buffer is made at this size, so it never grows
+/// (a growth would leave a copy of the token behind).
+pub const MAX_TOKEN: usize = 512;
 
 /// A token on its way to the server: it shows nothing in `Debug` and is zeroed when dropped.
 #[derive(Clone, PartialEq)]
@@ -47,12 +54,29 @@ impl Drop for Secret {
 
 /// The text field of the dialog: typed characters and a bracketed paste go in, a `•` is
 /// drawn for each, `esc` zeroes it and cancels, `enter` submits.
-#[derive(Default)]
 pub struct Masked {
     text: String,
+    /// Input was turned down for length since the last [`Masked::take_refused`].
+    refused: bool,
+}
+
+impl Default for Masked {
+    fn default() -> Masked {
+        Masked {
+            text: String::with_capacity(MAX_TOKEN),
+            refused: false,
+        }
+    }
 }
 
 impl Masked {
+    pub fn capacity(&self) -> usize {
+        self.text.capacity()
+    }
+    /// True once after input was refused for being too long.
+    pub fn take_refused(&mut self) -> bool {
+        std::mem::take(&mut self.refused)
+    }
     pub fn len(&self) -> usize {
         self.text.chars().count()
     }
@@ -64,7 +88,17 @@ impl Masked {
         "•".repeat(self.len().min(max))
     }
     /// Pasted text: its control characters (the line break a copy often ends with) are left out.
+    /// All of it or none: text that would pass [`MAX_TOKEN`] bytes is refused.
     pub fn paste(&mut self, text: &str) {
+        let add: usize = text
+            .chars()
+            .filter(|c| !c.is_control() && typable(*c))
+            .map(char::len_utf8)
+            .sum();
+        if self.text.len() + add > MAX_TOKEN {
+            self.refused = true;
+            return;
+        }
         self.text
             .extend(text.chars().filter(|c| !c.is_control() && typable(*c)));
     }
@@ -76,6 +110,10 @@ impl Masked {
                 FormOut::Cancel
             }
             KeyCode::Enter => FormOut::Submit,
+            KeyCode::Char(c) if self.text.len() + c.len_utf8() > MAX_TOKEN => {
+                self.refused = true;
+                FormOut::None
+            }
             _ => {
                 type_text(&mut self.text, k);
                 FormOut::None
@@ -84,7 +122,10 @@ impl Masked {
     }
     /// Take the text out as a [`Secret`], leaving the field empty.
     pub fn take(&mut self) -> Secret {
-        Secret(std::mem::take(&mut self.text))
+        Secret(std::mem::replace(
+            &mut self.text,
+            String::with_capacity(MAX_TOKEN),
+        ))
     }
     pub fn clear(&mut self) {
         zero(&mut self.text);
@@ -101,6 +142,14 @@ impl std::fmt::Debug for Masked {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Masked({} chars)", self.len())
     }
+}
+
+/// The hint of a project row whose `t` opens the token box, if it does.
+pub fn project_hint(app: &App, project: &str) -> Option<&'static str> {
+    Some(match TokenBox::for_project(app, project)?.why {
+        TokenWhy::Missing => "t: set the GitHub token",
+        _ => "t: renew the GitHub token",
+    })
 }
 
 /// Why the dialog is open.
@@ -164,6 +213,31 @@ impl TokenBox {
         })
     }
 
+    /// The box for a project row: its token is expiring (7 days or less) or none is
+    /// recorded. `None` for a project that is not on GitHub or whose token is fine.
+    pub fn for_project(app: &App, project: &str) -> Option<TokenBox> {
+        let entry = app
+            .projects
+            .iter()
+            .find(|p| p.get("name").and_then(Value::as_str) == Some(project))?;
+        let (owner, repo) = crate::gh::github_slug(entry.get("repo_url")?.as_str()?)?;
+        let info = entry.get("github_token")?;
+        let link = info.get("link")?.as_str()?.to_string();
+        let why = match info.get("days_left").and_then(Value::as_i64) {
+            None => TokenWhy::Missing,
+            Some(d) if d <= 7 => TokenWhy::Expiring(d),
+            Some(_) => return None,
+        };
+        Some(TokenBox {
+            project: project.to_string(),
+            owner_repo: format!("{owner}/{repo}"),
+            link,
+            why,
+            field: Masked::default(),
+            state: TokenState::Idle,
+        })
+    }
+
     pub fn title(&self) -> String {
         format!("GitHub token for {}", self.owner_repo)
     }
@@ -214,6 +288,26 @@ mod tests {
         assert_eq!(f.key(key(KeyCode::Esc)), FormOut::Cancel);
         assert!(f.is_empty());
         assert!(!format!("{f:?}").contains("tok"));
+    }
+
+    #[test]
+    fn the_field_never_reallocates_and_refuses_too_much() {
+        let mut f = Masked::default();
+        let cap = f.capacity();
+        assert!(cap >= MAX_TOKEN);
+        f.paste(&"a".repeat(400));
+        assert_eq!((f.len(), f.capacity()), (400, cap));
+        f.paste(&"b".repeat(200));
+        assert!(f.take_refused());
+        assert_eq!(f.len(), 400);
+        f.clear();
+        assert_eq!(f.capacity(), cap);
+        f.paste(&"c".repeat(600));
+        assert!(f.is_empty() && f.take_refused());
+        f.paste(&"d".repeat(512));
+        f.key(key(KeyCode::Char('x')));
+        assert_eq!((f.len(), f.capacity()), (512, cap));
+        assert!(f.take_refused());
     }
 
     #[test]

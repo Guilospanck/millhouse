@@ -583,10 +583,26 @@ fn shell_ticket(app: &App, zoomed_live: bool) -> Option<Ticket> {
     first.or(then).and_then(|id| app.find(&id).cloned())
 }
 
+/// The left part on a project row: its token box when the token expires soon or is not
+/// recorded.
+fn project_token_box(app: &App, layout: &Layout) -> Option<TokenBox> {
+    if layout.focus != Part::Left || app.ticket.is_some() {
+        return None;
+    }
+    TokenBox::for_project(app, app.project.as_deref()?)
+}
+
 /// Open the token dialog on its own: once for each ticket that is blocked on the token and
 /// followed or selected, and never over another overlay or while the owner is in the
 /// agent's session (a second box waits until the first closes).
 pub fn auto_open_token(app: &App, ui: &mut Ui) {
+    // a ticket that left the token block may open the box again if it fails again
+    ui.token_seen.retain(|id| {
+        app.find(id).is_some_and(|t| {
+            t.status == Status::Blocked
+                && t.blocked_kind.as_deref() == Some(crate::github_token::GITHUB_TOKEN_KIND)
+        })
+    });
     if ui.overlay.is_some() || app.in_session {
         return;
     }
@@ -636,6 +652,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
             token_blocked: shell_ticket(app, zoomed_live)
                 .and_then(|t| TokenBox::for_ticket(app, &t))
                 .is_some(),
+            token_project: project_token_box(app, layout).is_some(),
             focus: layout.focus,
             zoomed: layout.zoom.is_some(),
             in_session: app.in_session,
@@ -664,6 +681,9 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
         if let Some(Overlay::Token(b)) = ui.overlay.as_mut() {
             if b.state != TokenState::Checking {
                 b.field.paste(text);
+                if b.field.take_refused() {
+                    app.set_flash("that is too long for a token", now);
+                }
                 b.state = TokenState::Idle;
             }
             return;
@@ -1000,9 +1020,12 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 app.needs_reload = true;
             }
             Action::TokenDialog => {
-                match shell_ticket(app, zoomed_live).and_then(|t| TokenBox::for_ticket(app, &t)) {
+                let found = shell_ticket(app, zoomed_live)
+                    .and_then(|t| TokenBox::for_ticket(app, &t))
+                    .or_else(|| project_token_box(app, layout));
+                match found {
                     Some(b) => ui.overlay = Some(Overlay::Token(b)),
-                    None => app.set_flash("no ticket is blocked on the GitHub token", now),
+                    None => app.set_flash("nothing here needs a GitHub token", now),
                 }
             }
             Action::Shell => {

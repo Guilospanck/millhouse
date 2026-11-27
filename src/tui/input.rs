@@ -94,6 +94,8 @@ pub struct KeyCtx {
     pub live_tab: LiveTab,
     /// `t` acts on a ticket that is blocked on the GitHub token.
     pub token_blocked: bool,
+    /// The left part is on a project row whose token is expiring or not recorded.
+    pub token_project: bool,
 }
 
 /// Every bound key and what it does, for the `?` overlay.
@@ -252,7 +254,7 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
             '-' => Hide(Part::Board),
             ']' => Hide(Part::Details),
             'z' => Zoom,
-            't' if ctx.token_blocked => TokenDialog,
+            't' if ctx.token_blocked || ctx.token_project => TokenDialog,
             't' => Shell,
             '/' => Search,
             '?' => Keys,

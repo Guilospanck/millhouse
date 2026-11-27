@@ -2684,3 +2684,25 @@ fn board_marks_token_tickets_and_expiring_projects() {
     let (b, _) = render(&a, &Layout::default(), 140, 30);
     assert!(!body(&b).contains("expires"));
 }
+
+#[test]
+fn a_blocked_token_ticket_shows_the_token_hint_in_the_details() {
+    let mut t = ticket("T-1", Status::Blocked);
+    t.blocked_kind = Some("github_token".into());
+    let mut a = app(vec![t]);
+    a.ticket = Some("T-1".into());
+    let (b, _) = render(&a, &Layout::default(), 140, 40);
+    assert!(body(&b).contains("t: set the GitHub token"), "{}", body(&b));
+    // the project row hint
+    let mut a = app(vec![]);
+    a.set_projects(vec![
+        json!({"name": "proj", "repo_url": "https://github.com/a/b.git",
+        "github_token": {"link": "l", "days_left": 2}}),
+    ]);
+    let (b, _) = render(&a, &Layout::default(), 140, 30);
+    assert!(
+        body(&b).contains("t: renew the GitHub token"),
+        "{}",
+        body(&b)
+    );
+}

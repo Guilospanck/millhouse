@@ -121,7 +121,11 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                     ui.overlay = Some(Overlay::Token(b));
                     return;
                 }
-                match b.field.key(k) {
+                let out = b.field.key(k);
+                if b.field.take_refused() {
+                    app.set_flash("that is too long for a token", now);
+                }
+                match out {
                     FormOut::Cancel => return,
                     FormOut::Submit if b.field.is_empty() => {
                         b.state = TokenState::Failed("paste the token first".into());

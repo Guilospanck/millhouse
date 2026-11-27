@@ -21,6 +21,7 @@ fn ctx(focus: Part) -> KeyCtx {
         in_session: false,
         live_tab: LiveTab::Claude,
         token_blocked: false,
+        token_project: false,
     }
 }
 fn steps(focus: Part) -> KeyCtx {
