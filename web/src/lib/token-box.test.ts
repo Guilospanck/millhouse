@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { storeGithubToken } from './api'
-import { errorText, ownerRepo, safeLink, steps, summary, tokenToSend } from './token-box'
+import { blockedText, errorText, ownerRepo, safeLink, steps, summary, tokenToSend, why } from './token-box'
 
 describe('steps copy', () => {
   it('steps copy matches the terminal app (step 1 names the button)', () => {
@@ -31,6 +31,24 @@ describe('helpers', () => {
   it('trims and refuses an empty field', () => {
     expect(tokenToSend('  tok-test \n')).toBe('tok-test')
     expect(tokenToSend('   ')).toBeNull()
+  })
+})
+
+describe('why the box opened', () => {
+  const h = (text: string, actor = 'runner') => ({ at: '2026-01-01T00:00:00Z', actor, text })
+  const info = (days_left: number | null) => ({ link: 'https://github.com/', days_left })
+  it('reads the blocked reason without its head, like the terminal app', () => {
+    const history = [h('set status working → blocked: no GitHub token for acme/foo')]
+    expect(blockedText(history)).toBe('no GitHub token for acme/foo')
+    expect(why(info(null), blockedText(history))).toBe('no token is stored for this repo yet')
+  })
+  it('a refused token with no record says refused, not missing', () => {
+    const history = [h('set status working → blocked: clone failed'), h('a comment', 'me')]
+    expect(blockedText(history)).toBe('clone failed')
+    expect(why(info(null), blockedText(history))).toBe('GitHub refused the stored token')
+    expect(why(info(30), 'x')).toBe('GitHub refused the stored token')
+    expect(why(info(3), 'x')).toBe('the stored token expires in 3 days')
+    expect(why(info(0), 'x')).toBe('the stored token has expired')
   })
 })
 

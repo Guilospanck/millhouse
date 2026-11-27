@@ -1,4 +1,4 @@
-import type { ProjectEntry, TokenStored } from './types'
+import type { HistoryEntry, ProjectEntry, TokenStored } from './types'
 
 /** The kind a ticket is blocked with when it needs the owner's GitHub token. */
 export const GITHUB_TOKEN_KIND = 'github_token'
@@ -28,13 +28,36 @@ export function safeLink(link: string | undefined | null): string | null {
   return link && link.startsWith(LINK_PREFIX) ? link : null
 }
 
-/** Why the dialog opened, from the project's token info and whether the ticket says none is stored. */
+/**
+ * Why a blocked ticket is blocked, as the terminal app's `blocked_text` says it: the note of
+ * the history entry that blocked it, without the "set status … → blocked: " head.
+ */
+export function blockedText(history: HistoryEntry[] | undefined): string {
+  const h = history ?? []
+  const first = (t: string) => t.split('\n')[0]
+  const blocks = (e: HistoryEntry) =>
+    (e.text.startsWith('set status ') && first(e.text).includes('→ blocked')) ||
+    (e.actor === 'hand edit' &&
+      e.text.startsWith('edited by hand: ') &&
+      e.text.slice('edited by hand: '.length).split(';')[0].split(', ').includes('status'))
+  const e = [...h].reverse().find(blocks) ?? h.at(-1)
+  const r = e?.text ?? ''
+  const i = first(r).indexOf('→ blocked')
+  if (r.startsWith('set status ') && i >= 0) {
+    const rest = r.slice(i + '→ blocked'.length)
+    return (rest.startsWith(':') ? rest.slice(1) : rest).trim()
+  }
+  return r.trim()
+}
+
+/** Why the dialog opened, as the terminal app says it; `reason` is `blockedText` of the ticket. */
 export function why(info: ProjectEntry['github_token'], reason: string | null | undefined): string {
   const d = info?.days_left
   if ((reason ?? '').startsWith('no GitHub token')) return 'no token is stored for this repo yet'
-  if (d === null || d === undefined) return 'no token is stored for this repo yet'
-  if (d <= 0) return 'the stored token has expired'
-  if (d <= 7) return `the stored token expires in ${d} days`
+  if (d !== null && d !== undefined) {
+    if (d <= 0) return 'the stored token has expired'
+    if (d <= 7) return `the stored token expires in ${d} days`
+  }
   return 'GitHub refused the stored token'
 }
 

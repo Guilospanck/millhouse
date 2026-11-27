@@ -627,46 +627,79 @@ impl Projects {
             .into_iter()
             .find(|e| e.name == project)
             .ok_or_else(|| ProjectError::NotFound(format!("no project {project}")))?;
-        let url = entry
+        entry
             .repo_url
-            .clone()
+            .as_ref()
             .ok_or_else(|| ProjectError::Invalid("project has no repository URL".into()))?;
-        let (owner, repo) = github_slug(&url).ok_or_else(|| {
-            ProjectError::Invalid("the project's repository is not on github.com".into())
-        })?;
-        let secret = crate::gh::repo_secret(&repo);
-        hooks
-            .check
-            .check(&owner, &repo, token)
-            .await
-            .map_err(|e| ProjectError::Invalid(format!("check: {e}")))?;
-        let (store, name, tok) = (hooks.store.clone(), secret.clone(), token.to_string());
-        let names = blocking(move || {
-            store.set(&name, &tok)?;
-            store.names()
+        let targets = self.token_targets(&entry).await?;
+        if targets.is_empty() {
+            return Err(ProjectError::Invalid(
+                "the project's repository is not on github.com".into(),
+            ));
+        }
+        let mut checked: Vec<(String, String)> = vec![];
+        for t in &targets {
+            if !checked.contains(&(t.owner.clone(), t.repo.clone())) {
+                hooks
+                    .check
+                    .check(&t.owner, &t.repo, token)
+                    .await
+                    .map_err(|e| ProjectError::Invalid(format!("check: {e}")))?;
+                checked.push((t.owner.clone(), t.repo.clone()));
+            }
+        }
+        let mut secrets: Vec<String> = vec![];
+        for t in &targets {
+            if !secrets.contains(&t.secret) {
+                secrets.push(t.secret.clone());
+            }
+        }
+        let (store, wanted, tok) = (hooks.store.clone(), secrets.clone(), token.to_string());
+        let (names, set) = blocking(move || {
+            for name in &wanted {
+                store.set(name, &tok)?;
+            }
+            store.names().map(|n| (n, wanted))
         })
         .await?
         .map_err(|e| ProjectError::Osh(format!("store: {e}")))?;
-        if !names.contains(&secret) {
-            return Err(ProjectError::Osh(format!(
-                "store: osh does not list {secret} after storing it"
-            )));
+        for secret in &set {
+            if !names.contains(secret) {
+                return Err(ProjectError::Osh(format!(
+                    "store: osh does not list {secret} after storing it"
+                )));
+            }
         }
         let home = self.inner.home.clone();
-        let rec = StoredToken {
-            project: project.to_string(),
-            secret: secret.clone(),
-            stored_at: OffsetDateTime::now_utc(),
-        };
-        blocking(move || github_token::record_stored(&home, rec))
-            .await?
-            .map_err(|e| ProjectError::Io(format!("record: {e}")))?;
-        if let Some(context) = entry.context {
-            let sandbox = crate::runner::sandbox_name(context, project);
-            let grant = (hooks.grant)(sandbox, url, secret);
-            tokio::time::timeout(std::time::Duration::from_secs(30), grant)
+        let stamp = OffsetDateTime::now_utc();
+        let recs: Vec<StoredToken> = secrets
+            .iter()
+            .map(|secret| StoredToken {
+                project: project.to_string(),
+                secret: secret.clone(),
+                stored_at: stamp,
+            })
+            .collect();
+        blocking(move || {
+            recs.into_iter()
+                .try_for_each(|r| github_token::record_stored(&home, r))
+        })
+        .await?
+        .map_err(|e| ProjectError::Io(format!("record: {e}")))?;
+        let mut granted: Vec<&str> = vec![];
+        for t in &targets {
+            if granted.contains(&t.sandbox.as_str()) {
+                continue;
+            }
+            granted.push(&t.sandbox);
+            let grant = (hooks.grant)(t.sandbox.clone(), t.url.clone(), t.secret.clone());
+            tokio::time::timeout(std::time::Duration::from_secs(45), grant)
                 .await
-                .map_err(|_| ProjectError::Osh("grant: osh did not answer in 30 s".into()))?
+                .map_err(|_| {
+                    ProjectError::Osh(
+                        "grant: osh did not answer in 45 s (the token is stored; try again)".into(),
+                    )
+                })?
                 .map_err(|e| ProjectError::Osh(format!("grant: {e}")))?;
         }
         let store = self.inner.store.clone();
@@ -988,6 +1021,69 @@ impl Projects {
             project: file_entry(a.name, file, counts, &self.inner.contexts),
             note,
         })
+    }
+}
+
+/// One sandbox a stored token must reach: the sandbox, repository and secret a run in
+/// that context uses.
+struct TokenTarget {
+    sandbox: String,
+    url: String,
+    owner: String,
+    repo: String,
+    secret: String,
+}
+
+impl Projects {
+    /// The sandboxes to give a new token: the project's own context, plus the context of
+    /// every ticket of the project blocked on its token (a ticket's context can differ
+    /// from the file's). Each is named the way the runner names it (`sandbox_name`,
+    /// `ContextConfig::repo_url_or`, `url_secret`). A repository not on github.com or a
+    /// context without config is left out. Distinct by sandbox.
+    async fn token_targets(&self, entry: &ProjectEntry) -> Result<Vec<TokenTarget>, ProjectError> {
+        let (dir, store, project) = (
+            self.inner.dir.clone(),
+            self.inner.store.clone(),
+            entry.name.clone(),
+        );
+        let (file_url, blocked) = blocking(move || {
+            let file_url = read_project(&dir, &project)
+                .ok()
+                .flatten()
+                .and_then(|f| f.repo_url);
+            let blocked: Vec<Context> = ok_tickets(&store.list(&Filter::default()))
+                .filter(|t| {
+                    ticket_project(t) == Some(project.as_str())
+                        && t.status == Status::Blocked
+                        && t.blocked_kind.as_deref() == Some(github_token::GITHUB_TOKEN_KIND)
+                })
+                .filter_map(|t| t.context)
+                .collect();
+            (file_url, blocked)
+        })
+        .await?;
+        let mut out: Vec<TokenTarget> = vec![];
+        for context in entry.context.into_iter().chain(blocked) {
+            let Some(cfg) = self.inner.contexts.get(context_key(context)) else {
+                continue;
+            };
+            let url = cfg.repo_url_or(file_url.clone(), &entry.name);
+            let Some((owner, repo)) = github_slug(&url) else {
+                continue;
+            };
+            let sandbox = crate::runner::sandbox_name(context, &entry.name);
+            if out.iter().any(|t| t.sandbox == sandbox) {
+                continue;
+            }
+            out.push(TokenTarget {
+                sandbox,
+                secret: crate::gh::url_secret(&url),
+                url,
+                owner,
+                repo,
+            });
+        }
+        Ok(out)
     }
 }
 

@@ -29,9 +29,9 @@ const HTTP_403: &str = "The requested URL returned error: 403";
 
 /// The line of `tail` that says GitHub refused the token, if one does.
 pub fn github_auth_line(tail: &str) -> Option<&str> {
-    let by_github = tail.contains(GITHUB);
-    tail.lines()
-        .find(|l| AUTH_LINES.iter().any(|a| l.contains(a)) || (by_github && l.contains(HTTP_403)))
+    tail.lines().find(|l| {
+        AUTH_LINES.iter().any(|a| l.contains(a)) || (l.contains(GITHUB) && l.contains(HTTP_403))
+    })
 }
 
 /// Whether `tail` (a step's output) says GitHub refused the token.
@@ -335,9 +335,13 @@ mod tests {
             "fatal: unable to access 'https://example.com/o/r.git/': The requested URL returned error: 403",
             "fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host: github.com",
             "stage prepare failed: the token budget ran out",
+            "Cloning into 'x' from https://github.com/o/r\ncurl: (22) The requested URL returned error: 403",
         ] {
             assert!(!github_auth_failed(l), "{l}");
         }
+        assert!(github_auth_failed(
+            "Cloning...\nfatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403"
+        ));
     }
 
     #[test]

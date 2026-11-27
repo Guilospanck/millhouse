@@ -2,7 +2,7 @@
   import { untrack } from 'svelte'
   import Live from './Live.svelte'
   import TokenBox from './TokenBox.svelte'
-  import { GITHUB_TOKEN_KIND } from './token-box'
+  import { GITHUB_TOKEN_KIND, blockedText } from './token-box'
   import {
     addComment,
     deleteAttachment,
@@ -319,7 +319,7 @@
 
   {#if current.status === 'blocked' && current.blocked_kind === GITHUB_TOKEN_KIND && current.project}
     {#key `${current.id}/${current.project}`}
-      <TokenBox project={current.project} reason={current.history.at(-1)?.text} ondone={onchange} />
+      <TokenBox project={current.project} reason={blockedText(current.history)} ondone={onchange} />
     {/key}
   {/if}
 

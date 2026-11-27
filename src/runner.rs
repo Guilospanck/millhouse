@@ -2567,14 +2567,11 @@ impl<T: OshTransport> Runner<T> {
             .await
             .unwrap_or_else(|e| Err(format!("project {project}: cannot read: {e}")))
             .map_err(|e| reason_head("", &e))?;
-        match file.and_then(|f| f.repo_url) {
-            Some(url) => {
-                check_repo_url(&url)
-                    .map_err(|e| reason_head(&format!("project {project}: "), &e))?;
-                Ok(url)
-            }
-            None => Ok(ctx.repo_url(project)),
+        let file_url = file.and_then(|f| f.repo_url);
+        if let Some(url) = &file_url {
+            check_repo_url(url).map_err(|e| reason_head(&format!("project {project}: "), &e))?;
         }
+        Ok(ctx.repo_url_or(file_url, project))
     }
 
     /// Clear each pending follow-up start whose ticket is not `queued` (see

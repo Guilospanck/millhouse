@@ -195,6 +195,13 @@ impl ContextConfig {
     pub fn repo_url(&self, project: &str) -> String {
         self.repo_url_template.replace("{project}", project)
     }
+
+    /// The repository a run of `project` clones in this context: the project file's
+    /// `repo_url` when it has one, else this context's template. The runner and the
+    /// GitHub token route both use it, so they name the same repository.
+    pub fn repo_url_or(&self, file_url: Option<String>, project: &str) -> String {
+        file_url.unwrap_or_else(|| self.repo_url(project))
+    }
 }
 
 /// `$MILLHOUSE_HOME`, else `~/.config/millhouse`.

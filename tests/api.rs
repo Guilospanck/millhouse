@@ -2393,7 +2393,10 @@ repo_url_template = "https://github.com/acme/{project}.git"
         let a = app();
         let home = a._dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
-        let cfg: Config = toml::from_str(CFG).unwrap();
+        let cfg: Config = toml::from_str(&format!(
+            "{CFG}[contexts.work]\nrepo_url_template = \"https://github.com/acme-work/{{project}}.git\"\n"
+        ))
+        .unwrap();
         let gh = Gh {
             program: home.join("gh"),
             create_limit: Duration::from_secs(2),
@@ -2434,6 +2437,15 @@ repo_url_template = "https://github.com/acme/{project}.git"
     }
 
     fn ticket(a: &App, project: &str, blocked: Option<&str>) -> String {
+        ticket_in(a, project, blocked, millhouse::ticket::Context::Personal)
+    }
+
+    fn ticket_in(
+        a: &App,
+        project: &str,
+        blocked: Option<&str>,
+        context: millhouse::ticket::Context,
+    ) -> String {
         use millhouse::ticket::Status;
         let t = a
             .store
@@ -2441,7 +2453,7 @@ repo_url_template = "https://github.com/acme/{project}.git"
                 millhouse::store::NewTicket {
                     title: "t".into(),
                     project: project.into(),
-                    context: millhouse::ticket::Context::Personal,
+                    context,
                     tags: vec![],
                     description: String::new(),
                     priority: None,
@@ -2525,6 +2537,31 @@ repo_url_template = "https://github.com/acme/{project}.git"
             std::fs::metadata(&f).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[tokio::test]
+    async fn github_token_route_grants_the_sandbox_of_the_ticket_context() {
+        use millhouse::ticket::{Context, Status};
+        let t = app_with_tokens(Ok(()), None);
+        let a = &t.app;
+        let id = ticket_in(a, "foo", Some("github_token"), Context::Work);
+        let (s, v) = send_json(&a.app, token_post("foo", "tok-test")).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(a.store.get(&id).unwrap().status, Status::Queued);
+        let grants = t.grants.lock().unwrap();
+        assert_eq!(
+            *grants,
+            vec![(
+                "mh-w-foo".to_string(),
+                "https://github.com/acme-work/foo.git".to_string(),
+                "FOO_GITHUB_TOKEN".to_string()
+            )]
+        );
+        assert_eq!(
+            *t.check.1.lock().unwrap(),
+            vec!["acme-work/foo:tok-test".to_string()]
+        );
+        assert_eq!(t.store.sets.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
