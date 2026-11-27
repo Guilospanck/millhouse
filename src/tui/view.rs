@@ -412,10 +412,12 @@ pub(super) fn blocked_text(t: &crate::ticket::Ticket) -> String {
     }
 }
 
-/// What to do about a blocked ticket, by its reason.
-pub(super) fn blocked_hint(reason: &str) -> &'static str {
+/// What to do about a blocked ticket, by its kind and reason.
+pub(super) fn blocked_hint(kind: Option<&str>, reason: &str) -> &'static str {
     let r = reason.to_lowercase();
-    if r.contains("provider already exists") {
+    if kind == Some(crate::github_token::GITHUB_TOKEN_KIND) {
+        "t: set the GitHub token"
+    } else if r.contains("provider already exists") {
         "a provider left from an earlier sandbox: delete it with `openshell provider delete <name>`, then q to queue again"
     } else if r.contains(&crate::runner::LOST_RUN.to_lowercase()) {
         "the server restarted during the run: q to run it again"

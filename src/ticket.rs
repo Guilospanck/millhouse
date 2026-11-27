@@ -90,6 +90,10 @@ pub struct Ticket {
     /// The open question while the status is `needs_you`; omitted when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<Question>,
+    /// Why the ticket is blocked, when a client can act on it (`github_token`); set with
+    /// the blocked status, cleared by any other status; omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_kind: Option<String>,
     /// Front matter keys this version does not know (an owner's own key, a typo). Kept
     /// so a store write never drops them; not part of the API JSON.
     #[serde(skip)]
@@ -121,6 +125,8 @@ struct FrontMatter {
     pr_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     question: Option<Question>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blocked_kind: Option<String>,
     /// Every other key, written back unchanged.
     #[serde(flatten)]
     extra: toml::Table,
@@ -214,6 +220,7 @@ impl Ticket {
             description: rest[body_start..].to_string(),
             pr_url: fm.pr_url,
             question: fm.question,
+            blocked_kind: fm.blocked_kind,
             extra: fm.extra,
         })
     }
@@ -240,6 +247,7 @@ impl Ticket {
             history: self.history.clone(),
             pr_url: self.pr_url.clone(),
             question: self.question.clone(),
+            blocked_kind: self.blocked_kind.clone(),
             extra: self.extra.clone(),
         };
         let toml = toml::to_string(&fm).map_err(|e| format!("front matter: {e}"))?;
@@ -298,6 +306,7 @@ mod tests {
             description: "line one\n\nline three\n".into(),
             pr_url: None,
             question: None,
+            blocked_kind: None,
             extra: toml::Table::new(),
         }
     }

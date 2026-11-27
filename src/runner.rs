@@ -555,6 +555,8 @@ enum End {
     /// The agent opened this pull request.
     Review(String),
     Blocked(String),
+    /// Blocked for a reason a client can act on: the ticket's `blocked_kind`.
+    Tagged(String, &'static str),
     /// osh could not be reached before the work got going: back to `queued` for the next
     /// wake.
     Requeue,
@@ -3111,6 +3113,15 @@ impl<T: OshTransport> Runner<T> {
                 let hint = share_hint(share.as_deref().unwrap_or(Path::new("")));
                 return End::Blocked(reason_head(&format!("{hint}\n"), &m));
             }
+            Err(OshError::Refused(m)) if crate::github_token::token_missing_refusal(&m) => {
+                let who = crate::gh::github_slug(repo_url)
+                    .map(|(o, r)| format!(" for {o}/{r}"))
+                    .unwrap_or_default();
+                return End::Tagged(
+                    reason_head(&format!("no GitHub token{who}\n"), &m),
+                    crate::github_token::GITHUB_TOKEN_KIND,
+                );
+            }
             Err(OshError::Refused(m)) => return End::Blocked(reason_head("", &m)),
             Err(e @ OshError::Bad(_)) => {
                 return End::Blocked(reason_head("cannot create sandbox: ", &e.to_string()));
@@ -5292,6 +5303,26 @@ impl<T: OshTransport> Runner<T> {
             Ok(t) => t,
             Err(e) => format!("(no output: {e})"),
         };
+        if let Some(line) = exited
+            .then(|| crate::github_token::github_auth_line(&tail))
+            .flatten()
+        {
+            // The token failed: no retry or roadblock helps, the owner must set it.
+            let slug = crate::github_token::slug_in(&tail).or_else(|| match &step.action {
+                Action::Exec { argv, .. } => {
+                    argv.iter().find_map(|a| crate::github_token::slug_in(a))
+                }
+                _ => None,
+            });
+            let head = match slug {
+                Some(s) => format!("GitHub refused the token for {s}"),
+                None => "GitHub refused the token".to_string(),
+            };
+            return Err(StepFail::Fatal(End::Tagged(
+                reason_head(&format!("{head}\n"), line.trim()),
+                crate::github_token::GITHUB_TOKEN_KIND,
+            )));
+        }
         let why = reason(&format!("stage {name} {what}: "), tail.trim_end());
         Err(if exited {
             failed(step, why)
@@ -5652,6 +5683,15 @@ impl<T: OshTransport> Runner<T> {
                 let wrote = self
                     .guarded(id, Status::Working, move |s, id, expect| {
                         s.set_status_if(id, expect, Status::Blocked, Some(&r), ACTOR)
+                    })
+                    .await;
+                (wrote, outcome)
+            }
+            End::Tagged(r, kind) => {
+                let outcome = format!("would have blocked: {r}");
+                let wrote = self
+                    .guarded(id, Status::Working, move |s, id, expect| {
+                        s.set_blocked_if(id, expect, Some(&r), Some(kind), ACTOR)
                     })
                     .await;
                 (wrote, outcome)

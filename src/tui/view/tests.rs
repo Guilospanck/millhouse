@@ -34,6 +34,7 @@ fn ticket(id: &str, status: Status) -> Ticket {
             step: "agent".into(),
             asked_at: when,
         }),
+        blocked_kind: None,
         extra: toml::Table::new(),
     }
 }
@@ -1155,10 +1156,14 @@ fn details_show_the_full_blocked_reason_wrapped_in_a_box_with_a_hint() {
 #[test]
 fn blocked_hint_falls_back_to_queue_again() {
     assert_eq!(
-        blocked_hint("disk full"),
+        blocked_hint(None, "disk full"),
         "fix the cause, then q to queue it again"
     );
-    assert!(blocked_hint(crate::runner::LOST_RUN).contains("server restarted"));
+    assert!(blocked_hint(None, crate::runner::LOST_RUN).contains("server restarted"));
+    assert_eq!(
+        blocked_hint(Some("github_token"), "GitHub refused the token"),
+        "t: set the GitHub token"
+    );
 }
 
 #[test]

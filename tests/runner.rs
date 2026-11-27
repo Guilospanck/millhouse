@@ -527,6 +527,22 @@ async fn failed_stage_blocks_with_stage_name_and_output_tail() {
     }
 }
 
+#[tokio::test]
+async fn prepare_auth_failure_blocks_with_the_kind() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    let line = "fatal: Authentication failed for 'https://github.com/o/app.git/'";
+    script_failed_prepare(&env.fake, exited(128), line);
+    run_once(&env).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.blocked_kind.as_deref(), Some("github_token"));
+    let r = blocked_reason(&t);
+    assert!(
+        r.contains(&format!("GitHub refused the token for o/app\n{line}")),
+        "{r}"
+    );
+}
+
 /// A failed stage's output keeps its end (the error comes last); an osh refusal keeps its
 /// start (osh's steps come first).
 #[tokio::test]
@@ -860,11 +876,14 @@ async fn refused_create_keeps_the_start_of_osh_token_steps() {
     env.fake
         .script("sandbox_apply", vec![Err(OshError::Refused(msg.clone()))]);
     run_once(&env).await;
-    let r = blocked_reason(&ticket(&env, &id));
+    let t = ticket(&env, &id);
+    assert_eq!(t.blocked_kind.as_deref(), Some("github_token"));
+    let r = blocked_reason(&t);
     // The store trims the note, so a cut that ends on a space loses it.
-    assert_eq!(r, msg.chars().take(2000).collect::<String>().trim_end());
+    let all = format!("no GitHub token\n{msg}");
+    assert_eq!(r, all.chars().take(2000).collect::<String>().trim_end());
     assert!(
-        r.starts_with("Access to Guilospanck/millhouse needs a token"),
+        r.starts_with("no GitHub token\nAccess to Guilospanck/millhouse needs a token"),
         "{r}"
     );
     assert!(
@@ -882,7 +901,9 @@ async fn refused_sandbox_create_blocks_with_osh_message() {
     env.fake
         .script("sandbox_apply", vec![Err(OshError::Refused(msg.into()))]);
     run_once(&env).await;
-    assert_eq!(blocked_reason(&ticket(&env, &id)), msg);
+    let t = ticket(&env, &id);
+    assert_eq!(t.blocked_kind.as_deref(), Some("github_token"));
+    assert_eq!(blocked_reason(&t), format!("no GitHub token\n{msg}"));
     assert!(calls_of(&env.fake, "sandbox_exec").is_empty());
 }
 

@@ -214,9 +214,31 @@ pub struct AttachmentParams {
 struct Blocked {
     ticket: crate::ticket::Ticket,
     reason: String,
+    /// What kind of block a client can act on (`github_token`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    /// What to do about a `kind` of block.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<&'static str>,
     /// The question a `needs_you` ticket waits on.
     #[serde(skip_serializing_if = "Option::is_none")]
     question: Option<String>,
+}
+
+/// The line `show_blocked` gives for a block of `kind`.
+const TOKEN_HINT: &str =
+    "set the GitHub token in millhouse (t on the ticket, or the ticket's page on the web)";
+
+/// A blocked ticket as `show_blocked` lists it.
+fn blocked_entry(ticket: crate::ticket::Ticket) -> Blocked {
+    let token = ticket.blocked_kind.as_deref() == Some(crate::github_token::GITHUB_TOKEN_KIND);
+    Blocked {
+        reason: ticket.blocked_reason(),
+        kind: ticket.blocked_kind.clone(),
+        hint: token.then_some(TOKEN_HINT),
+        ticket,
+        question: None,
+    }
 }
 
 /// The first text block of a result.
@@ -730,15 +752,13 @@ impl TicketTools {
         let fut = run(move || {
             let blocked = entries_with_status(&s, Status::Blocked)
                 .into_iter()
-                .map(|ticket| Blocked {
-                    reason: ticket.blocked_reason(),
-                    ticket,
-                    question: None,
-                });
+                .map(blocked_entry);
             let asking = entries_with_status(&s, Status::NeedsYou)
                 .into_iter()
                 .map(|ticket| Blocked {
                     reason: "waits for your answer".into(),
+                    kind: None,
+                    hint: None,
                     question: ticket.question.as_ref().map(|q| q.text.clone()),
                     ticket,
                 });
@@ -768,6 +788,21 @@ mod tests {
             })
             .collect();
         t
+    }
+
+    #[test]
+    fn show_blocked_names_the_kind() {
+        let mut t = ticket(&[("runner", "set status working → blocked: GitHub refused")]);
+        t.blocked_kind = Some("github_token".into());
+        let v = serde_json::to_value(blocked_entry(t)).unwrap();
+        assert_eq!(v["kind"], "github_token");
+        assert_eq!(v["hint"], TOKEN_HINT);
+        let v = serde_json::to_value(blocked_entry(ticket(&[(
+            "a",
+            "set status working → blocked: x",
+        )])))
+        .unwrap();
+        assert!(v.get("kind").is_none() && v.get("hint").is_none());
     }
 
     #[test]

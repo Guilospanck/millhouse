@@ -3,6 +3,7 @@ pub mod config;
 pub mod exec;
 pub mod follow;
 pub mod gh;
+pub mod github_token;
 pub mod http;
 pub mod images;
 pub mod live;

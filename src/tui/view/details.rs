@@ -96,7 +96,7 @@ fn rows(app: &App, t: &Ticket, w: usize, zoomed: bool) -> Vec<Row> {
     }
     if t.status == crate::ticket::Status::Blocked {
         rows.push(blank());
-        rows.extend(blocked_box(&blocked_text(t), w));
+        rows.extend(blocked_box(t.blocked_kind.as_deref(), &blocked_text(t), w));
     } else if let Some(why) = wait_text(app, &t.id) {
         for (i, l) in wrap(&why, w.saturating_sub(9)).into_iter().enumerate() {
             rows.push(kv(if i == 0 { "waiting" } else { "" }, l));
@@ -289,7 +289,7 @@ fn rows(app: &App, t: &Ticket, w: usize, zoomed: bool) -> Vec<Row> {
 }
 
 /// The full reason a ticket is blocked, wrapped in a red box, and what to do about it.
-fn blocked_box(reason: &str, w: usize) -> Vec<Row> {
+fn blocked_box(kind: Option<&str>, reason: &str, w: usize) -> Vec<Row> {
     let red = theme::fg(theme::FAILED);
     if w < 6 {
         return wrap(reason, w.max(1))
@@ -318,7 +318,7 @@ fn blocked_box(reason: &str, w: usize) -> Vec<Row> {
         rows.push(side(l, theme::text()));
     }
     rows.push(side(String::new(), theme::text()));
-    for l in wrap(blocked_hint(reason), inner) {
+    for l in wrap(blocked_hint(kind, reason), inner) {
         rows.push(side(l, theme::faint()));
     }
     rows.push(Row::new(Line::styled(

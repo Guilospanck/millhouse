@@ -468,6 +468,7 @@ mod tests {
                 step: "s".into(),
                 asked_at: when,
             }),
+            blocked_kind: None,
             extra: toml::Table::new(),
         }
     }

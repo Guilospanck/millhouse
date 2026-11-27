@@ -394,6 +394,7 @@ fn empty_ticket(id: &str) -> Ticket {
         description: String::new(),
         pr_url: None,
         question: None,
+        blocked_kind: None,
         extra: toml::Table::new(),
     }
 }
@@ -599,6 +600,7 @@ impl Store {
             description: n.description,
             pr_url: None,
             question: None,
+            blocked_kind: None,
             extra: toml::Table::new(),
         };
         Self::note(&mut t, actor, "created".into());
@@ -732,7 +734,7 @@ impl Store {
     ) -> Result<Ticket> {
         let mut g = self.lock();
         self.sync_before_write(&mut g, id)?;
-        self.set_status_locked(&mut g, id, status, note, actor)
+        self.set_status_locked(&mut g, id, status, note, None, actor)
     }
 
     fn set_status_locked(
@@ -741,6 +743,7 @@ impl Store {
         id: &str,
         status: Status,
         note: Option<&str>,
+        kind: Option<&str>,
         actor: &str,
     ) -> Result<Ticket> {
         if status == Status::NeedsYou {
@@ -769,6 +772,9 @@ impl Store {
         }
         t.status = status;
         t.question = None;
+        t.blocked_kind = kind
+            .filter(|_| status == Status::Blocked)
+            .map(str::to_string);
         Self::note(&mut t, actor, text);
         self.write(g, &mut t)?;
         Ok(t)
@@ -790,7 +796,27 @@ impl Store {
         if now != expect {
             return Ok(IfStatus::Moved(now));
         }
-        self.set_status_locked(&mut g, id, status, note, actor)
+        self.set_status_locked(&mut g, id, status, note, None, actor)
+            .map(IfStatus::Done)
+    }
+
+    /// Like [`Store::set_status_if`] to `blocked`, tagging the ticket with `kind` (what a
+    /// client can do about it, such as `github_token`).
+    pub fn set_blocked_if(
+        &self,
+        id: &str,
+        expect: Status,
+        note: Option<&str>,
+        kind: Option<&str>,
+        actor: &str,
+    ) -> Result<IfStatus> {
+        let mut g = self.lock();
+        self.sync_before_write(&mut g, id)?;
+        let now = self.read(id)?.status;
+        if now != expect {
+            return Ok(IfStatus::Moved(now));
+        }
+        self.set_status_locked(&mut g, id, Status::Blocked, note, kind, actor)
             .map(IfStatus::Done)
     }
 
@@ -820,6 +846,7 @@ impl Store {
         );
         Self::note(&mut t, actor, text);
         t.status = Status::InReview;
+        t.blocked_kind = None;
         self.write(&mut g, &mut t)?;
         Ok(IfStatus::Done(t))
     }
@@ -876,7 +903,7 @@ impl Store {
         if t.status != Status::Queued {
             return Err(StoreError::Invalid(format!("{id} is not queued")));
         }
-        self.set_status_locked(&mut g, id, Status::Backlog, None, actor)
+        self.set_status_locked(&mut g, id, Status::Backlog, None, None, actor)
     }
 
     /// Record the pull request opened for ticket `id`. Only `https://` urls on one line.
@@ -1329,6 +1356,35 @@ mod tests {
             .unwrap();
         assert_eq!(b.question, None);
         assert_eq!(s.get(&t.id).unwrap().question, None);
+    }
+
+    #[test]
+    fn blocked_kind_round_trips_and_clears() {
+        let (_d, s) = store();
+        let t = s.create(new("a"), "me").unwrap();
+        s.queue(&t.id, "me").unwrap();
+        s.set_status(&t.id, Status::Working, None, "runner")
+            .unwrap();
+        s.set_blocked_if(
+            &t.id,
+            Status::Working,
+            Some("x"),
+            Some("github_token"),
+            "runner",
+        )
+        .unwrap();
+        assert_eq!(
+            s.get(&t.id).unwrap().blocked_kind.as_deref(),
+            Some("github_token")
+        );
+        s.set_status(&t.id, Status::Queued, None, "me").unwrap();
+        assert_eq!(s.get(&t.id).unwrap().blocked_kind, None);
+        // Blocked without a kind, and an old file without the field.
+        s.set_status(&t.id, Status::Blocked, Some("y"), "me")
+            .unwrap();
+        assert_eq!(s.get(&t.id).unwrap().blocked_kind, None);
+        let old = Ticket::parse("T-0009", "+++\nstatus = \"blocked\"\n+++\n").unwrap();
+        assert_eq!(old.blocked_kind, None);
     }
 
     #[test]

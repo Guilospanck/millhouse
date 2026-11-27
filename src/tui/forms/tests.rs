@@ -34,6 +34,7 @@ pub fn ticket(id: &str, title: &str, status: Status) -> Ticket {
             step: "s".into(),
             asked_at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
         }),
+        blocked_kind: None,
         extra: toml::Table::new(),
     }
 }
