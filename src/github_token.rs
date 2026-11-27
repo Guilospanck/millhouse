@@ -1,5 +1,16 @@
 //! Telling a failed GitHub token from other failures: git's own auth lines in a step's
-//! output, and osh's refusal of a repo env var that has no stored token.
+//! output, and osh's refusal of a repo env var that has no stored token. Also storing a
+//! token: it reaches osh only through `osh mcp secret set <NAME>`'s stdin.
+
+use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+use time::OffsetDateTime;
 
 /// `Ticket.blocked_kind` of a ticket blocked on the project's GitHub token.
 pub const GITHUB_TOKEN_KIND: &str = "github_token";
@@ -56,6 +67,240 @@ pub fn token_missing_refusal(msg: &str) -> bool {
     missing_var(msg).is_some_and(|v| v.ends_with("_GITHUB_TOKEN"))
 }
 
+/// How long a fine-grained token is assumed to live (the link asks for 30 days).
+pub const TOKEN_DAYS: i64 = 30;
+/// The file under the server's home that records when each project's token was stored.
+pub const TOKENS_FILE: &str = "github-tokens.toml";
+/// Hard limit of one `osh mcp secret` call.
+pub const SECRET_LIMIT: Duration = Duration::from_secs(10);
+/// GitHub limits a token's name to 40 characters.
+const NAME_MAX: usize = 40;
+
+fn encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The page that creates the token, prefilled (osh's format).
+pub fn token_link(owner: &str, repo: &str) -> String {
+    let name: String = format!("millhouse {repo}").chars().take(NAME_MAX).collect();
+    format!(
+        "https://github.com/settings/personal-access-tokens/new?name={}&description={}&target_name={}&expires_in={TOKEN_DAYS}&contents=write&pull_requests=write&workflows=write",
+        encode(&name),
+        encode(&format!("osh sandbox access to {owner}/{repo}")),
+        encode(owner),
+    )
+}
+
+/// Days until the token expires, assuming `TOKEN_DAYS` from `stored_at`; negative once past.
+pub fn days_left(stored_at: OffsetDateTime, now: OffsetDateTime) -> i64 {
+    TOKEN_DAYS - (now - stored_at).whole_days()
+}
+
+pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Where tokens are kept: osh's secret store.
+pub trait TokenStore: Send + Sync {
+    fn set(&self, name: &str, token: &str) -> Result<(), String>;
+    fn names(&self) -> Result<Vec<String>, String>;
+}
+
+/// Whether a token can see a repo.
+pub trait TokenCheck: Send + Sync {
+    fn check<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        token: &'a str,
+    ) -> BoxFut<'a, Result<(), String>>;
+}
+
+/// Gives a sandbox the repo access: `(sandbox, url, env_var)`.
+pub type RepoGrant =
+    Arc<dyn Fn(String, String, String) -> BoxFut<'static, Result<(), String>> + Send + Sync>;
+
+/// `osh mcp secret ...` as a program; the token goes in on stdin only.
+pub struct OshSecrets {
+    pub program: String,
+    /// Hard limit of one call.
+    pub limit: Duration,
+}
+
+impl OshSecrets {
+    pub fn new(program: impl Into<String>) -> Self {
+        Self {
+            program: program.into(),
+            limit: SECRET_LIMIT,
+        }
+    }
+}
+
+fn args(a: &[&str]) -> Vec<String> {
+    a.iter().map(|s| s.to_string()).collect()
+}
+
+impl TokenStore for OshSecrets {
+    fn set(&self, name: &str, token: &str) -> Result<(), String> {
+        let out = crate::exec::run_limited_stdin(
+            &self.program,
+            &args(&["mcp", "secret", "set", name]),
+            token.as_bytes(),
+            self.limit,
+        )
+        .map_err(|e| format!("could not run osh: {e}"))?;
+        if out.timed_out {
+            return Err(format!(
+                "osh mcp secret set did not finish in {} s",
+                self.limit.as_secs()
+            ));
+        }
+        match out.code {
+            Some(0) => Ok(()),
+            Some(c) => Err(format!(
+                "osh mcp secret set exited with {c}: {}",
+                out.stderr.trim()
+            )),
+            None => Err("osh mcp secret set was killed".into()),
+        }
+    }
+
+    fn names(&self) -> Result<Vec<String>, String> {
+        let out =
+            crate::exec::run_limited(&self.program, &args(&["mcp", "secret", "list"]), self.limit)
+                .map_err(|e| format!("could not run osh: {e}"))?;
+        if out.timed_out {
+            return Err(format!(
+                "osh mcp secret list did not finish in {} s",
+                self.limit.as_secs()
+            ));
+        }
+        match out.code {
+            Some(0) => Ok(out.stdout.lines().map(|l| l.trim().to_string()).collect()),
+            Some(c) => Err(format!("osh mcp secret list exited with {c}")),
+            None => Err("osh mcp secret list was killed".into()),
+        }
+    }
+}
+
+/// The check against GitHub's API (github.com only).
+pub struct GithubCheck {
+    pub base: String,
+}
+
+impl Default for GithubCheck {
+    fn default() -> Self {
+        Self {
+            base: "https://api.github.com".into(),
+        }
+    }
+}
+
+impl TokenCheck for GithubCheck {
+    fn check<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        token: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .user_agent("millhouse")
+                .build()
+                .map_err(|e| format!("could not build the HTTP client: {e}"))?;
+            let r = client
+                .get(format!("{}/repos/{owner}/{repo}", self.base))
+                .bearer_auth(token)
+                .header("Accept", "application/vnd.github+json")
+                .send()
+                .await
+                // reqwest errors can carry the URL, never the header; the URL has no token.
+                .map_err(|e| format!("could not reach GitHub: {}", e.without_url()))?;
+            match r.status().as_u16() {
+                200 => Ok(()),
+                401 => Err("GitHub says the token is wrong or expired".into()),
+                404 => Err(format!(
+                    "the token cannot see {owner}/{repo}: pick it under Repository access"
+                )),
+                _ => Err(r.status().to_string()),
+            }
+        })
+    }
+}
+
+/// Everything the token route needs; fakes in tests.
+#[derive(Clone)]
+pub struct GithubTokens {
+    pub store: Arc<dyn TokenStore>,
+    pub check: Arc<dyn TokenCheck>,
+    pub grant: RepoGrant,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredToken {
+    pub project: String,
+    pub secret: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub stored_at: OffsetDateTime,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct TokensFile {
+    #[serde(default)]
+    token: Vec<StoredToken>,
+}
+
+/// The recorded tokens; a missing or unreadable file is none.
+pub fn read_stored(home: &Path) -> Vec<StoredToken> {
+    std::fs::read_to_string(home.join(TOKENS_FILE))
+        .ok()
+        .and_then(|t| toml::from_str::<TokensFile>(&t).ok())
+        .map(|f| f.token)
+        .unwrap_or_default()
+}
+
+/// Records (or replaces) the token of `project`, as a 0600 file via a rename.
+pub fn record_stored(home: &Path, t: StoredToken) -> io::Result<()> {
+    let mut all = read_stored(home);
+    all.retain(|x| x.project != t.project);
+    all.push(t);
+    let text =
+        toml::to_string(&TokensFile { token: all }).map_err(|e| io::Error::other(e.to_string()))?;
+    let path: PathBuf = home.join(TOKENS_FILE);
+    let tmp = home.join(format!("{TOKENS_FILE}.tmp-{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let r = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &path)
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// `msg` with every copy of `token` removed.
+pub fn redact(msg: &str, token: &str) -> String {
+    if token.is_empty() {
+        msg.to_string()
+    } else {
+        msg.replace(token, "[token]")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,5 +345,72 @@ mod tests {
         assert!(!token_missing_refusal(
             "to allow FOO, the user runs `osh mcp secret set FOO` in a terminal"
         ));
+    }
+
+    #[test]
+    fn token_link_matches_osh_format() {
+        assert_eq!(
+            token_link("acme", "app"),
+            "https://github.com/settings/personal-access-tokens/new?name=millhouse%20app&description=osh%20sandbox%20access%20to%20acme%2Fapp&target_name=acme&expires_in=30&contents=write&pull_requests=write&workflows=write"
+        );
+        let long = token_link("a", &"x".repeat(80));
+        let name = long
+            .split("name=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap();
+        assert_eq!(name.replace("%20", " ").chars().count(), 40);
+    }
+
+    #[test]
+    fn days_left_counts_down_from_30() {
+        let t0 = OffsetDateTime::UNIX_EPOCH;
+        let d = |n: i64| t0 + time::Duration::days(n);
+        assert_eq!(days_left(t0, d(0)), 30);
+        assert_eq!(days_left(t0, d(23)), 7);
+        assert_eq!(days_left(t0, d(31)), -1);
+    }
+
+    #[test]
+    fn store_pipes_the_token_on_stdin_not_argv() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let prog = d.path().join("osh");
+        let rec = d.path().join("rec");
+        std::fs::write(
+            &prog,
+            format!(
+                "#!/bin/sh\necho \"$@\" > '{0}.argv'\ncat > '{0}.stdin'\n",
+                rec.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let s = OshSecrets::new(prog.to_str().unwrap());
+        s.set("APP_GITHUB_TOKEN", "tok-test").unwrap();
+        let argv = std::fs::read_to_string(d.path().join("rec.argv")).unwrap();
+        assert_eq!(argv.trim(), "mcp secret set APP_GITHUB_TOKEN");
+        assert!(!argv.contains("tok-test"));
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("rec.stdin")).unwrap(),
+            "tok-test"
+        );
+    }
+
+    #[test]
+    fn a_hung_osh_is_a_timeout_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let prog = d.path().join("osh");
+        std::fs::write(&prog, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let t = std::time::Instant::now();
+        let mut s = OshSecrets::new(prog.to_str().unwrap());
+        s.limit = Duration::from_millis(500);
+        let e = s.set("X_GITHUB_TOKEN", "tok-test").unwrap_err();
+        assert!(e.contains("did not finish"), "{e}");
+        assert!(t.elapsed() < Duration::from_secs(5));
     }
 }

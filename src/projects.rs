@@ -4,6 +4,7 @@
 use crate::agent_setup::AgentSetup;
 use crate::config::{Config, ContextConfig};
 use crate::gh::{Gh, create_args, github_slug, template_owner, view_args};
+use crate::github_token::{self, GithubTokens, StoredToken};
 use crate::store::{Filter, NewTicket, Store, TicketEntry};
 use crate::ticket::{Context, Status, Ticket};
 use schemars::JsonSchema;
@@ -198,6 +199,24 @@ pub struct ProjectEntry {
     pub counts: StatusCounts,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// For a GitHub repo: where to create its token and when the stored one expires.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github_token: Option<GithubTokenInfo>,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct GithubTokenInfo {
+    pub link: String,
+    /// `None` when no storing is recorded.
+    pub days_left: Option<i64>,
+}
+
+fn token_info(repo_url: Option<&str>) -> Option<GithubTokenInfo> {
+    let (owner, repo) = github_slug(repo_url?)?;
+    Some(GithubTokenInfo {
+        link: crate::github_token::token_link(&owner, &repo),
+        days_left: None,
+    })
 }
 
 fn context_key(c: Context) -> &'static str {
@@ -221,12 +240,14 @@ fn file_entry(
     counts: StatusCounts,
     contexts: &BTreeMap<String, ContextConfig>,
 ) -> ProjectEntry {
+    let repo_url = f
+        .repo_url
+        .or_else(|| template_url(contexts, f.context, &name));
     ProjectEntry {
         registered: true,
         context: Some(f.context),
-        repo_url: f
-            .repo_url
-            .or_else(|| template_url(contexts, f.context, &name)),
+        github_token: token_info(repo_url.as_deref()),
+        repo_url,
         description: f.description,
         counts,
         problem: None,
@@ -283,6 +304,7 @@ pub fn list(
                 description: None,
                 counts: c,
                 problem: Some(problem),
+                github_token: None,
                 name,
             },
         });
@@ -291,11 +313,13 @@ pub fn list(
         if registered.contains(*name) {
             continue;
         }
+        let repo_url = t.context.and_then(|c| template_url(contexts, c, name));
         out.push(ProjectEntry {
             name: name.to_string(),
             registered: false,
             context: t.context,
-            repo_url: t.context.and_then(|c| template_url(contexts, c, name)),
+            github_token: token_info(repo_url.as_deref()),
+            repo_url,
             description: None,
             counts: counts.get(name).cloned().unwrap_or_default(),
             problem: None,
@@ -462,6 +486,10 @@ enum TicketFail {
 }
 
 struct Inner {
+    /// The server's home: `github-tokens.toml` lives here.
+    home: PathBuf,
+    /// How a GitHub token is checked, stored and granted; `None` when not wired.
+    github: Option<GithubTokens>,
     dir: PathBuf,
     store: Store,
     contexts: BTreeMap<String, ContextConfig>,
@@ -505,6 +533,8 @@ impl Projects {
     ) -> Projects {
         Projects {
             inner: Arc::new(Inner {
+                home: home.to_path_buf(),
+                github: None,
                 dir: home.join(PROJECTS_DIR),
                 store,
                 contexts: cfg.contexts.clone(),
@@ -531,6 +561,111 @@ impl Projects {
             .expect("with_sandbox_lister is called before Projects is cloned")
             .sandboxes = Some(lister);
         self
+    }
+
+    /// Turns on `store_github_token`. Call it before the handle is cloned.
+    pub fn with_github_tokens(mut self, tokens: GithubTokens) -> Projects {
+        Arc::get_mut(&mut self.inner)
+            .expect("with_github_tokens is called before Projects is cloned")
+            .github = Some(tokens);
+        self
+    }
+
+    /// Checks `token` against the project's repo, stores it in osh under the repo's
+    /// secret, records when, gives the project's sandbox the access and re-queues the
+    /// project's tickets blocked on the token. Returns the queued ids. Each error says
+    /// which step failed; none holds the token.
+    pub async fn store_github_token(
+        &self,
+        project: &str,
+        token: &str,
+    ) -> Result<Vec<String>, ProjectError> {
+        let token = token.trim();
+        let r = self.store_github_token_inner(project, token).await;
+        r.map_err(|e| match e {
+            ProjectError::Invalid(m) => ProjectError::Invalid(github_token::redact(&m, token)),
+            ProjectError::Osh(m) => ProjectError::Osh(github_token::redact(&m, token)),
+            ProjectError::NotFound(m) => ProjectError::NotFound(github_token::redact(&m, token)),
+            ProjectError::Io(m) => ProjectError::Io(github_token::redact(&m, token)),
+            other => other,
+        })
+    }
+
+    async fn store_github_token_inner(
+        &self,
+        project: &str,
+        token: &str,
+    ) -> Result<Vec<String>, ProjectError> {
+        let hooks = self.inner.github.clone().ok_or_else(|| {
+            ProjectError::Invalid("GitHub tokens are not available on this server".into())
+        })?;
+        if token.is_empty() {
+            return Err(ProjectError::Invalid("token: the token is empty".into()));
+        }
+        let entry = self
+            .list()
+            .await
+            .into_iter()
+            .find(|e| e.name == project)
+            .ok_or_else(|| ProjectError::NotFound(format!("no project {project}")))?;
+        let url = entry
+            .repo_url
+            .clone()
+            .ok_or_else(|| ProjectError::Invalid("project has no repository URL".into()))?;
+        let (owner, repo) = github_slug(&url).ok_or_else(|| {
+            ProjectError::Invalid("the project's repository is not on github.com".into())
+        })?;
+        let secret = crate::gh::repo_secret(&repo);
+        hooks
+            .check
+            .check(&owner, &repo, token)
+            .await
+            .map_err(|e| ProjectError::Invalid(format!("check: {e}")))?;
+        let (store, name, tok) = (hooks.store.clone(), secret.clone(), token.to_string());
+        let names = blocking(move || {
+            store.set(&name, &tok)?;
+            store.names()
+        })
+        .await?
+        .map_err(|e| ProjectError::Osh(format!("store: {e}")))?;
+        if !names.contains(&secret) {
+            return Err(ProjectError::Osh(format!(
+                "store: osh does not list {secret} after storing it"
+            )));
+        }
+        let home = self.inner.home.clone();
+        let rec = StoredToken {
+            project: project.to_string(),
+            secret: secret.clone(),
+            stored_at: OffsetDateTime::now_utc(),
+        };
+        blocking(move || github_token::record_stored(&home, rec))
+            .await?
+            .map_err(|e| ProjectError::Io(format!("record: {e}")))?;
+        if let Some(context) = entry.context {
+            let sandbox = crate::runner::sandbox_name(context, project);
+            (hooks.grant)(sandbox, url, secret)
+                .await
+                .map_err(|e| ProjectError::Osh(format!("grant: {e}")))?;
+        }
+        let store = self.inner.store.clone();
+        let project = project.to_string();
+        let queued = blocking(move || {
+            let mut ids = vec![];
+            for t in ok_tickets(&store.list(&Filter::default())) {
+                if ticket_project(t) == Some(project.as_str())
+                    && t.status == Status::Blocked
+                    && t.blocked_kind.as_deref() == Some(github_token::GITHUB_TOKEN_KIND)
+                    && store.queue(&t.id, "owner").is_ok()
+                {
+                    ids.push(t.id.clone());
+                }
+            }
+            ids
+        })
+        .await?;
+        let _ = self.inner.changes.send(());
+        Ok(queued)
     }
 
     /// `refresh_agent_setup` against osh's current sandbox list.
@@ -603,9 +738,20 @@ impl Projects {
 
     pub async fn list(&self) -> Vec<ProjectEntry> {
         let i = self.inner.clone();
-        blocking(move || list(&i.dir, &i.store.list(&Filter::default()), &i.contexts))
-            .await
-            .unwrap_or_default()
+        blocking(move || {
+            let mut out = list(&i.dir, &i.store.list(&Filter::default()), &i.contexts);
+            let stored = github_token::read_stored(&i.home);
+            let now = OffsetDateTime::now_utc();
+            for e in &mut out {
+                let at = stored.iter().find(|t| t.project == e.name);
+                if let (Some(info), Some(at)) = (e.github_token.as_mut(), at) {
+                    info.days_left = Some(github_token::days_left(at.stored_at, now));
+                }
+            }
+            out
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// Creates the repository with `gh`, registers the project and queues its first

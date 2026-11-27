@@ -2343,6 +2343,253 @@ repo_url_template = "https://github.com/acme/{project}.git"
         App { app, ..a }
     }
 
+    use millhouse::github_token::{BoxFut, GithubTokens, TokenCheck, TokenStore};
+    use std::sync::{Arc, Mutex};
+
+    struct FakeStore {
+        sets: Mutex<Vec<(String, String)>>,
+        fail: Option<String>,
+    }
+    impl TokenStore for FakeStore {
+        fn set(&self, name: &str, token: &str) -> Result<(), String> {
+            if let Some(e) = &self.fail {
+                return Err(e.clone());
+            }
+            self.sets.lock().unwrap().push((name.into(), token.into()));
+            Ok(())
+        }
+        fn names(&self) -> Result<Vec<String>, String> {
+            Ok(self
+                .sets
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|s| s.0.clone())
+                .collect())
+        }
+    }
+    struct FakeCheck(Result<(), String>, Mutex<Vec<String>>);
+    impl TokenCheck for FakeCheck {
+        fn check<'a>(
+            &'a self,
+            o: &'a str,
+            r: &'a str,
+            t: &'a str,
+        ) -> BoxFut<'a, Result<(), String>> {
+            self.1.lock().unwrap().push(format!("{o}/{r}:{t}"));
+            let r = self.0.clone();
+            Box::pin(async move { r })
+        }
+    }
+
+    struct Tokens {
+        app: App,
+        store: Arc<FakeStore>,
+        check: Arc<FakeCheck>,
+        grants: Arc<Mutex<Vec<(String, String, String)>>>,
+    }
+
+    fn app_with_tokens(check: Result<(), String>, store_fail: Option<&str>) -> Tokens {
+        let a = app();
+        let home = a._dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let cfg: Config = toml::from_str(CFG).unwrap();
+        let gh = Gh {
+            program: home.join("gh"),
+            create_limit: Duration::from_secs(2),
+            view_limit: Duration::from_secs(2),
+        };
+        let store = Arc::new(FakeStore {
+            sets: Mutex::new(vec![]),
+            fail: store_fail.map(String::from),
+        });
+        let check = Arc::new(FakeCheck(check, Mutex::new(vec![])));
+        let grants = Arc::new(Mutex::new(vec![]));
+        let g = grants.clone();
+        let projects = Projects::new(&home, a.store.clone(), &cfg, gh, a.changes.clone())
+            .with_github_tokens(GithubTokens {
+                store: store.clone(),
+                check: check.clone(),
+                grant: Arc::new(move |s, u, v| {
+                    g.lock().unwrap().push((s, u, v));
+                    Box::pin(async { Ok(()) })
+                }),
+            });
+        let app = millhouse::http::router_with_projects(
+            a.store.clone(),
+            TOKEN.to_string(),
+            a.web.clone(),
+            a.changes.clone(),
+            millhouse::mcp::HostPaths::default(),
+            RunnerStatus::default(),
+            None,
+            Some(projects),
+        );
+        Tokens {
+            app: App { app, ..a },
+            store,
+            check,
+            grants,
+        }
+    }
+
+    fn ticket(a: &App, project: &str, blocked: Option<&str>) -> String {
+        use millhouse::ticket::Status;
+        let t = a
+            .store
+            .create(
+                millhouse::store::NewTicket {
+                    title: "t".into(),
+                    project: project.into(),
+                    context: millhouse::ticket::Context::Personal,
+                    tags: vec![],
+                    description: String::new(),
+                    priority: None,
+                },
+                "me",
+            )
+            .unwrap();
+        a.store.queue(&t.id, "me").unwrap();
+        a.store
+            .set_status(&t.id, Status::Working, None, "runner")
+            .unwrap();
+        a.store
+            .set_blocked_if(&t.id, Status::Working, Some("x"), blocked, "runner")
+            .unwrap();
+        t.id
+    }
+
+    fn token_post(name: &str, token: &str) -> Request<Body> {
+        json_req(
+            "POST",
+            &format!("/api/projects/{name}/github-token"),
+            json!({ "token": token }),
+        )
+    }
+
+    #[tokio::test]
+    async fn github_token_route_stores_grants_and_requeues() {
+        use millhouse::ticket::Status;
+        let t = app_with_tokens(Ok(()), None);
+        let a = &t.app;
+        let (one, two) = (
+            ticket(a, "foo", Some("github_token")),
+            ticket(a, "foo", Some("github_token")),
+        );
+        let other = ticket(a, "bar", Some("github_token"));
+        let plain = ticket(a, "foo", None);
+        let (s, v) = send_json(&a.app, token_post("foo", "tok-test")).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let mut got: Vec<String> = v["queued"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().into())
+            .collect();
+        got.sort();
+        let mut want = vec![one.clone(), two.clone()];
+        want.sort();
+        assert_eq!(got, want);
+        assert!(!v.to_string().contains("tok-test"));
+        for id in [&one, &two] {
+            assert_eq!(a.store.get(id).unwrap().status, Status::Queued);
+        }
+        assert_eq!(a.store.get(&other).unwrap().status, Status::Blocked);
+        assert_eq!(a.store.get(&plain).unwrap().status, Status::Blocked);
+        assert_eq!(
+            *t.store.sets.lock().unwrap(),
+            vec![("FOO_GITHUB_TOKEN".to_string(), "tok-test".to_string())]
+        );
+        assert_eq!(
+            *t.check.1.lock().unwrap(),
+            vec!["acme/foo:tok-test".to_string()]
+        );
+        assert_eq!(
+            *t.grants.lock().unwrap(),
+            vec![(
+                "mh-p-foo".to_string(),
+                "https://github.com/acme/foo.git".to_string(),
+                "FOO_GITHUB_TOKEN".to_string()
+            )]
+        );
+        let home = a._dir.path().join("home");
+        let f = home.join("github-tokens.toml");
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(
+            text.contains("project = \"foo\"") && !text.contains("tok-test"),
+            "{text}"
+        );
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[tokio::test]
+    async fn github_token_route_trims_and_rejects_empty() {
+        let t = app_with_tokens(Ok(()), None);
+        ticket(&t.app, "foo", Some("github_token"));
+        let (s, v) = send_json(&t.app.app, token_post("foo", "  \n ")).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert!(t.store.sets.lock().unwrap().is_empty());
+        let (s, _) = send_json(&t.app.app, token_post("foo", " tok-test\n")).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(t.store.sets.lock().unwrap()[0].1, "tok-test");
+        let (s, v) = send_json(&t.app.app, token_post("nope", "tok-test")).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    }
+
+    #[tokio::test]
+    async fn github_token_route_404_message_when_the_token_cannot_see_the_repo() {
+        let msg = "the token cannot see acme/foo: pick it under Repository access";
+        let t = app_with_tokens(Err(msg.into()), None);
+        let id = ticket(&t.app, "foo", Some("github_token"));
+        let (s, v) = send_json(&t.app.app, token_post("foo", "tok-test")).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["error"], format!("check: {msg}"));
+        assert!(t.store.sets.lock().unwrap().is_empty());
+        assert_eq!(
+            t.app.store.get(&id).unwrap().status,
+            millhouse::ticket::Status::Blocked
+        );
+    }
+
+    #[tokio::test]
+    async fn github_token_route_reports_a_hung_store() {
+        let t = app_with_tokens(Ok(()), Some("osh mcp secret set did not finish in 10 s"));
+        let id = ticket(&t.app, "foo", Some("github_token"));
+        let (s, v) = send_json(&t.app.app, token_post("foo", "tok-test")).await;
+        assert_eq!(s, StatusCode::BAD_GATEWAY, "{v}");
+        assert!(v["error"].as_str().unwrap().starts_with("store:"), "{v}");
+        assert!(!v.to_string().contains("tok-test"));
+        assert_eq!(
+            t.app.store.get(&id).unwrap().status,
+            millhouse::ticket::Status::Blocked
+        );
+        assert!(t.grants.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn projects_list_has_the_token_link_and_days_left() {
+        let t = app_with_tokens(Ok(()), None);
+        ticket(&t.app, "foo", Some("github_token"));
+        let (_, v) = send_json(&t.app.app, req("GET", "/api/projects", Body::empty())).await;
+        let g = &v[0]["github_token"];
+        assert!(
+            g["link"]
+                .as_str()
+                .unwrap()
+                .contains("name=millhouse%20foo&"),
+            "{v}"
+        );
+        assert!(g["days_left"].is_null());
+        let (s, _) = send_json(&t.app.app, token_post("foo", "tok-test")).await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, v) = send_json(&t.app.app, req("GET", "/api/projects", Body::empty())).await;
+        assert_eq!(v[0]["github_token"]["days_left"], 30);
+    }
+
     #[tokio::test]
     async fn post_agent_setup_returns_rows() {
         let d = tempfile::tempdir().unwrap();

@@ -376,6 +376,25 @@ impl<T: OshTransport> OshClient<T> {
             .await
     }
 
+    /// `sandbox_repo_grant`: gives an existing sandbox access to the repo at `url` with the
+    /// token stored under `env_var`. A sandbox that does not exist counts as done: the next
+    /// `sandbox_apply` creates it with the secret.
+    pub async fn repo_grant(
+        &self,
+        sandbox: &str,
+        url: &str,
+        env_var: &str,
+    ) -> Result<(), OshError> {
+        let args = json!({ "name": sandbox, "repo": { "url": url, "env_var": env_var } });
+        match self.transport.call("sandbox_repo_grant", args).await {
+            Ok(_) => Ok(()),
+            Err(OshError::Refused(m)) if m.contains(&format!("no sandbox named {sandbox}")) => {
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub async fn exec_start(
         &self,
         sandbox: &str,
@@ -783,6 +802,37 @@ mod tests {
     }
     fn argv(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn repo_grant_sends_the_repo_and_treats_a_missing_sandbox_as_done() {
+        let t = FakeTransport::new();
+        t.script("sandbox_repo_grant", vec![Ok(json!({"ok": true}))]);
+        let c = client(t);
+        c.repo_grant(
+            "mh-p-app",
+            "https://github.com/a/app.git",
+            "APP_GITHUB_TOKEN",
+        )
+        .await
+        .unwrap();
+        let calls = c.transport.calls();
+        assert_eq!(
+            calls[0].1,
+            json!({"name": "mh-p-app", "repo": {"url": "https://github.com/a/app.git", "env_var": "APP_GITHUB_TOKEN"}})
+        );
+        let t = FakeTransport::new();
+        t.script(
+            "sandbox_repo_grant",
+            vec![Err(OshError::Refused("no sandbox named mh-p-app".into()))],
+        );
+        client(t).repo_grant("mh-p-app", "u", "V").await.unwrap();
+        let t = FakeTransport::new();
+        t.script(
+            "sandbox_repo_grant",
+            vec![Err(OshError::Refused("something else".into()))],
+        );
+        assert!(client(t).repo_grant("mh-p-app", "u", "V").await.is_err());
     }
 
     #[tokio::test]

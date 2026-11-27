@@ -1,5 +1,5 @@
 //! Run a program with a hard time limit and capture what it prints.
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -63,18 +63,50 @@ pub fn run_limited_in(
     limit: Duration,
     cwd: Option<&Path>,
 ) -> io::Result<Captured> {
+    run_inner(program, args, None, limit, cwd)
+}
+
+/// [`run_limited`] with `input` written to the child's stdin, which is then closed. The
+/// write runs on its own thread, so a child that never reads cannot outlast the limit.
+pub fn run_limited_stdin(
+    program: &str,
+    args: &[String],
+    input: &[u8],
+    limit: Duration,
+) -> io::Result<Captured> {
+    run_inner(program, args, Some(input), limit, None)
+}
+
+fn run_inner(
+    program: &str,
+    args: &[String],
+    input: Option<&[u8]>,
+    limit: Duration,
+    cwd: Option<&Path>,
+) -> io::Result<Captured> {
     let mut cmd = Command::new(program);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
     let mut child = cmd
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         // Own process group, so the limit also kills what the program started.
         .process_group(0)
         .spawn()?;
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        let input = input.to_vec();
+        // A broken pipe (the child exited without reading) is the child's business.
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+    }
     let out = Arc::new(Mutex::new(Vec::new()));
     let err = Arc::new(Mutex::new(Vec::new()));
     let (done_tx, done_rx) = mpsc::channel();

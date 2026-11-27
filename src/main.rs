@@ -481,6 +481,31 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
                 })
             }));
     }
+    {
+        // The owner's GitHub token: stored through `osh mcp secret set`, granted over MCP.
+        let url = cfg.osh.url.clone();
+        let token_path = home.join(&cfg.osh.token_file);
+        projects = projects.with_github_tokens(millhouse::github_token::GithubTokens {
+            store: std::sync::Arc::new(millhouse::github_token::OshSecrets::new(
+                cfg.osh.program.to_string_lossy().into_owned(),
+            )),
+            check: std::sync::Arc::new(millhouse::github_token::GithubCheck::default()),
+            grant: std::sync::Arc::new(move |sandbox, repo_url, env_var| {
+                let url = url.clone();
+                let token_path = token_path.clone();
+                Box::pin(async move {
+                    let token = config::read_osh_token(&token_path)
+                        .map_err(|e| format!("osh token file {}: {e}", token_path.display()))?;
+                    let transport = millhouse::osh::HttpTransport::connect(&url, &token)
+                        .map_err(|e| e.to_string())?;
+                    millhouse::osh::OshClient::new(transport)
+                        .repo_grant(&sandbox, &repo_url, &env_var)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+            }),
+        });
+    }
     let app = http::guard_host(
         http::router_with_calls(
             store.clone(),

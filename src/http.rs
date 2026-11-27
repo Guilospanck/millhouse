@@ -476,6 +476,10 @@ pub fn router_with_terminals(
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/existing", post(add_project))
         .route("/projects/{name}/agent-setup", post(refresh_agent_setup))
+        .route(
+            "/projects/{name}/github-token",
+            post(store_github_token).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/events", get(events))
         .route("/runner", get(runner_status))
         .route("/usage", get(usage_readings))
@@ -651,6 +655,22 @@ async fn refresh_agent_setup(
 ) -> Result<Response, ApiError> {
     let rows = projects_of(&s)?.refresh_agent_setup_listed(&name).await?;
     Ok(Json(rows).into_response())
+}
+
+/// The token is in this body only; it is never logged or echoed.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenBody {
+    token: String,
+}
+
+async fn store_github_token(
+    State(s): State<AppState>,
+    ApiPath(name): ApiPath<String>,
+    ApiJson(b): ApiJson<TokenBody>,
+) -> Result<Response, ApiError> {
+    let queued = projects_of(&s)?.store_github_token(&name, &b.token).await?;
+    Ok(Json(serde_json::json!({ "queued": queued })).into_response())
 }
 
 async fn create_ticket(
