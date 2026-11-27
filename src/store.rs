@@ -1109,6 +1109,10 @@ impl Store {
         let Ok(mut t) = Ticket::parse(id, &text) else {
             return Ok(false);
         };
+        // A hand edit may move the ticket off `blocked`: the kind goes with it.
+        if t.status != Status::Blocked {
+            t.blocked_kind = None;
+        }
         let mut notes = Vec::new();
         let mut restored = false;
         let edited = match g.seen.get(id) {
@@ -2380,6 +2384,33 @@ mod tests {
             hand_edit(&s, &t.id, |t| t.title = Some("z".into()));
             assert_eq!(s.sync_external(), vec![t.id.clone()]);
             assert_eq!(last(&s, &t.id).text, "edited by hand: title");
+        }
+
+        #[test]
+        fn hand_edit_off_blocked_clears_the_kind() {
+            let (_d, s) = store();
+            let t = s.create(new("a"), "me").unwrap();
+            s.queue(&t.id, "me").unwrap();
+            s.set_status(&t.id, Status::Working, None, "runner")
+                .unwrap();
+            s.set_blocked_if(
+                &t.id,
+                Status::Working,
+                Some("x"),
+                Some("github_token"),
+                "runner",
+            )
+            .unwrap();
+            hand_edit(&s, &t.id, |t| t.status = Status::Queued);
+            assert_eq!(s.sync_external(), vec![t.id.clone()]);
+            let d = s.get(&t.id).unwrap();
+            assert_eq!(d.status, Status::Queued);
+            assert_eq!(d.blocked_kind, None);
+            assert!(
+                !fs::read_to_string(file(&s, &t.id))
+                    .unwrap()
+                    .contains("blocked_kind")
+            );
         }
 
         #[test]
