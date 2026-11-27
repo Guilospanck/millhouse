@@ -42,7 +42,8 @@ pub fn get_argv(project: &str, context: Context) -> Vec<String> {
 /// the project's sandbox, started in the ticket's worktree. The ticket is only ever an
 /// argv element, never part of the `sh -c` text.
 pub fn shell_argv(ticket: &str, project: &str, context: Context) -> Vec<String> {
-    let worktree = TicketFiles::for_ticket(ticket).worktree();
+    let files = TicketFiles::for_ticket(ticket);
+    let script = shell_script(&files.worktree(), &files.dir, ticket);
     [
         "tmux",
         "new-window",
@@ -54,15 +55,22 @@ pub fn shell_argv(ticket: &str, project: &str, context: Context) -> Vec<String> 
         "-n",
         &sandbox_name(context, project),
         "--tty",
-        "--workdir",
-        &worktree,
         "--",
         "sh",
         "-c",
-        "exec \"${SHELL:-sh}\" -l",
+        &script,
     ]
     .map(String::from)
     .to_vec()
+}
+
+/// The `sh -c` text of the ticket shell: go to the worktree; when it is missing (prepare
+/// has not finished or failed) say so and start in the ticket's folder, else in home.
+/// The ticket is already checked by `ticket_id_ok`, so it is safe inside single quotes.
+fn shell_script(worktree: &str, ticket_dir: &str, ticket: &str) -> String {
+    format!(
+        "cd {worktree} 2>/dev/null || {{ echo \"{ticket} has no worktree yet (prepare has not finished); this shell starts in {ticket_dir}\"; cd {ticket_dir} 2>/dev/null || cd; }}; exec \"${{SHELL:-sh}}\" -l"
+    )
 }
 
 fn command(argv: &[String]) -> Command {
@@ -139,14 +147,61 @@ mod tests {
                 "-n",
                 "mh-p-millhouse",
                 "--tty",
-                "--workdir",
-                "/sandbox/tickets/T-0007/repo",
                 "--",
                 "sh",
                 "-c",
-                "exec \"${SHELL:-sh}\" -l"
+                "cd /sandbox/tickets/T-0007/repo 2>/dev/null || { echo \"T-0007 has no worktree yet (prepare has not finished); this shell starts in /sandbox/tickets/T-0007\"; cd /sandbox/tickets/T-0007 2>/dev/null || cd; }; exec \"${SHELL:-sh}\" -l"
             ]
         );
+    }
+
+    /// Run the script as tmux would (argv straight to `sh -c`), with `SHELL` a stand-in
+    /// that prints its cwd, so the test sees where the shell would start.
+    fn run_script(worktree: &str, dir: &str) -> String {
+        let script = shell_script(worktree, dir, "T-0007");
+        let stub = std::env::temp_dir().join(format!("mh-stub-{}.sh", std::process::id()));
+        std::fs::write(&stub, "#!/bin/sh\npwd\n").unwrap();
+        std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let out = Command::new("sh")
+            .args(["-c", &script])
+            .env("SHELL", &stub)
+            .env("HOME", dir)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&stub);
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[test]
+    fn shell_falls_back_when_the_worktree_is_missing() {
+        let t = std::env::temp_dir().join(format!("mh-shell-{}", std::process::id()));
+        let dir = t.join("T-0007");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (d, w) = (dir.to_str().unwrap(), dir.join("repo"));
+        let w = w.to_str().unwrap();
+        let cwd = std::fs::canonicalize(&dir).unwrap();
+
+        let out = run_script(w, d);
+        assert!(
+            out.contains(&format!(
+                "T-0007 has no worktree yet (prepare has not finished); this shell starts in {d}"
+            )),
+            "{out}"
+        );
+        let last = out.lines().last().unwrap();
+        assert_eq!(std::fs::canonicalize(last).unwrap(), cwd, "{out}");
+
+        // Worktree present: no message, starts there.
+        std::fs::create_dir_all(w).unwrap();
+        let out = run_script(w, d);
+        assert!(!out.contains("no worktree"), "{out}");
+        assert!(out.trim_end().ends_with("repo"), "{out}");
+
+        // Neither exists: falls back to HOME (cd with no argument).
+        let out = run_script("/nonexistent/x/repo", "/nonexistent/x");
+        assert!(out.contains("no worktree yet"), "{out}");
+        let _ = std::fs::remove_dir_all(&t);
     }
 
     #[test]
