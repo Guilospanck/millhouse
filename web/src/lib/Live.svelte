@@ -496,11 +496,7 @@
       </div>
     {/if}
     {#if hasSession && tab === 'claude'}
-      {#if status === 'done'}
-        <p class="muted">The ticket is done: its session is gone.</p>
-      {:else}
-        <Terminal {id} active={active && tab === 'claude'} />
-      {/if}
+      <Terminal {id} active={active && tab === 'claude'} />
     {:else}
     <div class="body">
       <nav class="agents" aria-label="Agents">
