@@ -1284,12 +1284,12 @@ fn details_move(app: &mut App, down: bool) {
         };
         return;
     }
-    let at = app.details_step.min(n - 1);
-    app.details_step = if down {
-        (at + 1).min(n - 1)
-    } else {
-        at.saturating_sub(1)
-    };
+    app.details_step = Some(match app.details_step {
+        None if down => 0,
+        None => n - 1,
+        Some(at) if down => (at + 1).min(n - 1),
+        Some(at) => at.min(n - 1).saturating_sub(1),
+    });
     app.details_follow.set(true);
 }
 
@@ -1297,11 +1297,14 @@ fn details_move(app: &mut App, down: bool) {
 /// its reader; a Claude step that is running points to its session instead.
 fn step_enter(app: &mut App, now: Instant) -> Option<Action> {
     use crate::tui::steps::{StepState, step_rows};
-    let id = app.ticket.clone()?;
+    // No row selected (or none to select): `enter` is what it was, the ticket's `Open`.
+    let (Some(sel), Some(id)) = (app.details_step, app.ticket.clone()) else {
+        return Some(Action::Open);
+    };
     let rows = step_rows(app, &id);
-    let row = rows
-        .get(app.details_step.min(rows.len().checked_sub(1)?))?
-        .clone();
+    let Some(row) = rows.get(sel.min(rows.len().saturating_sub(1))).cloned() else {
+        return Some(Action::Open);
+    };
     if let crate::tui::steps::RunRef::Earlier(started) = &row.run
         && row.index == 0
     {

@@ -894,6 +894,18 @@ impl WaitReason {
     }
 }
 
+/// When one try of one step of the run began and ended (`index` is 1-based).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StepTime {
+    pub index: usize,
+    pub attempt: u32,
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: OffsetDateTime,
+    /// `None` until the next step (or try) begins.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub ended_at: Option<OffsetDateTime>,
+}
+
 /// Where a ticket is in its step list (`index` is 1-based).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct StepProgress {
@@ -923,6 +935,10 @@ pub struct StepProgress {
     pub held: bool,
     /// The step's name while it waits for the owner's `/next` (steering or held).
     pub ready: Option<String>,
+    /// The run's start stamp: the folder name of its saved transcripts. Empty when unknown.
+    pub run_start: String,
+    /// When each step try of this run began and ended.
+    pub times: Vec<StepTime>,
 }
 
 /// The steering banner for a ticket's step progress: shown while the owner steers, or

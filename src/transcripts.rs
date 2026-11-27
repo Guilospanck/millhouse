@@ -72,6 +72,9 @@ pub struct StepMeta {
     /// then the step ID). Both are read through `ClaudeParser`.
     #[serde(default = "stream")]
     pub format: String,
+    /// How long the step ran, in whole seconds; absent in entries saved before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secs: Option<u64>,
 }
 
 /// `StepMeta::format` of a copy of headless stdout.
@@ -574,6 +577,18 @@ mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
 
+    #[test]
+    fn step_meta_round_trips_with_and_without_secs() {
+        let mut m = meta(1, "j");
+        assert!(!serde_json::to_string(&m).unwrap().contains("secs"));
+        let back: StepMeta = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(back.secs, None);
+        m.secs = Some(42);
+        let text = serde_json::to_string(&m).unwrap();
+        assert!(text.contains("\"secs\":42"));
+        assert_eq!(serde_json::from_str::<StepMeta>(&text).unwrap(), m);
+    }
+
     fn meta(index: usize, job: &str) -> StepMeta {
         StepMeta {
             index,
@@ -587,6 +602,7 @@ mod tests {
             outcome: Some("success".into()),
             marks: Vec::new(),
             format: FORMAT_STREAM.into(),
+            secs: None,
         }
     }
 

@@ -16,6 +16,7 @@ fn meta(index: usize, name: &str, attempt: u32, outcome: &str, cost: Option<f64>
         outcome: Some(outcome.into()),
         marks: vec![],
         format: "stream".into(),
+        secs: None,
     }
 }
 
@@ -28,7 +29,7 @@ fn app_running() -> App {
         json!({"steps": [{"name": "prepare"}, {"name": "agent"}, {"name": "after"}]}),
     );
     a.set_runner(json!({"tickets": [
-        {"id": "T-1", "step": "agent", "index": 2, "total": 3, "attempt": 1, "claude": true}
+        {"id": "T-1", "step": "agent", "index": 2, "total": 3, "attempt": 1, "claude": true, "run_start": "20261127T100000"}
     ]}));
     a
 }
@@ -80,7 +81,7 @@ fn saved_steps_of_the_current_run_give_cost_and_transcript() {
 fn retried_step_shows_t_n() {
     let mut a = app_running();
     a.set_runner(json!({"tickets": [
-        {"id": "T-1", "step": "agent", "index": 2, "total": 3, "attempt": 2, "claude": true}
+        {"id": "T-1", "step": "agent", "index": 2, "total": 3, "attempt": 2, "claude": true, "run_start": "20261127T100000"}
     ]}));
     a.set_runs(
         "T-1",
@@ -149,4 +150,51 @@ fn runs_refetch_when_the_run_ends() {
     a.set_runs("T-1", vec![]);
     a.note_run_ends();
     assert!(!a.runs_wanted());
+}
+
+#[test]
+fn current_run_is_picked_by_run_start_even_with_nothing_saved() {
+    let mut a = app_running();
+    // the newest saved run is an earlier one: the current run has saved nothing yet
+    a.set_runs(
+        "T-1",
+        vec![RunInfo {
+            started: "20261126T090000".into(),
+            steps: vec![meta(1, "prepare", 1, "ok", None)],
+        }],
+    );
+    let rows = step_rows(&a, "T-1");
+    assert_eq!(rows.len(), 4, "3 current steps + 1 earlier run line");
+    assert_eq!(rows[3].run, RunRef::Earlier("20261126T090000".into()));
+    assert!(rows[0].saved.is_none());
+    assert_eq!(current_run_number(&a, "T-1"), 2);
+}
+
+#[test]
+fn step_secs_come_from_the_saved_meta_or_the_runner_times() {
+    let mut a = app_running();
+    a.set_runner(json!({"tickets": [{
+        "id": "T-1", "step": "agent", "index": 2, "total": 3, "attempt": 1, "claude": true,
+        "run_start": "20261127T100000",
+        "steps": [
+            {"index": 1, "attempt": 1, "started_at": "2026-11-27T10:00:00Z", "ended_at": "2026-11-27T10:00:12Z"},
+            {"index": 2, "attempt": 1, "started_at": "2026-11-27T10:00:12Z", "ended_at": null}
+        ]}]}));
+    let rows = step_rows(&a, "T-1");
+    assert_eq!(rows[0].secs, Some(12));
+    assert!(
+        rows[1].secs.is_some_and(|s| s > 1000),
+        "a running step counts up to now"
+    );
+    assert_eq!(rows[2].secs, None);
+    let mut m = meta(1, "prepare", 1, "ok", None);
+    m.secs = Some(7);
+    a.set_runs(
+        "T-1",
+        vec![RunInfo {
+            started: "20261127T100000".into(),
+            steps: vec![m],
+        }],
+    );
+    assert_eq!(step_rows(&a, "T-1")[0].secs, Some(7));
 }

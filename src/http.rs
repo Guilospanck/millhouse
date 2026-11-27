@@ -1391,7 +1391,8 @@ async fn runner_status(State(s): State<AppState>) -> Json<serde_json::Value> {
                 "id": id, "step": p.step, "index": p.index, "total": p.total, "attempt": p.attempt,
                 "spent_usd": p.spent_usd, "waiting_until": p.waiting_until.and_then(rfc3339),
                 "job": p.job, "claude": p.claude, "waiting": p.waiting.map(WaitReason::as_str),
-                "steering": p.steering, "held": p.held, "ready": p.ready
+                "steering": p.steering, "held": p.held, "ready": p.ready,
+                "run_start": p.run_start, "steps": p.times
             });
             // Only while the ticket waits for the owner.
             if let Some(q) = p.question {

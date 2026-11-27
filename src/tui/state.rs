@@ -85,7 +85,7 @@ pub struct App {
     /// Tickets the runner held at the last check, to see a run end.
     pub running_seen: std::collections::BTreeSet<String>,
     /// The steps summary's row the details have selected (an index into `step_rows`).
-    pub details_step: usize,
+    pub details_step: Option<usize>,
     /// Earlier runs (their start stamps) shown expanded in the steps summary.
     pub runs_open: std::collections::BTreeSet<String>,
     /// Set by a step move: the next drawing scrolls the details to the selected row.
@@ -149,7 +149,7 @@ impl Default for App {
             runs: BTreeMap::new(),
             runs_stale: Default::default(),
             running_seen: Default::default(),
-            details_step: 0,
+            details_step: None,
             runs_open: Default::default(),
             details_follow: Cell::new(false),
             details_shown: Cell::new(None),

@@ -3465,6 +3465,42 @@ mod playbooks {
         assert!(env.status.steps().is_empty(), "cleared at the end");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn status_reports_run_start_and_step_times() {
+        let status = RunnerStatus::default();
+        let seen: Arc<Mutex<Vec<millhouse::runner_state::StepProgress>>> = Arc::default();
+        let (st, s) = (status.clone(), seen.clone());
+        let env = sim_full(
+            &[("base.toml", CARGO_TEST)],
+            status,
+            Jobs::default(),
+            flaky_tests(1, "boom"),
+            move |_, tool, _| {
+                if tool == "job_status" {
+                    for (_, p) in st.steps() {
+                        s.lock().unwrap().push(p);
+                    }
+                }
+                false
+            },
+        );
+        let _ = queued(&env, Priority::Normal, Context::Personal);
+        run_once(&env).await;
+        let seen = seen.lock().unwrap().clone();
+        let last = seen.last().expect("the status was seen");
+        assert!(!last.run_start.is_empty());
+        assert!(seen.iter().all(|p| p.run_start == last.run_start));
+        assert!(last.times.len() >= 2, "{:?}", last.times);
+        let (open, closed) = last.times.split_last().unwrap();
+        assert!(open.ended_at.is_none(), "the step running now has no end");
+        assert!(closed.iter().all(|t| t.ended_at.is_some()));
+        assert!(
+            last.times
+                .windows(2)
+                .all(|w| w[0].started_at <= w[1].started_at)
+        );
+    }
+
     /// The README's example `after` steps: an instruction, then a skill.
     const README_AFTER: &str = "[[after]]\ninstruction = \"Check that README.md still describes the change.\"\n\n[[after]]\nskill = \"pre-pr\"\n";
 

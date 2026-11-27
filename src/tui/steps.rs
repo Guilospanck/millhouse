@@ -30,8 +30,7 @@ pub struct StepRow {
     pub name: String,
     pub attempt: u32,
     pub state: StepState,
-    /// Wall-clock seconds of the step. Not known: neither the runner's JSON nor the saved
-    /// step meta carry step times.
+    /// Wall-clock seconds of the step: the saved step's `secs`, else the runner's step times.
     pub secs: Option<u64>,
     /// Only a Claude step has one (the saved step's `cost_usd`).
     pub cost_usd: Option<f64>,
@@ -61,31 +60,37 @@ pub fn run_time(started: &str) -> String {
     )
 }
 
-/// Whether `run` is the run running now: the newest saved one, when the runner holds the
-/// ticket and that run has no step past the one the runner is on.
+/// The start stamp of the run the runner holds the ticket in (the folder its steps are saved in).
+fn run_start<'a>(app: &'a App, id: &str) -> Option<&'a str> {
+    runner_entry(app, id)?
+        .get("run_start")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+}
+
 fn is_current_saved(app: &App, id: &str, run: &RunInfo) -> bool {
-    let Some(e) = runner_entry(app, id) else {
-        return false;
+    run_start(app, id) == Some(run.started.as_str())
+}
+
+/// Seconds the runner says the step try ran (until now while it runs).
+fn live_secs(app: &App, id: &str, index: usize, attempt: u32) -> Option<u64> {
+    use time::OffsetDateTime;
+    use time::format_description::well_known::Rfc3339;
+    let t = runner_entry(app, id)?
+        .get("steps")?
+        .as_array()?
+        .iter()
+        .find(|t| {
+            t.get("index").and_then(Value::as_u64) == Some(index as u64)
+                && t.get("attempt").and_then(Value::as_u64) == Some(u64::from(attempt))
+        })?;
+    let at = |k: &str| {
+        t.get(k)
+            .and_then(Value::as_str)
+            .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
     };
-    let c = e.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let attempt = e.get("attempt").and_then(Value::as_u64).unwrap_or(1) as u32;
-    let newest = app
-        .runs
-        .get(id)
-        .and_then(|r| r.first())
-        .is_some_and(|r| r.started == run.started);
-    // A step that did not end well belongs to a run still going only when it was tried again.
-    let retried = |s: &StepMeta| {
-        run.steps
-            .iter()
-            .any(|o| o.index == s.index && o.attempt > s.attempt && ok(&o.outcome))
-            || (s.index == c && s.attempt < attempt)
-    };
-    newest
-        && run
-            .steps
-            .iter()
-            .all(|s| s.index <= c && (ok(&s.outcome) || retried(s)))
+    let end = at("ended_at").unwrap_or_else(OffsetDateTime::now_utc);
+    u64::try_from((end - at("started_at")?).whole_seconds()).ok()
 }
 
 /// Whether the ticket has a run going on (or paused) now.
@@ -122,7 +127,7 @@ fn saved_row(run: &RunInfo, s: &StepMeta, who: RunRef) -> StepRow {
         } else {
             StepState::Failed
         },
-        secs: None,
+        secs: s.secs,
         cost_usd: s.cost_usd,
         saved: Some((run.started.clone(), s.file.clone())),
         claude: false,
@@ -162,8 +167,7 @@ fn current_rows(app: &App, id: &str) -> Vec<StepRow> {
     let saved: Option<&RunInfo> = app
         .runs
         .get(id)
-        .and_then(|r| r.first())
-        .filter(|r| is_current_saved(app, id, r));
+        .and_then(|r| r.iter().find(|r| is_current_saved(app, id, r)));
     let n = names.len().max(total).max(cur.unwrap_or(0)).max(
         saved
             .and_then(|r| r.steps.iter().map(|s| s.index).max())
@@ -189,7 +193,9 @@ fn current_rows(app: &App, id: &str) -> Vec<StepRow> {
         if let Some(r) = saved {
             for s in r.steps.iter().filter(|s| s.index == i) {
                 any = true;
-                rows.push(saved_row(r, s, RunRef::Current));
+                let mut row = saved_row(r, s, RunRef::Current);
+                row.secs = row.secs.or_else(|| live_secs(app, id, i, s.attempt));
+                rows.push(row);
             }
         }
         let running = cur == Some(i)
@@ -210,7 +216,7 @@ fn current_rows(app: &App, id: &str) -> Vec<StepRow> {
                 name: name.clone(),
                 attempt: cur_attempt,
                 state: StepState::Running,
-                secs: None,
+                secs: live_secs(app, id, i, cur_attempt),
                 cost_usd: None,
                 saved: None,
                 claude: cur_claude,
@@ -228,7 +234,7 @@ fn current_rows(app: &App, id: &str) -> Vec<StepRow> {
                 name,
                 attempt: 1,
                 state,
-                secs: None,
+                secs: live_secs(app, id, i, 1),
                 cost_usd: None,
                 saved: None,
                 claude: false,

@@ -2136,6 +2136,7 @@ mod read_back {
             outcome: Some("success".into()),
             marks: Vec::new(),
             format: "stream".into(),
+            secs: None,
         })
         .unwrap();
         format!("{index:02}-job1.jsonl")
@@ -3003,6 +3004,7 @@ mod cockpit {
             outcome: Some("success".into()),
             marks: Vec::new(),
             format: "stream".into(),
+            secs: None,
         })
         .unwrap();
     }

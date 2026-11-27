@@ -468,15 +468,26 @@ async fn fetch_missing(api: &Api, app: &mut App, tried: &mut Vec<String>, detail
             app.set_plan(&id, p);
         }
     }
-    // the saved runs: when the details show the ticket, and again when its run ended
-    let stale = app.runs_stale.contains(&id);
-    if details && app.runs_wanted() && (stale || !tried.contains(&format!("runs {id}"))) {
-        tried.push(format!("runs {id}"));
-        app.runs_stale.remove(&id);
-        if let Ok(r) = api.runs(&id).await {
-            app.set_runs(&id, r);
-        }
+    if runs_to_fetch(app, tried, details)
+        && let Ok(r) = api.runs(&id).await
+    {
+        app.set_runs(&id, r);
     }
+}
+
+/// Whether the selected ticket's saved runs are fetched now: when the details show it and
+/// it has none cached, and again when its run ended. Once per reload otherwise (`tried`).
+fn runs_to_fetch(app: &mut App, tried: &mut Vec<String>, details: bool) -> bool {
+    let Some(id) = app.ticket.clone() else {
+        return false;
+    };
+    let stale = app.runs_stale.contains(&id);
+    if !details || !app.runs_wanted() || !(stale || !tried.contains(&format!("runs {id}"))) {
+        return false;
+    }
+    tried.push(format!("runs {id}"));
+    app.runs_stale.remove(&id);
+    true
 }
 
 /// The limit of `serve --detach` (it waits at most 10 s for the server itself).
@@ -930,6 +941,38 @@ pub async fn run(computer: Option<String>) -> io::Result<ExitCode> {
 mod tests {
     use super::*;
     use crate::ticket::Context;
+
+    #[test]
+    fn runs_are_requested_once_when_details_show_the_ticket_and_again_after_its_run_ends() {
+        let mut app = App::new();
+        let mut t = ticket("T-1", Status::Working, 0);
+        t.id = "T-1".into();
+        app.set_tickets(vec![t.clone()]);
+        app.ticket = Some("T-1".into());
+        app.set_runner(
+            serde_json::json!({"tickets": [{"id": "T-1", "step": "a", "index": 1, "total": 2}]}),
+        );
+        let mut tried = vec![];
+        assert!(
+            !runs_to_fetch(&mut app, &mut tried, false),
+            "details not shown"
+        );
+        app.note_run_ends();
+        assert!(runs_to_fetch(&mut app, &mut tried, true), "shown: asked");
+        assert!(
+            !runs_to_fetch(&mut app, &mut tried, true),
+            "not on the next frame"
+        );
+        app.set_runs("T-1", vec![]);
+        assert!(!runs_to_fetch(&mut app, &mut tried, true));
+        // the run ends
+        t.status = Status::InReview;
+        app.set_tickets(vec![t]);
+        app.set_runner(serde_json::json!({"tickets": []}));
+        app.note_run_ends();
+        assert!(runs_to_fetch(&mut app, &mut tried, true), "asked again");
+        assert!(!runs_to_fetch(&mut app, &mut tried, true), "and only once");
+    }
 
     fn ticket(id: &str, status: Status, age_secs: i64) -> Ticket {
         let dir = tempfile::tempdir().unwrap();

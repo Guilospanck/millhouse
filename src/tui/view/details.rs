@@ -306,7 +306,7 @@ fn steps_section(app: &App, t: &Ticket, focused: bool) -> Vec<Row> {
     if list.is_empty() {
         return vec![];
     }
-    let sel = app.details_step.min(list.len() - 1);
+    let sel = app.details_step.map(|s| s.min(list.len() - 1));
     let mut out = vec![blank()];
     let (mut cur_head, mut old_head) = (false, false);
     for (k, r) in list.iter().enumerate() {
@@ -359,10 +359,10 @@ fn steps_section(app: &App, t: &Ticket, focused: bool) -> Vec<Row> {
         if let Some(c) = r.cost_usd {
             spans.push(Span::styled(format!("  {}", usd(c)), theme::faint()));
         }
-        if k == sel {
+        if Some(k) == sel {
             app.details_step_line.set(Some(out.len()));
         }
-        out.push(Row::new(Line::from(spans)).selected(focused && k == sel));
+        out.push(Row::new(Line::from(spans)).selected(focused && Some(k) == sel));
     }
     out
 }

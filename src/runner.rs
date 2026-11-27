@@ -24,7 +24,7 @@ use crate::pricing::is_usage_limit;
 use crate::projects::{PROJECTS_DIR, check_repo_url, read_project};
 use crate::runner_state::{
     Asked, Chat, ImageRef, KeptSession, Message, Mode, Queued, RunRecord, RunnerState,
-    RunnerStatus, SessionRun, StepProgress, TicketState, WaitReason,
+    RunnerStatus, SessionRun, StepProgress, StepTime, TicketState, WaitReason,
 };
 use crate::session_ctl::{
     Control, NEXT_COMMAND, NEXT_COMMAND_PLUGIN, SessionCtl, Start, events_path, new_uuid,
@@ -3424,7 +3424,29 @@ impl<T: OshTransport> Runner<T> {
             } else {
                 waiting_until.map(|_| WaitReason::UsageLimit)
             };
-            let steering = self.inner.status.step_of(id).is_some_and(|p| p.steering);
+            let before = self.inner.status.step_of(id);
+            let steering = before.as_ref().is_some_and(|p| p.steering);
+            // The times of this run so far; the try that was running ends when another begins.
+            let now = OffsetDateTime::now_utc();
+            let mut times = before
+                .filter(|p| p.run_start == plan.started)
+                .map(|p| p.times)
+                .unwrap_or_default();
+            let (index, attempt) = (plan.index + 1, plan.attempt);
+            if !times
+                .iter()
+                .any(|t| t.index == index && t.attempt == attempt)
+            {
+                for t in times.iter_mut().filter(|t| t.ended_at.is_none()) {
+                    t.ended_at = Some(now);
+                }
+                times.push(StepTime {
+                    index,
+                    attempt,
+                    started_at: now,
+                    ended_at: None,
+                });
+            }
             self.inner.status.set_step(
                 id,
                 StepProgress {
@@ -3442,6 +3464,8 @@ impl<T: OshTransport> Runner<T> {
                     claude: s.claude,
                     waiting,
                     first_line,
+                    run_start: plan.started.clone(),
+                    times,
                 },
             );
         }
@@ -4051,6 +4075,7 @@ impl<T: OshTransport> Runner<T> {
             outcome: Some(outcome.to_string()),
             marks: Vec::new(),
             format: FORMAT_SESSION.into(),
+            secs: self.step_secs(id, plan.index + 1, plan.attempt),
         };
         // The file's end now, before the next step is given: the copy stops there.
         let ctl = &self.inner.ctl;
@@ -4060,6 +4085,17 @@ impl<T: OshTransport> Runner<T> {
         };
         let from = Some((sandbox.to_string(), path, sess.step_start, end));
         self.spawn_save(t.clone(), id, &plan.started, plan.index, meta, from);
+    }
+
+    /// Seconds since the step try began, from the runner status.
+    fn step_secs(&self, id: &str, index: usize, attempt: u32) -> Option<u64> {
+        let p = self.inner.status.step_of(id)?;
+        let t = p
+            .times
+            .iter()
+            .find(|t| t.index == index && t.attempt == attempt)?;
+        let end = t.ended_at.unwrap_or_else(OffsetDateTime::now_utc);
+        u64::try_from((end - t.started_at).whole_seconds()).ok()
     }
 
     /// [`Self::follow_prompt`] with the step's pending question in `pending`.

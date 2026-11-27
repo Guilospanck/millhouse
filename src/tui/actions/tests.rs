@@ -2530,7 +2530,7 @@ fn steps_fix() -> Fix {
         json!({"steps": [{"name": "prepare"}, {"name": "agent"}, {"name": "after"}]}),
     );
     f.app.set_runner(json!({"tickets": [
-        {"id": "T-1", "step": "agent", "index": 2, "total": 3, "attempt": 1, "claude": true}
+        {"id": "T-1", "step": "agent", "index": 2, "total": 3, "attempt": 1, "claude": true, "run_start": "20261127T100000"}
     ]}));
     f
 }
@@ -2539,7 +2539,9 @@ fn steps_fix() -> Fix {
 async fn running_claude_step_points_to_the_session() {
     let mut f = steps_fix();
     f.key(KeyCode::Char('j')).await;
-    assert_eq!(f.app.details_step, 1);
+    assert_eq!(f.app.details_step, Some(0));
+    f.key(KeyCode::Char('j')).await;
+    assert_eq!(f.app.details_step, Some(1));
     f.key(KeyCode::Enter).await;
     assert_eq!(
         f.flash().as_deref(),
@@ -2553,6 +2555,7 @@ async fn enter_on_a_finished_step_asks_for_the_reader_and_on_a_run_expands_it() 
     let mut f = steps_fix();
     let step = crate::tui::steps::step_rows(&f.app, "T-1")[0].clone();
     assert_eq!(step.name, "prepare");
+    f.app.details_step = Some(0);
     assert_eq!(
         step_enter(&mut f.app, f.now),
         Some(Action::OpenReader(step))
@@ -2579,9 +2582,43 @@ async fn enter_on_a_finished_step_asks_for_the_reader_and_on_a_run_expands_it() 
             outcome: Some("blocked".into()),
             marks: vec![],
             format: "stream".into(),
+            secs: None,
         });
-    f.app.details_step = 3;
+    f.app.details_step = Some(3);
     assert_eq!(step_enter(&mut f.app, f.now), None);
     assert!(f.app.runs_open.contains("20250101T000000"));
     assert_eq!(crate::tui::steps::step_rows(&f.app, "T-1").len(), 5);
+}
+
+#[tokio::test]
+async fn enter_in_the_details_without_a_selected_row_is_still_open() {
+    let mut f = fix();
+    f.select("T-2");
+    f.layout.focus = Part::Details;
+    assert_eq!(f.app.details_step, None);
+    f.key(KeyCode::Enter).await;
+    assert!(
+        matches!(f.ui.overlay, Some(Overlay::Answer(_))),
+        "needs you: the answer box"
+    );
+    f.ui.overlay = None;
+    f.select("T-1");
+    f.layout.focus = Part::Details;
+    f.app.followed = None;
+    f.key(KeyCode::Enter).await;
+    assert_eq!(
+        f.app.followed.as_deref(),
+        Some("T-1"),
+        "working: follow it live"
+    );
+}
+
+#[tokio::test]
+async fn enter_on_a_selected_row_is_the_steps_action_and_not_open() {
+    let mut f = steps_fix();
+    f.app.followed = None;
+    f.key(KeyCode::Char('j')).await;
+    f.key(KeyCode::Enter).await;
+    assert_eq!(f.app.followed, None, "not the ticket's open");
+    assert!(f.ui.overlay.is_none());
 }

@@ -433,6 +433,7 @@ fn details_zoom_lists_runs_and_history() {
                 outcome: Some("ok".into()),
                 marks: vec![],
                 format: "stream".into(),
+                secs: None,
             }],
         }],
     );
@@ -587,6 +588,7 @@ fn the_zoomed_details_show_the_saved_transcript_and_ask_for_more_at_the_end() {
                 outcome: None,
                 marks: vec![],
                 format: "stream".into(),
+                secs: None,
             }],
         }],
     );
@@ -2258,7 +2260,7 @@ fn details_steps_summary_draws_current_and_earlier_runs() {
     let mut a = app(vec![ticket("W-1", Status::Working)]);
     a.ticket = Some("W-1".into());
     a.runner = Some(json!({"tickets": [
-        {"id": "W-1", "step": "agent", "index": 2, "total": 3, "attempt": 2, "claude": true}
+        {"id": "W-1", "step": "agent", "index": 2, "total": 3, "attempt": 2, "claude": true, "run_start": "20261127T100000"}
     ]}));
     a.set_plan("W-1", plan(json!(null)));
     a.set_runs(
@@ -2277,6 +2279,7 @@ fn details_steps_summary_draws_current_and_earlier_runs() {
                 outcome: Some("blocked".into()),
                 marks: vec![],
                 format: "stream".into(),
+                secs: None,
             }],
         }],
     );
