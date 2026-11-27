@@ -176,13 +176,13 @@ pub enum Msg {
         conn: u64,
         ev: super::pane::PaneEv,
     },
-    /// A page of a saved step's events: `Ok` is the events and the `after` for the next
-    /// page when more remain.
     /// A step of pasting the clipboard into a ticket's session (see `actions::PasteStep`).
     PanePaste {
         ticket: String,
         step: super::actions::PasteStep,
     },
+    /// A page of a saved step's events: `Ok` is the events and the `after` for the next
+    /// page when more remain.
     SavedPage {
         ticket: String,
         run: usize,
@@ -447,8 +447,6 @@ impl Api {
             .await
     }
 
-    /// Send `text` to the ticket's agent (or to the sub-agent `agent`, through main) and say
-    /// what the server did with it. `mode` matters only when no Claude step runs.
     /// Upload a pasted image (its bytes) to the ticket's attachments share; answers its
     /// path in the sandbox.
     pub async fn pane_image(&self, id: &str, image: &[u8]) -> Result<String, ApiErr> {
@@ -466,6 +464,8 @@ impl Api {
         Ok(reply.path)
     }
 
+    /// Send `text` to the ticket's agent (or to the sub-agent `agent`, through main) and say
+    /// what the server did with it. `mode` matters only when no Claude step runs.
     pub async fn message(
         &self,
         id: &str,

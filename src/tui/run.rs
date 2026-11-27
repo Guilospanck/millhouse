@@ -133,9 +133,28 @@ const MODIFY_OTHER_KEYS_ON: &[u8] = b"\x1b[>4;2m";
 const MODIFY_OTHER_KEYS_OFF: &[u8] = b"\x1b[>4m";
 
 /// Whether to ask for modifyOtherKeys: only inside tmux, which does not pass the kitty
-/// keyboard protocol through, and only when the enhancement is not on.
-fn modify_other_keys(enhanced: bool, in_tmux: bool) -> bool {
-    !enhanced && in_tmux
+/// keyboard protocol through, only when the enhancement is not on, and only when tmux
+/// will answer in `csi-u` form (`extended-keys` `on` or `always`, `extended-keys-format`
+/// `csi-u`): tmux's default `xterm` format sends `CSI 27;m;k~`, which crossterm cannot
+/// read, so every modified key (`ctrl-]` too) would be lost. `None`: the query failed.
+fn modify_other_keys(
+    enhanced: bool,
+    in_tmux: bool,
+    extended_keys: Option<&str>,
+    format: Option<&str>,
+) -> bool {
+    !enhanced
+        && in_tmux
+        && matches!(extended_keys.map(str::trim), Some("on" | "always"))
+        && format.map(str::trim) == Some("csi-u")
+}
+
+/// One tmux server option (`tmux show -sv <name>`), `None` when it cannot be read within
+/// a second (no tmux, an older tmux without the option).
+fn tmux_option(name: &str) -> Option<String> {
+    let args = ["show".to_string(), "-sv".to_string(), name.to_string()];
+    let c = crate::exec::run_limited("tmux", &args, std::time::Duration::from_secs(1)).ok()?;
+    (c.code == Some(0)).then(|| c.stdout.trim().to_string())
 }
 
 /// Put the terminal back. Safe to call twice and from a panic hook.
@@ -220,7 +239,15 @@ fn enter() -> io::Result<(TermGuard, bool)> {
     let enhanced = push_enhancement(&mut out, supports_keyboard_enhancement);
     ENHANCED.store(enhanced, Ordering::SeqCst);
     let in_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
-    let mok = modify_other_keys(enhanced, in_tmux);
+    let (keys, format) = if in_tmux && !enhanced {
+        (
+            tmux_option("extended-keys"),
+            tmux_option("extended-keys-format"),
+        )
+    } else {
+        (None, None)
+    };
+    let mok = modify_other_keys(enhanced, in_tmux, keys.as_deref(), format.as_deref());
     if mok
         && out
             .write_all(MODIFY_OTHER_KEYS_ON)
@@ -600,7 +627,10 @@ fn apply_msg(app: &mut App, ui: &mut Ui, m: Msg) {
 /// the results of jobs (`Done`, `McpStatus`) are applied, so no job is left "running".
 fn keep_results(rx: &mut mpsc::Receiver<Msg>, app: &mut App, ui: &mut Ui) {
     while let Ok(m) = rx.try_recv() {
-        if matches!(m, Msg::Done { .. } | Msg::McpStatus { .. }) {
+        if matches!(
+            m,
+            Msg::Done { .. } | Msg::McpStatus { .. } | Msg::PanePaste { .. }
+        ) {
             apply_msg(app, ui, m);
         }
     }
@@ -1041,10 +1071,16 @@ mod tests {
 
     #[test]
     fn modify_other_keys_is_written_only_in_tmux_without_enhancement() {
-        assert!(modify_other_keys(false, true));
-        assert!(!modify_other_keys(true, true));
-        assert!(!modify_other_keys(false, false));
-        assert!(!modify_other_keys(true, false));
+        let m = modify_other_keys;
+        assert!(m(false, true, Some("on"), Some("csi-u")));
+        assert!(m(false, true, Some("always"), Some("csi-u\n")));
+        assert!(!m(false, true, Some("on"), Some("xterm")));
+        assert!(!m(false, true, Some("off"), Some("csi-u")));
+        assert!(!m(false, true, None, None));
+        assert!(!m(false, true, Some("on"), None));
+        assert!(!m(false, true, None, Some("csi-u")));
+        assert!(!m(true, true, Some("on"), Some("csi-u")));
+        assert!(!m(false, false, Some("on"), Some("csi-u")));
     }
 
     #[test]

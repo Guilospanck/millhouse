@@ -1699,7 +1699,7 @@ impl<T: OshTransport> Runner<T> {
         let (_, project) = self.settings(&t).map_err(MessageError::Store)?;
         let context = t
             .context
-            .ok_or_else(|| MessageError::Store("the ticket has no context".into()))?;
+            .ok_or_else(|| MessageError::Unsent("the ticket has no context".into()))?;
         let sandbox = sandbox_name(context, &project);
         let Some(share) = self.share_dir(&sandbox) else {
             return Err(MessageError::Unsent(

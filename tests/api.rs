@@ -956,6 +956,9 @@ fn fake_pane_imager(store: Store, share: PathBuf) -> millhouse::runner_state::Pa
             if t.title.as_deref() == Some("done") {
                 return Err(MessageError::Done);
             }
+            if t.title.as_deref() == Some("no-context") {
+                return Err(MessageError::Unsent("the ticket has no context".into()));
+            }
             let dir = share.join(&id).join("pane");
             std::fs::create_dir_all(&dir).map_err(|e| MessageError::Store(e.to_string()))?;
             let name = format!("1.{}", millhouse::images::image_ext(image.media_type));
@@ -1074,6 +1077,21 @@ async fn pane_image_refuses_a_done_ticket() {
     )
     .await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
+}
+
+#[tokio::test]
+async fn pane_image_without_a_context_is_a_409_with_the_reason() {
+    let (a, _) = app_with_runner();
+    let id = mk_titled(&a, "no-context");
+    let uri = format!("/api/tickets/{id}/pane-image");
+    let png = millhouse::images::sample_png(5, 5, false);
+    let (s, v) = send_json(
+        &a.app,
+        json_req("POST", &uri, json!({"image": {"data": b64(&png)}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("no context"), "{v}");
 }
 
 #[tokio::test]
