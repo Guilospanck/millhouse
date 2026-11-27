@@ -87,6 +87,10 @@ pub struct App {
     pub ticket: Option<String>,
     pub agent: AgentKey,
     pub followed: Option<String>,
+    /// The ticket the agents view has selected (always one of `agent_rows`), or none.
+    pub agent_sel: Option<String>,
+    /// Rows the agents list is scrolled down.
+    pub agents_scroll: usize,
     pub reachable: bool,
     /// `serve --detach` is running for this board (set by `S`, cleared when it ends).
     pub starting: bool,
@@ -156,6 +160,8 @@ impl Default for App {
             ticket: None,
             agent: AgentKey::Main,
             followed: None,
+            agent_sel: None,
+            agents_scroll: 0,
             reachable: true,
             starting: false,
             flash: None,

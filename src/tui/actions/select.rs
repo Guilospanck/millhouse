@@ -18,6 +18,7 @@ pub fn select_ticket(app: &mut App, id: &str) {
     if let Some(p) = app.find(id).and_then(|t| t.project.clone()) {
         app.project = Some(p);
     }
+    crate::tui::agents_view::select_from_board(app);
 }
 
 /// On every reload: when the followed ticket is not active (none, or it left `working` and
@@ -162,6 +163,7 @@ pub fn step_project(app: &mut App, down: bool) {
     app.run_sel = None;
     app.saved = None;
     app.project = Some(name);
+    crate::tui::agents_view::select_from_board(app);
 }
 
 /// A row of the left part that the keys walk over.
@@ -216,6 +218,7 @@ pub fn step_left(app: &mut App, down: bool, n: usize) {
             app.details_scroll = 0;
             app.run_sel = None;
             app.saved = None;
+            app.agent_sel = None;
         }
         LeftRow::Agent(id, key) => {
             select_ticket(app, &id);

@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod agents;
+pub mod agents_view;
 pub mod client;
 pub mod clipboard;
 pub mod computers;

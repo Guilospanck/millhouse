@@ -1224,21 +1224,18 @@ fn pane_mouse(app: &mut App, layout: &mut Layout, e: &MouseEvent, hits: &HitMap)
     true
 }
 
-/// Decide which session panes to have, after each draw: the followed ticket (the only one
-/// the live part draws), when it shows the `claude` tab, has a kept session and is not done, gets a pane
-/// sized to `app.pane_size`; a lost pane of it is due again after its backoff. There is no
-/// cap: a pane is never evicted while its ticket is listed (working, needs_you or in_review
-/// with a kept session); panes of tickets that left that list are closed. Returns
-/// the `(ticket, connection id, size)` the caller must `pane::connect` and attach with `set_input`.
+/// Decide which session panes to have, after each draw. The followed ticket, when it shows
+/// the `claude` tab, has a kept session and is not done, gets a pane sized to `app.pane_size`;
+/// a lost pane of it is due again after its backoff. There is no cap: a pane is never evicted
+/// while its ticket is listed (an agent row with a session, see `agent_rows`); panes of
+/// tickets that left the list are closed. Returns the `(ticket, connection id, size)` the
+/// caller must `pane::connect` and attach with `set_input`.
 pub fn sync_panes(app: &mut App, now: Instant) -> Vec<(String, u64, (u16, u16))> {
-    let listed = |app: &App, id: &str| {
-        app.find(id).is_some_and(|t| {
-            matches!(
-                t.status,
-                Status::Working | Status::NeedsYou | Status::InReview
-            ) && kept_session(app, id).is_some()
-        })
-    };
+    let listed: std::collections::BTreeSet<String> = super::agents_view::agent_rows(app)
+        .into_iter()
+        .filter(|r| r.has_session)
+        .map(|r| r.ticket)
+        .collect();
     // only the followed ticket: the live part draws no other, so a pane for the selected
     // one would be a hidden bridge holding a slot
     let wanted = app
@@ -1255,7 +1252,8 @@ pub fn sync_panes(app: &mut App, now: Instant) -> Vec<(String, u64, (u16, u16))>
         .panes
         .iter()
         .filter(|(id, p)| {
-            !listed(app, id) || (p.state == PaneState::Ended && wanted.as_deref() != Some(id))
+            !listed.contains(id.as_str())
+                || (p.state == PaneState::Ended && wanted.as_deref() != Some(id))
         })
         .map(|(id, _)| id.clone())
         .collect();

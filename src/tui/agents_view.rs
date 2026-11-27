@@ -1,0 +1,428 @@
+//! The agents view's model: which agents are listed, in what order, with what text, and the
+//! selection that keeps the board cursor and the list in step. Pure; no I/O, no drawing.
+
+use super::actions::{kept_session, on_follow, select_ticket};
+use super::state::App;
+use super::view::{project_names, runner_entry};
+use crate::live::Event;
+use crate::ticket::{Status, Ticket};
+use serde_json::Value;
+
+/// The mark of a row: `●` working, `◆` needs you, `◌` preparing, `○` in review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentMark {
+    Working,
+    NeedsYou,
+    Preparing,
+    Idle,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentRow {
+    pub computer: String,
+    pub project: String,
+    pub ticket: String,
+    pub title: String,
+    pub mark: AgentMark,
+    /// The second line: `<step> <i>/<n> · try <a>`, or `<step> · <last output line>` during
+    /// a shell step.
+    pub step_line: String,
+    pub has_session: bool,
+}
+
+/// The step a ticket is on, from the runner's entry, else the last step event of its feed.
+struct Current {
+    name: String,
+    index: u64,
+    total: u64,
+    attempt: Option<u64>,
+    claude: bool,
+}
+
+fn current_step(app: &App, id: &str) -> Option<Current> {
+    let from_entry = runner_entry(app, id).and_then(|e| {
+        Some(Current {
+            name: e.get("step")?.as_str()?.to_string(),
+            index: e.get("index")?.as_u64()?,
+            total: e.get("total")?.as_u64()?,
+            attempt: e.get("attempt").and_then(Value::as_u64),
+            claude: e.get("claude").and_then(Value::as_bool) == Some(true),
+        })
+    });
+    from_entry.or_else(|| {
+        app.agents
+            .get(id)?
+            .events_for(&super::agents::AgentKey::Main)
+            .filter_map(|e| match e {
+                Event::Step {
+                    index,
+                    total,
+                    name,
+                    attempt,
+                    claude,
+                    ..
+                } => Some(Current {
+                    name: name.clone(),
+                    index: u64::from(*index),
+                    total: u64::from(*total),
+                    attempt: Some(u64::from(*attempt)),
+                    claude: *claude,
+                }),
+                _ => None,
+            })
+            .last()
+    })
+}
+
+/// The last non-empty line of the latest `Output` event after the last step event, control
+/// characters removed.
+fn last_output_line(app: &App, id: &str) -> Option<String> {
+    let events: Vec<&Event> = app
+        .agents
+        .get(id)?
+        .events_for(&super::agents::AgentKey::Main)
+        .collect();
+    let from = events
+        .iter()
+        .rposition(|e| matches!(e, Event::Step { .. }))
+        .map_or(0, |i| i + 1);
+    events[from..].iter().rev().find_map(|e| match e {
+        Event::Output { text, .. } => text.lines().rev().find_map(|l| {
+            let l: String = l.chars().filter(|c| !c.is_control()).collect();
+            let l = l.trim();
+            (!l.is_empty()).then(|| l.to_string())
+        }),
+        _ => None,
+    })
+}
+
+fn step_line(app: &App, t: &Ticket, mark: AgentMark) -> String {
+    let Some(cur) = current_step(app, &t.id) else {
+        return match mark {
+            AgentMark::Preparing => "preparing".to_string(),
+            AgentMark::Idle => "in review".to_string(),
+            _ => String::new(),
+        };
+    };
+    if !cur.claude && t.status == Status::Working {
+        return match last_output_line(app, &t.id) {
+            Some(l) => format!("{} · {l}", cur.name),
+            None => cur.name,
+        };
+    }
+    let mut s = format!("{} {}/{}", cur.name, cur.index, cur.total);
+    if let Some(a) = cur.attempt {
+        s.push_str(&format!(" · try {a}"));
+    }
+    s
+}
+
+/// Every listed agent, grouped by project (the left part's order), within a project: needs
+/// you, working, preparing, in review; within each, board order. A ticket is listed when it
+/// is `working`, `needs_you` or `in_review` and has a kept session, or is `working` without
+/// one yet (preparing).
+pub fn agent_rows(app: &App) -> Vec<AgentRow> {
+    let mut projects = project_names(app);
+    for t in &app.tickets {
+        let p = t.project.clone().unwrap_or_default();
+        if !projects.contains(&p) {
+            projects.push(p);
+        }
+    }
+    let mut rows = vec![];
+    for project in projects {
+        let mut mine: Vec<(u8, AgentRow)> = vec![];
+        for t in app
+            .tickets
+            .iter()
+            .filter(|t| t.project.clone().unwrap_or_default() == project)
+        {
+            let has_session = kept_session(app, &t.id).is_some();
+            let mark = match (t.status, has_session) {
+                (Status::NeedsYou, true) => AgentMark::NeedsYou,
+                (Status::Working, true) => AgentMark::Working,
+                (Status::Working, false) => AgentMark::Preparing,
+                (Status::InReview, true) => AgentMark::Idle,
+                _ => continue,
+            };
+            let rank = match mark {
+                AgentMark::NeedsYou => 0,
+                AgentMark::Working => 1,
+                AgentMark::Preparing => 2,
+                AgentMark::Idle => 3,
+            };
+            mine.push((
+                rank,
+                AgentRow {
+                    computer: app.computer.clone(),
+                    project: project.clone(),
+                    ticket: t.id.clone(),
+                    title: t.title.clone().unwrap_or_default(),
+                    mark,
+                    step_line: step_line(app, t, mark),
+                    has_session,
+                },
+            ));
+        }
+        mine.sort_by_key(|(r, _)| *r); // stable: board order within each
+        rows.extend(mine.into_iter().map(|(_, r)| r));
+    }
+    rows
+}
+
+/// The board cursor moved: the list selects that ticket when it is an agent, else nothing.
+/// The agents view shows `agent_sel`, so the followed ticket is kept the same.
+pub fn select_from_board(app: &mut App) {
+    let sel = app
+        .ticket
+        .clone()
+        .filter(|id| agent_rows(app).iter().any(|r| &r.ticket == id));
+    app.agent_sel = sel;
+    if let Some(id) = app.agent_sel.clone()
+        && app.followed.as_deref() != Some(id.as_str())
+    {
+        app.followed = Some(id);
+        app.agent = super::agents::AgentKey::Main;
+        app.live_scroll = 0;
+        on_follow(app);
+    }
+}
+
+/// `j/k` in the list: the next or previous agent (no wrapping; with none selected, the first
+/// or the last). The board cursor goes to that ticket, and its project.
+pub fn select_agent(app: &mut App, dir: i32) {
+    let rows = agent_rows(app);
+    if rows.is_empty() {
+        return;
+    }
+    let cur = app
+        .agent_sel
+        .as_deref()
+        .and_then(|id| rows.iter().position(|r| r.ticket == id));
+    let i = match (cur, dir >= 0) {
+        (None, true) => 0,
+        (None, false) => rows.len() - 1,
+        (Some(i), true) => (i + 1).min(rows.len() - 1),
+        (Some(i), false) => i.saturating_sub(1),
+    };
+    select_ticket(app, &rows[i].ticket.clone());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::live::FirstLine;
+    use crate::ticket::{Priority, Question};
+    use serde_json::json;
+    use time::OffsetDateTime;
+
+    fn t(id: &str, project: &str, status: Status) -> Ticket {
+        let when = OffsetDateTime::from_unix_timestamp(1).unwrap();
+        Ticket {
+            id: id.into(),
+            title: Some(format!("title {id}")),
+            project: Some(project.into()),
+            context: None,
+            tags: vec![],
+            priority: Priority::default(),
+            status,
+            created_at: when,
+            attachments: vec![],
+            history: vec![],
+            description: String::new(),
+            pr_url: None,
+            question: (status == Status::NeedsYou).then(|| Question {
+                text: "q".into(),
+                choices: vec![],
+                step: "s".into(),
+                asked_at: when,
+            }),
+            blocked_kind: None,
+            extra: toml::Table::new(),
+        }
+    }
+
+    fn step(name: &str, claude: bool) -> Event {
+        Event::Step {
+            index: 1,
+            total: 3,
+            name: name.into(),
+            attempt: 1,
+            job: None,
+            claude,
+            first_line: FirstLine::default(),
+            steering: false,
+            held: false,
+            ready: None,
+        }
+    }
+
+    fn output(text: &str) -> Event {
+        Event::Output {
+            seq: 1,
+            stream: "stdout".into(),
+            text: text.into(),
+        }
+    }
+
+    fn entry(id: &str, step: &str, claude: bool) -> Value {
+        json!({"id": id, "step": step, "index": 2, "total": 4, "attempt": 1, "claude": claude})
+    }
+
+    /// Runner state: `tickets` entries, and the `chat` map for those with a session.
+    fn runner(entries: &[(&str, &str, bool, bool)]) -> Value {
+        let tickets: Vec<Value> = entries
+            .iter()
+            .map(|(id, s, c, _)| entry(id, s, *c))
+            .collect();
+        let chat: serde_json::Map<String, Value> = entries
+            .iter()
+            .filter(|e| e.3)
+            .map(|e| (e.0.to_string(), json!({"session_id": "sess"})))
+            .collect();
+        json!({"tickets": tickets, "chat": chat})
+    }
+
+    fn ids(app: &App) -> Vec<String> {
+        agent_rows(app).into_iter().map(|r| r.ticket).collect()
+    }
+
+    #[test]
+    fn rows_follow_membership_and_order() {
+        let mut a = App::new();
+        a.tickets = vec![
+            t("R1", "p", Status::InReview),
+            t("W1", "p", Status::Working),
+            t("P1", "p", Status::Working),
+            t("N1", "p", Status::NeedsYou),
+            t("W2", "p", Status::Working),
+            t("B1", "p", Status::Backlog),
+            t("Q1", "p", Status::Queued),
+            t("D1", "p", Status::Done),
+            t("R2", "p", Status::InReview), // in review without a session: not listed
+            t("X1", "q", Status::Working),
+        ];
+        a.runner = Some(runner(&[
+            ("R1", "agent", true, true),
+            ("W1", "agent", true, true),
+            ("P1", "prepare", false, false),
+            ("N1", "agent", true, true),
+            ("W2", "agent", true, true),
+            ("X1", "prepare", false, false),
+        ]));
+        assert_eq!(ids(&a), ["N1", "W1", "W2", "P1", "R1", "X1"]);
+        let rows = agent_rows(&a);
+        assert_eq!(rows[0].mark, AgentMark::NeedsYou);
+        assert_eq!(rows[1].mark, AgentMark::Working);
+        assert_eq!(rows[3].mark, AgentMark::Preparing);
+        assert!(!rows[3].has_session);
+        assert_eq!(rows[4].mark, AgentMark::Idle);
+        assert_eq!(
+            (rows[0].computer.as_str(), rows[0].project.as_str()),
+            ("this Mac", "p")
+        );
+        assert_eq!(rows[0].title, "title N1");
+        assert_eq!(rows[0].step_line, "agent 2/4 · try 1");
+    }
+
+    #[test]
+    fn preparing_ticket_shows_its_prepare_line() {
+        let mut a = App::new();
+        a.tickets = vec![t("P1", "p", Status::Working)];
+        // nothing known yet
+        assert_eq!(agent_rows(&a)[0].step_line, "preparing");
+        a.runner = Some(runner(&[("P1", "prepare", false, false)]));
+        a.apply_live("P1", &step("prepare", false));
+        a.apply_live(
+            "P1",
+            &output("cloning repo\u{1b}[0m\nresolving deltas 40%\r\n"),
+        );
+        let r = &agent_rows(&a)[0];
+        assert_eq!(r.mark, AgentMark::Preparing);
+        assert_eq!(r.step_line, "prepare · resolving deltas 40%");
+    }
+
+    #[test]
+    fn shell_step_shows_its_last_output_line() {
+        let mut a = App::new();
+        a.tickets = vec![t("W1", "p", Status::Working)];
+        a.runner = Some(runner(&[("W1", "check", false, true)]));
+        a.apply_live("W1", &step("check", false));
+        assert_eq!(agent_rows(&a)[0].step_line, "check");
+        a.apply_live("W1", &output("running 3 tests\n\ntest a ... ok\n\n"));
+        a.apply_live("W1", &output("test b ... ok\n"));
+        assert_eq!(agent_rows(&a)[0].step_line, "check · test b ... ok");
+        // output of the earlier step is not shown for the next one
+        a.apply_live("W1", &step("lint", false));
+        assert_eq!(agent_rows(&a)[0].step_line, "check");
+    }
+
+    #[test]
+    fn board_cursor_on_backlog_selects_nothing() {
+        let mut a = App::new();
+        a.tickets = vec![t("W1", "p", Status::Working), t("B1", "p", Status::Backlog)];
+        a.runner = Some(runner(&[("W1", "agent", true, true)]));
+        select_ticket(&mut a, "W1");
+        assert_eq!(a.agent_sel.as_deref(), Some("W1"));
+        assert_eq!(a.followed.as_deref(), Some("W1"));
+        select_ticket(&mut a, "B1");
+        assert_eq!(a.agent_sel, None);
+        assert_eq!(a.ticket.as_deref(), Some("B1"));
+    }
+
+    #[test]
+    fn j_moves_list_and_board_together() {
+        let mut a = App::new();
+        a.tickets = vec![
+            t("W1", "p", Status::Working),
+            t("N1", "q", Status::NeedsYou),
+            t("R1", "p", Status::InReview),
+        ];
+        a.runner = Some(runner(&[
+            ("W1", "agent", true, true),
+            ("N1", "agent", true, true),
+            ("R1", "agent", true, true),
+        ]));
+        assert_eq!(ids(&a), ["W1", "R1", "N1"]);
+        select_agent(&mut a, 1);
+        assert_eq!(a.agent_sel.as_deref(), Some("W1"));
+        select_agent(&mut a, 1);
+        assert_eq!(a.agent_sel.as_deref(), Some("R1"));
+        assert_eq!(a.ticket.as_deref(), Some("R1"));
+        select_agent(&mut a, 1);
+        assert_eq!(a.agent_sel.as_deref(), Some("N1"));
+        assert_eq!(a.ticket.as_deref(), Some("N1"));
+        assert_eq!(a.project.as_deref(), Some("q"));
+        assert_eq!(a.followed.as_deref(), Some("N1"));
+        select_agent(&mut a, 1); // no wrapping
+        assert_eq!(a.agent_sel.as_deref(), Some("N1"));
+        select_agent(&mut a, -1);
+        assert_eq!(a.agent_sel.as_deref(), Some("R1"));
+        assert_eq!(a.ticket.as_deref(), Some("R1"));
+    }
+
+    #[test]
+    fn preparing_to_session_keeps_the_selection() {
+        let mut a = App::new();
+        a.tickets = vec![t("W1", "p", Status::Working), t("P1", "p", Status::Working)];
+        a.runner = Some(runner(&[
+            ("W1", "agent", true, true),
+            ("P1", "prepare", false, false),
+        ]));
+        select_ticket(&mut a, "P1");
+        assert_eq!(a.agent_sel.as_deref(), Some("P1"));
+        assert!(!agent_rows(&a)[1].has_session);
+        // the session appears
+        a.runner = Some(runner(&[
+            ("W1", "agent", true, true),
+            ("P1", "agent", true, true),
+        ]));
+        let rows = agent_rows(&a);
+        assert_eq!(rows[1].ticket, "P1");
+        assert_eq!(rows[1].mark, AgentMark::Working);
+        assert!(rows[1].has_session);
+        select_from_board(&mut a);
+        assert_eq!(a.agent_sel.as_deref(), Some("P1"));
+        assert_eq!(a.followed.as_deref(), Some("P1"));
+    }
+}
