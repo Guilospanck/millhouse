@@ -1,6 +1,8 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import Live from './Live.svelte'
+  import TokenBox from './TokenBox.svelte'
+  import { GITHUB_TOKEN_KIND } from './token-box'
   import {
     addComment,
     deleteAttachment,
@@ -314,6 +316,10 @@
     <p class="warn" role="status">Needs fields: {problems.join(', ')}</p>
   {/if}
   {#if error}<p class="error" role="alert">{error}</p>{/if}
+
+  {#if current.status === 'blocked' && current.blocked_kind === GITHUB_TOKEN_KIND && current.project}
+    <TokenBox project={current.project} reason={current.history.at(-1)?.text} ondone={onchange} />
+  {/if}
 
   <section>
     <label>Title <input bind:value={title} /></label>

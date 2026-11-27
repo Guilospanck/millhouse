@@ -39,6 +39,8 @@ export interface Ticket {
   description: string
   pr_url?: string
   question?: Question
+  /** Why a blocked ticket is blocked, when the runner knows (`github_token`). */
+  blocked_kind?: string | null
 }
 
 export interface OkEntry {
@@ -171,6 +173,8 @@ export interface ProjectEntry {
   description: string | null
   counts: StatusCounts
   problem?: string
+  /** Where to make the repo's GitHub token, and its days left (null: unknown). */
+  github_token?: { link: string; days_left: number | null }
 }
 
 export interface NewProject {
@@ -197,4 +201,10 @@ export interface CreatedProject {
 export interface AddedProject {
   project: ProjectEntry
   note?: string
+}
+
+/** The answer to storing a GitHub token. */
+export interface TokenStored {
+  queued: string[]
+  not_queued: { id: string; error: string }[]
 }

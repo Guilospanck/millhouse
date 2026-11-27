@@ -1,5 +1,5 @@
 import { getToken } from './token'
-import type { AddedProject, Attachment, CreatedProject, ExistingProject, ImageIn, MessageReply, Mode, NewProject, NewTicket, ProjectEntry, RunnerStatus, SavedEvents, SavedRun, Status, Ticket, TicketEntry, TicketPatch } from './types'
+import type { AddedProject, Attachment, CreatedProject, ExistingProject, ImageIn, MessageReply, Mode, NewProject, NewTicket, ProjectEntry, RunnerStatus, SavedEvents, SavedRun, Status, TokenStored, Ticket, TicketEntry, TicketPatch } from './types'
 
 /** An API failure; `status` is the HTTP status. */
 export class ApiError extends Error {
@@ -46,6 +46,9 @@ export const listTickets = () => json<TicketEntry[]>('/api/tickets')
 export const listProjects = () => json<ProjectEntry[]>('/api/projects')
 export const createProject = (p: NewProject) => post<CreatedProject>('/api/projects', p)
 export const addProject = (p: ExistingProject) => post<AddedProject>('/api/projects/existing', p)
+/** Store a project's GitHub token (trimmed); the answer lists the tickets queued. */
+export const storeGithubToken = (project: string, token: string) =>
+  post<TokenStored>(`/api/projects/${enc(project)}/github-token`, { token: token.trim() })
 export const getRunnerStatus = () => json<RunnerStatus>('/api/runner')
 export const getTicket = (id: string) => json<Ticket>(base(id))
 export const createTicket = (t: NewTicket) => post<Ticket>('/api/tickets', t)
