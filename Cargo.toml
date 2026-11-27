@@ -28,6 +28,7 @@ tokio-tungstenite = "0.29.0"
 tokio-util = { version = "0.7.20", features = ["io"] }
 toml = "1.2.1"
 tower-http = { version = "0.7.1", features = ["fs"] }
+vt100 = "0.16.2"
 
 [dev-dependencies]
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
