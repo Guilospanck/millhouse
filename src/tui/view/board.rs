@@ -215,10 +215,15 @@ fn state_line(app: &App, t: &Ticket, w: usize) -> Line<'static> {
         Status::Blocked => {
             let r = blocked_text(t);
             let r = r.lines().next().unwrap_or("");
-            Line::from(vec![
-                Span::styled("✕ ", theme::fg(theme::FAILED)),
-                Span::styled(truncate(r, w.saturating_sub(2)), theme::fg(theme::FAILED)),
-            ])
+            let mut spans = vec![Span::styled("✕ ", theme::fg(theme::FAILED))];
+            let mut room = w.saturating_sub(2);
+            if t.blocked_kind.as_deref() == Some(crate::github_token::GITHUB_TOKEN_KIND) {
+                // the key is two cells wide
+                spans.push(Span::styled("🔑 token ", theme::fg(theme::NEEDS_YOU)));
+                room = room.saturating_sub(9);
+            }
+            spans.push(Span::styled(truncate(r, room), theme::fg(theme::FAILED)));
+            Line::from(spans)
         }
         Status::Working if has_no_step(app, t) && wait_text(app, &t.id).is_some() => {
             waiting_line(app, t, w)

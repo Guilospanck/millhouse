@@ -1,6 +1,6 @@
 //! Keys while an overlay is open.
 
-use super::{Actor, ApiLike, Job, MessageBox, Overlay, Tmux, Ui, select, store};
+use super::{Actor, ApiLike, Job, MessageBox, Overlay, Tmux, Ui, open_link, select, store};
 use crate::images::Sent;
 use crate::runner_state::Mode;
 use crate::tui::editor::{Editor, EditorOut};
@@ -10,6 +10,7 @@ use crate::tui::input::typable;
 use crate::tui::layout::{Layout, Part};
 use crate::tui::mcp_panel::PanelOut;
 use crate::tui::state::{App, SentMsg};
+use crate::tui::token_box::TokenState;
 use crate::tui::view::Hint;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::time::Instant;
@@ -106,6 +107,40 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 }
                 _ => ui.overlay = Some(Overlay::Search(s)),
             },
+            Overlay::Token(mut b) => {
+                if b.state == TokenState::Checking {
+                    // the check runs on; only `esc` closes (its answer is then flashed)
+                    if k.code != KeyCode::Esc {
+                        ui.overlay = Some(Overlay::Token(b));
+                    }
+                    return;
+                }
+                if k.code == KeyCode::Char('o') && k.modifiers.is_empty() && b.field.is_empty() {
+                    let link = b.link.clone();
+                    open_link(app, ui, &link, cfg!(target_os = "macos"), now);
+                    ui.overlay = Some(Overlay::Token(b));
+                    return;
+                }
+                match b.field.key(k) {
+                    FormOut::Cancel => return,
+                    FormOut::Submit if b.field.is_empty() => {
+                        b.state = TokenState::Failed("paste the token first".into());
+                    }
+                    FormOut::Submit => {
+                        ui.jobs.push(Job::StoreToken {
+                            project: b.project.clone(),
+                            token: b.field.take(),
+                        });
+                        b.state = TokenState::Checking;
+                    }
+                    FormOut::None => {
+                        if matches!(b.state, TokenState::Failed(_)) {
+                            b.state = TokenState::Idle;
+                        }
+                    }
+                }
+                ui.overlay = Some(Overlay::Token(b));
+            }
             Overlay::Mcp(mut p) => match p.key(k) {
                 PanelOut::None => ui.overlay = Some(Overlay::Mcp(p)),
                 PanelOut::Close => {}

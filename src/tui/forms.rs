@@ -20,7 +20,7 @@ pub enum FormOut {
 }
 
 /// Plain text typing: a character appends, backspace removes. True when the key was text.
-fn type_text(s: &mut String, k: KeyEvent) -> bool {
+pub fn type_text(s: &mut String, k: KeyEvent) -> bool {
     if k.modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
     {

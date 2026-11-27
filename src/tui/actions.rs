@@ -15,6 +15,7 @@ use super::pane::keys::{encode_key, encode_mouse, encode_paste};
 use super::pane::{Pane, PaneState, clamp_size, next_conn};
 use super::state::{App, LiveFocus, LiveTab, Saved};
 use super::tmux;
+use super::token_box::{Secret, TokenBox, TokenState};
 use super::view::{Hint, Hit, HitMap, project_names};
 use crate::images::Sent;
 use crate::runner_state::Mode;
@@ -51,6 +52,8 @@ pub trait ApiLike {
     async fn add_project(&self, p: &Value) -> Result<Value, ApiErr>;
     async fn refresh_agent_setup(&self, project: &str) -> Result<Vec<Value>, ApiErr>;
     async fn add_comment(&self, id: &str, text: &str) -> Result<(), ApiErr>;
+    /// Store the project's GitHub token; the answer lists the tickets queued.
+    async fn store_github_token(&self, project: &str, token: &str) -> Result<Value, ApiErr>;
     /// `typed` or `cleared`.
     async fn hand_back(&self, id: &str) -> Result<String, ApiErr>;
     async fn ask_before(&self, id: &str, on: bool) -> Result<(), ApiErr>;
@@ -100,6 +103,9 @@ impl ApiLike for Api {
     }
     async fn add_comment(&self, id: &str, text: &str) -> Result<(), ApiErr> {
         Api::add_comment(self, id, text).await
+    }
+    async fn store_github_token(&self, project: &str, token: &str) -> Result<Value, ApiErr> {
+        Api::store_github_token(self, project, token).await
     }
     async fn hand_back(&self, id: &str) -> Result<String, ApiErr> {
         Api::hand_back(self, id).await
@@ -161,6 +167,8 @@ pub enum Overlay {
     Jump(JumpBox),
     Search(String),
     Keys,
+    /// The GitHub token dialog.
+    Token(TokenBox),
     /// The MCP panel.
     Mcp(McpPanel),
 }
@@ -185,6 +193,8 @@ pub struct Ui {
     /// Computers with an MCP command running, kept here so closing and reopening the
     /// panel does not start a second one.
     pub mcp_running: std::collections::BTreeSet<String>,
+    /// Tickets whose token dialog opened on its own already: it opens once for each.
+    pub token_seen: std::collections::BTreeSet<String>,
 }
 
 /// A slow action that runs in the background so the screen and the keys stay alive. The UI
@@ -215,6 +225,11 @@ pub enum Job {
     /// `ctrl-v` in the session: an image on the clipboard goes up to the ticket's share and
     /// its path is typed; with none, the key goes to Claude as it is.
     PanePaste { ticket: String },
+    /// Send the project's GitHub token to the server (which checks and stores it). The
+    /// token shows nothing in `Debug` and is zeroed when the job is dropped.
+    StoreToken { project: String, token: Secret },
+    /// `o` in the token dialog: open GitHub's token page in the browser.
+    OpenLink { url: String },
 }
 
 /// How a `ctrl-v` in the session goes on (see [`Job::PanePaste`]).
@@ -309,6 +324,17 @@ pub async fn run_api_job<A: ApiLike>(api: &A, job: &Job) -> Msg {
             result,
         };
     }
+    if let Job::StoreToken { project, token } = job {
+        let result = api
+            .store_github_token(project, token.expose())
+            .await
+            .map(|r| token_summary(&r))
+            .map_err(|e| clean(&e.message));
+        return Msg::Done {
+            kind: DoneKind::Token,
+            result,
+        };
+    }
     let Job::Project {
         existing,
         body,
@@ -331,6 +357,47 @@ pub async fn run_api_job<A: ApiLike>(api: &A, job: &Job) -> Msg {
     }
 }
 
+/// What storing a token flashes: how many tickets were queued, and any that were not.
+fn token_summary(r: &Value) -> String {
+    let n = r["queued"].as_array().map_or(0, Vec::len);
+    let mut text = match n {
+        0 => "token stored".to_string(),
+        1 => "token stored · ticket queued".to_string(),
+        n => format!("token stored · {n} tickets queued"),
+    };
+    let skipped = r["not_queued"].as_array().map_or(0, Vec::len);
+    if skipped > 0 {
+        text.push_str(&format!(" · {skipped} not queued"));
+    }
+    text
+}
+
+/// Run a [`Job::OpenLink`] (blocking: call it off the UI loop): `open <url>`, for GitHub's
+/// own pages only.
+pub fn run_open_job(job: &Job) -> Msg {
+    let result = match job {
+        Job::OpenLink { url } if url.starts_with("https://github.com/") => {
+            std::process::Command::new("open")
+                .arg(url)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map_err(|e| format!("could not open the page: {e}"))
+                .and_then(|st| {
+                    st.success()
+                        .then(String::new)
+                        .ok_or_else(|| "could not open the page".to_string())
+                })
+        }
+        _ => Err("not a GitHub link".into()),
+    };
+    Msg::Done {
+        kind: DoneKind::Tmux,
+        result,
+    }
+}
+
 /// Run a [`Job::Shell`] (blocking: call it off the UI loop).
 pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
     let result = match job {
@@ -345,6 +412,8 @@ pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
         | Job::RefreshAgents { .. }
         | Job::StartServer { .. }
         | Job::PanePaste { .. }
+        | Job::StoreToken { .. }
+        | Job::OpenLink { .. }
         | Job::Mcp { .. } => Err("not a tmux job".into()),
     };
     Msg::Done {
@@ -399,6 +468,21 @@ pub fn finish(
             }
             app.set_flash(format!("{}: {text}", clean(computer)), now);
         }
+        (DoneKind::Token, r) => match (&mut ui.overlay, r) {
+            (Some(Overlay::Token(b)), Ok(note)) if b.state == TokenState::Checking => {
+                ui.overlay = None;
+                app.needs_reload = true;
+                app.set_flash(note, now);
+            }
+            (Some(Overlay::Token(b)), Err(m)) if b.state == TokenState::Checking => {
+                b.state = TokenState::Failed(m);
+            }
+            // the box was closed meanwhile (or another one is open): flash the outcome
+            (_, r) => {
+                app.needs_reload = true;
+                app.set_flash(r.unwrap_or_else(|m| m), now);
+            }
+        },
         (DoneKind::Tmux, Ok(_)) => {}
         (DoneKind::Tmux, Err(m)) => app.set_flash(m, now),
     }
@@ -489,6 +573,48 @@ fn selected_id(app: &App) -> Option<String> {
     app.ticket.clone()
 }
 
+/// The ticket `t` acts on: the live part's keys act on the ticket it shows.
+fn shell_ticket(app: &App, zoomed_live: bool) -> Option<Ticket> {
+    let (first, then) = if zoomed_live {
+        (app.followed.clone(), selected_id(app))
+    } else {
+        (selected_id(app), app.followed.clone())
+    };
+    first.or(then).and_then(|id| app.find(&id).cloned())
+}
+
+/// Open the token dialog on its own: once for each ticket that is blocked on the token and
+/// followed or selected, and never over another overlay or while the owner is in the
+/// agent's session (a second box waits until the first closes).
+pub fn auto_open_token(app: &App, ui: &mut Ui) {
+    if ui.overlay.is_some() || app.in_session {
+        return;
+    }
+    for id in [app.followed.clone(), app.ticket.clone()]
+        .into_iter()
+        .flatten()
+    {
+        if ui.token_seen.contains(&id) {
+            continue;
+        }
+        if let Some(b) = app.find(&id).and_then(|t| TokenBox::for_ticket(app, t)) {
+            ui.token_seen.insert(id);
+            ui.overlay = Some(Overlay::Token(b));
+            return;
+        }
+    }
+}
+
+/// `o` in the token dialog: open the link on a Mac (off the UI loop), flash it elsewhere.
+fn open_link(app: &mut App, ui: &mut Ui, link: &str, mac: bool, now: Instant) {
+    if mac && link.starts_with("https://github.com/") {
+        ui.jobs.push(Job::OpenLink { url: link.into() });
+        app.set_flash("opening GitHub's token page...", now);
+    } else {
+        app.set_flash(link.to_string(), now);
+    }
+}
+
 impl<A: ApiLike, T: Tmux> Actor<A, T> {
     /// A key press: the open overlay takes it, else it is looked up in the key map.
     pub async fn key(
@@ -505,7 +631,11 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
         if ui.overlay.is_some() {
             return self.overlay_key(app, layout, ui, k, now).await;
         }
+        let zoomed_live = layout.zoom.unwrap_or(layout.focus) == Part::Live;
         let ctx = KeyCtx {
+            token_blocked: shell_ticket(app, zoomed_live)
+                .and_then(|t| TokenBox::for_ticket(app, &t))
+                .is_some(),
             focus: layout.focus,
             zoomed: layout.zoom.is_some(),
             in_session: app.in_session,
@@ -529,6 +659,13 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
     ) {
         if let Some(Overlay::Message(b)) = ui.overlay.as_mut() {
             overlays::paste_into(b, text);
+            return;
+        }
+        if let Some(Overlay::Token(b)) = ui.overlay.as_mut() {
+            if b.state != TokenState::Checking {
+                b.field.paste(text);
+                b.state = TokenState::Idle;
+            }
             return;
         }
         // in the session, or the live part focused on the `claude` tab: one paste for the
@@ -862,14 +999,14 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 }
                 app.needs_reload = true;
             }
+            Action::TokenDialog => {
+                match shell_ticket(app, zoomed_live).and_then(|t| TokenBox::for_ticket(app, &t)) {
+                    Some(b) => ui.overlay = Some(Overlay::Token(b)),
+                    None => app.set_flash("no ticket is blocked on the GitHub token", now),
+                }
+            }
             Action::Shell => {
-                // the live part's keys act on the ticket it shows
-                let (first, then) = if zoomed_live {
-                    (app.followed.clone(), selected_id(app))
-                } else {
-                    (selected_id(app), app.followed.clone())
-                };
-                let Some(t) = first.or(then).and_then(|id| app.find(&id).cloned()) else {
+                let Some(t) = shell_ticket(app, zoomed_live) else {
                     return app.set_flash("no ticket selected", now);
                 };
                 let Some(c) = t.context else {

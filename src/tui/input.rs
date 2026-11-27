@@ -65,6 +65,8 @@ pub enum Action {
     /// `a`: toggle "ask before each step" for the ticket.
     ToggleAskBefore,
     Shell,
+    /// `t` on a ticket blocked on the GitHub token: the dialog that takes it.
+    TokenDialog,
     Search,
     Keys,
     Jump,
@@ -90,6 +92,8 @@ pub struct KeyCtx {
     /// Every key goes to the session pane.
     pub in_session: bool,
     pub live_tab: LiveTab,
+    /// `t` acts on a ticket that is blocked on the GitHub token.
+    pub token_blocked: bool,
 }
 
 /// Every bound key and what it does, for the `?` overlay.
@@ -138,7 +142,10 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     ("p", "hand the session back to the pipeline (/next)"),
     ("a", "toggle ask before each step"),
-    ("t", "shell in the ticket's worktree (tmux)"),
+    (
+        "t",
+        "shell in the ticket's worktree (tmux); on a token-blocked ticket, the token box",
+    ),
     ("G", "follow the end of the live feed"),
     ("/", "search"),
     ("?", "this list"),
@@ -245,6 +252,7 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
             '-' => Hide(Part::Board),
             ']' => Hide(Part::Details),
             'z' => Zoom,
+            't' if ctx.token_blocked => TokenDialog,
             't' => Shell,
             '/' => Search,
             '?' => Keys,

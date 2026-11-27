@@ -2662,3 +2662,25 @@ fn live_hints_follow_tab_and_level() {
         assert!(l.contains(w), "{w} not in {l}");
     }
 }
+
+#[test]
+fn board_marks_token_tickets_and_expiring_projects() {
+    let mut t = ticket("T-1", Status::Blocked);
+    t.blocked_kind = Some("github_token".into());
+    let mut a = app(vec![t, ticket("T-2", Status::Blocked)]);
+    a.set_projects(vec![
+        json!({"name": "proj", "github_token": {"link": "l", "days_left": 3}}),
+    ]);
+    let (b, _) = render(&a, &Layout::default(), 140, 30);
+    let text = body(&b);
+    // the card and the project row (a wide glyph leaves a blank cell after it)
+    assert_eq!(text.matches("🔑").count(), 2, "{text}");
+    assert!(text.contains("🔑  token"), "{text}");
+    assert!(text.contains("⚠ token expires in 3 days"), "{text}");
+    // 8 days left: no warning
+    a.set_projects(vec![
+        json!({"name": "proj", "github_token": {"link": "l", "days_left": 8}}),
+    ]);
+    let (b, _) = render(&a, &Layout::default(), 140, 30);
+    assert!(!body(&b).contains("expires"));
+}

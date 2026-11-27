@@ -4,6 +4,7 @@ use crate::tui::agents::AgentKey;
 use crate::tui::forms::tests::ticket;
 use crate::tui::pane::{Pane, PaneState};
 use crate::tui::state::{LiveFocus, LiveTab};
+use crate::tui::token_box::TokenBox;
 use crate::tui::view::Hit;
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent,
@@ -22,6 +23,8 @@ struct Fake {
     rows: RefCell<Vec<Value>>,
     /// What a hand-back answers (default `typed`).
     handed: RefCell<Option<String>>,
+    /// What storing a token answers.
+    stored: RefCell<Value>,
 }
 
 impl Fake {
@@ -115,6 +118,10 @@ impl ApiLike for &Fake {
     }
     async fn add_comment(&self, id: &str, text: &str) -> Result<(), ApiErr> {
         self.log(format!("add_comment {id} {text}"))
+    }
+    async fn store_github_token(&self, project: &str, token: &str) -> Result<Value, ApiErr> {
+        self.log(format!("store_github_token {project} {token}"))?;
+        Ok(self.stored.borrow().clone())
     }
     async fn hand_back(&self, id: &str) -> Result<String, ApiErr> {
         self.log(format!("hand_back {id}"))?;
@@ -233,7 +240,7 @@ impl Fix {
     async fn run_jobs(&mut self) {
         for job in std::mem::take(&mut self.ui.jobs) {
             let m = match job {
-                Job::Project { .. } | Job::RefreshAgents { .. } => {
+                Job::Project { .. } | Job::RefreshAgents { .. } | Job::StoreToken { .. } => {
                     run_api_job(&&self.fake, &job).await
                 }
                 _ => run_tmux_job(&&self.tmux, &job),
@@ -2939,4 +2946,141 @@ async fn paste_on_the_claude_tab_is_one_paste_never_keys() {
     g.layout.focus = Part::Live;
     g.paste("ix\n").await;
     assert!(!g.app.in_session && g.flash().is_none());
+}
+
+// ---- the GitHub token dialog
+
+/// `fix()` with T-3 blocked on the GitHub token and the project known to GitHub.
+fn token_fix() -> Fix {
+    let mut f = fix();
+    f.app.set_projects(vec![
+        json!({"name": "proj", "repo_url": "https://github.com/acme/widgets.git",
+               "github_token": {"link": "https://github.com/settings/personal-access-tokens/new?x=1", "days_left": null}}),
+        json!({"name": "other"}),
+    ]);
+    let mut tickets = f.app.tickets.clone();
+    for t in &mut tickets {
+        if t.id == "T-3" {
+            t.blocked_kind = Some("github_token".into());
+        }
+    }
+    f.app.set_tickets(tickets);
+    f.select("T-3");
+    f.app.followed = None;
+    f.fake
+        .stored
+        .replace(json!({"queued": ["T-3"], "not_queued": []}));
+    f
+}
+
+fn token_box(f: &Fix) -> &TokenBox {
+    match &f.ui.overlay {
+        Some(Overlay::Token(b)) => b,
+        _ => panic!("no token box"),
+    }
+}
+
+#[tokio::test]
+async fn enter_posts_and_shows_success() {
+    let mut f = token_fix();
+    f.key(KeyCode::Char('t')).await;
+    assert_eq!(token_box(&f).owner_repo, "acme/widgets");
+    f.paste("tok-test\n").await;
+    f.key(KeyCode::Enter).await;
+    assert_eq!(token_box(&f).state, TokenState::Checking);
+    assert!(token_box(&f).field.is_empty());
+    assert!(format!("{:?}", f.ui.jobs).find("tok-test").is_none());
+    f.run_jobs().await;
+    assert_eq!(f.fake.calls(), vec!["store_github_token proj tok-test"]);
+    assert!(f.ui.overlay.is_none());
+    assert_eq!(
+        f.app.flash.as_ref().map(|x| x.0.as_str()),
+        Some("token stored · ticket queued")
+    );
+    assert!(f.app.needs_reload);
+}
+
+#[tokio::test]
+async fn failure_keeps_the_box_with_the_reason_and_an_empty_field() {
+    let mut f = token_fix();
+    f.key(KeyCode::Char('t')).await;
+    f.paste("tok-test").await;
+    f.fake.fail_with(
+        Some(400),
+        "check: GitHub says the token is wrong or expired",
+    );
+    f.key(KeyCode::Enter).await;
+    f.run_jobs().await;
+    let b = token_box(&f);
+    assert_eq!(
+        b.state,
+        TokenState::Failed("check: GitHub says the token is wrong or expired".into())
+    );
+    assert!(b.field.is_empty());
+    // typing again clears the reason
+    f.key(KeyCode::Char('g')).await;
+    assert_eq!(token_box(&f).state, TokenState::Idle);
+    // esc closes and drops the field
+    f.key(KeyCode::Esc).await;
+    assert!(f.ui.overlay.is_none());
+}
+
+#[tokio::test]
+async fn o_opens_the_link_only_with_an_empty_field() {
+    let mut f = token_fix();
+    f.key(KeyCode::Char('t')).await;
+    f.key(KeyCode::Char('o')).await;
+    if cfg!(target_os = "macos") {
+        assert!(
+            matches!(&f.ui.jobs[..], [Job::OpenLink { url }] if url.starts_with("https://github.com/settings"))
+        );
+    } else {
+        assert!(f.ui.jobs.is_empty());
+        assert!(
+            f.app
+                .flash
+                .as_ref()
+                .unwrap()
+                .0
+                .starts_with("https://github.com/")
+        );
+    }
+    f.ui.jobs.clear();
+    f.key(KeyCode::Char('g')).await;
+    f.key(KeyCode::Char('o')).await;
+    assert!(f.ui.jobs.is_empty());
+    assert_eq!(token_box(&f).field.len(), 2);
+}
+
+#[test]
+fn auto_opens_once_and_not_in_session() {
+    let mut f = token_fix();
+    f.app.in_session = true;
+    auto_open_token(&f.app, &mut f.ui);
+    assert!(f.ui.overlay.is_none());
+    f.app.in_session = false;
+    auto_open_token(&f.app, &mut f.ui);
+    assert_eq!(token_box(&f).project, "proj");
+    // closed: it does not come back for the same ticket
+    f.ui.overlay = None;
+    auto_open_token(&f.app, &mut f.ui);
+    assert!(f.ui.overlay.is_none());
+    // a followed ticket counts too, but waits while a box is open
+    f.ui.overlay = Some(Overlay::Keys);
+    f.ui.token_seen.clear();
+    auto_open_token(&f.app, &mut f.ui);
+    assert!(matches!(f.ui.overlay, Some(Overlay::Keys)));
+}
+
+#[tokio::test]
+async fn t_opens_the_box_on_a_token_ticket_and_the_shell_elsewhere() {
+    let mut f = token_fix();
+    f.key(KeyCode::Char('t')).await;
+    assert!(matches!(f.ui.overlay, Some(Overlay::Token(_))));
+    assert!(f.ui.jobs.is_empty());
+    f.ui.overlay = None;
+    f.select("T-1");
+    f.key(KeyCode::Char('t')).await;
+    assert!(f.ui.overlay.is_none());
+    assert!(matches!(&f.ui.jobs[..], [Job::Shell { ticket, .. }] if ticket == "T-1"));
 }

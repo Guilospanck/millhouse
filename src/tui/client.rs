@@ -204,6 +204,8 @@ pub enum DoneKind {
     /// A command of the MCP panel; its text starts with the computer's name and a newline
     /// (see `mcp_panel::done_text`).
     Mcp,
+    /// Storing the GitHub token; its text is what to flash.
+    Token,
 }
 
 /// Waits between reconnect attempts: `delays[n]` before the (n+1)th, the last one for
@@ -586,6 +588,18 @@ impl Api {
         }
         let path = format!("/api/projects/{project}/agent-setup");
         self.post(&path, None, AGENT_SETUP_WAIT).await
+    }
+
+    /// Store the project's GitHub token (checked and put in osh by the server) and queue
+    /// its blocked tickets. The answer is `{"queued": [...], "not_queued": [...]}`. The
+    /// token is only in the request body; no error text of this client carries it.
+    pub async fn store_github_token(&self, project: &str, token: &str) -> Result<Value, ApiErr> {
+        if !file_name_ok(project) {
+            return Err(ApiErr::local(format!("not a project name: {project}")));
+        }
+        let body = serde_json::json!({ "token": token });
+        let path = format!("/api/projects/{project}/github-token");
+        self.post(&path, Some(&body), PROJECT_WAIT).await
     }
 
     /// Add a comment to a ticket.

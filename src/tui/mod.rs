@@ -18,5 +18,6 @@ pub mod run;
 pub mod state;
 pub mod theme;
 pub mod tmux;
+pub mod token_box;
 pub mod tunnel;
 pub mod view;

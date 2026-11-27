@@ -145,11 +145,36 @@ fn tree_rows(app: &App) -> Vec<Row> {
                 spans.push(Span::styled(format!(" {glyph}{n}"), theme::fg(color)));
             }
         }
+        let token = lanes[0].iter().chain(lanes[1].iter()).any(|t| {
+            t.status == Status::Blocked
+                && t.blocked_kind.as_deref() == Some(crate::github_token::GITHUB_TOKEN_KIND)
+        });
+        if token {
+            spans.push(Span::styled(" 🔑 token", theme::fg(theme::NEEDS_YOU)));
+        }
         rows.push(
             Row::new(Line::from(spans))
                 .hit(Hit::Project(name.clone()))
                 .selected(sel),
         );
+
+        if let Some(d) = app
+            .projects
+            .iter()
+            .find(|p| p.get("name").and_then(Value::as_str) == Some(name.as_str()))
+            .and_then(|p| p.get("github_token")?.get("days_left")?.as_i64())
+            .filter(|d| *d <= 7)
+        {
+            let text = match d {
+                ..=0 => "⚠ token expired".to_string(),
+                1 => "⚠ token expires in 1 day".to_string(),
+                d => format!("⚠ token expires in {d} days"),
+            };
+            rows.push(Row::new(Line::from(vec![
+                Span::raw("    "),
+                Span::styled(text, theme::fg(theme::NEEDS_YOU)),
+            ])));
+        }
 
         for t in lanes[0].iter().chain(lanes[1].iter()) {
             if !matches!(t.status, Status::Working | Status::NeedsYou) {

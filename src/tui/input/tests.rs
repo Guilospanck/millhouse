@@ -20,6 +20,7 @@ fn ctx(focus: Part) -> KeyCtx {
         zoomed: false,
         in_session: false,
         live_tab: LiveTab::Claude,
+        token_blocked: false,
     }
 }
 fn steps(focus: Part) -> KeyCtx {
@@ -443,4 +444,14 @@ fn l_and_h_do_not_move_cards_from_the_live_part() {
             Some(Action::MoveCard(Dir::Left))
         );
     }
+}
+
+#[test]
+fn t_is_the_token_dialog_on_a_token_ticket_and_the_shell_elsewhere() {
+    let token = KeyCtx {
+        token_blocked: true,
+        ..ctx(Part::Board)
+    };
+    assert_eq!(key_action(k('t'), token), Some(Action::TokenDialog));
+    assert_eq!(act('t'), Some(Action::Shell));
 }

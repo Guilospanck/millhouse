@@ -5,8 +5,9 @@
 //! reloads) are separate functions with tests.
 
 use super::actions::{
-    Actor, Job, Overlay, RealTmux, Ui, apply_mcp, clean, finish, follow_working, initial_selection,
-    mcp_tick, paste_step, run_api_job, run_pane_paste, run_tmux_job, sync_panes,
+    Actor, Job, Overlay, RealTmux, Ui, apply_mcp, auto_open_token, clean, finish, follow_working,
+    initial_selection, mcp_tick, paste_step, run_api_job, run_open_job, run_pane_paste,
+    run_tmux_job, sync_panes,
 };
 use super::client::{
     Api, ApiErr, DoneKind, Msg, server_port, server_token, spawn_events, spawn_live,
@@ -545,7 +546,15 @@ fn parse_detached(stdout: &str) -> Result<String, String> {
 fn spawn_job(api: Api, job: Job, tx: mpsc::Sender<Msg>) {
     tokio::spawn(async move {
         let m = match job {
-            Job::Project { .. } | Job::RefreshAgents { .. } => run_api_job(&api, &job).await,
+            Job::Project { .. } | Job::RefreshAgents { .. } | Job::StoreToken { .. } => {
+                run_api_job(&api, &job).await
+            }
+            Job::OpenLink { .. } => tokio::task::spawn_blocking(move || run_open_job(&job))
+                .await
+                .unwrap_or_else(|_| Msg::Done {
+                    kind: DoneKind::Tmux,
+                    result: Err("the open task failed".into()),
+                }),
             _ => tokio::task::spawn_blocking(move || run_tmux_job(&RealTmux, &job))
                 .await
                 .unwrap_or_else(|_| Msg::Done {
@@ -847,6 +856,7 @@ async fn event_loop(
         }
         sync_streams(&api, &app, &tx, &mut streams, reloaded);
         fetch_missing(&api, &mut app, &mut tried, layout.zoom.is_some()).await;
+        auto_open_token(&app, &mut ui);
         fetch_saved(&api, &mut app, &tx);
         if let Err(e) = terminal.size() {
             break Err(e);

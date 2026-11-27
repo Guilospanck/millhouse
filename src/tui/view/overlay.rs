@@ -9,6 +9,7 @@ use crate::tui::forms::{
 use crate::tui::input::{keys, newline_key};
 use crate::tui::state::App;
 use crate::tui::theme;
+use crate::tui::token_box::{TokenBox, TokenState};
 use crate::tui::view::{Hint, HitMap};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -79,6 +80,7 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
             ticket_lines(t),
         ),
         Overlay::Project(p) => ("new project".into(), project_lines(p)),
+        Overlay::Token(b) => (b.title(), token_lines(b, text_w(f.area()))),
     };
     let area = f.area();
     // the key list has long lines
@@ -200,6 +202,61 @@ fn message_head(hint: &Hint) -> Line<'static> {
         }
         h => Line::styled(h.line(), theme::bold(theme::YOU)),
     }
+}
+
+/// Cut `text` into lines of at most `w` characters at spaces; later lines start with `indent`.
+fn wrap(text: &str, w: usize, indent: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let fits = line.chars().count() + 1 + word.chars().count() <= w;
+        if !line.is_empty() && !fits {
+            out.push(std::mem::take(&mut line));
+            line.push_str(indent);
+            line.push_str(word);
+        } else {
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+    }
+    out.push(line);
+    out
+}
+
+/// The token dialog: why, the steps, the masked field and the state. The field shows a `•`
+/// for each character and never the text.
+fn token_lines(b: &TokenBox, w: usize) -> Vec<Line<'static>> {
+    let mut v = vec![
+        Line::styled(b.why_line(), theme::fg(theme::FAILED)),
+        Line::raw(""),
+    ];
+    for step in b.steps() {
+        for l in wrap(&step, w, "   ") {
+            v.push(Line::styled(l, theme::text()));
+        }
+    }
+    v.push(Line::raw(""));
+    let dots = b.field.dots(w.saturating_sub(9));
+    v.push(Line::from(vec![
+        Span::styled("token  ", theme::faint()),
+        Span::styled(format!("{dots}{CURSOR}"), theme::text()),
+    ]));
+    match &b.state {
+        TokenState::Idle => {}
+        TokenState::Checking => v.push(Line::styled("checking the token…", theme::faint())),
+        TokenState::Failed(e) => {
+            for l in wrap(e, w, "") {
+                v.push(Line::styled(l, theme::fg(theme::FAILED)));
+            }
+        }
+    }
+    v.push(Line::styled(
+        "o opens the page · enter stores the token · esc cancels",
+        theme::faint(),
+    ));
+    v
 }
 
 fn box_w(area: Rect) -> u16 {
@@ -428,6 +485,30 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn masked_field_never_draws_the_text() {
+        use crate::tui::token_box::{Masked, TokenState, TokenWhy};
+        let mut field = Masked::default();
+        field.paste("tok-test-zq");
+        let b = TokenBox {
+            project: "proj".into(),
+            owner_repo: "acme/widgets".into(),
+            link: "https://github.com/x".into(),
+            why: TokenWhy::Refused,
+            field,
+            state: TokenState::Idle,
+        };
+        let s = screen(&Overlay::Token(b), 100, 30);
+        assert!(s.contains("GitHub token for acme/widgets"), "{s}");
+        assert!(s.contains("4. paste it here and press enter"), "{s}");
+        assert!(s.contains(&"•".repeat(11)), "{s}");
+        for c in ['z', 'q', '-'] {
+            // the title and the steps hold letters, so look at the field's row alone
+            let row = s.lines().find(|l| l.contains('•')).unwrap();
+            assert!(!row.contains(c), "{row}");
+        }
     }
 
     #[test]
