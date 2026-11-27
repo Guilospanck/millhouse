@@ -17,7 +17,8 @@ use super::computers::{self, Computer, Outcome, Runner, fetch_token, outcome_tex
 use super::layout::{Layout, Part};
 use super::mcp_panel::{Limits, done_text, run_job_with_calls};
 use super::pane;
-use super::state::{App, SAVED_PAGE};
+use super::reader::PAGE;
+use super::state::App;
 use super::tunnel::Tunnel;
 use super::view::{self, HitMap, overlay};
 use crate::ticket::{Status, Ticket};
@@ -549,28 +550,19 @@ fn spawn_job(api: Api, job: Job, tx: mpsc::Sender<Msg>) {
     });
 }
 
-/// Fetch the next page of the saved step the zoomed details show, when one is wanted.
-fn fetch_saved(api: &Api, app: &mut App, tx: &mpsc::Sender<Msg>) {
-    let Some((ticket, run, step, after)) = app.saved_wanted() else {
+/// Fetch the next page of the saved step the reader shows, when one is wanted.
+fn fetch_reader(api: &Api, ui: &mut Ui, tx: &mpsc::Sender<Msg>) {
+    let Some(Overlay::Reader(r)) = &mut ui.overlay else {
         return;
     };
-    let Some(s) = app
-        .runs
-        .get(&ticket)
-        .and_then(|r| r.get(run))
-        .and_then(|r| {
-            r.steps
-                .get(step)
-                .map(|s| (r.started.clone(), s.file.clone()))
-        })
-    else {
+    let Some((ticket, started, file, after)) = r.wanted() else {
         return;
     };
-    app.saved_started();
+    r.started();
     let (api, tx) = (api.clone(), tx.clone());
     tokio::spawn(async move {
         let result = api
-            .saved_page(&ticket, &s.0, &s.1, after, SAVED_PAGE)
+            .saved_page(&ticket, &started, &file, after, PAGE)
             .await
             .map_err(|e| e.message)
             .and_then(|v| {
@@ -580,10 +572,10 @@ fn fetch_saved(api: &Api, app: &mut App, tx: &mpsc::Sender<Msg>) {
                 Ok((events, next))
             });
         let _ = tx
-            .send(Msg::SavedPage {
+            .send(Msg::ReaderPage {
                 ticket,
-                run,
-                step,
+                started,
+                file,
                 after,
                 result,
             })
@@ -610,6 +602,17 @@ fn apply_msg(app: &mut App, ui: &mut Ui, m: Msg) {
     match m {
         Msg::Done { kind, result } => finish(app, ui, kind, result, Instant::now()),
         m @ Msg::McpStatus { .. } => apply_mcp(ui, m, Instant::now()),
+        Msg::ReaderPage {
+            ticket,
+            started,
+            file,
+            after,
+            result,
+        } => {
+            if let Some(Overlay::Reader(r)) = &mut ui.overlay {
+                r.apply_page(&ticket, &started, &file, after, result);
+            }
+        }
         Msg::PanePaste { ticket, step } => paste_step(app, &ticket, step, Instant::now()),
         m => app.apply(m),
     }
@@ -847,14 +850,16 @@ async fn event_loop(
         )
         .await;
         auto_open_token(&app, &mut ui);
-        fetch_saved(&api, &mut app, &tx);
+        fetch_reader(&api, &mut ui, &tx);
         if let Err(e) = terminal.size() {
             break Err(e);
         }
         let drawn = terminal.draw(|f| {
             match &ui.overlay {
                 // The panel takes over the screen: no board below it, and the mouse reaches it.
-                Some(o @ Overlay::Mcp(_)) => hits = overlay::draw(f, &app, o),
+                Some(o @ (Overlay::Mcp(_) | Overlay::Reader(_))) => {
+                    hits = overlay::draw(f, &app, o)
+                }
                 Some(o) => {
                     hits = view::draw(f, &app, &layout);
                     overlay::draw(f, &app, o);

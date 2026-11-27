@@ -11,36 +11,6 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 const FLASH: Duration = Duration::from_secs(5);
-/// Events fetched per page of a saved step.
-pub const SAVED_PAGE: usize = 200;
-
-/// A saved step's events as fetched so far, page by page, for the zoomed details.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Saved {
-    pub ticket: String,
-    pub run: usize,
-    pub step: usize,
-    pub events: Vec<Event>,
-    /// The `after` of the next page; None when everything is loaded (or a page failed).
-    pub next: Option<u64>,
-    pub loading: bool,
-    pub error: Option<String>,
-}
-
-impl Saved {
-    pub fn new(ticket: &str, run: usize, step: usize) -> Saved {
-        Saved {
-            ticket: ticket.to_string(),
-            run,
-            step,
-            events: vec![],
-            next: Some(0),
-            loading: false,
-            error: None,
-        }
-    }
-}
-
 pub struct App {
     /// The computer whose board this is: `this Mac` or a name from `computers.toml`.
     pub computer: String,
@@ -95,17 +65,10 @@ pub struct App {
     pub details_shown: Cell<Option<usize>>,
     /// The line of the selected step row in the details (set by the drawing).
     pub details_step_line: Cell<Option<usize>>,
-    /// The saved step chosen in the zoomed details: (run, step).
-    pub run_sel: Option<(usize, usize)>,
     /// Lines the details part is scrolled down.
     pub details_scroll: usize,
     /// The board filter kept by `/` then enter (case-insensitive); None shows everything.
     pub search: Option<String>,
-    /// The saved step shown in the zoomed details.
-    pub saved: Option<Saved>,
-    /// Set by the drawing when the zoomed details show their last line: the next page of
-    /// the saved step is wanted.
-    pub saved_at_end: Cell<bool>,
     /// The terminal reports shift-enter apart from enter (the keyboard enhancement is on):
     /// the hints name `shift-enter` for a new line, else `alt-enter`.
     pub shift_enter: bool,
@@ -154,15 +117,12 @@ impl Default for App {
             details_follow: Cell::new(false),
             details_shown: Cell::new(None),
             details_step_line: Cell::new(None),
-            run_sel: None,
             details_scroll: 0,
             search: None,
             in_session: false,
             panes: BTreeMap::new(),
             pane_size: Cell::new((120, 40)),
             pane_origin: Cell::new((0, 0)),
-            saved: None,
-            saved_at_end: Cell::new(false),
             shift_enter: false,
         }
     }
@@ -257,48 +217,10 @@ impl App {
             }
             Msg::StreamDown { .. } | Msg::StreamUp { .. } => {}
             // The UI loop handles these with the overlay state (see `actions::finish`).
-            Msg::Done { .. } | Msg::McpStatus { .. } | Msg::PanePaste { .. } => {}
-            Msg::SavedPage {
-                ticket,
-                run,
-                step,
-                after,
-                result,
-            } => {
-                let Some(s) = self.saved.as_mut().filter(|s| {
-                    (&s.ticket, s.run, s.step, Some(after)) == (&ticket, run, step, s.next)
-                }) else {
-                    return;
-                };
-                s.loading = false;
-                match result {
-                    Ok((events, next)) => {
-                        s.events.extend(events);
-                        s.next = next;
-                    }
-                    Err(m) => {
-                        s.error = Some(m);
-                        s.next = None;
-                    }
-                }
-            }
-        }
-    }
-
-    /// The next page of the saved step to fetch: (ticket, run, step, after). Wanted for a
-    /// step with nothing loaded yet, and again whenever the details show their last line.
-    pub fn saved_wanted(&self) -> Option<(String, usize, usize, u64)> {
-        let s = self.saved.as_ref()?;
-        let after = s.next?;
-        (!s.loading && (s.events.is_empty() || self.saved_at_end.get()))
-            .then(|| (s.ticket.clone(), s.run, s.step, after))
-    }
-
-    /// The fetch of that page has started.
-    pub fn saved_started(&mut self) {
-        self.saved_at_end.set(false);
-        if let Some(s) = self.saved.as_mut() {
-            s.loading = true;
+            Msg::Done { .. }
+            | Msg::McpStatus { .. }
+            | Msg::PanePaste { .. }
+            | Msg::ReaderPage { .. } => {}
         }
     }
 
@@ -552,67 +474,6 @@ mod tests {
             what: "live T-1".into(),
         });
         assert!(!a.reachable, "only the events stream brings it back");
-    }
-
-    #[test]
-    fn saved_pages_append_in_order_and_ask_for_more_at_the_end() {
-        let mut a = App::new();
-        a.saved = Some(Saved::new("T", 0, 1));
-        assert_eq!(a.saved_wanted(), Some(("T".into(), 0, 1, 0)));
-        a.saved_started();
-        assert_eq!(a.saved_wanted(), None, "one page at a time");
-        let ev = |seq| Event::Note {
-            seq,
-            text: "x".into(),
-        };
-        a.apply(Msg::SavedPage {
-            ticket: "T".into(),
-            run: 0,
-            step: 1,
-            after: 0,
-            result: Ok((vec![ev(1), ev(2)], Some(2))),
-        });
-        // loaded, but the last line is not on screen yet
-        assert_eq!(a.saved_wanted(), None);
-        a.saved_at_end.set(true);
-        assert_eq!(a.saved_wanted(), Some(("T".into(), 0, 1, 2)));
-        a.saved_started();
-        // a page for another step, or an old `after`, is dropped
-        a.apply(Msg::SavedPage {
-            ticket: "T".into(),
-            run: 0,
-            step: 1,
-            after: 0,
-            result: Ok((vec![ev(9)], None)),
-        });
-        assert_eq!(a.saved.as_ref().unwrap().events.len(), 2);
-        a.apply(Msg::SavedPage {
-            ticket: "T".into(),
-            run: 0,
-            step: 1,
-            after: 2,
-            result: Ok((vec![ev(3)], None)),
-        });
-        let s = a.saved.as_ref().unwrap();
-        assert_eq!((s.events.len(), s.next, s.loading), (3, None, false));
-        a.saved_at_end.set(true);
-        assert_eq!(a.saved_wanted(), None, "everything is loaded");
-    }
-
-    #[test]
-    fn a_failed_saved_page_stops_the_fetching_and_shows_the_reason() {
-        let mut a = App::new();
-        a.saved = Some(Saved::new("T", 0, 0));
-        a.saved_started();
-        a.apply(Msg::SavedPage {
-            ticket: "T".into(),
-            run: 0,
-            step: 0,
-            after: 0,
-            result: Err("no such step".into()),
-        });
-        assert_eq!(a.saved_wanted(), None);
-        assert_eq!(a.saved.unwrap().error.as_deref(), Some("no such step"));
     }
 
     #[test]

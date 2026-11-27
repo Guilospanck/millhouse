@@ -32,7 +32,7 @@ use crate::session_ctl::{
 use crate::session_events::{Report, SessionEvent, SessionView, Stamped, Verdict, parse_line};
 use crate::store::{self, Filter, IfStatus, Store, StoreError, TicketEntry};
 use crate::ticket::{Context, Priority, Question, Status, Ticket};
-use crate::transcripts::{FORMAT_SESSION, StepMeta, Transcripts};
+use crate::transcripts::{FORMAT_SESSION, FORMAT_SHELL, StepMeta, Transcripts};
 use crate::usage::Usage as WindowUsage;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -4844,7 +4844,40 @@ impl<T: OshTransport> Runner<T> {
         // Known now, after a start or a restart: a viewer can follow it.
         self.inner.status.set_job(id, job);
         let info = self.follow_stage(id, &step, job, started.is_none()).await?;
+        self.save_shell_step(id, plan, &step, job, &info);
         self.judge_job(&step, job, &info).await
+    }
+
+    /// Start saving the plain output of shell step `step` (job `job`, which ended as `info`
+    /// says) in a task of its own, so a reader can show it afterwards. Nothing is saved
+    /// without a transcript store.
+    fn save_shell_step(
+        &self,
+        id: &str,
+        plan: &SavedPlan,
+        step: &PlanStep,
+        job: &str,
+        info: &JobInfo,
+    ) {
+        let Some(t) = &self.inner.transcripts else {
+            return;
+        };
+        let ok = info.state == JobState::Exited && info.exit_code == Some(0);
+        let meta = StepMeta {
+            index: plan.index + 1,
+            name: step.name.clone(),
+            attempt: plan.attempt,
+            job: job.to_string(),
+            file: String::new(),
+            bytes: 0,
+            turns: None,
+            cost_usd: None,
+            outcome: Some(if ok { "success" } else { "error" }.to_string()),
+            marks: Vec::new(),
+            format: FORMAT_SHELL.into(),
+            secs: self.step_secs(id, plan.index + 1, plan.attempt),
+        };
+        self.spawn_save(t.clone(), id, &plan.started, plan.index, meta, None);
     }
 
     /// Put question `a` of step `step` on ticket `id` and set it `needs_you`, if it is

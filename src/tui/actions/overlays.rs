@@ -6,6 +6,7 @@ use crate::tui::forms::{FormOut, JumpCmd, JumpItem, JumpOut};
 use crate::tui::input::typable;
 use crate::tui::layout::{Layout, Part};
 use crate::tui::mcp_panel::PanelOut;
+use crate::tui::reader::Out;
 use crate::tui::state::App;
 use crate::tui::token_box::TokenState;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -24,6 +25,13 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
         match o {
             // any key closes the list
             Overlay::Keys => {}
+            Overlay::Reader(mut r) => match r.key(k) {
+                Out::Close => {
+                    layout.focus = r.focus;
+                    app.in_session = false;
+                }
+                Out::Stay => ui.overlay = Some(Overlay::Reader(r)),
+            },
             Overlay::Search(mut s) => match k.code {
                 KeyCode::Esc => app.search = None,
                 KeyCode::Enter => app.search = Some(s).filter(|s| !s.is_empty()),

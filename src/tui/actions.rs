@@ -13,7 +13,7 @@ use super::layout::{Layout, Part};
 use super::mcp_panel::{self, McpPanel, McpWhat, PanelOut};
 use super::pane::keys::{encode_key, encode_mouse, encode_paste};
 use super::pane::{Pane, PaneState, clamp_size, next_conn};
-use super::state::{App, Saved};
+use super::state::App;
 use super::tmux;
 use super::token_box::{Secret, TokenBox, TokenState};
 use super::view::{Hit, HitMap, project_names};
@@ -154,6 +154,8 @@ pub enum Overlay {
     Token(TokenBox),
     /// The MCP panel.
     Mcp(McpPanel),
+    /// The transcript reader of a step (full screen).
+    Reader(Box<super::reader::Reader>),
 }
 
 /// What is open over the screen, and the few facts the UI loop sets.
@@ -655,6 +657,10 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
         text: &str,
         now: Instant,
     ) {
+        // the reader takes no paste (and the pane below it none either)
+        if matches!(ui.overlay, Some(Overlay::Reader(_))) {
+            return;
+        }
         if let Some(Overlay::Token(b)) = ui.overlay.as_mut() {
             if b.state != TokenState::Checking {
                 b.field.paste(text);
@@ -700,6 +706,14 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
         hits: &HitMap,
         now: Instant,
     ) {
+        if let Some(Overlay::Reader(r)) = &ui.overlay {
+            match e.kind {
+                MouseEventKind::ScrollDown => r.wheel(true),
+                MouseEventKind::ScrollUp => r.wheel(false),
+                _ => {}
+            }
+            return;
+        }
         if ui.overlay.is_some() && !matches!(ui.overlay, Some(Overlay::Mcp(_))) {
             return;
         }
@@ -770,8 +784,14 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                     Box::pin(self.perform(app, layout, ui, a, now)).await;
                 }
             }
-            // The reader is Task 6's: until it exists the row only asks for it.
-            Action::OpenReader(_) => {}
+            Action::OpenReader(row) => {
+                if let Some(id) = app.ticket.clone() {
+                    // Over everything: the pane gets no keys, and `esc` gives the focus back.
+                    app.in_session = false;
+                    let r = crate::tui::reader::Reader::open(app, &id, &row, layout.focus);
+                    ui.overlay = Some(Overlay::Reader(Box::new(r)));
+                }
+            }
             Action::NewTicket => {
                 let f = TicketForm::new_ticket(project_names(app), app.project.as_deref());
                 ui.overlay = Some(Overlay::Ticket(Box::new(f)));
@@ -1259,11 +1279,6 @@ fn click(app: &mut App, layout: &mut Layout, ui: &mut Ui, h: Hit, now: Instant) 
             layout.focus = Part::Left;
         }
         Hit::McpBlock(_) | Hit::McpKey(..) => mcp_click(ui, &h),
-        Hit::RunStep(id, run, step) => {
-            app.run_sel = Some((run, step));
-            app.saved = Some(Saved::new(&id, run, step));
-            layout.focus = Part::Details;
-        }
     }
 }
 

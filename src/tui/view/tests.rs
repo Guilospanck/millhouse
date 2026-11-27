@@ -408,7 +408,7 @@ fn details_shows_pr_number() {
 }
 
 #[test]
-fn details_zoom_lists_runs_and_history() {
+fn details_zoom_lists_the_history() {
     let mut t = ticket("W-1", Status::Working);
     t.history = vec![HistoryEntry {
         at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
@@ -437,17 +437,14 @@ fn details_zoom_lists_runs_and_history() {
             }],
         }],
     );
-    let (b, hits) = render(&a, &zoom(Part::Details), 100, 40);
+    let (b, _) = render(&a, &zoom(Part::Details), 100, 40);
     let t = all(&b);
+    assert!(t.contains("history"), "{t}");
+    assert!(t.contains("queued it") && t.contains("owner"));
     assert!(
-        t.contains("runs") && t.contains("20261121T101010") && t.contains("history"),
+        !t.contains("none saved") && !t.contains("transcript"),
         "{t}"
     );
-    assert!(t.contains("queued it") && t.contains("owner"));
-    assert!(hits.area_of(&Hit::RunStep("W-1".into(), 0, 0)).is_some());
-    // unzoomed details do not list them
-    let (b, _) = render(&a, &Layout::default(), 140, 40);
-    assert!(!all(&b).contains("20261121T101010"));
 }
 
 #[test]
@@ -569,7 +566,7 @@ fn a_failed_end_event_is_red_and_a_successful_one_green() {
 }
 
 #[test]
-fn the_zoomed_details_show_the_saved_transcript_and_ask_for_more_at_the_end() {
+fn zoomed_details_no_longer_has_its_own_reader() {
     let mut a = app(vec![ticket("W-1", Status::Working)]);
     a.ticket = Some("W-1".into());
     a.set_runs(
@@ -592,28 +589,14 @@ fn the_zoomed_details_show_the_saved_transcript_and_ask_for_more_at_the_end() {
             }],
         }],
     );
-    let mut s = crate::tui::state::Saved::new("W-1", 0, 0);
-    s.events.push(Event::Note {
-        seq: 1,
-        text: "saved line one".into(),
-    });
-    s.next = Some(1);
-    a.saved = Some(s);
     let (b, _) = render(&a, &zoom(Part::Details), 100, 60);
     let t = all(&b);
+    // no list of saved steps to click, no transcript below it: the reader is the one way
     assert!(
-        t.contains("transcript · prepare") && t.contains("saved line one"),
+        !t.contains("transcript ·") && !t.contains("scroll for more"),
         "{t}"
     );
-    assert!(
-        a.saved_at_end.get(),
-        "everything fits: the end is on screen"
-    );
-    assert!(t.contains("scroll for more"));
-    // scrolled past nothing yet on a short terminal: the end is not shown
-    a.saved_at_end.set(false);
-    let _ = render(&a, &zoom(Part::Details), 100, 12);
-    assert!(!a.saved_at_end.get());
+    assert!(!t.contains("0-prepare.jsonl"), "{t}");
 }
 
 #[test]

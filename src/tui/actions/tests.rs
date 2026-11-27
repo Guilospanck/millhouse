@@ -1252,7 +1252,6 @@ fn hits() -> HitMap {
         Hit::Agent("T-1".into(), AgentKey::Main),
     );
     h.push(Rect::new(0, 62, 10, 1), Hit::AgentRow("T-5".into()));
-    h.push(Rect::new(0, 63, 10, 1), Hit::RunStep("T-8".into(), 1, 2));
     h
 }
 
@@ -1373,9 +1372,6 @@ async fn other_clicks_select_and_focus() {
     assert_eq!(f.app.ticket.as_deref(), Some("T-5"));
     assert!(!f.app.in_session);
     assert_eq!(f.layout.focus, Part::Live);
-    f.act(Action::Click(Hit::RunStep("T-8".into(), 1, 2))).await;
-    assert_eq!(f.app.run_sel, Some((1, 2)));
-    assert_eq!(f.layout.focus, Part::Details);
     f.app.project = Some("proj".into());
     f.act(Action::Click(Hit::Lane(4))).await;
     assert_eq!(f.app.ticket.as_deref(), Some("T-6"));
@@ -1512,20 +1508,6 @@ async fn the_search_box_ignores_private_use_characters() {
     f.type_str("a").await;
     f.key(KeyCode::Enter).await;
     assert_eq!(f.app.search.as_deref(), Some("a"));
-}
-
-#[tokio::test]
-async fn clicking_a_saved_step_starts_its_transcript_and_a_new_ticket_drops_it() {
-    let mut f = fix();
-    f.select("T-1");
-    f.act(Action::Click(Hit::RunStep("T-1".into(), 0, 2))).await;
-    let s = f.app.saved.clone().unwrap();
-    assert_eq!(
-        (s.ticket.as_str(), s.run, s.step, s.next),
-        ("T-1", 0, 2, Some(0))
-    );
-    crate::tui::actions::select_ticket(&mut f.app, "T-6");
-    assert!(f.app.saved.is_none());
 }
 
 #[test]
@@ -2620,5 +2602,59 @@ async fn enter_on_a_selected_row_is_the_steps_action_and_not_open() {
     f.key(KeyCode::Char('j')).await;
     f.key(KeyCode::Enter).await;
     assert_eq!(f.app.followed, None, "not the ticket's open");
+    assert!(
+        matches!(f.ui.overlay, Some(Overlay::Reader(_))),
+        "it opens the step's reader"
+    );
+}
+
+#[tokio::test]
+async fn esc_returns_focus_and_not_into_the_session() {
+    use crate::tui::steps::{RunRef, StepRow, StepState};
+    let mut f = fix();
+    f.select("T-1");
+    f.layout.focus = Part::Details;
+    f.app.in_session = true;
+    let row = StepRow {
+        run: RunRef::Current,
+        index: 1,
+        name: "prepare".into(),
+        attempt: 1,
+        state: StepState::Done,
+        secs: None,
+        cost_usd: None,
+        saved: Some(("20261121T101010".into(), "00-j.jsonl".into())),
+        claude: false,
+    };
+    f.act(Action::OpenReader(row)).await;
+    assert!(matches!(f.ui.overlay, Some(Overlay::Reader(_))));
+    assert!(!f.app.in_session, "opening leaves the session");
+    // keys go to the reader, not to the board, the details or the pane
+    f.key(KeyCode::Char('j')).await;
+    f.key(KeyCode::Char('i')).await;
+    f.key(KeyCode::Enter).await;
+    assert!(matches!(f.ui.overlay, Some(Overlay::Reader(_))));
+    assert!(!f.app.in_session);
+    assert_eq!(f.layout.focus, Part::Details);
+    f.layout.focus = Part::Board;
+    f.key(KeyCode::Esc).await;
     assert!(f.ui.overlay.is_none());
+    assert_eq!(f.layout.focus, Part::Details, "the focus it had before");
+    assert!(!f.app.in_session, "not back into the session");
+    // `q` closes it too
+    f.app.in_session = true;
+    f.act(Action::OpenReader(StepRow {
+        run: RunRef::Current,
+        index: 1,
+        name: "prepare".into(),
+        attempt: 1,
+        state: StepState::Done,
+        secs: None,
+        cost_usd: None,
+        saved: None,
+        claude: false,
+    }))
+    .await;
+    f.key(KeyCode::Char('q')).await;
+    assert!(f.ui.overlay.is_none() && !f.app.in_session);
 }

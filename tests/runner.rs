@@ -2552,6 +2552,46 @@ mod playbooks {
     const ROADBLOCK: &str = "runner: try ";
     const CARGO_TEST: &str = "[[after]]\nrun = \"cargo test\"\n";
 
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_shell_step_is_saved_with_its_output() {
+        let env = sim(&[("base.toml", CARGO_TEST)], |c| match c {
+            Cmd::Prepare => (0, "cloning...\nready\n".into()),
+            Cmd::Run(t) if t == "cargo test" => (0, "test result: ok\n".into()),
+            _ => (0, String::new()),
+        });
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        run_once(&env).await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        let ts = Transcripts::new(&env.dir.path().join(TRANSCRIPTS_HOME));
+        let runs = ts.runs(&id);
+        let saved = |name: &str| {
+            let step = runs[0]
+                .steps
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("no saved {name} step in {:?}", runs[0].steps));
+            let (events, next) = ts
+                .read_page(&id, &runs[0].started, &step.file, 0, 10)
+                .unwrap();
+            assert_eq!(next, None);
+            let lines: Vec<String> = events
+                .iter()
+                .filter_map(|e| match e {
+                    millhouse::live::Event::Output { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+            (step.clone(), lines)
+        };
+        let (prepare, lines) = saved("prepare");
+        assert_eq!(prepare.format, "shell");
+        assert_eq!(prepare.outcome.as_deref(), Some("success"));
+        assert!(prepare.secs.is_some());
+        assert_eq!(lines, ["cloning...", "ready"]);
+        let (_, lines) = saved("cargo test");
+        assert_eq!(lines, ["test result: ok"]);
+    }
+
     /// `cargo test` fails with `out` on its first `fails` runs, then passes.
     fn flaky_tests(
         fails: usize,

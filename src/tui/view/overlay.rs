@@ -24,13 +24,17 @@ pub fn draw(f: &mut Frame, app: &App, o: &Overlay) -> HitMap {
     if let Overlay::Mcp(p) = o {
         return super::draw_mcp(f, app, p);
     }
+    if let Overlay::Reader(r) = o {
+        draw_reader(f, app, r);
+        return HitMap::default();
+    }
     draw_box(f, app, o);
     HitMap::default()
 }
 
 fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
     let (title, lines) = match o {
-        Overlay::Mcp(_) => return,
+        Overlay::Mcp(_) | Overlay::Reader(_) => return,
         Overlay::Keys => (
             "keys".to_string(),
             keys(app.shift_enter)
@@ -107,6 +111,76 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
     let inner = block.inner(r);
     f.render_widget(block, r);
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// The reader's hint row.
+pub const READER_HINT: &str = "j/k scroll · g/G top/end · / search · n/N next/prev · esc close";
+
+/// The transcript reader: the whole screen, the title on top, the hint row at the bottom.
+pub fn draw_reader(f: &mut Frame, app: &App, r: &crate::tui::reader::Reader) {
+    let area = f.area();
+    f.render_widget(
+        Block::new().style(theme::text().bg(theme::paint(theme::BG))),
+        area,
+    );
+    if area.width == 0 || area.height < 3 {
+        return;
+    }
+    let w = area.width as usize;
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            theme::truncate(&r.title, w),
+            theme::bold(theme::BRIGHT),
+        )),
+        Rect::new(area.x, area.y, area.width, 1),
+    );
+    let body = Rect::new(area.x, area.y + 1, area.width, area.height - 2);
+    let mut lines = r.lines(app, w);
+    let empty = lines.is_empty();
+    if let Some(l) = r.footer(empty) {
+        lines.push(l);
+    }
+    let top = r.place(&lines, body.height as usize);
+    let current = r.current.get();
+    let rows: Vec<Line> = lines
+        .into_iter()
+        .enumerate()
+        .skip(top)
+        .take(body.height as usize)
+        .map(|(i, l)| {
+            if current == Some(i) {
+                l.patch_style(theme::selected(theme::BRIGHT))
+            } else if r.matched(&l) {
+                l.patch_style(theme::fg(theme::AMBER))
+            } else {
+                l
+            }
+        })
+        .collect();
+    f.render_widget(Paragraph::new(rows), body);
+    let foot = match &r.typing {
+        Some(t) => Line::from(vec![
+            Span::styled("/ ", theme::faint()),
+            Span::styled(format!("{t}{CURSOR}"), theme::text()),
+        ]),
+        None => {
+            let mut spans = vec![];
+            if !r.query.is_empty() {
+                let n = r.found.get();
+                let at = r.rank.get().map_or(String::new(), |k| format!("{k}/"));
+                spans.push(Span::styled(
+                    format!("/{} · {at}{n}   ", r.query),
+                    theme::fg(theme::AMBER),
+                ));
+            }
+            spans.push(Span::styled(READER_HINT, theme::faint()));
+            Line::from(spans)
+        }
+    };
+    f.render_widget(
+        Paragraph::new(foot),
+        Rect::new(area.x, area.bottom() - 1, area.width, 1),
+    );
 }
 
 /// Cut `text` into lines of at most `w` characters at spaces; later lines start with `indent`.

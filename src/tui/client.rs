@@ -181,12 +181,12 @@ pub enum Msg {
         ticket: String,
         step: super::actions::PasteStep,
     },
-    /// A page of a saved step's events: `Ok` is the events and the `after` for the next
-    /// page when more remain.
-    SavedPage {
+    /// A page of the saved step the reader shows: `Ok` is the events and the `after` for
+    /// the next page when more remain.
+    ReaderPage {
         ticket: String,
-        run: usize,
-        step: usize,
+        started: String,
+        file: String,
         after: u64,
         result: Result<(Vec<LiveEvent>, Option<u64>), String>,
     },

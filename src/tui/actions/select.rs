@@ -12,8 +12,6 @@ pub fn select_ticket(app: &mut App, id: &str) {
     if app.ticket.as_deref() != Some(id) {
         app.details_scroll = 0;
         app.details_step = None;
-        app.run_sel = None;
-        app.saved = None;
     }
     app.ticket = Some(id.to_string());
     if let Some(p) = app.find(id).and_then(|t| t.project.clone()) {
@@ -167,8 +165,6 @@ pub fn step_project(app: &mut App, down: bool) {
     app.ticket = first_card(app, &name);
     app.details_scroll = 0;
     app.details_step = None;
-    app.run_sel = None;
-    app.saved = None;
     app.project = Some(name);
     crate::tui::agents_view::select_from_board(app);
 }
@@ -223,8 +219,6 @@ pub fn step_left(app: &mut App, down: bool, n: usize) {
             app.project = Some(p);
             app.ticket = None;
             app.details_scroll = 0;
-            app.run_sel = None;
-            app.saved = None;
             app.agent_sel = None;
         }
         LeftRow::Agent(id, key) => {

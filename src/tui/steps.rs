@@ -61,7 +61,7 @@ pub fn run_time(started: &str) -> String {
 }
 
 /// The start stamp of the run the runner holds the ticket in (the folder its steps are saved in).
-fn run_start<'a>(app: &'a App, id: &str) -> Option<&'a str> {
+pub fn run_start<'a>(app: &'a App, id: &str) -> Option<&'a str> {
     runner_entry(app, id)?
         .get("run_start")?
         .as_str()

@@ -41,8 +41,6 @@ pub enum Hit {
     AgentRow(String),
     /// The session pane's area (mouse goes into the session).
     Pane,
-    /// A saved step of a run in the zoomed details: ticket, run index, step index.
-    RunStep(String, usize, usize),
     /// A block of the MCP panel (by index).
     McpBlock(usize),
     /// A key label of a block of the MCP panel.

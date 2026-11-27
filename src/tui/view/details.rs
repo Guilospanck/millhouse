@@ -1,11 +1,11 @@
-//! Details part: the selected ticket, its plan as a timeline, agents, budget; zoomed it adds
-//! the saved runs and the history.
+//! Details part: the selected ticket, its steps, agents, budget; zoomed it adds the history.
+//! A step's transcript is read in the reader overlay (`tui::reader`).
 
 use super::super::layout::Part;
 use super::super::state::App;
 use super::super::theme::{self, meter_cells, meter_color, usd, usd_short, wrap};
 use super::{
-    Hit, HitMap, Row, blocked_hint, blocked_text, computer_name, frame, paint_rows, pr_number,
+    HitMap, Row, blocked_hint, blocked_text, computer_name, frame, paint_rows, pr_number,
     runner_entry, ticket_agent_glyph, title, wait_text,
 };
 use crate::ticket::Ticket;
@@ -39,9 +39,6 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
         }
         app.details_shown.set(Some(scroll));
     }
-    // The saved step asks for its next page once its last line is on screen.
-    app.saved_at_end
-        .set(scroll + inner.height as usize >= rows.len());
     paint_rows(f, hits, inner, rows, scroll);
 }
 
@@ -172,74 +169,6 @@ fn rows(app: &App, t: &Ticket, w: usize, zoomed: bool, focused: bool) -> Vec<Row
     }
 
     if zoomed {
-        rows.push(blank());
-        rows.push(head("runs"));
-        let runs = app.runs.get(&t.id).map(Vec::as_slice).unwrap_or(&[]);
-        if runs.is_empty() {
-            rows.push(Row::new(Line::styled("none saved", theme::faint())));
-        }
-        for (ri, run) in runs.iter().enumerate() {
-            rows.push(Row::new(Line::styled(run.started.clone(), theme::bright())));
-            for (si, s) in run.steps.iter().enumerate() {
-                let mut spans = vec![
-                    Span::styled(format!("  {} {}", s.index, s.name), theme::text()),
-                    Span::styled(format!(" try {}", s.attempt), theme::faint()),
-                ];
-                if let Some(o) = &s.outcome {
-                    let c = if o == "ok" || o == "success" {
-                        theme::DONE
-                    } else {
-                        theme::TEXT
-                    };
-                    spans.push(Span::styled(format!(" {o}"), theme::fg(c)));
-                }
-                if let Some(c) = s.cost_usd {
-                    spans.push(Span::styled(format!(" {}", usd(c)), theme::faint()));
-                }
-                let sel = app.run_sel == Some((ri, si));
-                rows.push(
-                    Row::new(Line::from(spans))
-                        .hit(Hit::RunStep(t.id.clone(), ri, si))
-                        .selected(sel),
-                );
-            }
-        }
-        if let Some(sv) = app.saved.as_ref().filter(|s| s.ticket == t.id) {
-            let name = runs
-                .get(sv.run)
-                .and_then(|r| r.steps.get(sv.step))
-                .map_or("", |s| s.name.as_str());
-            rows.push(blank());
-            rows.push(head(&format!("transcript · {name}")));
-            let mut agents = crate::tui::agents::Agents::untimed();
-            for e in &sv.events {
-                agents.apply(e);
-            }
-            let none = std::collections::BTreeSet::new();
-            let view = super::feed::FeedView {
-                width: w,
-                open: &none,
-                cursor: None,
-                now: std::time::Instant::now(),
-                queued: &[],
-                notice: None,
-                offset_secs: None,
-            };
-            rows.extend(
-                super::feed::feed_lines(&agents, &crate::tui::agents::AgentKey::Main, &view)
-                    .into_iter()
-                    .map(Row::new),
-            );
-            if let Some(m) = &sv.error {
-                rows.push(Row::new(Line::styled(m.clone(), theme::fg(theme::FAILED))));
-            } else if sv.loading || sv.events.is_empty() && sv.next.is_some() {
-                rows.push(Row::new(Line::styled("loading...", theme::faint())));
-            } else if sv.next.is_some() {
-                rows.push(Row::new(Line::styled("scroll for more", theme::faint())));
-            } else if sv.events.is_empty() {
-                rows.push(Row::new(Line::styled("no events", theme::faint())));
-            }
-        }
         rows.push(blank());
         rows.push(head("history"));
         if t.history.is_empty() {

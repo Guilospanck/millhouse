@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use crate::live::{ClaudeParser, Event};
+use crate::live::{ClaudeParser, Event, OutputParser};
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime, PrimitiveDateTime};
 
@@ -68,8 +68,9 @@ pub struct StepMeta {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub marks: Vec<Mark>,
     /// What the file holds: `"stream"` (old headless stdout, the default of entries saved
-    /// before this field) or `"session"` (a slice of Claude's own session file; `job` is
-    /// then the step ID). Both are read through `ClaudeParser`.
+    /// before this field), `"session"` (a slice of Claude's own session file; `job` is
+    /// then the step ID) or `"shell"` (the plain stdout of a shell step). The first two
+    /// are read through `ClaudeParser`, `shell` one `Output` event per line.
     #[serde(default = "stream")]
     pub format: String,
     /// How long the step ran, in whole seconds; absent in entries saved before it.
@@ -81,9 +82,33 @@ pub struct StepMeta {
 pub const FORMAT_STREAM: &str = "stream";
 /// `StepMeta::format` of a copy of Claude's session file.
 pub const FORMAT_SESSION: &str = "session";
+/// `StepMeta::format` of a shell step's plain stdout.
+pub const FORMAT_SHELL: &str = "shell";
 
 fn stream() -> String {
     FORMAT_STREAM.into()
+}
+
+/// The parser a page is read with: by the file's format.
+enum PageParser {
+    Claude(ClaudeParser),
+    Plain(OutputParser),
+}
+
+impl PageParser {
+    fn feed(&mut self, chunk: &str) -> Vec<Event> {
+        match self {
+            PageParser::Claude(p) => p.feed(chunk),
+            PageParser::Plain(p) => p.feed(chunk),
+        }
+    }
+
+    fn finish(&mut self) -> Vec<Event> {
+        match self {
+            PageParser::Claude(p) => p.finish(),
+            PageParser::Plain(p) => p.finish(),
+        }
+    }
 }
 
 /// The last mark at or before event `after`: reading from it misses nothing past `after`.
@@ -303,12 +328,20 @@ impl Transcripts {
         checked(file, "file name").ok()?;
         let run = load_run(&dir);
         let step = run.steps.iter().find(|s| s.file == file)?;
-        let mark = nearest_mark(&step.marks, after).filter(|m| m.byte <= step.bytes);
+        let shell = step.format == FORMAT_SHELL;
+        // Marks count Claude events; plain output has none and is read from the top.
+        let mark = nearest_mark(&step.marks, after)
+            .filter(|m| m.byte <= step.bytes)
+            .filter(|_| !shell);
         let (seq, byte) = mark.map_or((0, 0), |m| (m.seq, m.byte));
         let mut f = fs::File::open(dir.join(file)).ok()?;
         f.seek(SeekFrom::Start(byte)).ok()?;
         let mut reader = BufReader::new(f);
-        let mut parser = ClaudeParser::starting_at(seq);
+        let mut parser = if shell {
+            PageParser::Plain(OutputParser::new("stdout"))
+        } else {
+            PageParser::Claude(ClaudeParser::starting_at(seq))
+        };
         let mut found: Vec<Event> = Vec::new();
         let mut line = Vec::new();
         let mut done = false;
@@ -1064,6 +1097,35 @@ mod tests {
             .read_page("T-1", "20260101T000000", &steps[0].file, 0, 10)
             .unwrap();
         assert!(matches!(&events[..], [Event::Text { text, .. }] if text == "old"));
+    }
+
+    #[test]
+    fn a_shell_copy_pages_as_output_lines() {
+        let d = tempfile::tempdir().unwrap();
+        let t = Transcripts::new(d.path());
+        let mut w = t.writer("T-1", "20260101T000000", 1, "j").unwrap();
+        w.write("one\ntwo\nthree\nfour").unwrap();
+        let mut m = meta(1, "j");
+        m.format = FORMAT_SHELL.into();
+        w.finish(m).unwrap();
+        let step = &t.runs("T-1")[0].steps[0];
+        let text = |e: &Event| match e {
+            Event::Output { text, .. } => text.clone(),
+            e => panic!("{e:?}"),
+        };
+        let (page, next) = t
+            .read_page("T-1", "20260101T000000", &step.file, 0, 3)
+            .unwrap();
+        assert_eq!(
+            page.iter().map(text).collect::<Vec<_>>(),
+            ["one", "two", "three"]
+        );
+        assert_eq!(next, Some(3));
+        let (page, next) = t
+            .read_page("T-1", "20260101T000000", &step.file, 3, 3)
+            .unwrap();
+        assert_eq!(page.iter().map(text).collect::<Vec<_>>(), ["four"]);
+        assert_eq!(next, None);
     }
 
     #[test]
