@@ -748,7 +748,8 @@ async fn runner_status_lists_ticket_steps() {
             {"id": "b-2", "step": "cargo test", "index": 6, "total": 7, "attempt": 2,
              "spent_usd": 0.0, "waiting_until": null,
              "job": null, "claude": false, "waiting": null,
-             "steering": false, "held": false, "ready": null}
+             "steering": false, "held": false, "ready": null,
+             "run_start": "", "steps": []}
         ]})
     );
 }
@@ -827,7 +828,8 @@ async fn runner_status_lists_pauses_and_spend() {
             "tickets": [{"id": "b-3", "step": "agent", "index": 1, "total": 3, "attempt": 1,
                 "spent_usd": 1.5, "waiting_until": "2099-11-20T15:30:00Z",
                 "job": null, "claude": false, "waiting": null,
-                "steering": false, "held": false, "ready": null}]})
+                "steering": false, "held": false, "ready": null,
+             "run_start": "", "steps": []}]})
     );
 }
 
