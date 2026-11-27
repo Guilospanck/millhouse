@@ -65,16 +65,6 @@ pub fn shell_argv(ticket: &str, project: &str, context: Context) -> Vec<String> 
     .to_vec()
 }
 
-/// A sandbox name as millhouse builds it: letters, digits, `-` and `_`, not starting with
-/// `-` (so it is never read as a flag), at most 128 characters.
-pub fn sandbox_ok(name: &str) -> bool {
-    (1..=128).contains(&name.len())
-        && !name.starts_with('-')
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
 /// The argument list that splits the window (beside, or below when `narrow`) with an
 /// attach to the ticket's tmux session inside the sandbox, which the server has made sure
 /// is there. The session is named exactly (`=<ticket>`), never a pane by index. The caller
@@ -102,7 +92,7 @@ pub fn attach_argv(sandbox: &str, ticket: &str, narrow: bool) -> Vec<String> {
 
 /// Split the tmux window with an attach to ticket `ticket`'s session in `sandbox`.
 pub fn attach(sandbox: &str, ticket: &str, narrow: bool) -> Result<(), String> {
-    if !sandbox_ok(sandbox) {
+    if !crate::session_ctl::valid_sandbox(sandbox) {
         return Err(format!("not a sandbox name: {sandbox}"));
     }
     check(ticket)?;
@@ -237,7 +227,7 @@ mod tests {
             let e = attach(bad, "T-1", false).unwrap_err();
             assert!(e.starts_with("not a sandbox name"), "{e}");
         }
-        assert!(sandbox_ok("mh-p-millhouse"));
+        assert!(crate::session_ctl::valid_sandbox("mh-p-millhouse"));
     }
 
     #[test]

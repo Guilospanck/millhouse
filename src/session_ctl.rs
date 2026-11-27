@@ -275,6 +275,16 @@ pub fn valid_ticket(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// A sandbox name as millhouse builds it: letters, digits, `-` and `_`, not starting with
+/// `-` (so it is never read as a flag), at most 128 characters.
+pub fn valid_sandbox(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// The ticket id of a folder `/sandbox/tickets/<id>`, when the id is valid.
 fn ticket_of(f: &TicketFiles) -> Option<&str> {
     f.dir
