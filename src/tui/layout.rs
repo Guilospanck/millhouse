@@ -42,7 +42,21 @@ struct File {
 impl Layout {
     /// Hide or show a part. The Live part cannot be hidden. Hiding the focused part
     /// moves focus to the Board (or Live when the Board is the one hidden).
+    /// While a part is zoomed, pressing another part's key leaves the zoom and shows
+    /// the zoomed part beside that one (a tiling window manager): every other part
+    /// is hidden except Live, and focus goes to the part just pressed.
     pub fn toggle(&mut self, p: Part) {
+        if let Some(z) = self.zoom
+            && p != z
+        {
+            self.zoom = None;
+            self.hidden = [Part::Left, Part::Board, Part::Details]
+                .into_iter()
+                .filter(|q| *q != z && *q != p)
+                .collect();
+            self.focus = p;
+            return;
+        }
         if p == Part::Live {
             return;
         }
@@ -157,5 +171,63 @@ mod tests {
         assert_eq!(l.zoom, Some(Part::Board));
         l.zoom_toggle();
         assert_eq!(l.zoom, None);
+    }
+
+    #[test]
+    fn showing_a_part_while_zoomed_tiles_it_beside() {
+        let mut l = Layout {
+            zoom: Some(Part::Live),
+            ..Layout::default()
+        };
+        l.toggle(Part::Left);
+        assert_eq!(l.zoom, None);
+        assert!(l.visible(Part::Left));
+        assert!(l.visible(Part::Live));
+        assert!(!l.visible(Part::Board));
+        assert!(!l.visible(Part::Details));
+        assert_eq!(l.hidden, BTreeSet::from([Part::Board, Part::Details]));
+        assert_eq!(l.focus, Part::Left);
+    }
+
+    #[test]
+    fn zoomed_board_plus_details_keeps_live() {
+        let mut l = Layout {
+            zoom: Some(Part::Board),
+            ..Layout::default()
+        };
+        l.toggle(Part::Details);
+        assert_eq!(l.zoom, None);
+        assert!(l.visible(Part::Board));
+        assert!(l.visible(Part::Details));
+        assert!(l.visible(Part::Live));
+        assert_eq!(l.hidden, BTreeSet::from([Part::Left]));
+        assert_eq!(l.focus, Part::Details);
+    }
+
+    #[test]
+    fn toggle_after_tiling_is_the_normal_toggle() {
+        let mut l = Layout {
+            zoom: Some(Part::Live),
+            ..Layout::default()
+        };
+        l.toggle(Part::Left);
+        // Review Focus 5: a second press on the same key hides it again
+        l.toggle(Part::Left);
+        assert!(!l.visible(Part::Left));
+        assert_eq!(l.zoom, None);
+        // the focused part was hidden, so focus moves to the Board (as in toggle)
+        assert_eq!(l.focus, Part::Board);
+    }
+
+    #[test]
+    fn own_key_while_zoomed_leaves_zoom() {
+        let mut l = Layout {
+            zoom: Some(Part::Board),
+            ..Layout::default()
+        };
+        l.toggle(Part::Board);
+        assert_eq!(l.zoom, None);
+        assert!(!l.visible(Part::Board));
+        assert_eq!(l.focus, Part::Live);
     }
 }

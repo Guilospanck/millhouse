@@ -917,7 +917,9 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 }
             }
             Action::Hide(p) => {
-                if p == Part::Live {
+                // the Live key zooms or unzooms itself, unless another part is zoomed:
+                // then it tiles beside that part like any other key
+                if p == Part::Live && layout.zoom.is_none_or(|z| z == Part::Live) {
                     layout.focus = Part::Live;
                     layout.zoom_toggle();
                 } else {
@@ -1394,7 +1396,7 @@ fn click(app: &mut App, layout: &mut Layout, ui: &mut Ui, h: Hit, now: Instant) 
             }
         }
         Hit::HideKey(p) => {
-            if p == Part::Live {
+            if p == Part::Live && layout.zoom.is_none_or(|z| z == Part::Live) {
                 layout.focus = Part::Live;
                 layout.zoom_toggle();
             } else {
