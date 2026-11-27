@@ -174,7 +174,7 @@ impl Terminals {
     }
 
     pub fn spawn(self: &Arc<Self>, p: Pending) -> Result<Bridge, TerminalError> {
-        let argv = (self.argv)(&p.sandbox, &p.ticket);
+        let argv = (self.argv)(&p.sandbox, &p.tmux);
         let (prog, args) = argv
             .split_first()
             .ok_or_else(|| TerminalError::Spawn("empty command".into()))?;
@@ -415,6 +415,20 @@ mod tests {
         })
         .await;
         assert!(r.is_ok(), "child {pid} still alive or slot not freed");
+    }
+
+    #[tokio::test]
+    async fn spawn_passes_the_tmux_name_to_argv() {
+        let t = Terminals::new(Arc::new(|sandbox, name| {
+            ["echo", &format!("{sandbox}/{name}")]
+                .map(String::from)
+                .to_vec()
+        }));
+        let n = t
+            .issue("T-1", "mh-p-x", "tmux-name", Size::default())
+            .unwrap();
+        let mut b = t.spawn(t.redeem(&n, Instant::now()).unwrap()).unwrap();
+        read_until(&mut b, "mh-p-x/tmux-name").await;
     }
 
     #[tokio::test]
