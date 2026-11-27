@@ -120,7 +120,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "R",
         "refresh the Claude setup (skills, plugins, CLAUDE.md) in the project's sandboxes",
     ),
-    ("H / L", "move the card to the previous / next lane"),
+    (
+        "H / L",
+        "move the card to the previous / next lane (not in the live part)",
+    ),
     ("e", "edit the ticket"),
     ("q", "queue the ticket"),
     ("u", "unqueue the ticket"),
@@ -228,6 +231,8 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
             'c' => NewTicket,
             'N' => NewProject,
             'R' => RefreshAgents,
+            // the live part's keys are its own: `H`/`L` move cards from the other parts only
+            'H' | 'L' if ctx.focus == Part::Live => return None,
             'H' => MoveCard(Dir::Left),
             'L' => MoveCard(Dir::Right),
             'p' => HandBack,

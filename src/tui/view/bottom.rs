@@ -2,7 +2,7 @@
 //! background.
 
 use super::super::layout::Part;
-use super::super::state::{App, LiveFocus};
+use super::super::state::{App, LiveFocus, LiveTab};
 use super::super::theme;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -47,11 +47,20 @@ const BOARD: Hint = &[
     ("j/k", "card"),
 ];
 const DETAILS: Hint = &[("e", "edit"), ("enter", "open"), ("j/k", "scroll")];
-/// The live part with the keys on the transcript.
-const LIVE: Hint = &[
+/// The live part, `claude` tab, the part focused (not in the session).
+const LIVE_CLAUDE: Hint = &[
+    ("enter/i", "go in"),
+    ("v", "steps"),
+    ("tab", "next session"),
     ("t", "shell"),
-    ("L", "claude"),
-    ("F", "feed split"),
+    ("p", "hand back"),
+];
+/// In the session every key but `ctrl-]` goes to Claude.
+const IN_SESSION: Hint = &[("ctrl-]", "leave the session")];
+/// The live part, `steps` tab, with the keys on the transcript.
+const LIVE: Hint = &[
+    ("v", "claude"),
+    ("t", "shell"),
     ("i", "type"),
     ("G", "follow end"),
     ("enter", "fold"),
@@ -59,15 +68,14 @@ const LIVE: Hint = &[
     ("j/k", "scroll"),
     ("h", "agents"),
 ];
-/// The live part with the keys on the agents list.
+/// The live part, `steps` tab, with the keys on the agents list.
 const LIVE_LIST: Hint = &[
-    ("t", "shell"),
-    ("L", "claude"),
-    ("F", "feed split"),
+    ("v", "claude"),
     ("i", "type"),
-    ("enter", "show"),
+    ("enter", "open"),
     ("j/k", "agent"),
     ("l", "transcript"),
+    ("t", "shell"),
 ];
 const MCP: Hint = &[
     ("o", "osh stop"),
@@ -86,13 +94,16 @@ fn part_keys(p: Part, app: &App) -> Hint {
         Part::Left => LEFT,
         Part::Board => BOARD,
         Part::Details => DETAILS,
+        Part::Live if app.live_tab == LiveTab::Claude => LIVE_CLAUDE,
         Part::Live if app.live_focus == LiveFocus::List => LIVE_LIST,
         Part::Live => LIVE,
     }
 }
 
 fn hint_for(screen: Screen, app: &App) -> Vec<(&'static str, &'static str)> {
+    let live = |p| p == Part::Live && app.in_session;
     match screen {
+        Screen::Focus(p) | Screen::Zoom(p) if live(p) => IN_SESSION.to_vec(),
         Screen::Focus(p) => [GLOBAL, part_keys(p, app), TAIL_FOCUS].concat(),
         Screen::Zoom(p) => [part_keys(p, app), TAIL_ZOOM].concat(),
         Screen::Mcp { confirming: false } => MCP.to_vec(),

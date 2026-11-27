@@ -2228,7 +2228,7 @@ fn the_live_part_focused_but_not_zoomed_marks_its_side_and_the_footer_lists_its_
         "{foot}"
     );
     assert!(
-        foot.contains("L claude") && foot.contains("F feed split"),
+        foot.contains("v claude") && !foot.contains("feed split"),
         "{foot}"
     );
 }
@@ -2268,7 +2268,7 @@ fn the_keys_of_the_zoomed_live_part_follow_its_focus() {
     let (b, _) = render(&a, &zoom(Part::Live), 160, 30);
     let foot = row(&b, 29);
     assert!(
-        foot.contains("j/k agent") && foot.contains("enter show") && foot.contains("l transcript"),
+        foot.contains("j/k agent") && foot.contains("enter open") && foot.contains("l transcript"),
         "{foot}"
     );
     assert!(!foot.contains("j/k scroll"), "{foot}");
@@ -2579,4 +2579,81 @@ fn the_in_session_notice_survives_a_narrow_border() {
     a.in_session = true;
     let (b, _) = render(&a, &zoom(Part::Live), 40, 20);
     assert!(all(&b).contains("ctrl-] leaves"), "{}", all(&b));
+}
+
+/// The hint line of `a` with `l`, wide enough to lose no pair.
+fn hint_line(a: &App, l: &Layout) -> String {
+    let (b, _) = render(a, l, 300, 30);
+    row(&b, 29)
+}
+
+fn hint_states() -> Vec<(String, App, Layout)> {
+    let mut out = vec![];
+    for p in [Part::Left, Part::Board, Part::Details, Part::Live] {
+        for tab in [LiveTab::Claude, LiveTab::Steps] {
+            for lf in [LiveFocus::Transcript, LiveFocus::List] {
+                for in_session in [false, true] {
+                    for zoomed in [false, true] {
+                        let mut a = app(vec![ticket("A", Status::Working)]);
+                        a.live_tab = tab;
+                        a.live_focus = lf;
+                        a.in_session = in_session;
+                        let l = if zoomed { zoom(p) } else { focused(p) };
+                        out.push((format!("{p:?} {tab:?} {lf:?} {in_session} {zoomed}"), a, l));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn hints_never_name_removed_keys() {
+    for (name, a, l) in hint_states() {
+        let line = hint_line(&a, &l);
+        assert!(!line.contains("feed split"), "{name}: {line}");
+        assert!(!line.contains("L claude"), "{name}: {line}");
+        assert!(!line.contains("enter show"), "{name}: {line}");
+    }
+}
+
+#[test]
+fn live_hints_follow_tab_and_level() {
+    let mut a = app(vec![ticket("A", Status::Working)]);
+    a.live_tab = LiveTab::Claude;
+    let l = hint_line(&a, &focused(Part::Live));
+    for w in [
+        "enter/i go in",
+        "v steps",
+        "tab next session",
+        "t shell",
+        "p hand back",
+        "z zoom",
+    ] {
+        assert!(l.contains(w), "{w} not in {l}");
+    }
+
+    a.in_session = true;
+    let l = hint_line(&a, &focused(Part::Live));
+    assert!(l.contains("ctrl-] leave the session"), "{l}");
+    for w in ["go in", "hand back", "shell", "z zoom", "next needs you"] {
+        assert!(!l.contains(w), "{w} in {l}");
+    }
+
+    a.in_session = false;
+    a.live_tab = LiveTab::Steps;
+    a.live_focus = LiveFocus::List;
+    let l = hint_line(&a, &focused(Part::Live));
+    for w in [
+        "v claude",
+        "i type",
+        "enter open",
+        "j/k agent",
+        "l transcript",
+        "t shell",
+        "z zoom",
+    ] {
+        assert!(l.contains(w), "{w} not in {l}");
+    }
 }

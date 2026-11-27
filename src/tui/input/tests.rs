@@ -235,21 +235,13 @@ fn in_session_forwards_everything_but_ctrl_close_bracket() {
 }
 
 #[test]
-fn l_f_p_and_a_keep_their_meaning_in_the_live_part() {
-    // `L` moves the card everywhere, `F` is unbound, `p` and `a` hand back and ask
+fn f_p_and_a_keep_their_meaning_in_the_live_part() {
+    // `F` is unbound, `p` and `a` hand back and ask
     for p in [Part::Live, Part::Board] {
-        assert_eq!(
-            key_action(k('L'), ctx(p)),
-            Some(Action::MoveCard(Dir::Right))
-        );
         assert_eq!(key_action(k('F'), ctx(p)), None);
         assert_eq!(key_action(k('p'), ctx(p)), Some(Action::HandBack));
         assert_eq!(key_action(k('a'), ctx(p)), Some(Action::ToggleAskBefore));
     }
-    assert_eq!(
-        key_action(k('H'), ctx(Part::Live)),
-        Some(Action::MoveCard(Dir::Left))
-    );
     let help: Vec<&str> = KEYS.iter().map(|(k, _)| *k).collect();
     assert!(!help.contains(&"F") && !help.contains(&"L"), "{help:?}");
     let text = KEYS.iter().map(|(_, d)| *d).collect::<String>();
@@ -433,4 +425,22 @@ fn the_readme_keys_line_names_the_message_and_box_keys() {
         assert!(keys.contains(k), "{k} missing from: {keys}");
     }
     assert!(!readme.contains("You cannot type to the agent"));
+}
+
+#[test]
+fn l_and_h_do_not_move_cards_from_the_live_part() {
+    for c in [ctx(Part::Live), steps(Part::Live)] {
+        assert_eq!(key_action(k('L'), c), None);
+        assert_eq!(key_action(k('H'), c), None);
+    }
+    for p in [Part::Board, Part::Left, Part::Details] {
+        assert_eq!(
+            key_action(k('L'), ctx(p)),
+            Some(Action::MoveCard(Dir::Right))
+        );
+        assert_eq!(
+            key_action(k('H'), ctx(p)),
+            Some(Action::MoveCard(Dir::Left))
+        );
+    }
 }
