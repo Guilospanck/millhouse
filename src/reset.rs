@@ -201,7 +201,10 @@ pub fn run(
         let _lock = match config::lock_serve(home) {
             Ok(l) => l,
             Err(e) => {
-                let _ = writeln!(err, "could not lock the server: {e}; nothing was deleted");
+                let _ = writeln!(
+                    err,
+                    "another millhouse server started while reset was running; nothing was deleted and that server keeps running ({e})\n{OSH_NOTE}"
+                );
                 return Ok(EXIT_FAILED);
             }
         };
@@ -537,34 +540,47 @@ mod tests {
 
     #[test]
     fn a_closed_stdout_does_not_skip_the_restart() {
-        struct Broken;
-        impl Write for Broken {
-            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        use std::cell::Cell;
+        use std::rc::Rc;
+        /// Works until the stop has happened, then reports a closed pipe.
+        struct Closes(Rc<Cell<bool>>);
+        impl Write for Closes {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                if self.0.get() {
+                    Err(io::Error::from(io::ErrorKind::BrokenPipe))
+                } else {
+                    Ok(b.len())
+                }
             }
             fn flush(&mut self) -> io::Result<()> {
                 Ok(())
             }
         }
         let f = fx();
-        // Only the first write (the plan) may fail before the stop, so use --yes and let
-        // the pre-stop print fail softly: it is the plan print that is allowed to error.
+        let closed = Rc::new(Cell::new(false));
+        let mut out = Closes(closed.clone());
         let mut started = false;
-        let r = run(
+        let code = run(
             &f.home,
             &f.tickets,
             true,
             false,
             &mut io::empty(),
+            &mut out,
             &mut Vec::new(),
-            &mut Broken,
-            || Ok(Stopped::NotRunning),
+            || {
+                closed.set(true);
+                Ok(Stopped::Stopped)
+            },
             || {
                 started = true;
                 Ok("{}".into())
             },
-        );
-        assert!(r.is_ok() && started);
+        )
+        .unwrap();
+        assert_eq!(code, EXIT_OK);
+        assert!(started);
+        assert!(!f.tickets.join("T-0001.md").exists());
     }
 
     #[test]
