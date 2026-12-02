@@ -101,6 +101,10 @@ impl<A: ApiLike> Actor<A> {
             Overlay::Jump(mut j) => match j.key(k, app) {
                 JumpOut::None => ui.overlay = Some(Overlay::Jump(j)),
                 JumpOut::Cancel => {}
+                JumpOut::Run(JumpItem::Command(JumpCmd::Act(a))) => {
+                    // as if its key was pressed, with the box closed
+                    Box::pin(self.perform(app, layout, ui, a.action(), now)).await;
+                }
                 JumpOut::Run(item) => run_jump(app, layout, ui, item, now),
             },
             Overlay::Answer(mut b) => {
@@ -236,6 +240,8 @@ fn run_jump(app: &mut App, layout: &mut Layout, ui: &mut Ui, item: JumpItem, now
                 }
                 JumpCmd::StartServer => super::start_server(app, ui, now),
                 JumpCmd::Mcp => super::open_mcp(app, ui, now),
+                // run by the caller, which can reach the server
+                JumpCmd::Act(_) => {}
             }
             super::save_layout(app, layout, ui, now);
         }

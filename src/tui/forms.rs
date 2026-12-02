@@ -2,10 +2,10 @@
 
 use super::editor::{Editor, EditorOut};
 use super::input::typable;
-use super::layout::Part;
+use super::layout::{Layout, Part};
 use super::state::App;
 use crate::store::{NewTicket, TicketPatch};
-use crate::ticket::{Context, Priority, Ticket};
+use crate::ticket::{Context, Priority, Status, Ticket};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde_json::{Value, json};
 
@@ -446,6 +446,57 @@ pub enum JumpCmd {
     LayoutReset,
     StartServer,
     Mcp,
+    /// What a key does, run as if the key was pressed.
+    Act(JumpAct),
+}
+
+/// The key actions the jump box offers, each listed only when it can act now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JumpAct {
+    NewTicket,
+    NewProject,
+    Open,
+    Edit,
+    Queue,
+    Unqueue,
+    MoveLeft,
+    MoveRight,
+    OpenPr,
+    NextNeedsYou,
+    EnterSession,
+    HandBack,
+    AskBefore,
+    Shell,
+    TokenDialog,
+    RefreshAgents,
+    Search,
+    Keys,
+}
+
+impl JumpAct {
+    pub fn action(self) -> super::input::Action {
+        use super::input::{Action, Dir};
+        match self {
+            JumpAct::NewTicket => Action::NewTicket,
+            JumpAct::NewProject => Action::NewProject,
+            JumpAct::Open => Action::Open,
+            JumpAct::Edit => Action::Edit,
+            JumpAct::Queue => Action::Queue,
+            JumpAct::Unqueue => Action::Unqueue,
+            JumpAct::MoveLeft => Action::MoveCard(Dir::Left),
+            JumpAct::MoveRight => Action::MoveCard(Dir::Right),
+            JumpAct::OpenPr => Action::OpenPr,
+            JumpAct::NextNeedsYou => Action::NextNeedsYou,
+            JumpAct::EnterSession => Action::EnterSession,
+            JumpAct::HandBack => Action::HandBack,
+            JumpAct::AskBefore => Action::ToggleAskBefore,
+            JumpAct::Shell => Action::Shell,
+            JumpAct::TokenDialog => Action::TokenDialog,
+            JumpAct::RefreshAgents => Action::RefreshAgents,
+            JumpAct::Search => Action::Search,
+            JumpAct::Keys => Action::Keys,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -474,27 +525,141 @@ pub fn quit_word(query: &str) -> bool {
 
 fn part_name(p: Part) -> &'static str {
     match p {
-        Part::Left => "left",
+        Part::Left => "projects",
         Part::Board => "board",
-        Part::Live => "live",
+        Part::Live => "agents",
         Part::Details => "details",
     }
 }
 
-/// Every command with the words it is typed as.
-pub fn commands() -> Vec<(String, JumpCmd)> {
+/// The ticket the keys act on: the agents view's when it has the keys, else the board's.
+fn keyed_ticket<'a>(app: &'a App, layout: &Layout) -> Option<&'a Ticket> {
+    let live = layout.zoom.unwrap_or(layout.focus) == Part::Live;
+    let (a, b) = if live {
+        (app.agent_sel.as_ref(), app.ticket.as_ref())
+    } else {
+        (app.ticket.as_ref(), app.agent_sel.as_ref())
+    };
+    a.or(b).and_then(|id| app.find(id))
+}
+
+fn status_word(s: Status) -> String {
+    serde_json::to_value(s)
+        .ok()
+        .and_then(|v| v.as_str().map(|s| s.replace('_', " ")))
+        .unwrap_or_default()
+}
+
+/// Every command that can act now, with the words it is typed as: the layout's (only
+/// the ones that change something), then what the keys do on the selected ticket and
+/// project, then the rest.
+pub fn commands(app: &App, layout: &Layout) -> Vec<(String, JumpCmd)> {
+    use super::layout::ALL;
     let mut v = vec![];
-    for p in [Part::Left, Part::Board, Part::Details] {
-        v.push((format!("hide {}", part_name(p)), JumpCmd::Hide(p)));
+    let shown = ALL.iter().filter(|p| layout.visible(**p)).count();
+    for p in ALL {
+        if layout.visible(p) && shown > 1 {
+            v.push((format!("hide {}", part_name(p)), JumpCmd::Hide(p)));
+        }
+        if !layout.visible(p) {
+            v.push((format!("show {}", part_name(p)), JumpCmd::Show(p)));
+        }
     }
-    for p in [Part::Left, Part::Board, Part::Details] {
-        v.push((format!("show {}", part_name(p)), JumpCmd::Show(p)));
+    for p in ALL {
+        if layout.visible(p) && layout.zoom != Some(p) {
+            v.push((format!("zoom {}", part_name(p)), JumpCmd::Zoom(p)));
+        }
     }
-    for p in [Part::Left, Part::Board, Part::Live, Part::Details] {
-        v.push((format!("zoom {}", part_name(p)), JumpCmd::Zoom(p)));
+    if layout.zoom.is_some() {
+        v.push(("unzoom".into(), JumpCmd::Unzoom));
     }
-    v.push(("unzoom".into(), JumpCmd::Unzoom));
-    v.push(("layout reset".into(), JumpCmd::LayoutReset));
+    if layout.zoom.is_some() || !layout.hidden.is_empty() {
+        v.push(("layout reset".into(), JumpCmd::LayoutReset));
+    }
+    let act = |v: &mut Vec<(String, JumpCmd)>, name: String, a: JumpAct| {
+        v.push((name, JumpCmd::Act(a)));
+    };
+    act(&mut v, "new ticket".into(), JumpAct::NewTicket);
+    act(&mut v, "new project".into(), JumpAct::NewProject);
+    if let Some(t) = keyed_ticket(app, layout) {
+        let id = &t.id;
+        act(&mut v, format!("open {id}"), JumpAct::Open);
+        act(&mut v, format!("edit {id}"), JumpAct::Edit);
+        if matches!(t.status, Status::Backlog | Status::Blocked) {
+            act(&mut v, format!("queue {id}"), JumpAct::Queue);
+        }
+        if t.status == Status::Queued {
+            act(&mut v, format!("unqueue {id}"), JumpAct::Unqueue);
+        }
+        let has_pr = t.pr_url.is_some();
+        for (d, a) in [
+            (super::input::Dir::Left, JumpAct::MoveLeft),
+            (super::input::Dir::Right, JumpAct::MoveRight),
+        ] {
+            if let Ok(to) = super::actions::moves::step_target(t.status, d, has_pr) {
+                act(&mut v, format!("move {id} to {}", status_word(to)), a);
+            }
+        }
+        if has_pr {
+            act(
+                &mut v,
+                format!("open the pull request of {id}"),
+                JumpAct::OpenPr,
+            );
+        }
+        if t.project.is_some() {
+            act(&mut v, format!("shell in {id}'s sandbox"), JumpAct::Shell);
+        }
+        if super::token_box::TokenBox::for_ticket(app, t).is_some() {
+            act(
+                &mut v,
+                format!("github token for {id}"),
+                JumpAct::TokenDialog,
+            );
+        }
+        if matches!(t.status, Status::Working | Status::NeedsYou) {
+            act(
+                &mut v,
+                format!("hand {id} back to millhouse"),
+                JumpAct::HandBack,
+            );
+            let on = super::view::runner_entry(app, id)
+                .and_then(|e| e.get("held"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let word = if on { "off" } else { "on" };
+            act(
+                &mut v,
+                format!("ask before each step {word} ({id})"),
+                JumpAct::AskBefore,
+            );
+        }
+    }
+    if let Some(id) = &app.agent_sel
+        && super::actions::kept_session(app, id).is_some()
+    {
+        act(
+            &mut v,
+            format!("go into {id}'s session"),
+            JumpAct::EnterSession,
+        );
+    }
+    if app.tickets.iter().any(|t| t.status == Status::NeedsYou) {
+        act(
+            &mut v,
+            "next ticket that needs you".into(),
+            JumpAct::NextNeedsYou,
+        );
+    }
+    if app.project.is_some() || keyed_ticket(app, layout).is_some_and(|t| t.project.is_some()) {
+        act(
+            &mut v,
+            "refresh the claude setup in the sandboxes".into(),
+            JumpAct::RefreshAgents,
+        );
+    }
+    act(&mut v, "search".into(), JumpAct::Search);
+    act(&mut v, "keys".into(), JumpAct::Keys);
     v.push(("start server".into(), JumpCmd::StartServer));
     v.push(("mcp".into(), JumpCmd::Mcp));
     v
@@ -504,6 +669,18 @@ pub fn commands() -> Vec<(String, JumpCmd)> {
 pub struct JumpBox {
     pub query: String,
     pub sel: usize,
+    /// The layout when the box opened: which parts can be hidden, shown or zoomed, and
+    /// which ticket the keys act on.
+    pub layout: Layout,
+}
+
+impl JumpBox {
+    pub fn new(layout: &Layout) -> JumpBox {
+        JumpBox {
+            layout: layout.clone(),
+            ..JumpBox::default()
+        }
+    }
 }
 
 impl JumpBox {
@@ -520,10 +697,10 @@ impl JumpBox {
             words.iter().all(|w| l.contains(w))
         };
         let mut out = vec![];
-        if quit_word(&self.query) {
+        if quit_word(&self.query) || (!words.is_empty() && ok("quit")) {
             out.push((JumpItem::Quit, "quit".to_string()));
         }
-        for (name, c) in commands() {
+        for (name, c) in commands(app, &self.layout) {
             if ok(&name) {
                 out.push((JumpItem::Command(c), name));
             }

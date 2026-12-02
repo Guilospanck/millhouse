@@ -24,7 +24,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::time::Instant;
 
-mod moves;
+pub(crate) mod moves;
 mod overlays;
 mod select;
 
@@ -986,7 +986,7 @@ impl<A: ApiLike> Actor<A> {
             }
             Action::Search => ui.overlay = Some(Overlay::Search(String::new())),
             Action::Keys => ui.overlay = Some(Overlay::Keys),
-            Action::Jump => ui.overlay = Some(Overlay::Jump(JumpBox::default())),
+            Action::Jump => ui.overlay = Some(Overlay::Jump(JumpBox::new(layout))),
             Action::Quit => ui.quit = true,
             Action::Click(h) => click(app, layout, ui, h, now),
             Action::DoubleClick(h) => match h {

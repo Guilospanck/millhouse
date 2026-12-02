@@ -538,9 +538,33 @@ async fn jump_box_finds_ticket_and_runs_hide_details() {
     assert!(f.layout.hidden.is_empty() && f.layout.zoom.is_none());
 
     f.key(KeyCode::Char(':')).await;
-    f.type_str("zoom live").await;
+    f.type_str("zoom agents").await;
     f.key(KeyCode::Enter).await;
     assert_eq!(f.layout.zoom, Some(Part::Live));
+}
+
+#[tokio::test]
+async fn jump_box_runs_what_a_key_does() {
+    let mut f = fix();
+    f.key(KeyCode::Char(':')).await;
+    f.type_str("new ticket").await;
+    f.key(KeyCode::Enter).await;
+    assert!(
+        matches!(f.ui.overlay, Some(Overlay::Ticket(_))),
+        "{:?}",
+        f.ui.overlay.is_some()
+    );
+    // the queue command of the selected backlog ticket calls the server
+    f.ui.overlay = None;
+    f.select("T-6");
+    f.key(KeyCode::Char(':')).await;
+    f.type_str("queue T-6").await;
+    f.key(KeyCode::Enter).await;
+    assert!(
+        f.fake.calls().iter().any(|c| c.contains("T-6")),
+        "{:?}",
+        f.fake.calls()
+    );
 }
 
 #[tokio::test]
