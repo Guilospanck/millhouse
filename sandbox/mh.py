@@ -22,6 +22,12 @@ TEXT_MAX_CHARS = 2000
 LINE_MAX_BYTES = 4 * 1024 * 1024
 NEXT_COMMANDS = ("/next", "/millhouse:next")
 PROTOCOL = "2025-06-18"
+# The reporter's version, written to session/reporter when the server starts. The server
+# is one process per Claude session and keeps the code it loaded, so the runner resumes a
+# live session whose reporter is not this one before giving it a step. Bump this, and
+# REPORTER_VERSION in src/session_ctl.rs, whenever the tool contract changes: the tools,
+# their arguments, or what a step's kind makes them accept or refuse.
+REPORTER_VERSION = "2"
 
 RECORDED = "Recorded. Stop now; millhouse gives the next step."
 ASKED = "Asked. Stop now and wait for the owner's answer, which comes as the next prompt."
@@ -270,7 +276,7 @@ def handle_rpc(msg):
         reply(id_, {
             "protocolVersion": PROTOCOL,
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "reporter", "version": "1"},
+            "serverInfo": {"name": "reporter", "version": REPORTER_VERSION},
         })
     elif method == "ping":
         reply(id_, {})
@@ -295,6 +301,10 @@ def handle_rpc(msg):
 
 
 def cmd_mcp():
+    try:
+        write_ctl("reporter", REPORTER_VERSION + "\n")
+    except Exception:
+        pass  # the runner then resumes the session once more; the tools still work
     sys.stdin.reconfigure(errors="replace")
     for line in sys.stdin:
         line = line.strip()

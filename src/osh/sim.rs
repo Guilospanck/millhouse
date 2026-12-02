@@ -84,6 +84,11 @@ struct SimTicket {
     start_calls: usize,
     /// After this many more probes, someone else starts the session with this UUID.
     start_after: Option<(usize, String)>,
+    /// `session/reporter`: what the session's reporter server wrote when it started
+    /// (mh.py `REPORTER_VERSION`), `None` for a reporter that writes none.
+    reporter: Option<String>,
+    /// How many times `tmux kill-session` ended the session.
+    kills: usize,
 }
 
 fn now() -> String {
@@ -93,6 +98,11 @@ fn now() -> String {
         .ok()
         .and_then(|t| t.format(&Rfc3339).ok())
         .unwrap_or_default()
+}
+
+/// What mh.py's reporter server writes to `session/reporter` when it starts.
+fn current_reporter() -> String {
+    format!("{}\n", crate::session_ctl::REPORTER_VERSION)
 }
 
 fn is_next_command(s: &str) -> bool {
@@ -304,8 +314,9 @@ impl SimTicket {
 }
 
 /// The simulation itself. While `on`, it answers the session scripts (`START_SCRIPT`,
-/// `TYPE_SCRIPT`, `CONTROL_SCRIPT`), the `tmux has-session` probe, `mh.py slice` (of a
-/// session file, a sub-agent file or the event file), `mh.py files` and the event tail job (`events-<ticket>`); those calls are not recorded in
+/// `TYPE_SCRIPT`, `CONTROL_SCRIPT`), the `tmux has-session` probe, `tmux kill-session`,
+/// `mh.py slice` (of a session file, a sub-agent file, the event file or
+/// `session/reporter`, which a start writes as the reporter server does), `mh.py files` and the event tail job (`events-<ticket>`); those calls are not recorded in
 /// [`super::FakeTransport::calls`]. A new run's `prepare` removes the event file, as the
 /// real one does.
 ///
@@ -455,6 +466,7 @@ impl SessionSim {
     pub fn start_meanwhile(&self, ticket: &str, uuid: &str) {
         self.with(ticket, |t| {
             t.alive = true;
+            t.reporter = Some(current_reporter());
             t.emit(
                 "session_start",
                 json!({
@@ -480,6 +492,17 @@ impl SessionSim {
     /// `{"op": "hold" | "release" | "steer" | "unsteer" | "reset"}`.
     pub fn controls(&self, ticket: &str) -> Vec<Value> {
         self.with(ticket, |t| t.controls.clone())
+    }
+
+    /// The ticket's live session runs a reporter that wrote `version` (`None`: one that
+    /// writes none) when it started: a session from before an upgrade.
+    pub fn reporter(&self, ticket: &str, version: Option<&str>) {
+        self.with(ticket, |t| t.reporter = version.map(|v| format!("{v}\n")));
+    }
+
+    /// How many times `tmux kill-session` ended the ticket's session.
+    pub fn kills(&self, ticket: &str) -> usize {
+        self.with(ticket, |t| t.kills)
     }
 
     /// The ticket's tmux session goes away (a sandbox restart), mid-turn or not.
@@ -616,6 +639,17 @@ impl SessionSim {
                 let alive = self.with(ticket, |t| t.alive);
                 Some(exec_reply(if alive { 0 } else { 1 }, "", ""))
             }
+            ["tmux", "kill-session", "-t", target] => {
+                let ticket = target.strip_prefix('=')?;
+                Some(self.with(ticket, |t| {
+                    if !std::mem::take(&mut t.alive) {
+                        return exec_reply(1, "", &format!("can't find session: {ticket}"));
+                    }
+                    t.stop_due = false;
+                    t.kills += 1;
+                    exec_reply(0, "", "")
+                }))
+            }
             ["tail", "-c", from, "-F", "--", path] => {
                 let ticket = path
                     .strip_prefix("/sandbox/tickets/")?
@@ -631,6 +665,8 @@ impl SessionSim {
                 let (offset, max): (usize, usize) = (offset.parse().ok()?, max.parse().ok()?);
                 let tickets = self.tickets.lock().unwrap();
                 let events = |id: &str| *path == format!("/sandbox/tickets/{id}/events.jsonl");
+                let reporter =
+                    |id: &str| *path == format!("/sandbox/tickets/{id}/session/reporter");
                 let dir = |id: &str| format!("/-sandbox-tickets-{id}-repo/");
                 let session = |id: &str| {
                     let dir = dir(id);
@@ -639,17 +675,19 @@ impl SessionSim {
                 };
                 let data = tickets.iter().find_map(|(id, t)| {
                     if events(id) {
-                        Some(&t.file)
+                        Some(&t.file[..])
+                    } else if reporter(id) {
+                        t.reporter.as_ref().map(|r| r.as_bytes())
                     } else if session(id) {
-                        Some(&t.session)
+                        Some(&t.session[..])
                     } else {
                         // `<uuid>/subagents/<name>` under the project folder.
                         let at = path.find(&dir(id))? + dir(id).len();
                         let (_, name) = path[at..].split_once("/subagents/")?;
-                        t.subagents.get(name)
+                        t.subagents.get(name).map(|d| &d[..])
                     }
                 });
-                let out = SimTicket::slice(data.map_or(&[][..], |d| &d[..]), offset, max);
+                let out = SimTicket::slice(data.unwrap_or_default(), offset, max);
                 let probed = (max == 1)
                     .then(|| tickets.keys().find(|id| session(id)).cloned())
                     .flatten();
@@ -705,6 +743,7 @@ impl SessionSim {
                         return exec_reply(0, "started\n", "");
                     }
                     t.alive = true;
+                    t.reporter = Some(current_reporter());
                     let source = if how == "resume" { "resume" } else { "startup" };
                     t.emit(
                         "session_start",

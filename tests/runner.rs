@@ -279,7 +279,7 @@ fn session_call(tool: &str, args: &Value) -> bool {
             .as_str()
             .is_some_and(|j| j.starts_with("events-")),
         "sandbox_exec" => {
-            (a[0] == "tmux" && a[1] == "has-session")
+            (a[0] == "tmux" && (a[1] == "has-session" || a[1] == "kill-session"))
                 || (a[0] == "tail" && a[3] == "-F")
                 || (a[0] == "python3" && a[1] == MH_PATH && (a[2] == "slice" || a[2] == "files"))
                 || (a[0] == "sh"
@@ -8773,6 +8773,205 @@ mod restart {
         assert_eq!(argv.last().unwrap(), &json!(id));
         assert!(millhouse::playbook::CLEANUP_SCRIPT.contains("tmux kill-session -t \"=$4\""));
         assert_eq!(env.state.ticket(&id), TicketState::default());
+    }
+
+    /// The pull request step given, then millhouse restarts: the step is neither given
+    /// nor typed again, and its report (made while millhouse was down, or after it came
+    /// back) ends the run in review once.
+    #[tokio::test(start_paused = true)]
+    async fn restart_mid_pull_request_step_takes_its_report_once() {
+        for reported_while_down in [true, false] {
+            let d = down(&[]);
+            let env = &d.env;
+            let id = queued(env, Priority::Normal, Context::Personal);
+            script_run(&env.fake, done());
+            // The agent passes; the pull request step runs long.
+            env.fake
+                .sim()
+                .replies(&id, vec![AutoReply::Done(None), AutoReply::Hang]);
+            env.runner.tick().await;
+            let (state, id2) = (env.state.clone(), id.clone());
+            eventually(move || {
+                state
+                    .get(&id2)
+                    .and_then(|r| r.session)
+                    .is_some_and(|s| s.view.given.as_deref() == Some("4"))
+            })
+            .await;
+            d.now().await;
+            let report = || {
+                env.fake.sim().emit(&id, passed("4"));
+                env.fake.sim().emit(
+                    &id,
+                    line(
+                        "stop",
+                        json!({"reported": true, "nudged": false, "blocked": false}),
+                    ),
+                );
+            };
+            if reported_while_down {
+                report();
+            }
+            let (runner, state) = restarted(env);
+            runner.resume().await;
+            if !reported_while_down {
+                for _ in 0..20 {
+                    tokio::time::sleep(POLL).await;
+                }
+                assert_eq!(nexts(env, &id), ["2", "4"]);
+                report();
+            }
+            runner.wait_idle().await;
+            let t = ticket(env, &id);
+            assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+            assert_eq!(t.pr_url.as_deref(), Some(PR));
+            assert_eq!(entries(&t, "→ in_review"), 1, "{:#?}", t.history);
+            assert_eq!(nexts(env, &id), ["2", "4"]);
+            assert_eq!(gives(env, &id, "4").await, 1);
+            assert_eq!(env.fake.sim().starts(&id).len(), 1);
+            // The agent step went in as the start's first prompt, the pull request step
+            // at its stop: nothing typed, before or after the restart.
+            assert!(
+                env.fake.sim().typed(&id).is_empty(),
+                "{:?}",
+                env.fake.sim().typed(&id)
+            );
+            assert!(state.all().is_empty());
+        }
+    }
+
+    /// A ticket that went to review, its session alive and idle, queued again.
+    async fn requeued(env: &Env) -> String {
+        let id = queued(env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        run_once(env).await;
+        assert_eq!(ticket(env, &id).status, Status::InReview);
+        env.fake.sim().finish(&id);
+        env.store
+            .set_status(&id, Status::Backlog, None, "owner")
+            .unwrap();
+        env.store.queue(&id, "owner").unwrap();
+        id
+    }
+
+    /// Each `session_start` (`start <source>`) and `given` (`given <step>`), in order.
+    async fn starts_and_gives<T: OshTransport>(env: &Env<T>, id: &str) -> Vec<String> {
+        events(env, id)
+            .await
+            .iter()
+            .filter_map(|e| match e["kind"].as_str() {
+                Some("session_start") => Some(format!("start {}", e["source"].as_str()?)),
+                Some("given") => Some(format!("given {}", e["step"].as_str()?)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A session alive since before an upgrade runs the old reporter (`mh.py mcp` keeps
+    /// the code it loaded): it is resumed, same conversation, before it is given a step.
+    #[tokio::test(start_paused = true)]
+    async fn a_live_session_with_an_old_reporter_is_resumed_before_its_next_step() {
+        // A reporter from before versions writes none.
+        for old in [None, Some("1")] {
+            let env = setup(1);
+            let id = requeued(&env).await;
+            let uuid = env.fake.sim().starts(&id)[0][3].clone();
+            env.fake.sim().reporter(&id, old);
+            run_once(&env).await;
+            let t = ticket(&env, &id);
+            assert_eq!(t.status, Status::InReview, "{old:?}: {:#?}", t.history);
+            assert_eq!(env.fake.sim().kills(&id), 1, "{old:?}");
+            let starts = env.fake.sim().starts(&id);
+            assert_eq!(starts.len(), 2, "{starts:?}");
+            assert_eq!((&starts[1][3], starts[1][4].as_str()), (&uuid, "resume"));
+            assert_eq!(starts[1].last().unwrap(), NEXT_COMMAND_PLUGIN);
+            // Nothing typed into the old session; the resumed one takes the agent step.
+            assert!(
+                !env.fake
+                    .sim()
+                    .typed(&id)
+                    .iter()
+                    .any(|t| t == NEXT_COMMAND_PLUGIN),
+                "{:?}",
+                env.fake.sim().typed(&id)
+            );
+            let order = starts_and_gives(&env, &id).await;
+            assert_eq!(order[..2], ["start resume", "given 2"], "{order:?}");
+            assert_eq!(gives(&env, &id, "2").await, 1);
+            assert!(
+                t.history
+                    .iter()
+                    .any(|h| h.text.contains("resumed to load millhouse's new reporter")),
+                "{:#?}",
+                t.history
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_live_session_with_the_current_reporter_is_reused_untouched() {
+        let env = setup(1);
+        let id = requeued(&env).await;
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert_eq!(env.fake.sim().kills(&id), 0);
+        assert_eq!(env.fake.sim().starts(&id).len(), 1);
+        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND_PLUGIN]);
+        assert_eq!(starts_and_gives(&env, &id).await, ["given 2", "given 4"]);
+    }
+
+    /// The step after the agent's is due while the session is still busy finishing the
+    /// agent's turn (its Stop hook would hand the step over): with an old reporter the
+    /// step waits, and the session is resumed only once that turn has stopped.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_session_with_an_old_reporter_is_resumed_at_its_stop() {
+        let d = down(&[(
+            "base.toml",
+            "[[after]]\nname = \"review\"\ninstruction = \"Review the diff.\"\n",
+        )]);
+        let env = &d.env;
+        let id = queued(env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, AutoReply::Hang);
+        given(env, &id).await;
+        // millhouse is upgraded under the live session.
+        env.fake.sim().reporter(&id, Some("1"));
+        env.fake.sim().auto(&id, done());
+        // The agent reports; its turn has not stopped yet.
+        env.fake.sim().emit(&id, passed("2"));
+        eventually(|| env.status.step_of(&id).is_some_and(|p| p.step == "review")).await;
+        for _ in 0..20 {
+            tokio::time::sleep(POLL).await;
+        }
+        assert_eq!(env.fake.sim().kills(&id), 0);
+        assert_eq!(nexts(env, &id), ["2"]);
+        env.fake.sim().emit(
+            &id,
+            line(
+                "stop",
+                json!({"reported": true, "nudged": false, "blocked": false}),
+            ),
+        );
+        env.runner.wait_idle().await;
+        let t = ticket(env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert_eq!(env.fake.sim().kills(&id), 1);
+        let starts = env.fake.sim().starts(&id);
+        assert_eq!(starts.len(), 2, "{starts:?}");
+        assert_eq!(starts[1][4], "resume");
+        assert_eq!(nexts(env, &id), ["2", "4", "5"]);
+        assert_eq!(gives(env, &id, "4").await, 1);
+        let order = starts_and_gives(env, &id).await;
+        assert_eq!(
+            order,
+            [
+                "start startup",
+                "given 2",
+                "start resume",
+                "given 4",
+                "given 5"
+            ]
+        );
     }
 }
 

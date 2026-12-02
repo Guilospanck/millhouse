@@ -18,6 +18,13 @@ use crate::session_events::{EVENT_LINE_MAX, Stamped, is_uuid, parse_line};
 
 /// The reporter, hooks, `/next` body and slicer, written by `prepare` to [`MH_PATH`].
 pub const MH_PY: &str = include_str!("../sandbox/mh.py");
+/// The version of the reporter in [`MH_PY`]: `REPORTER_VERSION` there, which its server
+/// (`mh.py mcp`) writes to the session's [`reporter_path`] when it starts. The server is
+/// one process per Claude session that keeps the code it loaded, so a session alive
+/// across an upgrade keeps the old reporter; the runner resumes such a session before it
+/// gives it a step. Bump both whenever the reporter's tool contract changes (its tools,
+/// their arguments, or what a step's kind makes them accept or refuse).
+pub const REPORTER_VERSION: &str = "2";
 pub const MH_PATH: &str = "/sandbox/.millhouse/mh.py";
 pub const SESSION_SETTINGS: &str = "/sandbox/.millhouse/session-settings.json";
 pub const MCP_CONFIG: &str = "/sandbox/.millhouse/mcp.json";
@@ -361,6 +368,20 @@ pub fn alive_argv(ticket: &str) -> Vec<String> {
         .into()
 }
 
+/// `tmux kill-session` for the ticket: exit 0 killed, 1 gone already.
+pub fn kill_argv(ticket: &str) -> Vec<String> {
+    ["tmux", "kill-session", "-t", &format!("={ticket}")]
+        .map(String::from)
+        .into()
+}
+
+/// The control file where the session's reporter server writes its version
+/// ([`REPORTER_VERSION`]) when it starts. A run's reset leaves it: it belongs to the
+/// session, not to a step.
+pub fn reporter_path(f: &TicketFiles) -> String {
+    format!("{}/session/reporter", f.dir)
+}
+
 /// The argv that types `text` into the ticket's session and submits it: see
 /// [`TYPE_SCRIPT`]. The text is one argument, never script text, and goes in with its
 /// control characters dropped but newline and tab ([`typeable`]).
@@ -518,6 +539,35 @@ impl<T: OshTransport> SessionCtl<T> {
             1 => Ok(false),
             _ => Err(failed("tmux has-session", &r)),
         }
+    }
+
+    /// Ends the ticket's tmux session (its Claude with it); one gone already is fine.
+    pub async fn kill(&self, sandbox: &str, ticket: &str) -> Result<(), OshError> {
+        if !valid_ticket(ticket) {
+            return Err(refuse("bad ticket id"));
+        }
+        let r = self.osh.exec_wait(sandbox, &kill_argv(ticket)).await?;
+        match r.exit_code {
+            0 | 1 => Ok(()),
+            _ => Err(failed("tmux kill-session", &r)),
+        }
+    }
+
+    /// The version the session's reporter server wrote when it started; `None` when it
+    /// wrote none (a reporter older than versions).
+    pub async fn reporter_version(
+        &self,
+        sandbox: &str,
+        f: &TicketFiles,
+    ) -> Result<Option<String>, OshError> {
+        if ticket_of(f).is_none() {
+            return Err(refuse("bad ticket folder"));
+        }
+        let (lines, _, _) = self.slice(sandbox, &reporter_path(f), 0, 256).await?;
+        Ok(lines
+            .first()
+            .map(|l| l.trim().to_string())
+            .filter(|v| !v.is_empty()))
     }
 
     /// Types `text` into the ticket's session and submits it.
@@ -765,6 +815,19 @@ mod tests {
             assert!(START_SCRIPT.contains(path), "{path}");
         }
         assert_eq!(alive_argv("T-7"), ["tmux", "has-session", "-t", "=T-7"]);
+    }
+
+    #[test]
+    fn the_reporter_version_is_mh_pys_and_outlives_a_runs_reset() {
+        let line = format!("\nREPORTER_VERSION = \"{REPORTER_VERSION}\"\n");
+        assert!(MH_PY.contains(&line), "mh.py must say {line:?}");
+        assert_eq!(
+            reporter_path(&tf()),
+            "/sandbox/tickets/T-7/session/reporter"
+        );
+        // The file is the session's: a run's reset leaves it.
+        assert!(!CONTROL_SCRIPT.contains("reporter"));
+        assert_eq!(kill_argv("T-7"), ["tmux", "kill-session", "-t", "=T-7"]);
     }
 
     #[test]

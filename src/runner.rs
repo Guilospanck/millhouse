@@ -27,7 +27,8 @@ use crate::runner_state::{
     RunnerStatus, SessionRun, StepProgress, StepTime, TicketState, WaitReason,
 };
 use crate::session_ctl::{
-    Control, NEXT_COMMAND, NEXT_COMMAND_PLUGIN, SessionCtl, Start, events_path, new_uuid,
+    Control, NEXT_COMMAND, NEXT_COMMAND_PLUGIN, REPORTER_VERSION, SessionCtl, Start, events_path,
+    new_uuid,
 };
 use crate::session_events::{Report, SessionEvent, SessionView, Stamped, Verdict, parse_line};
 use crate::store::{self, Filter, IfStatus, NEEDS_A_PROJECT, Store, StoreError, TicketEntry};
@@ -3568,8 +3569,9 @@ impl<T: OshTransport> Runner<T> {
         }
     }
 
-    /// Run the step at `plan.index`. A passed result check keeps its pull request URL. With
-    /// an answer in `asked`, a Claude step resumes its session with it.
+    /// Run the step at `plan.index`. The pull request step's pass keeps its pull request
+    /// URL (in a plan saved before that step, the result check's). With an answer in
+    /// `asked`, a Claude step resumes its session with it.
     #[allow(clippy::too_many_arguments)]
     async fn run_step(
         &self,
@@ -3863,7 +3865,9 @@ impl<T: OshTransport> Runner<T> {
     /// reported nor asking, or when its session is gone mid-step (then resumed with it) or
     /// was started again since it was given (a client attaching: `SessionView::restarted`).
     /// `pending`: the step's question saved before the restart, which the loop still
-    /// waits on; its session, if gone, is resumed with no prompt.
+    /// waits on; its session, if gone, is resumed with no prompt. A live session whose
+    /// reporter is not this millhouse's is resumed before it is given the step
+    /// ([`Self::renew_session`]).
     async fn run_prompt(
         &self,
         id: &str,
@@ -3945,6 +3949,12 @@ impl<T: OshTransport> Runner<T> {
         let give = seen.reported(&sid).is_none()
             && !asking
             && (seen.given.as_deref() != Some(sid.as_str()) || !alive || seen.restarted);
+        // A live session whose reporter is not this millhouse's (alive across an upgrade:
+        // `mh.py mcp` keeps the code it loaded) is resumed before it takes the step. The
+        // step is not written as waiting until then, so neither its Stop hook nor the
+        // owner's `/next` hands it to the old reporter (see `renew_session`).
+        let renew = (give && alive && !self.reporter_current(id, sandbox, &f).await)
+            .then(|| prompt.clone());
         // Messages held for the session (not a follow-up's own one, which is its prompt):
         // the step is given behind them, and they are typed first. A step given before a
         // restart gets the session held for them all the same. The pull request step takes
@@ -3975,16 +3985,18 @@ impl<T: OshTransport> Runner<T> {
                     .await
                     .map_err(|e| cut("cannot give the step", e))?;
             }
-            self.osh_retried(|| {
-                let next = Control::Next {
-                    step: &sid,
-                    kind: kind.as_str(),
-                    prompt: &prompt,
-                };
-                ctl.control(sandbox, &f, next)
-            })
-            .await
-            .map_err(|e| cut("cannot give the step", e))?;
+            if renew.is_none() {
+                self.osh_retried(|| {
+                    let next = Control::Next {
+                        step: &sid,
+                        kind: kind.as_str(),
+                        prompt: &prompt,
+                    };
+                    ctl.control(sandbox, &f, next)
+                })
+                .await
+                .map_err(|e| cut("cannot give the step", e))?;
+            }
             // Waiting to be taken from here on, whatever an earlier give showed.
             (sess.view.given, sess.view.restarted) = (None, false);
         }
@@ -4094,9 +4106,117 @@ impl<T: OshTransport> Runner<T> {
             self.show_step(id, plan, None, Some(a.text.clone()), FirstLine::Owner);
         }
         self.follow_prompt(
-            id, sandbox, plan, sess, &step, &sid, kind, started_at, offered, &watch, pending,
+            id, sandbox, plan, sess, &step, &sid, kind, started_at, offered, &watch, pending, renew,
         )
         .await
+    }
+
+    /// Whether the ticket's live session runs this millhouse's reporter (the version its
+    /// server wrote when it started). Unreadable counts as current: a session is never
+    /// restarted on a guess.
+    async fn reporter_current(&self, id: &str, sandbox: &str, f: &TicketFiles) -> bool {
+        let ctl = &self.inner.ctl;
+        match self.osh_retried(|| ctl.reporter_version(sandbox, f)).await {
+            Ok(v) => v.as_deref() == Some(REPORTER_VERSION),
+            Err(e) => {
+                eprintln!(
+                    "millhouse: runner: {id}: cannot read the session's reporter version: {e}"
+                );
+                true
+            }
+        }
+    }
+
+    /// Resume the ticket's session (the same Claude conversation, `claude --resume`) so it
+    /// loads this millhouse's reporter, then give it step `sid` (`prompt`) as a start
+    /// does. Called at an idle, unsteered stop with nothing typed and not yet taken, the
+    /// moment `NEXT_COMMAND_PLUGIN` would be typed: the session is between turns, and
+    /// nothing of the owner's is under way in it. `Some(true)`: started with the step as
+    /// its first prompt; `Some(false)`: started bare (the owner asked to be asked before
+    /// each step, or held messages go first); `None`: not started (no kept session to
+    /// resume, or one started meanwhile), the step waiting for it as usual.
+    #[allow(clippy::too_many_arguments)]
+    async fn renew_session(
+        &self,
+        id: &str,
+        sandbox: &str,
+        plan: &SavedPlan,
+        sess: &mut SessionRun,
+        live: &mut LiveSession,
+        sid: &str,
+        kind: PromptKind,
+        prompt: &str,
+    ) -> Result<Option<bool>, StepFail> {
+        let name = plan.steps[plan.index].name.as_str();
+        let f = plan.files();
+        let ctl = &self.inner.ctl;
+        let cut = |what: &str, e: OshError| {
+            StepFail::Fatal(End::Blocked(reason_head(
+                &format!("stage {name}: {what}: "),
+                &e.to_string(),
+            )))
+        };
+        let kept = self.inner.state.ticket(id);
+        let uuid = kept
+            .session
+            .as_ref()
+            .filter(|k| k.started)
+            .map(|k| k.id.clone());
+        if uuid.is_some() {
+            self.osh_retried(|| ctl.kill(sandbox, id))
+                .await
+                .map_err(|e| cut("cannot restart the agent's session", e))?;
+        }
+        // Gone now: nothing hands the step to the old reporter.
+        self.osh_retried(|| {
+            let next = Control::Next {
+                step: sid,
+                kind: kind.as_str(),
+                prompt,
+            };
+            ctl.control(sandbox, &f, next)
+        })
+        .await
+        .map_err(|e| cut("cannot give the step", e))?;
+        let Some(uuid) = uuid else {
+            eprintln!(
+                "millhouse: runner: {id}: no kept session to resume for the new reporter; the step goes to the live one"
+            );
+            return Ok(None);
+        };
+        sess.uuid = uuid.clone();
+        self.save_asking(id, sandbox, plan, sess, None)
+            .await
+            .map_err(StepFail::Fatal)?;
+        let messages = !matches!(kind, PromptKind::FollowUp | PromptKind::PullRequest)
+            && !kept.queue.is_empty();
+        let first = (!kept.ask_before && !messages).then_some(NEXT_COMMAND_PLUGIN);
+        let started = self
+            .osh_retried(|| {
+                ctl.start(
+                    sandbox,
+                    id,
+                    &f,
+                    &uuid,
+                    Start::Resume,
+                    &plan.agent_budget,
+                    first,
+                )
+            })
+            .await
+            .map_err(|e| cut("cannot start the agent's session", e))?;
+        self.note_later(
+            id,
+            format!(
+                "runner: {name}: the agent's session was resumed to load millhouse's new reporter"
+            ),
+        );
+        if !started {
+            return Ok(None);
+        }
+        sess.view.idle = false;
+        live.bare_start = first.is_none();
+        Ok(Some(first.is_some()))
     }
 
     /// The follow loop of [`Self::run_prompt`]. While a question of the step is pending
@@ -4118,6 +4238,7 @@ impl<T: OshTransport> Runner<T> {
         offered: Option<Instant>,
         watch: &Watch,
         mut pending: Option<Asked>,
+        renew: Option<String>,
     ) -> Result<(), StepFail> {
         let r = self
             .follow_prompt_inner(
@@ -4132,6 +4253,7 @@ impl<T: OshTransport> Runner<T> {
                 offered,
                 watch,
                 &mut pending,
+                renew,
             )
             .await;
         if pending.is_some() {
@@ -4232,6 +4354,7 @@ impl<T: OshTransport> Runner<T> {
         mut offered: Option<Instant>,
         watch: &Watch,
         pending: &mut Option<Asked>,
+        mut renew: Option<String>,
     ) -> Result<(), StepFail> {
         let name = step.name.as_str();
         let f = plan.files();
@@ -4271,6 +4394,28 @@ impl<T: OshTransport> Runner<T> {
         // Typing the held messages failed (logged once until it works).
         let mut held_failed = false;
         loop {
+            // A session with an old reporter is resumed at its first idle, unsteered stop
+            // (where `NEXT_COMMAND_PLUGIN` would be typed), then given the step.
+            if caught_up && pending.is_none() && renew.is_some() {
+                let mut l = live.lock().await;
+                if std::mem::take(&mut l.typed) {
+                    sess.view.idle = false;
+                }
+                if sess.view.can_type()
+                    && let Some(prompt) = renew.take()
+                {
+                    let first = self
+                        .renew_session(id, sandbox, plan, sess, &mut l, sid, kind, &prompt)
+                        .await?;
+                    if let Some(first) = first {
+                        started_at = Some(Instant::now());
+                        if first {
+                            offered = Some(Instant::now());
+                        }
+                    }
+                    l.idle = false;
+                }
+            }
             // Messages held for the session go in first at an idle stop, as one paste (the
             // answer, with a question pending); nothing else is typed into that stop. A
             // follow-up's own message goes first: the rest wait until it is given. The pull
@@ -4367,7 +4512,12 @@ impl<T: OshTransport> Runner<T> {
                 let waiting = sess.view.given.as_deref() != Some(sid);
                 // `/next` only into an idle, unsteered session, and with "ask before each
                 // step" only on the owner's hand-back.
-                if caught_up && waiting && !held_left && sess.view.can_type() && (!held || released)
+                if caught_up
+                    && waiting
+                    && !held_left
+                    && renew.is_none()
+                    && sess.view.can_type()
+                    && (!held || released)
                 {
                     match ctl.type_text(sandbox, id, &f, NEXT_COMMAND_PLUGIN).await {
                         // Its prompt event follows: busy until the next stop.

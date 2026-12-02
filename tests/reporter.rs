@@ -249,6 +249,25 @@ fn control_characters_are_dropped_like_clean_text() {
     assert_eq!(events(d.path())[0]["summary"], "ab cd e");
 }
 
+/// The server writes its version when it starts, before it reads a request, so the
+/// runner can tell a session that still runs an older reporter.
+#[test]
+fn the_server_records_its_version_when_it_starts() {
+    use millhouse::session_ctl::REPORTER_VERSION;
+    let d = TempDir::new().unwrap();
+    let (out, code) = mh(d.path(), &["mcp"], "");
+    assert_eq!((out.as_str(), code), ("", 0));
+    assert_eq!(
+        get(d.path(), "reporter"),
+        Some(format!("{REPORTER_VERSION}\n"))
+    );
+    // It says so in its handshake too.
+    let req = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}});
+    let (out, _) = mh(d.path(), &["mcp"], &format!("{req}\n"));
+    let v: Value = serde_json::from_str(out.lines().next().unwrap()).unwrap();
+    assert_eq!(v["result"]["serverInfo"]["version"], REPORTER_VERSION);
+}
+
 #[test]
 fn tools_list_names_the_three_tools() {
     let d = TempDir::new().unwrap();
