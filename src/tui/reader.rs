@@ -443,11 +443,6 @@ impl Reader {
         self.store.borrow().renders
     }
 
-    /// Lines of the transcript rendered now (without the footer).
-    pub fn line_count(&self) -> usize {
-        self.store.borrow().lines.len()
-    }
-
     /// The frame `h` rows high at width `w`: brings the text up to date, follows the end,
     /// runs a pending search, clamps the scroll, and copies only the visible lines.
     pub fn frame(&self, app: &App, w: usize, h: usize) -> Frame {

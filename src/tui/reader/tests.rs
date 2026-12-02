@@ -300,7 +300,6 @@ fn a_frame_renders_nothing_again_and_copies_only_what_is_visible() {
     let f = r.frame(&a, 80, 30);
     assert_eq!(f.rows.len(), 30, "only the window is copied");
     assert_eq!(r.renders(), 200_000);
-    assert_eq!(r.line_count(), 200_000);
     // later frames, scrolled or searching on, render no event again
     for _ in 0..5 {
         press(&mut r, KeyCode::Char('j'));
