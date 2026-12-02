@@ -532,6 +532,25 @@ pub fn router_with_terminals(
         .fallback_service(ServeDir::new(web_dir).fallback(ServeFile::new(index)))
 }
 
+/// `POST /api/shutdown` (bearer token, like the rest of `/api`): answers 202 and cancels
+/// `shutdown`, which the server's graceful shutdown waits on. Merge it into the router
+/// before [`guard_host`].
+pub fn shutdown_route(token: String, shutdown: tokio_util::sync::CancellationToken) -> Router {
+    let token: Arc<str> = token.into();
+    Router::new()
+        .route(
+            "/api/shutdown",
+            post(
+                |State(n): State<tokio_util::sync::CancellationToken>| async move {
+                    n.cancel();
+                    StatusCode::ACCEPTED
+                },
+            ),
+        )
+        .layer(middleware::from_fn_with_state(token, require_token))
+        .with_state(shutdown)
+}
+
 /// The token of an `Authorization: Bearer <token>` value; the scheme is case-insensitive.
 fn bearer_token(value: &[u8]) -> Option<&[u8]> {
     let (scheme, rest) = value.split_at_checked(7)?;

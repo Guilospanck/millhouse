@@ -462,7 +462,35 @@ pub fn lock_serve(home: &Path) -> io::Result<ServeLock> {
         }
         return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display())));
     }
+    // The holder's pid, for `millhouse stop`. The lock stays on this same open file.
+    file.set_len(0)?;
+    std::os::unix::fs::FileExt::write_all_at(&file, std::process::id().to_string().as_bytes(), 0)?;
     Ok(ServeLock { _file: file })
+}
+
+/// The pid `serve` wrote into `<home>/serve.lock`; none when the file is missing, empty
+/// or not a pid. Only meaningful while [`server_running`].
+pub fn serve_pid(home: &Path) -> Option<i32> {
+    let text = fs::read_to_string(home.join(SERVE_LOCK_FILE)).ok()?;
+    text.trim().parse::<i32>().ok().filter(|p| *p > 1)
+}
+
+/// Whether a process holds the `serve` lock, found by trying to take it (and letting it
+/// go at once). A missing lock file means no server.
+pub fn server_running(home: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .open(home.join(SERVE_LOCK_FILE))
+    else {
+        return false;
+    };
+    // SAFETY: `file` owns a valid open descriptor for the whole call.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        // Closing the file drops the lock again.
+        return false;
+    }
+    io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
 }
 
 /// Anchor `web_dir` to the current directory (once, at startup) and require that it
@@ -747,6 +775,19 @@ mod tests {
             }
         };
         drop(again);
+    }
+
+    #[test]
+    fn serve_lock_holds_the_pid() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        assert_eq!(serve_pid(&home), None);
+        assert!(!server_running(&home));
+        let lock = lock_serve(&home).unwrap();
+        assert_eq!(serve_pid(&home), Some(std::process::id() as i32));
+        assert!(server_running(&home));
+        drop(lock);
+        assert!(!server_running(&home));
     }
 
     #[test]

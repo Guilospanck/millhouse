@@ -20,6 +20,7 @@ pub mod runner_state;
 pub mod session_ctl;
 pub mod session_events;
 pub mod setup;
+pub mod stop;
 pub mod store;
 pub mod terminal;
 pub mod ticket;

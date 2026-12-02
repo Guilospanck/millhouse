@@ -92,6 +92,11 @@ enum Command {
         #[command(subcommand)]
         command: McpCmd,
     },
+    /// Stop the running server: asks it to shut down, then SIGTERM after 10 s, SIGKILL 5 s later.
+    ///
+    /// Prints `not running` when no server holds the lock. After a stop it prints:
+    /// agents running in osh keep running (their sandboxes and tmux sessions were not stopped)
+    Stop,
     /// Inspect playbooks.
     Playbook {
         #[command(subcommand)]
@@ -419,6 +424,23 @@ fn serve_detach(tickets_dir: Option<&std::path::Path>) -> std::io::Result<ExitCo
     })
 }
 
+/// How long a shutdown waits for open requests before it ends the process.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+
+/// The note `stop` prints after it stopped a server.
+const OSH_NOTE: &str =
+    "agents running in osh keep running (their sandboxes and tmux sessions were not stopped)";
+
+fn stop() -> std::io::Result<ExitCode> {
+    let home = config::default_home()?;
+    match millhouse::stop::stop(&home, Duration::from_secs(10), Duration::from_secs(5))? {
+        millhouse::stop::Stopped::NotRunning => println!("not running"),
+        millhouse::stop::Stopped::Stopped => println!("stopped\n{OSH_NOTE}"),
+        millhouse::stop::Stopped::Forced => println!("stopped (forced)\n{OSH_NOTE}"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<()> {
     let home = config::default_home()?;
     // One instance only, held until the process ends: a second one would block or cancel
@@ -506,6 +528,7 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
             }),
         });
     }
+    let shutdown = tokio_util::sync::CancellationToken::new();
     let app = http::guard_host(
         http::router_with_calls(
             store.clone(),
@@ -520,7 +543,8 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
             Some(home.join(runner::PLAYBOOKS_DIR)),
             cfg.runner.max_concurrent,
             millhouse::mcp_calls::McpCalls::default(),
-        ),
+        )
+        .merge(http::shutdown_route(token.clone(), shutdown.clone())),
         cfg.port,
     );
     // Localhost only: never reachable from another machine. Bound before the runner
@@ -561,7 +585,19 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
         println!("board: http://127.0.0.1:{}/#token={token}", cfg.port);
     }
     println!("MCP:   http://127.0.0.1:{}/mcp", cfg.port);
-    axum::serve(listener, app).await
+    // `POST /api/shutdown` stops accepting and lets requests finish. Event streams never
+    // finish by themselves, so after a grace period the process ends anyway (the kernel
+    // then drops `serve.lock`, which `_lock` holds until here).
+    let stop = shutdown.clone();
+    let served =
+        axum::serve(listener, app).with_graceful_shutdown(async move { stop.cancelled().await });
+    tokio::select! {
+        r = served => r,
+        () = async {
+            shutdown.cancelled().await;
+            tokio::time::sleep(SHUTDOWN_GRACE).await;
+        } => Ok(()),
+    }
 }
 
 #[tokio::main]
@@ -580,6 +616,7 @@ async fn main() -> ExitCode {
         } => serve(tickets_dir, detached)
             .await
             .map(|()| ExitCode::SUCCESS),
+        Command::Stop => stop(),
         Command::Setup { yes, tickets_dir } => setup(yes, tickets_dir).await,
         Command::Answer { ticket_id, text } => answer(&ticket_id, &text).await,
         Command::Project { command } => project(command).await,
