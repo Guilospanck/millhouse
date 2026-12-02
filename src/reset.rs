@@ -671,7 +671,6 @@ mod tests {
     #[test]
     fn the_osh_note_is_printed() {
         let f = fx();
-        let p = plan(&f.home, &f.tickets);
         let mut out = Vec::new();
         run(
             &f.home,
