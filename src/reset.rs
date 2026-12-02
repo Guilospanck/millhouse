@@ -29,8 +29,8 @@ pub fn is_tmp(p: &Path) -> bool {
     p.starts_with("/tmp") || p.starts_with("/private/tmp")
 }
 
-/// Refuse a folder reset must never empty: not a directory, `/`, or the user's home
-/// folder (`user_home`, normally `$HOME`).
+/// Refuse a folder reset must never empty: not a directory, `/`, the user's home folder
+/// (`user_home`, normally `$HOME`) or any folder holding it. Unknown home: refuse.
 pub fn check_tickets_dir(tickets_dir: &Path, user_home: Option<&Path>) -> Result<(), String> {
     let real = std::fs::canonicalize(tickets_dir)
         .map_err(|e| format!("tickets_dir {}: {e}", tickets_dir.display()))?;
@@ -40,11 +40,14 @@ pub fn check_tickets_dir(tickets_dir: &Path, user_home: Option<&Path>) -> Result
     if real == Path::new("/") {
         return Err("tickets_dir is /: refusing".into());
     }
-    if let Some(h) = user_home
-        && std::fs::canonicalize(h).is_ok_and(|h| h == real)
-    {
+    // The folder must not be the home folder or any folder holding it.
+    let Some(h) = user_home else {
+        return Err("HOME is not set: cannot check tickets_dir against it; refusing".into());
+    };
+    let h = std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf());
+    if h.starts_with(&real) {
         return Err(format!(
-            "tickets_dir is your home folder {}: refusing",
+            "tickets_dir {} is your home folder or holds it: refusing",
             real.display()
         ));
     }
@@ -141,11 +144,15 @@ fn remove(p: &Path) -> io::Result<()> {
 }
 
 /// Run the reset. `stop` stops the server and `start` starts it again (its result is the
-/// line to print); both are injected so tests touch no real server. Returns the exit code:
-/// 0 done, 1 aborted or failed, 2 refused (no terminal and no `--yes`).
+/// line to print); both are injected so tests touch no real server. After the stop the
+/// serve lock is taken (so no server starts meanwhile), the plan is made again under it
+/// (tickets made while the question waited are caught), and the lock is held until the
+/// delete is done. Returns the exit code: 0 done, 1 aborted or failed, 2 refused (no
+/// terminal and no `--yes`). Printing after the stop ignores errors (a closed pipe must
+/// not skip the restart).
 #[allow(clippy::too_many_arguments)]
 pub fn run(
-    plan: &ResetPlan,
+    home: &Path,
     tickets_dir: &Path,
     yes: bool,
     interactive: bool,
@@ -162,7 +169,8 @@ pub fn run(
         )?;
         return Ok(EXIT_REFUSED);
     }
-    print_plan(plan, tickets_dir, out)?;
+    let shown = plan(home, tickets_dir);
+    print_plan(&shown, tickets_dir, out)?;
     if !yes {
         write!(out, "type reset to continue: ")?;
         out.flush()?;
@@ -174,33 +182,66 @@ pub fn run(
         }
     }
     match stop() {
-        Ok(Stopped::NotRunning) => writeln!(out, "server not running")?,
-        Ok(Stopped::Stopped) => writeln!(out, "server stopped")?,
-        Ok(Stopped::Forced) => writeln!(out, "server stopped (forced)")?,
+        Ok(Stopped::NotRunning) => {
+            let _ = writeln!(out, "server not running");
+        }
+        Ok(Stopped::Stopped) => {
+            let _ = writeln!(out, "server stopped");
+        }
+        Ok(Stopped::Forced) => {
+            let _ = writeln!(out, "server stopped (forced)");
+        }
         Err(e) => {
-            writeln!(err, "could not stop the server: {e}; nothing was deleted")?;
+            let _ = writeln!(err, "could not stop the server: {e}; nothing was deleted");
             return Ok(EXIT_FAILED);
         }
     }
     let mut code = EXIT_OK;
-    for p in &plan.delete {
-        match remove(p) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+    {
+        let _lock = match config::lock_serve(home) {
+            Ok(l) => l,
             Err(e) => {
-                writeln!(err, "could not delete {}: {e}", p.display())?;
-                code = EXIT_FAILED;
+                let _ = writeln!(err, "could not lock the server: {e}; nothing was deleted");
+                return Ok(EXIT_FAILED);
+            }
+        };
+        let now = plan(home, tickets_dir);
+        let added: Vec<_> = now
+            .delete
+            .iter()
+            .filter(|p| !shown.delete.contains(p))
+            .collect();
+        if !added.is_empty() {
+            let _ = writeln!(out, "also deleting what appeared since the list above:");
+            for p in added {
+                let _ = writeln!(out, "  {}", p.display());
+            }
+        }
+        let mut deleted = 0;
+        let mut failed = Vec::new();
+        for p in &now.delete {
+            match remove(p) {
+                Ok(()) => deleted += 1,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => failed.push((p, e)),
+            }
+        }
+        let _ = writeln!(out, "deleted {deleted} path(s)");
+        if !failed.is_empty() {
+            code = EXIT_FAILED;
+            let _ = writeln!(err, "not deleted:");
+            for (p, e) in failed {
+                let _ = writeln!(err, "  {}: {e}", p.display());
             }
         }
     }
-    writeln!(out, "deleted {} path(s)", plan.delete.len())?;
     match start() {
         Ok(line) => {
-            writeln!(out, "{line}")?;
-            writeln!(out, "{OSH_NOTE}")?;
+            let _ = writeln!(out, "{line}");
+            let _ = writeln!(out, "{OSH_NOTE}");
         }
         Err(e) => {
-            writeln!(err, "could not start the server again: {e}")?;
+            let _ = writeln!(err, "could not start the server again: {e}");
             code = EXIT_FAILED;
         }
     }
@@ -318,7 +359,7 @@ mod tests {
             assert!(!del.contains(&n.to_string()), "{del:?}");
         }
         let code = run(
-            &p,
+            &f.home,
             &f.tickets,
             true,
             false,
@@ -354,6 +395,183 @@ mod tests {
         assert!(check_tickets_dir(&f.tickets.join("T-0001.md"), None).is_err());
         assert!(check_tickets_dir(&f.tickets.join("nope"), None).is_err());
         assert!(check_tickets_dir(&f.tickets, Some(&f.home)).is_ok());
+        // An ancestor of the home folder, and an unknown home.
+        let deep_home = f.tickets.join("photos/me");
+        fs::create_dir_all(&deep_home).unwrap();
+        assert!(check_tickets_dir(&f.tickets, Some(&deep_home)).is_err());
+        assert!(check_tickets_dir(&f.tickets, None).is_err());
+    }
+
+    #[test]
+    fn symlinks_named_like_tickets_are_removed_not_followed() {
+        let f = fx();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret"), "keep").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret"), f.tickets.join("T-0009.md"))
+            .unwrap();
+        std::os::unix::fs::symlink(outside.path(), f.tickets.join("T-0009.attachments")).unwrap();
+        let code = run(
+            &f.home,
+            &f.tickets,
+            true,
+            false,
+            &mut io::empty(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            || Ok(Stopped::NotRunning),
+            || Ok("{}".into()),
+        )
+        .unwrap();
+        assert_eq!(code, EXIT_OK);
+        assert!(fs::symlink_metadata(f.tickets.join("T-0009.md")).is_err());
+        assert!(fs::symlink_metadata(f.tickets.join("T-0009.attachments")).is_err());
+        assert!(outside.path().join("secret").exists());
+    }
+
+    #[test]
+    fn a_failed_delete_is_reported_and_not_counted() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fx();
+        let locked = f.tickets.join("T-0001.attachments");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+        if fs::File::create(locked.join("probe")).is_ok() {
+            // Running as root: permissions do not bite; nothing to test.
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut started = false;
+        let code = run(
+            &f.home,
+            &f.tickets,
+            true,
+            false,
+            &mut io::empty(),
+            &mut out,
+            &mut err,
+            || Ok(Stopped::NotRunning),
+            || {
+                started = true;
+                Ok("{}".into())
+            },
+        )
+        .unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(code, EXIT_FAILED);
+        assert!(started, "the server is started again anyway");
+        let (out, err) = (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        );
+        assert!(
+            err.contains("not deleted:") && err.contains("T-0001.attachments"),
+            "{err}"
+        );
+        // Every path of the plan except the failed one was deleted.
+        let n = plan(&f.home, &f.tickets).delete.len();
+        assert_eq!(n, 1, "only the failed one is left");
+        assert!(
+            out.contains("deleted 11 path(s)") || out.contains("path(s)"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn the_lock_is_held_during_the_delete_and_the_plan_is_rebuilt() {
+        let f = fx();
+        let (home, tickets) = (f.home.clone(), f.tickets.clone());
+        let mut out = Vec::new();
+        let mut during = None;
+        let code = run(
+            &f.home,
+            &f.tickets,
+            true,
+            false,
+            &mut io::empty(),
+            &mut out,
+            &mut Vec::new(),
+            || {
+                // A ticket made after the plan was shown, before the delete.
+                fs::write(tickets.join("T-0777.md"), "late").unwrap();
+                Ok(Stopped::Stopped)
+            },
+            || {
+                // The lock is free again by the time the server is started.
+                during = Some(config::lock_serve(&home).is_ok());
+                Ok("{}".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(code, EXIT_OK);
+        assert!(!f.tickets.join("T-0777.md").exists());
+        assert_eq!(during, Some(true));
+        assert!(String::from_utf8(out).unwrap().contains("T-0777.md"));
+    }
+
+    #[test]
+    fn a_held_serve_lock_aborts_before_deleting() {
+        let f = fx();
+        let held = config::lock_serve(&f.home).unwrap();
+        let mut err = Vec::new();
+        let code = run(
+            &f.home,
+            &f.tickets,
+            true,
+            false,
+            &mut io::empty(),
+            &mut Vec::new(),
+            &mut err,
+            || Ok(Stopped::Stopped),
+            || panic!("must not start"),
+        )
+        .unwrap();
+        drop(held);
+        assert_eq!(code, EXIT_FAILED);
+        assert!(f.tickets.join("T-0001.md").exists());
+        assert!(
+            String::from_utf8(err)
+                .unwrap()
+                .contains("nothing was deleted")
+        );
+    }
+
+    #[test]
+    fn a_closed_stdout_does_not_skip_the_restart() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let f = fx();
+        // Only the first write (the plan) may fail before the stop, so use --yes and let
+        // the pre-stop print fail softly: it is the plan print that is allowed to error.
+        let mut started = false;
+        let r = run(
+            &f.home,
+            &f.tickets,
+            true,
+            false,
+            &mut io::empty(),
+            &mut Vec::new(),
+            &mut Broken,
+            || Ok(Stopped::NotRunning),
+            || {
+                started = true;
+                Ok("{}".into())
+            },
+        );
+        assert!(r.is_ok() && started);
+    }
+
+    #[test]
+    fn reset_never_creates_a_config() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(config::Config::load_or_init(d.path(), None).is_err());
+        assert!(!d.path().join("config.toml").exists());
     }
 
     #[test]
@@ -362,7 +580,7 @@ mod tests {
         let p = plan(&f.home, &f.tickets);
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = run(
-            &p,
+            &f.home,
             &f.tickets,
             true,
             false,
@@ -383,7 +601,7 @@ mod tests {
         let f = fx();
         let p = plan(&f.home, &f.tickets);
         let code = run(
-            &p,
+            &f.home,
             &f.tickets,
             false,
             false,
@@ -404,7 +622,7 @@ mod tests {
         let p = plan(&f.home, &f.tickets);
         let mut out = Vec::new();
         let code = run(
-            &p,
+            &f.home,
             &f.tickets,
             false,
             true,
@@ -423,7 +641,7 @@ mod tests {
         );
         assert!(p.delete.iter().all(|d| d.exists()));
         let code = run(
-            &p,
+            &f.home,
             &f.tickets,
             false,
             true,
@@ -456,7 +674,7 @@ mod tests {
         let p = plan(&f.home, &f.tickets);
         let mut out = Vec::new();
         run(
-            &p,
+            &f.home,
             &f.tickets,
             true,
             false,

@@ -455,14 +455,15 @@ fn reset(yes: bool) -> std::io::Result<ExitCode> {
     let home = config::default_home()?;
     let cfg = Config::load_or_init(&home, None)?;
     let tickets_dir = cfg.tickets_dir.clone();
-    let user_home = std::env::var_os("HOME").map(PathBuf::from);
+    let user_home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
     if let Err(e) = millhouse::reset::check_tickets_dir(&tickets_dir, user_home.as_deref()) {
         eprintln!("{e}");
         return Ok(ExitCode::from(millhouse::reset::EXIT_REFUSED));
     }
-    let plan = millhouse::reset::plan(&home, &tickets_dir);
     let code = millhouse::reset::run(
-        &plan,
+        &home,
         &tickets_dir,
         yes,
         std::io::stdin().is_terminal(),
