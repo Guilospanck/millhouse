@@ -2706,6 +2706,22 @@ mod playbooks {
         assert_eq!(lines, ["cloning...", "ready"]);
         let (_, lines) = saved("cargo test");
         assert_eq!(lines, ["test result: ok"]);
+        // check-result runs no job, yet it is saved too, so the run lists every step
+        let (check, lines) = saved("check-result");
+        assert_eq!(check.outcome.as_deref(), Some("success"));
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].starts_with("the agent's pull request: "),
+            "{lines:?}"
+        );
+        let mut idx: Vec<usize> = runs[0].steps.iter().map(|s| s.index).collect();
+        idx.dedup();
+        assert_eq!(
+            idx,
+            (1..=idx.len()).collect::<Vec<_>>(),
+            "{:?}",
+            runs[0].steps
+        );
     }
 
     /// `cargo test` fails with `out` on its first `fails` runs, then passes.

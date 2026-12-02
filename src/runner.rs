@@ -32,7 +32,7 @@ use crate::session_ctl::{
 use crate::session_events::{Report, SessionEvent, SessionView, Stamped, Verdict, parse_line};
 use crate::store::{self, Filter, IfStatus, NEEDS_A_PROJECT, Store, StoreError, TicketEntry};
 use crate::ticket::{Context, Priority, Question, Status, Ticket};
-use crate::transcripts::{FORMAT_SESSION, FORMAT_SHELL, StepMeta, Transcripts};
+use crate::transcripts::{FORMAT_SESSION, FORMAT_SHELL, StepMeta, TranscriptWriter, Transcripts};
 use crate::usage::Usage as WindowUsage;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -3584,17 +3584,27 @@ impl<T: OshTransport> Runner<T> {
         let step = plan.steps[plan.index].clone();
         match &step.action {
             // The agent's report, held since its step passed.
-            Action::CheckResult => match &plan.report {
-                Some(Report::Done {
-                    result: Verdict::Pass,
-                    pr_url: Some(url),
-                    ..
-                }) => {
-                    plan.pr_url = Some(url.clone());
-                    Ok(())
-                }
-                _ => Err(StepFail::Roadblock("the agent gave no pull request".into())),
-            },
+            Action::CheckResult => {
+                let r = match &plan.report {
+                    Some(Report::Done {
+                        result: Verdict::Pass,
+                        pr_url: Some(url),
+                        ..
+                    }) => {
+                        plan.pr_url = Some(url.clone());
+                        Ok(())
+                    }
+                    _ => Err(StepFail::Roadblock("the agent gave no pull request".into())),
+                };
+                // Saved like any step, so a run's steps list it: it runs no job, so its
+                // record is one line saying what it found.
+                let line = match (&r, &plan.pr_url) {
+                    (Ok(()), Some(url)) => format!("the agent's pull request: {url}"),
+                    _ => "the agent gave no pull request".to_string(),
+                };
+                self.save_note_step(id, plan, &step, r.is_ok(), &line);
+                r
+            }
             Action::Prompt { .. } => {
                 // The question this step asked before a restart, still pending.
                 let pending = asked.take().filter(|a| a.job == step_id(plan.index));
@@ -4980,6 +4990,39 @@ impl<T: OshTransport> Runner<T> {
             secs: self.step_secs(id, plan.index + 1, plan.attempt),
         };
         self.spawn_save(t.clone(), id, &plan.started, plan.index, meta, None, quiet);
+    }
+
+    /// Save step `step`, which runs no job, as a one-line shell transcript `line`, so the
+    /// run's saved steps list it with its outcome. Nothing is saved without a transcript
+    /// store; a failed save is only logged.
+    fn save_note_step(&self, id: &str, plan: &SavedPlan, step: &PlanStep, ok: bool, line: &str) {
+        let Some(t) = &self.inner.transcripts else {
+            return;
+        };
+        let meta = StepMeta {
+            index: plan.index + 1,
+            name: step.name.clone(),
+            attempt: plan.attempt,
+            job: step.name.clone(),
+            file: String::new(),
+            bytes: 0,
+            turns: None,
+            cost_usd: None,
+            outcome: Some(if ok { "success" } else { "error" }.to_string()),
+            marks: Vec::new(),
+            format: FORMAT_SHELL.into(),
+            secs: Some(0),
+        };
+        let saved = t
+            .writer(id, &plan.started, plan.index, &meta.job)
+            .map(TranscriptWriter::plain)
+            .and_then(|mut w| {
+                w.write(&format!("{line}\n"))?;
+                w.finish(meta)
+            });
+        if let Err(e) = saved {
+            eprintln!("millhouse: {id}: cannot save step {}: {e}", step.name);
+        }
     }
 
     /// Put question `a` of step `step` on ticket `id` and set it `needs_you`, if it is
