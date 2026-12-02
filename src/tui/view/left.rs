@@ -11,7 +11,6 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use serde_json::Value;
-use std::collections::BTreeSet;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -31,22 +30,12 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
     );
 }
 
-/// Project names: the registered ones, else those the tickets name.
+/// Project names: the registered ones.
 pub fn project_names(app: &App) -> Vec<String> {
-    let mut v: Vec<String> = app
-        .projects
+    app.projects
         .iter()
         .filter_map(|p| p.get("name").and_then(Value::as_str).map(String::from))
-        .collect();
-    if v.is_empty() {
-        let set: BTreeSet<_> = app
-            .tickets
-            .iter()
-            .filter_map(|t| t.project.clone())
-            .collect();
-        v = set.into_iter().collect();
-    }
-    v
+        .collect()
 }
 
 /// Is the computer seen in the last 2 minutes? Unknown counts as seen.

@@ -256,11 +256,8 @@ async fn name_collision_in_any_case_is_refused_before_gh() {
         },
     )
     .unwrap();
-    ticket(&t.store, "bar");
     let e = exists(t.p.create(new("foo", Context::Personal, "d"), "o").await);
     assert!(e.contains("Foo"), "{e}");
-    let e = exists(t.p.create(new("BAR", Context::Personal, "d"), "o").await);
-    assert!(e.contains("bar"), "{e}");
     assert!(!t.gh_called());
 }
 
@@ -460,24 +457,14 @@ async fn add_description_is_checked() {
 }
 
 #[tokio::test]
-async fn add_registers_a_name_tickets_already_use() {
+async fn add_refuses_a_name_taken_in_any_case() {
     let t = setup();
-    ticket(&t.store, "old");
-    let a =
-        t.p.add(existing("old", Context::Personal, None))
-            .await
-            .unwrap();
-    assert_eq!(a.project.counts.backlog, 1);
-    let l = t.p.list().await;
-    assert_eq!(l.len(), 1);
-    assert_eq!(l[0].name, "old");
+    t.p.add(existing("old", Context::Personal, None))
+        .await
+        .unwrap();
     exists(t.p.add(existing("old", Context::Personal, None)).await);
-
-    let u = setup();
-    ticket(&u.store, "old");
-    let m = exists(u.p.add(existing("OLD", Context::Personal, None)).await);
+    let m = exists(t.p.add(existing("OLD", Context::Personal, None)).await);
     assert!(m.contains("old"), "{m}");
-    assert!(!u.gh_called());
 }
 
 #[tokio::test]

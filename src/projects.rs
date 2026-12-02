@@ -146,22 +146,10 @@ fn ticket_project(t: &Ticket) -> Option<&str> {
     t.project.as_deref().filter(|p| !p.trim().is_empty())
 }
 
-/// The existing spelling that equals `name` ignoring ASCII case, whether a project file or
-/// a ticket's project.
-pub fn name_taken(
-    dir: &Path,
-    tickets: &[TicketEntry],
-    name: &str,
-) -> Result<Option<String>, String> {
+/// The registered spelling that equals `name` ignoring ASCII case.
+pub fn name_taken(dir: &Path, name: &str) -> Result<Option<String>, String> {
     let files = project_names(dir).map_err(|e| format!("projects directory: {e}"))?;
-    let mut found = files.into_iter().find(|s| s.eq_ignore_ascii_case(name));
-    if found.is_none() {
-        found = ok_tickets(tickets)
-            .filter_map(ticket_project)
-            .find(|p| p.eq_ignore_ascii_case(name))
-            .map(str::to_string);
-    }
-    Ok(found)
+    Ok(files.into_iter().find(|s| s.eq_ignore_ascii_case(name)))
 }
 
 #[derive(Serialize, Default, Debug, Clone, PartialEq, Eq)]
@@ -440,17 +428,6 @@ fn on_github(url: &str) -> bool {
 
 /// For `add`: a project file in any case, or a ticket project that differs from `name`
 /// only in case. A ticket project spelled exactly `name` may be registered.
-fn add_conflict(dir: &Path, tickets: &[TicketEntry], name: &str) -> Result<Option<String>, String> {
-    let files = project_names(dir).map_err(|e| format!("projects directory: {e}"))?;
-    if let Some(s) = files.into_iter().find(|s| s.eq_ignore_ascii_case(name)) {
-        return Ok(Some(s));
-    }
-    Ok(ok_tickets(tickets)
-        .filter_map(ticket_project)
-        .find(|p| p.eq_ignore_ascii_case(name) && *p != name)
-        .map(str::to_string))
-}
-
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, ProjectError> {
@@ -774,7 +751,7 @@ impl Projects {
         let _guard = self.inner.lock.lock().await;
         let i = self.inner.clone();
         let name = n.name.clone();
-        let taken = blocking(move || name_taken(&i.dir, &i.store.list(&Filter::default()), &name))
+        let taken = blocking(move || name_taken(&i.dir, &name))
             .await?
             .map_err(ProjectError::Io)?;
         if let Some(s) = taken {
@@ -885,10 +862,9 @@ impl Projects {
         let _guard = self.inner.lock.lock().await;
         let i = self.inner.clone();
         let name = a.name.clone();
-        let taken =
-            blocking(move || add_conflict(&i.dir, &i.store.list(&Filter::default()), &name))
-                .await?
-                .map_err(ProjectError::Io)?;
+        let taken = blocking(move || name_taken(&i.dir, &name))
+            .await?
+            .map_err(ProjectError::Io)?;
         if let Some(s) = taken {
             return Err(exists(&s));
         }
@@ -1090,21 +1066,11 @@ mod tests {
     }
 
     #[test]
-    fn name_taken_finds_any_case_in_files_and_tickets() {
+    fn name_taken_finds_any_case_among_the_project_files() {
         let h = tempfile::tempdir().unwrap();
         write_project(h.path(), "Alpha", &pf()).unwrap();
-        let (_d, s) = store();
-        add(&s, "beta");
-        let t = tickets(&s);
-        assert_eq!(
-            name_taken(h.path(), &t, "ALPHA").unwrap(),
-            Some("Alpha".into())
-        );
-        assert_eq!(
-            name_taken(h.path(), &t, "Beta").unwrap(),
-            Some("beta".into())
-        );
-        assert_eq!(name_taken(h.path(), &t, "gamma").unwrap(), None);
+        assert_eq!(name_taken(h.path(), "ALPHA").unwrap(), Some("Alpha".into()));
+        assert_eq!(name_taken(h.path(), "gamma").unwrap(), None);
     }
 
     #[test]

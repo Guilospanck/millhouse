@@ -563,7 +563,7 @@ impl Store {
         let mut out = t.problems();
         if let (Some(p), Some(Ok(names))) = (t.project.as_deref(), names)
             && !p.trim().is_empty()
-            && !names.iter().any(|n| n == p)
+            && !names.iter().any(|n| n.eq_ignore_ascii_case(p))
         {
             out.push(format!("{NEEDS_A_PROJECT}: no project named \"{p}\""));
         }
@@ -1213,6 +1213,18 @@ impl Store {
             }
             Some(_) => false,
         };
+        if edited
+            && let Some(Ok(names)) = self.registered_projects()
+            && let Some(p) = t.project.as_deref()
+            && let Some(reg) = names
+                .iter()
+                .find(|n| n.eq_ignore_ascii_case(p) && n.as_str() != p)
+        {
+            // The runner reads the project file by its exact name: take the registered
+            // spelling, as create and update do.
+            notes.push(format!("project {p} -> {reg}"));
+            t.project = Some(reg.clone());
+        }
         if edited && t.status == Status::Queued {
             let problems = self.problems(&t);
             if !problems.is_empty() {
@@ -2978,15 +2990,18 @@ mod tests {
         }
 
         #[test]
-        fn a_project_name_differing_only_in_case_is_flagged() {
-            // The runner reads the project file by its exact name.
+        fn a_hand_edited_project_differing_only_in_case_takes_the_registered_spelling() {
             let (_d, s) = registered();
             fs::write(
                 s.dir().join("T-0001.md"),
                 "+++\ntitle = \"t\"\nproject = \"WEB\"\n+++\n",
             )
             .unwrap();
-            assert!(s.queue("T-0001", "me").is_err());
+            assert!(s.problems(&s.get("T-0001").unwrap()).is_empty());
+            let t = s.queue("T-0001", "me").unwrap();
+            assert_eq!(t.project.as_deref(), Some("web"));
+            let text = fs::read_to_string(s.dir().join("T-0001.md")).unwrap();
+            assert!(text.contains("project = \"web\""), "{text}");
         }
 
         #[test]
