@@ -34,11 +34,6 @@ pub fn github_auth_line(tail: &str) -> Option<&str> {
     })
 }
 
-/// Whether `tail` (a step's output) says GitHub refused the token.
-pub fn github_auth_failed(tail: &str) -> bool {
-    github_auth_line(tail).is_some()
-}
-
 /// The `owner/repo` of the first `https://github.com/` URL in `text`.
 pub fn slug_in(text: &str) -> Option<String> {
     let start = text.find(GITHUB)?;
@@ -319,7 +314,7 @@ mod tests {
             "fatal: could not read Username for 'https://github.com': No such device",
             "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403",
         ] {
-            assert!(github_auth_failed(l), "{l}");
+            assert!(github_auth_line(l).is_some(), "{l}");
         }
         assert_eq!(
             slug_in("x 'https://github.com/o/r.git/'"),
@@ -337,11 +332,14 @@ mod tests {
             "stage prepare failed: the token budget ran out",
             "Cloning into 'x' from https://github.com/o/r\ncurl: (22) The requested URL returned error: 403",
         ] {
-            assert!(!github_auth_failed(l), "{l}");
+            assert!(github_auth_line(l).is_none(), "{l}");
         }
-        assert!(github_auth_failed(
-            "Cloning...\nfatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403"
-        ));
+        assert!(
+            github_auth_line(
+                "Cloning...\nfatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403"
+            )
+            .is_some()
+        );
     }
 
     #[test]

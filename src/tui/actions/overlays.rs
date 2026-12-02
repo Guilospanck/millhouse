@@ -1,6 +1,6 @@
 //! Keys while an overlay is open.
 
-use super::{Actor, ApiLike, Job, Overlay, Tmux, Ui, open_link, select, store};
+use super::{Actor, ApiLike, Job, Overlay, Ui, open_link, select, store};
 use crate::tui::editor::EditorOut;
 use crate::tui::forms::{FormOut, JumpCmd, JumpItem, JumpOut};
 use crate::tui::input::typable;
@@ -12,7 +12,7 @@ use crate::tui::token_box::TokenState;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::time::Instant;
 
-impl<A: ApiLike, T: Tmux> Actor<A, T> {
+impl<A: ApiLike> Actor<A> {
     pub(super) async fn overlay_key(
         &self,
         app: &mut App,
@@ -97,8 +97,7 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 JumpOut::Run(item) => run_jump(app, layout, ui, item, now),
             },
             Overlay::Answer(mut b) => {
-                // a new line, as in the message box (alt-enter always; shift-enter where
-                // the terminal reports it)
+                // a new line (alt-enter always; shift-enter where the terminal reports it)
                 if k.code == KeyCode::Enter
                     && k.modifiers
                         .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)

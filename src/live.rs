@@ -636,7 +636,7 @@ fn has_user_text(v: &Value) -> bool {
 const IMAGES_MAX: usize = 20;
 
 /// The text and the images of a replayed message's content blocks: its text blocks
-/// joined, but for the [`image_label`](crate::images::image_label) right before an image,
+/// joined, but for the `[image: NAME]` label right before an image,
 /// which names that image (else `image N`). An image's size comes from its base64's
 /// length; its data is never copied.
 fn replay_blocks(items: &[Value]) -> (String, Vec<ImageNote>) {

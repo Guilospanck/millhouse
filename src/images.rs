@@ -221,13 +221,8 @@ pub fn size_text(bytes: u64) -> String {
     }
 }
 
-/// The text block before an image in a message line: it names the image to the agent,
-/// and tells a client what to show for it.
-pub fn image_label(name: &str) -> String {
-    format!("[image: {name}]")
-}
-
-/// The name in an [`image_label`] text.
+/// The name in the `[image: NAME]` text block that came before an image in a message
+/// line older versions sent.
 pub fn label_name(text: &str) -> Option<&str> {
     text.strip_prefix("[image: ")?.strip_suffix(']')
 }
@@ -451,7 +446,7 @@ mod tests {
         assert_eq!(size_text(120 * 1024), "120 KB");
         assert_eq!(size_text(1), "1 KB");
         assert_eq!(size_text(2_516_582), "2.4 MB");
-        assert_eq!(label_name(&image_label("a].png")), Some("a].png"));
+        assert_eq!(label_name("[image: a].png]"), Some("a].png"));
     }
 
     #[test]

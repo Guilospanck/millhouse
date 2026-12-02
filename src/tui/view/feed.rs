@@ -305,9 +305,8 @@ fn build(agents: &Agents, key: &AgentKey, v: &FeedView) -> (Vec<Line<'static>>, 
                     .iter()
                     .find(|a| matches!(&a.key, AgentKey::SubAgent(s) if s == id));
                 let result = results.get(id.as_str()).copied();
-                let running = result.is_none()
-                    && sub
-                        .is_some_and(|a| matches!(a.state, AgentState::Working | AgentState::Asks));
+                let running =
+                    result.is_none() && sub.is_some_and(|a| a.state == AgentState::Working);
                 let (glyph, gc) = match result {
                     _ if running => ('◐', theme::WORKING),
                     Some(Event::ToolResult { ok: false, .. }) => ('⏺', theme::FAILED),

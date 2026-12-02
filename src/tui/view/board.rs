@@ -267,10 +267,8 @@ fn working_line(app: &App, t: &Ticket) -> Line<'static> {
     let mut spans = vec![];
     for a in &agents {
         let (glyph, color) = match a.state {
-            AgentState::Idle => ("●", theme::FAINT),
             AgentState::Working if !ticket_runs(app, &t.id) => ("●", theme::FAINT),
             AgentState::Working => ("●", theme::WORKING),
-            AgentState::Asks => ("◉", theme::NEEDS_YOU),
             AgentState::Done => ("●", theme::DONE),
             AgentState::Failed => ("●", theme::FAILED),
         };

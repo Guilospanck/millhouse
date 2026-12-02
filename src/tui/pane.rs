@@ -68,14 +68,13 @@ pub struct Pane {
     retry_at: Option<Instant>,
     /// Failed attempts since the last good connection.
     attempts: u32,
-    last_used: Instant,
     /// The connection whose events count; others are late and ignored.
     conn: u64,
 }
 
 impl Pane {
     /// A pane that is connecting; `size` is `(cols, rows)`. No scrollback: tmux keeps it.
-    pub fn new(size: (u16, u16), now: Instant) -> Pane {
+    pub fn new(size: (u16, u16)) -> Pane {
         let size = clamp_size(size);
         Pane {
             conn: 0,
@@ -84,7 +83,6 @@ impl Pane {
             input: None,
             retry_at: None,
             attempts: 0,
-            last_used: now,
         }
     }
 
@@ -100,14 +98,6 @@ impl Pane {
 
     pub fn conn(&self) -> u64 {
         self.conn
-    }
-
-    pub fn touch(&mut self, now: Instant) {
-        self.last_used = now;
-    }
-
-    pub fn last_used(&self) -> Instant {
-        self.last_used
     }
 
     /// A lost pane whose retry time has come.
@@ -301,7 +291,7 @@ mod tests {
     use super::*;
 
     fn pane() -> Pane {
-        Pane::new((80, 24), Instant::now())
+        Pane::new((80, 24))
     }
 
     #[test]
@@ -315,7 +305,7 @@ mod tests {
     fn size_is_clamped_to_what_the_server_accepts() {
         assert_eq!(clamp_size((600, 250)), (500, 200));
         assert_eq!(clamp_size((0, 1)), (2, 2));
-        let p = Pane::new((600, 250), Instant::now());
+        let p = Pane::new((600, 250));
         assert_eq!(p.parser.screen().size(), (200, 500));
     }
 

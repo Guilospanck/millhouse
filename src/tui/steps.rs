@@ -111,11 +111,6 @@ pub fn current_run_number(app: &App, id: &str) -> usize {
     earlier(app, id).len() + 1
 }
 
-/// Whether the ticket has current-run rows (its first `step_rows` are `RunRef::Current`).
-pub fn has_current_run(app: &App, id: &str) -> bool {
-    has_current(app, id)
-}
-
 fn saved_row(run: &RunInfo, s: &StepMeta, who: RunRef) -> StepRow {
     StepRow {
         run: who,

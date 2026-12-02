@@ -1818,7 +1818,7 @@ fn claude_app(screen: &[u8]) -> App {
     a.agent_sel = Some("T-1".into());
     a.runner = Some(json!({"tickets": [], "chat": {"T-1": {"session_id": "s-1"}}}));
     let now = std::time::Instant::now();
-    let mut p = Pane::new((60, 10), now);
+    let mut p = Pane::new((60, 10));
     p.apply_at(PaneEv::Connected, now);
     p.apply_at(PaneEv::Output(screen.to_vec()), now);
     a.panes.insert("T-1".into(), p);

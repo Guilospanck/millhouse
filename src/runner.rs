@@ -5920,7 +5920,7 @@ impl<T: OshTransport> Runner<T> {
             .unwrap_or_else(|e| Err(StoreError::Io(format!("store task failed: {e}"))))
     }
 
-    /// Change ticket `id`'s kept state, then publish its chat (the notice stays).
+    /// Change ticket `id`'s kept state, then publish its chat.
     async fn keep(
         &self,
         id: &str,
@@ -5933,13 +5933,11 @@ impl<T: OshTransport> Runner<T> {
     }
 
     fn publish_chat(&self, id: &str, t: &TicketState) {
-        let notice = self.inner.status.chat_of(id).and_then(|c| c.notice);
-        let chat = (*t != TicketState::default() || notice.is_some()).then(|| Chat {
+        let chat = (*t != TicketState::default()).then(|| Chat {
             session: t.session.is_some(),
             session_id: t.session.as_ref().map(|k| k.id.clone()),
             queued: t.queue.clone(),
             start: t.start,
-            notice,
         });
         self.inner.status.set_chat(id, chat);
     }
@@ -5955,7 +5953,6 @@ impl<T: OshTransport> Runner<T> {
     }
 }
 
-/// What the result file says: a pull request, or why the ticket is blocked.
 /// Whether `plan`'s `prepare` removes the ticket's event file (a new run, not a
 /// follow-up): its last argument is `new`.
 fn removes_events(plan: &SavedPlan) -> bool {

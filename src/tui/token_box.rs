@@ -31,9 +31,6 @@ pub const MAX_TOKEN: usize = 512;
 pub struct Secret(String);
 
 impl Secret {
-    pub fn new(text: String) -> Secret {
-        Secret(text)
-    }
     /// The text, for the one request that sends it.
     pub fn expose(&self) -> &str {
         &self.0

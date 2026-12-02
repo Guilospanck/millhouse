@@ -17,10 +17,7 @@ pub enum AgentKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentState {
-    /// Not started yet: no Claude step has run (only drawn for the placeholder `main`).
-    Idle,
     Working,
-    Asks,
     Done,
     Failed,
 }
@@ -205,10 +202,6 @@ impl Agents {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.events.is_empty()
-    }
-
     pub fn list(&self) -> Vec<AgentView> {
         // before any Claude step main has no state, and is not listed
         let mut v: Vec<AgentView> = self
@@ -256,14 +249,6 @@ impl Agents {
             }
         };
         start.map(|s| end.unwrap_or(now).saturating_duration_since(s))
-    }
-
-    /// Sub-agents not yet done plus the main agent while it runs.
-    pub fn active_count(&self) -> usize {
-        self.list()
-            .iter()
-            .filter(|a| matches!(a.state, AgentState::Working | AgentState::Asks))
-            .count()
     }
 
     pub fn events_for<'a>(&'a self, key: &'a AgentKey) -> impl Iterator<Item = &'a Event> + 'a {
@@ -385,7 +370,6 @@ mod tests {
         let mut a = Agents::new();
         a.apply(&step());
         assert!(a.list().is_empty());
-        assert_eq!(a.active_count(), 0);
         a.apply(&claude_step());
         assert_eq!(a.list()[0].state, AgentState::Working);
     }
@@ -430,7 +414,6 @@ mod tests {
         a.apply(&end());
         a.apply(&step());
         assert_eq!(a.list()[0].state, AgentState::Done);
-        assert_eq!(a.active_count(), 0);
     }
 
     #[test]
@@ -520,7 +503,6 @@ mod tests {
         a.apply(&tool_d("t1", "Agent", None));
         a.apply(&result_with("t1", false, None));
         assert_eq!(a.list()[1].state, AgentState::Failed);
-        assert_eq!(a.active_count(), 1);
     }
 
     #[test]

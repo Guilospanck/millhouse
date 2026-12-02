@@ -459,13 +459,8 @@ impl Api {
     }
 
     /// Ask for a terminal bridge of the ticket's session at `size` (`cols`, `rows`): the
-    /// websocket path, good for one connection within 30 s.
-    pub async fn open_terminal(&self, id: &str, size: (u16, u16)) -> Result<String, ApiErr> {
-        self.open_terminal_with(id, size, true).await
-    }
-
-    /// [`Api::open_terminal`]; with `start` false a session that is not running is not
-    /// started: the server answers 410 instead.
+    /// websocket path, good for one connection within 30 s. With `start` false a session
+    /// that is not running is not started: the server answers 410 instead.
     pub async fn open_terminal_with(
         &self,
         id: &str,

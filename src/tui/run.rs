@@ -204,7 +204,7 @@ fn enter() -> io::Result<(TermGuard, bool)> {
     let guard = TermGuard;
     enable_raw_mode()?;
     let mut out = io::stdout();
-    // A paste comes whole, so a path dragged into the message box can become an image.
+    // A paste comes whole: one event for the session pane and the text boxes.
     execute!(
         out,
         EnterAlternateScreen,
@@ -680,10 +680,7 @@ async fn event_loop(
         computers: computers.clone(),
         ..Ui::default()
     };
-    let mut actor = Actor {
-        api: api.clone(),
-        tmux: RealTmux,
-    };
+    let mut actor = Actor { api: api.clone() };
     let mut keys = EventStream::new();
     let mut tick = tokio::time::interval(TICK);
     let mut debounce = Debounce::new(RELOAD_EVERY);
@@ -734,7 +731,7 @@ async fn event_loop(
                         streams.clear();
                         conn = c;
                         api = conn.api.clone();
-                        actor = Actor { api: api.clone(), tmux: RealTmux };
+                        actor = Actor { api: api.clone() };
                         events = spawn_events(api.clone(), tx.clone());
                         if !refresh {
                             // A new computer: a new board, the same layout.

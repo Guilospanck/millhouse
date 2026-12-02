@@ -537,11 +537,6 @@ impl TranscriptWriter {
         self.parser.rate_limit().cloned()
     }
 
-    /// Whether the save limit was reached: nothing more will be kept (but see `write`).
-    pub fn is_cut(&self) -> bool {
-        self.cut
-    }
-
     /// Feed `text` (about to be written at `self.bytes`) to the parser; at each line start
     /// where `next_mark` events are made, record a mark.
     fn mark_lines(&mut self, text: &str) {

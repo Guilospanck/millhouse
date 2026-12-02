@@ -571,7 +571,7 @@ mod tests {
             },
             job: None,
         });
-        assert!(!a.agents["T"].is_empty());
+        assert_eq!(a.agents["T"].events_for(&AgentKey::Main).count(), 1);
         assert!(a.agents["T"].list().is_empty(), "a note is not an agent");
     }
 

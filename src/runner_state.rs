@@ -228,17 +228,6 @@ pub struct TicketState {
     /// Read from a state file an older version wrote and dropped on load; never written.
     #[serde(default, skip_serializing)]
     pub quick: Option<QuickTurn>,
-    /// The sub-agents seen (id, name), oldest first, the newest `AGENTS_KEPT` of them.
-    /// Older state files hold an id-to-name map.
-    #[serde(
-        default,
-        skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "agents_of"
-    )]
-    pub agents: Vec<(String, String)>,
-    /// How many sub-agents were ever seen: the next unnamed one is `sub-agent <this + 1>`.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub agents_seen: u32,
     /// "Ask before each step": every step is given with the `hold` marker (the Stop hook
     /// hands nothing over), the session is started bare and `/next` is never typed for
     /// it, so each step waits for the owner's `/next`.
@@ -246,57 +235,8 @@ pub struct TicketState {
     pub ask_before: bool,
 }
 
-/// How many sub-agent names a ticket keeps.
-pub const AGENTS_KEPT: usize = 50;
-
-fn is_zero(n: &u32) -> bool {
-    *n == 0
-}
-
 fn is_false(b: &bool) -> bool {
     !*b
-}
-
-/// The sub-agents of a state file: the list, or the id-to-name map older versions wrote.
-fn agents_of<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<(String, String)>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Form {
-        List(Vec<(String, String)>),
-        Map(BTreeMap<String, String>),
-    }
-    Ok(match Form::deserialize(d)? {
-        Form::List(l) => l,
-        Form::Map(m) => m.into_iter().collect(),
-    })
-}
-
-impl TicketState {
-    /// Adds the sub-agents `seen` (id, description) not known yet, in order: each is
-    /// named by its description, else `sub-agent N` by its order among the ticket's
-    /// sub-agents. The newest `AGENTS_KEPT` are kept.
-    pub fn note_agents(&mut self, seen: &[(String, Option<String>)]) {
-        for (id, description) in seen {
-            if self.agents.iter().any(|(a, _)| a == id) {
-                continue;
-            }
-            self.agents_seen = self.agents_seen.saturating_add(1);
-            let name = description
-                .clone()
-                .unwrap_or_else(|| format!("sub-agent {}", self.agents_seen));
-            self.agents.push((id.clone(), name));
-        }
-        let over = self.agents.len().saturating_sub(AGENTS_KEPT);
-        self.agents.drain(..over);
-    }
-
-    /// The name of sub-agent `id`; one not known is named as the next one seen would be.
-    pub fn agent_name(&self, id: &str) -> String {
-        self.agents.iter().find(|(a, _)| a == id).map_or_else(
-            || format!("sub-agent {}", self.agents_seen.saturating_add(1)),
-            |(_, n)| n.clone(),
-        )
-    }
 }
 
 /// Everything the state file holds.
@@ -816,8 +756,6 @@ pub struct Chat {
     pub session_id: Option<String>,
     pub queued: Vec<Queued>,
     pub start: Option<Mode>,
-    /// A note the runner left for the owner, such as why a message did not go in.
-    pub notice: Option<String>,
 }
 
 /// How long a live stream waits on a `working` ticket the runner has no run for.
@@ -1248,27 +1186,6 @@ impl RunnerStatus {
         self.5.send_replace(());
     }
 
-    /// Set or clear the notice on ticket `id`'s chat; a ticket with no chat and no notice
-    /// stays without one.
-    pub fn set_notice(&self, id: &str, n: Option<String>) {
-        let mut g = self.10.write().unwrap_or_else(|e| e.into_inner());
-        match (g.get_mut(id), n) {
-            (Some(c), n) => c.notice = n,
-            (None, Some(n)) => {
-                g.insert(
-                    id.to_string(),
-                    Chat {
-                        notice: Some(n),
-                        ..Chat::default()
-                    },
-                );
-            }
-            (None, None) => return,
-        }
-        drop(g);
-        self.5.send_replace(());
-    }
-
     /// The chat of ticket `id`, if it has one.
     pub fn chat_of(&self, id: &str) -> Option<Chat> {
         self.10
@@ -1462,55 +1379,25 @@ mod status_tests {
         assert!(rx.has_changed().unwrap());
         assert_eq!(s.chats().len(), 1);
         assert!(s.chats()[0].1.session);
-        s.set_notice("T-1", Some("busy".into()));
-        assert_eq!(s.chat_of("T-1").unwrap().notice.as_deref(), Some("busy"));
         s.set_chat("T-1", None);
         assert!(s.chats().is_empty());
-        s.set_notice("T-2", None);
-        assert!(s.chats().is_empty());
     }
 
     #[test]
-    fn sub_agent_names_kept_as_a_map_still_load() {
+    fn sub_agent_names_an_older_version_kept_still_load() {
         let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("state.json");
-        std::fs::write(
-            &p,
-            r#"{"runs":[],"tickets":{"T-1":{"agents":{"a1":"find auth","b2":"sub-agent"}}}}"#,
-        )
-        .unwrap();
-        let s = RunnerState::open(p.clone()).unwrap();
-        let want = vec![
-            ("a1".to_string(), "find auth".to_string()),
-            ("b2".to_string(), "sub-agent".to_string()),
-        ];
-        assert_eq!(s.ticket("T-1").agents, want);
-        // Written back as the list, which loads again.
-        s.update_ticket("T-1", |t| t.agents_seen = 2).unwrap();
-        let s2 = RunnerState::open(p).unwrap();
-        assert_eq!(s2.ticket("T-1").agents, want);
-        assert_eq!(s2.ticket("T-1").agents_seen, 2);
-    }
-
-    #[test]
-    fn sub_agents_are_named_in_order_and_the_newest_50_kept() {
-        let mut t = TicketState::default();
-        t.note_agents(&[("a1".into(), Some("find auth".into())), ("b2".into(), None)]);
-        assert_eq!(t.agent_name("a1"), "find auth");
-        assert_eq!(t.agent_name("b2"), "sub-agent 2");
-        // An id never seen gets the next number.
-        assert_eq!(t.agent_name("zz"), "sub-agent 3");
-        // A known one is not counted again.
-        t.note_agents(&[("b2".into(), Some("late".into())), ("c3".into(), None)]);
-        assert_eq!(t.agent_name("b2"), "sub-agent 2");
-        assert_eq!(t.agent_name("c3"), "sub-agent 3");
-        let many: Vec<(String, Option<String>)> =
-            (0..60).map(|i| (format!("x{i}"), None)).collect();
-        t.note_agents(&many);
-        assert_eq!(t.agents.len(), 50);
-        assert_eq!(t.agents[0].0, "x10");
-        assert_eq!(t.agent_name("x59"), "sub-agent 63");
-        assert_eq!(t.agent_name("a1"), "sub-agent 64");
+        for agents in [r#"{"a1":"find auth"}"#, r#"[["a1","find auth"]]"#] {
+            let p = d.path().join("state.json");
+            std::fs::write(
+                &p,
+                format!(
+                    r#"{{"runs":[],"tickets":{{"T-1":{{"agents":{agents},"agents_seen":1,"ask_before":true}}}}}}"#
+                ),
+            )
+            .unwrap();
+            let s = RunnerState::open(p).unwrap();
+            assert!(s.ticket("T-1").ask_before);
+        }
     }
 
     #[test]

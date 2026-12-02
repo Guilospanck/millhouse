@@ -47,8 +47,6 @@ pub trait ApiLike {
     /// `typed` or `cleared`.
     async fn hand_back(&self, id: &str) -> Result<String, ApiErr>;
     async fn ask_before(&self, id: &str, on: bool) -> Result<(), ApiErr>;
-    /// The websocket path of a terminal bridge for the ticket's session.
-    async fn open_terminal(&self, id: &str, size: (u16, u16)) -> Result<String, ApiErr>;
     /// Upload an image pasted into the session; its path in the sandbox.
     async fn pane_image(&self, id: &str, image: &[u8]) -> Result<String, ApiErr>;
 }
@@ -92,9 +90,6 @@ impl ApiLike for Api {
     }
     async fn ask_before(&self, id: &str, on: bool) -> Result<(), ApiErr> {
         Api::ask_before(self, id, on).await
-    }
-    async fn open_terminal(&self, id: &str, size: (u16, u16)) -> Result<String, ApiErr> {
-        Api::open_terminal(self, id, size).await
     }
     async fn pane_image(&self, id: &str, image: &[u8]) -> Result<String, ApiErr> {
         Api::pane_image(self, id, image).await
@@ -529,9 +524,8 @@ fn start_server(app: &mut App, ui: &mut Ui, now: Instant) {
     app.set_flash("starting server...", now);
 }
 
-pub struct Actor<A, T> {
+pub struct Actor<A> {
     pub api: A,
-    pub tmux: T,
 }
 
 fn selected_id(app: &App) -> Option<String> {
@@ -596,7 +590,7 @@ fn open_link(app: &mut App, ui: &mut Ui, link: &str, mac: bool, now: Instant) {
     }
 }
 
-impl<A: ApiLike, T: Tmux> Actor<A, T> {
+impl<A: ApiLike> Actor<A> {
     /// A key press: the open overlay takes it, else it is looked up in the key map.
     pub async fn key(
         &self,
@@ -1189,7 +1183,6 @@ pub fn sync_panes(app: &mut App, now: Instant) -> Vec<(String, u64, (u16, u16), 
     // a closed in-review session starts only when `enter` asked for it
     let in_review = app.find(&id).is_some_and(|t| t.status == Status::InReview);
     if let Some(p) = app.panes.get_mut(&id) {
-        p.touch(now);
         p.resize(size.0, size.1);
         if p.due(now) {
             p.state = PaneState::Connecting;
@@ -1208,7 +1201,7 @@ pub fn sync_panes(app: &mut App, now: Instant) -> Vec<(String, u64, (u16, u16), 
         return vec![];
     }
     let conn = next_conn();
-    let mut p = Pane::new(size, now);
+    let mut p = Pane::new(size);
     p.begin(conn);
     app.panes.insert(id.clone(), p);
     vec![(id, conn, size, resume || !in_review)]

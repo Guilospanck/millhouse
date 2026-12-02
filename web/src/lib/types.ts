@@ -113,8 +113,6 @@ export interface Chat {
   queued: QueuedMessage[]
   /** A follow-up run or a message to type to the session, about to start. */
   start: Mode | null
-  /** A note the runner left for the owner, such as why a message did not go in. */
-  notice?: string | null
 }
 
 /** The answer to a message: what happened to it. */

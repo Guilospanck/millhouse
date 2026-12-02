@@ -50,7 +50,6 @@ export const addProject = (p: ExistingProject) => post<AddedProject>('/api/proje
 export const storeGithubToken = (project: string, token: string) =>
   post<TokenStored>(`/api/projects/${enc(project)}/github-token`, { token: token.trim() })
 export const getRunnerStatus = () => json<RunnerStatus>('/api/runner')
-export const getTicket = (id: string) => json<Ticket>(base(id))
 export const createTicket = (t: NewTicket) => post<Ticket>('/api/tickets', t)
 export const patchTicket = (id: string, p: TicketPatch) =>
   json<Ticket>(base(id), {

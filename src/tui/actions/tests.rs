@@ -102,10 +102,6 @@ impl ApiLike for &Fake {
     async fn ask_before(&self, id: &str, on: bool) -> Result<(), ApiErr> {
         self.log(format!("ask_before {id} {on}"))
     }
-    async fn open_terminal(&self, id: &str, size: (u16, u16)) -> Result<String, ApiErr> {
-        self.log(format!("open_terminal {id} {size:?}"))?;
-        Ok(format!("/ws/terminal/{id}"))
-    }
     async fn pane_image(&self, id: &str, image: &[u8]) -> Result<String, ApiErr> {
         self.log(format!("pane_image {id} {}", image.len()))?;
         Ok(format!("/sandbox/attachments/{id}/pane/x.png"))
@@ -176,10 +172,7 @@ impl Fix {
         self.app.ticket = Some(id.into());
     }
     async fn act(&mut self, a: Action) {
-        let actor = Actor {
-            api: &self.fake,
-            tmux: &self.tmux,
-        };
+        let actor = Actor { api: &self.fake };
         actor
             .perform(&mut self.app, &mut self.layout, &mut self.ui, a, self.now)
             .await;
@@ -194,10 +187,7 @@ impl Fix {
             kind: KeyEventKind::Press,
             state: KeyEventState::NONE,
         };
-        let actor = Actor {
-            api: &self.fake,
-            tmux: &self.tmux,
-        };
+        let actor = Actor { api: &self.fake };
         actor
             .key(&mut self.app, &mut self.layout, &mut self.ui, k, self.now)
             .await;
@@ -217,10 +207,7 @@ impl Fix {
         }
     }
     async fn paste(&mut self, s: &str) {
-        let actor = Actor {
-            api: &self.fake,
-            tmux: &self.tmux,
-        };
+        let actor = Actor { api: &self.fake };
         actor
             .paste(&mut self.app, &mut self.layout, &mut self.ui, s, self.now)
             .await;
@@ -237,10 +224,7 @@ impl Fix {
             row: y,
             modifiers: KeyModifiers::NONE,
         };
-        let actor = Actor {
-            api: &self.fake,
-            tmux: &self.tmux,
-        };
+        let actor = Actor { api: &self.fake };
         actor
             .mouse(
                 &mut self.app,
@@ -919,7 +903,7 @@ fn live_pane(
 ) -> tokio::sync::mpsc::Receiver<crate::tui::pane::Frame> {
     use crate::tui::pane::PaneEv;
     let (tx, rx) = tokio::sync::mpsc::channel(16);
-    let mut p = Pane::new((80, 24), f.now);
+    let mut p = Pane::new((80, 24));
     p.set_input(tx);
     p.apply_at(PaneEv::Connected, f.now);
     p.apply_at(PaneEv::Output(feed.to_vec()), f.now);
@@ -951,7 +935,7 @@ async fn enter_session_needs_a_live_pane() {
     );
     assert!(!f.app.in_session);
     let now = f.now;
-    f.app.panes.insert("T-1".into(), Pane::new((80, 24), now));
+    f.app.panes.insert("T-1".into(), Pane::new((80, 24)));
     f.key(KeyCode::Char('i')).await;
     assert!(!f.app.in_session);
     f.app
@@ -2088,7 +2072,7 @@ fn done_ticket_pane_is_closed() {
     f.app.agent_sel = Some("T-1".into());
     let now = f.now;
     sync_panes(&mut f.app, now);
-    f.app.panes.insert("T-8".into(), Pane::new((80, 24), now));
+    f.app.panes.insert("T-8".into(), Pane::new((80, 24)));
     f.app.agent_sel = Some("T-8".into());
     assert!(sync_panes(&mut f.app, now).is_empty());
     assert!(!f.app.panes.contains_key("T-8"));

@@ -526,7 +526,6 @@
             {#each queued as q, j (j)}
               {@render owner(q.text, subLabel(q.target), hhmm(q.queued_at), messageStatus({ event: { kind: 'user', seq: 0, text: q.text }, depth: 0 }, [], false, true), q.images ?? [])}
             {/each}
-            {#if chat?.notice}<span class="line muted">{chat.notice}</span>{/if}
           {/if}
         </div>
       </div>
