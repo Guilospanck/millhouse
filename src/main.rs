@@ -440,8 +440,16 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 fn stop() -> std::io::Result<ExitCode> {
     let home = config::default_home()?;
-    match millhouse::stop::stop(&home, Duration::from_secs(10), Duration::from_secs(5))? {
-        millhouse::stop::Stopped::NotRunning => println!("not running"),
+    let stopped =
+        match millhouse::stop::stop(&home, Duration::from_secs(10), Duration::from_secs(5)) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{e}\n{OSH_NOTE}");
+                return Ok(ExitCode::FAILURE);
+            }
+        };
+    match stopped {
+        millhouse::stop::Stopped::NotRunning => println!("not running\n{OSH_NOTE}"),
         millhouse::stop::Stopped::Stopped => println!("stopped\n{OSH_NOTE}"),
         millhouse::stop::Stopped::Forced => println!("stopped (forced)\n{OSH_NOTE}"),
     }
@@ -456,6 +464,11 @@ fn reset(yes: bool) -> std::io::Result<ExitCode> {
         .filter(|h| !h.is_empty())
         .map(PathBuf::from);
     if let Err(e) = millhouse::reset::check_tickets_dir(&tickets_dir, user_home.as_deref()) {
+        eprintln!("{e}\n{OSH_NOTE}");
+        return Ok(ExitCode::from(millhouse::reset::EXIT_REFUSED));
+    }
+    // The new server inherits this directory and finds a relative `web_dir` from it.
+    if let Err(e) = millhouse::reset::check_web_dir(&cfg.web_dir) {
         eprintln!("{e}");
         return Ok(ExitCode::from(millhouse::reset::EXIT_REFUSED));
     }

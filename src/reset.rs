@@ -32,6 +32,11 @@ pub fn is_tmp(p: &Path) -> bool {
 /// Refuse a folder reset must never empty: not a directory, `/`, the user's home folder
 /// (`user_home`, normally `$HOME`) or any folder holding it. Unknown home: refuse.
 pub fn check_tickets_dir(tickets_dir: &Path, user_home: Option<&Path>) -> Result<(), String> {
+    // A folder that does not exist has no ticket files: only the home files get reset.
+    if matches!(std::fs::symlink_metadata(tickets_dir), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    {
+        return Ok(());
+    }
     let real = std::fs::canonicalize(tickets_dir)
         .map_err(|e| format!("tickets_dir {}: {e}", tickets_dir.display()))?;
     if !real.is_dir() {
@@ -52,6 +57,17 @@ pub fn check_tickets_dir(tickets_dir: &Path, user_home: Option<&Path>) -> Result
         ));
     }
     Ok(())
+}
+
+/// The web folder the restarted server will serve, found the way `serve` finds it (a
+/// relative `web_dir` is anchored at the current directory, which the new server inherits).
+/// Checked before anything is deleted: a server that cannot start must not follow a delete.
+pub fn check_web_dir(web_dir: &Path) -> Result<PathBuf, String> {
+    config::resolve_web_dir(web_dir).map_err(|e| {
+        format!(
+            "refusing: the server could not start again from here ({e}); run reset from the millhouse checkout or set web_dir to an absolute path\n{OSH_NOTE}"
+        )
+    })
 }
 
 pub fn plan(home: &Path, tickets_dir: &Path) -> ResetPlan {
@@ -119,11 +135,19 @@ fn print_plan(plan: &ResetPlan, tickets_dir: &Path, out: &mut dyn Write) -> io::
     for p in &plan.keep {
         writeln!(out, "  {}", p.display())?;
     }
-    writeln!(
-        out,
-        "  every other file in {} (only ticket files and their attachments go)",
-        tickets_dir.display()
-    )?;
+    if tickets_dir.exists() {
+        writeln!(
+            out,
+            "  every other file in {} (only ticket files and their attachments go)",
+            tickets_dir.display()
+        )?;
+    } else {
+        writeln!(
+            out,
+            "  ({} does not exist: no tickets to delete)",
+            tickets_dir.display()
+        )?;
+    }
     if plan.tmp_warning {
         writeln!(
             out,
@@ -165,7 +189,7 @@ pub fn run(
     if !yes && !interactive {
         writeln!(
             err,
-            "refusing: stdin is not a terminal; pass --yes to reset without asking"
+            "refusing: stdin is not a terminal; pass --yes to reset without asking\n{OSH_NOTE}"
         )?;
         return Ok(EXIT_REFUSED);
     }
@@ -192,7 +216,10 @@ pub fn run(
             let _ = writeln!(out, "server stopped (forced)");
         }
         Err(e) => {
-            let _ = writeln!(err, "could not stop the server: {e}; nothing was deleted");
+            let _ = writeln!(
+                err,
+                "could not stop the server: {e}; nothing was deleted\n{OSH_NOTE}"
+            );
             return Ok(EXIT_FAILED);
         }
     }
@@ -244,7 +271,7 @@ pub fn run(
             let _ = writeln!(out, "{OSH_NOTE}");
         }
         Err(e) => {
-            let _ = writeln!(err, "could not start the server again: {e}");
+            let _ = writeln!(err, "could not start the server again: {e}\n{OSH_NOTE}");
             code = EXIT_FAILED;
         }
     }
@@ -396,7 +423,10 @@ mod tests {
         assert!(check_tickets_dir(Path::new("/"), None).is_err());
         assert!(check_tickets_dir(&f.tickets, Some(&f.tickets)).is_err());
         assert!(check_tickets_dir(&f.tickets.join("T-0001.md"), None).is_err());
-        assert!(check_tickets_dir(&f.tickets.join("nope"), None).is_err());
+        assert!(
+            check_tickets_dir(&f.tickets.join("nope"), None).is_ok(),
+            "a missing folder has nothing to delete"
+        );
         assert!(check_tickets_dir(&f.tickets, Some(&f.home)).is_ok());
         // An ancestor of the home folder, and an unknown home.
         let deep_home = f.tickets.join("photos/me");
@@ -703,5 +733,104 @@ mod tests {
         let out = String::from_utf8(out).unwrap();
         assert!(out.matches(OSH_NOTE).count() == 2, "{out}");
         assert!(out.contains("{\"started\":true}"));
+    }
+
+    #[test]
+    fn a_missing_tickets_dir_is_not_refused_and_home_is_still_reset() {
+        let f = fx();
+        let gone = f.tickets.join("no-such-folder");
+        assert!(check_tickets_dir(&gone, None).is_ok());
+        // A dangling symlink exists, so it stays refused.
+        let link = f.tickets.join("dangling");
+        std::os::unix::fs::symlink(&gone, &link).unwrap();
+        assert!(check_tickets_dir(&link, None).is_err());
+        let p = plan(&f.home, &gone);
+        assert!(!p.delete.is_empty() || !p.keep.is_empty());
+        let code = run(
+            &f.home,
+            &gone,
+            true,
+            false,
+            &mut io::empty(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            || Ok(Stopped::NotRunning),
+            || Ok("{}".into()),
+        )
+        .unwrap();
+        assert_eq!(code, EXIT_OK);
+        assert!(p.delete.iter().all(|d| !d.exists()));
+    }
+
+    #[test]
+    fn a_web_dir_that_cannot_be_served_is_refused_with_the_note() {
+        let d = tempfile::tempdir().unwrap();
+        let e = check_web_dir(&d.path().join("web/dist")).unwrap_err();
+        assert!(e.contains("run reset from the millhouse checkout"), "{e}");
+        assert!(e.contains(OSH_NOTE), "{e}");
+        std::fs::create_dir_all(d.path().join("ok")).unwrap();
+        std::fs::write(d.path().join("ok/index.html"), "x").unwrap();
+        assert_eq!(
+            check_web_dir(&d.path().join("ok")).unwrap(),
+            d.path().join("ok")
+        );
+    }
+
+    #[test]
+    fn the_osh_note_is_on_every_exit_path() {
+        let f = fx();
+        let one = |yes: bool,
+                   interactive: bool,
+                   input: &'static [u8],
+                   stop_fails: bool,
+                   start_fails: bool| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut input = input;
+            run(
+                &f.home,
+                &f.tickets,
+                yes,
+                interactive,
+                &mut input,
+                &mut out,
+                &mut err,
+                || {
+                    if stop_fails {
+                        Err(io::Error::other("nope"))
+                    } else {
+                        Ok(Stopped::Stopped)
+                    }
+                },
+                || {
+                    if start_fails {
+                        Err(io::Error::other("nope"))
+                    } else {
+                        Ok("{}".into())
+                    }
+                },
+            )
+            .unwrap();
+            format!(
+                "{}{}",
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap()
+            )
+        };
+        assert!(
+            one(false, false, b"", false, false).contains(OSH_NOTE),
+            "no terminal"
+        );
+        assert!(
+            one(false, true, b"no\n", false, false).contains(OSH_NOTE),
+            "aborted"
+        );
+        assert!(
+            one(true, false, b"", true, false).contains(OSH_NOTE),
+            "stop failed"
+        );
+        assert!(
+            one(true, false, b"", false, true).contains(OSH_NOTE),
+            "start failed"
+        );
     }
 }

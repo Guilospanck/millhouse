@@ -54,7 +54,9 @@ impl Ops for Real<'_> {
     }
 
     fn pid(&self) -> Option<i32> {
+        // A server from before the lock held a pid: ask `lsof` who holds the lock file.
         config::serve_pid(self.home)
+            .or_else(|| lsof_holder(&self.home.join(config::SERVE_LOCK_FILE)))
     }
 
     fn request_shutdown(&self, limit: Duration) {
@@ -86,6 +88,41 @@ impl Ops for Real<'_> {
         // SAFETY: `kill` takes plain integers; `pid` is above 1 (see `serve_pid`).
         unsafe { libc::kill(pid, sig) };
     }
+}
+
+/// The pids in `lsof -F pc` output (lines `p<pid>` then `c<command>` per process) whose
+/// command is a `millhouse` binary (lsof cuts commands at 9 characters), without `me`.
+fn parse_lsof_holders(output: &str, me: i32) -> Vec<i32> {
+    let mut found = Vec::new();
+    let mut pid = None;
+    for line in output.lines() {
+        if let Some(p) = line.strip_prefix('p') {
+            pid = p.trim().parse::<i32>().ok().filter(|p| *p > 1);
+        } else if let Some(c) = line.strip_prefix('c')
+            && let Some(p) = pid.take()
+            && p != me
+            && c.starts_with("millhouse")
+        {
+            found.push(p);
+        }
+    }
+    found
+}
+
+/// The one `millhouse` process that has `lock` open, if `lsof` finds exactly one.
+fn lsof_holder(lock: &Path) -> Option<i32> {
+    let out = std::process::Command::new("lsof")
+        .arg("-F")
+        .arg("pc")
+        .arg("--")
+        .arg(lock)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let me = std::process::id() as i32;
+    let found = parse_lsof_holders(&String::from_utf8_lossy(&out.stdout), me);
+    (found.len() == 1).then(|| found[0])
 }
 
 const POLL: Duration = Duration::from_millis(50);
@@ -127,7 +164,7 @@ fn signal_holder(ops: &dyn Ops, sig: i32) -> io::Result<bool> {
     }
     let Some(pid) = ops.pid() else {
         return Err(io::Error::other(
-            "the server does not shut down and its pid is unknown (serve.lock holds none)",
+            "the server does not shut down and its pid is unknown (it started before serve.lock held one, and lsof found no single millhouse process holding it); stop it by hand with: pkill -f \"millhouse serve\"",
         ));
     };
     ops.signal(pid, sig);
@@ -311,10 +348,22 @@ mod tests {
     }
 
     #[test]
+    fn lsof_output_is_parsed_to_millhouse_pids() {
+        let out = "p4242\ncmillhouse\np99\ncvim\np7\ncmillhouse\np1\ncmillhouse\np55\ncmillhouse\n";
+        assert_eq!(parse_lsof_holders(out, 55), vec![4242, 7]);
+        assert!(parse_lsof_holders("", 1).is_empty());
+        assert!(parse_lsof_holders("pabc\ncmillhouse\n", 1).is_empty());
+    }
+
+    #[test]
     fn stop_without_a_pid_fails_after_the_request() {
         let f = Fake::new(true, None, 0, false);
         let e = stop_with(&f, WAIT, KILL, SETTLE).unwrap_err();
         assert!(e.to_string().contains("pid is unknown"), "{e}");
+        assert!(
+            e.to_string().contains("pkill -f \"millhouse serve\""),
+            "{e}"
+        );
         assert_eq!(*f.calls.borrow(), ["request"]);
     }
 

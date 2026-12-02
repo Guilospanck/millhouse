@@ -12,7 +12,7 @@ pub const CONFIG_FILE: &str = "config.toml";
 pub const TOKEN_FILE: &str = "token";
 const TOKEN_BYTES: usize = 32;
 pub const OSH_TOKEN_FILE: &str = "osh-token";
-const SERVE_LOCK_FILE: &str = "serve.lock";
+pub const SERVE_LOCK_FILE: &str = "serve.lock";
 
 fn default_port() -> u16 {
     7878
@@ -787,6 +787,12 @@ mod tests {
         assert_eq!(serve_pid(&home), Some(std::process::id() as i32));
         assert!(server_running(&home));
         drop(lock);
+        // A program another test spawns at this moment holds a copy of the lock's file
+        // descriptor until its `exec`; the lock is free again right after.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while server_running(&home) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(!server_running(&home));
     }
 
