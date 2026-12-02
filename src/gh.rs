@@ -9,6 +9,8 @@ use std::time::Duration;
 
 pub const SUMMARY_MAX_CHARS: usize = 350;
 pub const GH_ERROR_MAX_CHARS: usize = 500;
+/// After `gh` exited, how long its stderr may take to reach its end.
+const STDERR_GRACE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
 pub struct Gh {
@@ -26,9 +28,12 @@ impl Gh {
         }
     }
 
-    /// Runs `gh` with `args`; `Err` carries a one-line reason.
+    /// Runs `gh` with `args`; `Err` carries a one-line reason. The limit is on `gh`
+    /// itself: once it exits, its stderr gets [`STDERR_GRACE`] more, so a process that
+    /// inherited the pipe (a helper `gh` left running) cannot hold the answer.
     pub async fn run(&self, args: &[String], limit: Duration) -> Result<(), String> {
-        let child = tokio::process::Command::new(&self.program)
+        use tokio::io::AsyncReadExt;
+        let mut child = tokio::process::Command::new(&self.program)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -36,17 +41,43 @@ impl Gh {
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("cannot run gh: {e}"))?;
-        let out = match tokio::time::timeout(limit, child.wait_with_output()).await {
-            Err(_) => return Err(format!("gh did not finish in {} seconds", limit.as_secs())),
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut reader = child.stderr.take().map(|mut r| {
+            let buf = buf.clone();
+            tokio::spawn(async move {
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = r.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend_from_slice(&chunk[..n]);
+                }
+            })
+        });
+        let status = match tokio::time::timeout(limit, child.wait()).await {
+            Err(_) => {
+                if let Some(r) = reader {
+                    r.abort();
+                }
+                return Err(format!("gh did not finish in {} seconds", limit.as_secs()));
+            }
             Ok(Err(e)) => return Err(format!("cannot run gh: {e}")),
-            Ok(Ok(o)) => o,
+            Ok(Ok(s)) => s,
         };
-        if out.status.success() {
+        if let Some(r) = reader.as_mut()
+            && tokio::time::timeout(STDERR_GRACE, &mut *r).await.is_err()
+        {
+            r.abort();
+        }
+        if status.success() {
             return Ok(());
         }
-        let line = last_stderr_line(&out.stderr);
+        let stderr = buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let line = last_stderr_line(&stderr);
         if line.is_empty() {
-            Err(match out.status.code() {
+            Err(match status.code() {
                 Some(c) => format!("gh exited with {c}"),
                 None => "gh exited with a signal".to_string(),
             })
@@ -316,6 +347,25 @@ mod tests {
         let e = gh.run(&[], Duration::from_secs(10)).await.unwrap_err();
         assert!(e.contains("cannot run gh"), "{e}");
         assert!(!e.contains(dir.path().to_str().unwrap()), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_finished_gh_is_not_held_by_a_process_that_kept_its_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        // the helper left behind keeps stderr open for 4 s after gh exits
+        let gh = Gh::new(fake_gh(dir.path(), "sleep 4 &\nexit 0\n"));
+        let t = std::time::Instant::now();
+        gh.run(&[], Duration::from_secs(10)).await.unwrap();
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        // a failure still gives its message
+        let gh = Gh::new(fake_gh(
+            dir.path(),
+            "sleep 4 &\necho 'gh: nope' >&2\nexit 1\n",
+        ));
+        let t = std::time::Instant::now();
+        let e = gh.run(&[], Duration::from_secs(10)).await.unwrap_err();
+        assert_eq!(e, "gh: nope");
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
     }
 
     #[tokio::test]
