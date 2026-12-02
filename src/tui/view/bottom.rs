@@ -46,12 +46,23 @@ const BOARD: Hint = &[
     ("h/l", "lane"),
     ("j/k", "card"),
 ];
-const DETAILS: Hint = &[("e", "edit"), ("enter", "open"), ("j/k", "scroll")];
+const DETAILS: Hint = &[
+    ("o", "open PR"),
+    ("e", "edit"),
+    ("enter", "open"),
+    ("j/k", "scroll"),
+];
 /// The details with a steps summary: `j/k` walks its steps (the wheel scrolls).
-const DETAILS_STEPS: Hint = &[("e", "edit"), ("enter", "open"), ("j/k", "step")];
+const DETAILS_STEPS: Hint = &[
+    ("o", "open PR"),
+    ("e", "edit"),
+    ("enter", "open"),
+    ("j/k", "step"),
+];
 /// The agents view, the part focused (not in the session).
 const LIVE: Hint = &[
     ("enter/i", "go in"),
+    ("o", "open PR"),
     ("j/k", "agent"),
     ("t", "shell"),
     ("p", "hand back"),

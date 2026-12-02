@@ -2728,3 +2728,33 @@ async fn a_closed_in_review_session_is_resumed_only_by_enter() {
     assert_eq!((got[0].0.as_str(), got[0].3), ("T-5", true));
     assert!(f.app.resume.is_empty());
 }
+
+#[tokio::test]
+async fn o_opens_the_selected_tickets_pull_request() {
+    let mut f = fix();
+    f.layout.focus = Part::Board;
+    f.select("T-5");
+    if let Some(t) = f.app.tickets.iter_mut().find(|t| t.id == "T-5") {
+        t.pr_url = Some("https://github.com/acme/app/pull/12".into());
+    }
+    f.key(KeyCode::Char('o')).await;
+    if cfg!(target_os = "macos") {
+        assert!(
+            f.ui.jobs.iter().any(|j| matches!(j,
+                Job::OpenLink { url } if url == "https://github.com/acme/app/pull/12")),
+            "{:?}",
+            f.ui.jobs
+        );
+        assert!(f.flash().unwrap_or_default().contains("opening PR #12"));
+    }
+    // a ticket without a pull request says so and opens nothing
+    f.ui.jobs.clear();
+    f.select("T-6");
+    f.key(KeyCode::Char('o')).await;
+    assert!(f.ui.jobs.is_empty());
+    assert!(
+        f.flash()
+            .unwrap_or_default()
+            .contains("T-6 has no pull request")
+    );
+}

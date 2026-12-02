@@ -55,7 +55,14 @@ impl<A: ApiLike> Actor<A> {
                 }
                 if k.code == KeyCode::Char('o') && k.modifiers.is_empty() {
                     let link = b.link.clone();
-                    open_link(app, ui, &link, cfg!(target_os = "macos"), now);
+                    open_link(
+                        app,
+                        ui,
+                        &link,
+                        "opening GitHub's token page...",
+                        cfg!(target_os = "macos"),
+                        now,
+                    );
                     ui.overlay = Some(Overlay::Token(b));
                     return;
                 }

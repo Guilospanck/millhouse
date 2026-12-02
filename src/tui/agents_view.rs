@@ -99,6 +99,10 @@ pub fn last_output_line(app: &App, id: &str) -> Option<String> {
 }
 
 fn step_line(app: &App, t: &Ticket, mark: AgentMark) -> String {
+    // In review the run is over: its feed's last step event is history, not a current step.
+    if mark == AgentMark::Idle {
+        return "in review".to_string();
+    }
     let Some(cur) = current_step(app, &t.id) else {
         return match mark {
             AgentMark::Preparing => "preparing".to_string(),
@@ -416,6 +420,18 @@ mod tests {
         );
         assert_eq!(rows[0].title, "title N1");
         assert_eq!(rows[0].step_line, "agent 2/4 · try 1");
+    }
+
+    #[test]
+    fn in_review_says_in_review_even_with_a_step_left_in_its_feed() {
+        let mut a = App::new();
+        a.tickets = vec![t("R1", "p", Status::InReview)];
+        a.runner = Some(runner(&[]));
+        a.runner.as_mut().unwrap()["chat"] = json!({"R1": {"session_id": "sess"}});
+        a.apply_live("R1", &step("instruction", true));
+        let rows = agent_rows(&a);
+        assert_eq!(rows[0].mark, AgentMark::Idle);
+        assert_eq!(rows[0].step_line, "in review");
     }
 
     #[test]

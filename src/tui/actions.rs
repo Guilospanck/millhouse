@@ -580,11 +580,12 @@ pub fn auto_open_token(app: &App, ui: &mut Ui) {
     }
 }
 
-/// `o` in the token dialog: open the link on a Mac (off the UI loop), flash it elsewhere.
-fn open_link(app: &mut App, ui: &mut Ui, link: &str, mac: bool, now: Instant) {
+/// Open a GitHub link on a Mac (off the UI loop), saying `opening`; elsewhere flash the
+/// link. `o` in the token dialog and `o` on a ticket with a pull request.
+fn open_link(app: &mut App, ui: &mut Ui, link: &str, opening: &str, mac: bool, now: Instant) {
     if mac && link.starts_with("https://github.com/") {
         ui.jobs.push(Job::OpenLink { url: link.into() });
-        app.set_flash("opening GitHub's token page...", now);
+        app.set_flash(opening.to_string(), now);
     } else {
         app.set_flash(link.to_string(), now);
     }
@@ -944,6 +945,25 @@ impl<A: ApiLike> Actor<A> {
                 match found {
                     Some(b) => ui.overlay = Some(Overlay::Token(b)),
                     None => app.set_flash("nothing here needs a GitHub token", now),
+                }
+            }
+            Action::OpenPr => {
+                let Some(t) = shell_ticket(app, zoomed_live) else {
+                    return app.set_flash("no ticket selected", now);
+                };
+                match t.pr_url.as_deref() {
+                    Some(url) => {
+                        let n = url.rsplit('/').next().unwrap_or(url);
+                        open_link(
+                            app,
+                            ui,
+                            url,
+                            &format!("opening PR #{n}..."),
+                            cfg!(target_os = "macos"),
+                            now,
+                        );
+                    }
+                    None => app.set_flash(format!("{} has no pull request", t.id), now),
                 }
             }
             Action::Shell => {

@@ -61,6 +61,8 @@ pub enum Action {
     HandBack,
     /// `a`: toggle "ask before each step" for the ticket.
     ToggleAskBefore,
+    /// `o`: open the ticket's pull request in the browser.
+    OpenPr,
     Shell,
     /// `t` on a ticket blocked on the GitHub token: the dialog that takes it.
     TokenDialog,
@@ -124,6 +126,7 @@ pub const KEYS: &[(&str, &str)] = &[
         "move the card to the previous / next lane (not in the agents view)",
     ),
     ("e", "edit the ticket"),
+    ("o", "open the ticket's pull request in the browser"),
     ("q", "queue the ticket"),
     ("u", "unqueue the ticket"),
     (
@@ -234,6 +237,7 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
             'L' => MoveCard(Dir::Right),
             'p' => HandBack,
             'a' => ToggleAskBefore,
+            'o' => OpenPr,
             'e' => Edit,
             'q' => Queue,
             'u' => Unqueue,

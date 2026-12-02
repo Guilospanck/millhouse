@@ -77,6 +77,7 @@ fn every_key_of_the_map() {
         ('H', MoveCard(Left)),
         ('L', MoveCard(Right)),
         ('e', Edit),
+        ('o', OpenPr),
         ('q', Queue),
         ('u', Unqueue),
         ('[', Hide(Part::Left)),
@@ -286,8 +287,8 @@ fn r_capital_is_refresh_agents() {
 fn help_table_lists_every_bound_key() {
     let all: String = KEYS.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(" ");
     for needle in [
-        "j", "k", "h", "l", "J", "K", "tab", "ctrl-h", "n", "enter", "N", "H", "e", "q", "u", "[",
-        "-", "]", "z", "esc", "L", "t", "/", "?", ":", "Q", "R",
+        "j", "k", "h", "l", "J", "K", "tab", "ctrl-h", "n", "enter", "N", "o", "H", "e", "q", "u",
+        "[", "-", "]", "z", "esc", "L", "t", "/", "?", ":", "Q", "R",
     ] {
         assert!(all.contains(needle), "help lacks {needle}");
     }
