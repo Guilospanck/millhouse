@@ -451,7 +451,6 @@ pub fn router_with_terminals(
         .route("/tickets/{id}/answer", post(answer_ticket))
         .route("/tickets/{id}/next", post(hand_back))
         .route("/tickets/{id}/ask-before", post(set_ask_before))
-        .route("/tickets/{id}/session", post(ensure_session))
         .route("/tickets/{id}/terminal", post(open_terminal))
         .route(
             "/tickets/{id}/message",
@@ -962,19 +961,6 @@ async fn hand_back(
             Err(ApiError::internal())
         }
     }
-}
-
-/// Make sure the ticket's tmux session is there and say where, for a client that attaches
-/// to it (the terminal app): `{"sandbox": ..., "tmux": ...}`. The session is started bare
-/// when it is gone, never a second time when it is alive.
-async fn ensure_session(
-    State(s): State<AppState>,
-    ApiPath(id): ApiPath<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let (sandbox, tmux) = session_of(&s, id, true).await?;
-    Ok(Json(
-        serde_json::json!({ "sandbox": sandbox, "tmux": tmux }),
-    ))
 }
 
 /// The ticket's kept agent session `(sandbox, tmux)`, started if needed and `start` is set

@@ -782,7 +782,7 @@ async fn runner_status_lists_chat() {
     );
     let (_, v) = send_json(&app, req("GET", "/api/runner", Body::empty())).await;
     assert_eq!(v["chat"]["T-1"]["session"], json!(true));
-    // the kept session's id, for the terminal app's `L` (claude --resume in the sandbox)
+    // the kept session's id
     assert_eq!(v["chat"]["T-1"]["session_id"], json!("4f1c-sess"));
     assert_eq!(v["chat"]["T-1"]["queued"], json!([]));
 }
@@ -1197,33 +1197,6 @@ async fn next_endpoint_hands_back_and_refuses_without_a_session() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     status.set_stopped("off");
     let (s, v) = send_json(&a.app, next(&id)).await;
-    assert_eq!(s, StatusCode::CONFLICT);
-    assert!(v["error"].as_str().unwrap().contains("not running"), "{v}");
-}
-
-#[tokio::test]
-async fn session_endpoint_starts_or_finds_the_session() {
-    let (a, status) = app_with_runner();
-    let session = |id: &str| req("POST", &format!("/api/tickets/{id}/session"), Body::empty());
-    let id = mk_titled(&a, "found");
-    let (s, v) = send_json(&a.app, session(&id)).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v, json!({"sandbox": "mh-p-app", "tmux": id}));
-    let id = mk_titled(&a, "none");
-    let (s, v) = send_json(&a.app, session(&id)).await;
-    assert_eq!(s, StatusCode::CONFLICT);
-    assert!(
-        v["error"].as_str().unwrap().contains("no agent session"),
-        "{v}"
-    );
-    let id = mk_titled(&a, "done");
-    let (s, v) = send_json(&a.app, session(&id)).await;
-    assert_eq!(s, StatusCode::CONFLICT);
-    assert!(v["error"].as_str().unwrap().contains("done"), "{v}");
-    let (s, _) = send_json(&a.app, session("nope-1")).await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
-    status.set_stopped("off");
-    let (s, v) = send_json(&a.app, session(&id)).await;
     assert_eq!(s, StatusCode::CONFLICT);
     assert!(v["error"].as_str().unwrap().contains("not running"), "{v}");
 }
