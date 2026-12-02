@@ -799,8 +799,10 @@ mod tests {
         assert_eq!(a.web.pid(), None);
         for p in [pid, web] {
             let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            // SAFETY: signal 0 only checks that the process exists.
+            // SAFETY: signal 0 only checks that the process exists; waitpid with WNOHANG
+            // reaps it if it already ended (an unreaped child still answers signal 0).
             while unsafe { libc::kill(p, 0) } == 0 && std::time::Instant::now() < end {
+                unsafe { libc::waitpid(p, std::ptr::null_mut(), libc::WNOHANG) };
                 thread::sleep(std::time::Duration::from_millis(20));
             }
             assert_ne!(unsafe { libc::kill(p, 0) }, 0, "pid {p} still alive");
