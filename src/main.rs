@@ -71,16 +71,13 @@ enum Command {
         #[arg(long, value_name = "NAME")]
         computer: Option<String>,
     },
-    /// Print the live feed of a ticket (asks the running server); what `L` opens in tmux.
+    /// Print the live feed of a ticket (asks the running server).
     Follow {
         /// Ticket id, e.g. T-0007.
         ticket_id: String,
         /// Show only this agent: 0 is the main agent, 1 the first sub-agent, and so on.
         #[arg(long)]
         agent: Option<usize>,
-        /// At the end, wait for enter before exiting (the tmux pane `L` opens stays open).
-        #[arg(long)]
-        hold: bool,
     },
     /// Registration and state of the MCP server (`status`, `add`, `remove`, `headers`).
     Mcp {
@@ -661,11 +658,9 @@ async fn main() -> ExitCode {
         Command::Answer { ticket_id, text } => answer(&ticket_id, &text).await,
         Command::Project { command } => project(command).await,
         Command::Tui { computer } => millhouse::tui::run::run(computer).await,
-        Command::Follow {
-            ticket_id,
-            agent,
-            hold,
-        } => millhouse::tui::follow::run(&ticket_id, agent, hold).await,
+        Command::Follow { ticket_id, agent } => {
+            millhouse::tui::follow::run(&ticket_id, agent).await
+        }
         Command::Mcp {
             claude,
             osh,

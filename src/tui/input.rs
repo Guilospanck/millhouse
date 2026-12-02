@@ -149,7 +149,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("Q", "quit"),
 ];
 
-/// The key that adds a new line in the message and answer boxes in this terminal:
+/// The key that adds a new line in the answer box in this terminal:
 /// `shift-enter` where the terminal reports it (the keyboard enhancement or, in tmux,
 /// modifyOtherKeys is on), else
 /// `alt-enter` (which always works; most terminals send shift-enter as a plain enter).

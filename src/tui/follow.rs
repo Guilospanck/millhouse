@@ -2,8 +2,7 @@
 //!
 //! Reads the port and token itself (`client::local`); nothing secret is passed to it.
 //! Colour only when the output is a terminal. Exits 0 when the last step of the run ends
-//! or the ticket leaves `working` / `needs_you`, after a last line that says why; with
-//! `--hold` it first waits for enter.
+//! or the ticket leaves `working` / `needs_you`, after a last line that says why.
 
 use super::client::{Api, Msg, local, spawn_live};
 use super::tmux::ticket_id_ok;
@@ -257,26 +256,15 @@ pub async fn follow_with<W: Write>(
     Ok(code)
 }
 
-/// `millhouse follow`: the live feed of `ticket` on stdout. `hold`: at the end, wait for
-/// enter before exiting, so a tmux pane stays until it is read.
-pub async fn run(ticket: &str, agent: Option<usize>, hold: bool) -> io::Result<ExitCode> {
+/// `millhouse follow`: the live feed of `ticket` on stdout.
+pub async fn run(ticket: &str, agent: Option<usize>) -> io::Result<ExitCode> {
     if !ticket_id_ok(ticket) {
         return Err(io::Error::other(format!("not a ticket id: {ticket}")));
     }
     let (port, token) = local()?;
     let color = io::stdout().is_terminal();
-    let code = {
-        let mut out = io::stdout().lock();
-        follow_with(Api::new(port, token), ticket, agent, &mut out, color).await?
-    };
-    if hold && io::stdin().is_terminal() {
-        print!("{}", paint(color, DIM, "· press enter to close "));
-        io::stdout().flush()?;
-        tokio::task::spawn_blocking(|| io::stdin().read_line(&mut String::new()))
-            .await
-            .map_err(io::Error::other)??;
-    }
-    Ok(code)
+    let mut out = io::stdout().lock();
+    follow_with(Api::new(port, token), ticket, agent, &mut out, color).await
 }
 
 #[cfg(test)]

@@ -285,7 +285,8 @@ pub enum Action {
         #[serde(default, skip_serializing)]
         verdict: bool,
     },
-    /// Read and judge the ticket's result file.
+    /// Judge the agent's report (held since its step passed): a pass with a pull request
+    /// goes on, anything else is a roadblock.
     CheckResult,
     /// Type `prompt` into the ticket's interactive session. `budget` is the step's own
     /// model and effort; when they differ from the session's, the prompt asks for a
