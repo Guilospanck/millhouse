@@ -121,3 +121,5 @@ attempts = 2                               # retries after the first try
 - `check-go` tests the menu itself. `clean` removes the build output only, never the tickets folder or the config.
 
 Tickets can be queued and handled by the runner.
+
+hungry
