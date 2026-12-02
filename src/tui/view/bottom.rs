@@ -41,7 +41,7 @@ const LEFT: Hint = &[("J/K", "project"), ("N", "new project"), ("j/k", "move")];
 const BOARD: Hint = &[
     ("H/L", "move card"),
     ("q", "queue"),
-    ("c", "new"),
+    ("N", "new ticket"),
     ("enter", "open"),
     ("h/l", "lane"),
     ("j/k", "card"),

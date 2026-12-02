@@ -111,8 +111,10 @@ pub const KEYS: &[(&str, &str)] = &[
     ("n", "next ticket that needs you"),
     ("enter", "open the ticket, or answer its question"),
     (":q + enter", "quit"),
-    ("c", "new ticket"),
-    ("N", "new project"),
+    (
+        "N",
+        "new ticket (on the board) / new project (on the projects part)",
+    ),
     (
         "R",
         "refresh the Claude setup (skills, plugins, CLAUDE.md) in the project's sandboxes",
@@ -221,8 +223,10 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
             'K' => Project(Dir::Up),
             'n' => NextNeedsYou,
             'i' if on_live => EnterSession,
-            'c' => NewTicket,
-            'N' => NewProject,
+            // `N` is "new" for the focused part: a ticket on the board, a project on the
+            // projects part, nothing elsewhere
+            'N' if ctx.focus == Part::Board => NewTicket,
+            'N' if ctx.focus == Part::Left => NewProject,
             'R' => RefreshAgents,
             // the agents view's keys are its own: `H`/`L` move cards from the other parts only
             'H' | 'L' if on_live => return None,

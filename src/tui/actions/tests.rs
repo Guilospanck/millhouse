@@ -582,7 +582,7 @@ async fn search_keeps_the_text_on_enter() {
 #[tokio::test]
 async fn new_ticket_form_posts_create_and_selects_it() {
     let mut f = fix();
-    f.key(KeyCode::Char('c')).await;
+    f.key(KeyCode::Char('N')).await;
     f.type_str("New thing").await;
     f.key(KeyCode::Tab).await;
     f.key(KeyCode::Tab).await;
@@ -599,7 +599,7 @@ async fn new_ticket_form_posts_create_and_selects_it() {
 #[tokio::test]
 async fn invalid_form_makes_no_call_and_server_error_keeps_it_open() {
     let mut f = fix();
-    f.key(KeyCode::Char('c')).await;
+    f.key(KeyCode::Char('N')).await;
     f.key(KeyCode::Enter).await;
     assert!(f.fake.calls().is_empty());
     match &f.ui.overlay {
@@ -635,6 +635,7 @@ async fn edit_form_patches_only_changes() {
 #[tokio::test]
 async fn new_project_form_creates_or_adds() {
     let mut f = fix();
+    f.layout.focus = Part::Left;
     f.key(KeyCode::Char('N')).await;
     f.type_str("app").await;
     f.key(KeyCode::Tab).await;
@@ -1404,6 +1405,7 @@ async fn queue_refused_with_a_login_or_missing_error_flashes_and_opens_no_form()
 #[tokio::test]
 async fn project_form_submit_does_not_wait_for_the_server() {
     let mut f = fix();
+    f.layout.focus = Part::Left;
     f.key(KeyCode::Char('N')).await;
     f.type_str("app").await;
     f.key(KeyCode::Tab).await;
@@ -1421,6 +1423,7 @@ async fn project_form_submit_does_not_wait_for_the_server() {
 #[tokio::test]
 async fn a_failed_project_job_reopens_the_form_with_the_reason() {
     let mut f = fix();
+    f.layout.focus = Part::Left;
     f.key(KeyCode::Char('N')).await;
     f.type_str("app").await;
     f.key(KeyCode::Tab).await;
@@ -1743,7 +1746,7 @@ async fn keys_in_the_panel_do_not_reach_the_board_and_s_acts_on_the_block() {
     f.key(KeyCode::Char('S')).await;
     assert_eq!(f.ui.jobs, [mcp_job("mini", McpWhat::StartServer)]);
     assert!(!f.app.starting);
-    f.key(KeyCode::Char('c')).await;
+    f.key(KeyCode::Char('N')).await;
     assert!(matches!(f.ui.overlay, Some(Overlay::Mcp(_))));
 }
 
@@ -2227,7 +2230,7 @@ async fn p_after_the_pane_is_lost_does_not_hand_back() {
     f.select("T-1");
     f.layout.focus = Part::Board;
     let before = f.app.find("T-1").unwrap().status;
-    for c in ['p', 'H', 'L', 'q', 'a', 'c', 'e', 'Q'] {
+    for c in ['p', 'H', 'L', 'q', 'a', 'N', 'e', 'Q'] {
         f.key(KeyCode::Char(c)).await;
     }
     f.key(KeyCode::Enter).await;

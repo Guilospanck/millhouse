@@ -73,8 +73,7 @@ fn every_key_of_the_map() {
         ('J', Project(Down)),
         ('K', Project(Up)),
         ('n', NextNeedsYou),
-        ('c', NewTicket),
-        ('N', NewProject),
+        ('N', NewTicket),
         ('H', MoveCard(Left)),
         ('L', MoveCard(Right)),
         ('e', Edit),
@@ -287,8 +286,8 @@ fn r_capital_is_refresh_agents() {
 fn help_table_lists_every_bound_key() {
     let all: String = KEYS.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(" ");
     for needle in [
-        "j", "k", "h", "l", "J", "K", "tab", "ctrl-h", "n", "enter", "c", "N", "H", "e", "q", "u",
-        "[", "-", "]", "z", "esc", "L", "t", "/", "?", ":", "Q", "R",
+        "j", "k", "h", "l", "J", "K", "tab", "ctrl-h", "n", "enter", "N", "H", "e", "q", "u", "[",
+        "-", "]", "z", "esc", "L", "t", "/", "?", ":", "Q", "R",
     ] {
         assert!(all.contains(needle), "help lacks {needle}");
     }
@@ -462,4 +461,22 @@ fn equals_hides_the_agents_part_and_z_zooms() {
         Some(Action::Hide(Part::Live))
     );
     assert_eq!(key_action(k('z'), ctx(Part::Live)), Some(Action::Zoom));
+}
+
+#[test]
+fn n_is_new_for_the_focused_part_and_c_is_unbound() {
+    assert_eq!(
+        key_action(k('N'), ctx(Part::Board)),
+        Some(Action::NewTicket)
+    );
+    assert_eq!(
+        key_action(k('N'), ctx(Part::Left)),
+        Some(Action::NewProject)
+    );
+    for p in [Part::Live, Part::Details] {
+        assert_eq!(key_action(k('N'), ctx(p)), None, "{p:?}");
+    }
+    for p in [Part::Board, Part::Left, Part::Live, Part::Details] {
+        assert_eq!(key_action(k('c'), ctx(p)), None, "{p:?}");
+    }
 }
