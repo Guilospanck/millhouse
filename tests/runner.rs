@@ -8921,6 +8921,115 @@ mod restart {
         assert_eq!(starts_and_gives(&env, &id).await, ["given 2", "given 4"]);
     }
 
+    fn idle_stop() -> Value {
+        line(
+            "stop",
+            json!({"reported": false, "nudged": false, "blocked": false}),
+        )
+    }
+
+    /// `requeued`, its live session from before an upgrade (no reporter version) and busy
+    /// with a turn of its own when the run starts, "ask before each step" as `ask`. Once
+    /// the run's agent step is due (withheld for the restart), with no restart yet.
+    async fn requeued_old_busy(env: &Env, ask: bool) -> String {
+        let id = requeued(env).await;
+        env.fake.sim().reporter(&id, None);
+        if ask {
+            env.runner.set_ask_before(&id, true).await.unwrap();
+        }
+        env.fake.sim().emit(
+            &id,
+            line("prompt", json!({"steering": false, "answer": false})),
+        );
+        env.runner.tick().await;
+        eventually(|| env.status.step_of(&id).is_some_and(|p| p.step == "agent")).await;
+        polls(20).await;
+        assert_eq!(env.fake.sim().kills(&id), 0);
+        id
+    }
+
+    async fn polls(n: usize) {
+        for _ in 0..n {
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// Polls until step `step` was given `n` times (at most 500 polls).
+    async fn given_times(env: &Env, id: &str, step: &str, n: usize) {
+        for _ in 0..500 {
+            if gives(env, id, step).await == n {
+                return;
+            }
+            polls(1).await;
+        }
+        panic!(
+            "step {step} not given {n} times: {:?}",
+            starts_and_gives(env, id).await
+        );
+    }
+
+    /// Asked before each step, the owner steers the old session, then hands it back while
+    /// the restart is pending: that hand-back is not lost, the resumed session is given
+    /// the step, once.
+    #[tokio::test(start_paused = true)]
+    async fn a_hand_back_during_a_pending_restart_gives_the_step_after_it() {
+        use millhouse::runner::HandBack;
+        let env = setup(1);
+        let id = requeued_old_busy(&env, true).await;
+        // The owner types into the busy turn: steering, then idle.
+        env.fake.sim().owner_types(&id, "look at this first");
+        eventually(|| env.status.step_of(&id).is_some_and(|p| p.steering)).await;
+        polls(20).await;
+        assert_eq!(env.fake.sim().kills(&id), 0);
+        assert_eq!(env.runner.hand_back(&id).await, Ok(HandBack::Typed));
+        given_times(&env, &id, "2", 1).await;
+        assert_eq!(env.fake.sim().kills(&id), 1);
+        let starts = env.fake.sim().starts(&id);
+        assert_eq!(starts.len(), 2, "{starts:?}");
+        assert_eq!(starts[1].last().unwrap(), NEXT_COMMAND_PLUGIN);
+        // The hand-back's `/next` went into the old session; nothing else was typed.
+        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND_PLUGIN]);
+        polls(20).await;
+        assert_eq!(gives(&env, &id, "2").await, 1);
+    }
+
+    /// Asked before each step and no hand-back: the session is resumed bare and waits for
+    /// the owner, as a held step always does; the owner's hand-back then gives it.
+    #[tokio::test(start_paused = true)]
+    async fn asked_before_each_step_the_resumed_session_waits_for_a_hand_back() {
+        let env = setup(1);
+        let id = requeued_old_busy(&env, true).await;
+        env.fake.sim().emit(&id, idle_stop());
+        eventually(|| env.fake.sim().kills(&id) == 1).await;
+        polls(20).await;
+        let starts = env.fake.sim().starts(&id);
+        assert_eq!(starts.len(), 2, "{starts:?}");
+        assert_eq!(starts[1][4], "resume");
+        assert_ne!(starts[1].last().unwrap(), NEXT_COMMAND_PLUGIN);
+        assert_eq!(gives(&env, &id, "2").await, 0);
+        assert!(env.fake.sim().typed(&id).is_empty());
+        env.runner.hand_back(&id).await.unwrap();
+        given_times(&env, &id, "2", 1).await;
+        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND_PLUGIN]);
+    }
+
+    /// A message held while the restart is pending is typed into the resumed session.
+    #[tokio::test(start_paused = true)]
+    async fn a_message_held_during_a_pending_restart_is_typed_after_it() {
+        let env = setup(1);
+        let id = requeued_old_busy(&env, false).await;
+        assert_eq!(env.runner.message(&id, say("use v2")).await, Ok(Sent::Held));
+        env.fake.sim().emit(&id, idle_stop());
+        eventually(|| !env.fake.sim().typed(&id).is_empty()).await;
+        assert_eq!(env.fake.sim().typed(&id), ["use v2"]);
+        assert_eq!(env.fake.sim().kills(&id), 1);
+        let starts = env.fake.sim().starts(&id);
+        assert_eq!(starts.len(), 2, "{starts:?}");
+        // Bare: the message goes in before the step.
+        assert_ne!(starts[1].last().unwrap(), NEXT_COMMAND_PLUGIN);
+        assert!(env.state.ticket(&id).queue.is_empty());
+    }
+
     /// The step after the agent's is due while the session is still busy finishing the
     /// agent's turn (its Stop hook would hand the step over): with an old reporter the
     /// step waits, and the session is resumed only once that turn has stopped.

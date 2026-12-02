@@ -4131,10 +4131,12 @@ impl<T: OshTransport> Runner<T> {
     /// loads this millhouse's reporter, then give it step `sid` (`prompt`) as a start
     /// does. Called at an idle, unsteered stop with nothing typed and not yet taken, the
     /// moment `NEXT_COMMAND_PLUGIN` would be typed: the session is between turns, and
-    /// nothing of the owner's is under way in it. `Some(true)`: started with the step as
-    /// its first prompt; `Some(false)`: started bare (the owner asked to be asked before
-    /// each step, or held messages go first); `None`: not started (no kept session to
-    /// resume, or one started meanwhile), the step waiting for it as usual.
+    /// nothing of the owner's is under way in it. `handed`: the owner handed the session
+    /// back while the step was withheld (that hand-back found nothing waiting, so it
+    /// counts now). `Some(true)`: started with the step as its first prompt;
+    /// `Some(false)`: started bare (the owner asked to be asked before each step and has
+    /// not handed back, or held messages go first); `None`: not started (no kept session
+    /// to resume, or one started meanwhile), the step waiting for it as usual.
     #[allow(clippy::too_many_arguments)]
     async fn renew_session(
         &self,
@@ -4146,6 +4148,7 @@ impl<T: OshTransport> Runner<T> {
         sid: &str,
         kind: PromptKind,
         prompt: &str,
+        handed: bool,
     ) -> Result<Option<bool>, StepFail> {
         let name = plan.steps[plan.index].name.as_str();
         let f = plan.files();
@@ -4190,7 +4193,7 @@ impl<T: OshTransport> Runner<T> {
             .map_err(StepFail::Fatal)?;
         let messages = !matches!(kind, PromptKind::FollowUp | PromptKind::PullRequest)
             && !kept.queue.is_empty();
-        let first = (!kept.ask_before && !messages).then_some(NEXT_COMMAND_PLUGIN);
+        let first = ((!kept.ask_before || handed) && !messages).then_some(NEXT_COMMAND_PLUGIN);
         let started = self
             .osh_retried(|| {
                 ctl.start(
@@ -4393,6 +4396,11 @@ impl<T: OshTransport> Runner<T> {
         let (mut began, mut probe) = (false, false);
         // Typing the held messages failed (logged once until it works).
         let mut held_failed = false;
+        // The owner handed the session back (`HandedBack` read, or `hand_back` left for
+        // the next stop) while the step was withheld for a restart: that hand-back found
+        // no step waiting, so the resumed session is given the step even when "ask before
+        // each step" is on.
+        let mut handed = false;
         loop {
             // A session with an old reporter is resumed at its first idle, unsteered stop
             // (where `NEXT_COMMAND_PLUGIN` would be typed), then given the step.
@@ -4404,8 +4412,9 @@ impl<T: OshTransport> Runner<T> {
                 if sess.view.can_type()
                     && let Some(prompt) = renew.take()
                 {
+                    handed |= std::mem::take(&mut l.release);
                     let first = self
-                        .renew_session(id, sandbox, plan, sess, &mut l, sid, kind, &prompt)
+                        .renew_session(id, sandbox, plan, sess, &mut l, sid, kind, &prompt, handed)
                         .await?;
                     if let Some(first) = first {
                         started_at = Some(Instant::now());
@@ -4684,6 +4693,15 @@ impl<T: OshTransport> Runner<T> {
                     retry.ok();
                     caught_up |= sess.tail_from + read_to >= end_now;
                     let quiet = events.is_empty();
+                    if renew.is_some() {
+                        for e in events.iter().flatten() {
+                            match e.event {
+                                SessionEvent::HandedBack => handed = true,
+                                SessionEvent::Prompt { steering: true, .. } => handed = false,
+                                _ => {}
+                            }
+                        }
+                    }
                     // The owner prompting again, or a step given, ends a pending hand-back.
                     let unrelease = events.iter().any(|e| {
                         matches!(
