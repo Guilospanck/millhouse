@@ -529,8 +529,16 @@ mod tests {
                 Ok(Stopped::Stopped)
             },
             || {
-                // The lock is free again by the time the server is started.
-                during = Some(config::lock_serve(&home).is_ok());
+                // The lock is free again by the time the server is started. Retried briefly:
+                // in a parallel test run another test's fork can share the lock file until
+                // its exec closes it.
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let mut free = config::lock_serve(&home).is_ok();
+                while !free && std::time::Instant::now() < end {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    free = config::lock_serve(&home).is_ok();
+                }
+                during = Some(free);
                 Ok("{}".into())
             },
         )
