@@ -28,6 +28,8 @@ pub struct AgentRow {
     /// a shell step.
     pub step_line: String,
     pub has_session: bool,
+    /// The current step is a Claude step: its session is the one being started.
+    pub on_claude_step: bool,
 }
 
 /// The step a ticket is on, from the runner's entry, else the last step event of its feed.
@@ -161,6 +163,7 @@ pub fn agent_rows(app: &App) -> Vec<AgentRow> {
                     mark,
                     step_line: step_line(app, t, mark),
                     has_session,
+                    on_claude_step: current_step(app, &t.id).is_some_and(|c| c.claude),
                 },
             ));
         }

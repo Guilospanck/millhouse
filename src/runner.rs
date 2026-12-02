@@ -1712,6 +1712,8 @@ impl<T: OshTransport> Runner<T> {
         self.keep(id, move |t| t.ask_before = on)
             .await
             .map_err(|e| format!("cannot save the switch: {e}"))?;
+        // Shown at once: a client reads the switch back from the step progress.
+        self.inner.status.set_held(id, on);
         let live = lock(&self.inner.live).get(id).cloned();
         if let Some(live) = live {
             let l = live.lock().await;

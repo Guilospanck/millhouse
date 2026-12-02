@@ -38,7 +38,7 @@ use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc};
-use tokio_stream::wrappers::{BroadcastStream, ReceiverStream};
+use tokio_stream::wrappers::{BroadcastStream, ReceiverStream, WatchStream};
 use tokio_stream::{Stream, StreamExt};
 use tokio_util::io::ReaderStream;
 use tower_http::services::{ServeDir, ServeFile};
@@ -1448,10 +1448,15 @@ async fn runner_status(State(s): State<AppState>) -> Json<serde_json::Value> {
 }
 
 /// Server-sent events: one `changed` event per message on the change channel (a
-/// lagging client gets one event for everything it missed).
+/// lagging client gets one event for everything it missed), and one each time the
+/// runner's step state changes (a step starts or ends, a job or session is known), which
+/// writes no ticket file, so clients see the current step without waiting for one.
 async fn events(State(s): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let steps = WatchStream::from_changes(s.runner.step_changes());
     let stream = BroadcastStream::new(s.changes.subscribe())
-        .map(|_| Ok(Event::default().event("changed").data("changed")));
+        .map(|_| ())
+        .merge(steps)
+        .map(|()| Ok(Event::default().event("changed").data("changed")));
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 

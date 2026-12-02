@@ -653,6 +653,36 @@ async fn static_never_serves_outside_web_dir() {
 }
 
 #[tokio::test]
+async fn events_stream_sends_changed_when_the_runner_moves_to_a_step() {
+    let (app, status) = app_with_runner();
+    let res = app
+        .app
+        .clone()
+        .oneshot(req("GET", "/api/events", Body::empty()))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    status.set_step(
+        "T-1",
+        millhouse::runner_state::StepProgress {
+            step: "agent".into(),
+            index: 2,
+            total: 5,
+            attempt: 1,
+            ..Default::default()
+        },
+    );
+    let mut body = res.into_body();
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame())
+        .await
+        .expect("no event within 2 s of a step change")
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
+    assert!(text.contains("event: changed"), "{text}");
+}
+
+#[tokio::test]
 async fn events_stream_sends_changed() {
     let a = app();
     let res = a

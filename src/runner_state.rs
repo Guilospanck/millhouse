@@ -942,6 +942,22 @@ impl RunnerStatus {
         self.5.send_replace(());
     }
 
+    /// Set ticket `ticket`'s "ask before each step" switch in its step progress, if it has
+    /// one, right when the owner flips it (not only at the next step); watchers are told
+    /// only of a change.
+    pub fn set_held(&self, ticket: &str, held: bool) {
+        let mut g = self.1.write().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = g.get_mut(ticket) else {
+            return;
+        };
+        if p.held == held {
+            return;
+        }
+        p.held = held;
+        drop(g);
+        self.5.send_replace(());
+    }
+
     /// Record that ticket `ticket`'s run waits, before its first step, for `why` (shown as
     /// is). Told to live streams.
     pub fn set_pre_wait(&self, ticket: &str, why: &str) {
@@ -1240,6 +1256,25 @@ mod status_tests {
         s.clear_step("nope");
         assert_eq!(s.steps().len(), 1);
         assert_eq!(s.snapshot(), (false, Some("not started".into())));
+    }
+
+    #[test]
+    fn set_held_shows_the_switch_at_once_and_tells_watchers_only_of_a_change() {
+        let s = RunnerStatus::default();
+        s.set_held("T-1", true); // no step progress: nothing to change
+        assert!(s.step_of("T-1").is_none());
+        s.set_step("T-1", StepProgress::default());
+        let mut rx = s.step_changes();
+        rx.borrow_and_update();
+        s.set_held("T-1", true);
+        assert!(s.step_of("T-1").unwrap().held);
+        assert!(rx.has_changed().unwrap());
+        rx.borrow_and_update();
+        s.set_held("T-1", true);
+        assert!(!rx.has_changed().unwrap(), "no change, no word");
+        s.set_held("T-1", false);
+        assert!(!s.step_of("T-1").unwrap().held);
+        assert!(rx.has_changed().unwrap());
     }
 
     #[test]

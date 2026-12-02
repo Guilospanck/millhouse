@@ -273,10 +273,14 @@ fn draw_session(f: &mut Frame, hits: &mut HitMap, app: &App, rows: &[AgentRow], 
         return;
     }
     if !row.has_session {
-        let text = format!(
-            "the agent starts when {} is done",
-            step_name(&row.step_line)
-        );
+        let text = if row.on_claude_step {
+            "the agent's session is starting…".to_string()
+        } else {
+            format!(
+                "the agent starts when {} is done",
+                step_name(&row.step_line)
+            )
+        };
         return centred(f, body, &text);
     }
     app.pane_size.set((body.width, body.height));

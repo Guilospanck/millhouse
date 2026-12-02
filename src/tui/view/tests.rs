@@ -2190,6 +2190,15 @@ fn no_session_says_when_the_agent_starts() {
     assert!(t.contains("T-3 · no session yet"), "{t}");
     assert!(t.contains("the agent starts when prepare is done"), "{t}");
     assert!(hits.area_of(&Hit::Pane).is_none());
+    // on the Claude step itself, before its session is known: it is starting
+    a.runner = Some(
+        json!({"tickets": [{"id": "T-3", "step": "agent", "index": 2,
+        "total": 5, "claude": true, "attempt": 1}], "chat": {}}),
+    );
+    let (b, _) = render(&a, &zoom(Part::Live), 120, 20);
+    let t = body(&b);
+    assert!(t.contains("the agent's session is starting…"), "{t}");
+    assert!(!t.contains("starts when agent is done"), "{t}");
     // nothing selected
     a.agent_sel = None;
     let (b, _) = render(&a, &zoom(Part::Live), 120, 20);
