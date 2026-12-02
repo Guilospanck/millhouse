@@ -20,18 +20,31 @@ pub enum Stopped {
 
 /// The effects `stop` needs, so the escalation can be tested without a real server.
 trait Ops {
+    /// Time since `stop` began.
+    fn elapsed(&self) -> Duration;
+    fn sleep(&self, d: Duration);
     fn running(&self) -> bool;
     fn pid(&self) -> Option<i32>;
-    /// Ask for a graceful shutdown; a failure is not an error (the server may be hung).
-    fn request_shutdown(&self);
+    /// Ask for a graceful shutdown, giving up after `limit`; a failure is not an error
+    /// (the server may be hung).
+    fn request_shutdown(&self, limit: Duration);
     fn signal(&self, pid: i32, sig: i32);
 }
 
 struct Real<'a> {
     home: &'a Path,
+    began: Instant,
 }
 
 impl Ops for Real<'_> {
+    fn elapsed(&self) -> Duration {
+        self.began.elapsed()
+    }
+
+    fn sleep(&self, d: Duration) {
+        std::thread::sleep(d);
+    }
+
     fn running(&self) -> bool {
         config::server_running(self.home)
     }
@@ -40,7 +53,7 @@ impl Ops for Real<'_> {
         config::serve_pid(self.home)
     }
 
-    fn request_shutdown(&self) {
+    fn request_shutdown(&self, limit: Duration) {
         let (Ok(port), Ok(token)) = (server_port(self.home), server_token(self.home)) else {
             return;
         };
@@ -58,7 +71,7 @@ impl Ops for Real<'_> {
                 "POST",
                 "/api/shutdown",
                 None,
-                Duration::from_secs(3),
+                limit,
                 4096,
             ));
         })
@@ -72,27 +85,49 @@ impl Ops for Real<'_> {
 }
 
 const POLL: Duration = Duration::from_millis(50);
+/// The most the shutdown request may take; it counts against `wait`.
+const REQUEST_LIMIT: Duration = Duration::from_secs(2);
 /// After SIGKILL the kernel needs a moment to drop the lock.
 const KILL_SETTLE: Duration = Duration::from_secs(3);
 
-/// Stop the server of `home`. Asks it to shut down and waits up to `wait` for the lock to
-/// be free; then SIGTERM and `kill_after`; then SIGKILL. Errors when the server is still
-/// there at the end (or its pid is unknown).
+/// Stop the server of `home`. Asks it to shut down and waits until `wait` after the start
+/// for the lock to be free; then SIGTERM and wait until `kill_after` more; then SIGKILL.
+/// Errors when the server is still there at the end (or its pid is unknown).
 pub fn stop(home: &Path, wait: Duration, kill_after: Duration) -> io::Result<Stopped> {
-    stop_with(&Real { home }, wait, kill_after, KILL_SETTLE)
+    let ops = Real {
+        home,
+        began: Instant::now(),
+    };
+    stop_with(&ops, wait, kill_after, KILL_SETTLE)
 }
 
-fn gone(ops: &dyn Ops, within: Duration) -> bool {
-    let deadline = Instant::now() + within;
+/// Wait until the lock is free or `ops.elapsed()` reaches `until`.
+fn gone(ops: &dyn Ops, until: Duration) -> bool {
     loop {
+        if ops.elapsed() >= until {
+            return false;
+        }
         if !ops.running() {
             return true;
         }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(POLL);
+        ops.sleep(POLL);
     }
+}
+
+/// Signal the holder of the lock, but only if the lock is still held right now; the pid
+/// is read after that check, so a pid from a lock nobody holds is never signalled.
+/// `Ok(false)`: the lock was free, nothing was sent.
+fn signal_holder(ops: &dyn Ops, sig: i32) -> io::Result<bool> {
+    if !ops.running() {
+        return Ok(false);
+    }
+    let Some(pid) = ops.pid() else {
+        return Err(io::Error::other(
+            "the server does not shut down and its pid is unknown (serve.lock holds none)",
+        ));
+    };
+    ops.signal(pid, sig);
+    Ok(true)
 }
 
 fn stop_with(
@@ -104,26 +139,20 @@ fn stop_with(
     if !ops.running() {
         return Ok(Stopped::NotRunning);
     }
-    ops.request_shutdown();
-    if gone(ops, wait) {
+    // Both limits count from here, the request included.
+    ops.request_shutdown(REQUEST_LIMIT.min(wait));
+    if gone(ops, wait) || !signal_holder(ops, libc::SIGTERM)? {
         return Ok(Stopped::Stopped);
     }
-    let Some(pid) = ops.pid() else {
-        return Err(io::Error::other(
-            "the server does not shut down and its pid is unknown (serve.lock holds none)",
-        ));
-    };
-    ops.signal(pid, libc::SIGTERM);
-    if gone(ops, kill_after) {
+    if gone(ops, wait + kill_after) || !signal_holder(ops, libc::SIGKILL)? {
         return Ok(Stopped::Forced);
     }
-    ops.signal(pid, libc::SIGKILL);
-    if gone(ops, settle) {
+    if gone(ops, wait + kill_after + settle) {
         return Ok(Stopped::Forced);
     }
-    Err(io::Error::other(format!(
-        "the server (pid {pid}) is still running after SIGKILL"
-    )))
+    Err(io::Error::other(
+        "the server is still running after SIGKILL",
+    ))
 }
 
 #[cfg(test)]
@@ -134,13 +163,25 @@ mod tests {
 
     const SHORT: Duration = Duration::from_millis(150);
 
-    /// Runs until `dies_on` is received (0: never), counting the calls.
+    const WAIT: Duration = Duration::from_secs(10);
+    const KILL: Duration = Duration::from_secs(5);
+    const SETTLE: Duration = Duration::from_secs(3);
+
+    /// A server that runs until `dies_on` is received (0: never), on an injected clock:
+    /// `sleep` moves it, nothing really waits.
     struct Fake {
         alive: Cell<bool>,
         pid: Option<i32>,
         dies_on: i32,
         dies_on_request: bool,
+        /// How long the request hangs (it returns at its limit at the latest).
+        request_takes: Duration,
+        /// The lock is free from this time on, however it got free.
+        free_at: Option<Duration>,
+        clock: Cell<Duration>,
         calls: RefCell<Vec<String>>,
+        /// When each signal was sent.
+        signals: RefCell<Vec<(i32, Duration)>>,
     }
 
     impl Fake {
@@ -150,37 +191,54 @@ mod tests {
                 pid,
                 dies_on,
                 dies_on_request,
+                request_takes: Duration::ZERO,
+                free_at: None,
+                clock: Cell::default(),
                 calls: RefCell::default(),
+                signals: RefCell::default(),
             }
         }
     }
 
     impl Ops for Fake {
+        fn elapsed(&self) -> Duration {
+            self.clock.get()
+        }
+        fn sleep(&self, d: Duration) {
+            self.clock.set(self.clock.get() + d);
+        }
         fn running(&self) -> bool {
-            self.alive.get()
+            self.alive.get() && self.free_at.is_none_or(|t| self.clock.get() < t)
         }
         fn pid(&self) -> Option<i32> {
             self.pid
         }
-        fn request_shutdown(&self) {
+        fn request_shutdown(&self, limit: Duration) {
             self.calls.borrow_mut().push("request".into());
+            self.sleep(self.request_takes.min(limit));
             if self.dies_on_request {
                 self.alive.set(false);
             }
         }
         fn signal(&self, pid: i32, sig: i32) {
             self.calls.borrow_mut().push(format!("signal {pid} {sig}"));
+            self.signals.borrow_mut().push((sig, self.clock.get()));
             if sig == self.dies_on {
                 self.alive.set(false);
             }
         }
     }
 
+    fn near(at: Duration, secs: u64) -> bool {
+        at >= Duration::from_secs(secs)
+            && at < Duration::from_secs(secs) + Duration::from_millis(200)
+    }
+
     #[test]
     fn stop_when_nothing_runs_says_not_running() {
         let f = Fake::new(false, None, 0, false);
         assert_eq!(
-            stop_with(&f, SHORT, SHORT, SHORT).unwrap(),
+            stop_with(&f, WAIT, KILL, SETTLE).unwrap(),
             Stopped::NotRunning
         );
         assert!(f.calls.borrow().is_empty(), "nothing else happens");
@@ -192,10 +250,7 @@ mod tests {
     #[test]
     fn stop_ends_at_the_request_when_the_server_obeys() {
         let f = Fake::new(true, Some(4242), 0, true);
-        assert_eq!(
-            stop_with(&f, SHORT, SHORT, SHORT).unwrap(),
-            Stopped::Stopped
-        );
+        assert_eq!(stop_with(&f, WAIT, KILL, SETTLE).unwrap(), Stopped::Stopped);
         assert_eq!(*f.calls.borrow(), ["request"]);
     }
 
@@ -203,7 +258,7 @@ mod tests {
     fn stop_escalates_to_sigterm_then_sigkill() {
         let term = Fake::new(true, Some(4242), libc::SIGTERM, false);
         assert_eq!(
-            stop_with(&term, SHORT, SHORT, SHORT).unwrap(),
+            stop_with(&term, WAIT, KILL, SETTLE).unwrap(),
             Stopped::Forced
         );
         assert_eq!(
@@ -215,47 +270,84 @@ mod tests {
         );
         let kill = Fake::new(true, Some(4242), libc::SIGKILL, false);
         assert_eq!(
-            stop_with(&kill, SHORT, SHORT, SHORT).unwrap(),
+            stop_with(&kill, WAIT, KILL, SETTLE).unwrap(),
             Stopped::Forced
         );
         assert_eq!(kill.calls.borrow().len(), 3);
         let never = Fake::new(true, Some(4242), 0, false);
-        assert!(stop_with(&never, SHORT, SHORT, SHORT).is_err());
+        assert!(stop_with(&never, WAIT, KILL, SETTLE).is_err());
+    }
+
+    #[test]
+    fn a_hung_request_does_not_push_the_signals_later() {
+        let mut f = Fake::new(true, Some(4242), libc::SIGKILL, false);
+        f.request_takes = Duration::from_secs(60);
+        assert_eq!(stop_with(&f, WAIT, KILL, SETTLE).unwrap(), Stopped::Forced);
+        let sent = f.signals.borrow();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].0, libc::SIGTERM);
+        assert!(near(sent[0].1, 10), "SIGTERM at {:?}", sent[0].1);
+        assert_eq!(sent[1].0, libc::SIGKILL);
+        assert!(near(sent[1].1, 15), "SIGKILL at {:?}", sent[1].1);
+    }
+
+    #[test]
+    fn no_signal_goes_to_a_pid_whose_lock_nobody_holds() {
+        // The lock frees right at the end of the wait: the server just ended.
+        let mut f = Fake::new(true, Some(4242), 0, false);
+        f.free_at = Some(WAIT);
+        assert_eq!(stop_with(&f, WAIT, KILL, SETTLE).unwrap(), Stopped::Stopped);
+        assert_eq!(*f.calls.borrow(), ["request"], "no signal was sent");
+        // The same before SIGKILL: SIGTERM went out while it was held.
+        let mut g = Fake::new(true, Some(4242), 0, false);
+        g.free_at = Some(WAIT + KILL);
+        assert_eq!(stop_with(&g, WAIT, KILL, SETTLE).unwrap(), Stopped::Forced);
+        assert_eq!(g.signals.borrow().len(), 1);
+        assert_eq!(g.signals.borrow()[0].0, libc::SIGTERM);
     }
 
     #[test]
     fn stop_without_a_pid_fails_after_the_request() {
         let f = Fake::new(true, None, 0, false);
-        let e = stop_with(&f, SHORT, SHORT, SHORT).unwrap_err();
+        let e = stop_with(&f, WAIT, KILL, SETTLE).unwrap_err();
         assert!(e.to_string().contains("pid is unknown"), "{e}");
         assert_eq!(*f.calls.borrow(), ["request"]);
     }
 
     /// Real signals against a private child; "running" is "the child is not reaped yet".
-    struct Proc(RefCell<Child>);
+    struct Proc(RefCell<Child>, Instant);
 
     impl Ops for Proc {
+        fn elapsed(&self) -> Duration {
+            self.1.elapsed()
+        }
+        fn sleep(&self, d: Duration) {
+            std::thread::sleep(d);
+        }
         fn running(&self) -> bool {
             self.0.borrow_mut().try_wait().unwrap().is_none()
         }
         fn pid(&self) -> Option<i32> {
             Some(self.0.borrow().id() as i32)
         }
-        fn request_shutdown(&self) {}
+        fn request_shutdown(&self, _limit: Duration) {}
         fn signal(&self, pid: i32, sig: i32) {
             unsafe { libc::kill(pid, sig) };
         }
     }
 
     fn spawn(script: &str) -> Proc {
-        Proc(RefCell::new(
-            Command::new("sh")
-                .args(["-c", script])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        ))
+        Proc(
+            RefCell::new(
+                Command::new("sh")
+                    .args(["-c", script])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            ),
+            Instant::now(),
+        )
     }
 
     impl Drop for Proc {

@@ -849,6 +849,8 @@ struct Inner<T: OshTransport> {
     /// Saves a transcript reads through, when set (the followers' own osh client in
     /// `start_with`); else the runner's.
     save_osh: Mutex<Option<Arc<dyn OutputReader>>>,
+    /// Set when the server shuts down: `tick` claims nothing more.
+    closed: std::sync::atomic::AtomicBool,
     /// Claude usage-limit pauses per context.
     pauses: Mutex<HashMap<Context, ClaudePause>>,
     /// Runs waiting for a usage-limit pause to end or for the owner's answer: a subset of
@@ -1170,6 +1172,7 @@ impl<T: OshTransport> Runner<T> {
                 usage: extras.usage,
                 agent_setup: extras.agent_setup,
                 save_osh: Mutex::new(None),
+                closed: Default::default(),
                 pauses: Default::default(),
                 waiting: Default::default(),
                 live: Default::default(),
@@ -1195,6 +1198,14 @@ impl<T: OshTransport> Runner<T> {
         *lock(&self.inner.save_osh) = Some(osh);
     }
 
+    /// Stop admitting runs: later ticks claim no ticket (runs under way go on). Used when
+    /// the server shuts down, so that nothing is claimed and then lost.
+    pub fn stop_admitting(&self) {
+        self.inner
+            .closed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Start runs for `queued` tickets, most urgent first and then oldest id first, then
     /// until `max_concurrent` are running.
     /// Returns without waiting for them. A ticket already in the running set (started by
@@ -1204,6 +1215,9 @@ impl<T: OshTransport> Runner<T> {
     /// stays `queued` with no history written, and wakes are skipped for a pause that
     /// starts at the poll interval and doubles up to five minutes until a ping succeeds.
     pub async fn tick(&self) {
+        if self.inner.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         self.drop_stale_starts_now().await;
         if lock(&self.inner.backoff).active(Instant::now()) {
             return;
@@ -6009,8 +6023,10 @@ fn judge_report(
 /// Start the runner for `serve`: connect to osh with the token file named in the config,
 /// open `<home>/runner-state.json`, resume recorded runs once, then tick on every change
 /// message and every `poll_secs`. `Err` is a reason fit to show the owner (it never
-/// holds the token); the caller keeps serving without a runner. `status` is set to
+/// holds the token); the caller keeps serving without a runner. Once `shutdown` is
+/// cancelled, no further ticket is claimed. `status` is set to
 /// running here and to stopped, with a reason, if the loop ever ends.
+#[allow(clippy::too_many_arguments)]
 pub async fn start(
     store: Store,
     cfg: &Config,
@@ -6019,6 +6035,7 @@ pub async fn start(
     status: RunnerStatus,
     usage: Option<WindowUsage>,
     agent_setup: Option<AgentSetup>,
+    shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<JoinHandle<()>, String> {
     let token_path = home.join(&cfg.osh.token_file);
     let token = read_osh_token(&token_path).map_err(|e| match e.kind() {
@@ -6057,6 +6074,12 @@ pub async fn start(
         extras,
     );
     let follow_osh = OshClient::new(follow_transport);
+    // At shutdown the runner claims no new ticket.
+    let closing = runner.clone();
+    tokio::spawn(async move {
+        shutdown.cancelled().await;
+        closing.stop_admitting();
+    });
     Ok(start_with(runner, poll, changes, status, follow_osh).await)
 }
 

@@ -561,6 +561,7 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
         status.clone(),
         usage,
         agent_setup,
+        shutdown.clone(),
     )
     .await
     {

@@ -380,6 +380,16 @@ async fn toolchains_are_sent_when_configured() {
 }
 
 #[tokio::test]
+async fn a_closed_runner_claims_no_ticket() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    env.runner.stop_admitting();
+    run_once(&env).await;
+    assert_eq!(ticket(&env, &id).status, Status::Queued);
+    assert!(env.fake.calls().is_empty(), "nothing reached osh");
+}
+
+#[tokio::test]
 async fn tickets_are_picked_by_priority_then_id() {
     let env = setup(1);
     let low = queued(&env, Priority::Low, Context::Personal);
@@ -2174,9 +2184,18 @@ mod start {
         let (changes, _) = broadcast::channel(8);
         let status = RunnerStatus::default();
         let app = board(store.clone(), &changes, &status);
-        let err = start(store, &cfg, dir.path(), changes, status.clone(), None, None)
-            .await
-            .unwrap_err();
+        let err = start(
+            store,
+            &cfg,
+            dir.path(),
+            changes,
+            status.clone(),
+            None,
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.contains("osh-token"), "{err}");
         // main reports the reason on the same status the board serves.
         status.set_stopped(err.clone());
@@ -2203,6 +2222,7 @@ mod start {
             RunnerStatus::default(),
             None,
             None,
+            tokio_util::sync::CancellationToken::new(),
         )
         .await
         .unwrap_err();
@@ -2229,9 +2249,18 @@ mod start {
         let store = Store::open(dir.path().join("tickets"), 1024).unwrap();
         let (changes, _) = broadcast::channel(8);
         let status = RunnerStatus::default();
-        let h = start(store, &cfg, &home, changes, status.clone(), None, None)
-            .await
-            .unwrap();
+        let h = start(
+            store,
+            &cfg,
+            &home,
+            changes,
+            status.clone(),
+            None,
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         let mode = std::fs::metadata(&home).unwrap().permissions().mode();
         assert_eq!(mode & 0o077, 0, "home must be private: {mode:o}");
         assert!(home.is_dir());
