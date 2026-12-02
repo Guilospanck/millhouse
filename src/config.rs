@@ -765,7 +765,7 @@ mod tests {
         drop(first);
         // A program another test spawns at this moment holds a copy of the lock's file
         // descriptor until its `exec`; the lock is free again right after.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let again = loop {
             match lock_serve(&home) {
                 Ok(l) => break l,
@@ -790,7 +790,7 @@ mod tests {
         drop(lock);
         // A program another test spawns at this moment holds a copy of the lock's file
         // descriptor until its `exec`; the lock is free again right after.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while server_running(&home) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
