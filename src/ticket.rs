@@ -74,7 +74,6 @@ pub struct Ticket {
     pub id: String,
     pub title: Option<String>,
     pub project: Option<String>,
-    pub context: Option<Context>,
     pub tags: Vec<String>,
     pub priority: Priority,
     pub status: Status,
@@ -107,8 +106,6 @@ struct FrontMatter {
     title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    context: Option<Context>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tags: Vec<String>,
     #[serde(default)]
@@ -204,13 +201,15 @@ impl Ticket {
             offset += line.len();
         }
         let (fm_end, body_start) = close.ok_or("missing closing +++ line")?;
-        let fm: FrontMatter =
+        let mut fm: FrontMatter =
             toml::from_str(&rest[..fm_end]).map_err(|e| format!("invalid front matter: {e}"))?;
+        // A ticket's context comes from its project; a stray `context` key (an old file, a
+        // hand edit) is ignored and never written back.
+        fm.extra.remove("context");
         Ok(Ticket {
             id: id.to_string(),
             title: fm.title,
             project: fm.project,
-            context: fm.context,
             tags: fm.tags,
             priority: fm.priority,
             status: fm.status,
@@ -238,7 +237,6 @@ impl Ticket {
         let fm = FrontMatter {
             title: self.title.clone(),
             project: self.project.clone(),
-            context: self.context,
             tags: self.tags.clone(),
             priority: self.priority,
             status: self.status,
@@ -269,9 +267,6 @@ impl Ticket {
         if blank(&self.project) {
             out.push("missing project".to_string());
         }
-        if self.context.is_none() {
-            out.push("missing context".to_string());
-        }
         out
     }
 }
@@ -286,7 +281,6 @@ mod tests {
             id: "abc".into(),
             title: Some("Fix login".into()),
             project: Some("web".into()),
-            context: Some(Context::Work),
             tags: vec!["bug".into(), "auth".into()],
             priority: Priority::High,
             status: Status::InReview,
@@ -417,24 +411,37 @@ mod tests {
 
     #[test]
     fn parse_defaults_priority_normal_and_status_backlog() {
-        let text = "+++\ntitle = \"T\"\nproject = \"p\"\ncontext = \"personal\"\ncreated_at = \"2026-11-13T10:00:00Z\"\n+++\nbody\n";
+        let text = "+++\ntitle = \"T\"\nproject = \"p\"\ncreated_at = \"2026-11-13T10:00:00Z\"\n+++\nbody\n";
         let t = Ticket::parse("x", text).unwrap();
         assert_eq!(t.priority, Priority::Normal);
         assert_eq!(t.status, Status::Backlog);
-        assert_eq!(t.context, Some(Context::Personal));
         assert!(t.problems().is_empty());
+    }
+
+    #[test]
+    fn a_stray_context_key_is_ignored_and_not_written_back() {
+        let text = "+++\ntitle = \"T\"\nproject = \"p\"\ncontext = \"personal\"\ncreated_at = \"2026-11-13T10:00:00Z\"\n+++\nbody\n";
+        let t = Ticket::parse("x", text).unwrap();
+        assert!(t.problems().is_empty());
+        assert!(!t.extra.contains_key("context"));
+        let out = t.render().unwrap();
+        assert!(!out.contains("context"), "{out}");
+        // Even a malformed value is no error.
+        let text = "+++\ntitle = \"T\"\ncontext = 7\n+++\n";
+        assert!(Ticket::parse("x", text).is_ok());
     }
 
     #[test]
     fn missing_required_fields_are_reported() {
         let text = "+++\ntitle = \"T\"\ncreated_at = \"2026-11-13T10:00:00Z\"\n+++\n";
         let t = Ticket::parse("x", text).unwrap();
-        assert_eq!(t.problems(), vec!["missing project", "missing context"]);
+        assert_eq!(t.problems(), vec!["missing project"]);
     }
 
     #[test]
     fn empty_title_counts_as_missing() {
-        let text = "+++\ntitle = \"  \"\nproject = \"p\"\ncontext = \"work\"\ncreated_at = \"2026-11-13T10:00:00Z\"\n+++\n";
+        let text =
+            "+++\ntitle = \"  \"\nproject = \"p\"\ncreated_at = \"2026-11-13T10:00:00Z\"\n+++\n";
         let t = Ticket::parse("x", text).unwrap();
         assert_eq!(t.problems(), vec!["missing title"]);
     }
@@ -449,7 +456,7 @@ mod tests {
         assert!(out.contains("[extra_table]"), "{out}");
         assert_eq!(Ticket::parse("x", &out).unwrap(), t);
         // Unknown keys never count as problems.
-        assert_eq!(t.problems(), vec!["missing project", "missing context"]);
+        assert_eq!(t.problems(), vec!["missing project"]);
         // A known key keeps its meaning.
         assert_eq!(t.priority, Priority::Normal);
     }

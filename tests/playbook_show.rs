@@ -70,3 +70,33 @@ fn broken_file_and_unknown_ticket_exit_1() {
     let out = show(&home, "T-0099");
     assert_eq!(out.status.code(), Some(1));
 }
+
+#[test]
+fn match_context_is_the_project_context() {
+    // The ticket file's stray `context = "personal"` is ignored: its project is `work`.
+    let home = home_with_ticket();
+    let projects = home.path().join("projects");
+    std::fs::create_dir(&projects).unwrap();
+    std::fs::write(
+        projects.join("millhouse.toml"),
+        "context = \"work\"\ncreated_at = \"2026-11-21T10:00:00Z\"\n",
+    )
+    .unwrap();
+    let pb = home.path().join("playbooks");
+    std::fs::create_dir(&pb).unwrap();
+    std::fs::write(
+        pb.join("w.toml"),
+        "match = { context = \"work\" }\n[[after]]\nrun = \"cargo test\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pb.join("p.toml"),
+        "match = { context = \"personal\" }\n[[after]]\nrun = \"make\"\n",
+    )
+    .unwrap();
+    let out = show(&home, "T-0001");
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("files: w.toml"), "{text}");
+    assert!(!text.contains("p.toml"), "{text}");
+}

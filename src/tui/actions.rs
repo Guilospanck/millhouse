@@ -950,11 +950,12 @@ impl<A: ApiLike> Actor<A> {
                 let Some(t) = shell_ticket(app, zoomed_live) else {
                     return app.set_flash("no ticket selected", now);
                 };
-                let Some(c) = t.context else {
-                    return app.set_flash("the ticket has no context; edit it first", now);
-                };
                 let Some(project) = t.project else {
                     return app.set_flash("ticket has no project", now);
+                };
+                let Some(c) = app.project_context(&project) else {
+                    return app
+                        .set_flash(format!("no project named \"{project}\"; add it first"), now);
                 };
                 app.set_flash("opening shell...", now);
                 ui.jobs.push(Job::Shell {

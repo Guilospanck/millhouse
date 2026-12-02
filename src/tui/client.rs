@@ -28,9 +28,8 @@ const CALL_WAIT: Duration = Duration::from_secs(30);
 pub const MESSAGE_WAIT: Duration = Duration::from_secs(180);
 /// Creating a repository runs `gh` on the server, which has its own 60 second limit.
 const PROJECT_WAIT: Duration = Duration::from_secs(90);
-/// The server allows 1200 s to sync one sandbox (`agent_sync_secs`) and a refresh syncs one
-/// sandbox for each context (two), so a legitimate refresh can pass 2400 s; 3600 s leaves a
-/// margin so the real row messages are not lost to a client timeout.
+/// The server allows 1200 s (`agent_sync_secs`) to sync the project's sandbox; 3600 s leaves
+/// a margin so the real row message is not lost to a client timeout.
 const AGENT_SETUP_WAIT: Duration = Duration::from_secs(3600);
 /// The most a plain reply may hold.
 const REPLY_MAX: usize = 32 << 20;
@@ -550,8 +549,9 @@ impl Api {
         self.post("/api/projects", Some(p), PROJECT_WAIT).await
     }
 
-    /// Bring the owner's Claude setup up to date in the project's sandboxes. The server
-    /// answers one row (`sandbox`, `context`, `message`) for each; it can take minutes.
+    /// Bring the owner's Claude setup up to date in the project's sandbox. The server
+    /// answers one row (`sandbox`, `context`, `message`), none when the sandbox does not
+    /// exist yet; it can take minutes.
     pub async fn refresh_agent_setup(&self, project: &str) -> Result<Vec<Value>, ApiErr> {
         if !file_name_ok(project) {
             return Err(ApiErr::local(format!("not a project name: {project}")));

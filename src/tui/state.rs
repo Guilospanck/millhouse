@@ -3,7 +3,7 @@
 use super::agents::{AgentKey, Agents};
 use super::client::Msg;
 use crate::live::Event;
-use crate::ticket::{Status, Ticket};
+use crate::ticket::{Context, Status, Ticket};
 use crate::transcripts::RunInfo;
 use serde_json::Value;
 use std::cell::Cell;
@@ -171,6 +171,16 @@ impl App {
     }
     pub fn set_projects(&mut self, p: Vec<Value>) {
         self.projects = p;
+    }
+
+    /// The context of registered project `name`, as the project list gives it; a ticket
+    /// runs in its project's context.
+    pub fn project_context(&self, name: &str) -> Option<Context> {
+        let p = self
+            .projects
+            .iter()
+            .find(|p| p.get("name").and_then(Value::as_str) == Some(name))?;
+        serde_json::from_value(p.get("context")?.clone()).ok()
     }
     pub fn set_runner(&mut self, r: Value) {
         self.runner = Some(r);
@@ -474,7 +484,6 @@ mod tests {
             id: id.into(),
             title: None,
             project: Some(project.into()),
-            context: None,
             tags: vec![],
             priority: Priority::default(),
             status,

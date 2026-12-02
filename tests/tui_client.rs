@@ -7,7 +7,7 @@ use millhouse::live::Event as LiveEvent;
 use millhouse::runner::AnswerError;
 use millhouse::runner_state::{RunnerStatus, StepProgress};
 use millhouse::store::{NewTicket, Store, TicketPatch};
-use millhouse::ticket::{Context, Status};
+use millhouse::ticket::Status;
 use millhouse::tui::client::{Api, Backoff, Msg, spawn_events_with, spawn_live_with};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -121,7 +121,6 @@ impl Server {
                 NewTicket {
                     title: "Fix login".into(),
                     project: "web".into(),
-                    context: Context::Work,
                     tags: vec![],
                     description: "It breaks.\n".into(),
                     priority: None,
@@ -258,7 +257,6 @@ async fn api_writes_round_trip() {
         .create(&NewTicket {
             title: "New".into(),
             project: "web".into(),
-            context: Context::Personal,
             tags: vec!["a".into()],
             description: "d".into(),
             priority: None,
@@ -749,7 +747,6 @@ mod pane {
                 NewTicket {
                     title: "Fix login".into(),
                     project: "web".into(),
-                    context: Context::Work,
                     tags: vec![],
                     description: String::new(),
                     priority: None,

@@ -1,5 +1,5 @@
-//! Registered projects: one `<name>.toml` file per project in the projects directory, plus
-//! the unregistered project names that only tickets mention.
+//! Registered projects: one `<name>.toml` file per project in the projects directory. A
+//! ticket's context (sandbox, repository template, login) is its project's.
 
 use crate::agent_setup::AgentSetup;
 use crate::config::{Config, ContextConfig};
@@ -9,7 +9,7 @@ use crate::store::{Filter, NewTicket, Store, TicketEntry};
 use crate::ticket::{Context, Status, Ticket};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::future::Future;
@@ -66,8 +66,9 @@ pub fn check_repo_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Stems of the `<stem>.toml` files in `dir` (a missing directory has none).
-fn stems(dir: &Path) -> io::Result<Vec<String>> {
+/// The registered project names: stems of the `<stem>.toml` files in `dir` that are
+/// valid names (a missing directory has none).
+pub fn project_names(dir: &Path) -> io::Result<Vec<String>> {
     let rd = match fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
@@ -89,7 +90,7 @@ pub fn read_project(dir: &Path, name: &str) -> Result<Option<ProjectFile>, Strin
     if !valid_name(name) {
         return Ok(None);
     }
-    let found = stems(dir).map_err(|e| format!("project {name}: {e}"))?;
+    let found = project_names(dir).map_err(|e| format!("project {name}: {e}"))?;
     if !found.iter().any(|s| s == name) {
         return Ok(None);
     }
@@ -152,7 +153,7 @@ pub fn name_taken(
     tickets: &[TicketEntry],
     name: &str,
 ) -> Result<Option<String>, String> {
-    let files = stems(dir).map_err(|e| format!("projects directory: {e}"))?;
+    let files = project_names(dir).map_err(|e| format!("projects directory: {e}"))?;
     let mut found = files.into_iter().find(|s| s.eq_ignore_ascii_case(name));
     if found.is_none() {
         found = ok_tickets(tickets)
@@ -192,7 +193,7 @@ impl StatusCounts {
 #[derive(Serialize, Debug, Clone)]
 pub struct ProjectEntry {
     pub name: String,
-    pub registered: bool,
+    /// `None` only for a project file that cannot be read (see `problem`).
     pub context: Option<Context>,
     pub repo_url: Option<String>,
     pub description: Option<String>,
@@ -257,7 +258,6 @@ fn file_entry(
         .repo_url
         .or_else(|| template_url(contexts, f.context, &name));
     ProjectEntry {
-        registered: true,
         context: Some(f.context),
         github_token: token_info(repo_url.as_deref()),
         repo_url,
@@ -276,42 +276,24 @@ fn counts_for(tickets: &[TicketEntry], name: &str) -> StatusCounts {
     c
 }
 
-/// Ticket ids are `T-<number>`; a longer id is a larger number.
-fn id_order(a: &str, b: &str) -> std::cmp::Ordering {
-    (a.len(), a).cmp(&(b.len(), b))
-}
-
 pub fn list(
     dir: &Path,
     tickets: &[TicketEntry],
     contexts: &BTreeMap<String, ContextConfig>,
 ) -> Vec<ProjectEntry> {
     let mut counts: BTreeMap<&str, StatusCounts> = BTreeMap::new();
-    let mut newest: BTreeMap<&str, &Ticket> = BTreeMap::new();
     for t in ok_tickets(tickets) {
         let Some(p) = ticket_project(t) else { continue };
         counts.entry(p).or_default().add(t.status);
-        let newer = newest.get(p).is_none_or(|n| {
-            t.created_at
-                .cmp(&n.created_at)
-                .then_with(|| id_order(&t.id, &n.id))
-                .is_gt()
-        });
-        if newer {
-            newest.insert(p, t);
-        }
     }
 
-    let mut registered: BTreeSet<String> = BTreeSet::new();
     let mut out = vec![];
-    for name in stems(dir).unwrap_or_default() {
-        registered.insert(name.clone());
+    for name in project_names(dir).unwrap_or_default() {
         let c = counts.get(name.as_str()).cloned().unwrap_or_default();
         out.push(match read_project(dir, &name) {
             Ok(Some(f)) => file_entry(name, f, c, contexts),
             Ok(None) => continue,
             Err(problem) => ProjectEntry {
-                registered: true,
                 context: None,
                 repo_url: None,
                 description: None,
@@ -320,22 +302,6 @@ pub fn list(
                 github_token: None,
                 name,
             },
-        });
-    }
-    for (name, t) in &newest {
-        if registered.contains(*name) {
-            continue;
-        }
-        let repo_url = t.context.and_then(|c| template_url(contexts, c, name));
-        out.push(ProjectEntry {
-            name: name.to_string(),
-            registered: false,
-            context: t.context,
-            github_token: token_info(repo_url.as_deref()),
-            repo_url,
-            description: None,
-            counts: counts.get(name).cloned().unwrap_or_default(),
-            problem: None,
         });
     }
     out.sort_by(|a, b| {
@@ -475,7 +441,7 @@ fn on_github(url: &str) -> bool {
 /// For `add`: a project file in any case, or a ticket project that differs from `name`
 /// only in case. A ticket project spelled exactly `name` may be registered.
 fn add_conflict(dir: &Path, tickets: &[TicketEntry], name: &str) -> Result<Option<String>, String> {
-    let files = stems(dir).map_err(|e| format!("projects directory: {e}"))?;
+    let files = project_names(dir).map_err(|e| format!("projects directory: {e}"))?;
     if let Some(s) = files.into_iter().find(|s| s.eq_ignore_ascii_case(name)) {
         return Ok(Some(s));
     }
@@ -631,77 +597,45 @@ impl Projects {
             .repo_url
             .as_ref()
             .ok_or_else(|| ProjectError::Invalid("project has no repository URL".into()))?;
-        let targets = self.token_targets(&entry).await?;
-        if targets.is_empty() {
-            return Err(ProjectError::Invalid(
-                "the project's repository is not on github.com".into(),
-            ));
-        }
-        let mut checked: Vec<(String, String)> = vec![];
-        for t in &targets {
-            if !checked.contains(&(t.owner.clone(), t.repo.clone())) {
-                hooks
-                    .check
-                    .check(&t.owner, &t.repo, token)
-                    .await
-                    .map_err(|e| ProjectError::Invalid(format!("check: {e}")))?;
-                checked.push((t.owner.clone(), t.repo.clone()));
-            }
-        }
-        let mut secrets: Vec<String> = vec![];
-        for t in &targets {
-            if !secrets.contains(&t.secret) {
-                secrets.push(t.secret.clone());
-            }
-        }
-        let (store, wanted, tok) = (hooks.store.clone(), secrets.clone(), token.to_string());
-        let (names, set) = blocking(move || {
-            for name in &wanted {
-                store.set(name, &tok)?;
-            }
-            store.names().map(|n| (n, wanted))
+        let t = self.token_target(&entry).await?.ok_or_else(|| {
+            ProjectError::Invalid("the project's repository is not on github.com".into())
+        })?;
+        hooks
+            .check
+            .check(&t.owner, &t.repo, token)
+            .await
+            .map_err(|e| ProjectError::Invalid(format!("check: {e}")))?;
+        let (store, secret, tok) = (hooks.store.clone(), t.secret.clone(), token.to_string());
+        let names = blocking(move || {
+            store.set(&secret, &tok)?;
+            store.names()
         })
         .await?
         .map_err(|e| ProjectError::Osh(format!("store: {e}")))?;
-        for secret in &set {
-            if !names.contains(secret) {
-                return Err(ProjectError::Osh(format!(
-                    "store: osh does not list {secret} after storing it"
-                )));
-            }
+        if !names.contains(&t.secret) {
+            return Err(ProjectError::Osh(format!(
+                "store: osh does not list {} after storing it",
+                t.secret
+            )));
         }
         let home = self.inner.home.clone();
-        let stamp = OffsetDateTime::now_utc();
-        let recs: Vec<StoredToken> = secrets
-            .iter()
-            .map(|secret| StoredToken {
-                project: project.to_string(),
-                secret: secret.clone(),
-                stored_at: stamp,
-            })
-            .collect();
-        blocking(move || {
-            recs.into_iter()
-                .try_for_each(|r| github_token::record_stored(&home, r))
-        })
-        .await?
-        .map_err(|e| ProjectError::Io(format!("record: {e}")))?;
-        let mut granted: Vec<&str> = vec![];
-        for t in &targets {
-            if granted.contains(&t.sandbox.as_str()) {
-                continue;
-            }
-            granted.push(&t.sandbox);
-            let grant = (hooks.grant)(t.sandbox.clone(), t.url.clone(), t.secret.clone());
-            tokio::time::timeout(std::time::Duration::from_secs(45), grant)
-                .await
-                .map_err(|_| {
-                    ProjectError::Osh(
-                        "grant: osh did not answer in 45 s (the token is stored; try again)".into(),
-                    )
-                })?
-                .map_err(|e| ProjectError::Osh(format!("grant: {e}")))?;
-        }
+        let rec = StoredToken {
+            project: project.to_string(),
+            secret: t.secret.clone(),
+            stored_at: OffsetDateTime::now_utc(),
+        };
+        blocking(move || github_token::record_stored(&home, rec))
+            .await?
+            .map_err(|e| ProjectError::Io(format!("record: {e}")))?;
+        let grant = (hooks.grant)(t.sandbox.clone(), t.url.clone(), t.secret.clone());
+        tokio::time::timeout(std::time::Duration::from_secs(45), grant)
+            .await
+            .map_err(|_| {
+                ProjectError::Osh(
+                    "grant: osh did not answer in 45 s (the token is stored; try again)".into(),
+                )
+            })?
+            .map_err(|e| ProjectError::Osh(format!("grant: {e}")))?;
         let store = self.inner.store.clone();
         let project = project.to_string();
         let queued = blocking(move || {
@@ -751,55 +685,31 @@ impl Projects {
         self.refresh_agent_setup(project, &existing).await
     }
 
-    /// Re-runs the agent setup sync in each of the project's sandboxes that is in
-    /// `existing`; a context without a sandbox gets no row. Takes as long as the syncs do.
+    /// Re-runs the agent setup sync in the project's sandbox (the one of its context) when
+    /// it is in `existing`; otherwise there is no row. Takes as long as the sync does.
     pub async fn refresh_agent_setup(
         &self,
         project: &str,
         existing: &[String],
     ) -> Result<Vec<SandboxSync>, ProjectError> {
         let setup = self.inner.agent_setup.as_ref().ok_or_else(sync_off)?;
-        let this = self.clone();
-        let name = project.to_string();
-        let known = blocking(move || this.knows(&name)).await??;
-        if !known {
-            return Err(ProjectError::NotFound(format!("no project {project}")));
-        }
-        let mut rows = vec![];
-        for key in self.inner.contexts.keys() {
-            let context = match key.as_str() {
-                "personal" => Context::Personal,
-                "work" => Context::Work,
-                _ => continue,
-            };
-            let sandbox = crate::runner::sandbox_name(context, project);
-            if !existing.contains(&sandbox) {
-                continue;
-            }
-            let report = setup.sync(&sandbox).await;
-            let message = crate::agent_setup::notice(&report)
-                .unwrap_or_else(|| format!("agent setup applied ({} items)", report.applied.len()));
-            rows.push(SandboxSync {
-                sandbox,
-                context: key.clone(),
-                message,
-            });
-        }
-        Ok(rows)
-    }
-
-    /// Whether `name` is a registered project or one a ticket uses.
-    fn knows(&self, name: &str) -> Result<bool, ProjectError> {
-        if read_project(&self.inner.dir, name)
+        let (dir, name) = (self.inner.dir.clone(), project.to_string());
+        let file = blocking(move || read_project(&dir, &name))
+            .await?
             .map_err(ProjectError::Io)?
-            .is_some()
-        {
-            return Ok(true);
+            .ok_or_else(|| ProjectError::NotFound(format!("no project {project}")))?;
+        let sandbox = crate::runner::sandbox_name(file.context, project);
+        if !existing.contains(&sandbox) {
+            return Ok(vec![]);
         }
-        let tickets = self.inner.store.list(&crate::store::Filter::default());
-        Ok(ok_tickets(&tickets)
-            .filter_map(ticket_project)
-            .any(|p| p == name))
+        let report = setup.sync(&sandbox).await;
+        let message = crate::agent_setup::notice(&report)
+            .unwrap_or_else(|| format!("agent setup applied ({} items)", report.applied.len()));
+        Ok(vec![SandboxSync {
+            sandbox,
+            context: context_key(file.context).to_string(),
+            message,
+        }])
     }
 
     pub async fn list(&self) -> Vec<ProjectEntry> {
@@ -911,7 +821,6 @@ impl Projects {
         let nt = NewTicket {
             title: SETUP_TITLE.into(),
             project: n.name.clone(),
-            context: n.context,
             tags: vec![SETUP_TAG.into()],
             description: n.description.clone(),
             priority: None,
@@ -1024,8 +933,8 @@ impl Projects {
     }
 }
 
-/// One sandbox a stored token must reach: the sandbox, repository and secret a run in
-/// that context uses.
+/// The sandbox a stored token must reach: the sandbox, repository and secret a run of the
+/// project uses.
 struct TokenTarget {
     sandbox: String,
     url: String,
@@ -1035,55 +944,38 @@ struct TokenTarget {
 }
 
 impl Projects {
-    /// The sandboxes to give a new token: the project's own context, plus the context of
-    /// every ticket of the project blocked on its token (a ticket's context can differ
-    /// from the file's). Each is named the way the runner names it (`sandbox_name`,
-    /// `ContextConfig::repo_url_or`, `url_secret`). A repository not on github.com or a
-    /// context without config is left out. Distinct by sandbox.
-    async fn token_targets(&self, entry: &ProjectEntry) -> Result<Vec<TokenTarget>, ProjectError> {
-        let (dir, store, project) = (
-            self.inner.dir.clone(),
-            self.inner.store.clone(),
-            entry.name.clone(),
-        );
-        let (file_url, blocked) = blocking(move || {
-            let file_url = read_project(&dir, &project)
+    /// The sandbox to give a new token: the one of the project's context, named the way
+    /// the runner names it (`sandbox_name`, `ContextConfig::repo_url_or`, `url_secret`).
+    /// `None` for a repository not on github.com or a context without config.
+    async fn token_target(
+        &self,
+        entry: &ProjectEntry,
+    ) -> Result<Option<TokenTarget>, ProjectError> {
+        let (dir, project) = (self.inner.dir.clone(), entry.name.clone());
+        let file_url = blocking(move || {
+            read_project(&dir, &project)
                 .ok()
                 .flatten()
-                .and_then(|f| f.repo_url);
-            let blocked: Vec<Context> = ok_tickets(&store.list(&Filter::default()))
-                .filter(|t| {
-                    ticket_project(t) == Some(project.as_str())
-                        && t.status == Status::Blocked
-                        && t.blocked_kind.as_deref() == Some(github_token::GITHUB_TOKEN_KIND)
-                })
-                .filter_map(|t| t.context)
-                .collect();
-            (file_url, blocked)
+                .and_then(|f| f.repo_url)
         })
         .await?;
-        let mut out: Vec<TokenTarget> = vec![];
-        for context in entry.context.into_iter().chain(blocked) {
-            let Some(cfg) = self.inner.contexts.get(context_key(context)) else {
-                continue;
-            };
-            let url = cfg.repo_url_or(file_url.clone(), &entry.name);
-            let Some((owner, repo)) = github_slug(&url) else {
-                continue;
-            };
-            let sandbox = crate::runner::sandbox_name(context, &entry.name);
-            if out.iter().any(|t| t.sandbox == sandbox) {
-                continue;
-            }
-            out.push(TokenTarget {
-                sandbox,
-                secret: crate::gh::url_secret(&url),
-                url,
-                owner,
-                repo,
-            });
-        }
-        Ok(out)
+        let Some(context) = entry.context else {
+            return Ok(None);
+        };
+        let Some(cfg) = self.inner.contexts.get(context_key(context)) else {
+            return Ok(None);
+        };
+        let url = cfg.repo_url_or(file_url, &entry.name);
+        let Some((owner, repo)) = github_slug(&url) else {
+            return Ok(None);
+        };
+        Ok(Some(TokenTarget {
+            sandbox: crate::runner::sandbox_name(context, &entry.name),
+            secret: crate::gh::url_secret(&url),
+            url,
+            owner,
+            repo,
+        }))
     }
 }
 
@@ -1109,12 +1001,11 @@ mod tests {
         (d, s)
     }
 
-    fn add(s: &Store, project: &str, ctx: Context) -> Ticket {
+    fn add(s: &Store, project: &str) -> Ticket {
         s.create(
             NewTicket {
                 title: "t".into(),
                 project: project.into(),
-                context: ctx,
                 tags: vec![],
                 description: String::new(),
                 priority: None,
@@ -1203,7 +1094,7 @@ mod tests {
         let h = tempfile::tempdir().unwrap();
         write_project(h.path(), "Alpha", &pf()).unwrap();
         let (_d, s) = store();
-        add(&s, "beta", Context::Work);
+        add(&s, "beta");
         let t = tickets(&s);
         assert_eq!(
             name_taken(h.path(), &t, "ALPHA").unwrap(),
@@ -1217,36 +1108,26 @@ mod tests {
     }
 
     #[test]
-    fn list_adds_unregistered_ticket_projects_with_newest_context() {
+    fn list_has_only_registered_projects() {
         let h = tempfile::tempdir().unwrap();
         let (_d, s) = store();
-        add(&s, "x", Context::Personal);
-        add(&s, "x", Context::Work);
+        add(&s, "x");
+        write_project(h.path(), "y", &pf()).unwrap();
         let l = list(h.path(), &tickets(&s), &contexts());
-        assert_eq!(l.len(), 1);
-        assert_eq!(l[0].name, "x");
-        assert!(!l[0].registered);
+        let names: Vec<_> = l.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["y"]);
         assert_eq!(l[0].context, Some(Context::Work));
-    }
-
-    #[test]
-    fn list_keeps_case_variants_of_unregistered_names_apart() {
-        let h = tempfile::tempdir().unwrap();
-        let (_d, s) = store();
-        add(&s, "foo", Context::Personal);
-        add(&s, "Foo", Context::Personal);
-        assert_eq!(list(h.path(), &tickets(&s), &contexts()).len(), 2);
     }
 
     #[test]
     fn list_counts_and_sorts_needs_you_then_blocked_then_name() {
         let h = tempfile::tempdir().unwrap();
         let (_d, s) = store();
-        let a = add(&s, "a", Context::Personal);
+        let a = add(&s, "a");
         s.set_status(&a.id, Status::Done, None, "me").unwrap();
-        let b = add(&s, "b", Context::Personal);
+        let b = add(&s, "b");
         s.set_status(&b.id, Status::Blocked, None, "me").unwrap();
-        let c = add(&s, "c", Context::Personal);
+        let c = add(&s, "c");
         s.set_status(&c.id, Status::Working, None, "runner")
             .unwrap();
         let q = crate::ticket::Question {
@@ -1258,7 +1139,7 @@ mod tests {
         s.ask_if(&c.id, Status::Working, q.clone(), "runner")
             .unwrap();
         for _ in 0..2 {
-            let e = add(&s, "e", Context::Personal);
+            let e = add(&s, "e");
             s.set_status(&e.id, Status::Working, None, "runner")
                 .unwrap();
             s.ask_if(&e.id, Status::Working, q.clone(), "runner")
@@ -1305,7 +1186,6 @@ mod tests {
         let l = list(h.path(), &[], &contexts());
         assert_eq!(l.len(), 1);
         assert_eq!(l[0].name, "foo");
-        assert!(l[0].registered);
         assert_eq!(l[0].context, None);
         assert!(l[0].problem.as_ref().unwrap().starts_with("project foo:"));
     }

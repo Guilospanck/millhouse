@@ -82,7 +82,7 @@ async fn send_json(app: &Router, r: Request<Body>) -> (StatusCode, Value) {
 }
 
 fn new_ticket() -> Value {
-    json!({"title": "Fix login", "project": "web", "context": "work", "tags": ["auth"], "description": "It breaks.\n"})
+    json!({"title": "Fix login", "project": "web", "tags": ["auth"], "description": "It breaks.\n"})
 }
 
 async fn create(app: &Router) -> String {
@@ -93,6 +93,81 @@ async fn create(app: &Router) -> String {
 
 fn assert_error(v: &Value) {
     assert!(v["error"].is_string(), "expected error shape, got {v}");
+}
+
+/// An app whose store knows the registered projects: `web` (work) only.
+fn registered_app() -> App {
+    let a = app();
+    let projects = a._dir.path().join("projects");
+    std::fs::create_dir_all(&projects).unwrap();
+    std::fs::write(
+        projects.join("web.toml"),
+        "context = \"work\"\ncreated_at = \"2026-11-21T10:00:00Z\"\n",
+    )
+    .unwrap();
+    let store = Store::open(a._dir.path().join("registered"), 25 * MIB)
+        .unwrap()
+        .with_projects_dir(projects);
+    let app = router(
+        store.clone(),
+        TOKEN.to_string(),
+        a.web.clone(),
+        a.changes.clone(),
+        millhouse::mcp::HostPaths::default(),
+    );
+    App { store, app, ..a }
+}
+
+#[tokio::test]
+async fn create_and_patch_refuse_an_unknown_project() {
+    let a = registered_app();
+    let mut body = new_ticket();
+    body["project"] = json!("nope");
+    let (s, v) = send_json(&a.app, json_req("POST", "/api/tickets", body)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"], "no project named \"nope\"; add it first");
+    // Names compare without regard to case; the registered spelling is kept.
+    let mut body = new_ticket();
+    body["project"] = json!("WEB");
+    let (s, t) = send_json(&a.app, json_req("POST", "/api/tickets", body)).await;
+    assert_eq!(s, StatusCode::CREATED, "{t}");
+    assert_eq!(t["project"], "web");
+    assert!(t.get("context").is_none(), "{t}");
+    let id = t["id"].as_str().unwrap();
+    let uri = format!("/api/tickets/{id}");
+    let (s, v) = send_json(&a.app, json_req("PATCH", &uri, json!({"project": "nope"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"], "no project named \"nope\"; add it first");
+    // A ticket has no context field to send.
+    let mut body = new_ticket();
+    body["context"] = json!("work");
+    let (s, _) = send_json(&a.app, json_req("POST", "/api/tickets", body)).await;
+    assert!(s.is_client_error(), "{s}");
+}
+
+#[tokio::test]
+async fn hand_edited_unknown_project_is_flagged_and_cannot_be_queued() {
+    let a = registered_app();
+    std::fs::write(
+        a.store.dir().join("T-0001.md"),
+        "+++\ntitle = \"t\"\nproject = \"nope\"\n+++\n",
+    )
+    .unwrap();
+    let (_, v) = send_json(&a.app, req("GET", "/api/tickets", Body::empty())).await;
+    assert_eq!(
+        v[0]["problems"],
+        json!(["needs a project: no project named \"nope\""])
+    );
+    let (s, v) = send_json(
+        &a.app,
+        req("POST", "/api/tickets/T-0001/queue", Body::empty()),
+    )
+    .await;
+    assert!(s.is_client_error(), "{s} {v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("needs a project"),
+        "{v}"
+    );
 }
 
 #[tokio::test]
@@ -162,7 +237,7 @@ async fn create_get_list_round_trip() {
         &a.app,
         req(
             "GET",
-            "/api/tickets?project=web&context=work&tag=auth&status=backlog&priority=normal",
+            "/api/tickets?project=web&tag=auth&status=backlog&priority=normal",
             Body::empty(),
         ),
     )
@@ -958,8 +1033,10 @@ fn fake_pane_imager(store: Store, share: PathBuf) -> millhouse::runner_state::Pa
             if t.title.as_deref() == Some("done") {
                 return Err(MessageError::Done);
             }
-            if t.title.as_deref() == Some("no-context") {
-                return Err(MessageError::Unsent("the ticket has no context".into()));
+            if t.title.as_deref() == Some("no-project") {
+                return Err(MessageError::Unsent(
+                    "needs a project: no project named \"p\"".into(),
+                ));
             }
             let dir = share.join(&id).join("pane");
             std::fs::create_dir_all(&dir).map_err(|e| MessageError::Store(e.to_string()))?;
@@ -1005,7 +1082,6 @@ fn mk_titled(app: &App, title: &str) -> String {
             millhouse::store::NewTicket {
                 title: title.into(),
                 project: "p".into(),
-                context: millhouse::ticket::Context::Personal,
                 tags: vec![],
                 description: String::new(),
                 priority: None,
@@ -1082,9 +1158,9 @@ async fn pane_image_refuses_a_done_ticket() {
 }
 
 #[tokio::test]
-async fn pane_image_without_a_context_is_a_409_with_the_reason() {
+async fn pane_image_without_a_project_is_a_409_with_the_reason() {
     let (a, _) = app_with_runner();
-    let id = mk_titled(&a, "no-context");
+    let id = mk_titled(&a, "no-project");
     let uri = format!("/api/tickets/{id}/pane-image");
     let png = millhouse::images::sample_png(5, 5, false);
     let (s, v) = send_json(
@@ -1093,7 +1169,10 @@ async fn pane_image_without_a_context_is_a_409_with_the_reason() {
     )
     .await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
-    assert!(v["error"].as_str().unwrap().contains("no context"), "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("needs a project"),
+        "{v}"
+    );
 }
 
 #[tokio::test]
@@ -2413,23 +2492,32 @@ repo_url_template = "https://github.com/acme/{project}.git"
     }
 
     fn ticket(a: &App, project: &str, blocked: Option<&str>) -> String {
-        ticket_in(a, project, blocked, millhouse::ticket::Context::Personal)
+        ticket_in(a, project, blocked, "personal")
     }
 
-    fn ticket_in(
-        a: &App,
-        project: &str,
-        blocked: Option<&str>,
-        context: millhouse::ticket::Context,
-    ) -> String {
+    /// A ticket of `project`, registered in `context` when it is not yet.
+    fn ticket_in(a: &App, project: &str, blocked: Option<&str>, context: &str) -> String {
         use millhouse::ticket::Status;
+        let dir = a
+            ._dir
+            .path()
+            .join("home")
+            .join(millhouse::projects::PROJECTS_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{project}.toml"));
+        if !file.exists() {
+            std::fs::write(
+                file,
+                format!("context = \"{context}\"\ncreated_at = \"2026-11-21T10:00:00Z\"\n"),
+            )
+            .unwrap();
+        }
         let t = a
             .store
             .create(
                 millhouse::store::NewTicket {
                     title: "t".into(),
                     project: project.into(),
-                    context,
                     tags: vec![],
                     description: String::new(),
                     priority: None,
@@ -2516,11 +2604,11 @@ repo_url_template = "https://github.com/acme/{project}.git"
     }
 
     #[tokio::test]
-    async fn github_token_route_grants_the_sandbox_of_the_ticket_context() {
-        use millhouse::ticket::{Context, Status};
+    async fn github_token_route_grants_the_sandbox_of_the_project_context() {
+        use millhouse::ticket::Status;
         let t = app_with_tokens(Ok(()), None);
         let a = &t.app;
-        let id = ticket_in(a, "foo", Some("github_token"), Context::Work);
+        let id = ticket_in(a, "foo", Some("github_token"), "work");
         let (s, v) = send_json(&a.app, token_post("foo", "tok-test")).await;
         assert_eq!(s, StatusCode::OK, "{v}");
         assert_eq!(a.store.get(&id).unwrap().status, Status::Queued);
@@ -2667,25 +2755,31 @@ repo_url_template = "https://github.com/acme/{project}.git"
     }
 
     #[tokio::test]
-    async fn list_projects_includes_unregistered() {
+    async fn list_projects_has_only_registered_ones() {
         let a = app_with_projects("exit 0");
-        a.store
-            .create(
-                millhouse::store::NewTicket {
-                    title: "t".into(),
-                    project: "old".into(),
-                    context: millhouse::ticket::Context::Personal,
-                    tags: vec![],
-                    description: String::new(),
-                    priority: None,
-                },
-                "me",
-            )
-            .unwrap();
+        let body = json!({"name": "bar", "context": "personal"});
+        let (s, _) = send_json(&a.app, json_req("POST", "/api/projects/existing", body)).await;
+        assert_eq!(s, StatusCode::CREATED);
+        for project in ["old", "bar"] {
+            a.store
+                .create(
+                    millhouse::store::NewTicket {
+                        title: "t".into(),
+                        project: project.into(),
+                        tags: vec![],
+                        description: String::new(),
+                        priority: None,
+                    },
+                    "me",
+                )
+                .unwrap();
+        }
         let (s, v) = send_json(&a.app, req("GET", "/api/projects", Body::empty())).await;
         assert_eq!(s, StatusCode::OK, "{v}");
-        assert_eq!(v[0]["name"], "old");
-        assert_eq!(v[0]["registered"], false);
+        assert_eq!(v.as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(v[0]["name"], "bar");
+        assert_eq!(v[0]["context"], "personal");
+        assert!(v[0].get("registered").is_none(), "{v}");
         assert_eq!(v[0]["counts"]["backlog"], 1);
     }
 

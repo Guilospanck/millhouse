@@ -127,13 +127,27 @@ fn existing(name: &str, context: Context, repo_url: Option<&str>) -> ExistingPro
     }
 }
 
+/// Register `name` in `context`, as a project file.
+fn register(t: &T, name: &str, context: Context) {
+    millhouse::projects::write_project(
+        &t.dir,
+        name,
+        &millhouse::projects::ProjectFile {
+            context,
+            repo_url: None,
+            description: None,
+            created_at: time::OffsetDateTime::now_utc(),
+        },
+    )
+    .unwrap();
+}
+
 fn ticket(store: &Store, project: &str) {
     store
         .create(
             NewTicket {
                 title: "t".into(),
                 project: project.into(),
-                context: Context::Personal,
                 tags: vec![],
                 description: String::new(),
                 priority: None,
@@ -186,14 +200,13 @@ async fn create_makes_repo_file_and_queued_setup_ticket() {
         (tk.title.as_deref(), tk.project.as_deref(), tk.status),
         (Some("Set up the project"), Some("foo"), Status::Queued)
     );
-    assert_eq!(tk.context, Some(Context::Personal));
     assert_eq!(tk.tags, ["setup"]);
     assert_eq!(tk.description, "A CLI\nwith details");
     let f = read_project(&t.dir, "foo").unwrap().unwrap();
     assert_eq!(f.context, Context::Personal);
     assert_eq!(f.description.as_deref(), Some("A CLI\nwith details"));
     assert_eq!(c.project.name, "foo");
-    assert!(c.project.registered);
+    assert_eq!(c.project.context, Some(Context::Personal));
     assert_eq!(
         c.project.repo_url.as_deref(),
         Some("https://github.com/acme/foo.git")
@@ -454,12 +467,10 @@ async fn add_registers_a_name_tickets_already_use() {
         t.p.add(existing("old", Context::Personal, None))
             .await
             .unwrap();
-    assert!(a.project.registered);
     assert_eq!(a.project.counts.backlog, 1);
     let l = t.p.list().await;
-    let e = l.iter().find(|e| e.name == "old").unwrap();
-    assert!(e.registered);
     assert_eq!(l.len(), 1);
+    assert_eq!(l[0].name, "old");
     exists(t.p.add(existing("old", Context::Personal, None)).await);
 
     let u = setup();
@@ -509,9 +520,9 @@ fn names(v: &[&str]) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn refresh_runs_each_context_with_a_sandbox() {
+async fn refresh_runs_only_the_sandbox_of_the_project_context() {
     let (t, _a, _d) = refresh_setup();
-    ticket(&t.store, "foo");
+    register(&t, "foo", Context::Personal);
     let rows =
         t.p.refresh_agent_setup("foo", &names(&["mh-p-foo", "mh-w-foo", "other"]))
             .await
@@ -522,29 +533,28 @@ async fn refresh_runs_each_context_with_a_sandbox() {
         .collect();
     assert_eq!(
         got,
-        [
-            ("mh-p-foo", "personal", "agent setup applied (2 items)"),
-            ("mh-w-foo", "work", "agent setup applied (2 items)"),
-        ]
+        [("mh-p-foo", "personal", "agent setup applied (2 items)")]
     );
 }
 
 #[tokio::test]
-async fn refresh_skips_a_context_without_a_sandbox() {
+async fn refresh_skips_a_project_without_a_sandbox() {
     let (t, _a, _d) = refresh_setup();
-    ticket(&t.store, "foo");
+    register(&t, "foo", Context::Work);
+    // The sandbox of the other context is not the project's.
+    assert!(
+        t.p.refresh_agent_setup("foo", &names(&["mh-p-foo"]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let rows =
         t.p.refresh_agent_setup("foo", &names(&["mh-w-foo"]))
             .await
             .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].sandbox, "mh-w-foo");
-    assert!(
-        t.p.refresh_agent_setup("foo", &[])
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert_eq!(rows[0].context, "work");
 }
 
 #[tokio::test]
@@ -558,6 +568,8 @@ async fn refresh_when_sync_is_off_is_invalid() {
 #[tokio::test]
 async fn refresh_unknown_project_is_not_found() {
     let (t, _a, _d) = refresh_setup();
+    // A name only a ticket uses is not a project.
+    ticket(&t.store, "nope");
     match t
         .p
         .refresh_agent_setup("nope", &names(&["mh-p-nope"]))
@@ -571,7 +583,7 @@ async fn refresh_unknown_project_is_not_found() {
 #[tokio::test]
 async fn refresh_while_creating_waits() {
     let (t, a, d) = refresh_setup();
-    ticket(&t.store, "foo");
+    register(&t, "foo", Context::Personal);
     // The runner's sync of a sandbox just created holds the per-sandbox lock.
     let creating = tokio::spawn({
         let a = a.clone();
@@ -588,4 +600,30 @@ async fn refresh_while_creating_waits() {
         std::fs::read_to_string(d.path().join("osh-log")).unwrap(),
         "start mh-p-foo\nend mh-p-foo\nstart mh-p-foo\nend mh-p-foo\n"
     );
+}
+
+#[tokio::test]
+async fn create_queues_its_ticket_when_the_store_requires_registered_projects() {
+    // As the server runs it: the store refuses a ticket of a project with no file, so the
+    // file must be written before the first ticket.
+    let h = tempfile::tempdir().unwrap();
+    let store = Store::open(h.path().join("tickets"), 1024)
+        .unwrap()
+        .with_projects_dir(h.path().join(PROJECTS_DIR));
+    let cfg: Config = toml::from_str(BOTH).unwrap();
+    write_gh(h.path(), &record(h.path()));
+    let gh = Gh {
+        program: h.path().join("gh"),
+        create_limit: Duration::from_secs(2),
+        view_limit: Duration::from_secs(2),
+    };
+    let (tx, _rx) = broadcast::channel(16);
+    let p = Projects::new(h.path(), store.clone(), &cfg, gh, tx);
+    let c = p
+        .create(new("foo", Context::Personal, "d"), "o")
+        .await
+        .unwrap();
+    let tk = store.get(&c.ticket_id).unwrap();
+    assert_eq!(tk.status, Status::Queued);
+    assert_eq!(store.project_context("foo"), Some(Context::Personal));
 }

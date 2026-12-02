@@ -326,11 +326,6 @@ fn ticket_lines(t: &TicketForm) -> Vec<Line<'static>> {
         }
     }
     v.push(field("project", project, at(TicketField::Project)));
-    v.push(field(
-        "context",
-        format!("< {} >", context_name(t.context)),
-        at(TicketField::Context),
-    ));
     v.push(field("tags", t.tags.clone(), at(TicketField::Tags)));
     v.push(field("description", String::new(), false));
     v.extend(editor_lines(&t.desc, at(TicketField::Description)));
@@ -487,7 +482,6 @@ mod tests {
             "new ticket",
             "title",
             "project",
-            "context",
             "tags",
             "description",
             "priority",
@@ -499,9 +493,10 @@ mod tests {
         }
         let mut t = crate::tui::forms::tests::ticket("T-5", "x", crate::ticket::Status::Backlog);
         t.title = Some("x".into());
-        let e = TicketForm::edit(&t, vec![], Some("needs a context".into()));
+        let e = TicketForm::edit(&t, vec![], Some("needs a project".into()));
         let s = screen(&Overlay::Ticket(Box::new(e)), 90, 30);
-        assert!(s.contains("edit T-5") && s.contains("needs a context") && !s.contains("any free"));
+        assert!(s.contains("edit T-5") && s.contains("needs a project") && !s.contains("any free"));
+        assert!(!s.contains("context"), "{s}");
     }
 
     #[test]

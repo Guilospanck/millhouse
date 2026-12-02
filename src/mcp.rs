@@ -6,7 +6,7 @@ use crate::mcp_calls::McpCalls;
 use crate::projects::{ExistingProject, NewProject, ProjectError, Projects};
 use crate::runner_state::RunnerStatus;
 use crate::store::{Filter, NewTicket, Store, StoreError, TicketEntry, TicketPatch};
-use crate::ticket::{Context, Priority, Status};
+use crate::ticket::{Priority, Status};
 use base64::Engine;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock};
@@ -107,8 +107,8 @@ impl HostPaths {
 #[derive(Deserialize, JsonSchema)]
 pub struct CreateParams {
     pub title: String,
+    /// A registered project (see list_projects); the ticket runs in its context.
     pub project: String,
-    pub context: Context,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -153,7 +153,6 @@ pub struct MessageParams {
 #[derive(Deserialize, JsonSchema)]
 pub struct ListParams {
     pub project: Option<String>,
-    pub context: Option<Context>,
     pub tag: Option<String>,
     pub status: Option<Status>,
     pub priority: Option<Priority>,
@@ -163,8 +162,8 @@ pub struct ListParams {
 pub struct UpdateParams {
     pub id: String,
     pub title: Option<String>,
+    /// A registered project (see list_projects); the ticket runs in its context.
     pub project: Option<String>,
-    pub context: Option<Context>,
     pub tags: Option<Vec<String>>,
     pub description: Option<String>,
     pub priority: Option<Priority>,
@@ -394,7 +393,9 @@ fn read_capped(file: File, max: u64) -> Result<Vec<u8>, StoreError> {
 
 #[tool_router(server_handler)]
 impl TicketTools {
-    #[tool(description = "Create a ticket in the backlog. Returns the ticket.")]
+    #[tool(
+        description = "Create a ticket in the backlog. Its project must be a registered one (see list_projects); the ticket runs in that project's context. Returns the ticket."
+    )]
     async fn create_ticket(&self, Parameters(p): Parameters<CreateParams>) -> CallToolResult {
         let s = self.store.clone();
         let r = run(move || {
@@ -402,7 +403,6 @@ impl TicketTools {
                 NewTicket {
                     title: p.title,
                     project: p.project,
-                    context: p.context,
                     tags: p.tags,
                     description: p.description,
                     priority: p.priority,
@@ -434,7 +434,6 @@ impl TicketTools {
         let fut = run(move || {
             Ok(s.list(&Filter {
                 project: p.project,
-                context: p.context,
                 tag: p.tag,
                 status: p.status,
                 priority: p.priority,
@@ -455,7 +454,6 @@ impl TicketTools {
                 TicketPatch {
                     title: p.title,
                     project: p.project,
-                    context: p.context,
                     tags: p.tags,
                     description: p.description,
                     priority: p.priority,
@@ -467,7 +465,7 @@ impl TicketTools {
     }
 
     #[tool(
-        description = "Set the status of a ticket (backlog, queued, working, needs_you, in_review, blocked, done; needs_you cannot be set this way, only an agent question sets it) with an optional note. A ticket with a missing title, project or context cannot be queued."
+        description = "Set the status of a ticket (backlog, queued, working, needs_you, in_review, blocked, done; needs_you cannot be set this way, only an agent question sets it) with an optional note. A ticket with a missing title or project, or whose project is not registered, cannot be queued."
     )]
     async fn set_status(&self, Parameters(p): Parameters<StatusParams>) -> CallToolResult {
         let s = self.store.clone();
@@ -494,7 +492,7 @@ impl TicketTools {
     }
 
     #[tool(
-        description = "Queue a ticket for work. Fails when the ticket is flagged (missing title, project or context)."
+        description = "Queue a ticket for work. Fails when the ticket is flagged (missing title or project, or a project that is not registered)."
     )]
     async fn queue_ticket(&self, Parameters(p): Parameters<IdParams>) -> CallToolResult {
         let s = self.store.clone();
@@ -674,7 +672,7 @@ impl TicketTools {
     }
 
     #[tool(
-        description = "List the projects: every registered project and every project name only tickets use, each with its context, repository URL, description and ticket counts per status."
+        description = "List the registered projects, each with its context (where its tickets run), repository URL, description and ticket counts per status."
     )]
     async fn list_projects(&self) -> CallToolResult {
         let fut = async {

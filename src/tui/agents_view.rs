@@ -313,7 +313,6 @@ mod tests {
             id: id.into(),
             title: Some(format!("title {id}")),
             project: Some(project.into()),
-            context: None,
             tags: vec![],
             priority: Priority::default(),
             status,

@@ -49,7 +49,6 @@ pub fn watch(store: Store, tx: broadcast::Sender<()>) -> notify::Result<Recommen
 mod tests {
     use super::*;
     use crate::store::NewTicket;
-    use crate::ticket::Context;
     use std::time::Duration;
     use tokio::time::timeout;
 
@@ -57,7 +56,6 @@ mod tests {
         NewTicket {
             title: title.into(),
             project: "p".into(),
-            context: Context::Work,
             tags: vec![],
             description: "desc\n".into(),
             priority: None,

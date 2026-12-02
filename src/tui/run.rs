@@ -968,7 +968,6 @@ pub async fn run(computer: Option<String>) -> io::Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ticket::Context;
 
     #[test]
     fn runs_are_requested_once_when_details_show_the_ticket_and_again_after_its_run_ends() {
@@ -1010,7 +1009,6 @@ mod tests {
                 crate::store::NewTicket {
                     title: "x".into(),
                     project: "p".into(),
-                    context: Context::Work,
                     tags: vec![],
                     description: String::new(),
                     priority: None,

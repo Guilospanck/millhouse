@@ -1,7 +1,7 @@
 //! Folder-backed ticket store: one Markdown file per ticket, written only by this process.
 
 use crate::ticket::{
-    Attachment, Context, HistoryEntry, Priority, Question, Status, Ticket, neutralise_fence_lines,
+    Attachment, HistoryEntry, Priority, Question, Status, Ticket, neutralise_fence_lines,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -46,7 +46,6 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 pub struct NewTicket {
     pub title: String,
     pub project: String,
-    pub context: Context,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -63,8 +62,6 @@ pub struct TicketPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub context: Option<Context>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -76,7 +73,6 @@ pub struct TicketPatch {
 #[serde(default)]
 pub struct Filter {
     pub project: Option<String>,
-    pub context: Option<Context>,
     pub tag: Option<String>,
     pub status: Option<Status>,
     pub priority: Option<Priority>,
@@ -85,7 +81,6 @@ pub struct Filter {
 impl Filter {
     fn is_empty(&self) -> bool {
         self.project.is_none()
-            && self.context.is_none()
             && self.tag.is_none()
             && self.status.is_none()
             && self.priority.is_none()
@@ -95,7 +90,6 @@ impl Filter {
         self.project
             .as_ref()
             .is_none_or(|p| t.project.as_ref() == Some(p))
-            && self.context.is_none_or(|c| t.context == Some(c))
             && self.tag.as_ref().is_none_or(|g| t.tags.contains(g))
             && self.status.is_none_or(|s| t.status == s)
             && self.priority.is_none_or(|p| t.priority == p)
@@ -135,6 +129,9 @@ struct Locked {
 
 struct Inner {
     dir: PathBuf,
+    /// The registered projects' folder; a ticket must name one of its projects. `None`
+    /// (a store opened without it) takes any project name.
+    projects_dir: Option<PathBuf>,
     max_attachment_bytes: u64,
     lock: Mutex<Locked>,
 }
@@ -324,6 +321,9 @@ const NEXT_ID: &str = ".next-id";
 /// History actor for changes made to the folder outside the store.
 pub const HAND_EDIT: &str = "hand edit";
 
+/// The problem of a ticket whose project is not registered.
+pub const NEEDS_A_PROJECT: &str = "needs a project";
+
 fn media_type(name: &str) -> String {
     mime_guess::from_path(name)
         .first_or_octet_stream()
@@ -399,7 +399,6 @@ fn empty_ticket(id: &str) -> Ticket {
         id: id.to_string(),
         title: None,
         project: None,
-        context: None,
         tags: vec![],
         priority: Priority::default(),
         status: Status::default(),
@@ -478,7 +477,6 @@ fn changed_fields(a: &Ticket, b: &Ticket) -> Vec<&'static str> {
     [
         ("title", a.title != b.title),
         ("project", a.project != b.project),
-        ("context", a.context != b.context),
         ("tags", a.tags != b.tags),
         ("priority", a.priority != b.priority),
         ("status", a.status != b.status),
@@ -504,14 +502,78 @@ impl Store {
         Ok(Store {
             inner: Arc::new(Inner {
                 dir,
+                projects_dir: None,
                 max_attachment_bytes,
                 lock: Mutex::new(Locked { seen }),
             }),
         })
     }
 
+    /// From now on a ticket must name a project registered in `dir`: create and update
+    /// refuse any other name, and a ticket naming one is flagged and cannot be queued.
+    /// Call it before the handle is cloned.
+    pub fn with_projects_dir(mut self, dir: PathBuf) -> Store {
+        Arc::get_mut(&mut self.inner)
+            .expect("with_projects_dir is called before the Store is cloned")
+            .projects_dir = Some(dir);
+        self
+    }
+
     pub fn dir(&self) -> &Path {
         &self.inner.dir
+    }
+
+    /// The context of the registered project `name`, read from its file now; `None`
+    /// when this store has no projects folder or the file is missing or broken.
+    pub fn project_context(&self, name: &str) -> Option<crate::ticket::Context> {
+        let dir = self.inner.projects_dir.as_deref()?;
+        crate::projects::read_project(dir, name)
+            .ok()
+            .flatten()
+            .map(|f| f.context)
+    }
+
+    /// The registered project names, or `None` when this store takes any name.
+    fn registered_projects(&self) -> Option<io::Result<Vec<String>>> {
+        self.inner
+            .projects_dir
+            .as_deref()
+            .map(crate::projects::project_names)
+    }
+
+    /// The registered spelling of `name` (names are unique without regard to case), or
+    /// an error naming it. A store without a projects folder takes `name` as it is.
+    fn registered_project(&self, name: &str) -> Result<String> {
+        let Some(names) = self.registered_projects() else {
+            return Ok(name.to_string());
+        };
+        let names = names.map_err(|e| StoreError::Io(format!("projects directory: {e}")))?;
+        names
+            .into_iter()
+            .find(|n| n.eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                StoreError::Invalid(format!("no project named \"{name}\"; add it first"))
+            })
+    }
+
+    /// [`Ticket::problems`], plus `needs a project` when the ticket names a project that
+    /// is not registered. `names` is [`Store::registered_projects`]; a folder that cannot
+    /// be read flags nothing.
+    fn problems_with(t: &Ticket, names: Option<&io::Result<Vec<String>>>) -> Vec<String> {
+        let mut out = t.problems();
+        if let (Some(p), Some(Ok(names))) = (t.project.as_deref(), names)
+            && !p.trim().is_empty()
+            && !names.iter().any(|n| n == p)
+        {
+            out.push(format!("{NEEDS_A_PROJECT}: no project named \"{p}\""));
+        }
+        out
+    }
+
+    /// What keeps `t` from being queued: missing fields, or a project that is not
+    /// registered.
+    pub fn problems(&self, t: &Ticket) -> Vec<String> {
+        Self::problems_with(t, self.registered_projects().as_ref())
     }
 
     pub fn max_attachment_bytes(&self) -> u64 {
@@ -599,13 +661,13 @@ impl Store {
         check_single_line("title", &n.title)?;
         check_single_line("project", &n.project)?;
         check_tags(&n.tags)?;
+        let project = self.registered_project(&n.project)?;
         let mut g = self.lock();
         let num = self.allocate_number()?;
         let mut t = Ticket {
             id: format!("T-{num:04}"),
             title: Some(n.title),
-            project: Some(n.project),
-            context: Some(n.context),
+            project: Some(project),
             tags: clean_tags(n.tags),
             priority: n.priority.unwrap_or_default(),
             status: Status::Backlog,
@@ -669,12 +731,13 @@ impl Store {
             Err(_) => vec![],
         };
         ids.sort();
+        let names = self.registered_projects();
         let mut out = Vec::new();
         for (_, id) in ids {
             match self.read(&id) {
                 Ok(t) => {
                     if f.matches(&t) {
-                        let problems = t.problems();
+                        let problems = Self::problems_with(&t, names.as_ref());
                         out.push(TicketEntry::Ok {
                             ticket: t,
                             problems,
@@ -712,12 +775,8 @@ impl Store {
                 return Err(StoreError::Invalid("project must not be empty".into()));
             }
             check_single_line("project", &v)?;
-            t.project = Some(v);
+            t.project = Some(self.registered_project(&v)?);
             changed.push("project");
-        }
-        if let Some(v) = p.context {
-            t.context = Some(v);
-            changed.push("context");
         }
         if let Some(v) = p.tags {
             check_tags(&v)?;
@@ -768,7 +827,7 @@ impl Store {
         }
         let mut t = self.read(id)?;
         if status == Status::Queued {
-            let problems = t.problems();
+            let problems = self.problems(&t);
             if !problems.is_empty() {
                 return Err(StoreError::Invalid(format!(
                     "cannot queue: {}",
@@ -1155,7 +1214,7 @@ impl Store {
             Some(_) => false,
         };
         if edited && t.status == Status::Queued {
-            let problems = t.problems();
+            let problems = self.problems(&t);
             if !problems.is_empty() {
                 t.status = Status::Backlog;
                 notes.push(format!("queue refused: {}", problems.join(", ")));
@@ -1262,7 +1321,6 @@ mod tests {
         NewTicket {
             title: title.into(),
             project: "web".into(),
-            context: Context::Work,
             tags: vec![],
             description: "desc\n".into(),
             priority: None,
@@ -1412,7 +1470,7 @@ mod tests {
         let path = d.path().join("tickets").join("T-0009.md");
         fs::write(
             &path,
-            "+++\ntitle = \"old\"\nproject = \"web\"\ncontext = \"work\"\nstatus = \"working\"\n+++\nbody\n",
+            "+++\ntitle = \"old\"\nproject = \"web\"\nstatus = \"working\"\n+++\nbody\n",
         )
         .unwrap();
         let t = s.get("T-0009").unwrap();
@@ -1692,7 +1750,7 @@ mod tests {
         let (_d, s) = store();
         fs::write(
             s.dir().join("T-0003.md"),
-            "+++\ntitle = \"t\"\nproject = \"p\"\ncontext = \"work\"\n+++\n",
+            "+++\ntitle = \"t\"\nproject = \"p\"\n+++\n",
         )
         .unwrap();
         assert_eq!(
@@ -1713,7 +1771,6 @@ mod tests {
         s.create(a, "me").unwrap();
         let mut b = new("b");
         b.project = "api".into();
-        b.context = Context::Personal;
         s.create(b, "me").unwrap();
         s.queue("T-0002", "me").unwrap();
         let ids = |f: Filter| -> Vec<String> {
@@ -1732,13 +1789,6 @@ mod tests {
                 ..Default::default()
             }),
             vec!["T-0002"]
-        );
-        assert_eq!(
-            ids(Filter {
-                context: Some(Context::Work),
-                ..Default::default()
-            }),
-            vec!["T-0001"]
         );
         assert_eq!(
             ids(Filter {
@@ -1785,7 +1835,7 @@ mod tests {
         let (_d, s) = store();
         fs::write(s.dir().join("T-0001.md"), "+++\ntitle = \"t\"\n+++\n").unwrap();
         match &s.list(&Filter::default())[0] {
-            TicketEntry::Ok { problems, .. } => assert_eq!(problems.len(), 2),
+            TicketEntry::Ok { problems, .. } => assert_eq!(problems, &["missing project"]),
             _ => panic!("expected ok"),
         }
         let j = serde_json::to_value(&s.list(&Filter::default())[0]).unwrap();
@@ -2198,7 +2248,7 @@ mod tests {
             s.get(id).unwrap().history.last().unwrap().clone()
         }
 
-        const VALID: &str = "+++\ntitle = \"t\"\nproject = \"p\"\ncontext = \"work\"\n+++\nbody\n";
+        const VALID: &str = "+++\ntitle = \"t\"\nproject = \"p\"\n+++\nbody\n";
 
         #[test]
         fn hand_edit_appends_entry_naming_changed_fields() {
@@ -2227,7 +2277,6 @@ mod tests {
             hand_edit(&s, &t.id, |t| {
                 t.title = Some("b".into());
                 t.project = Some("q".into());
-                t.context = Some(Context::Personal);
                 t.tags = vec!["x".into()];
                 t.priority = Priority::Low;
                 t.status = Status::Done;
@@ -2242,7 +2291,7 @@ mod tests {
             assert_eq!(s.sync_external(), vec![t.id.clone()]);
             assert_eq!(
                 last(&s, &t.id).text,
-                "edited by hand: title, project, context, tags, priority, status, description, attachments"
+                "edited by hand: title, project, tags, priority, status, description, attachments"
             );
         }
 
@@ -2343,7 +2392,7 @@ mod tests {
             assert_eq!(s.sync_external(), vec!["T-0001".to_string()]);
             assert_eq!(
                 last(&s, "T-0001").text,
-                "edited by hand: title, project, context, description"
+                "edited by hand: title, project, description"
             );
         }
 
@@ -2812,5 +2861,157 @@ mod tests {
         // The mark is not a ticket.
         assert_eq!(s2.list(&Filter::default()).len(), 2);
         assert!(s2.sync_external().is_empty());
+    }
+
+    /// A store that knows the registered projects: `web` (work) and `Api` (personal).
+    mod registered_projects {
+        use super::*;
+        use crate::projects::{ProjectFile, write_project};
+        use crate::ticket::Context;
+
+        fn registered() -> (tempfile::TempDir, Store) {
+            let d = tempfile::tempdir().unwrap();
+            let projects = d.path().join("projects");
+            for (name, context) in [("web", Context::Work), ("Api", Context::Personal)] {
+                let f = ProjectFile {
+                    context,
+                    repo_url: None,
+                    description: None,
+                    created_at: OffsetDateTime::UNIX_EPOCH,
+                };
+                write_project(&projects, name, &f).unwrap();
+            }
+            let s = Store::open(d.path().join("tickets"), 1000)
+                .unwrap()
+                .with_projects_dir(projects);
+            (d, s)
+        }
+
+        fn invalid(r: Result<Ticket>) -> String {
+            match r {
+                Err(StoreError::Invalid(m)) => m,
+                other => panic!("expected invalid, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn create_refuses_an_unknown_project() {
+            let (_d, s) = registered();
+            let mut n = new("a");
+            n.project = "nope".into();
+            assert_eq!(
+                invalid(s.create(n, "me")),
+                "no project named \"nope\"; add it first"
+            );
+            assert!(s.list(&Filter::default()).is_empty());
+        }
+
+        #[test]
+        fn create_takes_the_registered_spelling_whatever_the_case() {
+            let (_d, s) = registered();
+            let mut n = new("a");
+            n.project = "API".into();
+            let t = s.create(n, "me").unwrap();
+            assert_eq!(t.project.as_deref(), Some("Api"));
+            assert!(s.queue(&t.id, "me").is_ok());
+        }
+
+        #[test]
+        fn update_refuses_an_unknown_project_and_changes_nothing() {
+            let (_d, s) = registered();
+            let t = s.create(new("a"), "me").unwrap();
+            let p = |name: &str| TicketPatch {
+                project: Some(name.into()),
+                title: Some("b".into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                invalid(s.update(&t.id, p("nope"), "me")),
+                "no project named \"nope\"; add it first"
+            );
+            assert_eq!(s.get(&t.id).unwrap(), t);
+            let u = s.update(&t.id, p("WEB"), "me").unwrap();
+            assert_eq!(u.project.as_deref(), Some("web"));
+            let u = s.update(&t.id, p("api"), "me").unwrap();
+            assert_eq!(u.project.as_deref(), Some("Api"));
+        }
+
+        #[test]
+        fn hand_edited_unknown_project_is_flagged_and_cannot_be_queued() {
+            let (_d, s) = registered();
+            let t = s.create(new("a"), "me").unwrap();
+            let mut edited = s.get(&t.id).unwrap();
+            edited.project = Some("nope".into());
+            fs::write(
+                s.dir().join(format!("{}.md", t.id)),
+                edited.render().unwrap(),
+            )
+            .unwrap();
+            s.sync_external();
+            let want = "needs a project: no project named \"nope\"";
+            match &s.list(&Filter::default())[0] {
+                TicketEntry::Ok { problems, .. } => assert_eq!(problems, &[want]),
+                _ => panic!("expected ok"),
+            }
+            assert_eq!(
+                invalid(s.queue(&t.id, "me")),
+                format!("cannot queue: {want}")
+            );
+            assert_eq!(s.get(&t.id).unwrap().status, Status::Backlog);
+        }
+
+        #[test]
+        fn hand_edit_to_queued_with_an_unknown_project_goes_back_to_backlog() {
+            let (_d, s) = registered();
+            fs::write(
+                s.dir().join("T-0003.md"),
+                "+++\ntitle = \"t\"\nproject = \"nope\"\nstatus = \"queued\"\n+++\n",
+            )
+            .unwrap();
+            assert_eq!(s.sync_external(), vec!["T-0003".to_string()]);
+            let got = s.get("T-0003").unwrap();
+            assert_eq!(got.status, Status::Backlog);
+            assert_eq!(
+                got.history.last().unwrap().text,
+                "queue refused: needs a project: no project named \"nope\""
+            );
+        }
+
+        #[test]
+        fn a_project_name_differing_only_in_case_is_flagged() {
+            // The runner reads the project file by its exact name.
+            let (_d, s) = registered();
+            fs::write(
+                s.dir().join("T-0001.md"),
+                "+++\ntitle = \"t\"\nproject = \"WEB\"\n+++\n",
+            )
+            .unwrap();
+            assert!(s.queue("T-0001", "me").is_err());
+        }
+
+        #[test]
+        fn a_stray_context_key_is_dropped_on_the_next_write() {
+            let (_d, s) = registered();
+            fs::write(
+                s.dir().join("T-0001.md"),
+                "+++\ntitle = \"t\"\nproject = \"web\"\ncontext = \"personal\"\n+++\nbody\n",
+            )
+            .unwrap();
+            s.sync_external();
+            let t = s.queue("T-0001", "me").unwrap();
+            assert!(t.extra.is_empty());
+            let text = fs::read_to_string(s.dir().join("T-0001.md")).unwrap();
+            assert!(!text.contains("context"), "{text}");
+        }
+
+        #[test]
+        fn project_context_reads_the_project_file() {
+            let (_d, s) = registered();
+            assert_eq!(s.project_context("web"), Some(Context::Work));
+            assert_eq!(s.project_context("Api"), Some(Context::Personal));
+            assert_eq!(s.project_context("nope"), None);
+            let (_d, plain) = store();
+            assert_eq!(plain.project_context("web"), None);
+        }
     }
 }

@@ -66,7 +66,8 @@ pub struct Config {
     pub runner: RunnerConfig,
     #[serde(default)]
     pub gh: GhConfig,
-    /// Per ticket context (`personal`, `work`) settings for the runner. A file with no
+    /// Per context (`personal`, `work`) settings for the runner; a ticket runs in its
+    /// project's context. A file with no
     /// `contexts` table (one written before contexts existed) gets the same `personal`
     /// context a new file gets; `work` is never added on its own.
     #[serde(default = "default_contexts")]
@@ -294,7 +295,7 @@ impl Config {
         self.max_attachment_mb.saturating_mul(1024 * 1024)
     }
 
-    /// The settings for a ticket's context, if configured.
+    /// The settings for a context, if configured.
     pub fn context(&self, c: Context) -> Option<&ContextConfig> {
         let key = match c {
             Context::Personal => "personal",

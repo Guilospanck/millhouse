@@ -30,7 +30,7 @@ use crate::session_ctl::{
     Control, NEXT_COMMAND, NEXT_COMMAND_PLUGIN, SessionCtl, Start, events_path, new_uuid,
 };
 use crate::session_events::{Report, SessionEvent, SessionView, Stamped, Verdict, parse_line};
-use crate::store::{self, Filter, IfStatus, Store, StoreError, TicketEntry};
+use crate::store::{self, Filter, IfStatus, NEEDS_A_PROJECT, Store, StoreError, TicketEntry};
 use crate::ticket::{Context, Priority, Question, Status, Ticket};
 use crate::transcripts::{FORMAT_SESSION, FORMAT_SHELL, StepMeta, Transcripts};
 use crate::usage::Usage as WindowUsage;
@@ -991,7 +991,7 @@ fn copy_images(from: &Path, to: &Path, refs: &[ImageRef]) -> io::Result<Vec<Imag
 }
 
 /// Remove `<id>/` from every sandbox's share folder under `shares` except `keep`: a ticket
-/// moved to another context must not leave its files where that context's tickets can
+/// moved to another project must not leave its files where that sandbox's tickets can
 /// read them. Only a direct child named exactly `id` goes; a link is removed, never followed.
 fn remove_from_other_shares(shares: &Path, keep: &Path, id: &str) -> io::Result<()> {
     let sandboxes = match std::fs::read_dir(shares) {
@@ -1103,7 +1103,8 @@ pub struct RunnerExtras {
     pub playbooks_dir: Option<PathBuf>,
     /// Where a Claude step's output is saved; `None` saves nothing.
     pub transcripts: Option<Transcripts>,
-    /// The project folder; `None` clones every project from its context's template.
+    /// The project folder. A ticket runs only when its project has a file here, which
+    /// gives its context; `None` runs no ticket.
     pub projects_dir: Option<PathBuf>,
     /// The folder holding one share folder per sandbox; `None` makes sandboxes without a share.
     pub shares_dir: Option<PathBuf>,
@@ -1225,7 +1226,10 @@ impl<T: OshTransport> Runner<T> {
         self.clean_done().await;
         let mut queued = self.tickets_in(Status::Queued).await;
         // A context paused by Claude's usage limit gets no new tickets.
-        queued.retain(|t| t.context.is_none_or(|c| self.pause_until(c).is_none()));
+        queued.retain(|t| {
+            self.ticket_context(t)
+                .is_none_or(|c| self.pause_until(c).is_none())
+        });
         // `list` is in id order and the sort is stable, so equal priorities stay oldest first.
         queued.sort_by_key(|t| rank(t.priority));
         let max = self.inner.cfg.runner.max_concurrent;
@@ -1276,7 +1280,8 @@ impl<T: OshTransport> Runner<T> {
                         .as_deref()
                         .map(str::trim)
                         .filter(|p| !p.is_empty());
-                    let (p, c) = (p?.to_string(), t.context?);
+                    let p = p?.to_string();
+                    let c = self.project_context(&p).ok()?;
                     Some((t, p, c))
                 })
                 .take(CLEAN_PER_TICK)
@@ -1435,7 +1440,7 @@ impl<T: OshTransport> Runner<T> {
                         self.forget(&rec.ticket).await;
                         continue;
                     }
-                    live.push((rank(t.priority), t.context, rec));
+                    live.push((rank(t.priority), self.ticket_context(&t), rec));
                 }
                 // Unreadable for now: keep the record for the next start.
                 Err(StoreError::Io(e)) => {
@@ -1715,10 +1720,7 @@ impl<T: OshTransport> Runner<T> {
                 "the ticket is tagged {NO_ATTACHMENTS_TAG}"
             )));
         }
-        let (_, project) = self.settings(&t).map_err(MessageError::Store)?;
-        let context = t
-            .context
-            .ok_or_else(|| MessageError::Unsent("the ticket has no context".into()))?;
+        let (context, _, project) = self.settings(&t).map_err(MessageError::Store)?;
         let sandbox = sandbox_name(context, &project);
         let Some(share) = self.share_dir(&sandbox) else {
             return Err(MessageError::Unsent(
@@ -1766,10 +1768,7 @@ impl<T: OshTransport> Runner<T> {
         let Some(kept) = self.inner.state.ticket(id).session else {
             return Err(HandBackError::NoSession);
         };
-        let (_, project) = self.settings(&t).map_err(store)?;
-        let Some(context) = t.context else {
-            return Err(store("the ticket has no context".into()));
-        };
+        let (context, _, project) = self.settings(&t).map_err(store)?;
         let sandbox = sandbox_name(context, &project);
         let f = TicketFiles::for_ticket(id);
         // Under the session's lock, as every start is, so none starts it twice.
@@ -1802,7 +1801,7 @@ impl<T: OshTransport> Runner<T> {
             (uuid, Start::New)
         };
         let budget = match self.load_playbooks().await {
-            Ok(files) => playbooks::select(&files, &t).budget,
+            Ok(files) => playbooks::select(&files, &t, Some(context)).budget,
             Err(_) => Default::default(),
         };
         let new = matches!(how, Start::New);
@@ -2105,10 +2104,7 @@ impl<T: OshTransport> Runner<T> {
     ) -> Result<Sent, MessageError> {
         let id = t.id.as_str();
         let unsent = |e: String| MessageError::Unsent(e);
-        let (_, project) = self.settings(t).map_err(unsent)?;
-        let Some(context) = t.context else {
-            return Err(unsent("the ticket has no context".into()));
-        };
+        let (context, _, project) = self.settings(t).map_err(unsent)?;
         let sandbox = sandbox_name(context, &project);
         let f = TicketFiles::for_ticket(id);
         let live = self.live_of(id, &sandbox, &f);
@@ -2143,7 +2139,7 @@ impl<T: OshTransport> Runner<T> {
                 return Err(MessageError::NoSession);
             }
             let budget = match self.load_playbooks().await {
-                Ok(files) => playbooks::select(&files, t).budget,
+                Ok(files) => playbooks::select(&files, t, Some(context)).budget,
                 Err(_) => Default::default(),
             };
             let started = self
@@ -2369,12 +2365,12 @@ impl<T: OshTransport> Runner<T> {
         // Under the live session's lock, which no-run typing holds (`type_now`): it never
         // types the follow-up's message, and sees the start once it is written. The entry
         // is made here when none is there yet, so a typer starting meanwhile waits too.
-        let live = match (self.settings(t), t.context) {
-            (Ok((_, project)), Some(c)) => {
+        let live = match self.settings(t) {
+            Ok((c, _, project)) => {
                 let sandbox = sandbox_name(c, &project);
                 Some(self.live_of(id, &sandbox, &TicketFiles::for_ticket(id)))
             }
-            _ => lock(&self.inner.live).get(id).cloned(),
+            Err(_) => lock(&self.inner.live).get(id).cloned(),
         };
         let _typing = match &live {
             Some(l) => Some(l.lock().await),
@@ -2505,17 +2501,19 @@ impl<T: OshTransport> Runner<T> {
         if t.status != Status::Queued {
             return;
         }
+        // The project is read again here, at the claim: its context (sandbox, login,
+        // usage-limit pause, playbook match) is carried through the whole run.
         let loaded = match self.settings(&t) {
-            Ok((ctx, project)) => match self.repo_url(&ctx, &project).await {
+            Ok((context, ctx, project)) => match self.repo_url(&ctx, &project).await {
                 Ok(url) => self
                     .load_playbooks()
                     .await
-                    .map(|files| ((ctx, project, url), files)),
+                    .map(|files| ((context, ctx, project, url), files)),
                 Err(r) => Err(r),
             },
             Err(r) => Err(r),
         };
-        let ((ctx, project, repo_url), files) = match loaded {
+        let ((context, ctx, project, repo_url), files) = match loaded {
             Ok(v) => v,
             Err(r) => {
                 self.guarded(id, Status::Queued, move |s, id, expect| {
@@ -2537,7 +2535,16 @@ impl<T: OshTransport> Runner<T> {
         let follow = self.follow_up_start(id, &kept).await;
         let own = follow.as_ref().map(|f| f.message.clone());
         let end = self
-            .drive(&t, &ctx, &project, &repo_url, &files, utc_stamp(), follow)
+            .drive(
+                &t,
+                context,
+                &ctx,
+                &project,
+                &repo_url,
+                &files,
+                utc_stamp(),
+                follow,
+            )
             .await;
         {
             let _g = self.inner.routing.lock().await;
@@ -2587,7 +2594,7 @@ impl<T: OshTransport> Runner<T> {
     /// The repository a run of `project` clones: its project file's `repo_url`, else the
     /// context's template; or why it cannot run (`project <name>: <error>`). A name that
     /// is not a valid project name is never looked up, so it cannot reach outside the
-    /// project folder. The ticket's context is used whatever the file names.
+    /// project folder.
     async fn repo_url(&self, ctx: &ContextConfig, project: &str) -> Result<String, String> {
         let Some(dir) = self.inner.projects_dir.clone() else {
             return Ok(ctx.repo_url(project));
@@ -2658,7 +2665,7 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// Carry on with a run an earlier runner process started, from its record. `context`:
-    /// the ticket's, as read at the restart.
+    /// the ticket's project's, as read at the restart.
     async fn resume_ticket(&self, rec: RunRecord, context: Option<Context>) {
         let id = rec.ticket.clone();
         let end = self.resumed(&rec, context).await;
@@ -2777,21 +2784,40 @@ impl<T: OshTransport> Runner<T> {
         setup_hinted(end, setup, plan, &url)
     }
 
-    /// The ticket's context section and project, or why the ticket cannot run.
-    fn settings(&self, t: &Ticket) -> Result<(ContextConfig, String), String> {
-        let c = t.context.ok_or("ticket has no context")?;
-        let ctx = self
-            .inner
-            .cfg
-            .context(c)
-            .ok_or_else(|| format!("no [contexts.{}] in config", context_name(c)))?;
+    /// The ticket's project, its project's context and that context's section, or why
+    /// the ticket cannot run. The project file is read now.
+    fn settings(&self, t: &Ticket) -> Result<(Context, ContextConfig, String), String> {
         let project = t
             .project
             .as_deref()
             .map(str::trim)
             .filter(|p| !p.is_empty())
             .ok_or("ticket has no project")?;
-        Ok((ctx.clone(), project.to_string()))
+        let c = self.project_context(project)?;
+        let ctx = self
+            .inner
+            .cfg
+            .context(c)
+            .ok_or_else(|| format!("no [contexts.{}] in config", context_name(c)))?;
+        Ok((c, ctx.clone(), project.to_string()))
+    }
+
+    /// The context of registered project `project`, read from its file now; or why there
+    /// is none (`needs a project: …` when the file is missing).
+    fn project_context(&self, project: &str) -> Result<Context, String> {
+        let missing = || format!("{NEEDS_A_PROJECT}: no project named \"{project}\"");
+        let dir = self.inner.projects_dir.as_deref().ok_or_else(missing)?;
+        match read_project(dir, project) {
+            Ok(Some(f)) => Ok(f.context),
+            Ok(None) => Err(missing()),
+            Err(e) => Err(reason_head("", &e)),
+        }
+    }
+
+    /// The context of `t`'s project, when it has a readable project file.
+    fn ticket_context(&self, t: &Ticket) -> Option<Context> {
+        let p = t.project.as_deref().map(str::trim)?;
+        self.project_context(p).ok()
     }
 
     /// osh's sandbox spec. `toolchains` is left out when empty: osh reads an empty list as
@@ -3031,6 +3057,7 @@ impl<T: OshTransport> Runner<T> {
     async fn drive(
         &self,
         t: &Ticket,
+        context: Context,
         ctx: &ContextConfig,
         project: &str,
         repo_url: &str,
@@ -3038,10 +3065,6 @@ impl<T: OshTransport> Runner<T> {
         started: String,
         follow: Option<FollowUpStart>,
     ) -> End {
-        // `settings` has checked the context; this only avoids a panic.
-        let Some(context) = t.context else {
-            return End::Blocked("ticket has no context".into());
-        };
         let sandbox = sandbox_name(context, project);
         // Every sandbox spec carries its share, so a later ticket's files work in a sandbox
         // that already exists.
@@ -3050,7 +3073,7 @@ impl<T: OshTransport> Runner<T> {
             Err(e) => return End::Blocked(reason("cannot stage attachments: ", &e.to_string())),
         };
         let share = self.share_dir(&sandbox);
-        let mut sel = playbooks::select(files, t);
+        let mut sel = playbooks::select(files, t, Some(context));
         // No playbook fits: today's run, which never retries.
         if sel.files.is_empty() {
             sel.attempts = 0;
@@ -3313,7 +3336,7 @@ impl<T: OshTransport> Runner<T> {
     /// A step that passed is thus on record until the next one starts; a restart then
     /// follows its ended job again, which is safe.
     ///
-    /// A Claude step first waits while the ticket's `context` is paused by Claude's usage
+    /// A Claude step first waits while `context` (the ticket's project's) is paused by Claude's usage
     /// limit, without a slot, then takes a slot again; a `run` step does not wait.
     ///
     /// `asked`: the answered question of the step at the index, which then resumes its
@@ -5128,16 +5151,18 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// Record the rate limit windows a saved step reported for the context of ticket
-    /// `id`. A ticket without a context records nothing; a failure is ignored.
+    /// `id`'s project. A ticket without a project file records nothing; a failure is
+    /// ignored.
     async fn record_rate_limit(&self, id: &str, info: Option<serde_json::Value>) {
         let (Some(usage), Some(info)) = (&self.inner.usage, info) else {
             return;
         };
         let id = id.to_string();
-        if let Ok(Some(context)) = self
+        if let Some(context) = self
             .with_store(move |s| s.get(&id))
             .await
-            .map(|t| t.context)
+            .ok()
+            .and_then(|t| self.ticket_context(&t))
         {
             let _ = usage.record(context, &info);
         }
@@ -5161,7 +5186,7 @@ impl<T: OshTransport> Runner<T> {
         let step = &plan.steps[plan.index].name;
         let Some(c) = context else {
             return StepFail::Fatal(End::Blocked(format!(
-                "stage {step}: Claude usage limit reached, and the ticket has no context"
+                "stage {step}: Claude usage limit reached, and the ticket's project has no context"
             )));
         };
         if let Err(end) = self

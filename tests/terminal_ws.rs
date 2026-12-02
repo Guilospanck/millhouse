@@ -8,7 +8,6 @@ use millhouse::runner::HandBackError;
 use millhouse::runner_state::RunnerStatus;
 use millhouse::store::{NewTicket, Store};
 use millhouse::terminal::Terminals;
-use millhouse::ticket::Context;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -106,7 +105,6 @@ impl Server {
                 NewTicket {
                     title: "Fix login".into(),
                     project: "web".into(),
-                    context: Context::Work,
                     tags: vec![],
                     description: String::new(),
                     priority: None,

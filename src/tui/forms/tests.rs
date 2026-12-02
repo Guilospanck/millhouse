@@ -19,7 +19,6 @@ pub fn ticket(id: &str, title: &str, status: Status) -> Ticket {
         id: id.into(),
         title: Some(title.into()),
         project: Some("proj".into()),
-        context: Some(Context::Work),
         tags: vec!["a".into(), "b".into()],
         priority: Priority::High,
         status,
@@ -44,8 +43,6 @@ fn new_ticket_form_builds_a_new_ticket() {
     let mut f = TicketForm::new_ticket(vec!["proj".into(), "other".into()], Some("proj"));
     typ(&mut f, "Fix it");
     f.key(code(KeyCode::Tab)); // project
-    f.key(code(KeyCode::Tab)); // context
-    f.key(code(KeyCode::Right)); // personal
     f.key(code(KeyCode::Tab)); // tags
     typ(&mut f, "x, y z");
     f.key(code(KeyCode::Tab)); // description
@@ -55,20 +52,19 @@ fn new_ticket_form_builds_a_new_ticket() {
     let n = f.to_new().unwrap();
     assert_eq!(n.title, "Fix it");
     assert_eq!(n.project, "proj");
-    assert_eq!(n.context, Context::Personal);
     assert_eq!(n.tags, ["x", "y", "z"]);
     assert_eq!(n.description, "why");
     assert_eq!(n.priority, Some(Priority::Low));
 }
 
 #[test]
-fn new_ticket_needs_title_project_and_context() {
+fn new_ticket_needs_title_and_project() {
     let mut f = TicketForm::new_ticket(vec![], None);
     assert_eq!(f.to_new().unwrap_err(), "the title is empty");
     typ(&mut f, "t");
     assert_eq!(f.to_new().unwrap_err(), "pick a project");
     f.project = "p".into();
-    assert!(f.to_new().unwrap_err().contains("context"));
+    assert_eq!(f.to_new().unwrap().project, "p");
 }
 
 #[test]
@@ -102,8 +98,8 @@ fn project_field_suggests_and_walks_the_list() {
 #[test]
 fn edit_form_sends_only_changed_fields() {
     let t = ticket("T-1", "Old", Status::Backlog);
-    let mut f = TicketForm::edit(&t, vec!["proj".into()], Some("needs a context".into()));
-    assert_eq!(f.top.as_deref(), Some("needs a context"));
+    let mut f = TicketForm::edit(&t, vec!["proj".into()], Some("needs a project".into()));
+    assert_eq!(f.top.as_deref(), Some("needs a project"));
     assert_eq!(f.to_patch().unwrap_err(), "nothing changed");
     assert_eq!(f.desc.lines(), ["line one", "line two"]);
     typ(&mut f, "er");
@@ -112,9 +108,7 @@ fn edit_form_sends_only_changed_fields() {
     let p = f.to_patch().unwrap();
     assert_eq!(p.title.as_deref(), Some("Older"));
     assert_eq!(p.priority, Some(Priority::Urgent));
-    assert!(
-        p.project.is_none() && p.context.is_none() && p.tags.is_none() && p.description.is_none()
-    );
+    assert!(p.project.is_none() && p.tags.is_none() && p.description.is_none());
 }
 
 #[test]
@@ -201,7 +195,6 @@ fn jump_enter_runs_the_selected_result() {
 fn private_use_characters_are_not_typed_into_fields() {
     let mut f = TicketForm::new_ticket(vec!["proj".into()], Some("proj"));
     typ(&mut f, "a\u{e135}b\u{f8ff}\u{e000}c");
-    f.key(code(KeyCode::Tab));
     f.key(code(KeyCode::Tab));
     f.key(code(KeyCode::Tab));
     typ(&mut f, "t\u{e135}");

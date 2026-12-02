@@ -87,8 +87,9 @@ pub struct Match {
 }
 
 impl Match {
-    pub fn fits(&self, t: &Ticket) -> bool {
-        self.context.is_none_or(|c| t.context == Some(c))
+    /// `context` is the context of the ticket's project (`None` when it has none).
+    pub fn fits(&self, t: &Ticket, context: Option<Context>) -> bool {
+        self.context.is_none_or(|c| context == Some(c))
             && self
                 .project
                 .as_ref()
@@ -400,8 +401,12 @@ pub fn load_dir(dir: &Path) -> Result<Vec<PlaybookFile>, String> {
 
 /// Merge the files that fit `t`: fewer match keys first, then by which keys, then by
 /// file name; steps concatenate in that order and the last file to set attempts wins.
-pub fn select(files: &[PlaybookFile], t: &Ticket) -> Selection {
-    let mut fit: Vec<&PlaybookFile> = files.iter().filter(|f| f.matcher.fits(t)).collect();
+/// `context` is the context of the ticket's project, which `match.context` compares.
+pub fn select(files: &[PlaybookFile], t: &Ticket, context: Option<Context>) -> Selection {
+    let mut fit: Vec<&PlaybookFile> = files
+        .iter()
+        .filter(|f| f.matcher.fits(t, context))
+        .collect();
     fit.sort_by_cached_key(|f| {
         let k = f.matcher.keys();
         (k.len(), k, f.file.clone())
@@ -504,10 +509,9 @@ mod tests {
     use super::*;
     use crate::ticket::{Context, Ticket};
 
-    fn ticket(project: Option<&str>, context: Option<Context>, tags: &[&str]) -> Ticket {
+    fn ticket(project: Option<&str>, tags: &[&str]) -> Ticket {
         let mut t = Ticket::parse("t-1", "+++\n+++\nbody\n").unwrap();
         t.project = project.map(String::from);
-        t.context = context;
         t.tags = tags.iter().map(|s| s.to_string()).collect();
         t
     }
@@ -589,20 +593,23 @@ attempts = 3
 
     #[test]
     fn match_fits_every_given_key() {
-        let t = ticket(Some("a"), Some(Context::Work), &["x", "visual"]);
-        assert!(Match::default().fits(&t));
+        let t = ticket(Some("a"), &["x", "visual"]);
+        let w = Some(Context::Work);
+        assert!(Match::default().fits(&t, w));
+        assert!(Match::default().fits(&t, None));
         let m = |c, p: Option<&str>, g: Option<&str>| Match {
             context: c,
             project: p.map(String::from),
             tag: g.map(String::from),
         };
-        assert!(m(Some(Context::Work), None, None).fits(&t));
-        assert!(!m(Some(Context::Personal), None, None).fits(&t));
-        assert!(m(None, None, Some("visual")).fits(&t));
-        assert!(!m(None, None, Some("nope")).fits(&t));
-        assert!(m(None, Some("a"), Some("visual")).fits(&t));
-        assert!(!m(None, Some("b"), Some("visual")).fits(&t));
-        assert!(!m(None, Some("a"), None).fits(&ticket(None, None, &[])));
+        assert!(m(Some(Context::Work), None, None).fits(&t, w));
+        assert!(!m(Some(Context::Work), None, None).fits(&t, None));
+        assert!(!m(Some(Context::Personal), None, None).fits(&t, w));
+        assert!(m(None, None, Some("visual")).fits(&t, w));
+        assert!(!m(None, None, Some("nope")).fits(&t, w));
+        assert!(m(None, Some("a"), Some("visual")).fits(&t, w));
+        assert!(!m(None, Some("b"), Some("visual")).fits(&t, w));
+        assert!(!m(None, Some("a"), None).fits(&ticket(None, &[]), w));
     }
 
     fn file(name: &str, toml: &str) -> PlaybookFile {
@@ -627,8 +634,8 @@ attempts = 3
             mk("wp.toml", "{ context = \"work\", project = \"millhouse\" }"),
             mk("pv.toml", "{ project = \"millhouse\", tag = \"visual\" }"),
         ];
-        let t = ticket(Some("millhouse"), Some(Context::Work), &["visual"]);
-        let s = select(&files, &t);
+        let t = ticket(Some("millhouse"), &["visual"]);
+        let s = select(&files, &t, Some(Context::Work));
         let want = [
             "base.toml",
             "z.toml",
@@ -644,7 +651,7 @@ attempts = 3
         assert_eq!(names(&s.before), want);
         assert_eq!(names(&s.after), want);
         assert_eq!(names(&s.on_roadblock), want);
-        let none = select(&files, &ticket(None, None, &[]));
+        let none = select(&files, &ticket(None, &[]), None);
         assert_eq!(none.files, ["base.toml", "z.toml"]);
     }
 
@@ -656,10 +663,13 @@ attempts = 3
             "match = { project = \"millhouse\" }\n[roadblock]\nattempts = 1",
         );
         let vis = file("visual.toml", "match = { tag = \"visual\" }");
-        let t = ticket(Some("millhouse"), None, &["visual"]);
-        assert_eq!(select(&[vis.clone(), mh, base.clone()], &t).attempts, 1);
-        assert_eq!(select(&[base], &t).attempts, 5);
-        assert_eq!(select(&[vis], &t).attempts, DEFAULT_ATTEMPTS);
+        let t = ticket(Some("millhouse"), &["visual"]);
+        assert_eq!(
+            select(&[vis.clone(), mh, base.clone()], &t, None).attempts,
+            1
+        );
+        assert_eq!(select(&[base], &t, None).attempts, 5);
+        assert_eq!(select(&[vis], &t, None).attempts, DEFAULT_ATTEMPTS);
         assert_eq!(Selection::default().attempts, DEFAULT_ATTEMPTS);
     }
 
@@ -786,14 +796,14 @@ attempts = 3
             "work.toml",
             "match = { context = \"work\" }\n[budget]\nmodel = \"haiku\"",
         );
-        let t = ticket(None, Some(Context::Work), &[]);
-        let s = select(&[work.clone(), base.clone()], &t);
+        let t = ticket(None, &[]);
+        let s = select(&[work.clone(), base.clone()], &t, Some(Context::Work));
         assert_eq!(s.budget.model.as_deref(), Some("haiku"));
         assert_eq!(s.budget.max_turns, Some(9));
         assert_eq!(s.run_max_usd, Some(10.0));
-        let s = select(&[base], &t);
+        let s = select(&[base], &t, Some(Context::Work));
         assert_eq!(s.budget.model.as_deref(), Some("sonnet"));
-        assert_eq!(select(&[work], &t).run_max_usd, None);
+        assert_eq!(select(&[work], &t, Some(Context::Work)).run_max_usd, None);
         assert_eq!(Selection::default().budget, Budget::default());
     }
 
@@ -804,7 +814,7 @@ attempts = 3
             "[budget]\nmodel = \"sonnet\"\nmax_turns = 30\nrun_max_usd = 12.5\n[[before]]\nrun = \"make\"\n[[after]]\ninstruction = \"Review.\"\neffort = \"low\"\nmax_usd = 1.5\n[[after]]\nskill = \"pre-pr\"\n",
         )
         .unwrap();
-        let out = describe(&select(&[p], &ticket(None, None, &[])));
+        let out = describe(&select(&[p], &ticket(None, &[]), None));
         assert!(
             out.contains("(agent)")
                 || out.contains(
@@ -828,7 +838,7 @@ attempts = 3
             out.ends_with("retries: 2\nrun budget: $12.5 (estimate)\n"),
             "{out}"
         );
-        let plain = describe(&select(&[file("p.toml", "")], &ticket(None, None, &[])));
+        let plain = describe(&select(&[file("p.toml", "")], &ticket(None, &[]), None));
         assert!(!plain.contains("budget"), "{plain}");
     }
 
@@ -843,8 +853,8 @@ attempts = 3
             "[[before]]\nrun = \"cargo fetch\"\n[[after]]\ninstruction = \"Check the README.\"\n[[after]]\nskill = \"pre-pr\"\n[[on_roadblock]]\nrun = \"git clean -fd\"\n[roadblock]\nattempts = 3\n",
         )
         .unwrap();
-        let t = ticket(Some("x"), None, &[]);
-        let out = describe(&select(&[p], &t));
+        let t = ticket(Some("x"), &[]);
+        let out = describe(&select(&[p], &t, None));
         assert!(out.contains("files: m.toml\n"));
         assert!(out.contains("1. prepare  prepare  (built-in)\n"));
         assert!(out.contains("2. before  cargo fetch  (run)\n      cargo fetch\n"));

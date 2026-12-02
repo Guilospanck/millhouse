@@ -854,7 +854,7 @@ pub struct StepProgress {
     pub attempt: u32,
     /// Estimated dollars the run's Claude steps have used so far.
     pub spent_usd: f64,
-    /// Set while the ticket waits for its context's Claude usage limit to lift.
+    /// Set while the ticket waits for its project's context's Claude usage limit to lift.
     #[serde(with = "time::serde::rfc3339::option")]
     pub waiting_until: Option<OffsetDateTime>,
     /// Set while the ticket waits for the owner to answer this question.

@@ -164,14 +164,31 @@ fn setup(max_concurrent: usize) -> Env {
     setup_with(max_concurrent, PERSONAL)
 }
 
+/// Register (or re-register) project `name` in `context`: its file gives the context its
+/// tickets run in.
+fn register<T: OshTransport>(env: &Env<T>, name: &str, context: Context) {
+    let c = match context {
+        Context::Personal => "personal",
+        Context::Work => "work",
+    };
+    let dir = env.dir.path().join("projects");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(format!("{name}.toml")),
+        format!("context = \"{c}\"\ncreated_at = \"2026-11-21T10:00:00Z\"\n"),
+    )
+    .unwrap();
+}
+
+/// A queued ticket of project `app`, which is registered in `context` first.
 fn queued<T: OshTransport>(env: &Env<T>, priority: Priority, context: Context) -> String {
+    register(env, "app", context);
     let t = env
         .store
         .create(
             NewTicket {
                 title: "Fix login".into(),
                 project: "app".into(),
-                context,
                 tags: vec!["bug".into()],
                 description: "Users cannot log in.".into(),
                 priority: Some(priority),
@@ -1082,15 +1099,18 @@ fn sandbox_of(_id: &str) -> String {
     "mh-p-app".into()
 }
 
-/// A queued ticket with `tags`, plus one attachment when `attach`.
+/// A queued ticket of project `app` with `tags`, plus one attachment when `attach`. The
+/// project is registered as `personal` unless it already is.
 fn queued_with<T: OshTransport>(env: &Env<T>, tags: &[&str], attach: bool) -> String {
+    if !env.dir.path().join("projects/app.toml").exists() {
+        register(env, "app", Context::Personal);
+    }
     let t = env
         .store
         .create(
             NewTicket {
                 title: "Fix login".into(),
                 project: "app".into(),
-                context: Context::Personal,
                 tags: tags.iter().map(|s| s.to_string()).collect(),
                 description: "Users cannot log in.".into(),
                 priority: Some(Priority::Normal),
@@ -1564,13 +1584,13 @@ async fn staging_replaces_the_ticket_folder_and_skips_symlinks() {
 #[tokio::test(start_paused = true)]
 async fn work_and_personal_shares_differ() {
     let env = setup_with(1, &format!("{PERSONAL}{WORK}"));
+    register(&env, "app", Context::Work);
     let id = env
         .store
         .create(
             NewTicket {
                 title: "Fix login".into(),
                 project: "app".into(),
-                context: Context::Work,
                 tags: vec![],
                 description: "Users cannot log in.".into(),
                 priority: Some(Priority::Normal),
@@ -1608,7 +1628,7 @@ async fn refused_share_without_attachments_gets_the_same_hint() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_context_change_removes_the_copy_from_the_old_contexts_share() {
+async fn a_project_context_change_removes_the_copy_from_the_old_contexts_share() {
     let env = setup_with(1, &format!("{PERSONAL}{WORK}"));
     let id = queued_with(&env, &["bug"], true);
     script_run(&env.fake, done());
@@ -1619,16 +1639,7 @@ async fn a_context_change_removes_the_copy_from_the_old_contexts_share() {
     let other = share_of(&env, "mh-p-app").join("T-9999");
     std::fs::create_dir_all(&other).unwrap();
 
-    env.store
-        .update(
-            &id,
-            millhouse::store::TicketPatch {
-                context: Some(Context::Work),
-                ..Default::default()
-            },
-            "owner",
-        )
-        .unwrap();
+    register(&env, "app", Context::Work);
     env.store
         .set_status(&id, Status::Backlog, None, "owner")
         .unwrap();
@@ -1926,26 +1937,18 @@ async fn retry_of_blocked_ticket_reuses_sandbox_name() {
 
 const WORK: &str = "[contexts.work]\nrepo_url_template = \"https://work.example.com/{project}.git\"\nproviders = [\"claude-work\"]\n";
 
-/// A ticket moved to another context gets another sandbox: osh leaves an existing one as
-/// it is, credentials included, so a reused name would carry the old context's grants.
+/// A project moved to another context gets another sandbox: osh leaves an existing one as
+/// it is, credentials included, so a reused name would carry the old context's grants. The
+/// context is the project's, read from its file at each claim.
 #[tokio::test(start_paused = true)]
-async fn context_is_part_of_the_sandbox_name() {
+async fn the_project_context_is_part_of_the_sandbox_name() {
     let env = setup_with(1, &format!("{PERSONAL}{WORK}"));
     let id = queued(&env, Priority::Normal, Context::Personal);
     script_failed_prepare(&env.fake, exited(1), "boom");
     run_once(&env).await;
     assert_eq!(ticket(&env, &id).status, Status::Blocked);
 
-    env.store
-        .update(
-            &id,
-            millhouse::store::TicketPatch {
-                context: Some(Context::Work),
-                ..Default::default()
-            },
-            "owner",
-        )
-        .unwrap();
+    register(&env, "app", Context::Work);
     env.store.queue(&id, "owner").unwrap();
     script_run(&env.fake, done());
     run_once(&env).await;
@@ -3355,6 +3358,7 @@ mod playbooks {
             RunnerExtras {
                 status: status.clone(),
                 playbooks_dir: Some(env.dir.path().join("playbooks")),
+                projects_dir: Some(env.dir.path().join("projects")),
                 ..RunnerExtras::default()
             },
         );
@@ -3879,20 +3883,14 @@ fn project_file<T: OshTransport>(env: &Env<T>, name: &str, body: &str) {
 
 const CREATED: &str = "created_at = \"2026-11-21T10:00:00Z\"\n";
 
-/// A queued ticket of `project` with `tags`.
-fn queued_project<T: OshTransport>(
-    env: &Env<T>,
-    project: &str,
-    context: Context,
-    tags: &[&str],
-) -> String {
+/// A queued ticket of `project` with `tags`; the test writes the project file.
+fn queued_project<T: OshTransport>(env: &Env<T>, project: &str, tags: &[&str]) -> String {
     let t = env
         .store
         .create(
             NewTicket {
                 title: "Set up".into(),
                 project: project.into(),
-                context,
                 tags: tags.iter().map(|s| s.to_string()).collect(),
                 description: "Start it.".into(),
                 priority: Some(Priority::Normal),
@@ -3924,7 +3922,7 @@ async fn project_repo_url_is_cloned() {
             "context = \"personal\"\nrepo_url = \"https://example.com/own/foo.git\"\n{CREATED}"
         ),
     );
-    let id = queued_project(&env, "foo", Context::Personal, &[]);
+    let id = queued_project(&env, "foo", &[]);
     script_run(&env.fake, done());
     run_once(&env).await;
     assert_eq!(ticket(&env, &id).status, Status::InReview);
@@ -3937,7 +3935,7 @@ async fn project_repo_url_is_cloned() {
 async fn project_without_repo_url_uses_the_template() {
     let env = setup(1);
     project_file(&env, "foo", &format!("context = \"personal\"\n{CREATED}"));
-    let id = queued_project(&env, "foo", Context::Personal, &[]);
+    let id = queued_project(&env, "foo", &[]);
     script_run(&env.fake, done());
     run_once(&env).await;
     assert_eq!(ticket(&env, &id).status, Status::InReview);
@@ -3956,7 +3954,7 @@ async fn sandbox_spec_names_the_repo_secret() {
             "context = \"personal\"\nrepo_url = \"https://github.com/Guilospanck/millhouse.git\"\n{CREATED}"
         ),
     );
-    let id = queued_project(&env, "foo", Context::Personal, &[]);
+    let id = queued_project(&env, "foo", &[]);
     script_run(&env.fake, done());
     run_once(&env).await;
     assert_eq!(ticket(&env, &id).status, Status::InReview);
@@ -3968,24 +3966,65 @@ async fn sandbox_spec_names_the_repo_secret() {
 }
 
 #[tokio::test]
-async fn ticket_context_wins_over_the_project_file() {
+async fn the_project_file_context_names_the_sandbox() {
     let work = "[contexts.work]\nrepo_url_template = \"https://work.example.com/{project}.git\"\n";
     let env = setup_with(1, &format!("{PERSONAL}{work}"));
     project_file(&env, "foo", &format!("context = \"work\"\n{CREATED}"));
-    let id = queued_project(&env, "foo", Context::Personal, &[]);
+    // A stray `context` key in the ticket file is ignored.
+    let id = queued_project(&env, "foo", &[]);
+    let path = env.store.dir().join(format!("{id}.md"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        text.replacen("+++\n", "+++\ncontext = \"personal\"\n", 1),
+    )
+    .unwrap();
+    env.store.sync_external();
     script_run(&env.fake, done());
     run_once(&env).await;
     assert_eq!(ticket(&env, &id).status, Status::InReview);
     let spec = &calls_of(&env.fake, "sandbox_apply")[0]["spec"];
-    assert_eq!(spec["name"], json!("mh-p-foo"));
+    assert_eq!(spec["name"], json!("mh-w-foo"));
     assert_eq!(
         spec["repo"],
-        json!({"url": "https://example.com/foo.git", "env_var": "MILLHOUSE_GITHUB_TOKEN"})
+        json!({"url": "https://work.example.com/foo.git", "env_var": "MILLHOUSE_GITHUB_TOKEN"})
     );
+    let execs = calls_of(&env.fake, "sandbox_exec");
+    assert!(execs.iter().all(|e| e["name"] == json!("mh-w-foo")));
 }
 
 #[tokio::test]
-async fn project_with_path_chars_uses_the_template() {
+async fn a_project_file_gone_before_the_claim_blocks_the_ticket() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    std::fs::remove_file(env.dir.path().join("projects/app.toml")).unwrap();
+    script_run(&env.fake, done());
+    run_once(&env).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::Blocked);
+    assert_eq!(
+        blocked_reason(&t),
+        "needs a project: no project named \"app\""
+    );
+    assert!(calls_of(&env.fake, "sandbox_apply").is_empty());
+}
+
+#[tokio::test]
+async fn a_ticket_without_a_project_file_is_never_claimed() {
+    // A project registered nowhere: the store of a real server refuses such a ticket, and
+    // the runner blocks one that slips through.
+    let env = setup(1);
+    let id = queued_project(&env, "nowhere", &[]);
+    run_once(&env).await;
+    assert_eq!(
+        blocked_reason(&ticket(&env, &id)),
+        "needs a project: no project named \"nowhere\""
+    );
+    assert!(calls_of(&env.fake, "sandbox_apply").is_empty());
+}
+
+#[tokio::test]
+async fn project_with_path_chars_is_never_read() {
     let env = setup(1);
     // `<dir>/projects/../x.toml`: never read.
     std::fs::write(
@@ -3994,20 +4033,20 @@ async fn project_with_path_chars_uses_the_template() {
     )
     .unwrap();
     std::fs::create_dir_all(env.dir.path().join("projects")).unwrap();
-    let id = queued_project(&env, "../x", Context::Personal, &[]);
-    script_run(&env.fake, done());
+    let id = queued_project(&env, "../x", &[]);
     run_once(&env).await;
-    assert_eq!(ticket(&env, &id).status, Status::InReview);
-    let (spec, argv) = cloned_urls(&env.fake);
-    assert_eq!(spec, "https://example.com/../x.git");
-    assert_eq!(argv, "https://example.com/../x.git");
+    assert_eq!(
+        blocked_reason(&ticket(&env, &id)),
+        "needs a project: no project named \"../x\""
+    );
+    assert!(calls_of(&env.fake, "sandbox_apply").is_empty());
 }
 
 #[tokio::test]
 async fn broken_project_file_blocks_the_run() {
     let env = setup(1);
     project_file(&env, "foo", "nope");
-    let id = queued_project(&env, "foo", Context::Personal, &[]);
+    let id = queued_project(&env, "foo", &[]);
     run_once(&env).await;
     let r = blocked_reason(&ticket(&env, &id));
     assert!(r.starts_with("project foo: "), "{r}");
@@ -4017,7 +4056,8 @@ async fn broken_project_file_blocks_the_run() {
 #[tokio::test]
 async fn setup_ticket_prepare_failure_gets_the_token_hint() {
     let env = setup(1);
-    let id = queued_project(&env, "foo", Context::Personal, &[SETUP_TAG]);
+    register(&env, "foo", Context::Personal);
+    let id = queued_project(&env, "foo", &[SETUP_TAG]);
     script_failed_prepare(&env.fake, exited(128), "fatal: repository not found");
     run_once(&env).await;
     let r = blocked_reason(&ticket(&env, &id));
@@ -4037,7 +4077,8 @@ async fn setup_ticket_prepare_failure_gets_the_token_hint() {
 #[tokio::test]
 async fn other_prepare_failure_has_no_hint() {
     let env = setup(1);
-    let id = queued_project(&env, "foo", Context::Personal, &[]);
+    register(&env, "foo", Context::Personal);
+    let id = queued_project(&env, "foo", &[]);
     script_failed_prepare(&env.fake, exited(128), "fatal: repository not found");
     run_once(&env).await;
     let r = blocked_reason(&ticket(&env, &id));
@@ -4048,7 +4089,8 @@ async fn other_prepare_failure_has_no_hint() {
 #[tokio::test]
 async fn setup_hint_survives_a_long_prepare_output() {
     let env = setup(1);
-    let id = queued_project(&env, "foo", Context::Personal, &[SETUP_TAG]);
+    register(&env, "foo", Context::Personal);
+    let id = queued_project(&env, "foo", &[SETUP_TAG]);
     let long = format!("{}é-END", "x".repeat(5000));
     script_failed_prepare(&env.fake, exited(1), &long);
     run_once(&env).await;
@@ -4070,7 +4112,7 @@ async fn resumed_setup_prepare_failure_gets_the_project_hint() {
             "context = \"personal\"\nrepo_url = \"https://github.com/own/foo.git\"\n{CREATED}"
         ),
     );
-    let id = queued_project(&env, "foo", Context::Personal, &[SETUP_TAG]);
+    let id = queued_project(&env, "foo", &[SETUP_TAG]);
     env.store
         .set_status(&id, Status::Working, Some("runner: started"), "runner")
         .unwrap();
@@ -4116,7 +4158,7 @@ async fn project_repo_url_of_another_scheme_blocks_the_run() {
         "foo",
         &format!("context = \"personal\"\nrepo_url = \"file:///etc\"\n{CREATED}"),
     );
-    let id = queued_project(&env, "foo", Context::Personal, &[]);
+    let id = queued_project(&env, "foo", &[]);
     run_once(&env).await;
     let r = blocked_reason(&ticket(&env, &id));
     assert!(
@@ -4276,7 +4318,6 @@ async fn done_ticket_the_runner_never_worked_on_is_left_alone() {
             NewTicket {
                 title: "By hand".into(),
                 project: "app".into(),
-                context: Context::Personal,
                 tags: vec![],
                 description: "d".into(),
                 priority: None,
@@ -4409,6 +4450,7 @@ fn write_done_without_project(env: &Env, id: &str) {
 #[tokio::test]
 async fn cleanup_trims_the_project_name() {
     let env = setup(1);
+    register(&env, "app", Context::Personal);
     let id = "T-9100";
     let text = String::from(
         "+++\ntitle = \"x\"\nstatus = \"done\"\nproject = \" app \"\ncontext = \"personal\"\n\n[[history]]\nat = \"2026-01-01T00:00:00Z\"\nactor = \"runner\"\ntext = \"set status queued → working: runner: started\"\n\n[[history]]\nat = \"2026-01-01T00:00:01Z\"\nactor = \"owner\"\ntext = \"set status in_review → done\"\n+++\nd\n",
@@ -4824,7 +4866,7 @@ async fn pane_image_is_written_to_the_share_and_survives_a_run_start() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn pane_image_goes_to_the_tickets_context_share() {
+async fn pane_image_goes_to_the_project_context_share() {
     let env = setup_with(1, &format!("{PERSONAL}{WORK}"));
     let id = queued(&env, Priority::Normal, Context::Work);
     let path = env.runner.pane_image(&id, pane_png()).await.unwrap();
@@ -5253,6 +5295,7 @@ async fn the_kept_session_survives_a_restart() {
         POLL,
         RunnerExtras {
             status: status.clone(),
+            projects_dir: Some(env.dir.path().join("projects")),
             ..Default::default()
         },
     );
@@ -5560,7 +5603,10 @@ async fn a_pending_follow_up_survives_a_restart() {
         env.cfg.clone(),
         state.clone(),
         POLL,
-        RunnerExtras::default(),
+        RunnerExtras {
+            projects_dir: Some(env.dir.path().join("projects")),
+            ..RunnerExtras::default()
+        },
     );
     runner.resume().await;
     assert_eq!(state.ticket(&id).start, Some(Mode::FollowUp));
@@ -7274,7 +7320,7 @@ mod steering {
         assert!(!env.state.ticket(&id).ask_before);
         assert_eq!(ops(&env, &id).last().map(String::as_str), Some("release"));
         // Without a run, only the switch.
-        let other = queued(&env, Priority::Low, Context::Work);
+        let other = queued(&env, Priority::Low, Context::Personal);
         env.store
             .set_status(&other, Status::Backlog, None, "owner")
             .unwrap();
@@ -7819,6 +7865,7 @@ mod restart {
             RunnerExtras {
                 status: RunnerStatus::default(),
                 playbooks_dir: Some(env.dir.path().join("playbooks")),
+                projects_dir: Some(env.dir.path().join("projects")),
                 ..Default::default()
             },
         );

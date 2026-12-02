@@ -36,6 +36,26 @@ async fn start_with_limit(limit: u64) -> Server {
     // hidden components.
     let dir = tempfile::Builder::new().prefix("mh-").tempdir().unwrap();
     let store = Store::open(dir.path().join("tickets"), limit).unwrap();
+    serve_store(dir, store).await
+}
+
+/// A server whose store knows the registered projects; `web` is the only one.
+async fn start_registered() -> Server {
+    let dir = tempfile::Builder::new().prefix("mh-").tempdir().unwrap();
+    let projects = dir.path().join("projects");
+    std::fs::create_dir_all(&projects).unwrap();
+    std::fs::write(
+        projects.join("web.toml"),
+        "context = \"work\"\ncreated_at = \"2026-11-21T10:00:00Z\"\n",
+    )
+    .unwrap();
+    let store = Store::open(dir.path().join("tickets"), LIMIT)
+        .unwrap()
+        .with_projects_dir(projects);
+    serve_store(dir, store).await
+}
+
+async fn serve_store(dir: TempDir, store: Store) -> Server {
     let web = dir.path().join("web");
     std::fs::create_dir_all(&web).unwrap();
     std::fs::write(web.join("index.html"), "<p>board</p>").unwrap();
@@ -95,8 +115,8 @@ fn json_of(r: &CallToolResult) -> Value {
     serde_json::from_str(&text(r)).unwrap()
 }
 
-fn new_ticket(title: &str, project: &str, context: &str) -> Value {
-    json!({"title": title, "project": project, "context": context})
+fn new_ticket(title: &str, project: &str) -> Value {
+    json!({"title": title, "project": project})
 }
 
 #[tokio::test]
@@ -144,7 +164,7 @@ async fn create_then_list_filters() {
             &c,
             "create_ticket",
             json!({
-                "title": "A", "project": "alpha", "context": "work", "tags": ["x"],
+                "title": "A", "project": "alpha", "tags": ["x"],
                 "description": "body", "priority": "high"
             }),
         )
@@ -154,7 +174,7 @@ async fn create_then_list_filters() {
     assert_eq!(a["description"], "body");
     assert_eq!(a["history"][0]["actor"], "agent");
     let id = a["id"].as_str().unwrap().to_string();
-    json_of(&call(&c, "create_ticket", new_ticket("B", "beta", "personal")).await);
+    json_of(&call(&c, "create_ticket", new_ticket("B", "beta")).await);
 
     let all = json_of(&call(&c, "list_tickets", json!({})).await);
     assert_eq!(all.as_array().unwrap().len(), 2);
@@ -162,8 +182,6 @@ async fn create_then_list_filters() {
     let f = json_of(&call(&c, "list_tickets", json!({"project": "alpha"})).await);
     assert_eq!(f.as_array().unwrap().len(), 1);
     assert_eq!(f[0]["ticket"]["id"], id);
-    let f = json_of(&call(&c, "list_tickets", json!({"context": "personal"})).await);
-    assert_eq!(f[0]["ticket"]["title"], "B");
     let f = json_of(&call(&c, "list_tickets", json!({"tag": "x", "priority": "high"})).await);
     assert_eq!(f.as_array().unwrap().len(), 1);
     let f = json_of(&call(&c, "list_tickets", json!({"status": "done"})).await);
@@ -190,6 +208,30 @@ async fn create_then_list_filters() {
 }
 
 #[tokio::test]
+async fn create_and_update_refuse_an_unknown_project() {
+    let s = start_registered().await;
+    let c = connect(&s).await;
+    let r = call(&c, "create_ticket", new_ticket("A", "nope")).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(
+        text(&r).contains("no project named \"nope\"; add it first"),
+        "{}",
+        text(&r)
+    );
+    let t = json_of(&call(&c, "create_ticket", new_ticket("A", "WEB")).await);
+    assert_eq!(t["project"], "web");
+    assert!(t.get("context").is_none(), "{t}");
+    let id = t["id"].as_str().unwrap();
+    let r = call(&c, "update_ticket", json!({"id": id, "project": "nope"})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(
+        text(&r).contains("no project named \"nope\""),
+        "{}",
+        text(&r)
+    );
+}
+
+#[tokio::test]
 async fn queue_flagged_ticket_returns_tool_error() {
     let s = start().await;
     let c = connect(&s).await;
@@ -211,7 +253,7 @@ async fn queue_flagged_ticket_returns_tool_error() {
 async fn show_blocked_returns_reason_from_note() {
     let s = start().await;
     let c = connect(&s).await;
-    let t = json_of(&call(&c, "create_ticket", new_ticket("T", "p", "work")).await);
+    let t = json_of(&call(&c, "create_ticket", new_ticket("T", "p")).await);
     let id = t["id"].as_str().unwrap();
     assert!(
         json_of(&call(&c, "show_blocked", json!({})).await)
@@ -255,7 +297,7 @@ async fn add_attachment_from_base64_and_from_path() {
     use base64::Engine;
     let s = start().await;
     let c = connect(&s).await;
-    let t = json_of(&call(&c, "create_ticket", new_ticket("T", "p", "work")).await);
+    let t = json_of(&call(&c, "create_ticket", new_ticket("T", "p")).await);
     let id = t["id"].as_str().unwrap();
 
     let b64 = base64::engine::general_purpose::STANDARD.encode(b"hello");
@@ -332,7 +374,7 @@ async fn add_attachment_from_base64_and_from_path() {
 async fn add_attachment_path_in_the_tickets_folder_is_refused() {
     let s = start().await;
     let c = connect(&s).await;
-    let t = json_of(&call(&c, "create_ticket", new_ticket("T", "p", "work")).await);
+    let t = json_of(&call(&c, "create_ticket", new_ticket("T", "p")).await);
     let id = t["id"].as_str().unwrap();
     // The tickets folder lies inside the root, yet is never readable through `path`.
     let file = s.store.dir().join(format!("{id}.md"));
@@ -359,7 +401,7 @@ async fn add_attachment_path_in_the_tickets_folder_is_refused() {
 async fn add_attachment_with_both_or_neither_source_is_error() {
     let s = start().await;
     let c = connect(&s).await;
-    let t = json_of(&call(&c, "create_ticket", new_ticket("T", "p", "work")).await);
+    let t = json_of(&call(&c, "create_ticket", new_ticket("T", "p")).await);
     let id = t["id"].as_str().unwrap();
     let r = call(&c, "add_attachment", json!({"id": id, "name": "a"})).await;
     assert_eq!(r.is_error, Some(true));
@@ -434,7 +476,7 @@ async fn large_base64_attachment_within_a_big_limit_is_accepted_and_beyond_is_re
     const BIG: u64 = 6 * 1024 * 1024;
     let s = start_with_limit(BIG).await;
     let c = connect(&s).await;
-    let t = json_of(&call(&c, "create_ticket", new_ticket("T", "p", "work")).await);
+    let t = json_of(&call(&c, "create_ticket", new_ticket("T", "p")).await);
     let id = t["id"].as_str().unwrap();
     // Over rmcp's default 4 MiB request cap once encoded, within the attachment limit.
     let b64 = base64::engine::general_purpose::STANDARD.encode(vec![7u8; BIG as usize]);
@@ -544,7 +586,7 @@ async fn start_with_answerer() -> Server {
 async fn mcp_answer_ticket_answers() {
     let s = start_with_answerer().await;
     let c = connect(&s).await;
-    let t = json_of(&call(&c, "create_ticket", new_ticket("a", "p", "personal")).await);
+    let t = json_of(&call(&c, "create_ticket", new_ticket("a", "p")).await);
     let id = t["id"].as_str().unwrap();
     let r = call(&c, "answer_ticket", json!({"id": id, "text": "yes"})).await;
     assert_eq!(json_of(&r)["id"], id);
@@ -563,7 +605,7 @@ async fn mcp_answer_ticket_answers() {
 async fn mcp_message_agent_sends_and_refuses() {
     let s = start_with_answerer().await;
     let c = connect(&s).await;
-    let t = json_of(&call(&c, "create_ticket", new_ticket("a", "p", "personal")).await);
+    let t = json_of(&call(&c, "create_ticket", new_ticket("a", "p")).await);
     let id = t["id"].as_str().unwrap();
     let r = call(&c, "message_agent", json!({"id": id, "text": "hi"})).await;
     assert_eq!(json_of(&r), json!({"status": "queued"}));
@@ -582,7 +624,7 @@ async fn mcp_message_agent_sends_and_refuses() {
 async fn mcp_message_to_a_busy_session_says_it_is_held() {
     let s = start_with_answerer().await;
     let c = connect(&s).await;
-    let t = json_of(&call(&c, "create_ticket", new_ticket("held", "p", "personal")).await);
+    let t = json_of(&call(&c, "create_ticket", new_ticket("held", "p")).await);
     let id = t["id"].as_str().unwrap();
     let r = call(&c, "message_agent", json!({"id": id, "text": "hi"})).await;
     assert_ne!(r.is_error, Some(true));
@@ -596,7 +638,7 @@ async fn mcp_message_agent_takes_images_as_base64() {
     let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
     let s = start_with_answerer().await;
     let c = connect(&s).await;
-    let t = json_of(&call(&c, "create_ticket", new_ticket("a", "p", "personal")).await);
+    let t = json_of(&call(&c, "create_ticket", new_ticket("a", "p")).await);
     let id = t["id"].as_str().unwrap();
     let bytes = millhouse::images::sample_png(3, 3, false);
     let png = b64(&bytes);
@@ -627,7 +669,7 @@ async fn mcp_message_agent_takes_images_as_base64() {
 async fn mcp_message_agent_passes_mode_and_agent() {
     let s = start_with_answerer().await;
     let c = connect(&s).await;
-    let t = json_of(&call(&c, "create_ticket", new_ticket("a", "p", "personal")).await);
+    let t = json_of(&call(&c, "create_ticket", new_ticket("a", "p")).await);
     let id = t["id"].as_str().unwrap();
     let args = json!({"id": id, "text": "hi", "mode": "quick", "agent": "a6f2fde616f365df0"});
     let r = call(&c, "message_agent", args).await;
@@ -666,7 +708,7 @@ async fn show_blocked_lists_tickets_that_need_you_with_their_question() {
         about.contains("needs_you") && about.contains("question"),
         "{about}"
     );
-    let t = json_of(&call(&c, "create_ticket", new_ticket("T", "p", "work")).await);
+    let t = json_of(&call(&c, "create_ticket", new_ticket("T", "p")).await);
     let id = t["id"].as_str().unwrap();
     s.store
         .set_status(id, Status::Working, None, "runner")
@@ -759,7 +801,7 @@ async fn create_and_list_projects_over_mcp() {
     assert_eq!(s.store.get(id).unwrap().history[0].actor, "agent");
     let l = json_of(&call(&c, "list_projects", json!({})).await);
     assert_eq!(l[0]["name"], "foo");
-    assert_eq!(l[0]["registered"], true);
+    assert_eq!(l[0]["context"], "personal");
     let a = json_of(
         &call(
             &c,
@@ -867,7 +909,7 @@ async fn start_with_calls() -> (Server, millhouse::mcp_calls::McpCalls) {
 async fn calls_are_recorded_for_create_get_and_failure() {
     let (s, calls) = start_with_calls().await;
     let c = connect(&s).await;
-    let t = json_of(&call(&c, "create_ticket", new_ticket("A", "web", "work")).await);
+    let t = json_of(&call(&c, "create_ticket", new_ticket("A", "web")).await);
     let id = t["id"].as_str().unwrap().to_string();
     json_of(&call(&c, "get_ticket", json!({"id": id})).await);
     let r = call(&c, "get_ticket", json!({"id": "T-9999"})).await;
@@ -893,8 +935,7 @@ async fn calls_are_recorded_for_create_get_and_failure() {
 async fn recorded_calls_never_hold_arguments() {
     let (s, calls) = start_with_calls().await;
     let c = connect(&s).await;
-    let args = json!({"title": "A", "project": "web", "context": "work",
-        "description": "SECRETWORD-0451"});
+    let args = json!({"title": "A", "project": "web", "description": "SECRETWORD-0451"});
     json_of(&call(&c, "create_ticket", args).await);
     assert_eq!(calls.recent().len(), 1);
     let dump = serde_json::to_string(&calls.recent()).unwrap();

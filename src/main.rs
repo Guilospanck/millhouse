@@ -4,6 +4,7 @@ use millhouse::http;
 use millhouse::mcp::HostPaths;
 use millhouse::mcp_admin::{self, api_request};
 use millhouse::playbooks;
+use millhouse::projects::PROJECTS_DIR;
 use millhouse::runner;
 use millhouse::runner_state::RunnerStatus;
 use millhouse::setup::{
@@ -233,15 +234,19 @@ fn playbook_show(id: &str, tickets_dir: Option<PathBuf>) -> std::io::Result<Exit
             dir.display()
         )));
     }
-    let store = Store::open(dir, max_bytes)?;
+    let store = Store::open(dir, max_bytes)?.with_projects_dir(home.join(PROJECTS_DIR));
     let ticket = store
         .get(id)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
     let files =
         playbooks::load_dir(&home.join(runner::PLAYBOOKS_DIR)).map_err(std::io::Error::other)?;
+    let context = ticket
+        .project
+        .as_deref()
+        .and_then(|p| store.project_context(p));
     print!(
         "{}",
-        playbooks::describe(&playbooks::select(&files, &ticket))
+        playbooks::describe(&playbooks::select(&files, &ticket, context))
     );
     Ok(ExitCode::SUCCESS)
 }
@@ -328,7 +333,7 @@ async fn answer(id: &str, text: &str) -> std::io::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// One line per project: `name  context  counts  [unregistered]`.
+/// One line per project: `name  context  counts  problem`.
 fn render_projects(entries: &[serde_json::Value]) -> String {
     const STATUSES: [&str; 7] = [
         "backlog",
@@ -357,9 +362,6 @@ fn render_projects(entries: &[serde_json::Value]) -> String {
         }
         if let Some(p) = e["problem"].as_str() {
             parts.push(format!("problem: {p}"));
-        }
-        if e["registered"] == false {
-            parts.push("[unregistered]".to_string());
         }
         out.push_str(&parts.join("  "));
         out.push('\n');
@@ -496,7 +498,9 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
     let _lock = config::lock_serve(&home)?;
     let cfg = Config::load_or_init(&home, tickets_dir)?;
     let token = config::load_or_create_token(&home)?;
-    let store = Store::open(cfg.tickets_dir.clone(), cfg.max_attachment_bytes())?;
+    // A ticket names a registered project, whose file gives its context.
+    let store = Store::open(cfg.tickets_dir.clone(), cfg.max_attachment_bytes())?
+        .with_projects_dir(home.join(PROJECTS_DIR));
     let web_dir = config::resolve_web_dir(&cfg.web_dir)?;
     let (changes, _) = broadcast::channel(64);
     // Held until the process ends: dropping it would stop the folder watch.
@@ -859,21 +863,22 @@ mod tests {
     }
 
     #[test]
-    fn render_projects_shows_counts_and_unregistered() {
+    fn render_projects_shows_counts_and_problems() {
         let v = serde_json::json!([
-            {"name":"foo","registered":true,"context":"personal",
+            {"name":"foo","context":"personal",
              "counts":{"backlog":0,"queued":1,"working":0,"needs_you":0,"in_review":0,"blocked":2,"done":0}},
-            {"name":"bad","registered":true,"context":null,"problem":"unknown field typo",
-             "counts":{}},
-            {"name":"old","registered":false,"context":"work",
-             "counts":{"backlog":0,"queued":0,"working":0,"needs_you":0,"in_review":0,"blocked":0,"done":0}}
+            {"name":"bad","context":null,"problem":"unknown field typo",
+             "counts":{}}
         ]);
         let out = render_projects(v.as_array().unwrap());
         let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines[0], "foo  personal  queued 1, blocked 2");
-        assert_eq!(lines[1], "bad  -  problem: unknown field typo");
-        assert!(lines[2].starts_with("old  work"), "{}", lines[2]);
-        assert!(lines[2].ends_with("[unregistered]"), "{}", lines[2]);
+        assert_eq!(
+            lines,
+            [
+                "foo  personal  queued 1, blocked 2",
+                "bad  -  problem: unknown field typo"
+            ]
+        );
     }
 
     #[test]

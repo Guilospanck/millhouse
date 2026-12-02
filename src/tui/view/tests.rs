@@ -18,7 +18,6 @@ fn ticket(id: &str, status: Status) -> Ticket {
         id: id.into(),
         title: Some(format!("title of {id}")),
         project: Some("proj".into()),
-        context: None,
         tags: vec![],
         priority: Priority::default(),
         status,

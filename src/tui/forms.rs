@@ -59,16 +59,14 @@ fn is_cycle_key(k: KeyEvent) -> Option<bool> {
 pub enum TicketField {
     Title,
     Project,
-    Context,
     Tags,
     Description,
     Priority,
 }
 
-pub const TICKET_FIELDS: [TicketField; 6] = [
+pub const TICKET_FIELDS: [TicketField; 5] = [
     TicketField::Title,
     TicketField::Project,
-    TicketField::Context,
     TicketField::Tags,
     TicketField::Description,
     TicketField::Priority,
@@ -108,7 +106,6 @@ pub struct TicketForm {
     pub error: Option<String>,
     pub title: String,
     pub project: String,
-    pub context: Option<Context>,
     pub tags: String,
     pub desc: Editor,
     pub priority: Priority,
@@ -125,7 +122,6 @@ impl TicketForm {
             error: None,
             title: String::new(),
             project: project.unwrap_or_default().to_string(),
-            context: None,
             tags: String::new(),
             desc: Editor::new(),
             priority: Priority::default(),
@@ -142,7 +138,6 @@ impl TicketForm {
             error: None,
             title: t.title.clone().unwrap_or_default(),
             project: t.project.clone().unwrap_or_default(),
-            context: t.context,
             tags: t.tags.join(", "),
             desc: Editor::with_text(&t.description),
             priority: t.priority,
@@ -212,15 +207,6 @@ impl TicketForm {
                             self.pick_project(k);
                         }
                     }
-                    TicketField::Context => {
-                        if let Some(fw) = is_cycle_key(k) {
-                            self.context = cycle(
-                                &[None, Some(Context::Personal), Some(Context::Work)],
-                                self.context,
-                                fw,
-                            );
-                        }
-                    }
                     TicketField::Priority => {
                         if let Some(fw) = is_cycle_key(k) {
                             self.priority = cycle(&PRIORITIES, self.priority, fw);
@@ -283,13 +269,9 @@ impl TicketForm {
     /// The body of a new ticket. The computer is not part of it.
     pub fn to_new(&self) -> Result<NewTicket, String> {
         let (title, project) = self.checked()?;
-        let context = self
-            .context
-            .ok_or_else(|| "pick a context (left/right on the context line)".to_string())?;
         Ok(NewTicket {
             title,
             project,
-            context,
             tags: self.tag_list(),
             description: self.description(),
             priority: Some(self.priority),
@@ -309,9 +291,6 @@ impl TicketForm {
         if o.project.as_deref() != Some(project.as_str()) {
             p.project = Some(project);
         }
-        if self.context != o.context && self.context.is_some() {
-            p.context = self.context;
-        }
         let tags = self.tag_list();
         if tags != o.tags {
             p.tags = Some(tags);
@@ -325,7 +304,6 @@ impl TicketForm {
         }
         let none = p.title.is_none()
             && p.project.is_none()
-            && p.context.is_none()
             && p.tags.is_none()
             && p.description.is_none()
             && p.priority.is_none();

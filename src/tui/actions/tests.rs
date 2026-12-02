@@ -138,12 +138,15 @@ struct Fix {
 
 fn fix() -> Fix {
     let mut app = App::new();
-    app.set_projects(vec![json!({"name": "proj"}), json!({"name": "other"})]);
+    // `other` is listed without a context (a project file that cannot be read).
+    app.set_projects(vec![
+        json!({"name": "proj", "context": "work"}),
+        json!({"name": "other", "context": null}),
+    ]);
     let t = |id: &str, s: Status| ticket(id, &format!("title {id}"), s);
     let mut other = t("T-9", Status::Backlog);
     other.project = Some("other".into());
-    let mut nocontext = t("T-7", Status::Backlog);
-    nocontext.context = None;
+    let flagged = t("T-7", Status::Backlog);
     app.set_tickets(vec![
         t("T-1", Status::Working),
         t("T-2", Status::NeedsYou),
@@ -151,7 +154,7 @@ fn fix() -> Fix {
         t("T-4", Status::Queued),
         t("T-5", Status::InReview),
         t("T-6", Status::Backlog),
-        nocontext,
+        flagged,
         t("T-8", Status::Done),
         other,
     ]);
@@ -390,12 +393,12 @@ async fn queue_and_unqueue_keys() {
 async fn refused_queue_opens_edit_form_with_reason() {
     let mut f = fix();
     f.select("T-7");
-    f.fake.fail_with(Some(422), "ticket has no context");
+    f.fake.fail_with(Some(422), "cannot queue: needs a project");
     f.act(Action::Queue).await;
     match &f.ui.overlay {
         Some(Overlay::Ticket(form)) => {
             assert_eq!(form.id.as_deref(), Some("T-7"));
-            assert_eq!(form.top.as_deref(), Some("ticket has no context"));
+            assert_eq!(form.top.as_deref(), Some("cannot queue: needs a project"));
         }
         _ => panic!("expected the edit form"),
     }
@@ -585,13 +588,12 @@ async fn new_ticket_form_posts_create_and_selects_it() {
     f.key(KeyCode::Char('N')).await;
     f.type_str("New thing").await;
     f.key(KeyCode::Tab).await;
-    f.key(KeyCode::Tab).await;
-    f.key(KeyCode::Right).await; // context personal
     f.key(KeyCode::Enter).await;
     let calls = f.fake.calls();
     assert_eq!(calls.len(), 1);
     assert!(calls[0].starts_with("create ") && calls[0].contains("\"title\":\"New thing\""));
     assert!(calls[0].contains("\"project\":\"proj\""));
+    assert!(!calls[0].contains("context"), "{}", calls[0]);
     assert!(f.ui.overlay.is_none());
     assert_eq!(f.app.ticket.as_deref(), Some("T-99"));
 }
@@ -879,13 +881,17 @@ async fn shell_goes_through_tmux() {
     f.run_jobs().await;
     assert_eq!(f.tmux.calls.borrow().clone(), ["shell T-1 proj Work"]);
     assert_eq!(f.flash().as_deref(), Some("needs tmux"));
-    // a ticket without a context cannot have a shell (the board's selection: board focused)
+    // a ticket whose project has no context cannot have a shell (the board's selection:
+    // board focused)
     f.layout.focus = Part::Board;
-    f.select("T-7");
+    f.select("T-9");
     f.key(KeyCode::Char('t')).await;
     f.run_jobs().await;
     assert_eq!(f.tmux.calls.borrow().len(), 1);
-    assert!(f.flash().unwrap().contains("context"));
+    assert_eq!(
+        f.flash().as_deref(),
+        Some("no project named \"other\"; add it first")
+    );
 }
 
 /// The runner's chat for `id` with a kept session `session`.
@@ -2280,7 +2286,7 @@ async fn paste_on_the_agents_view_is_one_paste_never_keys() {
 fn token_fix() -> Fix {
     let mut f = fix();
     f.app.set_projects(vec![
-        json!({"name": "proj", "repo_url": "https://github.com/acme/widgets.git",
+        json!({"name": "proj", "context": "work", "repo_url": "https://github.com/acme/widgets.git",
                "github_token": {"link": "https://github.com/settings/personal-access-tokens/new?x=1", "days_left": null}}),
         json!({"name": "other"}),
     ]);

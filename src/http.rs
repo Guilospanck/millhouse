@@ -1326,7 +1326,8 @@ async fn ticket_plan(
             }),
             None => Vec::new(),
         };
-        Ok(playbooks::select(&files, &t))
+        let context = t.project.as_deref().and_then(|p| store.project_context(p));
+        Ok(playbooks::select(&files, &t, context))
     })
     .await?;
     let kind = |k: &StepKind| match k {
