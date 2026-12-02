@@ -15,6 +15,7 @@
   } from './api'
   import {
     confirmDiscard,
+    flagLabel,
     formFromTicket,
     formPatch,
     mergeForm,
@@ -25,11 +26,13 @@
     uploadWithRetry,
   } from './board'
   import type { FormFields } from './board'
-  import type { Attachment, Chat, Context, Priority, Status, Ticket } from './types'
+  import { unknownProject } from './projects'
+  import type { Attachment, Chat, Priority, Status, Ticket } from './types'
 
   let {
     ticket,
     problems,
+    projects = [],
     onclose,
     onchange,
     dirty = $bindable(false),
@@ -41,6 +44,8 @@
   }: {
     ticket: Ticket
     problems: string[]
+    /** The registered project names; the ticket runs in its project's context. */
+    projects?: string[]
     onclose: () => void
     onchange: () => void
     /** Unsaved edits in the form; the parent asks before switching tickets. */
@@ -74,7 +79,6 @@
   const initial = untrack(() => formFromTicket(ticket))
   let title = $state(initial.title)
   let project = $state(initial.project)
-  let context = $state<Context | ''>(initial.context)
   let tags = $state(initial.tags)
   let priority = $state<Priority>(initial.priority)
   let description = $state(initial.description)
@@ -93,7 +97,6 @@
   function setForm(f: FormFields) {
     title = f.title
     project = f.project
-    context = f.context
     tags = f.tags
     priority = f.priority
     description = f.description
@@ -112,9 +115,11 @@
     setForm(m.form)
   }
 
-  const form = $derived<FormFields>({ title, project, context, tags, priority, description })
+  const form = $derived<FormFields>({ title, project, tags, priority, description })
   const patch = $derived(formPatch(form, baseline))
   const hasEdits = $derived(Object.keys(patch).length > 0)
+  // Only a changed project is checked: a flagged ticket can still be saved otherwise.
+  const projectError = $derived(patch.project === undefined ? null : unknownProject(project, projects))
   $effect(() => {
     dirty = hasEdits
     return () => (dirty = false)
@@ -313,7 +318,7 @@
   </header>
 
   {#if flagged}
-    <p class="warn" role="status">Needs fields: {problems.join(', ')}</p>
+    <p class="warn" role="status">Cannot be queued ({flagLabel(problems)}): {problems.join(', ')}</p>
   {/if}
   {#if error}<p class="error" role="alert">{error}</p>{/if}
 
@@ -325,15 +330,14 @@
 
   <section>
     <label>Title <input bind:value={title} /></label>
-    <label>Project <input bind:value={project} /></label>
     <label>
-      Context
-      <select bind:value={context}>
-        <option value="" disabled>Choose...</option>
-        <option value="personal">personal</option>
-        <option value="work">work</option>
-      </select>
+      Project
+      <input bind:value={project} list="drawer-project-names" />
+      <datalist id="drawer-project-names">
+        {#each projects as p (p)}<option value={p}></option>{/each}
+      </datalist>
     </label>
+    {#if projectError}<p class="error" role="alert">{projectError}</p>{/if}
     <label>Tags (comma separated) <input bind:value={tags} /></label>
     <label>
       Priority
@@ -346,7 +350,9 @@
     </label>
     <label>Description <textarea rows="6" bind:value={description}></textarea></label>
     <div class="row">
-      <button type="button" class="primary" disabled={!hasEdits || busy} onclick={save}>Save</button>
+      <button type="button" class="primary" disabled={!hasEdits || busy || projectError !== null} onclick={save}
+        >Save</button
+      >
       <button type="button" disabled={!hasEdits || busy} onclick={() => fromTicket(current)}>
         Revert
       </button>

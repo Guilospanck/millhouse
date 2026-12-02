@@ -3,8 +3,8 @@
 #
 # Usage: real-run.sh [TICKET_ID]
 #
-# Without an argument it creates a ticket (project millhouse, context personal, a trivial
-# README change), prints its id, and queues it. With TICKET_ID (such as T-0007) it creates
+# Without an argument it creates a ticket (project millhouse, which must be registered; it
+# runs in that project's context; a trivial README change), prints its id, and queues it. With TICKET_ID (such as T-0007) it creates
 # nothing and follows that ticket instead, queueing it only if it is in `backlog`; use it to
 # pick up a run again after this script stopped. It then polls every 10 seconds (at most 30
 # minutes) and prints each status change; a `needs_you` ticket counts as still running and
@@ -180,7 +180,6 @@ else
   body=$(jq -n --arg tag "$run_tag" '{
     title: "Add a runner note to the README",
     project: "millhouse",
-    context: "personal",
     tags: ["no-attachments", $tag],
     priority: "low",
     description: "Add one sentence to the end of README.md saying that tickets can be queued and handled by the runner. Change nothing else."

@@ -1,6 +1,5 @@
 import type {
   BrokenEntry,
-  Context,
   Priority,
   RunnerStatus,
   Status,
@@ -46,6 +45,11 @@ export function brokenEntries(entries: TicketEntry[]): BrokenEntry[] {
   return entries.filter((e): e is BrokenEntry => e.kind === 'broken')
 }
 
+/** The flag of a ticket that cannot be queued: its project is not registered, or fields are missing. */
+export function flagLabel(problems: string[]): string {
+  return problems.some((p) => p.startsWith('needs a project')) ? 'needs a project' : 'needs fields'
+}
+
 /** Comma-separated tag input to a list: trimmed, empties dropped, duplicates removed, order kept. */
 export function parseTags(input: string): string[] {
   const out: string[] = []
@@ -73,7 +77,6 @@ export function confirmDiscard(
 export interface FormFields {
   title: string
   project: string
-  context: Context | ''
   tags: string
   priority: Priority
   description: string
@@ -83,7 +86,6 @@ export function formFromTicket(t: Ticket): FormFields {
   return {
     title: t.title ?? '',
     project: t.project ?? '',
-    context: t.context ?? '',
     tags: t.tags.join(', '),
     priority: t.priority,
     description: t.description,
@@ -98,7 +100,6 @@ export function formPatch(form: FormFields, baseline: FormFields): TicketPatch {
   const p: TicketPatch = {}
   if (form.title !== baseline.title) p.title = form.title
   if (form.project !== baseline.project) p.project = form.project
-  if (form.context !== '' && form.context !== baseline.context) p.context = form.context
   const tags = parseTags(form.tags)
   if (tags.join('\n') !== parseTags(baseline.tags).join('\n')) p.tags = tags
   if (form.priority !== baseline.priority) p.priority = form.priority
@@ -109,7 +110,6 @@ export function formPatch(form: FormFields, baseline: FormFields): TicketPatch {
 const PATCH_FIELDS: Record<keyof TicketPatch, keyof FormFields> = {
   title: 'title',
   project: 'project',
-  context: 'context',
   tags: 'tags',
   priority: 'priority',
   description: 'description',

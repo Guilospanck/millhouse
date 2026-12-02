@@ -1,17 +1,19 @@
 <script lang="ts">
   import Card from './Card.svelte'
   import { brokenEntries, groupByStatus, runnerBanner, stepLine, STATUS_LABELS, STATUSES } from './board'
-  import { filterByProject } from './projects'
-  import type { RunnerStatus, TicketEntry } from './types'
+  import { contextOf, filterByProject } from './projects'
+  import type { ProjectEntry, RunnerStatus, TicketEntry } from './types'
 
   let {
     entries: all,
+    projects = [],
     project = null,
     runner = null,
     selectedId = null,
     onselect,
   }: {
     entries: TicketEntry[]
+    projects?: ProjectEntry[]
     project?: string | null
     runner?: RunnerStatus | null
     selectedId?: string | null
@@ -51,6 +53,7 @@
           <Card
             {ticket}
             problems={problemsById.get(ticket.id) ?? []}
+            context={contextOf(projects, ticket.project)}
             selected={ticket.id === selectedId}
             step={stepLine(runner, ticket.id)}
             {onselect}

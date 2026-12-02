@@ -1,18 +1,21 @@
 <script lang="ts">
   import { answerTicket } from './api'
-  import { safePrUrl, stepTitle } from './board'
+  import { flagLabel, safePrUrl, stepTitle } from './board'
   import { answerText } from './question'
-  import type { Ticket } from './types'
+  import type { Context, Ticket } from './types'
 
   let {
     ticket,
     problems,
+    context = null,
     selected = false,
     step = null,
     onselect,
   }: {
     ticket: Ticket
     problems: string[]
+    /** The context of the ticket's project, where it runs. */
+    context?: Context | null
     selected?: boolean
     step?: string | null
     onselect: (id: string) => void
@@ -50,7 +53,7 @@
     <span class="meta">
       <span class="id">{ticket.id}</span>
       {#if ticket.project}<span>{ticket.project}</span>{/if}
-      {#if ticket.context}<span class="badge {ticket.context}">{ticket.context}</span>{/if}
+      {#if context}<span class="badge {context}">{context}</span>{/if}
       {#if safePrUrl(ticket.pr_url)}
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <a
@@ -62,7 +65,7 @@
         >
       {/if}
       {#if problems.length > 0}
-        <span class="badge warn" title={problems.join(', ')}>needs fields</span>
+        <span class="badge warn" title={problems.join(', ')}>{flagLabel(problems)}</span>
       {/if}
     </span>
     {#if ticket.status === 'working' && step}

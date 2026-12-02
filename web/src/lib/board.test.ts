@@ -3,6 +3,7 @@ import {
   brokenEntries,
   confirmDiscard,
   extensionFor,
+  flagLabel,
   formFromTicket,
   formPatch,
   groupByStatus,
@@ -29,7 +30,6 @@ function ok(id: string, status: Status, priority: Priority): TicketEntry {
       id,
       title: id,
       project: 'p',
-      context: 'work',
       tags: [],
       priority,
       status,
@@ -106,7 +106,6 @@ function ticket(over: Partial<Ticket> = {}): Ticket {
     id: 'T-0001',
     title: 'title',
     project: 'p',
-    context: 'work',
     tags: ['a'],
     priority: 'normal',
     status: 'backlog',
@@ -118,24 +117,32 @@ function ticket(over: Partial<Ticket> = {}): Ticket {
   }
 }
 
+describe('flagLabel', () => {
+  it('says a ticket needs a project when its project is not registered', () => {
+    expect(flagLabel(['needs a project: no project named "x"'])).toBe('needs a project')
+    expect(flagLabel(['missing title', 'needs a project: no project named "x"'])).toBe('needs a project')
+    expect(flagLabel(['missing project'])).toBe('needs fields')
+  })
+})
+
 describe('drawer form', () => {
   it('sends only the fields the user changed from the baseline', () => {
     const base = formFromTicket(ticket())
     expect(formPatch(base, base)).toEqual({})
     const form = { ...base, title: 'new', tags: 'a, b' }
     expect(formPatch(form, base)).toEqual({ title: 'new', tags: ['a', 'b'] })
-    // Re-spaced tags are no change; an unset context is never sent.
+    // Re-spaced tags are no change; a ticket has no context to send.
     expect(formPatch({ ...base, tags: ' a ,' }, base)).toEqual({})
-    const flagged = formFromTicket(ticket({ context: null, title: null }))
-    expect(flagged.context).toBe('')
+    const flagged = formFromTicket(ticket({ project: null, title: null }))
     expect(flagged.title).toBe('')
     expect(formPatch(flagged, flagged)).toEqual({})
-    expect(formPatch({ ...flagged, context: 'personal' }, flagged)).toEqual({ context: 'personal' })
+    expect(formPatch({ ...flagged, project: 'web' }, flagged)).toEqual({ project: 'web' })
+    expect('context' in flagged).toBe(false)
   })
 
   it('a form filled straight from a ticket has no edits, even for a hand-edited one', () => {
     // The drawer starts its fields from the same value as its baseline and relies on this.
-    for (const t of [ticket(), ticket({ title: null, project: null, context: null })]) {
+    for (const t of [ticket(), ticket({ title: null, project: null })]) {
       const initial = formFromTicket(t)
       expect(formPatch({ ...initial }, initial)).toEqual({})
     }

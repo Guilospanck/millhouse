@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { countsLine, existingProjectBody, filterByProject, newProjectBody, registeredNames } from './projects'
+import {
+  contextOf,
+  countsLine,
+  existingProjectBody,
+  filterByProject,
+  newProjectBody,
+  unknownProject,
+} from './projects'
 import type { ProjectEntry, StatusCounts, TicketEntry } from './types'
 
 const zero: StatusCounts = { backlog: 0, queued: 0, working: 0, needs_you: 0, in_review: 0, blocked: 0, done: 0 }
@@ -9,7 +16,7 @@ function t(id: string, project: string | null): TicketEntry {
     kind: 'ok',
     problems: [],
     ticket: {
-      id, title: id, project, context: 'personal', tags: [], priority: 'normal', status: 'backlog',
+      id, title: id, project, tags: [], priority: 'normal', status: 'backlog',
       created_at: '2026-01-01T00:00:00Z', attachments: [], history: [], description: '',
     },
   }
@@ -26,11 +33,24 @@ describe('projects', () => {
     expect(countsLine({ ...zero, queued: 1, blocked: 2 })).toBe('Queued 1, Blocked 2')
     expect(countsLine(zero)).toBe('')
   })
-  it('registeredNames skips unregistered entries', () => {
-    const p = (name: string, registered: boolean): ProjectEntry => ({
-      name, registered, context: null, repo_url: null, description: null, counts: zero,
+  it('contextOf gives the context of the named project', () => {
+    const p = (name: string, context: ProjectEntry['context']): ProjectEntry => ({
+      name, context, repo_url: null, description: null, counts: zero,
     })
-    expect(registeredNames([p('a', true), p('b', false), p('c', true)])).toEqual(['a', 'c'])
+    const list = [p('a', 'work'), p('b', null)]
+    expect(contextOf(list, 'a')).toBe('work')
+    expect(contextOf(list, 'b')).toBeNull()
+    expect(contextOf(list, 'A')).toBeNull()
+    expect(contextOf(list, null)).toBeNull()
+  })
+  it('unknownProject refuses a name no project has, ignoring case', () => {
+    const names = ['web', 'Api']
+    expect(unknownProject('web', names)).toBeNull()
+    expect(unknownProject(' API ', names)).toBeNull()
+    expect(unknownProject('nope', names)).toBe('no project named "nope"; add it first')
+    // Nothing typed yet, or no list to check against: the server decides.
+    expect(unknownProject('  ', names)).toBeNull()
+    expect(unknownProject('nope', [])).toBeNull()
   })
   it('newProjectBody sets visibility public only when checked', () => {
     const f = { name: ' a ', context: 'work' as const, description: 'd', isPublic: false }

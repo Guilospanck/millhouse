@@ -8,7 +8,6 @@
   import NewProject from './lib/NewProject.svelte'
   import NewTicket from './lib/NewTicket.svelte'
   import ProjectList from './lib/ProjectList.svelte'
-  import { registeredNames } from './lib/projects'
   import TicketDrawer from './lib/TicketDrawer.svelte'
   import type { EventsStatus } from './lib/events'
   import type { ProjectEntry, RunnerStatus, TicketEntry } from './lib/types'
@@ -102,12 +101,13 @@
     {/if}
   </header>
   <ProjectList {projects} selected={projectFilter} onselect={(n) => (projectFilter = n)} />
-  <Board {entries} project={projectFilter} {runner} {selectedId} onselect={select} />
+  <Board {entries} {projects} project={projectFilter} {runner} {selectedId} onselect={select} />
 </main>
 
 {#if selected?.kind === 'ok'}
   <TicketDrawer
     ticket={selected.ticket}
+    projects={projects.map((p) => p.name)}
     problems={selected.problems}
     onclose={() => (selectedId = null)}
     onchange={load}
@@ -122,7 +122,7 @@
 
 {#if creating}
   <NewTicket
-    projects={registeredNames(projects)}
+    projects={projects.map((p) => p.name)}
     oncancel={() => (creating = false)}
     oncreated={(t) => {
       creating = false

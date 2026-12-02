@@ -14,8 +14,21 @@ export function countsLine(c: StatusCounts): string {
     .join(', ')
 }
 
-export function registeredNames(list: ProjectEntry[]): string[] {
-  return list.filter((p) => p.registered).map((p) => p.name)
+/** The context of project `name` (the one its tickets run in), when it is listed with one. */
+export function contextOf(list: ProjectEntry[], name: string | null): Context | null {
+  return list.find((p) => p.name === name)?.context ?? null
+}
+
+/**
+ * Why `name` cannot be a ticket's project, as the server says it: a ticket must name a
+ * registered project (compared without regard to case). `null` when it can, or when the
+ * list is unknown (empty): the server decides then.
+ */
+export function unknownProject(name: string, names: string[]): string | null {
+  const n = name.trim()
+  if (n === '' || names.length === 0) return null
+  if (names.some((p) => p.toLowerCase() === n.toLowerCase())) return null
+  return `no project named "${n}"; add it first`
 }
 
 export function newProjectBody(f: {

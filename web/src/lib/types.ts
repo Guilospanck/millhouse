@@ -24,12 +24,11 @@ export interface Question {
   asked_at: string
 }
 
-/** Hand-edited files may lack title, project and context. */
+/** Hand-edited files may lack title and project. A ticket runs in its project's context. */
 export interface Ticket {
   id: string
   title: string | null
   project: string | null
-  context: Context | null
   tags: string[]
   priority: Priority
   status: Status
@@ -60,7 +59,6 @@ export type TicketEntry = OkEntry | BrokenEntry
 export interface NewTicket {
   title: string
   project: string
-  context: Context
   tags?: string[]
   description?: string
   priority?: Priority
@@ -69,7 +67,6 @@ export interface NewTicket {
 export interface TicketPatch {
   title?: string
   project?: string
-  context?: Context
   tags?: string[]
   description?: string
   priority?: Priority
@@ -165,7 +162,7 @@ export type StatusCounts = Record<Status, number>
 
 export interface ProjectEntry {
   name: string
-  registered: boolean
+  /** Null only for a project file that cannot be read (see `problem`). */
   context: Context | null
   repo_url: string | null
   description: string | null

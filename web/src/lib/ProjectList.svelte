@@ -24,7 +24,6 @@
     >
       {p.name}
       {#if p.problem}<span class="problem">(broken file)</span>{/if}
-      {#if !p.registered}<span class="muted">(unregistered)</span>{/if}
       {#if line}<span class="muted">{line}</span>{/if}
     </button>
   {/each}

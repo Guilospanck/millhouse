@@ -1,7 +1,8 @@
 <script lang="ts">
   import { createTicket } from './api'
   import { confirmDiscard, parseTags } from './board'
-  import type { Context, Priority, Ticket } from './types'
+  import { unknownProject } from './projects'
+  import type { Priority, Ticket } from './types'
 
   let {
     oncreated,
@@ -11,7 +12,6 @@
 
   let title = $state('')
   let project = $state('')
-  let context = $state<Context | ''>('')
   let tags = $state('')
   let priority = $state<Priority>('normal')
   let description = $state('')
@@ -19,23 +19,24 @@
   let error = $state<string | null>(null)
 
   const dirty = $derived(
-    title !== '' || project !== '' || context !== '' || tags !== '' || description !== '' || priority !== 'normal',
+    title !== '' || project !== '' || tags !== '' || description !== '' || priority !== 'normal',
   )
   const cancel = () => {
     if (confirmDiscard(dirty)) oncancel()
   }
-  const ready = $derived(title.trim() !== '' && project.trim() !== '' && context !== '')
+  // A ticket names a registered project and runs in that project's context.
+  const projectError = $derived(unknownProject(project, projects))
+  const ready = $derived(title.trim() !== '' && project.trim() !== '' && projectError === null)
 
   async function submit(e: SubmitEvent) {
     e.preventDefault()
-    if (!ready || busy || context === '') return
+    if (!ready || busy) return
     busy = true
     error = null
     try {
       const t = await createTicket({
         title: title.trim(),
         project: project.trim(),
-        context,
         tags: parseTags(tags),
         priority,
         description,
@@ -62,14 +63,7 @@
       {#each projects as p (p)}<option value={p}></option>{/each}
     </datalist>
   </label>
-  <label>
-    Context
-    <select bind:value={context} required>
-      <option value="" disabled>Choose...</option>
-      <option value="personal">personal</option>
-      <option value="work">work</option>
-    </select>
-  </label>
+  {#if projectError}<p class="error" role="alert">{projectError}</p>{/if}
   <label>Tags (comma separated) <input bind:value={tags} /></label>
   <label>
     Priority
