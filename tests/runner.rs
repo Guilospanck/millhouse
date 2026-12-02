@@ -4243,6 +4243,54 @@ async fn done_ticket_is_cleaned_once() {
 }
 
 #[tokio::test]
+async fn done_ticket_is_cleaned_after_its_project_file_is_gone() {
+    let env = setup(1);
+    let id = done_ticket(&env).await;
+    std::fs::remove_file(env.dir.path().join("projects/app.toml")).unwrap();
+    sandbox_present(&env);
+    cleanup_replies(&env, cleanup_ok());
+    run_once(&env).await;
+    let calls = cleanup_calls(&env);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["name"], json!("mh-p-app"));
+    assert_eq!(
+        cleaned_lines(&ticket(&env, &id)),
+        ["comment: runner: cleaned up"]
+    );
+}
+
+#[tokio::test]
+async fn done_ticket_is_cleaned_in_the_sandbox_it_ran_in_after_a_context_change() {
+    let env = setup(1);
+    let id = done_ticket(&env).await;
+    project_file(&env, "app", &format!("context = \"work\"\n{CREATED}"));
+    // The run's sandbox (personal) still exists; the project's new one does not.
+    sandbox_present(&env);
+    cleanup_replies(&env, cleanup_ok());
+    run_once(&env).await;
+    let calls = cleanup_calls(&env);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["name"], json!("mh-p-app"));
+    assert_eq!(
+        cleaned_lines(&ticket(&env, &id)),
+        ["comment: runner: cleaned up"]
+    );
+}
+
+#[tokio::test]
+async fn a_project_file_renamed_in_case_still_runs_the_ticket() {
+    let env = setup(1);
+    let id = queued(&env, Priority::Normal, Context::Personal);
+    let dir = env.dir.path().join("projects");
+    std::fs::rename(dir.join("app.toml"), dir.join("App.toml")).unwrap();
+    script_run(&env.fake, done());
+    run_once(&env).await;
+    assert_eq!(ticket(&env, &id).status, Status::InReview);
+    let spec = &calls_of(&env.fake, "sandbox_apply")[0]["spec"];
+    assert_eq!(spec["name"], json!("mh-p-app"));
+}
+
+#[tokio::test]
 async fn done_again_after_reopen_cleans_again() {
     let env = setup(1);
     let id = done_ticket(&env).await;

@@ -21,7 +21,7 @@ use crate::playbook::{
 };
 use crate::playbooks::{self, PlaybookFile};
 use crate::pricing::is_usage_limit;
-use crate::projects::{PROJECTS_DIR, check_repo_url, read_project};
+use crate::projects::{PROJECTS_DIR, ProjectFile, check_repo_url, read_project};
 use crate::runner_state::{
     Asked, Chat, ImageRef, KeptSession, Message, Mode, Queued, RunRecord, RunnerState,
     RunnerStatus, SessionRun, StepProgress, StepTime, TicketState, WaitReason,
@@ -1269,7 +1269,7 @@ impl<T: OshTransport> Runner<T> {
     /// leaves no comment, so the next tick tries again.
     async fn clean_done(&self) {
         let done = self.tickets_in(Status::Done).await;
-        let todo: Vec<(Ticket, String, Context)> = {
+        let todo: Vec<(Ticket, String)> = {
             let running = lock(&self.inner.running);
             done.into_iter()
                 .filter(|t| needs_cleanup(t) && !running.contains(&t.id))
@@ -1279,10 +1279,9 @@ impl<T: OshTransport> Runner<T> {
                         .project
                         .as_deref()
                         .map(str::trim)
-                        .filter(|p| !p.is_empty());
-                    let p = p?.to_string();
-                    let c = self.project_context(&p).ok()?;
-                    Some((t, p, c))
+                        .filter(|p| !p.is_empty())?
+                        .to_string();
+                    Some((t, p))
                 })
                 .take(CLEAN_PER_TICK)
                 .collect()
@@ -1293,8 +1292,24 @@ impl<T: OshTransport> Runner<T> {
         let Ok(sandboxes) = self.inner.osh.sandbox_names().await else {
             return;
         };
-        for (t, project, context) in todo {
-            let sandbox = sandbox_name(context, &project);
+        for (t, project) in todo {
+            // The run's sandbox is not recorded once the ticket is done, and its project
+            // file may be gone or name another context by now. So: the project's current
+            // context first, then the other contexts; the first of these sandboxes that
+            // exists is the one cleaned. When none exists the note is true for all of them.
+            let current = self.project_context(&project).ok();
+            let candidates: Vec<String> = current
+                .into_iter()
+                .chain([Context::Personal, Context::Work])
+                .map(|c| sandbox_name(c, &project))
+                .fold(vec![], |mut v, n| {
+                    if !v.contains(&n) {
+                        v.push(n);
+                    }
+                    v
+                });
+            let found = candidates.iter().find(|n| sandboxes.contains(*n)).cloned();
+            let sandbox = found.clone().unwrap_or_else(|| candidates[0].clone());
             // The owner may have reopened the ticket, or a run may have claimed it, since
             // the list was read.
             if lock(&self.inner.running).contains(&t.id) {
@@ -1305,7 +1320,7 @@ impl<T: OshTransport> Runner<T> {
                 Ok(now) if now.status == Status::Done => {}
                 _ => continue,
             }
-            let note = if !sandboxes.contains(&sandbox) {
+            let note = if found.is_none() {
                 format!("{CLEANED_NOTE} (sandbox gone)")
             } else {
                 let argv: Vec<String> = [
@@ -1347,7 +1362,12 @@ impl<T: OshTransport> Runner<T> {
                     }
                 }
             };
-            if let Some(share) = self.share_dir(&sandbox) {
+            let shares = if found.is_some() {
+                vec![sandbox.clone()]
+            } else {
+                candidates.clone()
+            };
+            for share in shares.iter().filter_map(|n| self.share_dir(n)) {
                 let id = t.id.clone();
                 let gone = tokio::task::spawn_blocking(move || remove_share_entry(&share.join(id)))
                     .await
@@ -2503,8 +2523,9 @@ impl<T: OshTransport> Runner<T> {
         }
         // The project is read again here, at the claim: its context (sandbox, login,
         // usage-limit pause, playbook match) is carried through the whole run.
-        let loaded = match self.settings(&t) {
-            Ok((context, ctx, project)) => match self.repo_url(&ctx, &project).await {
+        let loaded = match self.claim_settings(&t) {
+            Ok((context, ctx, project, file_url)) => match Self::repo_url(&ctx, &project, file_url)
+            {
                 Ok(url) => self
                     .load_playbooks()
                     .await
@@ -2591,20 +2612,14 @@ impl<T: OshTransport> Runner<T> {
             .map_err(|e| reason_head("", &e))
     }
 
-    /// The repository a run of `project` clones: its project file's `repo_url`, else the
-    /// context's template; or why it cannot run (`project <name>: <error>`). A name that
-    /// is not a valid project name is never looked up, so it cannot reach outside the
-    /// project folder.
-    async fn repo_url(&self, ctx: &ContextConfig, project: &str) -> Result<String, String> {
-        let Some(dir) = self.inner.projects_dir.clone() else {
-            return Ok(ctx.repo_url(project));
-        };
-        let name = project.to_string();
-        let file = tokio::task::spawn_blocking(move || read_project(&dir, &name))
-            .await
-            .unwrap_or_else(|e| Err(format!("project {project}: cannot read: {e}")))
-            .map_err(|e| reason_head("", &e))?;
-        let file_url = file.and_then(|f| f.repo_url);
+    /// The repository a run of `project` clones: its project file's `repo_url` (`file_url`,
+    /// from the claim's one read of the file), else the context's template; or why it
+    /// cannot run (`project <name>: <error>`).
+    fn repo_url(
+        ctx: &ContextConfig,
+        project: &str,
+        file_url: Option<String>,
+    ) -> Result<String, String> {
         if let Some(url) = &file_url {
             check_repo_url(url).map_err(|e| reason_head(&format!("project {project}: "), &e))?;
         }
@@ -2787,31 +2802,58 @@ impl<T: OshTransport> Runner<T> {
     /// The ticket's project, its project's context and that context's section, or why
     /// the ticket cannot run. The project file is read now.
     fn settings(&self, t: &Ticket) -> Result<(Context, ContextConfig, String), String> {
+        self.claim_settings(t).map(|(c, ctx, p, _)| (c, ctx, p))
+    }
+
+    /// [`Runner::settings`] plus the project file's own `repo_url`, from the one read of
+    /// the file. The project keeps the ticket's spelling, as the sandbox name does.
+    fn claim_settings(
+        &self,
+        t: &Ticket,
+    ) -> Result<(Context, ContextConfig, String, Option<String>), String> {
         let project = t
             .project
             .as_deref()
             .map(str::trim)
             .filter(|p| !p.is_empty())
             .ok_or("ticket has no project")?;
-        let c = self.project_context(project)?;
+        let file = self.project_file(project)?;
         let ctx = self
             .inner
             .cfg
-            .context(c)
-            .ok_or_else(|| format!("no [contexts.{}] in config", context_name(c)))?;
-        Ok((c, ctx.clone(), project.to_string()))
+            .context(file.context)
+            .ok_or_else(|| format!("no [contexts.{}] in config", context_name(file.context)))?;
+        Ok((
+            file.context,
+            ctx.clone(),
+            project.to_string(),
+            file.repo_url,
+        ))
+    }
+
+    /// The file of registered project `project`, read now. The name is matched without
+    /// regard to case, as the store does; or why there is none (`needs a project: …`
+    /// when the file is missing).
+    fn project_file(&self, project: &str) -> Result<ProjectFile, String> {
+        let missing = || format!("{NEEDS_A_PROJECT}: no project named \"{project}\"");
+        let dir = self.inner.projects_dir.as_deref().ok_or_else(missing)?;
+        let names = crate::projects::project_names(dir)
+            .map_err(|e| reason_head("", &format!("project {project}: {e}")))?;
+        let name = names
+            .iter()
+            .find(|n| n.eq_ignore_ascii_case(project))
+            .ok_or_else(missing)?;
+        match read_project(dir, name) {
+            Ok(Some(f)) => Ok(f),
+            Ok(None) => Err(missing()),
+            Err(e) => Err(reason_head("", &e)),
+        }
     }
 
     /// The context of registered project `project`, read from its file now; or why there
     /// is none (`needs a project: …` when the file is missing).
     fn project_context(&self, project: &str) -> Result<Context, String> {
-        let missing = || format!("{NEEDS_A_PROJECT}: no project named \"{project}\"");
-        let dir = self.inner.projects_dir.as_deref().ok_or_else(missing)?;
-        match read_project(dir, project) {
-            Ok(Some(f)) => Ok(f.context),
-            Ok(None) => Err(missing()),
-            Err(e) => Err(reason_head("", &e)),
-        }
+        self.project_file(project).map(|f| f.context)
     }
 
     /// The context of `t`'s project, when it has a readable project file.

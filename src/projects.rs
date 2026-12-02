@@ -426,8 +426,6 @@ fn on_github(url: &str) -> bool {
     host == "github.com" || host.ends_with(".github.com")
 }
 
-/// For `add`: a project file in any case, or a ticket project that differs from `name`
-/// only in case. A ticket project spelled exactly `name` may be registered.
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, ProjectError> {
