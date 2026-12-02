@@ -127,7 +127,7 @@ TOOLS = [
     {
         "name": "step_done",
         "description": "Report that the current step is finished. result is pass or fail. "
-        "A pass on an agent or follow_up step needs pr_url.",
+        "A pass on the pull request step needs pr_url.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -214,7 +214,7 @@ def tool_step_done(args):
         if not isinstance(pr_url, str) or not valid_url(pr_url):
             raise ToolError("`pr_url` must be a one-line https:// URL of at most 2000 ASCII characters")
     kind = read_ctl("kind")
-    if result == "pass" and kind in ("agent", "follow_up") and not pr_url:
+    if result == "pass" and kind == "pull_request" and not pr_url:
         raise ToolError(f"`pass` on the {kind} step needs `pr_url`")
     fields = {"step": step, "result": result, "summary": summary}
     if pr_url:

@@ -674,7 +674,7 @@ fn fits_paste(parts: &[String], next: &str) -> bool {
 fn failed(step: &PlanStep, why: String) -> StepFail {
     match step.phase {
         Phase::Prepare | Phase::Before => StepFail::Fatal(End::Blocked(why)),
-        Phase::Agent | Phase::After | Phase::OnRoadblock => StepFail::Roadblock(why),
+        Phase::Agent | Phase::After | Phase::OnRoadblock | Phase::Last => StepFail::Roadblock(why),
     }
 }
 
@@ -3583,27 +3583,37 @@ impl<T: OshTransport> Runner<T> {
     ) -> Result<(), StepFail> {
         let step = plan.steps[plan.index].clone();
         match &step.action {
-            // The agent's report, held since its step passed.
+            // The agent's report, held since its step passed. A plan saved before the
+            // pull request step (no `last` steps) still takes the pull request from it.
             Action::CheckResult => {
-                let r = match &plan.report {
+                let legacy = plan.last.is_empty();
+                // What it found: `Ok` the line saying so, `Err` the roadblock's reason.
+                let found = match &plan.report {
                     Some(Report::Done {
                         result: Verdict::Pass,
-                        pr_url: Some(url),
+                        pr_url,
                         ..
-                    }) => {
-                        plan.pr_url = Some(url.clone());
-                        Ok(())
-                    }
-                    _ => Err(StepFail::Roadblock("the agent gave no pull request".into())),
+                    }) => match (legacy, pr_url) {
+                        (false, _) => Ok("the agent reported a pass".to_string()),
+                        (true, Some(url)) => {
+                            plan.pr_url = Some(url.clone());
+                            Ok(format!("the agent's pull request: {url}"))
+                        }
+                        (true, None) => Err("the agent gave no pull request"),
+                    },
+                    _ if legacy => Err("the agent gave no pull request"),
+                    _ => Err("the agent did not report a pass"),
                 };
                 // Saved like any step, so a run's steps list it: it runs no job, so its
                 // record is one line saying what it found.
-                let line = match (&r, &plan.pr_url) {
-                    (Ok(()), Some(url)) => format!("the agent's pull request: {url}"),
-                    _ => "the agent gave no pull request".to_string(),
+                let line = match &found {
+                    Ok(l) => l.clone(),
+                    Err(why) => why.to_string(),
                 };
-                self.save_note_step(id, plan, &step, r.is_ok(), &line);
-                r
+                self.save_note_step(id, plan, &step, found.is_ok(), &line);
+                found
+                    .map(|_| ())
+                    .map_err(|why| StepFail::Roadblock(why.into()))
             }
             Action::Prompt { .. } => {
                 // The question this step asked before a restart, still pending.
@@ -3937,9 +3947,11 @@ impl<T: OshTransport> Runner<T> {
             && (seen.given.as_deref() != Some(sid.as_str()) || !alive || seen.restarted);
         // Messages held for the session (not a follow-up's own one, which is its prompt):
         // the step is given behind them, and they are typed first. A step given before a
-        // restart gets the session held for them all the same.
+        // restart gets the session held for them all the same. The pull request step takes
+        // none: work asked for now has passed no check, so they wait for a follow-up run.
+        let takes_held = !matches!(kind, PromptKind::FollowUp | PromptKind::PullRequest);
         let mut messages = false;
-        if !give && kind != PromptKind::FollowUp {
+        if !give && takes_held {
             let live = self.live_of(id, sandbox, &f);
             let l = live.lock().await;
             if !self.inner.state.ticket(id).queue.is_empty() {
@@ -3953,7 +3965,7 @@ impl<T: OshTransport> Runner<T> {
             let _l = live.lock().await;
             let kept = self.inner.state.ticket(id);
             let held = kept.ask_before;
-            messages = kind != PromptKind::FollowUp && !kept.queue.is_empty();
+            messages = takes_held && !kept.queue.is_empty();
             self.osh_retried(|| ctl.control(sandbox, &f, Control::Hold(held)))
                 .await
                 .map_err(|e| cut("cannot give the step", e))?;
@@ -4261,11 +4273,12 @@ impl<T: OshTransport> Runner<T> {
         loop {
             // Messages held for the session go in first at an idle stop, as one paste (the
             // answer, with a question pending); nothing else is typed into that stop. A
-            // follow-up's own message goes first: the rest wait until it is given.
+            // follow-up's own message goes first: the rest wait until it is given. The pull
+            // request step types none (they wait for a follow-up run).
             let after_own = kind == PromptKind::FollowUp && sess.view.given.as_deref() != Some(sid);
             // Held messages not typed (a failure): nothing else goes into this stop.
             let mut held_left = false;
-            if caught_up && !after_own {
+            if caught_up && !after_own && kind != PromptKind::PullRequest {
                 let mut l = live.lock().await;
                 if std::mem::take(&mut l.typed) {
                     sess.view.idle = false;
@@ -6074,8 +6087,9 @@ fn removes_events(plan: &SavedPlan) -> bool {
     )
 }
 
-/// How a prompt step's report counts. The agent (or a follow-up) passes only with a pull
-/// request, which is held for `check-result`; its failure or "stuck" is a roadblock. A
+/// How a prompt step's report counts. The agent (or a follow-up) passes with a pass, which
+/// is held for `check-result`; its failure or "stuck" is a roadblock. The pull request step
+/// passes only with a `pr_url`, which the run ends with; anything else is a roadblock. A
 /// verdict step fails as any failed step of its phase does.
 fn judge_report(
     plan: &mut SavedPlan,
@@ -6104,19 +6118,28 @@ fn judge_report(
             if !pass {
                 return Err(StepFail::Roadblock(reason("agent stuck: ", &text)));
             }
-            if !matches!(
-                &r,
-                Report::Done {
-                    pr_url: Some(_),
-                    ..
-                }
-            ) {
-                return Err(StepFail::Roadblock(
-                    "agent said pass but gave no pr_url".into(),
-                ));
-            }
+            // A pr_url given anyway is ignored for passing: the last step decides.
             plan.report = Some(r);
             Ok(())
+        }
+        PromptKind::PullRequest => {
+            if !pass {
+                return Err(StepFail::Roadblock(reason(
+                    "pull request step stuck: ",
+                    &text,
+                )));
+            }
+            match r {
+                Report::Done {
+                    pr_url: Some(url), ..
+                } => {
+                    plan.pr_url = Some(url);
+                    Ok(())
+                }
+                _ => Err(StepFail::Roadblock(
+                    "the pull request step said pass but gave no pr_url".into(),
+                )),
+            }
         }
         PromptKind::Verdict if pass => Ok(()),
         PromptKind::Verdict => Err(failed(

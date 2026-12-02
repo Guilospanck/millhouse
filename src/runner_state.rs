@@ -469,6 +469,7 @@ mod tests {
             agent_prompt: "do it".into(),
             after: vec![],
             on_roadblock: vec![],
+            last: vec![],
             pr_url: Some("https://x/pr/1".into()),
             started: "20261120T101010".into(),
             files: vec!["a.toml".into()],

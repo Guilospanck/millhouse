@@ -1345,6 +1345,7 @@ async fn ticket_plan(
     steps.push(built_in("agent", "instruction"));
     steps.push(built_in("check-result", "run"));
     steps.extend(defs(&sel.after));
+    steps.push(built_in(crate::playbook::PULL_REQUEST, "instruction"));
     Ok(Json(serde_json::json!({
         "files": sel.files, "steps": steps,
         "run_max_usd": sel.run_max_usd, "attempts": sel.attempts

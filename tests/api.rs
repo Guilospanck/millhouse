@@ -3022,7 +3022,7 @@ mod cockpit {
             .iter()
             .map(|s| s["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(names, ["prepare", "agent", "check-result"]);
+        assert_eq!(names, ["prepare", "agent", "check-result", "pull request"]);
 
         std::fs::create_dir_all(home.join("playbooks")).unwrap();
         std::fs::write(
@@ -3046,7 +3046,15 @@ mod cockpit {
             .collect();
         assert_eq!(
             kinds,
-            ["run", "run", "instruction", "run", "skill", "instruction"]
+            [
+                "run",
+                "run",
+                "instruction",
+                "run",
+                "skill",
+                "instruction",
+                "instruction"
+            ]
         );
     }
 

@@ -358,10 +358,15 @@ async fn queued_ticket_runs_all_stages_in_order_and_ends_in_review_with_pr_url()
         .into_iter()
         .filter(|c| c["op"] == "next")
         .collect();
-    assert_eq!(nexts.len(), 1, "{nexts:?}");
+    assert_eq!(nexts.len(), 2, "{nexts:?}");
     assert_eq!(
         (&nexts[0]["step"], &nexts[0]["kind"]),
         (&json!("2"), &json!("agent"))
+    );
+    // The pull request is the last step's, after the result check.
+    assert_eq!(
+        (&nexts[1]["step"], &nexts[1]["kind"]),
+        (&json!("4"), &json!("pull_request"))
     );
     assert!(
         nexts[0]["prompt"]
@@ -598,13 +603,17 @@ async fn reason_keeps_the_last_500_chars_of_output_and_the_first_2000_of_a_refus
 
 #[tokio::test]
 async fn pass_without_a_pr_url_blocks() {
-    // mh.py refuses such a report; the runner checks again.
+    // The agent passes without one; the last step must give it. mh.py refuses such a
+    // report on the last step; the runner checks again.
     let env = setup(1);
     let id = queued(&env, Priority::Normal, Context::Personal);
     script_run(&env.fake, AutoReply::Done(None));
     run_once(&env).await;
     let t = ticket(&env, &id);
-    assert_eq!(blocked_reason(&t), "agent said pass but gave no pr_url");
+    assert_eq!(
+        blocked_reason(&t),
+        "the pull request step said pass but gave no pr_url"
+    );
     assert_eq!(t.pr_url, None);
 }
 
@@ -1809,9 +1818,8 @@ async fn resume_continues_a_running_job() {
     };
     let env = setup(1);
     let id = working_with_plan(&env, &sel, Some("cargo test"), Some("j-test"));
-    let mut rec = env.state.get(&id).unwrap();
-    rec.plan.as_mut().unwrap().pr_url = Some(PR.into());
-    env.state.put(rec).unwrap();
+    // The pull request step comes after it, in the same session.
+    env.fake.sim().auto_all(done());
     env.fake.script("job_status", vec![exited(0)]);
     env.runner.resume().await;
     env.runner.wait_idle().await;
@@ -2351,6 +2359,8 @@ mod playbooks {
         Agent(String),
         /// A step the session was given as a verdict prompt: its prompt.
         Claude(String),
+        /// The last step, the session's pull request: its prompt.
+        PullRequest(String),
     }
 
     fn strs(v: &Value) -> Vec<String> {
@@ -2550,7 +2560,8 @@ mod playbooks {
     }
 
     /// The commands osh ran and the steps the session was given, in order: a step of
-    /// kind `agent` or `follow_up` as `Agent`, a verdict step as `Claude`.
+    /// kind `agent` or `follow_up` as `Agent`, a verdict step as `Claude`, the pull
+    /// request step as `PullRequest`.
     fn cmds<T: OshTransport>(env: &Env<T>) -> Vec<Cmd> {
         env.fake
             .calls()
@@ -2562,6 +2573,7 @@ mod playbooks {
                     let prompt = n["prompt"].as_str().unwrap().to_string();
                     Some(match n["kind"].as_str().unwrap() {
                         "verdict" => Cmd::Claude(prompt),
+                        "pull_request" => Cmd::PullRequest(prompt),
                         _ => Cmd::Agent(prompt),
                     })
                 }
@@ -2710,10 +2722,7 @@ mod playbooks {
         let (check, lines) = saved("check-result");
         assert_eq!(check.outcome.as_deref(), Some("success"));
         assert_eq!(lines.len(), 1);
-        assert!(
-            lines[0].starts_with("the agent's pull request: "),
-            "{lines:?}"
-        );
+        assert_eq!(lines, ["the agent reported a pass"]);
         let mut idx: Vec<usize> = runs[0].steps.iter().map(|s| s.index).collect();
         idx.dedup();
         assert_eq!(
@@ -2746,9 +2755,10 @@ mod playbooks {
         let t = ticket(&env, &id);
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
         let c = cmds(&env);
-        assert_eq!(c.len(), 2, "{c:?}");
+        assert_eq!(c.len(), 3, "{c:?}");
         assert_eq!(c[0], Cmd::Prepare);
         assert!(matches!(&c[1], Cmd::Agent(_)));
+        assert!(matches!(&c[2], Cmd::PullRequest(_)));
 
         // No retries: a stuck agent blocks with today's reason and no roadblock note.
         let env = sim(&[], passing());
@@ -2863,7 +2873,11 @@ mod playbooks {
         assert_eq!(env.runner.hand_back(&id).await, Ok(HandBack::Typed));
         env.runner.wait_idle().await;
         assert_eq!(ticket(&env, &id).status, Status::InReview);
-        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND_PLUGIN]);
+        // The review step, then the pull request step.
+        assert_eq!(
+            env.fake.sim().typed(&id),
+            [NEXT_COMMAND_PLUGIN, NEXT_COMMAND_PLUGIN]
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -2875,11 +2889,129 @@ mod playbooks {
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
         assert_eq!(t.pr_url.as_deref(), Some("https://github.com/o/app/pull/7"));
         let c = cmds(&env);
-        assert_eq!(c.len(), 3, "{c:?}");
+        assert_eq!(c.len(), 4, "{c:?}");
         assert_eq!(c[0], Cmd::Prepare);
         assert!(matches!(&c[1], Cmd::Agent(_)));
         assert_eq!(c[2], Cmd::Run("cargo test".into()));
+        assert!(matches!(&c[3], Cmd::PullRequest(_)));
         assert!(env.state.all().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_agent_passes_without_a_pr_url_and_the_last_step_opens_it() {
+        let env = sim(
+            &[("base.toml", format!("{CARGO_TEST}{REVIEW}").as_str())],
+            passing(),
+        );
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        // The agent reports no pull request (and one given anyway is not used); the
+        // review passes; the last step gives pull request 9.
+        env.fake.sim().replies(
+            &id,
+            vec![
+                AutoReply::Done(None),
+                super::done(),
+                AutoReply::Done(Some("https://github.com/o/app/pull/9".into())),
+            ],
+        );
+        env.runner.tick().await;
+        // While the after steps run, no pull request is on the ticket.
+        eventually(|| env.status.step_of(&id).is_some_and(|p| p.step == "review")).await;
+        assert_eq!(ticket(&env, &id).pr_url, None);
+        assert_eq!(
+            env.status.step_of(&id).map(|p| p.total),
+            Some(6),
+            "prepare, agent, check-result, cargo test, review, pull request"
+        );
+        env.runner.wait_idle().await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert_eq!(t.pr_url.as_deref(), Some("https://github.com/o/app/pull/9"));
+        let c = cmds(&env);
+        assert_eq!(c.len(), 5, "{c:?}");
+        assert_eq!(c[0], Cmd::Prepare);
+        assert!(matches!(&c[1], Cmd::Agent(_)));
+        assert_eq!(c[2], Cmd::Run("cargo test".into()));
+        assert!(matches!(&c[3], Cmd::Claude(_)));
+        let Cmd::PullRequest(p) = &c[4] else {
+            panic!("the last step is not the pull request: {c:?}");
+        };
+        assert!(p.starts_with("Millhouse step 6 (pull request)."), "{p}");
+        assert!(
+            p.contains("gh pr create") && p.contains("millhouse/"),
+            "{p}"
+        );
+        // The agent was told not to open one.
+        let Cmd::Agent(a) = &c[1] else { unreachable!() };
+        assert!(a.contains(millhouse::playbook::RULE_NO_PR), "{a}");
+        assert!(!a.contains("gh pr create"), "{a}");
+        assert!(env.state.all().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_last_step_without_a_pr_url_retries_then_blocks() {
+        let env = sim(
+            &[(
+                "base.toml",
+                format!("{CARGO_TEST}[roadblock]\nattempts = 1\n").as_str(),
+            )],
+            passing(),
+        );
+        // Every step passes, none with a pull request.
+        env.fake.sim().auto_all(AutoReply::Done(None));
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        let r = blocked_reason(&t);
+        assert_eq!(
+            r,
+            "gave up after 2 tries: the pull request step said pass but gave no pr_url"
+        );
+        assert_eq!(t.pr_url, None);
+        let c = cmds(&env);
+        // Each try: the agent, the checks, the pull request step.
+        let kinds: Vec<&str> = c
+            .iter()
+            .map(|c| match c {
+                Cmd::Prepare => "prepare",
+                Cmd::Run(_) => "run",
+                Cmd::Agent(_) => "agent",
+                Cmd::Claude(_) => "claude",
+                Cmd::PullRequest(_) => "pr",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            ["prepare", "agent", "run", "pr", "agent", "run", "pr"],
+            "{c:?}"
+        );
+        assert_eq!(notes(&t, ROADBLOCK).len(), 2, "{:#?}", t.history);
+        let n = notes(&t, "runner: try 1 hit a roadblock");
+        assert!(n[0].contains("gave no pr_url"), "{n:?}");
+        // The retry prompt does not assume a pull request is open.
+        let a = agents(&c);
+        assert!(!a[1].contains("may already be open"), "{}", a[1]);
+        assert!(env.state.all().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_last_step_is_a_roadblock() {
+        let env = sim(&[], passing());
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        env.fake.sim().replies(
+            &id,
+            vec![
+                AutoReply::Done(None),
+                AutoReply::Stuck("gh is not logged in".into()),
+            ],
+        );
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(
+            blocked_reason(&t),
+            "pull request step stuck: gh is not logged in"
+        );
+        assert_eq!(t.pr_url, None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2891,8 +3023,10 @@ mod playbooks {
         let id = queued(&env, Priority::Normal, Context::Personal);
         env.fake.sim().replies(
             &id,
+            // The two agents, then the pull request step (reached only by the retry).
             vec![
-                AutoReply::Done(Some("https://github.com/o/app/pull/7".into())),
+                AutoReply::Done(None),
+                AutoReply::Done(None),
                 AutoReply::Done(Some("https://github.com/o/app/pull/8".into())),
             ],
         );
@@ -2900,6 +3034,13 @@ mod playbooks {
         let t = ticket(&env, &id);
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
         assert_eq!(t.pr_url.as_deref(), Some("https://github.com/o/app/pull/8"));
+        assert_eq!(
+            cmds(&env)
+                .iter()
+                .filter(|c| matches!(c, Cmd::PullRequest(_)))
+                .count(),
+            1
+        );
         let c = cmds(&env);
         let runs: Vec<&Cmd> = c.iter().filter(|c| matches!(c, Cmd::Run(_))).collect();
         assert_eq!(runs.len(), 2, "{c:?}");
@@ -3419,7 +3560,7 @@ mod playbooks {
             env.state
                 .get(&id)
                 .and_then(|r| r.plan)
-                .is_some_and(|p| p.attempt == 2 && p.index == 6)
+                .is_some_and(|p| p.attempt == 2 && p.index == 7)
                 && env.state.get(&id).is_some_and(|r| r.job.is_some())
         })
         .await;
@@ -3434,20 +3575,27 @@ mod playbooks {
         write_playbooks(&env, &[("base.toml", "[[after]]\nrun = \"make lint\"\n")]);
         let tests_after = Count::default();
         let env2 = restarted(&env, jobs, tests_after.clone());
+        env2.fake.sim().auto_all(super::done());
         env2.runner.resume().await;
         env2.runner.wait_idle().await;
         let t = ticket(&env2, &id);
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-        // The second runner followed the retry's test job to its end, nothing more.
+        // The second runner followed the retry's test job to its end, then gave the
+        // pull request step; nothing more.
         assert_eq!(
             calls_of(&env2.fake, "job_status")[0]["job"],
             json!(rec.job.clone().unwrap())
         );
-        assert!(cmds(&env2).is_empty(), "{:?}", cmds(&env2));
+        let c = cmds(&env2);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert!(matches!(&c[0], Cmd::PullRequest(_)), "{c:?}");
         assert_eq!(tests_after.get(), 0);
         assert!(env2.state.all().is_empty());
     }
 
+    /// A plan saved before the pull request step (no `last` steps): its `check-result`
+    /// still takes the agent's pull request, and the run finishes with the steps it began
+    /// with.
     #[tokio::test(start_paused = true)]
     async fn restart_at_check_result_judges_the_saved_report() {
         use millhouse::playbooks::{Selection, StepDef, StepKind};
@@ -3473,6 +3621,12 @@ mod playbooks {
         );
         plan.index = 2;
         assert_eq!(plan.steps[2].name, "check-result");
+        // Saved as before the change: no pull request step, no `last` key.
+        assert_eq!(plan.steps.pop().unwrap().name, "pull request");
+        plan.last.clear();
+        let mut v = serde_json::to_value(&plan).unwrap();
+        v.as_object_mut().unwrap().remove("last");
+        let mut plan: millhouse::playbook::SavedPlan = serde_json::from_value(v).unwrap();
         plan.report = Some(millhouse::session_events::Report::Done {
             step: "2".into(),
             result: millhouse::session_events::Verdict::Pass,
@@ -3625,11 +3779,12 @@ mod playbooks {
         let mut got = seen.lock().unwrap().clone();
         got.dedup();
         let want: Vec<Progress> = [
-            ("prepare", 1, 4, 1),
-            ("agent", 2, 4, 1),
-            ("cargo test", 4, 4, 1),
-            ("agent (try 2)", 5, 7, 2),
-            ("cargo test", 7, 7, 2),
+            ("prepare", 1, 5, 1),
+            ("agent", 2, 5, 1),
+            ("cargo test", 4, 5, 1),
+            ("agent (try 2)", 6, 9, 2),
+            ("cargo test", 8, 9, 2),
+            ("pull request", 9, 9, 2),
         ]
         .into_iter()
         .map(|(a, b, c, d)| (a.to_string(), b, c, d))
@@ -4788,6 +4943,36 @@ async fn a_message_to_an_in_review_ticket_starts_a_follow_up() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_follow_up_updates_the_known_pull_request_in_its_last_step() {
+    let env = setup(1);
+    let id = after_a_run(&env, Status::InReview);
+    env.store.set_pr_url(&id, PR, "runner").unwrap();
+    assert_eq!(
+        env.runner.message(&id, say("fix the typo")).await,
+        Ok(Sent::Started)
+    );
+    script_run(&env.fake, done());
+    bounded(run_once(&env)).await;
+    let t = ticket(&env, &id);
+    assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+    assert_eq!(t.pr_url.as_deref(), Some(PR));
+    let given = given_prompts(&env.fake, &id);
+    assert_eq!(given.len(), 2, "{given:?}");
+    // The follow-up step itself is not asked for the pull request.
+    assert!(given[0].contains("fix the typo"));
+    assert!(!given[0].contains("pr_url"), "{}", given[0]);
+    // The last one names it, to be updated, not opened again.
+    assert!(given[1].contains("(pull request)"), "{}", given[1]);
+    assert!(
+        given[1].contains(&format!(
+            "The branch's pull request is {PR}: update it if needed, do not open another, and give it as pr_url."
+        )),
+        "{}",
+        given[1]
+    );
+}
+
 #[tokio::test]
 async fn a_message_to_a_ticket_no_agent_worked_on_is_refused() {
     let env = setup(1);
@@ -5112,9 +5297,11 @@ async fn a_second_message_joins_the_pending_follow_up() {
     // The follow-up takes the first; the second is left for the next follow-up.
     script_run(&env.fake, done());
     bounded(run_once(&env)).await;
+    // The follow-up and the pull request step, which types no held message.
     let p = given_prompts(&env.fake, &id);
-    assert_eq!(p.len(), 1);
+    assert_eq!(p.len(), 2);
     assert!(p[0].contains("fix the typo") && !p[0].contains("and the docs"));
+    assert!(!p[1].contains("and the docs"));
     assert!(resumed_s1(&env.fake, &id));
     assert_eq!(queue_texts(&env, &id), vec!["and the docs"]);
     let t = ticket(&env, &id);
@@ -5399,18 +5586,26 @@ fn q(text: &str) -> Queued {
     }
 }
 
-/// A ticket whose run is past its last Claude step (at `check-result`), with a queued
-/// message and a kept session; resumed, `check-result` judges the agent's `report`.
+/// A ticket whose run has no Claude step left, with a queued message and a kept session.
+/// With a `report` that carries a pull request, the run is past its last step (the pull
+/// request step passed with it); without one, it is at `check-result`, which blocks.
 async fn queue_left_at_the_end(env: &Env, report: Option<Report>) -> String {
     let id = working_at_agent(env, |plan| {
-        // No retry: no pull request blocks.
+        // No retry: no pass blocks.
         plan.attempts = 0;
-        plan.report = report;
         plan.index = plan
             .steps
             .iter()
             .position(|s| s.name == "check-result")
             .unwrap();
+        if let Some(Report::Done {
+            pr_url: Some(url), ..
+        }) = &report
+        {
+            plan.pr_url = Some(url.clone());
+            plan.index = plan.steps.len();
+        }
+        plan.report = report;
     });
     let mut rec = env.state.get(&id).unwrap();
     (rec.stage, rec.job) = ("check-result".into(), None);
@@ -5464,7 +5659,7 @@ async fn a_queue_left_when_the_run_blocks_waits() {
     let id = queue_left_at_the_end(&env, None).await;
     let t = ticket(&env, &id);
     let why = blocked_reason(&t);
-    assert_eq!(why, "the agent gave no pull request");
+    assert_eq!(why, "the agent did not report a pass");
     assert!(!t.history.iter().any(|h| h.text.contains(FOLLOW_UP_NOTE)));
     let s = env.state.ticket(&id);
     assert_eq!(s.start, None);
@@ -5591,7 +5786,9 @@ async fn a_follow_up_run_passes_and_ends_in_review() {
         // The kept session is resumed and given the owner's message.
         assert!(resumed_s1(&env.fake, &id), "{from:?}");
         let p = given_prompts(&env.fake, &id);
-        assert_eq!(p.len(), 1);
+        // The follow-up, then the pull request step.
+        assert_eq!(p.len(), 2);
+        assert!(p[1].contains("(pull request)"), "{}", p[1]);
         assert!(
             p[0].contains("The owner sent you a message after your work ended: fix the typo"),
             "{}",
@@ -6064,10 +6261,14 @@ mod session {
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
         assert_eq!(t.pr_url.as_deref(), Some(PR));
         let n = nexts(&env, &id);
-        assert_eq!(n.len(), 1, "{n:?}");
+        assert_eq!(n.len(), 2, "{n:?}");
         assert_eq!(
             (&n[0]["step"], &n[0]["kind"]),
             (&json!("2"), &json!("agent"))
+        );
+        assert_eq!(
+            (&n[1]["step"], &n[1]["kind"]),
+            (&json!("4"), &json!("pull_request"))
         );
         assert!(prompt(&n[0]).starts_with("Millhouse step 2 (agent)."));
         assert!(prompt(&n[0]).contains("Users cannot log in."));
@@ -6099,13 +6300,16 @@ mod session {
             ["--model", "opus", "--effort", "high", NEXT_COMMAND_PLUGIN]
         );
         let n = nexts(&env, &id);
-        assert_eq!(n.len(), 2);
+        assert_eq!(n.len(), 3);
         assert_eq!(
             (&n[1]["step"], &n[1]["kind"]),
             (&json!("4"), &json!("verdict"))
         );
         assert!(prompt(&n[1]).contains("Do this step in a sub-agent using `sonnet`."));
         assert!(!prompt(&n[0]).contains("sub-agent using"));
+        // The pull request step has the agent's budget: the session's own.
+        assert_eq!(n[2]["kind"], "pull_request");
+        assert!(!prompt(&n[2]).contains("Do this step in a sub-agent"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -6125,8 +6329,18 @@ mod session {
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
         let n = nexts(&env, &id);
         let steps: Vec<&Value> = n.iter().map(|n| &n["step"]).collect();
-        assert_eq!(steps, [&json!("2"), &json!("4"), &json!("5"), &json!("7")]);
-        assert!(prompt(&n[2]).starts_with("Millhouse step 5 (agent (try 2))."));
+        // agent, review, agent (try 2), review, pull request.
+        assert_eq!(
+            steps,
+            [
+                &json!("2"),
+                &json!("4"),
+                &json!("6"),
+                &json!("8"),
+                &json!("9")
+            ]
+        );
+        assert!(prompt(&n[2]).starts_with("Millhouse step 6 (agent (try 2))."));
         assert!(prompt(&n[2]).contains("This is a retry."));
         assert!(prompt(&n[2]).contains("the diff is too big"));
         assert_eq!(env.fake.sim().starts(&id).len(), 1);
@@ -6165,7 +6379,8 @@ mod session {
         assert_eq!(execs.len(), 2, "{execs:#?}");
         assert!(execs[0]["argv"][2].as_str().unwrap().contains("git clone"));
         assert_eq!(execs[1]["argv"][7], "cargo test");
-        assert_eq!(nexts(&env, &id).len(), 1);
+        // The agent, then the pull request step after the shell step.
+        assert_eq!(nexts(&env, &id).len(), 2);
     }
 
     #[tokio::test(start_paused = true)]
@@ -6193,8 +6408,12 @@ mod session {
     async fn bad_event_line_is_a_comment_not_a_crash() {
         let env = setup(1);
         let id = queued(&env, Priority::Normal, Context::Personal);
-        // The agent asks: the run waits, and the lines below are what it reads next.
-        script_run(&env.fake, AutoReply::Ask("which db?".into()));
+        // The agent asks: the run waits, and the lines below are what it reads next. The
+        // pull request step passes on its own.
+        script_run(&env.fake, done());
+        env.fake
+            .sim()
+            .replies(&id, vec![AutoReply::Ask("which db?".into())]);
         given(&env, &id).await;
         env.fake.sim().emit(
             &id,
@@ -6275,9 +6494,9 @@ mod session {
         );
         assert_ne!(starts[0][3], starts[1][3]);
         assert_eq!(env.state.ticket(&id).session.unwrap().id, starts[1][3]);
-        // The retry is told why the first try went.
+        // The retry is told why the first try went; the pull request step follows it.
         let n = nexts(&env, &id);
-        assert_eq!(n.len(), 2);
+        assert_eq!(n.len(), 3);
         assert!(
             prompt(&n[1]).contains("was gone 10 s after its start"),
             "{}",
@@ -6338,11 +6557,12 @@ mod session {
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
         assert_eq!(t.pr_url.as_deref(), Some(PR));
         let n = nexts(&env, &id);
-        assert_eq!(n.len(), 1);
+        assert_eq!(n.len(), 2);
         assert_eq!(
             (&n[0]["step"], &n[0]["kind"]),
             (&json!("2"), &json!("follow_up"))
         );
+        assert_eq!(n[1]["kind"], "pull_request");
         assert!(prompt(&n[0]).contains("fix the typo"));
         // The kept session is resumed, never started anew.
         let starts = env.fake.sim().starts(&id);
@@ -6385,6 +6605,17 @@ mod session {
                 json!({"step": "4", "result": "pass", "summary": "ok"}),
             ),
         );
+        // Then the pull request step.
+        eventually(|| {
+            env.status
+                .step_of(&id)
+                .is_some_and(|p| p.step == "pull request")
+        })
+        .await;
+        env.fake
+            .sim()
+            .emit(&id, line("given", json!({"step": "5"})));
+        env.fake.sim().emit(&id, passed("5", PR));
         env.runner.wait_idle().await;
         assert_eq!(ticket(&env, &id).status, Status::InReview);
 
@@ -6402,6 +6633,17 @@ mod session {
             .sim()
             .emit(&id, line("given", json!({"step": "2"})));
         env.fake.sim().emit(&id, passed("2", PR));
+        // The pull request step is held too: the owner takes it.
+        eventually(|| {
+            env.status
+                .step_of(&id)
+                .is_some_and(|p| p.step == "pull request")
+        })
+        .await;
+        env.fake
+            .sim()
+            .emit(&id, line("given", json!({"step": "4"})));
+        env.fake.sim().emit(&id, passed("4", PR));
         env.runner.wait_idle().await;
         assert_eq!(ticket(&env, &id).status, Status::InReview);
         assert!(env.fake.sim().typed(&id).is_empty());
@@ -6427,7 +6669,11 @@ mod session {
         env.fake
             .sim()
             .session_file(&id, &["{\"a\":1}", "{\"a\":2}"]);
-        script_run(&env.fake, AutoReply::Ask("which db?".into()));
+        // The agent asks; the pull request step passes on its own.
+        script_run(&env.fake, done());
+        env.fake
+            .sim()
+            .replies(&id, vec![AutoReply::Ask("which db?".into())]);
         given(&env, &id).await;
         let rec = env.state.get(&id).unwrap().session.unwrap();
         assert_eq!((rec.uuid.as_str(), rec.step_start), (UUID, 16));
@@ -6527,7 +6773,8 @@ mod session {
             .unwrap();
         env.store.queue(&id, "owner").unwrap();
         env.runner.tick().await;
-        eventually(|| nexts(&env, &id).len() == 2).await;
+        // The first run's agent and pull request steps, then this run's agent step.
+        eventually(|| nexts(&env, &id).len() == 3).await;
         for _ in 0..20 {
             tokio::time::sleep(POLL).await;
         }
@@ -6541,6 +6788,17 @@ mod session {
             .sim()
             .emit(&id, line("given", json!({"step": "2"})));
         env.fake.sim().emit(&id, passed("2", PR));
+        // Still steered: the owner takes the pull request step too.
+        eventually(|| {
+            env.status
+                .step_of(&id)
+                .is_some_and(|p| p.step == "pull request")
+        })
+        .await;
+        env.fake
+            .sim()
+            .emit(&id, line("given", json!({"step": "4"})));
+        env.fake.sim().emit(&id, passed("4", PR));
         env.runner.wait_idle().await;
         assert_eq!(ticket(&env, &id).status, Status::InReview);
     }
@@ -6625,9 +6883,9 @@ mod session {
         env.runner.wait_idle().await;
         let t = ticket(&env, &id);
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-        assert_eq!(nexts(&env, &id).len(), 4);
+        assert_eq!(nexts(&env, &id).len(), 5);
         let took = given.elapsed();
-        assert!(took < Duration::from_secs(30), "four steps took {took:?}");
+        assert!(took < Duration::from_secs(30), "five steps took {took:?}");
     }
 
     /// A tail read that comes back empty though the file has more (slow osh output) does
@@ -7357,16 +7615,26 @@ mod steering {
         assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND_PLUGIN]);
         assert_eq!(ticket(&env, &id).status, Status::Working);
         assert_eq!(env.runner.hand_back(&id).await, Ok(HandBack::Typed));
+        // The pull request step waits as well.
+        eventually(|| ready(&env, &id).as_deref() == Some("pull request")).await;
+        eventually(|| view_idle(&env, &id) == Some(true)).await;
+        polls(20).await;
+        assert_eq!(ticket(&env, &id).status, Status::Working);
+        assert_eq!(env.runner.hand_back(&id).await, Ok(HandBack::Typed));
         env.runner.wait_idle().await;
         assert_eq!(ticket(&env, &id).status, Status::InReview);
         assert_eq!(
             env.fake.sim().typed(&id),
-            [NEXT_COMMAND_PLUGIN, NEXT_COMMAND_PLUGIN]
+            [
+                NEXT_COMMAND_PLUGIN,
+                NEXT_COMMAND_PLUGIN,
+                NEXT_COMMAND_PLUGIN
+            ]
         );
         // `hold` right before each step written.
         let ops = ops(&env, &id);
         let nexts: Vec<usize> = (0..ops.len()).filter(|&i| ops[i] == "next").collect();
-        assert_eq!(nexts.len(), 2, "{ops:?}");
+        assert_eq!(nexts.len(), 3, "{ops:?}");
         for i in nexts {
             assert_eq!(ops[i - 1], "hold", "{ops:?}");
         }
@@ -7598,7 +7866,7 @@ mod budgets {
         let t = ticket(&env, &id);
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
         assert_eq!(
-            the_note(&t, "turns, ~$"),
+            the_note(&t, "runner: agent: "),
             "comment: runner: agent: 1 turns, ~$3.00 (estimate, with sub-agents)"
         );
     }
@@ -7733,7 +8001,7 @@ mod budgets {
         let t = ticket(&env, &id);
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
         assert_eq!(
-            the_note(&t, "turns, ~$"),
+            the_note(&t, "runner: agent: "),
             "comment: runner: agent: 3 turns, ~$9.00 (estimate, with sub-agents)"
         );
     }
@@ -7774,13 +8042,14 @@ mod budgets {
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
         assert!(notes(&t, "Claude usage limit reached; waiting until").len() == 1);
         let n = nexts(&env, &id);
-        assert_eq!(n.len(), 2, "{n:?}");
+        assert_eq!(n.len(), 3, "{n:?}");
         assert!(
             n[0]["prompt"]
                 .as_str()
                 .unwrap()
                 .contains("Millhouse step 2")
         );
+        assert_eq!(n[2]["kind"], "pull_request");
         assert_eq!(n[1]["step"], "2");
         assert_eq!(n[1]["prompt"], continue_prompt("2"));
         // The session was started once; the step is given again with `/next`.
@@ -8028,8 +8297,17 @@ mod restart {
         );
         eventually(|| offset(env, &id) > at).await;
         d.now().await;
-        // The agent reports while millhouse is down.
+        // The agent reports while millhouse is down, and its turn stops; the pull request
+        // step passes.
         env.fake.sim().emit(&id, passed("2"));
+        env.fake.sim().emit(
+            &id,
+            line(
+                "stop",
+                json!({"reported": true, "nudged": false, "blocked": false}),
+            ),
+        );
+        env.fake.sim().auto(&id, done());
         let (runner, state) = restarted(env);
         runner.resume().await;
         runner.wait_idle().await;
@@ -8037,9 +8315,10 @@ mod restart {
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
         assert_eq!(entries(&t, "runner: bad session event: "), 1);
         // The step was neither given again nor its session started again.
-        assert_eq!(nexts(env, &id), ["2"]);
+        assert_eq!(nexts(env, &id), ["2", "4"]);
         assert_eq!(env.fake.sim().starts(&id).len(), 1);
-        assert!(env.fake.sim().typed(&id).is_empty());
+        // Only `/next`, for the pull request step into the idle session.
+        assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND_PLUGIN]);
         assert!(state.all().is_empty());
     }
 
@@ -8066,8 +8345,9 @@ mod restart {
         let t = ticket(env, &id);
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
         assert_eq!(entries(&t, "→ in_review"), 1, "{:#?}", t.history);
-        assert_eq!(entries(&t, "turns, ~$"), 1, "{:#?}", t.history);
-        assert_eq!(nexts(env, &id), ["2"]);
+        assert_eq!(entries(&t, "runner: agent: "), 1, "{:#?}", t.history);
+        // The agent, then the pull request step.
+        assert_eq!(nexts(env, &id), ["2", "4"]);
         assert_eq!(gives(env, &id, "2").await, 1);
     }
 
@@ -8146,7 +8426,7 @@ mod restart {
         runner.wait_idle().await;
         let t = ticket(env, &id);
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-        assert_eq!(nexts(env, &id), ["2", "4"]);
+        assert_eq!(nexts(env, &id), ["2", "4", "5"]);
         assert_eq!(gives(env, &id, "4").await, 1);
         assert!(env.fake.sim().typed(&id).is_empty());
     }
@@ -8175,7 +8455,7 @@ mod restart {
             (&starts[0][3], "resume")
         );
         assert_eq!(starts[1].last().unwrap(), NEXT_COMMAND_PLUGIN);
-        assert_eq!(nexts(env, &id), ["2", "2"]);
+        assert_eq!(nexts(env, &id), ["2", "2", "4"]);
         assert_eq!(gives(env, &id, "2").await, 2);
     }
 
@@ -8199,7 +8479,7 @@ mod restart {
             (&starts[0][3], "resume")
         );
         assert_eq!(starts[1].last().unwrap(), NEXT_COMMAND_PLUGIN);
-        assert_eq!(nexts(&env, &id), ["2", "2"]);
+        assert_eq!(nexts(&env, &id), ["2", "2", "4"]);
         assert_eq!(gives(&env, &id, "2").await, 2);
     }
 
@@ -8261,9 +8541,10 @@ mod restart {
             .into_iter()
             .filter(|c| c["op"] == "next")
             .collect();
-        assert_eq!(n.len(), 2, "{n:?}");
+        assert_eq!(n.len(), 3, "{n:?}");
         assert_eq!(n[1]["step"], "2");
         assert_eq!(n[1]["prompt"], continue_prompt("2"));
+        assert_eq!(n[2]["kind"], "pull_request");
     }
 
     #[tokio::test(start_paused = true)]
@@ -8353,8 +8634,8 @@ mod restart {
         runner.wait_idle().await;
         let t = ticket(env, &id);
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-        assert_eq!(env.fake.sim().typed(&id), ["postgres"]);
-        assert_eq!(nexts(env, &id), ["2"]);
+        assert_eq!(env.fake.sim().typed(&id)[0], "postgres");
+        assert_eq!(nexts(env, &id), ["2", "4"]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -8716,7 +8997,8 @@ mod messages {
         );
         env.fake.sim().asks(&id, "which db?");
         bounded(env.runner.wait_idle()).await;
-        assert_eq!(env.fake.sim().typed(&id), ["postgres"]);
+        // The answer, then `/next` for the pull request step.
+        assert_eq!(env.fake.sim().typed(&id), ["postgres", NEXT_COMMAND_PLUGIN]);
         let t = ticket(&env, &id);
         assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
         assert!(
@@ -8764,8 +9046,9 @@ mod messages {
             .into_iter()
             .filter(|c| c["op"] == "next")
             .collect();
-        assert_eq!(next.len(), 1);
+        assert_eq!(next.len(), 2);
         assert_eq!(next[0]["kind"], "follow_up");
+        assert_eq!(next[1]["kind"], "pull_request");
         assert!(next[0]["prompt"].as_str().unwrap().contains("fix the typo"));
         assert_eq!(ticket(&env, &id).status, Status::InReview);
         assert!(env.state.ticket(&id).queue.is_empty());
@@ -8793,9 +9076,11 @@ mod messages {
         // The reset ended the old steering: `/next` gives the follow-up at once.
         assert_eq!(env.fake.sim().typed(&id), ["hello", NEXT_COMMAND_PLUGIN]);
         let p = given_prompts(&env.fake, &id);
-        assert_eq!(p.len(), 1);
+        assert_eq!(p.len(), 2);
         assert!(p[0].contains("fix the typo") && !p[0].contains("and the docs"));
-        // Its report came before an idle stop: the held one is the next follow-up's.
+        assert!(!p[1].contains("and the docs"));
+        // Its report came before an idle stop, and the pull request step types no held
+        // message: the held one is the next follow-up's.
         let t = ticket(&env, &id);
         assert_eq!(t.status, Status::Queued, "{:#?}", t.history);
         assert_eq!(queue_texts(&env, &id), ["and the docs"]);
@@ -9174,7 +9459,8 @@ mod attach {
             .into_iter()
             .filter(|c| c["op"] == "next")
             .count();
-        assert_eq!(nexts, 2);
+        // The agent step twice, then the pull request step.
+        assert_eq!(nexts, 3);
     }
 
     #[tokio::test(start_paused = true)]

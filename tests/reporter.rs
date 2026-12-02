@@ -91,8 +91,23 @@ fn write_next(dir: &Path, step: &str, kind: &str, prompt: &str) {
 }
 
 #[test]
-fn step_done_pass_on_the_agent_step_needs_a_pr_url() {
-    let d = setup("3", "agent");
+fn step_done_pass_on_the_agent_step_needs_no_pr_url() {
+    // The pull request is the last step's.
+    for kind in ["agent", "follow_up"] {
+        let d = setup("3", kind);
+        let r = call(
+            d.path(),
+            "step_done",
+            json!({"step":"3","result":"pass","summary":"ok"}),
+        );
+        assert_ne!(r["isError"], true, "{kind}: {r}");
+        assert_eq!(events(d.path()).len(), 1, "{kind}");
+    }
+}
+
+#[test]
+fn step_done_pass_on_the_pull_request_step_needs_a_pr_url() {
+    let d = setup("3", "pull_request");
     let r = call(
         d.path(),
         "step_done",
@@ -101,18 +116,6 @@ fn step_done_pass_on_the_agent_step_needs_a_pr_url() {
     assert_eq!(r["isError"], true);
     assert!(text(&r).contains("needs `pr_url`"), "{}", text(&r));
     assert!(events(d.path()).is_empty());
-}
-
-#[test]
-fn step_done_pass_on_a_follow_up_needs_a_pr_url() {
-    let d = setup("3", "follow_up");
-    let r = call(
-        d.path(),
-        "step_done",
-        json!({"step":"3","result":"pass","summary":"ok"}),
-    );
-    assert_eq!(r["isError"], true);
-    assert!(text(&r).contains("needs `pr_url`"));
     let r = call(
         d.path(),
         "step_done",

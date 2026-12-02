@@ -488,6 +488,14 @@ pub fn describe(sel: &Selection) -> String {
         &none,
     );
     defs(&mut out, n, "after", &sel.after, &sel.budget);
+    // The agent's session opens the pull request, with the agent's budget.
+    line(
+        &mut out,
+        n,
+        ("last", crate::playbook::PULL_REQUEST, "built-in"),
+        None,
+        &sel.budget,
+    );
     if !sel.on_roadblock.is_empty() {
         out.push_str("on a retry, first:\n");
         defs(&mut out, n, "on_roadblock", &sel.on_roadblock, &sel.budget);
@@ -862,6 +870,10 @@ attempts = 3
         assert!(out.contains("4. check  check-result  (built-in)\n"));
         assert!(out.contains("(instruction)\n      Check the README.\n"));
         assert!(out.contains("(skill)\n      pre-pr\n"));
+        // The pull request is opened last, after every `after` step.
+        assert!(out.contains("7. last  pull request  (built-in)\n"), "{out}");
+        assert!(out.find("pre-pr").unwrap() < out.find("pull request").unwrap());
+        assert!(out.find("pull request").unwrap() < out.find("on a retry").unwrap());
         assert!(out.contains("on_roadblock"));
         assert!(out.ends_with("retries: 3\n"));
     }

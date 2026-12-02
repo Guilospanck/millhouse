@@ -41,7 +41,22 @@ fn shows_fitting_file_and_steps() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("files: m.toml"), "{text}");
     assert!(text.contains("after  cargo test  (run)"), "{text}");
+    // The pull request is opened last, after every check.
+    assert!(text.contains("5. last  pull request  (built-in)"), "{text}");
     assert!(text.contains("retries: 2"), "{text}");
+}
+
+#[test]
+fn built_in_steps_end_with_the_pull_request() {
+    let home = home_with_ticket();
+    let out = show(&home, "T-0001");
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("3. check  check-result  (built-in)"),
+        "{text}"
+    );
+    assert!(text.contains("4. last  pull request  (built-in)"), "{text}");
 }
 
 #[test]

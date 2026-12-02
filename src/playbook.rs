@@ -58,9 +58,13 @@ fn legacy_ticket_dir() -> String {
 pub const RULE_WORK_DIR: &str =
     "Work only inside the project directory, on the branch named below. Touch nothing outside it.";
 pub const RULE_PUSH: &str = "Commit your work and push that branch to origin.";
-pub const RULE_PR: &str = "Open a pull request with `gh pr create`; if a pull request for the branch is already open, update it instead.";
+/// The agent's rule: the pull request is the last step's, once every check has passed.
+pub const RULE_NO_PR: &str = "Do not open a pull request: millhouse asks for one in a later step, once every check has passed.";
+/// The [`PULL_REQUEST`] step's rule.
+pub const RULE_PR: &str = "Open a pull request for the branch with `gh pr create`, with a clear title and a description of what changed and how it was checked. If a pull request for the branch is already open (a follow-up run or a retry), update its description if needed and do not open another.";
 pub const RULE_NO_MERGE: &str = "Never merge the pull request.";
-pub const RULE_REPORT_AGENT: &str = "When finished, call `step_done` with this step's ID, result `pass`, a one-paragraph summary and `pr_url`; if you cannot complete the ticket, call `step_stuck` with the reason.";
+pub const RULE_REPORT_AGENT: &str = "When finished, call `step_done` with this step's ID, result `pass` and a one-paragraph summary; if you cannot complete the ticket, call `step_stuck` with the reason.";
+pub const RULE_REPORT_PR: &str = "When finished, call `step_done` with this step's ID, result `pass`, a one-paragraph summary and the pull request's URL as `pr_url`; if you cannot open or update it, call `step_stuck` with the reason.";
 pub const RULE_REPORT_VERDICT: &str = "When finished, call `step_done` with this step's ID and result `pass` if the step succeeded or `fail` (with the reason in the summary) if it did not.";
 pub const RULE_ASK: &str = "If you cannot go on without the owner's decision, call `ask_owner` with this step's ID and your question, then stop; the answer comes as your next prompt. Ask only what you cannot find out yourself. Only the main agent asks; a sub-agent reports back to it.";
 /// The prompt that resumes a step after a usage limit; `{id}` is the step's ID.
@@ -272,6 +276,8 @@ pub enum Phase {
     Agent,
     After,
     OnRoadblock,
+    /// The [`PULL_REQUEST`] step, after every `after` step.
+    Last,
 }
 
 /// What a step does.
@@ -285,8 +291,9 @@ pub enum Action {
         #[serde(default, skip_serializing)]
         verdict: bool,
     },
-    /// Judge the agent's report (held since its step passed): a pass with a pull request
-    /// goes on, anything else is a roadblock.
+    /// Judge the agent's report (held since its step passed): a pass goes on, anything
+    /// else is a roadblock. In a plan saved before the [`PULL_REQUEST`] step (no `last`
+    /// steps) the pass must carry the pull request, which ends the run.
     CheckResult,
     /// Type `prompt` into the ticket's interactive session. `budget` is the step's own
     /// model and effort; when they differ from the session's, the prompt asks for a
@@ -303,12 +310,14 @@ pub enum Action {
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptKind {
-    /// The main agent's work: ends with a pull request or "stuck".
+    /// The main agent's work: ends with a pass (its work pushed) or "stuck".
     Agent,
     /// A step that passes or fails.
     Verdict,
     /// The owner's message after the work ended.
     FollowUp,
+    /// The [`PULL_REQUEST`] step: passes only with the pull request's URL.
+    PullRequest,
 }
 
 impl PromptKind {
@@ -317,6 +326,7 @@ impl PromptKind {
             PromptKind::Agent => "agent",
             PromptKind::Verdict => "verdict",
             PromptKind::FollowUp => "follow_up",
+            PromptKind::PullRequest => "pull_request",
         }
     }
 }
@@ -352,7 +362,12 @@ pub struct SavedPlan {
     pub after: Vec<PlanStep>,
     /// The resolved `on_roadblock` steps, appended before each retry.
     pub on_roadblock: Vec<PlanStep>,
-    /// The pull request of the last passed `check-result`.
+    /// The last steps (the [`PULL_REQUEST`] step), appended again after `after` on each
+    /// retry. Empty in a plan saved before that step existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last: Vec<PlanStep>,
+    /// The pull request of this try: the passed [`PULL_REQUEST`] step's (or, in a plan
+    /// saved before it, the last passed `check-result`'s).
     pub pr_url: Option<String>,
     /// Run start, UTC, `YYYYMMDDTHHMMSS`.
     pub started: String,
@@ -407,6 +422,8 @@ pub struct Resumed {
 
 const AGENT: &str = "agent";
 const CHECK_RESULT: &str = "check-result";
+/// The last step: the session opens (or updates) the pull request, once every check passed.
+pub const PULL_REQUEST: &str = "pull request";
 
 fn step_argv(project_dir: &str, cmd: &[&str]) -> Vec<String> {
     ["sh", "-c", STEP_SCRIPT, "sh", project_dir]
@@ -481,7 +498,7 @@ impl Resolver<'_> {
 }
 
 /// The list for a ticket: `prepare`, the `before` steps, `agent`, `check-result`, the
-/// `after` steps. `default_max_secs` (the context's `stage_max_secs`) applies to every
+/// `after` steps, [`PULL_REQUEST`]. `default_max_secs` (the context's `stage_max_secs`) applies to every
 /// step without its own.
 pub fn build_plan(
     sel: &Selection,
@@ -535,6 +552,16 @@ pub fn build_plan(
     ));
     let after = r.steps(&sel.after, Phase::After);
     steps.extend(after.iter().cloned());
+    // The agent's budget: the same session, with no sub-agent.
+    let last = vec![prompt_step(
+        PULL_REQUEST,
+        Phase::Last,
+        &pr_prompt(t, &project_dir, attachments),
+        PromptKind::PullRequest,
+        sel.budget.clone(),
+        default_max_secs,
+    )];
+    steps.extend(last.iter().cloned());
     SavedPlan {
         steps,
         index: 0,
@@ -542,6 +569,7 @@ pub fn build_plan(
         attempts: sel.attempts,
         on_roadblock: r.steps(&sel.on_roadblock, Phase::OnRoadblock),
         after,
+        last,
         project_dir,
         agent_prompt: prompt,
         pr_url: None,
@@ -560,9 +588,9 @@ pub fn build_plan(
 
 /// A follow-up run's list: [`build_plan`]'s, without the `before` steps, and with the
 /// agent step replaced by [`FOLLOW_UP`], which gives the session the owner's message
-/// `first` (then the report rule, and the ticket's pull request when it has one).
-/// `check-result` stays, even with no `after` steps: only it ends a run with a pull
-/// request. A retry is the agent's prompt, ending with the owner's message, given to the
+/// `first` (then the report rule). `check-result` and [`PULL_REQUEST`] stay, even with no
+/// `after` steps: only the last ends a run with a pull request (it updates the ticket's
+/// known one). A retry is the agent's prompt, ending with the owner's message, given to the
 /// same session.
 #[allow(clippy::too_many_arguments)]
 pub fn follow_up_plan(
@@ -592,10 +620,7 @@ pub fn follow_up_plan(
     if let Some(Action::Exec { argv, .. }) = p.steps.first_mut().map(|s| &mut s.action) {
         *argv.last_mut().expect("prepare has arguments") = "follow".into();
     }
-    let mut line = format!("{FOLLOW_UP_LEAD}{first}\n\n{RULE_REPORT_AGENT}");
-    if let Some(url) = &t.pr_url {
-        line.push_str(&format!(" Your pull request is {url}: give it as pr_url."));
-    }
+    let line = format!("{FOLLOW_UP_LEAD}{first}\n\n{RULE_REPORT_AGENT}");
     let agent = p
         .steps
         .iter_mut()
@@ -644,6 +669,9 @@ pub fn legacy_plan(
     if let Some(Action::Exec { argv, .. }) = p.steps.first_mut().map(|s| &mut s.action) {
         argv[7] = String::new();
     }
+    // Before the pull request was a step of its own.
+    p.steps.retain(|s| s.phase != Phase::Last);
+    p.last.clear();
     p.ticket_dir = TicketFiles::legacy().dir;
     p.project_dir = format!("/sandbox/{project}");
     p.hooks = false;
@@ -661,7 +689,7 @@ impl SavedPlan {
 
     /// `step` failed with `detail` (already cut to length by the caller). If a retry
     /// remains, append it whole (the `on_roadblock` steps, `agent (try N)`, `check-result`,
-    /// the `after` steps) and return true; otherwise change nothing and return false.
+    /// the `after` steps, the `last` ones) and return true; otherwise change nothing and return false.
     /// The retry is a prompt to the same session.
     pub fn roadblock(&mut self, step: &str, detail: &str) -> bool {
         if self.attempt > self.attempts {
@@ -684,6 +712,7 @@ impl SavedPlan {
             &self.agent_budget,
         ));
         self.steps.extend(self.after.iter().cloned());
+        self.steps.extend(self.last.iter().cloned());
         self.pr_url = None;
         self.report = None;
         true
@@ -759,7 +788,7 @@ pub fn agent_prompt(ticket: &Ticket, project_dir: &str, attachments: &Attachment
         &[
             RULE_WORK_DIR.into(),
             RULE_PUSH.into(),
-            RULE_PR.into(),
+            RULE_NO_PR.into(),
             RULE_NO_MERGE.into(),
             RULE_REPORT_AGENT.into(),
             RULE_ASK.into(),
@@ -769,6 +798,32 @@ pub fn agent_prompt(ticket: &Ticket, project_dir: &str, attachments: &Attachment
         project_dir,
         attachments,
     );
+    p.push_str(&ticket_block(ticket));
+    p
+}
+
+/// The [`PULL_REQUEST`] step's prompt; it names the ticket's known pull request.
+pub fn pr_prompt(ticket: &Ticket, project_dir: &str, attachments: &AttachmentNote) -> String {
+    let mut p = prompt_head(
+        "The work on this ticket is done and every check passed. Open its pull request.",
+        &[
+            RULE_WORK_DIR.into(),
+            RULE_PUSH.into(),
+            RULE_PR.into(),
+            RULE_NO_MERGE.into(),
+            RULE_REPORT_PR.into(),
+            RULE_ASK.into(),
+            RULE_UNTRUSTED.into(),
+        ],
+        ticket,
+        project_dir,
+        attachments,
+    );
+    if let Some(url) = &ticket.pr_url {
+        p.push_str(&format!(
+            "The branch's pull request is {url}: update it if needed, do not open another, and give it as pr_url.\n"
+        ));
+    }
     p.push_str(&ticket_block(ticket));
     p
 }
@@ -877,7 +932,7 @@ fn skill_task(skill: &str) -> String {
 pub fn retry_prompt(base: &str, step: &str, detail: &str) -> String {
     let mut p = base.to_string();
     p.push_str(&format!(
-        "\nThis is a retry. An earlier try failed at the step `{step}`. Its last output is in the untrusted block below. A pull request for the branch may already be open: update it rather than opening another.\n"
+        "\nThis is a retry. An earlier try failed at the step `{step}`. Its last output is in the untrusted block below.\n"
     ));
     p.push_str(&untrusted_block(detail, "UNTRUSTED STEP OUTPUT"));
     p
@@ -1903,7 +1958,7 @@ mod tests {
         for c in [
             RULE_WORK_DIR,
             RULE_PUSH,
-            RULE_PR,
+            RULE_NO_PR,
             RULE_NO_MERGE,
             RULE_REPORT_AGENT,
             RULE_ASK,
@@ -2013,10 +2068,16 @@ mod tests {
             None,
             "20261120T101500".into(),
         );
-        assert_eq!(names(&p), ["prepare", "agent", "check-result"]);
+        assert_eq!(
+            names(&p),
+            ["prepare", "agent", "check-result", PULL_REQUEST]
+        );
         assert_eq!((p.index, p.attempt, p.attempts), (0, 1, 2));
         assert_eq!(p.steps[2].phase, Phase::Agent);
         assert_eq!(p.steps[2].action, Action::CheckResult);
+        assert_eq!(p.steps[3].phase, Phase::Last);
+        assert!(p.steps[3].claude);
+        assert_eq!(p.last, p.steps[3..]);
         assert_eq!(p.project_dir, "/sandbox/tickets/t-1/repo");
         assert_eq!(p.started, "20261120T101500");
         assert_eq!(p.pr_url, None);
@@ -2057,7 +2118,16 @@ mod tests {
         let p = full();
         assert_eq!(
             names(&p),
-            ["prepare", "b1", "agent", "check-result", "a1", "a2", "a3"]
+            [
+                "prepare",
+                "b1",
+                "agent",
+                "check-result",
+                "a1",
+                "a2",
+                "a3",
+                PULL_REQUEST
+            ]
         );
         let phases: Vec<&Phase> = p.steps.iter().map(|s| &s.phase).collect();
         assert_eq!(
@@ -2069,7 +2139,8 @@ mod tests {
                 &Phase::Agent,
                 &Phase::After,
                 &Phase::After,
-                &Phase::After
+                &Phase::After,
+                &Phase::Last
             ]
         );
         assert!(!verdict(&p.steps[1]) && !verdict(&p.steps[4]));
@@ -2080,11 +2151,14 @@ mod tests {
         assert_eq!(kind(&p.steps[2]), PromptKind::Agent);
         assert_eq!(kind(&p.steps[5]), PromptKind::Verdict);
         assert_eq!(kind(&p.steps[6]), PromptKind::Verdict);
+        assert_eq!(kind(&p.steps[7]), PromptKind::PullRequest);
+        assert_eq!(p.steps[7].max_secs, Some(900));
         // max_secs: the step's own, else the default.
         assert_eq!(p.steps[4].max_secs, Some(60));
         assert_eq!(p.steps[5].max_secs, Some(900));
         assert_eq!(p.steps[2].max_secs, Some(900));
-        assert_eq!(p.after, p.steps[4..]);
+        assert_eq!(p.after, p.steps[4..7]);
+        assert_eq!(p.last, p.steps[7..]);
         assert_eq!(names_of(&p.on_roadblock), ["r1"]);
         assert_eq!(p.on_roadblock[0].phase, Phase::OnRoadblock);
         assert_eq!(p.files, ["base.toml", "app.toml"]);
@@ -2190,12 +2264,20 @@ mod tests {
         });
         assert!(p.roadblock("a1", "tests failed"));
         assert_eq!(
-            names(&p)[7..],
-            ["r1", "agent (try 2)", "check-result", "a1", "a2", "a3"]
+            names(&p)[8..],
+            [
+                "r1",
+                "agent (try 2)",
+                "check-result",
+                "a1",
+                "a2",
+                "a3",
+                PULL_REQUEST
+            ]
         );
         assert_eq!(p.attempt, 2);
         assert_eq!((p.pr_url.clone(), p.report.clone()), (None, None));
-        let retry = &p.steps[8];
+        let retry = &p.steps[9];
         assert_eq!((&retry.phase, retry.max_secs), (&Phase::Agent, Some(900)));
         assert_eq!(
             retry.action,
@@ -2205,9 +2287,10 @@ mod tests {
                 budget: p.agent_budget.clone(),
             }
         );
-        assert_eq!(p.steps[9].action, Action::CheckResult);
-        assert_eq!(p.steps[10..], p.after[..]);
-        assert_eq!(p.steps[7], p.on_roadblock[0]);
+        assert_eq!(p.steps[10].action, Action::CheckResult);
+        assert_eq!(p.steps[11..14], p.after[..]);
+        assert_eq!(p.steps[14..], p.last[..]);
+        assert_eq!(p.steps[8], p.on_roadblock[0]);
 
         let before = p.steps.clone();
         assert!(!p.roadblock("a1", "again"));
@@ -2254,7 +2337,9 @@ mod tests {
         let r = retry_prompt(&base, "unit-tests", detail);
         assert!(r.starts_with(&base));
         assert!(r.contains("`unit-tests`"));
-        assert!(r.contains(RULE_PR));
+        assert!(r.contains(RULE_NO_PR));
+        // The pull request is the last step's: no wording that assumes one is open.
+        assert!(!r.contains("may already be open"), "{r}");
         only_inside(&r, "UNTRUSTED STEP OUTPUT", detail);
         // The block closes the prompt.
         assert!(
@@ -2439,6 +2524,8 @@ mod tests {
             }
         );
         assert_eq!(prompt_budget(&p.steps[6]), &agent);
+        // The pull request step: the agent's.
+        assert_eq!(prompt_budget(&p.steps[7]), &agent);
         // Run steps carry no budget: their argv ends with the command.
         assert_eq!(argv(&p.steps[1]).len(), 8);
         assert_eq!(argv(&p.steps[1])[7], "make deps");
@@ -2462,12 +2549,14 @@ mod tests {
                 ("a1", false),
                 ("a2", true),
                 ("a3", true),
+                (PULL_REQUEST, true),
                 ("r1", false),
                 ("agent (try 2)", true),
                 ("check-result", false),
                 ("a1", false),
                 ("a2", true),
                 ("a3", true),
+                (PULL_REQUEST, true),
             ]
         );
         // No budget: the steps carry none.
@@ -2530,7 +2619,10 @@ mod tests {
         };
         let p = follow_up(&sel, &ticket());
         assert!(p.interactive);
-        assert_eq!(names(&p), ["prepare", FOLLOW_UP, "check-result", "a1"]);
+        assert_eq!(
+            names(&p),
+            ["prepare", FOLLOW_UP, "check-result", "a1", PULL_REQUEST]
+        );
         // A follow-up keeps the ticket's event file.
         assert_eq!(argv(&p.steps[0]).last().map(String::as_str), Some("follow"));
         let s = &p.steps[1];
@@ -2557,34 +2649,96 @@ mod tests {
         // A retry is the agent's prompt that still knows the owner's message.
         let mut p = p;
         assert!(p.roadblock("check-result", "no pull request"));
-        assert_eq!(names(&p)[4..], ["agent (try 2)", "check-result", "a1"]);
-        let retry = prompt_of(&p, 4).unwrap();
+        assert_eq!(
+            names(&p)[5..],
+            ["agent (try 2)", "check-result", "a1", PULL_REQUEST]
+        );
+        let retry = prompt_of(&p, 5).unwrap();
         assert!(retry.contains("fix the typo"));
-        assert!(retry.starts_with("Millhouse step 5 (agent (try 2))."));
+        assert!(retry.starts_with("Millhouse step 6 (agent (try 2))."));
     }
 
     #[test]
     fn a_follow_up_plan_without_after_steps_still_checks_the_result() {
         let p = follow_up(&Selection::default(), &ticket());
-        assert_eq!(names(&p), ["prepare", FOLLOW_UP, "check-result"]);
+        assert_eq!(
+            names(&p),
+            ["prepare", FOLLOW_UP, "check-result", PULL_REQUEST]
+        );
     }
 
     #[test]
-    fn a_follow_up_gives_the_known_pull_request() {
+    fn a_follow_up_leaves_the_known_pull_request_to_the_last_step() {
         let mut t = ticket();
         t.pr_url = Some("https://github.com/o/app/pull/7".into());
         let p = follow_up(&Selection::default(), &t);
         let first = prompt_of(&p, 1).unwrap();
         assert!(
-            first.contains(&format!("fix the typo\n\n{RULE_REPORT_AGENT}")),
+            first.ends_with(&format!("fix the typo\n\n{RULE_REPORT_AGENT}")),
             "{first}"
+        );
+        assert!(!first.contains("pull/7"), "{first}");
+        // The last step updates that pull request rather than opening another.
+        let last = prompt_of(&p, 3).unwrap();
+        assert!(
+            last.contains(
+                "The branch's pull request is https://github.com/o/app/pull/7: update it if needed, do not open another, and give it as pr_url."
+            ),
+            "{last}"
         );
         assert!(
-            first.ends_with(
-                " Your pull request is https://github.com/o/app/pull/7: give it as pr_url."
-            ),
-            "{first}"
+            last.contains(RULE_PR) && last.contains(RULE_REPORT_PR),
+            "{last}"
         );
+    }
+
+    #[test]
+    fn the_agent_pushes_and_the_last_step_opens_the_pull_request() {
+        let p = full();
+        let agent = prompt_of(&p, 2).unwrap();
+        assert!(
+            agent.contains(RULE_PUSH) && agent.contains(RULE_NO_PR),
+            "{agent}"
+        );
+        assert!(agent.contains(RULE_NO_MERGE), "{agent}");
+        assert!(
+            !agent.contains(RULE_PR) && !agent.contains("pr_url"),
+            "{agent}"
+        );
+        let last = prompt_of(&p, 7).unwrap();
+        assert!(
+            last.starts_with("Millhouse step 8 (pull request)."),
+            "{last}"
+        );
+        for rule in [RULE_PR, RULE_NO_MERGE, RULE_REPORT_PR, RULE_UNTRUSTED] {
+            assert!(last.contains(rule), "{rule}: {last}");
+        }
+        assert!(last.contains("Branch: millhouse/t-1"), "{last}");
+        assert!(last.contains("gh pr create"), "{last}");
+        // No pull request known: nothing named.
+        assert!(!last.contains("The branch's pull request is"), "{last}");
+        only_inside(&last, "UNTRUSTED TICKET DATA", "Users cannot log in.");
+        // The agent's budget, so no sub-agent note.
+        let Action::Prompt { kind, budget, .. } = &p.steps[7].action else {
+            panic!("the last step is not a prompt step");
+        };
+        assert_eq!((*kind, budget), (PromptKind::PullRequest, &p.agent_budget));
+    }
+
+    #[test]
+    fn a_plan_saved_before_the_last_step_loads_and_retries_without_it() {
+        let mut p = full();
+        p.steps.pop();
+        p.last.clear();
+        let mut v: Value = serde_json::to_value(&p).unwrap();
+        // A plan saved then has no `last` key at all.
+        assert!(v.get("last").is_none(), "{v}");
+        v.as_object_mut().unwrap().remove("last");
+        let mut back: SavedPlan = serde_json::from_value(v).unwrap();
+        assert_eq!(back, p);
+        assert!(back.roadblock("a1", "x"));
+        assert_eq!(names(&back).last(), Some(&"a3"));
+        assert!(!names(&back).contains(&PULL_REQUEST));
     }
 
     // ---- Task 6: steps as prompts ----
