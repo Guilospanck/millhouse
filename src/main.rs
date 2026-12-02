@@ -9,6 +9,7 @@ use millhouse::runner_state::RunnerStatus;
 use millhouse::setup::{
     RealOptions, RealProbe, RealShell, SetupOpts, all_clear, render, run_setup,
 };
+use millhouse::stop::OSH_NOTE;
 use millhouse::store::Store;
 use millhouse::tui::client::{server_port, server_token};
 use millhouse::watch;
@@ -97,6 +98,19 @@ enum Command {
     /// Prints `not running` when no server holds the lock. After a stop it prints:
     /// agents running in osh keep running (their sandboxes and tmux sessions were not stopped)
     Stop,
+    /// Stop the server, delete millhouse's data and start the server again (an empty board).
+    ///
+    /// Deletes the ticket files and attachment folders in `tickets_dir` (nothing else there)
+    /// and, in the config folder, `projects/`, `runs/`, `runner-state.json`, `usage.json`,
+    /// `tui.toml`, `github-tokens.toml` and `serve.log`. Keeps `config.toml`, `token`,
+    /// `playbooks/`, `osh-token`, `osh-sync-cwd/`, `shares/` and the ticket id counter.
+    /// Asks you to type `reset` first. Agents running in osh keep running (their sandboxes
+    /// and tmux sessions are not stopped).
+    Reset {
+        /// Do not ask (needed when stdin is not a terminal).
+        #[arg(long)]
+        yes: bool,
+    },
     /// Inspect playbooks.
     Playbook {
         #[command(subcommand)]
@@ -427,10 +441,6 @@ fn serve_detach(tickets_dir: Option<&std::path::Path>) -> std::io::Result<ExitCo
 /// How long a shutdown waits for open requests before it ends the process.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
-/// The note `stop` prints after it stopped a server.
-const OSH_NOTE: &str =
-    "agents running in osh keep running (their sandboxes and tmux sessions were not stopped)";
-
 fn stop() -> std::io::Result<ExitCode> {
     let home = config::default_home()?;
     match millhouse::stop::stop(&home, Duration::from_secs(10), Duration::from_secs(5))? {
@@ -439,6 +449,33 @@ fn stop() -> std::io::Result<ExitCode> {
         millhouse::stop::Stopped::Forced => println!("stopped (forced)\n{OSH_NOTE}"),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn reset(yes: bool) -> std::io::Result<ExitCode> {
+    let home = config::default_home()?;
+    let cfg = Config::load_or_init(&home, None)?;
+    let tickets_dir = cfg.tickets_dir.clone();
+    let user_home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Err(e) = millhouse::reset::check_tickets_dir(&tickets_dir, user_home.as_deref()) {
+        eprintln!("{e}");
+        return Ok(ExitCode::from(millhouse::reset::EXIT_REFUSED));
+    }
+    let plan = millhouse::reset::plan(&home, &tickets_dir);
+    let code = millhouse::reset::run(
+        &plan,
+        &tickets_dir,
+        yes,
+        std::io::stdin().is_terminal(),
+        &mut std::io::stdin().lock(),
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+        || millhouse::stop::stop(&home, Duration::from_secs(10), Duration::from_secs(5)),
+        || match mcp_admin::detach(&home, None, Duration::from_secs(10))? {
+            mcp_admin::Detached::Failed(reason) => Err(std::io::Error::other(reason)),
+            started => Ok(started.to_json().to_string()),
+        },
+    )?;
+    Ok(ExitCode::from(code))
 }
 
 async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<()> {
@@ -618,6 +655,7 @@ async fn main() -> ExitCode {
             .await
             .map(|()| ExitCode::SUCCESS),
         Command::Stop => stop(),
+        Command::Reset { yes } => reset(yes),
         Command::Setup { yes, tickets_dir } => setup(yes, tickets_dir).await,
         Command::Answer { ticket_id, text } => answer(&ticket_id, &text).await,
         Command::Project { command } => project(command).await,

@@ -32,6 +32,15 @@ The server listens on 127.0.0.1 only.
 
 The MCP tool `add_attachment` takes the file either as `content_base64`, which works for any file and is the general route, or as `path`: an absolute path the server reads itself. `path` mode only reads regular files inside one of the `attachment_roots` folders; it refuses symlinks, any path with a hidden (dot) component, and anything inside the tickets folder or the config folder.
 
+## Stop and reset
+
+- `millhouse stop` asks the server to shut down (`POST /api/shutdown`), waits up to 10 s, then sends SIGTERM and, 5 s later, SIGKILL. It prints `not running` when no server holds the lock, else `stopped` (or `stopped (forced)`). Exit 0 when the server is gone, 1 otherwise.
+- `millhouse reset [--yes]` stops the server, deletes millhouse's data and starts the server again (`serve --detach`), leaving an empty board. It lists what it will delete and keep, then asks `type reset to continue:` (anything else aborts, exit 1). Without a terminal it refuses (exit 2) unless `--yes` is given. If the server cannot be stopped, nothing is deleted.
+  - Deleted: in `tickets_dir`, only the ticket files (`T-<n>.md`), their `T-<n>.attachments/` folders and leftover temp files; in the config folder, `projects/`, `runs/`, `runner-state.json`, `usage.json`, `tui.toml`, `github-tokens.toml` and `serve.log`.
+  - Kept: `config.toml`, `token`, `playbooks/`, `osh-token`, `osh-sync-cwd/`, `shares/`, the ticket id counter (`.next-id` in `tickets_dir`, so an id is never reused) and every other file in `tickets_dir`. Not touched: sandboxes and their tmux sessions, osh secrets, the Claude MCP registration, anything on GitHub.
+  - It refuses a `tickets_dir` that is `/`, your home folder or not a folder. When `tickets_dir` is under `/tmp` it warns that macOS empties that folder and suggests a persistent one (it does not change the config).
+- Both print the note: agents running in osh keep running (their sandboxes and tmux sessions were not stopped).
+
 ## Config keys
 
 `~/.config/millhouse/config.toml` (written on the first run):

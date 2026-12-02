@@ -7,6 +7,10 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+/// The note `stop` and `reset` print: stopping the server leaves osh's agents alone.
+pub const OSH_NOTE: &str =
+    "agents running in osh keep running (their sandboxes and tmux sessions were not stopped)";
+
 /// What `stop` found and did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stopped {

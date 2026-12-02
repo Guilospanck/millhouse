@@ -8,10 +8,10 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-const CONFIG_FILE: &str = "config.toml";
-const TOKEN_FILE: &str = "token";
+pub const CONFIG_FILE: &str = "config.toml";
+pub const TOKEN_FILE: &str = "token";
 const TOKEN_BYTES: usize = 32;
-const OSH_TOKEN_FILE: &str = "osh-token";
+pub const OSH_TOKEN_FILE: &str = "osh-token";
 const SERVE_LOCK_FILE: &str = "serve.lock";
 
 fn default_port() -> u16 {

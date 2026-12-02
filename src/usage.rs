@@ -13,7 +13,7 @@ use time::OffsetDateTime;
 
 use crate::ticket::Context;
 
-const FILE: &str = "usage.json";
+pub const FILE: &str = "usage.json";
 
 /// One rate limit window (`seven_day`, `five_hour`, ...).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

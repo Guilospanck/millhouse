@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime, PrimitiveDateTime};
 
 /// The folder under the millhouse home that holds every ticket's runs.
-const RUNS_DIR: &str = "runs";
+pub const RUNS_DIR: &str = "runs";
 const RUN_FILE: &str = "run.json";
 /// At most this much of one step is saved.
 const SAVE_CAP: u64 = 32 * 1024 * 1024;

@@ -182,6 +182,21 @@ fn number_with_suffix(name: &str, suffix: &str) -> Option<u64> {
     id[2..].parse().ok()
 }
 
+/// Is `name` something the store itself writes into the tickets folder: a ticket file
+/// `T-<n>.md`, an attachments folder `T-<n>.attachments`, or a leftover temp file
+/// (`.T-<n>.tmp`, `.next-id.tmp`)? `.next-id` is not included: it is the id high-water
+/// mark, which `millhouse reset` keeps so an id is never reused. Used by `millhouse reset`
+/// to delete nothing else.
+pub fn is_store_entry(name: &str) -> bool {
+    ticket_number(name).is_some()
+        || number_with_suffix(name, ".attachments").is_some()
+        || name == format!("{NEXT_ID}.tmp")
+        || name
+            .strip_prefix('.')
+            .and_then(|n| n.strip_suffix(".tmp"))
+            .is_some_and(valid_id)
+}
+
 fn ticket_number(file_name: &str) -> Option<u64> {
     number_with_suffix(file_name, ".md")
 }
