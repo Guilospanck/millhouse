@@ -244,3 +244,5 @@ Program names must be plain words: letters, digits and `_ . / - + @ %`; a `~` pa
 - `check-go` tests the menu itself. `clean` removes the build output only, never the tickets folder or the config.
 
 Tickets can be queued and handled by the runner.
+
+Current time: 2026-12-02 17:58
