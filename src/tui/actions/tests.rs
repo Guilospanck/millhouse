@@ -1235,11 +1235,34 @@ async fn click_hide_key_hides_part() {
 }
 
 #[tokio::test]
-async fn click_on_live_hide_key_zooms_it() {
+async fn the_agents_hide_key_hides_and_shows_it() {
     let mut f = fix();
     f.act(Action::Hide(Part::Live)).await;
-    assert_eq!(f.layout.zoom, Some(Part::Live));
+    assert_eq!(f.layout.zoom, None);
+    assert!(!f.layout.visible(Part::Live));
+    f.act(Action::Hide(Part::Live)).await;
     assert!(f.layout.visible(Part::Live));
+}
+
+#[tokio::test]
+async fn hiding_the_agents_part_leaves_the_session() {
+    let mut f = fix();
+    f.app.in_session = true;
+    f.layout.focus = Part::Live;
+    f.act(Action::Hide(Part::Live)).await;
+    assert!(!f.app.in_session);
+    assert_eq!(f.layout.focus, Part::Board);
+}
+
+#[tokio::test]
+async fn zoomed_board_and_the_projects_key_keep_the_board_full_height() {
+    let mut f = fix();
+    f.layout.zoom = Some(Part::Board);
+    f.act(Action::Hide(Part::Left)).await;
+    assert!(f.layout.visible(Part::Board));
+    assert!(f.layout.visible(Part::Left));
+    assert!(!f.layout.visible(Part::Live));
+    assert!(!f.layout.visible(Part::Details));
 }
 
 #[tokio::test]

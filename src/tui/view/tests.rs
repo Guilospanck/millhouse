@@ -2336,3 +2336,31 @@ fn details_steps_summary_draws_current_and_earlier_runs() {
         assert!(t.contains(want), "missing {want}\n{t}");
     }
 }
+
+#[test]
+fn with_the_agents_part_hidden_the_board_takes_the_full_height() {
+    let a = app(vec![]);
+    let l = Layout {
+        hidden: std::collections::BTreeSet::from([Part::Live, Part::Details]),
+        ..Layout::default()
+    };
+    let (b, hits) = render(&a, &l, 120, 40);
+    let board = hits.part(Part::Board).expect("board drawn");
+    assert_eq!(board.height, 39, "the whole screen but the status row");
+    assert!(hits.part(Part::Live).is_none());
+    assert!(!all(&b).contains("agents"));
+}
+
+#[test]
+fn the_agents_title_shows_its_hide_key() {
+    let a = app(vec![]);
+    let (b, _) = render(&a, &Layout::default(), 120, 40);
+    let t = all(&b);
+    assert!(t.contains("agents"), "{t}");
+    let row = (0..40)
+        .map(|y| row(&b, y))
+        .find(|r| r.contains("╭ agents"))
+        .unwrap();
+    assert!(row.contains(" = ╮"), "{row}");
+    assert!(!row.contains(" z ╮"), "{row}");
+}

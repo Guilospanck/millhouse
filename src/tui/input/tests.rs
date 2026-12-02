@@ -454,3 +454,12 @@ fn tab_is_the_next_agent_only_in_the_agents_view() {
         assert_eq!(key_action(tab, ctx(p)), None, "{p:?}");
     }
 }
+
+#[test]
+fn equals_hides_the_agents_part_and_z_zooms() {
+    assert_eq!(
+        key_action(k('='), ctx(Part::Board)),
+        Some(Action::Hide(Part::Live))
+    );
+    assert_eq!(key_action(k('z'), ctx(Part::Live)), Some(Action::Zoom));
+}

@@ -15,6 +15,9 @@ pub enum Part {
     Details,
 }
 
+/// Every part, in screen order.
+pub const ALL: [Part; 4] = [Part::Left, Part::Board, Part::Live, Part::Details];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     pub hidden: BTreeSet<Part>,
@@ -40,38 +43,36 @@ struct File {
 }
 
 impl Layout {
-    /// Hide or show a part. The Live part cannot be hidden. Hiding the focused part
-    /// moves focus to the Board, or to Live when the Board is hidden too.
-    /// While a part is zoomed, pressing another part's key leaves the zoom and shows
-    /// the zoomed part beside that one (a tiling window manager): every other part
-    /// is hidden except Live, and focus goes to the part just pressed.
+    /// Hide or show a part; every part, the agents part (Live) included, can be hidden, but
+    /// never the last one on screen. Hiding the focused part moves focus to a visible part
+    /// (Board, then Live, Left, Details). While a part is zoomed, pressing another part's
+    /// key leaves the zoom and shows exactly the zoomed part and that one (a tiling window
+    /// manager), with focus on the part just pressed.
     pub fn toggle(&mut self, p: Part) {
         if let Some(z) = self.zoom
             && p != z
         {
             self.zoom = None;
-            self.hidden = [Part::Left, Part::Board, Part::Details]
-                .into_iter()
-                .filter(|q| *q != z && *q != p)
-                .collect();
+            self.hidden = ALL.into_iter().filter(|q| *q != z && *q != p).collect();
             self.focus = p;
             return;
         }
-        if p == Part::Live {
+        if self.hidden.remove(&p) {
             return;
         }
-        if !self.hidden.remove(&p) {
-            self.hidden.insert(p);
-            if self.zoom == Some(p) {
-                self.zoom = None;
-            }
-            if self.focus == p {
-                self.focus = if self.visible(Part::Board) {
-                    Part::Board
-                } else {
-                    Part::Live
-                };
-            }
+        if ALL.iter().all(|q| *q == p || self.hidden.contains(q)) {
+            return; // the last part on screen stays
+        }
+        self.hidden.insert(p);
+        if self.zoom == Some(p) {
+            self.zoom = None;
+        }
+        if self.focus == p
+            && let Some(q) = [Part::Board, Part::Live, Part::Left, Part::Details]
+                .into_iter()
+                .find(|q| self.visible(*q))
+        {
+            self.focus = q;
         }
     }
 
@@ -131,14 +132,33 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn live_part_cannot_be_hidden() {
+    fn the_agents_part_hides_like_any_other() {
         let mut l = Layout::default();
         l.toggle(Part::Live);
+        assert!(!l.visible(Part::Live));
+        l.toggle(Part::Live);
         assert!(l.visible(Part::Live));
-        l.toggle(Part::Left);
-        assert!(!l.visible(Part::Left));
-        l.toggle(Part::Left);
-        assert!(l.visible(Part::Left));
+    }
+
+    #[test]
+    fn the_last_visible_part_cannot_be_hidden() {
+        let mut l = Layout::default();
+        for p in [Part::Left, Part::Details, Part::Live] {
+            l.toggle(p);
+        }
+        assert_eq!(l.focus, Part::Board);
+        l.toggle(Part::Board);
+        assert!(l.visible(Part::Board), "nothing would be left on screen");
+    }
+
+    #[test]
+    fn hiding_the_focused_agents_part_moves_focus_to_a_visible_part() {
+        let mut l = Layout {
+            focus: Part::Live,
+            ..Layout::default()
+        };
+        l.toggle(Part::Live);
+        assert_eq!(l.focus, Part::Board);
     }
 
     #[test]
@@ -187,21 +207,31 @@ mod tests {
         assert!(!l.visible(Part::Details));
         assert_eq!(l.hidden, BTreeSet::from([Part::Board, Part::Details]));
         assert_eq!(l.focus, Part::Left);
+        // zoomed on projects, showing the agents part: projects + agents only
+        let mut l = Layout {
+            zoom: Some(Part::Left),
+            focus: Part::Left,
+            ..Layout::default()
+        };
+        l.toggle(Part::Live);
+        assert_eq!(l.hidden, BTreeSet::from([Part::Board, Part::Details]));
+        assert_eq!(l.focus, Part::Live);
     }
 
     #[test]
-    fn zoomed_board_plus_details_keeps_live() {
+    fn zoomed_board_plus_projects_shows_exactly_those_two() {
         let mut l = Layout {
             zoom: Some(Part::Board),
             ..Layout::default()
         };
-        l.toggle(Part::Details);
+        l.toggle(Part::Left);
         assert_eq!(l.zoom, None);
-        assert!(l.visible(Part::Board));
-        assert!(l.visible(Part::Details));
-        assert!(l.visible(Part::Live));
-        assert_eq!(l.hidden, BTreeSet::from([Part::Left]));
-        assert_eq!(l.focus, Part::Details);
+        assert_eq!(
+            l.hidden,
+            BTreeSet::from([Part::Details, Part::Live]),
+            "the agents part is hidden too, so the board keeps its full height"
+        );
+        assert_eq!(l.focus, Part::Left);
     }
 
     #[test]

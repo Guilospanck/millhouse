@@ -124,7 +124,10 @@ pub const KEYS: &[(&str, &str)] = &[
     ("e", "edit the ticket"),
     ("q", "queue the ticket"),
     ("u", "unqueue the ticket"),
-    ("[ / - / ]", "hide or show the left part / board / details"),
+    (
+        "[ / - / = / ]",
+        "hide or show the left part / board / agents / details",
+    ),
     ("z", "zoom the focused part (z or esc goes back)"),
     ("esc", "leave zoom"),
     (
@@ -233,6 +236,7 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
             '[' => Hide(Part::Left),
             '-' => Hide(Part::Board),
             ']' => Hide(Part::Details),
+            '=' => Hide(Part::Live),
             'z' => Zoom,
             't' if ctx.token_blocked || ctx.token_project => TokenDialog,
             't' => Shell,

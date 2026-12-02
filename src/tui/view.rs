@@ -86,7 +86,7 @@ pub fn hide_key(p: Part) -> char {
         Part::Left => '[',
         Part::Board => '-',
         Part::Details => ']',
-        Part::Live => 'z',
+        Part::Live => '=',
     }
 }
 
@@ -391,6 +391,17 @@ pub fn draw(f: &mut Frame, app: &App, layout: &Layout) -> HitMap {
     } else {
         (0, 0)
     };
+    // with neither the board nor the agents part shown, the side parts share the width
+    let (left_w, det_w) = match (
+        layout.visible(Part::Board) || layout.visible(Part::Live),
+        left_w > 0,
+        det_w > 0,
+    ) {
+        (false, true, true) => (w / 2, w - w / 2),
+        (false, true, false) => (w, 0),
+        (false, false, true) => (0, w),
+        _ => (left_w, det_w),
+    };
     let center = Rect::new(main.x + left_w, main.y, w - left_w - det_w, main.height);
     if left_w > 0 {
         part(
@@ -409,21 +420,24 @@ pub fn draw(f: &mut Frame, app: &App, layout: &Layout) -> HitMap {
             Rect::new(x, main.y, det_w, main.height),
         );
     }
-    if layout.visible(Part::Board) {
-        let mut bh = center.height * 9 / 20;
-        if center.height >= 10 {
-            bh = bh.max(6);
+    match (layout.visible(Part::Board), layout.visible(Part::Live)) {
+        (true, true) => {
+            let mut bh = center.height * 9 / 20;
+            if center.height >= 10 {
+                bh = bh.max(6);
+            }
+            part(
+                f,
+                &mut hits,
+                Part::Board,
+                Rect::new(center.x, center.y, center.width, bh),
+            );
+            let live = Rect::new(center.x, center.y + bh, center.width, center.height - bh);
+            part(f, &mut hits, Part::Live, live);
         }
-        part(
-            f,
-            &mut hits,
-            Part::Board,
-            Rect::new(center.x, center.y, center.width, bh),
-        );
-        let live = Rect::new(center.x, center.y + bh, center.width, center.height - bh);
-        part(f, &mut hits, Part::Live, live);
-    } else {
-        part(f, &mut hits, Part::Live, center);
+        (true, false) => part(f, &mut hits, Part::Board, center),
+        (false, true) => part(f, &mut hits, Part::Live, center),
+        (false, false) => {}
     }
     hits
 }

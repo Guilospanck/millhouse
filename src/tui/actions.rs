@@ -843,13 +843,10 @@ impl<A: ApiLike, T: Tmux> Actor<A, T> {
                 }
             }
             Action::Hide(p) => {
-                // the Live key zooms or unzooms itself, unless another part is zoomed:
-                // then it tiles beside that part like any other key
-                if p == Part::Live && layout.zoom.is_none_or(|z| z == Part::Live) {
-                    layout.focus = Part::Live;
-                    layout.zoom_toggle();
-                } else {
-                    layout.toggle(p);
+                layout.toggle(p);
+                if !layout.visible(Part::Live) {
+                    // the agent's session is not on screen any more
+                    app.in_session = false;
                 }
                 save_layout(app, layout, ui, now);
             }
