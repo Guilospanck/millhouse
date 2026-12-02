@@ -9013,6 +9013,33 @@ mod restart {
         assert_eq!(env.fake.sim().typed(&id), [NEXT_COMMAND_PLUGIN]);
     }
 
+    /// Asked before each step, a message is held and the owner hands back while the old
+    /// session is busy and the restart pending: the resumed session takes the message
+    /// first. Typed, it steers, which ends that hand-back as on the usual path (no
+    /// restart): the step waits for the owner's next hand-back, then is given once.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_hand_back_with_held_messages_during_a_pending_restart_acts_as_usual() {
+        use millhouse::runner::HandBack;
+        let env = setup(1);
+        let id = requeued_old_busy(&env, true).await;
+        assert_eq!(env.runner.message(&id, say("use v2")).await, Ok(Sent::Held));
+        assert_eq!(env.runner.hand_back(&id).await, Ok(HandBack::Cleared));
+        env.fake.sim().emit(&id, idle_stop());
+        eventually(|| !env.fake.sim().typed(&id).is_empty()).await;
+        polls(50).await;
+        assert_eq!(env.fake.sim().kills(&id), 1);
+        let starts = env.fake.sim().starts(&id);
+        assert_eq!(starts.len(), 2, "{starts:?}");
+        assert_ne!(starts[1].last().unwrap(), NEXT_COMMAND_PLUGIN);
+        assert_eq!(env.fake.sim().typed(&id), ["use v2"]);
+        assert_eq!(gives(&env, &id, "2").await, 0);
+        env.runner.hand_back(&id).await.unwrap();
+        given_times(&env, &id, "2", 1).await;
+        assert_eq!(env.fake.sim().typed(&id), ["use v2", NEXT_COMMAND_PLUGIN]);
+        polls(20).await;
+        assert_eq!(gives(&env, &id, "2").await, 1);
+    }
+
     /// A message held while the restart is pending is typed into the resumed session.
     #[tokio::test(start_paused = true)]
     async fn a_message_held_during_a_pending_restart_is_typed_after_it() {
