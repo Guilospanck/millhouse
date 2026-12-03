@@ -224,10 +224,14 @@ fn playbook_show(
     tickets_dir: Option<PathBuf>,
 ) -> std::io::Result<ExitCode> {
     let home = config::default_home()?;
+    let projects = millhouse::projects::project_names(&home.join(PROJECTS_DIR))?;
+    let configured = home.join("config.toml").exists();
+    let registered = |p: &str| projects.iter().find(|n| n.eq_ignore_ascii_case(p)).cloned();
+    let no_project = |p: &str| std::io::Error::other(format!("no project named {p:?}"));
     let project = match (id, project) {
-        (_, Some(p)) => Some(p.to_string()),
+        (_, Some(p)) => Some(registered(p).ok_or_else(|| no_project(p))?),
         (Some(id), None) => {
-            let (dir, max_bytes) = if home.join("config.toml").exists() {
+            let (dir, max_bytes) = if configured {
                 let cfg = Config::load_or_init(&home, tickets_dir)?;
                 (cfg.tickets_dir.clone(), cfg.max_attachment_bytes())
             } else {
@@ -247,25 +251,23 @@ fn playbook_show(
                 )));
             }
             let store = Store::open(dir, max_bytes)?.with_projects_dir(home.join(PROJECTS_DIR));
-            store
+            let ticket_project = store
                 .get(id)
                 .map_err(|e| std::io::Error::other(e.to_string()))?
-                .project
+                .project;
+            match ticket_project {
+                // With a config, the project must be registered; the registered
+                // spelling names the file. Without one, only a valid name is needed.
+                Some(p) if configured => Some(registered(&p).ok_or_else(|| no_project(&p))?),
+                p => p,
+            }
         }
         (None, None) => None,
     };
-    let projects = millhouse::projects::project_names(&home.join(PROJECTS_DIR))?;
     let pb_dir = home.join(runner::PLAYBOOKS_DIR);
-    if let (Some(p), None) = (&project, id)
-        && !projects.contains(p)
-    {
-        return Err(std::io::Error::other(format!("no project named {p:?}")));
-    }
     let file = match &project {
-        Some(p) if millhouse::projects::valid_name(p) => {
-            playbooks::load_project(&pb_dir, p).map_err(std::io::Error::other)?
-        }
-        _ => None,
+        Some(p) => playbooks::load_project(&pb_dir, p).map_err(std::io::Error::other)?,
+        None => None,
     };
     print!(
         "{}",

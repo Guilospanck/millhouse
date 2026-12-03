@@ -2618,7 +2618,10 @@ impl<T: OshTransport> Runner<T> {
         let Some(project) = &t.project else {
             return playbooks::Budget::default();
         };
-        match self.load_playbook(project).await {
+        let Ok((project, _)) = self.project_file(project) else {
+            return playbooks::Budget::default();
+        };
+        match self.load_playbook(&project).await {
             Ok(file) => playbooks::selection(file.as_ref()).budget,
             Err(_) => playbooks::Budget::default(),
         }
@@ -2829,24 +2832,20 @@ impl<T: OshTransport> Runner<T> {
             .map(str::trim)
             .filter(|p| !p.is_empty())
             .ok_or("ticket has no project")?;
-        let file = self.project_file(project)?;
+        let (project, file) = self.project_file(project)?;
         let ctx = self
             .inner
             .cfg
             .context(file.context)
             .ok_or_else(|| format!("no [contexts.{}] in config", context_name(file.context)))?;
-        Ok((
-            file.context,
-            ctx.clone(),
-            project.to_string(),
-            file.repo_url,
-        ))
+        Ok((file.context, ctx.clone(), project, file.repo_url))
     }
 
     /// The file of registered project `project`, read now. The name is matched without
     /// regard to case, as the store does; or why there is none (`needs a project: …`
     /// when the file is missing).
-    fn project_file(&self, project: &str) -> Result<ProjectFile, String> {
+    /// Returns the registered spelling with the file.
+    fn project_file(&self, project: &str) -> Result<(String, ProjectFile), String> {
         let missing = || format!("{NEEDS_A_PROJECT}: no project named \"{project}\"");
         let dir = self.inner.projects_dir.as_deref().ok_or_else(missing)?;
         let names = crate::projects::project_names(dir)
@@ -2856,7 +2855,7 @@ impl<T: OshTransport> Runner<T> {
             .find(|n| n.eq_ignore_ascii_case(project))
             .ok_or_else(missing)?;
         match read_project(dir, name) {
-            Ok(Some(f)) => Ok(f),
+            Ok(Some(f)) => Ok((name.clone(), f)),
             Ok(None) => Err(missing()),
             Err(e) => Err(reason_head("", &e)),
         }
@@ -2865,7 +2864,7 @@ impl<T: OshTransport> Runner<T> {
     /// The context of registered project `project`, read from its file now; or why there
     /// is none (`needs a project: …` when the file is missing).
     fn project_context(&self, project: &str) -> Result<Context, String> {
-        self.project_file(project).map(|f| f.context)
+        self.project_file(project).map(|(_, f)| f.context)
     }
 
     /// The context of `t`'s project, when it has a readable project file.

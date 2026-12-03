@@ -541,6 +541,12 @@ impl Store {
             .map(crate::projects::project_names)
     }
 
+    /// The registered spelling of `name`, or `None` when no such project is registered.
+    /// A store without a projects folder takes `name` as it is.
+    pub fn registered_name(&self, name: &str) -> Option<String> {
+        self.registered_project(name).ok()
+    }
+
     /// The registered spelling of `name` (names are unique without regard to case), or
     /// an error naming it. A store without a projects folder takes `name` as it is.
     fn registered_project(&self, name: &str) -> Result<String> {

@@ -41,6 +41,7 @@ fn home_with_ticket() -> TempDir {
         "+++\ntitle = \"t\"\nproject = \"millhouse\"\ncontext = \"personal\"\n+++\nbody\n",
     )
     .unwrap();
+    register(&home, "millhouse");
     home
 }
 
@@ -183,4 +184,31 @@ fn a_ticket_uses_only_its_projects_file() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("no playbook for this project"), "{text}");
     assert!(!text.contains("make"), "{text}");
+}
+
+#[test]
+fn ticket_with_an_unregistered_project_exits_1() {
+    let home = home_with_ticket();
+    std::fs::remove_file(home.path().join("projects/millhouse.toml")).unwrap();
+    register(&home, "other");
+    let out = show(&home, "T-0001");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no project named \"millhouse\""),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_ticket_project_in_another_case_uses_the_registered_file() {
+    let home = home_with_ticket();
+    std::fs::remove_file(home.path().join("projects/millhouse.toml")).unwrap();
+    register(&home, "MillHouse");
+    let pb = home.path().join("playbooks");
+    std::fs::create_dir(&pb).unwrap();
+    std::fs::write(pb.join("MillHouse.toml"), "").unwrap();
+    let out = show(&home, "T-0001");
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("file: MillHouse.toml"), "{text}");
 }

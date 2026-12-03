@@ -1319,8 +1319,9 @@ async fn ticket_plan(
     let (store, dir) = (s.store.clone(), s.playbooks_dir.clone());
     let sel = blocking(move || {
         let t = store.get(&id)?;
-        let file = match (dir, t.project.as_deref()) {
-            (Some(d), Some(p)) => playbooks::load_project(&d, p).unwrap_or_else(|e| {
+        let project = t.project.as_deref().and_then(|p| store.registered_name(p));
+        let file = match (dir, project) {
+            (Some(d), Some(p)) => playbooks::load_project(&d, &p).unwrap_or_else(|e| {
                 eprintln!("millhouse: {e}");
                 None
             }),

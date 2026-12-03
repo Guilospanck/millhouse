@@ -3111,6 +3111,53 @@ mod cockpit {
     }
 
     #[tokio::test]
+    async fn ticket_plan_uses_the_registered_spelling_of_the_project() {
+        let a = registered_app();
+        let home = a._dir.path().join("home");
+        std::fs::create_dir_all(home.join("playbooks")).unwrap();
+        std::fs::write(
+            home.join("playbooks/web.toml"),
+            "[[after]]\nrun = \"true\"\n",
+        )
+        .unwrap();
+        let app = millhouse::http::router_with_plans(
+            a.store.clone(),
+            TOKEN.to_string(),
+            a.web.clone(),
+            a.changes.clone(),
+            millhouse::mcp::HostPaths::default(),
+            RunnerStatus::default(),
+            None,
+            None,
+            None,
+            Some(home.join("playbooks")),
+            1,
+        );
+        let id = mk_in(&a, "web");
+        // A hand edit that only changes the case of the project, and one that escapes.
+        let file = a.store.dir().join(format!("{id}.md"));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("project = \"web\""), "{text}");
+        std::fs::write(
+            &file,
+            text.replace("project = \"web\"", "project = \"WEB\""),
+        )
+        .unwrap();
+        let uri = format!("/api/tickets/{id}/plan");
+        let (s, v) = send_json(&app, req("GET", &uri, Body::empty())).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["files"], json!(["web.toml"]), "{v}");
+        std::fs::write(
+            &file,
+            text.replace("project = \"web\"", "project = \"../x\""),
+        )
+        .unwrap();
+        let (s, v) = send_json(&app, req("GET", &uri, Body::empty())).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["files"], json!([]), "{v}");
+    }
+
+    #[tokio::test]
     async fn plan_unknown_ticket_is_404() {
         let (a, _, _) = app_with_home(1);
         let (s, v) = send_json(

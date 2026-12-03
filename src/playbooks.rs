@@ -396,6 +396,9 @@ pub fn file_name(project: &str) -> String {
 /// Load `<dir>/<project>.toml`. A missing file or folder is `Ok(None)`; a file that cannot
 /// be read or parsed is `playbook <file>: <error>`. Links are followed.
 pub fn load_project(dir: &Path, project: &str) -> Result<Option<PlaybookFile>, String> {
+    if !crate::projects::valid_name(project) {
+        return Err(format!("playbook: not a valid project name: {project}"));
+    }
     let name = file_name(project);
     let text = match std::fs::read_to_string(dir.join(&name)) {
         Ok(t) => t,
@@ -730,6 +733,20 @@ attempts = 3
         let d = dir("missing");
         assert_eq!(load_project(&d, "a"), Ok(None));
         assert_eq!(load_project(&d.join("nope"), "a"), Ok(None));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn load_project_refuses_bad_names_and_reads_nothing_outside() {
+        let d = dir("bad");
+        std::fs::create_dir_all(d.join("in")).unwrap();
+        std::fs::write(d.join("x.toml"), "").unwrap();
+        std::fs::write(d.join("in/.x.toml"), "").unwrap();
+        std::fs::write(d.join("in/a"), "").unwrap();
+        for name in ["../x", ".x", "a/b", "", "-x"] {
+            let e = load_project(&d.join("in"), name).unwrap_err();
+            assert_eq!(e, format!("playbook: not a valid project name: {name}"));
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 
