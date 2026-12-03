@@ -277,7 +277,7 @@ fn check_tags(tags: &[String]) -> Result<()> {
 /// over `dest`. The temp file is removed on any failure. A file or symlink already at
 /// `tmp` is removed first and the temp file is created exclusively, so a planted
 /// symlink is never followed.
-fn write_atomic(
+pub(crate) fn write_atomic(
     tmp: &Path,
     dest: &Path,
     fill: impl FnOnce(&mut fs::File) -> io::Result<()>,

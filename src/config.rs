@@ -13,6 +13,7 @@ pub const TOKEN_FILE: &str = "token";
 const TOKEN_BYTES: usize = 32;
 pub const OSH_TOKEN_FILE: &str = "osh-token";
 pub const SERVE_LOCK_FILE: &str = "serve.lock";
+pub const TICKET_NUMBERS_FILE: &str = "ticket-numbers.toml";
 
 fn default_port() -> u16 {
     7878
