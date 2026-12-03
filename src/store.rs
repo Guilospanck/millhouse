@@ -358,6 +358,12 @@ pub const HAND_EDIT: &str = "hand edit";
 /// The problem of a ticket whose project is not registered.
 pub const NEEDS_A_PROJECT: &str = "needs a project";
 
+/// The problem of a project folder spelled in another case than registered project
+/// `project`.
+fn folder_case_problem(project: &str) -> String {
+    format!("the folder of project {project} is spelled in another case; rename it")
+}
+
 /// The problem of a ticket file with a hand-written `project` line.
 pub const PROJECT_FROM_FOLDER: &str = "project comes from the folder; move the ticket instead";
 
@@ -669,16 +675,22 @@ impl Store {
     }
 
     /// [`Ticket::problems`], plus `needs a project` when the ticket's folder is not a
-    /// registered project, and [`PROJECT_FROM_FOLDER`] when the file has a hand-written
+    /// registered project, a rename hint when it is one spelled in another case, and
+    /// [`PROJECT_FROM_FOLDER`] when the file has a hand-written
     /// `project` line. `names` is [`Store::registered_projects`]; a folder that cannot
     /// be read flags nothing.
     fn problems_with(t: &Ticket, names: Option<&io::Result<Vec<String>>>) -> Vec<String> {
         let mut out = t.problems();
         if let (Some(p), Some(Ok(names))) = (t.project.as_deref(), names)
             && !p.trim().is_empty()
-            && !names.iter().any(|n| n.eq_ignore_ascii_case(p))
         {
-            out.push(format!("{NEEDS_A_PROJECT}: no project named \"{p}\""));
+            match names.iter().find(|n| n.eq_ignore_ascii_case(p)) {
+                None => out.push(format!("{NEEDS_A_PROJECT}: no project named \"{p}\"")),
+                // Listed under the folder's spelling, but its name and URL take the
+                // registered one, which finds no such folder.
+                Some(n) if n != p => out.push(folder_case_problem(n)),
+                Some(_) => {}
+            }
         }
         if t.extra.contains_key("project") {
             out.push(PROJECT_FROM_FOLDER.to_string());
@@ -792,9 +804,7 @@ impl Store {
         if !is_real_dir(&folder)? {
             fs::create_dir(&folder)?;
         } else if !has_entry(&self.inner.dir, project)? {
-            return Err(StoreError::Invalid(format!(
-                "the folder of project {project} is spelled in another case; rename it"
-            )));
+            return Err(StoreError::Invalid(folder_case_problem(project)));
         }
         Ok(folder)
     }
@@ -3532,6 +3542,22 @@ mod tests {
                 format!("cannot queue: {want}")
             );
             assert_eq!(s.get("nope/T-0001").unwrap().status, Status::Backlog);
+        }
+
+        #[test]
+        fn a_project_folder_spelled_in_another_case_is_flagged() {
+            let (_d, s) = registered();
+            put(&s, "WEB/T-0001", "+++\ntitle = \"t\"\n+++\n");
+            s.sync_external();
+            let want = "the folder of project web is spelled in another case; rename it";
+            match &s.list(&Filter::default())[0] {
+                TicketEntry::Ok { problems, .. } => assert_eq!(problems, &[want]),
+                _ => panic!("expected ok"),
+            }
+            assert_eq!(
+                invalid(s.queue("WEB/T-0001", "me")),
+                format!("cannot queue: {want}")
+            );
         }
 
         #[test]
