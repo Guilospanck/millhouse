@@ -48,7 +48,7 @@
     /** The registered project names; the ticket runs in its project's context. */
     projects?: string[]
     onclose: () => void
-    onchange: () => void
+    onchange: () => void | Promise<void>
     /** A save moved the ticket to another project: its new full name. */
     onmoved?: (id: string) => void
     /** Unsaved edits in the form; the parent asks before switching tickets. */
@@ -156,17 +156,20 @@
     error = null
     try {
       const t = await action()
+      const movedTo = t && t.id !== current.id ? t.id : null
       if (t) {
-        const moved = t.id !== current.id
         current = t
-        if (moved) onmoved(t.id)
         if (resync || !hadEdits) fromTicket(t)
         else {
           mergeTicket(t)
           statusChoice = t.status
         }
       }
-      onchange()
+      if (movedTo) {
+        // Reload first: selecting a name the list does not have yet would close the drawer.
+        await onchange()
+        onmoved(movedTo)
+      } else void onchange()
     } catch (e) {
       error = e instanceof Error ? e.message : String(e)
     } finally {

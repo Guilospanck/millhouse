@@ -64,11 +64,13 @@
     return () => clearInterval(timer)
   })
   let loaded = false
-  function load() {
+  // Resolves once the ticket list is in, so a drawer that moved its ticket can select the
+  // new name only when the list has it.
+  function load(): Promise<void> {
     loaded = true
-    void fetchList()
     void fetchRunner()
     void fetchProjects()
+    return fetchList()
   }
 
   onMount(() =>

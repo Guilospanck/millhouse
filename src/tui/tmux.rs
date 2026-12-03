@@ -41,9 +41,7 @@ pub fn get_argv(project: &str, context: Context) -> Vec<String> {
 /// argv element, never part of the `sh -c` text.
 pub fn shell_argv(ticket: &TicketId, project: &str, context: Context) -> Vec<String> {
     let flat = ticket.flat();
-    let files = TicketFiles {
-        dir: format!("/sandbox/tickets/{flat}"),
-    };
+    let files = TicketFiles::for_ticket(ticket);
     let script = shell_script(&files.worktree(), &files.dir, &flat);
     [
         "tmux",
