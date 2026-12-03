@@ -3,8 +3,8 @@
 Owner's direction, 2026-12-03: numbering per project, option B (a ticket is named by its
 project plus its number), and moving a ticket to another project is allowed and renumbers it
 (option 2). The owner has reset millhouse: no tickets or projects exist, so no migration.
-Owner's answers after the builder check: only tickets in backlog or not started move; the
-web page is in scope. Design doc awaiting approval.
+Owner's answers after the builder check: only tickets in backlog move; the
+web page is in scope; reset keeps the counters. Approved by the owner on 2026-12-03.
 
 ## Why
 
@@ -37,14 +37,11 @@ its own tickets: Bob's first ticket is `T-0001`.
   folder, its history keeps a line `moved from alice/T-0003`, and the old name answers
   nowhere afterwards (no redirect). Every client that showed the old name reloads via the
   `changed` event; the event carries both names so a TUI keeps the same ticket selected.
-- **Moving is allowed only for tickets in backlog or not started** (owner, 2026-12-03): status
-  `backlog`, or `queued` and not yet admitted by the runner. Any other status is refused with
-  "only a ticket in backlog or not started can move to another project". The rule is the
-  status only, so a ticket that ran before and was put back to backlog or queued can move.
-- **A moved ticket lands in `backlog`** in the new project (my call): a queued ticket is
-  unqueued by the move, and the owner queues it again. The move goes through the runner (or
-  holds the same lock the runner uses to admit tickets), so a ticket cannot be admitted while
-  it is being moved.
+- **Moving is allowed only for tickets in `backlog`** (owner, 2026-12-03). Any other status,
+  `queued` included, is refused with "only a ticket in backlog can move to another project".
+  The rule is the status only, so a ticket that ran before and was put back to backlog can
+  move. The move holds the store's ticket lock so the status cannot change (for example to
+  `queued`) while the ticket is being moved; it stays in `backlog` in the new project.
 - **What moves with it** (my call): the ticket file, attachments, saved runs and runner state,
   renamed to the new name. Leftovers in the old project's sandbox (branch, worktree, share
   folder) of a ticket that ran before are left as they are; an open pull request keeps its old
@@ -92,7 +89,7 @@ two-part id and follow a move's old/new names, with their own tests.
 ## Non-goals
 
 - No global ticket number, no redirect from an old name after a move.
-- No moving a ticket whose status is not backlog or not started (see above).
+- No moving a ticket whose status is not backlog (see above).
 - No migration of existing data (owner reset; none exists).
 - Project rename and removal stay unsupported, as today.
 
