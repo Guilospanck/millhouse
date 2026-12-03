@@ -152,9 +152,14 @@ fn setup_agent<T: OshTransport>(
     }
 }
 
-/// Where ticket `id`'s files are in its project's sandbox.
+/// Where ticket `id` (a full name)'s files are in its project's sandbox.
 fn files(id: &str) -> TicketFiles {
-    TicketFiles::for_ticket(id)
+    TicketFiles::for_ticket(&id.parse().unwrap())
+}
+
+/// Ticket `id`'s flat name: its folder and tmux session in the sandbox.
+fn flat(id: &str) -> String {
+    id.parse::<millhouse::ticket_id::TicketId>().unwrap().flat()
 }
 
 /// Where a test runner saves transcripts, under the test's folder.
@@ -4480,8 +4485,8 @@ async fn done_ticket_is_cleaned_once() {
             "sh",
             "app",
             format!("millhouse/{id}"),
-            format!("/sandbox/tickets/{id}"),
-            id
+            format!("/sandbox/tickets/{}", flat(&id)),
+            flat(&id)
         ])
     );
     let t = ticket(&env, &id);
@@ -5573,7 +5578,8 @@ async fn run_with_session(env: &Env) -> (String, KeptSession) {
     let uuid = env.fake.sim().starts(&id)[0][3].clone();
     let kept = KeptSession {
         transcript: Some(format!(
-            "/sandbox/.claude/projects/-sandbox-tickets-{id}-repo/{uuid}.jsonl"
+            "/sandbox/.claude/projects/-sandbox-tickets-{}-repo/{uuid}.jsonl",
+            flat(&id)
         )),
         id: uuid,
         step: "agent".into(),
@@ -6588,8 +6594,10 @@ mod session {
             .set_status(&id, Status::InReview, None, "runner")
             .unwrap();
         env.store.set_pr_url(&id, PR, "runner").unwrap();
-        let transcript =
-            format!("/sandbox/.claude/projects/-sandbox-tickets-{id}-repo/{uuid}.jsonl");
+        let transcript = format!(
+            "/sandbox/.claude/projects/-sandbox-tickets-{}-repo/{uuid}.jsonl",
+            flat(&id)
+        );
         env.state
             .update_ticket(&id, |s| {
                 s.session = Some(KeptSession {
@@ -6729,8 +6737,10 @@ mod session {
     async fn session_start_with_a_new_id_updates_the_kept_session() {
         let env = setup(1);
         let id = queued(&env, Priority::Normal, Context::Personal);
-        let transcript =
-            format!("/sandbox/.claude/projects/-sandbox-tickets-{id}-repo/{UUID}.jsonl");
+        let transcript = format!(
+            "/sandbox/.claude/projects/-sandbox-tickets-{}-repo/{UUID}.jsonl",
+            flat(&id)
+        );
         env.state
             .update_ticket(&id, |s| {
                 s.session = Some(KeptSession {
@@ -6755,7 +6765,10 @@ mod session {
         assert_eq!((rec.uuid.as_str(), rec.step_start), (UUID, 16));
         // The owner types /clear: a new session id and file.
         let new = "0b1c2d3e-4f50-4617-8899-aabbccddeeff";
-        let file = format!("/sandbox/.claude/projects/-sandbox-tickets-{id}-repo/{new}.jsonl");
+        let file = format!(
+            "/sandbox/.claude/projects/-sandbox-tickets-{}-repo/{new}.jsonl",
+            flat(&id)
+        );
         env.fake.sim().emit(
             &id,
             line(
@@ -8309,7 +8322,7 @@ mod restart {
 
     /// Every line of the ticket's event file.
     async fn events<T: OshTransport>(env: &Env<T>, id: &str) -> Vec<Value> {
-        let path = format!("/sandbox/tickets/{id}/events.jsonl");
+        let path = format!("{}/events.jsonl", files(id).dir);
         let argv = json!(["python3", MH_PATH, "slice", path, "0", "10000000"]);
         let r = env
             .fake
@@ -8844,9 +8857,9 @@ mod restart {
             .filter(|a| a["argv"][2] == millhouse::playbook::CLEANUP_SCRIPT)
             .collect();
         assert_eq!(cleanups.len(), 1);
-        // The script kills the tmux session named by its last argument, the ticket id.
+        // The script kills the tmux session named by its last argument, the flat name.
         let argv = cleanups[0]["argv"].as_array().unwrap();
-        assert_eq!(argv.last().unwrap(), &json!(id));
+        assert_eq!(argv.last().unwrap(), &json!(flat(&id)));
         assert!(millhouse::playbook::CLEANUP_SCRIPT.contains("tmux kill-session -t \"=$4\""));
         assert_eq!(env.state.ticket(&id), TicketState::default());
     }
@@ -9806,7 +9819,17 @@ mod attach {
         let id = after_a_run(&env, Status::InReview);
         let (sandbox, tmux) = env.runner.ensure_session(&id).await.unwrap();
         assert!(sandbox.starts_with("mh-p-"), "{sandbox}");
-        assert_eq!(tmux, id);
+        // The tmux session is named by the flat name, as is the ticket's folder.
+        assert_eq!(id, "app/T-0001");
+        assert_eq!(tmux, "app-T-0001");
+        assert_eq!(
+            env.fake.sim().starts(&id)[0][..3],
+            [
+                "app-T-0001",
+                "/sandbox/tickets/app-T-0001/repo",
+                "/sandbox/tickets/app-T-0001"
+            ]
+        );
         assert!(
             resumed_s1(&env.fake, &id),
             "{:?}",
@@ -9817,7 +9840,7 @@ mod attach {
         // It is alive now: named again, never started a second time.
         assert_eq!(
             env.runner.ensure_session(&id).await,
-            Ok((sandbox, id.clone()))
+            Ok((sandbox, flat(&id)))
         );
         assert_eq!(env.fake.sim().starts(&id).len(), 1);
     }
@@ -9927,7 +9950,7 @@ mod attach {
         env.runner.ensure_session(&id).await.unwrap();
         assert_eq!(start_scripts(&env, &id), 1);
         let again = env.runner.ensure_session(&id).await.unwrap();
-        assert_eq!(again.1, id);
+        assert_eq!(again.1, flat(&id));
         // alive: its names come back, and no start script (not even a finding one) runs
         assert_eq!(start_scripts(&env, &id), 1);
     }

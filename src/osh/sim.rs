@@ -350,10 +350,18 @@ impl SessionSim {
         self.on.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// The sim keeps each ticket under its flat name (its folder and tmux session); a
+    /// test may name it by its full name too.
+    fn key(ticket: &str) -> String {
+        ticket
+            .parse::<crate::ticket_id::TicketId>()
+            .map_or_else(|_| ticket.to_string(), |id| id.flat())
+    }
+
     fn with<R>(&self, ticket: &str, f: impl FnOnce(&mut SimTicket) -> R) -> R {
         let all = self.auto_all.lock().unwrap().clone();
         let mut tickets = self.tickets.lock().unwrap();
-        let t = tickets.entry(ticket.to_string()).or_default();
+        let t = tickets.entry(Self::key(ticket)).or_default();
         if t.auto.is_none() {
             t.auto = all;
         }
@@ -464,7 +472,8 @@ impl SessionSim {
     /// The ticket's session is started by someone else (a client attaching) with `uuid`: it
     /// is alive and says `session_start`, but no start is recorded in `starts`.
     pub fn start_meanwhile(&self, ticket: &str, uuid: &str) {
-        self.with(ticket, |t| {
+        let ticket = Self::key(ticket);
+        self.with(&ticket, |t| {
             t.alive = true;
             t.reporter = Some(current_reporter());
             t.emit(

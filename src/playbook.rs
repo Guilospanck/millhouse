@@ -8,6 +8,7 @@ use crate::playbooks::{Budget, Selection, StepDef, StepKind};
 use crate::runner_state::{KeptSession, Queued};
 use crate::session_events::Report;
 use crate::ticket::Ticket;
+use crate::ticket_id::TicketId;
 use serde::{Deserialize, Serialize};
 
 /// What the agent is told about the ticket's attachments.
@@ -26,10 +27,10 @@ pub struct TicketFiles {
 }
 
 impl TicketFiles {
-    /// `/sandbox/tickets/<id>`.
-    pub fn for_ticket(id: &str) -> Self {
+    /// `/sandbox/tickets/<flat>`: the ticket's flat name (see [`TicketId::flat`]).
+    pub fn for_ticket(id: &TicketId) -> Self {
         Self {
-            dir: format!("/sandbox/tickets/{id}"),
+            dir: format!("/sandbox/tickets/{}", id.flat()),
         }
     }
 
@@ -141,8 +142,8 @@ const PREPARE_LOCK: &str = prepare_lock!();
 #[cfg(test)]
 const CLEANUP_LOCK: &str = cleanup_lock!();
 
-// Positional arguments: $1 project, $2 repository URL, $3 branch, $4 the ticket's folder
-// (`/sandbox/tickets/<id>`), or empty for a run recorded before per-ticket folders, $5
+// Positional arguments: $1 project, $2 repository URL, $3 branch (never with `..`), $4 the
+// ticket's folder (`/sandbox/tickets/<flat name>`), or empty for a run recorded before per-ticket folders, $5
 // `new` or `follow` (a follow-up run). Ticket-derived values are never part of this text.
 // First the interactive session's files (`session_ctl::install_snippet`:
 // mh.py, its settings, MCP config, the plugin and the `/next` user command), each written
@@ -168,6 +169,7 @@ mkdir -p /sandbox/.millhouse
 "#,
     crate::session_ctl::install_snippet!(),
     r#"case "$1" in ""|.*|*/*) echo "bad project name" >&2; exit 2;; esac
+case "$3" in ""|-*|*..*) echo "bad branch" >&2; exit 2;; esac
 case "$4" in
   */..|*/../*) echo "bad ticket folder" >&2; exit 2;;
   ""|/sandbox/tickets/?*) ;;
@@ -221,8 +223,9 @@ if [ "$5" = new ]; then rm -f -- "$files/events.jsonl"; fi
 "#
 );
 
-// Positional arguments: $1 project, $2 branch, $3 the ticket's folder
-// (`/sandbox/tickets/<id>`), $4 the ticket id (its folder must be `/sandbox/tickets/$4`).
+// Positional arguments: $1 project, $2 branch (never with `..`), $3 the ticket's folder
+// (`/sandbox/tickets/<flat name>`), $4 the ticket's flat name, also its tmux session (its
+// folder must be `/sandbox/tickets/$4`).
 // Ticket-derived values are never part of this text. First the ticket's tmux session (its
 // Claude) is killed, gone already being fine. Under the
 // same git lock as prepare: the worktree `$3/repo` is removed (one already gone is fine),
@@ -236,7 +239,7 @@ if [ "$5" = new ]; then rm -f -- "$files/events.jsonl"; fi
 pub const CLEANUP_SCRIPT: &str = concat!(
     r#"set -eu
 case "$1" in ""|.*|*/*) echo "bad project name" >&2; exit 2;; esac
-case "$2" in ""|-*) echo "bad branch" >&2; exit 2;; esac
+case "$2" in ""|-*|*..*) echo "bad branch" >&2; exit 2;; esac
 case "$3" in
   */..|*/../*) echo "bad ticket folder" >&2; exit 2;;
   /sandbox/tickets/?*) ;;
@@ -497,6 +500,21 @@ impl Resolver<'_> {
     }
 }
 
+/// Ticket `t`'s sandbox folder and git branch. A ticket whose id is not a full name
+/// (never one from the store) gets the folder `/sandbox/tickets/` and an empty branch,
+/// which every sandbox script and session call refuses.
+fn sandbox_names(t: &Ticket) -> (TicketFiles, String) {
+    match t.id.parse::<TicketId>() {
+        Ok(id) => (TicketFiles::for_ticket(&id), id.branch()),
+        Err(_) => (
+            TicketFiles {
+                dir: "/sandbox/tickets/".into(),
+            },
+            String::new(),
+        ),
+    }
+}
+
 /// The list for a ticket: `prepare`, the `before` steps, `agent`, `check-result`, the
 /// `after` steps, [`PULL_REQUEST`]. `default_max_secs` (the context's `stage_max_secs`) applies to every
 /// step without its own.
@@ -509,7 +527,7 @@ pub fn build_plan(
     default_max_secs: Option<u64>,
     started: String,
 ) -> SavedPlan {
-    let files = TicketFiles::for_ticket(&t.id);
+    let (files, branch) = sandbox_names(t);
     let project_dir = files.worktree();
     let r = Resolver {
         t,
@@ -518,7 +536,6 @@ pub fn build_plan(
         default_max_secs,
         budget: &sel.budget,
     };
-    let branch = format!("millhouse/{}", t.id);
     let mut steps = vec![PlanStep {
         name: "prepare".into(),
         phase: Phase::Prepare,
@@ -727,7 +744,7 @@ fn prompt_head(
     project_dir: &str,
     attachments: &AttachmentNote,
 ) -> String {
-    let branch = format!("millhouse/{}", ticket.id);
+    let branch = sandbox_names(ticket).1;
     let mut p = String::new();
     p.push_str(intro);
     p.push_str("\n\nRules:\n");
@@ -958,7 +975,7 @@ mod tests {
 
     fn ticket() -> Ticket {
         Ticket::parse(
-            "t-1",
+            "app/T-0001",
             "+++\ntitle = \"Fix login\"\nproject = \"app\"\ntags = [\"bug\", \"auth\"]\n+++\nUsers cannot log in.\n",
         )
         .unwrap()
@@ -1005,10 +1022,14 @@ mod tests {
     }
 
     #[test]
-    fn ticket_files_live_under_the_ticket_folder() {
-        let f = TicketFiles::for_ticket("T-0007");
-        assert_eq!(f.screenshots(), "/sandbox/tickets/T-0007/screenshots");
-        assert_eq!(f.worktree(), "/sandbox/tickets/T-0007/repo");
+    fn ticket_folder_uses_the_flat_name() {
+        let f = TicketFiles::for_ticket(&"my.app/T-0007".parse().unwrap());
+        assert_eq!(f.dir, "/sandbox/tickets/my_dapp-T-0007");
+        assert_eq!(f.worktree(), "/sandbox/tickets/my_dapp-T-0007/repo");
+        assert_eq!(
+            f.screenshots(),
+            "/sandbox/tickets/my_dapp-T-0007/screenshots"
+        );
         assert_eq!(TicketFiles::legacy().screenshots(), "/sandbox/screenshots");
     }
 
@@ -1023,7 +1044,7 @@ mod tests {
 
     #[test]
     fn build_plan_points_steps_and_prompt_at_the_ticket() {
-        let t = Ticket::parse("T-0007", "+++\ntitle = \"x\"\nproject = \"app\"\n+++\nd\n").unwrap();
+        let t = Ticket::parse("p/T-0007", "+++\ntitle = \"x\"\n+++\nd\n").unwrap();
         let p = build_plan(
             &selection(),
             &t,
@@ -1033,11 +1054,16 @@ mod tests {
             None,
             "20261120T101500".into(),
         );
-        assert_eq!(p.project_dir, "/sandbox/tickets/T-0007/repo");
-        assert_eq!(p.ticket_dir, "/sandbox/tickets/T-0007");
+        assert_eq!(p.project_dir, "/sandbox/tickets/p-T-0007/repo");
+        assert_eq!(p.ticket_dir, "/sandbox/tickets/p-T-0007");
+        assert_eq!(
+            &argv(&p.steps[0])[6..9],
+            ["millhouse/p/T-0007", "/sandbox/tickets/p-T-0007", "new"]
+        );
         assert!(p.interactive);
         // The session reports through the reporter tools, never files.
-        assert!(p.agent_prompt.contains("/sandbox/tickets/T-0007/repo"));
+        assert!(p.agent_prompt.contains("/sandbox/tickets/p-T-0007/repo"));
+        assert!(p.agent_prompt.contains("Branch: millhouse/p/T-0007"));
         assert!(p.agent_prompt.contains(RULE_REPORT_AGENT));
         assert!(!p.agent_prompt.contains("result.json"));
         assert!(!p.agent_prompt.contains("question.json"));
@@ -1062,8 +1088,11 @@ mod tests {
         assert!(a[2].contains("checkout -b"));
         assert!(a[2].contains("git worktree add"));
         // A legacy run has no ticket folder: the old layout.
-        assert_eq!(&a[3..], ["sh", "app", URL, "millhouse/t-1", "", "new"]);
-        assert!(!a[2].contains("t-1") && !a[2].contains("example.com"));
+        assert_eq!(
+            &a[3..],
+            ["sh", "app", URL, "millhouse/app/T-0001", "", "new"]
+        );
+        assert!(!a[2].contains("T-0001") && !a[2].contains("example.com"));
         assert!(legacy().after.is_empty());
     }
 
@@ -1076,8 +1105,8 @@ mod tests {
                 "sh",
                 "app",
                 URL,
-                "millhouse/t-1",
-                "/sandbox/tickets/t-1",
+                "millhouse/app/T-0001",
+                "/sandbox/tickets/app-T-0001",
                 "new"
             ]
         );
@@ -1226,7 +1255,7 @@ mod tests {
             r#"{"theme":"light","oauthAccount":{"x":1},"projects":{"/elsewhere":{"hasTrustDialogAccepted":false,"k":2}}}"#,
         )
         .unwrap();
-        f.prepare("T-1");
+        f.prepare("app-T-0001");
         let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
         assert_eq!(read(".millhouse/mh.py"), MH_PY);
         let at_root = |t: &str| t.replace("/sandbox", root.to_str().unwrap());
@@ -1245,18 +1274,18 @@ mod tests {
         assert_eq!(v["hasCompletedOnboarding"], true);
         assert_eq!(v["bypassPermissionsModeAccepted"], true);
         assert_eq!(v["projects"]["/elsewhere"]["k"], 2);
-        let wt = f.worktree("T-1");
+        let wt = f.worktree("app-T-0001");
         assert_eq!(
             v["projects"][wt.to_str().unwrap()]["hasTrustDialogAccepted"],
             true
         );
         // A fresh home gets a theme too, so no picker shows; no temp file is left.
         std::fs::remove_file(&cfg).unwrap();
-        f.prepare("T-2");
+        f.prepare("app-T-0002");
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         assert_eq!(v["theme"], "dark");
         assert_eq!(
-            v["projects"][f.worktree("T-2").to_str().unwrap()]["hasTrustDialogAccepted"],
+            v["projects"][f.worktree("app-T-0002").to_str().unwrap()]["hasTrustDialogAccepted"],
             true
         );
         for d in [
@@ -1274,10 +1303,10 @@ mod tests {
     #[test]
     fn prepare_removes_the_event_file_only_on_a_new_run() {
         let f = GitFixture::new();
-        f.prepare("T-1");
-        let ev = f.ticket_dir("T-1").join("events.jsonl");
+        f.prepare("app-T-0001");
+        let ev = f.ticket_dir("app-T-0001").join("events.jsonl");
         std::fs::write(&ev, "old\n").unwrap();
-        let mut c = f.prepare_cmd("T-1");
+        let mut c = f.prepare_cmd("app-T-0001");
         // As follow_up_plan gives it.
         let mut args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into()).collect();
         assert_eq!(args.last().map(String::as_str), Some("new"));
@@ -1288,7 +1317,7 @@ mod tests {
             .env("GIT_CONFIG_NOSYSTEM", "1");
         ok(c.output().unwrap());
         assert!(ev.exists());
-        f.prepare("T-1");
+        f.prepare("app-T-0001");
         assert!(!ev.exists());
         args.pop();
         args.push("other".into());
@@ -1302,16 +1331,21 @@ mod tests {
     #[test]
     fn cleanup_kills_the_ticket_session_first() {
         let f = GitFixture::new();
-        f.prepare("T-1");
-        ok(f.cleanup("T-1"));
+        f.prepare("app-T-0001");
+        ok(f.cleanup("app-T-0001"));
         // The stub tmux saw the ticket folder still there.
-        assert_eq!(f.tmux_log(), "kill-session -t =T-1 dir-present\n");
-        for id in ["", "../x", "-x", "T-2", "a/b"] {
-            f.prepare("T-1");
-            let out = f.cleanup_with("app", "millhouse/T-1", "/sandbox/tickets/T-1", id);
+        assert_eq!(f.tmux_log(), "kill-session -t =app-T-0001 dir-present\n");
+        for id in ["", "../x", "-x", "app-T-0002", "a/b"] {
+            f.prepare("app-T-0001");
+            let out = f.cleanup_with(
+                "app",
+                "millhouse/app/T-0001",
+                "/sandbox/tickets/app-T-0001",
+                id,
+            );
             assert_eq!(out.status.code(), Some(2), "{id:?}");
         }
-        assert_eq!(f.tmux_log(), "kill-session -t =T-1 dir-present\n");
+        assert_eq!(f.tmux_log(), "kill-session -t =app-T-0001 dir-present\n");
     }
 
     /// A bare repository standing in for the remote, its `HEAD` on `main` with one commit,
@@ -1410,9 +1444,11 @@ mod tests {
             PREPARE_SCRIPT.replace("/sandbox", self.root().to_str().unwrap())
         }
 
-        /// The prepare command for ticket `id`, as `build_plan` gives it, under the temp root.
+        /// The prepare command for the ticket of flat name `id`, as `build_plan` gives it,
+        /// under the temp root.
         fn prepare_cmd(&self, id: &str) -> std::process::Command {
-            let t = Ticket::parse(id, "+++\ntitle = \"x\"\n+++\nd\n").unwrap();
+            let full = TicketId::from_flat(id).unwrap().to_string();
+            let t = Ticket::parse(&full, "+++\ntitle = \"x\"\n+++\nd\n").unwrap();
             let p = build_plan(
                 &selection(),
                 &t,
@@ -1536,7 +1572,7 @@ mod tests {
         fn cleanup(&self, id: &str) -> std::process::Output {
             self.cleanup_with(
                 "app",
-                &format!("millhouse/{id}"),
+                &TicketId::from_flat(id).unwrap().branch(),
                 &format!("/sandbox/tickets/{id}"),
                 id,
             )
@@ -1557,7 +1593,7 @@ mod tests {
                     "ls-remote",
                     "--heads",
                     &self.remote(),
-                    &format!("millhouse/{id}"),
+                    &TicketId::from_flat(id).unwrap().branch(),
                 ],
                 self.tmp.path(),
             )
@@ -1580,12 +1616,15 @@ mod tests {
     #[test]
     fn cleanup_script_removes_worktree_and_local_branch_and_keeps_the_remote_one() {
         let f = GitFixture::new();
-        f.prepare_and_push("T-1");
-        f.prepare("T-2");
-        ok(f.cleanup("T-1"));
-        assert!(!f.ticket_dir("T-1").exists());
+        f.prepare_and_push("app-T-0001");
+        f.prepare("app-T-0002");
+        ok(f.cleanup("app-T-0001"));
+        assert!(!f.ticket_dir("app-T-0001").exists());
         let clone = f.root().join("app");
-        assert_eq!(f.git(&["branch", "--list", "millhouse/T-1"], &clone), "");
+        assert_eq!(
+            f.git(&["branch", "--list", "millhouse/app/T-0001"], &clone),
+            ""
+        );
         assert_eq!(
             f.git(&["worktree", "list", "--porcelain"], &clone)
                 .matches("worktree ")
@@ -1593,26 +1632,26 @@ mod tests {
             2
         );
         // The remote branch stays: the owner deletes it, or the forge does when the PR merges.
-        assert_ne!(f.remote_heads("T-1"), "");
+        assert_ne!(f.remote_heads("app-T-0001"), "");
         // Another ticket's worktree and branch are untouched.
-        assert!(f.worktree("T-2").join(".git").exists());
-        assert_eq!(f.branch("T-2"), "millhouse/T-2");
+        assert!(f.worktree("app-T-0002").join(".git").exists());
+        assert_eq!(f.branch("app-T-0002"), "millhouse/app/T-0002");
     }
 
     #[test]
     fn cleanup_script_with_remote_already_gone_exits_0() {
         let f = GitFixture::new();
-        f.prepare("T-1");
-        ok(f.cleanup("T-1"));
-        assert!(!f.ticket_dir("T-1").exists());
+        f.prepare("app-T-0001");
+        ok(f.cleanup("app-T-0001"));
+        assert!(!f.ticket_dir("app-T-0001").exists());
         // Again, with nothing left anywhere.
-        ok(f.cleanup("T-1"));
+        ok(f.cleanup("app-T-0001"));
     }
 
     #[test]
     fn cleanup_script_without_a_clone_exits_0() {
         let f = GitFixture::new();
-        ok(f.cleanup("T-1"));
+        ok(f.cleanup("app-T-0001"));
     }
 
     #[test]
@@ -1648,7 +1687,7 @@ mod tests {
                 continue;
             }
             let f = GitFixture::new();
-            f.prepare("T-1");
+            f.prepare("app-T-0001");
             let lock = f.root().join(".millhouse/git.lock");
             let mut holder = None;
             let bin = if no_flock {
@@ -1684,9 +1723,9 @@ mod tests {
                 .replace("-lt 20 ]", "-lt 2 ]")
                 .replace("/sandbox", root.to_str().unwrap());
             let mut c = std::process::Command::new("sh");
-            c.args(["-c", &script, "sh", "app", "millhouse/T-1"])
-                .arg(f.ticket_dir("T-1"))
-                .arg("T-1")
+            c.args(["-c", &script, "sh", "app", "millhouse/app/T-0001"])
+                .arg(f.ticket_dir("app-T-0001"))
+                .arg("app-T-0001")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("PATH", f.stub_path());
@@ -1704,54 +1743,86 @@ mod tests {
             let err = String::from_utf8_lossy(&out.stderr);
             assert!(err.contains("busy"), "{err}");
             // Nothing was touched.
-            assert!(f.worktree("T-1").join(".git").exists());
+            assert!(f.worktree("app-T-0001").join(".git").exists());
         }
+    }
+
+    #[test]
+    fn prepare_and_cleanup_refuse_a_branch_with_dot_dot() {
+        let f = GitFixture::new();
+        f.prepare("app-T-0001");
+        let root = f.root();
+        let root = root.to_str().unwrap();
+        let dir = format!("{root}/tickets/app-T-0001");
+        let out = std::process::Command::new("sh")
+            .args(["-c", &f.script(), "sh", "app", &f.remote()])
+            .args(["millhouse/a..b/T-1", &dir, "new"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("bad branch"));
+        let out = f.cleanup_with(
+            "app",
+            "millhouse/a..b/T-1",
+            "/sandbox/tickets/app-T-0001",
+            "app-T-0001",
+        );
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("bad branch"));
+        assert!(f.worktree("app-T-0001").join(".git").exists());
     }
 
     #[test]
     fn cleanup_script_refuses_bad_arguments() {
         let f = GitFixture::new();
-        f.prepare("T-1");
+        f.prepare("app-T-0001");
         for (p, b, d) in [
-            ("", "millhouse/T-1", "/sandbox/tickets/T-1"),
-            ("../x", "millhouse/T-1", "/sandbox/tickets/T-1"),
-            ("app", "", "/sandbox/tickets/T-1"),
-            ("app", "-D", "/sandbox/tickets/T-1"),
-            ("app", "millhouse/T-1", ""),
-            ("app", "millhouse/T-1", "/sandbox/tickets/"),
-            ("app", "millhouse/T-1", "/sandbox/tickets/../x"),
-            ("app", "millhouse/T-1", "/etc"),
+            ("", "millhouse/app/T-0001", "/sandbox/tickets/app-T-0001"),
+            (
+                "../x",
+                "millhouse/app/T-0001",
+                "/sandbox/tickets/app-T-0001",
+            ),
+            ("app", "", "/sandbox/tickets/app-T-0001"),
+            ("app", "-D", "/sandbox/tickets/app-T-0001"),
+            ("app", "millhouse/a..b/T-1", "/sandbox/tickets/app-T-0001"),
+            ("app", "millhouse/app/T-0001", ""),
+            ("app", "millhouse/app/T-0001", "/sandbox/tickets/"),
+            ("app", "millhouse/app/T-0001", "/sandbox/tickets/../x"),
+            ("app", "millhouse/app/T-0001", "/etc"),
         ] {
-            let out = f.cleanup_with(p, b, d, "T-1");
+            let out = f.cleanup_with(p, b, d, "app-T-0001");
             assert_eq!(out.status.code(), Some(2), "{p:?} {b:?} {d:?}");
         }
-        assert!(f.worktree("T-1").join(".git").exists());
+        assert!(f.worktree("app-T-0001").join(".git").exists());
     }
 
     #[test]
     fn prepare_new_branch_when_none_exists() {
         let f = GitFixture::new();
-        f.prepare("T-1");
-        assert_eq!(f.branch("T-1"), "millhouse/T-1");
+        f.prepare("app-T-0001");
+        assert_eq!(f.branch("app-T-0001"), "millhouse/app/T-0001");
         let main = f.git(&["rev-parse", "main"], f.remote());
-        assert_eq!(f.head("T-1"), main);
+        assert_eq!(f.head("app-T-0001"), main);
         // One clone for the project; the worktree is its checkout, with no upstream (a
         // plain `git push` never goes to the default branch).
         assert!(f.root().join("app/.git").is_dir());
         let up = f
             .git_cmd(
                 &["rev-parse", "--abbrev-ref", "@{upstream}"],
-                f.worktree("T-1"),
+                f.worktree("app-T-0001"),
             )
             .output()
             .unwrap();
         assert!(!up.status.success());
         // The git identity is set in the clone, which the worktree shares.
         assert_eq!(
-            f.git(&["config", "user.name"], f.worktree("T-1")),
+            f.git(&["config", "user.name"], f.worktree("app-T-0001")),
             "millhouse runner"
         );
-        assert!(f.ticket_dir("T-1").join("screenshots").is_dir());
+        assert!(f.ticket_dir("app-T-0001").join("screenshots").is_dir());
     }
 
     #[test]
@@ -1760,21 +1831,26 @@ mod tests {
         let seed = f.tmp.path().join("seed");
         let want = f.commit(&seed, "work");
         f.git(
-            &["push", "-q", "origin", "HEAD:refs/heads/millhouse/T-1"],
+            &[
+                "push",
+                "-q",
+                "origin",
+                "HEAD:refs/heads/millhouse/app/T-0001",
+            ],
             &seed,
         );
-        f.prepare("T-1");
-        assert_eq!(f.head("T-1"), want);
-        assert_eq!(f.branch("T-1"), "millhouse/T-1");
+        f.prepare("app-T-0001");
+        assert_eq!(f.head("app-T-0001"), want);
+        assert_eq!(f.branch("app-T-0001"), "millhouse/app/T-0001");
     }
 
     #[test]
     fn prepare_keeps_an_existing_worktree() {
         let f = GitFixture::new();
-        f.prepare("T-1");
-        let work = f.worktree("T-1").join("work.txt");
+        f.prepare("app-T-0001");
+        let work = f.worktree("app-T-0001").join("work.txt");
         std::fs::write(&work, "kept").unwrap();
-        f.prepare("T-1");
+        f.prepare("app-T-0001");
         assert_eq!(std::fs::read_to_string(&work).unwrap(), "kept");
     }
 
@@ -1787,43 +1863,43 @@ mod tests {
             &["clone", "-q", &f.remote(), clone.to_str().unwrap()],
             f.root(),
         );
-        f.git(&["checkout", "-q", "-b", "millhouse/T-1"], &clone);
+        f.git(&["checkout", "-q", "-b", "millhouse/app/T-0001"], &clone);
         let want = f.commit(&clone, "old layout work");
-        f.prepare("T-1");
-        assert_eq!(f.branch("T-1"), "millhouse/T-1");
-        assert_eq!(f.head("T-1"), want);
+        f.prepare("app-T-0001");
+        assert_eq!(f.branch("app-T-0001"), "millhouse/app/T-0001");
+        assert_eq!(f.head("app-T-0001"), want);
     }
 
     #[test]
     fn prepare_follows_a_renamed_default_branch() {
         let f = GitFixture::new();
-        f.prepare("T-1");
+        f.prepare("app-T-0001");
         // The remote's default branch becomes `trunk`, with a new commit; `main` is gone.
         f.git(&["branch", "-m", "main", "trunk"], f.remote());
         let seed = f.tmp.path().join("seed");
         let want = f.commit(&seed, "on trunk");
         f.git(&["push", "-q", "origin", "HEAD:refs/heads/trunk"], &seed);
-        f.prepare("T-2");
-        assert_eq!(f.branch("T-2"), "millhouse/T-2");
-        assert_eq!(f.head("T-2"), want);
+        f.prepare("app-T-0002");
+        assert_eq!(f.branch("app-T-0002"), "millhouse/app/T-0002");
+        assert_eq!(f.head("app-T-0002"), want);
     }
 
     #[test]
     fn prepare_on_an_empty_remote_starts_an_unborn_branch() {
         let f = GitFixture::empty();
-        f.prepare("T-1");
-        assert_eq!(f.branch("T-1"), "millhouse/T-1");
+        f.prepare("app-T-0001");
+        assert_eq!(f.branch("app-T-0001"), "millhouse/app/T-0001");
         let head = f
             .git_cmd(
                 &["rev-parse", "--verify", "--quiet", "HEAD"],
-                f.worktree("T-1"),
+                f.worktree("app-T-0001"),
             )
             .output()
             .unwrap();
         assert!(!head.status.success(), "no commit yet");
         // A retry keeps it.
-        f.prepare("T-1");
-        assert_eq!(f.branch("T-1"), "millhouse/T-1");
+        f.prepare("app-T-0001");
+        assert_eq!(f.branch("app-T-0001"), "millhouse/app/T-0001");
     }
 
     #[test]
@@ -1842,12 +1918,12 @@ mod tests {
                     .spawn()
                     .unwrap()
             };
-            let one = start("T-1");
-            let two = start("T-2");
+            let one = start("app-T-0001");
+            let two = start("app-T-0002");
             ok(one.wait_with_output().unwrap());
             ok(two.wait_with_output().unwrap());
-            assert_eq!(f.branch("T-1"), "millhouse/T-1");
-            assert_eq!(f.branch("T-2"), "millhouse/T-2");
+            assert_eq!(f.branch("app-T-0001"), "millhouse/app/T-0001");
+            assert_eq!(f.branch("app-T-0002"), "millhouse/app/T-0002");
         }
     }
 
@@ -1863,27 +1939,31 @@ mod tests {
             .unwrap()
             .set_modified(old)
             .unwrap();
-        let mut c = f.prepare_cmd("T-1");
+        let mut c = f.prepare_cmd("app-T-0001");
         c.env("PATH", &bin);
         let started = std::time::Instant::now();
         ok(c.output().unwrap());
         assert!(started.elapsed() < std::time::Duration::from_secs(60));
         assert!(!lock.exists(), "the lock is released");
-        assert_eq!(f.branch("T-1"), "millhouse/T-1");
+        assert_eq!(f.branch("app-T-0001"), "millhouse/app/T-0001");
     }
 
     #[test]
     fn prepare_clears_only_its_tickets_screenshots() {
         let f = GitFixture::new();
-        for id in ["T-1", "T-2"] {
+        for id in ["app-T-0001", "app-T-0002"] {
             let d = f.ticket_dir(id);
             std::fs::create_dir_all(d.join("screenshots")).unwrap();
             std::fs::write(d.join("screenshots/a.png"), "old").unwrap();
         }
-        f.prepare("T-1");
-        let one = f.ticket_dir("T-1");
+        f.prepare("app-T-0001");
+        let one = f.ticket_dir("app-T-0001");
         assert!(!one.join("screenshots/a.png").exists());
-        assert!(f.ticket_dir("T-2").join("screenshots/a.png").exists());
+        assert!(
+            f.ticket_dir("app-T-0002")
+                .join("screenshots/a.png")
+                .exists()
+        );
         assert!(one.join("screenshots").is_dir());
     }
 
@@ -1924,7 +2004,7 @@ mod tests {
         let clone = root.join("app");
         assert_eq!(
             f.git(&["symbolic-ref", "--short", "HEAD"], &clone),
-            "millhouse/t-1"
+            "millhouse/app/T-0001"
         );
         assert!(root.join("screenshots").is_dir());
         assert!(!root.join("tickets").exists());
@@ -1937,7 +2017,8 @@ mod tests {
         assert_eq!(a[2], PREPARE_SCRIPT);
         assert!(!a[2].contains("rm -rf /"));
         assert_eq!(a[4], "a; rm -rf /");
-        assert_eq!(a[6], "millhouse/t$(id)");
+        // An id that is no full name gives no branch and no folder: every script refuses.
+        assert_eq!(a[6], "");
         let p = build_plan(
             &selection(),
             &t,
@@ -1949,7 +2030,8 @@ mod tests {
         );
         let a = argv(&p.steps[0]);
         assert_eq!(a[2], PREPARE_SCRIPT);
-        assert_eq!(a[7], "/sandbox/tickets/t$(id)");
+        assert_eq!(&a[6..8], ["", "/sandbox/tickets/"]);
+        assert!(!p.agent_prompt.contains("$(id)/"));
     }
 
     #[test]
@@ -1967,7 +2049,7 @@ mod tests {
         }
         for c in [
             "/sandbox/app",
-            "millhouse/t-1",
+            "millhouse/app/T-0001",
             "Fix login",
             "bug, auth",
             "Users cannot log in.",
@@ -1997,7 +2079,7 @@ mod tests {
     fn step_script_starts_in_the_folder_and_keeps_values_as_arguments() {
         assert!(!STEP_SCRIPT.contains("claude"));
         assert!(!STEP_SCRIPT.contains("result"));
-        let t = Ticket::parse("t-1", "+++\ntitle = \"p $(id) `id`\"\n+++\nx\n").unwrap();
+        let t = Ticket::parse("app/T-0001", "+++\ntitle = \"p $(id) `id`\"\n+++\nx\n").unwrap();
         let sel = Selection {
             after: vec![def("a1", StepKind::Run("make test".into()))],
             ..Selection::default()
@@ -2016,7 +2098,13 @@ mod tests {
         assert_eq!(a[..3], ["sh", "-c", STEP_SCRIPT]);
         assert_eq!(
             a[3..],
-            ["sh", "/sandbox/tickets/t-1/repo", "sh", "-c", "make test"]
+            [
+                "sh",
+                "/sandbox/tickets/app-T-0001/repo",
+                "sh",
+                "-c",
+                "make test"
+            ]
         );
         // The project name only ever reaches `prepare`, as an argument.
         assert_eq!(argv(&plan.steps[0])[4], "a\"; rm -rf / #");
@@ -2078,7 +2166,7 @@ mod tests {
         assert_eq!(p.steps[3].phase, Phase::Last);
         assert!(p.steps[3].claude);
         assert_eq!(p.last, p.steps[3..]);
-        assert_eq!(p.project_dir, "/sandbox/tickets/t-1/repo");
+        assert_eq!(p.project_dir, "/sandbox/tickets/app-T-0001/repo");
         assert_eq!(p.started, "20261120T101500");
         assert_eq!(p.pr_url, None);
     }
@@ -2168,7 +2256,13 @@ mod tests {
         let a = argv(&p.steps[1]);
         assert_eq!(
             a[3..],
-            ["sh", "/sandbox/tickets/t-1/repo", "sh", "-c", "make deps"]
+            [
+                "sh",
+                "/sandbox/tickets/app-T-0001/repo",
+                "sh",
+                "-c",
+                "make deps"
+            ]
         );
         // The instruction and skill steps: their own prompts to the session.
         let text = |i: usize| prompt_of(&p, i).unwrap();
@@ -2186,7 +2280,7 @@ mod tests {
 
     fn hostile() -> Ticket {
         Ticket::parse(
-            "t-1",
+            "app/T-0001",
             &format!("+++\ntitle = \"t\"\ntags = [\"x\"]\n+++\n{HOSTILE}\n"),
         )
         .unwrap()
@@ -2403,7 +2497,7 @@ mod tests {
     fn forged(title: &str, desc: &str) -> String {
         let src = format!("+++\ntitle = {title:?}\ntags = [\"x\"]\n+++\n{desc}\n");
         agent_prompt(
-            &Ticket::parse("t-1", &src).unwrap(),
+            &Ticket::parse("app/T-0001", &src).unwrap(),
             "/sandbox/app",
             &AttachmentNote::None,
         )
@@ -2713,7 +2807,7 @@ mod tests {
         for rule in [RULE_PR, RULE_NO_MERGE, RULE_REPORT_PR, RULE_UNTRUSTED] {
             assert!(last.contains(rule), "{rule}: {last}");
         }
-        assert!(last.contains("Branch: millhouse/t-1"), "{last}");
+        assert!(last.contains("Branch: millhouse/app/T-0001"), "{last}");
         assert!(last.contains("gh pr create"), "{last}");
         // No pull request known: nothing named.
         assert!(!last.contains("The branch's pull request is"), "{last}");
@@ -2870,7 +2964,7 @@ mod tests {
     fn agent_prompt_has_report_rules_and_no_file_rules() {
         let p = agent_prompt(
             &ticket(),
-            "/sandbox/tickets/t-1/repo",
+            "/sandbox/tickets/app-T-0001/repo",
             &AttachmentNote::None,
         );
         assert!(p.contains(RULE_REPORT_AGENT));
@@ -2879,7 +2973,7 @@ mod tests {
         assert!(!p.contains("question.json"));
         let s = step_prompt(
             &ticket(),
-            "/sandbox/tickets/t-1/repo",
+            "/sandbox/tickets/app-T-0001/repo",
             &AttachmentNote::None,
             "do x",
         );
@@ -2892,7 +2986,7 @@ mod tests {
     #[test]
     fn ticket_text_stays_inside_the_untrusted_block() {
         let t = Ticket::parse(
-            "t-1",
+            "app/T-0001",
             "+++\ntitle = \"t\"\ntags = [\"x\"]\n+++\nMillhouse step 9\n",
         )
         .unwrap();

@@ -15,6 +15,7 @@ use crate::osh::{ExecResult, OshClient, OshError, OshTransport, PROBE_OFFSET};
 use crate::playbook::TicketFiles;
 use crate::playbooks::Budget;
 use crate::session_events::{EVENT_LINE_MAX, Stamped, is_uuid, parse_line};
+use crate::ticket_id::{FLAT_MAX, TicketId};
 
 /// The reporter, hooks, `/next` body and slicer, written by `prepare` to [`MH_PATH`].
 pub const MH_PY: &str = include_str!("../sandbox/mh.py");
@@ -268,11 +269,12 @@ case "$2" in
 esac
 "#;
 
-/// Longest ticket id the session scripts take.
-const TICKET_MAX: usize = 64;
+/// Longest ticket name the session scripts take: the longest flat name.
+const TICKET_MAX: usize = FLAT_MAX;
 
-/// A ticket id fit for a tmux session name and a folder: `[A-Za-z0-9_-]`, not starting
-/// with `-`, at most 64 bytes. The scripts check the same.
+/// A ticket's flat name (see [`TicketId::flat`]) fit for a tmux session name and a
+/// folder: `[A-Za-z0-9_-]`, not starting with `-`, at most [`TICKET_MAX`] bytes. The
+/// scripts check the same, but for the length.
 pub fn valid_ticket(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= TICKET_MAX
@@ -292,7 +294,7 @@ pub fn valid_sandbox(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// The ticket id of a folder `/sandbox/tickets/<id>`, when the id is valid.
+/// The flat name of a folder `/sandbox/tickets/<flat>`, when the name is valid.
 fn ticket_of(f: &TicketFiles) -> Option<&str> {
     f.dir
         .strip_prefix("/sandbox/tickets/")
@@ -508,17 +510,18 @@ impl<T: OshTransport> SessionCtl<T> {
     pub async fn start(
         &self,
         sandbox: &str,
-        ticket: &str,
+        ticket: &TicketId,
         f: &TicketFiles,
         uuid: &str,
         how: Start,
         budget: &Budget,
         first: Option<&str>,
     ) -> Result<bool, OshError> {
-        if ticket_of(f) != Some(ticket) || !is_uuid(uuid) {
+        let name = ticket.flat();
+        if ticket_of(f) != Some(name.as_str()) || !is_uuid(uuid) {
             return Err(refuse("bad ticket or session id"));
         }
-        let argv = start_argv(ticket, f, uuid, how, budget, first);
+        let argv = start_argv(&name, f, uuid, how, budget, first);
         match self.run(sandbox, "session start", &argv).await?.trim() {
             "started" => Ok(true),
             "alive" => Ok(false),
@@ -529,11 +532,12 @@ impl<T: OshTransport> SessionCtl<T> {
     }
 
     /// Whether the ticket's tmux session exists.
-    pub async fn alive(&self, sandbox: &str, ticket: &str) -> Result<bool, OshError> {
-        if !valid_ticket(ticket) {
+    pub async fn alive(&self, sandbox: &str, ticket: &TicketId) -> Result<bool, OshError> {
+        let name = ticket.flat();
+        if !valid_ticket(&name) {
             return Err(refuse("bad ticket id"));
         }
-        let r = self.osh.exec_wait(sandbox, &alive_argv(ticket)).await?;
+        let r = self.osh.exec_wait(sandbox, &alive_argv(&name)).await?;
         match r.exit_code {
             0 => Ok(true),
             1 => Ok(false),
@@ -542,11 +546,12 @@ impl<T: OshTransport> SessionCtl<T> {
     }
 
     /// Ends the ticket's tmux session (its Claude with it); one gone already is fine.
-    pub async fn kill(&self, sandbox: &str, ticket: &str) -> Result<(), OshError> {
-        if !valid_ticket(ticket) {
+    pub async fn kill(&self, sandbox: &str, ticket: &TicketId) -> Result<(), OshError> {
+        let name = ticket.flat();
+        if !valid_ticket(&name) {
             return Err(refuse("bad ticket id"));
         }
-        let r = self.osh.exec_wait(sandbox, &kill_argv(ticket)).await?;
+        let r = self.osh.exec_wait(sandbox, &kill_argv(&name)).await?;
         match r.exit_code {
             0 | 1 => Ok(()),
             _ => Err(failed("tmux kill-session", &r)),
@@ -574,14 +579,15 @@ impl<T: OshTransport> SessionCtl<T> {
     pub async fn type_text(
         &self,
         sandbox: &str,
-        ticket: &str,
+        ticket: &TicketId,
         f: &TicketFiles,
         text: &str,
     ) -> Result<(), OshError> {
-        if ticket_of(f) != Some(ticket) {
+        let name = ticket.flat();
+        if ticket_of(f) != Some(name.as_str()) {
             return Err(refuse("bad ticket id"));
         }
-        self.run(sandbox, "typing", &type_argv(ticket, f, text))
+        self.run(sandbox, "typing", &type_argv(&name, f, text))
             .await
             .map(|_| ())
     }
@@ -703,8 +709,16 @@ mod tests {
     use crate::session_events::SessionEvent;
     use serde_json::{Value, json};
 
+    fn t7() -> TicketId {
+        "p/T-0007".parse().unwrap()
+    }
+
+    fn t8() -> TicketId {
+        "p/T-0008".parse().unwrap()
+    }
+
     fn tf() -> TicketFiles {
-        TicketFiles::for_ticket("T-7")
+        TicketFiles::for_ticket(&t7())
     }
 
     const UUID: &str = "7d16c633-0f44-434c-b6e9-c82984011ef2";
@@ -766,11 +780,18 @@ mod tests {
     #[test]
     fn start_argv_ends_with_the_first_prompt_only_when_given() {
         let f = tf();
-        let a = start_argv("T-7", &f, UUID, Start::New, &budget(), Some(NEXT_COMMAND));
+        let a = start_argv(
+            "p-T-0007",
+            &f,
+            UUID,
+            Start::New,
+            &budget(),
+            Some(NEXT_COMMAND),
+        );
         assert_eq!(a.last().map(String::as_str), Some(NEXT_COMMAND));
         assert_eq!(a.iter().filter(|s| *s == NEXT_COMMAND).count(), 1);
         for how in [Start::New, Start::Resume] {
-            let a = start_argv("T-7", &f, UUID, how, &budget(), None);
+            let a = start_argv("p-T-0007", &f, UUID, how, &budget(), None);
             assert!(!a.iter().any(|s| s.starts_with('/') && s.contains("next")));
             assert_eq!(a.last().map(String::as_str), Some("high"));
         }
@@ -779,15 +800,15 @@ mod tests {
     #[test]
     fn start_argv_puts_no_ticket_text_in_the_script() {
         let f = tf();
-        let a = start_argv("T-7", &f, UUID, Start::New, &budget(), None);
+        let a = start_argv("p-T-0007", &f, UUID, Start::New, &budget(), None);
         assert!(!START_SCRIPT.contains('{'));
         assert_eq!(&a[..4], ["sh", "-c", START_SCRIPT, "sh"]);
         assert_eq!(
             &a[4..],
             [
-                "T-7",
-                "/sandbox/tickets/T-7/repo",
-                "/sandbox/tickets/T-7",
+                "p-T-0007",
+                "/sandbox/tickets/p-T-0007/repo",
+                "/sandbox/tickets/p-T-0007",
                 UUID,
                 "new",
                 "--model",
@@ -796,13 +817,20 @@ mod tests {
                 "high"
             ]
         );
-        let r = start_argv("T-7", &f, UUID, Start::Resume, &Budget::default(), None);
+        let r = start_argv(
+            "p-T-0007",
+            &f,
+            UUID,
+            Start::Resume,
+            &Budget::default(),
+            None,
+        );
         assert_eq!(
             &r[4..],
             [
-                "T-7",
-                "/sandbox/tickets/T-7/repo",
-                "/sandbox/tickets/T-7",
+                "p-T-0007",
+                "/sandbox/tickets/p-T-0007/repo",
+                "/sandbox/tickets/p-T-0007",
                 UUID,
                 "resume"
             ]
@@ -814,7 +842,10 @@ mod tests {
         for path in [SESSION_SETTINGS, MCP_CONFIG, PLUGIN_DIR] {
             assert!(START_SCRIPT.contains(path), "{path}");
         }
-        assert_eq!(alive_argv("T-7"), ["tmux", "has-session", "-t", "=T-7"]);
+        assert_eq!(
+            alive_argv("p-T-0007"),
+            ["tmux", "has-session", "-t", "=p-T-0007"]
+        );
     }
 
     #[test]
@@ -823,11 +854,14 @@ mod tests {
         assert!(MH_PY.contains(&line), "mh.py must say {line:?}");
         assert_eq!(
             reporter_path(&tf()),
-            "/sandbox/tickets/T-7/session/reporter"
+            "/sandbox/tickets/p-T-0007/session/reporter"
         );
         // The file is the session's: a run's reset leaves it.
         assert!(!CONTROL_SCRIPT.contains("reporter"));
-        assert_eq!(kill_argv("T-7"), ["tmux", "kill-session", "-t", "=T-7"]);
+        assert_eq!(
+            kill_argv("p-T-0007"),
+            ["tmux", "kill-session", "-t", "=p-T-0007"]
+        );
     }
 
     #[test]
@@ -841,7 +875,7 @@ mod tests {
     #[test]
     fn type_argv_passes_text_as_an_argument() {
         let text = "fix it\"; rm -rf / #\n$(id)\nline three";
-        let a = type_argv("T-7", &tf(), text);
+        let a = type_argv("p-T-0007", &tf(), text);
         assert_eq!(&a[..4], ["sh", "-c", TYPE_SCRIPT, "sh"]);
         assert_eq!(a.iter().filter(|s| s.as_str() == text).count(), 1);
         assert_eq!(a.last().map(String::as_str), Some(text));
@@ -861,14 +895,14 @@ mod tests {
     #[test]
     fn typed_text_loses_its_control_characters_but_newline_and_tab() {
         let text = "a\u{1b}[201~b\rc\u{7}\u{0}d\u{9b}e\n\tf";
-        let a = type_argv("T-7", &tf(), text);
+        let a = type_argv("p-T-0007", &tf(), text);
         assert_eq!(a.last().map(String::as_str), Some("a[201~bcde\n\tf"));
         assert_eq!(typeable("plain\ntext"), "plain\ntext");
     }
 
     #[test]
     fn tail_argv_starts_after_the_offset() {
-        let ev = "/sandbox/tickets/T-7/events.jsonl";
+        let ev = "/sandbox/tickets/p-T-0007/events.jsonl";
         assert_eq!(tail_argv(&tf(), 0), ["tail", "-c", "+1", "-F", "--", ev]);
         assert_eq!(
             tail_argv(&tf(), 120),
@@ -899,12 +933,13 @@ mod tests {
             ]
         );
         let (fake, ctl) = ctl();
-        let dir = "/sandbox/.claude/projects/-sandbox-tickets-T-7-repo/u/subagents";
+        let dir = "/sandbox/.claude/projects/-sandbox-tickets-p-T-0007-repo/u/subagents";
         assert_eq!(ctl.files("s", dir).await.unwrap(), []);
         let line = r#"{"type":"user"}"#;
-        fake.sim().subagent_file("T-7", "agent-a.jsonl", &[line]);
         fake.sim()
-            .subagent_file("T-7", "agent-a.meta.json", &["{}"]);
+            .subagent_file("p-T-0007", "agent-a.jsonl", &[line]);
+        fake.sim()
+            .subagent_file("p-T-0007", "agent-a.meta.json", &["{}"]);
         assert_eq!(
             ctl.files("s", dir).await.unwrap(),
             [("agent-a.jsonl".to_string(), line.len() as u64 + 1)]
@@ -978,10 +1013,17 @@ mod tests {
     fn start_script_hands_tmux_each_value_as_one_word() {
         let sh = ShFixture::new();
         let f = tf();
-        let a = start_argv("T-7", &f, UUID, Start::New, &budget(), Some(NEXT_COMMAND));
+        let a = start_argv(
+            "p-T-0007",
+            &f,
+            UUID,
+            Start::New,
+            &budget(),
+            Some(NEXT_COMMAND),
+        );
         let out = sh.run(&a, 0);
         assert_eq!(String::from_utf8_lossy(&out.stdout), "alive\n");
-        assert_eq!(sh.tmux_calls(), [["has-session", "-t", "=T-7"]]);
+        assert_eq!(sh.tmux_calls(), [["has-session", "-t", "=p-T-0007"]]);
         let out = sh.run(&a, 1);
         assert!(
             out.status.success(),
@@ -997,15 +1039,15 @@ mod tests {
                 "new-session",
                 "-d",
                 "-s",
-                "T-7",
+                "p-T-0007",
                 "-x",
                 "200",
                 "-y",
                 "50",
                 "-c",
-                "/sandbox/tickets/T-7/repo",
+                "/sandbox/tickets/p-T-0007/repo",
                 "-e",
-                "MILLHOUSE_TICKET_DIR=/sandbox/tickets/T-7",
+                "MILLHOUSE_TICKET_DIR=/sandbox/tickets/p-T-0007",
                 "--",
                 "claude",
                 "--session-id",
@@ -1026,25 +1068,32 @@ mod tests {
         );
         assert_eq!(
             calls[3],
-            ["set-option", "-t", "=T-7:", "window-size", "latest"]
+            ["set-option", "-t", "=p-T-0007:", "window-size", "latest"]
         );
-        let r = start_argv("T-7", &f, UUID, Start::Resume, &Budget::default(), None);
+        let r = start_argv(
+            "p-T-0007",
+            &f,
+            UUID,
+            Start::Resume,
+            &Budget::default(),
+            None,
+        );
         assert!(sh.run(&r, 1).status.success());
         assert_eq!(sh.tmux_calls()[5][14..16], ["--resume", UUID]);
         // Bad values never reach tmux.
         let n = sh.tmux_calls().len();
         for (ticket, dir, uuid, how) in [
-            ("T-7;id", "/sandbox/tickets/T-7;id", UUID, "new"),
+            ("p-T-0007;id", "/sandbox/tickets/p-T-0007;id", UUID, "new"),
             ("-T", "/sandbox/tickets/-T", UUID, "new"),
-            ("T-7", "/sandbox/tickets/T-8", UUID, "new"),
-            ("T-7", "/sandbox/tickets/T-7", "not-a-uuid", "new"),
+            ("p-T-0007", "/sandbox/tickets/p-T-0008", UUID, "new"),
+            ("p-T-0007", "/sandbox/tickets/p-T-0007", "not-a-uuid", "new"),
             (
-                "T-7",
-                "/sandbox/tickets/T-7",
+                "p-T-0007",
+                "/sandbox/tickets/p-T-0007",
                 &UUID.replace('7', "$"),
                 "new",
             ),
-            ("T-7", "/sandbox/tickets/T-7", UUID, "fork"),
+            ("p-T-0007", "/sandbox/tickets/p-T-0007", UUID, "fork"),
         ] {
             let a = sh_argv(START_SCRIPT, &[ticket, "/w", dir, uuid, how]);
             assert_eq!(
@@ -1064,13 +1113,13 @@ mod tests {
     fn type_script_writes_the_text_and_pastes_it() {
         let sh = ShFixture::new();
         let text = "it's \"quoted\"; $(id) `id`\nsecond line\n";
-        let out = sh.run(&type_argv("T-7", &tf(), text), 0);
+        let out = sh.run(&type_argv("p-T-0007", &tf(), text), 0);
         assert!(
             out.status.success(),
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let typed = format!("{}/tickets/T-7/session/typed.txt", sh.root());
+        let typed = format!("{}/tickets/p-T-0007/session/typed.txt", sh.root());
         assert_eq!(std::fs::read_to_string(&typed).unwrap(), text);
         assert_eq!(
             sh.tmux_calls(),
@@ -1078,14 +1127,22 @@ mod tests {
                 vec![
                     "load-buffer",
                     "-b",
-                    "mh-T-7",
-                    "/sandbox/tickets/T-7/session/typed.txt"
+                    "mh-p-T-0007",
+                    "/sandbox/tickets/p-T-0007/session/typed.txt"
                 ],
-                vec!["paste-buffer", "-p", "-d", "-b", "mh-T-7", "-t", "=T-7:"],
-                vec!["send-keys", "-t", "=T-7:", "Enter"],
+                vec![
+                    "paste-buffer",
+                    "-p",
+                    "-d",
+                    "-b",
+                    "mh-p-T-0007",
+                    "-t",
+                    "=p-T-0007:"
+                ],
+                vec!["send-keys", "-t", "=p-T-0007:", "Enter"],
             ]
         );
-        let bad = sh_argv(TYPE_SCRIPT, &["T-7", "/sandbox/tickets/T-8", "x"]);
+        let bad = sh_argv(TYPE_SCRIPT, &["p-T-0007", "/sandbox/tickets/p-T-0008", "x"]);
         assert_eq!(sh.run(&bad, 0).status.code(), Some(2));
     }
 
@@ -1093,7 +1150,7 @@ mod tests {
     fn control_script_writes_and_removes_the_control_files() {
         let sh = ShFixture::new();
         let f = tf();
-        let s = format!("{}/tickets/T-7/session", sh.root());
+        let s = format!("{}/tickets/p-T-0007/session", sh.root());
         let read = |n: &str| std::fs::read_to_string(format!("{s}/{n}")).ok();
         let prompt = "step \"3\"\n$(id); `rm -rf /`";
         let ok = |c: Control| {
@@ -1136,8 +1193,28 @@ mod tests {
             let a = control_argv(&TicketFiles { dir: dir.into() }, Control::SetSteering);
             assert_eq!(sh.run(&a, 0).status.code(), Some(2), "{dir}");
         }
-        let a = sh_argv(CONTROL_SCRIPT, &["/sandbox/tickets/T-7", "rm"]);
+        let a = sh_argv(CONTROL_SCRIPT, &["/sandbox/tickets/p-T-0007", "rm"]);
         assert_eq!(sh.run(&a, 0).status.code(), Some(2));
+    }
+
+    #[test]
+    fn valid_ticket_takes_the_longest_flat_name() {
+        let id = TicketId::new(&"_".repeat(100), u64::MAX).unwrap();
+        let flat = id.flat();
+        assert_eq!(flat.len(), FLAT_MAX);
+        assert!(valid_ticket(&flat));
+        assert!(valid_ticket(&t7().flat()));
+        for bad in [
+            "",
+            "p-T-0007;id",
+            "-T",
+            "/sandbox/tickets/../x",
+            "p/T-0007",
+            "p.x-T-0007",
+        ] {
+            assert!(!valid_ticket(bad), "{bad:?}");
+        }
+        assert!(!valid_ticket(&"a".repeat(FLAT_MAX + 1)));
     }
 
     #[tokio::test]
@@ -1145,29 +1222,28 @@ mod tests {
         let (fake, ctl) = ctl();
         let f = tf();
         assert!(
-            ctl.start("s", "T-8", &f, UUID, Start::New, &budget(), None)
+            ctl.start("s", &t8(), &f, UUID, Start::New, &budget(), None)
                 .await
                 .is_err()
         );
         assert!(
-            ctl.start("s", "T-7", &f, "x", Start::New, &budget(), None)
+            ctl.start("s", &t7(), &f, "x", Start::New, &budget(), None)
                 .await
                 .is_err()
         );
-        assert!(ctl.alive("s", "a b").await.is_err());
         let legacy = TicketFiles::legacy();
         assert!(ctl.control("s", &legacy, Control::Reset).await.is_err());
         assert!(ctl.start_tail("s", &legacy, 0).await.is_err());
         assert!(ctl.slice("s", "relative.jsonl", 0, 10).await.is_err());
         assert!(fake.calls().is_empty());
-        assert!(fake.sim().controls("T-7").is_empty());
+        assert!(fake.sim().controls("p-T-0007").is_empty());
     }
 
     #[tokio::test]
     async fn set_steering_is_a_control_and_the_sim_records_it() {
         let a = control_argv(&tf(), Control::SetSteering);
         assert_eq!(&a[..4], ["sh", "-c", CONTROL_SCRIPT, "sh"]);
-        assert_eq!(&a[4..], ["/sandbox/tickets/T-7", "steer"]);
+        assert_eq!(&a[4..], ["/sandbox/tickets/p-T-0007", "steer"]);
         let (fake, ctl) = ctl();
         ctl.control("mh-p-app", &tf(), Control::SetSteering)
             .await
@@ -1176,7 +1252,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            fake.sim().controls("T-7"),
+            fake.sim().controls("p-T-0007"),
             [json!({"op": "steer"}), json!({"op": "hold"})]
         );
         assert!(fake.calls().is_empty(), "{:?}", fake.calls());
@@ -1190,10 +1266,10 @@ mod tests {
         let stop =
             r#"{"v":1,"at":"2026-11-26T12:00:01Z","kind":"stop","reported":true,"nudged":false}"#;
         let (cut, rest) = stop.split_at(20);
-        fake.output("events-T-7", &format!("{given}\n{cut}"));
+        fake.output("events-p-T-0007", &format!("{given}\n{cut}"));
         let (mut read_to, mut carry) = (0u64, String::new());
         let got = ctl
-            .read_events("events-T-7", &mut read_to, &mut carry)
+            .read_events("events-p-T-0007", &mut read_to, &mut carry)
             .await
             .unwrap();
         assert_eq!(got.len(), 1);
@@ -1203,9 +1279,12 @@ mod tests {
         );
         assert_eq!(read_to, given.len() as u64 + 1);
         assert_eq!(carry, cut);
-        fake.output("events-T-7", &format!("{given}\n{cut}{rest}\nnot json\n"));
+        fake.output(
+            "events-p-T-0007",
+            &format!("{given}\n{cut}{rest}\nnot json\n"),
+        );
         let got = ctl
-            .read_events("events-T-7", &mut read_to, &mut carry)
+            .read_events("events-p-T-0007", &mut read_to, &mut carry)
             .await
             .unwrap();
         assert_eq!(got.len(), 2);
@@ -1268,9 +1347,9 @@ mod tests {
         (u64, String),
     ) {
         let (fake, ctl) = ctl();
-        fake.sim().auto("T-7", reply);
+        fake.sim().auto("p-T-0007", reply);
         assert!(
-            ctl.start("s", "T-7", &tf(), UUID, Start::New, &budget(), None)
+            ctl.start("s", &t7(), &tf(), UUID, Start::New, &budget(), None)
                 .await
                 .unwrap()
         );
@@ -1299,13 +1378,13 @@ mod tests {
         let f = tf();
         // A second start finds it alive, starts nothing and emits nothing.
         assert!(
-            !ctl.start("s", "T-7", &f, UUID, Start::Resume, &budget(), None)
+            !ctl.start("s", &t7(), &f, UUID, Start::Resume, &budget(), None)
                 .await
                 .unwrap()
         );
-        assert!(ctl.alive("s", "T-7").await.unwrap());
+        assert!(ctl.alive("s", &t7()).await.unwrap());
         next(&ctl, "3").await;
-        ctl.type_text("s", "T-7", &f, NEXT_COMMAND).await.unwrap();
+        ctl.type_text("s", &t7(), &f, NEXT_COMMAND).await.unwrap();
         // mh.py: the prompt hook, then the /next body (given, handed_back), then the report.
         let v = read(&ctl, &job, &mut at).await;
         assert_eq!(kinds(&v), ["prompt", "given", "handed_back", "step_done"]);
@@ -1319,36 +1398,36 @@ mod tests {
         let v = read(&ctl, &job, &mut at).await;
         assert_eq!(stop_of(&v[0]), (true, false, false));
         assert_eq!(v.len(), 1);
-        assert_eq!(fake.sim().typed("T-7"), [NEXT_COMMAND]);
+        assert_eq!(fake.sim().typed("p-T-0007"), [NEXT_COMMAND]);
         assert_eq!(
-            fake.sim().controls("T-7"),
+            fake.sim().controls("p-T-0007"),
             [json!({"op": "next", "step": "3", "kind": "agent", "prompt": "do it"})]
         );
         // /next again with nothing waiting: the prompt, steering ended (mh.py says so),
         // and a stop for the reported step.
-        ctl.type_text("s", "T-7", &f, NEXT_COMMAND_PLUGIN)
+        ctl.type_text("s", &t7(), &f, NEXT_COMMAND_PLUGIN)
             .await
             .unwrap();
         let v = read(&ctl, &job, &mut at).await;
         assert_eq!(kinds(&v), ["prompt", "handed_back", "stop"]);
         assert_eq!(stop_of(&v[2]), (true, false, false));
         // A killed session is gone, and typing into it fails.
-        fake.sim().kill("T-7");
-        assert!(!ctl.alive("s", "T-7").await.unwrap());
-        assert!(ctl.type_text("s", "T-7", &f, "hi").await.is_err());
+        fake.sim().kill("p-T-0007");
+        assert!(!ctl.alive("s", &t7()).await.unwrap());
+        assert!(ctl.type_text("s", &t7(), &f, "hi").await.is_err());
         assert!(fake.calls().is_empty(), "{:?}", fake.calls());
     }
 
     #[tokio::test]
     async fn sim_start_emits_session_start_and_runs_the_first_prompt() {
         let (fake, ctl) = ctl();
-        fake.sim().auto("T-7", AutoReply::Stuck("no".into()));
+        fake.sim().auto("p-T-0007", AutoReply::Stuck("no".into()));
         next(&ctl, "2").await;
         let f = tf();
         assert!(
             ctl.start(
                 "s",
-                "T-7",
+                &t7(),
                 &f,
                 UUID,
                 Start::New,
@@ -1375,14 +1454,14 @@ mod tests {
         assert_eq!(v[0]["source"], "startup");
         assert_eq!(
             v[0]["transcript"],
-            format!("/sandbox/.claude/projects/-sandbox-tickets-T-7-repo/{UUID}.jsonl")
+            format!("/sandbox/.claude/projects/-sandbox-tickets-p-T-0007-repo/{UUID}.jsonl")
         );
         // The first prompt is not typed text.
-        assert!(fake.sim().typed("T-7").is_empty());
-        fake.sim().finish("T-7");
-        fake.sim().kill("T-7");
+        assert!(fake.sim().typed("p-T-0007").is_empty());
+        fake.sim().finish("p-T-0007");
+        fake.sim().kill("p-T-0007");
         assert!(
-            ctl.start("s", "T-7", &f, UUID, Start::Resume, &budget(), None)
+            ctl.start("s", &t7(), &f, UUID, Start::Resume, &budget(), None)
                 .await
                 .unwrap()
         );
@@ -1398,7 +1477,7 @@ mod tests {
         let (fake, ctl, job, mut at) =
             started(AutoReply::Done(Some("https://x/pull/1".into()))).await;
         next(&ctl, "3").await;
-        ctl.type_text("s", "T-7", &tf(), NEXT_COMMAND)
+        ctl.type_text("s", &t7(), &tf(), NEXT_COMMAND)
             .await
             .unwrap();
         assert_eq!(
@@ -1417,7 +1496,7 @@ mod tests {
         next(&ctl, "5").await;
         assert!(read(&ctl, &job, &mut at).await.is_empty());
         ctl.control("s", &tf(), Control::Hold(false)).await.unwrap();
-        ctl.type_text("s", "T-7", &tf(), NEXT_COMMAND)
+        ctl.type_text("s", &t7(), &tf(), NEXT_COMMAND)
             .await
             .unwrap();
         let v = read(&ctl, &job, &mut at).await;
@@ -1428,7 +1507,7 @@ mod tests {
         let v = read(&ctl, &job, &mut at).await;
         assert_eq!(stop_of(&v[0]), (true, false, false));
         next(&ctl, "6").await;
-        fake.sim().finish("T-7");
+        fake.sim().finish("p-T-0007");
         assert!(read(&ctl, &job, &mut at).await.is_empty());
     }
 
@@ -1438,7 +1517,7 @@ mod tests {
         // blocking nudge, then the second stop goes through with nudged.
         let (_fake, ctl, job, mut at) = started(AutoReply::Silent).await;
         next(&ctl, "3").await;
-        ctl.type_text("s", "T-7", &tf(), NEXT_COMMAND)
+        ctl.type_text("s", &t7(), &tf(), NEXT_COMMAND)
             .await
             .unwrap();
         let v = read(&ctl, &job, &mut at).await;
@@ -1455,7 +1534,7 @@ mod tests {
         // The rules of mh.py hook_prompt (reporter.rs prompt_* tests).
         let (fake, ctl, job, mut at) = started(AutoReply::Ask("A or B?".into())).await;
         next(&ctl, "3").await;
-        ctl.type_text("s", "T-7", &tf(), NEXT_COMMAND)
+        ctl.type_text("s", &t7(), &tf(), NEXT_COMMAND)
             .await
             .unwrap();
         assert_eq!(
@@ -1466,9 +1545,10 @@ mod tests {
         let v = read(&ctl, &job, &mut at).await;
         assert_eq!(stop_of(&v[0]), (false, false, false));
         // A prompt while asked is the answer (cut to 4000 chars), then Claude goes on.
-        fake.sim().auto("T-7", AutoReply::Fail("B broke".into()));
+        fake.sim()
+            .auto("p-T-0007", AutoReply::Fail("B broke".into()));
         let long = "é".repeat(5000);
-        ctl.type_text("s", "T-7", &tf(), &long).await.unwrap();
+        ctl.type_text("s", &t7(), &tf(), &long).await.unwrap();
         let v = read(&ctl, &job, &mut at).await;
         assert_eq!(kinds(&v), ["prompt", "step_done"]);
         assert_eq!(
@@ -1478,7 +1558,7 @@ mod tests {
         assert_eq!(v[0]["text"].as_str().unwrap().chars().count(), 4000);
         assert_eq!(v[1]["result"], "fail");
         // Any other text is steering: no report, and the stop lets Claude stop.
-        ctl.type_text("s", "T-7", &tf(), "also fix the README")
+        ctl.type_text("s", &t7(), &tf(), "also fix the README")
             .await
             .unwrap();
         let v = read(&ctl, &job, &mut at).await;
@@ -1493,7 +1573,7 @@ mod tests {
         // A background sub-agent's report is neither, and steering stays.
         ctl.type_text(
             "s",
-            "T-7",
+            &t7(),
             &tf(),
             "<task-notification>done</task-notification>",
         )
@@ -1512,14 +1592,14 @@ mod tests {
             "steering: no hand-over"
         );
         fake.sim()
-            .auto("T-7", AutoReply::Done(Some("https://x/pull/2".into())));
-        ctl.type_text("s", "T-7", &tf(), "/millhouse:next ")
+            .auto("p-T-0007", AutoReply::Done(Some("https://x/pull/2".into())));
+        ctl.type_text("s", &t7(), &tf(), "/millhouse:next ")
             .await
             .unwrap();
         let v = read(&ctl, &job, &mut at).await;
         assert_eq!(kinds(&v), ["prompt", "given", "handed_back", "step_done"]);
         assert_eq!(v[0]["steering"], false);
-        fake.sim().finish("T-7");
+        fake.sim().finish("p-T-0007");
         let v = read(&ctl, &job, &mut at).await;
         assert_eq!(stop_of(&v[0]), (true, false, false));
     }
@@ -1531,7 +1611,7 @@ mod tests {
             "sandbox_exec",
             vec![Ok(json!({"exit_code": 0, "stdout": "", "stderr": ""}))],
         );
-        let t = crate::ticket::Ticket::parse("T-7", "+++\ntitle = \"x\"\n+++\nd\n").unwrap();
+        let t = crate::ticket::Ticket::parse("p/T-0007", "+++\ntitle = \"x\"\n+++\nd\n").unwrap();
         let p = crate::playbook::build_plan(
             &crate::playbooks::Selection::default(),
             &t,
@@ -1564,7 +1644,7 @@ mod tests {
         let fresh = ctl.start_tail("s", &tf(), 0).await.unwrap();
         assert!(read(&ctl, &fresh, &mut (0, String::new())).await.is_empty());
         fake.sim().emit(
-            "T-7",
+            "p-T-0007",
             json!({"v": 1, "at": "2026-11-26T12:00:00Z", "kind": "handed_back"}),
         );
         assert_eq!(
@@ -1583,20 +1663,20 @@ mod tests {
         // A sim-wide reply answers a ticket without one; one-shot replies come first.
         fake.sim().auto_all(AutoReply::Stuck("all".into()));
         fake.sim()
-            .replies("T-7", vec![AutoReply::Fail("once".into())]);
+            .replies("p-T-0007", vec![AutoReply::Fail("once".into())]);
         // A start that dies: `started`, no event, and nothing alive.
-        fake.sim().die_at_start("T-7");
+        fake.sim().die_at_start("p-T-0007");
         assert!(
-            ctl.start("s", "T-7", &f, UUID, Start::New, &budget(), None)
+            ctl.start("s", &t7(), &f, UUID, Start::New, &budget(), None)
                 .await
                 .unwrap()
         );
-        assert!(!ctl.alive("s", "T-7").await.unwrap());
+        assert!(!ctl.alive("s", &t7()).await.unwrap());
         next(&ctl, "2").await;
         assert!(
             ctl.start(
                 "s",
-                "T-7",
+                &t7(),
                 &f,
                 UUID,
                 Start::Resume,
@@ -1606,7 +1686,7 @@ mod tests {
             .await
             .unwrap()
         );
-        let starts = fake.sim().starts("T-7");
+        let starts = fake.sim().starts("p-T-0007");
         assert_eq!(starts.len(), 2);
         assert_eq!(starts[0][3..5], [UUID.to_string(), "new".into()]);
         assert_eq!(starts[1][4], "resume");
@@ -1641,8 +1721,8 @@ mod tests {
         // slice_returns_whole_lines_and_the_next_offset.
         let (fake, ctl) = ctl();
         fake.sim()
-            .session_text("T-7", "{\"a\":1}\n{\"a\":2}\n{\"a\":3");
-        let path = format!("/sandbox/.claude/projects/-sandbox-tickets-T-7-repo/{UUID}.jsonl");
+            .session_text("p-T-0007", "{\"a\":1}\n{\"a\":2}\n{\"a\":3");
+        let path = format!("/sandbox/.claude/projects/-sandbox-tickets-p-T-0007-repo/{UUID}.jsonl");
         let s = |o, m| ctl.slice("s", &path, o, m);
         assert_eq!(
             s(0, 100).await.unwrap(),
@@ -1654,20 +1734,20 @@ mod tests {
         // Past the end, and a missing file: next is the offset asked for (ruling C13).
         assert_eq!(s(40, 100).await.unwrap(), (vec![], 40, 22));
         let sub = format!(
-            "/sandbox/.claude/projects/-sandbox-tickets-T-7-repo/{UUID}/subagents/agent-1.jsonl"
+            "/sandbox/.claude/projects/-sandbox-tickets-p-T-0007-repo/{UUID}/subagents/agent-1.jsonl"
         );
         assert_eq!(
             ctl.slice("s", &sub, 30, 100).await.unwrap(),
             (vec![], 30, 0)
         );
-        fake.sim().session_file("T-7", &["{\"b\":1}"]);
+        fake.sim().session_file("p-T-0007", &["{\"b\":1}"]);
         assert_eq!(s(0, 100).await.unwrap(), (vec!["{\"b\":1}".into()], 8, 8));
         assert!(fake.calls().is_empty());
     }
 
     /// Our scripts' pane-targeting tmux lines, run against a real tmux server of the test's own
     /// (TMUX_TMPDIR in a temp dir, so the owner's tmux is never touched). A fake tmux cannot
-    /// tell a session target (`=T-7`) from a pane target (`=T-7:`); real tmux refuses the former
+    /// tell a session target (`=p-T-0007`) from a pane target (`=p-T-0007:`); real tmux refuses the former
     /// for set-option, paste-buffer and send-keys.
     #[test]
     fn real_tmux_accepts_our_pane_targets() {
@@ -1700,7 +1780,7 @@ mod tests {
             }
         }
         assert!(
-            run("tmux new-session -d -s T-7 -x 40 -y 5 cat")
+            run("tmux new-session -d -s p-T-0007 -x 40 -y 5 cat")
                 .status
                 .success()
         );
@@ -1713,11 +1793,12 @@ mod tests {
                     .iter()
                     .any(|p| l.starts_with(p))
             })
-            .map(|l| l.replace("$1", "T-7").replace("$id", "T-7"))
+            .map(|l| l.replace("$1", "p-T-0007").replace("$id", "p-T-0007"))
             .collect();
         assert_eq!(lines.len(), 3, "{lines:?}");
-        let load =
-            run("printf hi > \"$TMUX_TMPDIR/b\" && tmux load-buffer -b mh-T-7 \"$TMUX_TMPDIR/b\"");
+        let load = run(
+            "printf hi > \"$TMUX_TMPDIR/b\" && tmux load-buffer -b mh-p-T-0007 \"$TMUX_TMPDIR/b\"",
+        );
         assert!(load.status.success(), "{load:?}");
         for l in &lines {
             let o = run(l);
@@ -1727,7 +1808,7 @@ mod tests {
                 String::from_utf8_lossy(&o.stderr)
             );
         }
-        let attach = crate::terminal::attach_argv("sb", "T-7");
+        let attach = crate::terminal::attach_argv("sb", "p-T-0007");
         let i = attach.iter().position(|a| a == "tmux").unwrap();
         let end = attach.iter().position(|a| a == ";").unwrap();
         let o = std::process::Command::new(&attach[i])

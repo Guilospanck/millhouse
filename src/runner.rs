@@ -33,6 +33,7 @@ use crate::session_ctl::{
 use crate::session_events::{Report, SessionEvent, SessionView, Stamped, Verdict, parse_line};
 use crate::store::{self, Filter, IfStatus, NEEDS_A_PROJECT, Store, StoreError, TicketEntry};
 use crate::ticket::{Context, Priority, Question, Status, Ticket};
+use crate::ticket_id::TicketId;
 use crate::transcripts::{FORMAT_SESSION, FORMAT_SHELL, StepMeta, TranscriptWriter, Transcripts};
 use crate::usage::Usage as WindowUsage;
 use serde_json::{Value, json};
@@ -399,6 +400,12 @@ fn reason_head(prefix: &str, detail: &str) -> String {
         return all;
     }
     all.chars().take(REFUSAL_MAX_CHARS).collect()
+}
+
+/// Ticket `id` as a full name, for the names it has in a sandbox (folder, branch, tmux
+/// session); the error says why it is none.
+fn tid(id: &str) -> Result<TicketId, String> {
+    id.parse::<TicketId>().map_err(|e| e.to_string())
 }
 
 /// `prefix` followed by the end of `detail`, at most `REASON_MAX_CHARS` chars in all:
@@ -1324,15 +1331,22 @@ impl<T: OshTransport> Runner<T> {
             let note = if found.is_none() {
                 format!("{CLEANED_NOTE} (sandbox gone)")
             } else {
+                let t_id = match tid(&t.id) {
+                    Ok(t_id) => t_id,
+                    Err(e) => {
+                        eprintln!("millhouse: runner: {}: cleanup: {e}", t.id);
+                        continue;
+                    }
+                };
                 let argv: Vec<String> = [
                     "sh",
                     "-c",
                     CLEANUP_SCRIPT,
                     "sh",
                     &project,
-                    &format!("millhouse/{}", t.id),
-                    &TicketFiles::for_ticket(&t.id).dir,
-                    &t.id,
+                    &t_id.branch(),
+                    &TicketFiles::for_ticket(&t_id).dir,
+                    &t_id.flat(),
                 ]
                 .map(String::from)
                 .into();
@@ -1700,7 +1714,8 @@ impl<T: OshTransport> Runner<T> {
             l.release = true;
             return Ok(HandBack::Cleared);
         }
-        ctl.type_text(&sandbox, id, &f, NEXT_COMMAND_PLUGIN)
+        let t_id = tid(id).map_err(HandBackError::Store)?;
+        ctl.type_text(&sandbox, &t_id, &f, NEXT_COMMAND_PLUGIN)
             .await
             .map_err(|e| HandBackError::Store(e.to_string()))?;
         (l.idle, l.typed, l.typed_next, l.release) = (false, true, true, false);
@@ -1793,17 +1808,18 @@ impl<T: OshTransport> Runner<T> {
         };
         let (context, _, project) = self.settings(&t).map_err(store)?;
         let sandbox = sandbox_name(context, &project);
-        let f = TicketFiles::for_ticket(id);
+        let t_id = tid(id).map_err(store)?;
+        let f = TicketFiles::for_ticket(&t_id);
         // Under the session's lock, as every start is, so none starts it twice.
         let live = self.live_of(id, &sandbox, &f);
         let mut l = live.lock().await;
         let ctl = &self.inner.ctl;
         let alive = self
-            .osh_retried(|| ctl.alive(&sandbox, id))
+            .osh_retried(|| ctl.alive(&sandbox, &t_id))
             .await
             .map_err(|e| store(e.to_string()))?;
         if alive {
-            return Ok((sandbox, id.to_string()));
+            return Ok((sandbox, t_id.flat()));
         }
         if !start {
             return Err(HandBackError::Closed);
@@ -1834,7 +1850,7 @@ impl<T: OshTransport> Runner<T> {
         let started = self
             .osh_retried(|| {
                 let how = if new { Start::New } else { Start::Resume };
-                ctl.start(&sandbox, id, &f, &uuid, how, &budget, None)
+                ctl.start(&sandbox, &t_id, &f, &uuid, how, &budget, None)
             })
             .await
             .map_err(|e| store(format!("cannot start the session: {e}")))?;
@@ -1860,7 +1876,7 @@ impl<T: OshTransport> Runner<T> {
                 eprintln!("millhouse: runner: {id}: cannot keep the session: {e}");
             }
         }
-        Ok((sandbox, id.to_string()))
+        Ok((sandbox, t_id.flat()))
     }
 
     /// The live session entry of ticket `id`'s run, made on its first call.
@@ -2066,6 +2082,7 @@ impl<T: OshTransport> Runner<T> {
         if let Some(live) = &live {
             let mut l = live.lock().await;
             if l.idle && self.inner.state.ticket(id).queue.is_empty() {
+                let t_id = tid(id).map_err(MessageError::Unsent)?;
                 let staged = self
                     .stage_images(id, &l.sandbox, images)
                     .await
@@ -2073,7 +2090,7 @@ impl<T: OshTransport> Runner<T> {
                 let text = typed_line(&m.text, &staged);
                 self.inner
                     .ctl
-                    .type_text(&l.sandbox, id, &l.files, &text)
+                    .type_text(&l.sandbox, &t_id, &l.files, &text)
                     .await
                     .map_err(|e| MessageError::Unsent(e.to_string()))?;
                 // Its prompt event follows: busy until the next stop.
@@ -2126,13 +2143,14 @@ impl<T: OshTransport> Runner<T> {
         let unsent = |e: String| MessageError::Unsent(e);
         let (context, _, project) = self.settings(t).map_err(unsent)?;
         let sandbox = sandbox_name(context, &project);
-        let f = TicketFiles::for_ticket(id);
+        let t_id = tid(id).map_err(unsent)?;
+        let f = TicketFiles::for_ticket(&t_id);
         let live = self.live_of(id, &sandbox, &f);
         let mut l = live.lock().await;
         let ctl = &self.inner.ctl;
         let path = events_path(&f);
         let alive = self
-            .osh_retried(|| ctl.alive(&sandbox, id))
+            .osh_retried(|| ctl.alive(&sandbox, &t_id))
             .await
             .map_err(|e| unsent(e.to_string()))?;
         let size = self
@@ -2161,7 +2179,15 @@ impl<T: OshTransport> Runner<T> {
             let budget = self.live_budget(t).await;
             let started = self
                 .osh_retried(|| {
-                    ctl.start(&sandbox, id, &f, &session.id, Start::Resume, &budget, None)
+                    ctl.start(
+                        &sandbox,
+                        &t_id,
+                        &f,
+                        &session.id,
+                        Start::Resume,
+                        &budget,
+                        None,
+                    )
                 })
                 .await
                 .map_err(|e| unsent(format!("cannot start the session: {e}")))?;
@@ -2227,7 +2253,7 @@ impl<T: OshTransport> Runner<T> {
             .await
             .map_err(|e| unsent(e.to_string()))?
             .2;
-        ctl.type_text(&sandbox, id, &f, &parts.join("\n\n"))
+        ctl.type_text(&sandbox, &t_id, &f, &parts.join("\n\n"))
             .await
             .map_err(|e| unsent(e.to_string()))?;
         // Busy until its prompt is read, for a run that starts now (see `reset_session`).
@@ -2382,12 +2408,12 @@ impl<T: OshTransport> Runner<T> {
         // Under the live session's lock, which no-run typing holds (`type_now`): it never
         // types the follow-up's message, and sees the start once it is written. The entry
         // is made here when none is there yet, so a typer starting meanwhile waits too.
-        let live = match self.settings(t) {
-            Ok((c, _, project)) => {
+        let live = match (self.settings(t), tid(id)) {
+            (Ok((c, _, project)), Ok(t_id)) => {
                 let sandbox = sandbox_name(c, &project);
-                Some(self.live_of(id, &sandbox, &TicketFiles::for_ticket(id)))
+                Some(self.live_of(id, &sandbox, &TicketFiles::for_ticket(&t_id)))
             }
-            Err(_) => lock(&self.inner.live).get(id).cloned(),
+            _ => lock(&self.inner.live).get(id).cloned(),
         };
         let _typing = match &live {
             Some(l) => Some(l.lock().await),
@@ -3915,6 +3941,7 @@ impl<T: OshTransport> Runner<T> {
                 &e.to_string(),
             )))
         };
+        let t_id = tid(id).map_err(|e| StepFail::Fatal(End::Blocked(e)))?;
         // The follow-up's message is given now: it comes off the queue.
         if kind == PromptKind::FollowUp
             && let Some(q) = plan.resumed.as_ref().and_then(|k| k.message.clone())
@@ -3945,7 +3972,7 @@ impl<T: OshTransport> Runner<T> {
             }
         };
         let alive = self
-            .osh_retried(|| ctl.alive(sandbox, id))
+            .osh_retried(|| ctl.alive(sandbox, &t_id))
             .await
             .map_err(|e| cut("cannot find the agent's session", e))?;
         let asking = pending.is_some() || seen.asked.as_ref().is_some_and(|(s, _)| *s == sid);
@@ -4047,7 +4074,7 @@ impl<T: OshTransport> Runner<T> {
         };
         let up_now = match guard {
             Some(_) => self
-                .osh_retried(|| ctl.alive(sandbox, id))
+                .osh_retried(|| ctl.alive(sandbox, &t_id))
                 .await
                 .map_err(|e| cut("cannot look at the agent's session", e))?,
             None => false,
@@ -4087,7 +4114,7 @@ impl<T: OshTransport> Runner<T> {
             let started = self
                 .osh_retried(|| {
                     let how = if new { Start::New } else { Start::Resume };
-                    ctl.start(sandbox, id, &f, &uuid, how, &plan.agent_budget, first)
+                    ctl.start(sandbox, &t_id, &f, &uuid, how, &plan.agent_budget, first)
                 })
                 .await
                 .map_err(|e| cut("cannot start the agent's session", e))?;
@@ -4164,6 +4191,7 @@ impl<T: OshTransport> Runner<T> {
                 &e.to_string(),
             )))
         };
+        let t_id = tid(id).map_err(|e| StepFail::Fatal(End::Blocked(e)))?;
         let kept = self.inner.state.ticket(id);
         let uuid = kept
             .session
@@ -4171,7 +4199,7 @@ impl<T: OshTransport> Runner<T> {
             .filter(|k| k.started)
             .map(|k| k.id.clone());
         if uuid.is_some() {
-            self.osh_retried(|| ctl.kill(sandbox, id))
+            self.osh_retried(|| ctl.kill(sandbox, &t_id))
                 .await
                 .map_err(|e| cut("cannot restart the agent's session", e))?;
         }
@@ -4203,7 +4231,7 @@ impl<T: OshTransport> Runner<T> {
             .osh_retried(|| {
                 ctl.start(
                     sandbox,
-                    id,
+                    &t_id,
                     &f,
                     &uuid,
                     Start::Resume,
@@ -4367,6 +4395,7 @@ impl<T: OshTransport> Runner<T> {
         let name = step.name.as_str();
         let f = plan.files();
         let ctl = &self.inner.ctl;
+        let t_id = tid(id).map_err(|e| StepFail::Fatal(End::Blocked(e)))?;
         let mut retry = Retry::default();
         let mut read_to = sess.events_offset.saturating_sub(sess.tail_from);
         let mut carry = String::new();
@@ -4533,7 +4562,7 @@ impl<T: OshTransport> Runner<T> {
                     && sess.view.can_type()
                     && (!held || released)
                 {
-                    match ctl.type_text(sandbox, id, &f, NEXT_COMMAND_PLUGIN).await {
+                    match ctl.type_text(sandbox, &t_id, &f, NEXT_COMMAND_PLUGIN).await {
                         // Its prompt event follows: busy until the next stop.
                         Ok(()) => {
                             sess.view.idle = false;
@@ -4559,7 +4588,7 @@ impl<T: OshTransport> Runner<T> {
                         ))));
                     }
                     if at.elapsed() >= RETYPE_AFTER && !std::mem::replace(&mut retyped, true) {
-                        match ctl.type_text(sandbox, id, &f, NEXT_COMMAND_PLUGIN).await {
+                        match ctl.type_text(sandbox, &t_id, &f, NEXT_COMMAND_PLUGIN).await {
                             Ok(()) => sess.view.idle = false,
                             Err(e) => eprintln!(
                                 "millhouse: runner: {id}: cannot type {NEXT_COMMAND_PLUGIN} again: {e}"
@@ -4577,7 +4606,7 @@ impl<T: OshTransport> Runner<T> {
                     && let Some(text) = self.saved_answer(id, sid).await
                     && self.try_slot(id)
                 {
-                    match ctl.type_text(sandbox, id, &f, &text).await {
+                    match ctl.type_text(sandbox, &t_id, &f, &text).await {
                         // Its prompt event (an answer) sets the ticket working.
                         Ok(()) => {
                             (typed, sess.view.idle) = (true, false);
@@ -4644,7 +4673,7 @@ impl<T: OshTransport> Runner<T> {
                 && at.elapsed() >= START_GRACE
             {
                 started_at = None;
-                if matches!(ctl.alive(sandbox, id).await, Ok(false)) {
+                if matches!(ctl.alive(sandbox, &t_id).await, Ok(false)) {
                     // It began and then went: gone mid-step, not a lost start.
                     if began {
                         return Err(StepFail::Gone(pending.take().map(Box::new)));
@@ -4665,7 +4694,7 @@ impl<T: OshTransport> Runner<T> {
             if std::mem::take(&mut probe)
                 && started_at.is_none()
                 && sess.view.reported(sid).is_none()
-                && matches!(ctl.alive(sandbox, id).await, Ok(false))
+                && matches!(ctl.alive(sandbox, &t_id).await, Ok(false))
             {
                 return Err(StepFail::Gone(pending.take().map(Box::new)));
             }
@@ -4840,9 +4869,10 @@ impl<T: OshTransport> Runner<T> {
             }
             parts.push(line);
         }
+        let t_id = tid(id)?;
         self.inner
             .ctl
-            .type_text(sandbox, id, f, &parts.join("\n\n"))
+            .type_text(sandbox, &t_id, f, &parts.join("\n\n"))
             .await
             .map_err(|e| format!("cannot type the held messages: {e}"))?;
         let taken = self

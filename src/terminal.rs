@@ -12,6 +12,7 @@ use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::session_ctl::{valid_sandbox, valid_ticket};
+use crate::ticket_id::TicketId;
 
 pub const NONCE_TTL: Duration = Duration::from_secs(30);
 const CHUNK: usize = 65536;
@@ -138,14 +139,16 @@ impl Terminals {
         self.state.lock().unwrap().open
     }
 
+    /// A nonce for a bridge to `ticket`'s tmux session `tmux` (its flat name) in
+    /// `sandbox`; both names must be fit for tmux and openshell arguments.
     pub fn issue(
         &self,
-        ticket: &str,
+        ticket: &TicketId,
         sandbox: &str,
         tmux: &str,
         size: Size,
     ) -> Result<String, TerminalError> {
-        if !valid_sandbox(sandbox) || !valid_ticket(ticket) {
+        if !valid_sandbox(sandbox) || !valid_ticket(tmux) {
             return Err(TerminalError::BadName);
         }
         let mut b = [0u8; 32];
@@ -158,7 +161,7 @@ impl Terminals {
         st.pending.insert(
             nonce.clone(),
             Pending {
-                ticket: ticket.into(),
+                ticket: ticket.to_string(),
                 sandbox: sandbox.into(),
                 tmux: tmux.into(),
                 size,
@@ -279,8 +282,14 @@ mod tests {
         }))
     }
 
+    fn t1() -> TicketId {
+        "p/T-0001".parse().unwrap()
+    }
+
     fn pending(t: &Terminals) -> Pending {
-        let n = t.issue("T-1", "mh-p-x", "T-1", Size::default()).unwrap();
+        let n = t
+            .issue(&t1(), "mh-p-x", "p-T-0001", Size::default())
+            .unwrap();
         t.redeem(&n, Instant::now()).unwrap()
     }
 
@@ -305,7 +314,7 @@ mod tests {
     #[test]
     fn attach_argv_is_exact() {
         assert_eq!(
-            attach_argv("mh-p-x", "T-1"),
+            attach_argv("mh-p-x", "p-T-0001"),
             [
                 "openshell",
                 "sandbox",
@@ -318,13 +327,13 @@ mod tests {
                 "-u",
                 "set-option",
                 "-t",
-                "=T-1:",
+                "=p-T-0001:",
                 "mouse",
                 "on",
                 ";",
                 "attach",
                 "-t",
-                "=T-1"
+                "=p-T-0001"
             ]
         );
     }
@@ -332,16 +341,23 @@ mod tests {
     #[test]
     fn nonce_is_single_use_and_expires() {
         let t = Terminals::openshell();
-        let n = t.issue("T-1", "mh-p-x", "T-1", Size::default()).unwrap();
+        let n = t
+            .issue(&t1(), "mh-p-x", "p-T-0001", Size::default())
+            .unwrap();
         assert_eq!(n.len(), 64);
         assert!(
             n.bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         );
         let p = t.redeem(&n, Instant::now()).unwrap();
-        assert_eq!((p.ticket.as_str(), p.sandbox.as_str()), ("T-1", "mh-p-x"));
+        assert_eq!(
+            (p.ticket.as_str(), p.sandbox.as_str(), p.tmux.as_str()),
+            ("p/T-0001", "mh-p-x", "p-T-0001")
+        );
         assert!(t.redeem(&n, Instant::now()).is_none());
-        let n = t.issue("T-1", "mh-p-x", "T-1", Size::default()).unwrap();
+        let n = t
+            .issue(&t1(), "mh-p-x", "p-T-0001", Size::default())
+            .unwrap();
         assert!(
             t.redeem(&n, Instant::now() + Duration::from_secs(31))
                 .is_none()
@@ -356,13 +372,19 @@ mod tests {
     fn issue_refuses_bad_names_and_has_no_cap() {
         let t = Terminals::openshell();
         let s = Size::default();
-        assert_eq!(t.issue("T-1", "-x", "T-1", s), Err(TerminalError::BadName));
         assert_eq!(
-            t.issue("T-1;rm", "mh-p-x", "T-1", s),
+            t.issue(&t1(), "-x", "p-T-0001", s),
             Err(TerminalError::BadName)
         );
+        for tmux in ["p-T-0001;rm", "-T", "p/T-0001", ""] {
+            assert_eq!(
+                t.issue(&t1(), "mh-p-x", tmux, s),
+                Err(TerminalError::BadName),
+                "{tmux:?}"
+            );
+        }
         for _ in 0..40 {
-            t.issue("T-1", "mh-p-x", "T-1", s).unwrap();
+            t.issue(&t1(), "mh-p-x", "p-T-0001", s).unwrap();
         }
     }
 
@@ -423,7 +445,7 @@ mod tests {
                 .to_vec()
         }));
         let n = t
-            .issue("T-1", "mh-p-x", "tmux-name", Size::default())
+            .issue(&t1(), "mh-p-x", "tmux-name", Size::default())
             .unwrap();
         let mut b = t.spawn(t.redeem(&n, Instant::now()).unwrap()).unwrap();
         read_until(&mut b, "mh-p-x/tmux-name").await;

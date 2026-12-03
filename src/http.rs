@@ -1118,8 +1118,12 @@ async fn open_terminal(
         })?;
         (size, start)
     };
+    let tid: crate::ticket_id::TicketId =
+        id.parse().map_err(|e: crate::ticket_id::TicketIdError| {
+            ApiError::new(StatusCode::BAD_REQUEST, e.to_string())
+        })?;
     let (sandbox, tmux) = session_of(&s, id.clone(), start).await?;
-    match s.terminals.issue(&id, &sandbox, &tmux, size) {
+    match s.terminals.issue(&tid, &sandbox, &tmux, size) {
         Ok(nonce) => Ok(Json(
             serde_json::json!({ "path": format!("/ws/terminal/{nonce}") }),
         )),

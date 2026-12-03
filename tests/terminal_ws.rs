@@ -41,7 +41,7 @@ impl Drop for Server {
 
 impl Server {
     /// A server whose terminals run `sh -c <script>` and whose sessioner finds
-    /// `("sb", "T-1")` for every ticket.
+    /// `("sb", "web-T-0001")` for every ticket.
     fn new(script: &'static str) -> Server {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(
@@ -56,7 +56,7 @@ impl Server {
         let status = RunnerStatus::default();
         status.set_running();
         status.set_sessioner(Some(Arc::new(|_id: String, _start: bool| {
-            Box::pin(async { Ok::<_, HandBackError>(("sb".to_string(), "T-1".to_string())) })
+            Box::pin(async { Ok::<_, HandBackError>(("sb".to_string(), "web-T-0001".to_string())) })
         })));
         let terminals = Terminals::new(Arc::new(move |_, _| {
             ["sh", "-c", script].map(String::from).to_vec()

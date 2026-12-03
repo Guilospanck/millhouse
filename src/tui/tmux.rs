@@ -42,7 +42,10 @@ pub fn get_argv(project: &str, context: Context) -> Vec<String> {
 /// the project's sandbox, started in the ticket's worktree. The ticket is only ever an
 /// argv element, never part of the `sh -c` text.
 pub fn shell_argv(ticket: &str, project: &str, context: Context) -> Vec<String> {
-    let files = TicketFiles::for_ticket(ticket);
+    // Task 9 moves this to `TicketId` and its flat name.
+    let files = TicketFiles {
+        dir: format!("/sandbox/tickets/{ticket}"),
+    };
     let script = shell_script(&files.worktree(), &files.dir, ticket);
     [
         "tmux",
