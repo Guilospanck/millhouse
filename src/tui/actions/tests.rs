@@ -2806,3 +2806,90 @@ async fn o_opens_the_selected_tickets_pull_request() {
             .contains("T-6 has no pull request")
     );
 }
+
+#[tokio::test]
+async fn e_on_a_project_edits_its_playbook() {
+    let mut f = fix();
+    f.layout.focus = Part::Left;
+    f.app.project = Some("x".into());
+    f.key(KeyCode::Char('e')).await;
+    assert_eq!(
+        f.ui.jobs,
+        vec![Job::EditPlaybook {
+            project: "x".into(),
+            text: None
+        }]
+    );
+    assert!(f.ui.overlay.is_none());
+}
+
+#[tokio::test]
+async fn e_on_the_projects_part_with_no_project_flashes() {
+    let mut f = fix();
+    f.layout.focus = Part::Left;
+    f.app.project = None;
+    f.key(KeyCode::Char('e')).await;
+    assert!(f.ui.jobs.is_empty());
+    assert_eq!(f.flash().as_deref(), Some("no project selected"));
+}
+
+#[tokio::test]
+async fn e_on_the_board_still_opens_the_ticket_form() {
+    let mut f = fix();
+    f.layout.focus = Part::Board;
+    f.select("T-6");
+    f.key(KeyCode::Char('e')).await;
+    assert!(matches!(f.ui.overlay, Some(Overlay::Ticket(_))));
+    assert!(f.ui.jobs.is_empty());
+}
+
+fn playbook_error(text: &str) -> Overlay {
+    Overlay::PlaybookError {
+        project: "x".into(),
+        text: text.into(),
+        error: "line 3: bad".into(),
+        confirm_discard: false,
+    }
+}
+
+#[tokio::test]
+async fn failed_save_reopens_with_the_edited_text() {
+    for key in [KeyCode::Enter, KeyCode::Char('r')] {
+        let mut f = fix();
+        f.ui.overlay = Some(playbook_error("T2"));
+        f.key(key).await;
+        assert!(f.ui.overlay.is_none());
+        assert_eq!(
+            f.ui.jobs,
+            vec![Job::EditPlaybook {
+                project: "x".into(),
+                text: Some("T2".into())
+            }]
+        );
+    }
+    let mut f = fix();
+    f.ui.overlay = Some(playbook_error("T2"));
+    f.key(KeyCode::Char('d')).await;
+    assert!(f.ui.overlay.is_none() && f.ui.jobs.is_empty());
+
+    f.ui.overlay = Some(playbook_error("T2"));
+    f.key(KeyCode::Esc).await;
+    assert!(matches!(
+        f.ui.overlay,
+        Some(Overlay::PlaybookError {
+            confirm_discard: true,
+            ..
+        })
+    ));
+    f.key(KeyCode::Char('n')).await;
+    assert!(matches!(
+        f.ui.overlay,
+        Some(Overlay::PlaybookError {
+            confirm_discard: false,
+            ..
+        })
+    ));
+    f.key(KeyCode::Esc).await;
+    f.key(KeyCode::Char('y')).await;
+    assert!(f.ui.overlay.is_none() && f.ui.jobs.is_empty());
+}

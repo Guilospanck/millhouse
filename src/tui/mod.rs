@@ -7,6 +7,7 @@ pub mod client;
 pub mod clipboard;
 pub mod computers;
 pub mod editor;
+pub mod exted;
 pub mod follow;
 pub mod forms;
 pub mod input;

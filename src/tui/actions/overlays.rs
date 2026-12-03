@@ -25,6 +25,35 @@ impl<A: ApiLike> Actor<A> {
         match o {
             // any key closes the list
             Overlay::Keys => {}
+            Overlay::PlaybookError {
+                project,
+                text,
+                error,
+                confirm_discard,
+            } => {
+                let again = |confirm_discard| Overlay::PlaybookError {
+                    project: project.clone(),
+                    text: text.clone(),
+                    error: error.clone(),
+                    confirm_discard,
+                };
+                if confirm_discard {
+                    match k.code {
+                        KeyCode::Char('y') => {}
+                        _ => ui.overlay = Some(again(false)),
+                    }
+                    return;
+                }
+                match k.code {
+                    KeyCode::Enter | KeyCode::Char('r') => ui.jobs.push(Job::EditPlaybook {
+                        project,
+                        text: Some(text),
+                    }),
+                    KeyCode::Char('d') => {}
+                    KeyCode::Esc => ui.overlay = Some(again(true)),
+                    _ => ui.overlay = Some(again(false)),
+                }
+            }
             Overlay::Reader(mut r) => match r.key(k) {
                 Out::Close => {
                     layout.focus = r.focus;

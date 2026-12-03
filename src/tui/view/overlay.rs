@@ -35,6 +35,28 @@ pub fn draw(f: &mut Frame, app: &App, o: &Overlay) -> HitMap {
 fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
     let (title, lines) = match o {
         Overlay::Mcp(_) | Overlay::Reader(_) => return,
+        Overlay::PlaybookError {
+            project,
+            error,
+            confirm_discard,
+            ..
+        } => {
+            let first = error.lines().next().unwrap_or_default().to_string();
+            let mut v: Vec<Line<'static>> = wrap(&first, text_w(f.area()), "")
+                .into_iter()
+                .map(|l| Line::styled(l, theme::fg(theme::FAILED)))
+                .collect();
+            v.push(Line::raw(""));
+            v.push(Line::styled(
+                if *confirm_discard {
+                    "discard your edits? y/n"
+                } else {
+                    "enter/r reopen the editor  d discard  esc discard…"
+                },
+                theme::faint(),
+            ));
+            (format!("playbook not saved ({project})"), v)
+        }
         Overlay::Keys => (
             "keys".to_string(),
             keys(app.shift_enter)
@@ -462,6 +484,28 @@ mod tests {
             let row = s.lines().find(|l| l.contains('•')).unwrap();
             assert!(!row.contains(c), "{row}");
         }
+    }
+
+    #[test]
+    fn the_failed_save_box_names_the_error_and_the_keys() {
+        let o = Overlay::PlaybookError {
+            project: "x".into(),
+            text: "t".into(),
+            error: "line 3: bad key\nmore detail".into(),
+            confirm_discard: false,
+        };
+        let s = screen(&o, 100, 30);
+        assert!(s.contains("playbook not saved"), "{s}");
+        assert!(s.contains("line 3: bad key"), "{s}");
+        assert!(!s.contains("more detail"), "{s}");
+        assert!(s.contains("enter/r reopen the editor  d discard"), "{s}");
+        let o = Overlay::PlaybookError {
+            project: "x".into(),
+            text: "t".into(),
+            error: "e".into(),
+            confirm_discard: true,
+        };
+        assert!(screen(&o, 100, 30).contains("discard your edits? y/n"));
     }
 
     #[test]

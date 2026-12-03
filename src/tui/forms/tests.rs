@@ -365,3 +365,21 @@ fn jump_box_offers_quit_by_its_word() {
     };
     assert_eq!(j.results(&a)[0].0, JumpItem::Quit);
 }
+
+#[test]
+fn edit_playbook_is_listed_only_with_a_project_selected() {
+    let mut a = App::new();
+    let l = Layout::default();
+    let has = |a: &App| {
+        commands(a, &l)
+            .iter()
+            .any(|(n, c)| n == "edit playbook" && *c == JumpCmd::Act(JumpAct::EditPlaybook))
+    };
+    assert!(!has(&a));
+    a.project = Some("proj".into());
+    assert!(has(&a));
+    assert_eq!(
+        JumpAct::EditPlaybook.action(),
+        crate::tui::input::Action::EditPlaybook
+    );
+}

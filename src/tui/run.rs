@@ -190,18 +190,29 @@ fn push_enhancement(
 
 /// Put the terminal in the app's mode; also says whether the keyboard enhancement is on.
 fn enter() -> io::Result<(TermGuard, bool)> {
-    // The hook restores first so the panic message lands on the normal screen.
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        restore();
-        // `exit` runs no destructors, so the ssh tunnels are stopped here.
-        super::tunnel::kill_all();
-        previous(info);
-        // A panic in a background task must not leave the loop running on a restored screen.
-        std::process::exit(101);
-    }));
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        // The hook restores first so the panic message lands on the normal screen.
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore();
+            // `exit` runs no destructors, so the ssh tunnels are stopped here.
+            super::tunnel::kill_all();
+            previous(info);
+            // A panic in a background task must not leave the loop running on a restored screen.
+            std::process::exit(101);
+        }));
+    });
     ACTIVE.store(true, Ordering::SeqCst);
     let guard = TermGuard;
+    let enhanced = set_modes()?;
+    Ok((guard, enhanced))
+}
+
+/// Raw mode, the alternate screen and the key protocols; says whether shift-enter can be
+/// told from enter. [`enter`] and the return from the editor both use it (the guard and the
+/// panic hook are [`enter`]'s alone).
+fn set_modes() -> io::Result<bool> {
     enable_raw_mode()?;
     let mut out = io::stdout();
     // A paste comes whole: one event for the session pane and the text boxes.
@@ -232,7 +243,7 @@ fn enter() -> io::Result<(TermGuard, bool)> {
     {
         MODIFY_OTHER_KEYS.store(true, Ordering::SeqCst);
     }
-    Ok((guard, enhanced || MODIFY_OTHER_KEYS.load(Ordering::SeqCst)))
+    Ok(enhanced || MODIFY_OTHER_KEYS.load(Ordering::SeqCst))
 }
 
 // ---- connections
@@ -669,6 +680,91 @@ fn keep_results(rx: &mut mpsc::Receiver<Msg>, app: &mut App, ui: &mut Ui) {
 /// At most one token refresh this often after a 401.
 const REAUTH_EVERY: Duration = Duration::from_secs(10);
 
+/// `e` on a project: fetch its playbook text (unless a refused save's text is given), hand
+/// it to the owner's editor on a private temp copy with the terminal given over, then save
+/// what came back. This owns the terminal, so it runs inline in the loop, not as a job; every
+/// decision before and after the suspend is in `exted` and the overlay, which have tests.
+#[allow(clippy::too_many_arguments)]
+async fn run_edit_playbook(
+    api: &Api,
+    project: String,
+    text: Option<String>,
+    app: &mut App,
+    ui: &mut Ui,
+    keys: &mut Option<EventStream>,
+    shift_enter: &mut bool,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+) {
+    use super::exted::{EditOutcome, edit_copy, editor_argv, program_on_path};
+    let now = Instant::now;
+    let text = match text {
+        Some(t) => t,
+        None => match api.playbook(&project).await {
+            Ok(v) => v.text,
+            Err(e) => return app.set_flash(clean(&e.message), now()),
+        },
+    };
+    let Some(argv) = editor_argv(|k| std::env::var(k).ok(), program_on_path) else {
+        return app.set_flash("no editor found: set $EDITOR", now());
+    };
+    // Stop reading stdin, give the terminal back, run the editor, take the terminal again.
+    *keys = None;
+    restore();
+    let (p, t, a) = (project.clone(), text.clone(), argv.clone());
+    let ran = tokio::task::spawn_blocking(move || {
+        edit_copy(&p, &t, |path| {
+            std::process::Command::new(&a[0])
+                .args(&a[1..])
+                .arg(path)
+                .status()
+        })
+    })
+    .await;
+    ACTIVE.store(true, Ordering::SeqCst);
+    let resumed = set_modes();
+    *keys = Some(EventStream::new());
+    match resumed {
+        Ok(shift) => {
+            *shift_enter = shift;
+            app.shift_enter = shift;
+        }
+        Err(e) => return app.set_flash(format!("the terminal did not come back: {e}"), now()),
+    }
+    let _ = terminal.clear();
+    let outcome = match ran {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => {
+            let m = format!("editor {} did not start: {e}", argv[0]);
+            return app.set_flash(clean(&m), now());
+        }
+        Err(_) => return app.set_flash("the editor task failed", now()),
+    };
+    match outcome {
+        EditOutcome::Unchanged => app.set_flash("playbook unchanged", now()),
+        EditOutcome::Failed(_) => {
+            app.set_flash("editor exited with an error; nothing saved", now());
+        }
+        EditOutcome::Changed(t) => match api.save_playbook(&project, &t).await {
+            Ok(view) => {
+                app.playbooks.insert(project, view);
+                app.set_flash("playbook saved", now());
+            }
+            Err(e) => {
+                // 422 is the parser's reason; any other failure also keeps the text.
+                if e.status != Some(422) {
+                    app.set_flash(clean(&e.message), now());
+                }
+                ui.overlay = Some(Overlay::PlaybookError {
+                    project,
+                    text: t,
+                    error: e.message,
+                    confirm_discard: false,
+                });
+            }
+        },
+    }
+}
+
 /// A connection being built in the background: a switch to another computer, or a token
 /// refresh after a 401.
 struct Pending {
@@ -680,7 +776,7 @@ async fn event_loop(
     mut conn: Connection,
     computers: Vec<Computer>,
     home: std::path::PathBuf,
-    shift_enter: bool,
+    mut shift_enter: bool,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
 ) -> io::Result<()> {
     let mut api = conn.api.clone();
@@ -701,7 +797,8 @@ async fn event_loop(
         ..Ui::default()
     };
     let mut actor = Actor { api: api.clone() };
-    let mut keys = EventStream::new();
+    // `None` only while an editor owns the terminal (see `run_edit_playbook`).
+    let mut keys = Some(EventStream::new());
     let mut tick = tokio::time::interval(TICK);
     let mut debounce = Debounce::new(RELOAD_EVERY);
     let mut hits = HitMap::default();
@@ -713,7 +810,7 @@ async fn event_loop(
 
     let result = loop {
         tokio::select! {
-            ev = keys.next() => match ev {
+            ev = async { keys.as_mut().expect("set outside the editor").next().await } => match ev {
                 Some(Ok(Event::Key(k))) => {
                     actor.key(&mut app, &mut layout, &mut ui, k, Instant::now()).await;
                 }
@@ -801,7 +898,21 @@ async fn event_loop(
             }
         }
         mcp_tick(&mut ui, Instant::now());
-        for job in ui.jobs.drain(..) {
+        for job in std::mem::take(&mut ui.jobs) {
+            if let Job::EditPlaybook { project, text } = job {
+                run_edit_playbook(
+                    &api,
+                    project,
+                    text,
+                    &mut app,
+                    &mut ui,
+                    &mut keys,
+                    &mut shift_enter,
+                    terminal,
+                )
+                .await;
+                continue;
+            }
             if let Job::Mcp { computer, what } = &job {
                 let c = computers.iter().find(|c| c.name == *computer).cloned();
                 let board = (conn.name == *computer).then(|| api.clone());

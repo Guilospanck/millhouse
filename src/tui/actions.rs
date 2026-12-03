@@ -131,6 +131,14 @@ pub enum Overlay {
     Mcp(McpPanel),
     /// The transcript reader of a step (full screen).
     Reader(Box<super::reader::Reader>),
+    /// A playbook save the server refused (or could not take): the edited text is kept here
+    /// for a reopen.
+    PlaybookError {
+        project: String,
+        text: String,
+        error: String,
+        confirm_discard: bool,
+    },
 }
 
 /// What is open over the screen, and the few facts the UI loop sets.
@@ -190,6 +198,13 @@ pub enum Job {
     StoreToken { project: String, token: Secret },
     /// `o` in the token dialog: open GitHub's token page in the browser.
     OpenLink { url: String },
+    /// `e` on a project: its playbook in the owner's editor. `None` fetches the current text
+    /// first; `Some` reopens the text of a refused save. The UI loop runs it inline (it owns
+    /// the terminal while the editor runs).
+    EditPlaybook {
+        project: String,
+        text: Option<String>,
+    },
 }
 
 /// How a `ctrl-v` in the session goes on (see [`Job::PanePaste`]).
@@ -374,6 +389,7 @@ pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
         | Job::PanePaste { .. }
         | Job::StoreToken { .. }
         | Job::OpenLink { .. }
+        | Job::EditPlaybook { .. }
         | Job::Mcp { .. } => Err("not a tmux job".into()),
     };
     Msg::Done {
@@ -795,6 +811,13 @@ impl<A: ApiLike> Actor<A> {
                     ui.overlay = Some(Overlay::Ticket(Box::new(f)));
                 }
                 None => app.set_flash("no ticket selected", now),
+            },
+            Action::EditPlaybook => match app.project.clone() {
+                Some(project) => ui.jobs.push(Job::EditPlaybook {
+                    project,
+                    text: None,
+                }),
+                None => app.set_flash("no project selected", now),
             },
             Action::MoveCard(d) => {
                 let Some(t) = selected_id(app).and_then(|id| app.find(&id).cloned()) else {

@@ -47,6 +47,8 @@ pub enum Action {
     RefreshAgents,
     MoveCard(Dir),
     Edit,
+    /// `e` on the projects part: the selected project's playbook in the owner's editor.
+    EditPlaybook,
     Queue,
     Unqueue,
     Hide(Part),
@@ -125,7 +127,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "H / L",
         "move the card to the previous / next lane (not in the agents view)",
     ),
-    ("e", "edit the ticket"),
+    (
+        "e",
+        "edit the ticket; on a project, its playbook in your editor",
+    ),
     ("o", "open the ticket's pull request in the browser"),
     ("Q", "queue the selected ticket (on the board)"),
     ("u", "unqueue the ticket"),
@@ -238,6 +243,7 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
             'p' => HandBack,
             'a' => ToggleAskBefore,
             'o' => OpenPr,
+            'e' if ctx.focus == Part::Left => EditPlaybook,
             'e' => Edit,
             // `Q` queues the board's selected ticket; `q` quits
             'Q' if ctx.focus == Part::Board => Queue,

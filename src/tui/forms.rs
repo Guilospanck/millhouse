@@ -457,6 +457,7 @@ pub enum JumpAct {
     NewProject,
     Open,
     Edit,
+    EditPlaybook,
     Queue,
     Unqueue,
     MoveLeft,
@@ -481,6 +482,7 @@ impl JumpAct {
             JumpAct::NewProject => Action::NewProject,
             JumpAct::Open => Action::Open,
             JumpAct::Edit => Action::Edit,
+            JumpAct::EditPlaybook => Action::EditPlaybook,
             JumpAct::Queue => Action::Queue,
             JumpAct::Unqueue => Action::Unqueue,
             JumpAct::MoveLeft => Action::MoveCard(Dir::Left),
@@ -581,6 +583,9 @@ pub fn commands(app: &App, layout: &Layout) -> Vec<(String, JumpCmd)> {
     };
     act(&mut v, "new ticket".into(), JumpAct::NewTicket);
     act(&mut v, "new project".into(), JumpAct::NewProject);
+    if app.project.is_some() {
+        act(&mut v, "edit playbook".into(), JumpAct::EditPlaybook);
+    }
     if let Some(t) = keyed_ticket(app, layout) {
         let id = &t.id;
         act(&mut v, format!("open {id}"), JumpAct::Open);
