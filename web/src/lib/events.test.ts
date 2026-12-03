@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { subscribe, type EventsStatus } from './events'
+import type { TicketMove } from './ids'
 
 const enc = new TextEncoder()
 
@@ -23,10 +24,14 @@ function setup(steps: Step[]) {
   const delays: number[] = []
   const statuses: EventsStatus[] = []
   let changes = 0
+  const moves: (TicketMove | null)[] = []
   let calls = 0
   let done!: () => void
   const finished = new Promise<void>((r) => (done = r))
-  const unsub = subscribe(() => changes++, {
+  const unsub = subscribe((m) => {
+    changes++
+    moves.push(m)
+  }, {
     token: () => 't',
     fetch: async () => {
       const s = steps[calls++]
@@ -41,7 +46,7 @@ function setup(steps: Step[]) {
       if (s === 'unauthorized') done()
     },
   })
-  return { delays, statuses, finished, unsub, changes: () => changes, calls: () => calls }
+  return { moves, delays, statuses, finished, unsub, changes: () => changes, calls: () => calls }
 }
 
 describe('events subscribe', () => {
@@ -71,6 +76,13 @@ describe('events subscribe', () => {
     await t.finished
     // two connections, one changed event
     expect(t.changes()).toBe(3)
+  })
+
+  it('passes_the_move_or_null', async () => {
+    const mv = '{"from":"a/T-0003","to":"b/T-0001"}'
+    const t = setup([stream([`event: changed\ndata: ${mv}\n\n`, 'event: changed\ndata: changed\n\n']), unauthorized()])
+    await t.finished
+    expect(t.moves).toEqual([null, { from: 'a/T-0003', to: 'b/T-0001' }, null])
   })
 
   it('ignores_non_changed_events', async () => {

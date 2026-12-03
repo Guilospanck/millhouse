@@ -160,7 +160,7 @@ function script(answers: Answer[]) {
 function follow(answers: Answer[]) {
   const s = script(answers)
   return new Promise<{ urls: string[]; delays: number[]; why: string }>((resolve) => {
-    followLive('T-1', () => {}, {
+    followLive('bob/T-1', () => {}, {
       fetch: s.fetch,
       token: () => 'tok',
       delay: async (ms) => {
@@ -178,9 +178,9 @@ describe('followLive', () => {
   it('reconnects_with_the_job_and_the_highest_seq', async () => {
     const r = await follow([[step, text(1), text(2), note], [text(3), note], 404])
     expect(r.urls).toEqual([
-      '/api/tickets/T-1/live',
-      '/api/tickets/T-1/live?job=j1&after=2',
-      '/api/tickets/T-1/live?job=j1&after=3',
+      '/api/tickets/bob/T-1/live',
+      '/api/tickets/bob/T-1/live?job=j1&after=2',
+      '/api/tickets/bob/T-1/live?job=j1&after=3',
     ])
   })
 
@@ -201,7 +201,7 @@ describe('followLive', () => {
     const s = script([500, 500, 500])
     let stop = () => {}
     let waited = 0
-    stop = followLive('T-1', () => {}, {
+    stop = followLive('bob/T-1', () => {}, {
       fetch: s.fetch,
       token: () => 'tok',
       delay: (_ms, signal) => {

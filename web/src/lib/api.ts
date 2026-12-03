@@ -1,3 +1,4 @@
+import { ticketPath } from './ids'
 import { getToken } from './token'
 import type { AddedProject, Attachment, CreatedProject, ExistingProject, ImageIn, MessageReply, Mode, NewProject, NewTicket, ProjectEntry, RunnerStatus, SavedEvents, SavedRun, Status, TokenStored, Ticket, TicketEntry, TicketPatch } from './types'
 
@@ -40,7 +41,7 @@ function post<T>(path: string, body?: unknown): Promise<T> {
 }
 
 const enc = encodeURIComponent
-const base = (id: string) => `/api/tickets/${enc(id)}`
+const base = ticketPath
 
 export const listTickets = () => json<TicketEntry[]>('/api/tickets')
 export const listProjects = () => json<ProjectEntry[]>('/api/projects')

@@ -1,4 +1,5 @@
 import { createSseParser } from './sse'
+import { parseMove, type TicketMove } from './ids'
 import { getToken } from './token'
 
 const MIN_BACKOFF_MS = 2000
@@ -30,13 +31,13 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /**
- * Calls `onChange` for every `changed` event from /api/events, and once on every
+ * Calls `onChange` (with the move, when a backlog ticket moved to another project, else null) for every `changed` event from /api/events, and once on every
  * (re)connection so changes made while the stream was down are picked up. EventSource
  * cannot send the Authorization header, so this reads the stream with fetch. On failure
  * it retries after 2 s, doubling up to 30 s (reset by a successful connection). A 401
  * stops it and reports 'unauthorized'. Returns a function that stops it.
  */
-export function subscribe(onChange: () => void, opts: SubscribeOptions = {}): () => void {
+export function subscribe(onChange: (move: TicketMove | null) => void, opts: SubscribeOptions = {}): () => void {
   const ctrl = new AbortController()
   const doFetch = opts.fetch ?? ((...a: Parameters<typeof fetch>) => fetch(...a))
   const delay = opts.delay ?? sleep
@@ -62,9 +63,9 @@ export function subscribe(onChange: () => void, opts: SubscribeOptions = {}): ()
         if (!res.ok || !res.body) throw new Error(`events: ${res.status}`)
         backoff = MIN_BACKOFF_MS
         opts.onStatus?.('connected')
-        onChange()
-        const feed = createSseParser((name) => {
-          if (name === 'changed') onChange()
+        onChange(null)
+        const feed = createSseParser((name, data) => {
+          if (name === 'changed') onChange(parseMove(data))
         })
         const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
         for (;;) {

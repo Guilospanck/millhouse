@@ -2,6 +2,7 @@
   import { onMount } from 'svelte'
   import { getRunnerStatus, listProjects, listTickets } from './lib/api'
   import { subscribe } from './lib/events'
+  import { followMove } from './lib/ids'
   import Board from './lib/Board.svelte'
   import { confirmDiscard } from './lib/board'
   import { latestWins } from './lib/latest'
@@ -74,7 +75,10 @@
     // Every (re)connection triggers a load, the first one included. When the stream
     // never connects (no or bad token, server trouble), load once anyway so the board
     // and its error message still show.
-    subscribe(load, {
+    subscribe((m) => {
+      if (m) selectedId = followMove(selectedId, m)
+      load()
+    }, {
       onStatus: (s) => {
         stream = s
         if (s !== 'connected' && !loaded) load()
@@ -111,6 +115,7 @@
     problems={selected.problems}
     onclose={() => (selectedId = null)}
     onchange={load}
+    onmoved={(id) => (selectedId = id)}
     chat={runner?.chat?.[selected.ticket.id] ?? null}
     active={!!runner?.tickets?.some((t) => t.id === selected.ticket.id)}
     spent={runner?.tickets?.find((t) => t.id === selected.ticket.id)?.spent_usd ?? null}

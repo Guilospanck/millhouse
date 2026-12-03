@@ -35,6 +35,7 @@
     projects = [],
     onclose,
     onchange,
+    onmoved = () => {},
     dirty = $bindable(false),
     escapeEnabled = true,
     chat = null,
@@ -48,6 +49,8 @@
     projects?: string[]
     onclose: () => void
     onchange: () => void
+    /** A save moved the ticket to another project: its new full name. */
+    onmoved?: (id: string) => void
     /** Unsaved edits in the form; the parent asks before switching tickets. */
     dirty?: boolean
     /** False while a layer on top (the new-ticket form) owns Escape. */
@@ -154,7 +157,9 @@
     try {
       const t = await action()
       if (t) {
+        const moved = t.id !== current.id
         current = t
+        if (moved) onmoved(t.id)
         if (resync || !hadEdits) fromTicket(t)
         else {
           mergeTicket(t)

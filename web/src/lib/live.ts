@@ -1,3 +1,4 @@
+import { ticketPath } from './ids'
 import { createSseParser } from './sse'
 import { getToken } from './token'
 import { toApi, type ImageNote, type PendingImage } from './images'
@@ -397,7 +398,7 @@ export function followLive(id: string, onEvent: (e: LiveEvent) => void, opts: Fo
       if (!token) return opts.onStop?.('unauthorized')
       try {
         const query = job ? `?job=${encodeURIComponent(job)}&after=${after}` : ''
-        const res = await doFetch(`/api/tickets/${encodeURIComponent(id)}/live${query}`, {
+        const res = await doFetch(`${ticketPath(id)}/live${query}`, {
           headers: { Authorization: `Bearer ${token}`, Accept: 'text/event-stream' },
           signal: ctrl.signal,
         })
