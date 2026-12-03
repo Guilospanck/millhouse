@@ -3338,3 +3338,131 @@ mod mcp_calls {
         assert_eq!(s, StatusCode::UNAUTHORIZED);
     }
 }
+
+/// An app with registered project `web`, a playbooks folder (inside the temp dir) and a
+/// `changes` subscriber.
+fn playbook_app() -> (App, PathBuf, broadcast::Receiver<()>) {
+    let a = registered_app();
+    let dir = a._dir.path().join("playbooks");
+    let rx = a.changes.subscribe();
+    let app = millhouse::http::router_with_plans(
+        a.store.clone(),
+        TOKEN.to_string(),
+        a.web.clone(),
+        a.changes.clone(),
+        millhouse::mcp::HostPaths::default(),
+        RunnerStatus::default(),
+        None,
+        None,
+        None,
+        Some(dir.clone()),
+        1,
+    );
+    (App { app, ..a }, dir, rx)
+}
+
+#[tokio::test]
+async fn get_playbook_of_a_project_without_one() {
+    let (a, _, _rx) = playbook_app();
+    let (s, v) = send_json(
+        &a.app,
+        req("GET", "/api/projects/web/playbook", Body::empty()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["exists"], false);
+    assert_eq!(v["text"], millhouse::playbooks::TEMPLATE);
+    assert!(v["steps"].as_str().unwrap().contains("pull request"));
+    assert!(v["error"].is_null());
+}
+
+#[tokio::test]
+async fn put_playbook_saves_and_get_reads_it() {
+    let (a, dir, mut rx) = playbook_app();
+    let text = "[[after]]\nrun = \"true\"\n";
+    let r = json_req("PUT", "/api/projects/web/playbook", json!({"text": text}));
+    let (s, v) = send_json(&a.app, r).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["exists"], true);
+    assert!(v["steps"].as_str().unwrap().contains("true"));
+    assert_eq!(std::fs::read_to_string(dir.join("web.toml")).unwrap(), text);
+    assert!(rx.try_recv().is_ok());
+    assert!(rx.try_recv().is_err());
+    let (s, v) = send_json(
+        &a.app,
+        req("GET", "/api/projects/web/playbook", Body::empty()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["text"], text);
+    let leftovers = std::fs::read_dir(&dir).unwrap().count();
+    assert_eq!(leftovers, 1, "no temp file left behind");
+}
+
+#[tokio::test]
+async fn put_broken_playbook_is_422_and_writes_nothing() {
+    let (a, dir, mut rx) = playbook_app();
+    let r = json_req(
+        "PUT",
+        "/api/projects/web/playbook",
+        json!({"text": "[match]\nproject=\"x\"\n"}),
+    );
+    let (s, v) = send_json(&a.app, r).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(v["error"], millhouse::playbooks::MATCH_GONE);
+    assert!(!dir.join("web.toml").exists());
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn put_too_large_playbook_is_refused() {
+    let (a, dir, _rx) = playbook_app();
+    let text = "#".repeat(65537);
+    let r = json_req("PUT", "/api/projects/web/playbook", json!({"text": text}));
+    let (s, _) = send(&a.app, r).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(!dir.join("web.toml").exists());
+}
+
+#[tokio::test]
+async fn playbook_route_rejects_bad_names() {
+    let (a, dir, _rx) = playbook_app();
+    for name in ["..", ".x", "a%2Fb"] {
+        let uri = format!("/api/projects/{name}/playbook");
+        let r = json_req("PUT", &uri, json!({"text": ""}));
+        let (s, _) = send(&a.app, r).await;
+        assert!(
+            s == StatusCode::BAD_REQUEST || s == StatusCode::NOT_FOUND,
+            "{name}: {s}"
+        );
+    }
+    assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().count() == 0);
+    assert!(!a._dir.path().join("x.toml").exists());
+    let r = json_req("PUT", "/api/projects/nope/playbook", json!({"text": ""}));
+    let (s, v) = send_json(&a.app, r).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(v["error"], "no project named \"nope\"");
+    assert!(!dir.join("nope.toml").exists());
+}
+
+#[tokio::test]
+async fn get_broken_playbook_shows_its_error() {
+    let (a, dir, _rx) = playbook_app();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("web.toml"), "nonsense =").unwrap();
+    let (s, v) = send_json(
+        &a.app,
+        req("GET", "/api/projects/web/playbook", Body::empty()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["exists"], true);
+    assert_eq!(v["text"], "nonsense =");
+    assert!(v["steps"].is_null());
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("playbook web.toml: ")
+    );
+}

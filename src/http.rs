@@ -479,6 +479,14 @@ pub fn router_with_terminals(
             "/projects/{name}/github-token",
             post(store_github_token).layer(DefaultBodyLimit::max(4096)),
         )
+        .route(
+            "/projects/{name}/playbook",
+            get(get_playbook)
+                .put(put_playbook)
+                .layer(DefaultBodyLimit::max(
+                    crate::playbooks::MAX_PLAYBOOK_BYTES + 4096,
+                )),
+        )
         .route("/events", get(events))
         .route("/runner", get(runner_status))
         .route("/usage", get(usage_readings))
@@ -689,6 +697,92 @@ async fn store_github_token(
 ) -> Result<Response, ApiError> {
     let done = projects_of(&s)?.store_github_token(&name, &b.token).await?;
     Ok(Json(done).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlaybookBody {
+    text: String,
+}
+
+/// The playbooks folder and the registered spelling of `name`: 400 for a bad name, 503
+/// with no folder, 404 for an unregistered project.
+fn playbook_target(s: &AppState, name: &str) -> Result<(PathBuf, String), ApiError> {
+    if !crate::projects::valid_name(name) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("not a valid project name: {name}"),
+        ));
+    }
+    let dir = s.playbooks_dir.clone().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "playbooks are not available on this server",
+        )
+    })?;
+    let project = s.store.registered_name(name).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("no project named \"{name}\""),
+        )
+    })?;
+    Ok((dir, project))
+}
+
+async fn blocking_plain<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| {
+        eprintln!("millhouse: playbook task failed: {e}");
+        ApiError::internal()
+    })
+}
+
+/// A project's playbook file (or the template and built-in steps when it has none).
+async fn get_playbook(
+    State(s): State<AppState>,
+    ApiPath(name): ApiPath<String>,
+) -> Result<Response, ApiError> {
+    let (dir, project) = playbook_target(&s, &name)?;
+    let view = blocking_plain(move || crate::playbooks::view_project(&dir, &project))
+        .await?
+        .map_err(|e| {
+            eprintln!("millhouse: {e}");
+            ApiError::internal()
+        })?;
+    Ok(Json(view).into_response())
+}
+
+/// Check and save a project's playbook; nothing is written when it does not parse.
+async fn put_playbook(
+    State(s): State<AppState>,
+    ApiPath(name): ApiPath<String>,
+    ApiJson(b): ApiJson<PlaybookBody>,
+) -> Result<Response, ApiError> {
+    use crate::playbooks;
+    let (dir, project) = playbook_target(&s, &name)?;
+    if b.text.len() > playbooks::MAX_PLAYBOOK_BYTES {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("playbook is over {} bytes", playbooks::MAX_PLAYBOOK_BYTES),
+        ));
+    }
+    let text = b.text;
+    let view = blocking_plain(move || {
+        playbooks::parse(&playbooks::file_name(&project), &text)
+            .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+        playbooks::save_project(&dir, &project, &text).map_err(|e| {
+            eprintln!("millhouse: {e}");
+            ApiError::internal()
+        })?;
+        playbooks::view_project(&dir, &project).map_err(|e| {
+            eprintln!("millhouse: {e}");
+            ApiError::internal()
+        })
+    })
+    .await??;
+    let _ = s.changes.send(());
+    Ok(Json(view).into_response())
 }
 
 async fn create_ticket(

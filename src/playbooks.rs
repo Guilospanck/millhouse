@@ -410,6 +410,84 @@ pub fn load_project(dir: &Path, project: &str) -> Result<Option<PlaybookFile>, S
         .map_err(|e| format!("playbook {name}: {e}"))
 }
 
+/// The most a saved playbook may hold.
+pub const MAX_PLAYBOOK_BYTES: usize = 65536;
+
+/// A project's playbook as the API and the TUI show it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlaybookView {
+    /// Whether the project has a playbook file.
+    pub exists: bool,
+    /// The file's text, or the starter template when there is no file.
+    pub text: String,
+    /// The steps a run would use (the built-in ones with no file); none when the file is broken.
+    pub steps: Option<String>,
+    /// Why the file cannot be used.
+    pub error: Option<String>,
+}
+
+/// Read `<dir>/<project>.toml` for display. A missing file shows the template and the
+/// built-in steps; a broken one shows its text and its error.
+pub fn view_project(dir: &Path, project: &str) -> Result<PlaybookView, String> {
+    if !crate::projects::valid_name(project) {
+        return Err(format!("playbook: not a valid project name: {project}"));
+    }
+    let name = file_name(project);
+    let text = match std::fs::read_to_string(dir.join(&name)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PlaybookView {
+                exists: false,
+                text: TEMPLATE.to_string(),
+                steps: Some(describe(&selection(None))),
+                error: None,
+            });
+        }
+        Err(e) => return Err(format!("playbook {name}: {e}")),
+    };
+    Ok(match parse(&name, &text) {
+        Ok(f) => PlaybookView {
+            exists: true,
+            steps: Some(describe(&selection(Some(&f)))),
+            text,
+            error: None,
+        },
+        Err(e) => PlaybookView {
+            exists: true,
+            text,
+            steps: None,
+            error: Some(format!("playbook {name}: {e}")),
+        },
+    })
+}
+
+/// Check `text`, then write it to `<dir>/<project>.toml` through a temp file in the same
+/// folder and a rename. A parse failure is the parser's message and writes nothing.
+pub fn save_project(dir: &Path, project: &str, text: &str) -> Result<PlaybookFile, String> {
+    use std::io::Write;
+    if !crate::projects::valid_name(project) {
+        return Err(format!("not a valid project name: {project}"));
+    }
+    let name = file_name(project);
+    let parsed = parse(&name, text)?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("playbooks folder: {e}"))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = dir.join(format!("{name}.tmp-{}-{nanos}", std::process::id()));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::rename(&tmp, dir.join(&name)));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("playbook {name}: {e}"));
+    }
+    Ok(parsed)
+}
+
 /// What a run uses: the file's steps and limits, or (no file) the built-in steps with no
 /// retries.
 pub fn selection(file: Option<&PlaybookFile>) -> Selection {
