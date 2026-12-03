@@ -407,6 +407,14 @@ fn details_shows_pr_number() {
 }
 
 #[test]
+fn details_show_the_branch_of_the_full_name() {
+    let mut a = app(vec![ticket("p/T-0001", Status::Backlog)]);
+    a.ticket = Some("p/T-0001".into());
+    let (b, _) = render(&a, &zoom(Part::Details), 100, 30);
+    assert!(all(&b).contains("millhouse/p/T-0001"), "{}", all(&b));
+}
+
+#[test]
 fn details_zoom_lists_the_history() {
     let mut t = ticket("W-1", Status::Working);
     t.history = vec![HistoryEntry {

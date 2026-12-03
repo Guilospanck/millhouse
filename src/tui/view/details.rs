@@ -161,7 +161,7 @@ fn rows(app: &App, t: &Ticket, w: usize, zoomed: bool, focused: bool) -> Vec<Row
     if let (Some(a), Some(n)) = (attempt, attempts) {
         rows.push(kv("try", format!("{a} of {n}")));
     }
-    rows.push(kv("branch", format!("millhouse/{}", t.id)));
+    rows.push(kv("branch", branch_of(&t.id)));
     if let Some(pr) = t.pr_url.as_deref().and_then(pr_number) {
         rows.push(kv("PR", format!("#{pr}")));
     }
@@ -362,4 +362,11 @@ fn steps_section(app: &App, t: &Ticket, focused: bool) -> Vec<Row> {
         out.push(Row::new(Line::from(spans)).selected(focused && Some(k) == sel));
     }
     out
+}
+
+/// The git branch of a ticket named by its full id.
+fn branch_of(id: &str) -> String {
+    id.parse::<crate::ticket_id::TicketId>()
+        .map(|t| t.branch())
+        .unwrap_or_else(|_| format!("millhouse/{id}"))
 }

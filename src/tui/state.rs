@@ -359,6 +359,25 @@ impl App {
         self.needs_reload = false;
     }
 
+    /// A ticket moved to another project, so it has a new name: keep the same ticket
+    /// selected and drop what was cached under the old name (it is fetched again).
+    pub fn follow_move(&mut self, from: &str, to: &str) {
+        for sel in [&mut self.ticket, &mut self.agent_sel, &mut self.followed] {
+            if sel.as_deref() == Some(from) {
+                *sel = Some(to.to_string());
+            }
+        }
+        self.plans.remove(from);
+        self.agents.remove(from);
+        self.runs.remove(from);
+        self.runs_stale.remove(from);
+        self.running_seen.remove(from);
+        self.step_seen.remove(from);
+        self.save_waits.remove(from);
+        self.panes.remove(from);
+        self.resume.remove(from);
+    }
+
     pub fn apply_live(&mut self, ticket: &str, e: &Event) {
         self.agents.entry(ticket.to_string()).or_default().apply(e);
     }
@@ -368,6 +387,7 @@ impl App {
     pub fn apply(&mut self, m: Msg) {
         match m {
             Msg::Changed => self.needs_reload = true,
+            Msg::Moved { from, to } => self.follow_move(&from, &to),
             Msg::Pane { ticket, conn, ev } => {
                 if let Some(p) = self.panes.get_mut(&ticket)
                     && p.conn() == conn
@@ -515,6 +535,25 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_move_keeps_the_same_ticket_selected() {
+        let mut a = App::new();
+        a.ticket = Some("a/T-0003".into());
+        a.plans.insert("a/T-0003".into(), serde_json::json!({}));
+        a.apply(Msg::Moved {
+            from: "a/T-0003".into(),
+            to: "b/T-0001".into(),
+        });
+        assert_eq!(a.ticket.as_deref(), Some("b/T-0001"));
+        assert!(a.plans.is_empty());
+        a.ticket = Some("a/T-0004".into());
+        a.apply(Msg::Moved {
+            from: "a/T-0003".into(),
+            to: "b/T-0002".into(),
+        });
+        assert_eq!(a.ticket.as_deref(), Some("a/T-0004"));
+    }
+
     use super::*;
     use crate::ticket::{Priority, Question};
     use time::OffsetDateTime;

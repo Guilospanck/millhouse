@@ -62,6 +62,12 @@ impl ApiLike for &Fake {
     }
     async fn patch(&self, id: &str, p: &TicketPatch) -> Result<Ticket, ApiErr> {
         self.log(format!("patch {id} {}", serde_json::to_string(p).unwrap()))?;
+        // a title with "moved" in it stands for a save that moved the ticket
+        let id = if p.title.as_deref().is_some_and(|t| t.contains("moved")) {
+            "b/T-0001"
+        } else {
+            id
+        };
         Ok(ticket(
             id,
             p.title.as_deref().unwrap_or("patched"),
@@ -656,6 +662,38 @@ async fn edit_form_patches_only_changes() {
     assert_eq!(f.fake.calls().len(), 1);
     assert!(f.fake.calls()[0].starts_with("patch T-6 {\"title\":\"title T-6!\"}"));
     assert!(f.ui.overlay.is_none());
+}
+
+#[tokio::test]
+async fn an_edit_that_moves_the_ticket_selects_its_new_name() {
+    let mut f = fix();
+    f.select("T-6");
+    f.key(KeyCode::Char('e')).await;
+    f.type_str(" moved").await;
+    f.key(KeyCode::Enter).await;
+    assert!(f.ui.overlay.is_none());
+    assert_eq!(f.app.ticket.as_deref(), Some("b/T-0001"));
+}
+
+#[tokio::test]
+async fn a_refused_move_keeps_the_form_open_with_the_reason() {
+    let mut f = fix();
+    f.select("T-6");
+    f.key(KeyCode::Char('e')).await;
+    f.type_str("!").await;
+    f.fake.fail_with(
+        Some(400),
+        "only a ticket in backlog can move to another project",
+    );
+    f.key(KeyCode::Enter).await;
+    match &f.ui.overlay {
+        Some(Overlay::Ticket(form)) => assert_eq!(
+            form.error.as_deref(),
+            Some("only a ticket in backlog can move to another project")
+        ),
+        _ => panic!(),
+    }
+    assert_eq!(f.app.ticket.as_deref(), Some("T-6"));
 }
 
 #[tokio::test]

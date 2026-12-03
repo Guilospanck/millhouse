@@ -5,9 +5,9 @@
 //! or the ticket leaves `working` / `needs_you`, after a last line that says why.
 
 use super::client::{Api, Msg, local, spawn_live};
-use super::tmux::ticket_id_ok;
 use crate::live::Event;
 use crate::ticket::Status;
+use crate::ticket_id::TicketId;
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -189,8 +189,8 @@ pub async fn follow_with<W: Write>(
     out: &mut W,
     color: bool,
 ) -> io::Result<ExitCode> {
-    if !ticket_id_ok(ticket) {
-        return Err(io::Error::other(format!("not a ticket id: {ticket}")));
+    if let Err(e) = ticket.parse::<TicketId>() {
+        return Err(io::Error::other(e.to_string()));
     }
     let (tx, mut rx) = mpsc::channel::<Msg>(256);
     let mut handle = spawn_live(api.clone(), ticket.to_string(), tx);
@@ -258,8 +258,8 @@ pub async fn follow_with<W: Write>(
 
 /// `millhouse follow`: the live feed of `ticket` on stdout.
 pub async fn run(ticket: &str, agent: Option<usize>) -> io::Result<ExitCode> {
-    if !ticket_id_ok(ticket) {
-        return Err(io::Error::other(format!("not a ticket id: {ticket}")));
+    if let Err(e) = ticket.parse::<TicketId>() {
+        return Err(io::Error::other(e.to_string()));
     }
     let (port, token) = local()?;
     let color = io::stdout().is_terminal();

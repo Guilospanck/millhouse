@@ -4,26 +4,24 @@
 use crate::playbook::TicketFiles;
 use crate::runner::sandbox_name;
 use crate::ticket::Context;
+use crate::ticket_id::TicketId;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// `openshell sandbox get` must answer within this.
 const GET_LIMIT: Duration = Duration::from_secs(10);
 
-/// A ticket id as the server writes it: `T-` and 1 to 10 digits.
+/// A full ticket name as the server writes it: `<project>/T-<n>`.
 pub fn ticket_id_ok(id: &str) -> bool {
-    id.strip_prefix("T-")
-        .is_some_and(|d| (1..=10).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()))
+    id.parse::<TicketId>().is_ok()
 }
 
-fn check(id: &str) -> Result<(), String> {
-    if !ticket_id_ok(id) {
-        return Err(format!("not a ticket id: {id}"));
-    }
+fn check(id: &str) -> Result<TicketId, String> {
+    let id = id.parse::<TicketId>().map_err(|e| e.to_string())?;
     if std::env::var_os("TMUX").is_none_or(|v| v.is_empty()) {
         return Err("needs tmux".into());
     }
-    Ok(())
+    Ok(id)
 }
 
 /// The argument list that asks whether the project's sandbox exists.
@@ -41,17 +39,17 @@ pub fn get_argv(project: &str, context: Context) -> Vec<String> {
 /// The argument list that opens a tmux window, named after the ticket, with a shell in
 /// the project's sandbox, started in the ticket's worktree. The ticket is only ever an
 /// argv element, never part of the `sh -c` text.
-pub fn shell_argv(ticket: &str, project: &str, context: Context) -> Vec<String> {
-    // Task 9 moves this to `TicketId` and its flat name.
+pub fn shell_argv(ticket: &TicketId, project: &str, context: Context) -> Vec<String> {
+    let flat = ticket.flat();
     let files = TicketFiles {
-        dir: format!("/sandbox/tickets/{ticket}"),
+        dir: format!("/sandbox/tickets/{flat}"),
     };
-    let script = shell_script(&files.worktree(), &files.dir, ticket);
+    let script = shell_script(&files.worktree(), &files.dir, &flat);
     [
         "tmux",
         "new-window",
         "-n",
-        ticket,
+        &flat,
         "openshell",
         "sandbox",
         "exec",
@@ -69,7 +67,7 @@ pub fn shell_argv(ticket: &str, project: &str, context: Context) -> Vec<String> 
 
 /// The `sh -c` text of the ticket shell: go to the worktree; when it is missing (prepare
 /// has not finished or failed) say so and start in the ticket's folder, else in home.
-/// The ticket is already checked by `ticket_id_ok`, so it is safe inside single quotes.
+/// The name is the flat form of a checked `TicketId`, so it is safe inside single quotes.
 fn shell_script(worktree: &str, ticket_dir: &str, ticket: &str) -> String {
     format!(
         "cd {worktree} 2>/dev/null || {{ echo \"{ticket} has no worktree yet (prepare has not finished); this shell starts in {ticket_dir}\"; cd {ticket_dir} 2>/dev/null || cd; }}; exec \"${{SHELL:-sh}}\" -l"
@@ -109,11 +107,11 @@ fn succeeds_within(argv: &[String], limit: Duration) -> bool {
 
 /// Open a tmux window with a shell in the project's sandbox.
 pub fn shell(ticket: &str, project: &str, context: Context) -> Result<(), String> {
-    check(ticket)?;
+    let ticket = check(ticket)?;
     if !succeeds_within(&get_argv(project, context), GET_LIMIT) {
         return Err(format!("no sandbox for {project}"));
     }
-    if succeeds_within(&shell_argv(ticket, project, context), GET_LIMIT) {
+    if succeeds_within(&shell_argv(&ticket, project, context), GET_LIMIT) {
         Ok(())
     } else {
         Err("tmux could not open a window".into())
@@ -124,26 +122,41 @@ pub fn shell(ticket: &str, project: &str, context: Context) -> Result<(), String
 mod tests {
     use super::*;
 
+    fn id(s: &str) -> TicketId {
+        s.parse().unwrap()
+    }
+
     #[test]
     fn ids_are_checked() {
-        assert!(ticket_id_ok("T-0031"));
-        assert!(ticket_id_ok("T-1"));
-        assert!(!ticket_id_ok("T-"));
-        assert!(!ticket_id_ok("T-12345678901"));
+        assert!(ticket_id_ok("p/T-0002"));
+        assert!(!ticket_id_ok("T-0002"));
+        assert!(!ticket_id_ok("p/T-"));
+        assert!(!ticket_id_ok("p/T-1"));
         assert!(!ticket_id_ok("X-1"));
-        assert!(!ticket_id_ok("T-1; rm"));
+        assert!(!ticket_id_ok("p/T-0001; rm"));
+    }
+
+    #[test]
+    fn shell_argv_uses_the_flat_name() {
+        let v = shell_argv(&id("my.app/T-0002"), "my.app", Context::Personal);
+        assert_eq!(v[3], "my_dapp-T-0002");
+        assert!(
+            v[13].starts_with("cd /sandbox/tickets/my_dapp-T-0002/repo "),
+            "{}",
+            v[13]
+        );
     }
 
     #[test]
     fn shell_argv_starts_in_the_worktree() {
-        let v = shell_argv("T-0007", "millhouse", Context::Personal);
+        let v = shell_argv(&id("millhouse/T-0007"), "millhouse", Context::Personal);
         assert_eq!(
             v,
             [
                 "tmux",
                 "new-window",
                 "-n",
-                "T-0007",
+                "millhouse-T-0007",
                 "openshell",
                 "sandbox",
                 "exec",
@@ -153,7 +166,7 @@ mod tests {
                 "--",
                 "sh",
                 "-c",
-                "cd /sandbox/tickets/T-0007/repo 2>/dev/null || { echo \"T-0007 has no worktree yet (prepare has not finished); this shell starts in /sandbox/tickets/T-0007\"; cd /sandbox/tickets/T-0007 2>/dev/null || cd; }; exec \"${SHELL:-sh}\" -l"
+                "cd /sandbox/tickets/millhouse-T-0007/repo 2>/dev/null || { echo \"millhouse-T-0007 has no worktree yet (prepare has not finished); this shell starts in /sandbox/tickets/millhouse-T-0007\"; cd /sandbox/tickets/millhouse-T-0007 2>/dev/null || cd; }; exec \"${SHELL:-sh}\" -l"
             ]
         );
     }
@@ -209,7 +222,7 @@ mod tests {
 
     #[test]
     fn shell_argv_uses_sandbox_name_of_the_project() {
-        let v = shell_argv("T-0007", "millhouse", Context::Personal);
+        let v = shell_argv(&id("millhouse/T-0007"), "millhouse", Context::Personal);
         assert_eq!(v[8], "mh-p-millhouse");
         assert_eq!(
             get_argv("millhouse", Context::Work),
@@ -220,9 +233,12 @@ mod tests {
     #[test]
     fn bad_id_is_refused_before_any_command() {
         // Whatever the environment: refused with the id named, nothing run.
-        for bad in ["../x", "T-1 2", "T-1;ls", "-n", "T-"] {
+        for bad in ["../x", "T-1 2", "T-1;ls", "-n", "T-", "T-0001"] {
             let e = shell(bad, "app", Context::Work).unwrap_err();
-            assert!(e.starts_with("not a ticket id"), "{e}");
+            assert!(
+                e.starts_with("not a ticket id") || e.starts_with("give the project too"),
+                "{e}"
+            );
         }
     }
 
@@ -232,7 +248,7 @@ mod tests {
             return; // the test host is a tmux pane: nothing to check
         }
         assert_eq!(
-            shell("T-1", "app", Context::Work).unwrap_err(),
+            shell("app/T-0001", "app", Context::Work).unwrap_err(),
             "needs tmux"
         );
     }
@@ -244,7 +260,7 @@ mod tests {
         let token = "not-a-ticket";
         assert!(!ticket_id_ok(token));
         let all: Vec<String> = [
-            shell_argv("T-1", "app", Context::Work),
+            shell_argv(&id("app/T-0001"), "app", Context::Work),
             get_argv("app", Context::Work),
         ]
         .concat();

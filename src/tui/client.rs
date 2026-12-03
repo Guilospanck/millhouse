@@ -8,6 +8,7 @@
 use crate::live::Event as LiveEvent;
 use crate::store::{NewTicket, TicketPatch};
 use crate::ticket::{Status, Ticket};
+use crate::ticket_id::TicketId;
 use crate::transcripts::RunInfo;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HOST, HeaderMap, HeaderValue};
 use serde::de::DeserializeOwned;
@@ -132,11 +133,20 @@ fn transport_text(e: &reqwest::Error) -> String {
     }
 }
 
+/// The data of a `changed` event after a move.
+#[derive(Debug, serde::Deserialize)]
+struct TicketMove {
+    from: String,
+    to: String,
+}
+
 /// What reaches the UI loop from the streams.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Msg {
     /// The board changed: reload.
     Changed,
+    /// A ticket moved to another project and so has a new name.
+    Moved { from: String, to: String },
     /// An event of a ticket's run; `job` is the job whose events these are, once known.
     Live {
         ticket: String,
@@ -251,12 +261,6 @@ impl std::fmt::Debug for Api {
     }
 }
 
-fn ticket_id_ok(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
-
 fn file_name_ok(s: &str) -> bool {
     !s.is_empty()
         && !s.starts_with('.')
@@ -264,12 +268,10 @@ fn file_name_ok(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-fn check_id(id: &str) -> Result<(), ApiErr> {
-    if ticket_id_ok(id) {
-        Ok(())
-    } else {
-        Err(ApiErr::local(format!("not a ticket id: {id}")))
-    }
+/// A full ticket name, or a local error (a bare `T-0001` says to give the project).
+fn check_id(id: &str) -> Result<TicketId, ApiErr> {
+    id.parse::<TicketId>()
+        .map_err(|e| ApiErr::local(e.to_string()))
 }
 
 impl Api {
@@ -412,8 +414,8 @@ impl Api {
     }
 
     pub async fn plan(&self, id: &str) -> Result<Value, ApiErr> {
-        check_id(id)?;
-        self.get(&format!("/api/tickets/{id}/plan")).await
+        let tid = check_id(id)?;
+        self.get(&format!("{}/plan", tid.api_path())).await
     }
 
     pub async fn computers(&self) -> Result<Value, ApiErr> {
@@ -434,22 +436,26 @@ impl Api {
     }
 
     pub async fn answer(&self, id: &str, text: &str) -> Result<Ticket, ApiErr> {
-        check_id(id)?;
+        let tid = check_id(id)?;
         let body = serde_json::json!({ "text": text });
-        self.post(&format!("/api/tickets/{id}/answer"), Some(&body), CALL_WAIT)
-            .await
+        self.post(
+            &format!("{}/answer", tid.api_path()),
+            Some(&body),
+            CALL_WAIT,
+        )
+        .await
     }
 
     /// Upload a pasted image (its bytes) to the ticket's attachments share; answers its
     /// path in the sandbox.
     pub async fn pane_image(&self, id: &str, image: &[u8]) -> Result<String, ApiErr> {
         use base64::Engine;
-        check_id(id)?;
+        let tid = check_id(id)?;
         let body = serde_json::json!({ "image": {
             "data": base64::engine::general_purpose::STANDARD.encode(image) } });
         let reply: PaneImageReply = self
             .post(
-                &format!("/api/tickets/{id}/pane-image"),
+                &format!("{}/pane-image", tid.api_path()),
                 Some(&body),
                 MESSAGE_WAIT,
             )
@@ -466,11 +472,11 @@ impl Api {
         size: (u16, u16),
         start: bool,
     ) -> Result<String, ApiErr> {
-        check_id(id)?;
+        let tid = check_id(id)?;
         let body = serde_json::json!({ "cols": size.0, "rows": size.1, "start": start });
         let r: TerminalReply = self
             .post(
-                &format!("/api/tickets/{id}/terminal"),
+                &format!("{}/terminal", tid.api_path()),
                 Some(&body),
                 CALL_WAIT,
             )
@@ -487,20 +493,20 @@ impl Api {
     /// Hand the steered session back to the pipeline (`/next`): `typed` when `/next` went
     /// into an idle session, `cleared` when a busy one gets the next step at its stop.
     pub async fn hand_back(&self, id: &str) -> Result<String, ApiErr> {
-        check_id(id)?;
+        let tid = check_id(id)?;
         let r: HandBackReply = self
-            .post(&format!("/api/tickets/{id}/next"), None, CALL_WAIT)
+            .post(&format!("{}/next", tid.api_path()), None, CALL_WAIT)
             .await?;
         Ok(r.handed_back)
     }
 
     /// Switch the ticket's "ask before each step" on or off.
     pub async fn ask_before(&self, id: &str, on: bool) -> Result<(), ApiErr> {
-        check_id(id)?;
+        let tid = check_id(id)?;
         let body = serde_json::json!({ "on": on });
         let _: Value = self
             .post(
-                &format!("/api/tickets/{id}/ask-before"),
+                &format!("{}/ask-before", tid.api_path()),
                 Some(&body),
                 CALL_WAIT,
             )
@@ -509,30 +515,34 @@ impl Api {
     }
 
     pub async fn set_status(&self, id: &str, status: Status) -> Result<Ticket, ApiErr> {
-        check_id(id)?;
+        let tid = check_id(id)?;
         let body = serde_json::json!({ "status": status });
-        self.post(&format!("/api/tickets/{id}/status"), Some(&body), CALL_WAIT)
-            .await
+        self.post(
+            &format!("{}/status", tid.api_path()),
+            Some(&body),
+            CALL_WAIT,
+        )
+        .await
     }
 
     pub async fn queue(&self, id: &str) -> Result<Ticket, ApiErr> {
-        check_id(id)?;
-        self.post(&format!("/api/tickets/{id}/queue"), None, CALL_WAIT)
+        let tid = check_id(id)?;
+        self.post(&format!("{}/queue", tid.api_path()), None, CALL_WAIT)
             .await
     }
 
     pub async fn unqueue(&self, id: &str) -> Result<Ticket, ApiErr> {
-        check_id(id)?;
-        self.post(&format!("/api/tickets/{id}/unqueue"), None, CALL_WAIT)
+        let tid = check_id(id)?;
+        self.post(&format!("{}/unqueue", tid.api_path()), None, CALL_WAIT)
             .await
     }
 
     pub async fn patch(&self, id: &str, p: &TicketPatch) -> Result<Ticket, ApiErr> {
-        check_id(id)?;
+        let tid = check_id(id)?;
         let body = serde_json::to_value(p).map_err(|_| ApiErr::local("bad ticket change"))?;
         self.call(
             reqwest::Method::PATCH,
-            &format!("/api/tickets/{id}"),
+            &tid.api_path(),
             Some(&body),
             CALL_WAIT,
         )
@@ -602,11 +612,11 @@ impl Api {
 
     /// Add a comment to a ticket.
     pub async fn add_comment(&self, id: &str, text: &str) -> Result<(), ApiErr> {
-        check_id(id)?;
+        let tid = check_id(id)?;
         let body = serde_json::json!({ "text": text });
         let _: Value = self
             .post(
-                &format!("/api/tickets/{id}/comments"),
+                &format!("{}/comments", tid.api_path()),
                 Some(&body),
                 CALL_WAIT,
             )
@@ -621,8 +631,8 @@ impl Api {
     }
 
     pub async fn runs(&self, id: &str) -> Result<Vec<RunInfo>, ApiErr> {
-        check_id(id)?;
-        self.get(&format!("/api/tickets/{id}/runs")).await
+        let tid = check_id(id)?;
+        self.get(&format!("{}/runs", tid.api_path())).await
     }
 
     /// A saved step's events, `limit` at a time after `after`.
@@ -634,12 +644,13 @@ impl Api {
         after: u64,
         limit: usize,
     ) -> Result<Value, ApiErr> {
-        check_id(id)?;
+        let tid = check_id(id)?;
         if !file_name_ok(started) || !file_name_ok(file) {
             return Err(ApiErr::local("not a saved step name"));
         }
         self.get(&format!(
-            "/api/tickets/{id}/runs/{started}/{file}?after={after}&limit={limit}"
+            "{}/runs/{started}/{file}?after={after}&limit={limit}",
+            tid.api_path()
         ))
         .await
     }
@@ -891,15 +902,30 @@ pub fn spawn_events(api: Api, tx: mpsc::Sender<Msg>) -> JoinHandle<()> {
     spawn_events_with(api, tx, Backoff::default())
 }
 
+/// What one event of `/api/events` tells the UI: a `changed` event whose data names a
+/// move also says which ticket got a new name.
+fn events_msgs(e: &SseEvent) -> Vec<Msg> {
+    match e.event.as_deref() {
+        Some("changed") => match serde_json::from_str::<TicketMove>(&e.data) {
+            Ok(m) => vec![
+                Msg::Moved {
+                    from: m.from,
+                    to: m.to,
+                },
+                Msg::Changed,
+            ],
+            Err(_) => vec![Msg::Changed],
+        },
+        _ => Vec::new(),
+    }
+}
+
 pub fn spawn_events_with(api: Api, tx: mpsc::Sender<Msg>, backoff: Backoff) -> JoinHandle<()> {
     let stream = Stream {
         api,
         what: "events".into(),
         request: || ("/api/events".to_string(), Vec::new()),
-        handle: |e: SseEvent| match e.event.as_deref() {
-            Some("changed") => vec![Msg::Changed],
-            _ => Vec::new(),
-        },
+        handle: |e: SseEvent| events_msgs(&e),
         ends: false,
         tx,
         backoff,
@@ -920,11 +946,11 @@ pub fn spawn_live_with(
     tx: mpsc::Sender<Msg>,
     backoff: Backoff,
 ) -> JoinHandle<()> {
-    if !ticket_id_ok(&ticket) {
+    let Ok(tid) = ticket.parse::<TicketId>() else {
         return tokio::spawn(async {});
-    }
+    };
     let resume = Arc::new(Mutex::new(Resume::default()));
-    let (r1, r2, t1, t2) = (resume.clone(), resume, ticket.clone(), ticket.clone());
+    let (r1, r2, t1, t2) = (resume.clone(), resume, tid, ticket.clone());
     let stream = Stream {
         api,
         what: format!("live {ticket}"),
@@ -937,7 +963,7 @@ pub fn spawn_live_with(
                 ],
                 None => Vec::new(),
             };
-            (format!("/api/tickets/{t1}/live"), query)
+            (format!("{}/live", t1.api_path()), query)
         },
         handle: move |e: SseEvent| {
             let Ok(event) = serde_json::from_str::<LiveEvent>(&e.data) else {
@@ -988,6 +1014,36 @@ mod tests {
             feed(&[b"event: changed\ndata: changed\n\n"]),
             vec![ev(Some("changed"), "changed")]
         );
+    }
+
+    #[test]
+    fn changed_with_move_data_follows_the_ticket() {
+        let moved = SseEvent {
+            event: Some("changed".into()),
+            data: r#"{"from":"a/T-0003","to":"b/T-0001"}"#.into(),
+        };
+        assert_eq!(
+            events_msgs(&moved),
+            vec![
+                Msg::Moved {
+                    from: "a/T-0003".into(),
+                    to: "b/T-0001".into()
+                },
+                Msg::Changed
+            ]
+        );
+        assert_eq!(
+            events_msgs(&ev(Some("changed"), "changed")),
+            vec![Msg::Changed]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bare_id_is_a_local_error() {
+        let api = Api::new(1, "t".into());
+        let e = api.runs("T-0001").await.unwrap_err();
+        assert_eq!(e.message, "give the project too: <project>/T-0001");
+        assert!(e.status.is_none());
     }
 
     #[test]

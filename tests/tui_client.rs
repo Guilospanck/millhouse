@@ -590,6 +590,41 @@ async fn follow_refuses_a_bad_id() {
     assert!(out.is_empty());
 }
 
+#[tokio::test]
+async fn follow_takes_a_full_name_and_asks_for_the_project_of_a_bare_id() {
+    let s = Server::new();
+    let id = s.ticket();
+    assert!(id.contains("/T-"), "{id}");
+    s.run_step(&id);
+    s.emit(end(1));
+    assert!(follow_text(&s, &id, None, false).await.contains("-- end"));
+    let mut out = Vec::new();
+    let e = millhouse::tui::follow::follow_with(s.api(), "T-0001", None, &mut out, false)
+        .await
+        .unwrap_err();
+    assert_eq!(e.to_string(), "give the project too: <project>/T-0001");
+}
+
+#[tokio::test]
+async fn ticket_paths_use_both_parts() {
+    let s = Server::new();
+    let id = s.ticket();
+    let p = TicketPatch {
+        title: Some("renamed".into()),
+        ..Default::default()
+    };
+    let t = s.api().patch(&id, &p).await.unwrap();
+    assert_eq!(t.id, id);
+    let bare = id.rsplit('/').next().unwrap();
+    let e = s.api().patch(bare, &p).await.unwrap_err();
+    assert!(e.status.is_none(), "no request is sent");
+    assert!(
+        e.message.starts_with("give the project too"),
+        "{}",
+        e.message
+    );
+}
+
 /// A TCP forwarder from a random local port to `target`, like an ssh tunnel.
 fn forward(target: u16) -> u16 {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
