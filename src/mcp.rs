@@ -166,7 +166,8 @@ pub struct UpdateParams {
     /// the ticket's full name, <project>/T-<n>, e.g. bob/T-0001
     pub id: String,
     pub title: Option<String>,
-    /// A registered project (see list_projects); the ticket runs in its context.
+    /// A registered project (see list_projects); another project than the ticket's own
+    /// moves the ticket there with a new number (backlog tickets only).
     pub project: Option<String>,
     pub tags: Option<Vec<String>>,
     pub description: Option<String>,
@@ -452,7 +453,7 @@ impl TicketTools {
     }
 
     #[tool(
-        description = "Change fields of a ticket; omitted fields stay as they are. Returns the ticket."
+        description = "Change fields of a ticket; omitted fields stay as they are. A new project moves a backlog ticket there under that project's next number (only a ticket in backlog can move). Returns the ticket, under its new id after a move."
     )]
     async fn update_ticket(&self, Parameters(p): Parameters<UpdateParams>) -> CallToolResult {
         let s = self.store.clone();

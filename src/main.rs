@@ -62,6 +62,14 @@ enum Command {
         /// The answer, 1 to 4000 characters.
         text: String,
     },
+    /// Move a backlog ticket to another project, where it gets that project's next
+    /// number (asks the running server).
+    Move {
+        /// Full ticket name, e.g. bob/T-0007.
+        ticket_id: String,
+        /// The registered project to move it to.
+        project: String,
+    },
     /// List, create or add projects (asks the running server).
     Project {
         #[command(subcommand)]
@@ -361,6 +369,25 @@ async fn answer(id: &str, text: &str) -> std::io::Result<ExitCode> {
     )
     .await?;
     println!("answered {id}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The path and body of the request that moves ticket `id` to `project`.
+fn move_request(id: &str, project: &str) -> std::io::Result<(String, serde_json::Value)> {
+    // The id goes into the request path: only a full ticket name.
+    let id: TicketId = id.parse().map_err(std::io::Error::other)?;
+    Ok((id.api_path(), serde_json::json!({ "project": project })))
+}
+
+/// What `move` prints, given the server's reply (the ticket under its new id).
+fn moved_line(old: &str, reply: &serde_json::Value) -> String {
+    format!("moved {old} to {}", reply["id"].as_str().unwrap_or("?"))
+}
+
+async fn move_ticket(id: &str, project: &str) -> std::io::Result<ExitCode> {
+    let (path, body) = move_request(id, project)?;
+    let reply = call_server("PATCH", &path, Some(&body), ANSWER_WAIT).await?;
+    println!("{}", moved_line(id, &reply));
     Ok(ExitCode::SUCCESS)
 }
 
@@ -716,6 +743,7 @@ async fn main() -> ExitCode {
         Command::Reset { yes } => reset(yes),
         Command::Setup { yes, tickets_dir } => setup(yes, tickets_dir).await,
         Command::Answer { ticket_id, text } => answer(&ticket_id, &text).await,
+        Command::Move { ticket_id, project } => move_ticket(&ticket_id, &project).await,
         Command::Project { command } => project(command).await,
         Command::Tui { computer } => millhouse::tui::run::run(computer).await,
         Command::Follow { ticket_id, agent } => match ticket_id.parse::<TicketId>() {
@@ -914,6 +942,41 @@ mod tests {
             "{req}"
         );
         assert_eq!(req.split_once("\r\n\r\n").unwrap().1, "");
+    }
+
+    #[tokio::test]
+    async fn move_sends_a_patch_with_the_new_project() {
+        let (l, port) = listener().await;
+        let seen = capture(l).await;
+        let (path, body) = move_request("alice/T-0001", "bob").unwrap();
+        api_request(
+            port,
+            "tok",
+            "PATCH",
+            &path,
+            Some(&body),
+            Duration::from_secs(5),
+            1024,
+        )
+        .await
+        .unwrap();
+        let req = seen.await.unwrap();
+        assert!(
+            req.starts_with("PATCH /api/tickets/alice/T-0001 HTTP/1.1"),
+            "{req}"
+        );
+        let sent = req.split_once("\r\n\r\n").unwrap().1;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(sent).unwrap(),
+            serde_json::json!({"project": "bob"})
+        );
+        let e = move_request("T-0001", "bob").unwrap_err();
+        assert_eq!(e.to_string(), "give the project too: <project>/T-0001");
+        assert!(Cli::try_parse_from(["millhouse", "move", "alice/T-0001", "bob"]).is_ok());
+        assert_eq!(
+            moved_line("alice/T-0001", &serde_json::json!({"id": "bob/T-0002"})),
+            "moved alice/T-0001 to bob/T-0002"
+        );
     }
 
     #[test]

@@ -6456,13 +6456,17 @@ pub async fn start(
         agent_setup,
     };
     let runner = Runner::new_with(
-        store,
+        store.clone(),
         OshClient::new(transport),
         cfg.clone(),
         state,
         poll,
         extras,
     );
+    // A ticket moved to another project takes its saved runs, kept state and message
+    // images with it.
+    let moving = runner.clone();
+    store.on_move(move |m| moving.ticket_moved(&m.from, &m.to));
     let follow_osh = OshClient::new(follow_transport);
     // At shutdown the runner claims no new ticket.
     let closing = runner.clone();

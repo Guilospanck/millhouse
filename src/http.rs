@@ -1594,12 +1594,22 @@ async fn runner_status(State(s): State<AppState>) -> Json<serde_json::Value> {
 /// lagging client gets one event for everything it missed), and one each time the
 /// runner's step state changes (a step starts or ends, a job or session is known), which
 /// writes no ticket file, so clients see the current step without waiting for one.
+/// A ticket moved to another project is a `changed` event whose data is
+/// `{"from":"<old name>","to":"<new name>"}` (a lagging client gets a plain one instead);
+/// every other `changed` event has data `changed`.
 async fn events(State(s): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let steps = WatchStream::from_changes(s.runner.step_changes());
+    let changed = || "changed".to_string();
+    let steps = WatchStream::from_changes(s.runner.step_changes()).map(move |()| changed());
+    let moves = BroadcastStream::new(s.store.moves()).map(move |m| {
+        m.ok()
+            .and_then(|m| serde_json::to_string(&m).ok())
+            .unwrap_or_else(changed)
+    });
     let stream = BroadcastStream::new(s.changes.subscribe())
-        .map(|_| ())
+        .map(move |_| changed())
         .merge(steps)
-        .map(|()| Ok(Event::default().event("changed").data("changed")));
+        .merge(moves)
+        .map(|data| Ok(Event::default().event("changed").data(data)));
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
@@ -1718,6 +1728,103 @@ mod tests {
 
         let (st, body) = call(&app, "GET", "/api/tickets/bob/T-0001/runs", Body::empty()).await;
         assert_eq!((st, body.as_str()), (StatusCode::OK, "[]"));
+    }
+
+    /// A router over a store whose registered projects are `alice` and `bob`.
+    fn alice_bob_app() -> (tempfile::TempDir, Router) {
+        let d = tempfile::tempdir().unwrap();
+        let projects = d.path().join("projects");
+        std::fs::create_dir(&projects).unwrap();
+        for name in ["alice", "bob"] {
+            std::fs::write(
+                projects.join(format!("{name}.toml")),
+                "context = \"personal\"\ncreated_at = \"2026-11-21T10:00:00Z\"\n",
+            )
+            .unwrap();
+        }
+        let store = Store::open(
+            d.path().join("tickets"),
+            d.path().join("ticket-numbers.toml"),
+            1024 * 1024,
+        )
+        .unwrap()
+        .with_projects_dir(projects);
+        let web = d.path().join("web");
+        std::fs::create_dir(&web).unwrap();
+        let app = router(
+            store,
+            TOKEN.into(),
+            web,
+            broadcast::channel(4).0,
+            HostPaths::default(),
+        );
+        (d, app)
+    }
+
+    #[tokio::test]
+    async fn events_carry_both_names_on_a_move() {
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        let (_d, app) = alice_bob_app();
+        let new = r#"{"title":"t","project":"alice","description":"d"}"#;
+        let (st, body) = call(&app, "POST", "/api/tickets", Body::from(new)).await;
+        assert_eq!(st, StatusCode::CREATED, "{body}");
+        let r = axum::http::Request::builder()
+            .uri("/api/events")
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(r).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let (st, body) = call(
+            &app,
+            "PATCH",
+            "/api/tickets/alice/T-0001",
+            Body::from(r#"{"project":"bob"}"#),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["id"], "bob/T-0001");
+        let mut body = res.into_body();
+        let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("no event within 2 s of a move")
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
+        assert!(text.contains("event: changed"), "{text}");
+        assert!(
+            text.contains(r#"data: {"from":"alice/T-0001","to":"bob/T-0001"}"#),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn moving_a_queued_ticket_is_refused() {
+        let (_d, app) = alice_bob_app();
+        let new = r#"{"title":"t","project":"alice","description":"d"}"#;
+        call(&app, "POST", "/api/tickets", Body::from(new)).await;
+        let (st, body) = call(
+            &app,
+            "POST",
+            "/api/tickets/alice/T-0001/queue",
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let (st, body) = call(
+            &app,
+            "PATCH",
+            "/api/tickets/alice/T-0001",
+            Body::from(r#"{"project":"bob"}"#),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            error_of(&body).contains(crate::store::MOVE_ONLY_BACKLOG),
+            "{body}"
+        );
     }
 
     #[tokio::test]

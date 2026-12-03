@@ -11,8 +11,9 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use time::OffsetDateTime;
+use tokio::sync::broadcast;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreError {
@@ -122,6 +123,18 @@ pub enum IfStatus {
     Moved(Status),
 }
 
+/// A ticket moved to another project: its full name before and after.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TicketMove {
+    pub from: String,
+    pub to: String,
+}
+
+/// What a move of a ticket that is not in the backlog is refused with.
+pub const MOVE_ONLY_BACKLOG: &str = "only a ticket in backlog can move to another project";
+
+type MoveHook = Box<dyn Fn(&TicketMove) + Send + Sync>;
+
 /// State guarded by the write lock.
 struct Locked {
     /// Full name → text of the ticket file as this store last wrote or saw it. A file whose
@@ -138,6 +151,10 @@ struct Inner {
     projects_dir: Option<PathBuf>,
     max_attachment_bytes: u64,
     lock: Mutex<Locked>,
+    /// Run after each move, with the lock released (see [`Store::on_move`]).
+    on_move: OnceLock<MoveHook>,
+    /// Each move, sent after the hook ran (see [`Store::moves`]).
+    moves: broadcast::Sender<TicketMove>,
 }
 
 #[derive(Clone)]
@@ -546,6 +563,8 @@ impl Store {
                 projects_dir: None,
                 max_attachment_bytes,
                 lock: Mutex::new(Locked { seen }),
+                on_move: OnceLock::new(),
+                moves: broadcast::channel(64).0,
             }),
         })
     }
@@ -562,6 +581,18 @@ impl Store {
 
     pub fn dir(&self) -> &Path {
         &self.inner.dir
+    }
+
+    /// Run `f` after each move of a ticket to another project, once the store lock is
+    /// released (the runner renames its data there). Set once; a later call is ignored.
+    pub fn on_move(&self, f: impl Fn(&TicketMove) + Send + Sync + 'static) {
+        let _ = self.inner.on_move.set(Box::new(f));
+    }
+
+    /// Every move of a ticket to another project, sent after the [`Store::on_move`] hook
+    /// ran.
+    pub fn moves(&self) -> broadcast::Receiver<TicketMove> {
+        self.inner.moves.subscribe()
     }
 
     /// Names of ticket files of the old flat layout (`T-<n>.md` directly in the tickets
@@ -724,15 +755,7 @@ impl Store {
             t.created_at = OffsetDateTime::now_utc();
         }
         let id = parse_id(&t.id)?;
-        let folder = self.project_dir(&id.project);
-        if !is_real_dir(&folder)? {
-            fs::create_dir(&folder)?;
-        } else if !has_entry(&self.inner.dir, &id.project)? {
-            return Err(StoreError::Invalid(format!(
-                "the folder of project {} is spelled in another case; rename it",
-                id.project
-            )));
-        }
+        let folder = self.make_project_folder(&id.project)?;
         let path = self.file_of(&id);
         let tmp = folder.join(format!(".{}.tmp", id.short()));
         let text = t
@@ -741,6 +764,20 @@ impl Store {
         write_atomic(&tmp, &path, |f| f.write_all(text.as_bytes()))?;
         g.seen.insert(t.id.clone(), text);
         Ok(())
+    }
+
+    /// Make the folder of `project` when missing and return it. A symlinked one, or one
+    /// spelled in another case (a file system that ignores case), is refused.
+    fn make_project_folder(&self, project: &str) -> Result<PathBuf> {
+        let folder = self.project_dir(project);
+        if !is_real_dir(&folder)? {
+            fs::create_dir(&folder)?;
+        } else if !has_entry(&self.inner.dir, project)? {
+            return Err(StoreError::Invalid(format!(
+                "the folder of project {project} is spelled in another case; rename it"
+            )));
+        }
+        Ok(folder)
     }
 
     /// History text may be multi-line (comments, status notes). A line equal to `+++`
@@ -859,10 +896,52 @@ impl Store {
         out
     }
 
+    /// Change the given fields. A `project` other than the ticket's own (compared
+    /// without regard to case) moves the ticket there, under that project's next number;
+    /// only a ticket in the backlog moves, see [`Store::move_locked`]. The returned
+    /// ticket has its new id. The [`Store::on_move`] hook and [`Store::moves`] hear of a
+    /// move after the lock is released.
     pub fn update(&self, id: &str, p: TicketPatch, actor: &str) -> Result<Ticket> {
         let mut g = self.lock();
-        self.sync_before_write(&mut g, id)?;
+        let (t, moved) = self.update_locked(&mut g, id, p, actor)?;
+        drop(g);
+        if let Some(m) = moved {
+            if let Some(hook) = self.inner.on_move.get() {
+                hook(&m);
+            }
+            // No subscribers is fine.
+            let _ = self.inner.moves.send(m);
+        }
+        Ok(t)
+    }
+
+    fn update_locked(
+        &self,
+        g: &mut Locked,
+        id: &str,
+        p: TicketPatch,
+        actor: &str,
+    ) -> Result<(Ticket, Option<TicketMove>)> {
+        self.sync_before_write(g, id)?;
         let mut t = self.read(id)?;
+        let old = parse_id(id)?;
+        let mut target = None;
+        if let Some(v) = p.project {
+            if v.trim().is_empty() {
+                return Err(StoreError::Invalid("project must not be empty".into()));
+            }
+            check_single_line("project", &v)?;
+            let name = self.registered_project(&v)?;
+            if !name.eq_ignore_ascii_case(&old.project) {
+                if !valid_name(&name) {
+                    return Err(StoreError::Invalid(format!("bad project name: {name:?}")));
+                }
+                if t.status != Status::Backlog {
+                    return Err(StoreError::Invalid(MOVE_ONLY_BACKLOG.into()));
+                }
+                target = Some(name);
+            }
+        }
         let mut changed: Vec<&str> = Vec::new();
         if let Some(v) = p.title {
             if v.trim().is_empty() {
@@ -871,14 +950,6 @@ impl Store {
             check_single_line("title", &v)?;
             t.title = Some(v);
             changed.push("title");
-        }
-        if let Some(v) = p.project {
-            if v.trim().is_empty() {
-                return Err(StoreError::Invalid("project must not be empty".into()));
-            }
-            check_single_line("project", &v)?;
-            t.project = Some(self.registered_project(&v)?);
-            changed.push("project");
         }
         if let Some(v) = p.tags {
             check_tags(&v)?;
@@ -893,12 +964,76 @@ impl Store {
             t.priority = v;
             changed.push("priority");
         }
+        if let Some(project) = target {
+            return self.move_locked(g, t, &old, &project, &changed, actor);
+        }
         if changed.is_empty() {
-            return Ok(t);
+            return Ok((t, None));
         }
         Self::note(&mut t, actor, format!("updated {}", changed.join(", ")));
-        self.write(&mut g, &mut t)?;
-        Ok(t)
+        self.write(g, &mut t)?;
+        Ok((t, None))
+    }
+
+    /// Move ticket `t` (`old`, in the backlog, other fields already applied) to
+    /// `project` under its next number: make the folder, rename the attachments folder,
+    /// write the new file, then remove the old one. A failure after the attachments
+    /// were renamed renames them back, so the old ticket is left whole; a number
+    /// allocated for a failed move is not handed out again.
+    fn move_locked(
+        &self,
+        g: &mut Locked,
+        mut t: Ticket,
+        old: &TicketId,
+        project: &str,
+        changed: &[&str],
+        actor: &str,
+    ) -> Result<(Ticket, Option<TicketMove>)> {
+        let num = self.allocate_number(project)?;
+        let new = TicketId::new(project, num).map_err(|e| StoreError::Invalid(e.to_string()))?;
+        self.make_project_folder(project)?;
+        let old_att = self.folder_of(old);
+        let new_att = self.folder_of(&new);
+        let has_att = match fs::symlink_metadata(&old_att) {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        if has_att {
+            if fs::symlink_metadata(&new_att).is_ok() {
+                return Err(StoreError::Invalid(format!(
+                    "{new} already has an attachments folder"
+                )));
+            }
+            fs::rename(&old_att, &new_att)?;
+        }
+        let undo_att = || {
+            if has_att && let Err(e) = fs::rename(&new_att, &old_att) {
+                eprintln!("could not rename the attachments of {new} back to {old}: {e}");
+            }
+        };
+        t.id = new.to_string();
+        t.project = Some(project.to_string());
+        Self::note(&mut t, actor, format!("moved from {old}"));
+        if !changed.is_empty() {
+            Self::note(&mut t, actor, format!("updated {}", changed.join(", ")));
+        }
+        if let Err(e) = self.write(g, &mut t) {
+            undo_att();
+            return Err(e);
+        }
+        if let Err(e) = fs::remove_file(self.file_of(old)) {
+            let _ = fs::remove_file(self.file_of(&new));
+            g.seen.remove(&t.id);
+            undo_att();
+            return Err(e.into());
+        }
+        g.seen.remove(&old.to_string());
+        let m = TicketMove {
+            from: old.to_string(),
+            to: t.id.clone(),
+        };
+        Ok((t, Some(m)))
     }
 
     pub fn set_status(
@@ -3417,6 +3552,214 @@ mod tests {
             assert_eq!(s.project_context("nope"), None);
             let (_d, plain) = store();
             assert_eq!(plain.project_context("web"), None);
+        }
+    }
+
+    mod moves {
+        use super::*;
+        use std::sync::Mutex as StdMutex;
+
+        fn in_project(project: &str) -> NewTicket {
+            NewTicket {
+                project: project.into(),
+                ..new("t")
+            }
+        }
+
+        /// `alice/T-0003` in backlog with attachment `a.txt`; `bob` has one ticket.
+        fn alice_3(s: &Store) -> Ticket {
+            for _ in 0..3 {
+                s.create(in_project("alice"), "me").unwrap();
+            }
+            s.create(in_project("bob"), "me").unwrap();
+            s.add_attachment("alice/T-0003", "a.txt", b"hi", "me")
+                .unwrap();
+            s.get("alice/T-0003").unwrap()
+        }
+
+        fn to(project: &str) -> TicketPatch {
+            TicketPatch {
+                project: Some(project.into()),
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn move_renumbers_and_takes_the_attachments() {
+            let (_d, s) = store();
+            alice_3(&s);
+            let t = s.update("alice/T-0003", to("bob"), "me").unwrap();
+            assert_eq!(t.id, "bob/T-0002");
+            assert_eq!(t.project.as_deref(), Some("bob"));
+            assert_eq!(t.status, Status::Backlog);
+            assert!(s.dir().join("bob/T-0002.md").is_file());
+            assert!(s.dir().join("bob/T-0002.attachments/a.txt").is_file());
+            let left: Vec<String> = fs::read_dir(s.dir().join("alice"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.contains("T-0003"))
+                .collect();
+            assert!(left.is_empty(), "{left:?}");
+            assert!(
+                t.history
+                    .iter()
+                    .any(|h| h.text == "moved from alice/T-0003"),
+                "{:?}",
+                t.history
+            );
+            assert_eq!(s.get("bob/T-0002").unwrap(), t);
+            assert!(matches!(
+                s.get("alice/T-0003"),
+                Err(StoreError::NotFound(_))
+            ));
+            assert_eq!(
+                s.create(in_project("alice"), "me").unwrap().id,
+                "alice/T-0004"
+            );
+        }
+
+        #[test]
+        fn only_backlog_moves() {
+            let (d, s) = store();
+            let counters = d.path().join("ticket-numbers.toml");
+            s.create(in_project("bob"), "me").unwrap();
+            let mut ids = Vec::new();
+            for st in [
+                Status::Queued,
+                Status::Working,
+                Status::InReview,
+                Status::Blocked,
+                Status::Done,
+            ] {
+                let t = s.create(in_project("alice"), "me").unwrap();
+                s.set_status(&t.id, st, None, "me").unwrap();
+                ids.push(t.id);
+            }
+            let t = s.create(in_project("alice"), "me").unwrap();
+            s.set_status(&t.id, Status::Working, None, "me").unwrap();
+            s.ask_if(&t.id, Status::Working, question("why?"), "runner")
+                .unwrap();
+            ids.push(t.id);
+            for id in &ids {
+                let file = s.ticket_path(id).unwrap();
+                let before = fs::read_to_string(&file).unwrap();
+                let numbers = fs::read_to_string(&counters).unwrap();
+                let Err(StoreError::Invalid(m)) = s.update(id, to("bob"), "me") else {
+                    panic!("{id} moved")
+                };
+                assert_eq!(m, MOVE_ONLY_BACKLOG);
+                assert_eq!(fs::read_to_string(&file).unwrap(), before, "{id}");
+                assert_eq!(fs::read_to_string(&counters).unwrap(), numbers, "{id}");
+            }
+            let id = &ids[0];
+            s.set_status(id, Status::Backlog, None, "me").unwrap();
+            assert_eq!(s.update(id, to("bob"), "me").unwrap().id, "bob/T-0002");
+        }
+
+        #[test]
+        fn move_with_other_fields_is_all_or_nothing() {
+            let (_d, s) = store();
+            let t = s.create(in_project("alice"), "me").unwrap();
+            s.queue(&t.id, "me").unwrap();
+            let p = TicketPatch {
+                title: Some("new".into()),
+                ..to("bob")
+            };
+            let Err(StoreError::Invalid(m)) = s.update(&t.id, p, "me") else {
+                panic!()
+            };
+            assert_eq!(m, MOVE_ONLY_BACKLOG);
+            assert_eq!(s.get(&t.id).unwrap().title.as_deref(), Some("t"));
+        }
+
+        #[test]
+        fn move_with_other_fields_logs_both() {
+            let (_d, s) = store();
+            let t = s.create(in_project("alice"), "me").unwrap();
+            let p = TicketPatch {
+                title: Some("new".into()),
+                ..to("bob")
+            };
+            let m = s.update(&t.id, p, "me").unwrap();
+            assert_eq!(m.id, "bob/T-0001");
+            assert_eq!(m.title.as_deref(), Some("new"));
+            let texts: Vec<&str> = m.history.iter().map(|h| h.text.as_str()).collect();
+            assert!(texts.contains(&"moved from alice/T-0001"), "{texts:?}");
+            assert!(texts.contains(&"updated title"), "{texts:?}");
+        }
+
+        #[test]
+        fn same_project_in_another_case_is_not_a_move() {
+            let (_d, s) = store();
+            let t = s.create(in_project("alice"), "me").unwrap();
+            let u = s.update(&t.id, to("ALICE"), "me").unwrap();
+            assert_eq!(u.id, "alice/T-0001");
+            assert!(!u.history.iter().any(|h| h.text.starts_with("moved")));
+            assert_eq!(s.get("alice/T-0001").unwrap(), u);
+        }
+
+        #[test]
+        fn failed_move_leaves_the_old_ticket_whole() {
+            let (_d, s) = store();
+            let t = alice_3(&s);
+            fs::remove_dir_all(s.dir().join("bob")).unwrap();
+            fs::write(s.dir().join("bob"), "not a folder").unwrap();
+            assert!(s.update("alice/T-0003", to("bob"), "me").is_err());
+            assert!(s.dir().join("alice/T-0003.md").is_file());
+            assert_eq!(
+                fs::read(s.dir().join("alice/T-0003.attachments/a.txt")).unwrap(),
+                b"hi"
+            );
+            assert_eq!(s.get("alice/T-0003").unwrap(), t);
+            assert!(s.sync_external().is_empty());
+        }
+
+        #[test]
+        fn failed_write_after_the_attachments_rename_puts_them_back() {
+            let (_d, s) = store();
+            let t = alice_3(&s);
+            // The temp file name of the new ticket is taken by a folder, so the write
+            // of `bob/T-0002.md` fails after the attachments were renamed.
+            fs::create_dir(s.dir().join("bob/.T-0002.tmp")).unwrap();
+            fs::write(s.dir().join("bob/.T-0002.tmp/x"), "x").unwrap();
+            assert!(s.update("alice/T-0003", to("bob"), "me").is_err());
+            assert!(!s.dir().join("bob/T-0002.attachments").exists());
+            assert!(!s.dir().join("bob/T-0002.md").exists());
+            assert_eq!(
+                fs::read(s.dir().join("alice/T-0003.attachments/a.txt")).unwrap(),
+                b"hi"
+            );
+            assert_eq!(s.get("alice/T-0003").unwrap(), t);
+        }
+
+        #[test]
+        fn move_runs_the_hook_and_sends_one_move() {
+            let (_d, s) = store();
+            s.create(in_project("alice"), "me").unwrap();
+            s.create(in_project("alice"), "me").unwrap();
+            s.create(in_project("alice"), "me").unwrap();
+            let seen = Arc::new(StdMutex::new(Vec::new()));
+            let rec = seen.clone();
+            s.on_move(move |m| rec.lock().unwrap().push(m.clone()));
+            let mut rx = s.moves();
+            s.update("alice/T-0003", to("bob"), "me").unwrap();
+            let want = TicketMove {
+                from: "alice/T-0003".into(),
+                to: "bob/T-0001".into(),
+            };
+            assert_eq!(*seen.lock().unwrap(), vec![want.clone()]);
+            assert_eq!(rx.try_recv().unwrap(), want);
+            assert!(rx.try_recv().is_err());
+        }
+
+        #[test]
+        fn a_move_is_not_logged_as_a_hand_edit() {
+            let (_d, s) = store();
+            alice_3(&s);
+            let t = s.update("alice/T-0003", to("bob"), "me").unwrap();
+            assert_eq!(s.sync_external(), Vec::<String>::new());
+            let now = s.get(&t.id).unwrap();
+            assert!(!now.history.iter().any(|h| h.actor == HAND_EDIT));
         }
     }
 }
