@@ -73,14 +73,30 @@ pub fn check_web_dir(web_dir: &Path) -> Result<PathBuf, String> {
 pub fn plan(home: &Path, tickets_dir: &Path) -> ResetPlan {
     let mut delete = Vec::new();
     let mut keep = Vec::new();
-    // In the tickets folder: only what the store writes. Sorted, so the listing is stable.
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(tickets_dir)
+    // In the tickets folder: only what the store writes, directly there (the old flat
+    // layout) and inside each real project folder. A symlink is never entered. Sorted, so
+    // the listing is stable.
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for e in std::fs::read_dir(tickets_dir)
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| store::is_store_entry(&e.file_name().to_string_lossy()))
-        .map(|e| e.path())
-        .collect();
+    {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let path = e.path();
+        if store::is_store_entry(&name) {
+            entries.push(path);
+        } else if projects::valid_name(&name) && e.file_type().is_ok_and(|t| t.is_dir()) {
+            entries.extend(
+                std::fs::read_dir(&path)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|e| store::is_store_entry(&e.file_name().to_string_lossy()))
+                    .map(|e| e.path()),
+            );
+        }
+    }
     entries.sort();
     delete.extend(entries);
     for name in [
@@ -110,9 +126,10 @@ pub fn plan(home: &Path, tickets_dir: &Path) -> ResetPlan {
             keep.push(p);
         }
     }
-    // The id mark: keeping it means an id is never reused, so a leftover sandbox, branch or
-    // pull request of an old ticket never meets a new ticket with the same id.
-    let mark = tickets_dir.join(".next-id");
+    // The number counters: keeping them means a number is never reused in a project, so a
+    // leftover sandbox, branch or pull request of an old ticket never meets a new ticket
+    // with the same name.
+    let mark = home.join(config::TICKET_NUMBERS_FILE);
     if exists(&mark) {
         keep.push(mark);
     }
@@ -256,6 +273,17 @@ pub fn run(
                 Err(e) => failed.push((p, e)),
             }
         }
+        // A project folder the delete emptied goes too; a folder with anything left stays.
+        let mut folders: Vec<&Path> = now
+            .delete
+            .iter()
+            .filter_map(|p| p.parent())
+            .filter(|d| *d != tickets_dir && d.starts_with(tickets_dir))
+            .collect();
+        folders.dedup();
+        for d in folders {
+            let _ = std::fs::remove_dir(d);
+        }
         let _ = writeln!(out, "deleted {deleted} path(s)");
         if !failed.is_empty() {
             code = EXIT_FAILED;
@@ -372,6 +400,85 @@ mod tests {
         assert!(!p.tmp_warning);
     }
 
+    fn run_yes(f: &Fx) -> u8 {
+        run(
+            &f.home,
+            &f.tickets,
+            true,
+            false,
+            &mut io::empty(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            || Ok(Stopped::NotRunning),
+            || Ok("{}".into()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn plan_deletes_tickets_in_project_folders_and_keeps_the_counters() {
+        let f = fx();
+        for e in fs::read_dir(&f.tickets).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                fs::remove_dir_all(p).unwrap();
+            } else {
+                fs::remove_file(p).unwrap();
+            }
+        }
+        fs::create_dir_all(f.tickets.join("bob/T-0001.attachments")).unwrap();
+        fs::write(f.tickets.join("bob/T-0001.md"), "x").unwrap();
+        fs::write(f.tickets.join("bob/T-0001.attachments/a"), "x").unwrap();
+        fs::write(f.tickets.join("bob/notes.txt"), "mine").unwrap();
+        fs::write(f.tickets.join("T-0003.md"), "old").unwrap();
+        fs::write(f.home.join("ticket-numbers.toml"), "bob = 2\n").unwrap();
+        let p = plan(&f.home, &f.tickets);
+        let del: Vec<PathBuf> = p
+            .delete
+            .iter()
+            .filter(|d| d.starts_with(&f.tickets))
+            .cloned()
+            .collect();
+        assert_eq!(
+            del,
+            vec![
+                f.tickets.join("T-0003.md"),
+                f.tickets.join("bob/T-0001.attachments"),
+                f.tickets.join("bob/T-0001.md"),
+            ]
+        );
+        assert!(names(&p.keep).contains(&"ticket-numbers.toml".to_string()));
+        assert!(!names(&p.delete).contains(&"ticket-numbers.toml".to_string()));
+        assert_eq!(run_yes(&f), EXIT_OK);
+        assert!(f.tickets.join("bob/notes.txt").exists());
+        assert!(f.home.join("ticket-numbers.toml").exists());
+        assert!(!f.tickets.join("bob/T-0001.md").exists());
+        assert!(!f.tickets.join("bob/T-0001.attachments").exists());
+        assert!(f.tickets.join("bob").exists(), "not empty: left");
+    }
+
+    #[test]
+    fn an_emptied_project_folder_is_removed() {
+        let f = fx();
+        fs::create_dir_all(f.tickets.join("alice")).unwrap();
+        fs::write(f.tickets.join("alice/T-0001.md"), "x").unwrap();
+        fs::write(f.tickets.join("alice/.T-0002.tmp"), "x").unwrap();
+        assert_eq!(run_yes(&f), EXIT_OK);
+        assert!(!f.tickets.join("alice").exists());
+        assert!(f.tickets.join("photos").exists(), "other folders stay");
+    }
+
+    #[test]
+    fn symlinked_project_folder_is_not_followed() {
+        let f = fx();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("T-0001.md"), "keep").unwrap();
+        std::os::unix::fs::symlink(outside.path(), f.tickets.join("evil")).unwrap();
+        assert_eq!(run_yes(&f), EXIT_OK);
+        assert!(outside.path().join("T-0001.md").exists());
+        assert!(fs::symlink_metadata(f.tickets.join("evil")).is_ok());
+    }
+
     #[test]
     fn tickets_dir_keeps_unknown_files() {
         let f = fx();
@@ -385,7 +492,7 @@ mod tests {
         ] {
             assert!(del.contains(&n.to_string()), "{del:?}");
         }
-        for n in ["notes.md", "T-x.md", "photos", ".next-id"] {
+        for n in ["notes.md", "T-x.md", "photos"] {
             assert!(!del.contains(&n.to_string()), "{del:?}");
         }
         let code = run(
@@ -402,7 +509,7 @@ mod tests {
         .unwrap();
         assert_eq!(code, EXIT_OK);
         assert!(f.tickets.join("notes.md").exists() && f.tickets.join("photos").exists());
-        assert!(f.tickets.join(".next-id").exists() && f.tickets.exists());
+        assert!(f.tickets.exists());
         assert!(!f.tickets.join("T-0001.md").exists());
         assert!(!f.tickets.join("T-0001.attachments").exists());
         assert!(!f.home.join("runs").exists() && !f.home.join("serve.log").exists());

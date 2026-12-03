@@ -184,14 +184,13 @@ fn number_with_suffix(name: &str, suffix: &str) -> Option<u64> {
     short_number(name.strip_suffix(suffix)?)
 }
 
-/// Is `name` something the store wrote directly into the tickets folder in the old flat
-/// layout: a ticket file `T-<n>.md`, an attachments folder `T-<n>.attachments`, or a
-/// leftover temp file (`.T-<n>.tmp`, `.next-id.tmp`)? Used by `millhouse reset` to
-/// delete nothing else.
+/// Is `name` something the store writes: a ticket file `T-<n>.md`, an attachments folder
+/// `T-<n>.attachments`, or a leftover temp file `.T-<n>.tmp`? It sits in a project folder
+/// (or, in the old flat layout, directly in the tickets folder). Used by `millhouse reset`
+/// to delete nothing else.
 pub fn is_store_entry(name: &str) -> bool {
     flat_with_suffix(name, ".md")
         || flat_with_suffix(name, ".attachments")
-        || name == ".next-id.tmp"
         || name
             .strip_prefix('.')
             .and_then(|n| n.strip_suffix(".tmp"))

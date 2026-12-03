@@ -541,6 +541,14 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
         cfg.max_attachment_bytes(),
     )?
     .with_projects_dir(home.join(PROJECTS_DIR));
+    let old = store.old_layout_files();
+    if !old.is_empty() {
+        eprintln!(
+            "warning: tickets_dir has ticket files in the old layout, which are not read: {}; tickets now live in {}/<project>/",
+            old.join(", "),
+            cfg.tickets_dir.display()
+        );
+    }
     let web_dir = config::resolve_web_dir(&cfg.web_dir)?;
     let (changes, _) = broadcast::channel(64);
     // Held until the process ends: dropping it would stop the folder watch.
