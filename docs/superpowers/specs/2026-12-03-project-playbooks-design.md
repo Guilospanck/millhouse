@@ -25,8 +25,18 @@ ticket.
 - **Create / edit in the owner's editor**, key `e` on a project in the projects part (the
   existing "edit" key; on a ticket it still edits the ticket). Also a jump-box command "edit
   playbook" when a project is selected. Flow, like osh:
-  1. The TUI asks the server for the project's playbook text (or gets a starter template when
-     none exists: commented examples of every phase, step kind, `[roadblock]` and `[budget]`).
+  1. The TUI asks the server for the project's playbook text, or gets the starter template
+     when none exists. The template (owner, 2026-12-03) contains **every section and every
+     key a playbook can have, all commented out**, each with a one-line comment saying what
+     it does and its allowed values/default, so a reader learns the whole format from it:
+     `[[before]]`, `[[after]]`, `[[on_roadblock]]` with each step kind (`run`, `instruction`,
+     `skill`) and each step key (`name`, `max_secs`, `model`, `effort`, `max_turns`,
+     `max_usd`); `[roadblock]` `attempts`; `[budget]` `model`, `effort`, `max_turns`,
+     `max_usd`, `run_max_usd`. A short header says the run order (prepare → before → agent →
+     check-result → after → pull request) and that the pull request step is built in.
+     Tests: the template as is parses to an empty playbook, and the template with every
+     commented key line uncommented also parses (so it never shows a key the parser refuses),
+     and a test fails when the parser accepts a key the template does not show.
   2. It writes the text to a private temporary folder (dir 0700, file 0600, named
      `<project>.toml` so the editor picks TOML syntax).
   3. It suspends its screen (leave the alternate screen and raw mode) and runs the editor:
