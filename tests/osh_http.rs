@@ -10,7 +10,12 @@ const TOKEN: &str = "test-token-0123456789abcdef";
 #[tokio::test]
 async fn protocol_error_is_bad_and_keeps_the_connection() {
     let dir = tempfile::Builder::new().prefix("mh-").tempdir().unwrap();
-    let store = Store::open(dir.path().join("tickets"), 1024).unwrap();
+    let store = Store::open(
+        dir.path().join("tickets"),
+        dir.path().join("ticket-numbers.toml"),
+        1024,
+    )
+    .unwrap();
     let web = dir.path().join("web");
     std::fs::create_dir_all(&web).unwrap();
     let (changes, _) = broadcast::channel(16);

@@ -82,7 +82,12 @@ fn setup_with(cfg: &str, body: impl FnOnce(&Path) -> String) -> T {
 
 fn setup_full(cfg: &str, body: impl FnOnce(&Path) -> String, sync: Option<AgentSetup>) -> T {
     let h = tempfile::tempdir().unwrap();
-    let store = Store::open(h.path().join("tickets"), 1024).unwrap();
+    let store = Store::open(
+        h.path().join("tickets"),
+        h.path().join("ticket-numbers.toml"),
+        1024,
+    )
+    .unwrap();
     let cfg: Config = toml::from_str(cfg).unwrap();
     write_gh(h.path(), &body(h.path()));
     let gh = Gh {
@@ -594,9 +599,13 @@ async fn create_queues_its_ticket_when_the_store_requires_registered_projects() 
     // As the server runs it: the store refuses a ticket of a project with no file, so the
     // file must be written before the first ticket.
     let h = tempfile::tempdir().unwrap();
-    let store = Store::open(h.path().join("tickets"), 1024)
-        .unwrap()
-        .with_projects_dir(h.path().join(PROJECTS_DIR));
+    let store = Store::open(
+        h.path().join("tickets"),
+        h.path().join("ticket-numbers.toml"),
+        1024,
+    )
+    .unwrap()
+    .with_projects_dir(h.path().join(PROJECTS_DIR));
     let cfg: Config = toml::from_str(BOTH).unwrap();
     write_gh(h.path(), &record(h.path()));
     let gh = Gh {

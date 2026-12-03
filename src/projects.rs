@@ -984,7 +984,12 @@ mod tests {
 
     fn store() -> (tempfile::TempDir, Store) {
         let d = tempfile::tempdir().unwrap();
-        let s = Store::open(d.path().join("tickets"), 1000).unwrap();
+        let s = Store::open(
+            d.path().join("tickets"),
+            d.path().join("ticket-numbers.toml"),
+            1000,
+        )
+        .unwrap();
         (d, s)
     }
 

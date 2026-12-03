@@ -24,7 +24,12 @@ struct App {
 
 fn app_with_limit(limit: u64) -> App {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path().join("tickets"), limit).unwrap();
+    let store = Store::open(
+        dir.path().join("tickets"),
+        dir.path().join("ticket-numbers.toml"),
+        limit,
+    )
+    .unwrap();
     let web = dir.path().join("web");
     std::fs::create_dir_all(web.join("assets")).unwrap();
     std::fs::write(web.join("index.html"), "<!doctype html><p>board</p>").unwrap();
@@ -105,9 +110,13 @@ fn registered_app() -> App {
         "context = \"work\"\ncreated_at = \"2026-11-21T10:00:00Z\"\n",
     )
     .unwrap();
-    let store = Store::open(a._dir.path().join("registered"), 25 * MIB)
-        .unwrap()
-        .with_projects_dir(projects);
+    let store = Store::open(
+        a._dir.path().join("registered"),
+        a._dir.path().join("registered-numbers.toml"),
+        25 * MIB,
+    )
+    .unwrap()
+    .with_projects_dir(projects);
     let app = router(
         store.clone(),
         TOKEN.to_string(),
@@ -782,7 +791,12 @@ async fn bearer_scheme_is_case_insensitive() {
 #[tokio::test]
 async fn runner_status_requires_token_and_reports_reason() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path().join("tickets"), 1024).unwrap();
+    let store = Store::open(
+        dir.path().join("tickets"),
+        dir.path().join("ticket-numbers.toml"),
+        1024,
+    )
+    .unwrap();
     let web = dir.path().join("web");
     std::fs::create_dir_all(&web).unwrap();
     std::fs::write(web.join("index.html"), "x").unwrap();
@@ -818,7 +832,12 @@ async fn runner_status_requires_token_and_reports_reason() {
 #[tokio::test]
 async fn runner_status_lists_ticket_steps() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path().join("tickets"), 1024).unwrap();
+    let store = Store::open(
+        dir.path().join("tickets"),
+        dir.path().join("ticket-numbers.toml"),
+        1024,
+    )
+    .unwrap();
     let web = dir.path().join("web");
     std::fs::create_dir_all(&web).unwrap();
     std::fs::write(web.join("index.html"), "x").unwrap();
@@ -862,7 +881,12 @@ async fn runner_status_lists_ticket_steps() {
 #[tokio::test]
 async fn runner_status_lists_chat() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path().join("tickets"), 1024).unwrap();
+    let store = Store::open(
+        dir.path().join("tickets"),
+        dir.path().join("ticket-numbers.toml"),
+        1024,
+    )
+    .unwrap();
     let web = dir.path().join("web");
     std::fs::create_dir_all(&web).unwrap();
     std::fs::write(web.join("index.html"), "x").unwrap();
@@ -895,7 +919,12 @@ async fn runner_status_lists_chat() {
 #[tokio::test]
 async fn runner_status_lists_pauses_and_spend() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path().join("tickets"), 1024).unwrap();
+    let store = Store::open(
+        dir.path().join("tickets"),
+        dir.path().join("ticket-numbers.toml"),
+        1024,
+    )
+    .unwrap();
     let web = dir.path().join("web");
     std::fs::create_dir_all(&web).unwrap();
     std::fs::write(web.join("index.html"), "x").unwrap();

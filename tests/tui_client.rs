@@ -30,7 +30,12 @@ struct Server {
 impl Server {
     fn new() -> Server {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path().join("tickets"), 1 << 20).unwrap();
+        let store = Store::open(
+            dir.path().join("tickets"),
+            dir.path().join("ticket-numbers.toml"),
+            1 << 20,
+        )
+        .unwrap();
         let (changes, _) = broadcast::channel(16);
         let (live_tx, _) = broadcast::channel(64);
         let history: Arc<Mutex<Vec<LiveEvent>>> = Arc::default();
@@ -680,7 +685,12 @@ mod pane {
         port: u16,
         dir: &std::path::Path,
     ) -> (tokio::runtime::Runtime, Store) {
-        let store = Store::open(dir.join("tickets"), 1 << 20).unwrap();
+        let store = Store::open(
+            dir.join("tickets"),
+            dir.join("ticket-numbers.toml"),
+            1 << 20,
+        )
+        .unwrap();
         let web = dir.join("web");
         std::fs::create_dir_all(&web).unwrap();
         let (changes, _) = broadcast::channel(16);

@@ -35,7 +35,12 @@ async fn start_with_limit(limit: u64) -> Server {
     // No dot in the path (tempfile's default prefix is `.tmp`): `path` mode refuses
     // hidden components.
     let dir = tempfile::Builder::new().prefix("mh-").tempdir().unwrap();
-    let store = Store::open(dir.path().join("tickets"), limit).unwrap();
+    let store = Store::open(
+        dir.path().join("tickets"),
+        dir.path().join("ticket-numbers.toml"),
+        limit,
+    )
+    .unwrap();
     serve_store(dir, store).await
 }
 
@@ -49,9 +54,13 @@ async fn start_registered() -> Server {
         "context = \"work\"\ncreated_at = \"2026-11-21T10:00:00Z\"\n",
     )
     .unwrap();
-    let store = Store::open(dir.path().join("tickets"), LIMIT)
-        .unwrap()
-        .with_projects_dir(projects);
+    let store = Store::open(
+        dir.path().join("tickets"),
+        dir.path().join("ticket-numbers.toml"),
+        LIMIT,
+    )
+    .unwrap()
+    .with_projects_dir(projects);
     serve_store(dir, store).await
 }
 
@@ -424,7 +433,12 @@ async fn unauthenticated_connection_is_rejected() {
 #[tokio::test]
 async fn mcp_route_is_behind_bearer_and_host_guard() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path().join("t"), LIMIT).unwrap();
+    let store = Store::open(
+        dir.path().join("t"),
+        dir.path().join("ticket-numbers.toml"),
+        LIMIT,
+    )
+    .unwrap();
     let (changes, _) = broadcast::channel(4);
     let app = guard_host(
         router(
@@ -522,7 +536,12 @@ async fn mcp_lists_answer_ticket() {
 /// A server whose runner status holds a fake answerer that echoes the ticket.
 async fn start_with_answerer() -> Server {
     let dir = tempfile::Builder::new().prefix("mh-").tempdir().unwrap();
-    let store = Store::open(dir.path().join("tickets"), LIMIT).unwrap();
+    let store = Store::open(
+        dir.path().join("tickets"),
+        dir.path().join("ticket-numbers.toml"),
+        LIMIT,
+    )
+    .unwrap();
     let (changes, _) = broadcast::channel(16);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -740,7 +759,12 @@ async fn start_with_sync(
     use millhouse::projects::Projects;
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::Builder::new().prefix("mh-").tempdir().unwrap();
-    let store = Store::open(dir.path().join("tickets"), LIMIT).unwrap();
+    let store = Store::open(
+        dir.path().join("tickets"),
+        dir.path().join("ticket-numbers.toml"),
+        LIMIT,
+    )
+    .unwrap();
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
     let gh_path = home.join("gh");
@@ -877,7 +901,12 @@ async fn projects_tools_without_the_service_are_tool_errors() {
 /// A server whose MCP calls are noted in the returned recorder.
 async fn start_with_calls() -> (Server, millhouse::mcp_calls::McpCalls) {
     let dir = tempfile::Builder::new().prefix("mh-").tempdir().unwrap();
-    let store = Store::open(dir.path().join("tickets"), LIMIT).unwrap();
+    let store = Store::open(
+        dir.path().join("tickets"),
+        dir.path().join("ticket-numbers.toml"),
+        LIMIT,
+    )
+    .unwrap();
     let (changes, _) = broadcast::channel(16);
     let calls = millhouse::mcp_calls::McpCalls::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

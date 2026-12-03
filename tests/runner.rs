@@ -116,7 +116,7 @@ fn setup_agent<T: OshTransport>(
         token_file.to_str().unwrap(),
     );
     let cfg: Config = toml::from_str(&text).unwrap();
-    let store = Store::open(tickets, 1024 * 1024).unwrap();
+    let store = Store::open(tickets, dir.path().join("ticket-numbers.toml"), 1024 * 1024).unwrap();
     let fake = Arc::new(FakeTransport::new());
     // Only the screenshot tests look at the listing.
     fake.answer_no_screenshots(true);
@@ -2217,7 +2217,12 @@ mod start {
     async fn start_returns_off_reason_for_missing_token_file() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = config(dir.path(), "");
-        let store = Store::open(dir.path().join("tickets"), 1024).unwrap();
+        let store = Store::open(
+            dir.path().join("tickets"),
+            dir.path().join("ticket-numbers.toml"),
+            1024,
+        )
+        .unwrap();
         let (changes, _) = broadcast::channel(8);
         let status = RunnerStatus::default();
         let app = board(store.clone(), &changes, &status);
@@ -2249,7 +2254,12 @@ mod start {
         let p = dir.path().join("osh-token");
         std::fs::write(&p, OSH_SECRET).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let store = Store::open(dir.path().join("tickets"), 1024).unwrap();
+        let store = Store::open(
+            dir.path().join("tickets"),
+            dir.path().join("ticket-numbers.toml"),
+            1024,
+        )
+        .unwrap();
         let (changes, _) = broadcast::channel(8);
         let err = start(
             store,
@@ -2283,7 +2293,12 @@ mod start {
             },
             ..cfg
         };
-        let store = Store::open(dir.path().join("tickets"), 1024).unwrap();
+        let store = Store::open(
+            dir.path().join("tickets"),
+            dir.path().join("ticket-numbers.toml"),
+            1024,
+        )
+        .unwrap();
         let (changes, _) = broadcast::channel(8);
         let status = RunnerStatus::default();
         let h = start(

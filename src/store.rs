@@ -1,8 +1,10 @@
 //! Folder-backed ticket store: one Markdown file per ticket, written only by this process.
 
+use crate::projects::valid_name;
 use crate::ticket::{
     Attachment, HistoryEntry, Priority, Question, Status, Ticket, neutralise_fence_lines,
 };
+use crate::ticket_id::{TicketId, TicketIdError, short_number};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -122,13 +124,15 @@ pub enum IfStatus {
 
 /// State guarded by the write lock.
 struct Locked {
-    /// id → text of the ticket file as this store last wrote or saw it. A file whose
+    /// Full name → text of the ticket file as this store last wrote or saw it. A file whose
     /// text differs was changed by someone else (a hand edit), see `sync_external`.
     seen: HashMap<String, String>,
 }
 
 struct Inner {
     dir: PathBuf,
+    /// The per-project ticket number counters (see `ticket_numbers`).
+    counters: PathBuf,
     /// The registered projects' folder; a ticket must name one of its projects. `None`
     /// (a store opened without it) takes any project name.
     projects_dir: Option<PathBuf>,
@@ -164,36 +168,37 @@ fn clean_tags(tags: Vec<String>) -> Vec<String> {
     out
 }
 
-/// True for `T-<digits>`: the only ids that become file names.
-fn valid_id(id: &str) -> bool {
+/// True for `T-<digits>`, any number of digits: the names of the old flat layout.
+fn flat_id(id: &str) -> bool {
     id.strip_prefix("T-")
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// The number of `<id><suffix>` for a valid id.
-fn number_with_suffix(name: &str, suffix: &str) -> Option<u64> {
-    let id = name.strip_suffix(suffix)?;
-    if !valid_id(id) {
-        return None;
-    }
-    id[2..].parse().ok()
+/// Is `<T-digits><suffix>` a name of the old flat layout?
+fn flat_with_suffix(name: &str, suffix: &str) -> bool {
+    name.strip_suffix(suffix).is_some_and(flat_id)
 }
 
-/// Is `name` something the store itself writes into the tickets folder: a ticket file
-/// `T-<n>.md`, an attachments folder `T-<n>.attachments`, or a leftover temp file
-/// (`.T-<n>.tmp`, `.next-id.tmp`)? `.next-id` is not included: it is the id high-water
-/// mark, which `millhouse reset` keeps so an id is never reused. Used by `millhouse reset`
-/// to delete nothing else.
+/// The number of `<short id><suffix>` for a canonical short id (`T-0007`).
+fn number_with_suffix(name: &str, suffix: &str) -> Option<u64> {
+    short_number(name.strip_suffix(suffix)?)
+}
+
+/// Is `name` something the store wrote directly into the tickets folder in the old flat
+/// layout: a ticket file `T-<n>.md`, an attachments folder `T-<n>.attachments`, or a
+/// leftover temp file (`.T-<n>.tmp`, `.next-id.tmp`)? Used by `millhouse reset` to
+/// delete nothing else.
 pub fn is_store_entry(name: &str) -> bool {
-    ticket_number(name).is_some()
-        || number_with_suffix(name, ".attachments").is_some()
-        || name == format!("{NEXT_ID}.tmp")
+    flat_with_suffix(name, ".md")
+        || flat_with_suffix(name, ".attachments")
+        || name == ".next-id.tmp"
         || name
             .strip_prefix('.')
             .and_then(|n| n.strip_suffix(".tmp"))
-            .is_some_and(valid_id)
+            .is_some_and(flat_id)
 }
 
+/// The number of a canonical ticket file name `T-<n>.md`.
 fn ticket_number(file_name: &str) -> Option<u64> {
     number_with_suffix(file_name, ".md")
 }
@@ -313,16 +318,23 @@ fn is_real_dir(p: &Path) -> Result<bool> {
 
 const UPLOAD_TMP: &str = ".upload.tmp";
 
-/// High-water mark of ticket ids: the next number to allocate. A dot-file, so no scan
-/// takes it for a ticket. Written whenever an id is allocated and never decreases, so
-/// the id of a deleted ticket (and its leftover attachments folder) is never reused.
-const NEXT_ID: &str = ".next-id";
-
 /// History actor for changes made to the folder outside the store.
 pub const HAND_EDIT: &str = "hand edit";
 
 /// The problem of a ticket whose project is not registered.
 pub const NEEDS_A_PROJECT: &str = "needs a project";
+
+/// The problem of a ticket file with a hand-written `project` line.
+pub const PROJECT_FROM_FOLDER: &str = "project comes from the folder; move the ticket instead";
+
+/// Parse a full ticket name. A bare `T-<n>` is `Invalid` with a hint; anything else
+/// that is not a full name is `NotFound`, as no ticket has it.
+fn parse_id(id: &str) -> Result<TicketId> {
+    id.parse::<TicketId>().map_err(|e| match e {
+        TicketIdError::Bare(_) => StoreError::Invalid(e.to_string()),
+        _ => StoreError::NotFound(id.to_string()),
+    })
+}
 
 fn media_type(name: &str) -> String {
     mime_guess::from_path(name)
@@ -331,16 +343,34 @@ fn media_type(name: &str) -> String {
         .to_string()
 }
 
-/// `(number, id)` of every `T-<digits>.md` name in `dir` (temp files `.T-….tmp` and
-/// other names are skipped). Unsorted; entries of any file type.
-fn ticket_ids(dir: &Path) -> io::Result<Vec<(u64, String)>> {
+/// The ids of every canonical `T-<n>.md` name (entries of any file type) inside the
+/// project folders of `dir`: real folders whose name is a valid project name. Temp
+/// files, other names, symlinked folders and folders that cannot be read are skipped.
+/// Sorted by project, then number. `Err` only when `dir` itself cannot be read.
+fn ticket_ids(dir: &Path) -> io::Result<Vec<TicketId>> {
     let mut out = Vec::new();
     for e in fs::read_dir(dir)? {
-        let name = e?.file_name().to_string_lossy().into_owned();
-        if let Some(n) = ticket_number(&name) {
-            out.push((n, name.trim_end_matches(".md").to_string()));
+        let e = e?;
+        let Ok(project) = e.file_name().into_string() else {
+            continue;
+        };
+        // `DirEntry::file_type` does not follow symlinks.
+        if !valid_name(&project) || !e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(e.path()) else {
+            continue;
+        };
+        for f in rd.filter_map(|f| f.ok()) {
+            if let Some(number) = ticket_number(&f.file_name().to_string_lossy()) {
+                out.push(TicketId {
+                    project: project.clone(),
+                    number,
+                });
+            }
         }
     }
+    out.sort();
     Ok(out)
 }
 
@@ -393,12 +423,12 @@ fn first_chars(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
-/// What a file with an empty front matter and body parses to.
-fn empty_ticket(id: &str) -> Ticket {
+/// What a file with an empty front matter and body parses to, in the store.
+fn empty_ticket(id: &TicketId) -> Ticket {
     Ticket {
         id: id.to_string(),
         title: None,
-        project: None,
+        project: Some(id.project.clone()),
         tags: vec![],
         priority: Priority::default(),
         status: Status::default(),
@@ -459,14 +489,12 @@ fn check_hand_edit(t: &Ticket) -> Result<()> {
     if let Some(v) = &t.title {
         check_single_line("title", v)?;
     }
-    if let Some(v) = &t.project {
-        check_single_line("project", v)?;
-    }
     check_tags(&t.tags)
 }
 
 /// Names of the fields a hand edit may change, in file order. History and
-/// `created_at` are not compared; attachments by name only.
+/// `created_at` are not compared; attachments by name only. The project is the folder,
+/// which a hand edit of the file cannot change.
 fn changed_fields(a: &Ticket, b: &Ticket) -> Vec<&'static str> {
     let names = |t: &Ticket| {
         t.attachments
@@ -476,7 +504,6 @@ fn changed_fields(a: &Ticket, b: &Ticket) -> Vec<&'static str> {
     };
     [
         ("title", a.title != b.title),
-        ("project", a.project != b.project),
         ("tags", a.tags != b.tags),
         ("priority", a.priority != b.priority),
         ("status", a.status != b.status),
@@ -490,18 +517,22 @@ fn changed_fields(a: &Ticket, b: &Ticket) -> Vec<&'static str> {
 }
 
 impl Store {
-    pub fn open(dir: PathBuf, max_attachment_bytes: u64) -> io::Result<Store> {
+    /// Open the tickets folder `dir` (made if missing). `counters` is the ticket number
+    /// counters file (`<home>/ticket-numbers.toml`).
+    pub fn open(dir: PathBuf, counters: PathBuf, max_attachment_bytes: u64) -> io::Result<Store> {
         fs::create_dir_all(&dir)?;
         // Files present at start are taken as they are: seen, not logged.
         let mut seen = HashMap::new();
-        for (_, id) in ticket_ids(&dir)? {
-            if let FileText::Text(text) = read_ticket_file(&dir.join(format!("{id}.md"))) {
-                seen.insert(id, text);
+        for id in ticket_ids(&dir)? {
+            let path = dir.join(&id.project).join(format!("{}.md", id.short()));
+            if let FileText::Text(text) = read_ticket_file(&path) {
+                seen.insert(id.to_string(), text);
             }
         }
         Ok(Store {
             inner: Arc::new(Inner {
                 dir,
+                counters,
                 projects_dir: None,
                 max_attachment_bytes,
                 lock: Mutex::new(Locked { seen }),
@@ -521,6 +552,21 @@ impl Store {
 
     pub fn dir(&self) -> &Path {
         &self.inner.dir
+    }
+
+    /// Names of ticket files of the old flat layout (`T-<n>.md` directly in the tickets
+    /// folder), sorted. They are not read.
+    pub fn old_layout_files(&self) -> Vec<String> {
+        let Ok(rd) = fs::read_dir(&self.inner.dir) else {
+            return vec![];
+        };
+        let mut out: Vec<String> = rd
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| flat_with_suffix(n, ".md"))
+            .collect();
+        out.sort();
+        out
     }
 
     /// The context of the registered project `name`, read from its file now; `None`
@@ -562,8 +608,9 @@ impl Store {
             })
     }
 
-    /// [`Ticket::problems`], plus `needs a project` when the ticket names a project that
-    /// is not registered. `names` is [`Store::registered_projects`]; a folder that cannot
+    /// [`Ticket::problems`], plus `needs a project` when the ticket's folder is not a
+    /// registered project, and [`PROJECT_FROM_FOLDER`] when the file has a hand-written
+    /// `project` line. `names` is [`Store::registered_projects`]; a folder that cannot
     /// be read flags nothing.
     fn problems_with(t: &Ticket, names: Option<&io::Result<Vec<String>>>) -> Vec<String> {
         let mut out = t.problems();
@@ -572,6 +619,9 @@ impl Store {
             && !names.iter().any(|n| n.eq_ignore_ascii_case(p))
         {
             out.push(format!("{NEEDS_A_PROJECT}: no project named \"{p}\""));
+        }
+        if t.extra.contains_key("project") {
+            out.push(PROJECT_FROM_FOLDER.to_string());
         }
         out
     }
@@ -590,54 +640,74 @@ impl Store {
         self.inner.lock.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn path(&self, id: &str) -> Result<PathBuf> {
-        if !valid_id(id) {
-            return Err(StoreError::NotFound(id.to_string()));
-        }
-        Ok(self.inner.dir.join(format!("{id}.md")))
+    /// The folder of project `project`. Builds a path only.
+    fn project_dir(&self, project: &str) -> PathBuf {
+        self.inner.dir.join(project)
     }
 
-    /// The attachments folder of a valid id. Builds a path only; touches nothing.
-    fn attachments_dir(&self, id: &str) -> Result<PathBuf> {
-        if !valid_id(id) {
-            return Err(StoreError::NotFound(id.to_string()));
-        }
-        Ok(self.inner.dir.join(format!("{id}.attachments")))
+    fn file_of(&self, id: &TicketId) -> PathBuf {
+        self.project_dir(&id.project)
+            .join(format!("{}.md", id.short()))
+    }
+
+    fn folder_of(&self, id: &TicketId) -> PathBuf {
+        self.project_dir(&id.project)
+            .join(format!("{}.attachments", id.short()))
+    }
+
+    /// The file of ticket `id` (a full name). Builds a path only; touches nothing.
+    pub fn ticket_path(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.file_of(&parse_id(id)?))
+    }
+
+    /// The attachments folder of ticket `id` (a full name). Builds a path only.
+    pub fn attachments_folder(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.folder_of(&parse_id(id)?))
     }
 
     /// Check id and name before any path is built from them.
-    fn check_attachment_args(id: &str, name: &str) -> Result<()> {
-        if !valid_id(id) {
-            return Err(StoreError::NotFound(id.to_string()));
-        }
+    fn check_attachment_args(id: &str, name: &str) -> Result<TicketId> {
+        let id = parse_id(id)?;
         if !valid_attachment_name(name) {
             return Err(StoreError::Invalid(format!(
                 "bad attachment name: {name:?}"
             )));
         }
-        Ok(())
+        Ok(id)
     }
 
     fn read(&self, id: &str) -> Result<Ticket> {
-        let path = self.path(id)?;
-        let text = match fs::read_to_string(&path) {
+        let tid = parse_id(id)?;
+        if !is_real_dir(&self.project_dir(&tid.project))? {
+            return Err(StoreError::NotFound(id.to_string()));
+        }
+        let text = match fs::read_to_string(self.file_of(&tid)) {
             Ok(t) => t,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Err(StoreError::NotFound(id.to_string()));
             }
             Err(e) => return Err(e.into()),
         };
-        Ticket::parse(id, &text).map_err(|e| StoreError::Invalid(format!("{id}: {e}")))
+        let mut t =
+            Ticket::parse(id, &text).map_err(|e| StoreError::Invalid(format!("{id}: {e}")))?;
+        t.project = Some(tid.project);
+        Ok(t)
     }
 
     /// The only path that writes ticket files. Takes the locked state, so the caller
-    /// holds the write lock, and records the written text as seen.
+    /// holds the write lock, and records the written text as seen. Makes the project
+    /// folder when missing; a symlinked one is refused.
     fn write(&self, g: &mut Locked, t: &mut Ticket) -> Result<()> {
         if t.created_at == OffsetDateTime::UNIX_EPOCH {
             t.created_at = OffsetDateTime::now_utc();
         }
-        let path = self.path(&t.id)?;
-        let tmp = self.inner.dir.join(format!(".{}.tmp", t.id));
+        let id = parse_id(&t.id)?;
+        let folder = self.project_dir(&id.project);
+        if !is_real_dir(&folder)? {
+            fs::create_dir(&folder)?;
+        }
+        let path = self.file_of(&id);
+        let tmp = folder.join(format!(".{}.tmp", id.short()));
         let text = t
             .render()
             .map_err(|e| StoreError::Invalid(format!("{}: {e}", t.id)))?;
@@ -668,10 +738,17 @@ impl Store {
         check_single_line("project", &n.project)?;
         check_tags(&n.tags)?;
         let project = self.registered_project(&n.project)?;
+        // The folder name; a store without a projects folder takes any name.
+        if !valid_name(&project) {
+            return Err(StoreError::Invalid(format!(
+                "bad project name: {project:?}"
+            )));
+        }
         let mut g = self.lock();
-        let num = self.allocate_number()?;
+        let num = self.allocate_number(&project)?;
+        let id = TicketId::new(&project, num).map_err(|e| StoreError::Invalid(e.to_string()))?;
         let mut t = Ticket {
-            id: format!("T-{num:04}"),
+            id: id.to_string(),
             title: Some(n.title),
             project: Some(project),
             tags: clean_tags(n.tags),
@@ -691,55 +768,41 @@ impl Store {
         Ok(t)
     }
 
-    /// The next ticket number: above every `T-<n>.md` file, every `T-<n>.attachments`
-    /// folder and the [`NEXT_ID`] mark, which is then moved past it (atomically, before
-    /// the ticket is written). The caller holds the write lock.
-    fn allocate_number(&self) -> Result<u64> {
-        let dir = &self.inner.dir;
+    /// The next ticket number of `project`: above every `T-<n>.md` file and every
+    /// `T-<n>.attachments` folder in its folder, and not below its counter, which is then
+    /// moved past it (atomically, before the ticket is written). So a number is never
+    /// reused, even when the counters file is lost. The caller holds the write lock.
+    fn allocate_number(&self, project: &str) -> Result<u64> {
+        let folder = self.project_dir(project);
         let mut max = 0;
-        for e in fs::read_dir(dir)? {
-            let name = e?.file_name().to_string_lossy().into_owned();
-            if let Some(n) =
-                ticket_number(&name).or_else(|| number_with_suffix(&name, ".attachments"))
-            {
-                max = max.max(n);
+        if is_real_dir(&folder)? {
+            for e in fs::read_dir(&folder)? {
+                let name = e?.file_name().to_string_lossy().into_owned();
+                if let Some(n) =
+                    ticket_number(&name).or_else(|| number_with_suffix(&name, ".attachments"))
+                {
+                    max = max.max(n);
+                }
             }
         }
-        let mark = match read_ticket_file(&dir.join(NEXT_ID)) {
-            FileText::Text(t) => t.trim().parse::<u64>().unwrap_or(0),
-            _ => 0,
-        };
-        let exhausted =
-            || StoreError::Invalid("ticket id counter exhausted; fix the .next-id file".into());
-        let num = max.checked_add(1).ok_or_else(exhausted)?.max(mark);
-        let next = num.checked_add(1).ok_or_else(exhausted)?.to_string();
-        write_atomic(
-            &dir.join(format!("{NEXT_ID}.tmp")),
-            &dir.join(NEXT_ID),
-            |f| f.write_all(next.as_bytes()),
-        )?;
-        Ok(num)
+        let floor = max.checked_add(1).ok_or_else(|| {
+            StoreError::Invalid(format!("ticket number counter exhausted for {project}"))
+        })?;
+        crate::ticket_numbers::allocate(&self.inner.counters, project, floor)
+            .map_err(StoreError::Io)
     }
 
     pub fn get(&self, id: &str) -> Result<Ticket> {
         self.read(id)
     }
 
+    /// Every ticket in the project folders, by project, then number.
     pub fn list(&self, f: &Filter) -> Vec<TicketEntry> {
-        let mut ids: Vec<(u64, String)> = match fs::read_dir(&self.inner.dir) {
-            Ok(rd) => rd
-                .filter_map(|e| e.ok())
-                .filter_map(|e| {
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    ticket_number(&name).map(|n| (n, name.trim_end_matches(".md").to_string()))
-                })
-                .collect(),
-            Err(_) => vec![],
-        };
-        ids.sort();
+        let ids = ticket_ids(&self.inner.dir).unwrap_or_default();
         let names = self.registered_projects();
         let mut out = Vec::new();
-        for (_, id) in ids {
+        for id in ids {
+            let id = id.to_string();
             match self.read(&id) {
                 Ok(t) => {
                     if f.matches(&t) {
@@ -1020,7 +1083,7 @@ impl Store {
         bytes: &[u8],
         actor: &str,
     ) -> Result<Attachment> {
-        Self::check_attachment_args(id, name)?;
+        let tid = Self::check_attachment_args(id, name)?;
         if bytes.len() as u64 > self.inner.max_attachment_bytes {
             return Err(StoreError::TooLarge);
         }
@@ -1032,7 +1095,7 @@ impl Store {
                 "{id} already has an attachment named {name:?}"
             )));
         }
-        let dir = self.attachments_dir(id)?;
+        let dir = self.folder_of(&tid);
         if !is_real_dir(&dir)? {
             fs::create_dir(&dir)?;
         }
@@ -1067,13 +1130,13 @@ impl Store {
     /// Path of a listed attachment that exists as a plain file directly inside the
     /// ticket's attachments folder. A symlinked folder or file is `Invalid`.
     pub fn attachment_path(&self, id: &str, name: &str) -> Result<PathBuf> {
-        Self::check_attachment_args(id, name)?;
+        let tid = Self::check_attachment_args(id, name)?;
         let t = self.read(id)?;
         let missing = || StoreError::NotFound(format!("{id} attachment {name}"));
         if !t.attachments.iter().any(|a| a.name == name) {
             return Err(missing());
         }
-        let dir = self.attachments_dir(id)?;
+        let dir = self.folder_of(&tid);
         if !is_real_dir(&dir)? {
             return Err(missing());
         }
@@ -1091,14 +1154,14 @@ impl Store {
     /// Delete a listed attachment's file (a symlink is unlinked, never followed) and its
     /// front matter entry. The folder stays, even when empty.
     pub fn remove_attachment(&self, id: &str, name: &str, actor: &str) -> Result<()> {
-        Self::check_attachment_args(id, name)?;
+        let tid = Self::check_attachment_args(id, name)?;
         let mut g = self.lock();
         self.sync_before_write(&mut g, id)?;
         let mut t = self.read(id)?;
         let Some(i) = t.attachments.iter().position(|a| a.name == name) else {
             return Err(StoreError::NotFound(format!("{id} attachment {name}")));
         };
-        let dir = self.attachments_dir(id)?;
+        let dir = self.folder_of(&tid);
         if is_real_dir(&dir)? {
             match fs::remove_file(dir.join(name)) {
                 Ok(()) => {}
@@ -1113,7 +1176,8 @@ impl Store {
 
     /// Pick up changes made to the folder by anything other than this store (an editor,
     /// `cp`, `rm`) and append them to the tickets' history as actor [`HAND_EDIT`]. Runs
-    /// under the write lock. Returns the ids whose history it appended to, by number.
+    /// under the write lock. Returns the ids whose history it appended to, by project,
+    /// then number.
     ///
     /// Inherent race: an editor that writes a file in place can be read half-written.
     /// The caller guards against it by debouncing (see `watch::watch`); a file that is
@@ -1128,17 +1192,13 @@ impl Store {
             // Cannot list the folder: forget nothing, log nothing.
             return vec![];
         };
-        let mut ids: BTreeSet<(u64, String)> = on_disk.into_iter().collect();
+        let mut ids: BTreeSet<TicketId> = on_disk.into_iter().collect();
         // Seen ids whose file is gone are visited too, so they are forgotten.
-        ids.extend(
-            g.seen
-                .keys()
-                .filter_map(|id| ticket_number(&format!("{id}.md")).map(|n| (n, id.clone()))),
-        );
+        ids.extend(g.seen.keys().filter_map(|id| id.parse::<TicketId>().ok()));
         ids.into_iter()
+            .map(|id| id.to_string())
             // An invalid hand edit is left for the owner to fix; nothing to log yet.
-            .filter(|(_, id)| self.sync_ticket(&mut g, id, true).unwrap_or(false))
-            .map(|(_, id)| id)
+            .filter(|id| self.sync_ticket(&mut g, id, true).unwrap_or(false))
             .collect()
     }
 
@@ -1175,10 +1235,19 @@ impl Store {
         id: &str,
         attachments: bool,
     ) -> std::result::Result<bool, String> {
-        let Ok(path) = self.path(id) else {
+        let Ok(tid) = parse_id(id) else {
             return Ok(false);
         };
-        let text = match read_ticket_file(&path) {
+        match is_real_dir(&self.project_dir(&tid.project)) {
+            Ok(true) => {}
+            // No project folder, or a symlinked one: no ticket of this store.
+            Ok(false) | Err(StoreError::Invalid(_)) => {
+                g.seen.remove(id);
+                return Ok(false);
+            }
+            Err(_) => return Ok(false),
+        }
+        let text = match read_ticket_file(&self.file_of(&tid)) {
             FileText::Gone => {
                 g.seen.remove(id);
                 return Ok(false);
@@ -1189,6 +1258,7 @@ impl Store {
         let Ok(mut t) = Ticket::parse(id, &text) else {
             return Ok(false);
         };
+        t.project = Some(tid.project.clone());
         // A hand edit may move the ticket off `blocked`: the kind goes with it.
         if t.status != Status::Blocked {
             t.blocked_kind = None;
@@ -1208,29 +1278,18 @@ impl Store {
                 // Seen text that never parsed (broken at start) counts as empty, and
                 // has no history to keep.
                 let before = match Ticket::parse(id, old) {
-                    Ok(b) => {
+                    Ok(mut b) => {
                         restored = merge_history(&mut t, &b.history);
+                        b.project = t.project.clone();
                         b
                     }
-                    Err(_) => empty_ticket(id),
+                    Err(_) => empty_ticket(&tid),
                 };
                 notes.extend(hand_edit_note(&before, &t));
                 true
             }
             Some(_) => false,
         };
-        if edited
-            && let Some(Ok(names)) = self.registered_projects()
-            && let Some(p) = t.project.as_deref()
-            && let Some(reg) = names
-                .iter()
-                .find(|n| n.eq_ignore_ascii_case(p) && n.as_str() != p)
-        {
-            // The runner reads the project file by its exact name: take the registered
-            // spelling, as create and update do.
-            notes.push(format!("project {p} -> {reg}"));
-            t.project = Some(reg.clone());
-        }
         if edited && t.status == Status::Queued {
             let problems = self.problems(&t);
             if !problems.is_empty() {
@@ -1269,7 +1328,7 @@ impl Store {
     /// such as `.upload.tmp`), symlinks and other non-regular entries are not
     /// attachments. A folder that is a symlink or cannot be read leaves the list as is.
     fn sync_attachments(&self, t: &mut Ticket) -> Vec<String> {
-        let Ok(dir) = self.attachments_dir(&t.id) else {
+        let Ok(dir) = self.attachments_folder(&t.id) else {
             return vec![];
         };
         let mut present: BTreeMap<String, u64> = BTreeMap::new();
@@ -1338,16 +1397,28 @@ mod tests {
     fn new(title: &str) -> NewTicket {
         NewTicket {
             title: title.into(),
-            project: "web".into(),
+            project: "p".into(),
             tags: vec![],
             description: "desc\n".into(),
             priority: None,
         }
     }
 
+    /// Write a ticket file by hand at `dir/<project>/<short>.md`, making the folder.
+    fn put(s: &Store, id: &str, text: &str) {
+        let path = s.ticket_path(id).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
     fn store() -> (tempfile::TempDir, Store) {
         let d = tempfile::tempdir().unwrap();
-        let s = Store::open(d.path().join("tickets"), 1000).unwrap();
+        let s = Store::open(
+            d.path().join("tickets"),
+            d.path().join("ticket-numbers.toml"),
+            1000,
+        )
+        .unwrap();
         (d, s)
     }
 
@@ -1484,14 +1555,13 @@ mod tests {
 
     #[test]
     fn old_ticket_file_without_question_loads() {
-        let (d, s) = store();
-        let path = d.path().join("tickets").join("T-0009.md");
-        fs::write(
-            &path,
-            "+++\ntitle = \"old\"\nproject = \"web\"\nstatus = \"working\"\n+++\nbody\n",
-        )
-        .unwrap();
-        let t = s.get("T-0009").unwrap();
+        let (_d, s) = store();
+        put(
+            &s,
+            "p/T-0009",
+            "+++\ntitle = \"old\"\nstatus = \"working\"\n+++\nbody\n",
+        );
+        let t = s.get("p/T-0009").unwrap();
         assert_eq!(t.status, Status::Working);
         assert_eq!(t.question, None);
     }
@@ -1546,33 +1616,33 @@ mod tests {
         let (_d, s) = store();
         let a = s.create(new("a"), "me").unwrap();
         let b = s.create(new("b"), "me").unwrap();
-        assert_eq!(a.id, "T-0001");
-        assert_eq!(b.id, "T-0002");
-        assert!(s.dir().join("T-0001.md").exists());
+        assert_eq!(a.id, "p/T-0001");
+        assert_eq!(b.id, "p/T-0002");
+        assert!(s.dir().join("p/T-0001.md").exists());
         assert_eq!(a.status, Status::Backlog);
         assert_eq!(a.priority, Priority::Normal);
         assert_eq!(a.history[0].text, "created");
         assert_eq!(a.history[0].actor, "me");
-        assert_eq!(s.get("T-0002").unwrap(), b);
+        assert_eq!(s.get("p/T-0002").unwrap(), b);
         assert_eq!(s.max_attachment_bytes(), 1000);
     }
 
     #[test]
     fn create_refuses_an_exhausted_id_counter() {
-        let (_d, s) = store();
-        fs::write(s.dir().join(".next-id"), "18446744073709551615").unwrap();
+        let (d, s) = store();
+        let counters = d.path().join("ticket-numbers.toml");
+        fs::write(&counters, "p = 18446744073709551615\n").unwrap();
         for _ in 0..2 {
             match s.create(new("a"), "me") {
-                Err(StoreError::Invalid(m)) => assert!(m.contains("counter exhausted"), "{m}"),
-                other => panic!("expected Invalid, got {other:?}"),
+                Err(StoreError::Io(m)) => assert!(m.contains("counter exhausted"), "{m}"),
+                other => panic!("expected Io, got {other:?}"),
             }
         }
-        let files: Vec<_> = fs::read_dir(s.dir())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|n| n.ends_with(".md"))
-            .collect();
-        assert!(files.is_empty(), "{files:?}");
+        assert!(!s.dir().join("p").exists());
+        assert_eq!(
+            fs::read_to_string(&counters).unwrap(),
+            "p = 18446744073709551615\n"
+        );
     }
 
     #[test]
@@ -1638,20 +1708,16 @@ mod tests {
     #[test]
     fn queue_refused_when_required_field_missing() {
         let (_d, s) = store();
-        fs::write(
-            s.dir().join("T-0005.md"),
-            "+++\ntitle = \"t\"\ncontext = \"work\"\n+++\nbody\n",
-        )
-        .unwrap();
+        put(&s, "p/T-0005", "+++\ncontext = \"work\"\n+++\nbody\n");
         assert!(matches!(
-            s.queue("T-0005", "me"),
+            s.queue("p/T-0005", "me"),
             Err(StoreError::Invalid(_))
         ));
         assert!(matches!(
-            s.set_status("T-0005", Status::Queued, None, "me"),
+            s.set_status("p/T-0005", Status::Queued, None, "me"),
             Err(StoreError::Invalid(_))
         ));
-        assert_eq!(s.get("T-0005").unwrap().status, Status::Backlog);
+        assert_eq!(s.get("p/T-0005").unwrap().status, Status::Backlog);
     }
 
     #[test]
@@ -1758,7 +1824,7 @@ mod tests {
         let c = s.comment(&t.id, "hello", "me").unwrap();
         assert_eq!(c.history.last().unwrap().text, "comment: hello");
         assert!(matches!(
-            s.comment("T-9999", "x", "me"),
+            s.comment("p/T-9999", "x", "me"),
             Err(StoreError::NotFound(_))
         ));
     }
@@ -1766,18 +1832,14 @@ mod tests {
     #[test]
     fn epoch_created_at_is_replaced_on_write() {
         let (_d, s) = store();
-        fs::write(
-            s.dir().join("T-0003.md"),
-            "+++\ntitle = \"t\"\nproject = \"p\"\n+++\n",
-        )
-        .unwrap();
+        put(&s, "p/T-0003", "+++\ntitle = \"t\"\n+++\n");
         assert_eq!(
-            s.get("T-0003").unwrap().created_at,
+            s.get("p/T-0003").unwrap().created_at,
             OffsetDateTime::UNIX_EPOCH
         );
-        let t = s.comment("T-0003", "hi", "me").unwrap();
+        let t = s.comment("p/T-0003", "hi", "me").unwrap();
         assert!(t.created_at > OffsetDateTime::UNIX_EPOCH);
-        assert_eq!(s.get("T-0003").unwrap().created_at, t.created_at);
+        assert_eq!(s.get("p/T-0003").unwrap().created_at, t.created_at);
     }
 
     #[test]
@@ -1790,7 +1852,7 @@ mod tests {
         let mut b = new("b");
         b.project = "api".into();
         s.create(b, "me").unwrap();
-        s.queue("T-0002", "me").unwrap();
+        s.queue("api/T-0001", "me").unwrap();
         let ids = |f: Filter| -> Vec<String> {
             s.list(&f)
                 .into_iter()
@@ -1800,34 +1862,34 @@ mod tests {
                 })
                 .collect()
         };
-        assert_eq!(ids(Filter::default()), vec!["T-0001", "T-0002"]);
+        assert_eq!(ids(Filter::default()), vec!["api/T-0001", "p/T-0001"]);
         assert_eq!(
             ids(Filter {
                 project: Some("api".into()),
                 ..Default::default()
             }),
-            vec!["T-0002"]
+            vec!["api/T-0001"]
         );
         assert_eq!(
             ids(Filter {
                 tag: Some("bug".into()),
                 ..Default::default()
             }),
-            vec!["T-0001"]
+            vec!["p/T-0001"]
         );
         assert_eq!(
             ids(Filter {
                 status: Some(Status::Queued),
                 ..Default::default()
             }),
-            vec!["T-0002"]
+            vec!["api/T-0001"]
         );
         assert_eq!(
             ids(Filter {
                 priority: Some(Priority::High),
                 ..Default::default()
             }),
-            vec!["T-0001"]
+            vec!["p/T-0001"]
         );
     }
 
@@ -1835,12 +1897,12 @@ mod tests {
     fn list_reports_broken_file_without_failing() {
         let (_d, s) = store();
         s.create(new("a"), "me").unwrap();
-        fs::write(s.dir().join("T-0002.md"), "+++\ngarbage").unwrap();
+        put(&s, "p/T-0002", "+++\ngarbage");
         let l = s.list(&Filter::default());
         assert_eq!(l.len(), 2);
-        assert!(matches!(&l[1], TicketEntry::Broken { id, .. } if id == "T-0002"));
+        assert!(matches!(&l[1], TicketEntry::Broken { id, .. } if id == "p/T-0002"));
         let l = s.list(&Filter {
-            project: Some("web".into()),
+            project: Some("p".into()),
             ..Default::default()
         });
         assert_eq!(l.len(), 1);
@@ -1851,9 +1913,9 @@ mod tests {
     #[test]
     fn hand_edited_file_with_problems_is_listed_with_them() {
         let (_d, s) = store();
-        fs::write(s.dir().join("T-0001.md"), "+++\ntitle = \"t\"\n+++\n").unwrap();
+        put(&s, "p/T-0001", "+++\npriority = \"high\"\n+++\n");
         match &s.list(&Filter::default())[0] {
-            TicketEntry::Ok { problems, .. } => assert_eq!(problems, &["missing project"]),
+            TicketEntry::Ok { problems, .. } => assert_eq!(problems, &["missing title"]),
             _ => panic!("expected ok"),
         }
         let j = serde_json::to_value(&s.list(&Filter::default())[0]).unwrap();
@@ -1944,9 +2006,14 @@ mod tests {
         assert_eq!(ticket_number("T-+5.md"), None);
         assert_eq!(ticket_number("T-.md"), None);
         assert_eq!(ticket_number("T- 5.md"), None);
+        // Only the canonical spelling is a ticket.
+        assert_eq!(ticket_number("T-7.md"), None);
+        assert_eq!(ticket_number("T-00007.md"), None);
         let (_d, s) = store();
-        fs::write(s.dir().join("T-+5.md"), "+++\n+++\n").unwrap();
-        assert_eq!(s.create(new("a"), "me").unwrap().id, "T-0001");
+        fs::create_dir(s.dir().join("p")).unwrap();
+        fs::write(s.dir().join("p/T-+5.md"), "+++\n+++\n").unwrap();
+        fs::write(s.dir().join("p/T-9.md"), "+++\n+++\n").unwrap();
+        assert_eq!(s.create(new("a"), "me").unwrap().id, "p/T-0001");
     }
 
     #[test]
@@ -1995,7 +2062,12 @@ mod tests {
 
         fn small_store() -> (tempfile::TempDir, Store) {
             let d = tempfile::tempdir().unwrap();
-            let s = Store::open(d.path().join("tickets"), 10).unwrap();
+            let s = Store::open(
+                d.path().join("tickets"),
+                d.path().join("ticket-numbers.toml"),
+                10,
+            )
+            .unwrap();
             (d, s)
         }
 
@@ -2181,7 +2253,7 @@ mod tests {
         #[test]
         fn unknown_ticket_is_not_found() {
             let (_d, s) = store();
-            for id in ["T-9999", "../T-0001", "T-+1", "x"] {
+            for id in ["p/T-9999", "../T-0001", "p/T-+1", "x", "p/T-1"] {
                 assert!(matches!(
                     s.add_attachment(id, "a.txt", b"x", "me"),
                     Err(StoreError::NotFound(_))
@@ -2195,7 +2267,7 @@ mod tests {
                     Err(StoreError::NotFound(_))
                 ));
             }
-            assert!(!folder(&s, "T-9999").exists());
+            assert!(!folder(&s, "p/T-9999").exists());
         }
 
         #[cfg(unix)]
@@ -2266,7 +2338,7 @@ mod tests {
             s.get(id).unwrap().history.last().unwrap().clone()
         }
 
-        const VALID: &str = "+++\ntitle = \"t\"\nproject = \"p\"\n+++\nbody\n";
+        const VALID: &str = "+++\ntitle = \"t\"\n+++\nbody\n";
 
         #[test]
         fn hand_edit_appends_entry_naming_changed_fields() {
@@ -2294,7 +2366,6 @@ mod tests {
             s.add_attachment(&t.id, "a.txt", b"x", "me").unwrap();
             hand_edit(&s, &t.id, |t| {
                 t.title = Some("b".into());
-                t.project = Some("q".into());
                 t.tags = vec!["x".into()];
                 t.priority = Priority::Low;
                 t.status = Status::Done;
@@ -2309,7 +2380,7 @@ mod tests {
             assert_eq!(s.sync_external(), vec![t.id.clone()]);
             assert_eq!(
                 last(&s, &t.id).text,
-                "edited by hand: title, project, tags, priority, status, description, attachments"
+                "edited by hand: title, tags, priority, status, description, attachments"
             );
         }
 
@@ -2348,11 +2419,12 @@ mod tests {
         }
 
         #[test]
-        fn hand_created_file_logged_as_created_by_hand() {
+        fn hand_created_file_in_a_project_folder_is_logged() {
             let (_d, s) = store();
-            fs::write(file(&s, "T-0007"), VALID).unwrap();
-            assert_eq!(s.sync_external(), vec!["T-0007".to_string()]);
-            let t = s.get("T-0007").unwrap();
+            put(&s, "p/T-0001", VALID);
+            assert_eq!(s.sync_external(), vec!["p/T-0001".to_string()]);
+            let t = s.get("p/T-0001").unwrap();
+            assert_eq!(t.project.as_deref(), Some("p"));
             assert_eq!(t.history.len(), 1);
             assert_eq!(t.history[0].text, "created by hand");
             assert_eq!(t.history[0].actor, "hand edit");
@@ -2365,14 +2437,14 @@ mod tests {
         fn preexisting_files_not_logged_at_open() {
             let d = tempfile::tempdir().unwrap();
             let dir = d.path().join("tickets");
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("T-0001.md"), VALID).unwrap();
-            fs::write(dir.join("T-0002.md"), "+++\ngarbage").unwrap();
-            let s = Store::open(dir.clone(), 1000).unwrap();
+            fs::create_dir_all(dir.join("p")).unwrap();
+            fs::write(dir.join("p/T-0001.md"), VALID).unwrap();
+            fs::write(dir.join("p/T-0002.md"), "+++\ngarbage").unwrap();
+            let s = Store::open(dir.clone(), d.path().join("ticket-numbers.toml"), 1000).unwrap();
             assert!(s.sync_external().is_empty());
-            assert_eq!(fs::read_to_string(dir.join("T-0001.md")).unwrap(), VALID);
+            assert_eq!(fs::read_to_string(dir.join("p/T-0001.md")).unwrap(), VALID);
             assert_eq!(
-                fs::read_to_string(dir.join("T-0002.md")).unwrap(),
+                fs::read_to_string(dir.join("p/T-0002.md")).unwrap(),
                 "+++\ngarbage"
             );
         }
@@ -2403,14 +2475,14 @@ mod tests {
         fn broken_at_open_then_repaired_is_logged() {
             let d = tempfile::tempdir().unwrap();
             let dir = d.path().join("tickets");
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("T-0001.md"), "+++\ngarbage").unwrap();
-            let s = Store::open(dir.clone(), 1000).unwrap();
-            fs::write(dir.join("T-0001.md"), VALID).unwrap();
-            assert_eq!(s.sync_external(), vec!["T-0001".to_string()]);
+            fs::create_dir_all(dir.join("p")).unwrap();
+            fs::write(dir.join("p/T-0001.md"), "+++\ngarbage").unwrap();
+            let s = Store::open(dir.clone(), d.path().join("ticket-numbers.toml"), 1000).unwrap();
+            fs::write(dir.join("p/T-0001.md"), VALID).unwrap();
+            assert_eq!(s.sync_external(), vec!["p/T-0001".to_string()]);
             assert_eq!(
-                last(&s, "T-0001").text,
-                "edited by hand: title, project, description"
+                last(&s, "p/T-0001").text,
+                "edited by hand: title, description"
             );
         }
 
@@ -2584,7 +2656,7 @@ mod tests {
             fs::write(f.join(".upload.tmp"), "partial").unwrap();
             fs::write(f.join(".DS_Store"), "x").unwrap();
             fs::create_dir(f.join("sub")).unwrap();
-            fs::write(s.dir().join(format!(".{}.tmp", t.id)), "partial").unwrap();
+            fs::write(s.dir().join("p/.T-0001.tmp"), "partial").unwrap();
             assert!(s.sync_external().is_empty());
             assert!(s.get(&t.id).unwrap().attachments.is_empty());
         }
@@ -2600,7 +2672,7 @@ mod tests {
             fs::create_dir(folder(&s, &t.id)).unwrap();
             std::os::unix::fs::symlink(&outside, folder(&s, &t.id).join("link.txt")).unwrap();
             // A symlinked ticket file is not a ticket.
-            std::os::unix::fs::symlink(&outside, file(&s, "T-0009")).unwrap();
+            std::os::unix::fs::symlink(&outside, file(&s, "p/T-0009")).unwrap();
             assert!(s.sync_external().is_empty());
             assert!(s.get(&t.id).unwrap().attachments.is_empty());
             assert_eq!(fs::read_to_string(&outside).unwrap(), VALID);
@@ -2636,7 +2708,8 @@ mod tests {
         #[test]
         fn fifo_ticket_file_does_not_hang() {
             let (_d, s) = store();
-            let p = std::ffi::CString::new(file(&s, "T-0004").to_str().unwrap()).unwrap();
+            fs::create_dir(s.dir().join("p")).unwrap();
+            let p = std::ffi::CString::new(file(&s, "p/T-0004").to_str().unwrap()).unwrap();
             // SAFETY: `p` is a valid NUL-terminated path.
             assert_eq!(unsafe { libc::mkfifo(p.as_ptr(), 0o600) }, 0);
             assert!(s.sync_external().is_empty());
@@ -2752,33 +2825,45 @@ mod tests {
         #[test]
         fn hand_edit_to_queued_with_problems_is_sent_back_to_backlog() {
             let (_d, s) = store();
-            fs::write(
-                file(&s, "T-0003"),
-                "+++\ntitle = \"t\"\ncontext = \"work\"\nstatus = \"queued\"\n+++\n",
-            )
-            .unwrap();
-            assert_eq!(s.sync_external(), vec!["T-0003".to_string()]);
-            let got = s.get("T-0003").unwrap();
+            put(
+                &s,
+                "p/T-0003",
+                "+++\ncontext = \"work\"\nstatus = \"queued\"\n+++\n",
+            );
+            assert_eq!(s.sync_external(), vec!["p/T-0003".to_string()]);
+            let got = s.get("p/T-0003").unwrap();
             assert_eq!(got.status, Status::Backlog);
             assert_eq!(
-                texts(&s, "T-0003"),
-                vec!["created by hand", "queue refused: missing project"]
+                texts(&s, "p/T-0003"),
+                vec!["created by hand", "queue refused: missing title"]
             );
             assert!(s.sync_external().is_empty());
         }
 
         #[test]
-        fn removing_project_of_queued_ticket_by_hand_unqueues_it() {
+        fn adding_a_project_line_to_a_queued_ticket_by_hand_unqueues_it() {
             let (_d, s) = store();
             let t = s.create(new("a"), "me").unwrap();
             s.queue(&t.id, "me").unwrap();
-            hand_edit(&s, &t.id, |t| t.project = None);
+            let text = fs::read_to_string(file(&s, &t.id)).unwrap();
+            fs::write(
+                file(&s, &t.id),
+                text.replacen("+++\n", "+++\nproject = \"q\"\n", 1),
+            )
+            .unwrap();
             assert_eq!(s.sync_external(), vec![t.id.clone()]);
             let got = s.get(&t.id).unwrap();
             assert_eq!(got.status, Status::Backlog);
+            assert_eq!(got.project.as_deref(), Some("p"));
             let n = got.history.len();
-            assert_eq!(got.history[n - 2].text, "edited by hand: project");
-            assert_eq!(got.history[n - 1].text, "queue refused: missing project");
+            assert_eq!(
+                got.history[n - 2].text,
+                "edited by hand; unknown front matter key(s): project"
+            );
+            assert_eq!(
+                got.history[n - 1].text,
+                format!("queue refused: {PROJECT_FROM_FOLDER}")
+            );
             assert_eq!(got.history[n - 1].actor, "hand edit");
         }
 
@@ -2859,26 +2944,252 @@ mod tests {
 
     #[test]
     fn ids_of_deleted_tickets_are_not_reused() {
-        let (_d, s) = store();
+        let (d, s) = store();
         s.create(new("a"), "me").unwrap();
         let b = s.create(new("b"), "me").unwrap();
         s.add_attachment(&b.id, "x.txt", b"x", "me").unwrap();
         // The file is gone but its attachments folder stays.
-        fs::remove_file(s.dir().join("T-0002.md")).unwrap();
+        fs::remove_file(s.dir().join("p/T-0002.md")).unwrap();
         let c = s.create(new("c"), "me").unwrap();
-        assert_eq!(c.id, "T-0003");
+        assert_eq!(c.id, "p/T-0003");
         assert!(c.attachments.is_empty());
-        // File and folder gone: the high-water mark still holds.
-        fs::remove_file(s.dir().join("T-0003.md")).unwrap();
-        fs::remove_dir_all(s.dir().join("T-0002.attachments")).unwrap();
-        assert_eq!(s.create(new("d"), "me").unwrap().id, "T-0004");
+        // File and folder gone: the counter still holds.
+        fs::remove_file(s.dir().join("p/T-0003.md")).unwrap();
+        fs::remove_dir_all(s.dir().join("p/T-0002.attachments")).unwrap();
+        assert_eq!(s.create(new("d"), "me").unwrap().id, "p/T-0004");
         // Also across a restart.
-        fs::remove_file(s.dir().join("T-0004.md")).unwrap();
-        let s2 = Store::open(s.dir().to_path_buf(), 1000).unwrap();
-        assert_eq!(s2.create(new("e"), "me").unwrap().id, "T-0005");
-        // The mark is not a ticket.
+        fs::remove_file(s.dir().join("p/T-0004.md")).unwrap();
+        let s2 = Store::open(
+            s.dir().to_path_buf(),
+            d.path().join("ticket-numbers.toml"),
+            1000,
+        )
+        .unwrap();
+        assert_eq!(s2.create(new("e"), "me").unwrap().id, "p/T-0005");
+        // The counters file is not in the tickets folder, nor a ticket.
         assert_eq!(s2.list(&Filter::default()).len(), 2);
         assert!(s2.sync_external().is_empty());
+    }
+
+    /// Tickets live in a folder per project and are numbered per project.
+    mod per_project {
+        use super::*;
+        use crate::projects::{ProjectFile, write_project};
+        use crate::ticket::Context;
+
+        /// A store with `names` registered; also returns the counters file.
+        fn with(names: &[&str]) -> (tempfile::TempDir, Store, PathBuf) {
+            let d = tempfile::tempdir().unwrap();
+            let projects = d.path().join("projects");
+            for name in names {
+                let f = ProjectFile {
+                    context: Context::Work,
+                    repo_url: None,
+                    description: None,
+                    created_at: OffsetDateTime::UNIX_EPOCH,
+                };
+                write_project(&projects, name, &f).unwrap();
+            }
+            let counters = d.path().join("ticket-numbers.toml");
+            let s = Store::open(d.path().join("tickets"), counters.clone(), 1000)
+                .unwrap()
+                .with_projects_dir(projects);
+            (d, s, counters)
+        }
+
+        fn in_project(project: &str) -> NewTicket {
+            NewTicket {
+                project: project.into(),
+                ..new("t")
+            }
+        }
+
+        fn ids(s: &Store) -> Vec<String> {
+            s.list(&Filter::default())
+                .into_iter()
+                .map(|e| match e {
+                    TicketEntry::Ok { ticket, .. } => ticket.id,
+                    TicketEntry::Broken { id, .. } => id,
+                })
+                .collect()
+        }
+
+        const VALID: &str = "+++\ntitle = \"t\"\n+++\nbody\n";
+
+        #[test]
+        fn create_numbers_each_project_from_one() {
+            let (_d, s, _) = with(&["alice", "bob"]);
+            let got: Vec<String> = (0..3)
+                .map(|_| s.create(in_project("alice"), "me").unwrap().id)
+                .collect();
+            assert_eq!(got, ["alice/T-0001", "alice/T-0002", "alice/T-0003"]);
+            assert_eq!(s.create(in_project("bob"), "me").unwrap().id, "bob/T-0001");
+            assert!(s.dir().join("alice/T-0003.md").is_file());
+            let bob = fs::read_to_string(s.dir().join("bob/T-0001.md")).unwrap();
+            assert!(!bob.contains("project"), "{bob}");
+            assert_eq!(s.get("bob/T-0001").unwrap().project.as_deref(), Some("bob"));
+        }
+
+        #[test]
+        fn numbers_go_past_files_on_disk_and_a_lost_counters_file() {
+            let (_d, s, counters) = with(&["bob"]);
+            put(&s, "bob/T-0009", VALID);
+            fs::create_dir(s.dir().join("bob/T-0011.attachments")).unwrap();
+            assert_eq!(s.create(in_project("bob"), "me").unwrap().id, "bob/T-0012");
+            fs::remove_file(&counters).unwrap();
+            assert_eq!(s.create(in_project("bob"), "me").unwrap().id, "bob/T-0013");
+        }
+
+        #[test]
+        fn concurrent_creates_in_two_projects_keep_both_counters() {
+            let (_d, s, counters) = with(&["alice", "bob"]);
+            let hs: Vec<_> = (0..8)
+                .map(|i| {
+                    let s = s.clone();
+                    let project = if i % 2 == 0 { "alice" } else { "bob" };
+                    std::thread::spawn(move || {
+                        (0..5)
+                            .map(|_| s.create(in_project(project), "me").unwrap().id)
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let all: Vec<String> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
+            let distinct: BTreeSet<&String> = all.iter().collect();
+            assert_eq!(all.len(), 40);
+            assert_eq!(distinct.len(), 40);
+            for project in ["alice", "bob"] {
+                let mut numbers: Vec<u64> = all
+                    .iter()
+                    .map(|id| id.parse::<TicketId>().unwrap())
+                    .filter(|id| id.project == project)
+                    .map(|id| id.number)
+                    .collect();
+                numbers.sort_unstable();
+                assert_eq!(numbers, (1..=20).collect::<Vec<u64>>(), "{project}");
+            }
+            let map = crate::ticket_numbers::read(&counters).unwrap();
+            assert_eq!(
+                map,
+                BTreeMap::from([("alice".to_string(), 21), ("bob".to_string(), 21)])
+            );
+        }
+
+        #[test]
+        fn a_bare_id_is_refused_with_the_hint() {
+            let (_d, s, _) = with(&["bob"]);
+            s.create(in_project("bob"), "me").unwrap();
+            match s.get("T-0001") {
+                Err(StoreError::Invalid(m)) => {
+                    assert_eq!(m, "give the project too: <project>/T-0001")
+                }
+                other => panic!("expected Invalid, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn unknown_ids_are_not_found() {
+            let (_d, s, _) = with(&["bob"]);
+            s.create(in_project("bob"), "me").unwrap();
+            for id in ["bob/T-0099", "../T-0001", "bob/T-1"] {
+                assert!(matches!(s.get(id), Err(StoreError::NotFound(_))), "{id}");
+            }
+        }
+
+        #[test]
+        fn list_walks_project_folders_in_order() {
+            let (_d, s, _) = with(&["alice", "bob"]);
+            s.create(in_project("bob"), "me").unwrap();
+            s.create(in_project("alice"), "me").unwrap();
+            s.create(in_project("alice"), "me").unwrap();
+            put(&s, "zed/T-0001", VALID);
+            fs::write(s.dir().join("T-0001.md"), VALID).unwrap();
+            for skipped in [".x", "-x"] {
+                fs::create_dir(s.dir().join(skipped)).unwrap();
+                fs::write(s.dir().join(skipped).join("T-0001.md"), VALID).unwrap();
+            }
+            assert_eq!(
+                ids(&s),
+                ["alice/T-0001", "alice/T-0002", "bob/T-0001", "zed/T-0001"]
+            );
+            match &s.list(&Filter::default())[3] {
+                TicketEntry::Ok { problems, .. } => {
+                    assert!(problems[0].starts_with("needs a project"), "{problems:?}")
+                }
+                other => panic!("expected ok, got {other:?}"),
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn symlinked_project_folder_is_refused() {
+            let (d, s, _) = with(&["bob"]);
+            let outside = d.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("T-0001.md"), VALID).unwrap();
+            std::os::unix::fs::symlink(&outside, s.dir().join("bob")).unwrap();
+            assert!(matches!(
+                s.create(in_project("bob"), "me"),
+                Err(StoreError::Invalid(_))
+            ));
+            assert!(ids(&s).is_empty());
+            assert!(s.sync_external().is_empty());
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+        }
+
+        #[test]
+        fn old_flat_files_are_named() {
+            let (_d, s, _) = with(&[]);
+            assert!(s.old_layout_files().is_empty());
+            fs::write(s.dir().join("T-0002.md"), VALID).unwrap();
+            fs::write(s.dir().join("T-0001.md"), VALID).unwrap();
+            fs::write(s.dir().join("notes.md"), VALID).unwrap();
+            assert_eq!(s.old_layout_files(), ["T-0001.md", "T-0002.md"]);
+        }
+
+        #[test]
+        fn a_project_line_is_ignored_and_flagged() {
+            let (_d, s, _) = with(&["alice", "bob"]);
+            let text = "+++\ntitle = \"t\"\nproject = \"alice\"\n+++\nbody\n";
+            put(&s, "bob/T-0001", text);
+            let t = s.get("bob/T-0001").unwrap();
+            assert_eq!(t.project.as_deref(), Some("bob"));
+            assert!(
+                s.problems(&t).contains(&PROJECT_FROM_FOLDER.to_string()),
+                "{:?}",
+                s.problems(&t)
+            );
+            match s.queue("bob/T-0001", "me") {
+                Err(StoreError::Invalid(m)) => assert!(m.contains(PROJECT_FROM_FOLDER), "{m}"),
+                other => panic!("expected Invalid, got {other:?}"),
+            }
+            s.comment("bob/T-0001", "hi", "me").unwrap();
+            let path = s.dir().join("bob/T-0001.md");
+            let after = fs::read_to_string(&path).unwrap();
+            assert!(after.contains("project = \"alice\""), "{after}");
+            fs::write(&path, after.replace("project = \"alice\"\n", "")).unwrap();
+            s.sync_external();
+            let t = s.get("bob/T-0001").unwrap();
+            assert!(s.problems(&t).is_empty(), "{:?}", s.problems(&t));
+        }
+
+        #[test]
+        fn attachments_live_in_the_project_folder() {
+            let (_d, s, _) = with(&["p"]);
+            s.create(in_project("p"), "me").unwrap();
+            s.add_attachment("p/T-0001", "a.txt", b"x", "me").unwrap();
+            let want = s.dir().join("p/T-0001.attachments/a.txt");
+            assert_eq!(fs::read(&want).unwrap(), b"x");
+            assert_eq!(s.attachment_path("p/T-0001", "a.txt").unwrap(), want);
+            assert_eq!(
+                s.attachments_folder("p/T-0001").unwrap(),
+                s.dir().join("p/T-0001.attachments")
+            );
+            assert_eq!(
+                s.ticket_path("p/T-0001").unwrap(),
+                s.dir().join("p/T-0001.md")
+            );
+        }
     }
 
     /// A store that knows the registered projects: `web` (work) and `Api` (personal).
@@ -2886,6 +3197,13 @@ mod tests {
         use super::*;
         use crate::projects::{ProjectFile, write_project};
         use crate::ticket::Context;
+
+        fn new(title: &str) -> NewTicket {
+            NewTicket {
+                project: "web".into(),
+                ..super::new(title)
+            }
+        }
 
         fn registered() -> (tempfile::TempDir, Store) {
             let d = tempfile::tempdir().unwrap();
@@ -2899,9 +3217,13 @@ mod tests {
                 };
                 write_project(&projects, name, &f).unwrap();
             }
-            let s = Store::open(d.path().join("tickets"), 1000)
-                .unwrap()
-                .with_projects_dir(projects);
+            let s = Store::open(
+                d.path().join("tickets"),
+                d.path().join("ticket-numbers.toml"),
+                1000,
+            )
+            .unwrap()
+            .with_projects_dir(projects);
             (d, s)
         }
 
@@ -2931,6 +3253,8 @@ mod tests {
             n.project = "API".into();
             let t = s.create(n, "me").unwrap();
             assert_eq!(t.project.as_deref(), Some("Api"));
+            assert_eq!(t.id, "Api/T-0001");
+            assert!(s.dir().join("Api").join("T-0001.md").is_file());
             assert!(s.queue(&t.id, "me").is_ok());
         }
 
@@ -2950,21 +3274,13 @@ mod tests {
             assert_eq!(s.get(&t.id).unwrap(), t);
             let u = s.update(&t.id, p("WEB"), "me").unwrap();
             assert_eq!(u.project.as_deref(), Some("web"));
-            let u = s.update(&t.id, p("api"), "me").unwrap();
-            assert_eq!(u.project.as_deref(), Some("Api"));
+            assert_eq!(u.id, t.id);
         }
 
         #[test]
-        fn hand_edited_unknown_project_is_flagged_and_cannot_be_queued() {
+        fn ticket_in_an_unregistered_folder_is_flagged_and_cannot_be_queued() {
             let (_d, s) = registered();
-            let t = s.create(new("a"), "me").unwrap();
-            let mut edited = s.get(&t.id).unwrap();
-            edited.project = Some("nope".into());
-            fs::write(
-                s.dir().join(format!("{}.md", t.id)),
-                edited.render().unwrap(),
-            )
-            .unwrap();
+            put(&s, "nope/T-0001", "+++\ntitle = \"t\"\n+++\n");
             s.sync_external();
             let want = "needs a project: no project named \"nope\"";
             match &s.list(&Filter::default())[0] {
@@ -2972,22 +3288,22 @@ mod tests {
                 _ => panic!("expected ok"),
             }
             assert_eq!(
-                invalid(s.queue(&t.id, "me")),
+                invalid(s.queue("nope/T-0001", "me")),
                 format!("cannot queue: {want}")
             );
-            assert_eq!(s.get(&t.id).unwrap().status, Status::Backlog);
+            assert_eq!(s.get("nope/T-0001").unwrap().status, Status::Backlog);
         }
 
         #[test]
         fn hand_edit_to_queued_with_an_unknown_project_goes_back_to_backlog() {
             let (_d, s) = registered();
-            fs::write(
-                s.dir().join("T-0003.md"),
-                "+++\ntitle = \"t\"\nproject = \"nope\"\nstatus = \"queued\"\n+++\n",
-            )
-            .unwrap();
-            assert_eq!(s.sync_external(), vec!["T-0003".to_string()]);
-            let got = s.get("T-0003").unwrap();
+            put(
+                &s,
+                "nope/T-0003",
+                "+++\ntitle = \"t\"\nstatus = \"queued\"\n+++\n",
+            );
+            assert_eq!(s.sync_external(), vec!["nope/T-0003".to_string()]);
+            let got = s.get("nope/T-0003").unwrap();
             assert_eq!(got.status, Status::Backlog);
             assert_eq!(
                 got.history.last().unwrap().text,
@@ -2996,32 +3312,17 @@ mod tests {
         }
 
         #[test]
-        fn a_hand_edited_project_differing_only_in_case_takes_the_registered_spelling() {
-            let (_d, s) = registered();
-            fs::write(
-                s.dir().join("T-0001.md"),
-                "+++\ntitle = \"t\"\nproject = \"WEB\"\n+++\n",
-            )
-            .unwrap();
-            assert!(s.problems(&s.get("T-0001").unwrap()).is_empty());
-            let t = s.queue("T-0001", "me").unwrap();
-            assert_eq!(t.project.as_deref(), Some("web"));
-            let text = fs::read_to_string(s.dir().join("T-0001.md")).unwrap();
-            assert!(text.contains("project = \"web\""), "{text}");
-        }
-
-        #[test]
         fn a_stray_context_key_is_dropped_on_the_next_write() {
             let (_d, s) = registered();
-            fs::write(
-                s.dir().join("T-0001.md"),
-                "+++\ntitle = \"t\"\nproject = \"web\"\ncontext = \"personal\"\n+++\nbody\n",
-            )
-            .unwrap();
+            put(
+                &s,
+                "web/T-0001",
+                "+++\ntitle = \"t\"\ncontext = \"personal\"\n+++\nbody\n",
+            );
             s.sync_external();
-            let t = s.queue("T-0001", "me").unwrap();
+            let t = s.queue("web/T-0001", "me").unwrap();
             assert!(t.extra.is_empty());
-            let text = fs::read_to_string(s.dir().join("T-0001.md")).unwrap();
+            let text = fs::read_to_string(s.dir().join("web/T-0001.md")).unwrap();
             assert!(!text.contains("context"), "{text}");
         }
 

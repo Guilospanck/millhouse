@@ -70,7 +70,12 @@ mod tests {
         RecommendedWatcher,
     ) {
         let d = tempfile::tempdir().unwrap();
-        let s = Store::open(d.path().join("tickets"), 1000).unwrap();
+        let s = Store::open(
+            d.path().join("tickets"),
+            d.path().join("ticket-numbers.toml"),
+            1000,
+        )
+        .unwrap();
         let (tx, rx) = broadcast::channel(64);
         let w = watch(s.clone(), tx.clone()).unwrap();
         (d, s, tx, rx, w)

@@ -1218,7 +1218,12 @@ mod tests {
 
     fn ticket(id: &str, status: Status, age_secs: i64) -> Ticket {
         let dir = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(dir.path().join("t"), 1 << 20).unwrap();
+        let store = crate::store::Store::open(
+            dir.path().join("t"),
+            dir.path().join("ticket-numbers.toml"),
+            1 << 20,
+        )
+        .unwrap();
         let mut t = store
             .create(
                 crate::store::NewTicket {

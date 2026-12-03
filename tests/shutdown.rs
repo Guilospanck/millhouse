@@ -27,7 +27,12 @@ async fn call(port: u16, token: &str, method: &str, path: &str) -> u16 {
 #[tokio::test]
 async fn shutdown_route_needs_the_token_and_stops_the_server() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path().join("tickets"), 1 << 20).unwrap();
+    let store = Store::open(
+        dir.path().join("tickets"),
+        dir.path().join("ticket-numbers.toml"),
+        1 << 20,
+    )
+    .unwrap();
     let web = dir.path().join("web");
     std::fs::create_dir_all(&web).unwrap();
     let (changes, _) = broadcast::channel(16);

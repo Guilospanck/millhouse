@@ -245,7 +245,8 @@ fn playbook_show(
                     dir.display()
                 )));
             }
-            let store = Store::open(dir, max_bytes)?.with_projects_dir(home.join(PROJECTS_DIR));
+            let store = Store::open(dir, home.join(config::TICKET_NUMBERS_FILE), max_bytes)?
+                .with_projects_dir(home.join(PROJECTS_DIR));
             let ticket_project = store
                 .get(id)
                 .map_err(|e| std::io::Error::other(e.to_string()))?
@@ -534,8 +535,12 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
     let cfg = Config::load_or_init(&home, tickets_dir)?;
     let token = config::load_or_create_token(&home)?;
     // A ticket names a registered project, whose file gives its context.
-    let store = Store::open(cfg.tickets_dir.clone(), cfg.max_attachment_bytes())?
-        .with_projects_dir(home.join(PROJECTS_DIR));
+    let store = Store::open(
+        cfg.tickets_dir.clone(),
+        home.join(config::TICKET_NUMBERS_FILE),
+        cfg.max_attachment_bytes(),
+    )?
+    .with_projects_dir(home.join(PROJECTS_DIR));
     let web_dir = config::resolve_web_dir(&cfg.web_dir)?;
     let (changes, _) = broadcast::channel(64);
     // Held until the process ends: dropping it would stop the folder watch.

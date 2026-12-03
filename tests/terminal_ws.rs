@@ -44,7 +44,12 @@ impl Server {
     /// `("sb", "T-1")` for every ticket.
     fn new(script: &'static str) -> Server {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path().join("tickets"), 1 << 20).unwrap();
+        let store = Store::open(
+            dir.path().join("tickets"),
+            dir.path().join("ticket-numbers.toml"),
+            1 << 20,
+        )
+        .unwrap();
         let web = dir.path().join("web");
         std::fs::create_dir_all(&web).unwrap();
         let (changes, _) = broadcast::channel(16);

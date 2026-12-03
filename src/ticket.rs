@@ -73,6 +73,7 @@ pub struct Ticket {
     /// Taken from the file name; never stored in the file (see `FrontMatter`).
     pub id: String,
     pub title: Option<String>,
+    /// The folder the file lives in; never stored in the file. `parse` leaves it `None`.
     pub project: Option<String>,
     pub tags: Vec<String>,
     pub priority: Priority,
@@ -99,13 +100,13 @@ pub struct Ticket {
     pub extra: toml::Table,
 }
 
-/// Front matter as written in the file. Lenient: everything may be absent.
+/// Front matter as written in the file. Lenient: everything may be absent. There is no
+/// `project` key: the folder is the project (the store sets `Ticket::project`), so a
+/// hand-written `project` line is an unknown key, kept in `extra`.
 #[derive(Serialize, Deserialize)]
 struct FrontMatter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    project: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tags: Vec<String>,
     #[serde(default)]
@@ -209,7 +210,7 @@ impl Ticket {
         Ok(Ticket {
             id: id.to_string(),
             title: fm.title,
-            project: fm.project,
+            project: None,
             tags: fm.tags,
             priority: fm.priority,
             status: fm.status,
@@ -224,7 +225,8 @@ impl Ticket {
         })
     }
 
-    /// Render to the file format; `parse(id, &t.render()?)` returns `t`.
+    /// Render to the file format; `parse(id, &t.render()?)` returns `t` but for
+    /// `project`, which is not written.
     ///
     /// `parse` ends the front matter at the first `+++` line, and TOML writes a string
     /// containing newlines as a multi-line `"""` string whose lines appear verbatim. A
@@ -236,7 +238,6 @@ impl Ticket {
     pub fn render(&self) -> Result<String, String> {
         let fm = FrontMatter {
             title: self.title.clone(),
-            project: self.project.clone(),
             tags: self.tags.clone(),
             priority: self.priority,
             status: self.status,
@@ -280,7 +281,8 @@ mod tests {
         Ticket {
             id: "abc".into(),
             title: Some("Fix login".into()),
-            project: Some("web".into()),
+            // Not part of the file: a parsed ticket has none.
+            project: None,
             tags: vec!["bug".into(), "auth".into()],
             priority: Priority::High,
             status: Status::InReview,
@@ -411,19 +413,19 @@ mod tests {
 
     #[test]
     fn parse_defaults_priority_normal_and_status_backlog() {
-        let text = "+++\ntitle = \"T\"\nproject = \"p\"\ncreated_at = \"2026-11-13T10:00:00Z\"\n+++\nbody\n";
-        let t = Ticket::parse("x", text).unwrap();
+        let text = "+++\ntitle = \"T\"\ncreated_at = \"2026-11-13T10:00:00Z\"\n+++\nbody\n";
+        let mut t = Ticket::parse("x", text).unwrap();
         assert_eq!(t.priority, Priority::Normal);
         assert_eq!(t.status, Status::Backlog);
+        t.project = Some("p".into());
         assert!(t.problems().is_empty());
     }
 
     #[test]
     fn a_stray_context_key_is_ignored_and_not_written_back() {
-        let text = "+++\ntitle = \"T\"\nproject = \"p\"\ncontext = \"personal\"\ncreated_at = \"2026-11-13T10:00:00Z\"\n+++\nbody\n";
+        let text = "+++\ntitle = \"T\"\ncontext = \"personal\"\ncreated_at = \"2026-11-13T10:00:00Z\"\n+++\nbody\n";
         let t = Ticket::parse("x", text).unwrap();
-        assert!(t.problems().is_empty());
-        assert!(!t.extra.contains_key("context"));
+        assert!(t.extra.is_empty());
         let out = t.render().unwrap();
         assert!(!out.contains("context"), "{out}");
         // Even a malformed value is no error.
@@ -440,9 +442,9 @@ mod tests {
 
     #[test]
     fn empty_title_counts_as_missing() {
-        let text =
-            "+++\ntitle = \"  \"\nproject = \"p\"\ncreated_at = \"2026-11-13T10:00:00Z\"\n+++\n";
-        let t = Ticket::parse("x", text).unwrap();
+        let text = "+++\ntitle = \"  \"\ncreated_at = \"2026-11-13T10:00:00Z\"\n+++\n";
+        let mut t = Ticket::parse("x", text).unwrap();
+        t.project = Some("p".into());
         assert_eq!(t.problems(), vec!["missing title"]);
     }
 
@@ -459,6 +461,26 @@ mod tests {
         assert_eq!(t.problems(), vec!["missing project"]);
         // A known key keeps its meaning.
         assert_eq!(t.priority, Priority::Normal);
+    }
+
+    #[test]
+    fn render_has_no_project_line() {
+        let mut t = full();
+        t.project = Some("web".into());
+        let out = t.render().unwrap();
+        assert!(!out.contains("project"), "{out}");
+        t.project = None;
+        assert_eq!(Ticket::parse("abc", &out).unwrap(), t);
+    }
+
+    #[test]
+    fn a_project_line_is_kept_as_an_unknown_key() {
+        let text = "+++\ntitle = \"T\"\nproject = \"x\"\n+++\nbody\n";
+        let t = Ticket::parse("x", text).unwrap();
+        assert_eq!(t.project, None);
+        assert_eq!(t.extra.get("project"), Some(&toml::Value::from("x")));
+        let out = t.render().unwrap();
+        assert!(out.contains("project = \"x\""), "{out}");
     }
 
     #[test]
