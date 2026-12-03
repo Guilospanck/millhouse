@@ -302,6 +302,17 @@ pub(crate) fn write_atomic(
     r
 }
 
+/// Does `dir` hold an entry named exactly `name`? On a file system that ignores case,
+/// `dir.join(name)` also opens an entry spelled otherwise; this does not.
+fn has_entry(dir: &Path, name: &str) -> io::Result<bool> {
+    for e in fs::read_dir(dir)? {
+        if e?.file_name() == name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Is `p` a real directory (not a symlink)? `Ok(false)` when it does not exist.
 fn is_real_dir(p: &Path) -> Result<bool> {
     match fs::symlink_metadata(p) {
@@ -655,6 +666,17 @@ impl Store {
             .join(format!("{}.attachments", id.short()))
     }
 
+    /// Is ticket `id` in the store: a real project folder and a ticket file, both named
+    /// exactly as in `id`? So on a file system that ignores case, `WEB/T-0001` does not
+    /// open the file of `web/T-0001`. A symlinked project folder is `Invalid`.
+    fn ticket_present(&self, id: &TicketId) -> Result<bool> {
+        let folder = self.project_dir(&id.project);
+        if !is_real_dir(&folder)? || !has_entry(&self.inner.dir, &id.project)? {
+            return Ok(false);
+        }
+        Ok(has_entry(&folder, &format!("{}.md", id.short()))?)
+    }
+
     /// The file of ticket `id` (a full name). Builds a path only; touches nothing.
     pub fn ticket_path(&self, id: &str) -> Result<PathBuf> {
         Ok(self.file_of(&parse_id(id)?))
@@ -678,7 +700,7 @@ impl Store {
 
     fn read(&self, id: &str) -> Result<Ticket> {
         let tid = parse_id(id)?;
-        if !is_real_dir(&self.project_dir(&tid.project))? {
+        if !self.ticket_present(&tid)? {
             return Err(StoreError::NotFound(id.to_string()));
         }
         let text = match fs::read_to_string(self.file_of(&tid)) {
@@ -696,7 +718,8 @@ impl Store {
 
     /// The only path that writes ticket files. Takes the locked state, so the caller
     /// holds the write lock, and records the written text as seen. Makes the project
-    /// folder when missing; a symlinked one is refused.
+    /// folder when missing; a symlinked one, or one spelled in another case (a file
+    /// system that ignores case), is refused.
     fn write(&self, g: &mut Locked, t: &mut Ticket) -> Result<()> {
         if t.created_at == OffsetDateTime::UNIX_EPOCH {
             t.created_at = OffsetDateTime::now_utc();
@@ -705,6 +728,11 @@ impl Store {
         let folder = self.project_dir(&id.project);
         if !is_real_dir(&folder)? {
             fs::create_dir(&folder)?;
+        } else if !has_entry(&self.inner.dir, &id.project)? {
+            return Err(StoreError::Invalid(format!(
+                "the folder of project {} is spelled in another case; rename it",
+                id.project
+            )));
         }
         let path = self.file_of(&id);
         let tmp = folder.join(format!(".{}.tmp", id.short()));
@@ -778,6 +806,12 @@ impl Store {
         if is_real_dir(&folder)? {
             for e in fs::read_dir(&folder)? {
                 let name = e?.file_name().to_string_lossy().into_owned();
+                // A file system that ignores case would let `T-<n>.md` replace a
+                // hand-made `t-<n>.md`: count those too.
+                let name = match name.get(..2) {
+                    Some("t-") => format!("T-{}", name[2..].to_ascii_lowercase()),
+                    _ => name,
+                };
                 if let Some(n) =
                     ticket_number(&name).or_else(|| number_with_suffix(&name, ".attachments"))
                 {
@@ -1238,9 +1272,10 @@ impl Store {
         let Ok(tid) = parse_id(id) else {
             return Ok(false);
         };
-        match is_real_dir(&self.project_dir(&tid.project)) {
+        match self.ticket_present(&tid) {
             Ok(true) => {}
-            // No project folder, or a symlinked one: no ticket of this store.
+            // No project folder or file by that exact name, or a symlinked folder: no
+            // ticket of this store.
             Ok(false) | Err(StoreError::Invalid(_)) => {
                 g.seen.remove(id);
                 return Ok(false);
@@ -3135,6 +3170,55 @@ mod tests {
             assert!(ids(&s).is_empty());
             assert!(s.sync_external().is_empty());
             assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+        }
+
+        #[test]
+        fn another_case_of_the_project_is_not_the_ticket() {
+            let (_d, s) = store();
+            let t = s.create(in_project("web"), "me").unwrap();
+            assert!(matches!(s.get("WEB/T-0001"), Err(StoreError::NotFound(_))));
+            assert!(matches!(
+                s.comment("WEB/T-0001", "hi", "me"),
+                Err(StoreError::NotFound(_))
+            ));
+            assert!(matches!(
+                s.add_attachment("WEB/T-0001", "a.txt", b"x", "me"),
+                Err(StoreError::NotFound(_))
+            ));
+            assert!(matches!(
+                s.attachment_path("WEB/T-0001", "a.txt"),
+                Err(StoreError::NotFound(_))
+            ));
+            let names: Vec<String> = fs::read_dir(s.dir())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(names, ["web"]);
+            assert!(!s.dir().join("web/T-0001.attachments").exists());
+            assert!(s.sync_external().is_empty());
+            assert_eq!(s.get("web/T-0001").unwrap(), t);
+            // A folder spelled otherwise on disk is not written into.
+            fs::create_dir(s.dir().join("Api")).unwrap();
+            let api_too = s.dir().join("API").exists();
+            let r = s.create(in_project("API"), "me");
+            if api_too {
+                assert!(matches!(r, Err(StoreError::Invalid(_))), "{r:?}");
+                assert_eq!(fs::read_dir(s.dir().join("Api")).unwrap().count(), 0);
+            } else {
+                assert_eq!(r.unwrap().id, "API/T-0001");
+            }
+        }
+
+        #[test]
+        fn a_lowercase_hand_made_file_still_sets_the_floor() {
+            let (_d, s) = store();
+            fs::create_dir(s.dir().join("p")).unwrap();
+            fs::write(s.dir().join("p/t-0001.md"), "hand").unwrap();
+            assert_eq!(s.create(in_project("p"), "me").unwrap().id, "p/T-0002");
+            assert_eq!(
+                fs::read_to_string(s.dir().join("p/t-0001.md")).unwrap(),
+                "hand"
+            );
         }
 
         #[test]
