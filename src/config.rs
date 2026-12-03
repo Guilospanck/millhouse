@@ -120,16 +120,27 @@ impl Default for GhConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct RunnerConfig {
+    /// Most runs at once; `0` (the default) is no limit.
     pub max_concurrent: usize,
     pub poll_secs: u64,
     /// Saved transcripts older than this many days are removed; `0` keeps them for ever.
     pub keep_transcripts_days: u64,
 }
 
+impl RunnerConfig {
+    /// The most runs at once: `max_concurrent`, or no limit when it is `0`.
+    pub fn limit(&self) -> usize {
+        match self.max_concurrent {
+            0 => usize::MAX,
+            n => n,
+        }
+    }
+}
+
 impl Default for RunnerConfig {
     fn default() -> Self {
         RunnerConfig {
-            max_concurrent: 1,
+            max_concurrent: 0,
             poll_secs: 30,
             keep_transcripts_days: 30,
         }
@@ -672,7 +683,8 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("config.toml"), "tickets_dir = \"/t\"\n").unwrap();
         let c = Config::load_or_init(d.path(), None).unwrap();
-        assert_eq!(c.runner.max_concurrent, 1);
+        assert_eq!(c.runner.max_concurrent, 0);
+        assert_eq!(c.runner.limit(), usize::MAX, "0 is no limit");
         assert_eq!(c.runner.poll_secs, 30);
         assert_eq!(c.runner.keep_transcripts_days, 30);
         assert_eq!(c.osh.url, "http://127.0.0.1:17800/mcp");

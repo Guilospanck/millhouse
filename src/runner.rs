@@ -1233,7 +1233,7 @@ impl<T: OshTransport> Runner<T> {
         });
         // `list` is in id order and the sort is stable, so equal priorities stay oldest first.
         queued.sort_by_key(|t| rank(t.priority));
-        let max = self.inner.cfg.runner.max_concurrent;
+        let max = self.inner.cfg.runner.limit();
         {
             let running = lock(&self.inner.running);
             if self.busy(&running) >= max || queued.iter().all(|t| running.contains(&t.id)) {
@@ -1485,7 +1485,7 @@ impl<T: OshTransport> Runner<T> {
         }
         // Most urgent first, then oldest id, as `tick` picks.
         live.sort_by(|(ra, _, a), (rb, _, b)| ra.cmp(rb).then_with(|| a.ticket.cmp(&b.ticket)));
-        let max = self.inner.cfg.runner.max_concurrent;
+        let max = self.inner.cfg.runner.limit();
         for (_, context, rec) in live {
             let id = rec.ticket.clone();
             // Without a job, only a step that starts no job can be picked up again: a
@@ -5854,7 +5854,7 @@ impl<T: OshTransport> Runner<T> {
             // Let in past the limit (an answer Claude took at once, `question_event`): a
             // new step waits for a slot like any other.
             let mut admitted = lock(&self.inner.admitted);
-            if admitted.contains(id) && admitted.len() > self.inner.cfg.runner.max_concurrent {
+            if admitted.contains(id) && admitted.len() > self.inner.cfg.runner.limit() {
                 admitted.remove(id);
             }
         }
@@ -5877,7 +5877,7 @@ impl<T: OshTransport> Runner<T> {
         if admitted.contains(id) {
             return true;
         }
-        if admitted.len() < self.inner.cfg.runner.max_concurrent {
+        if admitted.len() < self.inner.cfg.runner.limit() {
             admitted.insert(id.to_string());
             return true;
         }

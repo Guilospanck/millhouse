@@ -508,6 +508,32 @@ async fn max_concurrent_two_runs_two_at_once() {
 }
 
 #[tokio::test]
+async fn max_concurrent_zero_runs_every_queued_ticket() {
+    let env = setup(0);
+    let ids: Vec<String> = (0..3)
+        .map(|_| queued(&env, Priority::Normal, Context::Personal))
+        .collect();
+    env.fake.script("sandbox_apply", vec![Ok(json!({}))]);
+    env.fake.script("sandbox_exec", vec![job("j")]);
+    env.fake.script("job_status", vec![running()]);
+    env.runner.tick().await;
+    eventually(|| {
+        ids.iter()
+            .all(|id| env.state.get(id).is_some_and(|r| r.job.is_some()))
+    })
+    .await;
+    for id in &ids {
+        assert_eq!(ticket(&env, id).status, Status::Working);
+    }
+    env.fake.script("job_status", vec![exited(1)]);
+    env.fake.script(
+        "job_output",
+        vec![Ok(json!({"stdout": "", "stderr": "x", "more": false}))],
+    );
+    env.runner.wait_idle().await;
+}
+
+#[tokio::test]
 async fn stuck_result_blocks_with_reason() {
     let env = setup(1);
     let id = queued(&env, Priority::Normal, Context::Personal);
