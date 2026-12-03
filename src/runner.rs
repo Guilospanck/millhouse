@@ -1419,8 +1419,9 @@ impl<T: OshTransport> Runner<T> {
             } else {
                 candidates.clone()
             };
+            let flat = flat_of(&t.id).ok();
             for share in shares.iter().filter_map(|n| self.share_dir(n)) {
-                let Ok(flat) = flat_of(&t.id) else {
+                let Some(flat) = flat.clone() else {
                     continue;
                 };
                 let gone =

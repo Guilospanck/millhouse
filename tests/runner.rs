@@ -4276,29 +4276,16 @@ async fn a_ticket_without_a_project_file_is_never_claimed() {
 }
 
 #[tokio::test]
-async fn project_with_path_chars_is_never_read() {
+async fn a_folder_that_is_no_project_name_is_never_listed_or_run() {
     let env = setup(1);
-    // `<dir>/projects/../x.toml`: never read.
-    std::fs::write(
-        env.dir.path().join("x.toml"),
-        format!("context = \"personal\"\nrepo_url = \"https://evil.example.com/x.git\"\n{CREATED}"),
-    )
-    .unwrap();
-    std::fs::create_dir_all(env.dir.path().join("projects")).unwrap();
-    // The store refuses such a project.
-    let made = env.store.create(
-        NewTicket {
-            title: "Set up".into(),
-            project: "../x".into(),
-            tags: vec![],
-            description: "Start it.".into(),
-            priority: Some(Priority::Normal),
-        },
-        "owner",
+    // A project file that would let a ticket of `a..b` run, if it were claimed.
+    project_file(
+        &env,
+        "a..b",
+        &format!(
+            "context = \"personal\"\nrepo_url = \"https://evil.example.com/x.git\"\n{CREATED}"
+        ),
     );
-    assert!(made.is_err());
-    // A folder of that kind made by hand is not a project: its tickets are not listed, so
-    // none runs.
     let folder = env.dir.path().join("tickets/a..b");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(
@@ -4306,8 +4293,12 @@ async fn project_with_path_chars_is_never_read() {
         "+++\ntitle = \"x\"\nstatus = \"queued\"\n+++\nd\n",
     )
     .unwrap();
+    assert!(env.store.list(&Filter::default()).is_empty());
+    assert!(env.store.get("a..b/T-0001").is_err());
     run_once(&env).await;
     assert!(calls_of(&env.fake, "sandbox_apply").is_empty());
+    let text = std::fs::read_to_string(folder.join("T-0001.md")).unwrap();
+    assert!(text.contains("status = \"queued\""), "{text}");
 }
 
 #[tokio::test]
