@@ -1823,10 +1823,7 @@ impl<T: OshTransport> Runner<T> {
                 .map_err(|e| store(format!("cannot keep the session: {e}")))?;
             (uuid, Start::New)
         };
-        let budget = match self.load_playbooks().await {
-            Ok(files) => playbooks::select(&files, &t, Some(context)).budget,
-            Err(_) => Default::default(),
-        };
+        let budget = self.live_budget(&t).await;
         let new = matches!(how, Start::New);
         let path = events_path(&f);
         let size = self
@@ -2161,10 +2158,7 @@ impl<T: OshTransport> Runner<T> {
             if !session.started {
                 return Err(MessageError::NoSession);
             }
-            let budget = match self.load_playbooks().await {
-                Ok(files) => playbooks::select(&files, t, Some(context)).budget,
-                Err(_) => Default::default(),
-            };
+            let budget = self.live_budget(t).await;
             let started = self
                 .osh_retried(|| {
                     ctl.start(&sandbox, id, &f, &session.id, Start::Resume, &budget, None)
@@ -2506,9 +2500,10 @@ impl<T: OshTransport> Runner<T> {
     /// when osh cannot be reached at the start). A ticket that is no longer `queued` is
     /// left alone. Private: runs start only through `tick`, which holds the running set.
     ///
-    /// The playbook files are read here, before the claim, and only here: the list built
-    /// from them at the claim is saved and followed to the end, so an edit applies to the
-    /// next ticket. A file that fails to parse blocks the ticket. The project file is read
+    /// The project's playbook file is read here, before the claim, and only here: the list
+    /// built from it at the claim is saved and followed to the end, so an edit applies to
+    /// the next ticket. A file that fails to parse blocks the ticket (and only its
+    /// project's tickets). The project file is read
     /// here too, for the repository; a broken one blocks the ticket as well.
     async fn run_ticket(&self, id: &str) {
         let t = {
@@ -2525,19 +2520,19 @@ impl<T: OshTransport> Runner<T> {
             return;
         }
         // The project is read again here, at the claim: its context (sandbox, login,
-        // usage-limit pause, playbook match) is carried through the whole run.
+        // usage-limit pause) is carried through the whole run.
         let loaded = match self.claim_settings(&t) {
             Ok((context, ctx, project, file_url)) => match Self::repo_url(&ctx, &project, file_url)
             {
                 Ok(url) => self
-                    .load_playbooks()
+                    .load_playbook(&project)
                     .await
-                    .map(|files| ((context, ctx, project, url), files)),
+                    .map(|file| ((context, ctx, project, url), file)),
                 Err(r) => Err(r),
             },
             Err(r) => Err(r),
         };
-        let ((context, ctx, project, repo_url), files) = match loaded {
+        let ((context, ctx, project, repo_url), file) = match loaded {
             Ok(v) => v,
             Err(r) => {
                 self.guarded(id, Status::Queued, move |s, id, expect| {
@@ -2565,7 +2560,7 @@ impl<T: OshTransport> Runner<T> {
                 &ctx,
                 &project,
                 &repo_url,
-                &files,
+                file.as_ref(),
                 utc_stamp(),
                 follow,
             )
@@ -2603,16 +2598,30 @@ impl<T: OshTransport> Runner<T> {
         }
     }
 
-    /// The playbook files, or why they cannot be used (`playbook <file>: <error>`). No
-    /// folder configured, or none on disk, is no playbooks.
-    async fn load_playbooks(&self) -> Result<Vec<PlaybookFile>, String> {
+    /// The playbook file of `project`, or why it cannot be used (`playbook <file>:
+    /// <error>`). No folder configured, or no file on disk, is no playbook.
+    async fn load_playbook(&self, project: &str) -> Result<Option<PlaybookFile>, String> {
         let Some(dir) = self.inner.playbooks_dir.clone() else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
-        tokio::task::spawn_blocking(move || playbooks::load_dir(&dir))
+        let project = project.to_string();
+        tokio::task::spawn_blocking(move || playbooks::load_project(&dir, &project))
             .await
             .unwrap_or_else(|e| Err(format!("playbooks: cannot read: {e}")))
             .map_err(|e| reason_head("", &e))
+    }
+
+    /// The `[budget]` of `t`'s project playbook, read now (a follow-up message or a resume
+    /// uses the file as it is, not the saved plan); the default when there is none or it
+    /// is broken.
+    async fn live_budget(&self, t: &Ticket) -> playbooks::Budget {
+        let Some(project) = &t.project else {
+            return playbooks::Budget::default();
+        };
+        match self.load_playbook(project).await {
+            Ok(file) => playbooks::selection(file.as_ref()).budget,
+            Err(_) => playbooks::Budget::default(),
+        }
     }
 
     /// The repository a run of `project` clones: its project file's `repo_url` (`file_url`,
@@ -3106,7 +3115,7 @@ impl<T: OshTransport> Runner<T> {
         ctx: &ContextConfig,
         project: &str,
         repo_url: &str,
-        files: &[PlaybookFile],
+        file: Option<&PlaybookFile>,
         started: String,
         follow: Option<FollowUpStart>,
     ) -> End {
@@ -3118,11 +3127,8 @@ impl<T: OshTransport> Runner<T> {
             Err(e) => return End::Blocked(reason("cannot stage attachments: ", &e.to_string())),
         };
         let share = self.share_dir(&sandbox);
-        let mut sel = playbooks::select(files, t, Some(context));
-        // No playbook fits: today's run, which never retries.
-        if sel.files.is_empty() {
-            sel.attempts = 0;
-        }
+        // No playbook for the project: today's run, which never retries.
+        let sel = playbooks::selection(file);
         let mut plan = match follow {
             None => build_plan(
                 &sel,

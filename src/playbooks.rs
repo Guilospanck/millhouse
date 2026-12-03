@@ -1,13 +1,14 @@
-//! Playbook files: `<millhouse home>/playbooks/*.toml`. Each file says which tickets it
-//! applies to (`match`) and the steps to run before and after the agent, plus what to
-//! do on a roadblock. `select` merges every file that fits a ticket, general to specific.
+//! Playbook files: `<millhouse home>/playbooks/<project>.toml`, one per project. A file
+//! gives the steps to run before and after the agent, plus what to do on a roadblock.
+//! `load_project` reads a project's file and `selection` turns it into what a run uses.
 
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ticket::{Context, Ticket};
-
+/// The error for a playbook that still has a `match` table.
+pub const MATCH_GONE: &str =
+    "playbooks are per project now: remove `match` and name the file `<project>.toml`";
 /// Attempts at a roadblock when no file says otherwise.
 pub const DEFAULT_ATTEMPTS: u32 = 2;
 /// Largest `roadblock.attempts` a file may set.
@@ -78,46 +79,10 @@ pub struct StepDef {
     pub budget: Budget,
 }
 
-/// Which tickets a file applies to; every key given must fit, none given fits all.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Match {
-    pub context: Option<Context>,
-    pub project: Option<String>,
-    pub tag: Option<String>,
-}
-
-impl Match {
-    /// `context` is the context of the ticket's project (`None` when it has none).
-    pub fn fits(&self, t: &Ticket, context: Option<Context>) -> bool {
-        self.context.is_none_or(|c| context == Some(c))
-            && self
-                .project
-                .as_ref()
-                .is_none_or(|p| t.project.as_ref() == Some(p))
-            && self.tag.as_ref().is_none_or(|g| t.tags.contains(g))
-    }
-
-    /// Which keys are set, as `context=0 project=1 tag=2`, for ordering.
-    fn keys(&self) -> Vec<u8> {
-        let mut k = Vec::new();
-        if self.context.is_some() {
-            k.push(0);
-        }
-        if self.project.is_some() {
-            k.push(1);
-        }
-        if self.tag.is_some() {
-            k.push(2);
-        }
-        k
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlaybookFile {
     /// File name, e.g. `millhouse.toml`.
     pub file: String,
-    pub matcher: Match,
     pub before: Vec<StepDef>,
     pub after: Vec<StepDef>,
     pub on_roadblock: Vec<StepDef>,
@@ -126,10 +91,10 @@ pub struct PlaybookFile {
     pub run_max_usd: Option<f64>,
 }
 
-/// The merged result of every file that fits a ticket.
+/// What a run uses from its project's playbook file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Selection {
-    /// Names of the files used, in merge order.
+    /// The file used: none or one name.
     pub files: Vec<String>,
     pub before: Vec<StepDef>,
     pub after: Vec<StepDef>,
@@ -157,8 +122,8 @@ impl Default for Selection {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawFile {
-    #[serde(rename = "match", default)]
-    matcher: RawMatch,
+    #[serde(rename = "match")]
+    matcher: Option<toml::Value>,
     #[serde(default)]
     before: Vec<RawStep>,
     #[serde(default)]
@@ -194,14 +159,6 @@ struct RawBudget {
     max_turns: Option<i64>,
     max_usd: Option<Num>,
     run_max_usd: Option<Num>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct RawMatch {
-    context: Option<Context>,
-    project: Option<String>,
-    tag: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -342,6 +299,9 @@ fn steps(raw: Vec<RawStep>, section: &str) -> Result<Vec<StepDef>, String> {
 /// Parse one playbook file. `file` is only used as its name.
 pub fn parse(file: &str, text: &str) -> Result<PlaybookFile, String> {
     let raw: RawFile = toml::from_str(text).map_err(|e| e.to_string())?;
+    if raw.matcher.is_some() {
+        return Err(MATCH_GONE.into());
+    }
     let attempts = raw.roadblock.and_then(|r| r.attempts);
     if attempts.is_some_and(|a| a > MAX_ATTEMPTS) {
         return Err(format!("roadblock.attempts must be at most {MAX_ATTEMPTS}"));
@@ -349,14 +309,8 @@ pub fn parse(file: &str, text: &str) -> Result<PlaybookFile, String> {
     let rb = raw.budget.unwrap_or_default();
     let run_max_usd = usd("[budget]", "run_max_usd", rb.run_max_usd)?;
     let budget = budget("[budget]", rb.model, rb.effort, rb.max_turns, rb.max_usd)?;
-    let m = raw.matcher;
     Ok(PlaybookFile {
         file: file.to_string(),
-        matcher: Match {
-            context: m.context,
-            project: non_blank("match.project", m.project)?,
-            tag: non_blank("match.tag", m.tag)?,
-        },
         before: steps(raw.before, "before")?,
         after: steps(raw.after, "after")?,
         on_roadblock: steps(raw.on_roadblock, "on_roadblock")?,
@@ -366,70 +320,115 @@ pub fn parse(file: &str, text: &str) -> Result<PlaybookFile, String> {
     })
 }
 
-/// Load every `*.toml` regular file in `dir`, sorted by name. A missing directory is
-/// empty; any file that fails to parse is an error naming it.
-pub fn load_dir(dir: &Path) -> Result<Vec<PlaybookFile>, String> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("playbooks {}: {e}", dir.display())),
+/// The starter file for a new playbook: every section and key, all commented out. Lines
+/// starting `## ` are prose; lines starting `# ` are the keys and sections, which a reader
+/// enables by removing the `# `.
+pub const TEMPLATE: &str = r##"## Playbook for this project's tickets. millhouse applies this file to every ticket of
+## the project it is named after (<project>.toml). A run goes through these steps, in order:
+##   prepare -> before -> agent -> check-result -> after -> pull request
+## prepare, agent, check-result and pull request are built in; you add the before and
+## after steps, and what to do when the agent hits a roadblock. Everything below is
+## commented out: remove the "# " in front of a line to turn it on. An edit applies to
+## the next run that starts.
+
+## Steps that run before the agent starts, in order. Each is a [[before]] block.
+# [[before]]
+## A shell command, run in the repository.
+# run = "cargo fetch"
+## A short label shown in the plan (default: the first words of the command).
+# name = "fetch dependencies"
+## Seconds the command may take before it is stopped.
+# max_secs = 600
+
+## Steps that run after the agent and check-result. Each is an [[after]] block with
+## exactly one of run, instruction or skill.
+# [[after]]
+## A shell command, run in the repository.
+# run = "cargo test"
+## Seconds the command may take before it is stopped.
+# max_secs = 1200
+
+# [[after]]
+## Text handed to the agent as its next task.
+# instruction = "Check that the README still matches the code."
+## Model for this step only (overrides [budget]).
+# model = "sonnet"
+## Effort for this step only: low, medium, high, xhigh or max.
+# effort = "high"
+## Turn limit for this step, 1 to 1000 (ignored by interactive sessions).
+# max_turns = 30
+## Dollar limit for this step, more than 0 and at most 1000 (an estimate).
+# max_usd = 2.5
+
+# [[after]]
+## The name of a skill for the agent to use.
+# skill = "pre-pr"
+
+## Steps that run first when the agent is sent back after a roadblock.
+# [[on_roadblock]]
+## A shell command that cleans up before the retry.
+# run = "git checkout -- ."
+
+## What happens at a roadblock.
+# [roadblock]
+## How many times the agent is sent back, 0 to 10 (default 2).
+# attempts = 2
+
+## Limits for every Claude step of this project; a step's own keys win.
+# [budget]
+## Model name, e.g. "sonnet".
+# model = "sonnet"
+## Effort: low, medium, high, xhigh or max.
+# effort = "high"
+## Turn limit, 1 to 1000 (ignored by interactive sessions).
+# max_turns = 100
+## Dollar limit per Claude call, more than 0 and at most 1000 (an estimate).
+# max_usd = 5
+## Dollar limit for the whole run, more than 0 and at most 1000 (an estimate).
+# run_max_usd = 20
+"##;
+
+/// The playbook file name of `project`.
+pub fn file_name(project: &str) -> String {
+    format!("{project}.toml")
+}
+
+/// Load `<dir>/<project>.toml`. A missing file or folder is `Ok(None)`; a file that cannot
+/// be read or parsed is `playbook <file>: <error>`. Links are followed.
+pub fn load_project(dir: &Path, project: &str) -> Result<Option<PlaybookFile>, String> {
+    let name = file_name(project);
+    let text = match std::fs::read_to_string(dir.join(&name)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("playbook {name}: {e}")),
     };
-    let mut names = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("playbooks {}: {e}", dir.display()))?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.ends_with(".toml") {
-            continue;
-        }
-        // `fs::metadata` follows links; a dangling link is an error, not a skipped file.
-        let meta =
-            std::fs::metadata(dir.join(&name)).map_err(|e| format!("playbook {name}: {e}"))?;
-        if meta.is_file() {
-            names.push(name);
-        }
-    }
-    names.sort();
-    names
-        .into_iter()
-        .map(|name| {
-            let text = std::fs::read_to_string(dir.join(&name))
-                .map_err(|e| format!("playbook {name}: {e}"))?;
-            parse(&name, &text).map_err(|e| format!("playbook {name}: {e}"))
-        })
-        .collect()
+    parse(&name, &text)
+        .map(Some)
+        .map_err(|e| format!("playbook {name}: {e}"))
 }
 
-/// Merge the files that fit `t`: fewer match keys first, then by which keys, then by
-/// file name; steps concatenate in that order and the last file to set attempts wins.
-/// `context` is the context of the ticket's project, which `match.context` compares.
-pub fn select(files: &[PlaybookFile], t: &Ticket, context: Option<Context>) -> Selection {
-    let mut fit: Vec<&PlaybookFile> = files
-        .iter()
-        .filter(|f| f.matcher.fits(t, context))
-        .collect();
-    fit.sort_by_cached_key(|f| {
-        let k = f.matcher.keys();
-        (k.len(), k, f.file.clone())
-    });
-    let mut s = Selection::default();
-    for f in fit {
-        s.files.push(f.file.clone());
-        s.before.extend(f.before.iter().cloned());
-        s.after.extend(f.after.iter().cloned());
-        s.on_roadblock.extend(f.on_roadblock.iter().cloned());
-        if let Some(a) = f.attempts {
-            s.attempts = a;
-        }
-        s.budget = f.budget.or(&s.budget);
-        if f.run_max_usd.is_some() {
-            s.run_max_usd = f.run_max_usd;
-        }
+/// What a run uses: the file's steps and limits, or (no file) the built-in steps with no
+/// retries.
+pub fn selection(file: Option<&PlaybookFile>) -> Selection {
+    match file {
+        None => Selection {
+            attempts: 0,
+            ..Selection::default()
+        },
+        Some(f) => Selection {
+            files: vec![f.file.clone()],
+            before: f.before.clone(),
+            after: f.after.clone(),
+            on_roadblock: f.on_roadblock.clone(),
+            attempts: f.attempts.unwrap_or(DEFAULT_ATTEMPTS),
+            budget: f.budget.clone(),
+            run_max_usd: f.run_max_usd,
+        },
     }
-    s
 }
 
-/// What the runner would run for a ticket: the files that fit, the numbered steps by
-/// phase and the retries. No fitting file means the built-in steps and no retries.
+/// What the runner would run for a ticket: the project's file, the numbered steps by
+/// phase and the retries. No file means the built-in steps and no retries.
 pub fn describe(sel: &Selection) -> String {
     use std::fmt::Write;
     fn line(
@@ -465,9 +464,9 @@ pub fn describe(sel: &Selection) -> String {
     }
     let mut out = String::new();
     if sel.files.is_empty() {
-        out.push_str("no playbook files fit; the runner uses its built-in steps\n");
+        out.push_str("no playbook for this project; the runner uses its built-in steps\n");
     } else {
-        let _ = writeln!(out, "files: {}", sel.files.join(", "));
+        let _ = writeln!(out, "file: {}", sel.files.join(", "));
     }
     let n = &mut 0;
     let none = Budget::default();
@@ -500,12 +499,7 @@ pub fn describe(sel: &Selection) -> String {
         out.push_str("on a retry, first:\n");
         defs(&mut out, n, "on_roadblock", &sel.on_roadblock, &sel.budget);
     }
-    let attempts = if sel.files.is_empty() {
-        0
-    } else {
-        sel.attempts
-    };
-    let _ = writeln!(out, "retries: {attempts}");
+    let _ = writeln!(out, "retries: {}", sel.attempts);
     if let Some(u) = sel.run_max_usd {
         let _ = writeln!(out, "run budget: ${u} (estimate)");
     }
@@ -515,21 +509,11 @@ pub fn describe(sel: &Selection) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ticket::{Context, Ticket};
-
-    fn ticket(project: Option<&str>, tags: &[&str]) -> Ticket {
-        let mut t = Ticket::parse("t-1", "+++\n+++\nbody\n").unwrap();
-        t.project = project.map(String::from);
-        t.tags = tags.iter().map(|s| s.to_string()).collect();
-        t
-    }
-
     #[test]
     fn parses_every_step_kind_and_roadblock() {
         let p = parse(
             "m.toml",
             r#"
-match = { project = "millhouse" }
 [[before]]
 run = "cargo fetch"
 [[after]]
@@ -547,7 +531,6 @@ attempts = 3
 "#,
         )
         .unwrap();
-        assert_eq!(p.matcher.project.as_deref(), Some("millhouse"));
         assert_eq!(p.before[0].kind, StepKind::Run("cargo fetch".into()));
         assert_eq!(p.after[0].name, "cargo test");
         assert_eq!(p.after[0].max_secs, Some(1200));
@@ -577,7 +560,6 @@ attempts = 3
                 .contains("atfer")
         );
         assert!(parse("a.toml", "[[after]]\nrun = \"x\"\nmaxsecs = 3").is_err());
-        assert!(parse("a.toml", "match = { projet = \"x\" }").is_err());
     }
 
     #[test]
@@ -589,139 +571,11 @@ attempts = 3
 
     #[test]
     fn bad_values_are_errors() {
-        assert!(parse("a.toml", "match = { context = \"home\" }").is_err());
-        assert!(parse("a.toml", "match = { project = \"\" }").is_err());
-        assert!(parse("a.toml", "match = { tag = \" \" }").is_err());
         assert!(parse("a.toml", "[roadblock]\nattempts = 11").is_err());
         assert!(parse("a.toml", "[roadblock]\nattempts = 10").is_ok());
         assert!(parse("a.toml", "[[after]]\nrun = \"x\"\nmax_secs = 0").is_err());
         assert!(parse("a.toml", "[[after]]\nskill = \"a b\"").is_err());
         assert!(parse("a.toml", "[[after]]\nskill = \"a:b_c-d\"").is_ok());
-    }
-
-    #[test]
-    fn match_fits_every_given_key() {
-        let t = ticket(Some("a"), &["x", "visual"]);
-        let w = Some(Context::Work);
-        assert!(Match::default().fits(&t, w));
-        assert!(Match::default().fits(&t, None));
-        let m = |c, p: Option<&str>, g: Option<&str>| Match {
-            context: c,
-            project: p.map(String::from),
-            tag: g.map(String::from),
-        };
-        assert!(m(Some(Context::Work), None, None).fits(&t, w));
-        assert!(!m(Some(Context::Work), None, None).fits(&t, None));
-        assert!(!m(Some(Context::Personal), None, None).fits(&t, w));
-        assert!(m(None, None, Some("visual")).fits(&t, w));
-        assert!(!m(None, None, Some("nope")).fits(&t, w));
-        assert!(m(None, Some("a"), Some("visual")).fits(&t, w));
-        assert!(!m(None, Some("b"), Some("visual")).fits(&t, w));
-        assert!(!m(None, Some("a"), None).fits(&ticket(None, &[]), w));
-    }
-
-    fn file(name: &str, toml: &str) -> PlaybookFile {
-        parse(name, toml).unwrap()
-    }
-
-    #[test]
-    fn select_orders_general_to_specific_then_file_name() {
-        let step = |n: &str| {
-            format!(
-                "[[before]]\nrun = \"{n}\"\n[[after]]\nrun = \"{n}\"\n[[on_roadblock]]\nrun = \"{n}\"\n"
-            )
-        };
-        let mk = |name: &str, m: &str| file(name, &format!("match = {m}\n{}", step(name)));
-        let files = vec![
-            mk("visual.toml", "{ tag = \"visual\" }"),
-            mk("base.toml", "{}"),
-            mk("z.toml", "{}"),
-            mk("millhouse.toml", "{ project = \"millhouse\" }"),
-            mk("work.toml", "{ context = \"work\" }"),
-            mk("wv.toml", "{ context = \"work\", tag = \"visual\" }"),
-            mk("wp.toml", "{ context = \"work\", project = \"millhouse\" }"),
-            mk("pv.toml", "{ project = \"millhouse\", tag = \"visual\" }"),
-        ];
-        let t = ticket(Some("millhouse"), &["visual"]);
-        let s = select(&files, &t, Some(Context::Work));
-        let want = [
-            "base.toml",
-            "z.toml",
-            "work.toml",
-            "millhouse.toml",
-            "visual.toml",
-            "wp.toml",
-            "wv.toml",
-            "pv.toml",
-        ];
-        assert_eq!(s.files, want);
-        let names = |v: &[StepDef]| v.iter().map(|d| d.name.clone()).collect::<Vec<_>>();
-        assert_eq!(names(&s.before), want);
-        assert_eq!(names(&s.after), want);
-        assert_eq!(names(&s.on_roadblock), want);
-        let none = select(&files, &ticket(None, &[]), None);
-        assert_eq!(none.files, ["base.toml", "z.toml"]);
-    }
-
-    #[test]
-    fn attempts_come_from_the_most_specific_file_that_sets_them() {
-        let base = file("base.toml", "[roadblock]\nattempts = 5");
-        let mh = file(
-            "millhouse.toml",
-            "match = { project = \"millhouse\" }\n[roadblock]\nattempts = 1",
-        );
-        let vis = file("visual.toml", "match = { tag = \"visual\" }");
-        let t = ticket(Some("millhouse"), &["visual"]);
-        assert_eq!(
-            select(&[vis.clone(), mh, base.clone()], &t, None).attempts,
-            1
-        );
-        assert_eq!(select(&[base], &t, None).attempts, 5);
-        assert_eq!(select(&[vis], &t, None).attempts, DEFAULT_ATTEMPTS);
-        assert_eq!(Selection::default().attempts, DEFAULT_ATTEMPTS);
-    }
-
-    #[test]
-    fn load_dir_missing_is_empty_and_ignores_other_files() {
-        let d = std::env::temp_dir().join(format!("mh-pb-{}-a", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        assert_eq!(load_dir(&d.join("nope")).unwrap().len(), 0);
-        std::fs::create_dir_all(d.join("sub.toml")).unwrap();
-        std::fs::write(d.join("a.toml"), "").unwrap();
-        std::fs::write(d.join("notes.md"), "x").unwrap();
-        let f = load_dir(&d).unwrap();
-        assert_eq!(f.len(), 1);
-        assert_eq!(f[0].file, "a.toml");
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn load_dir_follows_symlinks_and_errors_on_dangling_ones() {
-        let d = std::env::temp_dir().join(format!("mh-pb-{}-c", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(d.join("real")).unwrap();
-        std::fs::write(d.join("real").join("r.toml"), "").unwrap();
-        std::os::unix::fs::symlink("real/r.toml", d.join("link.toml")).unwrap();
-        let f = load_dir(&d).unwrap();
-        assert_eq!(f.len(), 1, "{f:?}");
-        assert_eq!(f[0].file, "link.toml");
-
-        std::os::unix::fs::symlink("real/gone.toml", d.join("dangling.toml")).unwrap();
-        let e = load_dir(&d).unwrap_err();
-        assert!(e.starts_with("playbook dangling.toml: "), "{e}");
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn load_dir_names_the_broken_file() {
-        let d = std::env::temp_dir().join(format!("mh-pb-{}-b", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("good.toml"), "").unwrap();
-        std::fs::write(d.join("bad.toml"), "[[atfer]]").unwrap();
-        let e = load_dir(&d).unwrap_err();
-        assert!(e.starts_with("playbook bad.toml: "), "{e}");
-        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -795,34 +649,13 @@ attempts = 3
     }
 
     #[test]
-    fn budget_merges_per_key_most_specific_wins() {
-        let base = file(
-            "base.toml",
-            "[budget]\nrun_max_usd = 10\nmodel = \"sonnet\"\nmax_turns = 9",
-        );
-        let work = file(
-            "work.toml",
-            "match = { context = \"work\" }\n[budget]\nmodel = \"haiku\"",
-        );
-        let t = ticket(None, &[]);
-        let s = select(&[work.clone(), base.clone()], &t, Some(Context::Work));
-        assert_eq!(s.budget.model.as_deref(), Some("haiku"));
-        assert_eq!(s.budget.max_turns, Some(9));
-        assert_eq!(s.run_max_usd, Some(10.0));
-        let s = select(&[base], &t, Some(Context::Work));
-        assert_eq!(s.budget.model.as_deref(), Some("sonnet"));
-        assert_eq!(select(&[work], &t, Some(Context::Work)).run_max_usd, None);
-        assert_eq!(Selection::default().budget, Budget::default());
-    }
-
-    #[test]
     fn describe_shows_budgets() {
         let p = parse(
             "m.toml",
             "[budget]\nmodel = \"sonnet\"\nmax_turns = 30\nrun_max_usd = 12.5\n[[before]]\nrun = \"make\"\n[[after]]\ninstruction = \"Review.\"\neffort = \"low\"\nmax_usd = 1.5\n[[after]]\nskill = \"pre-pr\"\n",
         )
         .unwrap();
-        let out = describe(&select(&[p], &ticket(None, &[]), None));
+        let out = describe(&selection(Some(&p)));
         assert!(
             out.contains("(agent)")
                 || out.contains(
@@ -846,14 +679,16 @@ attempts = 3
             out.ends_with("retries: 2\nrun budget: $12.5 (estimate)\n"),
             "{out}"
         );
-        let plain = describe(&select(&[file("p.toml", "")], &ticket(None, &[]), None));
+        let plain = describe(&selection(Some(&parse("p.toml", "").unwrap())));
         assert!(!plain.contains("budget"), "{plain}");
     }
 
     #[test]
     fn describe_lists_files_steps_and_retries() {
-        let none = describe(&Selection::default());
-        assert!(none.starts_with("no playbook files fit; the runner uses its built-in steps\n"));
+        let none = describe(&selection(None));
+        assert!(
+            none.starts_with("no playbook for this project; the runner uses its built-in steps\n")
+        );
         assert!(none.contains("retries: 0\n"));
 
         let p = parse(
@@ -861,9 +696,8 @@ attempts = 3
             "[[before]]\nrun = \"cargo fetch\"\n[[after]]\ninstruction = \"Check the README.\"\n[[after]]\nskill = \"pre-pr\"\n[[on_roadblock]]\nrun = \"git clean -fd\"\n[roadblock]\nattempts = 3\n",
         )
         .unwrap();
-        let t = ticket(Some("x"), &[]);
-        let out = describe(&select(&[p], &t, None));
-        assert!(out.contains("files: m.toml\n"));
+        let out = describe(&selection(Some(&p)));
+        assert!(out.contains("file: m.toml\n"));
         assert!(out.contains("1. prepare  prepare  (built-in)\n"));
         assert!(out.contains("2. before  cargo fetch  (run)\n      cargo fetch\n"));
         assert!(out.contains("3. agent  agent  (built-in)\n"));
@@ -876,5 +710,119 @@ attempts = 3
         assert!(out.find("pull request").unwrap() < out.find("on a retry").unwrap());
         assert!(out.contains("on_roadblock"));
         assert!(out.ends_with("retries: 3\n"));
+    }
+
+    fn dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("mh-pb-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn match_table_is_an_error() {
+        let e = parse("a.toml", "[match]\nproject = \"a\"\n").unwrap_err();
+        assert_eq!(e, MATCH_GONE);
+    }
+
+    #[test]
+    fn load_project_missing_is_none() {
+        let d = dir("missing");
+        assert_eq!(load_project(&d, "a"), Ok(None));
+        assert_eq!(load_project(&d.join("nope"), "a"), Ok(None));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn load_project_reads_only_its_file() {
+        let d = dir("only");
+        std::fs::write(d.join("a.toml"), "").unwrap();
+        std::fs::write(d.join("b.toml"), "nonsense =").unwrap();
+        assert!(matches!(load_project(&d, "a"), Ok(Some(_))));
+        let e = load_project(&d, "b").unwrap_err();
+        assert!(e.starts_with("playbook b.toml: "), "{e}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn load_project_follows_symlinks() {
+        let d = dir("link");
+        std::fs::create_dir_all(d.join("real")).unwrap();
+        std::fs::write(d.join("real/r.toml"), "[roadblock]\nattempts = 4").unwrap();
+        std::os::unix::fs::symlink("real/r.toml", d.join("a.toml")).unwrap();
+        let f = load_project(&d, "a").unwrap().unwrap();
+        assert_eq!((f.file.as_str(), f.attempts), ("a.toml", Some(4)));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn selection_defaults() {
+        let none = selection(None);
+        assert!(none.attempts == 0 && none.files.is_empty());
+        let s = selection(Some(&parse("a.toml", "").unwrap()));
+        assert_eq!(s.attempts, DEFAULT_ATTEMPTS);
+        assert_eq!(s.files, ["a.toml"]);
+        let s = selection(Some(
+            &parse(
+                "a.toml",
+                "[roadblock]\nattempts = 1\n[budget]\nrun_max_usd = 3",
+            )
+            .unwrap(),
+        ));
+        assert_eq!((s.attempts, s.run_max_usd), (1, Some(3.0)));
+    }
+
+    #[test]
+    fn template_parses_to_an_empty_playbook() {
+        let f = parse("p.toml", TEMPLATE).unwrap();
+        assert!(f.before.is_empty() && f.after.is_empty() && f.on_roadblock.is_empty());
+        assert_eq!(f.attempts, None);
+        assert_eq!(f.budget, Budget::default());
+        assert_eq!(f.run_max_usd, None);
+    }
+
+    #[test]
+    fn template_uncommented_parses() {
+        let text: String = TEMPLATE
+            .lines()
+            .map(|l| match l.strip_prefix("# ") {
+                Some(rest) => rest,
+                None => l,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let f = parse("p.toml", &text).unwrap();
+        assert!(!f.before.is_empty() && !f.after.is_empty() && !f.on_roadblock.is_empty());
+        assert!(f.attempts.is_some() && f.run_max_usd.is_some());
+    }
+
+    #[test]
+    fn template_shows_every_key_the_parser_accepts() {
+        for key in [
+            "name",
+            "run",
+            "instruction",
+            "skill",
+            "max_secs",
+            "model",
+            "effort",
+            "max_turns",
+            "max_usd",
+            "attempts",
+            "run_max_usd",
+        ] {
+            assert!(TEMPLATE.contains(&format!("# {key} =")), "{key}");
+        }
+        for section in [
+            "[[before]]",
+            "[[after]]",
+            "[[on_roadblock]]",
+            "[roadblock]",
+            "[budget]",
+        ] {
+            assert!(TEMPLATE.contains(&format!("# {section}")), "{section}");
+        }
+        // The parser rejects a key the template (and so this list) does not know.
+        assert!(parse("a.toml", "[[after]]\nrun = \"x\"\ncolour = 1").is_err());
     }
 }

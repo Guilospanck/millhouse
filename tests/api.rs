@@ -3010,12 +3010,12 @@ mod cockpit {
         let id = mk(&a);
         let uri = format!("/api/tickets/{id}/plan");
 
-        // No playbook file: the built-in steps, no budget, the default attempts.
+        // No playbook file: the built-in steps, no budget, no retries.
         let (s, v) = send_json(&a.app, req("GET", &uri, Body::empty())).await;
         assert_eq!(s, StatusCode::OK, "{v}");
         assert_eq!(v["files"], json!([]));
         assert_eq!(v["run_max_usd"], Value::Null);
-        assert_eq!(v["attempts"], 2);
+        assert_eq!(v["attempts"], 0);
         let names: Vec<_> = v["steps"]
             .as_array()
             .unwrap()
@@ -3056,6 +3056,58 @@ mod cockpit {
                 "instruction"
             ]
         );
+    }
+
+    fn mk_in(app: &App, project: &str) -> String {
+        app.store
+            .create(
+                millhouse::store::NewTicket {
+                    title: "t".into(),
+                    project: project.into(),
+                    tags: vec![],
+                    description: String::new(),
+                    priority: None,
+                },
+                "owner",
+            )
+            .unwrap()
+            .id
+    }
+
+    #[tokio::test]
+    async fn ticket_plan_uses_the_project_file() {
+        let (a, home, _) = app_with_home(1);
+        std::fs::create_dir_all(home.join("playbooks")).unwrap();
+        std::fs::write(
+            home.join("playbooks/x.toml"),
+            "[[after]]\nname = \"mine\"\nrun = \"true\"\n",
+        )
+        .unwrap();
+        let steps = |v: &Value| -> Vec<String> {
+            v["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let (x, y) = (mk_in(&a, "x"), mk_in(&a, "y"));
+        let (s, v) = send_json(
+            &a.app,
+            req("GET", &format!("/api/tickets/{x}/plan"), Body::empty()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["files"], json!(["x.toml"]));
+        assert!(steps(&v).contains(&"mine".to_string()), "{v}");
+        let (s, v) = send_json(
+            &a.app,
+            req("GET", &format!("/api/tickets/{y}/plan"), Body::empty()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["files"], json!([]));
+        assert!(!steps(&v).contains(&"mine".to_string()), "{v}");
     }
 
     #[tokio::test]

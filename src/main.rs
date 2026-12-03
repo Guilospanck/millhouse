@@ -167,10 +167,15 @@ enum McpCmd {
 
 #[derive(Subcommand)]
 enum PlaybookCmd {
-    /// Print the playbook files that fit a ticket and the steps the runner would run.
+    /// Print a project's playbook file and the steps the runner would run: give a ticket
+    /// (its project is used) or `--project`.
+    #[command(group(clap::ArgGroup::new("target").required(true).args(["ticket_id", "project"])))]
     Show {
         /// Ticket id, e.g. T-0007.
-        ticket_id: String,
+        ticket_id: Option<String>,
+        /// Project name, instead of a ticket.
+        #[arg(long, value_name = "NAME")]
+        project: Option<String>,
         /// Folder holding the ticket files (only needed when there is no config yet).
         #[arg(long, value_name = "PATH")]
         tickets_dir: Option<PathBuf>,
@@ -213,41 +218,74 @@ async fn setup(yes: bool, tickets_dir: Option<PathBuf>) -> std::io::Result<ExitC
 /// Read-only: writes nothing, creates nothing. Reads `config.toml` when there is one
 /// (`load_or_init` only writes when it is missing); without it, defaults apply and the
 /// tickets folder must be given.
-fn playbook_show(id: &str, tickets_dir: Option<PathBuf>) -> std::io::Result<ExitCode> {
+fn playbook_show(
+    id: Option<&str>,
+    project: Option<&str>,
+    tickets_dir: Option<PathBuf>,
+) -> std::io::Result<ExitCode> {
     let home = config::default_home()?;
-    let (dir, max_bytes) = if home.join("config.toml").exists() {
-        let cfg = Config::load_or_init(&home, tickets_dir)?;
-        (cfg.tickets_dir.clone(), cfg.max_attachment_bytes())
-    } else {
-        let dir = tickets_dir.ok_or_else(|| {
-            std::io::Error::other(format!(
-                "no config at {}; pass --tickets-dir PATH",
-                home.join("config.toml").display()
-            ))
-        })?;
-        (std::path::absolute(dir)?, 25 * 1024 * 1024)
+    let project = match (id, project) {
+        (_, Some(p)) => Some(p.to_string()),
+        (Some(id), None) => {
+            let (dir, max_bytes) = if home.join("config.toml").exists() {
+                let cfg = Config::load_or_init(&home, tickets_dir)?;
+                (cfg.tickets_dir.clone(), cfg.max_attachment_bytes())
+            } else {
+                let dir = tickets_dir.ok_or_else(|| {
+                    std::io::Error::other(format!(
+                        "no config at {}; pass --tickets-dir PATH",
+                        home.join("config.toml").display()
+                    ))
+                })?;
+                (std::path::absolute(dir)?, 25 * 1024 * 1024)
+            };
+            // `Store::open` creates a missing folder; showing must not.
+            if !dir.is_dir() {
+                return Err(std::io::Error::other(format!(
+                    "tickets folder {} does not exist",
+                    dir.display()
+                )));
+            }
+            let store = Store::open(dir, max_bytes)?.with_projects_dir(home.join(PROJECTS_DIR));
+            store
+                .get(id)
+                .map_err(|e| std::io::Error::other(e.to_string()))?
+                .project
+        }
+        (None, None) => None,
     };
-    // `Store::open` creates a missing folder; showing must not.
-    if !dir.is_dir() {
-        return Err(std::io::Error::other(format!(
-            "tickets folder {} does not exist",
-            dir.display()
-        )));
+    let projects = millhouse::projects::project_names(&home.join(PROJECTS_DIR))?;
+    let pb_dir = home.join(runner::PLAYBOOKS_DIR);
+    if let (Some(p), None) = (&project, id)
+        && !projects.contains(p)
+    {
+        return Err(std::io::Error::other(format!("no project named {p:?}")));
     }
-    let store = Store::open(dir, max_bytes)?.with_projects_dir(home.join(PROJECTS_DIR));
-    let ticket = store
-        .get(id)
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
-    let files =
-        playbooks::load_dir(&home.join(runner::PLAYBOOKS_DIR)).map_err(std::io::Error::other)?;
-    let context = ticket
-        .project
-        .as_deref()
-        .and_then(|p| store.project_context(p));
+    let file = match &project {
+        Some(p) if millhouse::projects::valid_name(p) => {
+            playbooks::load_project(&pb_dir, p).map_err(std::io::Error::other)?
+        }
+        _ => None,
+    };
     print!(
         "{}",
-        playbooks::describe(&playbooks::select(&files, &ticket, context))
+        playbooks::describe(&playbooks::selection(file.as_ref()))
     );
+    // A file for a name that is no registered project is never read; say so.
+    let mut ignored: Vec<String> = std::fs::read_dir(&pb_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(String::from))
+        .filter(|n| {
+            n.strip_suffix(".toml")
+                .is_some_and(|stem| !projects.iter().any(|p| p == stem))
+        })
+        .collect();
+    ignored.sort();
+    for n in ignored {
+        println!("ignored (no such project): {n}");
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -687,9 +725,10 @@ async fn main() -> ExitCode {
             command:
                 PlaybookCmd::Show {
                     ticket_id,
+                    project,
                     tickets_dir,
                 },
-        } => playbook_show(&ticket_id, tickets_dir),
+        } => playbook_show(ticket_id.as_deref(), project.as_deref(), tickets_dir),
     };
     match r {
         Ok(code) => code,

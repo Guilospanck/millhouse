@@ -2604,7 +2604,7 @@ mod playbooks {
 
     #[tokio::test(start_paused = true)]
     async fn a_cancelled_shell_step_still_saves_its_output() {
-        let env = sim(&[("base.toml", CARGO_TEST)], |c| match c {
+        let env = sim(&[("app.toml", CARGO_TEST)], |c| match c {
             Cmd::Run(t) if t == "cargo test" => (0, "slow:1000\nhalfway there\n".into()),
             _ => (0, String::new()),
         });
@@ -2643,7 +2643,7 @@ mod playbooks {
 
     #[tokio::test(start_paused = true)]
     async fn a_shell_steps_saved_output_keeps_stderr_after_stdout() {
-        let env = sim(&[("base.toml", CARGO_TEST)], |c| match c {
+        let env = sim(&[("app.toml", CARGO_TEST)], |c| match c {
             Cmd::Run(t) if t == "cargo test" => (
                 0,
                 "compiling\nrunning 2 tests\n--stderr--\nerror: test b failed\npanicked".into(),
@@ -2682,7 +2682,7 @@ mod playbooks {
 
     #[tokio::test(start_paused = true)]
     async fn a_finished_shell_step_is_saved_with_its_output() {
-        let env = sim(&[("base.toml", CARGO_TEST)], |c| match c {
+        let env = sim(&[("app.toml", CARGO_TEST)], |c| match c {
             Cmd::Prepare => (0, "cloning...\nready\n".into()),
             Cmd::Run(t) if t == "cargo test" => (0, "test result: ok\n".into()),
             _ => (0, String::new()),
@@ -2778,7 +2778,7 @@ mod playbooks {
     async fn a_report_made_while_steering_is_judged_at_once() {
         let env = sim(
             &[(
-                "base.toml",
+                "app.toml",
                 "[[after]]\nrun = \"cargo test\"\n[[after]]\nname = \"review\"\ninstruction = \"Review the diff.\"\n",
             )],
             passing(),
@@ -2817,7 +2817,7 @@ mod playbooks {
         // Claude stops right after its report: the stop is read with it.
         let env = sim_full(
             &[(
-                "base.toml",
+                "app.toml",
                 "[[after]]\nrun = \"cargo test\"\n[[after]]\nname = \"review\"\ninstruction = \"Review the diff.\"\n",
             )],
             RunnerStatus::default(),
@@ -2882,7 +2882,7 @@ mod playbooks {
 
     #[tokio::test(start_paused = true)]
     async fn after_steps_run_after_the_result_check_in_order() {
-        let env = sim(&[("base.toml", CARGO_TEST)], passing());
+        let env = sim(&[("app.toml", CARGO_TEST)], passing());
         let id = queued(&env, Priority::Normal, Context::Personal);
         run_once(&env).await;
         let t = ticket(&env, &id);
@@ -2900,7 +2900,7 @@ mod playbooks {
     #[tokio::test(start_paused = true)]
     async fn the_agent_passes_without_a_pr_url_and_the_last_step_opens_it() {
         let env = sim(
-            &[("base.toml", format!("{CARGO_TEST}{REVIEW}").as_str())],
+            &[("app.toml", format!("{CARGO_TEST}{REVIEW}").as_str())],
             passing(),
         );
         let id = queued(&env, Priority::Normal, Context::Personal);
@@ -2952,7 +2952,7 @@ mod playbooks {
     async fn a_last_step_without_a_pr_url_retries_then_blocks() {
         let env = sim(
             &[(
-                "base.toml",
+                "app.toml",
                 format!("{CARGO_TEST}[roadblock]\nattempts = 1\n").as_str(),
             )],
             passing(),
@@ -3017,7 +3017,7 @@ mod playbooks {
     #[tokio::test(start_paused = true)]
     async fn failing_after_step_retries_with_a_fresh_agent_then_succeeds() {
         let env = sim(
-            &[("base.toml", CARGO_TEST)],
+            &[("app.toml", CARGO_TEST)],
             flaky_tests(1, "test login::works FAILED\n"),
         );
         let id = queued(&env, Priority::Normal, Context::Personal);
@@ -3068,7 +3068,7 @@ mod playbooks {
     #[tokio::test(start_paused = true)]
     async fn no_headless_flags_are_ever_sent() {
         let env = sim(
-            &[("base.toml", CARGO_TEST)],
+            &[("app.toml", CARGO_TEST)],
             flaky_tests(1, "test login::works FAILED\n"),
         );
         let id = queued(&env, Priority::Normal, Context::Personal);
@@ -3101,7 +3101,7 @@ mod playbooks {
 
     #[tokio::test(start_paused = true)]
     async fn stuck_agent_retries_and_blocks_after_attempts() {
-        let env = sim(&[("base.toml", "[roadblock]\nattempts = 1\n")], passing());
+        let env = sim(&[("app.toml", "[roadblock]\nattempts = 1\n")], passing());
         env.fake
             .sim()
             .auto_all(AutoReply::Stuck("needs a db".into()));
@@ -3121,7 +3121,7 @@ mod playbooks {
 
     #[tokio::test(start_paused = true)]
     async fn instruction_verdict_fail_is_a_roadblock() {
-        let env = sim(&[("base.toml", REVIEW)], passing());
+        let env = sim(&[("app.toml", REVIEW)], passing());
         let id = queued(&env, Priority::Normal, Context::Personal);
         env.fake.sim().replies(
             &id,
@@ -3144,7 +3144,7 @@ mod playbooks {
     #[tokio::test(start_paused = true)]
     async fn instruction_stuck_is_a_roadblock() {
         let env = sim(
-            &[("base.toml", &format!("{REVIEW}[roadblock]\nattempts = 1\n"))],
+            &[("app.toml", &format!("{REVIEW}[roadblock]\nattempts = 1\n"))],
             passing(),
         );
         let id = queued(&env, Priority::Normal, Context::Personal);
@@ -3164,7 +3164,7 @@ mod playbooks {
     async fn failing_before_step_blocks_without_retry() {
         let pass = passing();
         let env = sim(
-            &[("base.toml", "[[before]]\nrun = \"make deps\"\n")],
+            &[("app.toml", "[[before]]\nrun = \"make deps\"\n")],
             move |c| match c {
                 Cmd::Run(_) => (2, "deps are broken".into()),
                 c => pass(c),
@@ -3188,7 +3188,7 @@ mod playbooks {
     async fn failed_instruction_in_a_before_step_blocks_without_retry() {
         let env = sim(
             &[(
-                "base.toml",
+                "app.toml",
                 "[[before]]\ninstruction = \"Check the setup.\"\n[roadblock]\nattempts = 2\n",
             )],
             passing(),
@@ -3243,7 +3243,7 @@ mod playbooks {
         let tests = flaky_tests(1, "boom");
         let env = sim(
             &[(
-                "base.toml",
+                "app.toml",
                 &format!("{CARGO_TEST}[[on_roadblock]]\nrun = \"git reset --hard\"\n"),
             )],
             move |c| match c {
@@ -3276,7 +3276,7 @@ mod playbooks {
         let seen: Seen = Default::default();
         let (st, sn) = (status.clone(), seen.clone());
         let env = sim_full(
-            &[("base.toml", CARGO_TEST)],
+            &[("app.toml", CARGO_TEST)],
             status.clone(),
             Jobs::default(),
             passing(),
@@ -3323,7 +3323,7 @@ mod playbooks {
         let pass = passing();
         let jobs = Jobs::default();
         let env = sim_full(
-            &[("base.toml", CARGO_TEST)],
+            &[("app.toml", CARGO_TEST)],
             status.clone(),
             jobs.clone(),
             move |c| match c {
@@ -3412,7 +3412,7 @@ mod playbooks {
         let pass = passing();
         let env = sim(
             &[(
-                "base.toml",
+                "app.toml",
                 "[[after]]\nrun = \"cargo test\"\nmax_secs = 60\n",
             )],
             move |c| match c {
@@ -3440,15 +3440,50 @@ mod playbooks {
 
     #[tokio::test(start_paused = true)]
     async fn broken_playbook_blocks_from_queued_naming_the_file() {
-        let env = sim(&[("bad.toml", "[[atfer]]\nrun = \"x\"\n")], passing());
+        let env = sim(&[("app.toml", "[[atfer]]\nrun = \"x\"\n")], passing());
         let id = queued(&env, Priority::Normal, Context::Personal);
         run_once(&env).await;
         let t = ticket(&env, &id);
         let r = blocked_reason(&t);
-        assert!(r.starts_with("playbook bad.toml: "), "{r}");
+        assert!(r.starts_with("playbook app.toml: "), "{r}");
         assert!(calls_of(&env.fake, "sandbox_apply").is_empty());
         assert!(!t.history.iter().any(|h| h.text.contains("→ working")));
         assert!(env.state.all().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_broken_playbook_blocks_only_its_project() {
+        // `app.toml` is fine; `a.toml` is broken and belongs to project `a`.
+        let env = sim(
+            &[
+                ("app.toml", CARGO_TEST),
+                ("a.toml", "[[atfer]]\nrun = \"x\"\n"),
+            ],
+            passing(),
+        );
+        let b = queued(&env, Priority::Normal, Context::Personal);
+        run_once(&env).await;
+        assert_eq!(ticket(&env, &b).status, Status::InReview);
+
+        register(&env, "a", Context::Personal);
+        let t = env
+            .store
+            .create(
+                NewTicket {
+                    title: "other".into(),
+                    project: "a".into(),
+                    tags: vec![],
+                    description: "d".into(),
+                    priority: Some(Priority::Normal),
+                },
+                "owner",
+            )
+            .unwrap();
+        env.store.queue(&t.id, "owner").unwrap();
+        run_once(&env).await;
+        let t = ticket(&env, &t.id);
+        let r = blocked_reason(&t);
+        assert!(r.starts_with("playbook a.toml: "), "{r}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -3456,11 +3491,11 @@ mod playbooks {
         let dir: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::default();
         let d = dir.clone();
         let pass = passing();
-        let env = sim(&[("base.toml", CARGO_TEST)], move |c| {
+        let env = sim(&[("app.toml", CARGO_TEST)], move |c| {
             if matches!(c, Cmd::Agent(_)) {
                 let p = d.lock().unwrap().clone().unwrap();
-                std::fs::write(p.join("base.toml"), "[[after]]\nrun = \"make lint\"\n").unwrap();
-                std::fs::write(p.join("more.toml"), "[[before]]\nrun = \"echo hi\"\n").unwrap();
+                std::fs::write(p.join("app.toml"), "[[after]]\nrun = \"make lint\"\n").unwrap();
+                std::fs::write(p.join("other.toml"), "[[before]]\nrun = \"echo hi\"\n").unwrap();
             }
             pass(c)
         });
@@ -3538,7 +3573,7 @@ mod playbooks {
         let (f1, f2, n) = (frozen.clone(), frozen.clone(), test_runs.clone());
         let tests = flaky_tests(1, "boom");
         let env = sim_full(
-            &[("base.toml", CARGO_TEST)],
+            &[("app.toml", CARGO_TEST)],
             RunnerStatus::default(),
             jobs.clone(),
             move |c| {
@@ -3572,7 +3607,7 @@ mod playbooks {
         assert_eq!(agents(&first).len(), 2);
 
         // Playbooks edited while the runner was down never reach the resumed run.
-        write_playbooks(&env, &[("base.toml", "[[after]]\nrun = \"make lint\"\n")]);
+        write_playbooks(&env, &[("app.toml", "[[after]]\nrun = \"make lint\"\n")]);
         let tests_after = Count::default();
         let env2 = restarted(&env, jobs, tests_after.clone());
         env2.fake.sim().auto_all(super::done());
@@ -3599,7 +3634,7 @@ mod playbooks {
     #[tokio::test(start_paused = true)]
     async fn restart_at_check_result_judges_the_saved_report() {
         use millhouse::playbooks::{Selection, StepDef, StepKind};
-        let env = sim(&[("base.toml", CARGO_TEST)], passing());
+        let env = sim(&[("app.toml", CARGO_TEST)], passing());
         let id = working_with_record(&env, None, None);
         let sel = Selection {
             after: vec![StepDef {
@@ -3662,7 +3697,7 @@ mod playbooks {
             .unwrap()
             .insert("j-agent".into(), (0, String::new()));
         let env = sim_full(
-            &[("base.toml", CARGO_TEST)],
+            &[("app.toml", CARGO_TEST)],
             RunnerStatus::default(),
             jobs,
             passing(),
@@ -3702,7 +3737,7 @@ mod playbooks {
         let moved_at: Arc<Mutex<Option<usize>>> = Arc::default();
         let m = moved_at.clone();
         let env = sim_full(
-            &[("base.toml", CARGO_TEST)],
+            &[("app.toml", CARGO_TEST)],
             RunnerStatus::default(),
             Jobs::default(),
             flaky_tests(1, "boom"),
@@ -3752,7 +3787,7 @@ mod playbooks {
         let seen: Arc<Mutex<Vec<Progress>>> = Arc::default();
         let (st, s) = (status.clone(), seen.clone());
         let env = sim_full(
-            &[("base.toml", CARGO_TEST)],
+            &[("app.toml", CARGO_TEST)],
             status,
             Jobs::default(),
             flaky_tests(1, "boom"),
@@ -3799,7 +3834,7 @@ mod playbooks {
         let seen: Arc<Mutex<Vec<millhouse::runner_state::StepProgress>>> = Arc::default();
         let (st, s) = (status.clone(), seen.clone());
         let env = sim_full(
-            &[("base.toml", CARGO_TEST)],
+            &[("app.toml", CARGO_TEST)],
             status,
             Jobs::default(),
             flaky_tests(1, "boom"),
@@ -3834,7 +3869,7 @@ mod playbooks {
 
     #[tokio::test(start_paused = true)]
     async fn the_kept_session_is_the_tickets_one_session() {
-        let env = sim(&[("base.toml", README_AFTER)], passing());
+        let env = sim(&[("app.toml", README_AFTER)], passing());
         let id = queued(&env, Priority::Normal, Context::Personal);
         run_once(&env).await;
         let t = ticket(&env, &id);
@@ -6285,7 +6320,7 @@ mod session {
     #[tokio::test(start_paused = true)]
     async fn session_starts_once_per_ticket_with_the_agent_model_and_effort() {
         let env = with_playbooks(&[(
-            "base.toml",
+            "app.toml",
             "[budget]\nmodel = \"opus\"\neffort = \"high\"\n[[after]]\nname = \"review\"\ninstruction = \"Review the diff.\"\nmodel = \"sonnet\"\n",
         )]);
         let id = queued(&env, Priority::Normal, Context::Personal);
@@ -6315,7 +6350,7 @@ mod session {
     #[tokio::test(start_paused = true)]
     async fn instruction_step_fail_is_a_roadblock_and_retries_in_the_same_session() {
         let env = with_playbooks(&[(
-            "base.toml",
+            "app.toml",
             "[[after]]\nname = \"review\"\ninstruction = \"Review the diff.\"\n[roadblock]\nattempts = 1\n",
         )]);
         let id = queued(&env, Priority::Normal, Context::Personal);
@@ -6370,7 +6405,7 @@ mod session {
 
     #[tokio::test(start_paused = true)]
     async fn after_shell_steps_run_once_the_agent_reports() {
-        let env = with_playbooks(&[("base.toml", "[[after]]\nrun = \"cargo test\"\n")]);
+        let env = with_playbooks(&[("app.toml", "[[after]]\nrun = \"cargo test\"\n")]);
         let id = queued(&env, Priority::Normal, Context::Personal);
         script_run(&env.fake, done());
         run_once(&env).await;
@@ -6479,7 +6514,7 @@ mod session {
 
     #[tokio::test(start_paused = true)]
     async fn the_retry_after_a_lost_start_uses_a_fresh_uuid_when_no_session_start_was_seen() {
-        let env = with_playbooks(&[("base.toml", "[roadblock]\nattempts = 1\n")]);
+        let env = with_playbooks(&[("app.toml", "[roadblock]\nattempts = 1\n")]);
         let id = queued(&env, Priority::Normal, Context::Personal);
         script_run(&env.fake, done());
         env.fake.sim().die_at_start(&id);
@@ -6577,7 +6612,7 @@ mod session {
     #[tokio::test(start_paused = true)]
     async fn a_restart_while_steering_starts_the_session_bare() {
         let env = with_playbooks(&[(
-            "base.toml",
+            "app.toml",
             "[[after]]\nname = \"review\"\ninstruction = \"Review the diff.\"\n",
         )]);
         let id = queued(&env, Priority::Normal, Context::Personal);
@@ -6873,7 +6908,7 @@ mod session {
         let after = (1..=3)
             .map(|n| format!("[[after]]\nname = \"look{n}\"\ninstruction = \"Look {n}.\"\n"))
             .collect::<String>();
-        std::fs::write(dir.join("base.toml"), after).unwrap();
+        std::fs::write(dir.join("app.toml"), after).unwrap();
         let id = queued(&env, Priority::Normal, Context::Personal);
         script_run(&env.fake, done());
         env.runner.tick().await;
@@ -7307,7 +7342,7 @@ mod steering {
         let env = setup_full(1, PERSONAL, true, RunnerStatus::default(), POLL, |f, _| f);
         let dir = env.dir.path().join("playbooks");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("base.toml"), REVIEW).unwrap();
+        std::fs::write(dir.join("app.toml"), REVIEW).unwrap();
         env
     }
 
@@ -7493,7 +7528,7 @@ mod steering {
         );
         let dir = env.dir.path().join("playbooks");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("base.toml"), REVIEW).unwrap();
+        std::fs::write(dir.join("app.toml"), REVIEW).unwrap();
         let id = queued(&env, Priority::Normal, Context::Personal);
         script_run(&env.fake, done());
         env.fake
@@ -7793,7 +7828,7 @@ mod budgets {
 
     #[tokio::test(start_paused = true)]
     async fn max_secs_blocks_and_leaves_the_session() {
-        let env = with_playbooks(&[("base.toml", REVIEW)]);
+        let env = with_playbooks(&[("app.toml", REVIEW)]);
         let id = queued(&env, Priority::Normal, Context::Personal);
         script_run(&env.fake, done());
         env.fake.sim().replies(&id, vec![done(), AutoReply::Hang]);
@@ -7810,7 +7845,7 @@ mod budgets {
     #[tokio::test(start_paused = true)]
     async fn the_clock_stops_while_steering_or_asked() {
         // Steering: 200 s pass with a limit of 60.
-        let env = with_playbooks(&[("base.toml", REVIEW)]);
+        let env = with_playbooks(&[("app.toml", REVIEW)]);
         let id = queued(&env, Priority::Normal, Context::Personal);
         script_run(&env.fake, done());
         env.fake
@@ -7829,7 +7864,7 @@ mod budgets {
         assert_eq!(ticket(&env, &id).status, Status::InReview);
 
         // Asked: the same.
-        let env = with_playbooks(&[("base.toml", REVIEW)]);
+        let env = with_playbooks(&[("app.toml", REVIEW)]);
         let id = queued(&env, Priority::Normal, Context::Personal);
         script_run(&env.fake, done());
         env.fake
@@ -7873,7 +7908,7 @@ mod budgets {
 
     #[tokio::test(start_paused = true)]
     async fn each_prompt_step_saves_its_slice_of_the_session_file() {
-        let env = with_playbooks(&[("base.toml", REVIEW)]);
+        let env = with_playbooks(&[("app.toml", REVIEW)]);
         let id = queued(&env, Priority::Normal, Context::Personal);
         script_run(&env.fake, done());
         let text = |t: &str| {
@@ -8009,7 +8044,7 @@ mod budgets {
     #[tokio::test(start_paused = true)]
     async fn budget_passed_blocks_and_gives_no_more_steps() {
         let env = with_playbooks(&[(
-            "base.toml",
+            "app.toml",
             "[budget]\nmax_usd = 1.0\n[[after]]\nname = \"review\"\ninstruction = \"Review.\"\n",
         )]);
         let id = queued(&env, Priority::Normal, Context::Personal);
@@ -8087,7 +8122,7 @@ mod budgets {
     #[tokio::test(start_paused = true)]
     async fn spent_usd_reaches_the_run_budget_check() {
         let env = with_playbooks(&[(
-            "base.toml",
+            "app.toml",
             "[budget]\nrun_max_usd = 1.0\n[roadblock]\nattempts = 2\n",
         )]);
         let id = queued(&env, Priority::Normal, Context::Personal);
@@ -8354,7 +8389,7 @@ mod restart {
     #[tokio::test(start_paused = true)]
     async fn restart_with_next_written_types_next_once() {
         let d = down(&[(
-            "base.toml",
+            "app.toml",
             "[[after]]\nname = \"review\"\ninstruction = \"Review the diff.\"\n",
         )]);
         let env = &d.env;
@@ -8394,7 +8429,7 @@ mod restart {
     #[tokio::test(start_paused = true)]
     async fn a_step_taken_while_millhouse_was_down_is_not_given_again() {
         let d = down(&[(
-            "base.toml",
+            "app.toml",
             "[[after]]\nname = \"review\"\ninstruction = \"Review the diff.\"\n",
         )]);
         let env = &d.env;
@@ -8486,7 +8521,7 @@ mod restart {
     #[tokio::test(start_paused = true)]
     async fn restart_after_a_middle_step_was_judged_judges_it_once() {
         let d = down(&[(
-            "base.toml",
+            "app.toml",
             "[[after]]\nname = \"review\"\ninstruction = \"Review the diff.\"\n",
         )]);
         let env = &d.env;
@@ -9063,7 +9098,7 @@ mod restart {
     #[tokio::test(start_paused = true)]
     async fn a_busy_session_with_an_old_reporter_is_resumed_at_its_stop() {
         let d = down(&[(
-            "base.toml",
+            "app.toml",
             "[[after]]\nname = \"review\"\ninstruction = \"Review the diff.\"\n",
         )]);
         let env = &d.env;

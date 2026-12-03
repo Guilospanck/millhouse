@@ -1310,7 +1310,7 @@ async fn usage_readings(State(s): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::to_value(all).unwrap_or_default())
 }
 
-/// The steps the runner would run for ticket `id`, from the playbook files that fit it.
+/// The steps the runner would run for ticket `id`, from its project's playbook file.
 async fn ticket_plan(
     State(s): State<AppState>,
     ApiPath(id): ApiPath<String>,
@@ -1319,15 +1319,14 @@ async fn ticket_plan(
     let (store, dir) = (s.store.clone(), s.playbooks_dir.clone());
     let sel = blocking(move || {
         let t = store.get(&id)?;
-        let files = match dir {
-            Some(d) => playbooks::load_dir(&d).unwrap_or_else(|e| {
+        let file = match (dir, t.project.as_deref()) {
+            (Some(d), Some(p)) => playbooks::load_project(&d, p).unwrap_or_else(|e| {
                 eprintln!("millhouse: {e}");
-                Vec::new()
+                None
             }),
-            None => Vec::new(),
+            _ => None,
         };
-        let context = t.project.as_deref().and_then(|p| store.project_context(p));
-        Ok(playbooks::select(&files, &t, context))
+        Ok(playbooks::selection(file.as_ref()))
     })
     .await?;
     let kind = |k: &StepKind| match k {
