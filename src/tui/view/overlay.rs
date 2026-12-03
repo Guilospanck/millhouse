@@ -41,9 +41,21 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
             confirm_discard,
             ..
         } => {
-            let first = error.lines().next().unwrap_or_default().to_string();
-            let mut v: Vec<Line<'static>> = wrap(&first, text_w(f.area()), "")
-                .into_iter()
+            // The location is the first line, the reason the last (the toml crate's shape).
+            let mut shown: Vec<String> = Vec::new();
+            let mut it = error
+                .lines()
+                .map(crate::tui::actions::clean)
+                .filter(|l| !l.is_empty());
+            if let Some(first) = it.next() {
+                shown.push(first);
+            }
+            if let Some(last) = it.next_back() {
+                shown.push(last);
+            }
+            let mut v: Vec<Line<'static>> = shown
+                .iter()
+                .flat_map(|l| wrap(l, text_w(f.area()), ""))
                 .map(|l| Line::styled(l, theme::fg(theme::FAILED)))
                 .collect();
             v.push(Line::raw(""));
@@ -497,7 +509,7 @@ mod tests {
         let s = screen(&o, 100, 30);
         assert!(s.contains("playbook not saved"), "{s}");
         assert!(s.contains("line 3: bad key"), "{s}");
-        assert!(!s.contains("more detail"), "{s}");
+        assert!(s.contains("more detail"), "{s}");
         assert!(s.contains("enter/r reopen the editor  d discard"), "{s}");
         let o = Overlay::PlaybookError {
             project: "x".into(),
@@ -506,6 +518,25 @@ mod tests {
             confirm_discard: true,
         };
         assert!(screen(&o, 100, 30).contains("discard your edits? y/n"));
+    }
+
+    #[test]
+    fn the_failed_save_box_shows_the_reason_of_a_real_parse_error() {
+        for (text, reason) in [
+            ("colour = \"red\"\n", "unknown field"),
+            ("[[before]\nrun = \"x\"\n", "unclosed array table"),
+        ] {
+            let error = crate::playbooks::parse("p.toml", text).expect_err("must not parse");
+            let o = Overlay::PlaybookError {
+                project: "x".into(),
+                text: text.into(),
+                error: error.clone(),
+                confirm_discard: false,
+            };
+            let s = screen(&o, 120, 30);
+            assert!(s.contains("line"), "{s}");
+            assert!(s.contains(reason), "{reason}: {s}\n{error}");
+        }
     }
 
     #[test]

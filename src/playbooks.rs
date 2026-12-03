@@ -474,13 +474,18 @@ pub fn save_project(dir: &Path, project: &str, text: &str) -> Result<PlaybookFil
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let tmp = dir.join(format!("{name}.tmp-{}-{nanos}", std::process::id()));
+    // A symlinked file keeps its link: the new text goes in next to the target and replaces it.
+    let mut dest = dir.join(&name);
+    if dest.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+        dest = std::fs::canonicalize(&dest).map_err(|e| format!("playbook {name}: {e}"))?;
+    }
+    let tmp = dest.with_file_name(format!("{name}.tmp-{}-{nanos}", std::process::id()));
     let written = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&tmp)
         .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()))
-        .and_then(|()| std::fs::rename(&tmp, dir.join(&name)));
+        .and_then(|()| std::fs::rename(&tmp, &dest));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("playbook {name}: {e}"));
@@ -847,6 +852,22 @@ attempts = 3
         std::os::unix::fs::symlink("real/r.toml", d.join("a.toml")).unwrap();
         let f = load_project(&d, "a").unwrap().unwrap();
         assert_eq!((f.file.as_str(), f.attempts), ("a.toml", Some(4)));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn save_project_keeps_a_symlink_and_writes_its_target() {
+        let d = dir("savelink");
+        std::fs::create_dir_all(d.join("real")).unwrap();
+        std::fs::write(d.join("real/r.toml"), "").unwrap();
+        std::os::unix::fs::symlink("real/r.toml", d.join("a.toml")).unwrap();
+        save_project(&d, "a", "[roadblock]\nattempts = 5\n").unwrap();
+        let meta = d.join("a.toml").symlink_metadata().unwrap();
+        assert!(meta.is_symlink(), "still a link");
+        let got = std::fs::read_to_string(d.join("real/r.toml")).unwrap();
+        assert!(got.contains("attempts = 5"), "{got}");
+        let left: Vec<_> = std::fs::read_dir(d.join("real")).unwrap().collect();
+        assert_eq!(left.len(), 1, "no temp file left");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

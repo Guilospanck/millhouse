@@ -218,7 +218,7 @@ run = "git checkout -- . && git clean -fd"   # put the tree back before a retry
 attempts = 2                               # retries after the first try
 ```
 
-- One file per project: there is no `match` key. A file that still has one is an error: `playbooks are per project now: remove `match` and name the file `<project>.toml``. `roadblock.attempts` is the number of retries (default 2).
+- One file per project: there is no `match` key. A file that still has one is an error: ``playbooks are per project now: remove `match` and name the file `<project>.toml` ``. `roadblock.attempts` is the number of retries (default 2).
 - A broken file (it does not parse) blocks only the tickets of its project, with the reason `playbook <file>: <error>`; the runner never runs a ticket with fewer steps than you wrote. Other projects are not affected.
 - Phases: `before` (after the clone, before the agent), `after` (once the agent is done and its result is accepted), `on_roadblock` (before each retry). The built-in `pull request` step always comes after the last `after` step: the pull request is opened only once every check passed.
 - Step kinds, exactly one per step, plus optional `name` and `max_secs`: `run` is a shell command in the ticket's worktree (your text, never ticket text); `instruction` is a prompt to the ticket's session with your text; `skill` is a prompt that tells it to run that skill.
@@ -229,8 +229,8 @@ attempts = 2                               # retries after the first try
 
 ### Editing a playbook from the terminal app
 
-- Focus the projects part: the details part shows that project's playbook (the file's text, or the starter template when there is none, and the steps a run would use).
-- `e` on a project, or `:` then "edit playbook" in the jump box, opens the playbook in your editor. The editor is `$VISUAL`, else `$EDITOR`, else the first of `nvim`, `vim`, `nano`, `vi` found on `PATH`. The terminal app gives the screen to it and takes it back after.
+- Focus the projects part: the details part shows that project's playbook (the file name, the steps a run would use, its retries and budget, any error in the file, and a key hint; with no file it says so and shows the built-in steps).
+- `e` on a project, or `:` then "edit playbook" in the jump box, opens the playbook in your editor. The editor is `$VISUAL`, else `$EDITOR`, else the first of `nvim`, `vim`, `nano`, `vi` found on `PATH`. A `$VISUAL` or `$EDITOR` that names a program not on `PATH` is skipped, and a flash says so when no editor is found. The terminal app gives the screen to it and takes it back after.
 - You edit a private temporary copy, not the file. When you quit the editor, a copy with no change says `playbook unchanged`; a changed one is checked and saved by the server, which replaces the file in one step. An editor that exits with an error saves nothing.
 - If the check fails, an overlay shows the reason and keeps your text: `enter` or `r` reopens the editor on it, `d` (or `esc`, then `y`) discards it.
 - Over HTTP, behind the token: `GET /api/projects/<name>/playbook` and `PUT /api/projects/<name>/playbook` (body: the file's text). Errors: 400 invalid project name, 404 unknown project, 413 over 64 KiB, 422 the file does not parse (`{"error"}`), 503 when the server has no playbooks folder. A saved file sends a change event, so other views refresh.

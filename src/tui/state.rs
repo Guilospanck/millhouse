@@ -321,10 +321,17 @@ impl App {
     /// (its project) or the board and agents (their ticket); moving to details changes nothing.
     pub fn focus_changed(&mut self, to: crate::tui::layout::Part) {
         use crate::tui::layout::Part;
+        let was = self.details_project;
         match to {
             Part::Left => self.details_project = true,
             Part::Board | Part::Live => self.details_project = false,
             Part::Details => {}
+        }
+        if was != self.details_project {
+            // The two views do not share a scroll or a selected step.
+            self.details_scroll = 0;
+            self.details_step = None;
+            self.details_shown.set(None);
         }
     }
 
@@ -755,5 +762,17 @@ mod focus_tests {
         a.focus_changed(Part::Left);
         a.focus_changed(Part::Live);
         assert!(!a.details_project);
+    }
+
+    #[test]
+    fn a_flip_resets_the_details_scroll_and_step() {
+        let mut a = App::new();
+        a.focus_changed(Part::Board);
+        a.details_scroll = 7;
+        a.details_step = Some(2);
+        a.focus_changed(Part::Details);
+        assert_eq!((a.details_scroll, a.details_step), (7, Some(2)));
+        a.focus_changed(Part::Left);
+        assert_eq!((a.details_scroll, a.details_step), (0, None));
     }
 }

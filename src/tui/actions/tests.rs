@@ -2643,6 +2643,24 @@ async fn enter_on_a_selected_row_is_the_steps_action_and_not_open() {
 }
 
 #[tokio::test]
+async fn in_a_project_view_j_k_only_scroll_and_enter_does_nothing() {
+    let mut f = steps_fix();
+    f.app.project = Some("p".into());
+    f.app.details_project = true;
+    f.app.followed = None;
+    f.app.details_scroll = 0;
+    f.key(KeyCode::Char('j')).await;
+    f.key(KeyCode::Char('j')).await;
+    assert_eq!(f.app.details_step, None, "no hidden step is selected");
+    assert_eq!(f.app.details_scroll, 2);
+    f.key(KeyCode::Char('k')).await;
+    assert_eq!(f.app.details_scroll, 1);
+    f.key(KeyCode::Enter).await;
+    assert!(f.ui.overlay.is_none(), "no reader");
+    assert_eq!(f.app.followed, None, "no open");
+}
+
+#[tokio::test]
 async fn esc_returns_focus_and_not_into_the_session() {
     use crate::tui::steps::{RunRef, StepRow, StepState};
     let mut f = fix();

@@ -1329,15 +1329,23 @@ fn click(app: &mut App, layout: &mut Layout, ui: &mut Ui, h: Hit, now: Instant) 
     }
 }
 
+/// The details part shows a project's playbook, not the ticket.
+fn shows_project(app: &App) -> bool {
+    app.details_project && app.project.is_some()
+}
+
 /// `j`/`k` in the details: over the steps summary's rows, else scroll.
 fn details_move(app: &mut App, down: bool) {
     if let Some(s) = app.details_shown.take() {
         app.details_scroll = s;
     }
-    let n = app
-        .ticket
-        .as_deref()
-        .map_or(0, |id| crate::tui::steps::step_rows(app, id).len());
+    let n = if shows_project(app) {
+        0
+    } else {
+        app.ticket
+            .as_deref()
+            .map_or(0, |id| crate::tui::steps::step_rows(app, id).len())
+    };
     if n == 0 {
         app.details_scroll = if down {
             app.details_scroll + 1
@@ -1359,6 +1367,9 @@ fn details_move(app: &mut App, down: bool) {
 /// its reader; a Claude step that is running points to its session instead.
 fn step_enter(app: &mut App, now: Instant) -> Option<Action> {
     use crate::tui::steps::{StepState, step_rows};
+    if shows_project(app) {
+        return None;
+    }
     // No row selected (or none to select): `enter` is what it was, the ticket's `Open`.
     let (Some(sel), Some(id)) = (app.details_step, app.ticket.clone()) else {
         return Some(Action::Open);

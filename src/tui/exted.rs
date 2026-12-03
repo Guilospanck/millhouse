@@ -86,7 +86,6 @@ pub fn editor_argv(
 
 /// Whether `program` is a path to an executable file, or a name found in a `PATH` folder.
 pub fn program_on_path(program: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
     let ok = |p: &Path| {
         p.metadata()
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)

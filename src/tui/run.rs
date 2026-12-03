@@ -911,6 +911,9 @@ async fn event_loop(
                     terminal,
                 )
                 .await;
+                // A ctrl-c meant for the editor (`code --wait`) was buffered by the old
+                // future: drop it, so only a signal from now on quits.
+                stop.set(signalled());
                 continue;
             }
             if let Job::Mcp { computer, what } = &job {
