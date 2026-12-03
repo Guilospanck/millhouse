@@ -408,6 +408,11 @@ fn tid(id: &str) -> Result<TicketId, String> {
     id.parse::<TicketId>().map_err(|e| e.to_string())
 }
 
+/// Ticket `id`'s flat name, the name of its folders on the host (share, message images).
+fn flat_of(id: &str) -> io::Result<String> {
+    tid(id).map(|t| t.flat()).map_err(io::Error::other)
+}
+
 /// `prefix` followed by the end of `detail`, at most `REASON_MAX_CHARS` chars in all:
 /// for job output and other text whose last part matters most. The prefix (a stage
 /// name, a short label) is kept whole when it fits.
@@ -969,11 +974,11 @@ pub fn shares_dir(home: &Path) -> PathBuf {
 }
 /// The folder inside a sandbox's share folder; osh mounts it at `/sandbox/attachments`.
 const SHARE_FOLDER: &str = "attachments";
-/// The folder under the shares folder holding each ticket's message images, at `<id>/`.
+/// The folder under the shares folder holding each ticket's message images, at `<flat>/`.
 /// It is never shared: an image is copied into the ticket's share folder, at
 /// [`SHARE_IMAGES`], right before a line that carries it is written.
 const IMAGES_DIR: &str = ".message-images";
-/// The folder of a ticket's share folder (`<share>/<id>/`) that a message's images are
+/// The folder of a ticket's share folder (`<share>/<flat>/`) that a message's images are
 /// copied to.
 const SHARE_IMAGES: &str = "messages";
 /// The folder of a ticket's share folder that images pasted into its session go to.
@@ -1001,7 +1006,7 @@ fn copy_images(from: &Path, to: &Path, refs: &[ImageRef]) -> io::Result<Vec<Imag
 /// Remove `<id>/` from every sandbox's share folder under `shares` except `keep`: a ticket
 /// moved to another project must not leave its files where that sandbox's tickets can
 /// read them. Only a direct child named exactly `id` goes; a link is removed, never followed.
-fn remove_from_other_shares(shares: &Path, keep: &Path, id: &str) -> io::Result<()> {
+fn remove_from_other_shares(shares: &Path, keep: &Path, flat: &str) -> io::Result<()> {
     let sandboxes = match std::fs::read_dir(shares) {
         Ok(d) => d,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -1012,7 +1017,7 @@ fn remove_from_other_shares(shares: &Path, keep: &Path, id: &str) -> io::Result<
         if share == keep {
             continue;
         }
-        remove_share_entry(&share.join(id))?;
+        remove_share_entry(&share.join(flat))?;
     }
     Ok(())
 }
@@ -1059,8 +1064,8 @@ fn needs_cleanup(t: &Ticket) -> bool {
 /// Symlinks and sub-folders are skipped: a link could point at a host file outside the
 /// ticket's folder. Folders are made with the default mode, as the store's are, so the
 /// sandbox user can read them through the share.
-fn stage_files(share: &Path, id: &str, from: Option<&PathBuf>) -> io::Result<()> {
-    let to = share.join(id);
+fn stage_files(share: &Path, flat: &str, from: Option<&PathBuf>) -> io::Result<()> {
+    let to = share.join(flat);
     // Everything goes but the message and pasted images (`SHARE_IMAGES`, `SHARE_PANE`),
     // kept until done; a link is removed, never followed.
     match std::fs::symlink_metadata(&to) {
@@ -1196,6 +1201,38 @@ impl<T: OshTransport> Runner<T> {
                 typers: Default::default(),
                 create_wait: extras.create_wait,
             }),
+        }
+    }
+
+    /// Ticket `from` moved to another project and is now `to`: its saved runs, its kept
+    /// state and its message images follow it. Blocking (file work). Each failure is
+    /// printed and does not stop the others.
+    pub fn ticket_moved(&self, from: &str, to: &str) {
+        let fail = |what: &str, e: &dyn std::fmt::Display| {
+            eprintln!("millhouse: runner: {from} -> {to}: {what}: {e}");
+        };
+        if let Some(t) = &self.inner.transcripts
+            && let Err(e) = t.rename_ticket(from, to)
+        {
+            fail("saved runs", &e);
+        }
+        if let Err(e) = self.inner.state.rename_ticket(from, to) {
+            fail("kept state", &e);
+        }
+        if let (Some(a), Some(b)) = (self.images_dir(from), self.images_dir(to))
+            && a.exists()
+        {
+            let moved = if b.exists() {
+                Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "the new name already has images",
+                ))
+            } else {
+                std::fs::rename(&a, &b)
+            };
+            if let Err(e) = moved {
+                fail("message images", &e);
+            }
         }
     }
 
@@ -1383,11 +1420,14 @@ impl<T: OshTransport> Runner<T> {
                 candidates.clone()
             };
             for share in shares.iter().filter_map(|n| self.share_dir(n)) {
-                let id = t.id.clone();
-                let gone = tokio::task::spawn_blocking(move || remove_share_entry(&share.join(id)))
-                    .await
-                    .map_err(io::Error::other)
-                    .and_then(|r| r);
+                let Ok(flat) = flat_of(&t.id) else {
+                    continue;
+                };
+                let gone =
+                    tokio::task::spawn_blocking(move || remove_share_entry(&share.join(flat)))
+                        .await
+                        .map_err(io::Error::other)
+                        .and_then(|r| r);
                 if let Err(e) = gone {
                     eprintln!(
                         "millhouse: runner: {}: cleanup: attachments copy: {e}",
@@ -1558,7 +1598,8 @@ impl<T: OshTransport> Runner<T> {
         let ids: Vec<String> = match tokio::task::spawn_blocking(move || {
             std::fs::read_dir(dir).map(|d| {
                 d.filter_map(|e| e.ok())
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter_map(|e| TicketId::from_flat(&e.file_name().to_string_lossy()))
+                    .map(|t| t.to_string())
                     .collect()
             })
         })
@@ -1742,7 +1783,7 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// Put an image pasted into ticket `id`'s session into the ticket's share folder, at
-    /// `<share>/<id>/pane/`, and give its path as the sandbox sees it. Refused for a `done`
+    /// `<share>/<flat>/pane/`, and give its path as the sandbox sees it. Refused for a `done`
     /// ticket and for one tagged `no-attachments`.
     pub async fn pane_image(&self, id: &str, image: NewImage) -> Result<String, MessageError> {
         let id2 = id.to_string();
@@ -1766,7 +1807,8 @@ impl<T: OshTransport> Runner<T> {
             ));
         };
         let name = format!("{}.{}", new_uuid(), image_ext(image.media_type));
-        let dir = share.join(id).join(SHARE_PANE);
+        let flat = flat_of(id).map_err(|e| MessageError::Unsent(e.to_string()))?;
+        let dir = share.join(&flat).join(SHARE_PANE);
         let (file, data) = (dir.join(&name), image.data);
         tokio::task::spawn_blocking(move || {
             std::fs::create_dir_all(&dir)?;
@@ -1775,7 +1817,9 @@ impl<T: OshTransport> Runner<T> {
         .await
         .map_err(|e| MessageError::Store(e.to_string()))?
         .map_err(|e| MessageError::Store(format!("cannot keep the image: {e}")))?;
-        Ok(format!("/sandbox/{SHARE_FOLDER}/{id}/{SHARE_PANE}/{name}"))
+        Ok(format!(
+            "/sandbox/{SHARE_FOLDER}/{flat}/{SHARE_PANE}/{name}"
+        ))
     }
 
     /// Make sure ticket `id`'s tmux session is there for a client to attach to, and say
@@ -2915,8 +2959,10 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// Where ticket `id`'s message images are kept; `None` without a shares folder.
+    /// `None` too for an id that is no full ticket name.
     fn images_dir(&self, id: &str) -> Option<PathBuf> {
-        Some(self.inner.shares_dir.as_ref()?.join(IMAGES_DIR).join(id))
+        let flat = flat_of(id).ok()?;
+        Some(self.inner.shares_dir.as_ref()?.join(IMAGES_DIR).join(flat))
     }
 
     /// Keep `images` of a message to ticket `id` as files, each `<time>-<n>.<ext>`.
@@ -2959,7 +3005,7 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// Put `refs` of ticket `id` into `sandbox`'s share folder, at
-    /// `<share>/<id>/messages/`, and give each as the sandbox sees it. An image no longer
+    /// `<share>/<flat>/messages/`, and give each as the sandbox sees it. An image no longer
     /// kept is left out, and logged.
     async fn stage_images(
         &self,
@@ -2970,10 +3016,11 @@ impl<T: OshTransport> Runner<T> {
         if refs.is_empty() {
             return Ok(Vec::new());
         }
+        let flat = flat_of(id)?;
         let (Some(from), Some(share)) = (self.images_dir(id), self.share_dir(sandbox)) else {
             return Err(io::Error::other("the runner has no shares folder"));
         };
-        let to = share.join(id).join(SHARE_IMAGES);
+        let to = share.join(&flat).join(SHARE_IMAGES);
         let all = refs.to_vec();
         let gone = tokio::task::spawn_blocking(move || copy_images(&from, &to, &all))
             .await
@@ -2993,7 +3040,7 @@ impl<T: OshTransport> Runner<T> {
             .iter()
             .filter(|r| !gone.contains(r))
             .map(|r| LineImage {
-                path: format!("/sandbox/{SHARE_FOLDER}/{id}/{SHARE_IMAGES}/{}", r.file),
+                path: format!("/sandbox/{SHARE_FOLDER}/{flat}/{SHARE_IMAGES}/{}", r.file),
                 media_type: r.media_type.clone(),
                 name: r.name.clone(),
             })
@@ -3102,12 +3149,15 @@ impl<T: OshTransport> Runner<T> {
             AttachmentNote::Skipped
         } else {
             AttachmentNote::Provided {
-                dir: format!("/sandbox/{SHARE_FOLDER}/{}", t.id),
+                dir: format!(
+                    "/sandbox/{SHARE_FOLDER}/{}",
+                    flat_of(&t.id).unwrap_or_default()
+                ),
             }
         }
     }
 
-    /// Put the ticket's attachments into the sandbox's share folder at `<id>/`, replacing
+    /// Put the ticket's attachments into the sandbox's share folder at `<flat>/`, replacing
     /// what an earlier run left there (so a removed attachment does not linger). A ticket
     /// without files or with the tag `no-attachments` leaves the folder empty.
     async fn stage_attachments(&self, t: &Ticket, sandbox: &str) -> io::Result<AttachmentNote> {
@@ -3115,15 +3165,19 @@ impl<T: OshTransport> Runner<T> {
         let Some(share) = self.share_dir(sandbox) else {
             return Ok(note);
         };
-        let from = self.inner.store.dir().join(format!("{}.attachments", t.id));
-        let id = t.id.clone();
+        let from = self
+            .inner
+            .store
+            .attachments_folder(&t.id)
+            .map_err(io::Error::other)?;
+        let flat = flat_of(&t.id)?;
         let copy = matches!(note, AttachmentNote::Provided { .. });
         let shares = self.inner.shares_dir.clone();
         tokio::task::spawn_blocking(move || {
             if let Some(shares) = shares {
-                remove_from_other_shares(&shares, &share, &id)?;
+                remove_from_other_shares(&shares, &share, &flat)?;
             }
-            stage_files(&share, &id, copy.then_some(&from))
+            stage_files(&share, &flat, copy.then_some(&from))
         })
         .await
         .map_err(io::Error::other)??;
@@ -4856,6 +4910,7 @@ impl<T: OshTransport> Runner<T> {
         if held.is_empty() {
             return Ok(false);
         }
+        let t_id = tid(id)?;
         let mut parts = Vec::new();
         for (n, q) in held.iter().enumerate() {
             let staged = self
@@ -4869,7 +4924,6 @@ impl<T: OshTransport> Runner<T> {
             }
             parts.push(line);
         }
-        let t_id = tid(id)?;
         self.inner
             .ctl
             .type_text(sandbox, &t_id, f, &parts.join("\n\n"))

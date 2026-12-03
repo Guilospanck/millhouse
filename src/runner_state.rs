@@ -373,6 +373,33 @@ impl RunnerState {
         Ok(())
     }
 
+    /// A ticket moved to another project: move its run record (its `ticket` becomes `to`)
+    /// and its kept state under the new name, persisted once. The kept Claude session is
+    /// dropped: it belongs to the old project's sandbox, which is left as it is.
+    pub fn rename_ticket(&self, from: &str, to: &str) -> io::Result<()> {
+        let mut g = self.lock();
+        let mut next = g.clone();
+        let mut changed = false;
+        if let Some(mut r) = next.runs.remove(from) {
+            r.ticket = to.to_string();
+            next.runs.insert(to.to_string(), r);
+            changed = true;
+        }
+        if let Some(mut t) = next.tickets.remove(from) {
+            t.session = None;
+            if t != TicketState::default() {
+                next.tickets.insert(to.to_string(), t);
+            }
+            changed = true;
+        }
+        if !changed {
+            return Ok(());
+        }
+        self.persist(&next)?;
+        *g = next;
+        Ok(())
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Data> {
         self.inner.records.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -439,6 +466,39 @@ mod tests {
         let s3 = RunnerState::open(p).unwrap();
         assert_eq!(s3.get("a"), None);
         assert_eq!(s3.get("b"), Some(rec("b")));
+    }
+
+    #[test]
+    fn rename_ticket_moves_record_and_state_and_drops_the_session() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("state.json");
+        let s = RunnerState::open(p.clone()).unwrap();
+        s.put(rec("a/T-0003")).unwrap();
+        s.update_ticket("a/T-0003", |t| {
+            t.session = Some(KeptSession {
+                id: "u".into(),
+                step: "s".into(),
+                cost_usd: 0.0,
+                transcript: None,
+                started: true,
+            });
+            t.queue.push(Queued {
+                text: "hi".into(),
+                target: None,
+                queued_at: OffsetDateTime::UNIX_EPOCH,
+                images: vec![],
+            });
+        })
+        .unwrap();
+        s.rename_ticket("a/T-0003", "b/T-0001").unwrap();
+        let s = RunnerState::open(p).unwrap();
+        assert_eq!(s.get("b/T-0001").unwrap().ticket, "b/T-0001");
+        let t = s.ticket("b/T-0001");
+        assert_eq!(t.session, None);
+        assert_eq!(t.queue.len(), 1);
+        assert_eq!(s.get("a/T-0003"), None);
+        assert_eq!(s.ticket("a/T-0003"), TicketState::default());
+        assert_eq!(s.tickets().len(), 1);
     }
 
     #[test]

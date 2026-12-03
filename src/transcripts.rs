@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use crate::live::{ClaudeParser, Event, OutputParser};
+use crate::ticket_id::TicketId;
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime, PrimitiveDateTime};
 
@@ -187,7 +188,25 @@ impl Transcripts {
     }
 
     fn ticket_dir(&self, ticket: &str) -> io::Result<PathBuf> {
-        Ok(self.home.join(RUNS_DIR).join(checked(ticket, "ticket id")?))
+        let id: TicketId = ticket.parse().map_err(|_| invalid("ticket id"))?;
+        Ok(self.home.join(RUNS_DIR).join(id.flat()))
+    }
+
+    /// Move the saved runs of ticket `from` to ticket `to` (a ticket that moved to another
+    /// project). Nothing saved is fine; a target that already has runs is an error and
+    /// nothing is moved.
+    pub fn rename_ticket(&self, from: &str, to: &str) -> io::Result<()> {
+        let (from, to) = (self.ticket_dir(from)?, self.ticket_dir(to)?);
+        if !from.exists() {
+            return Ok(());
+        }
+        if to.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the new name already has saved runs",
+            ));
+        }
+        fs::rename(from, to)
     }
 
     fn run_dir(&self, ticket: &str, run_start: &str) -> io::Result<PathBuf> {
@@ -650,7 +669,7 @@ mod tests {
     }
 
     fn save(t: &Transcripts, run: &str, index: usize, job: &str, text: &str) {
-        let mut w = t.writer("T-1", run, index, job).unwrap();
+        let mut w = t.writer("p/T-0001", run, index, job).unwrap();
         w.write(text).unwrap();
         w.finish(meta(index, job)).unwrap();
     }
@@ -660,7 +679,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let t = Transcripts::new(d.path());
         save(&t, "20260101T000000", 2, "j-1", "{\"a\":1}\n{\"b\":2}\n");
-        let runs = t.runs("T-1");
+        let runs = t.runs("p/T-0001");
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].started, "20260101T000000");
         let s = &runs[0].steps[0];
@@ -668,10 +687,10 @@ mod tests {
         assert_eq!(s.bytes, 16);
         assert_eq!((s.turns, s.outcome.as_deref()), (Some(3), Some("success")));
         assert_eq!(
-            t.read("T-1", "20260101T000000", &s.file).unwrap(),
+            t.read("p/T-0001", "20260101T000000", &s.file).unwrap(),
             "{\"a\":1}\n{\"b\":2}\n"
         );
-        assert!(t.runs("T-2").is_empty());
+        assert!(t.runs("p/T-0002").is_empty());
     }
 
     #[test]
@@ -680,7 +699,7 @@ mod tests {
         let t = Transcripts::new(d.path());
         save(&t, "20260101T000000", 1, "a", "x\n");
         save(&t, "20260301T000000", 1, "a", "x\n");
-        let starts: Vec<_> = t.runs("T-1").into_iter().map(|r| r.started).collect();
+        let starts: Vec<_> = t.runs("p/T-0001").into_iter().map(|r| r.started).collect();
         assert_eq!(starts, ["20260301T000000", "20260101T000000"]);
     }
 
@@ -690,32 +709,34 @@ mod tests {
         let t = Transcripts::new(d.path());
         save(&t, "20260101T000000", 2, "j-1", "first\n");
         save(&t, "20260101T000000", 2, "j-2", "second\n");
-        let steps = &t.runs("T-1")[0].steps;
+        let steps = &t.runs("p/T-0001")[0].steps;
         assert_eq!(steps.len(), 2);
         assert_ne!(steps[0].file, steps[1].file);
         assert_eq!(
-            t.read("T-1", "20260101T000000", &steps[0].file).unwrap(),
+            t.read("p/T-0001", "20260101T000000", &steps[0].file)
+                .unwrap(),
             "first\n"
         );
         assert_eq!(
-            t.read("T-1", "20260101T000000", &steps[1].file).unwrap(),
+            t.read("p/T-0001", "20260101T000000", &steps[1].file)
+                .unwrap(),
             "second\n"
         );
         // The same job again is the same file, not a third.
         save(&t, "20260101T000000", 2, "j-2", "again\n");
-        assert_eq!(t.runs("T-1")[0].steps.len(), 2);
+        assert_eq!(t.runs("p/T-0001")[0].steps.len(), 2);
     }
 
     #[test]
     fn saving_stops_at_the_cap_with_one_note_line() {
         let d = tempfile::tempdir().unwrap();
         let t = Transcripts::with_cap(d.path(), 12);
-        let mut w = t.writer("T-1", "20260101T000000", 1, "j").unwrap();
+        let mut w = t.writer("p/T-0001", "20260101T000000", 1, "j").unwrap();
         for _ in 0..4 {
             w.write("aaaa\n").unwrap();
         }
         w.finish(meta(1, "j")).unwrap();
-        let s = t.read("T-1", "20260101T000000", "01-j.jsonl").unwrap();
+        let s = t.read("p/T-0001", "20260101T000000", "01-j.jsonl").unwrap();
         assert_eq!(
             s,
             format!("aaaa\naaaa\naa\n{CUT_NOTE}\n"),
@@ -729,10 +750,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let t = Transcripts::new(d.path());
         save(&t, "20260101T000000", 1, "j", "x\n");
-        let run = d.path().join("runs/T-1/20260101T000000");
+        let run = d.path().join("runs/p-T-0001/20260101T000000");
         for dir in [
             d.path().join("runs"),
-            d.path().join("runs/T-1"),
+            d.path().join("runs/p-T-0001"),
             run.clone(),
         ] {
             assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700, "{dir:?}");
@@ -754,20 +775,32 @@ mod tests {
         std::fs::write(d.path().join("secret"), "s").unwrap();
         for bad in ["..", "/etc/passwd", "a/b", ".hidden", "", "a b"] {
             assert!(t.writer(bad, "20260101T000000", 1, "j").is_err(), "{bad}");
-            assert!(t.writer("T-1", bad, 1, "j").is_err(), "{bad}");
+            assert!(t.writer("p/T-0001", bad, 1, "j").is_err(), "{bad}");
             assert!(
                 t.read(bad, "20260101T000000", "01-j.jsonl").is_err(),
                 "{bad}"
             );
-            assert!(t.read("T-1", bad, "01-j.jsonl").is_err(), "{bad}");
-            assert!(t.read("T-1", "20260101T000000", bad).is_err(), "{bad}");
+            assert!(t.read("p/T-0001", bad, "01-j.jsonl").is_err(), "{bad}");
+            assert!(t.read("p/T-0001", "20260101T000000", bad).is_err(), "{bad}");
+            assert!(t.runs(bad).is_empty(), "{bad}");
+        }
+        // A bare number or a name with a path in it is no ticket.
+        for bad in ["T-0001", "a/b/T-0001"] {
+            assert!(t.writer(bad, "20260101T000000", 1, "j").is_err(), "{bad}");
             assert!(t.runs(bad).is_empty(), "{bad}");
         }
         // A real file that run.json does not list, and a listed-looking path.
-        std::fs::write(d.path().join("runs/T-1/20260101T000000/other.jsonl"), "s").unwrap();
-        assert!(t.read("T-1", "20260101T000000", "other.jsonl").is_err());
-        assert!(t.read("T-1", "20260101T000000", "run.json").is_err());
-        assert!(t.read("T-1", "20260101T000000", "01-j.jsonl").is_ok());
+        std::fs::write(
+            d.path().join("runs/p-T-0001/20260101T000000/other.jsonl"),
+            "s",
+        )
+        .unwrap();
+        assert!(
+            t.read("p/T-0001", "20260101T000000", "other.jsonl")
+                .is_err()
+        );
+        assert!(t.read("p/T-0001", "20260101T000000", "run.json").is_err());
+        assert!(t.read("p/T-0001", "20260101T000000", "01-j.jsonl").is_ok());
     }
 
     #[test]
@@ -779,12 +812,12 @@ mod tests {
         let now = time::macros::datetime!(2026-02-20 00:00 UTC);
         // 30 days before the 20th of February is the 21st of January.
         assert_eq!(t.prune(30, now), 1);
-        let starts: Vec<_> = t.runs("T-1").into_iter().map(|r| r.started).collect();
+        let starts: Vec<_> = t.runs("p/T-0001").into_iter().map(|r| r.started).collect();
         assert_eq!(starts, ["20260210T000000"]);
         // A folder that is not a run start stays.
-        std::fs::create_dir(d.path().join("runs/T-1/notes")).unwrap();
+        std::fs::create_dir(d.path().join("runs/p-T-0001/notes")).unwrap();
         assert_eq!(t.prune(1, now), 1);
-        assert!(d.path().join("runs/T-1/notes").exists());
+        assert!(d.path().join("runs/p-T-0001/notes").exists());
     }
 
     #[test]
@@ -793,7 +826,7 @@ mod tests {
         let t = Transcripts::new(d.path());
         save(&t, "20200101T000000", 1, "j", "old\n");
         assert_eq!(t.prune(0, OffsetDateTime::now_utc()), 0);
-        assert_eq!(t.runs("T-1").len(), 1);
+        assert_eq!(t.runs("p/T-0001").len(), 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -804,16 +837,16 @@ mod tests {
         let every = std::time::Duration::from_secs(24 * 3600);
         let task = tokio::spawn(prune_every(t.clone(), 30, every));
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        assert!(t.runs("T-1").is_empty(), "pruned at start");
+        assert!(t.runs("p/T-0001").is_empty(), "pruned at start");
         save(&t, "20200102T000000", 1, "j", "old\n");
         tokio::time::sleep(every).await;
-        assert!(t.runs("T-1").is_empty(), "pruned after a day");
+        assert!(t.runs("p/T-0001").is_empty(), "pruned after a day");
         task.abort();
     }
 
     /// The names of the files in the run's folder.
     fn files_in(d: &Path, run: &str) -> Vec<String> {
-        let mut v: Vec<String> = fs::read_dir(d.join("runs/T-1").join(run))
+        let mut v: Vec<String> = fs::read_dir(d.join("runs/p-T-0001").join(run))
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
@@ -825,7 +858,7 @@ mod tests {
     fn a_step_being_saved_has_no_file_by_its_name_until_finished() {
         let d = tempfile::tempdir().unwrap();
         let t = Transcripts::new(d.path());
-        let mut w = t.writer("T-1", "20260101T000000", 1, "j").unwrap();
+        let mut w = t.writer("p/T-0001", "20260101T000000", 1, "j").unwrap();
         w.write("x\n").unwrap();
         let during = files_in(d.path(), "20260101T000000");
         assert!(!during.contains(&"01-j.jsonl".to_string()), "{during:?}");
@@ -837,14 +870,14 @@ mod tests {
             ["01-j.jsonl", "run.json"]
         );
         // A save given up leaves nothing behind.
-        let mut w = t.writer("T-1", "20260101T000000", 2, "k").unwrap();
+        let mut w = t.writer("p/T-0001", "20260101T000000", 2, "k").unwrap();
         w.write("y\n").unwrap();
         drop(w);
         assert_eq!(
             files_in(d.path(), "20260101T000000"),
             ["01-j.jsonl", "run.json"]
         );
-        assert_eq!(t.runs("T-1")[0].steps.len(), 1);
+        assert_eq!(t.runs("p/T-0001")[0].steps.len(), 1);
     }
 
     #[test]
@@ -858,7 +891,7 @@ mod tests {
                 let (t, barrier) = (t.clone(), barrier.clone());
                 std::thread::spawn(move || {
                     let job = format!("j{i}");
-                    let mut w = t.writer("T-1", "20260101T000000", i, &job).unwrap();
+                    let mut w = t.writer("p/T-0001", "20260101T000000", i, &job).unwrap();
                     w.write("x\n").unwrap();
                     barrier.wait();
                     w.finish(meta(i, &job)).unwrap();
@@ -868,7 +901,7 @@ mod tests {
         for th in threads {
             th.join().unwrap();
         }
-        assert_eq!(t.runs("T-1")[0].steps.len(), n);
+        assert_eq!(t.runs("p/T-0001")[0].steps.len(), n);
     }
 
     #[test]
@@ -876,7 +909,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let t = Transcripts::new(d.path());
         save(&t, "20260210T000000", 1, "j", "kept\n");
-        let run = d.path().join("runs/T-1/20260210T000000");
+        let run = d.path().join("runs/p-T-0001/20260210T000000");
         let stale = run.join(format!("02-k.jsonl.1-1{TEMP_SUFFIX}"));
         let fresh = run.join(format!("03-l.jsonl.1-2{TEMP_SUFFIX}"));
         let own = run.join(format!("04-m.jsonl.{}-7{TEMP_SUFFIX}", std::process::id()));
@@ -898,7 +931,7 @@ mod tests {
         assert!(own.exists(), "a file of this process stays, however old");
         assert!(fresh.exists(), "a save still being written stays");
         assert!(run.join("01-j.jsonl").exists());
-        assert_eq!(t.runs("T-1")[0].steps.len(), 1);
+        assert_eq!(t.runs("p/T-0001")[0].steps.len(), 1);
     }
 
     #[test]
@@ -906,13 +939,13 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let t = Transcripts::new(d.path());
         save(&t, "20260101T000000", 1, "j", "x\n");
-        let run = d.path().join("runs/T-1/20260101T000000");
+        let run = d.path().join("runs/p-T-0001/20260101T000000");
         std::fs::write(run.join("run.json"), "{not json").unwrap();
-        assert!(t.runs("T-1").is_empty());
-        assert!(t.read("T-1", "20260101T000000", "01-j.jsonl").is_err());
+        assert!(t.runs("p/T-0001").is_empty());
+        assert!(t.read("p/T-0001", "20260101T000000", "01-j.jsonl").is_err());
         // A new step in that run starts the list again.
         save(&t, "20260101T000000", 2, "k", "y\n");
-        assert_eq!(t.runs("T-1")[0].steps.len(), 1);
+        assert_eq!(t.runs("p/T-0001")[0].steps.len(), 1);
     }
 
     /// `n` text lines, one event each.
@@ -944,7 +977,7 @@ mod tests {
             let mut after = 0;
             loop {
                 let (events, next) = t
-                    .read_page("T-1", "20260101T000000", "01-j.jsonl", after, limit)
+                    .read_page("p/T-0001", "20260101T000000", "01-j.jsonl", after, limit)
                     .unwrap();
                 assert!(events.len() <= limit);
                 got.extend(events);
@@ -963,7 +996,7 @@ mod tests {
         let t = Transcripts::new(d.path());
         let text = lines(1600);
         save(&t, "20260101T000000", 1, "j", &text);
-        let marks = t.runs("T-1")[0].steps[0].marks.clone();
+        let marks = t.runs("p/T-0001")[0].steps[0].marks.clone();
         assert_eq!(
             marks.iter().map(|m| m.seq).collect::<Vec<_>>(),
             vec![500, 1000, 1500]
@@ -975,7 +1008,7 @@ mod tests {
         assert_eq!(m.seq, 1000);
         assert!(nearest_mark(&marks, 499).is_none());
         let (events, next) = t
-            .read_page("T-1", "20260101T000000", "01-j.jsonl", 1200, 3)
+            .read_page("p/T-0001", "20260101T000000", "01-j.jsonl", 1200, 3)
             .unwrap();
         assert_eq!(seqs(&events), vec![1201, 1202, 1203]);
         assert_eq!(next, Some(1203));
@@ -993,7 +1026,7 @@ mod tests {
         save(&t, "20260101T000000", 1, "j", &text);
         let whole = crate::live::events_of(&text);
         let (events, _) = t
-            .read_page("T-1", "20260101T000000", "01-j.jsonl", 700, 500)
+            .read_page("p/T-0001", "20260101T000000", "01-j.jsonl", 700, 500)
             .unwrap();
         let want: Vec<_> = whole
             .into_iter()
@@ -1009,13 +1042,13 @@ mod tests {
         let t = Transcripts::new(d.path());
         let text = lines(600);
         save(&t, "20260101T000000", 1, "j", &text);
-        let run = d.path().join("runs/T-1/20260101T000000/run.json");
+        let run = d.path().join("runs/p-T-0001/20260101T000000/run.json");
         let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&run).unwrap()).unwrap();
         v["steps"][0].as_object_mut().unwrap().remove("marks");
         fs::write(&run, serde_json::to_vec(&v).unwrap()).unwrap();
-        assert!(t.runs("T-1")[0].steps[0].marks.is_empty());
+        assert!(t.runs("p/T-0001")[0].steps[0].marks.is_empty());
         let (events, next) = t
-            .read_page("T-1", "20260101T000000", "01-j.jsonl", 550, 100)
+            .read_page("p/T-0001", "20260101T000000", "01-j.jsonl", 550, 100)
             .unwrap();
         assert_eq!(seqs(&events), (551..=600).collect::<Vec<_>>());
         assert_eq!(next, None);
@@ -1027,11 +1060,11 @@ mod tests {
         let t = Transcripts::new(d.path());
         save(&t, "20260101T000000", 1, "j", &lines(2));
         assert!(
-            t.read_page("T-1", "20260101T000000", "nope.jsonl", 0, 5)
+            t.read_page("p/T-0001", "20260101T000000", "nope.jsonl", 0, 5)
                 .is_none()
         );
         assert!(
-            t.read_page("T-1", "20260101T000000", "../x", 0, 5)
+            t.read_page("p/T-0001", "20260101T000000", "../x", 0, 5)
                 .is_none()
         );
     }
@@ -1097,14 +1130,14 @@ mod tests {
         let line = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"old"}]}}"#;
         save(&t, "20260101T000000", 1, "j", &format!("{line}\n"));
         // An entry saved before `format` existed has none in its run.json.
-        let run = d.path().join("runs/T-1/20260101T000000/run.json");
+        let run = d.path().join("runs/p-T-0001/20260101T000000/run.json");
         let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&run).unwrap()).unwrap();
         v["steps"][0].as_object_mut().unwrap().remove("format");
         fs::write(&run, serde_json::to_vec(&v).unwrap()).unwrap();
-        let steps = &t.runs("T-1")[0].steps;
+        let steps = &t.runs("p/T-0001")[0].steps;
         assert_eq!(steps[0].format, "stream");
         let (events, _) = t
-            .read_page("T-1", "20260101T000000", &steps[0].file, 0, 10)
+            .read_page("p/T-0001", "20260101T000000", &steps[0].file, 0, 10)
             .unwrap();
         assert!(matches!(&events[..], [Event::Text { text, .. }] if text == "old"));
     }
@@ -1113,18 +1146,21 @@ mod tests {
     fn a_shell_copy_pages_as_output_lines() {
         let d = tempfile::tempdir().unwrap();
         let t = Transcripts::new(d.path());
-        let mut w = t.writer("T-1", "20260101T000000", 1, "j").unwrap().plain();
+        let mut w = t
+            .writer("p/T-0001", "20260101T000000", 1, "j")
+            .unwrap()
+            .plain();
         w.write("one\ntwo\nthree\nfour").unwrap();
         let mut m = meta(1, "j");
         m.format = FORMAT_SHELL.into();
         w.finish(m).unwrap();
-        let step = &t.runs("T-1")[0].steps[0];
+        let step = &t.runs("p/T-0001")[0].steps[0];
         let text = |e: &Event| match e {
             Event::Output { text, .. } => text.clone(),
             e => panic!("{e:?}"),
         };
         let (page, next) = t
-            .read_page("T-1", "20260101T000000", &step.file, 0, 3)
+            .read_page("p/T-0001", "20260101T000000", &step.file, 0, 3)
             .unwrap();
         assert_eq!(
             page.iter().map(text).collect::<Vec<_>>(),
@@ -1132,7 +1168,7 @@ mod tests {
         );
         assert_eq!(next, Some(3));
         let (page, next) = t
-            .read_page("T-1", "20260101T000000", &step.file, 3, 3)
+            .read_page("p/T-0001", "20260101T000000", &step.file, 3, 3)
             .unwrap();
         assert_eq!(page.iter().map(text).collect::<Vec<_>>(), ["four"]);
         assert_eq!(next, None);
@@ -1143,7 +1179,10 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         let d = tempfile::tempdir().unwrap();
         let t = Transcripts::new(d.path());
-        let mut w = t.writer("T-1", "20260101T000000", 1, "j").unwrap().plain();
+        let mut w = t
+            .writer("p/T-0001", "20260101T000000", 1, "j")
+            .unwrap()
+            .plain();
         // written in chunks that cut lines in two
         let text: String = (1..=100_000).map(|i| format!("line {i}\n")).collect();
         for chunk in text.as_bytes().chunks(10_007) {
@@ -1152,8 +1191,11 @@ mod tests {
         let mut m = meta(1, "j");
         m.format = FORMAT_SHELL.into();
         w.finish(m).unwrap();
-        let step = t.runs("T-1")[0].steps[0].clone();
-        let file = d.path().join("runs/T-1/20260101T000000").join(&step.file);
+        let step = t.runs("p/T-0001")[0].steps[0].clone();
+        let file = d
+            .path()
+            .join("runs/p-T-0001/20260101T000000")
+            .join(&step.file);
         assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
         // the page after event 99_800 starts at a mark within one mark's distance of it
         let mark = nearest_mark(&step.marks, 99_800).unwrap();
@@ -1172,7 +1214,7 @@ mod tests {
             "at most a page and a mark's lines to read"
         );
         let (page, next) = t
-            .read_page("T-1", "20260101T000000", &step.file, 99_800, 200)
+            .read_page("p/T-0001", "20260101T000000", &step.file, 99_800, 200)
             .unwrap();
         assert_eq!(page.len(), 200);
         assert_eq!(next, None);
@@ -1183,7 +1225,7 @@ mod tests {
             matches!(&page[199], Event::Output { seq: 100_000, text, .. } if text == "line 100000")
         );
         let (page, next) = t
-            .read_page("T-1", "20260101T000000", &step.file, 50_000, 10)
+            .read_page("p/T-0001", "20260101T000000", &step.file, 50_000, 10)
             .unwrap();
         assert!(
             matches!(&page[0], Event::Output { seq: 50_001, text, .. } if text == "line 50001")
@@ -1195,21 +1237,51 @@ mod tests {
     fn a_session_copy_reads_through_read_page() {
         let d = tempfile::tempdir().unwrap();
         let t = Transcripts::new(d.path());
-        let mut w = t.writer("T-1", "20260101T000000", 2, "2").unwrap();
+        let mut w = t.writer("p/T-0001", "20260101T000000", 2, "2").unwrap();
         w.write(SESSION_FIXTURE).unwrap();
         let mut m = meta(2, "2");
         m.format = FORMAT_SESSION.into();
         w.finish(m).unwrap();
-        let step = &t.runs("T-1")[0].steps[0];
+        let step = &t.runs("p/T-0001")[0].steps[0];
         assert_eq!(step.format, "session");
         let (events, next) = t
-            .read_page("T-1", "20260101T000000", &step.file, 0, 100)
+            .read_page("p/T-0001", "20260101T000000", &step.file, 0, 100)
             .unwrap();
         assert_eq!(events.len(), 11);
         assert_eq!(next, None);
         let (page, next) = t
-            .read_page("T-1", "20260101T000000", &step.file, 0, 4)
+            .read_page("p/T-0001", "20260101T000000", &step.file, 0, 4)
             .unwrap();
         assert_eq!((page.len(), next), (4, Some(4)));
+    }
+
+    #[test]
+    fn runs_live_under_the_flat_name() {
+        let d = tempfile::tempdir().unwrap();
+        let t = Transcripts::new(d.path());
+        let mut w = t
+            .writer("my.app/T-0001", "20260101T000000", 1, "j")
+            .unwrap();
+        w.write("x\n").unwrap();
+        w.finish(meta(1, "j")).unwrap();
+        assert!(
+            d.path()
+                .join("runs/my_dapp-T-0001/20260101T000000")
+                .is_dir()
+        );
+        assert_eq!(t.runs("my.app/T-0001").len(), 1);
+    }
+
+    #[test]
+    fn rename_ticket_moves_saved_runs() {
+        let d = tempfile::tempdir().unwrap();
+        let t = Transcripts::new(d.path());
+        let mut w = t.writer("a/T-0003", "20260101T000000", 1, "j").unwrap();
+        w.write("x\n").unwrap();
+        w.finish(meta(1, "j")).unwrap();
+        t.rename_ticket("a/T-0003", "b/T-0001").unwrap();
+        assert_eq!(t.runs("b/T-0001").len(), 1);
+        assert!(t.runs("a/T-0003").is_empty());
+        t.rename_ticket("a/T-0009", "b/T-0002").unwrap();
     }
 }

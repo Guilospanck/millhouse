@@ -1575,11 +1575,11 @@ async fn attachments_are_copied_under_the_ticket_id() {
     run_once(&env).await;
     let t = ticket(&env, &id);
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    let copy = share_of(&env, "mh-p-app").join(&id).join("log.txt");
+    let copy = share_of(&env, "mh-p-app").join(flat(&id)).join("log.txt");
     assert_eq!(std::fs::read(copy).unwrap(), b"stack trace");
     let prompt = agent_prompt_sent(&env.fake, &id);
     assert!(
-        prompt.contains(&format!("/sandbox/attachments/{id}")),
+        prompt.contains(&format!("/sandbox/attachments/{}", flat(&id))),
         "{prompt}"
     );
     assert!(!prompt.contains(NOTE_SKIPPED));
@@ -1597,7 +1597,7 @@ async fn share_folders_get_default_permissions() {
     let plain = env.dir.path().join("plain");
     std::fs::create_dir(&plain).unwrap();
     let share = share_of(&env, "mh-p-app");
-    for dir in [share.parent().unwrap(), &share, &share.join(&id)] {
+    for dir in [share.parent().unwrap(), &share, &share.join(flat(&id))] {
         assert_eq!(mode(dir), mode(&plain), "{dir:?}");
     }
 }
@@ -1607,12 +1607,12 @@ async fn staging_replaces_the_ticket_folder_and_skips_symlinks() {
     let env = setup(1);
     let id = queued_with(&env, &["bug"], true);
     // A leftover from an earlier run, and a symlink in the ticket's attachments folder.
-    let folder = share_of(&env, "mh-p-app").join(&id);
+    let folder = share_of(&env, "mh-p-app").join(flat(&id));
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("gone.txt"), b"old").unwrap();
     let secret = env.dir.path().join("secret.txt");
     std::fs::write(&secret, b"secret").unwrap();
-    let att = env.store.dir().join(format!("{id}.attachments"));
+    let att = env.store.attachments_folder(&id).unwrap();
     std::os::unix::fs::symlink(&secret, att.join("link.txt")).unwrap();
     script_run(&env.fake, done());
     run_once(&env).await;
@@ -1648,8 +1648,8 @@ async fn work_and_personal_shares_differ() {
     let spec = &calls_of(&env.fake, "sandbox_apply")[0]["spec"];
     let path = share_of(&env, "mh-w-app");
     assert_eq!(spec["share"]["path"], json!(path.to_str().unwrap()));
-    assert!(path.join(&id).join("log.txt").is_file());
-    assert!(!share_of(&env, "mh-p-app").join(&id).exists());
+    assert!(path.join(flat(&id)).join("log.txt").is_file());
+    assert!(!share_of(&env, "mh-p-app").join(flat(&id)).exists());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1673,7 +1673,7 @@ async fn a_project_context_change_removes_the_copy_from_the_old_contexts_share()
     let id = queued_with(&env, &["bug"], true);
     script_run(&env.fake, done());
     run_once(&env).await;
-    let personal = share_of(&env, "mh-p-app").join(&id);
+    let personal = share_of(&env, "mh-p-app").join(flat(&id));
     assert!(personal.join("log.txt").is_file());
     // Another ticket's folder in that share stays.
     let other = share_of(&env, "mh-p-app").join("T-9999");
@@ -1688,7 +1688,7 @@ async fn a_project_context_change_removes_the_copy_from_the_old_contexts_share()
     run_once(&env).await;
     assert!(
         share_of(&env, "mh-w-app")
-            .join(&id)
+            .join(flat(&id))
             .join("log.txt")
             .is_file()
     );
@@ -1748,7 +1748,7 @@ async fn no_attachments_tag_copies_nothing_and_prompt_says_so() {
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
     let spec = &calls_of(&env.fake, "sandbox_apply")[0]["spec"];
     assert!(spec.get("share").is_some(), "{spec}");
-    assert!(!share_of(&env, "mh-p-app").join(&id).exists());
+    assert!(!share_of(&env, "mh-p-app").join(flat(&id)).exists());
     let prompt = agent_prompt_sent(&env.fake, &id);
     assert!(prompt.contains(NOTE_SKIPPED), "{prompt}");
     assert!(!prompt.contains("/sandbox/attachments"), "{prompt}");
@@ -4285,12 +4285,28 @@ async fn project_with_path_chars_is_never_read() {
     )
     .unwrap();
     std::fs::create_dir_all(env.dir.path().join("projects")).unwrap();
-    let id = queued_project(&env, "../x", &[]);
-    run_once(&env).await;
-    assert_eq!(
-        blocked_reason(&ticket(&env, &id)),
-        "needs a project: no project named \"../x\""
+    // The store refuses such a project.
+    let made = env.store.create(
+        NewTicket {
+            title: "Set up".into(),
+            project: "../x".into(),
+            tags: vec![],
+            description: "Start it.".into(),
+            priority: Some(Priority::Normal),
+        },
+        "owner",
     );
+    assert!(made.is_err());
+    // A folder of that kind made by hand is not a project: its tickets are not listed, so
+    // none runs.
+    let folder = env.dir.path().join("tickets/a..b");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("T-0001.md"),
+        "+++\ntitle = \"x\"\nstatus = \"queued\"\n+++\nd\n",
+    )
+    .unwrap();
+    run_once(&env).await;
     assert!(calls_of(&env.fake, "sandbox_apply").is_empty());
 }
 
@@ -4596,7 +4612,7 @@ async fn osh_down_leaves_it_for_the_next_tick() {
 async fn done_ticket_with_no_sandbox_is_noted_and_left() {
     let env = setup(1);
     let id = done_ticket(&env).await;
-    let mine = share_of(&env, "mh-p-app").join(&id);
+    let mine = share_of(&env, "mh-p-app").join(flat(&id));
     std::fs::create_dir_all(&mine).unwrap();
     env.fake
         .script("sandbox_list", vec![Ok(json!([{"name": "other"}]))]);
@@ -4653,7 +4669,7 @@ async fn cleanup_removes_the_attachments_copy_and_follows_no_link() {
     let env = setup(1);
     let id = done_ticket(&env).await;
     let share = share_of(&env, "mh-p-app");
-    let mine = share.join(&id);
+    let mine = share.join(flat(&id));
     std::fs::create_dir_all(&mine).unwrap();
     std::fs::write(mine.join("a.txt"), "x").unwrap();
     std::fs::create_dir_all(mine.join("pane")).unwrap();
@@ -4672,11 +4688,11 @@ async fn cleanup_removes_the_attachments_copy_and_follows_no_link() {
     let outside = env.dir.path().join("outside");
     std::fs::create_dir(&outside).unwrap();
     std::fs::write(outside.join("keep.txt"), "z").unwrap();
-    std::os::unix::fs::symlink(&outside, share.join(&id2)).unwrap();
+    std::os::unix::fs::symlink(&outside, share.join(flat(&id2))).unwrap();
     sandbox_present(&env);
     cleanup_replies(&env, cleanup_ok());
     run_once(&env).await;
-    assert!(std::fs::symlink_metadata(share.join(&id2)).is_err());
+    assert!(std::fs::symlink_metadata(share.join(flat(&id2))).is_err());
     assert!(outside.join("keep.txt").exists());
 }
 
@@ -4684,7 +4700,7 @@ async fn cleanup_removes_the_attachments_copy_and_follows_no_link() {
 async fn permanent_failure_is_noted_once_and_not_retried() {
     let env = setup(1);
     let id = done_ticket(&env).await;
-    let mine = share_of(&env, "mh-p-app").join(&id);
+    let mine = share_of(&env, "mh-p-app").join(flat(&id));
     std::fs::create_dir_all(&mine).unwrap();
     sandbox_present(&env);
     cleanup_replies(
@@ -4707,7 +4723,7 @@ async fn permanent_failure_is_noted_once_and_not_retried() {
 async fn busy_lock_leaves_it_for_a_later_tick() {
     let env = setup(1);
     let id = done_ticket(&env).await;
-    let mine = share_of(&env, "mh-p-app").join(&id);
+    let mine = share_of(&env, "mh-p-app").join(flat(&id));
     std::fs::create_dir_all(&mine).unwrap();
     sandbox_present(&env);
     cleanup_replies(
@@ -4733,34 +4749,30 @@ async fn busy_lock_leaves_it_for_a_later_tick() {
     assert!(!mine.exists());
 }
 
-/// A `done` ticket the runner once claimed, with no project: nothing to clean.
-fn write_done_without_project(env: &Env, id: &str) {
+/// A `done` ticket the runner never worked on (no `started` entry): nothing to clean.
+/// `id` is the full name.
+fn write_done_never_run(env: &Env, id: &str) {
     let text = String::from(
-        "+++\ntitle = \"x\"\nstatus = \"done\"\n\n[[history]]\nat = \"2026-01-01T00:00:00Z\"\nactor = \"runner\"\ntext = \"set status queued → working: runner: started\"\n\n[[history]]\nat = \"2026-01-01T00:00:01Z\"\nactor = \"owner\"\ntext = \"set status in_review → done\"\n+++\nd\n",
+        "+++\ntitle = \"x\"\nstatus = \"done\"\n\n[[history]]\nat = \"2026-01-01T00:00:01Z\"\nactor = \"owner\"\ntext = \"set status in_review → done\"\n+++\nd\n",
     );
-    std::fs::write(
-        env.dir.path().join("tickets").join(format!("{id}.md")),
-        text,
-    )
-    .unwrap();
+    let (project, file) = id.split_once('/').unwrap();
+    let folder = env.dir.path().join("tickets").join(project);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(format!("{file}.md")), text).unwrap();
 }
 
-/// A project name with spaces around it is run in the trimmed name's sandbox, so cleanup
-/// uses the trimmed name too.
+/// A ticket written by hand in its project's folder is cleaned in that project's sandbox.
 #[tokio::test]
-async fn cleanup_trims_the_project_name() {
+async fn cleanup_of_a_hand_written_ticket_uses_its_folder_project() {
     let env = setup(1);
     register(&env, "app", Context::Personal);
-    let id = "T-9100";
+    let id = "app/T-9100";
     let text = String::from(
-        "+++\ntitle = \"x\"\nstatus = \"done\"\nproject = \" app \"\ncontext = \"personal\"\n\n[[history]]\nat = \"2026-01-01T00:00:00Z\"\nactor = \"runner\"\ntext = \"set status queued → working: runner: started\"\n\n[[history]]\nat = \"2026-01-01T00:00:01Z\"\nactor = \"owner\"\ntext = \"set status in_review → done\"\n+++\nd\n",
+        "+++\ntitle = \"x\"\nstatus = \"done\"\ncontext = \"personal\"\n\n[[history]]\nat = \"2026-01-01T00:00:00Z\"\nactor = \"runner\"\ntext = \"set status queued → working: runner: started\"\n\n[[history]]\nat = \"2026-01-01T00:00:01Z\"\nactor = \"owner\"\ntext = \"set status in_review → done\"\n+++\nd\n",
     );
-    std::fs::write(
-        env.dir.path().join("tickets").join(format!("{id}.md")),
-        text,
-    )
-    .unwrap();
-    let mine = share_of(&env, "mh-p-app").join(id);
+    std::fs::create_dir_all(env.dir.path().join("tickets/app")).unwrap();
+    std::fs::write(env.dir.path().join("tickets/app/T-9100.md"), text).unwrap();
+    let mine = share_of(&env, "mh-p-app").join(flat(id));
     std::fs::create_dir_all(&mine).unwrap();
     sandbox_present(&env);
     cleanup_replies(&env, cleanup_ok());
@@ -4780,7 +4792,7 @@ async fn cleanup_trims_the_project_name() {
 async fn ineligible_done_tickets_do_not_use_up_the_cleanup_slots() {
     let env = setup(1);
     for n in 1..=4 {
-        write_done_without_project(&env, &format!("T-90{n:02}"));
+        write_done_never_run(&env, &format!("app/T-90{n:02}"));
     }
     let id = done_ticket(&env).await;
     sandbox_present(&env);
@@ -4789,7 +4801,7 @@ async fn ineligible_done_tickets_do_not_use_up_the_cleanup_slots() {
     assert_eq!(cleanup_calls(&env).len(), 1);
     assert_eq!(cleaned_lines(&ticket(&env, &id)).len(), 1);
     for n in 1..=4 {
-        assert!(cleaned_lines(&ticket(&env, &format!("T-90{n:02}"))).is_empty());
+        assert!(cleaned_lines(&ticket(&env, &format!("app/T-90{n:02}"))).is_empty());
     }
 }
 
@@ -5096,7 +5108,7 @@ fn png_b64() -> String {
 
 /// The files kept for ticket `id`'s message images.
 fn kept_images<T: OshTransport>(env: &Env<T>, id: &str) -> Vec<String> {
-    let dir = env.dir.path().join("shares/.message-images").join(id);
+    let dir = env.dir.path().join("shares/.message-images").join(flat(id));
     let mut v: Vec<String> = std::fs::read_dir(dir)
         .map(|d| {
             d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -5114,7 +5126,7 @@ fn shared_image<T: OshTransport>(env: &Env<T>, id: &str, file: &str) -> std::pat
         .join("shares")
         .join(sandbox_of(id))
         .join("attachments")
-        .join(id)
+        .join(flat(id))
         .join("messages")
         .join(file)
 }
@@ -5156,7 +5168,7 @@ async fn a_queued_message_keeps_its_image_for_its_follow_up() {
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
     assert!(resumed_s1(&env.fake, &id));
     // The follow-up's prompt names the image by its sandbox path, never its data.
-    let path = format!("/sandbox/attachments/{id}/messages/{}", kept[0]);
+    let path = format!("/sandbox/attachments/{}/messages/{}", flat(&id), kept[0]);
     let p = &given_prompts(&env.fake, &id)[0];
     assert!(p.ends_with(&format!("The owner's images: {path}")), "{p}");
     assert!(!p.contains(&png_b64()));
@@ -5184,7 +5196,8 @@ async fn pane_image_is_written_to_the_share_and_survives_a_run_start() {
     let id = queued(&env, Priority::Normal, Context::Personal);
     let path = env.runner.pane_image(&id, pane_png()).await.unwrap();
     assert!(
-        path.starts_with(&format!("/sandbox/attachments/{id}/pane/")) && path.ends_with(".png"),
+        path.starts_with(&format!("/sandbox/attachments/{}/pane/", flat(&id)))
+            && path.ends_with(".png"),
         "{path}"
     );
     let file = share_path(&env, "mh-p-app", &path);
@@ -5201,7 +5214,7 @@ async fn pane_image_goes_to_the_project_context_share() {
     let id = queued(&env, Priority::Normal, Context::Work);
     let path = env.runner.pane_image(&id, pane_png()).await.unwrap();
     assert!(share_path(&env, "mh-w-app", &path).is_file());
-    assert!(!share_of(&env, "mh-p-app").join(&id).exists());
+    assert!(!share_of(&env, "mh-p-app").join(flat(&id)).exists());
 }
 
 #[tokio::test(start_paused = true)]
@@ -5221,7 +5234,7 @@ async fn pane_image_refuses_a_done_ticket_and_the_no_attachments_tag() {
         env.runner.pane_image(&id, pane_png()).await,
         Err(MessageError::Unsent(_))
     ));
-    assert!(!share_of(&env, "mh-p-app").join(&id).exists());
+    assert!(!share_of(&env, "mh-p-app").join(flat(&id)).exists());
 }
 
 /// A runner on `env`'s files, as a restart makes it.
@@ -5255,7 +5268,11 @@ async fn a_queued_image_message_survives_a_restart_and_strays_go() {
     );
     let kept = kept_images(&env, &id);
     // A file a crash left behind: no queued message holds it.
-    let dir = env.dir.path().join("shares/.message-images").join(&id);
+    let dir = env
+        .dir
+        .path()
+        .join("shares/.message-images")
+        .join(flat(&id));
     std::fs::write(dir.join("1-1.png"), PNG).unwrap();
     let runner = restarted_runner(&env);
     runner.resume().await;
@@ -5265,7 +5282,11 @@ async fn a_queued_image_message_survives_a_restart_and_strays_go() {
     bounded(runner.wait_idle()).await;
     assert_eq!(ticket(&env, &id).status, Status::InReview);
     let p = &given_prompts(&env.fake, &id)[0];
-    assert!(p.contains(&format!("/sandbox/attachments/{id}/messages/{}", kept[0])));
+    assert!(p.contains(&format!(
+        "/sandbox/attachments/{}/messages/{}",
+        flat(&id),
+        kept[0]
+    )));
     assert!(kept_images(&env, &id).is_empty());
     // The share copy stays until the ticket is done.
     assert!(shared_image(&env, &id, &kept[0]).exists());
@@ -5286,7 +5307,7 @@ async fn a_message_whose_kept_image_is_gone_goes_without_it_and_says_so() {
             env.dir
                 .path()
                 .join("shares/.message-images")
-                .join(&id)
+                .join(flat(&id))
                 .join(f),
         )
         .unwrap();
@@ -5488,7 +5509,7 @@ async fn a_follow_up_start_on_a_ticket_asking_meanwhile_points_to_the_answer_box
 async fn a_follow_up_start_whose_move_cannot_be_written_takes_the_message_back() {
     use std::os::unix::fs::PermissionsExt;
     let env = setup(1);
-    let tickets = env.dir.path().join("tickets");
+    let tickets = env.dir.path().join("tickets/app");
     let shut = tickets.clone();
     let (id, r) = follow_up_moved(&env, move |_, _| {
         std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o500)).unwrap();
@@ -5753,7 +5774,11 @@ async fn queued_messages_left_when_the_ticket_is_done_become_comments() {
     let env = setup(1);
     let id = done_ticket(&env).await;
     // The second carries an image, kept as a file.
-    let images = env.dir.path().join("shares/.message-images").join(&id);
+    let images = env
+        .dir
+        .path()
+        .join("shares/.message-images")
+        .join(flat(&id));
     std::fs::create_dir_all(&images).unwrap();
     std::fs::write(images.join("1-1.png"), PNG).unwrap();
     let mut docs = q("and the docs");
@@ -9593,7 +9618,7 @@ mod messages {
         );
         let files = kept_images(&env, &id);
         assert_eq!(files.len(), 1, "{files:?}");
-        let path = format!("/sandbox/attachments/{id}/messages/{}", files[0]);
+        let path = format!("/sandbox/attachments/{}/messages/{}", flat(&id), files[0]);
         assert_eq!(
             env.fake.sim().typed(&id),
             [format!("look\n[image: {path}]")]
@@ -9783,7 +9808,11 @@ mod messages {
         let env = setup(1);
         let id = queued(&env, Priority::Normal, Context::Personal);
         // The held message's image cannot be shared: its kept file is a folder.
-        let images = env.dir.path().join("shares/.message-images").join(&id);
+        let images = env
+            .dir
+            .path()
+            .join("shares/.message-images")
+            .join(flat(&id));
         std::fs::create_dir_all(images.join("1-1.png")).unwrap();
         let mut m = q("look");
         m.images.push(millhouse::runner_state::ImageRef {
@@ -10002,4 +10031,18 @@ mod attach {
         let k = env.state.ticket(&id).session;
         assert!(k.is_none_or(|k| k.id == "bare-uuid-1"));
     }
+}
+
+#[tokio::test]
+async fn ticket_moved_renames_state_and_message_images() {
+    let env = setup(1);
+    let id = after_a_run(&env, Status::InReview);
+    let images = env.dir.path().join("shares/.message-images");
+    std::fs::create_dir_all(images.join(flat(&id))).unwrap();
+    std::fs::write(images.join(flat(&id)).join("1-1.png"), PNG).unwrap();
+    env.runner.ticket_moved(&id, "other/T-0001");
+    assert!(env.state.ticket(&id).session.is_none());
+    assert!(env.state.ticket("other/T-0001").session.is_none());
+    assert!(!images.join(flat(&id)).exists());
+    assert!(images.join("other-T-0001/1-1.png").is_file());
 }
