@@ -217,7 +217,7 @@ async fn setup(yes: bool, tickets_dir: Option<PathBuf>) -> std::io::Result<ExitC
 
 /// Read-only: writes nothing, creates nothing. Reads `config.toml` when there is one
 /// (`load_or_init` only writes when it is missing); without it, defaults apply and the
-/// tickets folder must be given.
+/// tickets folder is the given one or `<home>/tickets`.
 fn playbook_show(
     id: Option<&str>,
     project: Option<&str>,
@@ -235,12 +235,7 @@ fn playbook_show(
                 let cfg = Config::load_or_init(&home, tickets_dir)?;
                 (cfg.tickets_dir.clone(), cfg.max_attachment_bytes())
             } else {
-                let dir = tickets_dir.ok_or_else(|| {
-                    std::io::Error::other(format!(
-                        "no config at {}; pass --tickets-dir PATH",
-                        home.join("config.toml").display()
-                    ))
-                })?;
+                let dir = tickets_dir.unwrap_or_else(|| home.join(config::DEFAULT_TICKETS_DIR));
                 (std::path::absolute(dir)?, 25 * 1024 * 1024)
             };
             // `Store::open` creates a missing folder; showing must not.
@@ -500,7 +495,7 @@ fn stop() -> std::io::Result<ExitCode> {
 
 fn reset(yes: bool) -> std::io::Result<ExitCode> {
     let home = config::default_home()?;
-    let cfg = Config::load_or_init(&home, None)?;
+    let cfg = Config::load(&home)?;
     let tickets_dir = cfg.tickets_dir.clone();
     let user_home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())

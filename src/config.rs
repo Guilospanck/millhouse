@@ -227,6 +227,10 @@ pub fn default_home() -> io::Result<PathBuf> {
     Ok(PathBuf::from(home).join(".config").join("millhouse"))
 }
 
+/// The tickets folder inside the millhouse home when none is given on first run. It lives
+/// with the rest of millhouse's data, so a restart (which may clear `/tmp`) keeps it.
+pub const DEFAULT_TICKETS_DIR: &str = "tickets";
+
 /// Create the home folder (owner-only) if it does not exist yet.
 pub fn ensure_home(home: &Path) -> io::Result<()> {
     fs::DirBuilder::new()
@@ -236,8 +240,24 @@ pub fn ensure_home(home: &Path) -> io::Result<()> {
 }
 
 impl Config {
-    /// Read `<home>/config.toml`. On first run (no file) `tickets_dir_arg` is required;
-    /// the config is then written with defaults for everything else. When the file
+    /// Read `<home>/config.toml` without ever writing it: a missing file is a `NotFound`
+    /// error naming it. For commands such as `reset` that must not set millhouse up.
+    pub fn load(home: &Path) -> io::Result<Config> {
+        if !home.join(CONFIG_FILE).exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "no config at {}; run millhouse serve first",
+                    home.join(CONFIG_FILE).display()
+                ),
+            ));
+        }
+        Self::load_or_init(home, None)
+    }
+
+    /// Read `<home>/config.toml`. On first run (no file) the config is written with
+    /// `tickets_dir_arg` as the tickets folder, or `<home>/tickets` without one, and
+    /// defaults for everything else. When the file
     /// exists, a given `tickets_dir_arg` overrides its folder for this run only.
     pub fn load_or_init(home: &Path, tickets_dir_arg: Option<PathBuf>) -> io::Result<Config> {
         let path = home.join(CONFIG_FILE);
@@ -264,15 +284,7 @@ impl Config {
                 Ok(c)
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let tickets_dir = arg.ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!(
-                            "no config at {}; pass --tickets-dir PATH on first run",
-                            path.display()
-                        ),
-                    )
-                })?;
+                let tickets_dir = arg.unwrap_or_else(|| home.join(DEFAULT_TICKETS_DIR));
                 let c = Config {
                     tickets_dir,
                     port: default_port(),
@@ -595,11 +607,13 @@ mod tests {
     }
 
     #[test]
-    fn first_run_without_tickets_dir_errors() {
+    fn first_run_without_tickets_dir_uses_the_home_tickets_folder() {
         let d = tempfile::tempdir().unwrap();
-        let err = Config::load_or_init(d.path(), None).unwrap_err();
-        assert!(err.to_string().contains("--tickets-dir"), "{err}");
-        assert!(!d.path().join("config.toml").exists());
+        let c = Config::load_or_init(d.path(), None).unwrap();
+        assert_eq!(c.tickets_dir, d.path().join(DEFAULT_TICKETS_DIR));
+        assert!(d.path().join("config.toml").exists());
+        // Written out, so a later run reads the same folder back.
+        assert_eq!(Config::load_or_init(d.path(), None).unwrap(), c);
     }
 
     #[test]

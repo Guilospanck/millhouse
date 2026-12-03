@@ -533,28 +533,6 @@ fn a_failed_detach_also_prints_the_reason_on_stderr() {
 }
 
 #[test]
-fn detach_without_config_and_without_tickets_dir_fails_with_the_serve_message() {
-    let home = home_with_token();
-    let bin = tempfile::tempdir().unwrap();
-    let o = Command::new(env!("CARGO_BIN_EXE_millhouse"))
-        .args(["serve", "--detach"])
-        .env("MILLHOUSE_HOME", home.path())
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
-        .output()
-        .unwrap();
-    assert_eq!(o.status.code(), Some(1));
-    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-    assert_eq!(v["started"], false);
-    assert!(
-        v["reason"]
-            .as_str()
-            .unwrap()
-            .contains("pass --tickets-dir PATH on first run"),
-        "{v}"
-    );
-}
-
-#[test]
 fn detach_passes_tickets_dir_through() {
     let home = home_with_token();
     let bin = tempfile::tempdir().unwrap();

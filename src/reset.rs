@@ -624,7 +624,8 @@ mod tests {
     #[test]
     fn reset_never_creates_a_config() {
         let d = tempfile::tempdir().unwrap();
-        assert!(config::Config::load_or_init(d.path(), None).is_err());
+        let err = config::Config::load(d.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
         assert!(!d.path().join("config.toml").exists());
     }
 

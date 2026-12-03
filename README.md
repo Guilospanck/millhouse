@@ -6,10 +6,10 @@ An agent-first ticketing system: you talk to your own Claude, which manages tick
 
 ```sh
 pnpm --dir web install && pnpm --dir web build
-cargo run -- serve --tickets-dir <folder>
+cargo run -- serve
 ```
 
-Open the printed `board:` URL (it carries the access token in the `#token=` fragment). The folder is saved to the config after the first run. Config lives in `~/.config/millhouse` (override with `MILLHOUSE_HOME`).
+Open the printed `board:` URL (it carries the access token in the `#token=` fragment). Tickets are kept in `~/.config/millhouse/tickets` unless the first run is given another folder with `--tickets-dir <folder>`; the folder is saved to the config after the first run. Config lives in `~/.config/millhouse` (override with `MILLHOUSE_HOME`).
 
 ## Token and Claude
 
@@ -45,7 +45,7 @@ The MCP tool `add_attachment` takes the file either as `content_base64`, which w
 
 `~/.config/millhouse/config.toml` (written on the first run):
 
-- `tickets_dir`: the ticket folder.
+- `tickets_dir`: the ticket folder, default `<home>/tickets` (`~/.config/millhouse/tickets`).
 - `port`: default `7878`.
 - `max_attachment_mb`: largest attachment, default `25`.
 - `web_dir`: the built board, default `web/dist`.
@@ -57,14 +57,14 @@ One file per ticket, `<id>.md`: TOML front matter between `+++` lines (title, pr
 
 ## Runner
 
-The runner takes `queued` tickets, one at a time by default, and works on each inside an [osh](https://github.com/Guilospanck/oh-my-openshell) (OpenShell) sandbox. There is one sandbox per project, named `mh-<p|w>-<project>` after the project's context (`p` is personal, `w` is work). Inside it, each ticket gets its own git worktree on the branch `millhouse/<id>`, so tickets of one project can run side by side without touching each other's files. A ticket ends as `in_review` with a `pr_url`, or as `blocked` with the reason in its history. The runner reads the project file again when it claims a ticket; a ticket whose project file is gone is blocked with `needs a project: no project named "<x>"`. The runner needs the osh service; it never sees your tokens, only osh does.
+The runner takes `queued` tickets, all at once by default (see `max_concurrent`), and works on each inside an [osh](https://github.com/Guilospanck/oh-my-openshell) (OpenShell) sandbox. There is one sandbox per project, named `mh-<p|w>-<project>` after the project's context (`p` is personal, `w` is work). Inside it, each ticket gets its own git worktree on the branch `millhouse/<id>`, so tickets of one project can run side by side without touching each other's files. A ticket ends as `in_review` with a `pr_url`, or as `blocked` with the reason in its history. The runner reads the project file again when it claims a ticket; a ticket whose project file is gone is blocked with `needs a project: no project named "<x>"`. The runner needs the osh service; it never sees your tokens, only osh does.
 
 Ticket statuses: `backlog`, `queued`, `working`, `needs_you` (the agent asked a question and waits for you, see Questions), `in_review`, `blocked`, `done`.
 
 Run `millhouse setup` first, then `serve`:
 
 ```sh
-cargo run -- setup --yes --tickets-dir <folder>
+cargo run -- setup --yes
 cargo run -- serve
 ```
 
@@ -225,7 +225,7 @@ attempts = 2                               # retries after the first try
 - Verdict: an `instruction` or `skill` step ends by calling the reporter tool `step_done` with result `pass` or `fail` (and the reason in its summary). A step that stops without reporting is asked once to report; if it stops again the ticket is `blocked`.
 - Roadblocks: a failing `after` step, a failing agent, a `fail` verdict, a timeout (exit 124), an agent that reports `step_stuck`, or a pull request step that reports no `pr_url` (or `fail`, or `step_stuck`) starts a retry: the `on_roadblock` steps, then a retry prompt to the same session, told what failed, then the result check, the `after` steps and the pull request step again. After the last retry the ticket is `blocked` and its history says what each try hit. A failing `before` step blocks at once, without a retry. The board shows the current step on working cards.
 - Screenshots: files the agent saves in `/sandbox/tickets/<id>/screenshots/` (png, jpg, jpeg, webp; at most 20, each within `max_attachment_mb`) are saved as ticket attachments named `screenshot-<run start UTC YYYYMMDDTHHMMSS>-<file name>`. For visual work the sandbox image needs a browser (for example headless Chromium for Playwright); the default image has none, and you build one with osh's image tools.
-- `millhouse playbook show T-0007` (or `just playbook-show T-0007`) prints the project's file, the numbered steps the runner would run and the retries, without running or changing anything. `millhouse playbook show --project <name>` does the same for a project, with no ticket. A file in the folder that matches no registered project is never read; the command lists it as `ignored (no such project): <file>`. It exits 1 on a broken file or an unknown ticket. It reads `config.toml` if present; without one it needs `--tickets-dir`.
+- `millhouse playbook show T-0007` (or `just playbook-show T-0007`) prints the project's file, the numbered steps the runner would run and the retries, without running or changing anything. `millhouse playbook show --project <name>` does the same for a project, with no ticket. A file in the folder that matches no registered project is never read; the command lists it as `ignored (no such project): <file>`. It exits 1 on a broken file or an unknown ticket. It reads `config.toml` if present; without one it uses `--tickets-dir`, or `~/.config/millhouse/tickets`.
 
 ### Editing a playbook from the terminal app
 
@@ -299,7 +299,7 @@ Program names must be plain words: letters, digits and `_ . / - + @ %`; a `~` pa
 
 [`just`](https://just.systems) wraps the commands above (`brew install just`). Run `just` to list the recipes, or `just go` for a terminal menu over them (macOS and Linux; it is a separate developer tool in `tools/go`, not part of the product).
 
-- Run: `serve` builds the board if needed and starts the server (`just serve --tickets-dir <folder>` on the first run); `url`, `open`, `copy-url` and `token-path` find the board and the token.
+- Run: `serve` builds the board if needed and starts the server (`just serve --tickets-dir <folder>` on the first run picks another tickets folder than `~/.config/millhouse/tickets`); `url`, `open`, `copy-url` and `token-path` find the board and the token.
 - Build: `web-install`, `web-build`, `web-dev`, `build`, `build-rust`.
 - Test and lint: `test`, `test-rust`, `test-web`, `lint`, `fmt`, `fmt-check`, and `check` (format, lint and tests: the gate before merging).
 - Claude: `mcp-add`, `mcp-remove`, `mcp-status` manage the MCP registration. `mcp-add` registers at `user` scope (every project), replacing an earlier `millhouse` registration at user scope and a `local` one in this repository from an older `mcp-add`; they call `millhouse mcp add` and `millhouse mcp remove`, and Claude reads the token through `millhouse mcp headers` (see "Token and Claude"), so it never appears in a process list. `mcp-remove` removes the user-scope registration; `mcp-status` runs `claude mcp get millhouse`. `millhouse mcp status` says more.
