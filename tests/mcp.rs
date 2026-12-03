@@ -217,6 +217,17 @@ async fn create_then_list_filters() {
 }
 
 #[tokio::test]
+async fn a_broken_counters_file_is_named_in_the_error() {
+    let s = start().await;
+    std::fs::write(s.dir.path().join("ticket-numbers.toml"), "web = [garbled").unwrap();
+    let c = connect(&s).await;
+    let r = call(&c, "create_ticket", new_ticket("A", "web")).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("ticket-numbers.toml"), "{}", text(&r));
+    assert!(!text(&r).contains(s.dir.path().to_str().unwrap()));
+}
+
+#[tokio::test]
 async fn create_and_update_refuse_an_unknown_project() {
     let s = start_registered().await;
     let c = connect(&s).await;

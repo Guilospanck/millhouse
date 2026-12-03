@@ -86,6 +86,7 @@ impl From<StoreError> for ApiError {
             StoreError::NotFound(_) => Self::new(StatusCode::NOT_FOUND, e.to_string()),
             StoreError::Invalid(m) => Self::new(StatusCode::BAD_REQUEST, m),
             StoreError::TooLarge => Self::new(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()),
+            StoreError::Unavailable(m) => Self::new(StatusCode::SERVICE_UNAVAILABLE, m),
             // The detail may name files; log it here, never send it.
             StoreError::Io(m) => {
                 eprintln!("millhouse: io error: {m}");

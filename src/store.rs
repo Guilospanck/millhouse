@@ -21,6 +21,9 @@ pub enum StoreError {
     Invalid(String),
     TooLarge,
     Io(String),
+    /// A store file the owner must fix (the ticket number counters); the text names only
+    /// the file, so it may be sent to clients.
+    Unavailable(String),
 }
 
 impl fmt::Display for StoreError {
@@ -30,6 +33,7 @@ impl fmt::Display for StoreError {
             StoreError::Invalid(m) => write!(f, "invalid: {m}"),
             StoreError::TooLarge => write!(f, "attachment too large"),
             StoreError::Io(m) => write!(f, "io error: {m}"),
+            StoreError::Unavailable(m) => write!(f, "{m}"),
         }
     }
 }
@@ -859,7 +863,7 @@ impl Store {
             StoreError::Invalid(format!("ticket number counter exhausted for {project}"))
         })?;
         crate::ticket_numbers::allocate(&self.inner.counters, project, floor)
-            .map_err(StoreError::Io)
+            .map_err(StoreError::Unavailable)
     }
 
     pub fn get(&self, id: &str) -> Result<Ticket> {
@@ -1803,8 +1807,8 @@ mod tests {
         fs::write(&counters, "p = 18446744073709551615\n").unwrap();
         for _ in 0..2 {
             match s.create(new("a"), "me") {
-                Err(StoreError::Io(m)) => assert!(m.contains("counter exhausted"), "{m}"),
-                other => panic!("expected Io, got {other:?}"),
+                Err(StoreError::Unavailable(m)) => assert!(m.contains("counter exhausted"), "{m}"),
+                other => panic!("expected Unavailable, got {other:?}"),
             }
         }
         assert!(!s.dir().join("p").exists());

@@ -128,6 +128,18 @@ fn registered_app() -> App {
 }
 
 #[tokio::test]
+async fn a_broken_counters_file_is_named_in_the_error() {
+    let a = app();
+    std::fs::write(a._dir.path().join("ticket-numbers.toml"), "web = [garbled").unwrap();
+    let (s, v) = send_json(&a.app, json_req("POST", "/api/tickets", new_ticket())).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    let msg = v["error"].as_str().unwrap();
+    assert!(msg.contains("ticket-numbers.toml"), "{msg}");
+    // Only the file's name, never its folder.
+    assert!(!msg.contains(a._dir.path().to_str().unwrap()), "{msg}");
+}
+
+#[tokio::test]
 async fn create_and_patch_refuse_an_unknown_project() {
     let a = registered_app();
     let mut body = new_ticket();
