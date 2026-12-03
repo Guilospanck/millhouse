@@ -25,6 +25,7 @@ pub mod stop;
 pub mod store;
 pub mod terminal;
 pub mod ticket;
+pub mod ticket_id;
 pub mod transcripts;
 pub mod tui;
 pub mod usage;

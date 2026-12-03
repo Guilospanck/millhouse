@@ -43,6 +43,9 @@ pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 100
         && !name.starts_with(['.', '-'])
+        && !name.contains("..")
+        && !name.ends_with('.')
+        && !name.ends_with(".lock")
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -959,6 +962,16 @@ mod tests {
     use crate::store::{NewTicket, Store};
     use std::os::unix::fs::PermissionsExt;
     use time::macros::datetime;
+
+    #[test]
+    fn valid_name_refuses_git_unsafe_names() {
+        for n in ["a..b", "a.", "x.lock"] {
+            assert!(!valid_name(n), "{n} should be refused");
+        }
+        for n in ["a.b", "a-b_c"] {
+            assert!(valid_name(n), "{n} should be accepted");
+        }
+    }
 
     fn pf() -> ProjectFile {
         ProjectFile {
