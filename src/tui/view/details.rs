@@ -55,6 +55,12 @@ fn project_rows(app: &App, project: &str, w: usize) -> Vec<Row> {
         Span::styled(project.to_string(), theme::bold(theme::BRIGHT)),
     ]))];
     let Some(v) = app.playbooks.get(project) else {
+        if let Some(e) = app.playbook_errors.get(project) {
+            for l in wrap(&format!("cannot load playbook: {e}"), w.max(1)) {
+                rows.push(Row::new(Line::styled(l, theme::fg(theme::FAILED))));
+            }
+            return rows;
+        }
         rows.push(Row::new(Line::styled("loading playbook…", theme::faint())));
         return rows;
     };

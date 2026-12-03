@@ -2453,3 +2453,13 @@ fn the_projects_hint_names_the_playbook_key() {
     let (b, _) = render(&a, &l, 200, 30);
     assert!(all(&b).contains("e playbook"));
 }
+
+#[test]
+fn details_show_why_the_playbook_could_not_load() {
+    let mut a = playbook_app(None);
+    a.playbook_errors.insert("x".into(), "boom".into());
+    let (b, _) = render(&a, &zoom(Part::Details), 100, 30);
+    let s = all(&b);
+    assert!(s.contains("cannot load playbook: boom"), "{s}");
+    assert!(!s.contains("loading playbook"), "{s}");
+}

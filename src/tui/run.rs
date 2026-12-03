@@ -477,10 +477,13 @@ fn sync_streams(
 
 /// Fetch what the selected ticket's screens need and the app does not have yet.
 async fn fetch_missing(api: &Api, app: &mut App, tried: &mut Vec<String>, details: bool) {
-    if let Some(p) = playbook_to_fetch(app, tried)
-        && let Ok(v) = api.playbook(&p).await
-    {
-        app.set_playbook(&p, v);
+    if let Some(p) = playbook_to_fetch(app, tried) {
+        match api.playbook(&p).await {
+            Ok(v) => app.set_playbook(&p, v),
+            Err(e) => {
+                app.playbook_errors.insert(p, e.to_string());
+            }
+        }
     }
     let Some(id) = app.ticket.clone() else { return };
     if !app.plans.contains_key(&id) && !tried.contains(&format!("plan {id}")) {
@@ -703,7 +706,7 @@ async fn event_loop(
     let mut debounce = Debounce::new(RELOAD_EVERY);
     let mut hits = HitMap::default();
     let mut tried: Vec<String> = Vec::new();
-    let mut last_focus = layout.focus;
+    let mut last_focus: Option<Part> = None;
     let mut last_flash: Option<String> = None;
     let stop = signalled();
     tokio::pin!(stop);
@@ -759,6 +762,7 @@ async fn event_loop(
                             app.computer_names = computers.iter().map(|c| c.name.clone()).collect();
                             ui.overlay = None;
                             tried.clear();
+                            last_focus = None;
                             last_flash = None;
                             hits = HitMap::default();
                         }
@@ -879,9 +883,9 @@ async fn event_loop(
         };
         // the runs are asked for again while an ended step's save is on its way
         app.retry_saves(Instant::now());
-        if layout.focus != last_focus {
-            last_focus = layout.focus;
-            app.focus_changed(last_focus);
+        if last_focus != Some(layout.focus) {
+            last_focus = Some(layout.focus);
+            app.focus_changed(layout.focus);
         }
         fetch_missing(
             &api,
@@ -1017,11 +1021,27 @@ mod tests {
     }
 
     #[test]
+    fn a_start_on_the_projects_part_shows_the_project() {
+        let mut app = App::new();
+        let mut last: Option<Part> = None;
+        let layout = Layout {
+            focus: Part::Left,
+            ..Layout::default()
+        };
+        if last != Some(layout.focus) {
+            last = Some(layout.focus);
+            app.focus_changed(layout.focus);
+        }
+        assert!(app.details_project && last == Some(Part::Left));
+    }
+
+    #[test]
     fn reload_drops_cached_playbooks() {
         let mut app = App::new();
         app.set_playbook("x", view(true));
+        app.playbook_errors.insert("x".into(), "e".into());
         app.drop_fetched();
-        assert!(app.playbooks.is_empty());
+        assert!(app.playbooks.is_empty() && app.playbook_errors.is_empty());
     }
 
     #[test]

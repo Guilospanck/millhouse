@@ -46,6 +46,8 @@ pub struct App {
     /// Whether the details part shows the selected project (focus last sat on the projects
     /// part) instead of the selected ticket.
     pub details_project: bool,
+    /// Project name -> why its playbook could not be fetched; cleared on reload.
+    pub playbook_errors: BTreeMap<String, String>,
     pub agents: BTreeMap<String, Agents>,
     pub project: Option<String>,
     pub ticket: Option<String>,
@@ -129,6 +131,7 @@ impl Default for App {
             plans: BTreeMap::new(),
             playbooks: BTreeMap::new(),
             details_project: false,
+            playbook_errors: BTreeMap::new(),
             agents: BTreeMap::new(),
             project: None,
             ticket: None,
@@ -328,6 +331,7 @@ impl App {
     /// The server's data changed: what was fetched on demand is fetched again.
     pub fn drop_fetched(&mut self) {
         self.playbooks.clear();
+        self.playbook_errors.clear();
         if let Some(id) = &self.ticket {
             self.plans.remove(id);
         }
