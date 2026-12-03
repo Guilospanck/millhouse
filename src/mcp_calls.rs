@@ -63,12 +63,12 @@ mod tests {
     fn keeps_only_the_newest_fifty() {
         let c = McpCalls::default();
         for i in 0..60 {
-            c.record("get_ticket", Some(format!("T-{i}")), Ok(()));
+            c.record("get_ticket", Some(format!("bob/T-{i:04}")), Ok(()));
         }
         let r = c.recent();
         assert_eq!(r.len(), 50);
-        assert_eq!(r[0].ticket.as_deref(), Some("T-59"));
-        assert_eq!(r[49].ticket.as_deref(), Some("T-10"));
+        assert_eq!(r[0].ticket.as_deref(), Some("bob/T-0059"));
+        assert_eq!(r[49].ticket.as_deref(), Some("bob/T-0010"));
     }
 
     #[test]

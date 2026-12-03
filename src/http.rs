@@ -401,7 +401,7 @@ pub fn router_with_calls(
 }
 
 /// [`router_with_calls`] whose ticket terminals come from `terminals`:
-/// `POST /api/tickets/{id}/terminal` hands out a one-time path, and
+/// `POST /api/tickets/{project}/{number}/terminal` hands out a one-time path, and
 /// `GET /ws/terminal/{nonce}` (outside the bearer token, which a browser cannot set on a
 /// websocket) bridges it to the ticket's tmux session.
 #[allow(clippy::too_many_arguments)]
@@ -443,33 +443,42 @@ pub fn router_with_terminals(
     let mcp_calls = calls.clone();
     let api = Router::new()
         .route("/tickets", get(list_tickets).post(create_ticket))
-        .route("/tickets/{id}", get(get_ticket).patch(patch_ticket))
-        .route("/tickets/{id}/status", post(set_status))
-        .route("/tickets/{id}/queue", post(queue))
-        .route("/tickets/{id}/unqueue", post(unqueue))
-        .route("/tickets/{id}/comments", post(add_comment))
-        .route("/tickets/{id}/answer", post(answer_ticket))
-        .route("/tickets/{id}/next", post(hand_back))
-        .route("/tickets/{id}/ask-before", post(set_ask_before))
-        .route("/tickets/{id}/terminal", post(open_terminal))
         .route(
-            "/tickets/{id}/message",
+            "/tickets/{project}/{number}",
+            get(get_ticket).patch(patch_ticket),
+        )
+        .route("/tickets/{project}/{number}/status", post(set_status))
+        .route("/tickets/{project}/{number}/queue", post(queue))
+        .route("/tickets/{project}/{number}/unqueue", post(unqueue))
+        .route("/tickets/{project}/{number}/comments", post(add_comment))
+        .route("/tickets/{project}/{number}/answer", post(answer_ticket))
+        .route("/tickets/{project}/{number}/next", post(hand_back))
+        .route(
+            "/tickets/{project}/{number}/ask-before",
+            post(set_ask_before),
+        )
+        .route("/tickets/{project}/{number}/terminal", post(open_terminal))
+        .route(
+            "/tickets/{project}/{number}/message",
             post(message_agent).layer(DefaultBodyLimit::max(crate::images::MESSAGE_BODY_BYTES)),
         )
         .route(
-            "/tickets/{id}/pane-image",
+            "/tickets/{project}/{number}/pane-image",
             post(pane_image).layer(DefaultBodyLimit::max(crate::images::MESSAGE_BODY_BYTES)),
         )
-        .route("/tickets/{id}/plan", get(ticket_plan))
-        .route("/tickets/{id}/live", get(live_ticket))
-        .route("/tickets/{id}/runs", get(list_runs))
-        .route("/tickets/{id}/runs/{started}/{file}", get(read_saved_step))
+        .route("/tickets/{project}/{number}/plan", get(ticket_plan))
+        .route("/tickets/{project}/{number}/live", get(live_ticket))
+        .route("/tickets/{project}/{number}/runs", get(list_runs))
         .route(
-            "/tickets/{id}/attachments",
+            "/tickets/{project}/{number}/runs/{started}/{file}",
+            get(read_saved_step),
+        )
+        .route(
+            "/tickets/{project}/{number}/attachments",
             post(upload_attachment).layer(DefaultBodyLimit::max(upload_limit)),
         )
         .route(
-            "/tickets/{id}/attachments/{name}",
+            "/tickets/{project}/{number}/attachments/{name}",
             get(download_attachment).delete(remove_attachment),
         )
         .route("/projects", get(list_projects).post(create_project))
@@ -785,6 +794,27 @@ async fn put_playbook(
     Ok(Json(view).into_response())
 }
 
+/// The full ticket name of `/tickets/{project}/{number}`, checked before any path is
+/// built from it: 400 for a bad project name, 404 for an unregistered project or a
+/// number that is not a canonical `T-<n>`. The project is in its registered spelling.
+async fn path_id(s: &AppState, project: &str, number: &str) -> Result<String, ApiError> {
+    if !crate::projects::valid_name(project) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "bad project name"));
+    }
+    let (store, name) = (s.store.clone(), project.to_string());
+    let registered = blocking_plain(move || store.registered_name(&name))
+        .await?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("no project named \"{project}\""),
+            )
+        })?;
+    crate::ticket_id::TicketId::from_parts(&registered, number)
+        .map(|t| t.to_string())
+        .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e.to_string()))
+}
+
 async fn create_ticket(
     State(s): State<AppState>,
     ApiJson(n): ApiJson<NewTicket>,
@@ -795,17 +825,19 @@ async fn create_ticket(
 
 async fn get_ticket(
     State(s): State<AppState>,
-    ApiPath(id): ApiPath<String>,
+    ApiPath((project, number)): ApiPath<(String, String)>,
 ) -> Result<Response, ApiError> {
+    let id = path_id(&s, &project, &number).await?;
     let t = blocking(move || s.store.get(&id)).await?;
     Ok(Json(t).into_response())
 }
 
 async fn patch_ticket(
     State(s): State<AppState>,
-    ApiPath(id): ApiPath<String>,
+    ApiPath((project, number)): ApiPath<(String, String)>,
     ApiJson(p): ApiJson<TicketPatch>,
 ) -> Result<Response, ApiError> {
+    let id = path_id(&s, &project, &number).await?;
     let t = blocking(move || s.store.update(&id, p, ACTOR)).await?;
     Ok(Json(t).into_response())
 }
@@ -820,25 +852,28 @@ struct StatusBody {
 
 async fn set_status(
     State(s): State<AppState>,
-    ApiPath(id): ApiPath<String>,
+    ApiPath((project, number)): ApiPath<(String, String)>,
     ApiJson(b): ApiJson<StatusBody>,
 ) -> Result<Response, ApiError> {
+    let id = path_id(&s, &project, &number).await?;
     let t = blocking(move || s.store.set_status(&id, b.status, b.note.as_deref(), ACTOR)).await?;
     Ok(Json(t).into_response())
 }
 
 async fn queue(
     State(s): State<AppState>,
-    ApiPath(id): ApiPath<String>,
+    ApiPath((project, number)): ApiPath<(String, String)>,
 ) -> Result<Response, ApiError> {
+    let id = path_id(&s, &project, &number).await?;
     let t = blocking(move || s.store.queue(&id, ACTOR)).await?;
     Ok(Json(t).into_response())
 }
 
 async fn unqueue(
     State(s): State<AppState>,
-    ApiPath(id): ApiPath<String>,
+    ApiPath((project, number)): ApiPath<(String, String)>,
 ) -> Result<Response, ApiError> {
+    let id = path_id(&s, &project, &number).await?;
     let t = blocking(move || s.store.unqueue(&id, ACTOR)).await?;
     Ok(Json(t).into_response())
 }
@@ -851,9 +886,10 @@ struct CommentBody {
 
 async fn add_comment(
     State(s): State<AppState>,
-    ApiPath(id): ApiPath<String>,
+    ApiPath((project, number)): ApiPath<(String, String)>,
     ApiJson(b): ApiJson<CommentBody>,
 ) -> Result<Response, ApiError> {
+    let id = path_id(&s, &project, &number).await?;
     let t = blocking(move || s.store.comment(&id, &b.text, ACTOR)).await?;
     Ok(Json(t).into_response())
 }
@@ -865,10 +901,11 @@ struct UploadQuery {
 
 async fn upload_attachment(
     State(s): State<AppState>,
-    ApiPath(id): ApiPath<String>,
+    ApiPath((project, number)): ApiPath<(String, String)>,
     ApiQuery(q): ApiQuery<UploadQuery>,
     ApiBytes(body): ApiBytes,
 ) -> Result<Response, ApiError> {
+    let id = path_id(&s, &project, &number).await?;
     let a = blocking(move || s.store.add_attachment(&id, &q.name, &body, ACTOR)).await?;
     Ok((StatusCode::CREATED, Json(a)).into_response())
 }
@@ -948,8 +985,9 @@ fn encode_filename(name: &str) -> String {
 
 async fn download_attachment(
     State(s): State<AppState>,
-    ApiPath((id, name)): ApiPath<(String, String)>,
+    ApiPath((project, number, name)): ApiPath<(String, String, String)>,
 ) -> Result<Response, ApiError> {
+    let id = path_id(&s, &project, &number).await?;
     let n = name.clone();
     let (file, meta) = blocking(move || open_attachment(&s.store, &id, &n)).await?;
     let len = file.metadata().map(|m| m.len()).ok();
@@ -983,8 +1021,9 @@ async fn download_attachment(
 
 async fn remove_attachment(
     State(s): State<AppState>,
-    ApiPath((id, name)): ApiPath<(String, String)>,
+    ApiPath((project, number, name)): ApiPath<(String, String, String)>,
 ) -> Result<Response, ApiError> {
+    let id = path_id(&s, &project, &number).await?;
     blocking(move || s.store.remove_attachment(&id, &name, ACTOR)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -997,9 +1036,10 @@ struct AnswerBody {
 /// Hand the owner's answer to the running runner, which checks and writes everything.
 async fn answer_ticket(
     State(s): State<AppState>,
-    ApiPath(id): ApiPath<String>,
+    ApiPath((project, number)): ApiPath<(String, String)>,
     ApiJson(body): ApiJson<AnswerBody>,
 ) -> Result<Json<crate::ticket::Ticket>, ApiError> {
+    let id = path_id(&s, &project, &number).await?;
     // An unknown ticket is a 404, as on the other routes.
     let id2 = id.clone();
     let store = s.store.clone();
@@ -1030,8 +1070,9 @@ async fn answer_ticket(
 /// for `/next`).
 async fn hand_back(
     State(s): State<AppState>,
-    ApiPath(id): ApiPath<String>,
+    ApiPath((project, number)): ApiPath<(String, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let id = path_id(&s, &project, &number).await?;
     let id2 = id.clone();
     let store = s.store.clone();
     blocking(move || store.get(&id2)).await?;
@@ -1082,7 +1123,7 @@ async fn session_of(s: &AppState, id: String, start: bool) -> Result<(String, St
     }
 }
 
-/// The body of `POST /api/tickets/{id}/terminal`.
+/// The body of `POST /api/tickets/{project}/{number}/terminal`.
 #[derive(serde::Deserialize)]
 struct TerminalBody {
     cols: u16,
@@ -1102,9 +1143,10 @@ fn yes() -> bool {
 /// that is not running.
 async fn open_terminal(
     State(s): State<AppState>,
-    ApiPath(id): ApiPath<String>,
+    ApiPath((project, number)): ApiPath<(String, String)>,
     ApiBytes(body): ApiBytes,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let id = path_id(&s, &project, &number).await?;
     let (size, start) = if body.is_empty() {
         (Size::default(), true)
     } else {
@@ -1118,10 +1160,8 @@ async fn open_terminal(
         })?;
         (size, start)
     };
-    let tid: crate::ticket_id::TicketId =
-        id.parse().map_err(|e: crate::ticket_id::TicketIdError| {
-            ApiError::new(StatusCode::BAD_REQUEST, e.to_string())
-        })?;
+    // `path_id` gave a full name already.
+    let tid: crate::ticket_id::TicketId = id.parse().map_err(|_| ApiError::internal())?;
     let (sandbox, tmux) = session_of(&s, id.clone(), start).await?;
     match s.terminals.issue(&tid, &sandbox, &tmux, size) {
         Ok(nonce) => Ok(Json(
@@ -1278,9 +1318,10 @@ struct AskBeforeBody {
 /// The ticket's "ask before each step" switch.
 async fn set_ask_before(
     State(s): State<AppState>,
-    ApiPath(id): ApiPath<String>,
+    ApiPath((project, number)): ApiPath<(String, String)>,
     ApiJson(body): ApiJson<AskBeforeBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let id = path_id(&s, &project, &number).await?;
     let id2 = id.clone();
     let store = s.store.clone();
     blocking(move || store.get(&id2)).await?;
@@ -1317,9 +1358,10 @@ struct MessageBody {
 /// `held` (typed when the agent stops), `started` (a follow-up run) or `queued`.
 async fn message_agent(
     State(s): State<AppState>,
-    ApiPath(id): ApiPath<String>,
+    ApiPath((project, number)): ApiPath<(String, String)>,
     ApiJson(body): ApiJson<MessageBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let id = path_id(&s, &project, &number).await?;
     use crate::images::MessageError;
     let id2 = id.clone();
     let store = s.store.clone();
@@ -1370,9 +1412,10 @@ struct PaneImageBody {
 /// `{"path": ...}`, the file as the sandbox sees it.
 async fn pane_image(
     State(s): State<AppState>,
-    ApiPath(id): ApiPath<String>,
+    ApiPath((project, number)): ApiPath<(String, String)>,
     ApiJson(body): ApiJson<PaneImageBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let id = path_id(&s, &project, &number).await?;
     use crate::images::MessageError;
     let id2 = id.clone();
     let store = s.store.clone();
@@ -1411,8 +1454,9 @@ async fn usage_readings(State(s): State<AppState>) -> Json<serde_json::Value> {
 /// The steps the runner would run for ticket `id`, from its project's playbook file.
 async fn ticket_plan(
     State(s): State<AppState>,
-    ApiPath(id): ApiPath<String>,
+    ApiPath((project, number)): ApiPath<(String, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let id = path_id(&s, &project, &number).await?;
     use crate::playbooks::{self, StepKind};
     let (store, dir) = (s.store.clone(), s.playbooks_dir.clone());
     let sel = blocking(move || {
@@ -1592,6 +1636,141 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
     }
 
+    const TOKEN: &str = "test-token";
+
+    /// A router over a store whose only registered project is `bob`.
+    fn bob_app() -> (tempfile::TempDir, Router) {
+        let d = tempfile::tempdir().unwrap();
+        let projects = d.path().join("projects");
+        std::fs::create_dir(&projects).unwrap();
+        std::fs::write(
+            projects.join("bob.toml"),
+            "context = \"personal\"\ncreated_at = \"2026-11-21T10:00:00Z\"\n",
+        )
+        .unwrap();
+        let store = Store::open(
+            d.path().join("tickets"),
+            d.path().join("ticket-numbers.toml"),
+            1024 * 1024,
+        )
+        .unwrap()
+        .with_projects_dir(projects);
+        let web = d.path().join("web");
+        std::fs::create_dir(&web).unwrap();
+        let app = router(
+            store,
+            TOKEN.into(),
+            web,
+            broadcast::channel(4).0,
+            HostPaths::default(),
+        );
+        (d, app)
+    }
+
+    async fn call(app: &Router, method: &str, uri: &str, body: Body) -> (StatusCode, String) {
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        let r = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .unwrap();
+        let res = app.clone().oneshot(r).await.unwrap();
+        let status = res.status();
+        let b = res.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&b).into_owned())
+    }
+
+    fn error_of(body: &str) -> String {
+        serde_json::from_str::<serde_json::Value>(body).unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn two_part_routes_reach_the_ticket() {
+        let (_d, app) = bob_app();
+        let new = r#"{"title":"t","project":"bob","description":"d"}"#;
+        let (st, body) = call(&app, "POST", "/api/tickets", Body::from(new)).await;
+        assert_eq!(st, StatusCode::CREATED, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["id"], "bob/T-0001");
+
+        let (st, body) = call(&app, "GET", "/api/tickets/bob/T-0001", Body::empty()).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let (st, body) = call(&app, "POST", "/api/tickets/bob/T-0001/queue", Body::empty()).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "queued");
+
+        let base = "/api/tickets/bob/T-0001/attachments";
+        let (st, body) = call(&app, "POST", &format!("{base}?name=a.txt"), "hi".into()).await;
+        assert_eq!(st, StatusCode::CREATED, "{body}");
+        let (st, body) = call(&app, "GET", &format!("{base}/a.txt"), Body::empty()).await;
+        assert_eq!((st, body.as_str()), (StatusCode::OK, "hi"));
+        let (st, _) = call(&app, "DELETE", &format!("{base}/a.txt"), Body::empty()).await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        let (st, _) = call(&app, "GET", &format!("{base}/a.txt"), Body::empty()).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        let (st, body) = call(&app, "GET", "/api/tickets/bob/T-0001/runs", Body::empty()).await;
+        assert_eq!((st, body.as_str()), (StatusCode::OK, "[]"));
+    }
+
+    #[tokio::test]
+    async fn bad_ticket_paths_are_refused_before_any_path_is_built() {
+        let (_d, app) = bob_app();
+        let new = r#"{"title":"t","project":"bob"}"#;
+        assert_eq!(
+            call(&app, "POST", "/api/tickets", Body::from(new)).await.0,
+            StatusCode::CREATED
+        );
+        let get = |uri: &'static str| {
+            let app = app.clone();
+            async move { call(&app, "GET", uri, Body::empty()).await }
+        };
+        for uri in ["/api/tickets/..%2Fx/T-0001", "/api/tickets/.x/T-0001"] {
+            let (st, body) = get(uri).await;
+            assert!(
+                st == StatusCode::BAD_REQUEST || st == StatusCode::NOT_FOUND,
+                "{uri}: {st} {body}"
+            );
+        }
+        let (st, body) = get("/api/tickets/.x/T-0001").await;
+        assert_eq!(
+            (st, error_of(&body)),
+            (StatusCode::BAD_REQUEST, "bad project name".into())
+        );
+        let (st, body) = get("/api/tickets/nope/T-0001").await;
+        assert_eq!(
+            (st, error_of(&body)),
+            (StatusCode::NOT_FOUND, "no project named \"nope\"".into())
+        );
+        for uri in [
+            "/api/tickets/bob/T-1",
+            "/api/tickets/bob%2FT-0001",
+            "/api/tickets/T-0001",
+            "/api/tickets/T-0001/queue",
+        ] {
+            assert_eq!(get(uri).await.0, StatusCode::NOT_FOUND, "{uri}");
+        }
+        // A bad project name is refused on a route that writes, too.
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/tickets/..%2Fx/T-0001/attachments?name=a",
+            "x".into(),
+        )
+        .await;
+        assert!(
+            st == StatusCode::BAD_REQUEST || st == StatusCode::NOT_FOUND,
+            "{st}"
+        );
+    }
+
     #[test]
     fn host_check_is_exact() {
         let allowed = ["127.0.0.1:7878".to_string(), "localhost:7878".to_string()];
@@ -1639,9 +1818,10 @@ const STARTING: &str = "starting";
 /// Server-sent events of ticket `id`'s run, step by step (see [`live_feed`]).
 async fn live_ticket(
     State(s): State<AppState>,
-    ApiPath(id): ApiPath<String>,
+    ApiPath((project, number)): ApiPath<(String, String)>,
     ApiQuery(q): ApiQuery<LiveQuery>,
 ) -> Result<Response, ApiError> {
+    let id = path_id(&s, &project, &number).await?;
     let id2 = id.clone();
     let store = s.store.clone();
     blocking(move || store.get(&id2)).await?;
@@ -1669,8 +1849,9 @@ async fn live_ticket(
 /// The runs of ticket `id` that have saved steps, newest first.
 async fn list_runs(
     State(s): State<AppState>,
-    ApiPath(id): ApiPath<String>,
+    ApiPath((project, number)): ApiPath<(String, String)>,
 ) -> Result<Json<Vec<RunInfo>>, ApiError> {
+    let id = path_id(&s, &project, &number).await?;
     let id2 = id.clone();
     let store = s.store.clone();
     blocking(move || store.get(&id2)).await?;
@@ -1701,9 +1882,10 @@ fn no_such_step() -> ApiError {
 /// returned when more remain, else null.
 async fn read_saved_step(
     State(s): State<AppState>,
-    ApiPath((id, started, file)): ApiPath<(String, String, String)>,
+    ApiPath((project, number, started, file)): ApiPath<(String, String, String, String)>,
     ApiQuery(q): ApiQuery<PageQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let id = path_id(&s, &project, &number).await?;
     let t = s.transcripts.ok_or_else(no_such_step)?;
     let after = q.after.unwrap_or(0);
     let limit = q.limit.unwrap_or(READ_PAGE_MAX).clamp(1, READ_PAGE_MAX);

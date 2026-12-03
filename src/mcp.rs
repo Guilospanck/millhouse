@@ -124,17 +124,20 @@ pub struct ProjectParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct IdParams {
+    /// the ticket's full name, <project>/T-<n>, e.g. bob/T-0001
     pub id: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct AnswerParams {
+    /// the ticket's full name, <project>/T-<n>, e.g. bob/T-0001
     pub id: String,
     pub text: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct MessageParams {
+    /// the ticket's full name, <project>/T-<n>, e.g. bob/T-0001
     pub id: String,
     pub text: String,
     /// When no run is under way: "follow_up" (default) starts a follow-up run, "quick"
@@ -160,6 +163,7 @@ pub struct ListParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct UpdateParams {
+    /// the ticket's full name, <project>/T-<n>, e.g. bob/T-0001
     pub id: String,
     pub title: Option<String>,
     /// A registered project (see list_projects); the ticket runs in its context.
@@ -171,6 +175,7 @@ pub struct UpdateParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct StatusParams {
+    /// the ticket's full name, <project>/T-<n>, e.g. bob/T-0001
     pub id: String,
     pub status: Status,
     /// Why the status changes; recorded in the history (and shown as the reason for
@@ -180,18 +185,21 @@ pub struct StatusParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct PriorityParams {
+    /// the ticket's full name, <project>/T-<n>, e.g. bob/T-0001
     pub id: String,
     pub priority: Priority,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct CommentParams {
+    /// the ticket's full name, <project>/T-<n>, e.g. bob/T-0001
     pub id: String,
     pub text: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct AddAttachmentParams {
+    /// the ticket's full name, <project>/T-<n>, e.g. bob/T-0001
     pub id: String,
     /// File name to store it under. Defaults to the file name of `path`.
     pub name: Option<String>,
@@ -205,6 +213,7 @@ pub struct AddAttachmentParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct AttachmentParams {
+    /// the ticket's full name, <project>/T-<n>, e.g. bob/T-0001
     pub id: String,
     pub name: String,
 }
@@ -786,6 +795,63 @@ mod tests {
             })
             .collect();
         t
+    }
+
+    #[tokio::test]
+    async fn bare_id_is_refused_with_the_hint() {
+        let d = tempfile::tempdir().unwrap();
+        let projects = d.path().join("projects");
+        std::fs::create_dir(&projects).unwrap();
+        std::fs::write(
+            projects.join("bob.toml"),
+            "context = \"personal\"\ncreated_at = \"2026-11-21T10:00:00Z\"\n",
+        )
+        .unwrap();
+        let store = Store::open(
+            d.path().join("tickets"),
+            d.path().join("ticket-numbers.toml"),
+            1024,
+        )
+        .unwrap()
+        .with_projects_dir(projects);
+        let calls = McpCalls::default();
+        let tools = TicketTools::new(
+            store,
+            HostPaths::default(),
+            RunnerStatus::default(),
+            None,
+            calls.clone(),
+        );
+        let new = CreateParams {
+            title: "t".into(),
+            project: "bob".into(),
+            tags: vec![],
+            description: String::new(),
+            priority: None,
+        };
+        assert_ne!(
+            tools.create_ticket(Parameters(new)).await.is_error,
+            Some(true)
+        );
+
+        let id = |s: &str| Parameters(IdParams { id: s.into() });
+        let r = tools.get_ticket(id("T-0001")).await;
+        assert_eq!(r.is_error, Some(true));
+        let text = first_text(&r).unwrap();
+        assert!(
+            text.contains("give the project too: <project>/T-0001"),
+            "{text}"
+        );
+
+        let r = tools.get_ticket(id("bob/T-0001")).await;
+        assert_ne!(r.is_error, Some(true), "{:?}", first_text(&r));
+        assert_eq!(calls.recent()[0].ticket.as_deref(), Some("bob/T-0001"));
+
+        let schema = serde_json::to_value(schemars::schema_for!(IdParams)).unwrap();
+        assert_eq!(
+            schema["properties"]["id"]["description"],
+            "the ticket's full name, <project>/T-<n>, e.g. bob/T-0001"
+        );
     }
 
     #[test]

@@ -242,18 +242,20 @@ async fn create_and_update_refuse_an_unknown_project() {
 
 #[tokio::test]
 async fn queue_flagged_ticket_returns_tool_error() {
-    let s = start().await;
+    let s = start_registered().await;
     let c = connect(&s).await;
-    // A hand-written file without a project is flagged and cannot be queued.
-    let id = "T-0007";
+    // A hand-written file in the folder of a project that is not registered is
+    // flagged and cannot be queued.
+    let id = "ghost/T-0007";
+    std::fs::create_dir_all(s.store.dir().join("ghost")).unwrap();
     std::fs::write(
-        s.store.dir().join(format!("{id}.md")),
+        s.store.dir().join("ghost/T-0007.md"),
         "+++\ntitle = \"no project\"\n+++\nbody\n",
     )
     .unwrap();
     let r = call(&c, "queue_ticket", json!({"id": id})).await;
     assert_eq!(r.is_error, Some(true), "{}", text(&r));
-    assert!(text(&r).contains("missing project"), "{}", text(&r));
+    assert!(text(&r).contains("needs a project"), "{}", text(&r));
     let r = call(&c, "set_status", json!({"id": id, "status": "queued"})).await;
     assert_eq!(r.is_error, Some(true));
 }
@@ -941,14 +943,14 @@ async fn calls_are_recorded_for_create_get_and_failure() {
     let t = json_of(&call(&c, "create_ticket", new_ticket("A", "web")).await);
     let id = t["id"].as_str().unwrap().to_string();
     json_of(&call(&c, "get_ticket", json!({"id": id})).await);
-    let r = call(&c, "get_ticket", json!({"id": "T-9999"})).await;
+    let r = call(&c, "get_ticket", json!({"id": "web/T-9999"})).await;
     assert_eq!(r.is_error, Some(true));
 
     let recent = calls.recent();
     assert_eq!(recent.len(), 3);
     // Newest first.
     assert_eq!(recent[0].tool, "get_ticket");
-    assert_eq!(recent[0].ticket.as_deref(), Some("T-9999"));
+    assert_eq!(recent[0].ticket.as_deref(), Some("web/T-9999"));
     assert!(!recent[0].ok);
     assert_eq!(recent[0].error.as_deref(), Some(text(&r).as_str()));
     assert_eq!(recent[1].tool, "get_ticket");
@@ -957,7 +959,7 @@ async fn calls_are_recorded_for_create_get_and_failure() {
     assert_eq!(recent[1].error, None);
     assert_eq!(recent[2].tool, "create_ticket");
     assert_eq!(recent[2].ticket.as_deref(), Some(id.as_str()));
-    assert!(id.starts_with("T-"));
+    assert_eq!(id, "web/T-0001");
 }
 
 #[tokio::test]

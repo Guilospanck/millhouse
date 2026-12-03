@@ -12,6 +12,7 @@ use millhouse::setup::{
 };
 use millhouse::stop::OSH_NOTE;
 use millhouse::store::Store;
+use millhouse::ticket_id::TicketId;
 use millhouse::tui::client::{server_port, server_token};
 use millhouse::watch;
 use std::io::{IsTerminal, Write};
@@ -56,7 +57,7 @@ enum Command {
     },
     /// Answer the question of a ticket that waits in needs_you (asks the running server).
     Answer {
-        /// Ticket id, e.g. T-0007.
+        /// Full ticket name, e.g. bob/T-0007.
         ticket_id: String,
         /// The answer, 1 to 4000 characters.
         text: String,
@@ -74,7 +75,7 @@ enum Command {
     },
     /// Print the live feed of a ticket (asks the running server).
     Follow {
-        /// Ticket id, e.g. T-0007.
+        /// Full ticket name, e.g. bob/T-0007.
         ticket_id: String,
         /// Show only this agent: 0 is the main agent, 1 the first sub-agent, and so on.
         #[arg(long)]
@@ -171,7 +172,7 @@ enum PlaybookCmd {
     /// (its project is used) or `--project`.
     #[command(group(clap::ArgGroup::new("target").required(true).args(["ticket_id", "project"])))]
     Show {
-        /// Ticket id, e.g. T-0007.
+        /// Full ticket name, e.g. bob/T-0007.
         ticket_id: Option<String>,
         /// Project name, instead of a ticket.
         #[arg(long, value_name = "NAME")]
@@ -349,18 +350,12 @@ fn mcp(claude: &str, osh: &str, command: McpCmd) -> std::io::Result<ExitCode> {
 }
 
 async fn answer(id: &str, text: &str) -> std::io::Result<ExitCode> {
-    // The id goes into the request path: only the characters a ticket id has.
-    if id.is_empty()
-        || !id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        return Err(std::io::Error::other(format!("not a ticket id: {id}")));
-    }
+    // The id goes into the request path: only a full ticket name.
+    let id: TicketId = id.parse().map_err(std::io::Error::other)?;
     let body = serde_json::json!({ "text": text });
     call_server(
         "POST",
-        &format!("/api/tickets/{id}/answer"),
+        &format!("{}/answer", id.api_path()),
         Some(&body),
         ANSWER_WAIT,
     )
@@ -723,9 +718,10 @@ async fn main() -> ExitCode {
         Command::Answer { ticket_id, text } => answer(&ticket_id, &text).await,
         Command::Project { command } => project(command).await,
         Command::Tui { computer } => millhouse::tui::run::run(computer).await,
-        Command::Follow { ticket_id, agent } => {
-            millhouse::tui::follow::run(&ticket_id, agent).await
-        }
+        Command::Follow { ticket_id, agent } => match ticket_id.parse::<TicketId>() {
+            Ok(id) => millhouse::tui::follow::run(&id.to_string(), agent).await,
+            Err(e) => Err(std::io::Error::other(e)),
+        },
         Command::Mcp {
             claude,
             osh,
@@ -772,7 +768,7 @@ mod tests {
             port,
             "t",
             "POST",
-            "/api/tickets/T-1/answer",
+            "/api/tickets/p/T-0001/answer",
             Some(&serde_json::json!({"text":"x"})),
             Duration::from_millis(200),
             1024,
@@ -797,7 +793,7 @@ mod tests {
             port,
             "t",
             "POST",
-            "/api/tickets/T-1/answer",
+            "/api/tickets/p/T-0001/answer",
             Some(&serde_json::json!({"text":"x"})),
             Duration::from_secs(5),
             1024,
@@ -805,6 +801,15 @@ mod tests {
         .await
         .unwrap_err();
         assert!(e.to_string().contains("too large"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn answer_refuses_a_bare_id_before_any_request() {
+        // MILLHOUSE_HOME is never read: the id is checked first.
+        let e = answer("T-0001", "x").await.unwrap_err();
+        assert_eq!(e.to_string(), "give the project too: <project>/T-0001");
+        let e = answer("../T-0001", "x").await.unwrap_err();
+        assert!(e.to_string().contains("bad project name"), "{e}");
     }
 
     #[tokio::test]
@@ -822,7 +827,7 @@ mod tests {
             port,
             "t",
             "POST",
-            "/api/tickets/T-1/answer",
+            "/api/tickets/p/T-0001/answer",
             Some(&serde_json::json!({"text":"x"})),
             Duration::from_secs(5),
             1024,

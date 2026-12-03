@@ -157,9 +157,11 @@ async fn create_and_patch_refuse_an_unknown_project() {
 #[tokio::test]
 async fn hand_edited_unknown_project_is_flagged_and_cannot_be_queued() {
     let a = registered_app();
+    // A hand-made folder for a project that is not registered.
+    std::fs::create_dir_all(a.store.dir().join("nope")).unwrap();
     std::fs::write(
-        a.store.dir().join("T-0001.md"),
-        "+++\ntitle = \"t\"\nproject = \"nope\"\n+++\n",
+        a.store.dir().join("nope/T-0001.md"),
+        "+++\ntitle = \"t\"\n+++\n",
     )
     .unwrap();
     let (_, v) = send_json(&a.app, req("GET", "/api/tickets", Body::empty())).await;
@@ -169,14 +171,11 @@ async fn hand_edited_unknown_project_is_flagged_and_cannot_be_queued() {
     );
     let (s, v) = send_json(
         &a.app,
-        req("POST", "/api/tickets/T-0001/queue", Body::empty()),
+        req("POST", "/api/tickets/nope/T-0001/queue", Body::empty()),
     )
     .await;
-    assert!(s.is_client_error(), "{s} {v}");
-    assert!(
-        v["error"].as_str().unwrap().contains("needs a project"),
-        "{v}"
-    );
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    assert_eq!(v["error"], "no project named \"nope\"");
 }
 
 #[tokio::test]
@@ -221,11 +220,11 @@ async fn unknown_api_path_is_json_404_not_index() {
 async fn create_get_list_round_trip() {
     let a = app();
     let id = create(&a.app).await;
-    assert_eq!(id, "T-0001");
+    assert_eq!(id, "web/T-0001");
 
-    let (s, t) = send_json(&a.app, req("GET", "/api/tickets/T-0001", Body::empty())).await;
+    let (s, t) = send_json(&a.app, req("GET", "/api/tickets/web/T-0001", Body::empty())).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(t["id"], "T-0001");
+    assert_eq!(t["id"], "web/T-0001");
     assert_eq!(t["title"], "Fix login");
     assert_eq!(t["description"], "It breaks.\n");
     assert_eq!(t["status"], "backlog");
@@ -234,7 +233,7 @@ async fn create_get_list_round_trip() {
     let (s, v) = send_json(&a.app, req("GET", "/api/tickets", Body::empty())).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v[0]["kind"], "ok");
-    assert_eq!(v[0]["ticket"]["id"], "T-0001");
+    assert_eq!(v[0]["ticket"]["id"], "web/T-0001");
 
     let (_, v) = send_json(
         &a.app,
@@ -265,7 +264,7 @@ async fn create_get_list_round_trip() {
         &a.app,
         json_req(
             "PATCH",
-            "/api/tickets/T-0001",
+            "/api/tickets/web/T-0001",
             json!({"title": "Fix logout", "priority": "high"}),
         ),
     )
@@ -274,7 +273,7 @@ async fn create_get_list_round_trip() {
     assert_eq!(t["title"], "Fix logout");
     assert_eq!(t["priority"], "high");
     assert_eq!(
-        a.store.get("T-0001").unwrap().title.as_deref(),
+        a.store.get("web/T-0001").unwrap().title.as_deref(),
         Some("Fix logout")
     );
 }
@@ -310,9 +309,10 @@ async fn invalid_create_is_400() {
 async fn unknown_ticket_is_404() {
     let a = app();
     for (m, uri) in [
+        ("GET", "/api/tickets/web/T-0042"),
+        ("POST", "/api/tickets/web/T-0042/queue"),
+        ("GET", "/api/tickets/web/not-an-id"),
         ("GET", "/api/tickets/T-0042"),
-        ("POST", "/api/tickets/T-0042/queue"),
-        ("GET", "/api/tickets/not-an-id"),
     ] {
         let (s, v) = send_json(&a.app, req(m, uri, Body::empty())).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{m} {uri}");
@@ -323,20 +323,17 @@ async fn unknown_ticket_is_404() {
 #[tokio::test]
 async fn queue_of_flagged_ticket_is_400() {
     let a = app();
-    std::fs::write(
-        a.store.dir().join("T-0007.md"),
-        "+++\ntitle = \"no project\"\n+++\nbody\n",
-    )
-    .unwrap();
+    std::fs::create_dir_all(a.store.dir().join("web")).unwrap();
+    std::fs::write(a.store.dir().join("web/T-0007.md"), "+++\n+++\nbody\n").unwrap();
     let (s, v) = send_json(
         &a.app,
-        req("POST", "/api/tickets/T-0007/queue", Body::empty()),
+        req("POST", "/api/tickets/web/T-0007/queue", Body::empty()),
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert_error(&v);
     assert!(
-        v["error"].as_str().unwrap().contains("missing project"),
+        v["error"].as_str().unwrap().contains("missing title"),
         "{v}"
     );
 
@@ -1071,7 +1068,11 @@ fn fake_sessioner(store: Store) -> millhouse::runner_state::Sessioner {
                 .get(&id)
                 .map_err(|e| HandBackError::Store(e.to_string()))?;
             match t.title.as_deref() {
-                Some("found") => Ok(("mh-p-app".to_string(), id)),
+                // The runner names the tmux session by the flat form.
+                Some("found") => {
+                    let flat = id.parse::<millhouse::ticket_id::TicketId>().unwrap().flat();
+                    Ok(("mh-p-app".to_string(), flat))
+                }
                 Some("done") => Err(HandBackError::Done),
                 _ => Err(HandBackError::NoSession),
             }
@@ -1183,7 +1184,7 @@ async fn pane_image_lands_in_the_attachments_share() {
         &a.app,
         json_req(
             "POST",
-            "/api/tickets/T-9999/pane-image",
+            "/api/tickets/web/T-9999/pane-image",
             json!({"image": {"data": b64(&png)}}),
         ),
     )
@@ -1331,7 +1332,7 @@ async fn next_endpoint_hands_back_and_refuses_without_a_session() {
     let (s, v) = send_json(&a.app, next(&id)).await;
     assert_eq!(s, StatusCode::CONFLICT);
     assert!(v["error"].as_str().unwrap().contains("done"), "{v}");
-    let (s, _) = send_json(&a.app, next("nope-1")).await;
+    let (s, _) = send_json(&a.app, next("web/T-9999")).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     status.set_stopped("off");
     let (s, v) = send_json(&a.app, next(&id)).await;
@@ -1360,7 +1361,7 @@ async fn terminal_post_maps_sessioner_errors() {
     let (s, v) = send_json(&a.app, terminal(&id)).await;
     assert_eq!(s, StatusCode::CONFLICT);
     assert!(v["error"].as_str().unwrap().contains("done"), "{v}");
-    let (s, _) = send_json(&a.app, terminal("nope-1")).await;
+    let (s, _) = send_json(&a.app, terminal("web/T-9999")).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     let id = mk_titled(&a, "found");
     let (s, v) = send_json(&a.app, terminal(&id)).await;
@@ -1396,7 +1397,7 @@ async fn ask_before_endpoint_sets_the_switch() {
         &a.app,
         json_req(
             "POST",
-            "/api/tickets/nope-1/ask-before",
+            "/api/tickets/web/T-9999/ask-before",
             json!({"on": true}),
         ),
     )
@@ -1565,7 +1566,11 @@ async fn message_route_404s_an_unknown_ticket() {
     let (a, _) = app_with_runner();
     let (s, _) = send_json(
         &a.app,
-        json_req("POST", "/api/tickets/T-9999/message", json!({"text": "hi"})),
+        json_req(
+            "POST",
+            "/api/tickets/web/T-9999/message",
+            json!({"text": "hi"}),
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
@@ -2198,7 +2203,7 @@ mod live {
         let (a, _status, _f, _id) = live_app();
         let (s, v) = send_json(
             &a.app,
-            req("GET", "/api/tickets/T-9999/live", Body::empty()),
+            req("GET", "/api/tickets/web/T-9999/live", Body::empty()),
         )
         .await;
         assert_eq!(s, StatusCode::NOT_FOUND);
@@ -2309,7 +2314,7 @@ mod read_back {
         // No ticket, no runs.
         let (s, _) = send_json(
             &a.app,
-            req("GET", "/api/tickets/T-9999/runs", Body::empty()),
+            req("GET", "/api/tickets/web/T-9999/runs", Body::empty()),
         )
         .await;
         assert_eq!(s, StatusCode::NOT_FOUND);
@@ -2367,20 +2372,21 @@ mod read_back {
         let id = mk_ticket(&a);
         let other = mk_ticket(&a);
         let file = save(&home, &id, RUN, 0, &transcript(0));
+        let flat = id.parse::<millhouse::ticket_id::TicketId>().unwrap().flat();
         std::fs::write(
-            home.join("runs").join(&id).join(RUN).join("loose.jsonl"),
+            home.join("runs").join(&flat).join(RUN).join("loose.jsonl"),
             "SECRETTEXT",
         )
         .unwrap();
         let bad = [
             format!("/api/tickets/{id}/runs/{RUN}/..%2F{file}"),
-            format!("/api/tickets/{id}/runs/..%2F{id}/{file}"),
+            format!("/api/tickets/{id}/runs/..%2F{flat}/{file}"),
             format!("/api/tickets/{id}/runs/{RUN}/%2e%2e"),
             format!("/api/tickets/{other}/runs/{RUN}/{file}"),
             format!("/api/tickets/{id}/runs/{RUN}/loose.jsonl"),
             format!("/api/tickets/{id}/runs/{RUN}/run.json"),
             format!("/api/tickets/{id}/runs/20000101T000000/{file}"),
-            format!("/api/tickets/T-9999/runs/{RUN}/{file}"),
+            format!("/api/tickets/web/T-9999/runs/{RUN}/{file}"),
         ];
         let mut bodies = Vec::new();
         for uri in bad {
@@ -3163,27 +3169,22 @@ mod cockpit {
             1,
         );
         let id = mk_in(&a, "web");
-        // A hand edit that only changes the case of the project, and one that escapes.
-        let file = a.store.dir().join(format!("{id}.md"));
-        let text = std::fs::read_to_string(&file).unwrap();
-        assert!(text.contains("project = \"web\""), "{text}");
-        std::fs::write(
-            &file,
-            text.replace("project = \"web\"", "project = \"WEB\""),
+        assert_eq!(id, "web/T-0001");
+        // The project of the path in another case: the registered spelling is used.
+        let (s, v) = send_json(
+            &app,
+            req("GET", "/api/tickets/WEB/T-0001/plan", Body::empty()),
         )
-        .unwrap();
-        let uri = format!("/api/tickets/{id}/plan");
-        let (s, v) = send_json(&app, req("GET", &uri, Body::empty())).await;
+        .await;
         assert_eq!(s, StatusCode::OK, "{v}");
         assert_eq!(v["files"], json!(["web.toml"]), "{v}");
-        std::fs::write(
-            &file,
-            text.replace("project = \"web\"", "project = \"../x\""),
+        // A project that escapes the folder is refused before any path is built.
+        let (s, v) = send_json(
+            &app,
+            req("GET", "/api/tickets/..%2Fx/T-0001/plan", Body::empty()),
         )
-        .unwrap();
-        let (s, v) = send_json(&app, req("GET", &uri, Body::empty())).await;
-        assert_eq!(s, StatusCode::OK, "{v}");
-        assert_eq!(v["files"], json!([]), "{v}");
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     }
 
     #[tokio::test]
@@ -3191,7 +3192,7 @@ mod cockpit {
         let (a, _, _) = app_with_home(1);
         let (s, v) = send_json(
             &a.app,
-            req("GET", "/api/tickets/T-9999/plan", Body::empty()),
+            req("GET", "/api/tickets/web/T-9999/plan", Body::empty()),
         )
         .await;
         assert_eq!(s, StatusCode::NOT_FOUND);

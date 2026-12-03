@@ -36,13 +36,19 @@ fn home_with_ticket() -> TempDir {
         format!("tickets_dir = {:?}\n", tickets.display().to_string()),
     )
     .unwrap();
-    std::fs::write(
-        tickets.join("T-0001.md"),
-        "+++\ntitle = \"t\"\nproject = \"millhouse\"\ncontext = \"personal\"\n+++\nbody\n",
-    )
-    .unwrap();
+    write_ticket(&tickets, "millhouse");
     register(&home, "millhouse");
     home
+}
+
+/// Ticket 1 of `project`; the folder is its project.
+fn write_ticket(tickets: &std::path::Path, project: &str) {
+    std::fs::create_dir_all(tickets.join(project)).unwrap();
+    std::fs::write(
+        tickets.join(project).join("T-0001.md"),
+        "+++\ntitle = \"t\"\ncontext = \"personal\"\n+++\nbody\n",
+    )
+    .unwrap();
 }
 
 #[test]
@@ -55,7 +61,7 @@ fn shows_fitting_file_and_steps() {
         "[[after]]\nrun = \"cargo test\"\n",
     )
     .unwrap();
-    let out = show(&home, "T-0001");
+    let out = show(&home, "millhouse/T-0001");
     assert!(out.status.success(), "{out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("file: millhouse.toml"), "{text}");
@@ -68,7 +74,7 @@ fn shows_fitting_file_and_steps() {
 #[test]
 fn built_in_steps_end_with_the_pull_request() {
     let home = home_with_ticket();
-    let out = show(&home, "T-0001");
+    let out = show(&home, "millhouse/T-0001");
     assert!(out.status.success(), "{out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(
@@ -81,7 +87,7 @@ fn built_in_steps_end_with_the_pull_request() {
 #[test]
 fn no_files_and_no_writes() {
     let home = home_with_ticket();
-    let out = show(&home, "T-0001");
+    let out = show(&home, "millhouse/T-0001");
     assert!(out.status.success(), "{out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("no playbook for this project"), "{text}");
@@ -95,13 +101,13 @@ fn broken_file_and_unknown_ticket_exit_1() {
     let pb = home.path().join("playbooks");
     std::fs::create_dir(&pb).unwrap();
     std::fs::write(pb.join("millhouse.toml"), "atfer = 1\n").unwrap();
-    let out = show(&home, "T-0001");
+    let out = show(&home, "millhouse/T-0001");
     assert_eq!(out.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("playbook millhouse.toml:"),
         "{out:?}"
     );
-    let out = show(&home, "T-0099");
+    let out = show(&home, "millhouse/T-0099");
     assert_eq!(out.status.code(), Some(1));
 }
 
@@ -111,7 +117,7 @@ fn a_match_table_is_refused() {
     let pb = home.path().join("playbooks");
     std::fs::create_dir(&pb).unwrap();
     std::fs::write(pb.join("millhouse.toml"), "match = { project = \"a\" }\n").unwrap();
-    let out = show(&home, "T-0001");
+    let out = show(&home, "millhouse/T-0001");
     assert_eq!(out.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("playbooks are per project now"),
@@ -180,7 +186,7 @@ fn a_ticket_uses_only_its_projects_file() {
     let pb = home.path().join("playbooks");
     std::fs::create_dir(&pb).unwrap();
     std::fs::write(pb.join("other.toml"), "[[after]]\nrun = \"make\"\n").unwrap();
-    let out = show(&home, "T-0001");
+    let out = show(&home, "millhouse/T-0001");
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("no playbook for this project"), "{text}");
     assert!(!text.contains("make"), "{text}");
@@ -191,7 +197,7 @@ fn ticket_with_an_unregistered_project_exits_1() {
     let home = home_with_ticket();
     std::fs::remove_file(home.path().join("projects/millhouse.toml")).unwrap();
     register(&home, "other");
-    let out = show(&home, "T-0001");
+    let out = show(&home, "millhouse/T-0001");
     assert_eq!(out.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("no project named \"millhouse\""),
@@ -207,8 +213,34 @@ fn a_ticket_project_in_another_case_uses_the_registered_file() {
     let pb = home.path().join("playbooks");
     std::fs::create_dir(&pb).unwrap();
     std::fs::write(pb.join("MillHouse.toml"), "").unwrap();
-    let out = show(&home, "T-0001");
+    let out = show(&home, "millhouse/T-0001");
     assert!(out.status.success(), "{out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("file: MillHouse.toml"), "{text}");
+}
+
+#[test]
+fn a_full_ticket_name_finds_its_project() {
+    let home = home_with_ticket();
+    write_ticket(&home.path().join("tickets"), "p");
+    register(&home, "p");
+    let pb = home.path().join("playbooks");
+    std::fs::create_dir(&pb).unwrap();
+    std::fs::write(pb.join("p.toml"), "[[after]]\nrun = \"make\"\n").unwrap();
+    let out = show(&home, "p/T-0001");
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("file: p.toml"), "{text}");
+    assert!(text.contains("after  make  (run)"), "{text}");
+}
+
+#[test]
+fn a_bare_ticket_id_is_refused_with_the_hint() {
+    let home = home_with_ticket();
+    let out = show(&home, "T-0001");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("give the project too: <project>/T-0001"),
+        "{out:?}"
+    );
 }
