@@ -37,7 +37,12 @@ const GLOBAL: Hint = &[
 ];
 const TAIL_FOCUS: Hint = &[("z", "zoom"), ("q", "quit"), ("?", "keys")];
 const TAIL_ZOOM: Hint = &[("z/esc", "unzoom"), ("q", "quit"), ("?", "keys")];
-const LEFT: Hint = &[("J/K", "project"), ("N", "new project"), ("j/k", "move")];
+const LEFT: Hint = &[
+    ("J/K", "project"),
+    ("N", "new project"),
+    ("e", "playbook"),
+    ("j/k", "move"),
+];
 const BOARD: Hint = &[
     ("H/L", "move card"),
     ("Q", "queue"),

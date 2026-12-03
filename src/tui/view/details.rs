@@ -21,6 +21,12 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
     if inner.width == 0 || inner.height == 0 {
         return;
     }
+    if app.details_project
+        && let Some(p) = app.project.as_deref()
+    {
+        let rows = project_rows(app, p, inner.width as usize);
+        return paint_rows(f, hits, inner, rows, app.details_scroll);
+    }
     let Some(t) = app.ticket.as_deref().and_then(|id| app.find(id)) else {
         let rows = vec![Row::new(Line::styled("no ticket selected", theme::faint()))];
         return paint_rows(f, hits, inner, rows, 0);
@@ -40,6 +46,56 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
         app.details_shown.set(Some(scroll));
     }
     paint_rows(f, hits, inner, rows, scroll);
+}
+
+/// The selected project: its playbook file, the steps it gives and the key to change it.
+fn project_rows(app: &App, project: &str, w: usize) -> Vec<Row> {
+    let mut rows = vec![Row::new(Line::from(vec![
+        Span::styled("project ", theme::faint()),
+        Span::styled(project.to_string(), theme::bold(theme::BRIGHT)),
+    ]))];
+    let Some(v) = app.playbooks.get(project) else {
+        rows.push(Row::new(Line::styled("loading playbook…", theme::faint())));
+        return rows;
+    };
+    let file = crate::playbooks::file_name(project);
+    rows.push(if v.exists {
+        Row::new(Line::styled(
+            format!("playbook: {file} (in the server's playbooks folder)"),
+            theme::text(),
+        ))
+    } else {
+        Row::new(Line::styled(
+            "no playbook: built-in steps only",
+            theme::faint(),
+        ))
+    });
+    rows.push(blank());
+    if let Some(e) = &v.error {
+        for l in wrap(e, w.max(1)) {
+            rows.push(Row::new(Line::styled(l, theme::fg(theme::FAILED))));
+        }
+        rows.push(blank());
+    }
+    if let Some(steps) = &v.steps {
+        rows.push(head("steps"));
+        for l in steps.lines() {
+            rows.push(Row::new(Line::styled(l.to_string(), theme::text())));
+        }
+        rows.push(blank());
+    }
+    rows.push(Row::new(Line::from(vec![
+        Span::styled("e ", theme::bold(theme::BRIGHT)),
+        Span::styled(
+            if v.exists {
+                "edit playbook"
+            } else {
+                "create one"
+            },
+            theme::faint(),
+        ),
+    ])));
+    rows
 }
 
 fn kv(label: &str, value: impl Into<String>) -> Row {

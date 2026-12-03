@@ -41,6 +41,11 @@ pub struct App {
     pub usage: Option<Value>,
     /// Ticket id -> its plan, fetched when first needed.
     pub plans: BTreeMap<String, Value>,
+    /// Project name -> its playbook as the server shows it, fetched when first needed.
+    pub playbooks: BTreeMap<String, crate::playbooks::PlaybookView>,
+    /// Whether the details part shows the selected project (focus last sat on the projects
+    /// part) instead of the selected ticket.
+    pub details_project: bool,
     pub agents: BTreeMap<String, Agents>,
     pub project: Option<String>,
     pub ticket: Option<String>,
@@ -122,6 +127,8 @@ impl Default for App {
             cost: None,
             usage: None,
             plans: BTreeMap::new(),
+            playbooks: BTreeMap::new(),
+            details_project: false,
             agents: BTreeMap::new(),
             project: None,
             ticket: None,
@@ -307,6 +314,29 @@ impl App {
             .as_ref()
             .is_some_and(|id| !self.runs.contains_key(id) || self.runs_stale.contains(id))
     }
+    /// Focus moved to `to`: the details part follows the last list part, the projects part
+    /// (its project) or the board and agents (their ticket); moving to details changes nothing.
+    pub fn focus_changed(&mut self, to: crate::tui::layout::Part) {
+        use crate::tui::layout::Part;
+        match to {
+            Part::Left => self.details_project = true,
+            Part::Board | Part::Live => self.details_project = false,
+            Part::Details => {}
+        }
+    }
+
+    /// The server's data changed: what was fetched on demand is fetched again.
+    pub fn drop_fetched(&mut self) {
+        self.playbooks.clear();
+        if let Some(id) = &self.ticket {
+            self.plans.remove(id);
+        }
+    }
+
+    pub fn set_playbook(&mut self, project: &str, v: crate::playbooks::PlaybookView) {
+        self.playbooks.insert(project.to_string(), v);
+    }
+
     pub fn set_plan(&mut self, id: &str, p: Value) {
         self.plans.insert(id.to_string(), p);
     }
@@ -699,5 +729,27 @@ mod tests {
         a.set_flash("hi", now);
         assert_eq!(a.flash_text(now + Duration::from_secs(4)), Some("hi"));
         assert_eq!(a.flash_text(now + Duration::from_secs(5)), None);
+    }
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+    use crate::tui::layout::Part;
+
+    #[test]
+    fn details_follow_the_last_list_part() {
+        let mut a = App::new();
+        a.focus_changed(Part::Left);
+        assert!(a.details_project);
+        a.focus_changed(Part::Details);
+        assert!(a.details_project, "unchanged");
+        a.focus_changed(Part::Board);
+        assert!(!a.details_project);
+        a.focus_changed(Part::Details);
+        assert!(!a.details_project, "unchanged");
+        a.focus_changed(Part::Left);
+        a.focus_changed(Part::Live);
+        assert!(!a.details_project);
     }
 }

@@ -2374,3 +2374,82 @@ fn the_agents_title_shows_its_hide_key() {
     assert!(row.contains(" = ╮"), "{row}");
     assert!(!row.contains(" z ╮"), "{row}");
 }
+
+fn playbook_app(v: Option<crate::playbooks::PlaybookView>) -> App {
+    let mut a = app(vec![]);
+    a.details_project = true;
+    a.project = Some("x".into());
+    if let Some(v) = v {
+        a.set_playbook("x", v);
+    }
+    a
+}
+
+fn pb(exists: bool, error: Option<&str>) -> crate::playbooks::PlaybookView {
+    crate::playbooks::PlaybookView {
+        exists,
+        text: String::new(),
+        steps: Some("1. prepare …\n2. after  t  (run)".into()),
+        error: error.map(str::to_string),
+    }
+}
+
+#[test]
+fn details_show_the_project_playbook() {
+    let a = playbook_app(Some(pb(true, None)));
+    let (b, _) = render(&a, &zoom(Part::Details), 100, 30);
+    let s = all(&b);
+    assert!(s.contains("playbook: x.toml"), "{s}");
+    assert!(
+        s.contains("1. prepare") && s.contains("e edit playbook"),
+        "{s}"
+    );
+}
+
+#[test]
+fn details_show_no_playbook() {
+    let a = playbook_app(Some(pb(false, None)));
+    let (b, _) = render(&a, &zoom(Part::Details), 100, 30);
+    let s = all(&b);
+    assert!(s.contains("no playbook: built-in steps only"), "{s}");
+    assert!(
+        s.contains("e create one") && s.contains("1. prepare"),
+        "{s}"
+    );
+}
+
+#[test]
+fn details_show_a_broken_playbook() {
+    let a = playbook_app(Some(pb(true, Some("playbook x.toml: bad"))));
+    let (b, _) = render(&a, &zoom(Part::Details), 100, 30);
+    let s = all(&b);
+    let y = (0..b.area.height)
+        .find(|y| row(&b, *y).contains("playbook x.toml: bad"))
+        .unwrap_or_else(|| panic!("{s}"));
+    let x = (0..b.area.width)
+        .find(|x| b[(*x, y)].symbol() == "b")
+        .unwrap();
+    assert_eq!(
+        b[(x, y)].fg,
+        ratatui::style::Color::Rgb(0xf7, 0x76, 0x8e),
+        "the blocked colour"
+    );
+}
+
+#[test]
+fn details_wait_for_the_playbook() {
+    let a = playbook_app(None);
+    let (b, _) = render(&a, &zoom(Part::Details), 100, 30);
+    assert!(all(&b).contains("loading playbook…"));
+}
+
+#[test]
+fn the_projects_hint_names_the_playbook_key() {
+    let a = app(vec![]);
+    let l = Layout {
+        focus: Part::Left,
+        ..Layout::default()
+    };
+    let (b, _) = render(&a, &l, 200, 30);
+    assert!(all(&b).contains("e playbook"));
+}

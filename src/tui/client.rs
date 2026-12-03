@@ -549,6 +549,34 @@ impl Api {
         self.post("/api/projects", Some(p), PROJECT_WAIT).await
     }
 
+    /// The project's playbook file as the server shows it.
+    pub async fn playbook(&self, project: &str) -> Result<crate::playbooks::PlaybookView, ApiErr> {
+        if !file_name_ok(project) {
+            return Err(ApiErr::local(format!("not a project name: {project}")));
+        }
+        self.get(&format!("/api/projects/{project}/playbook")).await
+    }
+
+    /// Save the project's playbook text; a text the server's check refuses comes back as the
+    /// error, its reason as the message.
+    pub async fn save_playbook(
+        &self,
+        project: &str,
+        text: &str,
+    ) -> Result<crate::playbooks::PlaybookView, ApiErr> {
+        if !file_name_ok(project) {
+            return Err(ApiErr::local(format!("not a project name: {project}")));
+        }
+        let body = serde_json::json!({ "text": text });
+        self.call(
+            reqwest::Method::PUT,
+            &format!("/api/projects/{project}/playbook"),
+            Some(&body),
+            PROJECT_WAIT,
+        )
+        .await
+    }
+
     /// Bring the owner's Claude setup up to date in the project's sandbox. The server
     /// answers one row (`sandbox`, `context`, `message`), none when the sandbox does not
     /// exist yet; it can take minutes.

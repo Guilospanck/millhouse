@@ -477,6 +477,11 @@ fn sync_streams(
 
 /// Fetch what the selected ticket's screens need and the app does not have yet.
 async fn fetch_missing(api: &Api, app: &mut App, tried: &mut Vec<String>, details: bool) {
+    if let Some(p) = playbook_to_fetch(app, tried)
+        && let Ok(v) = api.playbook(&p).await
+    {
+        app.set_playbook(&p, v);
+    }
     let Some(id) = app.ticket.clone() else { return };
     if !app.plans.contains_key(&id) && !tried.contains(&format!("plan {id}")) {
         tried.push(format!("plan {id}"));
@@ -489,6 +494,18 @@ async fn fetch_missing(api: &Api, app: &mut App, tried: &mut Vec<String>, detail
     {
         app.set_runs(&id, r);
     }
+}
+
+/// The project whose playbook the details part shows and the app does not have yet; once
+/// per reload (`tried`).
+fn playbook_to_fetch(app: &App, tried: &mut Vec<String>) -> Option<String> {
+    let p = app.project.clone().filter(|_| app.details_project)?;
+    let key = format!("playbook {p}");
+    if app.playbooks.contains_key(&p) || tried.contains(&key) {
+        return None;
+    }
+    tried.push(key);
+    Some(p)
 }
 
 /// Whether the selected ticket's saved runs are fetched now: when the details show it and
@@ -686,6 +703,7 @@ async fn event_loop(
     let mut debounce = Debounce::new(RELOAD_EVERY);
     let mut hits = HitMap::default();
     let mut tried: Vec<String> = Vec::new();
+    let mut last_focus = layout.focus;
     let mut last_flash: Option<String> = None;
     let stop = signalled();
     tokio::pin!(stop);
@@ -842,9 +860,7 @@ async fn event_loop(
             }
             if ok {
                 tried.clear();
-                if let Some(id) = &app.ticket {
-                    app.plans.remove(id);
-                }
+                app.drop_fetched();
                 initial_selection(&mut app);
                 after_reload(&mut app);
             } else {
@@ -863,6 +879,10 @@ async fn event_loop(
         };
         // the runs are asked for again while an ended step's save is on its way
         app.retry_saves(Instant::now());
+        if layout.focus != last_focus {
+            last_focus = layout.focus;
+            app.focus_changed(last_focus);
+        }
         fetch_missing(
             &api,
             &mut app,
@@ -968,6 +988,41 @@ pub async fn run(computer: Option<String>) -> io::Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_selected_projects_playbook_is_asked_for_once() {
+        let mut app = App::new();
+        app.project = Some("x".into());
+        let mut tried = vec![];
+        assert_eq!(
+            playbook_to_fetch(&app, &mut tried),
+            None,
+            "details show tickets"
+        );
+        app.details_project = true;
+        assert_eq!(playbook_to_fetch(&app, &mut tried).as_deref(), Some("x"));
+        assert_eq!(playbook_to_fetch(&app, &mut tried), None, "only once");
+        tried.clear();
+        app.set_playbook("x", view(true));
+        assert_eq!(playbook_to_fetch(&app, &mut tried), None, "cached");
+    }
+
+    fn view(exists: bool) -> crate::playbooks::PlaybookView {
+        crate::playbooks::PlaybookView {
+            exists,
+            text: String::new(),
+            steps: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn reload_drops_cached_playbooks() {
+        let mut app = App::new();
+        app.set_playbook("x", view(true));
+        app.drop_fetched();
+        assert!(app.playbooks.is_empty());
+    }
 
     #[test]
     fn runs_are_requested_once_when_details_show_the_ticket_and_again_after_its_run_ends() {
