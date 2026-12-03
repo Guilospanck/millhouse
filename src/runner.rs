@@ -134,6 +134,10 @@ fn share_hint(path: &Path) -> String {
 pub const LOST_RUN: &str = "runner restarted and lost the run";
 /// History note when the owner moved a ticket out of `working` mid-run.
 pub const CANCELLED_NOTE: &str = "runner: cancelled, ticket left working";
+
+/// Why a ticket cannot move to another project while the runner still stops its run.
+pub const MOVE_WHILE_STOPPING: &str =
+    "the runner is still stopping this ticket; try again in a moment";
 /// History note (a comment) once a `done` ticket's worktree and local branch are gone; the
 /// variants for a gone sandbox or a failed cleanup continue the same text.
 pub const CLEANED_NOTE: &str = "runner: cleaned up";
@@ -1003,10 +1007,12 @@ fn copy_images(from: &Path, to: &Path, refs: &[ImageRef]) -> io::Result<Vec<Imag
     Ok(gone)
 }
 
-/// Remove `<id>/` from every sandbox's share folder under `shares` except `keep`: a ticket
-/// moved to another project must not leave its files where that sandbox's tickets can
-/// read them. Only a direct child named exactly `id` goes; a link is removed, never followed.
-fn remove_from_other_shares(shares: &Path, keep: &Path, flat: &str) -> io::Result<()> {
+/// Remove `<flat>/` from every sandbox's share folder under `shares` except `keep`, so a
+/// ticket's files are readable only in the sandbox it runs in now. With no `keep` every
+/// copy goes: a ticket moved to another project takes a new name, and the copies under its
+/// old one must not stay where the old sandbox's tickets can read them. Only a direct
+/// child named exactly `flat` goes; a link is removed, never followed.
+fn remove_from_other_shares(shares: &Path, keep: Option<&Path>, flat: &str) -> io::Result<()> {
     let sandboxes = match std::fs::read_dir(shares) {
         Ok(d) => d,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -1014,7 +1020,7 @@ fn remove_from_other_shares(shares: &Path, keep: &Path, flat: &str) -> io::Resul
     };
     for sandbox in sandboxes {
         let share = sandbox?.path().join(SHARE_FOLDER);
-        if share == keep {
+        if keep == Some(share.as_path()) {
             continue;
         }
         remove_share_entry(&share.join(flat))?;
@@ -1204,13 +1210,43 @@ impl<T: OshTransport> Runner<T> {
         }
     }
 
+    /// Have the store ask this runner before each move of a ticket to another project
+    /// ([`Runner::move_check`]) and tell it after ([`Runner::ticket_moved`]).
+    pub fn hook_moves(&self) {
+        let checking = self.clone();
+        self.inner
+            .store
+            .on_move_check(move |id| checking.move_check(id));
+        let moving = self.clone();
+        self.inner
+            .store
+            .on_move(move |m| moving.ticket_moved(&m.from, &m.to));
+    }
+
+    /// Refuse to move ticket `id` while a run of it is still under way: the owner moved
+    /// it out of `working`, and the runner has not yet stopped the run (it notices at its
+    /// next poll). The run's record, saved runs and notes still use the old name.
+    pub fn move_check(&self, id: &str) -> Result<(), String> {
+        if lock(&self.inner.running).contains(id) {
+            return Err(MOVE_WHILE_STOPPING.into());
+        }
+        Ok(())
+    }
+
     /// Ticket `from` moved to another project and is now `to`: its saved runs, its kept
-    /// state and its message images follow it. Blocking (file work). Each failure is
+    /// state, its chat status and its message images follow it, and the copies of its
+    /// attachments in sandbox shares are removed. Blocking (file work). Each failure is
     /// printed and does not stop the others.
     pub fn ticket_moved(&self, from: &str, to: &str) {
         let fail = |what: &str, e: &dyn std::fmt::Display| {
             eprintln!("millhouse: runner: {from} -> {to}: {what}: {e}");
         };
+        if let Some(shares) = &self.inner.shares_dir {
+            let removed = flat_of(from).and_then(|f| remove_from_other_shares(shares, None, &f));
+            if let Err(e) = removed {
+                fail("attachment copies", &e);
+            }
+        }
         if let Some(t) = &self.inner.transcripts
             && let Err(e) = t.rename_ticket(from, to)
         {
@@ -1219,6 +1255,8 @@ impl<T: OshTransport> Runner<T> {
         if let Err(e) = self.inner.state.rename_ticket(from, to) {
             fail("kept state", &e);
         }
+        self.inner.status.set_chat(from, None);
+        self.publish_chat(to, &self.inner.state.ticket(to));
         if let (Some(a), Some(b)) = (self.images_dir(from), self.images_dir(to))
             && a.exists()
         {
@@ -3176,7 +3214,7 @@ impl<T: OshTransport> Runner<T> {
         let shares = self.inner.shares_dir.clone();
         tokio::task::spawn_blocking(move || {
             if let Some(shares) = shares {
-                remove_from_other_shares(&shares, &share, &flat)?;
+                remove_from_other_shares(&shares, Some(&share), &flat)?;
             }
             stage_files(&share, &flat, copy.then_some(&from))
         })
@@ -6465,8 +6503,7 @@ pub async fn start(
     );
     // A ticket moved to another project takes its saved runs, kept state and message
     // images with it.
-    let moving = runner.clone();
-    store.on_move(move |m| moving.ticket_moved(&m.from, &m.to));
+    runner.hook_moves();
     let follow_osh = OshClient::new(follow_transport);
     // At shutdown the runner claims no new ticket.
     let closing = runner.clone();

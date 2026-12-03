@@ -7,7 +7,7 @@ use millhouse::playbook::{
 };
 use millhouse::runner::{CANCELLED_NOTE, CreateWait, Runner, RunnerExtras, SETUP_TAG, setup_hint};
 use millhouse::runner_state::{KeptSession, RunRecord, RunnerState, RunnerStatus, TicketState};
-use millhouse::store::{Filter, NewTicket, Store, TicketEntry};
+use millhouse::store::{Filter, NewTicket, Store, TicketEntry, TicketPatch};
 use millhouse::ticket::{Context, Priority, Status, Ticket};
 use millhouse::transcripts::Transcripts;
 use serde_json::{Value, json};
@@ -10024,16 +10024,103 @@ mod attach {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ticket_moved_renames_state_and_message_images() {
     let env = setup(1);
     let id = after_a_run(&env, Status::InReview);
+    let to = "other/T-0001";
+    assert_eq!(
+        env.runner.message(&id, say("fix the typo")).await,
+        Ok(Sent::Started)
+    );
+    assert_eq!(env.status.chat_of(&id).unwrap().queued.len(), 1);
+    // A record left from an old run is stale: a ticket that moves has no live run.
+    env.state
+        .put(RunRecord {
+            ticket: id.clone(),
+            sandbox: sandbox_of(&id),
+            stage: "prepare".into(),
+            job: Some("j-old".into()),
+            plan: None,
+            asked: None,
+            session: None,
+        })
+        .unwrap();
+    let runs = env.dir.path().join(TRANSCRIPTS_HOME).join("runs");
+    std::fs::create_dir_all(runs.join(flat(&id)).join("20261124T100000")).unwrap();
     let images = env.dir.path().join("shares/.message-images");
     std::fs::create_dir_all(images.join(flat(&id))).unwrap();
     std::fs::write(images.join(flat(&id)).join("1-1.png"), PNG).unwrap();
-    env.runner.ticket_moved(&id, "other/T-0001");
+    // Copies of its attachments in sandbox shares, its own project's and another's.
+    let shares = env.dir.path().join("shares");
+    for sb in ["sb-app", "sb-else"] {
+        let copy = shares.join(sb).join("attachments").join(flat(&id));
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(copy.join("a.txt"), "x").unwrap();
+    }
+    let keep = shares.join("sb-else/attachments/app-T-0009");
+    std::fs::create_dir_all(&keep).unwrap();
+
+    env.runner.ticket_moved(&id, to);
+
     assert!(env.state.ticket(&id).session.is_none());
-    assert!(env.state.ticket("other/T-0001").session.is_none());
+    assert!(env.state.ticket(to).session.is_none());
+    assert_eq!(queue_texts(&env, &id), Vec::<String>::new());
+    assert_eq!(queue_texts(&env, to), vec!["fix the typo"]);
+    assert!(env.state.all().is_empty(), "{:?}", env.state.all());
+    assert!(!runs.join(flat(&id)).exists());
+    assert!(runs.join(flat(to)).join("20261124T100000").is_dir());
     assert!(!images.join(flat(&id)).exists());
     assert!(images.join("other-T-0001/1-1.png").is_file());
+    for sb in ["sb-app", "sb-else"] {
+        assert!(!shares.join(sb).join("attachments").join(flat(&id)).exists());
+    }
+    assert!(keep.is_dir(), "another ticket's copy stays");
+    // The chat status follows the move.
+    assert!(env.status.chat_of(&id).is_none());
+    assert_eq!(env.status.chat_of(to).unwrap().queued.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_move_while_the_runner_still_stops_the_run_is_refused() {
+    let env = setup(1);
+    env.runner.hook_moves();
+    let id = working_with_record(&env, Some("prepare"), Some("j-prepare"));
+    env.fake.sim().auto_all(done());
+    env.fake.script("job_status", vec![running()]);
+    env.runner.resume().await;
+    eventually(|| !calls_of(&env.fake, "job_status").is_empty()).await;
+    // The owner cancels the run, then moves the ticket before the runner noticed.
+    env.store
+        .set_status(&id, Status::Backlog, None, "owner")
+        .unwrap();
+    let to_other = || TicketPatch {
+        project: Some("other".into()),
+        ..TicketPatch::default()
+    };
+    let err = env.store.update(&id, to_other(), "owner").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("the runner is still stopping this ticket; try again in a moment"),
+        "{err}"
+    );
+    assert_eq!(ticket(&env, &id).status, Status::Backlog);
+    env.fake.script(
+        "job_cancel",
+        vec![Ok(json!({"job": "j-prepare", "state": "cancelled"}))],
+    );
+    env.fake.script("job_status", vec![running()]);
+    env.runner.wait_idle().await;
+    let t = ticket(&env, &id);
+    assert!(
+        t.history.iter().any(|h| h.text.contains(CANCELLED_NOTE)),
+        "{:#?}",
+        t.history
+    );
+    // Once the run has ended, the move goes through and leaves nothing behind.
+    let moved = env.store.update(&id, to_other(), "owner").unwrap();
+    assert_eq!(moved.id, "other/T-0001");
+    assert!(env.state.all().is_empty(), "{:?}", env.state.all());
+    let runs = env.dir.path().join(TRANSCRIPTS_HOME).join("runs");
+    assert!(!runs.join(flat(&id)).exists());
 }

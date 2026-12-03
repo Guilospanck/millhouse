@@ -138,6 +138,7 @@ pub struct TicketMove {
 pub const MOVE_ONLY_BACKLOG: &str = "only a ticket in backlog can move to another project";
 
 type MoveHook = Box<dyn Fn(&TicketMove) + Send + Sync>;
+type MoveCheck = Box<dyn Fn(&str) -> std::result::Result<(), String> + Send + Sync>;
 
 /// State guarded by the write lock.
 struct Locked {
@@ -155,6 +156,8 @@ struct Inner {
     projects_dir: Option<PathBuf>,
     max_attachment_bytes: u64,
     lock: Mutex<Locked>,
+    /// Asked before each move, under the lock (see [`Store::on_move_check`]).
+    on_move_check: OnceLock<MoveCheck>,
     /// Run after each move, with the lock released (see [`Store::on_move`]).
     on_move: OnceLock<MoveHook>,
     /// Each move, sent after the hook ran (see [`Store::moves`]).
@@ -567,6 +570,7 @@ impl Store {
                 projects_dir: None,
                 max_attachment_bytes,
                 lock: Mutex::new(Locked { seen }),
+                on_move_check: OnceLock::new(),
                 on_move: OnceLock::new(),
                 moves: broadcast::channel(64).0,
             }),
@@ -585,6 +589,17 @@ impl Store {
 
     pub fn dir(&self) -> &Path {
         &self.inner.dir
+    }
+
+    /// Ask `f` (given the ticket's current full name) before each move of a ticket to
+    /// another project, under the store lock; an error refuses the move with its text (the
+    /// runner refuses while it still stops the ticket's run). Set once; a later call is
+    /// ignored.
+    pub fn on_move_check(
+        &self,
+        f: impl Fn(&str) -> std::result::Result<(), String> + Send + Sync + 'static,
+    ) {
+        let _ = self.inner.on_move_check.set(Box::new(f));
     }
 
     /// Run `f` after each move of a ticket to another project, once the store lock is
@@ -942,6 +957,9 @@ impl Store {
                 }
                 if t.status != Status::Backlog {
                     return Err(StoreError::Invalid(MOVE_ONLY_BACKLOG.into()));
+                }
+                if let Some(check) = self.inner.on_move_check.get() {
+                    check(&t.id).map_err(StoreError::Invalid)?;
                 }
                 target = Some(name);
             }

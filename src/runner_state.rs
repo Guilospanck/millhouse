@@ -373,18 +373,15 @@ impl RunnerState {
         Ok(())
     }
 
-    /// A ticket moved to another project: move its run record (its `ticket` becomes `to`)
-    /// and its kept state under the new name, persisted once. The kept Claude session is
-    /// dropped: it belongs to the old project's sandbox, which is left as it is.
+    /// A ticket moved to another project: move its kept state under the new name,
+    /// persisted once. Its run record is dropped: only a backlog ticket moves, and the
+    /// runner refuses the move while a run of it is under way, so a record left is stale
+    /// (its plan points at the old sandbox, folder and branch). The kept Claude session is
+    /// dropped too: it belongs to the old project's sandbox, which is left as it is.
     pub fn rename_ticket(&self, from: &str, to: &str) -> io::Result<()> {
         let mut g = self.lock();
         let mut next = g.clone();
-        let mut changed = false;
-        if let Some(mut r) = next.runs.remove(from) {
-            r.ticket = to.to_string();
-            next.runs.insert(to.to_string(), r);
-            changed = true;
-        }
+        let mut changed = next.runs.remove(from).is_some();
         if let Some(mut t) = next.tickets.remove(from) {
             t.session = None;
             if t != TicketState::default() {
@@ -469,7 +466,7 @@ mod tests {
     }
 
     #[test]
-    fn rename_ticket_moves_record_and_state_and_drops_the_session() {
+    fn rename_ticket_moves_the_state_and_drops_the_record_and_session() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("state.json");
         let s = RunnerState::open(p.clone()).unwrap();
@@ -492,7 +489,9 @@ mod tests {
         .unwrap();
         s.rename_ticket("a/T-0003", "b/T-0001").unwrap();
         let s = RunnerState::open(p).unwrap();
-        assert_eq!(s.get("b/T-0001").unwrap().ticket, "b/T-0001");
+        // A backlog ticket has no live run: a record left is stale and goes.
+        assert_eq!(s.get("b/T-0001"), None);
+        assert!(s.all().is_empty());
         let t = s.ticket("b/T-0001");
         assert_eq!(t.session, None);
         assert_eq!(t.queue.len(), 1);
