@@ -28,8 +28,8 @@ use crossterm::event::{
     PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-    supports_keyboard_enhancement,
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+    enable_raw_mode, supports_keyboard_enhancement,
 };
 use crossterm::{cursor, execute};
 use ratatui::Terminal;
@@ -680,6 +680,14 @@ fn keep_results(rx: &mut mpsc::Receiver<Msg>, app: &mut App, ui: &mut Ui) {
 /// At most one token refresh this often after a 401.
 const REAUTH_EVERY: Duration = Duration::from_secs(10);
 
+/// A terminal whose last frame is empty, so the next draw writes every cell (for a screen
+/// something else drew over). Keeps the old one if the new one cannot read the size.
+fn start_over<B: ratatui::backend::Backend>(terminal: &mut Terminal<B>, backend: B) {
+    if let Ok(t) = Terminal::new(backend) {
+        *terminal = t;
+    }
+}
+
 /// `e` on a project: fetch its playbook text (unless a refused save's text is given), hand
 /// it to the owner's editor on a private temp copy with the terminal given over, then save
 /// what came back. This owns the terminal, so it runs inline in the loop, not as a job; every
@@ -722,6 +730,12 @@ async fn run_edit_playbook(
     .await;
     ACTIVE.store(true, Ordering::SeqCst);
     let resumed = set_modes();
+    // The editor drew over the screen: blank it and draw every cell again. Before the key
+    // reader starts again, and without `Terminal::clear`, which asks the terminal for the
+    // cursor position first and, when that read fails, keeps the old frame as the diff base
+    // (most of the screen then stays blank).
+    let _ = execute!(io::stdout(), Clear(ClearType::All));
+    start_over(terminal, CrosstermBackend::new(io::stdout()));
     *keys = Some(EventStream::new());
     match resumed {
         Ok(shift) => {
@@ -730,7 +744,6 @@ async fn run_edit_playbook(
         }
         Err(e) => return app.set_flash(format!("the terminal did not come back: {e}"), now()),
     }
-    let _ = terminal.clear();
     let outcome = match ran {
         Ok(Ok(o)) => o,
         Ok(Err(e)) => {
@@ -1106,6 +1119,19 @@ pub async fn run(computer: Option<String>) -> io::Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn after_the_editor_the_whole_frame_is_drawn_again() {
+        use ratatui::backend::TestBackend;
+        use ratatui::widgets::Paragraph;
+        let frame = |f: &mut ratatui::Frame| f.render_widget(Paragraph::new("hello"), f.area());
+        let mut t = Terminal::new(TestBackend::new(8, 1)).unwrap();
+        t.draw(frame).unwrap();
+        // the editor left a blank screen; the same frame must be written again in full
+        start_over(&mut t, TestBackend::new(8, 1));
+        t.draw(frame).unwrap();
+        t.backend().assert_buffer_lines(["hello   "]);
+    }
 
     #[test]
     fn the_selected_projects_playbook_is_asked_for_once() {
