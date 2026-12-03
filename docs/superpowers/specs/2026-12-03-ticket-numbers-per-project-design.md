@@ -21,10 +21,13 @@ its own tickets: Bob's first ticket is `T-0001`.
   shows the project, may show just `T-0001` where the project is already on screen; anywhere
   the project is not visible it shows the full name.
 - **Storage:** `tickets_dir/<project>/T-<n>.md` and `tickets_dir/<project>/T-<n>.attachments/`,
-  with a counter per project folder (`tickets_dir/<project>/.next-id`). The folder decides the
-  project: the ticket file has no `project` line any more (a hand-written one is ignored and
-  noted as a problem, see below). A number is never reused inside a project, also after
-  `millhouse reset` (as today the counter survives reset).
+  The folder decides the project: the ticket file has no `project` line any more (a
+  hand-written one is ignored and noted as a problem, see below).
+- **Counters live in the millhouse home, not the tickets folder** (owner, 2026-12-03): one
+  file `<home>/ticket-numbers.toml` with the next number per project, written atomically.
+  So a lost or cleared tickets folder cannot make a name come back. A number is never reused
+  inside a project, also after `millhouse reset`, which keeps this file (as it keeps
+  `.next-id` today). The old `tickets_dir/.next-id` is no longer used.
 - **Everything keyed by a ticket id uses the full name:** saved runs, runner state, the
   host share folders, images, MCP call records, the git branch, the folder in the sandbox,
   tmux session names, the TUI's selection memory. Where a name must be one path part or one
