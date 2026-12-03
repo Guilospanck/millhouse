@@ -599,10 +599,12 @@ fn zoomed_details_no_longer_has_its_own_reader() {
 }
 
 #[test]
-fn bottom_line_hint_has_colon_q_quit() {
+fn bottom_line_hint_has_q_quit_and_capital_q_queue_on_the_board() {
     let a = app(vec![ticket("A", Status::NeedsYou)]);
-    let (b, _) = render(&a, &Layout::default(), 120, 30);
-    assert!(row(&b, 29).contains(":q quit"), "{}", row(&b, 29));
+    let (b, _) = render(&a, &Layout::default(), 160, 30);
+    let l = row(&b, 29);
+    assert!(l.contains(" q quit") && !l.contains(":q"), "{l}");
+    assert!(l.contains("Q queue"), "{l}");
 }
 
 #[test]
@@ -978,7 +980,7 @@ fn bottom_hint_follows_what_is_on_screen() {
     let (b, _) = panel_screen(&p, 200, 24);
     let l = last(&b);
     assert!(l.contains("r register") && l.contains("esc close"), "{l}");
-    assert!(!l.contains(":q quit") && !l.contains("z zoom"), "{l}");
+    assert!(!l.contains("q quit") && !l.contains("z zoom"), "{l}");
 
     p.confirm = Some(crate::tui::mcp_panel::Confirm::Remove(0));
     let (b, _) = panel_screen(&p, 200, 24);

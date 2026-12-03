@@ -78,7 +78,6 @@ fn every_key_of_the_map() {
         ('L', MoveCard(Right)),
         ('e', Edit),
         ('o', OpenPr),
-        ('q', Queue),
         ('u', Unqueue),
         ('[', Hide(Part::Left)),
         ('-', Hide(Part::Board)),
@@ -87,7 +86,7 @@ fn every_key_of_the_map() {
         ('t', Shell),
         ('/', Search),
         ('?', Keys),
-        ('Q', Quit),
+        ('q', Quit),
     ];
     for (c, a) in cases {
         assert_eq!(act(c), Some(a), "key {c}");

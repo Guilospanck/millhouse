@@ -127,7 +127,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     ("e", "edit the ticket"),
     ("o", "open the ticket's pull request in the browser"),
-    ("q", "queue the ticket"),
+    ("Q", "queue the selected ticket (on the board)"),
     ("u", "unqueue the ticket"),
     (
         "[ / - / = / ]",
@@ -151,7 +151,7 @@ pub const KEYS: &[(&str, &str)] = &[
     (": or cmd-k", "jump box: a ticket, a project or a command"),
     ("S", "start the board's server (when it is not running)"),
     ("M", "the MCP panel: status, register, osh start and stop"),
-    ("Q", "quit"),
+    ("q", "quit"),
 ];
 
 /// The key that adds a new line in the answer box in this terminal:
@@ -239,7 +239,8 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
             'a' => ToggleAskBefore,
             'o' => OpenPr,
             'e' => Edit,
-            'q' => Queue,
+            // `Q` queues the board's selected ticket; `q` quits
+            'Q' if ctx.focus == Part::Board => Queue,
             'u' => Unqueue,
             '[' => Hide(Part::Left),
             '-' => Hide(Part::Board),
@@ -251,7 +252,7 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
             '/' => Search,
             '?' => Keys,
             ':' | CMD_K => Jump,
-            'Q' => Quit,
+            'q' => Quit,
             'S' => StartServer,
             'M' => Mcp,
             _ => return None,

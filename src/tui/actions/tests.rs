@@ -379,7 +379,7 @@ async fn drag_to_own_lane_or_runner_lane_does_nothing() {
 async fn queue_and_unqueue_keys() {
     let mut f = fix();
     f.select("T-6");
-    f.key(KeyCode::Char('q')).await;
+    f.key(KeyCode::Char('Q')).await;
     f.select("T-4");
     f.key(KeyCode::Char('u')).await;
     f.reset("T-6", Status::Backlog);
@@ -878,7 +878,7 @@ async fn hide_zoom_and_esc_keys() {
     assert_eq!(f.layout.zoom, Some(Part::Board));
     f.key(KeyCode::Esc).await;
     assert_eq!(f.layout.zoom, None);
-    f.key(KeyCode::Char('Q')).await;
+    f.key(KeyCode::Char('q')).await;
     assert!(f.ui.quit);
 }
 
@@ -1482,8 +1482,8 @@ async fn tmux_actions_flash_at_once_and_queue_a_job() {
     f.app.followed = Some("T-1".into());
     f.app.runner = Some(json!({"tickets": [], "chat": {
         "T-1": {"session": true, "session_id": "s-1", "queued": [], "start": null}}}));
-    // q and Q keep working while a job runs
-    f.key(KeyCode::Char('Q')).await;
+    // q keeps working while a job runs
+    f.key(KeyCode::Char('q')).await;
     assert!(f.ui.quit);
 }
 
@@ -1587,12 +1587,36 @@ async fn colon_in_the_search_overlay_is_text() {
 }
 
 #[tokio::test]
-async fn q_alone_still_queues() {
+async fn capital_q_queues_only_on_the_board() {
+    let mut f = fix();
+    f.select("T-6");
+    for part in [Part::Left, Part::Details, Part::Live] {
+        f.layout.focus = part;
+        f.key(KeyCode::Char('Q')).await;
+    }
+    assert!(f.fake.calls().is_empty(), "{:?}", f.fake.calls());
+    f.layout.focus = Part::Board;
+    f.key(KeyCode::Char('Q')).await;
+    assert_eq!(f.fake.calls(), ["queue T-6"]);
+    assert!(!f.ui.quit);
+}
+
+#[tokio::test]
+async fn capital_q_without_a_selected_ticket_queues_nothing() {
+    let mut f = fix();
+    f.app.ticket = None;
+    f.key(KeyCode::Char('Q')).await;
+    assert!(f.fake.calls().is_empty(), "{:?}", f.fake.calls());
+    assert!(!f.ui.quit);
+}
+
+#[tokio::test]
+async fn q_quits() {
     let mut f = fix();
     f.select("T-6");
     f.key(KeyCode::Char('q')).await;
-    assert_eq!(f.fake.calls(), ["queue T-6"]);
-    assert!(!f.ui.quit);
+    assert!(f.ui.quit);
+    assert!(f.fake.calls().is_empty());
 }
 
 // ---- start the server
