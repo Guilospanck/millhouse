@@ -31,8 +31,8 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /**
- * Calls `onChange` (with the move, when a backlog ticket moved to another project, else null) for every `changed` event from /api/events, and once on every
- * (re)connection so changes made while the stream was down are picked up. EventSource
+ * Calls `onChange` (with the move, when a backlog ticket moved to another project, else null)
+ * for every `changed` event from /api/events, and once on every (re)connection so changes made while the stream was down are picked up. EventSource
  * cannot send the Authorization header, so this reads the stream with fetch. On failure
  * it retries after 2 s, doubling up to 30 s (reset by a successful connection). A 401
  * stops it and reports 'unauthorized'. Returns a function that stops it.
