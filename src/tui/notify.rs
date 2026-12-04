@@ -16,13 +16,24 @@ impl Notifier for Osascript {
         if !cfg!(target_os = "macos") {
             return;
         }
-        let _ = Command::new("osascript")
-            .args(osascript_args(title, body))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let mut cmd = Command::new("osascript");
+        cmd.args(osascript_args(title, body));
+        spawn_and_reap(cmd);
     }
+}
+
+/// Start the command without waiting for it; a detached thread waits for it so it does not
+/// stay a zombie. The thread's handle is returned (`None` when the command did not start).
+fn spawn_and_reap(mut cmd: Command) -> Option<std::thread::JoinHandle<()>> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    Some(std::thread::spawn(move || {
+        let _ = child.wait();
+    }))
 }
 
 /// The arguments of `osascript`: the script is fixed and the title and body come after it
@@ -111,6 +122,14 @@ mod tests {
                 ("millhouse".to_string(), "two".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn a_spawned_command_is_reaped_by_its_thread() {
+        let t = spawn_and_reap(Command::new("true")).expect("true starts");
+        t.join()
+            .expect("the reaping thread ends after the child exited");
+        assert!(spawn_and_reap(Command::new("/no/such/program")).is_none());
     }
 
     #[test]
