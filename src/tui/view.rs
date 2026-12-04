@@ -461,7 +461,7 @@ pub fn areas(layout: &Layout, main: Rect) -> Areas {
     };
     // with neither the board nor the agents part shown, the side parts share the width
     let middle = layout.visible(Part::Board) || layout.visible(Part::Live);
-    match (middle, left_w > 0, det_w > 0) {
+    match (middle, shown_l, shown_d) {
         (false, true, true) => (left_w, det_w) = (w / 2, w - w / 2),
         (false, true, false) => (left_w, det_w) = (w, 0),
         (false, false, true) => (left_w, det_w) = (0, w),

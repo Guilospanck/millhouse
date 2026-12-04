@@ -2584,3 +2584,18 @@ fn a_side_saved_as_zero_is_still_shown_with_its_edge() {
         );
     }
 }
+
+#[test]
+fn a_side_saved_as_zero_is_shown_when_only_side_parts_are() {
+    let mut l = Layout::default();
+    l.toggle(Part::Board);
+    l.toggle(Part::Live);
+    l.sizes.left = Some(0);
+    let ar = areas(&l, main_rect(120, 40));
+    assert_eq!(ar.left.unwrap().width, 60);
+    assert_eq!(ar.details.unwrap().width, 60);
+    l.toggle(Part::Details);
+    let ar = areas(&l, main_rect(120, 40));
+    assert_eq!(ar.left.unwrap().width, 120);
+    assert!(ar.details.is_none());
+}
