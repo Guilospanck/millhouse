@@ -2563,3 +2563,24 @@ fn edges_are_hit_only_between_shown_parts() {
         }
     )));
 }
+
+#[test]
+fn a_side_saved_as_zero_is_still_shown_with_its_edge() {
+    for (p, edge) in [(Part::Left, Edge::Left), (Part::Details, Edge::Details)] {
+        let mut l = Layout::default();
+        match p {
+            Part::Left => l.sizes.left = Some(0),
+            _ => l.sizes.details = Some(0),
+        }
+        let ar = areas(&l, main_rect(120, 40));
+        let side = if p == Part::Left { ar.left } else { ar.details };
+        assert!(side.unwrap().width >= 12, "{p:?}");
+        let (_, hits) = render(&app(vec![]), &l, 120, 40);
+        assert!(
+            hits.items
+                .iter()
+                .any(|(_, h)| matches!(h, Hit::Edge { edge: e, .. } if *e == edge)),
+            "{p:?}"
+        );
+    }
+}

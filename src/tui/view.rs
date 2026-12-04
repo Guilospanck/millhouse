@@ -440,6 +440,8 @@ pub struct Areas {
 pub fn areas(layout: &Layout, main: Rect) -> Areas {
     let w = main.width;
     let permille = |p: u16| (u32::from(w) * u32::from(p.min(1000)) / 1000) as u16;
+    let shown_l = w >= 60 && layout.visible(Part::Left);
+    let shown_d = w >= 60 && layout.visible(Part::Details);
     let (mut left_w, mut det_w) = if w >= 60 {
         let side = (w * 3 / 10).clamp(20, 36);
         (
@@ -468,10 +470,10 @@ pub fn areas(layout: &Layout, main: Rect) -> Areas {
             // part giving way first
             left_w = left_w.min(w);
             det_w = det_w.min(w);
-            if left_w > 0 {
+            if shown_l {
                 left_w = left_w.max(12);
             }
-            if det_w > 0 {
+            if shown_d {
                 det_w = det_w.max(12);
             }
             let mut need = (left_w + det_w).saturating_sub(w.saturating_sub(20));
@@ -489,8 +491,8 @@ pub fn areas(layout: &Layout, main: Rect) -> Areas {
     let side = |shown: bool, x: u16, width: u16| {
         (shown && width > 0).then(|| Rect::new(x, main.y, width, main.height))
     };
-    let left = side(left_w > 0, main.x, left_w);
-    let details = side(det_w > 0, main.right() - det_w, det_w);
+    let left = side(shown_l || left_w > 0, main.x, left_w);
+    let details = side(shown_d || det_w > 0, main.right() - det_w, det_w);
     let (board, live) = match (layout.visible(Part::Board), layout.visible(Part::Live)) {
         (true, true) => {
             let h = center.height;
