@@ -74,6 +74,15 @@ fn ticket_toast(t: &Ticket, before: &HashMap<&str, Status>) -> Option<Toast> {
     })
 }
 
+/// How a token with `days` days left is worded, in the project row and in the toast.
+pub fn expiry_phrase(days: i64) -> String {
+    match days {
+        ..=0 => "expired".to_string(),
+        1 => "expires in 1 day".to_string(),
+        d => format!("expires in {d} days"),
+    }
+}
+
 /// A toast for each project whose token has `WARN_DAYS` days or fewer left, once per
 /// project (`warned` remembers which).
 pub fn token_warnings(projects: &[Value], warned: &mut HashSet<String>) -> Vec<Toast> {
@@ -92,7 +101,7 @@ pub fn token_warnings(projects: &[Value], warned: &mut HashSet<String>) -> Vec<T
         if warned.insert(name.to_string()) {
             out.push(Toast {
                 kind: Kind::TokenExpiring,
-                text: format!("GitHub token for {name} expires in {days} days"),
+                text: format!("GitHub token for {name} {}", expiry_phrase(days)),
                 target: Target::Project(name.to_string()),
             });
         }
@@ -328,6 +337,26 @@ mod tests {
         assert_eq!(got[0].kind, Kind::TokenExpiring);
         assert_eq!(got[0].target, Target::Project("a".into()));
         assert!(token_warnings(&ps, &mut warned).is_empty());
+    }
+
+    #[test]
+    fn the_expiry_text_reads_right_for_every_count_of_days() {
+        let ps: Vec<_> = [5, 1, 0, -3]
+            .iter()
+            .enumerate()
+            .map(|(i, d)| json!({"name": format!("p{i}"), "github_token": {"link": "l", "days_left": d}}))
+            .collect();
+        let got = token_warnings(&ps, &mut HashSet::new());
+        let texts: Vec<_> = got.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "GitHub token for p0 expires in 5 days",
+                "GitHub token for p1 expires in 1 day",
+                "GitHub token for p2 expired",
+                "GitHub token for p3 expired"
+            ]
+        );
     }
 
     #[test]

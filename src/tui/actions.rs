@@ -1053,6 +1053,9 @@ impl<A: ApiLike> Actor<A> {
                     layout.focus = p;
                     layout.zoom_toggle();
                 }
+                // the first click already took the toast away: the toast under the
+                // pointer now is another one
+                Hit::Toast(_) => {}
                 h => click(app, layout, ui, h, now),
             },
             Action::Scroll(p, n) => {
@@ -1364,14 +1367,31 @@ fn click(app: &mut App, layout: &mut Layout, ui: &mut Ui, h: Hit, now: Instant) 
             if let Some(target) = target {
                 app.toasts.remove(i);
                 match target {
-                    Target::Ticket(id) => click(app, layout, ui, Hit::Ticket(id), now),
-                    Target::Project(p) => click(app, layout, ui, Hit::Project(p), now),
+                    Target::Ticket(id) => {
+                        select_ticket(app, &id);
+                        focus_if_shown(layout, Part::Board);
+                    }
+                    Target::Project(p) => {
+                        app.project = Some(p);
+                        app.ticket = None;
+                        app.agent_sel = None;
+                        app.details_scroll = 0;
+                        focus_if_shown(layout, Part::Left);
+                    }
                 }
             }
         }
         Hit::McpBlock(_) | Hit::McpKey(..) => mcp_click(ui, &h),
         // edges only start a drag; the mouse state handles them
         Hit::Edge { .. } => {}
+    }
+}
+
+/// A toast is drawn over every layout, so its click proves nothing about what is on
+/// screen: the focus moves only to a part that is shown and, when zoomed, is the zoomed one.
+fn focus_if_shown(layout: &mut Layout, p: Part) {
+    if layout.visible(p) && layout.zoom.is_none_or(|z| z == p) {
+        layout.focus = p;
     }
 }
 

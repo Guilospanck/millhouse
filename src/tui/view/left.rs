@@ -163,11 +163,7 @@ fn tree_rows(app: &App) -> Vec<Row> {
             .and_then(|p| p.get("github_token")?.get("days_left")?.as_i64())
             .filter(|d| *d <= 7)
         {
-            let text = match d {
-                ..=0 => "⚠ token expired".to_string(),
-                1 => "⚠ token expires in 1 day".to_string(),
-                d => format!("⚠ token expires in {d} days"),
-            };
+            let text = format!("⚠ token {}", super::super::toasts::expiry_phrase(d));
             rows.push(Row::new(Line::from(vec![
                 Span::raw("    "),
                 Span::styled(text, theme::fg(theme::NEEDS_YOU)),

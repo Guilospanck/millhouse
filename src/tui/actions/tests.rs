@@ -3114,6 +3114,48 @@ async fn clicking_a_project_toast_selects_the_project() {
 }
 
 #[tokio::test]
+async fn a_toast_click_with_the_board_hidden_leaves_the_focus_alone() {
+    let mut f = fix();
+    f.layout.hidden.insert(Part::Board);
+    f.layout.focus = Part::Left;
+    f.app.toasts.push(a_toast("T-6"), f.now);
+    f.act(Action::Click(Hit::Toast(0))).await;
+    assert_eq!(f.app.ticket.as_deref(), Some("T-6"));
+    assert_eq!(f.layout.focus, Part::Left);
+}
+
+#[tokio::test]
+async fn a_toast_click_with_the_agents_view_zoomed_keeps_the_focus_there() {
+    let mut f = fix();
+    f.layout.zoom = Some(Part::Live);
+    f.layout.focus = Part::Live;
+    f.app.toasts.push(a_toast("T-6"), f.now);
+    f.act(Action::Click(Hit::Toast(0))).await;
+    assert_eq!(f.app.ticket.as_deref(), Some("T-6"));
+    assert_eq!(f.layout.focus, Part::Live);
+    assert_eq!(f.layout.zoom, Some(Part::Live));
+}
+
+#[tokio::test]
+async fn a_double_click_on_the_top_toast_leaves_the_second_toast() {
+    let mut f = fix();
+    f.app.toasts.push(a_toast("T-5"), f.now);
+    f.app.toasts.push(a_toast("T-6"), f.now); // newest, on top
+    f.act(Action::Click(Hit::Toast(0))).await;
+    // the map is redrawn: the second toast is now on top
+    f.act(Action::DoubleClick(Hit::Toast(0))).await;
+    assert_eq!(f.app.ticket.as_deref(), Some("T-6"));
+    let left: Vec<_> = f
+        .app
+        .toasts
+        .shown(f.now)
+        .iter()
+        .map(|t| t.text.clone())
+        .collect();
+    assert_eq!(left, ["T-5 done: x"]);
+}
+
+#[tokio::test]
 async fn esc_clears_toasts_first_and_then_leaves_zoom() {
     let mut f = fix();
     f.key(KeyCode::Char('z')).await;

@@ -43,11 +43,11 @@ Approved 2026-12-04.
    - a ticket becomes `blocked`: `<id> blocked: <reason>` (the GitHub token case included);
    - a ticket becomes `in_review`: `<id> in review: <title>`;
    - a ticket becomes `done`: `<id> done: <title>`;
-   - a project's token enters the 7-day window or has no record while a ticket of it is
-     blocked on the token: `GitHub token for <project> expires in N days` (once per project
+   - a project's token enters the 7-day window: `GitHub token for <project> expires in N days` (once per project
      per run of the terminal app).
 
-   No toast for the first list loaded at start, for a ticket that changed because of a key
+   No ticket toast for the first list loaded at start (a token expiry toast does show at
+   start, once per project per run), for a ticket that changed because of a key
    the owner pressed in this terminal app in the last 5 seconds, or for a ticket that
    disappears. At most 3 toasts show at once, newest on top; each lasts 6 seconds; more
    wait in a queue. Clicking a toast selects that ticket (board and details follow) or
