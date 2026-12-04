@@ -47,11 +47,13 @@ pub enum Hit {
     McpKey(usize, char),
     /// An edge between two parts, for dragging. `start..start + len` is the span its
     /// fraction is measured over: the main width for the side edges, the middle height for
-    /// the board's.
+    /// the board's. `at` is the column (row for the board) of the border that is drawn, so a
+    /// drag keeps it under the pointer.
     Edge {
         edge: Edge,
         start: u16,
         len: u16,
+        at: u16,
     },
 }
 
@@ -404,6 +406,7 @@ pub fn draw(f: &mut Frame, app: &App, layout: &Layout) -> HitMap {
                 edge: Edge::Left,
                 start: main.x,
                 len: main.width,
+                at: l.right() - 1,
             };
             hits.push(Rect::new(l.right() - 1, main.y + 1, 2, rows), edge);
         }
@@ -412,6 +415,7 @@ pub fn draw(f: &mut Frame, app: &App, layout: &Layout) -> HitMap {
                 edge: Edge::Details,
                 start: main.x,
                 len: main.width,
+                at: d.x,
             };
             hits.push(Rect::new(d.x.saturating_sub(1), main.y + 1, 2, rows), edge);
         }
@@ -420,6 +424,7 @@ pub fn draw(f: &mut Frame, app: &App, layout: &Layout) -> HitMap {
                 edge: Edge::Board,
                 start: m.y,
                 len: m.height,
+                at: b.bottom() - 1,
             };
             hits.push(Rect::new(b.x, b.bottom() - 1, b.width, 1), edge);
         }
@@ -439,7 +444,7 @@ pub struct Areas {
 /// Split `main` between the shown parts, using the saved sizes where there are any.
 pub fn areas(layout: &Layout, main: Rect) -> Areas {
     let w = main.width;
-    let permille = |p: u16| (u32::from(w) * u32::from(p.min(1000)) / 1000) as u16;
+    let permille = |p: u16| ((u32::from(w) * u32::from(p.min(1000)) + 500) / 1000) as u16;
     let shown_l = w >= 60 && layout.visible(Part::Left);
     let shown_d = w >= 60 && layout.visible(Part::Details);
     let (mut left_w, mut det_w) = if w >= 60 {
@@ -502,7 +507,7 @@ pub fn areas(layout: &Layout, main: Rect) -> Areas {
                     if h >= 10 { bh.max(6) } else { bh }
                 }
                 Some(p) => {
-                    let bh = (u32::from(h) * u32::from(p.min(1000)) / 1000) as u16;
+                    let bh = ((u32::from(h) * u32::from(p.min(1000)) + 500) / 1000) as u16;
                     if h >= 8 { bh.clamp(4, h - 4) } else { bh }
                 }
             };

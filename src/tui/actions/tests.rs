@@ -1,6 +1,7 @@
 use super::*;
 use crate::tui::agents::AgentKey;
 use crate::tui::forms::tests::ticket;
+use crate::tui::layout::Edge;
 use crate::tui::pane::{Pane, PaneState};
 use crate::tui::token_box::{TokenBox, TokenWhy};
 use crate::tui::view::Hit;
@@ -1183,6 +1184,37 @@ async fn wheel_over_the_pane_goes_to_the_pane() {
     // over the board it is the old behaviour
     f.mouse(MouseEventKind::ScrollUp, 5, 3, &pane_hits()).await;
     assert!(bytes(&mut rx).is_empty());
+}
+
+#[tokio::test]
+async fn an_edge_drag_across_the_pane_is_not_sent_to_tmux_and_is_saved() {
+    let mut f = fix();
+    let mut rx = live_pane(&mut f, "T-1", b"\x1b[?1000h\x1b[?1006h");
+    f.layout.focus = Part::Live;
+    f.app.in_session = true;
+    f.app.pane_origin.set((10, 12));
+    f.app.pane_size.set((40, 15));
+    let home = tempfile::tempdir().unwrap();
+    f.ui.home = Some(home.path().to_path_buf());
+    let mut h = pane_hits();
+    h.push(
+        Rect::new(0, 9, 60, 1),
+        Hit::Edge {
+            edge: Edge::Board,
+            start: 0,
+            len: 30,
+            at: 9,
+        },
+    );
+    f.mouse(MouseEventKind::Down(MouseButton::Left), 20, 9, &h)
+        .await;
+    f.mouse(MouseEventKind::Drag(MouseButton::Left), 20, 15, &h)
+        .await;
+    f.mouse(MouseEventKind::Up(MouseButton::Left), 20, 15, &h)
+        .await;
+    assert!(bytes(&mut rx).is_empty(), "tmux got nothing");
+    assert!(f.layout.sizes.board.is_some());
+    assert_eq!(Layout::load(home.path()).sizes, f.layout.sizes);
 }
 
 #[tokio::test]

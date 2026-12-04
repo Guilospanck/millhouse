@@ -489,6 +489,7 @@ fn edge_hits(start: u16, len: u16) -> HitMap {
             edge: Edge::Left,
             start,
             len,
+            at: 29,
         },
     );
     h
@@ -500,7 +501,7 @@ fn drag_on_an_edge_resizes() {
     assert_eq!(m.event(ev(left(MouseEventKind::Down), 29, 5), &h, t0), None);
     assert_eq!(
         m.event(ev(left(MouseEventKind::Drag), 40, 5), &h, t0),
-        Some(Action::Resize(Edge::Left, 400))
+        Some(Action::Resize(Edge::Left, 410))
     );
     assert_eq!(
         m.event(ev(left(MouseEventKind::Up), 40, 5), &h, t0),
@@ -532,6 +533,7 @@ fn details_edge_measures_from_the_right() {
         edge: Edge::Details,
         start: 0,
         len: 100,
+        at: 70,
     };
     h.push(Rect::new(70, 1, 2, 20), edge);
     let (mut m, t0) = (Mouse::default(), Instant::now());

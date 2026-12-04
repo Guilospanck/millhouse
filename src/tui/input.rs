@@ -277,8 +277,9 @@ pub struct Mouse {
     last: Option<(Instant, u16, u16)>,
     /// Ticket and lane under the pointer when the button went down.
     pressed: Option<(String, Option<usize>)>,
-    /// The edge being dragged, with the span its fraction is measured over (start, len).
-    resizing: Option<(Edge, u16, u16)>,
+    /// The edge being dragged, with the span its fraction is measured over (start, len) and
+    /// how far the drawn border was from the pointer at the press.
+    resizing: Option<(Edge, u16, u16, i32)>,
 }
 
 fn lane_at(h: &HitMap, x: u16, y: u16) -> Option<usize> {
@@ -296,6 +297,11 @@ fn part_at(h: &HitMap, x: u16, y: u16) -> Option<Part> {
 }
 
 impl Mouse {
+    /// Whether an edge is being dragged: the pointer then belongs to the drag, wherever it is.
+    pub fn resizing(&self) -> bool {
+        self.resizing.is_some()
+    }
+
     pub fn event(&mut self, e: MouseEvent, hits: &HitMap, now: Instant) -> Option<Action> {
         let (x, y) = (e.column, e.row);
         match e.kind {
@@ -305,8 +311,15 @@ impl Mouse {
                 self.pressed = None;
                 self.resizing = None;
                 let hit = hits.at(x, y)?.clone();
-                if let Hit::Edge { edge, start, len } = hit {
-                    self.resizing = Some((edge, start, len));
+                if let Hit::Edge {
+                    edge,
+                    start,
+                    len,
+                    at,
+                } = hit
+                {
+                    let pos = if edge == Edge::Board { y } else { x };
+                    self.resizing = Some((edge, start, len, i32::from(at) - i32::from(pos)));
                     return None;
                 }
                 let double = self.last.is_some_and(|(t, lx, ly)| {
@@ -323,14 +336,17 @@ impl Mouse {
                 })
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                let (edge, start, len) = self.resizing?;
+                let (edge, start, len, offset) = self.resizing?;
                 let pos = if edge == Edge::Board { y } else { x };
+                // where the border goes, so it stays under the pointer as it was grabbed
+                let border = i32::from(pos) + offset;
                 let along = match edge {
-                    Edge::Details => start.saturating_add(len).saturating_sub(pos),
-                    _ => pos.saturating_sub(start),
+                    Edge::Details => i32::from(start) + i32::from(len) - border,
+                    _ => border + 1 - i32::from(start),
                 }
-                .min(len);
-                let permille = u32::from(along) * 1000 / u32::from(len.max(1));
+                .clamp(0, i32::from(len)) as u32;
+                let len = u32::from(len.max(1));
+                let permille = (along * 1000 + len / 2) / len;
                 Some(Action::Resize(edge, permille as u16))
             }
             MouseEventKind::Up(MouseButton::Left) => {

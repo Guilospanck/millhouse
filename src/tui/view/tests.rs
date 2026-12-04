@@ -2627,3 +2627,94 @@ fn jump_box_shows_twelve_rows_and_more_markers() {
     let bottom = lines.iter().position(|l| l.contains('╰')).unwrap();
     assert_eq!(bottom - q - 1, 12);
 }
+
+/// Press on the drawn border of `edge`, then drag; the size each drag column gives.
+fn drag_sizes(l: &Layout, edge: Edge, cols: &[(u16, u16)]) -> Vec<u16> {
+    use crate::tui::input::{Action, Mouse};
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let a = app(vec![]);
+    let (_, hits) = render(&a, l, 120, 40);
+    let ar = areas(l, main_rect(120, 40));
+    let (px, py) = match edge {
+        Edge::Left => (ar.left.unwrap().right() - 1, 5),
+        Edge::Details => (ar.details.unwrap().x, 5),
+        Edge::Board => (ar.board.unwrap().x + 5, ar.board.unwrap().bottom() - 1),
+    };
+    let ev = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let mut m = Mouse::default();
+    let t0 = std::time::Instant::now();
+    m.event(
+        ev(MouseEventKind::Down(MouseButton::Left), px, py),
+        &hits,
+        t0,
+    );
+    let mut l = l.clone();
+    cols.iter()
+        .map(|&(x, y)| {
+            let e = ev(MouseEventKind::Drag(MouseButton::Left), x, y);
+            if let Some(Action::Resize(e, p)) = m.event(e, &hits, t0) {
+                l.resize(e, p);
+            }
+            let ar = areas(&l, main_rect(120, 40));
+            match edge {
+                Edge::Left => ar.left.unwrap().width,
+                Edge::Details => ar.details.unwrap().width,
+                Edge::Board => ar.board.unwrap().height,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn dragging_an_edge_gives_every_width_once_in_order() {
+    let cols: Vec<_> = (33..=39).map(|c| (c, 5)).collect();
+    // the projects border is column 33 (width 34): the first event does not move it
+    assert_eq!(
+        drag_sizes(&Layout::default(), Edge::Left, &cols),
+        (34..=40).collect::<Vec<u16>>()
+    );
+    // the details border is the part's first column (84 at width 36)
+    let cols: Vec<_> = (78..=84).rev().map(|c| (c, 5)).collect();
+    assert_eq!(
+        drag_sizes(&Layout::default(), Edge::Details, &cols),
+        (36..=42).collect::<Vec<u16>>()
+    );
+}
+
+#[test]
+fn a_press_then_a_drag_at_the_same_cell_changes_nothing() {
+    let mut sized = Layout::default();
+    sized.sizes.left = Some(251);
+    sized.sizes.details = Some(333);
+    sized.sizes.board = Some(517);
+    for l in [Layout::default(), sized] {
+        let ar = areas(&l, main_rect(120, 40));
+        for (edge, x, y, want) in [
+            (
+                Edge::Left,
+                ar.left.unwrap().right() - 1,
+                5,
+                ar.left.unwrap().width,
+            ),
+            (
+                Edge::Details,
+                ar.details.unwrap().x,
+                5,
+                ar.details.unwrap().width,
+            ),
+            (
+                Edge::Board,
+                ar.board.unwrap().x + 5,
+                ar.board.unwrap().bottom() - 1,
+                ar.board.unwrap().height,
+            ),
+        ] {
+            assert_eq!(drag_sizes(&l, edge, &[(x, y)]), [want], "{edge:?}");
+        }
+    }
+}

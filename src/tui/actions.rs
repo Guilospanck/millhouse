@@ -716,7 +716,8 @@ impl<A: ApiLike> Actor<A> {
         if ui.overlay.is_some() && !matches!(ui.overlay, Some(Overlay::Mcp(_))) {
             return;
         }
-        if pane_mouse(app, layout, &e, hits) {
+        // an edge drag keeps the pointer, also over the session pane or while it is paused
+        if !ui.mouse.resizing() && pane_mouse(app, layout, &e, hits) {
             return;
         }
         if let Some(a) = ui.mouse.event(e, hits, now) {
