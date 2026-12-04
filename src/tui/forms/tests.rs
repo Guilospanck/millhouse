@@ -418,7 +418,7 @@ fn github_token_is_listed_for_a_github_project_only() {
     assert!(!has(&a));
     assert_eq!(
         JumpAct::ProjectToken.action(),
-        crate::tui::input::Action::TokenDialog
+        crate::tui::input::Action::ProjectToken
     );
 }
 

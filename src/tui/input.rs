@@ -68,6 +68,8 @@ pub enum Action {
     Shell,
     /// `t` on a ticket blocked on the GitHub token: the dialog that takes it.
     TokenDialog,
+    /// The jump box's `github token for <project>`: the selected project's box.
+    ProjectToken,
     Search,
     Keys,
     Jump,

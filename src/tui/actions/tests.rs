@@ -2582,17 +2582,40 @@ async fn t_on_a_github_project_row_opens_the_box_and_a_plain_row_does_not() {
 }
 
 #[tokio::test]
-async fn the_jump_command_opens_the_project_box_with_focus_elsewhere() {
+async fn the_jump_command_opens_the_project_box_whatever_is_selected() {
     let mut f = token_fix();
     f.app.set_projects(vec![
         json!({"name": "proj", "repo_url": "https://github.com/acme/widgets.git",
                "github_token": {"link": "l", "days_left": 20}}),
     ]);
-    f.app.ticket = None;
     f.app.project = Some("proj".into());
+    // focus on the board, no ticket
+    f.app.ticket = None;
     f.layout.focus = Part::Board;
-    f.act(Action::TokenDialog).await;
-    assert_eq!(token_box(&f).why, TokenWhy::Fine { days_left: 20 });
+    f.act(Action::ProjectToken).await;
+    let b = token_box(&f);
+    assert_eq!(
+        (b.project.as_str(), b.why),
+        ("proj", TokenWhy::Fine { days_left: 20 })
+    );
+    // a plain ticket selected
+    f.ui.overlay = None;
+    f.select("T-1");
+    f.act(Action::ProjectToken).await;
+    let b = token_box(&f);
+    assert_eq!(
+        (b.project.as_str(), b.why),
+        ("proj", TokenWhy::Fine { days_left: 20 })
+    );
+    // a token-blocked ticket selected: still the project's box, not the ticket's
+    f.ui.overlay = None;
+    f.select("T-3");
+    f.act(Action::ProjectToken).await;
+    let b = token_box(&f);
+    assert_eq!(
+        (b.project.as_str(), b.why),
+        ("proj", TokenWhy::Fine { days_left: 20 })
+    );
 }
 
 #[test]
