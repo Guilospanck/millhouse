@@ -162,9 +162,12 @@ fn jump_finds_tickets_projects_and_commands() {
     j.query = "OTH".into();
     assert_eq!(j.results(&a)[0].0, JumpItem::Project("other".into()));
     // only offered when the layout is not the default one
-    j.query = "layout reset".into();
+    j.query = "reset view to default".into();
     assert!(j.results(&a).is_empty());
     j.layout.hidden.insert(Part::Details);
+    assert_eq!(j.results(&a)[0].0, JumpItem::Command(JumpCmd::LayoutReset));
+    j.layout = Layout::default();
+    j.layout.sizes.left = Some(300);
     assert_eq!(j.results(&a)[0].0, JumpItem::Command(JumpCmd::LayoutReset));
     j.layout = Layout::default();
     j.query = "zoom agents".into();
@@ -303,7 +306,7 @@ fn jump_lists_what_the_keys_do_only_when_it_can_act() {
     // nothing hidden or zoomed: nothing to show, unzoom or reset
     assert!(
         !n.iter()
-            .any(|x| x.starts_with("show ") || x == "unzoom" || x == "layout reset")
+            .any(|x| x.starts_with("show ") || x == "unzoom" || x == "reset view to default")
     );
     assert!(n.iter().any(|x| x == "hide agents") && n.iter().any(|x| x == "zoom agents"));
     // a backlog ticket selected: open, edit, queue, move; no unqueue, PR or hand back
@@ -353,7 +356,7 @@ fn jump_lists_what_the_keys_do_only_when_it_can_act() {
     };
     let n = names(&a, &only);
     assert!(n.iter().any(|x| x == "show agents") && !n.iter().any(|x| x == "hide board"));
-    assert!(n.iter().any(|x| x == "layout reset"));
+    assert!(n.iter().any(|x| x == "reset view to default"));
 }
 
 #[test]

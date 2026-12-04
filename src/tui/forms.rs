@@ -575,8 +575,8 @@ pub fn commands(app: &App, layout: &Layout) -> Vec<(String, JumpCmd)> {
     if layout.zoom.is_some() {
         v.push(("unzoom".into(), JumpCmd::Unzoom));
     }
-    if layout.zoom.is_some() || !layout.hidden.is_empty() {
-        v.push(("layout reset".into(), JumpCmd::LayoutReset));
+    if !layout.is_default() {
+        v.push(("reset view to default".into(), JumpCmd::LayoutReset));
     }
     let act = |v: &mut Vec<(String, JumpCmd)>, name: String, a: JumpAct| {
         v.push((name, JumpCmd::Act(a)));

@@ -18,11 +18,29 @@ pub enum Part {
 /// Every part, in screen order.
 pub const ALL: [Part; 4] = [Part::Left, Part::Board, Part::Live, Part::Details];
 
+/// Saved part sizes, in per-mille: `left` and `details` of the main width, `board` of the
+/// middle height. `None` is the built-in size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Sizes {
+    pub left: Option<u16>,
+    pub details: Option<u16>,
+    pub board: Option<u16>,
+}
+
+/// A draggable edge between two parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Left,
+    Details,
+    Board,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     pub hidden: BTreeSet<Part>,
     pub zoom: Option<Part>,
     pub focus: Part,
+    pub sizes: Sizes,
 }
 
 impl Default for Layout {
@@ -31,15 +49,18 @@ impl Default for Layout {
             hidden: BTreeSet::new(),
             zoom: None,
             focus: Part::Board,
+            sizes: Sizes::default(),
         }
     }
 }
 
-/// What is saved: only the hidden parts.
+/// What is saved: the hidden parts and the sizes.
 #[derive(Serialize, Deserialize, Default)]
 struct File {
     #[serde(default)]
     hidden: Vec<Part>,
+    #[serde(default)]
+    sizes: Sizes,
 }
 
 impl Layout {
@@ -85,6 +106,25 @@ impl Layout {
         };
     }
 
+    /// Set the size of one edge (per-mille, clamped to 0..=1000).
+    pub fn resize(&mut self, e: Edge, permille: u16) {
+        let v = Some(permille.min(1000));
+        match e {
+            Edge::Left => self.sizes.left = v,
+            Edge::Details => self.sizes.details = v,
+            Edge::Board => self.sizes.board = v,
+        }
+    }
+
+    /// Back to the default view: everything shown, no zoom, built-in sizes.
+    pub fn reset(&mut self) {
+        *self = Layout::default();
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.hidden.is_empty() && self.zoom.is_none() && self.sizes == Sizes::default()
+    }
+
     pub fn visible(&self, p: Part) -> bool {
         !self.hidden.contains(&p)
     }
@@ -97,6 +137,7 @@ impl Layout {
         };
         if let Ok(f) = toml::from_str::<File>(&text) {
             l.hidden = f.hidden.into_iter().filter(|p| *p != Part::Live).collect();
+            l.sizes = f.sizes;
         }
         l
     }
@@ -105,6 +146,7 @@ impl Layout {
     pub fn save(&self, home: &Path) -> io::Result<()> {
         let f = File {
             hidden: self.hidden.iter().copied().collect(),
+            sizes: self.sizes,
         };
         let text = toml::to_string(&f).map_err(io::Error::other)?;
         let tmp = home.join(format!("tui.toml.tmp{}", std::process::id()));
@@ -182,6 +224,41 @@ mod tests {
             Layout::load(tempfile::tempdir().unwrap().path()),
             Layout::default()
         );
+    }
+
+    #[test]
+    fn sizes_round_trip_and_old_files_load() {
+        let d = tempfile::tempdir().unwrap();
+        let mut l = Layout::default();
+        l.resize(Edge::Left, 250);
+        l.resize(Edge::Board, 600);
+        l.save(d.path()).unwrap();
+        let back = Layout::load(d.path());
+        assert_eq!(
+            back.sizes,
+            Sizes {
+                left: Some(250),
+                details: None,
+                board: Some(600)
+            }
+        );
+        std::fs::write(d.path().join("tui.toml"), "hidden = [\"details\"]\n").unwrap();
+        let old = Layout::load(d.path());
+        assert_eq!(old.sizes, Sizes::default());
+        assert!(!old.visible(Part::Details));
+    }
+
+    #[test]
+    fn resize_clamps_and_reset_restores_everything() {
+        let mut l = Layout::default();
+        l.resize(Edge::Details, 5000);
+        assert_eq!(l.sizes.details, Some(1000));
+        l.toggle(Part::Left);
+        l.zoom = Some(Part::Board);
+        assert!(!l.is_default());
+        l.reset();
+        assert_eq!(l, Layout::default());
+        assert!(l.is_default());
     }
 
     #[test]

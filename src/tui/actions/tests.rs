@@ -539,7 +539,7 @@ async fn jump_box_finds_ticket_and_runs_hide_details() {
     assert!(!f.layout.visible(Part::Details));
 
     f.key(KeyCode::Char(':')).await;
-    f.type_str("layout reset").await;
+    f.type_str("reset view to default").await;
     f.key(KeyCode::Enter).await;
     assert!(f.layout.hidden.is_empty() && f.layout.zoom.is_none());
 

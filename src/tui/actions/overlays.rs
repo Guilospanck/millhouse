@@ -262,11 +262,7 @@ fn run_jump(app: &mut App, layout: &mut Layout, ui: &mut Ui, item: JumpItem, now
                     }
                 }
                 JumpCmd::Unzoom => layout.zoom = None,
-                JumpCmd::LayoutReset => {
-                    layout.hidden.clear();
-                    layout.zoom = None;
-                    layout.focus = Part::Board;
-                }
+                JumpCmd::LayoutReset => layout.reset(),
                 JumpCmd::StartServer => super::start_server(app, ui, now),
                 JumpCmd::Mcp => super::open_mcp(app, ui, now),
                 // run by the caller, which can reach the server
