@@ -122,6 +122,8 @@ pub struct App {
     pub touched: HashMap<String, Instant>,
     /// Projects whose token expiry was already announced in this run.
     pub token_warned: HashSet<String>,
+    /// Whether the terminal window is in front, from focus events; `None` until one comes.
+    pub focused: Option<bool>,
 }
 
 impl Default for App {
@@ -177,6 +179,7 @@ impl Default for App {
             toasts: Toasts::default(),
             touched: HashMap::new(),
             token_warned: HashSet::new(),
+            focused: None,
         }
     }
 }

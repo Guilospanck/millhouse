@@ -16,6 +16,7 @@ use super::clipboard::MacClipboard;
 use super::computers::{self, Computer, Outcome, Runner, fetch_token, outcome_text};
 use super::layout::{Layout, Part};
 use super::mcp_panel::{Limits, done_text, run_job_with_calls};
+use super::notify::{Notifier, Osascript, announce};
 use super::pane;
 use super::reader::PAGE;
 use super::state::App;
@@ -23,9 +24,9 @@ use super::tunnel::Tunnel;
 use super::view::{self, HitMap, overlay};
 use crate::ticket::{Status, Ticket};
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, Event, EventStream, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{
     Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
@@ -158,6 +159,7 @@ fn restore_modes(out: &mut impl io::Write, enhanced: bool, modify_other_keys: bo
         out,
         DisableBracketedPaste,
         DisableMouseCapture,
+        DisableFocusChange,
         LeaveAlternateScreen,
         cursor::Show
     );
@@ -220,6 +222,7 @@ fn set_modes() -> io::Result<bool> {
         out,
         EnterAlternateScreen,
         EnableMouseCapture,
+        EnableFocusChange,
         EnableBracketedPaste,
         cursor::Hide
     )?;
@@ -373,12 +376,26 @@ fn remote_port(stdout: &str) -> Result<u16, String> {
         .ok_or_else(|| "the status reply is not what was expected".to_string())
 }
 
+/// Remember whether the terminal window is in front, from its focus events.
+pub fn note_focus(app: &mut App, ev: &Event) {
+    match ev {
+        Event::FocusGained => app.focused = Some(true),
+        Event::FocusLost => app.focused = Some(false),
+        _ => {}
+    }
+}
+
 // ---- loading
 
 /// Load everything the screens show. Each part that loads replaces the old one; on any
 /// failure the app is marked unreachable and keeps what it had. Returns whether all
 /// loaded and whether the server refused the token (401).
-async fn reload(api: &Api, app: &mut App, last_flash: &mut Option<String>) -> (bool, bool) {
+async fn reload(
+    api: &Api,
+    app: &mut App,
+    last_flash: &mut Option<String>,
+    notifier: &dyn Notifier,
+) -> (bool, bool) {
     let (t, p, r, c, k, u) = tokio::join!(
         api.tickets(),
         api.projects(),
@@ -406,9 +423,10 @@ async fn reload(api: &Api, app: &mut App, last_flash: &mut Option<String>) -> (b
     take!(c, set_computers);
     take!(k, set_cost);
     take!(u, set_usage);
-    // Where new toasts are pushed; they are returned for anything that announces them
-    // elsewhere too.
-    let _new_toasts = app.note_changes(&old, first || !tickets_ok, Instant::now());
+    // Where new toasts are pushed; they are announced as notifications too when the window
+    // is not in front.
+    let new_toasts = app.note_changes(&old, first || !tickets_ok, Instant::now());
+    announce(notifier, app.focused, &new_toasts);
     let v = judge(tickets_ok, &errs);
     if v.unreachable {
         app.reachable = false;
@@ -839,7 +857,7 @@ async fn event_loop(
                 Some(Ok(Event::Mouse(m))) => {
                     actor.mouse(&mut app, &mut layout, &mut ui, m, &hits, Instant::now()).await;
                 }
-                Some(Ok(_)) => {}
+                Some(Ok(ev)) => note_focus(&mut app, &ev),
                 Some(Err(e)) => break Err(e),
                 None => break Ok(()),
             },
@@ -983,7 +1001,7 @@ async fn event_loop(
         let now = Instant::now();
         let mut reloaded = false;
         if app.needs_reload && debounce.take(now) {
-            let (ok, unauthorized) = reload(&api, &mut app, &mut last_flash).await;
+            let (ok, unauthorized) = reload(&api, &mut app, &mut last_flash, &Osascript).await;
             if unauthorized
                 && pending.is_none()
                 && last_refresh.is_none_or(|t| now.duration_since(t) >= REAUTH_EVERY)

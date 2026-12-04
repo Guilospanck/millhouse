@@ -14,6 +14,7 @@ pub mod input;
 pub mod layout;
 pub mod markdown;
 pub mod mcp_panel;
+pub mod notify;
 pub mod pane;
 pub mod reader;
 pub mod run;
