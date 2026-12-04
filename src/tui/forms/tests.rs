@@ -394,6 +394,34 @@ fn edit_playbook_is_listed_only_with_a_project_selected() {
     );
 }
 
+#[test]
+fn github_token_is_listed_for_a_github_project_only() {
+    let mut a = App::new();
+    let l = Layout::default();
+    let has = |a: &App| {
+        commands(a, &l).iter().any(|(s, n, c)| {
+            *s == Section::Project
+                && n == "github token for proj"
+                && *c == JumpCmd::Act(JumpAct::ProjectToken)
+        })
+    };
+    a.project = Some("proj".into());
+    a.set_projects(vec![
+        json!({"name": "proj", "repo_url": "https://github.com/a/b.git",
+        "github_token": {"link": "l", "days_left": 20}}),
+    ]);
+    assert!(has(&a));
+    a.set_projects(vec![
+        json!({"name": "proj", "repo_url": "git@gitlab.com:a/b.git",
+        "github_token": {"link": "l", "days_left": 20}}),
+    ]);
+    assert!(!has(&a));
+    assert_eq!(
+        JumpAct::ProjectToken.action(),
+        crate::tui::input::Action::TokenDialog
+    );
+}
+
 fn working_app() -> App {
     let mut a = app();
     let t = ticket("T-0050", "Busy", Status::Working);

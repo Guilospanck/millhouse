@@ -141,6 +141,7 @@ impl std::fmt::Debug for Masked {
 pub fn project_hint(app: &App, project: &str) -> Option<&'static str> {
     Some(match TokenBox::for_project(app, project)?.why {
         TokenWhy::Missing => "t: set the GitHub token",
+        TokenWhy::Fine { .. } => return None,
         _ => "t: renew the GitHub token",
     })
 }
@@ -154,6 +155,8 @@ pub enum TokenWhy {
     Missing,
     /// The stored token expires in this many days (or has).
     Expiring(i64),
+    /// The stored token is fine: it expires in this many days (more than 7).
+    Fine { days_left: i64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,8 +209,8 @@ impl TokenBox {
         })
     }
 
-    /// The box for a project row: its token is expiring (7 days or less) or none is
-    /// recorded. `None` for a project that is not on GitHub or whose token is fine.
+    /// The box for a project row, whatever the token's age. `None` for a project that is
+    /// not on GitHub or has no `github_token` entry.
     pub fn for_project(app: &App, project: &str) -> Option<TokenBox> {
         let entry = app
             .projects
@@ -219,7 +222,7 @@ impl TokenBox {
         let why = match info.get("days_left").and_then(Value::as_i64) {
             None => TokenWhy::Missing,
             Some(d) if d <= 7 => TokenWhy::Expiring(d),
-            Some(_) => return None,
+            Some(d) => TokenWhy::Fine { days_left: d },
         };
         Some(TokenBox {
             project: project.to_string(),
@@ -241,6 +244,10 @@ impl TokenBox {
             TokenWhy::Missing => "no token is stored for this repo yet".into(),
             TokenWhy::Expiring(d) if d <= 0 => "the stored token has expired".into(),
             TokenWhy::Expiring(d) => format!("the stored token expires in {d} days"),
+            TokenWhy::Fine { days_left } => format!(
+                "token stored {} days ago, expires in {days_left} days",
+                30 - days_left
+            ),
         }
     }
 
@@ -270,6 +277,40 @@ mod tests {
             kind: KeyEventKind::Press,
             state: KeyEventState::NONE,
         }
+    }
+
+    fn app_with(entry: Value) -> App {
+        let mut a = App::new();
+        a.set_projects(vec![entry]);
+        a
+    }
+
+    fn gh(token: Value) -> Value {
+        serde_json::json!({"name": "p", "repo_url": "https://github.com/acme/widgets.git",
+            "github_token": token})
+    }
+
+    #[test]
+    fn a_project_box_opens_for_any_token_age() {
+        let a = app_with(gh(serde_json::json!({"link": "l", "days_left": 18})));
+        let b = TokenBox::for_project(&a, "p").unwrap();
+        assert_eq!(b.why, TokenWhy::Fine { days_left: 18 });
+        assert_eq!(b.why_line(), "token stored 12 days ago, expires in 18 days");
+        let a = app_with(gh(serde_json::json!({"link": "l", "days_left": 5})));
+        assert_eq!(
+            TokenBox::for_project(&a, "p").unwrap().why,
+            TokenWhy::Expiring(5)
+        );
+        let a = app_with(gh(serde_json::json!({"link": "l", "days_left": null})));
+        assert_eq!(
+            TokenBox::for_project(&a, "p").unwrap().why,
+            TokenWhy::Missing
+        );
+        let a = app_with(
+            serde_json::json!({"name": "p", "repo_url": "git@gitlab.com:a/b.git",
+            "github_token": {"link": "l", "days_left": 18}}),
+        );
+        assert!(TokenBox::for_project(&a, "p").is_none());
     }
 
     #[test]

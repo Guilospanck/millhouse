@@ -2545,7 +2545,7 @@ async fn t_opens_the_box_on_a_token_ticket_and_the_shell_elsewhere() {
 }
 
 #[tokio::test]
-async fn t_on_an_expiring_project_row_opens_the_box_and_a_plain_row_does_not() {
+async fn t_on_a_github_project_row_opens_the_box_and_a_plain_row_does_not() {
     let mut f = token_fix();
     f.app.set_projects(vec![
         json!({"name": "proj", "repo_url": "https://github.com/acme/widgets.git",
@@ -2563,14 +2563,15 @@ async fn t_on_an_expiring_project_row_opens_the_box_and_a_plain_row_does_not() {
     f.key(KeyCode::Char('t')).await;
     assert!(f.ui.overlay.is_none() && f.ui.jobs.is_empty());
     assert_eq!(f.app.flash.as_ref().unwrap().0, "no ticket selected");
-    // a GitHub project with a fresh token too
+    // a GitHub project with a fresh token opens it too
     f.app.project = Some("proj".into());
     f.app.set_projects(vec![
         json!({"name": "proj", "repo_url": "https://github.com/acme/widgets.git",
                "github_token": {"link": "l", "days_left": 20}}),
     ]);
     f.key(KeyCode::Char('t')).await;
-    assert!(f.ui.overlay.is_none());
+    assert_eq!(token_box(&f).why, TokenWhy::Fine { days_left: 20 });
+    f.ui.overlay = None;
     // no token recorded: it is the missing case
     f.app.set_projects(vec![
         json!({"name": "proj", "repo_url": "https://github.com/acme/widgets.git",
@@ -2578,6 +2579,20 @@ async fn t_on_an_expiring_project_row_opens_the_box_and_a_plain_row_does_not() {
     ]);
     f.key(KeyCode::Char('t')).await;
     assert_eq!(token_box(&f).why, TokenWhy::Missing);
+}
+
+#[tokio::test]
+async fn the_jump_command_opens_the_project_box_with_focus_elsewhere() {
+    let mut f = token_fix();
+    f.app.set_projects(vec![
+        json!({"name": "proj", "repo_url": "https://github.com/acme/widgets.git",
+               "github_token": {"link": "l", "days_left": 20}}),
+    ]);
+    f.app.ticket = None;
+    f.app.project = Some("proj".into());
+    f.layout.focus = Part::Board;
+    f.act(Action::TokenDialog).await;
+    assert_eq!(token_box(&f).why, TokenWhy::Fine { days_left: 20 });
 }
 
 #[test]

@@ -87,27 +87,43 @@ const MCP: Hint = &[
 const MCP_CONFIRM: Hint = &[("y", "yes"), ("n/esc", "cancel")];
 
 /// The keys of a part: the same zoomed or focused.
-fn part_keys(p: Part, app: &App) -> Hint {
+fn part_keys(p: Part, app: &App) -> Vec<(&'static str, &'static str)> {
     let steps = || {
         app.ticket
             .as_deref()
             .is_some_and(|id| !crate::tui::steps::step_rows(app, id).is_empty())
     };
-    match p {
+    let hint = match p {
         Part::Left => LEFT,
         Part::Board => BOARD,
         Part::Details if steps() => DETAILS_STEPS,
         Part::Details => DETAILS,
         Part::Live => LIVE,
+    };
+    let mut keys = hint.to_vec();
+    // `t` opens the token box on a GitHub project row (no ticket selected)
+    if p == Part::Left
+        && app.ticket.is_none()
+        && app
+            .project
+            .as_deref()
+            .is_some_and(|name| crate::tui::token_box::TokenBox::for_project(app, name).is_some())
+    {
+        let at = keys
+            .iter()
+            .position(|(k, _)| *k == "e")
+            .map_or(0, |i| i + 1);
+        keys.insert(at, ("t", "github token"));
     }
+    keys
 }
 
 fn hint_for(screen: Screen, app: &App) -> Vec<(&'static str, &'static str)> {
     let live = |p| p == Part::Live && app.in_session;
     match screen {
         Screen::Focus(p) | Screen::Zoom(p) if live(p) => IN_SESSION.to_vec(),
-        Screen::Focus(p) => [GLOBAL, part_keys(p, app), TAIL_FOCUS].concat(),
-        Screen::Zoom(p) => [part_keys(p, app), TAIL_ZOOM].concat(),
+        Screen::Focus(p) => [GLOBAL, &part_keys(p, app)[..], TAIL_FOCUS].concat(),
+        Screen::Zoom(p) => [&part_keys(p, app)[..], TAIL_ZOOM].concat(),
         Screen::Mcp { confirming: false } => MCP.to_vec(),
         Screen::Mcp { confirming: true } => MCP_CONFIRM.to_vec(),
     }
@@ -179,4 +195,33 @@ fn fit_hint(pairs: &[(&'static str, &'static str)], room: usize) -> Vec<Span<'st
         }
     }
     vec![]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn app(repo: &str) -> App {
+        let mut a = App::new();
+        a.set_projects(vec![json!({"name": "proj", "repo_url": repo,
+            "github_token": {"link": "l", "days_left": 20}})]);
+        a.project = Some("proj".into());
+        a
+    }
+
+    fn has_t(a: &App) -> bool {
+        hint_for(Screen::Focus(Part::Left), a).contains(&("t", "github token"))
+    }
+
+    #[test]
+    fn left_part_hints_the_token_on_a_github_project_row_only() {
+        let mut a = app("https://github.com/acme/widgets.git");
+        assert!(has_t(&a));
+        assert!(hint_for(Screen::Zoom(Part::Left), &a).contains(&("t", "github token")));
+        assert!(!hint_for(Screen::Focus(Part::Board), &a).contains(&("t", "github token")));
+        a.ticket = Some("T-1".into());
+        assert!(!has_t(&a));
+        assert!(!has_t(&app("git@gitlab.com:acme/widgets.git")));
+    }
 }

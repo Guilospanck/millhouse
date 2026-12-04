@@ -469,6 +469,7 @@ pub enum JumpAct {
     AskBefore,
     Shell,
     TokenDialog,
+    ProjectToken,
     RefreshAgents,
     Search,
     Keys,
@@ -493,7 +494,7 @@ impl JumpAct {
             JumpAct::HandBack => Action::HandBack,
             JumpAct::AskBefore => Action::ToggleAskBefore,
             JumpAct::Shell => Action::Shell,
-            JumpAct::TokenDialog => Action::TokenDialog,
+            JumpAct::TokenDialog | JumpAct::ProjectToken => Action::TokenDialog,
             JumpAct::RefreshAgents => Action::RefreshAgents,
             JumpAct::Search => Action::Search,
             JumpAct::Keys => Action::Keys,
@@ -655,6 +656,16 @@ pub fn commands(app: &App, layout: &Layout) -> Vec<(Section, String, JumpCmd)> {
             Section::Project,
             "edit playbook".into(),
             JumpAct::EditPlaybook,
+        );
+    }
+    if let Some(p) = app.project.as_deref()
+        && super::token_box::TokenBox::for_project(app, p).is_some()
+    {
+        act(
+            &mut v,
+            Section::Project,
+            format!("github token for {p}"),
+            JumpAct::ProjectToken,
         );
     }
     if let Some(t) = keyed_ticket(app, layout) {

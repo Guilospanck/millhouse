@@ -975,7 +975,12 @@ impl<A: ApiLike> Actor<A> {
             Action::TokenDialog => {
                 let found = shell_ticket(app, zoomed_live)
                     .and_then(|t| TokenBox::for_ticket(app, &t))
-                    .or_else(|| project_token_box(app, layout));
+                    .or_else(|| project_token_box(app, layout))
+                    // the jump box's `github token for <project>` runs with any focus
+                    .or_else(|| {
+                        TokenBox::for_project(app, app.project.as_deref()?)
+                            .filter(|_| app.ticket.is_none())
+                    });
                 match found {
                     Some(b) => ui.overlay = Some(Overlay::Token(b)),
                     None => app.set_flash("nothing here needs a GitHub token", now),
