@@ -2471,3 +2471,95 @@ fn details_show_why_the_playbook_could_not_load() {
     assert!(s.contains("cannot load playbook: boom"), "{s}");
     assert!(!s.contains("loading playbook"), "{s}");
 }
+
+fn main_rect(w: u16, h: u16) -> Rect {
+    Rect::new(0, 0, w, h - 1)
+}
+
+#[test]
+fn default_sizes_match_todays_rects() {
+    let ar = areas(&Layout::default(), main_rect(120, 40));
+    assert_eq!(ar.left.unwrap().width, 34);
+    assert_eq!(ar.details.unwrap().width, 36);
+    assert_eq!(ar.board.unwrap().height, 39 * 9 / 20);
+}
+
+#[test]
+fn saved_sizes_apply_and_clamp() {
+    let mut l = Layout::default();
+    l.sizes.left = Some(500);
+    l.sizes.details = Some(500);
+    let ar = areas(&l, main_rect(120, 40));
+    let (lw, dw) = (ar.left.unwrap().width, ar.details.unwrap().width);
+    let mw = ar.board.unwrap().width;
+    assert!(mw >= 20 && lw >= 12 && dw >= 12);
+    assert_eq!(lw + mw + dw, 120);
+
+    let mut l = Layout::default();
+    l.sizes.board = Some(990);
+    let ar = areas(&l, main_rect(120, 40));
+    assert_eq!(ar.live.unwrap().height, 4);
+
+    let mut l = Layout::default();
+    l.sizes.left = Some(400);
+    l.sizes.details = Some(400);
+    let ar = areas(&l, main_rect(60, 30));
+    let (lw, dw) = (ar.left.unwrap().width, ar.details.unwrap().width);
+    let mw = ar.board.unwrap().width;
+    assert!(mw >= 20);
+    assert_eq!(lw + mw + dw, 60);
+}
+
+#[test]
+fn hand_edited_sizes_above_a_thousand_do_not_underflow() {
+    let l = Layout {
+        sizes: crate::tui::layout::Sizes {
+            left: Some(60000),
+            details: Some(60000),
+            board: Some(60000),
+        },
+        ..Layout::default()
+    };
+    let ar = areas(&l, main_rect(120, 40));
+    let (lw, dw) = (ar.left.unwrap().width, ar.details.unwrap().width);
+    assert_eq!(lw + ar.board.unwrap().width + dw, 120);
+    assert!(ar.board.unwrap().width >= 20);
+}
+
+#[test]
+fn edges_are_hit_only_between_shown_parts() {
+    let a = app(vec![]);
+    let (_, hits) = render(&a, &Layout::default(), 120, 40);
+    let left = hits.part(Part::Left).unwrap();
+    let edge = |h: Option<&Hit>| {
+        matches!(
+            h,
+            Some(Hit::Edge {
+                edge: Edge::Left,
+                ..
+            })
+        )
+    };
+    assert!(edge(hits.at(left.right() - 1, 5)));
+    assert!(edge(hits.at(left.right(), 5)));
+    assert!(!edge(hits.at(left.right() - 1, 0)));
+    let board = hits.part(Part::Board).unwrap();
+    assert!(matches!(
+        hits.at(board.x + 5, board.bottom() - 1),
+        Some(Hit::Edge {
+            edge: Edge::Board,
+            ..
+        })
+    ));
+
+    let mut l = Layout::default();
+    l.toggle(Part::Left);
+    let (_, hits) = render(&a, &l, 120, 40);
+    assert!(!hits.items.iter().any(|(_, h)| matches!(
+        h,
+        Hit::Edge {
+            edge: Edge::Left,
+            ..
+        }
+    )));
+}

@@ -2,7 +2,7 @@
 //!
 //! The app never binds Alt+hjkl, Alt+arrows, Alt+f or C-a: tmux owns them.
 
-use super::layout::Part;
+use super::layout::{Edge, Part};
 use super::view::{Hit, HitMap};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -81,6 +81,10 @@ pub enum Action {
     Scroll(Part, i32),
     /// A card dropped on a lane: ticket id, lane index.
     Drag(String, usize),
+    /// An edge dragged to a new size, in per-mille of its span.
+    Resize(Edge, u16),
+    /// The button went up after a resize: save the sizes.
+    ResizeEnd,
 }
 
 /// What a key needs to know about the screen.
@@ -273,6 +277,8 @@ pub struct Mouse {
     last: Option<(Instant, u16, u16)>,
     /// Ticket and lane under the pointer when the button went down.
     pressed: Option<(String, Option<usize>)>,
+    /// The edge being dragged, with the span its fraction is measured over (start, len).
+    resizing: Option<(Edge, u16, u16)>,
 }
 
 fn lane_at(h: &HitMap, x: u16, y: u16) -> Option<usize> {
@@ -297,7 +303,12 @@ impl Mouse {
             MouseEventKind::ScrollUp => part_at(hits, x, y).map(|p| Action::Scroll(p, -1)),
             MouseEventKind::Down(MouseButton::Left) => {
                 self.pressed = None;
+                self.resizing = None;
                 let hit = hits.at(x, y)?.clone();
+                if let Hit::Edge { edge, start, len } = hit {
+                    self.resizing = Some((edge, start, len));
+                    return None;
+                }
                 let double = self.last.is_some_and(|(t, lx, ly)| {
                     (lx, ly) == (x, y) && now.duration_since(t) < DOUBLE_CLICK
                 });
@@ -311,7 +322,21 @@ impl Mouse {
                     h => Action::Click(h),
                 })
             }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let (edge, start, len) = self.resizing?;
+                let pos = if edge == Edge::Board { y } else { x };
+                let along = match edge {
+                    Edge::Details => start.saturating_add(len).saturating_sub(pos),
+                    _ => pos.saturating_sub(start),
+                }
+                .min(len);
+                let permille = u32::from(along) * 1000 / u32::from(len.max(1));
+                Some(Action::Resize(edge, permille as u16))
+            }
             MouseEventKind::Up(MouseButton::Left) => {
+                if self.resizing.take().is_some() {
+                    return Some(Action::ResizeEnd);
+                }
                 let (id, from) = self.pressed.take()?;
                 let to = lane_at(hits, x, y)?;
                 (Some(to) != from).then_some(Action::Drag(id, to))

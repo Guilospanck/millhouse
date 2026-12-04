@@ -1,7 +1,7 @@
 //! Look 5: draws the four parts and the bottom line, and records what can be clicked.
 
 use super::agents::{AgentKey, AgentState};
-use super::layout::{Layout, Part};
+use super::layout::{Edge, Layout, Part};
 use super::state::App;
 use super::theme;
 use ratatui::Frame;
@@ -45,6 +45,14 @@ pub enum Hit {
     McpBlock(usize),
     /// A key label of a block of the MCP panel.
     McpKey(usize, char),
+    /// An edge between two parts, for dragging. `start..start + len` is the span its
+    /// fraction is measured over: the main width for the side edges, the middle height for
+    /// the board's.
+    Edge {
+        edge: Edge,
+        start: u16,
+        len: u16,
+    },
 }
 
 /// Where each clickable thing was drawn. Later entries sit on top of earlier ones.
@@ -371,17 +379,77 @@ pub fn draw(f: &mut Frame, app: &App, layout: &Layout) -> HitMap {
         return hits;
     }
 
+    let ar = areas(layout, main);
+    if let Some(r) = ar.left {
+        part(f, &mut hits, Part::Left, r);
+    }
+    if let Some(r) = ar.details {
+        part(f, &mut hits, Part::Details, r);
+    }
+    if let Some(r) = ar.board {
+        part(f, &mut hits, Part::Board, r);
+    }
+    if let Some(r) = ar.live {
+        part(f, &mut hits, Part::Live, r);
+    }
+    // the edges between parts, on top of everything drawn
+    let middle = match (ar.board, ar.live) {
+        (Some(b), Some(l)) => Some(Rect::new(b.x, b.y, b.width, b.height + l.height)),
+        (b, l) => b.or(l),
+    };
+    if let Some(m) = middle {
+        let rows = main.height.saturating_sub(1);
+        if let Some(l) = ar.left {
+            let edge = Hit::Edge {
+                edge: Edge::Left,
+                start: main.x,
+                len: main.width,
+            };
+            hits.push(Rect::new(l.right() - 1, main.y + 1, 2, rows), edge);
+        }
+        if let Some(d) = ar.details {
+            let edge = Hit::Edge {
+                edge: Edge::Details,
+                start: main.x,
+                len: main.width,
+            };
+            hits.push(Rect::new(d.x.saturating_sub(1), main.y + 1, 2, rows), edge);
+        }
+        if let (Some(b), Some(_)) = (ar.board.filter(|b| b.height > 0), ar.live) {
+            let edge = Hit::Edge {
+                edge: Edge::Board,
+                start: m.y,
+                len: m.height,
+            };
+            hits.push(Rect::new(b.x, b.bottom() - 1, b.width, 1), edge);
+        }
+    }
+    hits
+}
+
+/// Where each part goes when nothing is zoomed; `None` for a part that is not shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Areas {
+    pub left: Option<Rect>,
+    pub board: Option<Rect>,
+    pub live: Option<Rect>,
+    pub details: Option<Rect>,
+}
+
+/// Split `main` between the shown parts, using the saved sizes where there are any.
+pub fn areas(layout: &Layout, main: Rect) -> Areas {
     let w = main.width;
-    let (left_w, det_w) = if w >= 60 {
+    let permille = |p: u16| (u32::from(w) * u32::from(p.min(1000)) / 1000) as u16;
+    let (mut left_w, mut det_w) = if w >= 60 {
         let side = (w * 3 / 10).clamp(20, 36);
         (
             if layout.visible(Part::Left) {
-                side.min(34)
+                layout.sizes.left.map_or(side.min(34), permille)
             } else {
                 0
             },
             if layout.visible(Part::Details) {
-                side
+                layout.sizes.details.map_or(side, permille)
             } else {
                 0
             },
@@ -390,54 +458,67 @@ pub fn draw(f: &mut Frame, app: &App, layout: &Layout) -> HitMap {
         (0, 0)
     };
     // with neither the board nor the agents part shown, the side parts share the width
-    let (left_w, det_w) = match (
-        layout.visible(Part::Board) || layout.visible(Part::Live),
-        left_w > 0,
-        det_w > 0,
-    ) {
-        (false, true, true) => (w / 2, w - w / 2),
-        (false, true, false) => (w, 0),
-        (false, false, true) => (0, w),
-        _ => (left_w, det_w),
-    };
-    let center = Rect::new(main.x + left_w, main.y, w - left_w - det_w, main.height);
-    if left_w > 0 {
-        part(
-            f,
-            &mut hits,
-            Part::Left,
-            Rect::new(main.x, main.y, left_w, main.height),
-        );
-    }
-    if det_w > 0 {
-        let x = main.right() - det_w;
-        part(
-            f,
-            &mut hits,
-            Part::Details,
-            Rect::new(x, main.y, det_w, main.height),
-        );
-    }
-    match (layout.visible(Part::Board), layout.visible(Part::Live)) {
-        (true, true) => {
-            let mut bh = center.height * 9 / 20;
-            if center.height >= 10 {
-                bh = bh.max(6);
+    let middle = layout.visible(Part::Board) || layout.visible(Part::Live);
+    match (middle, left_w > 0, det_w > 0) {
+        (false, true, true) => (left_w, det_w) = (w / 2, w - w / 2),
+        (false, true, false) => (left_w, det_w) = (w, 0),
+        (false, false, true) => (left_w, det_w) = (0, w),
+        _ => {
+            // the sides keep at least 12 columns and the middle at least 20, the details
+            // part giving way first
+            left_w = left_w.min(w);
+            det_w = det_w.min(w);
+            if left_w > 0 {
+                left_w = left_w.max(12);
             }
-            part(
-                f,
-                &mut hits,
-                Part::Board,
-                Rect::new(center.x, center.y, center.width, bh),
-            );
-            let live = Rect::new(center.x, center.y + bh, center.width, center.height - bh);
-            part(f, &mut hits, Part::Live, live);
+            if det_w > 0 {
+                det_w = det_w.max(12);
+            }
+            let mut need = (left_w + det_w).saturating_sub(w.saturating_sub(20));
+            for floor in [12, 0] {
+                let t = need.min(det_w.saturating_sub(floor));
+                det_w -= t;
+                need -= t;
+                let t = need.min(left_w.saturating_sub(floor));
+                left_w -= t;
+                need -= t;
+            }
         }
-        (true, false) => part(f, &mut hits, Part::Board, center),
-        (false, true) => part(f, &mut hits, Part::Live, center),
-        (false, false) => {}
     }
-    hits
+    let center = Rect::new(main.x + left_w, main.y, w - left_w - det_w, main.height);
+    let side = |shown: bool, x: u16, width: u16| {
+        (shown && width > 0).then(|| Rect::new(x, main.y, width, main.height))
+    };
+    let left = side(left_w > 0, main.x, left_w);
+    let details = side(det_w > 0, main.right() - det_w, det_w);
+    let (board, live) = match (layout.visible(Part::Board), layout.visible(Part::Live)) {
+        (true, true) => {
+            let h = center.height;
+            let bh = match layout.sizes.board {
+                None => {
+                    let bh = h * 9 / 20;
+                    if h >= 10 { bh.max(6) } else { bh }
+                }
+                Some(p) => {
+                    let bh = (u32::from(h) * u32::from(p.min(1000)) / 1000) as u16;
+                    if h >= 8 { bh.clamp(4, h - 4) } else { bh }
+                }
+            };
+            (
+                Some(Rect::new(center.x, center.y, center.width, bh)),
+                Some(Rect::new(center.x, center.y + bh, center.width, h - bh)),
+            )
+        }
+        (true, false) => (Some(center), None),
+        (false, true) => (None, Some(center)),
+        (false, false) => (None, None),
+    };
+    Areas {
+        left,
+        board,
+        live,
+        details,
+    }
 }
 
 #[cfg(test)]

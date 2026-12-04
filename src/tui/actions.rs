@@ -868,6 +868,8 @@ impl<A: ApiLike> Actor<A> {
                 }
                 save_layout(app, layout, ui, now);
             }
+            Action::Resize(edge, permille) => layout.resize(edge, permille),
+            Action::ResizeEnd => save_layout(app, layout, ui, now),
             Action::Zoom => layout.zoom_toggle(),
             Action::EnterSession => {
                 let Some(id) = app.agent_sel.clone() else {
@@ -1326,6 +1328,8 @@ fn click(app: &mut App, layout: &mut Layout, ui: &mut Ui, h: Hit, now: Instant) 
             layout.focus = Part::Left;
         }
         Hit::McpBlock(_) | Hit::McpKey(..) => mcp_click(ui, &h),
+        // edges only start a drag; the mouse state handles them
+        Hit::Edge { .. } => {}
     }
 }
 

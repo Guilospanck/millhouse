@@ -480,3 +480,70 @@ fn n_is_new_for_the_focused_part_and_c_is_unbound() {
         assert_eq!(key_action(k('c'), ctx(p)), None, "{p:?}");
     }
 }
+
+fn edge_hits(start: u16, len: u16) -> HitMap {
+    let mut h = HitMap::default();
+    h.push(
+        Rect::new(29, 1, 2, 20),
+        Hit::Edge {
+            edge: Edge::Left,
+            start,
+            len,
+        },
+    );
+    h
+}
+
+#[test]
+fn drag_on_an_edge_resizes() {
+    let (mut m, h, t0) = (Mouse::default(), edge_hits(0, 100), Instant::now());
+    assert_eq!(m.event(ev(left(MouseEventKind::Down), 29, 5), &h, t0), None);
+    assert_eq!(
+        m.event(ev(left(MouseEventKind::Drag), 40, 5), &h, t0),
+        Some(Action::Resize(Edge::Left, 400))
+    );
+    assert_eq!(
+        m.event(ev(left(MouseEventKind::Up), 40, 5), &h, t0),
+        Some(Action::ResizeEnd)
+    );
+    assert_eq!(m.event(ev(left(MouseEventKind::Drag), 50, 5), &h, t0), None);
+}
+
+#[test]
+fn drag_past_the_screen_is_clamped() {
+    let (mut m, h, t0) = (Mouse::default(), edge_hits(0, 100), Instant::now());
+    m.event(ev(left(MouseEventKind::Down), 29, 5), &h, t0);
+    assert_eq!(
+        m.event(ev(left(MouseEventKind::Drag), 250, 5), &h, t0),
+        Some(Action::Resize(Edge::Left, 1000))
+    );
+    let (mut m, h) = (Mouse::default(), edge_hits(10, 100));
+    m.event(ev(left(MouseEventKind::Down), 29, 5), &h, t0);
+    assert_eq!(
+        m.event(ev(left(MouseEventKind::Drag), 3, 5), &h, t0),
+        Some(Action::Resize(Edge::Left, 0))
+    );
+}
+
+#[test]
+fn details_edge_measures_from_the_right() {
+    let mut h = HitMap::default();
+    let edge = Hit::Edge {
+        edge: Edge::Details,
+        start: 0,
+        len: 100,
+    };
+    h.push(Rect::new(70, 1, 2, 20), edge);
+    let (mut m, t0) = (Mouse::default(), Instant::now());
+    m.event(ev(left(MouseEventKind::Down), 70, 5), &h, t0);
+    assert_eq!(
+        m.event(ev(left(MouseEventKind::Drag), 80, 5), &h, t0),
+        Some(Action::Resize(Edge::Details, 200))
+    );
+}
+
+#[test]
+fn drag_without_edge_press_does_nothing() {
+    let (mut m, h, t0) = (Mouse::default(), hits(), Instant::now());
+    assert_eq!(m.event(ev(left(MouseEventKind::Drag), 40, 5), &h, t0), None);
+}
