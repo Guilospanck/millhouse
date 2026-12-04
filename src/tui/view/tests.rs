@@ -2551,6 +2551,23 @@ fn edges_are_hit_only_between_shown_parts() {
             ..
         })
     ));
+    // the agents part's top border is the same edge, except its title and hide key
+    let live = hits.part(Part::Live).unwrap();
+    assert!(matches!(
+        hits.at(live.x + live.width / 2, live.y),
+        Some(Hit::Edge {
+            edge: Edge::Board,
+            ..
+        })
+    ));
+    assert!(matches!(
+        hits.at(live.x + 2, live.y),
+        Some(Hit::PartTitle(Part::Live))
+    ));
+    assert!(matches!(
+        hits.at(live.right() - 3, live.y),
+        Some(Hit::HideKey(Part::Live))
+    ));
 
     let mut l = Layout::default();
     l.toggle(Part::Left);

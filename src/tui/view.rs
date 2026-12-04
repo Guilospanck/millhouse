@@ -419,14 +419,25 @@ pub fn draw(f: &mut Frame, app: &App, layout: &Layout) -> HitMap {
             };
             hits.push(Rect::new(d.x.saturating_sub(1), main.y + 1, 2, rows), edge);
         }
-        if let (Some(b), Some(_)) = (ar.board.filter(|b| b.height > 0), ar.live) {
+        if let (Some(b), Some(l)) = (ar.board.filter(|b| b.height > 0), ar.live) {
             let edge = Hit::Edge {
                 edge: Edge::Board,
                 start: m.y,
                 len: m.height,
                 at: b.bottom() - 1,
             };
-            hits.push(Rect::new(b.x, b.bottom() - 1, b.width, 1), edge);
+            // the board's bottom border and the agents part's top border, as the side
+            // edges take both border columns; the agents title and hide key stay on top
+            hits.push(Rect::new(b.x, b.bottom() - 1, b.width, 2), edge);
+            let keep: Vec<_> = hits
+                .items
+                .iter()
+                .filter(|(r, h)| {
+                    r.y == l.y && matches!(h, Hit::PartTitle(Part::Live) | Hit::HideKey(Part::Live))
+                })
+                .cloned()
+                .collect();
+            hits.items.extend(keep);
         }
     }
     hits
