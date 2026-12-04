@@ -3013,3 +3013,32 @@ async fn wheel_scrolls_the_jump_box() {
     };
     assert_eq!(j.sel, 0);
 }
+
+#[tokio::test]
+async fn arrows_move_like_j_k_h_l_on_the_board() {
+    let mut f = fix();
+    f.select("T-6");
+    f.key(KeyCode::Down).await;
+    assert_eq!(f.app.ticket.as_deref(), Some("T-7"));
+    f.key(KeyCode::Down).await; // end of the lane: stays
+    assert_eq!(f.app.ticket.as_deref(), Some("T-7"));
+    f.key(KeyCode::Up).await;
+    assert_eq!(f.app.ticket.as_deref(), Some("T-6"));
+    f.key(KeyCode::Right).await;
+    assert_eq!(f.app.ticket.as_deref(), Some("T-8"));
+    f.key(KeyCode::Left).await;
+    assert_eq!(f.app.ticket.as_deref(), Some("T-6"));
+}
+
+#[tokio::test]
+async fn arrows_in_the_jump_box_do_not_move_the_board() {
+    let mut f = fix();
+    f.select("T-6");
+    f.key(KeyCode::Char(':')).await;
+    f.key(KeyCode::Down).await;
+    let Some(Overlay::Jump(j)) = &f.ui.overlay else {
+        panic!("jump box closed")
+    };
+    assert_eq!(j.sel, 1);
+    assert_eq!(f.app.ticket.as_deref(), Some("T-6"));
+}

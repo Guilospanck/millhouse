@@ -28,47 +28,23 @@ type Hint = &'static [(&'static str, &'static str)];
 /// front when the line is short, so the last ones stay. Not zoomed, the hint is
 /// [`GLOBAL`], the focused part's keys, then [`TAIL_FOCUS`]; zoomed, the part's keys then
 /// [`TAIL_ZOOM`].
-const GLOBAL: Hint = &[
-    ("[", "projects"),
-    ("-", "board"),
-    ("]", "details"),
-    ("n", "next needs you"),
-    ("⌘K", "jump"),
-];
+const GLOBAL: Hint = &[("n", "next needs you"), ("⌘K", "jump")];
 const TAIL_FOCUS: Hint = &[("z", "zoom"), ("q", "quit"), ("?", "keys")];
 const TAIL_ZOOM: Hint = &[("z/esc", "unzoom"), ("q", "quit"), ("?", "keys")];
-const LEFT: Hint = &[
-    ("J/K", "project"),
-    ("N", "new project"),
-    ("e", "playbook"),
-    ("j/k", "move"),
-];
+const LEFT: Hint = &[("J/K", "project"), ("N", "new project"), ("e", "playbook")];
 const BOARD: Hint = &[
     ("H/L", "move card"),
     ("Q", "queue"),
     ("N", "new ticket"),
     ("enter", "open"),
-    ("h/l", "lane"),
-    ("j/k", "card"),
 ];
-const DETAILS: Hint = &[
-    ("o", "open PR"),
-    ("e", "edit"),
-    ("enter", "open"),
-    ("j/k", "scroll"),
-];
-/// The details with a steps summary: `j/k` walks its steps (the wheel scrolls).
-const DETAILS_STEPS: Hint = &[
-    ("o", "open PR"),
-    ("e", "edit"),
-    ("enter", "open"),
-    ("j/k", "step"),
-];
+const DETAILS: Hint = &[("o", "open PR"), ("e", "edit"), ("enter", "open")];
+/// The details with a steps summary: the arrows walk its steps (the wheel scrolls).
+const DETAILS_STEPS: Hint = &[("o", "open PR"), ("e", "edit"), ("enter", "open")];
 /// The agents view, the part focused (not in the session).
 const LIVE: Hint = &[
     ("enter/i", "go in"),
     ("o", "open PR"),
-    ("j/k", "agent"),
     ("t", "shell"),
     ("p", "hand back"),
     ("a", "ask before each step"),
@@ -81,7 +57,6 @@ const MCP: Hint = &[
     ("x", "remove"),
     ("r", "register"),
     ("S", "start server"),
-    ("j/k", "computer"),
     ("esc", "close"),
 ];
 const MCP_CONFIRM: Hint = &[("y", "yes"), ("n/esc", "cancel")];
@@ -223,5 +198,19 @@ mod tests {
         a.ticket = Some("T-1".into());
         assert!(!has_t(&a));
         assert!(!has_t(&app("git@gitlab.com:acme/widgets.git")));
+    }
+
+    #[test]
+    fn hints_have_no_move_pairs_or_part_toggles() {
+        let a = app("https://github.com/acme/widgets.git");
+        for p in [Part::Left, Part::Board, Part::Details, Part::Live] {
+            for s in [Screen::Focus(p), Screen::Zoom(p)] {
+                for (k, _) in hint_for(s, &a) {
+                    assert!(!["j/k", "h/l", "[", "-", "]"].contains(&k), "{k} in {s:?}");
+                }
+            }
+        }
+        let h = hint_for(Screen::Focus(Part::Board), &a);
+        assert!(h.contains(&("n", "next needs you")) && h.contains(&("⌘K", "jump")));
     }
 }

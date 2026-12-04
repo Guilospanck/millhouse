@@ -103,11 +103,11 @@ pub struct KeyCtx {
 /// Every bound key and what it does, for the `?` overlay.
 pub const KEYS: &[(&str, &str)] = &[
     (
-        "j / k",
+        "j / k, ↓ / ↑",
         "move down / up in the focused part (the agents view: agent)",
     ),
     (
-        "h / l",
+        "h / l, ← / →",
         "previous / next lane of the board (not in the agents view)",
     ),
     ("J / K", "next / previous project"),
@@ -224,6 +224,13 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
         KeyCode::Enter if ctx.focus == Part::Details => Some(StepEnter),
         KeyCode::Enter => Some(Open),
         KeyCode::Esc => ctx.zoomed.then_some(Zoom),
+        // the arrows are `j/k/h/l`; with shift (or ctrl, above) they stay unbound
+        KeyCode::Down if m.is_empty() => Some(Move(Dir::Down)),
+        KeyCode::Up if m.is_empty() => Some(Move(Dir::Up)),
+        // the agents view has no lanes
+        KeyCode::Left | KeyCode::Right if on_live => None,
+        KeyCode::Left if m.is_empty() => Some(Lane(Dir::Left)),
+        KeyCode::Right if m.is_empty() => Some(Lane(Dir::Right)),
         KeyCode::Char(c) => Some(match c {
             'j' => Move(Dir::Down),
             'k' => Move(Dir::Up),

@@ -494,7 +494,7 @@ fn the_keys_hint_stays_at_80_columns_and_drops_pairs_from_the_front() {
     let (b, _) = render(&a, &Layout::default(), 80, 24);
     let last = row(&b, 23);
     assert!(last.contains("? keys"), "{last}");
-    assert!(!last.contains("[ projects"), "{last}");
+    assert!(!last.contains("⌘K jump"), "{last}");
     // with a flash on the left it still keeps `? keys`
     a.set_flash("opening shell...", std::time::Instant::now());
     let (b, _) = render(&a, &Layout::default(), 80, 24);
@@ -505,7 +505,7 @@ fn the_keys_hint_stays_at_80_columns_and_drops_pairs_from_the_front() {
     );
     // wide enough for everything (the part keys and the board's): nothing is dropped
     let (b, _) = render(&a, &Layout::default(), 220, 24);
-    assert!(row(&b, 23).contains("[ projects"));
+    assert!(row(&b, 23).contains("⌘K jump"));
 }
 
 fn draw_overlay(a: &App, o: &Overlay, w: u16, h: u16) -> Buffer {
@@ -982,7 +982,10 @@ fn bottom_hint_follows_what_is_on_screen() {
 
     let (b, _) = render(&a, &zoom(Part::Board), 200, 24);
     let l = last(&b);
-    assert!(l.contains("h/l lane") && l.contains("H/L move card"), "{l}");
+    assert!(
+        l.contains("enter open") && l.contains("H/L move card"),
+        "{l}"
+    );
 
     let mut p = McpPanel::new(&[Computer::this_mac()], "this Mac");
     let (b, _) = panel_screen(&p, 200, 24);
@@ -1766,15 +1769,15 @@ fn focused(p: Part) -> Layout {
 fn the_footer_lists_the_keys_of_the_focused_part_and_the_part_keys() {
     let a = app(vec![ticket("T-1", Status::Working)]);
     for (p, want) in [
-        (Part::Board, &["h/l lane", "j/k card", "H/L move card"][..]),
-        (Part::Left, &["J/K project", "j/k move"][..]),
-        (Part::Details, &["j/k scroll", "e edit"][..]),
+        (Part::Board, &["enter open", "H/L move card"][..]),
+        (Part::Left, &["J/K project", "N new project"][..]),
+        (Part::Details, &["o open PR", "e edit"][..]),
     ] {
         let (b, _) = render(&a, &focused(p), 220, 30);
         let foot = row(&b, 29);
         for w in want
             .iter()
-            .chain(&["[ projects", "- board", "] details", "z zoom", "? keys"])
+            .chain(&["n next needs you", "⌘K jump", "z zoom", "? keys"])
         {
             assert!(foot.contains(w), "{p:?}: {w} not in {foot}");
         }
@@ -2027,7 +2030,6 @@ fn hints_name_only_working_keys() {
     let l = hint_line(&a, &focused(Part::Live));
     for w in [
         "enter/i go in",
-        "j/k agent",
         "t shell",
         "p hand back",
         "a ask before each step",

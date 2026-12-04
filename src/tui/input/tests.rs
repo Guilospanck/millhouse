@@ -549,3 +549,38 @@ fn drag_without_edge_press_does_nothing() {
     let (mut m, h, t0) = (Mouse::default(), hits(), Instant::now());
     assert_eq!(m.event(ev(left(MouseEventKind::Drag), 40, 5), &h, t0), None);
 }
+
+#[test]
+fn arrows_act_like_j_k_h_l_in_every_part() {
+    for part in [Part::Left, Part::Board, Part::Details, Part::Live] {
+        for (arrow, letter) in [
+            (KeyCode::Down, 'j'),
+            (KeyCode::Up, 'k'),
+            (KeyCode::Left, 'h'),
+            (KeyCode::Right, 'l'),
+        ] {
+            assert_eq!(
+                key_action(key(arrow, KeyModifiers::NONE), ctx(part)),
+                key_action(k(letter), ctx(part)),
+                "{arrow:?} in {part:?}"
+            );
+        }
+    }
+    assert_eq!(
+        key_action(key(KeyCode::Down, KeyModifiers::NONE), ctx(Part::Board)),
+        Some(Action::Move(Dir::Down))
+    );
+}
+
+#[test]
+fn arrows_with_ctrl_or_shift_are_not_moves() {
+    for arrow in [KeyCode::Down, KeyCode::Up, KeyCode::Left, KeyCode::Right] {
+        for m in [KeyModifiers::CONTROL, KeyModifiers::SHIFT] {
+            assert_eq!(
+                key_action(key(arrow, m), ctx(Part::Board)),
+                None,
+                "{arrow:?} {m:?}"
+            );
+        }
+    }
+}
