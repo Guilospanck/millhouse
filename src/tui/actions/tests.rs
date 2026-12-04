@@ -3065,3 +3065,76 @@ async fn arrows_in_the_jump_box_do_not_move_the_board() {
     assert_eq!(j.sel, 1);
     assert_eq!(f.app.ticket.as_deref(), Some("T-6"));
 }
+
+// ---- toasts
+
+fn a_toast(id: &str) -> crate::tui::toasts::Toast {
+    crate::tui::toasts::Toast {
+        kind: crate::tui::toasts::Kind::Done,
+        text: format!("{id} done: x"),
+        target: crate::tui::toasts::Target::Ticket(id.into()),
+    }
+}
+
+#[tokio::test]
+async fn clicking_a_ticket_toast_selects_the_ticket_and_removes_it() {
+    let mut f = fix();
+    f.app.toasts.push(a_toast("T-6"), f.now);
+    f.app.toasts.push(a_toast("T-5"), f.now);
+    let mut h = HitMap::default();
+    h.push(Rect::new(80, 0, 20, 3), Hit::Toast(0));
+    h.push(Rect::new(80, 3, 20, 3), Hit::Toast(1));
+    f.mouse(MouseEventKind::Down(MouseButton::Left), 85, 4, &h)
+        .await;
+    assert_eq!(f.app.ticket.as_deref(), Some("T-6"));
+    let left: Vec<_> = f
+        .app
+        .toasts
+        .shown(f.now)
+        .iter()
+        .map(|t| t.text.clone())
+        .collect();
+    assert_eq!(left, ["T-5 done: x"]);
+}
+
+#[tokio::test]
+async fn clicking_a_project_toast_selects_the_project() {
+    let mut f = fix();
+    f.app.toasts.push(
+        crate::tui::toasts::Toast {
+            kind: crate::tui::toasts::Kind::TokenExpiring,
+            text: "GitHub token for other expires in 2 days".into(),
+            target: crate::tui::toasts::Target::Project("other".into()),
+        },
+        f.now,
+    );
+    f.act(Action::Click(Hit::Toast(0))).await;
+    assert_eq!(f.app.project.as_deref(), Some("other"));
+    assert!(f.app.toasts.is_empty());
+}
+
+#[tokio::test]
+async fn esc_clears_toasts_first_and_then_leaves_zoom() {
+    let mut f = fix();
+    f.key(KeyCode::Char('z')).await;
+    assert!(f.layout.zoom.is_some());
+    f.app.toasts.push(a_toast("T-6"), f.now);
+    f.key(KeyCode::Esc).await;
+    assert!(f.app.toasts.is_empty());
+    assert!(f.layout.zoom.is_some());
+    f.key(KeyCode::Esc).await;
+    assert!(f.layout.zoom.is_none());
+}
+
+#[tokio::test]
+async fn the_owners_own_keys_mark_the_ticket_touched() {
+    let mut f = fix();
+    f.select("T-6");
+    f.key(KeyCode::Char('Q')).await;
+    assert!(f.app.touched.contains_key("T-6"));
+    f.select("T-2");
+    f.key(KeyCode::Enter).await;
+    f.type_str("hi").await;
+    f.key(KeyCode::Enter).await;
+    assert!(f.app.touched.contains_key("T-2"));
+}

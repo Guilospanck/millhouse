@@ -2,12 +2,13 @@
 
 use super::agents::{AgentKey, Agents};
 use super::client::Msg;
+use super::toasts::{self, Toast, Toasts};
 use crate::live::Event;
 use crate::ticket::{Context, Status, Ticket};
 use crate::transcripts::RunInfo;
 use serde_json::Value;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 const FLASH: Duration = Duration::from_secs(5);
@@ -115,6 +116,12 @@ pub struct App {
     pub pane_size: Cell<(u16, u16)>,
     /// The top-left cell of the session pane on the screen (set by the drawing).
     pub pane_origin: Cell<(u16, u16)>,
+    /// The toasts on screen and waiting.
+    pub toasts: Toasts,
+    /// Ticket id -> when the owner's own key last changed it (no toast for that change).
+    pub touched: HashMap<String, Instant>,
+    /// Projects whose token expiry was already announced in this run.
+    pub token_warned: HashSet<String>,
 }
 
 impl Default for App {
@@ -167,6 +174,9 @@ impl Default for App {
             pane_size: Cell::new((120, 40)),
             pane_origin: Cell::new((0, 0)),
             shift_enter: false,
+            toasts: Toasts::default(),
+            touched: HashMap::new(),
+            token_warned: HashSet::new(),
         }
     }
 }
@@ -181,6 +191,32 @@ impl App {
     }
     pub fn set_projects(&mut self, p: Vec<Value>) {
         self.projects = p;
+    }
+
+    /// Remember that the owner's own key just changed ticket `id`: its change raises no toast.
+    pub fn touch(&mut self, id: &str, now: Instant) {
+        self.touched.insert(id.to_string(), now);
+    }
+
+    /// After a reload: queue toasts for what changed from `old` to the tickets now held,
+    /// and for tokens about to expire. Nothing for the first list (`first`). Returns the
+    /// toasts that were pushed, for whoever also announces them elsewhere.
+    pub fn note_changes(&mut self, old: &[Ticket], first: bool, now: Instant) -> Vec<Toast> {
+        self.touched
+            .retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(60));
+        let mut new = if first {
+            vec![]
+        } else {
+            toasts::unowned_changes(old, &self.tickets, &self.touched, now)
+        };
+        new.extend(toasts::token_warnings(
+            &self.projects,
+            &mut self.token_warned,
+        ));
+        for t in &new {
+            self.toasts.push(t.clone(), now);
+        }
+        new
     }
 
     /// The context of registered project `name`, as the project list gives it; a ticket
@@ -556,6 +592,50 @@ mod tests {
 
     use super::*;
     use crate::ticket::{Priority, Question};
+
+    #[test]
+    fn the_first_list_gives_no_toasts_and_a_later_change_does() {
+        let now = Instant::now();
+        let mut a = App::new();
+        a.set_tickets(vec![t("p/T-1", "p", Status::Working, 1)]);
+        assert!(a.note_changes(&[], true, now).is_empty());
+        let old = a.tickets.clone();
+        a.set_tickets(vec![t("p/T-1", "p", Status::Done, 1)]);
+        let got = a.note_changes(&old, false, now);
+        assert_eq!(got.len(), 1);
+        assert_eq!(a.toasts.shown(now).len(), 1);
+    }
+
+    #[test]
+    fn a_ticket_the_owner_just_changed_gives_no_toast_until_five_seconds_pass() {
+        let now = Instant::now();
+        let mut a = App::new();
+        a.set_tickets(vec![t("p/T-1", "p", Status::Working, 1)]);
+        let old = a.tickets.clone();
+        a.set_tickets(vec![t("p/T-1", "p", Status::Done, 1)]);
+        a.touch("p/T-1", now);
+        assert!(
+            a.note_changes(&old, false, now + Duration::from_secs(2))
+                .is_empty()
+        );
+        assert!(a.toasts.is_empty());
+        assert_eq!(
+            a.note_changes(&old, false, now + Duration::from_secs(5))
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_expiring_token_gives_one_toast_even_on_the_first_list() {
+        let now = Instant::now();
+        let mut a = App::new();
+        a.set_projects(vec![
+            serde_json::json!({"name": "p", "github_token": {"link": "l", "days_left": 2}}),
+        ]);
+        assert_eq!(a.note_changes(&[], true, now).len(), 1);
+        assert!(a.note_changes(&[], false, now).is_empty());
+    }
     use time::OffsetDateTime;
 
     fn t(id: &str, project: &str, status: Status, at: i64) -> Ticket {

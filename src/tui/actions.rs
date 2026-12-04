@@ -15,6 +15,7 @@ use super::pane::keys::{encode_key, encode_mouse, encode_paste};
 use super::pane::{Pane, PaneState, clamp_size, next_conn};
 use super::state::App;
 use super::tmux;
+use super::toasts::Target;
 use super::token_box::{Secret, TokenBox, TokenState};
 use super::view::{Hit, HitMap, project_names};
 use crate::store::{NewTicket, TicketPatch};
@@ -623,6 +624,14 @@ impl<A: ApiLike> Actor<A> {
         if ui.overlay.is_some() {
             return self.overlay_key(app, layout, ui, k, now).await;
         }
+        // `esc` first closes the toasts, if there are any; the agent's session gets every key
+        if k.code == KeyCode::Esc
+            && k.modifiers.is_empty()
+            && !app.in_session
+            && !app.toasts.is_empty()
+        {
+            return app.toasts.clear();
+        }
         let zoomed_live = layout.zoom.unwrap_or(layout.focus) == Part::Live;
         let ctx = KeyCtx {
             token_blocked: shell_ticket(app, zoomed_live)
@@ -941,6 +950,7 @@ impl<A: ApiLike> Actor<A> {
                 let Some(t) = live_ticket(app) else {
                     return app.set_flash("no ticket in the live part", now);
                 };
+                app.touch(&t.id, now);
                 match self.api.hand_back(&t.id).await {
                     Ok(how) if how == "typed" => app.set_flash("handed back: /next typed", now),
                     Ok(_) => app.set_flash(
@@ -1278,6 +1288,8 @@ pub const PANE_REST: std::time::Duration = std::time::Duration::from_millis(400)
 
 /// Put a ticket the server returned into the board and ask for a reload.
 pub(crate) fn store(app: &mut App, new: Ticket) {
+    // the owner's own change: its toast would only repeat what they just did
+    app.touch(&new.id, Instant::now());
     match app.tickets.iter_mut().find(|t| t.id == new.id) {
         Some(slot) => *slot = new,
         None => app.tickets.push(new),
@@ -1346,6 +1358,16 @@ fn click(app: &mut App, layout: &mut Layout, ui: &mut Ui, h: Hit, now: Instant) 
             app.agent = key;
             app.followed = Some(id);
             layout.focus = Part::Left;
+        }
+        Hit::Toast(i) => {
+            let target = app.toasts.shown(now).get(i).map(|t| t.target.clone());
+            if let Some(target) = target {
+                app.toasts.remove(i);
+                match target {
+                    Target::Ticket(id) => click(app, layout, ui, Hit::Ticket(id), now),
+                    Target::Project(p) => click(app, layout, ui, Hit::Project(p), now),
+                }
+            }
         }
         Hit::McpBlock(_) | Hit::McpKey(..) => mcp_click(ui, &h),
         // edges only start a drag; the mouse state handles them

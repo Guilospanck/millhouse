@@ -8,8 +8,9 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph};
+use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph};
 use serde_json::Value;
+use std::time::Instant;
 
 mod board;
 mod bottom;
@@ -45,6 +46,8 @@ pub enum Hit {
     McpBlock(usize),
     /// A key label of a block of the MCP panel.
     McpKey(usize, char),
+    /// A toast in the top-right corner, by its place in `Toasts::shown` (0 is the top one).
+    Toast(usize),
     /// An edge between two parts, for dragging. `start..start + len` is the span its
     /// fraction is measured over: the main width for the side edges, the middle height for
     /// the board's. `at` is the column (row for the board) of the border that is drawn, so a
@@ -378,6 +381,7 @@ pub fn draw(f: &mut Frame, app: &App, layout: &Layout) -> HitMap {
 
     if let Some(z) = layout.zoom.filter(|z| layout.visible(*z)) {
         part(f, &mut hits, z, main);
+        draw_toasts(f, &mut hits, app);
         return hits;
     }
 
@@ -440,7 +444,52 @@ pub fn draw(f: &mut Frame, app: &App, layout: &Layout) -> HitMap {
             hits.items.extend(keep);
         }
     }
+    // the toasts come last: over the edges too, so a click on one reaches the toast
+    draw_toasts(f, &mut hits, app);
     hits
+}
+
+/// The widest a toast gets, in columns, border and padding included.
+const TOAST_MAX: u16 = 50;
+
+/// The toasts that are shown, stacked in the top-right corner (the newest on top), each in a
+/// rounded box in its kind's color; pushes their hits.
+fn draw_toasts(f: &mut Frame, hits: &mut HitMap, app: &App) {
+    use super::toasts::Kind;
+    let area = f.area();
+    let max_w = TOAST_MAX.min(area.width.saturating_sub(2));
+    if max_w < 5 {
+        return;
+    }
+    let mut y = area.y;
+    for (i, t) in app.toasts.shown(Instant::now()).into_iter().enumerate() {
+        let wrapped = super::toasts::lines(&t.text, usize::from(max_w - 4));
+        let wide = wrapped.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+        let w = (wide as u16 + 4).clamp(5, max_w);
+        let h = wrapped.len().max(1) as u16 + 2;
+        if y + h > area.bottom() {
+            break;
+        }
+        let r = Rect::new(area.right() - w - 1, y, w, h);
+        let color = match t.kind {
+            Kind::NeedsYou | Kind::Blocked | Kind::TokenExpiring => theme::NEEDS_YOU,
+            Kind::InReview => theme::IN_REVIEW,
+            Kind::Done => theme::DONE,
+        };
+        f.render_widget(Clear, r);
+        let lines: Vec<Line> = wrapped
+            .into_iter()
+            .map(|l| Line::from(Span::styled(l, theme::text())))
+            .collect();
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(theme::fg(color))
+            .padding(Padding::horizontal(1))
+            .style(Style::new().bg(theme::paint(theme::BG)));
+        f.render_widget(Paragraph::new(lines).block(block), r);
+        hits.push(r, Hit::Toast(i));
+        y += h;
+    }
 }
 
 /// Where each part goes when nothing is zoomed; `None` for a part that is not shown.

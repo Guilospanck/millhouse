@@ -21,6 +21,7 @@ pub mod state;
 pub mod steps;
 pub mod theme;
 pub mod tmux;
+pub mod toasts;
 pub mod token_box;
 pub mod tunnel;
 pub mod view;

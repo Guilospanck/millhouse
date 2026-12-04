@@ -2737,3 +2737,95 @@ fn a_press_then_a_drag_at_the_same_cell_changes_nothing() {
         }
     }
 }
+
+// ---- toasts
+
+fn toast(kind: crate::tui::toasts::Kind, text: &str, id: &str) -> crate::tui::toasts::Toast {
+    crate::tui::toasts::Toast {
+        kind,
+        text: text.into(),
+        target: crate::tui::toasts::Target::Ticket(id.into()),
+    }
+}
+
+#[test]
+fn toasts_sit_top_right_and_hit_as_toasts() {
+    use crate::tui::toasts::Kind;
+    let mut a = app(vec![ticket("T-1", Status::Working)]);
+    let now = std::time::Instant::now();
+    a.toasts
+        .push(toast(Kind::Done, "T-1 done: first", "T-1"), now);
+    a.toasts
+        .push(toast(Kind::NeedsYou, "T-2 needs you: second", "T-2"), now);
+    let l = Layout::default();
+    let (b, hits) = render(&a, &l, 120, 40);
+    // newest on top: the second one first, 3 rows each
+    assert!(
+        row(&b, 1).contains("T-2 needs you: second"),
+        "{}",
+        row(&b, 1)
+    );
+    assert!(row(&b, 4).contains("T-1 done: first"), "{}", row(&b, 4));
+    assert!(row(&b, 0).trim_end().ends_with('╮') || row(&b, 0).contains('╮'));
+    let x = row(&b, 1).chars().position(|c| c == 'T').unwrap() as u16;
+    assert_eq!(hits.at(x, 1), Some(&Hit::Toast(0)));
+    let x2 = row(&b, 4).chars().position(|c| c == 'T').unwrap() as u16;
+    assert_eq!(hits.at(x2, 4), Some(&Hit::Toast(1)));
+    // far left of the toasts it hits what it did
+    assert!(!matches!(hits.at(2, 2), Some(Hit::Toast(_))));
+    // the box takes the kind's color
+    assert_eq!(b[(x - 2, 1)].fg, paint(theme::NEEDS_YOU));
+}
+
+#[test]
+fn toasts_win_over_an_edge_and_show_when_zoomed() {
+    use crate::tui::toasts::Kind;
+    let mut a = app(vec![ticket("T-1", Status::Working)]);
+    let now = std::time::Instant::now();
+    a.toasts
+        .push(toast(Kind::Done, "T-1 done: first", "T-1"), now);
+    let mut l = Layout::default();
+    let (b, hits) = render(&a, &l, 120, 40);
+    let x = row(&b, 1).chars().position(|c| c == 'T').unwrap() as u16;
+    // the details edge is pushed before the toasts, so a toast over it wins
+    assert_eq!(hits.at(x, 1), Some(&Hit::Toast(0)));
+    l.zoom = Some(Part::Board);
+    let (b, hits) = render(&a, &l, 120, 40);
+    assert!(row(&b, 1).contains("T-1 done: first"));
+    assert_eq!(hits.at(x, 1), Some(&Hit::Toast(0)));
+}
+
+#[test]
+fn a_long_or_multiline_toast_wraps_to_two_lines() {
+    use crate::tui::toasts::Kind;
+    let mut a = app(vec![ticket("T-1", Status::Working)]);
+    let now = std::time::Instant::now();
+    let text = format!(
+        "T-1 blocked: {}\nline \"two\" \\ end\nthree\nfour",
+        "word ".repeat(30)
+    );
+    a.toasts.push(toast(Kind::Blocked, &text, "T-1"), now);
+    let (b, hits) = render(&a, &Layout::default(), 120, 40);
+    let x = row(&b, 1).chars().position(|c| c == 'T').unwrap() as u16;
+    // two text lines: rows 1 and 2, bottom border on row 3
+    assert!(row(&b, 3).contains('╰'), "{}", row(&b, 3));
+    assert!(row(&b, 2).contains('…'));
+    assert_eq!(hits.at(x, 2), Some(&Hit::Toast(0)));
+    assert_ne!(hits.at(x, 4), Some(&Hit::Toast(0)));
+}
+
+#[test]
+fn toasts_fit_a_narrow_screen() {
+    use crate::tui::toasts::Kind;
+    let mut a = app(vec![]);
+    a.toasts.push(
+        toast(Kind::Done, &"x".repeat(100), "T-1"),
+        std::time::Instant::now(),
+    );
+    let (_, hits) = render(&a, &Layout::default(), 30, 10);
+    assert!(
+        hits.items
+            .iter()
+            .any(|(r, h)| matches!(h, Hit::Toast(_)) && r.right() <= 30 && r.width <= 28)
+    );
+}

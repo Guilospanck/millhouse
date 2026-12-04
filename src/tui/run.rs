@@ -388,6 +388,9 @@ async fn reload(api: &Api, app: &mut App, last_flash: &mut Option<String>) -> (b
         api.usage()
     );
     let tickets_ok = t.is_ok();
+    // the tickets as they were, for the toasts; nothing is announced for the first list
+    let old = app.tickets.clone();
+    let first = !app.loaded_once;
     let mut errs: Vec<ApiErr> = Vec::new();
     macro_rules! take {
         ($res:expr, $set:ident) => {
@@ -403,6 +406,9 @@ async fn reload(api: &Api, app: &mut App, last_flash: &mut Option<String>) -> (b
     take!(c, set_computers);
     take!(k, set_cost);
     take!(u, set_usage);
+    // Where new toasts are pushed; they are returned for anything that announces them
+    // elsewhere too.
+    let _new_toasts = app.note_changes(&old, first || !tickets_ok, Instant::now());
     let v = judge(tickets_ok, &errs);
     if v.unreachable {
         app.reachable = false;
@@ -1027,6 +1033,7 @@ async fn event_loop(
         if let Err(e) = terminal.size() {
             break Err(e);
         }
+        app.toasts.tick(Instant::now());
         let drawn = terminal.draw(|f| {
             match &ui.overlay {
                 // The panel takes over the screen: no board below it, and the mouse reaches it.
