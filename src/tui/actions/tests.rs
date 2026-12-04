@@ -2949,3 +2949,20 @@ async fn failed_save_reopens_with_the_edited_text() {
     f.key(KeyCode::Char('y')).await;
     assert!(f.ui.overlay.is_none() && f.ui.jobs.is_empty());
 }
+
+#[tokio::test]
+async fn wheel_scrolls_the_jump_box() {
+    let mut f = fix();
+    f.key(KeyCode::Char(':')).await;
+    f.mouse(MouseEventKind::ScrollDown, 5, 3, &pane_hits())
+        .await;
+    let Some(Overlay::Jump(j)) = &f.ui.overlay else {
+        panic!("jump box closed")
+    };
+    assert_eq!(j.sel, 3);
+    f.mouse(MouseEventKind::ScrollUp, 5, 3, &pane_hits()).await;
+    let Some(Overlay::Jump(j)) = &f.ui.overlay else {
+        panic!("jump box closed")
+    };
+    assert_eq!(j.sel, 0);
+}

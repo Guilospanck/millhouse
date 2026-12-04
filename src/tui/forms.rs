@@ -518,7 +518,47 @@ pub enum JumpOut {
     Run(JumpItem),
 }
 
-const SHOWN: usize = 12;
+/// How many rows of the list the jump box shows under the query line (headers count).
+pub const SHOWN: usize = 12;
+
+/// The groups the jump box lists its items under, in the order shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Section {
+    View,
+    Ticket(String),
+    Project,
+    GoTo,
+    Millhouse,
+}
+
+impl Section {
+    pub fn name(&self) -> String {
+        match self {
+            Section::View => "View".into(),
+            Section::Ticket(id) => format!("Ticket {id}"),
+            Section::Project => "Project".into(),
+            Section::GoTo => "Go to".into(),
+            Section::Millhouse => "Millhouse".into(),
+        }
+    }
+
+    fn rank(&self) -> u8 {
+        match self {
+            Section::View => 0,
+            Section::Ticket(_) => 1,
+            Section::Project => 2,
+            Section::GoTo => 3,
+            Section::Millhouse => 4,
+        }
+    }
+}
+
+/// A row of the jump box's list: a section header, or the result at this index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JumpRow {
+    Header(String),
+    Item(usize),
+}
 
 /// The words of the jump box that quit, as in Vim (text trimmed, exact match).
 pub fn quit_word(query: &str) -> bool {
@@ -555,46 +595,97 @@ fn status_word(s: Status) -> String {
 /// Every command that can act now, with the words it is typed as: the layout's (only
 /// the ones that change something), then what the keys do on the selected ticket and
 /// project, then the rest.
-pub fn commands(app: &App, layout: &Layout) -> Vec<(String, JumpCmd)> {
+pub fn commands(app: &App, layout: &Layout) -> Vec<(Section, String, JumpCmd)> {
     use super::layout::ALL;
     let mut v = vec![];
     let shown = ALL.iter().filter(|p| layout.visible(**p)).count();
     for p in ALL {
         if layout.visible(p) && shown > 1 {
-            v.push((format!("hide {}", part_name(p)), JumpCmd::Hide(p)));
+            v.push((
+                Section::View,
+                format!("hide {}", part_name(p)),
+                JumpCmd::Hide(p),
+            ));
         }
         if !layout.visible(p) {
-            v.push((format!("show {}", part_name(p)), JumpCmd::Show(p)));
+            v.push((
+                Section::View,
+                format!("show {}", part_name(p)),
+                JumpCmd::Show(p),
+            ));
         }
     }
     for p in ALL {
         if layout.visible(p) && layout.zoom != Some(p) {
-            v.push((format!("zoom {}", part_name(p)), JumpCmd::Zoom(p)));
+            v.push((
+                Section::View,
+                format!("zoom {}", part_name(p)),
+                JumpCmd::Zoom(p),
+            ));
         }
     }
     if layout.zoom.is_some() {
-        v.push(("unzoom".into(), JumpCmd::Unzoom));
+        v.push((Section::View, "unzoom".into(), JumpCmd::Unzoom));
     }
     if !layout.is_default() {
-        v.push(("reset view to default".into(), JumpCmd::LayoutReset));
+        v.push((
+            Section::View,
+            "reset view to default".into(),
+            JumpCmd::LayoutReset,
+        ));
     }
-    let act = |v: &mut Vec<(String, JumpCmd)>, name: String, a: JumpAct| {
-        v.push((name, JumpCmd::Act(a)));
+    let act = |v: &mut Vec<(Section, String, JumpCmd)>, sec: Section, name: String, a: JumpAct| {
+        v.push((sec, name, JumpCmd::Act(a)));
     };
-    act(&mut v, "new ticket".into(), JumpAct::NewTicket);
-    act(&mut v, "new project".into(), JumpAct::NewProject);
+    act(
+        &mut v,
+        Section::Project,
+        "new ticket".into(),
+        JumpAct::NewTicket,
+    );
+    act(
+        &mut v,
+        Section::Project,
+        "new project".into(),
+        JumpAct::NewProject,
+    );
     if app.project.is_some() {
-        act(&mut v, "edit playbook".into(), JumpAct::EditPlaybook);
+        act(
+            &mut v,
+            Section::Project,
+            "edit playbook".into(),
+            JumpAct::EditPlaybook,
+        );
     }
     if let Some(t) = keyed_ticket(app, layout) {
         let id = &t.id;
-        act(&mut v, format!("open {id}"), JumpAct::Open);
-        act(&mut v, format!("edit {id}"), JumpAct::Edit);
+        act(
+            &mut v,
+            Section::Ticket(id.clone()),
+            format!("open {id}"),
+            JumpAct::Open,
+        );
+        act(
+            &mut v,
+            Section::Ticket(id.clone()),
+            format!("edit {id}"),
+            JumpAct::Edit,
+        );
         if matches!(t.status, Status::Backlog | Status::Blocked) {
-            act(&mut v, format!("queue {id}"), JumpAct::Queue);
+            act(
+                &mut v,
+                Section::Ticket(id.clone()),
+                format!("queue {id}"),
+                JumpAct::Queue,
+            );
         }
         if t.status == Status::Queued {
-            act(&mut v, format!("unqueue {id}"), JumpAct::Unqueue);
+            act(
+                &mut v,
+                Section::Ticket(id.clone()),
+                format!("unqueue {id}"),
+                JumpAct::Unqueue,
+            );
         }
         let has_pr = t.pr_url.is_some();
         for (d, a) in [
@@ -602,22 +693,34 @@ pub fn commands(app: &App, layout: &Layout) -> Vec<(String, JumpCmd)> {
             (super::input::Dir::Right, JumpAct::MoveRight),
         ] {
             if let Ok(to) = super::actions::moves::step_target(t.status, d, has_pr) {
-                act(&mut v, format!("move {id} to {}", status_word(to)), a);
+                act(
+                    &mut v,
+                    Section::Ticket(id.clone()),
+                    format!("move {id} to {}", status_word(to)),
+                    a,
+                );
             }
         }
         if has_pr {
             act(
                 &mut v,
+                Section::Ticket(id.clone()),
                 format!("open the pull request of {id}"),
                 JumpAct::OpenPr,
             );
         }
         if t.project.is_some() {
-            act(&mut v, format!("shell in {id}'s sandbox"), JumpAct::Shell);
+            act(
+                &mut v,
+                Section::Ticket(id.clone()),
+                format!("shell in {id}'s sandbox"),
+                JumpAct::Shell,
+            );
         }
         if super::token_box::TokenBox::for_ticket(app, t).is_some() {
             act(
                 &mut v,
+                Section::Ticket(id.clone()),
                 format!("github token for {id}"),
                 JumpAct::TokenDialog,
             );
@@ -625,6 +728,7 @@ pub fn commands(app: &App, layout: &Layout) -> Vec<(String, JumpCmd)> {
         if matches!(t.status, Status::Working | Status::NeedsYou) {
             act(
                 &mut v,
+                Section::Ticket(id.clone()),
                 format!("hand {id} back to millhouse"),
                 JumpAct::HandBack,
             );
@@ -635,6 +739,7 @@ pub fn commands(app: &App, layout: &Layout) -> Vec<(String, JumpCmd)> {
             let word = if on { "off" } else { "on" };
             act(
                 &mut v,
+                Section::Ticket(id.clone()),
                 format!("ask before each step {word} ({id})"),
                 JumpAct::AskBefore,
             );
@@ -645,6 +750,7 @@ pub fn commands(app: &App, layout: &Layout) -> Vec<(String, JumpCmd)> {
     {
         act(
             &mut v,
+            Section::Ticket(id.clone()),
             format!("go into {id}'s session"),
             JumpAct::EnterSession,
         );
@@ -652,6 +758,7 @@ pub fn commands(app: &App, layout: &Layout) -> Vec<(String, JumpCmd)> {
     if app.tickets.iter().any(|t| t.status == Status::NeedsYou) {
         act(
             &mut v,
+            Section::GoTo,
             "next ticket that needs you".into(),
             JumpAct::NextNeedsYou,
         );
@@ -659,14 +766,19 @@ pub fn commands(app: &App, layout: &Layout) -> Vec<(String, JumpCmd)> {
     if app.project.is_some() || keyed_ticket(app, layout).is_some_and(|t| t.project.is_some()) {
         act(
             &mut v,
+            Section::Project,
             "refresh the claude setup in the sandboxes".into(),
             JumpAct::RefreshAgents,
         );
     }
-    act(&mut v, "search".into(), JumpAct::Search);
-    act(&mut v, "keys".into(), JumpAct::Keys);
-    v.push(("start server".into(), JumpCmd::StartServer));
-    v.push(("mcp".into(), JumpCmd::Mcp));
+    act(&mut v, Section::GoTo, "search".into(), JumpAct::Search);
+    act(&mut v, Section::Millhouse, "keys".into(), JumpAct::Keys);
+    v.push((
+        Section::Millhouse,
+        "start server".into(),
+        JumpCmd::StartServer,
+    ));
+    v.push((Section::Millhouse, "mcp".into(), JumpCmd::Mcp));
     v
 }
 
@@ -674,6 +786,8 @@ pub fn commands(app: &App, layout: &Layout) -> Vec<(String, JumpCmd)> {
 pub struct JumpBox {
     pub query: String,
     pub sel: usize,
+    /// The first row of the list that is shown (the list is `SHOWN` rows high).
+    pub top: usize,
     /// The layout when the box opened: which parts can be hidden, shown or zoomed, and
     /// which ticket the keys act on.
     pub layout: Layout,
@@ -689,9 +803,10 @@ impl JumpBox {
 }
 
 impl JumpBox {
-    /// What the query finds: commands, then projects, then tickets. Every word of the query
-    /// must appear in the line (case does not matter).
-    pub fn results(&self, app: &App) -> Vec<(JumpItem, String)> {
+    /// What the query finds, every match, grouped by section in the order View, Ticket,
+    /// Project, Go to, Millhouse. Every word of the query must appear in the line (case does
+    /// not matter); a section's name counts for the commands, computers and projects in it.
+    pub fn results(&self, app: &App) -> Vec<(Section, JumpItem, String)> {
         let words: Vec<String> = self
             .query
             .split_whitespace()
@@ -701,24 +816,29 @@ impl JumpBox {
             let l = line.to_lowercase();
             words.iter().all(|w| l.contains(w))
         };
+        let in_sec = |sec: &Section, line: &str| ok(&format!("{} {line}", sec.name()));
         let mut out = vec![];
         if quit_word(&self.query) || (!words.is_empty() && ok("quit")) {
-            out.push((JumpItem::Quit, "quit".to_string()));
+            out.push((Section::Millhouse, JumpItem::Quit, "quit".to_string()));
         }
-        for (name, c) in commands(app, &self.layout) {
-            if ok(&name) {
-                out.push((JumpItem::Command(c), name));
+        for (sec, name, c) in commands(app, &self.layout) {
+            if in_sec(&sec, &name) {
+                out.push((sec, JumpItem::Command(c), name));
             }
         }
         for n in &app.computer_names {
             let line = format!("computer {n}");
-            if ok(&line) {
-                out.push((JumpItem::Computer(n.clone()), line));
+            if in_sec(&Section::GoTo, &line) {
+                out.push((Section::GoTo, JumpItem::Computer(n.clone()), line));
             }
         }
         for p in super::view::project_names(app) {
-            if ok(&p) {
-                out.push((JumpItem::Project(p.clone()), format!("project {p}")));
+            if in_sec(&Section::GoTo, &p) {
+                out.push((
+                    Section::GoTo,
+                    JumpItem::Project(p.clone()),
+                    format!("project {p}"),
+                ));
             }
         }
         if !words.is_empty() {
@@ -731,12 +851,68 @@ impl JumpBox {
                 );
                 if ok(&line) {
                     let title = t.title.as_deref().unwrap_or("(no title)");
-                    out.push((JumpItem::Ticket(t.id.clone()), format!("{}  {title}", t.id)));
+                    out.push((
+                        Section::GoTo,
+                        JumpItem::Ticket(t.id.clone()),
+                        format!("{}  {title}", t.id),
+                    ));
                 }
             }
         }
-        out.truncate(SHOWN);
+        // stable: inside a section the order above stays
+        out.sort_by_key(|(s, _, _)| s.rank());
         out
+    }
+
+    /// The list as rows: a header where a section starts, then its items.
+    pub fn rows(&self, app: &App) -> Vec<JumpRow> {
+        Self::rows_of(&self.results(app))
+    }
+
+    pub fn rows_of(results: &[(Section, JumpItem, String)]) -> Vec<JumpRow> {
+        let mut rows = vec![];
+        let mut last: Option<&Section> = None;
+        for (i, (sec, _, _)) in results.iter().enumerate() {
+            if last != Some(sec) {
+                rows.push(JumpRow::Header(sec.name()));
+                last = Some(sec);
+            }
+            rows.push(JumpRow::Item(i));
+        }
+        rows
+    }
+
+    /// Keep `sel` on a result and the window on it: when it is above the window it
+    /// becomes the first row (with its header when it starts a section), when below, the last.
+    fn fit(&mut self, app: &App) {
+        let rows = self.rows(app);
+        let n = rows
+            .iter()
+            .filter(|r| matches!(r, JumpRow::Item(_)))
+            .count();
+        self.sel = self.sel.min(n.saturating_sub(1));
+        let Some(r) = rows.iter().position(|x| *x == JumpRow::Item(self.sel)) else {
+            self.top = 0;
+            return;
+        };
+        if r < self.top {
+            let head = r > 0 && matches!(rows[r - 1], JumpRow::Header(_));
+            self.top = if head { r - 1 } else { r };
+        } else if r >= self.top + SHOWN {
+            self.top = r + 1 - SHOWN;
+        }
+        self.top = self.top.min(rows.len().saturating_sub(SHOWN));
+    }
+
+    /// The mouse wheel: three items at a time.
+    pub fn wheel(&mut self, app: &App, down: bool) {
+        let n = self.results(app).len();
+        self.sel = if down {
+            (self.sel + 3).min(n.saturating_sub(1))
+        } else {
+            self.sel.saturating_sub(3)
+        };
+        self.fit(app);
     }
 
     pub fn key(&mut self, k: KeyEvent, app: &App) -> JumpOut {
@@ -744,6 +920,7 @@ impl JumpBox {
             return JumpOut::None;
         }
         let n = self.results(app).len();
+        self.sel = self.sel.min(n.saturating_sub(1));
         match k.code {
             KeyCode::Esc => return JumpOut::Cancel,
             KeyCode::Enter => {
@@ -751,18 +928,24 @@ impl JumpBox {
                     return JumpOut::Run(JumpItem::Quit);
                 }
                 return match self.results(app).into_iter().nth(self.sel) {
-                    Some((item, _)) => JumpOut::Run(item),
+                    Some((_, item, _)) => JumpOut::Run(item),
                     None => JumpOut::None,
                 };
             }
             KeyCode::Down | KeyCode::Tab => self.sel = (self.sel + 1).min(n.saturating_sub(1)),
             KeyCode::Up | KeyCode::BackTab => self.sel = self.sel.saturating_sub(1),
+            KeyCode::PageDown => self.sel = (self.sel + SHOWN).min(n.saturating_sub(1)),
+            KeyCode::PageUp => self.sel = self.sel.saturating_sub(SHOWN),
+            KeyCode::Home => self.sel = 0,
+            KeyCode::End => self.sel = n.saturating_sub(1),
             _ => {
                 if type_text(&mut self.query, k) {
                     self.sel = 0;
+                    self.top = 0;
                 }
             }
         }
+        self.fit(app);
         JumpOut::None
     }
 }

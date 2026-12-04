@@ -158,21 +158,21 @@ fn jump_finds_tickets_projects_and_commands() {
     for c in "t-0031".chars() {
         j.key(k(c), &a);
     }
-    assert_eq!(j.results(&a)[0].0, JumpItem::Ticket("T-0031".into()));
+    assert_eq!(j.results(&a)[0].1, JumpItem::Ticket("T-0031".into()));
     j.query = "OTH".into();
-    assert_eq!(j.results(&a)[0].0, JumpItem::Project("other".into()));
+    assert_eq!(j.results(&a)[0].1, JumpItem::Project("other".into()));
     // only offered when the layout is not the default one
     j.query = "reset view to default".into();
     assert!(j.results(&a).is_empty());
     j.layout.hidden.insert(Part::Details);
-    assert_eq!(j.results(&a)[0].0, JumpItem::Command(JumpCmd::LayoutReset));
+    assert_eq!(j.results(&a)[0].1, JumpItem::Command(JumpCmd::LayoutReset));
     j.layout = Layout::default();
     j.layout.sizes.left = Some(300);
-    assert_eq!(j.results(&a)[0].0, JumpItem::Command(JumpCmd::LayoutReset));
+    assert_eq!(j.results(&a)[0].1, JumpItem::Command(JumpCmd::LayoutReset));
     j.layout = Layout::default();
     j.query = "zoom agents".into();
     assert_eq!(
-        j.results(&a)[0].0,
+        j.results(&a)[0].1,
         JumpItem::Command(JumpCmd::Zoom(Part::Live))
     );
     j.query = "nothing like it".into();
@@ -228,15 +228,18 @@ fn quit_word_accepts_the_seven_words_trimmed() {
 }
 
 #[test]
-fn quit_row_is_first_for_quit_words() {
+fn quit_row_is_under_millhouse_for_quit_words() {
     let a = app();
     let mut j = JumpBox {
         query: "q".into(),
         ..Default::default()
     };
-    assert_eq!(j.results(&a)[0], (JumpItem::Quit, "quit".to_string()));
+    assert!(
+        j.results(&a)
+            .contains(&(Section::Millhouse, JumpItem::Quit, "quit".to_string()))
+    );
     j.query = "layout".into();
-    assert!(j.results(&a).iter().all(|(i, _)| *i != JumpItem::Quit));
+    assert!(j.results(&a).iter().all(|(_, i, _)| *i != JumpItem::Quit));
 }
 
 #[test]
@@ -265,10 +268,14 @@ fn computer_commands_list_every_configured_name() {
     let r = j.results(&a);
     assert_eq!(
         r[0],
-        (JumpItem::Computer("mini".into()), "computer mini".into())
+        (
+            Section::GoTo,
+            JumpItem::Computer("mini".into()),
+            "computer mini".into()
+        )
     );
     j.query = "computer".into();
-    let items: Vec<_> = j.results(&a).into_iter().map(|(i, _)| i).collect();
+    let items: Vec<_> = j.results(&a).into_iter().map(|(_, i, _)| i).collect();
     assert!(items.contains(&JumpItem::Computer("this Mac".into())));
     assert!(items.contains(&JumpItem::Computer("mini".into())));
     j.query = "computer mini".into();
@@ -279,7 +286,7 @@ fn computer_commands_list_every_configured_name() {
 }
 
 fn names(a: &App, layout: &Layout) -> Vec<String> {
-    commands(a, layout).into_iter().map(|(n, _)| n).collect()
+    commands(a, layout).into_iter().map(|(_, n, _)| n).collect()
 }
 
 #[test]
@@ -366,7 +373,7 @@ fn jump_box_offers_quit_by_its_word() {
         query: "quit".into(),
         ..JumpBox::default()
     };
-    assert_eq!(j.results(&a)[0].0, JumpItem::Quit);
+    assert_eq!(j.results(&a)[0].1, JumpItem::Quit);
 }
 
 #[test]
@@ -376,7 +383,7 @@ fn edit_playbook_is_listed_only_with_a_project_selected() {
     let has = |a: &App| {
         commands(a, &l)
             .iter()
-            .any(|(n, c)| n == "edit playbook" && *c == JumpCmd::Act(JumpAct::EditPlaybook))
+            .any(|(_, n, c)| n == "edit playbook" && *c == JumpCmd::Act(JumpAct::EditPlaybook))
     };
     assert!(!has(&a));
     a.project = Some("proj".into());
@@ -385,4 +392,139 @@ fn edit_playbook_is_listed_only_with_a_project_selected() {
         JumpAct::EditPlaybook.action(),
         crate::tui::input::Action::EditPlaybook
     );
+}
+
+fn working_app() -> App {
+    let mut a = app();
+    let t = ticket("T-0050", "Busy", Status::Working);
+    a.ticket = Some(t.id.clone());
+    a.set_tickets(vec![t]);
+    a
+}
+
+fn row_of(j: &JumpBox, a: &App) -> usize {
+    j.rows(a)
+        .iter()
+        .position(|r| *r == JumpRow::Item(j.sel))
+        .unwrap()
+}
+
+#[test]
+fn every_command_is_reachable_by_scrolling() {
+    let a = working_app();
+    let mut j = JumpBox::default();
+    let r = j.results(&a);
+    assert!(r.len() > SHOWN, "{}", r.len());
+    for _ in 0..r.len() - 1 {
+        j.key(code(KeyCode::Down), &a);
+    }
+    assert_eq!(j.sel, r.len() - 1);
+    assert!(j.top + SHOWN > row_of(&j, &a));
+    assert!(j.top <= row_of(&j, &a));
+    assert_eq!(
+        j.key(code(KeyCode::Enter), &a),
+        JumpOut::Run(r.last().unwrap().1.clone())
+    );
+}
+
+#[test]
+fn sections_group_and_order() {
+    let a = working_app();
+    let j = JumpBox::default();
+    let mut secs: Vec<Section> = vec![];
+    for (s, _, _) in j.results(&a) {
+        if secs.last() != Some(&s) {
+            secs.push(s);
+        }
+    }
+    assert_eq!(
+        secs,
+        [
+            Section::View,
+            Section::Ticket("T-0050".into()),
+            Section::Project,
+            Section::GoTo,
+            Section::Millhouse
+        ]
+    );
+    assert_eq!(Section::Ticket("T-0050".into()).name(), "Ticket T-0050");
+    assert_eq!(Section::GoTo.name(), "Go to");
+    assert_eq!(j.rows(&a)[0], JumpRow::Header("View".into()));
+}
+
+#[test]
+fn section_name_matches() {
+    let a = working_app();
+    let mut j = JumpBox {
+        query: "view".into(),
+        ..JumpBox::default()
+    };
+    let r = j.results(&a);
+    assert!(r.iter().all(|(s, _, _)| *s == Section::View));
+    assert!(r.iter().any(|(_, _, n)| n == "hide board"));
+    j.query = "millhouse".into();
+    assert!(j.results(&a).iter().any(|(_, _, n)| n == "start server"));
+}
+
+#[test]
+fn headers_are_never_selected() {
+    let a = working_app();
+    let mut j = JumpBox::default();
+    for c in [
+        KeyCode::End,
+        KeyCode::PageUp,
+        KeyCode::Home,
+        KeyCode::PageDown,
+        KeyCode::PageDown,
+        KeyCode::PageUp,
+        KeyCode::Down,
+        KeyCode::Up,
+    ] {
+        j.key(code(c), &a);
+        assert!(matches!(j.rows(&a)[row_of(&j, &a)], JumpRow::Item(_)));
+        assert!(row_of(&j, &a) >= j.top && row_of(&j, &a) < j.top + SHOWN);
+    }
+    j.key(code(KeyCode::Home), &a);
+    assert_eq!((j.sel, j.top), (0, 0));
+}
+
+#[test]
+fn a_window_move_up_shows_the_header_of_the_section() {
+    let a = working_app();
+    let mut j = JumpBox::default();
+    j.key(code(KeyCode::End), &a);
+    for _ in 0..j.results(&a).len() {
+        j.key(code(KeyCode::Up), &a);
+        let r = row_of(&j, &a);
+        if r > 0 && matches!(j.rows(&a)[r - 1], JumpRow::Header(_)) {
+            assert!(j.top < r, "header of row {r} hidden by top {}", j.top);
+        }
+    }
+}
+
+#[test]
+fn sel_clamps_when_query_shrinks() {
+    let a = working_app();
+    let mut j = JumpBox::default();
+    j.key(code(KeyCode::End), &a);
+    for c in "zzz".chars() {
+        j.key(k(c), &a);
+    }
+    j.query = "start server".into();
+    j.sel = 40;
+    assert_eq!(
+        j.key(code(KeyCode::Enter), &a),
+        JumpOut::Run(JumpItem::Command(JumpCmd::StartServer))
+    );
+}
+
+#[test]
+fn the_wheel_moves_three() {
+    let a = working_app();
+    let mut j = JumpBox::default();
+    j.wheel(&a, true);
+    assert_eq!(j.sel, 3);
+    j.wheel(&a, false);
+    j.wheel(&a, false);
+    assert_eq!(j.sel, 0);
 }

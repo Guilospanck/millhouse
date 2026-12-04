@@ -3,8 +3,8 @@
 use crate::tui::actions::{AnswerBox, Overlay};
 use crate::tui::editor::{Editor, Mode};
 use crate::tui::forms::{
-    COMPUTER_NOTE, JumpBox, JumpItem, ProjectField, ProjectForm, TicketField, TicketForm,
-    context_name, priority_name,
+    COMPUTER_NOTE, JumpBox, JumpItem, JumpRow, ProjectField, ProjectForm, SHOWN, TicketField,
+    TicketForm, context_name, priority_name,
 };
 use crate::tui::input::{keys, newline_key};
 use crate::tui::state::App;
@@ -142,6 +142,20 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
             format!(" {title} "),
             theme::bold(theme::BRIGHT),
         ));
+    let block = match o {
+        Overlay::Jump(j) => {
+            let (up, down) = jump_more(app, j);
+            let mut b = block;
+            if up {
+                b = b.title_top(Line::styled(" ↑ more ", theme::faint()).right_aligned());
+            }
+            if down {
+                b = b.title_bottom(Line::styled(" ↓ more ", theme::faint()).right_aligned());
+            }
+            b
+        }
+        _ => block,
+    };
     let inner = block.inner(r);
     f.render_widget(block, r);
     f.render_widget(Paragraph::new(lines), inner);
@@ -433,20 +447,37 @@ fn jump_lines(app: &App, j: &JumpBox) -> Vec<Line<'static>> {
     if results.is_empty() {
         v.push(Line::styled("nothing found", theme::faint()));
     }
-    for (i, (item, label)) in results.into_iter().enumerate() {
-        let base = if item == JumpItem::Quit {
-            theme::bold(theme::AMBER)
-        } else {
-            theme::text()
-        };
-        let style = if i == j.sel {
-            base.bg(theme::paint(theme::SELECTION))
-        } else {
-            base
-        };
-        v.push(Line::styled(format!("  {label}"), style));
+    let sel = j.sel.min(results.len().saturating_sub(1));
+    for row in JumpBox::rows_of(&results)
+        .into_iter()
+        .skip(j.top)
+        .take(SHOWN)
+    {
+        match row {
+            JumpRow::Header(name) => v.push(Line::styled(name, theme::faint())),
+            JumpRow::Item(i) => {
+                let (_, item, label) = &results[i];
+                let base = if *item == JumpItem::Quit {
+                    theme::bold(theme::AMBER)
+                } else {
+                    theme::text()
+                };
+                let style = if i == sel {
+                    base.bg(theme::paint(theme::SELECTION))
+                } else {
+                    base
+                };
+                v.push(Line::styled(format!("  {label}"), style));
+            }
+        }
     }
     v
+}
+
+/// Whether the jump box's list goes on above and below the rows shown.
+fn jump_more(app: &App, j: &JumpBox) -> (bool, bool) {
+    let n = j.rows(app).len();
+    (j.top > 0, j.top + SHOWN < n)
 }
 
 #[cfg(test)]

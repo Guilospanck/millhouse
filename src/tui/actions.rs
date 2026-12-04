@@ -705,6 +705,14 @@ impl<A: ApiLike> Actor<A> {
             }
             return;
         }
+        if let Some(Overlay::Jump(j)) = &mut ui.overlay {
+            match e.kind {
+                MouseEventKind::ScrollDown => j.wheel(app, true),
+                MouseEventKind::ScrollUp => j.wheel(app, false),
+                _ => {}
+            }
+            return;
+        }
         if ui.overlay.is_some() && !matches!(ui.overlay, Some(Overlay::Mcp(_))) {
             return;
         }

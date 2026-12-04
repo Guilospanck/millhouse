@@ -2599,3 +2599,31 @@ fn a_side_saved_as_zero_is_shown_when_only_side_parts_are() {
     assert_eq!(ar.left.unwrap().width, 120);
     assert!(ar.details.is_none());
 }
+
+#[test]
+fn jump_box_shows_twelve_rows_and_more_markers() {
+    let mut a = app(vec![ticket("T-1", Status::Working)]);
+    a.ticket = Some("T-1".into());
+    let mut j = crate::tui::forms::JumpBox::default();
+    assert!(j.results(&a).len() > 12);
+    let b = draw_overlay(&a, &Overlay::Jump(j.clone()), 80, 30);
+    let lines: Vec<String> = (0..30).map(|y| row(&b, y)).collect();
+    let q = lines.iter().position(|l| l.contains(": ")).unwrap();
+    let bottom = lines.iter().position(|l| l.contains('╰')).unwrap();
+    assert_eq!(bottom - q - 1, 12, "{lines:#?}");
+    assert!(lines[bottom].contains("↓ more") && !all(&b).contains("↑ more"));
+    j.key(
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::End,
+            crossterm::event::KeyModifiers::NONE,
+        ),
+        &a,
+    );
+    let b = draw_overlay(&a, &Overlay::Jump(j), 80, 30);
+    let t = all(&b);
+    assert!(t.contains("↑ more") && !t.contains("↓ more"), "{t}");
+    let lines: Vec<String> = (0..30).map(|y| row(&b, y)).collect();
+    let q = lines.iter().position(|l| l.contains(": ")).unwrap();
+    let bottom = lines.iter().position(|l| l.contains('╰')).unwrap();
+    assert_eq!(bottom - q - 1, 12);
+}
