@@ -718,7 +718,7 @@ impl<A: ApiLike> Actor<A> {
                 MouseEventKind::ScrollUp => r.wheel(false),
                 _ => {}
             }
-            return;
+            return end_drag(app, ui);
         }
         if let Some(Overlay::Jump(j)) = &mut ui.overlay {
             match e.kind {
@@ -726,13 +726,14 @@ impl<A: ApiLike> Actor<A> {
                 MouseEventKind::ScrollUp => j.wheel(app, false),
                 _ => {}
             }
-            return;
+            return end_drag(app, ui);
         }
         if ui.overlay.is_some() && !matches!(ui.overlay, Some(Overlay::Mcp(_))) {
-            return;
+            return end_drag(app, ui);
         }
         // an edge drag keeps the pointer, also over the session pane or while it is paused
-        if !ui.mouse.resizing() && pane_mouse(app, layout, &e, hits) {
+        // and so does a card held on the board: the release must reach the board
+        if !ui.mouse.resizing() && !ui.mouse.holding_card() && pane_mouse(app, layout, &e, hits) {
             return;
         }
         let a = ui.mouse.event(e, hits, now);
@@ -1475,6 +1476,13 @@ fn step_enter(app: &mut App, now: Instant) -> Option<Action> {
         }
         _ => Some(Action::OpenReader(row)),
     }
+}
+
+/// A mouse event that does not reach the board ends a card drag, and forgets the press: the
+/// release it may carry is not seen, so a later one must not move the card.
+fn end_drag(app: &mut App, ui: &mut Ui) {
+    ui.mouse.cancel_drag();
+    app.drag = None;
 }
 
 #[cfg(test)]

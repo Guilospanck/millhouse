@@ -1449,6 +1449,29 @@ async fn card_drag_shows_in_app_while_dragging() {
     assert_eq!(f.fake.calls(), ["set_status T-6 Done"]);
 }
 
+/// A release the board never sees (an overlay opened mid-drag takes it) still ends the drag,
+/// and the old press cannot move the card later.
+#[tokio::test]
+async fn a_release_the_board_does_not_see_ends_the_drag() {
+    let mut f = fix();
+    let h = hits();
+    f.mouse(MouseEventKind::Down(MouseButton::Left), 3, 3, &h)
+        .await;
+    f.mouse(MouseEventKind::Drag(MouseButton::Left), 40, 5, &h)
+        .await;
+    f.ui.overlay = Some(Overlay::Keys);
+    f.mouse(MouseEventKind::Up(MouseButton::Left), 40, 5, &h)
+        .await;
+    assert_eq!(f.app.drag, None);
+    f.ui.overlay = None;
+    f.mouse(MouseEventKind::Drag(MouseButton::Left), 40, 6, &h)
+        .await;
+    f.mouse(MouseEventKind::Up(MouseButton::Left), 40, 6, &h)
+        .await;
+    assert_eq!(f.app.drag, None);
+    assert!(f.fake.calls().is_empty(), "{:?}", f.fake.calls());
+}
+
 #[tokio::test]
 async fn esc_cancels_a_card_drag() {
     let mut f = fix();

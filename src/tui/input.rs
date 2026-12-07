@@ -337,6 +337,11 @@ impl Mouse {
         self.resizing.is_some()
     }
 
+    /// Whether a card is pressed (and maybe dragged): the pointer then belongs to the board.
+    pub fn holding_card(&self) -> bool {
+        self.pressed.is_some()
+    }
+
     /// The card being dragged, if any.
     pub fn card_drag(&self) -> Option<&CardDrag> {
         self.dragging.as_ref()
@@ -351,6 +356,11 @@ impl Mouse {
     pub fn event(&mut self, e: MouseEvent, hits: &HitMap, now: Instant) -> Option<Action> {
         let (x, y) = (e.column, e.row);
         match e.kind {
+            // a motion with no button down: the button went up where we did not see it
+            MouseEventKind::Moved => {
+                self.cancel_drag();
+                None
+            }
             MouseEventKind::ScrollDown => part_at(hits, x, y).map(|p| Action::Scroll(p, 1)),
             MouseEventKind::ScrollUp => part_at(hits, x, y).map(|p| Action::Scroll(p, -1)),
             MouseEventKind::Down(MouseButton::Left) => {

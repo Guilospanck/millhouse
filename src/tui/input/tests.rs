@@ -620,3 +620,15 @@ fn cancelled_drag_moves_nothing() {
     assert_eq!(m.card_drag(), None);
     assert_eq!(m.event(ev(left(MouseEventKind::Up), 25, 5), &h, t0), None);
 }
+
+/// A motion with no button down means the button went up where the app did not see it
+/// (outside the window): the drag is over and the press is gone.
+#[test]
+fn motion_without_a_button_ends_a_card_drag() {
+    let (mut m, h, t0) = (Mouse::default(), hits(), Instant::now());
+    m.event(ev(left(MouseEventKind::Down), 3, 3), &h, t0);
+    m.event(ev(left(MouseEventKind::Drag), 25, 5), &h, t0);
+    assert_eq!(m.event(ev(MouseEventKind::Moved, 26, 5), &h, t0), None);
+    assert_eq!(m.card_drag(), None);
+    assert_eq!(m.event(ev(left(MouseEventKind::Up), 25, 5), &h, t0), None);
+}
