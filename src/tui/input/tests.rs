@@ -632,3 +632,16 @@ fn motion_without_a_button_ends_a_card_drag() {
     assert_eq!(m.card_drag(), None);
     assert_eq!(m.event(ev(left(MouseEventKind::Up), 25, 5), &h, t0), None);
 }
+
+/// A one-cell wobble during a click is not a drag: the copy would flash for a frame.
+#[test]
+fn a_one_cell_wobble_is_not_a_drag() {
+    let (mut m, h, t0) = (Mouse::default(), hits(), Instant::now());
+    m.event(ev(left(MouseEventKind::Down), 3, 3), &h, t0);
+    for (x, y) in [(4, 3), (3, 4), (4, 4), (2, 2)] {
+        m.event(ev(left(MouseEventKind::Drag), x, y), &h, t0);
+        assert_eq!(m.card_drag(), None, "{x},{y}");
+    }
+    m.event(ev(left(MouseEventKind::Drag), 5, 3), &h, t0);
+    assert!(m.card_drag().is_some());
+}

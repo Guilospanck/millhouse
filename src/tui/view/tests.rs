@@ -2969,3 +2969,112 @@ fn drag_of_a_vanished_ticket_draws_nothing() {
     let (b, _) = render(&gone, &Layout::default(), 120, 30);
     assert_eq!(a, b);
 }
+
+#[test]
+fn target_outline_leaves_the_cards_in_it_whole() {
+    let (x, y) = in_lane(2);
+    let mut a = app(vec![
+        ticket("B-1", Status::Blocked),
+        ticket("Q-1", Status::Queued),
+    ]);
+    a.drag = dragging(Some(2), x, y).drag;
+    let (b, hits) = render(&a, &Layout::default(), 120, 30);
+    let card = hits.area_of(&Hit::Ticket("Q-1".into())).unwrap();
+    // the card keeps its state bar and its own border
+    assert_eq!(b[(card.x, card.y + 1)].symbol(), "▌");
+    assert_eq!(b[(card.x, card.y)].symbol(), "╭");
+    assert_eq!(b[(card.x, card.y)].fg, paint(theme::FRAME));
+    // the lane's name shows the colour even when its cards fill it
+    let lane = hits.area_of(&Hit::Lane(2)).unwrap();
+    assert_eq!(b[(lane.x, lane.y)].fg, paint(theme::DONE));
+}
+
+#[test]
+fn lane_the_ticket_moved_to_mid_drag_gets_no_colour() {
+    // picked up in queued (2); the runner then started it, so it is in working (1) now
+    let (x, y) = in_lane(1);
+    let mut a = app(vec![ticket("W-1", Status::Working)]);
+    a.drag = Some(crate::tui::input::CardDrag {
+        id: "W-1".into(),
+        from: Some(2),
+        x,
+        y,
+        grab: (2, 1),
+        over: Some(1),
+    });
+    let (b, hits) = render(&a, &Layout::default(), 120, 30);
+    let lane = hits.area_of(&Hit::Lane(1)).unwrap();
+    let c = fgs(&b, lane, "╭");
+    assert!(
+        !c.contains(&paint(theme::DONE)) && !c.contains(&paint(theme::FAILED)),
+        "{c:?}"
+    );
+}
+
+/// Draws only the drag copy of `a` on a `w`x`h` screen.
+fn copy_only(a: &App, w: u16, h: u16, board: Rect, keep: Option<u16>) -> Buffer {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| board::draw_drag_copy(f, a, board, 20, keep))
+        .unwrap();
+    term.backend().buffer().clone()
+}
+
+#[test]
+fn drag_copy_never_covers_a_kept_row_it_cannot_clear() {
+    let b = copy_only(
+        &dragging(Some(4), 5, 2),
+        40,
+        3,
+        Rect::new(0, 0, 40, 3),
+        Some(2),
+    );
+    assert_eq!(row(&b, 2).trim(), "", "{}", row(&b, 2));
+}
+
+#[test]
+fn drag_copy_on_a_board_too_short_for_it_draws_nothing() {
+    let b = copy_only(&dragging(None, 5, 1), 40, 2, Rect::new(0, 0, 40, 2), None);
+    assert_eq!(b, Buffer::empty(Rect::new(0, 0, 40, 2)));
+}
+
+#[test]
+fn drag_copy_stays_left_of_the_board_right_edge() {
+    let (_, hits) = render(
+        &app(vec![ticket("B-1", Status::Blocked)]),
+        &Layout::default(),
+        120,
+        30,
+    );
+    let board = hits.area_of(&Hit::Part(Part::Board)).unwrap();
+    let (b, _) = render(
+        &dragging(None, board.right() - 1, board.y + 5),
+        &Layout::default(),
+        120,
+        30,
+    );
+    let corners: Vec<_> = (0..b.area.height)
+        .flat_map(|yy| (0..b.area.width).map(move |xx| (xx, yy)))
+        .filter(|&p| b[p].symbol() == "╮" && b[p].fg == paint(theme::WORKING))
+        .collect();
+    assert!(!corners.is_empty());
+    assert!(
+        corners.iter().all(|&(xx, _)| xx < board.right()),
+        "{corners:?} {board:?}"
+    );
+}
+
+#[test]
+fn drag_copy_shows_on_the_zoomed_board() {
+    let (_, hits) = render(
+        &app(vec![ticket("B-1", Status::Blocked)]),
+        &zoom(Part::Board),
+        120,
+        30,
+    );
+    let lane = hits.area_of(&Hit::Lane(2)).unwrap();
+    let (x, y) = (lane.x + 3, lane.y + 8);
+    let (b, _) = render(&dragging(Some(2), x, y), &zoom(Part::Board), 120, 30);
+    assert_eq!(b[(x - 2, y - 1)].symbol(), "╭");
+    assert_eq!(b[(x - 2, y - 1)].fg, paint(theme::WORKING));
+    assert!(row(&b, y).contains("title of"), "{}", row(&b, y));
+}

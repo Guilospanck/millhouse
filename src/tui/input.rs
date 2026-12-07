@@ -287,7 +287,7 @@ pub struct Mouse {
     /// The card pressed: its ticket, its lane, the cell pressed and the pointer's offset
     /// from the card's top-left.
     pressed: Option<Press>,
-    /// The card being dragged, once the pointer has left the cell it was pressed on.
+    /// The card being dragged, once the pointer is more than one cell from where it was pressed.
     dragging: Option<CardDrag>,
     /// The edge being dragged, with the span its fraction is measured over (start, len) and
     /// how far the drawn border was from the pointer at the press.
@@ -401,7 +401,9 @@ impl Mouse {
             MouseEventKind::Drag(MouseButton::Left) => {
                 let Some((edge, start, len, offset)) = self.resizing else {
                     let p = self.pressed.as_ref()?;
-                    if self.dragging.is_some() || (x, y) != p.at {
+                    // a one-cell wobble during a click is not a drag
+                    let far = x.abs_diff(p.at.0) > 1 || y.abs_diff(p.at.1) > 1;
+                    if self.dragging.is_some() || far {
                         self.dragging = Some(CardDrag {
                             id: p.id.clone(),
                             from: p.lane,

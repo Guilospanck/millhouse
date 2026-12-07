@@ -8,7 +8,7 @@ use super::{
     Hit, HitMap, blocked_text, frame, pr_number, runner_entry, ticket_runs, title, wait_text,
 };
 use crate::ticket::{Status, Ticket};
-use crate::tui::actions::moves::drop_target;
+use crate::tui::actions::moves::{drop_target, lane_of};
 use crate::tui::input::CardDrag;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -94,12 +94,24 @@ pub fn draw(
         let lane = &lanes[i];
         let (label, color) = LANES[i];
         hits.push(Rect::new(x, inner.y, w, 1 + cards_h), Hit::Lane(i));
+        // the lane a dragged card is over: its name and outline turn green when a drop
+        // moves it there, red when not
+        let over = target.filter(|(l, _)| *l == i).map(|(_, c)| c);
         let head = Line::from(vec![
-            Span::styled(label.to_string(), theme::bold(color)),
+            Span::styled(label.to_string(), theme::bold(over.unwrap_or(color))),
             Span::styled(format!(" {}", lane.len()), theme::faint()),
         ]);
         f.render_widget(Paragraph::new(head), Rect::new(x, inner.y, w, 1));
 
+        if let Some(colour) = over
+            && cards_h > 0
+        {
+            // drawn before the cards, so they stay whole on top of it
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(theme::fg(colour));
+            f.render_widget(block, Rect::new(x, inner.y + 1, w, cards_h));
+        }
         let visible = (cards_h / CARD_H) as usize;
         if visible == 0 {
             continue;
@@ -124,15 +136,6 @@ pub fn draw(
                 app.ticket.as_deref() == Some(t.id.as_str()),
                 dragged.as_deref() == Some(t.id.as_str()),
             );
-        }
-        if let Some((_, colour)) = target.filter(|(l, _)| *l == i)
-            && cards_h > 0
-        {
-            // the lane a dragged card is over: green when a drop moves it, red when not
-            let block = Block::bordered()
-                .border_type(BorderType::Rounded)
-                .border_style(theme::fg(colour));
-            f.render_widget(block, Rect::new(x, inner.y + 1, w, cards_h));
         }
     }
     if summary_row {
@@ -182,11 +185,14 @@ fn dragged(app: &App) -> Option<(&CardDrag, &Ticket)> {
     Some((d, app.find(&d.id)?))
 }
 
-/// The lane the dragged card is over (not its own) and its colour: green when a drop there
-/// moves the ticket, red when it does not.
+/// The lane the dragged card is over and its colour: green when a drop there moves the
+/// ticket, red when it does not. None over the lane it was picked up in (a drop there does
+/// nothing) and over the lane it is in now (the runner may have moved it mid-drag).
 fn drop_colour(app: &App) -> Option<(usize, u32)> {
     let (d, t) = dragged(app)?;
-    let lane = d.over.filter(|l| Some(*l) != d.from)?;
+    let lane = d
+        .over
+        .filter(|l| Some(*l) != d.from && *l != lane_of(t.status))?;
     let moves = drop_target(t.status, lane, t.pr_url.is_some()).is_some();
     Some((lane, if moves { theme::DONE } else { theme::FAILED }))
 }
@@ -212,7 +218,11 @@ pub fn draw_drag_copy(f: &mut Frame, app: &App, board: Rect, width: u16, keep: O
         && y <= row
         && y + h > row
     {
-        y = row.saturating_sub(h).max(board.y);
+        // no room above the row: the row's colour matters more than the copy
+        if row < board.y + h {
+            return;
+        }
+        y = row - h;
     }
     let r = Rect::new(x, y, w, h);
     let block = Block::bordered()
