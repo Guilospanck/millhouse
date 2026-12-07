@@ -584,3 +584,39 @@ fn arrows_with_ctrl_or_shift_are_not_moves() {
         }
     }
 }
+
+#[test]
+fn dragging_a_card_tracks_pointer_and_lane() {
+    let (mut m, h, t0) = (Mouse::default(), hits(), Instant::now());
+    m.event(ev(left(MouseEventKind::Down), 3, 3), &h, t0);
+    assert_eq!(m.card_drag(), None);
+    assert_eq!(m.event(ev(left(MouseEventKind::Drag), 25, 5), &h, t0), None);
+    let d = m.card_drag().unwrap();
+    assert_eq!(
+        (d.id.as_str(), d.from, d.x, d.y, d.grab, d.over),
+        ("T-1", Some(2), 25, 5, (3, 1), Some(4))
+    );
+    assert_eq!(
+        m.event(ev(left(MouseEventKind::Up), 25, 5), &h, t0),
+        Some(Action::Drag("T-1".into(), 4))
+    );
+    assert_eq!(m.card_drag(), None);
+}
+
+#[test]
+fn click_on_a_card_is_not_a_drag() {
+    let (mut m, h, t0) = (Mouse::default(), hits(), Instant::now());
+    m.event(ev(left(MouseEventKind::Down), 3, 3), &h, t0);
+    m.event(ev(left(MouseEventKind::Drag), 3, 3), &h, t0);
+    assert_eq!(m.card_drag(), None);
+}
+
+#[test]
+fn cancelled_drag_moves_nothing() {
+    let (mut m, h, t0) = (Mouse::default(), hits(), Instant::now());
+    m.event(ev(left(MouseEventKind::Down), 3, 3), &h, t0);
+    m.event(ev(left(MouseEventKind::Drag), 25, 5), &h, t0);
+    m.cancel_drag();
+    assert_eq!(m.card_drag(), None);
+    assert_eq!(m.event(ev(left(MouseEventKind::Up), 25, 5), &h, t0), None);
+}

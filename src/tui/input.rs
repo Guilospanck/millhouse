@@ -284,11 +284,37 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
 #[derive(Debug, Default)]
 pub struct Mouse {
     last: Option<(Instant, u16, u16)>,
-    /// Ticket and lane under the pointer when the button went down.
-    pressed: Option<(String, Option<usize>)>,
+    /// The card pressed: its ticket, its lane, the cell pressed and the pointer's offset
+    /// from the card's top-left.
+    pressed: Option<Press>,
+    /// The card being dragged, once the pointer has left the cell it was pressed on.
+    dragging: Option<CardDrag>,
     /// The edge being dragged, with the span its fraction is measured over (start, len) and
     /// how far the drawn border was from the pointer at the press.
     resizing: Option<(Edge, u16, u16, i32)>,
+}
+
+#[derive(Debug, Clone)]
+struct Press {
+    id: String,
+    lane: Option<usize>,
+    at: (u16, u16),
+    grab: (u16, u16),
+}
+
+/// A card being dragged on the board, for the view to draw.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardDrag {
+    pub id: String,
+    /// Lane the card was pressed in.
+    pub from: Option<usize>,
+    /// Pointer now.
+    pub x: u16,
+    pub y: u16,
+    /// Pointer's offset from the card's top-left at the press.
+    pub grab: (u16, u16),
+    /// Lane under the pointer now.
+    pub over: Option<usize>,
 }
 
 fn lane_at(h: &HitMap, x: u16, y: u16) -> Option<usize> {
@@ -311,6 +337,17 @@ impl Mouse {
         self.resizing.is_some()
     }
 
+    /// The card being dragged, if any.
+    pub fn card_drag(&self) -> Option<&CardDrag> {
+        self.dragging.as_ref()
+    }
+
+    /// Drops the drag and the press: the next release moves nothing.
+    pub fn cancel_drag(&mut self) {
+        self.dragging = None;
+        self.pressed = None;
+    }
+
     pub fn event(&mut self, e: MouseEvent, hits: &HitMap, now: Instant) -> Option<Action> {
         let (x, y) = (e.column, e.row);
         match e.kind {
@@ -318,6 +355,7 @@ impl Mouse {
             MouseEventKind::ScrollUp => part_at(hits, x, y).map(|p| Action::Scroll(p, -1)),
             MouseEventKind::Down(MouseButton::Left) => {
                 self.pressed = None;
+                self.dragging = None;
                 self.resizing = None;
                 let hit = hits.at(x, y)?.clone();
                 if let Hit::Edge {
@@ -336,7 +374,13 @@ impl Mouse {
                 });
                 self.last = if double { None } else { Some((now, x, y)) };
                 if let Hit::Ticket(id) = &hit {
-                    self.pressed = Some((id.clone(), lane_at(hits, x, y)));
+                    let card = hits.area_of(&hit).unwrap_or_default();
+                    self.pressed = Some(Press {
+                        id: id.clone(),
+                        lane: lane_at(hits, x, y),
+                        at: (x, y),
+                        grab: (x.saturating_sub(card.x), y.saturating_sub(card.y)),
+                    });
                 }
                 Some(match hit {
                     Hit::HideKey(p) => Action::Hide(p),
@@ -345,7 +389,20 @@ impl Mouse {
                 })
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                let (edge, start, len, offset) = self.resizing?;
+                let Some((edge, start, len, offset)) = self.resizing else {
+                    let p = self.pressed.as_ref()?;
+                    if self.dragging.is_some() || (x, y) != p.at {
+                        self.dragging = Some(CardDrag {
+                            id: p.id.clone(),
+                            from: p.lane,
+                            x,
+                            y,
+                            grab: p.grab,
+                            over: lane_at(hits, x, y),
+                        });
+                    }
+                    return None;
+                };
                 let pos = if edge == Edge::Board { y } else { x };
                 // where the border goes, so it stays under the pointer as it was grabbed
                 let border = i32::from(pos) + offset;
@@ -362,9 +419,10 @@ impl Mouse {
                 if self.resizing.take().is_some() {
                     return Some(Action::ResizeEnd);
                 }
-                let (id, from) = self.pressed.take()?;
+                self.dragging = None;
+                let p = self.pressed.take()?;
                 let to = lane_at(hits, x, y)?;
-                (Some(to) != from).then_some(Action::Drag(id, to))
+                (Some(to) != p.lane).then_some(Action::Drag(p.id, to))
             }
             _ => None,
         }
