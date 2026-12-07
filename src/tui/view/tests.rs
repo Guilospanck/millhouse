@@ -2829,3 +2829,143 @@ fn toasts_fit_a_narrow_screen() {
             .any(|(r, h)| matches!(h, Hit::Toast(_)) && r.right() <= 30 && r.width <= 28)
     );
 }
+
+// ---- card drag
+
+/// A blocked ticket (lane 0) being dragged with the pointer at `(x, y)` over `over`.
+fn dragging(over: Option<usize>, x: u16, y: u16) -> App {
+    let mut a = app(vec![ticket("B-1", Status::Blocked)]);
+    a.drag = Some(crate::tui::input::CardDrag {
+        id: "B-1".into(),
+        from: Some(0),
+        x,
+        y,
+        grab: (2, 1),
+        over,
+    });
+    a
+}
+
+/// A point in the cards area of lane `i`, from a render without a drag.
+fn in_lane(i: usize) -> (u16, u16) {
+    let (_, hits) = render(
+        &app(vec![ticket("B-1", Status::Blocked)]),
+        &Layout::default(),
+        120,
+        30,
+    );
+    let r = hits.area_of(&Hit::Lane(i)).unwrap();
+    (r.x + 3, r.y + 8)
+}
+
+#[test]
+fn dragged_card_is_dimmed() {
+    let (x, y) = in_lane(2);
+    let (b, hits) = render(&dragging(Some(2), x, y), &Layout::default(), 120, 30);
+    let card = hits.area_of(&Hit::Ticket("B-1".into())).unwrap();
+    let faint = theme::faint().fg.unwrap();
+    let title = fgs(&b, Rect::new(card.x, card.y + 1, card.width, 1), "t");
+    assert!(!title.is_empty());
+    assert!(title.iter().all(|c| *c == faint), "{title:?}");
+}
+
+#[test]
+fn target_lane_is_green_when_drop_moves_it() {
+    let (x, y) = in_lane(2);
+    let (b, hits) = render(&dragging(Some(2), x, y), &Layout::default(), 120, 30);
+    let lane = hits.area_of(&Hit::Lane(2)).unwrap();
+    assert!(fgs(&b, lane, "╭").contains(&paint(theme::DONE)));
+    assert!(!fgs(&b, lane, "╭").contains(&paint(theme::FAILED)));
+}
+
+#[test]
+fn target_lane_is_red_when_drop_is_refused() {
+    let (x, y) = in_lane(1);
+    let (b, hits) = render(&dragging(Some(1), x, y), &Layout::default(), 120, 30);
+    let lane = hits.area_of(&Hit::Lane(1)).unwrap();
+    assert!(fgs(&b, lane, "╭").contains(&paint(theme::FAILED)));
+}
+
+#[test]
+fn footer_target_is_coloured() {
+    let (_, hits) = render(
+        &app(vec![ticket("B-1", Status::Blocked)]),
+        &Layout::default(),
+        120,
+        30,
+    );
+    let r = hits.area_of(&Hit::Lane(4)).unwrap();
+    assert_eq!(r.height, 1, "backlog is on the summary line at this size");
+    let (b, _) = render(&dragging(Some(4), r.x, r.y), &Layout::default(), 120, 30);
+    assert!(fgs(&b, r, "b").contains(&paint(theme::DONE)));
+}
+
+#[test]
+fn own_lane_gets_no_colour() {
+    let (x, y) = in_lane(0);
+    let (b, hits) = render(&dragging(Some(0), x, y), &Layout::default(), 120, 30);
+    let lane = hits.area_of(&Hit::Lane(0)).unwrap();
+    let c = fgs(&b, lane, "╭");
+    assert!(
+        !c.contains(&paint(theme::DONE)) && !c.contains(&paint(theme::FAILED)),
+        "{c:?}"
+    );
+}
+
+#[test]
+fn drag_copy_follows_the_pointer() {
+    let (x, y) = in_lane(2);
+    let (b, _) = render(&dragging(Some(2), x, y), &Layout::default(), 120, 30);
+    // grab (2, 1): the copy's top border is on row y - 1, its title on row y
+    let line = row(&b, y);
+    let at = line.find("title of").expect(&line);
+    let col = line[..at].chars().count() as u16;
+    assert!(col >= x - 2 && col <= x + 1, "{col} vs {x}: {line}");
+    assert_eq!(b[(x - 2, y - 1)].symbol(), "╭");
+    assert_eq!(b[(x - 2, y - 1)].fg, paint(theme::WORKING));
+}
+
+#[test]
+fn drag_copy_is_clamped_inside_the_board() {
+    let (_, hits) = render(
+        &app(vec![ticket("B-1", Status::Blocked)]),
+        &Layout::default(),
+        120,
+        30,
+    );
+    let board = hits.area_of(&Hit::Part(Part::Board)).unwrap();
+    let (x, y) = (board.right() - 1, board.bottom() - 1);
+    let (b, _) = render(&dragging(None, x, y), &Layout::default(), 120, 30);
+    let mut corners = vec![];
+    for yy in 0..b.area.height {
+        for xx in 0..b.area.width {
+            if b[(xx, yy)].symbol() == "╭" && b[(xx, yy)].fg == paint(theme::WORKING) {
+                corners.push((xx, yy));
+            }
+        }
+    }
+    assert!(!corners.is_empty());
+    for (xx, yy) in corners {
+        assert!(
+            xx >= board.x && yy >= board.y && yy + 3 <= board.bottom(),
+            "{xx},{yy} {board:?}"
+        );
+    }
+    let line = (board.y..board.bottom())
+        .map(|r| row(&b, r))
+        .find(|l| l.contains("title of"))
+        .unwrap();
+    let at = line.find("title of").unwrap();
+    assert!((line[..at].chars().count() as u16) < board.right());
+}
+
+#[test]
+fn drag_of_a_vanished_ticket_draws_nothing() {
+    let (x, y) = in_lane(2);
+    let plain = app(vec![ticket("B-1", Status::Blocked)]);
+    let mut gone = dragging(Some(2), x, y);
+    gone.drag.as_mut().unwrap().id = "X-9".into();
+    let (a, _) = render(&plain, &Layout::default(), 120, 30);
+    let (b, _) = render(&gone, &Layout::default(), 120, 30);
+    assert_eq!(a, b);
+}

@@ -381,6 +381,7 @@ pub fn draw(f: &mut Frame, app: &App, layout: &Layout) -> HitMap {
 
     if let Some(z) = layout.zoom.filter(|z| layout.visible(*z)) {
         part(f, &mut hits, z, main);
+        drag_copy(f, &hits, app);
         draw_toasts(f, &mut hits, app);
         return hits;
     }
@@ -444,9 +445,31 @@ pub fn draw(f: &mut Frame, app: &App, layout: &Layout) -> HitMap {
             hits.items.extend(keep);
         }
     }
+    drag_copy(f, &hits, app);
     // the toasts come last: over the edges too, so a click on one reaches the toast
     draw_toasts(f, &mut hits, app);
     hits
+}
+
+/// The dragged card's copy, over every part, inside the board; as wide as the card is drawn.
+fn drag_copy(f: &mut Frame, hits: &HitMap, app: &App) {
+    let Some(d) = &app.drag else {
+        return;
+    };
+    let Some(board) = hits.area_of(&Hit::Part(Part::Board)) else {
+        return;
+    };
+    let width = hits
+        .area_of(&Hit::Ticket(d.id.clone()))
+        .map_or(24, |r| r.width);
+    // over a one-line target (the backlog · done line) the copy stays above it, so its
+    // colour shows
+    let keep = d
+        .over
+        .and_then(|l| hits.area_of(&Hit::Lane(l)))
+        .filter(|r| r.height == 1)
+        .map(|r| r.y);
+    board::draw_drag_copy(f, app, board, width, keep);
 }
 
 /// The widest a toast gets, in columns, border and padding included.

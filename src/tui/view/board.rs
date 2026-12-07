@@ -8,6 +8,8 @@ use super::{
     Hit, HitMap, blocked_text, frame, pr_number, runner_entry, ticket_runs, title, wait_text,
 };
 use crate::ticket::{Status, Ticket};
+use crate::tui::actions::moves::drop_target;
+use crate::tui::input::CardDrag;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -72,6 +74,8 @@ pub fn draw(
         return msg(f, vec![Line::styled("no project selected", theme::faint())]);
     };
     let lanes = app.lanes(project);
+    let dragged = dragged(app).map(|(_, t)| t.id.clone());
+    let target = drop_colour(app);
 
     let mut n: u16 = if all_lanes { 6 } else { 4 };
     while n > 1 && inner.width / n < MIN_COL {
@@ -118,7 +122,17 @@ pub fn draw(
                 t,
                 r,
                 app.ticket.as_deref() == Some(t.id.as_str()),
+                dragged.as_deref() == Some(t.id.as_str()),
             );
+        }
+        if let Some((_, colour)) = target.filter(|(l, _)| *l == i)
+            && cards_h > 0
+        {
+            // the lane a dragged card is over: green when a drop moves it, red when not
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(theme::fg(colour));
+            f.render_widget(block, Rect::new(x, inner.y + 1, w, cards_h));
         }
     }
     if summary_row {
@@ -138,7 +152,11 @@ pub fn draw(
                 hits.push(Rect::new(x, y, w, 1), Hit::Lane(i));
             }
             x += text.chars().count() as u16;
-            spans.push(Span::styled(text, theme::faint()));
+            let style = match target.filter(|(l, _)| *l == i) {
+                Some((_, colour)) => theme::bold(colour),
+                None => theme::faint(),
+            };
+            spans.push(Span::styled(text, style));
         }
         f.render_widget(
             Paragraph::new(Line::from(spans)),
@@ -158,7 +176,72 @@ fn state_color(s: Status) -> u32 {
     }
 }
 
-fn card(f: &mut Frame, hits: &mut HitMap, app: &App, t: &Ticket, r: Rect, selected: bool) {
+/// The card being dragged and its ticket; None when nothing is dragged or the ticket is gone.
+fn dragged(app: &App) -> Option<(&CardDrag, &Ticket)> {
+    let d = app.drag.as_ref()?;
+    Some((d, app.find(&d.id)?))
+}
+
+/// The lane the dragged card is over (not its own) and its colour: green when a drop there
+/// moves the ticket, red when it does not.
+fn drop_colour(app: &App) -> Option<(usize, u32)> {
+    let (d, t) = dragged(app)?;
+    let lane = d.over.filter(|l| Some(*l) != d.from)?;
+    let moves = drop_target(t.status, lane, t.pr_url.is_some()).is_some();
+    Some((lane, if moves { theme::DONE } else { theme::FAILED }))
+}
+
+/// The copy of the dragged card that follows the pointer, drawn over everything else: a
+/// one-line box as wide as the card (`width`), kept inside `board`, and above row `keep`
+/// when that row must stay visible.
+pub fn draw_drag_copy(f: &mut Frame, app: &App, board: Rect, width: u16, keep: Option<u16>) {
+    let Some((d, t)) = dragged(app) else {
+        return;
+    };
+    let (w, h) = (width.max(8).min(board.width), 3u16.min(board.height));
+    if w < 4 || h < 3 {
+        return;
+    }
+    let x =
+        d.x.saturating_sub(d.grab.0)
+            .clamp(board.x, board.right() - w);
+    let mut y =
+        d.y.saturating_sub(d.grab.1)
+            .clamp(board.y, board.bottom() - h);
+    if let Some(row) = keep
+        && y <= row
+        && y + h > row
+    {
+        y = row.saturating_sub(h).max(board.y);
+    }
+    let r = Rect::new(x, y, w, h);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::fg(theme::WORKING))
+        .style(theme::text().bg(theme::paint(theme::BG)));
+    let inner = block.inner(r);
+    f.render_widget(ratatui::widgets::Clear, r);
+    f.render_widget(block, r);
+    let name = t.title.clone().unwrap_or_else(|| t.id.clone());
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            truncate(&name, inner.width as usize),
+            theme::bold(theme::BRIGHT),
+        )),
+        inner,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn card(
+    f: &mut Frame,
+    hits: &mut HitMap,
+    app: &App,
+    t: &Ticket,
+    r: Rect,
+    selected: bool,
+    dimmed: bool,
+) {
     if r.width < 4 || r.height < CARD_H {
         return;
     }
@@ -192,6 +275,10 @@ fn card(f: &mut Frame, hits: &mut HitMap, app: &App, t: &Ticket, r: Rect, select
         Paragraph::new(state_line(app, t, w)),
         Rect::new(inner.x, inner.y + 1, inner.width, 1),
     );
+    if dimmed {
+        // the card being dragged stays in its lane, faint, until the drop
+        f.buffer_mut().set_style(r, theme::faint());
+    }
     hits.push(r, Hit::Ticket(t.id.clone()));
 }
 
