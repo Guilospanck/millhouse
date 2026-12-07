@@ -1433,6 +1433,39 @@ async fn drag_card_to_lane_moves() {
 }
 
 #[tokio::test]
+async fn card_drag_shows_in_app_while_dragging() {
+    let mut f = fix();
+    let h = hits();
+    f.mouse(MouseEventKind::Down(MouseButton::Left), 3, 3, &h)
+        .await;
+    assert_eq!(f.app.drag, None);
+    f.mouse(MouseEventKind::Drag(MouseButton::Left), 40, 5, &h)
+        .await;
+    let d = f.app.drag.clone().unwrap();
+    assert_eq!((d.id.as_str(), d.over), ("T-6", Some(5)));
+    f.mouse(MouseEventKind::Up(MouseButton::Left), 40, 5, &h)
+        .await;
+    assert_eq!(f.app.drag, None);
+    assert_eq!(f.fake.calls(), ["set_status T-6 Done"]);
+}
+
+#[tokio::test]
+async fn esc_cancels_a_card_drag() {
+    let mut f = fix();
+    let h = hits();
+    f.mouse(MouseEventKind::Down(MouseButton::Left), 3, 3, &h)
+        .await;
+    f.mouse(MouseEventKind::Drag(MouseButton::Left), 40, 5, &h)
+        .await;
+    f.key(KeyCode::Esc).await;
+    assert_eq!(f.app.drag, None);
+    f.mouse(MouseEventKind::Up(MouseButton::Left), 40, 5, &h)
+        .await;
+    assert!(f.fake.calls().is_empty(), "{:?}", f.fake.calls());
+    assert_eq!(f.status("T-6"), Status::Backlog);
+}
+
+#[tokio::test]
 async fn other_clicks_select_and_focus() {
     let mut f = fix();
     f.act(Action::Click(Hit::Project("other".into()))).await;

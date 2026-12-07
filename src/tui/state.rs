@@ -124,6 +124,8 @@ pub struct App {
     pub token_warned: HashSet<String>,
     /// Whether the terminal window is in front, from focus events; `None` until one comes.
     pub focused: Option<bool>,
+    /// The card being dragged on the board, copied from the mouse after each mouse event.
+    pub drag: Option<crate::tui::input::CardDrag>,
 }
 
 impl Default for App {
@@ -180,6 +182,7 @@ impl Default for App {
             touched: HashMap::new(),
             token_warned: HashSet::new(),
             focused: None,
+            drag: None,
         }
     }
 }

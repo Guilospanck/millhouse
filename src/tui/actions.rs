@@ -624,6 +624,12 @@ impl<A: ApiLike> Actor<A> {
         if ui.overlay.is_some() {
             return self.overlay_key(app, layout, ui, k, now).await;
         }
+        // `esc` during a card drag cancels the drag: the release then moves nothing
+        if k.code == KeyCode::Esc && app.drag.is_some() && !app.in_session {
+            ui.mouse.cancel_drag();
+            app.drag = None;
+            return;
+        }
         // `esc` first closes the toasts, if there are any; the agent's session gets every key
         if k.code == KeyCode::Esc
             && k.modifiers.is_empty()
@@ -729,7 +735,9 @@ impl<A: ApiLike> Actor<A> {
         if !ui.mouse.resizing() && pane_mouse(app, layout, &e, hits) {
             return;
         }
-        if let Some(a) = ui.mouse.event(e, hits, now) {
+        let a = ui.mouse.event(e, hits, now);
+        app.drag = ui.mouse.card_drag().cloned();
+        if let Some(a) = a {
             self.perform(app, layout, ui, a, now).await;
         }
     }
