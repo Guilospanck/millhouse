@@ -5852,25 +5852,12 @@ impl<T: OshTransport> Runner<T> {
             Ok(t) => t,
             Err(e) => format!("(no output: {e})"),
         };
-        if let Some(line) = exited
-            .then(|| crate::github_token::github_auth_line(&tail))
-            .flatten()
-        {
-            // The token failed: no retry or roadblock helps, the owner must set it.
-            let slug = crate::github_token::slug_in(&tail).or_else(|| match &step.action {
-                Action::Exec { argv, .. } => {
-                    argv.iter().find_map(|a| crate::github_token::slug_in(a))
-                }
-                _ => None,
-            });
-            let head = match slug {
-                Some(s) => format!("GitHub refused the token for {s}"),
-                None => "GitHub refused the token".to_string(),
-            };
-            return Err(StepFail::Fatal(End::Tagged(
-                reason_head(&format!("{head}\n"), line.trim()),
-                crate::github_token::GITHUB_TOKEN_KIND,
-            )));
+        let argv = match &step.action {
+            Action::Exec { argv, .. } => argv.as_slice(),
+            _ => &[],
+        };
+        if let Some(end) = exited.then(|| token_refused(&tail, argv)).flatten() {
+            return Err(StepFail::Fatal(end));
         }
         let why = reason(&format!("stage {name} {what}: "), tail.trim_end());
         Err(if exited {
@@ -6383,6 +6370,23 @@ fn removes_events(plan: &SavedPlan) -> bool {
     )
 }
 
+/// The token block for `text` (a step's output, or an agent's report) when it holds git's
+/// refusal of the GitHub token: no retry or roadblock helps, the owner must set a new one.
+/// The repo comes from `text`, else from `argv`.
+fn token_refused(text: &str, argv: &[String]) -> Option<End> {
+    let line = crate::github_token::github_auth_line(text)?;
+    let slug = crate::github_token::slug_in(text)
+        .or_else(|| argv.iter().find_map(|a| crate::github_token::slug_in(a)));
+    let head = match slug {
+        Some(s) => format!("GitHub refused the token for {s}"),
+        None => "GitHub refused the token".to_string(),
+    };
+    Some(End::Tagged(
+        reason_head(&format!("{head}\n"), line.trim()),
+        crate::github_token::GITHUB_TOKEN_KIND,
+    ))
+}
+
 /// How a prompt step's report counts. The agent (or a follow-up) passes with a pass, which
 /// is held for `check-result`; its failure or "stuck" is a roadblock. The pull request step
 /// passes only with a `pr_url`, which the run ends with; anything else is a roadblock. A
@@ -6409,6 +6413,9 @@ fn judge_report(
         Report::Done { summary, .. } => (false, why(summary)),
         Report::Stuck { reason, .. } => (false, why(reason)),
     };
+    if !pass && let Some(end) = token_refused(&text, &[]) {
+        return Err(StepFail::Fatal(end));
+    }
     match kind {
         PromptKind::Agent | PromptKind::FollowUp => {
             if !pass {

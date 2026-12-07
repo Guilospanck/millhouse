@@ -3163,6 +3163,27 @@ mod playbooks {
         assert!(env.state.all().is_empty());
     }
 
+    /// An agent stuck on git's refusal of the token is a token block at once: no retry
+    /// helps, and storing a new token re-queues only tickets of this kind.
+    #[tokio::test(start_paused = true)]
+    async fn agent_stuck_on_a_refused_token_blocks_with_the_kind_without_retries() {
+        let env = sim(&[("app.toml", "[roadblock]\nattempts = 2\n")], passing());
+        let line = "remote: Invalid username or token. Password authentication is not supported for Git operations.";
+        let why = format!(
+            "The push failed: \"{line} fatal: Authentication failed for 'https://github.com/o/app/'\"."
+        );
+        env.fake.sim().auto_all(AutoReply::Stuck(why));
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.blocked_kind.as_deref(), Some("github_token"));
+        let r = blocked_reason(&t);
+        assert!(r.starts_with("GitHub refused the token for o/app\n"), "{r}");
+        assert!(r.contains(line), "{r}");
+        assert_eq!(agents(&cmds(&env)).len(), 1);
+        assert!(notes(&t, ROADBLOCK).is_empty(), "{:#?}", t.history);
+    }
+
     const REVIEW: &str = "[[after]]\nname = \"review\"\ninstruction = \"Review the diff.\"\n";
 
     #[tokio::test(start_paused = true)]

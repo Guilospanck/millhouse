@@ -211,6 +211,9 @@ if [ ""#,
 /// arguments (`--model m`, `--effort e`, the first prompt). Prints `alive` when the
 /// session exists already (and starts nothing), else starts it and prints `started`.
 /// `tmux new-session` gets Claude's argv as separate words, so no shell parses them.
+/// The tmux server keeps the environment it started with, and osh swaps a renewed GitHub
+/// token into new programs only, so the script (a new program) first gives the server its
+/// own `GITHUB_TOKEN`. The value is osh's stand-in, never the token itself.
 pub const START_SCRIPT: &str = concat!(
     "set -eu\n",
     check_ticket!("$3"),
@@ -222,6 +225,7 @@ case "$5" in
   *) echo "bad start mode" >&2; exit 2;;
 esac
 if tmux has-session -t "=$1" 2>/dev/null; then echo alive; exit 0; fi
+t=$(printenv GITHUB_TOKEN || true); if [ -n "$t" ]; then tmux set-environment -g GITHUB_TOKEN "$t" 2>/dev/null || true; fi
 id=$1 wt=$2 dir=$3 uuid=$4
 shift 5
 tmux new-session -d -s "$id" -x 200 -y 50 -c "$wt" -e MILLHOUSE_TICKET_DIR="$dir" -- claude "$how" "$uuid" --dangerously-skip-permissions --settings /sandbox/.millhouse/session-settings.json --mcp-config /sandbox/.millhouse/mcp.json --plugin-dir /sandbox/.millhouse/plugin "$@"
@@ -1743,6 +1747,62 @@ mod tests {
         fake.sim().session_file("p-T-0007", &["{\"b\":1}"]);
         assert_eq!(s(0, 100).await.unwrap(), (vec!["{\"b\":1}".into()], 8, 8));
         assert!(fake.calls().is_empty());
+    }
+
+    /// osh swaps a renewed token into new programs only; the sandbox's tmux server keeps the
+    /// one it started with and hands it to every session. The start script's refresh line
+    /// gives the server the token of the script's own (fresh) environment, and does nothing,
+    /// without failing, when no server runs yet.
+    #[test]
+    fn start_script_gives_tmux_the_current_github_token() {
+        if std::process::Command::new("tmux")
+            .arg("-V")
+            .output()
+            .is_err()
+        {
+            eprintln!("tmux not installed; skipped");
+            return;
+        }
+        let refresh = START_SCRIPT
+            .lines()
+            .find(|l| l.contains("set-environment"))
+            .expect("refresh line");
+        let dir = tempfile::tempdir().unwrap();
+        let run = |script: &str, token: &str| {
+            std::process::Command::new("sh")
+                .args(["-c", &format!("set -eu\n{script}")])
+                .env("TMUX_TMPDIR", dir.path())
+                .env("GITHUB_TOKEN", token)
+                .env_remove("TMUX")
+                .output()
+                .unwrap()
+        };
+        assert!(run(refresh, "new").status.success(), "no server yet");
+        struct Server<'a>(&'a std::path::Path);
+        impl Drop for Server<'_> {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("tmux")
+                    .arg("kill-server")
+                    .env("TMUX_TMPDIR", self.0)
+                    .env_remove("TMUX")
+                    .output();
+            }
+        }
+        assert!(
+            run("tmux new-session -d -s p-T-0007 -x 40 -y 5 cat", "old")
+                .status
+                .success()
+        );
+        let _server = Server(dir.path());
+        let shown = |token: &str| {
+            String::from_utf8(run("tmux show-environment -g GITHUB_TOKEN", token).stdout).unwrap()
+        };
+        assert_eq!(shown("old"), "GITHUB_TOKEN=old\n");
+        assert!(run(refresh, "new").status.success());
+        assert_eq!(shown("new"), "GITHUB_TOKEN=new\n");
+        // An empty token never wipes the one tmux has.
+        assert!(run(refresh, "").status.success());
+        assert_eq!(shown(""), "GITHUB_TOKEN=new\n");
     }
 
     /// Our scripts' pane-targeting tmux lines, run against a real tmux server of the test's own
