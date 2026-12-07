@@ -229,7 +229,7 @@ impl OshTransport for HttpTransport {
             .ok_or_else(|| OshError::Bad("reply has no text block".into()))?
             .to_string();
         if result.is_error == Some(true) {
-            return Err(OshError::Refused(refusal_text(text)));
+            return Err(tool_error(text));
         }
         serde_json::from_str(&text).map_err(|e| OshError::Bad(format!("reply is not JSON: {e}")))
     }
@@ -249,6 +249,21 @@ fn names_missing(msg: &str, sandbox: &str) -> bool {
 
 /// osh sends a failed tool call as the text `{"ok":false,"error":"<message>"}`
 /// (`ops::envelope`); the message is what the owner needs. Any other text is kept whole.
+/// What osh's prefix for its own call to OpenShell running past its limit starts with
+/// (osh's `ops.rs`: "openshell did not answer within 45s").
+const OPENSHELL_TIMEOUT: &str = "openshell did not answer within";
+
+/// The error for the text of an `isError` result: a refusal, except osh's report that
+/// OpenShell did not answer in time, which is a timeout and so is retried.
+fn tool_error(text: String) -> OshError {
+    let m = refusal_text(text);
+    if m.starts_with(OPENSHELL_TIMEOUT) {
+        OshError::TimedOut(m)
+    } else {
+        OshError::Refused(m)
+    }
+}
+
 fn refusal_text(text: String) -> String {
     match serde_json::from_str::<Value>(&text) {
         Ok(v) if v["ok"] == false => match v["error"].as_str() {
@@ -954,6 +969,23 @@ mod tests {
         ] {
             assert_eq!(refusal_text(other.to_string()), other);
         }
+    }
+
+    /// osh reports its own call to OpenShell timing out as an `isError` result; that is a
+    /// slow gateway, retried like a timeout, not a refusal.
+    #[test]
+    fn openshell_timeout_in_an_error_result_is_a_timeout() {
+        let msg = "openshell did not answer within 45s";
+        for text in [
+            msg.to_string(),
+            json!({"ok": false, "error": msg}).to_string(),
+        ] {
+            assert_eq!(tool_error(text), OshError::TimedOut(msg.into()));
+        }
+        assert_eq!(
+            tool_error("no such job".into()),
+            OshError::Refused("no such job".into())
+        );
     }
 
     #[tokio::test]
