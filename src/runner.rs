@@ -1430,7 +1430,7 @@ impl<T: OshTransport> Runner<T> {
 
     /// `text` (an error that may reach a client) with the runner's local folders named
     /// relative to their root: the shares folder as `shares`, the home's files by their
-    /// name, `$HOME` as `~`.
+    /// name, `$HOME` as `~`, any other absolute path by its file name.
     fn scrub_paths(&self, text: &str) -> String {
         let mut roots: Vec<(String, &str)> = Vec::new();
         if let Some(s) = self.inner.shares_dir.as_deref().and_then(Path::to_str) {
@@ -1446,14 +1446,7 @@ impl<T: OshTransport> Runner<T> {
             roots.push((format!("{h}/"), ""));
             roots.push((h.to_string(), "."));
         }
-        if let Some(u) = std::env::var_os("HOME").and_then(|h| h.into_string().ok()) {
-            roots.push((u, "~"));
-        }
-        let mut out = text.to_string();
-        for (root, to) in roots.iter().filter(|(r, _)| r.len() > 1) {
-            out = out.replace(root.as_str(), to);
-        }
-        out
+        crate::scrub::scrub_paths(text, &roots)
     }
 
     /// Delete project `project`'s sandbox `sandbox` (osh's `sandbox_delete`; one already

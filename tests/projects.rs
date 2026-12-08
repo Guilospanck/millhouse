@@ -704,3 +704,68 @@ async fn removal_preview_names_a_project_sharing_the_sandbox() {
         p.deletes
     );
 }
+
+#[tokio::test]
+async fn removal_preview_never_lists_the_fallback_secret_of_a_repo_off_github() {
+    use millhouse::github_token::{BoxFut, GithubTokens, TokenCheck, TokenStore};
+    struct Stored;
+    impl TokenStore for Stored {
+        fn set(&self, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn names(&self) -> Result<Vec<String>, String> {
+            Ok(vec!["MILLHOUSE_GITHUB_TOKEN".into()])
+        }
+        fn remove(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    struct Check;
+    impl TokenCheck for Check {
+        fn check<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+        ) -> BoxFut<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let t = setup();
+    // `app` is off github.com (the work template); `millhouse` is on it and its secret
+    // is the fallback name too.
+    register(&t, "app", Context::Work);
+    register(&t, "millhouse", Context::Personal);
+    let p = t.p.with_github_tokens(GithubTokens {
+        store: std::sync::Arc::new(Stored),
+        check: std::sync::Arc::new(Check),
+        grant: std::sync::Arc::new(|_, _, _| Box::pin(async { Ok(()) })),
+    });
+
+    let off = p.removal_preview("app").await.unwrap();
+    assert!(
+        !off.deletes.iter().any(|l| l.contains("GitHub token")),
+        "{:?}",
+        off.deletes
+    );
+    assert_eq!(
+        off.keeps,
+        [
+            "the repo https://git.example.com/app.git",
+            "the ticket number counter (a new app project continues at T-0001)",
+        ]
+    );
+
+    let on = p.removal_preview("millhouse").await.unwrap();
+    assert!(
+        on.deletes
+            .contains(&"osh's copy of the GitHub token MILLHOUSE_GITHUB_TOKEN".to_string()),
+        "app does not share it: {:?}",
+        on.deletes
+    );
+    assert!(
+        on.keeps.iter().any(|l| l.contains("revoke it")),
+        "{:?}",
+        on.keeps
+    );
+}

@@ -18,6 +18,7 @@ pub mod projects;
 pub mod reset;
 pub mod runner;
 pub mod runner_state;
+pub(crate) mod scrub;
 pub mod session_ctl;
 pub mod session_events;
 pub mod setup;

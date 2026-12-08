@@ -203,7 +203,7 @@ impl TokenStore for OshSecrets {
             Some(1) if out.stderr.contains(NO_SECRET) => Ok(()),
             Some(c) => Err(format!(
                 "osh mcp secret remove exited with {c}: {}",
-                home_as_tilde(out.stderr.trim())
+                crate::scrub::scrub_paths(&crate::gh::last_stderr_line(out.stderr.as_bytes()), &[])
             )),
             None => Err("osh mcp secret remove was killed".into()),
         }
@@ -212,15 +212,6 @@ impl TokenStore for OshSecrets {
 
 /// osh's answer to removing a secret it does not have.
 const NO_SECRET: &str = "no secret named";
-
-/// `text` with the user's home folder (`$HOME`) written `~`, so osh's text that reaches a
-/// client names no absolute local path under it.
-fn home_as_tilde(text: &str) -> String {
-    match std::env::var_os("HOME").and_then(|h| h.into_string().ok()) {
-        Some(h) if h.len() > 1 => text.replace(h.trim_end_matches('/'), "~"),
-        _ => text.to_string(),
-    }
-}
 
 /// The check against GitHub's API (github.com only).
 pub struct GithubCheck {
@@ -498,6 +489,13 @@ mod tests {
             assert!(!e.contains(&h), "{e}");
             assert!(e.contains("~/.osh/secrets"), "{e}");
         }
+        // Only osh's last line, and no absolute path outside the home either.
+        write("echo first >&2; echo \"cannot open /opt/osh/state.db\" >&2; exit 4");
+        let e = s.remove("X").unwrap_err();
+        assert_eq!(
+            e,
+            "osh mcp secret remove exited with 4: cannot open state.db"
+        );
         let mut s = s;
         s.limit = Duration::from_millis(300);
         write("exec sleep 30");

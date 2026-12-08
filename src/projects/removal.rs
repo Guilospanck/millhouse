@@ -1,9 +1,9 @@
 //! What removing a project would do (the preview) and the one-time code that confirms it.
 
 use super::{
-    ProjectError, Projects, blocking, context_key, on_github, project_names, read_project,
-    read_removing,
+    ProjectError, Projects, blocking, context_key, project_names, read_project, read_removing,
 };
+use crate::gh::github_slug;
 use crate::store::{Filter, TicketEntry};
 use crate::ticket::Context;
 use serde::Serialize;
@@ -78,7 +78,7 @@ pub(crate) struct Facts {
     /// The first other registered project (by name) with the same sandbox.
     pub sandbox_shared_with: Option<String>,
     pub repo_url: Option<String>,
-    /// The osh secret of `repo_url`.
+    /// The osh secret of `repo_url`, for a github.com repo only.
     pub secret: Option<String>,
     /// osh lists `secret` (or could not say).
     pub secret_stored: bool,
@@ -127,7 +127,7 @@ pub(crate) fn lines(f: &Facts) -> (Vec<String>, Vec<String>) {
 
     let mut keeps = vec![];
     if let Some(url) = &f.repo_url {
-        keeps.push(if on_github(url) {
+        keeps.push(if github_slug(url).is_some() {
             format!("the GitHub repo {url}")
         } else {
             format!("the repo {url}")
@@ -152,6 +152,12 @@ pub(crate) fn lines(f: &Facts) -> (Vec<String>, Vec<String>) {
         f.project, f.next_number
     ));
     (deletes, keeps)
+}
+
+/// The osh secret of a github.com repo; other repos have none of their own (their
+/// `url_secret` is the shared fallback, which a removal never touches).
+fn github_secret(url: &str) -> Option<String> {
+    github_slug(url).map(|_| crate::gh::url_secret(url))
 }
 
 /// The project a ticket id (`<project>/T-<n>`) belongs to.
@@ -212,7 +218,7 @@ impl Projects {
                     .map(|cfg| cfg.repo_url_or(file_url, project))
             };
             let repo_url = url_of(file.context, file.repo_url, name);
-            let secret = repo_url.as_deref().map(crate::gh::url_secret);
+            let secret = repo_url.as_deref().and_then(github_secret);
             let mut others = project_names(&i.dir)
                 .map_err(|e| ProjectError::Io(format!("projects directory: {}", e.kind())))?;
             others.retain(|o| o != name);
@@ -230,7 +236,8 @@ impl Projects {
                 if secret_shared_with.is_none()
                     && let Some(s) = &secret
                     && url_of(o.context, o.repo_url, &other)
-                        .is_some_and(|u| &crate::gh::url_secret(&u) == s)
+                        .and_then(|u| github_secret(&u))
+                        .is_some_and(|o| &o == s)
                 {
                     secret_shared_with = Some(other.clone());
                 }
