@@ -1,5 +1,6 @@
 //! The boxes drawn over the screen: answer box, forms, jump box, search and the key list.
 
+use crate::projects::RemovalStep;
 use crate::tui::actions::{AnswerBox, Overlay};
 use crate::tui::editor::{Editor, Mode};
 use crate::tui::forms::{
@@ -7,6 +8,7 @@ use crate::tui::forms::{
     TicketForm, context_name, priority_name,
 };
 use crate::tui::input::{keys, newline_key};
+use crate::tui::remove_box::{RemoveBox, RemoveState};
 use crate::tui::state::App;
 use crate::tui::theme;
 use crate::tui::token_box::{TokenBox, TokenState};
@@ -15,6 +17,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use serde_json::Value;
 
 const CURSOR: &str = "▏";
 
@@ -118,6 +121,7 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
         ),
         Overlay::Project(p) => ("new project".into(), project_lines(p)),
         Overlay::Token(b) => (b.title(), token_lines(b, text_w(f.area()))),
+        Overlay::Remove(b) => (format!("remove {}", b.project), remove_lines(b, app)),
     };
     let area = f.area();
     // the key list has long lines
@@ -229,6 +233,68 @@ fn wrap(text: &str, w: usize, indent: &str) -> Vec<String> {
     }
     out.push(line);
     out
+}
+
+/// The remove-project popup: what goes, what stays, and the prompt or the progress.
+fn remove_lines(b: &RemoveBox, app: &App) -> Vec<Line<'static>> {
+    let mut v = Vec::new();
+    if let Some(u) = &b.unfinished {
+        v.push(Line::styled(u.clone(), theme::fg(theme::FAILED)));
+    }
+    for (head, items) in [("deletes:", &b.deletes), ("keeps:", &b.keeps)] {
+        v.push(Line::styled(head, theme::text()));
+        for l in items {
+            v.push(Line::styled(format!("  - {l}"), theme::text()));
+        }
+    }
+    v.push(Line::raw(""));
+    match &b.state {
+        RemoveState::Asking => {
+            let style = if b.wrong {
+                theme::fg(theme::FAILED)
+            } else {
+                theme::text()
+            };
+            v.push(Line::styled(
+                format!("type {} to remove it: {}{CURSOR}", b.project, b.typed),
+                style,
+            ));
+            v.push(Line::styled("enter removes · esc cancels", theme::faint()));
+        }
+        RemoveState::Removing => {
+            let steps = [
+                RemovalStep::StopRuns,
+                RemovalStep::Sandbox,
+                RemovalStep::Secret,
+                RemovalStep::Files,
+            ];
+            let at = app
+                .projects
+                .iter()
+                .find(|p| p.get("name").and_then(Value::as_str) == Some(b.project.as_str()))
+                .and_then(|p| p.get("removing")?.get("step").cloned())
+                .and_then(|s| serde_json::from_value::<RemovalStep>(s).ok())
+                .unwrap_or(RemovalStep::StopRuns);
+            let now = steps.iter().position(|s| *s == at).unwrap_or(0);
+            for (i, s) in steps.iter().enumerate() {
+                let (mark, style) = match i.cmp(&now) {
+                    std::cmp::Ordering::Less => ("✓", theme::fg(theme::DONE)),
+                    std::cmp::Ordering::Equal => ("…", theme::text()),
+                    std::cmp::Ordering::Greater => (" ", theme::faint()),
+                };
+                v.push(Line::styled(format!("{mark} {}", s.label()), style));
+            }
+            v.push(Line::styled(
+                "esc closes; the removal goes on",
+                theme::faint(),
+            ));
+        }
+        RemoveState::Failed(m) => {
+            v.push(Line::styled(m.clone(), theme::fg(theme::FAILED)));
+            v.push(Line::styled("any key closes", theme::faint()));
+        }
+    }
+    v
 }
 
 /// The token dialog: why, the steps, the masked field and the state. The field shows a `•`
@@ -488,10 +554,13 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     fn screen(o: &Overlay, w: u16, h: u16) -> String {
+        screen_app(&App::new(), o, w, h)
+    }
+
+    fn screen_app(app: &App, o: &Overlay, w: u16, h: u16) -> String {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        let app = App::new();
         term.draw(|f| {
-            draw(f, &app, o);
+            draw(f, app, o);
         })
         .unwrap();
         let b = term.backend().buffer().clone();
@@ -681,5 +750,39 @@ mod tests {
             screen(&Overlay::Project(ProjectForm::new()), w, h);
             screen(&Overlay::Search("x".into()), w, h);
         }
+    }
+
+    fn remove_box(state: crate::tui::remove_box::RemoveState) -> crate::tui::remove_box::RemoveBox {
+        let mut b = crate::tui::remove_box::RemoveBox::from_preview(&serde_json::json!({
+            "project": "bob", "confirm_code": "3f9c1a7e",
+            "deletes": ["12 tickets and their attachments"],
+            "keeps": ["the GitHub repository"],
+        }))
+        .unwrap();
+        b.state = state;
+        b
+    }
+
+    #[test]
+    fn remove_box_shows_deletes_keeps_and_the_prompt() {
+        let b = remove_box(crate::tui::remove_box::RemoveState::Asking);
+        let s = screen(&Overlay::Remove(b), 100, 30);
+        assert!(s.contains("remove bob"), "{s}");
+        assert!(s.contains("12 tickets and their attachments"), "{s}");
+        assert!(s.contains("the GitHub repository"), "{s}");
+        assert!(s.contains("type bob to remove it:"), "{s}");
+    }
+
+    #[test]
+    fn remove_box_shows_progress_while_removing() {
+        let mut app = App::new();
+        app.set_projects(vec![serde_json::json!({
+            "name": "bob",
+            "removing": {"step": "sandbox", "started_at": "2026-12-08T10:00:00Z"}
+        })]);
+        let b = remove_box(crate::tui::remove_box::RemoveState::Removing);
+        let s = screen_app(&app, &Overlay::Remove(b), 100, 30);
+        assert!(s.contains("✓ stopping agents"), "{s}");
+        assert!(s.contains("… deleting the sandbox"), "{s}");
     }
 }

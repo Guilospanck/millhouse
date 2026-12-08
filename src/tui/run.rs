@@ -600,9 +600,10 @@ fn parse_detached(stdout: &str) -> Result<String, String> {
 fn spawn_job(api: Api, job: Job, tx: mpsc::Sender<Msg>) {
     tokio::spawn(async move {
         let m = match job {
-            Job::Project { .. } | Job::RefreshAgents { .. } | Job::StoreToken { .. } => {
-                run_api_job(&api, &job).await
-            }
+            Job::Project { .. }
+            | Job::RefreshAgents { .. }
+            | Job::StoreToken { .. }
+            | Job::RemoveProject { .. } => run_api_job(&api, &job).await,
             Job::OpenLink { .. } => tokio::task::spawn_blocking(move || run_open_job(&job))
                 .await
                 .unwrap_or_else(|_| Msg::Done {

@@ -13,9 +13,10 @@ use super::layout::{Layout, Part};
 use super::mcp_panel::{self, McpPanel, McpWhat, PanelOut};
 use super::pane::keys::{encode_key, encode_mouse, encode_paste};
 use super::pane::{Pane, PaneState, clamp_size, next_conn};
+use super::remove_box::{RemoveBox, RemoveState};
 use super::state::App;
 use super::tmux;
-use super::toasts::Target;
+use super::toasts::{Kind, Target, Toast};
 use super::token_box::{Secret, TokenBox, TokenState};
 use super::view::{Hit, HitMap, project_names};
 use crate::store::{NewTicket, TicketPatch};
@@ -45,6 +46,8 @@ pub trait ApiLike {
     async fn add_comment(&self, id: &str, text: &str) -> Result<(), ApiErr>;
     /// Store the project's GitHub token; the answer lists the tickets queued.
     async fn store_github_token(&self, project: &str, token: &str) -> Result<Value, ApiErr>;
+    async fn removal_preview(&self, project: &str) -> Result<Value, ApiErr>;
+    async fn remove_project(&self, project: &str, code: &str) -> Result<Value, ApiErr>;
     /// `typed` or `cleared`.
     async fn hand_back(&self, id: &str) -> Result<String, ApiErr>;
     async fn ask_before(&self, id: &str, on: bool) -> Result<(), ApiErr>;
@@ -85,6 +88,12 @@ impl ApiLike for Api {
     }
     async fn store_github_token(&self, project: &str, token: &str) -> Result<Value, ApiErr> {
         Api::store_github_token(self, project, token).await
+    }
+    async fn removal_preview(&self, project: &str) -> Result<Value, ApiErr> {
+        Api::removal_preview(self, project).await
+    }
+    async fn remove_project(&self, project: &str, code: &str) -> Result<Value, ApiErr> {
+        Api::remove_project(self, project, code).await
     }
     async fn hand_back(&self, id: &str) -> Result<String, ApiErr> {
         Api::hand_back(self, id).await
@@ -128,6 +137,8 @@ pub enum Overlay {
     Keys,
     /// The GitHub token dialog.
     Token(TokenBox),
+    /// The remove-project popup.
+    Remove(RemoveBox),
     /// The MCP panel.
     Mcp(McpPanel),
     /// The transcript reader of a step (full screen).
@@ -197,6 +208,8 @@ pub enum Job {
     /// Send the project's GitHub token to the server (which checks and stores it). The
     /// token shows nothing in `Debug` and is zeroed when the job is dropped.
     StoreToken { project: String, token: Secret },
+    /// Remove a project on the server (after the typed confirmation).
+    RemoveProject { project: String, code: String },
     /// `o` in the token dialog: open GitHub's token page in the browser.
     OpenLink { url: String },
     /// `e` on a project: its playbook in the owner's editor. `None` fetches the current text
@@ -311,6 +324,17 @@ pub async fn run_api_job<A: ApiLike>(api: &A, job: &Job) -> Msg {
             result,
         };
     }
+    if let Job::RemoveProject { project, code } = job {
+        let result = api
+            .remove_project(project, code)
+            .await
+            .map(|_| project.clone())
+            .map_err(|e| clean(&e.message));
+        return Msg::Done {
+            kind: DoneKind::Remove,
+            result,
+        };
+    }
     let Job::Project {
         existing,
         body,
@@ -389,6 +413,7 @@ pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
         | Job::StartServer { .. }
         | Job::PanePaste { .. }
         | Job::StoreToken { .. }
+        | Job::RemoveProject { .. }
         | Job::OpenLink { .. }
         | Job::EditPlaybook { .. }
         | Job::Mcp { .. } => Err("not a tmux job".into()),
@@ -460,8 +485,46 @@ pub fn finish(
                 app.set_flash(r.unwrap_or_else(|m| m), now);
             }
         },
+        (DoneKind::Remove, Ok(name)) => finish_remove(app, ui, &name, now),
+        (DoneKind::Remove, Err(m)) => match &mut ui.overlay {
+            Some(Overlay::Remove(b)) if b.state == RemoveState::Removing => {
+                app.needs_reload = true;
+                b.state = RemoveState::Failed(m);
+            }
+            _ => {
+                app.needs_reload = true;
+                app.set_flash(m, now);
+            }
+        },
         (DoneKind::Tmux, Ok(_)) => {}
         (DoneKind::Tmux, Err(m)) => app.set_flash(m, now),
+    }
+}
+
+/// A project is gone: close its popup, toast, and move the board off it.
+fn finish_remove(app: &mut App, ui: &mut Ui, name: &str, now: Instant) {
+    if matches!(&ui.overlay, Some(Overlay::Remove(b)) if b.project == name) {
+        ui.overlay = None;
+    }
+    app.toasts.push(
+        Toast {
+            kind: Kind::Removed,
+            text: format!("removed {name}"),
+            target: Target::Project(name.to_string()),
+        },
+        now,
+    );
+    app.needs_reload = true;
+    if app.project.as_deref() == Some(name) {
+        let names = project_names(app);
+        let at = names.iter().position(|n| n == name);
+        app.project = at.and_then(|i| {
+            names
+                .get(i + 1)
+                .or_else(|| i.checked_sub(1).and_then(|j| names.get(j)))
+                .cloned()
+        });
+        app.ticket = None;
     }
 }
 
@@ -817,6 +880,18 @@ impl<A: ApiLike> Actor<A> {
             Action::StartServer => start_server(app, ui, now),
             Action::Mcp => open_mcp(app, ui, now),
             Action::NewProject => ui.overlay = Some(Overlay::Project(ProjectForm::new())),
+            Action::RemoveProject => {
+                let Some(p) = app.project.clone() else {
+                    return app.set_flash("no project selected", now);
+                };
+                match self.api.removal_preview(&p).await {
+                    Ok(v) => match RemoveBox::from_preview(&v) {
+                        Some(b) => ui.overlay = Some(Overlay::Remove(b)),
+                        None => app.set_flash("the server's preview was incomplete", now),
+                    },
+                    Err(e) => app.set_flash(clean(&e.message), now),
+                }
+            }
             Action::RefreshAgents => {
                 let ticket = selected_id(app);
                 let project = ticket

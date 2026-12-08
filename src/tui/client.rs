@@ -32,6 +32,8 @@ const PROJECT_WAIT: Duration = Duration::from_secs(90);
 /// The server allows 1200 s (`agent_sync_secs`) to sync the project's sandbox; 3600 s leaves
 /// a margin so the real row message is not lost to a client timeout.
 const AGENT_SETUP_WAIT: Duration = Duration::from_secs(3600);
+/// A project removal on the server (stopping agents, deleting the sandbox and files).
+const REMOVE_WAIT: Duration = Duration::from_secs(360);
 /// The most a plain reply may hold.
 const REPLY_MAX: usize = 32 << 20;
 /// The most one SSE line or event may hold before the stream is given up and reopened.
@@ -207,6 +209,8 @@ pub enum DoneKind {
     Mcp,
     /// Storing the GitHub token; its text is what to flash.
     Token,
+    /// A project removal; its text is the project's name.
+    Remove,
 }
 
 /// Waits between reconnect attempts: `delays[n]` before the (n+1)th, the last one for
@@ -608,6 +612,29 @@ impl Api {
         let body = serde_json::json!({ "token": token });
         let path = format!("/api/projects/{project}/github-token");
         self.post(&path, Some(&body), PROJECT_WAIT).await
+    }
+
+    /// What removing the project would delete and keep, with the confirm code.
+    pub async fn removal_preview(&self, project: &str) -> Result<Value, ApiErr> {
+        if !file_name_ok(project) {
+            return Err(ApiErr::local(format!("not a project name: {project}")));
+        }
+        self.get(&format!("/api/projects/{project}/removal")).await
+    }
+
+    /// Remove the project (the typed name and the preview's code confirm it).
+    pub async fn remove_project(&self, project: &str, code: &str) -> Result<Value, ApiErr> {
+        if !file_name_ok(project) {
+            return Err(ApiErr::local(format!("not a project name: {project}")));
+        }
+        let body = serde_json::json!({ "confirm": project, "code": code });
+        self.call(
+            reqwest::Method::DELETE,
+            &format!("/api/projects/{project}"),
+            Some(&body),
+            REMOVE_WAIT,
+        )
+        .await
     }
 
     /// Add a comment to a ticket.

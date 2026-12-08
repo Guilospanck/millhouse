@@ -98,6 +98,19 @@ impl ApiLike for &Fake {
         self.log(format!("store_github_token {project} {token}"))?;
         Ok(self.stored.borrow().clone())
     }
+    async fn removal_preview(&self, project: &str) -> Result<Value, ApiErr> {
+        self.log(format!("removal_preview {project}"))?;
+        Ok(json!({
+            "project": project,
+            "confirm_code": "3f9c1a7e",
+            "deletes": ["12 tickets and their attachments", "the sandbox"],
+            "keeps": ["the GitHub repository"],
+        }))
+    }
+    async fn remove_project(&self, project: &str, code: &str) -> Result<Value, ApiErr> {
+        self.log(format!("remove_project {project} {code}"))?;
+        Ok(json!({"project": project}))
+    }
     async fn hand_back(&self, id: &str) -> Result<String, ApiErr> {
         self.log(format!("hand_back {id}"))?;
         Ok(self
@@ -206,9 +219,10 @@ impl Fix {
     async fn run_jobs(&mut self) {
         for job in std::mem::take(&mut self.ui.jobs) {
             let m = match job {
-                Job::Project { .. } | Job::RefreshAgents { .. } | Job::StoreToken { .. } => {
-                    run_api_job(&&self.fake, &job).await
-                }
+                Job::Project { .. }
+                | Job::RefreshAgents { .. }
+                | Job::StoreToken { .. }
+                | Job::RemoveProject { .. } => run_api_job(&&self.fake, &job).await,
                 _ => run_tmux_job(&&self.tmux, &job),
             };
             if let Msg::Done { kind, result } = m {
@@ -3235,4 +3249,150 @@ async fn the_owners_own_keys_mark_the_ticket_touched() {
     f.type_str("hi").await;
     f.key(KeyCode::Enter).await;
     assert!(f.app.touched.contains_key("T-2"));
+}
+
+// ---- remove a project
+
+fn remove_fix() -> Fix {
+    let mut f = fix();
+    f.app.set_projects(vec![
+        json!({"name": "ann"}),
+        json!({"name": "bob"}),
+        json!({"name": "cid"}),
+    ]);
+    f.app.project = Some("bob".into());
+    f.layout.focus = Part::Left;
+    f
+}
+
+#[tokio::test]
+async fn d_on_a_project_opens_the_remove_box_with_the_preview_lines() {
+    let mut f = remove_fix();
+    f.key(KeyCode::Char('D')).await;
+    assert!(f.fake.calls().contains(&"removal_preview bob".to_string()));
+    let Some(Overlay::Remove(b)) = &f.ui.overlay else {
+        panic!("no remove box")
+    };
+    assert_eq!(b.project, "bob");
+    assert_eq!(b.deletes[0], "12 tickets and their attachments");
+    assert_eq!(b.keeps, vec!["the GitHub repository".to_string()]);
+}
+
+#[tokio::test]
+async fn remove_box_needs_the_exact_name() {
+    let mut f = remove_fix();
+    f.key(KeyCode::Char('D')).await;
+    f.type_str("Bob").await;
+    f.key(KeyCode::Enter).await;
+    let Some(Overlay::Remove(b)) = &f.ui.overlay else {
+        panic!("closed")
+    };
+    assert!(b.wrong);
+    assert_eq!(b.state, crate::tui::remove_box::RemoveState::Asking);
+    assert!(f.ui.jobs.is_empty());
+    for _ in 0..3 {
+        f.key(KeyCode::Backspace).await;
+    }
+    f.type_str("bob").await;
+    f.key(KeyCode::Enter).await;
+    assert_eq!(
+        f.ui.jobs,
+        vec![Job::RemoveProject {
+            project: "bob".into(),
+            code: "3f9c1a7e".into()
+        }]
+    );
+    let Some(Overlay::Remove(b)) = &f.ui.overlay else {
+        panic!("closed")
+    };
+    assert_eq!(b.state, crate::tui::remove_box::RemoveState::Removing);
+}
+
+#[tokio::test]
+async fn esc_cancels_and_removes_nothing() {
+    let mut f = remove_fix();
+    f.key(KeyCode::Char('D')).await;
+    f.type_str("bob").await;
+    f.key(KeyCode::Esc).await;
+    assert!(f.ui.overlay.is_none());
+    assert!(f.ui.jobs.is_empty());
+    assert!(
+        !f.fake
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("remove_project"))
+    );
+}
+
+fn removing_box(f: &mut Fix) {
+    let mut b = crate::tui::remove_box::RemoveBox::from_preview(&json!({
+        "project": "bob", "confirm_code": "3f9c1a7e", "deletes": [], "keeps": []
+    }))
+    .unwrap();
+    b.state = crate::tui::remove_box::RemoveState::Removing;
+    f.ui.overlay = Some(Overlay::Remove(b));
+}
+
+#[test]
+fn a_finished_removal_closes_with_a_toast_and_moves_the_board() {
+    let mut f = remove_fix();
+    removing_box(&mut f);
+    finish(
+        &mut f.app,
+        &mut f.ui,
+        DoneKind::Remove,
+        Ok("bob".into()),
+        f.now,
+    );
+    assert!(f.ui.overlay.is_none());
+    let shown = f.app.toasts.shown(f.now);
+    assert_eq!(shown[0].text, "removed bob");
+    assert_eq!(f.app.project.as_deref(), Some("cid"));
+    assert!(f.app.needs_reload);
+}
+
+#[test]
+fn a_failed_removal_stays_open_on_the_error() {
+    let mut f = remove_fix();
+    removing_box(&mut f);
+    let m = "deleting the sandbox failed: busy";
+    finish(
+        &mut f.app,
+        &mut f.ui,
+        DoneKind::Remove,
+        Err(m.into()),
+        f.now,
+    );
+    let Some(Overlay::Remove(b)) = &f.ui.overlay else {
+        panic!("closed")
+    };
+    assert_eq!(
+        b.state,
+        crate::tui::remove_box::RemoveState::Failed(m.into())
+    );
+    let mut b = b.clone();
+    assert_eq!(
+        b.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+        crate::tui::remove_box::RemoveOut::Cancel
+    );
+}
+
+#[tokio::test]
+async fn run_api_job_removes_the_project() {
+    let f = remove_fix();
+    let job = Job::RemoveProject {
+        project: "bob".into(),
+        code: "3f9c1a7e".into(),
+    };
+    let m = run_api_job(&&f.fake, &job).await;
+    assert!(
+        f.fake
+            .calls()
+            .contains(&"remove_project bob 3f9c1a7e".to_string())
+    );
+    let Msg::Done { kind, result } = m else {
+        panic!("not done")
+    };
+    assert_eq!(kind, DoneKind::Remove);
+    assert_eq!(result, Ok("bob".to_string()));
 }

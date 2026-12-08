@@ -645,3 +645,13 @@ fn a_one_cell_wobble_is_not_a_drag() {
     m.event(ev(left(MouseEventKind::Drag), 5, 3), &h, t0);
     assert!(m.card_drag().is_some());
 }
+
+#[test]
+fn capital_d_removes_on_the_projects_part_only() {
+    assert_eq!(
+        key_action(k('D'), ctx(Part::Left)),
+        Some(Action::RemoveProject)
+    );
+    assert_eq!(key_action(k('D'), ctx(Part::Board)), None);
+    assert!(KEYS.iter().any(|(key, _)| *key == "D"));
+}

@@ -17,6 +17,7 @@ pub mod mcp_panel;
 pub mod notify;
 pub mod pane;
 pub mod reader;
+pub mod remove_box;
 pub mod run;
 pub mod state;
 pub mod steps;

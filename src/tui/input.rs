@@ -45,6 +45,8 @@ pub enum Action {
     NewProject,
     /// `R`: refresh the owner's Claude setup in the project's sandboxes.
     RefreshAgents,
+    /// `D` on the projects part: remove the project (asks first).
+    RemoveProject,
     MoveCard(Dir),
     Edit,
     /// `e` on the projects part: the selected project's playbook in the owner's editor.
@@ -113,6 +115,7 @@ pub const KEYS: &[(&str, &str)] = &[
         "previous / next lane of the board (not in the agents view)",
     ),
     ("J / K", "next / previous project"),
+    ("D", "on the projects part: remove the project (asks first)"),
     ("tab", "next agent"),
     (
         "ctrl-h/j/k/l",
@@ -249,6 +252,7 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
             'N' if ctx.focus == Part::Board => NewTicket,
             'N' if ctx.focus == Part::Left => NewProject,
             'R' => RefreshAgents,
+            'D' if ctx.focus == Part::Left => RemoveProject,
             // the agents view's keys are its own: `H`/`L` move cards from the other parts only
             'H' | 'L' if on_live => return None,
             'H' => MoveCard(Dir::Left),

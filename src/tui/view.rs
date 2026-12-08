@@ -497,7 +497,7 @@ fn draw_toasts(f: &mut Frame, hits: &mut HitMap, app: &App) {
         let color = match t.kind {
             Kind::NeedsYou | Kind::Blocked | Kind::TokenExpiring => theme::NEEDS_YOU,
             Kind::InReview => theme::IN_REVIEW,
-            Kind::Done => theme::DONE,
+            Kind::Done | Kind::Removed => theme::DONE,
         };
         f.render_widget(Clear, r);
         let lines: Vec<Line> = wrapped

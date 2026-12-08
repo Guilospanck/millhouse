@@ -7,6 +7,7 @@ use crate::tui::input::typable;
 use crate::tui::layout::{Layout, Part};
 use crate::tui::mcp_panel::PanelOut;
 use crate::tui::reader::Out;
+use crate::tui::remove_box::{RemoveOut, RemoveState};
 use crate::tui::state::App;
 use crate::tui::token_box::TokenState;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -119,6 +120,18 @@ impl<A: ApiLike> Actor<A> {
                 }
                 ui.overlay = Some(Overlay::Token(b));
             }
+            Overlay::Remove(mut b) => match b.key(k) {
+                RemoveOut::None => ui.overlay = Some(Overlay::Remove(b)),
+                RemoveOut::Cancel => {}
+                RemoveOut::Confirm => {
+                    ui.jobs.push(Job::RemoveProject {
+                        project: b.project.clone(),
+                        code: b.code.clone(),
+                    });
+                    b.state = RemoveState::Removing;
+                    ui.overlay = Some(Overlay::Remove(b));
+                }
+            },
             Overlay::Mcp(mut p) => match p.key(k) {
                 PanelOut::None => ui.overlay = Some(Overlay::Mcp(p)),
                 PanelOut::Close => {}

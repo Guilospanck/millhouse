@@ -125,6 +125,14 @@ fn tree_rows(app: &App) -> Vec<Row> {
                 },
             ),
         ];
+        let removing = app
+            .projects
+            .iter()
+            .find(|p| p.get("name").and_then(Value::as_str) == Some(name.as_str()))
+            .is_some_and(|p| p.get("removing").is_some_and(|r| !r.is_null()));
+        if removing {
+            spans.push(Span::styled(" removing", theme::faint()));
+        }
         for (n, glyph, color) in [
             (asks, '◉', theme::NEEDS_YOU),
             (work, '●', theme::WORKING),

@@ -32,6 +32,8 @@ pub enum Kind {
     InReview,
     Done,
     TokenExpiring,
+    /// A project was removed.
+    Removed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
