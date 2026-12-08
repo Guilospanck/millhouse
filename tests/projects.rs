@@ -1405,3 +1405,62 @@ async fn a_marker_left_after_the_project_file_went_is_repaired() {
     assert_eq!(l.iter().find(|e| e.name == "bob").unwrap().removing, None);
     assert_eq!(new_ticket(&t.store, "bob").unwrap(), "bob/T-0001");
 }
+
+#[tokio::test]
+async fn the_leftover_repair_never_touches_a_registered_project_in_another_case() {
+    // After a failed removal of bob: `Bob` is not a leftover.
+    let (t, hooks) = removal_setup(true);
+    bob(&t);
+    hooks.answer("sandbox", Err("osh refused: busy".into()));
+    let c = code(&t, "bob").await;
+    failed(t.p.remove("bob", "bob", &c).await);
+    let marked = || read_removing(&t.dir, "bob");
+    let before = marked().unwrap();
+    assert!(matches!(
+        t.p.remove("Bob", "Bob", "").await,
+        Err(ProjectError::NotFound(_))
+    ));
+    assert_eq!(marked(), Some(before));
+    assert!(t.dir.join("bob.toml").exists());
+
+    // While a removal of bob is running.
+    let (t, hooks) = removal_setup(true);
+    bob(&t);
+    let go = hooks.hold_stop();
+    let c = code(&t, "bob").await;
+    let p = t.p.clone();
+    let first = tokio::spawn(async move { p.remove("bob", "bob", &c).await });
+    let marker = removing_path(&t.dir, "bob");
+    eventually("the marker", async || marker.exists()).await;
+    let r = t.p.remove("Bob", "Bob", "").await;
+    assert!(
+        matches!(
+            r,
+            Err(ProjectError::NotFound(_) | ProjectError::Removing(_))
+        ),
+        "{r:?}"
+    );
+    assert!(marker.exists());
+    assert_eq!(
+        read_removing(&t.dir, "bob").unwrap().step,
+        RemovalStep::StopRuns
+    );
+    go.notify_one();
+    first.await.unwrap().unwrap();
+    bob_gone(&t);
+}
+
+#[tokio::test]
+async fn a_removal_that_cannot_read_the_project_records_why() {
+    let (t, hooks) = removal_setup(true);
+    bob(&t);
+    let c = code(&t, "bob").await;
+    std::fs::write(t.path().join("ticket-numbers.toml"), "not = [toml").unwrap();
+    let (step, reason) = failed(t.p.remove("bob", "bob", &c).await);
+    assert_eq!(step, RemovalStep::StopRuns);
+    assert_eq!(reason, "could not read the project's tickets and files");
+    let mark = read_removing(&t.dir, "bob").unwrap();
+    assert_eq!(mark.error.as_deref(), Some(reason.as_str()));
+    assert!(hooks.calls().is_empty());
+    assert!(t.dir.join("bob.toml").exists());
+}

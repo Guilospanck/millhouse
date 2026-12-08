@@ -3,7 +3,8 @@
 
 use super::{
     Inner, ProjectError, Projects, RemovalStep, RemovingMark, blocking, clear_removing,
-    context_key, is_removing, project_names, read_project, read_removing, write_removing,
+    context_key, is_removing, name_taken, project_names, read_project, read_removing,
+    write_removing,
 };
 use crate::gh::github_slug;
 use crate::runner_state::Teardown;
@@ -102,14 +103,15 @@ impl Drop for Running {
 
 /// Deletes the removal marker of `name` when its project file is gone (a removal that
 /// stopped after deleting the file); a marker next to a project file stays.
-pub(crate) fn clear_leftover_marker(dir: &std::path::Path, name: &str) -> std::io::Result<()> {
-    if read_project(dir, name)
+pub(crate) fn clear_leftover_marker(dir: &std::path::Path, name: &str) -> std::io::Result<bool> {
+    // Any case: on a case-insensitive filesystem `Bob.removing` is `bob.removing`.
+    if name_taken(dir, name)
         .map_err(std::io::Error::other)?
         .is_some()
     {
-        return Ok(());
+        return Ok(false);
     }
-    clear_removing(dir, name)
+    clear_removing(dir, name).map(|()| true)
 }
 
 /// What a removal of a project would find: the preview's facts and the removal's input.
@@ -368,12 +370,15 @@ impl Projects {
         code: &str,
     ) -> Result<Removed, ProjectError> {
         let (dir, n) = (self.inner.dir.clone(), name.to_string());
-        let (file, marked) =
-            blocking(move || read_project(&dir, &n).map(|f| (f.is_some(), is_removing(&dir, &n))))
-                .await?
-                .map_err(ProjectError::Io)?;
+        let (file, taken, marked) = blocking(move || {
+            let file = read_project(&dir, &n)?.is_some();
+            Ok::<_, String>((file, name_taken(&dir, &n)?, is_removing(&dir, &n)))
+        })
+        .await?
+        .map_err(ProjectError::Io)?;
         if !file {
-            if marked {
+            // Only when no project of the name is registered in any case.
+            if taken.is_none() && marked {
                 return self.clear_leftover(name, confirm).await;
             }
             return Err(ProjectError::NotFound(format!("no project {name}")));
@@ -426,7 +431,20 @@ impl Projects {
         // the project, so the ticket ids read next are all of them.
         let s = step(RemovalStep::StopRuns);
         s.begin().await?;
-        let f = self.facts(name).await?;
+        let f = match self.facts(name).await {
+            Ok(f) => f,
+            Err(e) => {
+                let reason = match e {
+                    // The detail may name files; log it here, never send it.
+                    ProjectError::Io(m) => {
+                        eprintln!("millhouse: removing {name}: {m}");
+                        "could not read the project's tickets and files".to_string()
+                    }
+                    e => e.to_string(),
+                };
+                return Err(s.fail(reason).await);
+            }
+        };
         let done = lines(&f).0;
         let shared = f.sandbox_shared_with.is_some();
         let r = match self.teardown() {
@@ -544,25 +562,29 @@ impl Projects {
                 "confirm must be exactly the project name {name}"
             )));
         }
+        let _guard = self.inner.lock.lock().await;
         if self
             .inner
             .removals
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains_key(name)
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(name))
         {
             return Err(ProjectError::Removing(format!(
                 "a removal of {name} is already running"
             )));
         }
-        let _guard = self.inner.lock.lock().await;
         let (dir, n) = (self.inner.dir.clone(), name.to_string());
-        blocking(move || clear_leftover_marker(&dir, &n))
+        let cleared = blocking(move || clear_leftover_marker(&dir, &n))
             .await?
             .map_err(|e| ProjectError::RemoveFailed {
                 step: RemovalStep::Files,
                 reason: format!("could not delete: projects/{name}.removing ({})", e.kind()),
             })?;
+        if !cleared {
+            return Err(ProjectError::NotFound(format!("no project {name}")));
+        }
         self.changed();
         Ok(Removed {
             project: name.to_string(),
@@ -636,16 +658,23 @@ impl Step<'_> {
 
     /// `r` of this step: a failure is written into the marker and answered.
     async fn end(&self, r: Result<(), String>) -> Result<(), ProjectError> {
-        let Err(reason) = r else { return Ok(()) };
+        match r {
+            Ok(()) => Ok(()),
+            Err(reason) => Err(self.fail(reason).await),
+        }
+    }
+
+    /// This step failed for `reason`: written into the marker, and the answer.
+    async fn fail(&self, reason: String) -> ProjectError {
         let reason = self.projects.scrub(&reason);
         if let Err(e) = self.write(Some(reason.clone())).await {
             eprintln!("millhouse: removing {}: marker: {e}", self.name);
         }
         self.projects.changed();
-        Err(ProjectError::RemoveFailed {
+        ProjectError::RemoveFailed {
             step: self.step,
             reason,
-        })
+        }
     }
 }
 
