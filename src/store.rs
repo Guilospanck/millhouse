@@ -4007,7 +4007,7 @@ mod tests {
                     TicketEntry::Broken { id, .. } => id,
                 })
                 .collect();
-            assert_eq!(ids, [kept.id.clone()]);
+            assert_eq!(ids, std::slice::from_ref(&kept.id));
             assert!(!s.lock().seen.contains_key(&b.id));
             assert!(s.lock().seen.contains_key(&kept.id));
             s.remove_project("bob").unwrap();
