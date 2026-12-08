@@ -159,6 +159,7 @@ async fn lists_all_tools() {
         "create_project",
         "add_project",
         "refresh_agent_setup",
+        "remove_project",
     ];
     want.sort();
     assert_eq!(names, want);
@@ -793,7 +794,12 @@ async fn start_with_sync(
         view_limit: Duration::from_secs(2),
     };
     let (changes, _) = broadcast::channel(16);
-    let mut projects = Projects::new(&home, store.clone(), &cfg, gh, changes.clone());
+    // A running runner whose teardown answers Ok, so a removal can finish.
+    let status = RunnerStatus::default();
+    status.set_running();
+    status.set_project_teardown(Some(std::sync::Arc::new(|_| Box::pin(async { Ok(()) }))));
+    let mut projects =
+        Projects::new(&home, store.clone(), &cfg, gh, changes.clone()).with_runner(status.clone());
     if let Some((setup, existing)) = sync {
         projects = projects
             .with_agent_setup(setup)
@@ -811,7 +817,7 @@ async fn start_with_sync(
             dir.path().to_path_buf(),
             changes,
             HostPaths::default(),
-            RunnerStatus::default(),
+            status,
             None,
             Some(projects),
         ),
@@ -848,6 +854,40 @@ async fn create_and_list_projects_over_mcp() {
         .await,
     );
     assert_eq!(a["project"]["name"], "bar");
+}
+
+#[tokio::test]
+async fn remove_project_previews_then_removes() {
+    let s = start_with_projects("exit 0").await;
+    let c = connect(&s).await;
+    call(
+        &c,
+        "add_project",
+        json!({"name": "bar", "context": "personal"}),
+    )
+    .await;
+    let v = json_of(&call(&c, "remove_project", json!({"name": "bar"})).await);
+    let code = v["confirm_code"].as_str().unwrap().to_string();
+    assert_eq!(
+        v["next"],
+        "show this to the owner; to remove it, call remove_project again with confirm set to \"bar\" and code set to \"<code>\""
+            .replace("<code>", &code)
+    );
+    let r = call(&c, "remove_project", json!({"name": "bar", "code": code})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("nothing was removed"), "{r:?}");
+    let r = call(
+        &c,
+        "remove_project",
+        json!({"name": "bar", "confirm": "bar", "code": code}),
+    )
+    .await;
+    assert_ne!(r.is_error, Some(true), "{r:?}");
+    let l = json_of(&call(&c, "list_projects", json!({})).await);
+    assert!(
+        l.as_array().unwrap().iter().all(|p| p["name"] != "bar"),
+        "{l}"
+    );
 }
 
 #[tokio::test]

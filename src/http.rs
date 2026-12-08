@@ -21,7 +21,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
@@ -492,6 +492,11 @@ pub fn router_with_terminals(
         )
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/existing", post(add_project))
+        .route(
+            "/projects/{name}",
+            delete(remove_project).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/projects/{name}/removal", get(removal_preview))
         .route("/projects/{name}/agent-setup", post(refresh_agent_setup))
         .route(
             "/projects/{name}/github-token",
@@ -699,6 +704,30 @@ async fn refresh_agent_setup(
 ) -> Result<Response, ApiError> {
     let rows = projects_of(&s)?.refresh_agent_setup_listed(&name).await?;
     Ok(Json(rows).into_response())
+}
+
+async fn removal_preview(
+    State(s): State<AppState>,
+    ApiPath(name): ApiPath<String>,
+) -> Result<Response, ApiError> {
+    let p = projects_of(&s)?.removal_preview(&name).await?;
+    Ok(Json(p).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveBody {
+    confirm: String,
+    code: String,
+}
+
+async fn remove_project(
+    State(s): State<AppState>,
+    ApiPath(name): ApiPath<String>,
+    ApiJson(b): ApiJson<RemoveBody>,
+) -> Result<Response, ApiError> {
+    let done = projects_of(&s)?.remove(&name, &b.confirm, &b.code).await?;
+    Ok(Json(done).into_response())
 }
 
 /// The token is in this body only; it is never logged or echoed.

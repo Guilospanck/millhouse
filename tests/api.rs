@@ -2951,6 +2951,166 @@ repo_url_template = "https://github.com/acme/{project}.git"
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(v["error"], "projects are not available on this server");
     }
+
+    /// An app with Projects wired to `status` (whose teardown the caller sets) and one
+    /// registered project `bob` with one ticket.
+    fn removal_app(status: &RunnerStatus) -> App {
+        let a = app();
+        let home = a._dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let cfg: Config = toml::from_str(CFG).unwrap();
+        let gh = Gh {
+            program: home.join("gh"),
+            create_limit: Duration::from_secs(2),
+            view_limit: Duration::from_secs(2),
+        };
+        let projects = Projects::new(&home, a.store.clone(), &cfg, gh, a.changes.clone())
+            .with_runner(status.clone());
+        let app = millhouse::http::router_with_projects(
+            a.store.clone(),
+            TOKEN.to_string(),
+            a.web.clone(),
+            a.changes.clone(),
+            millhouse::mcp::HostPaths::default(),
+            status.clone(),
+            None,
+            Some(projects),
+        );
+        let a = App { app, ..a };
+        ticket_in(&a, "bob", None, "personal");
+        a
+    }
+
+    fn teardown_with(r: Result<(), String>) -> millhouse::runner_state::ProjectTeardown {
+        Arc::new(move |t| {
+            let r = match (&t, &r) {
+                (millhouse::runner_state::Teardown::Sandbox { .. }, Err(e)) => Err(e.clone()),
+                _ => Ok(()),
+            };
+            Box::pin(async move { r })
+        })
+    }
+
+    fn running_status(r: Result<(), String>) -> RunnerStatus {
+        let s = RunnerStatus::default();
+        s.set_running();
+        s.set_project_teardown(Some(teardown_with(r)));
+        s
+    }
+
+    async fn preview_code(a: &App, name: &str) -> String {
+        let (s, v) = send_json(
+            &a.app,
+            req(
+                "GET",
+                &format!("/api/projects/{name}/removal"),
+                Body::empty(),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v["confirm_code"].as_str().unwrap().to_string()
+    }
+
+    fn delete_req(name: &str, body: Value) -> Request<Body> {
+        json_req("DELETE", &format!("/api/projects/{name}"), body)
+    }
+
+    #[tokio::test]
+    async fn removal_preview_then_delete_removes_the_project() {
+        let a = removal_app(&running_status(Ok(())));
+        let (s, _) = send_json(
+            &a.app,
+            req("GET", "/api/projects/nope/removal", Body::empty()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let (s, v) = send_json(
+            &a.app,
+            req("GET", "/api/projects/bob/removal", Body::empty()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["sandbox"], "mh-p-bob");
+        let c = v["confirm_code"].as_str().unwrap().to_string();
+        assert_eq!(c.len(), 8);
+        assert_eq!(v["deletes"][0], "1 ticket and its attachments");
+        // The name must match exactly.
+        let (s, _) = send_json(
+            &a.app,
+            delete_req("bob", json!({"confirm": "Bob", "code": c})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        // That attempt spent the code.
+        let (s, v) = send_json(
+            &a.app,
+            delete_req("bob", json!({"confirm": "bob", "code": c})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(v["error"], millhouse::projects::CODE_REFUSED);
+        let c2 = preview_code(&a, "bob").await;
+        let (s, _) = send_json(
+            &a.app,
+            delete_req("bob", json!({"confirm": "bob", "code": c2, "x": 1})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let c3 = preview_code(&a, "bob").await;
+        let (s, v) = send_json(
+            &a.app,
+            delete_req("bob", json!({"confirm": "bob", "code": c3})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["project"], "bob");
+        let (_, v) = send_json(&a.app, req("GET", "/api/projects", Body::empty())).await;
+        assert!(
+            v.as_array().unwrap().iter().all(|p| p["name"] != "bob"),
+            "{v}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_removal_says_the_step() {
+        let a = removal_app(&running_status(Err("osh refused: busy".into())));
+        let c = preview_code(&a, "bob").await;
+        let (s, v) = send_json(
+            &a.app,
+            delete_req("bob", json!({"confirm": "bob", "code": c})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_GATEWAY, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("deleting the sandbox failed: "),
+            "{v}"
+        );
+    }
+
+    #[tokio::test]
+    async fn answer_to_a_removing_projects_ticket_is_a_conflict() {
+        let status = running_status(Ok(()));
+        status.set_answerer(Some(Arc::new(|_, _| {
+            Box::pin(async { Err(millhouse::runner::AnswerError::Removing("bob".into())) })
+        })));
+        let a = removal_app(&status);
+        let id = ticket_in(&a, "bob", None, "personal");
+        let (s, v) = send_json(
+            &a.app,
+            json_req(
+                "POST",
+                &format!("/api/tickets/{id}/answer"),
+                json!({"text": "yes"}),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        assert_eq!(v["error"], "project bob is being removed");
+    }
 }
 
 mod usage {

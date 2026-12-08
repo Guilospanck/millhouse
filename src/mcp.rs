@@ -117,6 +117,19 @@ pub struct CreateParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveProjectParams {
+    /// The project's name.
+    pub name: String,
+    /// The project's name again, to confirm. Leave out for a preview.
+    #[serde(default)]
+    pub confirm: Option<String>,
+    /// The confirm_code from the preview. Leave out for a preview.
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct ProjectParams {
     /// The project's name.
     pub project: String,
@@ -724,6 +737,45 @@ impl TicketTools {
             }
         };
         self.tracked("add_project", None, fut).await
+    }
+
+    #[tool(
+        description = "Remove a project for good: stops its agents and deletes its tickets, its osh sandbox, saved runs and osh's copy of its GitHub token; the GitHub repo is kept. First call it with only name: that deletes nothing and returns what would be deleted and kept, with a confirm_code. Show that to the owner; only when the owner agrees, call it again with confirm set to the name and code set to the confirm_code (valid 5 minutes, once)."
+    )]
+    async fn remove_project(
+        &self,
+        Parameters(p): Parameters<RemoveProjectParams>,
+    ) -> CallToolResult {
+        let fut = async {
+            let s = match self.projects() {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            match (p.confirm, p.code) {
+                (None, None) => match s.removal_preview(&p.name).await {
+                    Ok(pre) => {
+                        let mut v = match serde_json::to_value(&pre) {
+                            Ok(v) => v,
+                            Err(_) => return fail("internal error"),
+                        };
+                        v["next"] = serde_json::Value::String(format!(
+                            "show this to the owner; to remove it, call remove_project again with confirm set to \"{}\" and code set to \"{}\"",
+                            p.name, pre.confirm_code
+                        ));
+                        ok_json(&v)
+                    }
+                    Err(e) => project_fail(e),
+                },
+                (Some(confirm), Some(code)) => match s.remove(&p.name, &confirm, &code).await {
+                    Ok(r) => ok_json(&r),
+                    Err(e) => project_fail(e),
+                },
+                _ => fail(
+                    "give both confirm and code from a preview, or neither; nothing was removed",
+                ),
+            }
+        };
+        self.tracked("remove_project", None, fut).await
     }
 
     #[tool(
