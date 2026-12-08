@@ -152,6 +152,15 @@ enum ProjectCmd {
         #[arg(long)]
         description: Option<String>,
     },
+    /// Remove a project: stops its agents and deletes its tickets, its osh sandbox, saved
+    /// runs and osh's copy of its GitHub token (the GitHub repo is kept). Asks you to type
+    /// the name first.
+    Remove {
+        name: String,
+        /// Do not ask (needed when stdin is not a terminal).
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -304,6 +313,8 @@ const ANSWER_WAIT: Duration = Duration::from_secs(30);
 const ANSWER_REPLY_MAX: u64 = 1 << 20;
 /// Above `gh`'s own 60 second limit on the server.
 const PROJECT_WAIT: Duration = Duration::from_secs(90);
+/// Above the server's stop wait, osh call limit and secret limit together.
+const REMOVE_WAIT: Duration = Duration::from_secs(360);
 
 /// Sends one request to the running server; a non 2xx reply becomes the server's `error`
 /// text. Returns the parsed JSON body.
@@ -427,8 +438,87 @@ fn render_projects(entries: &[serde_json::Value]) -> String {
     out
 }
 
+/// The server's removal preview as lines: its `deletes` and `keeps`, never our own.
+fn removal_text(v: &serde_json::Value) -> String {
+    let lines = |key: &str| -> String {
+        v[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l.as_str())
+            .map(|l| format!("  - {l}\n"))
+            .collect()
+    };
+    let mut out = format!(
+        "remove project {} ({})\n",
+        v["project"].as_str().unwrap_or("-"),
+        v["context"].as_str().unwrap_or("-")
+    );
+    if let Some(u) = v["unfinished"].as_str() {
+        out.push_str(u);
+        out.push('\n');
+    }
+    out.push_str("deletes:\n");
+    out.push_str(&lines("deletes"));
+    out.push_str("keeps:\n");
+    out.push_str(&lines("keeps"));
+    out
+}
+
+/// Without a terminal and without `--yes` a removal is refused.
+fn remove_refusal(yes: bool, interactive: bool) -> Option<&'static str> {
+    (!yes && !interactive)
+        .then_some("refusing: stdin is not a terminal; pass --yes to remove without asking")
+}
+
+async fn remove_project(name: &str, yes: bool) -> std::io::Result<ExitCode> {
+    if let Some(r) = remove_refusal(yes, std::io::stdin().is_terminal()) {
+        eprintln!("{r}");
+        return Ok(ExitCode::from(2));
+    }
+    if !millhouse::projects::valid_name(name) {
+        return Err(std::io::Error::other(format!(
+            "invalid project name: {name}"
+        )));
+    }
+    let v = call_server(
+        "GET",
+        &format!("/api/projects/{name}/removal"),
+        None,
+        ANSWER_WAIT,
+    )
+    .await?;
+    print!("{}", removal_text(&v));
+    if !yes {
+        let mut out = std::io::stdout();
+        if !millhouse::reset::ask_typed(name, &mut std::io::stdin().lock(), &mut out)? {
+            println!("aborted; nothing was done");
+            return Ok(ExitCode::FAILURE);
+        }
+    }
+    let body = serde_json::json!({"confirm": name, "code": v["confirm_code"]});
+    match call_server(
+        "DELETE",
+        &format!("/api/projects/{name}"),
+        Some(&body),
+        REMOVE_WAIT,
+    )
+    .await
+    {
+        Ok(_) => {
+            println!("removed {name}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
 async fn project(command: ProjectCmd) -> std::io::Result<ExitCode> {
     match command {
+        ProjectCmd::Remove { name, yes } => return remove_project(&name, yes).await,
         ProjectCmd::List => {
             let v = call_server("GET", "/api/projects", None, ANSWER_WAIT).await?;
             print!(
@@ -908,6 +998,63 @@ mod tests {
         let req = seen.await.unwrap();
         assert!(req.starts_with("POST /api/projects HTTP/1.1"), "{req}");
         assert!(req.contains("Authorization: Bearer tok"), "{req}");
+        let sent = req.split_once("\r\n\r\n").unwrap().1;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(sent).unwrap(),
+            body
+        );
+    }
+
+    #[test]
+    fn removal_text_prints_the_servers_lines() {
+        let v = serde_json::json!({
+            "project": "bob", "context": "personal",
+            "deletes": ["12 tickets and their attachments", "2 running agents are stopped"],
+            "keeps": ["the GitHub repo https://github.com/Guilospanck/bob.git"]
+        });
+        let t = removal_text(&v);
+        assert!(t.contains("remove project bob (personal)"), "{t}");
+        assert!(
+            t.contains("deletes:\n  - 12 tickets and their attachments"),
+            "{t}"
+        );
+        assert!(
+            t.contains("keeps:\n  - the GitHub repo https://github.com/Guilospanck/bob.git"),
+            "{t}"
+        );
+        let mut v2 = v.clone();
+        v2["unfinished"] = "a removal was left unfinished".into();
+        assert!(removal_text(&v2).contains("\na removal was left unfinished\ndeletes:"));
+    }
+
+    #[test]
+    fn remove_needs_a_terminal_or_yes() {
+        assert!(remove_refusal(false, false).unwrap().contains("pass --yes"));
+        assert!(remove_refusal(true, false).is_none());
+        assert!(remove_refusal(false, true).is_none());
+    }
+
+    #[tokio::test]
+    async fn api_request_sends_delete_with_its_body() {
+        let (l, port) = listener().await;
+        let seen = capture(l).await;
+        let body = serde_json::json!({"confirm": "bob", "code": "3f9c1a7e"});
+        api_request(
+            port,
+            "tok",
+            "DELETE",
+            "/api/projects/bob",
+            Some(&body),
+            Duration::from_secs(5),
+            1024,
+        )
+        .await
+        .unwrap();
+        let req = seen.await.unwrap();
+        assert!(
+            req.starts_with("DELETE /api/projects/bob HTTP/1.1"),
+            "{req}"
+        );
         let sent = req.split_once("\r\n\r\n").unwrap().1;
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(sent).unwrap(),

@@ -184,6 +184,16 @@ fn remove(p: &Path) -> io::Result<()> {
     }
 }
 
+/// Ask the user to type `word`: writes `type {word} to continue: `, reads one line, and is
+/// true only when the trimmed line is exactly `word`.
+pub fn ask_typed(word: &str, input: &mut dyn BufRead, out: &mut dyn Write) -> io::Result<bool> {
+    write!(out, "type {word} to continue: ")?;
+    out.flush()?;
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    Ok(line.trim() == word)
+}
+
 /// Run the reset. `stop` stops the server and `start` starts it again (its result is the
 /// line to print); both are injected so tests touch no real server. After the stop the
 /// serve lock is taken (so no server starts meanwhile), the plan is made again under it
@@ -212,15 +222,9 @@ pub fn run(
     }
     let shown = plan(home, tickets_dir);
     print_plan(&shown, tickets_dir, out)?;
-    if !yes {
-        write!(out, "type reset to continue: ")?;
-        out.flush()?;
-        let mut line = String::new();
-        input.read_line(&mut line)?;
-        if line.trim() != "reset" {
-            writeln!(out, "aborted; nothing was done")?;
-            return Ok(EXIT_FAILED);
-        }
+    if !yes && !ask_typed("reset", input, out)? {
+        writeln!(out, "aborted; nothing was done")?;
+        return Ok(EXIT_FAILED);
     }
     match stop() {
         Ok(Stopped::NotRunning) => {
@@ -776,6 +780,19 @@ mod tests {
         .unwrap();
         assert_eq!(code, EXIT_REFUSED);
         assert!(p.delete.iter().all(|d| d.exists()));
+    }
+
+    #[test]
+    fn ask_typed_needs_the_exact_word() {
+        let mut out = Vec::new();
+        assert!(ask_typed("bob", &mut &b"bob\n"[..], &mut out).unwrap());
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("type bob to continue: ")
+        );
+        assert!(!ask_typed("bob", &mut &b"Bob\n"[..], &mut Vec::new()).unwrap());
+        assert!(!ask_typed("bob", &mut &b""[..], &mut Vec::new()).unwrap());
     }
 
     #[test]
