@@ -397,6 +397,34 @@ impl RunnerState {
         Ok(())
     }
 
+    /// Drop every run record and kept ticket state of a ticket of `project` (by the parsed
+    /// id, so no other project is touched), persisted once; nothing to drop writes nothing.
+    /// Returns the dropped ids, sorted, each once. On a write error the in-memory state is
+    /// left unchanged.
+    pub fn remove_project(&self, project: &str) -> io::Result<Vec<String>> {
+        let of_project = |id: &String| {
+            id.parse::<crate::ticket_id::TicketId>()
+                .is_ok_and(|t| t.project == project)
+        };
+        let mut g = self.lock();
+        let dropped: BTreeSet<String> = g
+            .runs
+            .keys()
+            .chain(g.tickets.keys())
+            .filter(|id| of_project(id))
+            .cloned()
+            .collect();
+        if dropped.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut next = g.clone();
+        next.runs.retain(|id, _| !dropped.contains(id));
+        next.tickets.retain(|id, _| !dropped.contains(id));
+        self.persist(&next)?;
+        *g = next;
+        Ok(dropped.into_iter().collect())
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Data> {
         self.inner.records.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -649,6 +677,38 @@ mod tests {
         assert_eq!(s2.ticket("T-1").queue, vec![q]);
         assert_eq!(s2.ticket("T-2"), TicketState::default());
         assert!(s2.all().is_empty());
+    }
+
+    #[test]
+    fn remove_project_drops_runs_and_kept_state_of_its_tickets() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("state.json");
+        let s = RunnerState::open(p.clone()).unwrap();
+        s.put(rec("bob/T-0001")).unwrap();
+        s.put(rec("bobby/T-0001")).unwrap();
+        s.update_ticket("bob/T-0001", |t| t.start = Some(Mode::Quick))
+            .unwrap();
+        s.update_ticket("bob/T-0002", |t| {
+            t.queue.push(Queued {
+                text: "later".into(),
+                target: None,
+                queued_at: OffsetDateTime::UNIX_EPOCH,
+                images: vec![],
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            s.remove_project("bob").unwrap(),
+            ["bob/T-0001", "bob/T-0002"]
+        );
+        let s2 = RunnerState::open(p.clone()).unwrap();
+        assert_eq!(s2.all(), vec![rec("bobby/T-0001")]);
+        assert_eq!(s2.ticket("bob/T-0002"), TicketState::default());
+        assert_eq!(s2.ticket("bob/T-0001"), TicketState::default());
+        let before = std::fs::metadata(&p).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(s2.remove_project("nope").unwrap().is_empty());
+        assert_eq!(std::fs::metadata(&p).unwrap().modified().unwrap(), before);
     }
 
     #[test]

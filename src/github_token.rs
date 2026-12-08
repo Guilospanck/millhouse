@@ -261,15 +261,36 @@ pub fn read_stored(home: &Path) -> Vec<StoredToken> {
         .unwrap_or_default()
 }
 
+/// Held across each read-modify-write of the tokens file, so in this process no entry is
+/// lost to a change made at the same time.
+static TOKENS_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Records (or replaces) the token of `project`, as a 0600 file via a rename.
 pub fn record_stored(home: &Path, t: StoredToken) -> io::Result<()> {
-    // One read-modify-write at a time in this process, so no entry is lost.
-    static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = TOKENS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = read_stored(home);
     all.retain(|x| x.project != t.project);
     all.push(t);
+    write_stored(home, all)
+}
+
+/// Drops the token record of `project`. No file, or no entry for it, is fine and writes
+/// nothing. The token itself (in osh) is not touched.
+pub fn forget_stored(home: &Path, project: &str) -> io::Result<()> {
+    let _guard = TOKENS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = read_stored(home);
+    let before = all.len();
+    all.retain(|x| x.project != project);
+    if all.len() == before {
+        return Ok(());
+    }
+    write_stored(home, all)
+}
+
+/// Replace the tokens file with `all`: a 0600 temporary file, then a rename. The caller
+/// holds `TOKENS_WRITE`.
+fn write_stored(home: &Path, all: Vec<StoredToken>) -> io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let text =
         toml::to_string(&TokensFile { token: all }).map_err(|e| io::Error::other(e.to_string()))?;
     let path: PathBuf = home.join(TOKENS_FILE);
@@ -499,5 +520,24 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(read_stored(d.path()).len(), 8);
+    }
+
+    #[test]
+    fn forget_stored_drops_only_that_project() {
+        let d = tempfile::tempdir().unwrap();
+        let tok = |p: &str| StoredToken {
+            project: p.into(),
+            secret: format!("S_{p}"),
+            stored_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        record_stored(d.path(), tok("bob")).unwrap();
+        record_stored(d.path(), tok("ann")).unwrap();
+        forget_stored(d.path(), "bob").unwrap();
+        assert_eq!(read_stored(d.path()), vec![tok("ann")]);
+        forget_stored(d.path(), "bob").unwrap();
+        assert_eq!(read_stored(d.path()), vec![tok("ann")]);
+        let e = tempfile::tempdir().unwrap();
+        forget_stored(e.path(), "bob").unwrap();
+        assert!(!e.path().join(TOKENS_FILE).exists());
     }
 }

@@ -209,6 +209,50 @@ impl Transcripts {
         fs::rename(from, to)
     }
 
+    /// The entries of `runs/` that belong to tickets of `project` (by their flat name, so a
+    /// project whose name differs only by `.`, `_`, `-` or case is never matched). A missing
+    /// `runs/` has none; entries that are no flat ticket name are never matched.
+    fn project_entries(&self, project: &str) -> Vec<fs::DirEntry> {
+        let Ok(entries) = fs::read_dir(self.home.join(RUNS_DIR)) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .and_then(TicketId::from_flat)
+                    .is_some_and(|id| id.project == project)
+            })
+            .collect()
+    }
+
+    /// Whether any ticket of `project` has saved runs.
+    pub fn has_project(&self, project: &str) -> bool {
+        !self.project_entries(project).is_empty()
+    }
+
+    /// Remove the saved runs of every ticket of `project`. A link is removed itself, never
+    /// followed. Returns the entries that could not be removed, as `runs/<flat>` (never an
+    /// absolute path); a missing `runs/` is nothing to remove.
+    pub fn remove_project(&self, project: &str) -> Vec<String> {
+        let mut failed = Vec::new();
+        for e in self.project_entries(project) {
+            // `DirEntry::file_type` does not follow a link.
+            let is_dir = e.file_type().is_ok_and(|ft| ft.is_dir());
+            let r = if is_dir {
+                fs::remove_dir_all(e.path())
+            } else {
+                fs::remove_file(e.path())
+            };
+            if r.is_err() {
+                failed.push(format!("{RUNS_DIR}/{}", e.file_name().to_string_lossy()));
+            }
+        }
+        failed.sort();
+        failed
+    }
+
     fn run_dir(&self, ticket: &str, run_start: &str) -> io::Result<PathBuf> {
         Ok(self
             .ticket_dir(ticket)?
@@ -1275,5 +1319,62 @@ mod tests {
         assert_eq!(t.runs("b/T-0001").len(), 1);
         assert!(t.runs("a/T-0003").is_empty());
         t.rename_ticket("a/T-0009", "b/T-0002").unwrap();
+    }
+
+    #[test]
+    fn remove_project_deletes_only_its_tickets_runs() {
+        let d = tempfile::tempdir().unwrap();
+        let runs = d.path().join(RUNS_DIR);
+        for name in [
+            "bob-T-0001/x",
+            "bob-T-0002",
+            "bobby-T-0001",
+            "a_db-T-0001",
+            "a__b-T-0001",
+            "notes",
+        ] {
+            fs::create_dir_all(runs.join(name)).unwrap();
+        }
+        // A link into another project's runs is removed, never followed.
+        std::os::unix::fs::symlink(runs.join("bobby-T-0001"), runs.join("bob-T-0003")).unwrap();
+        let t = Transcripts::new(d.path());
+        assert!(t.has_project("bob"));
+        assert!(!t.has_project("Bob"));
+        assert_eq!(t.remove_project("bob"), Vec::<String>::new());
+        let mut left: Vec<String> = fs::read_dir(&runs)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            ["a__b-T-0001", "a_db-T-0001", "bobby-T-0001", "notes"]
+        );
+        assert!(runs.join("bobby-T-0001").is_dir());
+        assert_eq!(t.remove_project("a.b"), Vec::<String>::new());
+        assert!(!runs.join("a_db-T-0001").exists());
+        assert!(runs.join("a__b-T-0001").is_dir());
+        assert!(!t.has_project("bob"));
+        assert!(t.has_project("a_b"));
+        // No runs folder at all.
+        let e = tempfile::tempdir().unwrap();
+        let t = Transcripts::new(e.path());
+        assert!(!t.has_project("bob"));
+        assert!(t.remove_project("bob").is_empty());
+    }
+
+    #[test]
+    fn remove_project_dir_it_cannot_remove_is_named_relative_to_home() {
+        let d = tempfile::tempdir().unwrap();
+        let runs = d.path().join(RUNS_DIR);
+        fs::create_dir_all(runs.join("bob-T-0001/r")).unwrap();
+        fs::write(runs.join("bob-T-0001/r/f"), "x").unwrap();
+        // A folder that cannot be changed keeps what is in it.
+        let locked = runs.join("bob-T-0001/r");
+        fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o500)).unwrap();
+        let t = Transcripts::new(d.path());
+        let failed = t.remove_project("bob");
+        fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        assert_eq!(failed, ["runs/bob-T-0001"]);
     }
 }
