@@ -121,7 +121,15 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
         ),
         Overlay::Project(p) => ("new project".into(), project_lines(p)),
         Overlay::Token(b) => (b.title(), token_lines(b, text_w(f.area()))),
-        Overlay::Remove(b) => (format!("remove {}", b.project), remove_lines(b, app)),
+        Overlay::Remove(b) => (
+            format!("remove {}", b.project),
+            remove_lines(
+                b,
+                app,
+                text_w(f.area()),
+                f.area().height.saturating_sub(4) as usize,
+            ),
+        ),
     };
     let area = f.area();
     // the key list has long lines
@@ -235,18 +243,56 @@ fn wrap(text: &str, w: usize, indent: &str) -> Vec<String> {
     out
 }
 
-/// The remove-project popup: what goes, what stays, and the prompt or the progress.
-fn remove_lines(b: &RemoveBox, app: &App) -> Vec<Line<'static>> {
+/// `wrap`, but a word longer than a line (a URL) is cut into pieces that fit.
+fn wrap_hard(text: &str, w: usize, indent: &str) -> Vec<String> {
+    let piece = w.saturating_sub(indent.chars().count()).max(1);
+    let spaced: Vec<String> = text
+        .split_whitespace()
+        .flat_map(|word| {
+            let cs: Vec<char> = word.chars().collect();
+            if cs.len() <= piece {
+                vec![word.to_string()]
+            } else {
+                cs.chunks(piece).map(|c| c.iter().collect()).collect()
+            }
+        })
+        .collect();
+    wrap(&spaced.join(" "), w, indent)
+}
+
+/// The remove-project popup: what goes, what stays, and the prompt or the progress. Every
+/// line wraps to `w`; when the box has only `room` lines, the deletes and keeps are cut
+/// (with a `…` row) so the prompt or the progress at the bottom stays in view.
+fn remove_lines(b: &RemoveBox, app: &App, w: usize, room: usize) -> Vec<Line<'static>> {
     let mut v = Vec::new();
     if let Some(u) = &b.unfinished {
-        v.push(Line::styled(u.clone(), theme::fg(theme::FAILED)));
+        for l in wrap_hard(u, w, "") {
+            v.push(Line::styled(l, theme::fg(theme::FAILED)));
+        }
     }
     for (head, items) in [("deletes:", &b.deletes), ("keeps:", &b.keeps)] {
         v.push(Line::styled(head, theme::text()));
         for l in items {
-            v.push(Line::styled(format!("  - {l}"), theme::text()));
+            for row in wrap_hard(&format!("- {l}"), w.saturating_sub(2).max(1), "  ") {
+                v.push(Line::styled(format!("  {row}"), theme::text()));
+            }
         }
     }
+    let mut tail = remove_tail(b, app, w);
+    let keep = room.saturating_sub(tail.len());
+    if v.len() > keep {
+        v.truncate(keep.saturating_sub(1));
+        if keep > 0 {
+            v.push(Line::styled("  …", theme::faint()));
+        }
+    }
+    v.append(&mut tail);
+    v
+}
+
+/// The bottom of the remove popup: a blank row, then the prompt or the progress or the failure.
+fn remove_tail(b: &RemoveBox, app: &App, w: usize) -> Vec<Line<'static>> {
+    let mut v = Vec::new();
     v.push(Line::raw(""));
     match &b.state {
         RemoveState::Asking => {
@@ -290,7 +336,9 @@ fn remove_lines(b: &RemoveBox, app: &App) -> Vec<Line<'static>> {
             ));
         }
         RemoveState::Failed(m) => {
-            v.push(Line::styled(m.clone(), theme::fg(theme::FAILED)));
+            for l in wrap_hard(m, w, "") {
+                v.push(Line::styled(l, theme::fg(theme::FAILED)));
+            }
             v.push(Line::styled("any key closes", theme::faint()));
         }
     }
@@ -784,5 +832,37 @@ mod tests {
         let s = screen_app(&app, &Overlay::Remove(b), 100, 30);
         assert!(s.contains("✓ stopping agents"), "{s}");
         assert!(s.contains("… deleting the sandbox"), "{s}");
+    }
+
+    #[test]
+    fn remove_box_wraps_a_long_url_instead_of_cutting_it() {
+        let url = format!("https://github.com/settings/{}", "t".repeat(80));
+        let mut b = remove_box(crate::tui::remove_box::RemoveState::Asking);
+        b.keeps = vec![format!("revoke it at {url}")];
+        let s = screen(&Overlay::Remove(b), 100, 30);
+        let joined: String = s
+            .lines()
+            .map(|l| l.trim_matches(|c: char| c == '│' || c.is_whitespace()))
+            .collect();
+        assert!(joined.contains(&url), "{s}");
+    }
+
+    #[test]
+    fn remove_box_wraps_a_long_failure_reason() {
+        let reason = "osh refused to delete the sandbox because it is busy with another job and will not stop";
+        let b = remove_box(crate::tui::remove_box::RemoveState::Failed(reason.into()));
+        let s = screen(&Overlay::Remove(b), 100, 30);
+        assert!(s.contains("any key closes"), "{s}");
+        assert!(s.contains("will not stop"), "{s}");
+        assert!(s.contains("osh refused to delete the sandbox"), "{s}");
+    }
+
+    #[test]
+    fn remove_box_keeps_the_prompt_on_a_short_screen() {
+        let mut b = remove_box(crate::tui::remove_box::RemoveState::Asking);
+        b.deletes = (0..12).map(|i| format!("thing {i}")).collect();
+        let s = screen(&Overlay::Remove(b), 100, 9);
+        assert!(s.contains("type bob to remove it:"), "{s}");
+        assert!(s.contains("enter removes"), "{s}");
     }
 }
