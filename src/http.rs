@@ -1052,7 +1052,7 @@ async fn answer_ticket(
     match answer(id, body.text).await {
         Ok(t) => Ok(Json(t)),
         Err(e) => Err(match e {
-            AnswerError::NotWaiting | AnswerError::NoRun => {
+            AnswerError::NotWaiting | AnswerError::NoRun | AnswerError::Removing(_) => {
                 ApiError::new(StatusCode::CONFLICT, e.to_string())
             }
             AnswerError::Empty | AnswerError::TooLong | AnswerError::Reserved => {

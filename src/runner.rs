@@ -64,6 +64,11 @@ const APPLY_WAIT_POLL: Duration = Duration::from_millis(100);
 /// The longest `Runner::message` takes: one osh call and the wait for the session to take
 /// what it is typed. A client waits longer than this.
 pub const MESSAGE_MAX_WAIT: Duration = Duration::from_secs(crate::osh::CALL_TIMEOUT.as_secs() + 30);
+
+/// How long [`Runner::stop_project`] waits for a project's runs to end: an osh call in
+/// flight ends before its run sees the removal marker.
+pub const PROJECT_STOP_WAIT: Duration =
+    Duration::from_secs(crate::osh::CALL_TIMEOUT.as_secs() + 30);
 /// Longest runner-wide pause after failed reachability checks.
 const MAX_OSH_BACKOFF: Duration = Duration::from_secs(300);
 /// The first pause of a context after a Claude usage-limit hit.
@@ -460,6 +465,8 @@ pub enum AnswerError {
     /// take it as the answer.
     Reserved,
     Store(String),
+    /// The ticket's project (named) is being removed.
+    Removing(String),
 }
 
 impl std::fmt::Display for AnswerError {
@@ -474,6 +481,7 @@ impl std::fmt::Display for AnswerError {
                 "an answer cannot be /next or start with <task-notification>: the session would not take it as the answer"
             ),
             AnswerError::Store(e) => write!(f, "{e}"),
+            AnswerError::Removing(p) => write!(f, "{}", crate::projects::being_removed(p)),
         }
     }
 }
@@ -850,8 +858,9 @@ struct Inner<T: OshTransport> {
     /// waits for a slot before it starts another stage (see `wait_slot`).
     admitted: Arc<Mutex<HashSet<String>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
-    /// Transcript saves still going: they hold no slot and outlive their runs.
-    saves: Mutex<Vec<JoinHandle<()>>>,
+    /// Transcript saves still going, with their ticket ids: they hold no slot and outlive
+    /// their runs.
+    saves: Mutex<Vec<(String, JoinHandle<()>)>>,
     backoff: Mutex<OshBackoff>,
     status: RunnerStatus,
     playbooks_dir: Option<PathBuf>,
@@ -1276,6 +1285,82 @@ impl<T: OshTransport> Runner<T> {
         *lock(&self.inner.save_osh) = Some(osh);
     }
 
+    /// Whether project `project` is being removed (it has a removal marker in the runner's
+    /// projects folder). Always `false` for a runner without one.
+    fn project_removing(&self, project: &str) -> bool {
+        self.inner
+            .projects_dir
+            .as_deref()
+            .is_some_and(|dir| crate::projects::is_removing(dir, project))
+    }
+
+    /// The project ticket `id` names, when it is being removed.
+    fn removing_project_of(&self, id: &str) -> Option<String> {
+        let t = id.parse::<TicketId>().ok()?;
+        self.project_removing(&t.project).then_some(t.project)
+    }
+
+    /// Whether ticket `t`'s project (the one its id names, or its `project` field) is
+    /// being removed.
+    fn removing_ticket(&self, t: &Ticket) -> bool {
+        self.removing_project_of(&t.id).is_some()
+            || t.project
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|p| !p.is_empty() && self.project_removing(p))
+    }
+
+    /// The ids of project `project`'s tickets with a run, a held-message typer or an
+    /// unfinished transcript save, sorted.
+    pub fn runs_of(&self, project: &str) -> Vec<String> {
+        let of = |id: &str| id.parse::<TicketId>().is_ok_and(|t| t.project == project);
+        let mut ids: Vec<String> = lock(&self.inner.running)
+            .iter()
+            .filter(|id| of(id))
+            .cloned()
+            .collect();
+        ids.extend(lock(&self.inner.typers).iter().filter(|id| of(id)).cloned());
+        ids.extend(
+            lock(&self.inner.saves)
+                .iter()
+                .filter(|(id, h)| !h.is_finished() && of(id))
+                .map(|(id, _)| id.clone()),
+        );
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// Stop every run of project `project`, whose removal marker is written: its
+    /// transcript saves are aborted (their `.part` files go with the project's files), and
+    /// its runs see the marker at their next poll and end as cancelled. Returns once
+    /// [`Self::runs_of`] is empty, or an error naming those left after `limit`.
+    pub async fn stop_project(&self, project: &str, limit: Duration) -> Result<(), String> {
+        let since = Instant::now();
+        let every = self.inner.poll.min(Duration::from_millis(200));
+        loop {
+            // Every look, for the saves a run starts as it ends.
+            for (id, h) in lock(&self.inner.saves).iter() {
+                if id.parse::<TicketId>().is_ok_and(|t| t.project == project) {
+                    h.abort();
+                }
+            }
+            let left = self.runs_of(project);
+            if left.is_empty() {
+                return Ok(());
+            }
+            if since.elapsed() >= limit {
+                return Err(format!(
+                    "{} run(s) of {project} still going after {} s: {}",
+                    left.len(),
+                    limit.as_secs(),
+                    left.join(", ")
+                ));
+            }
+            tokio::time::sleep(every).await;
+        }
+    }
+
     /// Stop admitting runs: later ticks claim no ticket (runs under way go on). Used when
     /// the server shuts down, so that nothing is claimed and then lost.
     pub fn stop_admitting(&self) {
@@ -1302,6 +1387,8 @@ impl<T: OshTransport> Runner<T> {
         }
         self.clean_done().await;
         let mut queued = self.tickets_in(Status::Queued).await;
+        // A project being removed gets no run: its tickets stay queued until they are deleted.
+        queued.retain(|t| !self.removing_ticket(t));
         // A context paused by Claude's usage limit gets no new tickets.
         queued.retain(|t| {
             self.ticket_context(t)
@@ -1345,7 +1432,9 @@ impl<T: OshTransport> Runner<T> {
     /// longer exists is noted. An osh error, or the sandbox's git lock still held (exit 4),
     /// leaves no comment, so the next tick tries again.
     async fn clean_done(&self) {
-        let done = self.tickets_in(Status::Done).await;
+        let mut done = self.tickets_in(Status::Done).await;
+        // A project being removed loses its sandbox and tickets anyway.
+        done.retain(|t| !self.removing_ticket(t));
         let todo: Vec<(Ticket, String)> = {
             let running = lock(&self.inner.running);
             done.into_iter()
@@ -1394,7 +1483,7 @@ impl<T: OshTransport> Runner<T> {
             }
             let id = t.id.clone();
             match self.with_store(move |s| s.get(&id)).await {
-                Ok(now) if now.status == Status::Done => {}
+                Ok(now) if now.status == Status::Done && !self.removing_ticket(&now) => {}
                 _ => continue,
             }
             let note = if found.is_none() {
@@ -1524,7 +1613,10 @@ impl<T: OshTransport> Runner<T> {
         self.drop_stale_starts().await;
         let mut live = Vec::new();
         for rec in self.inner.state.all() {
-            if lock(&self.inner.running).contains(&rec.ticket) {
+            // A project being removed runs nothing: its records go with its files.
+            if lock(&self.inner.running).contains(&rec.ticket)
+                || self.removing_project_of(&rec.ticket).is_some()
+            {
                 continue;
             }
             let id = rec.ticket.clone();
@@ -1560,7 +1652,8 @@ impl<T: OshTransport> Runner<T> {
         for status in [Status::Working, Status::NeedsYou] {
             for t in self.tickets_in(status).await {
                 let explained = self.inner.state.get(&t.id).is_some()
-                    || lock(&self.inner.running).contains(&t.id);
+                    || lock(&self.inner.running).contains(&t.id)
+                    || self.removing_ticket(&t);
                 if !explained {
                     let r = LOST_RUN.to_string();
                     self.guarded(&t.id, status, move |s, id, expect| {
@@ -1614,6 +1707,7 @@ impl<T: OshTransport> Runner<T> {
                 && t.start.is_none()
                 && t.session.as_ref().is_some_and(|k| k.started)
                 && !lock(&self.inner.running).contains(&id)
+                && self.removing_project_of(&id).is_none()
             {
                 self.spawn_held_typer(&id);
             }
@@ -1687,6 +1781,9 @@ impl<T: OshTransport> Runner<T> {
     /// `needs_you`). If the owner types an answer in the session first, that one is the
     /// answer and the saved one is dropped.
     pub async fn answer(&self, id: &str, text: &str) -> Result<Ticket, AnswerError> {
+        if let Some(p) = self.removing_project_of(id) {
+            return Err(AnswerError::Removing(p));
+        }
         if text.trim().is_empty() {
             return Err(AnswerError::Empty);
         }
@@ -2001,6 +2098,9 @@ impl<T: OshTransport> Runner<T> {
     /// The work runs in a task of its own, so a caller that stops waiting (a dropped HTTP
     /// request) cannot cut it between the queue and the steering marker.
     pub async fn message(&self, id: &str, m: Message) -> Result<Sent, MessageError> {
+        if let Some(p) = self.removing_project_of(id) {
+            return Err(MessageError::Removing(p));
+        }
         let (r, id) = (self.clone(), id.to_string());
         tokio::spawn(async move { r.deliver(&id, m).await })
             .await
@@ -2385,7 +2485,8 @@ impl<T: OshTransport> Runner<T> {
             if matches!(
                 t.status,
                 Status::Working | Status::Queued | Status::NeedsYou | Status::Done
-            ) {
+            ) || self.removing_ticket(&t)
+            {
                 return;
             }
             let kept = self.inner.state.ticket(id);
@@ -2569,7 +2670,7 @@ impl<T: OshTransport> Runner<T> {
             // A run starts its saves before it ends, so once the runs taken here are
             // awaited, the next look sees their saves.
             let mut hs = std::mem::take(&mut *lock(&self.inner.tasks));
-            hs.append(&mut *lock(&self.inner.saves));
+            hs.extend(lock(&self.inner.saves).drain(..).map(|(_, h)| h));
             if hs.is_empty() {
                 return;
             }
@@ -2619,7 +2720,8 @@ impl<T: OshTransport> Runner<T> {
                 }
             }
         };
-        if t.status != Status::Queued {
+        // A project marked for removal since `tick` listed it: the ticket stays queued.
+        if t.status != Status::Queued || self.removing_ticket(&t) {
             return;
         }
         // The project is read again here, at the claim: its context (sandbox, login,
@@ -2656,8 +2758,11 @@ impl<T: OshTransport> Runner<T> {
         }
         let follow = self.follow_up_start(id, &kept).await;
         let own = follow.as_ref().map(|f| f.message.clone());
-        let end = self
-            .drive(
+        // Marked between the look above and the claim: nothing is started.
+        let end = if self.removing_ticket(&t) {
+            End::Cancelled
+        } else {
+            self.drive(
                 &t,
                 context,
                 &ctx,
@@ -2667,7 +2772,8 @@ impl<T: OshTransport> Runner<T> {
                 utc_stamp(),
                 follow,
             )
-            .await;
+            .await
+        };
         {
             let _g = self.inner.routing.lock().await;
             self.finish(id, end.clone()).await;
@@ -5380,6 +5486,7 @@ impl<T: OshTransport> Runner<T> {
         quiet: bool,
     ) {
         let me = self.clone();
+        let ticket = id.to_string();
         let (id, run_start) = (id.to_string(), run_start.to_string());
         let h = tokio::spawn(async move {
             let step = meta.name.clone();
@@ -5413,8 +5520,8 @@ impl<T: OshTransport> Runner<T> {
             }
         });
         let mut saves = lock(&self.inner.saves);
-        saves.retain(|h| !h.is_finished());
-        saves.push(h);
+        saves.retain(|(_, h)| !h.is_finished());
+        saves.push((ticket, h));
     }
 
     /// Copy Claude's session file `path` in the sandbox, from byte `from`, into the step's
@@ -5890,6 +5997,10 @@ impl<T: OshTransport> Runner<T> {
     /// `own` message left queued (its step never ran) is no held one: it waits for the
     /// next follow-up run, unless held ones go with it.
     async fn after_run(&self, id: &str, end: &End, own: Option<&Queued>) {
+        // A project being removed starts no follow-up and types nothing more.
+        if self.removing_project_of(id).is_some() {
+            return;
+        }
         let t = self.inner.state.ticket(id);
         if t.queue.is_empty() || t.start.is_some() || matches!(end, End::Requeue) {
             return;
@@ -6106,22 +6217,25 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// Whether the owner has moved ticket `id`, whose question is pending, out of
-    /// `needs_you` (other than to `working`, as an answer does).
+    /// `needs_you` (other than to `working`, as an answer does), or its project is being
+    /// removed.
     async fn left_asking(&self, id: &str) -> bool {
         let id2 = id.to_string();
         match self.with_store(move |s| s.get(&id2)).await {
-            Ok(t) => !matches!(t.status, Status::NeedsYou | Status::Working),
+            Ok(t) => {
+                !matches!(t.status, Status::NeedsYou | Status::Working) || self.removing_ticket(&t)
+            }
             Err(StoreError::Io(_)) => false,
             Err(_) => true,
         }
     }
 
-    /// Whether ticket `id` is gone or no longer `working`. A store IO error is not taken as
-    /// an owner change.
+    /// Whether ticket `id` is gone or no longer `working`, or its project is being removed.
+    /// A store IO error is not taken as an owner change.
     async fn left_working(&self, id: &str) -> bool {
         let id2 = id.to_string();
         match self.with_store(move |s| s.get(&id2)).await {
-            Ok(t) => t.status != Status::Working,
+            Ok(t) => t.status != Status::Working || self.removing_ticket(&t),
             Err(StoreError::Io(_)) => false,
             Err(_) => true,
         }

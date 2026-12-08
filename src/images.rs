@@ -265,6 +265,8 @@ pub enum MessageError {
     Done,
     Unsent(String),
     Store(String),
+    /// The ticket's project (named) is being removed.
+    Removing(String),
 }
 
 impl fmt::Display for MessageError {
@@ -283,6 +285,7 @@ impl fmt::Display for MessageError {
             Self::Done => write!(f, "the ticket is done; its worktree is gone"),
             Self::Unsent(e) => write!(f, "the message was not sent: {e}"),
             Self::Store(e) => write!(f, "{e}"),
+            Self::Removing(p) => write!(f, "{}", crate::projects::being_removed(p)),
         }
     }
 }

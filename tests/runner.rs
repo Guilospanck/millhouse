@@ -10141,3 +10141,176 @@ async fn a_move_while_the_runner_still_stops_the_run_is_refused() {
     let runs = env.dir.path().join(TRANSCRIPTS_HOME).join("runs");
     assert!(!runs.join(flat(&id)).exists());
 }
+
+// ---- A project being removed ----
+
+mod removing {
+    use super::*;
+    use millhouse::playbook::CLEANUP_SCRIPT;
+    use millhouse::projects::{RemovalStep, RemovingMark};
+    use millhouse::runner::{AnswerError, MessageError};
+
+    /// Write project `project`'s removal marker, as the removal does before it stops runs.
+    fn mark<T: OshTransport>(env: &Env<T>, project: &str) {
+        let m = RemovingMark {
+            step: RemovalStep::StopRuns,
+            error: None,
+            started_at: time::OffsetDateTime::now_utc(),
+        };
+        millhouse::projects::write_removing(&env.dir.path().join("projects"), project, &m).unwrap();
+    }
+
+    /// Whether ticket `id`'s run has given the agent step to its session.
+    fn given(env: &Env, id: &str) -> bool {
+        env.state
+            .get(id)
+            .and_then(|r| r.session)
+            .is_some_and(|s| s.view.given.as_deref() == Some("2"))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_removing_project_is_not_admitted() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        mark(&env, "app");
+        run_once(&env).await;
+        assert_eq!(ticket(&env, &id).status, Status::Queued);
+        assert!(calls_of(&env.fake, "sandbox_apply").is_empty());
+        assert!(env.runner.runs_of("app").is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_project_cancels_a_running_step_and_waits_for_it() {
+        let env = setup(2);
+        let a = queued(&env, Priority::Normal, Context::Personal);
+        register(&env, "other", Context::Personal);
+        let b = queued_project(&env, "other", &[]);
+        script_run(&env.fake, AutoReply::Hang);
+        env.runner.tick().await;
+        eventually(|| given(&env, &a) && given(&env, &b)).await;
+        assert_eq!(env.runner.runs_of("app"), [a.as_str()]);
+        mark(&env, "app");
+        assert_eq!(
+            env.runner
+                .stop_project("app", Duration::from_secs(10))
+                .await,
+            Ok(())
+        );
+        assert!(env.runner.runs_of("app").is_empty());
+        assert_eq!(env.runner.runs_of("other"), [b.as_str()]);
+        let t = ticket(&env, &a);
+        assert!(
+            t.history.iter().any(|h| h.text.contains(CANCELLED_NOTE)),
+            "{:#?}",
+            t.history
+        );
+        assert_eq!(ticket(&env, &b).status, Status::Working);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_project_ends_a_usage_limit_wait() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake.sim().replies(
+            &id,
+            vec![
+                AutoReply::ApiError(json!({"error": "rate_limit"})),
+                AutoReply::Hang,
+            ],
+        );
+        env.runner.tick().await;
+        eventually(|| !env.status.pauses().is_empty() && !env.runner.runs_of("app").is_empty())
+            .await;
+        mark(&env, "app");
+        assert_eq!(
+            env.runner
+                .stop_project("app", Duration::from_secs(10))
+                .await,
+            Ok(())
+        );
+        assert!(env.runner.runs_of("app").is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_project_times_out_naming_the_runs() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, AutoReply::Hang);
+        env.runner.tick().await;
+        eventually(|| given(&env, &id)).await;
+        let Err(m) = env
+            .runner
+            .stop_project("app", Duration::from_millis(300))
+            .await
+        else {
+            panic!("stop_project ended without the mark");
+        };
+        assert!(m.contains("app/T-0001") && m.contains("still going"), "{m}");
+        assert_eq!(ticket(&env, &id).status, Status::Working);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn answer_and_message_are_refused_while_removing() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake
+            .sim()
+            .replies(&id, vec![AutoReply::Ask("which db?".into())]);
+        env.runner.tick().await;
+        eventually(|| ticket(&env, &id).status == Status::NeedsYou).await;
+        mark(&env, "app");
+        let e = env.runner.answer(&id, "yes").await.unwrap_err();
+        assert_eq!(e, AnswerError::Removing("app".into()));
+        assert_eq!(e.to_string(), "project app is being removed");
+        let e = env.runner.message(&id, say("hi")).await.unwrap_err();
+        let MessageError::Removing(p) = &e else {
+            panic!("{e:?}");
+        };
+        assert_eq!(p, "app");
+        assert_eq!(e.to_string(), "project app is being removed");
+        // The run waiting for the answer ends too.
+        assert_eq!(
+            env.runner
+                .stop_project("app", Duration::from_secs(10))
+                .await,
+            Ok(())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resume_of_a_removing_project_runs_nothing() {
+        let env = setup(1);
+        let id = working_with_record(&env, Some("prepare"), Some("j-prepare"));
+        env.fake.script("job_status", vec![running(), exited(0)]);
+        env.fake.sim().auto_all(done());
+        mark(&env, "app");
+        let execs = calls_of(&env.fake, "sandbox_exec").len();
+        env.runner.resume().await;
+        eventually(|| env.runner.runs_of("app").is_empty()).await;
+        env.runner.wait_idle().await;
+        assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), execs);
+        assert!(calls_of(&env.fake, "job_status").is_empty());
+        assert!(env.fake.sim().starts(&id).is_empty());
+        // Nothing judged the run: the removal deletes the ticket and its record.
+        assert_eq!(ticket(&env, &id).status, Status::Working);
+    }
+
+    #[tokio::test]
+    async fn clean_done_skips_a_removing_project() {
+        let env = setup(1);
+        let id = done_ticket(&env).await;
+        sandbox_present(&env);
+        cleanup_replies(&env, cleanup_ok());
+        mark(&env, "app");
+        run_once(&env).await;
+        let cleanups = calls_of(&env.fake, "sandbox_exec")
+            .into_iter()
+            .filter(|a| a["argv"][2] == CLEANUP_SCRIPT)
+            .count();
+        assert_eq!(cleanups, 0);
+        assert!(cleaned_lines(&ticket(&env, &id)).is_empty());
+    }
+}
