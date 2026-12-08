@@ -5,6 +5,7 @@ use crate::agent_setup::AgentSetup;
 use crate::config::{Config, ContextConfig};
 use crate::gh::{Gh, create_args, github_slug, template_owner, view_args};
 use crate::github_token::{self, GithubTokens, StoredToken};
+use crate::runner_state::RunnerStatus;
 use crate::store::{Filter, NewTicket, Store, TicketEntry};
 use crate::ticket::{Context, Status, Ticket};
 use schemars::JsonSchema;
@@ -20,6 +21,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use time::OffsetDateTime;
 use tokio::sync::broadcast;
+
+mod removal;
+
+pub use removal::{CODE_LIFE, CODE_REFUSED, ConfirmCodes, REVOKE_LINE, RemovalPreview};
 
 pub const PROJECTS_DIR: &str = "projects";
 pub const DESCRIPTION_MAX_CHARS: usize = 4000;
@@ -582,6 +587,15 @@ struct Inner {
     agent_setup: Option<AgentSetup>,
     /// Names of the sandboxes osh has; `None` when this server has no osh connection.
     sandboxes: Option<SandboxLister>,
+    /// Which tickets the runner has a run for; `None` when not wired (none running).
+    runner: Option<RunnerStatus>,
+    /// The confirm code of each project's latest removal preview.
+    codes: std::sync::Mutex<ConfirmCodes>,
+    /// Removals running now, with the step each is at.
+    removals: std::sync::Mutex<BTreeMap<String, RemovalStep>>,
+    /// The runner's shares folder (`runner::shares_dir`).
+    #[allow(dead_code)] // read by the removal itself
+    shares: PathBuf,
 }
 
 /// Asks osh which sandboxes exist.
@@ -623,6 +637,10 @@ impl Projects {
                 lock: tokio::sync::Mutex::new(()),
                 agent_setup: None,
                 sandboxes: None,
+                runner: None,
+                codes: std::sync::Mutex::new(ConfirmCodes::default()),
+                removals: std::sync::Mutex::new(BTreeMap::new()),
+                shares: crate::runner::shares_dir(home),
             }),
         }
     }
@@ -640,6 +658,15 @@ impl Projects {
         Arc::get_mut(&mut self.inner)
             .expect("with_sandbox_lister is called before Projects is cloned")
             .sandboxes = Some(lister);
+        self
+    }
+
+    /// Counts a project's running agents in its removal preview. Call it before the handle
+    /// is cloned.
+    pub fn with_runner(mut self, status: RunnerStatus) -> Projects {
+        Arc::get_mut(&mut self.inner)
+            .expect("with_runner is called before Projects is cloned")
+            .runner = Some(status);
         self
     }
 

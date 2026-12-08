@@ -623,3 +623,84 @@ async fn create_queues_its_ticket_when_the_store_requires_registered_projects() 
     assert_eq!(tk.status, Status::Queued);
     assert_eq!(store.project_context("foo"), Some(Context::Personal));
 }
+
+#[tokio::test]
+async fn removal_preview_lists_and_gives_a_code() {
+    let t = setup();
+    register(&t, "bob", Context::Personal);
+    ticket(&t.store, "bob");
+    ticket(&t.store, "bob");
+    let p = t.p.removal_preview("bob").await.unwrap();
+    assert_eq!(p.project, "bob");
+    assert_eq!(p.context, Context::Personal);
+    assert_eq!(p.tickets, 2);
+    assert_eq!(p.running, 0);
+    assert_eq!(p.sandbox, "mh-p-bob");
+    assert_eq!(p.confirm_code.len(), 8);
+    assert_eq!(
+        p.repo_url.as_deref(),
+        Some("https://github.com/acme/bob.git")
+    );
+    assert_eq!(p.deletes[0], "2 tickets and their attachments");
+    assert_eq!(
+        p.keeps[0],
+        "the GitHub repo https://github.com/acme/bob.git"
+    );
+    assert_eq!(
+        p.keeps.last().unwrap(),
+        "the ticket number counter (a new bob project continues at T-0003)"
+    );
+    assert_eq!(p.unfinished, None);
+    let again = t.p.removal_preview("bob").await.unwrap();
+    assert_ne!(again.confirm_code, p.confirm_code);
+    assert!(matches!(
+        t.p.removal_preview("nope").await,
+        Err(ProjectError::NotFound(m)) if m == "no project nope"
+    ));
+    let j = serde_json::to_value(&p).unwrap();
+    assert!(j.get("unfinished").is_none(), "{j}");
+}
+
+#[tokio::test]
+async fn removal_preview_of_a_marked_project_says_it_did_not_finish() {
+    use millhouse::projects::{RemovalStep, RemovingMark, write_removing};
+    let t = setup();
+    register(&t, "bob", Context::Personal);
+    let mark = |error: Option<&str>| RemovingMark {
+        step: RemovalStep::Sandbox,
+        error: error.map(str::to_string),
+        started_at: time::OffsetDateTime::now_utc(),
+    };
+    write_removing(&t.dir, "bob", &mark(Some("osh refused: busy"))).unwrap();
+    let p = t.p.removal_preview("bob").await.unwrap();
+    assert_eq!(
+        p.unfinished.as_deref(),
+        Some("a removal was started and did not finish: osh refused: busy")
+    );
+    write_removing(&t.dir, "bob", &mark(None)).unwrap();
+    let p = t.p.removal_preview("bob").await.unwrap();
+    assert_eq!(
+        p.unfinished.as_deref(),
+        Some("a removal was started and did not finish: it stopped while deleting the sandbox")
+    );
+}
+
+#[tokio::test]
+async fn removal_preview_names_a_project_sharing_the_sandbox() {
+    let t = setup();
+    register(&t, "a.b", Context::Personal);
+    register(&t, "a_b", Context::Personal);
+    let p = t.p.removal_preview("a.b").await.unwrap();
+    assert!(
+        p.keeps
+            .iter()
+            .any(|l| l == "the sandbox mh-p-a-b is kept: project a_b uses it too"),
+        "{:?}",
+        p.keeps
+    );
+    assert!(
+        !p.deletes.iter().any(|l| l.contains("sandbox")),
+        "{:?}",
+        p.deletes
+    );
+}

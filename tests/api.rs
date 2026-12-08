@@ -2532,6 +2532,10 @@ repo_url_template = "https://github.com/acme/{project}.git"
                 .map(|s| s.0.clone())
                 .collect())
         }
+        fn remove(&self, name: &str) -> Result<(), String> {
+            self.sets.lock().unwrap().retain(|s| s.0 != name);
+            Ok(())
+        }
     }
     struct FakeCheck(Result<(), String>, Mutex<Vec<String>>);
     impl TokenCheck for FakeCheck {

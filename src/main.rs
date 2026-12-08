@@ -598,7 +598,8 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
         &cfg,
         millhouse::gh::Gh::new(cfg.gh.program.clone()),
         changes.clone(),
-    );
+    )
+    .with_runner(status.clone());
     if let Some(setup) = &agent_setup {
         // One connection per refresh: it is a rare, slow action.
         let url = cfg.osh.url.clone();

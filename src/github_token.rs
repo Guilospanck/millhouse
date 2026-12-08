@@ -105,6 +105,8 @@ pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait TokenStore: Send + Sync {
     fn set(&self, name: &str, token: &str) -> Result<(), String>;
     fn names(&self) -> Result<Vec<String>, String>;
+    /// Remove the secret `name`; one that does not exist is removed already.
+    fn remove(&self, name: &str) -> Result<(), String>;
 }
 
 /// Whether a token can see a repo.
@@ -181,6 +183,42 @@ impl TokenStore for OshSecrets {
             Some(c) => Err(format!("osh mcp secret list exited with {c}")),
             None => Err("osh mcp secret list was killed".into()),
         }
+    }
+
+    fn remove(&self, name: &str) -> Result<(), String> {
+        let out = crate::exec::run_limited(
+            &self.program,
+            &args(&["mcp", "secret", "remove", name]),
+            self.limit,
+        )
+        .map_err(|e| format!("could not run osh: {e}"))?;
+        if out.timed_out {
+            return Err(format!(
+                "osh mcp secret remove did not finish in {} s",
+                self.limit.as_secs()
+            ));
+        }
+        match out.code {
+            Some(0) => Ok(()),
+            Some(1) if out.stderr.contains(NO_SECRET) => Ok(()),
+            Some(c) => Err(format!(
+                "osh mcp secret remove exited with {c}: {}",
+                home_as_tilde(out.stderr.trim())
+            )),
+            None => Err("osh mcp secret remove was killed".into()),
+        }
+    }
+}
+
+/// osh's answer to removing a secret it does not have.
+const NO_SECRET: &str = "no secret named";
+
+/// `text` with the user's home folder (`$HOME`) written `~`, so osh's text that reaches a
+/// client names no absolute local path under it.
+fn home_as_tilde(text: &str) -> String {
+    match std::env::var_os("HOME").and_then(|h| h.into_string().ok()) {
+        Some(h) if h.len() > 1 => text.replace(h.trim_end_matches('/'), "~"),
+        _ => text.to_string(),
     }
 }
 
@@ -424,6 +462,49 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(d.path().join("rec.stdin")).unwrap(),
             "tok-test"
+        );
+    }
+
+    #[test]
+    fn secret_remove_runs_osh_and_takes_a_missing_secret() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let prog = d.path().join("osh");
+        let write = |body: &str| {
+            std::fs::write(&prog, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let rec = d.path().join("rec.argv");
+        write(&format!("echo \"$@\" > '{}'", rec.display()));
+        let s = OshSecrets::new(prog.to_str().unwrap());
+        s.remove("APP_GITHUB_TOKEN").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&rec).unwrap().trim(),
+            "mcp secret remove APP_GITHUB_TOKEN"
+        );
+        write("echo \"osh: mcp: no secret named X\" >&2; exit 1");
+        s.remove("X").unwrap();
+        write("echo boom >&2; exit 2");
+        let e = s.remove("X").unwrap_err();
+        assert!(e.contains("exited with 2: boom"), "{e}");
+        // osh's text reaches clients: the user's home is not named.
+        if let Some(h) = std::env::var_os("HOME").and_then(|h| h.into_string().ok())
+            && h.len() > 1
+        {
+            write(&format!(
+                "echo \"cannot read {h}/.osh/secrets\" >&2; exit 3"
+            ));
+            let e = s.remove("X").unwrap_err();
+            assert!(!e.contains(&h), "{e}");
+            assert!(e.contains("~/.osh/secrets"), "{e}");
+        }
+        let mut s = s;
+        s.limit = Duration::from_millis(300);
+        write("exec sleep 30");
+        let e = s.remove("X").unwrap_err();
+        assert!(
+            e.starts_with("osh mcp secret remove did not finish in "),
+            "{e}"
         );
     }
 
