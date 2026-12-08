@@ -275,6 +275,18 @@ pub fn name_taken(dir: &Path, name: &str) -> Result<Option<String>, String> {
     Ok(files.into_iter().find(|s| s.eq_ignore_ascii_case(name)))
 }
 
+/// [`name_taken`] for a create or add (under `Inner::lock`). When the name is free, a
+/// removal marker left by a removal that stopped after deleting the project file is
+/// deleted, so the new project is not born "being removed".
+fn free_name(dir: &Path, name: &str) -> Result<Option<String>, String> {
+    let taken = name_taken(dir, name)?;
+    if taken.is_none() && valid_name(name) {
+        removal::clear_leftover_marker(dir, name)
+            .map_err(|e| format!("projects directory: {}", e.kind()))?;
+    }
+    Ok(taken)
+}
+
 #[derive(Serialize, Default, Debug, Clone, PartialEq, Eq)]
 pub struct StatusCounts {
     pub backlog: usize,
@@ -912,7 +924,7 @@ impl Projects {
         let _guard = self.inner.lock.lock().await;
         let i = self.inner.clone();
         let name = n.name.clone();
-        let taken = blocking(move || name_taken(&i.dir, &name))
+        let taken = blocking(move || free_name(&i.dir, &name))
             .await?
             .map_err(ProjectError::Io)?;
         if let Some(s) = taken {
@@ -1023,7 +1035,7 @@ impl Projects {
         let _guard = self.inner.lock.lock().await;
         let i = self.inner.clone();
         let name = a.name.clone();
-        let taken = blocking(move || name_taken(&i.dir, &name))
+        let taken = blocking(move || free_name(&i.dir, &name))
             .await?
             .map_err(ProjectError::Io)?;
         if let Some(s) = taken {

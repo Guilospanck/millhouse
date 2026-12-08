@@ -3,7 +3,7 @@
 
 use super::{
     Inner, ProjectError, Projects, RemovalStep, RemovingMark, blocking, clear_removing,
-    context_key, project_names, read_project, read_removing, write_removing,
+    context_key, is_removing, project_names, read_project, read_removing, write_removing,
 };
 use crate::gh::github_slug;
 use crate::runner_state::Teardown;
@@ -98,6 +98,18 @@ impl Drop for Running {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.name);
     }
+}
+
+/// Deletes the removal marker of `name` when its project file is gone (a removal that
+/// stopped after deleting the file); a marker next to a project file stays.
+pub(crate) fn clear_leftover_marker(dir: &std::path::Path, name: &str) -> std::io::Result<()> {
+    if read_project(dir, name)
+        .map_err(std::io::Error::other)?
+        .is_some()
+    {
+        return Ok(());
+    }
+    clear_removing(dir, name)
 }
 
 /// What a removal of a project would find: the preview's facts and the removal's input.
@@ -356,10 +368,16 @@ impl Projects {
         code: &str,
     ) -> Result<Removed, ProjectError> {
         let (dir, n) = (self.inner.dir.clone(), name.to_string());
-        blocking(move || read_project(&dir, &n))
-            .await?
-            .map_err(ProjectError::Io)?
-            .ok_or_else(|| ProjectError::NotFound(format!("no project {name}")))?;
+        let (file, marked) =
+            blocking(move || read_project(&dir, &n).map(|f| (f.is_some(), is_removing(&dir, &n))))
+                .await?
+                .map_err(ProjectError::Io)?;
+        if !file {
+            if marked {
+                return self.clear_leftover(name, confirm).await;
+            }
+            return Err(ProjectError::NotFound(format!("no project {name}")));
+        }
         let ok = self
             .inner
             .codes
@@ -391,9 +409,6 @@ impl Projects {
                 name: name.to_string(),
             }
         };
-        let f = self.facts(name).await?;
-        let done = lines(&f).0;
-        let shared = f.sandbox_shared_with.is_some();
         let (dir, n) = (self.inner.dir.clone(), name.to_string());
         let started_at = blocking(move || read_removing(&dir, &n))
             .await?
@@ -407,8 +422,13 @@ impl Projects {
             started_at,
         };
 
+        // The marker comes first: from here the store and the runner refuse new tickets of
+        // the project, so the ticket ids read next are all of them.
         let s = step(RemovalStep::StopRuns);
         s.begin().await?;
+        let f = self.facts(name).await?;
+        let done = lines(&f).0;
+        let shared = f.sandbox_shared_with.is_some();
         let r = match self.teardown() {
             Some(h) => {
                 h(Teardown::Stop {
@@ -513,6 +533,40 @@ impl Projects {
         Ok(Removed {
             project: name.to_string(),
             done,
+        })
+    }
+
+    /// Finishes a removal that deleted the project file but not its marker (it stopped
+    /// between the two): the marker goes. Answers `Removed` with nothing listed as done.
+    async fn clear_leftover(&self, name: &str, confirm: &str) -> Result<Removed, ProjectError> {
+        if confirm != name {
+            return Err(ProjectError::Invalid(format!(
+                "confirm must be exactly the project name {name}"
+            )));
+        }
+        if self
+            .inner
+            .removals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(name)
+        {
+            return Err(ProjectError::Removing(format!(
+                "a removal of {name} is already running"
+            )));
+        }
+        let _guard = self.inner.lock.lock().await;
+        let (dir, n) = (self.inner.dir.clone(), name.to_string());
+        blocking(move || clear_leftover_marker(&dir, &n))
+            .await?
+            .map_err(|e| ProjectError::RemoveFailed {
+                step: RemovalStep::Files,
+                reason: format!("could not delete: projects/{name}.removing ({})", e.kind()),
+            })?;
+        self.changed();
+        Ok(Removed {
+            project: name.to_string(),
+            done: vec![],
         })
     }
 

@@ -792,6 +792,8 @@ use millhouse::runner_state::{RunnerStatus, Teardown};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
+type OnNames = Box<dyn Fn() + Send>;
+
 /// The test runner's teardown hook: records each call, answers per variant, and can hold
 /// `Stop` until told.
 #[derive(Clone, Default)]
@@ -800,6 +802,10 @@ struct Hooks {
     answers: Arc<Mutex<std::collections::HashMap<&'static str, Result<(), String>>>>,
     hold_stop: Arc<Mutex<Option<Arc<Notify>>>>,
     removed: Arc<Mutex<Vec<String>>>,
+    /// What the token store's `remove` answers (`Ok` when unset).
+    secret_answer: Arc<Mutex<Option<String>>>,
+    /// Run inside the token store's `names` (which the removal's facts call).
+    on_names: Arc<Mutex<Option<OnNames>>>,
 }
 
 fn variant(t: &Teardown) -> &'static str {
@@ -827,16 +833,22 @@ impl Hooks {
     }
 }
 
-struct RecStore(Arc<Mutex<Vec<String>>>);
+struct RecStore(Hooks);
 impl TokenStore for RecStore {
     fn set(&self, _: &str, _: &str) -> Result<(), String> {
         Ok(())
     }
     fn names(&self) -> Result<Vec<String>, String> {
+        if let Some(f) = self.0.on_names.lock().unwrap().as_ref() {
+            f();
+        }
         Ok(vec!["BOB_GITHUB_TOKEN".into()])
     }
     fn remove(&self, name: &str) -> Result<(), String> {
-        self.0.lock().unwrap().push(name.to_string());
+        if let Some(e) = self.0.secret_answer.lock().unwrap().clone() {
+            return Err(e);
+        }
+        self.0.removed.lock().unwrap().push(name.to_string());
         Ok(())
     }
 }
@@ -875,7 +887,7 @@ fn removal_setup(hook: bool) -> (T, Hooks) {
         })));
     }
     let p = p.with_runner(status).with_github_tokens(GithubTokens {
-        store: Arc::new(RecStore(hooks.removed.clone())),
+        store: Arc::new(RecStore(hooks.clone())),
         check: Arc::new(NoCheck),
         grant: Arc::new(|_, _, _| Box::pin(async { Ok(()) })),
     });
@@ -1237,4 +1249,159 @@ async fn a_dropped_request_still_finishes() {
     go.notify_one();
     let toml = t.dir.join("bob.toml");
     eventually("bob.toml to go", async || !toml.exists()).await;
+}
+
+fn new_ticket(store: &Store, project: &str) -> Result<String, String> {
+    store
+        .create(
+            NewTicket {
+                title: "t".into(),
+                project: project.into(),
+                tags: vec![],
+                description: String::new(),
+                priority: None,
+            },
+            "me",
+        )
+        .map(|t| t.id)
+        .map_err(|e| e.to_string())
+}
+
+fn sandbox_tickets(hooks: &Hooks) -> Vec<String> {
+    hooks
+        .calls()
+        .into_iter()
+        .find_map(|c| match c {
+            Teardown::Sandbox { tickets, .. } => Some(tickets),
+            _ => None,
+        })
+        .expect("a Sandbox call")
+}
+
+#[tokio::test]
+async fn a_ticket_created_as_the_removal_starts_is_refused_or_cleaned() {
+    let (t, hooks) = removal_setup(true);
+    bob(&t);
+    // The removal reads its ticket ids in `facts`, which asks the token store for its
+    // names: create a ticket there, as a client racing the removal would.
+    let c = code(&t, "bob").await;
+    let made: Arc<Mutex<Option<Result<String, String>>>> = Arc::default();
+    let (store, out) = (t.store.clone(), made.clone());
+    *hooks.on_names.lock().unwrap() = Some(Box::new(move || {
+        let mut out = out.lock().unwrap();
+        if out.is_none() {
+            *out = Some(new_ticket(&store, "bob"));
+        }
+    }));
+    t.p.remove("bob", "bob", &c).await.unwrap();
+    match made.lock().unwrap().clone().expect("names was called") {
+        Err(e) => assert!(e.contains("project bob is being removed"), "{e}"),
+        Ok(id) => assert!(sandbox_tickets(&hooks).contains(&id), "{id} left out"),
+    }
+    assert_eq!(sandbox_tickets(&hooks), ["bob/T-0001", "bob/T-0002"]);
+}
+
+#[tokio::test]
+async fn a_done_ticket_without_a_run_is_cleaned_from_the_sandbox() {
+    let (t, hooks) = removal_setup(true);
+    bob(&t);
+    t.store
+        .set_status("bob/T-0002", Status::Done, None, "me")
+        .unwrap();
+    let c = code(&t, "bob").await;
+    t.p.remove("bob", "bob", &c).await.unwrap();
+    assert_eq!(sandbox_tickets(&hooks), ["bob/T-0001", "bob/T-0002"]);
+}
+
+#[tokio::test]
+async fn a_failed_secret_step_keeps_files_and_the_mark() {
+    let (t, hooks) = removal_setup(true);
+    bob(&t);
+    *hooks.secret_answer.lock().unwrap() = Some("osh is down".into());
+    let c = code(&t, "bob").await;
+    let (step, reason) = failed(t.p.remove("bob", "bob", &c).await);
+    assert_eq!(step, RemovalStep::Secret);
+    assert!(reason.contains("osh is down"), "{reason}");
+    assert!(t.dir.join("bob.toml").exists());
+    assert!(t.path().join("tickets/bob").exists());
+    assert!(t.path().join("runs/bob-T-0001").exists());
+    assert!(
+        millhouse::github_token::read_stored(t.path())
+            .iter()
+            .any(|s| s.project == "bob")
+    );
+    assert!(
+        !hooks
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Teardown::Forget { .. }))
+    );
+    let mark = read_removing(&t.dir, "bob").unwrap();
+    assert_eq!(mark.step, RemovalStep::Secret);
+    assert_eq!(mark.error.as_deref(), Some(reason.as_str()));
+}
+
+#[tokio::test]
+async fn runs_that_do_not_stop_in_time_stop_the_removal() {
+    let (t, hooks) = removal_setup(true);
+    bob(&t);
+    // `Runner::stop_project`'s answer at PROJECT_STOP_WAIT (tests/runner.rs
+    // stop_project_times_out_naming_the_runs).
+    hooks.answer(
+        "stop",
+        Err("1 run(s) of bob still going after 60 s: bob/T-0001".into()),
+    );
+    let c = code(&t, "bob").await;
+    let (step, reason) = failed(t.p.remove("bob", "bob", &c).await);
+    assert_eq!(step, RemovalStep::StopRuns);
+    assert!(reason.contains("still going"), "{reason}");
+    assert_eq!(hooks.calls().len(), 1, "{:?}", hooks.calls());
+    assert!(hooks.removed().is_empty());
+    assert!(t.dir.join("bob.toml").exists());
+    assert!(t.path().join("tickets/bob").exists());
+    assert!(t.path().join("runs/bob-T-0001").exists());
+    assert_eq!(
+        read_removing(&t.dir, "bob").unwrap().step,
+        RemovalStep::StopRuns
+    );
+}
+
+#[tokio::test]
+async fn a_marker_left_after_the_project_file_went_is_repaired() {
+    use millhouse::projects::{RemovingMark, write_removing};
+    let leftover = |t: &T| {
+        write_removing(
+            &t.dir,
+            "bob",
+            &RemovingMark {
+                step: RemovalStep::Files,
+                error: None,
+                started_at: time::OffsetDateTime::now_utc(),
+            },
+        )
+        .unwrap();
+    };
+    // A rerun of the removal finishes it.
+    let (t, hooks) = removal_setup(true);
+    leftover(&t);
+    let r = t.p.remove("bob", "bob", "").await.unwrap();
+    assert!(r.done.is_empty());
+    assert!(!removing_path(&t.dir, "bob").exists());
+    assert!(hooks.calls().is_empty());
+    assert!(matches!(
+        t.p.remove("bob", "bob", "").await,
+        Err(ProjectError::NotFound(_))
+    ));
+
+    // Re-adding the name clears it too.
+    let (t, _hooks) = removal_setup(true);
+    leftover(&t);
+    assert!(new_ticket(&t.store, "bob").is_err());
+    t.p.add(existing("bob", Context::Personal, None))
+        .await
+        .unwrap();
+    assert!(!removing_path(&t.dir, "bob").exists());
+    let l = t.p.list().await;
+    assert_eq!(l.iter().find(|e| e.name == "bob").unwrap().removing, None);
+    assert_eq!(new_ticket(&t.store, "bob").unwrap(), "bob/T-0001");
 }
