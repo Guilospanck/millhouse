@@ -280,11 +280,16 @@ impl Projects {
                 {
                     sandbox_shared_with = Some(other.clone());
                 }
+                // A repo off github.com has no secret of its own and uses the shared
+                // fallback, which a GitHub repo named `millhouse` also owns.
                 if secret_shared_with.is_none()
                     && let Some(s) = &secret
-                    && url_of(o.context, o.repo_url, &other)
-                        .and_then(|u| github_secret(&u))
-                        .is_some_and(|o| &o == s)
+                    && url_of(o.context, o.repo_url, &other).is_some_and(|u| {
+                        match github_secret(&u) {
+                            Some(o) => &o == s,
+                            None => s == crate::gh::FALLBACK_SECRET,
+                        }
+                    })
                 {
                     secret_shared_with = Some(other.clone());
                 }

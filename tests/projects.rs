@@ -745,16 +745,19 @@ async fn removal_preview_never_lists_the_fallback_secret_of_a_repo_off_github() 
             Box::pin(async { Ok(()) })
         }
     }
+    let guard = |p: millhouse::projects::Projects| {
+        p.with_github_tokens(GithubTokens {
+            store: std::sync::Arc::new(Stored),
+            check: std::sync::Arc::new(Check),
+            grant: std::sync::Arc::new(|_, _, _| Box::pin(async { Ok(()) })),
+        })
+    };
     let t = setup();
-    // `app` is off github.com (the work template); `millhouse` is on it and its secret
-    // is the fallback name too.
+    // `app` is off github.com (the work template), so it uses the fallback secret;
+    // `millhouse` is on it and its secret is the fallback name too.
     register(&t, "app", Context::Work);
     register(&t, "millhouse", Context::Personal);
-    let p = t.p.with_github_tokens(GithubTokens {
-        store: std::sync::Arc::new(Stored),
-        check: std::sync::Arc::new(Check),
-        grant: std::sync::Arc::new(|_, _, _| Box::pin(async { Ok(()) })),
-    });
+    let p = guard(t.p);
 
     let off = p.removal_preview("app").await.unwrap();
     assert!(
@@ -772,15 +775,34 @@ async fn removal_preview_never_lists_the_fallback_secret_of_a_repo_off_github() 
 
     let on = p.removal_preview("millhouse").await.unwrap();
     assert!(
-        on.deletes
-            .contains(&"osh's copy of the GitHub token MILLHOUSE_GITHUB_TOKEN".to_string()),
-        "app does not share it: {:?}",
+        !on.deletes.iter().any(|l| l.contains("GitHub token")),
+        "app still uses it: {:?}",
         on.deletes
     );
     assert!(
-        on.keeps.iter().any(|l| l.contains("revoke it")),
+        on.keeps.contains(
+            &"osh's copy of the GitHub token MILLHOUSE_GITHUB_TOKEN is kept: project app uses it too"
+                .to_string()
+        ),
         "{:?}",
         on.keeps
+    );
+
+    // With no project off github.com, nothing else uses it and it is removed.
+    let t = setup();
+    register(&t, "millhouse", Context::Personal);
+    let alone = guard(t.p).removal_preview("millhouse").await.unwrap();
+    assert!(
+        alone
+            .deletes
+            .contains(&"osh's copy of the GitHub token MILLHOUSE_GITHUB_TOKEN".to_string()),
+        "{:?}",
+        alone.deletes
+    );
+    assert!(
+        alone.keeps.iter().any(|l| l.contains("revoke it")),
+        "{:?}",
+        alone.keeps
     );
 }
 
