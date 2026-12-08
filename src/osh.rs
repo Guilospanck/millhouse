@@ -305,6 +305,13 @@ pub struct JobInfo {
     pub exit_code: Option<i64>,
 }
 
+/// What `sandbox_delete` found: the sandbox removed, or none by that name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxDeleted {
+    Deleted,
+    AlreadyGone,
+}
+
 pub struct OshClient<T: OshTransport> {
     transport: T,
 }
@@ -414,6 +421,23 @@ impl<T: OshTransport> OshClient<T> {
             Ok(_) => Ok(()),
             Err(OshError::Refused(m)) if names_missing(&m, sandbox) => Ok(()),
             Err(e) => Err(e),
+        }
+    }
+
+    /// `sandbox_delete`: removes the sandbox `name`. One that is already gone is not an error.
+    pub async fn sandbox_delete(&self, name: &str) -> Result<SandboxDeleted, OshError> {
+        let v = self
+            .transport
+            .call("sandbox_delete", json!({ "name": name }))
+            .await?;
+        if v["deleted"].as_bool() == Some(true) {
+            Ok(SandboxDeleted::Deleted)
+        } else if v["already_gone"].as_bool() == Some(true) {
+            Ok(SandboxDeleted::AlreadyGone)
+        } else {
+            Err(OshError::Bad(
+                "sandbox_delete: no deleted or already_gone in the reply".into(),
+            ))
         }
     }
 
@@ -681,6 +705,83 @@ mod tests {
     }
     fn argv(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn sandbox_delete_reads_deleted_and_already_gone() {
+        let t = FakeTransport::new();
+        t.script(
+            "sandbox_delete",
+            vec![Ok(json!({"name": "mh-p-bob", "deleted": true}))],
+        );
+        let c = client(t);
+        assert_eq!(
+            c.sandbox_delete("mh-p-bob").await.unwrap(),
+            SandboxDeleted::Deleted
+        );
+        let calls = c.transport.calls();
+        assert_eq!(calls[0].0, "sandbox_delete");
+        assert_eq!(calls[0].1, json!({"name": "mh-p-bob"}));
+
+        let t = FakeTransport::new();
+        t.script(
+            "sandbox_delete",
+            vec![Ok(
+                json!({"name": "mh-p-bob", "deleted": false, "already_gone": true}),
+            )],
+        );
+        assert_eq!(
+            client(t).sandbox_delete("mh-p-bob").await.unwrap(),
+            SandboxDeleted::AlreadyGone
+        );
+
+        let t = FakeTransport::new();
+        t.script("sandbox_delete", vec![Ok(json!({"ok": true}))]);
+        assert!(matches!(
+            client(t).sandbox_delete("mh-p-bob").await,
+            Err(OshError::Bad(_))
+        ));
+
+        let t = FakeTransport::new();
+        t.script(
+            "sandbox_delete",
+            vec![Err(OshError::Refused("busy".into()))],
+        );
+        assert!(matches!(
+            client(t).sandbox_delete("mh-p-bob").await,
+            Err(OshError::Refused(m)) if m == "busy"
+        ));
+    }
+
+    #[tokio::test]
+    async fn sim_sandbox_delete_ends_its_projects_sessions() {
+        let t = FakeTransport::new();
+        t.sim().on();
+        t.sim().start_meanwhile("bob/T-0001", "u1");
+        t.sim().start_meanwhile("bobby/T-0001", "u2");
+        let c = client(t);
+        assert_eq!(
+            c.sandbox_delete("mh-p-bob").await.unwrap(),
+            SandboxDeleted::Deleted
+        );
+        assert_eq!(c.transport.sim().deleted(), vec!["mh-p-bob".to_string()]);
+        let has = |s: &str| argv(&["tmux", "has-session", "-t", s]);
+        let r = c.exec_wait("mh-p-bob", &has("=bob-T-0001")).await.unwrap();
+        assert_eq!(r.exit_code, 1);
+        let r = c
+            .exec_wait("mh-p-bobby", &has("=bobby-T-0001"))
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0);
+        assert_eq!(
+            c.sandbox_delete("mh-p-bob").await.unwrap(),
+            SandboxDeleted::AlreadyGone
+        );
+        c.transport.sim().refuse_delete(Some("busy"));
+        assert!(matches!(
+            c.sandbox_delete("mh-p-x").await,
+            Err(OshError::Refused(m)) if m == "busy"
+        ));
     }
 
     #[tokio::test]

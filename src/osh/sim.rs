@@ -334,6 +334,10 @@ pub struct SessionSim {
     tickets: Mutex<HashMap<String, SimTicket>>,
     /// The reply of every ticket that has none of its own ([`SessionSim::auto_all`]).
     auto_all: Mutex<Option<AutoReply>>,
+    /// While `Some`, every `sandbox_delete` is refused with this text.
+    refuse_delete: Mutex<Option<String>>,
+    /// The sandbox names deleted so far, in order.
+    deleted: Mutex<Vec<String>>,
 }
 
 fn exec_reply(code: i64, stdout: &str, stderr: &str) -> Result<Value, OshError> {
@@ -509,6 +513,16 @@ impl SessionSim {
         self.with(ticket, |t| t.reporter = version.map(|v| format!("{v}\n")));
     }
 
+    /// While `msg` is `Some`, every `sandbox_delete` answers `OshError::Refused(msg)`.
+    pub fn refuse_delete(&self, msg: Option<&str>) {
+        *self.refuse_delete.lock().unwrap() = msg.map(String::from);
+    }
+
+    /// The sandbox names deleted so far, in order.
+    pub fn deleted(&self) -> Vec<String> {
+        self.deleted.lock().unwrap().clone()
+    }
+
     /// How many times `tmux kill-session` ended the ticket's session.
     pub fn kills(&self, ticket: &str) -> usize {
         self.with(ticket, |t| t.kills)
@@ -618,6 +632,41 @@ impl SessionSim {
                 let ticket = events_job()?;
                 self.with(&ticket, |t| t.tail = None);
                 return Some(Ok(json!({})));
+            }
+            "sandbox_delete" => {
+                if let Some(m) = self.refuse_delete.lock().unwrap().clone() {
+                    return Some(Err(OshError::Refused(m)));
+                }
+                let name = args["name"].as_str().unwrap_or("").to_string();
+                let keys: Vec<String> = self.tickets.lock().unwrap().keys().cloned().collect();
+                for key in keys {
+                    let Some(id) = crate::ticket_id::TicketId::from_flat(&key) else {
+                        continue;
+                    };
+                    let ours = [
+                        crate::ticket::Context::Personal,
+                        crate::ticket::Context::Work,
+                    ]
+                    .into_iter()
+                    .any(|c| crate::runner::sandbox_name(c, &id.project) == name);
+                    if ours {
+                        self.with(&key, |t| {
+                            t.alive = false;
+                            t.tail = None;
+                            t.stop_due = false;
+                        });
+                    }
+                }
+                let mut deleted = self.deleted.lock().unwrap();
+                let first = !deleted.contains(&name);
+                if first {
+                    deleted.push(name.clone());
+                }
+                return Some(Ok(if first {
+                    json!({"name": name, "deleted": true})
+                } else {
+                    json!({"name": name, "deleted": false, "already_gone": true})
+                }));
             }
             "sandbox_exec" => {}
             _ => return None,
