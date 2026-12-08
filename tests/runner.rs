@@ -10353,3 +10353,255 @@ mod removing {
         assert!(cleaned_lines(&ticket(&env, &id)).is_empty());
     }
 }
+
+// ---- A removed project's sandbox and runner data ----
+
+mod teardown {
+    use super::*;
+    use millhouse::playbook::{CLEANUP_SCRIPT, REMOVE_CLONE_SCRIPT};
+    use millhouse::runner::start_with;
+    use millhouse::runner_state::{Queued, Teardown};
+    use tokio::sync::broadcast;
+
+    fn exit(code: i64, stderr: &str) -> Result<Value, OshError> {
+        Ok(json!({"exit_code": code, "stdout": "", "stderr": stderr}))
+    }
+
+    fn shared_sandbox(env: &Env) {
+        env.fake.script(
+            "sandbox_list",
+            vec![Ok(json!([{"name": "mh-p-a-b", "phase": "Ready"}]))],
+        );
+    }
+
+    fn put(env: &Env, rel: &str) {
+        let p = env.dir.path().join("shares").join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"x").unwrap();
+    }
+
+    fn shares(env: &Env) -> std::path::PathBuf {
+        env.dir.path().join("shares")
+    }
+
+    #[tokio::test]
+    async fn clear_sandbox_deletes_with_osh_and_takes_already_gone() {
+        let env = setup(1);
+        env.fake.sim().start_meanwhile("bob/T-0001", "u1");
+        assert_eq!(
+            env.runner
+                .clear_sandbox("bob", "mh-p-bob", false, &[])
+                .await,
+            Ok(())
+        );
+        assert_eq!(env.fake.sim().deleted(), vec!["mh-p-bob".to_string()]);
+        // Again: osh answers that it is already gone, which is done too.
+        assert_eq!(
+            env.runner
+                .clear_sandbox("bob", "mh-p-bob", false, &[])
+                .await,
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_sandbox_failure_is_an_error() {
+        let env = setup(1);
+        env.fake.sim().refuse_delete(Some("busy"));
+        let m = env
+            .runner
+            .clear_sandbox("bob", "mh-p-bob", false, &[])
+            .await
+            .unwrap_err();
+        assert!(m.contains("mh-p-bob") && m.contains("busy"), "{m}");
+    }
+
+    #[tokio::test]
+    async fn clear_sandbox_shared_cleans_only_the_projects_tickets_and_clone() {
+        let env = setup(1);
+        shared_sandbox(&env);
+        env.fake.script("sandbox_exec", vec![exit(0, "")]);
+        let tickets = ["a.b/T-0001".to_string(), "a_b/T-0001".to_string()];
+        assert_eq!(
+            env.runner
+                .clear_sandbox("a.b", "mh-p-a-b", true, &tickets)
+                .await,
+            Ok(())
+        );
+        let calls = calls_of(&env.fake, "sandbox_exec");
+        let argv: Vec<Value> = calls.iter().map(|c| c["argv"].clone()).collect();
+        let id: millhouse::ticket_id::TicketId = "a.b/T-0001".parse().unwrap();
+        assert_eq!(
+            argv,
+            vec![
+                json!([
+                    "sh",
+                    "-c",
+                    CLEANUP_SCRIPT,
+                    "sh",
+                    "a.b",
+                    id.branch(),
+                    files("a.b/T-0001").dir,
+                    flat("a.b/T-0001"),
+                ]),
+                json!(["sh", "-c", REMOVE_CLONE_SCRIPT, "sh", "a.b"]),
+            ]
+        );
+        assert_eq!(id.branch(), "millhouse/a.b/T-0001");
+        assert_eq!(files("a.b/T-0001").dir, "/sandbox/tickets/a_db-T-0001");
+        assert!(calls.iter().all(|c| c["name"] == "mh-p-a-b"));
+        assert!(calls_of(&env.fake, "sandbox_delete").is_empty());
+        assert!(env.fake.sim().deleted().is_empty());
+    }
+
+    #[tokio::test]
+    async fn clear_sandbox_shared_cancels_the_projects_recorded_jobs_and_cleans_their_tickets() {
+        let env = setup(1);
+        shared_sandbox(&env);
+        env.fake.script("sandbox_exec", vec![exit(0, "")]);
+        env.fake.script("job_cancel", vec![Ok(json!({"ok": true}))]);
+        for (ticket, job) in [("a.b/T-0002", "j-ab"), ("a_b/T-0001", "j-other")] {
+            env.state
+                .put(RunRecord {
+                    ticket: ticket.into(),
+                    sandbox: "mh-p-a-b".into(),
+                    stage: "agent".into(),
+                    job: Some(job.into()),
+                    plan: None,
+                    asked: None,
+                    session: None,
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            env.runner
+                .clear_sandbox("a.b", "mh-p-a-b", true, &["a.b/T-0001".into()])
+                .await,
+            Ok(())
+        );
+        let cancelled: Vec<Value> = calls_of(&env.fake, "job_cancel")
+            .into_iter()
+            .map(|a| a["job"].clone())
+            .collect();
+        assert_eq!(cancelled, [json!("j-ab")]);
+        let cleaned: Vec<Value> = calls_of(&env.fake, "sandbox_exec")
+            .into_iter()
+            .filter(|a| a["argv"][2] == CLEANUP_SCRIPT)
+            .map(|a| a["argv"][7].clone())
+            .collect();
+        assert_eq!(cleaned, [json!("a_db-T-0001"), json!("a_db-T-0002")]);
+    }
+
+    #[tokio::test]
+    async fn clear_sandbox_shared_lock_busy_is_an_error() {
+        let env = setup(1);
+        shared_sandbox(&env);
+        env.fake
+            .script("sandbox_exec", vec![exit(4, "busy: timed out waiting for")]);
+        let m = env
+            .runner
+            .clear_sandbox("a.b", "mh-p-a-b", true, &["a.b/T-0001".into()])
+            .await
+            .unwrap_err();
+        assert!(m.contains("busy"), "{m}");
+    }
+
+    #[tokio::test]
+    async fn clear_sandbox_shared_without_the_sandbox_is_done() {
+        let env = setup(1);
+        env.fake.script("sandbox_list", vec![Ok(json!([]))]);
+        assert_eq!(
+            env.runner
+                .clear_sandbox("a.b", "mh-p-a-b", true, &["a.b/T-0001".into()])
+                .await,
+            Ok(())
+        );
+        assert!(calls_of(&env.fake, "sandbox_exec").is_empty());
+    }
+
+    #[tokio::test]
+    async fn forget_project_drops_state_images_and_share() {
+        let env = setup(1);
+        put(&env, "mh-p-bob/attachments/bob-T-0001/f");
+        put(&env, ".message-images/bob-T-0001/i.png");
+        put(&env, ".message-images/bobby-T-0001/i.png");
+        env.state
+            .update_ticket("bob/T-0001", |t| {
+                t.queue.push(Queued {
+                    text: "hi".into(),
+                    target: None,
+                    queued_at: time::OffsetDateTime::UNIX_EPOCH,
+                    images: vec![],
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            env.runner.forget_project("bob", "mh-p-bob", false).await,
+            Ok(())
+        );
+        let s = shares(&env);
+        assert!(!s.join("mh-p-bob").exists());
+        assert!(!s.join(".message-images/bob-T-0001").exists());
+        assert!(s.join(".message-images/bobby-T-0001/i.png").exists());
+        assert_eq!(env.state.ticket("bob/T-0001"), TicketState::default());
+    }
+
+    #[tokio::test]
+    async fn forget_project_shared_keeps_the_others_copies() {
+        let env = setup(1);
+        put(&env, "mh-p-a-b/attachments/a_db-T-0001/f");
+        put(&env, "mh-p-a-b/attachments/a__b-T-0001/f");
+        assert_eq!(
+            env.runner.forget_project("a.b", "mh-p-a-b", true).await,
+            Ok(())
+        );
+        let s = shares(&env).join("mh-p-a-b/attachments");
+        assert!(!s.join("a_db-T-0001").exists());
+        assert!(s.join("a__b-T-0001/f").exists());
+    }
+
+    #[tokio::test]
+    async fn forget_project_without_a_shares_folder_is_done() {
+        let env = setup(1);
+        assert_eq!(
+            env.runner.forget_project("bob", "mh-p-bob", false).await,
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn start_with_sets_the_project_teardown() {
+        let env = setup(1);
+        let status = RunnerStatus::default();
+        assert!(status.project_teardown().is_none());
+        let (changes, _keep) = broadcast::channel(8);
+        let h = start_with(
+            env.runner.clone(),
+            Duration::from_secs(3600),
+            changes,
+            status.clone(),
+            OshClient::new(FakeTransport::new()),
+        )
+        .await;
+        let teardown = status.project_teardown().expect("set by start_with");
+        let stop = Teardown::Stop {
+            project: "bob".into(),
+        };
+        assert_eq!(teardown(stop).await, Ok(()));
+        let clear = Teardown::Sandbox {
+            project: "bob".into(),
+            sandbox: "mh-p-bob".into(),
+            shared: false,
+            tickets: vec![],
+        };
+        assert_eq!(teardown(clear).await, Ok(()));
+        assert_eq!(env.fake.sim().deleted(), vec!["mh-p-bob".to_string()]);
+        let forget = Teardown::Forget {
+            project: "bob".into(),
+            sandbox: "mh-p-bob".into(),
+            shared: false,
+        };
+        assert_eq!(teardown(forget).await, Ok(()));
+        h.abort();
+    }
+}

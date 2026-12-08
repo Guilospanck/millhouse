@@ -863,6 +863,9 @@ pub struct RunnerStatus(
     /// How to put an image pasted into a ticket's session into its attachments share;
     /// unset while the runner is not running.
     Arc<RwLock<Option<PaneImager>>>,
+    /// How to stop, clean or forget a project being removed; unset while the runner is not
+    /// running.
+    Arc<RwLock<Option<ProjectTeardown>>>,
 );
 
 /// A ticket's chat, as the board shows it.
@@ -906,6 +909,28 @@ pub type Sessioner = Arc<dyn Fn(String, bool) -> SessionFuture + Send + Sync>;
 pub type PaneImageFuture =
     Pin<Box<dyn Future<Output = Result<String, crate::images::MessageError>> + Send>>;
 pub type PaneImager = Arc<dyn Fn(String, crate::images::NewImage) -> PaneImageFuture + Send + Sync>;
+/// A part of a project's removal the running runner does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Teardown {
+    /// Stop every run of the project (`Runner::stop_project` with `PROJECT_STOP_WAIT`).
+    Stop { project: String },
+    /// Delete the project's sandbox, or, when `shared`, clean only its tickets and clone
+    /// out of it (`Runner::clear_sandbox`).
+    Sandbox {
+        project: String,
+        sandbox: String,
+        shared: bool,
+        tickets: Vec<String>,
+    },
+    /// Drop the runner's state and share files of the project (`Runner::forget_project`).
+    Forget {
+        project: String,
+        sandbox: String,
+        shared: bool,
+    },
+}
+pub type TeardownFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+pub type ProjectTeardown = Arc<dyn Fn(Teardown) -> TeardownFuture + Send + Sync>;
 /// Follow a job's events: `(job id, whether it is a Claude step's job)`.
 pub type LiveSource = Arc<dyn Fn(String) -> Subscription + Send + Sync>;
 
@@ -920,6 +945,7 @@ impl Default for RunnerStatus {
             Arc::new(watch::Sender::new(())),
             Arc::default(),
             Arc::new(RwLock::new(NO_RUN_LIMIT)),
+            Arc::default(),
             Arc::default(),
             Arc::default(),
             Arc::default(),
@@ -1232,6 +1258,7 @@ impl RunnerStatus {
         self.set_ask_before_setter(None);
         self.set_sessioner(None);
         self.set_pane_imager(None);
+        self.set_project_teardown(None);
         self.set_live(None);
         *self.0.write().unwrap_or_else(|e| e.into_inner()) = (false, Some(reason.into()));
     }
@@ -1299,6 +1326,17 @@ impl RunnerStatus {
     /// not running.
     pub fn pane_imager(&self) -> Option<PaneImager> {
         self.14.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Set (or clear) the function that does a part of a project's removal.
+    pub fn set_project_teardown(&self, t: Option<ProjectTeardown>) {
+        *self.15.write().unwrap_or_else(|e| e.into_inner()) = t;
+    }
+
+    /// The function that does a part of a project's removal; `None` while the runner is
+    /// not running.
+    pub fn project_teardown(&self) -> Option<ProjectTeardown> {
+        self.15.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Set (or clear) the function that follows a job's events.

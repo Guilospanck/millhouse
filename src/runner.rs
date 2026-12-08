@@ -14,17 +14,19 @@ pub use crate::images::{MessageError, Sent};
 use crate::live::{FirstLine, is_blank};
 use crate::osh::{
     HttpTransport, JobInfo, JobState, OshClient, OshError, OshTransport, OutputReader,
+    SandboxDeleted,
 };
 use crate::playbook::{
-    Action, AttachmentNote, CLEANUP_SCRIPT, FOLLOW_UP, Phase, PlanStep, PromptKind, SavedPlan,
-    TicketFiles, build_plan, continue_prompt, follow_up_plan, prompt_of, step_id,
+    Action, AttachmentNote, CLEANUP_SCRIPT, FOLLOW_UP, Phase, PlanStep, PromptKind,
+    REMOVE_CLONE_SCRIPT, SavedPlan, TicketFiles, build_plan, continue_prompt, follow_up_plan,
+    prompt_of, step_id,
 };
 use crate::playbooks::{self, PlaybookFile};
 use crate::pricing::is_usage_limit;
 use crate::projects::{PROJECTS_DIR, ProjectFile, check_repo_url, read_project};
 use crate::runner_state::{
     Asked, Chat, ImageRef, KeptSession, Message, Mode, Queued, RunRecord, RunnerState,
-    RunnerStatus, SessionRun, StepProgress, StepTime, TicketState, WaitReason,
+    RunnerStatus, SessionRun, StepProgress, StepTime, Teardown, TicketState, WaitReason,
 };
 use crate::session_ctl::{
     Control, NEXT_COMMAND, NEXT_COMMAND_PLUGIN, REPORTER_VERSION, SessionCtl, Start, events_path,
@@ -1050,6 +1052,68 @@ fn remove_share_entry(path: &Path) -> io::Result<()> {
     }
 }
 
+/// The names in folder `dir` that are the flat name of a ticket of `project`, sorted
+/// (none when `dir` is missing).
+fn project_entries(dir: &Path, project: &str) -> io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let name = entry?.file_name();
+        if let Some(name) = name.to_str()
+            && TicketId::from_flat(name).is_some_and(|t| t.project == project)
+        {
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Remove project `project`'s files under the shares folder `shares`: its tickets'
+/// message images, and the share folder of its sandbox `sandbox` (when `shared`, only its
+/// tickets' copies in it). Blocking. Returns what could not be removed, each named relative
+/// to the shares folder's parent (`shares/...`); the errors are printed.
+fn forget_shares(shares: &Path, project: &str, sandbox: &str, shared: bool) -> Vec<String> {
+    let mut failed = Vec::new();
+    let mut fail = |name: String, e: &dyn std::fmt::Display| {
+        eprintln!("millhouse: runner: forget {project}: {name}: {e}");
+        failed.push(name);
+    };
+    let mut clear = |dir: &Path, rel: &str| match project_entries(dir, project) {
+        Ok(names) => {
+            for n in names {
+                if let Err(e) = remove_share_entry(&dir.join(&n)) {
+                    fail(format!("{rel}/{n}"), &e);
+                }
+            }
+        }
+        Err(e) => fail(rel.to_string(), &e),
+    };
+    clear(
+        &shares.join(IMAGES_DIR),
+        &format!("{SHARES_DIR}/{IMAGES_DIR}"),
+    );
+    // Only a plain name: never a path that leaves the shares folder or names its images.
+    let plain = !sandbox.is_empty() && !sandbox.starts_with('.') && !sandbox.contains('/');
+    let rel = format!("{SHARES_DIR}/{sandbox}");
+    if !plain {
+        failed.push(rel);
+    } else if shared {
+        clear(
+            &shares.join(sandbox).join(SHARE_FOLDER),
+            &format!("{rel}/{SHARE_FOLDER}"),
+        );
+    } else if let Err(e) = remove_share_entry(&shares.join(sandbox)) {
+        eprintln!("millhouse: runner: forget {project}: {rel}: {e}");
+        failed.push(rel);
+    }
+    failed
+}
+
 /// Whether a `done` ticket still needs its cleanup: the runner worked on it (a runner
 /// `started` entry, the status note written at the claim) and no `runner: cleaned up`
 /// comment follows its last move to `done`, so a ticket reopened and done again is
@@ -1361,6 +1425,169 @@ impl<T: OshTransport> Runner<T> {
                 ));
             }
             tokio::time::sleep(every).await;
+        }
+    }
+
+    /// `text` (an error that may reach a client) with the runner's local folders named
+    /// relative to their root: the shares folder as `shares`, the home's files by their
+    /// name, `$HOME` as `~`.
+    fn scrub_paths(&self, text: &str) -> String {
+        let mut roots: Vec<(String, &str)> = Vec::new();
+        if let Some(s) = self.inner.shares_dir.as_deref().and_then(Path::to_str) {
+            roots.push((s.to_string(), "shares"));
+        }
+        if let Some(h) = self
+            .inner
+            .projects_dir
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(Path::to_str)
+        {
+            roots.push((format!("{h}/"), ""));
+            roots.push((h.to_string(), "."));
+        }
+        if let Some(u) = std::env::var_os("HOME").and_then(|h| h.into_string().ok()) {
+            roots.push((u, "~"));
+        }
+        let mut out = text.to_string();
+        for (root, to) in roots.iter().filter(|(r, _)| r.len() > 1) {
+            out = out.replace(root.as_str(), to);
+        }
+        out
+    }
+
+    /// Delete project `project`'s sandbox `sandbox` (osh's `sandbox_delete`; one already
+    /// gone is done), or, when `shared` (another project uses it too), clean only this
+    /// project out of it: its runs' recorded jobs are cancelled, then for each of
+    /// `tickets` of the project (and each with a run record) `CLEANUP_SCRIPT` ends its tmux
+    /// session and removes its worktree, folder and branch, then `REMOVE_CLONE_SCRIPT`
+    /// removes its clone. A shared sandbox that no longer exists is done.
+    pub async fn clear_sandbox(
+        &self,
+        project: &str,
+        sandbox: &str,
+        shared: bool,
+        tickets: &[String],
+    ) -> Result<(), String> {
+        if !shared {
+            return match self.inner.osh.sandbox_delete(sandbox).await {
+                Ok(SandboxDeleted::Deleted | SandboxDeleted::AlreadyGone) => Ok(()),
+                Err(e) => {
+                    Err(self
+                        .scrub_paths(&format!("osh could not delete the sandbox {sandbox}: {e}")))
+                }
+            };
+        }
+        let names = self
+            .inner
+            .osh
+            .sandbox_names()
+            .await
+            .map_err(|e| self.scrub_paths(&e.to_string()))?;
+        if !names.iter().any(|n| n == sandbox) {
+            return Ok(());
+        }
+        let of = |id: &str| id.parse::<TicketId>().ok().filter(|t| t.project == project);
+        // A run stopped for the removal may leave its osh job going (a resumed one is never
+        // cancelled once the project is marked): end it before its folders go.
+        let records: Vec<RunRecord> = self
+            .inner
+            .state
+            .all()
+            .into_iter()
+            .filter(|r| of(&r.ticket).is_some())
+            .collect();
+        for r in &records {
+            let jobs = r
+                .job
+                .iter()
+                .chain(r.session.as_ref().and_then(|s| s.tail_job.as_ref()));
+            for job in jobs {
+                self.cancel(job).await;
+            }
+        }
+        let mut ids: Vec<TicketId> = Vec::new();
+        for id in tickets.iter().chain(records.iter().map(|r| &r.ticket)) {
+            if let Some(t) = of(id)
+                && !ids.contains(&t)
+            {
+                ids.push(t);
+            }
+        }
+        let run = |argv: Vec<String>| async move {
+            let r = self
+                .inner
+                .osh
+                .exec_wait(sandbox, &argv)
+                .await
+                .map_err(|e| self.scrub_paths(&e.to_string()))?;
+            match r.exit_code {
+                0 => Ok(()),
+                4 => Err("the sandbox's git lock is busy; run the removal again".to_string()),
+                _ => Err(self.scrub_paths(&reason_head(
+                    "cleaning the shared sandbox failed: ",
+                    r.stderr.trim(),
+                ))),
+            }
+        };
+        for t in &ids {
+            let argv: Vec<String> = [
+                "sh",
+                "-c",
+                CLEANUP_SCRIPT,
+                "sh",
+                project,
+                &t.branch(),
+                &TicketFiles::for_ticket(t).dir,
+                &t.flat(),
+            ]
+            .map(String::from)
+            .into();
+            run(argv).await?;
+        }
+        let argv: Vec<String> = ["sh", "-c", REMOVE_CLONE_SCRIPT, "sh", project]
+            .map(String::from)
+            .into();
+        run(argv).await
+    }
+
+    /// Forget project `project` (whose sandbox is `sandbox`, `shared` when another project
+    /// uses it too): its run records and kept ticket state, its tickets' published chat and
+    /// step progress, its tickets' message images, and the sandbox's share folder (when
+    /// shared, only its tickets' attachments copies in it). Each failure is named (relative
+    /// to its root) and the others still go; any failure is an error listing them.
+    pub async fn forget_project(
+        &self,
+        project: &str,
+        sandbox: &str,
+        shared: bool,
+    ) -> Result<(), String> {
+        let mut failed: Vec<String> = Vec::new();
+        match self.inner.state.remove_project(project) {
+            Ok(dropped) => {
+                for id in dropped {
+                    self.inner.status.set_chat(&id, None);
+                    self.inner.status.clear_step(&id);
+                }
+            }
+            Err(e) => {
+                eprintln!("millhouse: runner: forget {project}: runner state: {e}");
+                failed.push("runner-state.json".into());
+            }
+        }
+        if let Some(shares) = self.inner.shares_dir.clone() {
+            let (project, sandbox) = (project.to_string(), sandbox.to_string());
+            let files = tokio::task::spawn_blocking(move || {
+                forget_shares(&shares, &project, &sandbox, shared)
+            })
+            .await
+            .unwrap_or_else(|e| vec![format!("shares ({e})")]);
+            failed.extend(files);
+        }
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(failed.join(", "))
         }
     }
 
@@ -6677,6 +6904,26 @@ pub async fn start_with<T: OshTransport, F: OshTransport>(
     status.set_pane_imager(Some(Arc::new(move |id, image| {
         let r = pasting.clone();
         Box::pin(async move { r.pane_image(&id, image).await })
+    })));
+    let removing = runner.clone();
+    status.set_project_teardown(Some(Arc::new(move |t| {
+        let r = removing.clone();
+        Box::pin(async move {
+            match t {
+                Teardown::Stop { project } => r.stop_project(&project, PROJECT_STOP_WAIT).await,
+                Teardown::Sandbox {
+                    project,
+                    sandbox,
+                    shared,
+                    tickets,
+                } => r.clear_sandbox(&project, &sandbox, shared, &tickets).await,
+                Teardown::Forget {
+                    project,
+                    sandbox,
+                    shared,
+                } => r.forget_project(&project, &sandbox, shared).await,
+            }
+        })
     })));
     let followers = Followers::new(follow_osh, FOLLOW_EVERY);
     status.set_live(Some(Arc::new(move |job| followers.subscribe(&job))));

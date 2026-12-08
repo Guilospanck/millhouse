@@ -266,6 +266,19 @@ unlock
 "#
 );
 
+/// $1 the project. Removes the project's clone `/sandbox/$1` under the git lock (exit 4 when busy).
+pub const REMOVE_CLONE_SCRIPT: &str = concat!(
+    r#"set -eu
+case "$1" in ""|.*|*/*|tickets|attachments) echo "bad project name" >&2; exit 2;; esac
+mkdir -p /sandbox/.millhouse
+"#,
+    cleanup_lock!(),
+    r#"rm -rf -- "/sandbox/$1"
+trap - EXIT
+unlock
+"#
+);
+
 /// A shell step's script. Positional arguments: $1 the folder to start in, then the command
 /// and its arguments. No value is ever part of this text.
 pub const STEP_SCRIPT: &str = r#"cd "$1" && shift && exec "$@""#;
@@ -1611,6 +1624,28 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn remove_clone_script_refuses_odd_names() {
+        // The case line runs before anything touches the disk.
+        for name in ["", ".x", "a/b", "tickets", "attachments"] {
+            let out = std::process::Command::new("sh")
+                .args(["-c", REMOVE_CLONE_SCRIPT, "sh", name])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(2), "{name:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("bad project name"),
+                "{name:?}"
+            );
+        }
+        let out = std::process::Command::new("sh")
+            .args(["-n", "-c", REMOVE_CLONE_SCRIPT])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(REMOVE_CLONE_SCRIPT.contains(CLEANUP_LOCK));
     }
 
     #[test]
