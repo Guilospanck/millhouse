@@ -138,6 +138,121 @@ pub fn write_project(dir: &Path, name: &str, p: &ProjectFile) -> io::Result<()> 
     result
 }
 
+/// The step a project removal is at (or failed at).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemovalStep {
+    StopRuns,
+    Sandbox,
+    Secret,
+    Files,
+}
+
+impl RemovalStep {
+    pub fn label(self) -> &'static str {
+        match self {
+            RemovalStep::StopRuns => "stopping agents",
+            RemovalStep::Sandbox => "deleting the sandbox",
+            RemovalStep::Secret => "removing the token secret",
+            RemovalStep::Files => "deleting files",
+        }
+    }
+}
+
+/// The removal marker `<name>.removing` next to a project file: while it exists the
+/// project is being removed (or its removal failed, see `error`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovingMark {
+    pub step: RemovalStep,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: OffsetDateTime,
+}
+
+/// The refusal for work in a project that is being removed.
+pub fn being_removed(name: &str) -> String {
+    format!("project {name} is being removed")
+}
+
+/// `dir/<name>.removing`. Not a `.toml`, so [`project_names`] never lists it.
+pub fn removing_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.removing"))
+}
+
+/// Does project `name` have a removal marker? `false` for an invalid name.
+pub fn is_removing(dir: &Path, name: &str) -> bool {
+    valid_name(name) && fs::symlink_metadata(removing_path(dir, name)).is_ok()
+}
+
+/// The removal marker of `name`: `None` when absent (or the name is invalid). One that
+/// cannot be read or parsed reads as a failed removal at its first step.
+pub fn read_removing(dir: &Path, name: &str) -> Option<RemovingMark> {
+    if !valid_name(name) {
+        return None;
+    }
+    let parsed = match fs::read_to_string(removing_path(dir, name)) {
+        Ok(text) => toml::from_str(&text).ok(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(_) => None,
+    };
+    Some(parsed.unwrap_or_else(|| RemovingMark {
+        step: RemovalStep::StopRuns,
+        error: Some("the removal marker cannot be read".into()),
+        started_at: OffsetDateTime::UNIX_EPOCH,
+    }))
+}
+
+/// Write the removal marker of `name`: a 0600 temp file renamed into place, as
+/// [`write_project`].
+pub fn write_removing(dir: &Path, name: &str, m: &RemovingMark) -> io::Result<()> {
+    if !valid_name(name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid project name",
+        ));
+    }
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let text = toml::to_string(m).map_err(io::Error::other)?;
+    let tmp = dir.join(format!("{name}.removing.tmp"));
+    match fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let result = (|| {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&tmp, removing_path(dir, name))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Remove the removal marker of `name`; a missing one is fine.
+pub fn clear_removing(dir: &Path, name: &str) -> io::Result<()> {
+    if !valid_name(name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid project name",
+        ));
+    }
+    match fs::remove_file(removing_path(dir, name)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
+}
+
 fn ok_tickets(tickets: &[TicketEntry]) -> impl Iterator<Item = &Ticket> {
     tickets.iter().filter_map(|e| match e {
         TicketEntry::Ok { ticket, .. } => Some(ticket),
@@ -194,6 +309,9 @@ pub struct ProjectEntry {
     /// For a GitHub repo: where to create its token and when the stored one expires.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub github_token: Option<GithubTokenInfo>,
+    /// The removal marker, while the project is being removed (or its removal failed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removing: Option<RemovingMark>,
 }
 
 /// What storing a token did to the project's blocked tickets.
@@ -255,6 +373,7 @@ fn file_entry(
         description: f.description,
         counts,
         problem: None,
+        removing: None,
         name,
     }
 }
@@ -281,7 +400,8 @@ pub fn list(
     let mut out = vec![];
     for name in project_names(dir).unwrap_or_default() {
         let c = counts.get(name.as_str()).cloned().unwrap_or_default();
-        out.push(match read_project(dir, &name) {
+        let removing = read_removing(dir, &name);
+        let mut entry = match read_project(dir, &name) {
             Ok(Some(f)) => file_entry(name, f, c, contexts),
             Ok(None) => continue,
             Err(problem) => ProjectEntry {
@@ -291,9 +411,12 @@ pub fn list(
                 counts: c,
                 problem: Some(problem),
                 github_token: None,
+                removing: None,
                 name,
             },
-        });
+        };
+        entry.removing = removing;
+        out.push(entry);
     }
     out.sort_by(|a, b| {
         let key = |e: &ProjectEntry| (e.counts.needs_you == 0, e.counts.blocked == 0);
@@ -1170,5 +1293,69 @@ mod tests {
         assert_eq!(l[0].name, "foo");
         assert_eq!(l[0].context, None);
         assert!(l[0].problem.as_ref().unwrap().starts_with("project foo:"));
+    }
+
+    fn sandbox_mark() -> RemovingMark {
+        RemovingMark {
+            step: RemovalStep::Sandbox,
+            error: Some("osh refused: busy".into()),
+            started_at: datetime!(2026-12-08 10:00:00 UTC),
+        }
+    }
+
+    #[test]
+    fn removing_marker_round_trips_and_is_not_a_project() {
+        let h = tempfile::tempdir().unwrap();
+        let dir = h.path().join(PROJECTS_DIR);
+        write_project(&dir, "bob", &pf()).unwrap();
+        assert!(!is_removing(&dir, "bob"));
+        assert_eq!(read_removing(&dir, "bob"), None);
+        write_removing(&dir, "bob", &sandbox_mark()).unwrap();
+        let mode = fs::metadata(removing_path(&dir, "bob"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(removing_path(&dir, "bob"), dir.join("bob.removing"));
+        assert_eq!(read_removing(&dir, "bob"), Some(sandbox_mark()));
+        assert_eq!(project_names(&dir).unwrap(), ["bob"]);
+        assert!(is_removing(&dir, "bob"));
+        assert!(!is_removing(&dir, "../bob"));
+        clear_removing(&dir, "bob").unwrap();
+        assert!(!is_removing(&dir, "bob"));
+        clear_removing(&dir, "bob").unwrap();
+
+        fs::write(removing_path(&dir, "bob"), "not = [toml").unwrap();
+        let m = read_removing(&dir, "bob").unwrap();
+        assert_eq!(
+            m.error.as_deref(),
+            Some("the removal marker cannot be read")
+        );
+        assert_eq!(m.step, RemovalStep::StopRuns);
+        assert_eq!(m.started_at, OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(being_removed("bob"), "project bob is being removed");
+        assert_eq!(RemovalStep::Files.label(), "deleting files");
+    }
+
+    #[test]
+    fn list_shows_a_removing_project() {
+        let h = tempfile::tempdir().unwrap();
+        write_project(h.path(), "bob", &pf()).unwrap();
+        write_project(h.path(), "ann", &pf()).unwrap();
+        fs::write(h.path().join("bad.toml"), "typo = 1\n").unwrap();
+        write_removing(h.path(), "bob", &sandbox_mark()).unwrap();
+        write_removing(h.path(), "bad", &sandbox_mark()).unwrap();
+        let l = list(h.path(), &[], &contexts());
+        let entry = |n: &str| l.iter().find(|e| e.name == n).unwrap();
+        assert_eq!(entry("bob").removing, Some(sandbox_mark()));
+        assert_eq!(entry("bad").removing, Some(sandbox_mark()));
+        assert_eq!(entry("ann").removing, None);
+        let bob = serde_json::to_value(entry("bob")).unwrap();
+        assert_eq!(bob["removing"]["step"], "sandbox");
+        assert_eq!(bob["removing"]["error"], "osh refused: busy");
+        assert!(bob["removing"]["started_at"].is_string());
+        let ann = serde_json::to_value(entry("ann")).unwrap();
+        assert!(ann.get("removing").is_none());
     }
 }

@@ -1,6 +1,6 @@
 //! Folder-backed ticket store: one Markdown file per ticket, written only by this process.
 
-use crate::projects::valid_name;
+use crate::projects::{being_removed, valid_name};
 use crate::ticket::{
     Attachment, HistoryEntry, Priority, Question, Status, Ticket, neutralise_fence_lines,
 };
@@ -674,6 +674,23 @@ impl Store {
             })
     }
 
+    /// Is project `project` being removed (it has a removal marker)? Always `false` for a
+    /// store without a projects folder.
+    pub fn removing(&self, project: &str) -> bool {
+        self.inner
+            .projects_dir
+            .as_deref()
+            .is_some_and(|dir| crate::projects::is_removing(dir, project))
+    }
+
+    /// Refuse work in project `project` while it is being removed.
+    fn check_not_removing(&self, project: &str) -> Result<()> {
+        if self.removing(project) {
+            return Err(StoreError::Invalid(being_removed(project)));
+        }
+        Ok(())
+    }
+
     /// [`Ticket::problems`], plus `needs a project` when the ticket's folder is not a
     /// registered project, a rename hint when it is one spelled in another case, and
     /// [`PROJECT_FROM_FOLDER`] when the file has a hand-written
@@ -831,6 +848,7 @@ impl Store {
         check_single_line("project", &n.project)?;
         check_tags(&n.tags)?;
         let project = self.registered_project(&n.project)?;
+        self.check_not_removing(&project)?;
         // The folder name; a store without a projects folder takes any name.
         if !valid_name(&project) {
             return Err(StoreError::Invalid(format!(
@@ -866,6 +884,29 @@ impl Store {
     /// moved past it (atomically, before the ticket is written). So a number is never
     /// reused, even when the counters file is lost. The caller holds the write lock.
     fn allocate_number(&self, project: &str) -> Result<u64> {
+        let floor = self.number_floor(project)?;
+        crate::ticket_numbers::allocate(&self.inner.counters, project, floor)
+            .map_err(StoreError::Unavailable)
+    }
+
+    /// The number [`Store::allocate_number`] would hand out for `project` now, without
+    /// moving its counter.
+    pub fn next_number(&self, project: &str) -> Result<u64> {
+        if !valid_name(project) {
+            return Err(StoreError::Invalid(format!(
+                "bad project name: {project:?}"
+            )));
+        }
+        let _g = self.lock();
+        let floor = self.number_floor(project)?;
+        let counters =
+            crate::ticket_numbers::read(&self.inner.counters).map_err(StoreError::Unavailable)?;
+        Ok(counters.get(project).copied().unwrap_or(1).max(floor))
+    }
+
+    /// One above the highest ticket number in the folder of `project` (ticket files and
+    /// attachments folders), so 1 for an empty or missing folder.
+    fn number_floor(&self, project: &str) -> Result<u64> {
         let folder = self.project_dir(project);
         let mut max = 0;
         if is_real_dir(&folder)? {
@@ -884,11 +925,33 @@ impl Store {
                 }
             }
         }
-        let floor = max.checked_add(1).ok_or_else(|| {
+        max.checked_add(1).ok_or_else(|| {
             StoreError::Invalid(format!("ticket number counter exhausted for {project}"))
-        })?;
-        crate::ticket_numbers::allocate(&self.inner.counters, project, floor)
-            .map_err(StoreError::Unavailable)
+        })
+    }
+
+    /// Delete the tickets folder of `project` (its ticket files and attachments) and
+    /// forget what the store has seen of its tickets. Only the entry named exactly
+    /// `project` is touched; a symlink is removed, never followed. A missing folder is
+    /// fine. The ticket number counters are left as they are.
+    pub fn remove_project(&self, project: &str) -> Result<()> {
+        if !valid_name(project) {
+            return Err(StoreError::Invalid(format!(
+                "bad project name: {project:?}"
+            )));
+        }
+        let mut g = self.lock();
+        if has_entry(&self.inner.dir, project)? {
+            let path = self.project_dir(project);
+            if fs::symlink_metadata(&path)?.is_dir() {
+                fs::remove_dir_all(&path)?;
+            } else {
+                fs::remove_file(&path)?;
+            }
+        }
+        let prefix = format!("{project}/");
+        g.seen.retain(|id, _| !id.starts_with(&prefix));
+        Ok(())
     }
 
     pub fn get(&self, id: &str) -> Result<Ticket> {
@@ -962,6 +1025,8 @@ impl Store {
             check_single_line("project", &v)?;
             let name = self.registered_project(&v)?;
             if !name.eq_ignore_ascii_case(&old.project) {
+                self.check_not_removing(&old.project)?;
+                self.check_not_removing(&name)?;
                 if !valid_name(&name) {
                     return Err(StoreError::Invalid(format!("bad project name: {name:?}")));
                 }
@@ -1096,6 +1161,9 @@ impl Store {
         }
         let mut t = self.read(id)?;
         if status == Status::Queued {
+            if let Some(p) = t.project.as_deref() {
+                self.check_not_removing(p)?;
+            }
             let problems = self.problems(&t);
             if !problems.is_empty() {
                 return Err(StoreError::Invalid(format!(
@@ -1221,6 +1289,9 @@ impl Store {
         let mut g = self.lock();
         self.sync_before_write(&mut g, id)?;
         let mut t = self.read(id)?;
+        if let Some(p) = t.project.as_deref() {
+            self.check_not_removing(p)?;
+        }
         if t.status != Status::NeedsYou {
             return Ok(IfStatus::Moved(t.status));
         }
@@ -3808,6 +3879,164 @@ mod tests {
             assert_eq!(s.sync_external(), Vec::<String>::new());
             let now = s.get(&t.id).unwrap();
             assert!(!now.history.iter().any(|h| h.actor == HAND_EDIT));
+        }
+    }
+
+    /// A store with registered projects `bob` and `ann`, for removal.
+    mod removal {
+        use super::*;
+        use crate::projects::{
+            ProjectFile, RemovalStep, RemovingMark, clear_removing, write_project, write_removing,
+        };
+        use crate::ticket::Context;
+
+        fn registered() -> (tempfile::TempDir, Store) {
+            let d = tempfile::tempdir().unwrap();
+            let projects = d.path().join("projects");
+            for name in ["bob", "ann"] {
+                let f = ProjectFile {
+                    context: Context::Work,
+                    repo_url: None,
+                    description: None,
+                    created_at: OffsetDateTime::UNIX_EPOCH,
+                };
+                write_project(&projects, name, &f).unwrap();
+            }
+            let s = Store::open(
+                d.path().join("tickets"),
+                d.path().join("ticket-numbers.toml"),
+                1000,
+            )
+            .unwrap()
+            .with_projects_dir(projects);
+            (d, s)
+        }
+
+        fn in_project(project: &str) -> NewTicket {
+            NewTicket {
+                project: project.into(),
+                ..new("t")
+            }
+        }
+
+        fn mark() -> RemovingMark {
+            RemovingMark {
+                step: RemovalStep::StopRuns,
+                error: None,
+                started_at: OffsetDateTime::now_utc(),
+            }
+        }
+
+        fn refused<T: fmt::Debug>(r: Result<T>) -> String {
+            match r {
+                Err(StoreError::Invalid(m)) => m,
+                other => panic!("expected invalid, got {other:?}"),
+            }
+        }
+
+        fn move_to(project: &str) -> TicketPatch {
+            TicketPatch {
+                project: Some(project.into()),
+                ..TicketPatch::default()
+            }
+        }
+
+        #[test]
+        fn a_removing_project_refuses_create_queue_answer_and_moves() {
+            let (d, s) = registered();
+            let dir = d.path().join("projects");
+            let t = s.create(in_project("bob"), "me").unwrap();
+            let a = s.create(in_project("ann"), "me").unwrap();
+            let q = s.create(in_project("bob"), "me").unwrap();
+            s.set_status(&q.id, Status::Working, None, "runner")
+                .unwrap();
+            s.ask_if(&q.id, Status::Working, question("why?"), "runner")
+                .unwrap();
+            assert!(!s.removing("bob"));
+            write_removing(&dir, "bob", &mark()).unwrap();
+            assert!(s.removing("bob"));
+            assert!(!s.removing("ann"));
+            let want = "project bob is being removed";
+            assert_eq!(refused(s.create(in_project("bob"), "me")), want);
+            assert_eq!(refused(s.queue(&t.id, "me")), want);
+            assert_eq!(refused(s.update(&t.id, move_to("ann"), "me")), want);
+            assert_eq!(refused(s.update(&a.id, move_to("bob"), "me")), want);
+            assert_eq!(refused(s.answer_if(&q.id, "yes", "me")), want);
+            // Nothing was written by the refusals.
+            assert_eq!(s.get(&t.id).unwrap(), t);
+            assert_eq!(s.get(&a.id).unwrap(), a);
+            assert_eq!(s.get(&q.id).unwrap().status, Status::NeedsYou);
+            // Other status changes stay allowed.
+            s.set_status(&t.id, Status::Done, None, "me").unwrap();
+            clear_removing(&dir, "bob").unwrap();
+            assert!(!s.removing("bob"));
+            assert_eq!(s.queue(&t.id, "me").unwrap().status, Status::Queued);
+        }
+
+        #[test]
+        fn a_store_without_projects_dir_is_never_removing() {
+            let (_d, s) = store();
+            assert!(!s.removing("p"));
+        }
+
+        #[test]
+        fn remove_project_deletes_only_that_folder() {
+            let (d, s) = registered();
+            let projects = d.path().join("projects");
+            write_project(
+                &projects,
+                "bobby",
+                &ProjectFile {
+                    context: Context::Work,
+                    repo_url: None,
+                    description: None,
+                    created_at: OffsetDateTime::UNIX_EPOCH,
+                },
+            )
+            .unwrap();
+            let b = s.create(in_project("bob"), "me").unwrap();
+            s.create(in_project("bob"), "me").unwrap();
+            let kept = s.create(in_project("bobby"), "me").unwrap();
+            s.remove_project("bob").unwrap();
+            assert!(fs::symlink_metadata(s.dir().join("bob")).is_err());
+            let ids: Vec<String> = s
+                .list(&Filter::default())
+                .into_iter()
+                .map(|e| match e {
+                    TicketEntry::Ok { ticket, .. } => ticket.id,
+                    TicketEntry::Broken { id, .. } => id,
+                })
+                .collect();
+            assert_eq!(ids, [kept.id.clone()]);
+            assert!(!s.lock().seen.contains_key(&b.id));
+            assert!(s.lock().seen.contains_key(&kept.id));
+            s.remove_project("bob").unwrap();
+
+            let other = d.path().join("other");
+            fs::create_dir(&other).unwrap();
+            fs::write(other.join("keep.txt"), "x").unwrap();
+            std::os::unix::fs::symlink(&other, s.dir().join("link")).unwrap();
+            s.remove_project("link").unwrap();
+            assert!(fs::symlink_metadata(s.dir().join("link")).is_err());
+            assert!(other.join("keep.txt").exists());
+
+            assert!(matches!(
+                s.remove_project("../x"),
+                Err(StoreError::Invalid(_))
+            ));
+        }
+
+        #[test]
+        fn next_number_peeks_without_allocating() {
+            let (_d, s) = registered();
+            s.create(in_project("bob"), "me").unwrap();
+            s.create(in_project("bob"), "me").unwrap();
+            assert_eq!(s.next_number("bob").unwrap(), 3);
+            assert_eq!(s.next_number("bob").unwrap(), 3);
+            assert_eq!(s.next_number("ann").unwrap(), 1);
+            s.remove_project("bob").unwrap();
+            assert_eq!(s.next_number("bob").unwrap(), 3);
+            assert_eq!(s.create(in_project("bob"), "me").unwrap().id, "bob/T-0003");
         }
     }
 }
