@@ -1089,9 +1089,12 @@ async fn hand_back(
             };
             Ok(Json(serde_json::json!({ "handed_back": how })))
         }
-        Err(e @ (HandBackError::NoSession | HandBackError::Done | HandBackError::Closed)) => {
-            Err(ApiError::new(StatusCode::CONFLICT, e.to_string()))
-        }
+        Err(
+            e @ (HandBackError::NoSession
+            | HandBackError::Done
+            | HandBackError::Closed
+            | HandBackError::Removing(_)),
+        ) => Err(ApiError::new(StatusCode::CONFLICT, e.to_string())),
         Err(HandBackError::Store(m)) => {
             eprintln!("millhouse: hand-back failed: {m}");
             Err(ApiError::internal())
@@ -1116,7 +1119,9 @@ async fn session_of(s: &AppState, id: String, start: bool) -> Result<(String, St
             StatusCode::CONFLICT,
             "the ticket has no agent session yet",
         )),
-        Err(e @ HandBackError::Done) => Err(ApiError::new(StatusCode::CONFLICT, e.to_string())),
+        Err(e @ (HandBackError::Done | HandBackError::Removing(_))) => {
+            Err(ApiError::new(StatusCode::CONFLICT, e.to_string()))
+        }
         Err(HandBackError::Store(m)) => {
             eprintln!("millhouse: session start failed: {m}");
             Err(ApiError::internal())
@@ -1332,6 +1337,9 @@ async fn set_ask_before(
         .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "the runner is not running"))?;
     match set(id, body.on).await {
         Ok(()) => Ok(Json(serde_json::json!({ "ask_before": body.on }))),
+        Err(e @ HandBackError::Removing(_)) => {
+            Err(ApiError::new(StatusCode::CONFLICT, e.to_string()))
+        }
         Err(m) => {
             eprintln!("millhouse: ask-before switch failed: {m}");
             Err(ApiError::internal())

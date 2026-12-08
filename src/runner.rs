@@ -506,6 +506,8 @@ pub enum HandBackError {
     /// The session is not running, and it was not to be started.
     Closed,
     Store(String),
+    /// The ticket's project (named) is being removed.
+    Removing(String),
 }
 
 impl std::fmt::Display for HandBackError {
@@ -515,6 +517,7 @@ impl std::fmt::Display for HandBackError {
             HandBackError::Done => write!(f, "the ticket is done"),
             HandBackError::Closed => write!(f, "the agent's session is closed"),
             HandBackError::Store(e) => write!(f, "{e}"),
+            HandBackError::Removing(p) => write!(f, "{}", crate::projects::being_removed(p)),
         }
     }
 }
@@ -1864,6 +1867,10 @@ impl<T: OshTransport> Runner<T> {
     /// session (`Typed`, the waiting step starts); a busy one is left to its next stop
     /// (`Cleared`). Only a session a run of this runner follows is handed back.
     pub async fn hand_back(&self, id: &str) -> Result<HandBack, HandBackError> {
+        // Its waiting step would start in a session the removal is stopping.
+        if let Some(p) = self.removing_project_of(id) {
+            return Err(HandBackError::Removing(p));
+        }
         let id2 = id.to_string();
         let t = self
             .with_store(move |s| s.get(&id2))
@@ -1895,10 +1902,14 @@ impl<T: OshTransport> Runner<T> {
 
     /// Set ticket `id`'s "ask before each step" switch; with a session a run follows, the
     /// `hold` marker too, so the Stop hook hands over no waiting step while it is on.
-    pub async fn set_ask_before(&self, id: &str, on: bool) -> Result<(), String> {
+    pub async fn set_ask_before(&self, id: &str, on: bool) -> Result<(), HandBackError> {
+        // Turning it off would let the session's waiting step start.
+        if let Some(p) = self.removing_project_of(id) {
+            return Err(HandBackError::Removing(p));
+        }
         self.keep(id, move |t| t.ask_before = on)
             .await
-            .map_err(|e| format!("cannot save the switch: {e}"))?;
+            .map_err(|e| HandBackError::Store(format!("cannot save the switch: {e}")))?;
         // Shown at once: a client reads the switch back from the step progress.
         self.inner.status.set_held(id, on);
         let live = lock(&self.inner.live).get(id).cloned();
@@ -1907,7 +1918,7 @@ impl<T: OshTransport> Runner<T> {
             let ctl = &self.inner.ctl;
             self.osh_retried(|| ctl.control(&l.sandbox, &l.files, Control::Hold(on)))
                 .await
-                .map_err(|e| format!("cannot tell the session: {e}"))?;
+                .map_err(|e| HandBackError::Store(format!("cannot tell the session: {e}")))?;
         }
         Ok(())
     }
@@ -1968,6 +1979,10 @@ impl<T: OshTransport> Runner<T> {
         id: &str,
         start: bool,
     ) -> Result<(String, String), HandBackError> {
+        // A session started now would outlive the removal's stop and race its sandbox delete.
+        if let Some(p) = self.removing_project_of(id) {
+            return Err(HandBackError::Removing(p));
+        }
         let store = |e: String| HandBackError::Store(e);
         let id2 = id.to_string();
         let t = self

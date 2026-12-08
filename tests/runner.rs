@@ -10298,6 +10298,45 @@ mod removing {
         assert_eq!(ticket(&env, &id).status, Status::Working);
     }
 
+    /// A marked project's live session (its run follows a hanging step): hand-back, the
+    /// ask-before switch and a session start are refused, and nothing is typed or started.
+    #[tokio::test(start_paused = true)]
+    async fn session_controls_are_refused_while_removing() {
+        use millhouse::runner::HandBackError;
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, AutoReply::Hang);
+        env.runner.tick().await;
+        eventually(|| given(&env, &id)).await;
+        let starts = env.fake.sim().starts(&id).len();
+        mark(&env, "app");
+        let refused = HandBackError::Removing("app".into());
+        let e = env.runner.hand_back(&id).await.unwrap_err();
+        assert_eq!(e, refused);
+        assert_eq!(e.to_string(), "project app is being removed");
+        assert_eq!(env.runner.set_ask_before(&id, true).await, Err(refused));
+        assert!(!env.state.ticket(&id).ask_before);
+        assert_eq!(
+            env.runner
+                .stop_project("app", Duration::from_secs(10))
+                .await,
+            Ok(())
+        );
+        // The run is gone: a session start would start one bare.
+        for start in [true, false] {
+            assert_eq!(
+                env.runner.ensure_session_with(&id, start).await,
+                Err(HandBackError::Removing("app".into()))
+            );
+        }
+        assert_eq!(
+            env.runner.ensure_session(&id).await,
+            Err(HandBackError::Removing("app".into()))
+        );
+        assert!(env.fake.sim().typed(&id).is_empty());
+        assert_eq!(env.fake.sim().starts(&id).len(), starts);
+    }
+
     #[tokio::test]
     async fn clean_done_skips_a_removing_project() {
         let env = setup(1);

@@ -893,7 +893,7 @@ pub type HandBackFuture = Pin<Box<dyn Future<Output = Result<HandBack, HandBackE
 pub type HandBacker = Arc<dyn Fn(String) -> HandBackFuture + Send + Sync>;
 /// What a running runner does with ticket `id`'s "ask before each step" switch:
 /// `(ticket id, on)`.
-pub type AskBeforeFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+pub type AskBeforeFuture = Pin<Box<dyn Future<Output = Result<(), HandBackError>> + Send>>;
 pub type AskBeforeSetter = Arc<dyn Fn(String, bool) -> AskBeforeFuture + Send + Sync>;
 /// What a running runner does when a client wants to attach to ticket `id`'s session: it
 /// is started if gone (only when the `bool`, start, is true; else `HandBackError::Closed`),

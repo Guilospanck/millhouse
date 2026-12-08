@@ -1051,21 +1051,30 @@ fn fake_hand_backer(store: Store) -> millhouse::runner_state::HandBacker {
                 Some("typed") => Ok(HandBack::Typed),
                 Some("cleared") => Ok(HandBack::Cleared),
                 Some("done") => Err(HandBackError::Done),
+                Some("removing") => Err(HandBackError::Removing("p".into())),
                 _ => Err(HandBackError::NoSession),
             }
         })
     })
 }
 
-/// A fake switch: each call is noted on the ticket as `ask_before <on>`.
+/// A fake switch: each call is noted on the ticket as `ask_before <on>`; a ticket titled
+/// `removing` is refused as the runner refuses a project being removed.
 fn fake_ask_before(store: Store) -> millhouse::runner_state::AskBeforeSetter {
     std::sync::Arc::new(move |id: String, on: bool| {
         let store = store.clone();
         Box::pin(async move {
+            use millhouse::runner::HandBackError;
+            let t = store
+                .get(&id)
+                .map_err(|e| HandBackError::Store(e.to_string()))?;
+            if t.title.as_deref() == Some("removing") {
+                return Err(HandBackError::Removing("p".into()));
+            }
             store
                 .comment(&id, &format!("ask_before {on}"), "owner")
                 .map(|_| ())
-                .map_err(|e| e.to_string())
+                .map_err(|e| millhouse::runner::HandBackError::Store(e.to_string()))
         })
     })
 }
@@ -1086,6 +1095,7 @@ fn fake_sessioner(store: Store) -> millhouse::runner_state::Sessioner {
                     Ok(("mh-p-app".to_string(), flat))
                 }
                 Some("done") => Err(HandBackError::Done),
+                Some("removing") => Err(HandBackError::Removing("p".into())),
                 _ => Err(HandBackError::NoSession),
             }
         })
@@ -1386,6 +1396,29 @@ async fn terminal_post_maps_sessioner_errors() {
     let (s, v) = send_json(&a.app, terminal(&id)).await;
     assert_eq!(s, StatusCode::CONFLICT);
     assert!(v["error"].as_str().unwrap().contains("not running"), "{v}");
+}
+
+#[tokio::test]
+async fn session_routes_refuse_a_project_being_removed_with_409() {
+    let (a, _) = app_with_runner();
+    let id = mk_titled(&a, "removing");
+    for r in [
+        req("POST", &format!("/api/tickets/{id}/next"), Body::empty()),
+        req(
+            "POST",
+            &format!("/api/tickets/{id}/terminal"),
+            Body::empty(),
+        ),
+        json_req(
+            "POST",
+            &format!("/api/tickets/{id}/ask-before"),
+            json!({"on": false}),
+        ),
+    ] {
+        let (s, v) = send_json(&a.app, r).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        assert_eq!(v["error"], "project p is being removed", "{v}");
+    }
 }
 
 #[tokio::test]
