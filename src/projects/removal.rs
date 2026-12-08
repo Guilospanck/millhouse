@@ -1,15 +1,20 @@
-//! What removing a project would do (the preview) and the one-time code that confirms it.
+//! Removing a project: what it would do (the preview), the one-time code that confirms
+//! it, and the removal itself.
 
 use super::{
-    ProjectError, Projects, blocking, context_key, project_names, read_project, read_removing,
+    Inner, ProjectError, Projects, RemovalStep, RemovingMark, blocking, clear_removing,
+    context_key, project_names, read_project, read_removing, write_removing,
 };
 use crate::gh::github_slug;
+use crate::runner_state::Teardown;
 use crate::store::{Filter, TicketEntry};
 use crate::ticket::Context;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
+use time::OffsetDateTime;
 
 /// How long a confirm code is valid after its preview.
 pub const CODE_LIFE: Duration = Duration::from_secs(5 * 60);
@@ -65,6 +70,34 @@ pub struct RemovalPreview {
     /// Set when a removal of the project is running now or did not finish.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unfinished: Option<String>,
+}
+
+/// What a finished removal did.
+#[derive(Debug, Clone, Serialize)]
+pub struct Removed {
+    pub project: String,
+    /// The preview's `deletes` lines, as found when the removal started.
+    pub done: Vec<String>,
+}
+
+/// The reason a removal fails while the runner is off.
+const RUNNER_OFF: &str =
+    "the runner is not running; start the server's runner and run the removal again";
+
+/// Takes `name` out of the running removals when the removal ends, however it ends.
+struct Running {
+    inner: Arc<Inner>,
+    name: String,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.inner
+            .removals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.name);
+    }
 }
 
 /// What a removal of a project would find: the preview's facts and the removal's input.
@@ -292,6 +325,273 @@ impl Projects {
             ));
         }
         Ok(f)
+    }
+}
+
+impl Projects {
+    /// Removes project `name` (see the design's "Removal"): stops its runs, deletes (or,
+    /// when shared, cleans) its sandbox, removes its token secret from osh, then deletes
+    /// its data and project file. `confirm` must be exactly `name` and `code` its current
+    /// preview code, which this spends whatever the outcome. A step that fails leaves the
+    /// project marked as being removed and answers `RemoveFailed`; nothing is deleted
+    /// before the files step. Runs on its own task: a caller that goes away cannot stop it
+    /// between steps.
+    pub async fn remove(
+        &self,
+        name: &str,
+        confirm: &str,
+        code: &str,
+    ) -> Result<Removed, ProjectError> {
+        let this = self.clone();
+        let (name, confirm, code) = (name.to_string(), confirm.to_string(), code.to_string());
+        tokio::spawn(async move { this.remove_inner(&name, &confirm, &code).await })
+            .await
+            .map_err(|e| ProjectError::Io(format!("internal error: {e}")))?
+    }
+
+    async fn remove_inner(
+        &self,
+        name: &str,
+        confirm: &str,
+        code: &str,
+    ) -> Result<Removed, ProjectError> {
+        let (dir, n) = (self.inner.dir.clone(), name.to_string());
+        blocking(move || read_project(&dir, &n))
+            .await?
+            .map_err(ProjectError::Io)?
+            .ok_or_else(|| ProjectError::NotFound(format!("no project {name}")))?;
+        let ok = self
+            .inner
+            .codes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(name, code, Instant::now());
+        if confirm != name {
+            return Err(ProjectError::Invalid(format!(
+                "confirm must be exactly the project name {name}"
+            )));
+        }
+        if !ok {
+            return Err(ProjectError::Invalid(CODE_REFUSED.into()));
+        }
+        let _running = {
+            let mut removals = self
+                .inner
+                .removals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if removals.contains_key(name) {
+                return Err(ProjectError::Removing(format!(
+                    "a removal of {name} is already running"
+                )));
+            }
+            removals.insert(name.to_string(), RemovalStep::StopRuns);
+            Running {
+                inner: self.inner.clone(),
+                name: name.to_string(),
+            }
+        };
+        let f = self.facts(name).await?;
+        let done = lines(&f).0;
+        let shared = f.sandbox_shared_with.is_some();
+        let (dir, n) = (self.inner.dir.clone(), name.to_string());
+        let started_at = blocking(move || read_removing(&dir, &n))
+            .await?
+            .map(|m| m.started_at)
+            .filter(|t| *t != OffsetDateTime::UNIX_EPOCH)
+            .unwrap_or_else(OffsetDateTime::now_utc);
+        let step = |s| Step {
+            projects: self,
+            name,
+            step: s,
+            started_at,
+        };
+
+        let s = step(RemovalStep::StopRuns);
+        s.begin().await?;
+        let r = match self.teardown() {
+            Some(h) => {
+                h(Teardown::Stop {
+                    project: name.into(),
+                })
+                .await
+            }
+            None => Err(RUNNER_OFF.into()),
+        };
+        s.end(r).await?;
+
+        let s = step(RemovalStep::Sandbox);
+        s.begin().await?;
+        let r = match self.teardown() {
+            Some(h) => {
+                h(Teardown::Sandbox {
+                    project: name.into(),
+                    sandbox: f.sandbox.clone(),
+                    shared,
+                    tickets: f.ticket_ids.clone(),
+                })
+                .await
+            }
+            None => Err(RUNNER_OFF.into()),
+        };
+        s.end(r).await?;
+
+        let s = step(RemovalStep::Secret);
+        s.begin().await?;
+        let r = match (&f.secret, &f.secret_shared_with, &self.inner.github) {
+            (Some(secret), None, Some(hooks)) => {
+                let (store, secret) = (hooks.store.clone(), secret.clone());
+                blocking(move || store.remove(&secret))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+            }
+            _ => Ok(()),
+        };
+        s.end(r).await?;
+
+        let s = step(RemovalStep::Files);
+        s.begin().await?;
+        let mut left: Vec<String> = vec![];
+        match self.teardown() {
+            Some(h) => {
+                if let Err(e) = h(Teardown::Forget {
+                    project: name.into(),
+                    sandbox: f.sandbox.clone(),
+                    shared,
+                })
+                .await
+                {
+                    left.push(e);
+                }
+            }
+            None => left.push(format!("the runner's data ({RUNNER_OFF})")),
+        }
+        let (i, n) = (self.inner.clone(), name.to_string());
+        let r = blocking(move || {
+            let mut left = crate::transcripts::Transcripts::new(&i.home).remove_project(&n);
+            if let Err(e) = i.store.remove_project(&n) {
+                eprintln!("millhouse: removing {n}: tickets: {e}");
+                left.push(format!("tickets/{n}"));
+            }
+            if let Err(e) = crate::github_token::forget_stored(&i.home, &n) {
+                eprintln!("millhouse: removing {n}: github-tokens.toml: {e}");
+                left.push(crate::github_token::TOKENS_FILE.to_string());
+            }
+            left
+        })
+        .await;
+        match r {
+            Ok(l) => left.extend(l),
+            Err(e) => left.push(e.to_string()),
+        }
+        if !left.is_empty() {
+            s.end(Err(format!("could not delete: {}", left.join(", "))))
+                .await?;
+        }
+        // An add of the name waits until the project file and the marker are both gone.
+        let guard = self.inner.lock.lock().await;
+        let (dir, n) = (self.inner.dir.clone(), name.to_string());
+        let r = blocking(move || {
+            match std::fs::remove_file(dir.join(format!("{n}.toml"))) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    eprintln!("millhouse: removing {n}: project file: {e}");
+                    return Err(format!("could not delete: projects/{n}.toml"));
+                }
+            }
+            clear_removing(&dir, &n).map_err(|e| {
+                eprintln!("millhouse: removing {n}: marker: {e}");
+                format!("could not delete: projects/{n}.removing")
+            })
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        s.end(r).await?;
+        drop(guard);
+        self.changed();
+        Ok(Removed {
+            project: name.to_string(),
+            done,
+        })
+    }
+
+    /// The runner's teardown hook; `None` while the runner is not running.
+    fn teardown(&self) -> Option<crate::runner_state::ProjectTeardown> {
+        self.inner
+            .runner
+            .as_ref()
+            .and_then(|r| r.project_teardown())
+    }
+
+    /// `text` with millhouse's folders named relative to their root (`shares/...`, the
+    /// home's files by their own name), as error text a client may see.
+    fn scrub(&self, text: &str) -> String {
+        let mut roots: Vec<(String, &str)> = vec![];
+        if let Some(s) = self.inner.shares.to_str() {
+            roots.push((s.to_string(), "shares"));
+        }
+        if let Some(h) = self.inner.home.to_str() {
+            roots.push((format!("{h}/"), ""));
+            roots.push((h.to_string(), "."));
+        }
+        crate::scrub::scrub_paths(text, &roots)
+    }
+}
+
+/// One step of a removal: its marker is written before it runs and again, with the
+/// reason, when it fails.
+struct Step<'a> {
+    projects: &'a Projects,
+    name: &'a str,
+    step: RemovalStep,
+    started_at: OffsetDateTime,
+}
+
+impl Step<'_> {
+    async fn write(&self, error: Option<String>) -> std::io::Result<()> {
+        let (dir, name) = (self.projects.inner.dir.clone(), self.name.to_string());
+        let m = RemovingMark {
+            step: self.step,
+            error,
+            started_at: self.started_at,
+        };
+        blocking(move || write_removing(&dir, &name, &m))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+    }
+
+    /// Marks the project at this step and says so.
+    async fn begin(&self) -> Result<(), ProjectError> {
+        self.projects
+            .inner
+            .removals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(self.name.to_string(), self.step);
+        let r = self.write(None).await;
+        self.projects.changed();
+        r.map_err(|e| {
+            eprintln!("millhouse: removing {}: marker: {e}", self.name);
+            ProjectError::RemoveFailed {
+                step: self.step,
+                reason: format!("could not write projects/{}.removing", self.name),
+            }
+        })
+    }
+
+    /// `r` of this step: a failure is written into the marker and answered.
+    async fn end(&self, r: Result<(), String>) -> Result<(), ProjectError> {
+        let Err(reason) = r else { return Ok(()) };
+        let reason = self.projects.scrub(&reason);
+        if let Err(e) = self.write(Some(reason.clone())).await {
+            eprintln!("millhouse: removing {}: marker: {e}", self.name);
+        }
+        self.projects.changed();
+        Err(ProjectError::RemoveFailed {
+            step: self.step,
+            reason,
+        })
     }
 }
 

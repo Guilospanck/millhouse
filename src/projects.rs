@@ -24,7 +24,7 @@ use tokio::sync::broadcast;
 
 mod removal;
 
-pub use removal::{CODE_LIFE, CODE_REFUSED, ConfirmCodes, REVOKE_LINE, RemovalPreview};
+pub use removal::{CODE_LIFE, CODE_REFUSED, ConfirmCodes, REVOKE_LINE, RemovalPreview, Removed};
 
 pub const PROJECTS_DIR: &str = "projects";
 pub const DESCRIPTION_MAX_CHARS: usize = 4000;
@@ -477,7 +477,7 @@ pub struct Added {
     pub note: Option<String>,
 }
 
-/// Why a create or add refused or stopped. The text never names a local path.
+/// Why a create, add or removal refused or stopped. The text never names a local path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectError {
     /// The request itself is wrong (name, description, URL, context).
@@ -494,6 +494,10 @@ pub enum ProjectError {
     NotFound(String),
     /// osh could not list its sandboxes.
     Osh(String),
+    /// A removal of this project is already running.
+    Removing(String),
+    /// A removal stopped at `step`; the project stays marked as being removed.
+    RemoveFailed { step: RemovalStep, reason: String },
 }
 
 impl fmt::Display for ProjectError {
@@ -505,7 +509,14 @@ impl fmt::Display for ProjectError {
             | ProjectError::Partial(m)
             | ProjectError::Io(m)
             | ProjectError::NotFound(m)
-            | ProjectError::Osh(m) => f.write_str(m),
+            | ProjectError::Osh(m)
+            | ProjectError::Removing(m) => f.write_str(m),
+            ProjectError::RemoveFailed { step, reason } => write!(
+                f,
+                "{} failed: {reason}; the project stays marked as being removed; \
+                 run the removal again",
+                step.label()
+            ),
         }
     }
 }
@@ -594,7 +605,6 @@ struct Inner {
     /// Removals running now, with the step each is at.
     removals: std::sync::Mutex<BTreeMap<String, RemovalStep>>,
     /// The runner's shares folder (`runner::shares_dir`).
-    #[allow(dead_code)] // read by the removal itself
     shares: PathBuf,
 }
 

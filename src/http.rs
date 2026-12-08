@@ -5,7 +5,7 @@ use crate::follow::seq_of;
 use crate::live::Event as LiveEvent;
 use crate::mcp::{HostPaths, TicketTools};
 use crate::mcp_calls::McpCalls;
-use crate::projects::{ExistingProject, NewProject, ProjectError, Projects};
+use crate::projects::{ExistingProject, NewProject, ProjectError, Projects, RemovalStep};
 use crate::runner::{AnswerError, HandBack, HandBackError};
 use crate::runner_state::{LiveSource, RunnerStatus, WaitReason};
 use crate::store::{Filter, NewTicket, Store, StoreError, TicketPatch};
@@ -104,6 +104,14 @@ impl From<ProjectError> for ApiError {
             ProjectError::Gh(m) | ProjectError::Osh(m) => Self::new(StatusCode::BAD_GATEWAY, m),
             ProjectError::NotFound(m) => Self::new(StatusCode::NOT_FOUND, m),
             ProjectError::Partial(m) => Self::new(StatusCode::INTERNAL_SERVER_ERROR, m),
+            ProjectError::Removing(m) => Self::new(StatusCode::CONFLICT, m),
+            e @ ProjectError::RemoveFailed { step, .. } => {
+                let code = match step {
+                    RemovalStep::Sandbox | RemovalStep::Secret => StatusCode::BAD_GATEWAY,
+                    RemovalStep::StopRuns | RemovalStep::Files => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                Self::new(code, e.to_string())
+            }
             // The detail may name files; log it here, never send it.
             ProjectError::Io(m) => {
                 eprintln!("millhouse: io error: {m}");
