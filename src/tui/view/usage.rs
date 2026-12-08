@@ -1,5 +1,4 @@
-//! The usage block at the bottom of the left part: Claude's windows per context and
-//! today's cost.
+//! The usage block at the bottom of the left part: Claude's windows and today's cost.
 
 use super::super::state::App;
 use super::super::theme::{self, age, meter_cells, meter_color, usd};
@@ -8,7 +7,6 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use serde_json::Value;
-use std::collections::BTreeSet;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -25,89 +23,67 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(lines(app, area.width, now)), area);
 }
 
-fn window_label(key: &str) -> String {
-    match key {
-        "five_hour" => "5h".into(),
-        "seven_day" => "week".into(),
-        other => other.replace('_', " "),
-    }
-}
-
-/// Contexts to show: the ones with a reading and the ones projects use.
-fn contexts(app: &App) -> Vec<String> {
-    let mut set = BTreeSet::new();
-    if let Some(Value::Object(o)) = &app.usage {
-        set.extend(o.keys().cloned());
-    }
-    for p in &app.projects {
-        if let Some(c) = p.get("context").and_then(Value::as_str) {
-            set.insert(c.to_string());
-        }
-    }
-    set.into_iter().collect()
-}
+/// A reading older than this shows `–`.
+const STALE_SECS: i64 = 30 * 60;
 
 pub(super) fn lines(app: &App, width: u16, now: i64) -> Vec<Line<'static>> {
     let w = width as usize;
     let mut out = vec![Line::styled("claude usage", theme::faint())];
-    for ctx in contexts(app) {
-        let reading = app.usage.as_ref().and_then(|u| u.get(&ctx));
-        let windows = reading
-            .and_then(|r| r.get("windows"))
-            .and_then(Value::as_object)
-            .filter(|w| !w.is_empty());
-        let Some(windows) = windows else {
-            out.push(Line::from(vec![
-                Span::styled(format!("{ctx} "), theme::text()),
-                Span::styled("no reading yet", theme::faint()),
-            ]));
-            continue;
+    let reading = app.usage.as_ref();
+    let windows = reading
+        .and_then(|r| r.get("windows"))
+        .and_then(Value::as_array)
+        .filter(|w| !w.is_empty());
+    let Some(windows) = windows else {
+        out.push(Line::styled("no reading yet", theme::faint()));
+        out.push(today(app, w));
+        return out;
+    };
+    let read_secs = reading
+        .and_then(|r| r.get("read_at"))
+        .and_then(Value::as_str)
+        .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+        .map(|t| now - t.unix_timestamp());
+    let read_age = read_secs.map(age);
+    let expired = read_secs.is_none_or(|s| s > STALE_SECS);
+    for win in windows {
+        let name = win.get("name").and_then(Value::as_str).unwrap_or("?");
+        let used = win
+            .get("utilization")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let label = name.to_string();
+        let value = if expired {
+            "–".to_string()
+        } else {
+            format!("{}%", (used * 100.0).round())
         };
-        let read_age = reading
-            .and_then(|r| r.get("read_at"))
-            .and_then(Value::as_str)
-            .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
-            .map(|t| age(now - t.unix_timestamp()));
-        for (name, win) in windows {
-            let used = win
-                .get("utilization")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            let resets = win.get("resets_at").and_then(Value::as_i64).unwrap_or(0);
-            let expired = now > resets;
-            let label = format!("{ctx} {}", window_label(name));
-            let value = if expired {
-                "–".to_string()
+        let fixed = label.chars().count() + 2 + value.chars().count();
+        let (age_text, meter_w) = match &read_age {
+            Some(a) if w >= fixed + 3 + 1 + a.chars().count() => {
+                (Some(a.clone()), w - fixed - 1 - a.chars().count())
+            }
+            _ => (None, w.saturating_sub(fixed)),
+        };
+        let mut spans = vec![Span::styled(format!("{label} "), theme::text())];
+        if meter_w >= 3 {
+            let (filled, empty) = if expired {
+                (0, meter_w)
             } else {
-                format!("{}%", (used * 100.0).round())
+                meter_cells(used, meter_w)
             };
-            let fixed = label.chars().count() + 2 + value.chars().count();
-            let (age_text, meter_w) = match &read_age {
-                Some(a) if w >= fixed + 3 + 1 + a.chars().count() => {
-                    (Some(a.clone()), w - fixed - 1 - a.chars().count())
-                }
-                _ => (None, w.saturating_sub(fixed)),
-            };
-            let mut spans = vec![Span::styled(format!("{label} "), theme::text())];
-            if meter_w >= 3 {
-                let (filled, empty) = if expired {
-                    (0, meter_w)
-                } else {
-                    meter_cells(used, meter_w)
-                };
-                spans.push(Span::styled(
-                    "▰".repeat(filled),
-                    theme::fg(meter_color(used)),
-                ));
-                spans.push(Span::styled("▱".repeat(empty), theme::faint()));
-                spans.push(Span::raw(" "));
-            }
-            spans.push(Span::styled(value, theme::bright()));
-            if let Some(a) = age_text {
-                spans.push(Span::styled(format!(" {a}"), theme::faint()));
-            }
-            out.push(Line::from(spans));
+            spans.push(Span::styled(
+                "▰".repeat(filled),
+                theme::fg(meter_color(used)),
+            ));
+            spans.push(Span::styled("▱".repeat(empty), theme::faint()));
+            spans.push(Span::raw(" "));
         }
+        spans.push(Span::styled(value, theme::bright()));
+        if let Some(a) = age_text {
+            spans.push(Span::styled(format!(" {a}"), theme::faint()));
+        }
+        out.push(Line::from(spans));
     }
     out.push(today(app, w));
     out

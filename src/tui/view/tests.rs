@@ -88,13 +88,12 @@ fn fgs(b: &Buffer, r: Rect, sym: &str) -> Vec<ratatui::style::Color> {
     v
 }
 
-fn usage_json(util: f64, resets_in: i64, age_min: i64) -> serde_json::Value {
+fn usage_json(util: f64, age_min: i64) -> serde_json::Value {
     let now = OffsetDateTime::now_utc();
-    json!({"personal": {
-        "windows": {"seven_day": {"utilization": util,
-            "resets_at": now.unix_timestamp() + resets_in, "status": "allowed"}},
+    json!({
+        "windows": [{"name": "week", "utilization": util, "resets": "Dec 11 at 11pm"}],
         "read_at": (now - time::Duration::minutes(age_min)).format(&Rfc3339).unwrap()
-    }})
+    })
 }
 
 fn zoom(p: Part) -> Layout {
@@ -211,10 +210,10 @@ fn usage_meter_amber_at_80_red_at_95() {
         (0.8, paint(theme::AMBER)),
         (0.96, paint(theme::FAILED)),
     ] {
-        a.set_usage(usage_json(util, 3600, 12));
+        a.set_usage(usage_json(util, 12));
         let (b, _) = render(&a, &l, 100, 30);
         let y = (0..30)
-            .find(|y| row(&b, *y).contains("personal week"))
+            .find(|y| row(&b, *y).contains("week"))
             .expect("usage row");
         let line = row(&b, y);
         assert!(
@@ -229,21 +228,18 @@ fn usage_meter_amber_at_80_red_at_95() {
 }
 
 #[test]
-fn expired_window_shows_dash() {
+fn stale_reading_shows_dash() {
     let mut a = app(vec![]);
-    a.set_usage(usage_json(0.9, -10, 5));
+    a.set_usage(usage_json(0.9, 31));
     let (b, _) = render(&a, &zoom(Part::Left), 100, 30);
-    let y = (0..30)
-        .find(|y| row(&b, *y).contains("personal week"))
-        .unwrap();
+    let y = (0..30).find(|y| row(&b, *y).contains("week")).unwrap();
     let line = row(&b, y);
     assert!(line.contains('–') && !line.contains('%'), "{line}");
 }
 
 #[test]
-fn context_without_reading_says_so() {
-    let mut a = app(vec![]);
-    a.set_projects(vec![json!({"name": "proj", "context": "work"})]);
+fn no_reading_says_so() {
+    let a = app(vec![]);
     let (b, _) = render(&a, &zoom(Part::Left), 100, 30);
     assert!(all(&b).contains("no reading yet"));
 }
@@ -305,7 +301,7 @@ fn renders_at_80x24_without_panic() {
         ticket("A-3", Status::Done),
     ]);
     a.followed = Some("A-2".into());
-    a.set_usage(usage_json(0.4, 100, 1));
+    a.set_usage(usage_json(0.4, 1));
     let (b, _) = render(&a, &Layout::default(), 80, 24);
     assert!(all(&b).contains("need you"));
     // every size and layout, down to nothing

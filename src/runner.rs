@@ -35,7 +35,6 @@ use crate::store::{self, Filter, IfStatus, NEEDS_A_PROJECT, Store, StoreError, T
 use crate::ticket::{Context, Priority, Question, Status, Ticket};
 use crate::ticket_id::TicketId;
 use crate::transcripts::{FORMAT_SESSION, FORMAT_SHELL, StepMeta, TranscriptWriter, Transcripts};
-use crate::usage::Usage as WindowUsage;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -859,8 +858,6 @@ struct Inner<T: OshTransport> {
     projects_dir: Option<PathBuf>,
     shares_dir: Option<PathBuf>,
     transcripts: Option<Transcripts>,
-    /// Where a saved Claude step's rate limit windows are recorded.
-    usage: Option<WindowUsage>,
     /// Installs the owner's agent setup into a sandbox; `None` installs nothing.
     agent_setup: Option<AgentSetup>,
     /// Saves a transcript reads through, when set (the followers' own osh client in
@@ -1127,8 +1124,6 @@ pub struct RunnerExtras {
     pub projects_dir: Option<PathBuf>,
     /// The folder holding one share folder per sandbox; `None` makes sandboxes without a share.
     pub shares_dir: Option<PathBuf>,
-    /// Where Claude's rate limit windows are recorded; `None` records nothing.
-    pub usage: Option<WindowUsage>,
     /// How a run waits for a sandbox osh may still be creating.
     pub create_wait: CreateWait,
     /// Installs the owner's agent setup into a sandbox; `None` installs nothing.
@@ -1189,7 +1184,6 @@ impl<T: OshTransport> Runner<T> {
                 projects_dir: extras.projects_dir,
                 shares_dir: extras.shares_dir,
                 transcripts: extras.transcripts,
-                usage: extras.usage,
                 agent_setup: extras.agent_setup,
                 save_osh: Mutex::new(None),
                 closed: Default::default(),
@@ -5541,27 +5535,7 @@ impl<T: OshTransport> Runner<T> {
             w.write(part).map_err(kind)?;
             w.write("\n").map_err(kind)?;
         }
-        let info = w.rate_limit();
-        self.record_rate_limit(id, info).await;
         w.finish(meta).map_err(kind)
-    }
-
-    /// Record the rate limit windows a saved step reported for the context of ticket
-    /// `id`'s project. A ticket without a project file records nothing; a failure is
-    /// ignored.
-    async fn record_rate_limit(&self, id: &str, info: Option<serde_json::Value>) {
-        let (Some(usage), Some(info)) = (&self.inner.usage, info) else {
-            return;
-        };
-        let id = id.to_string();
-        if let Some(context) = self
-            .with_store(move |s| s.get(&id))
-            .await
-            .ok()
-            .and_then(|t| self.ticket_context(&t))
-        {
-            let _ = usage.record(context, &info);
-        }
     }
 
     /// Claude's usage limit stopped the step at `plan.index`, which `started` then. Save
@@ -6461,14 +6435,12 @@ fn judge_report(
 /// holds the token); the caller keeps serving without a runner. Once `shutdown` is
 /// cancelled, no further ticket is claimed. `status` is set to
 /// running here and to stopped, with a reason, if the loop ever ends.
-#[allow(clippy::too_many_arguments)]
 pub async fn start(
     store: Store,
     cfg: &Config,
     home: &Path,
     changes: broadcast::Sender<()>,
     status: RunnerStatus,
-    usage: Option<WindowUsage>,
     agent_setup: Option<AgentSetup>,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<JoinHandle<()>, String> {
@@ -6496,7 +6468,6 @@ pub async fn start(
         transcripts: Some(Transcripts::new(home)),
         projects_dir: Some(home.join(PROJECTS_DIR)),
         shares_dir: Some(shares_dir(home)),
-        usage,
         create_wait: CreateWait::default(),
         agent_setup,
     };

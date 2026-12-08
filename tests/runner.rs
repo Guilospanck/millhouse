@@ -129,7 +129,6 @@ fn setup_agent<T: OshTransport>(
         transcripts: Some(Transcripts::new(&dir.path().join(TRANSCRIPTS_HOME))),
         projects_dir: Some(dir.path().join("projects")),
         shares_dir: Some(dir.path().join("shares")),
-        usage: Some(millhouse::usage::Usage::open(dir.path()).unwrap()),
         create_wait,
         agent_setup,
     };
@@ -2238,7 +2237,6 @@ mod start {
             changes,
             status.clone(),
             None,
-            None,
             tokio_util::sync::CancellationToken::new(),
         )
         .await
@@ -2272,7 +2270,6 @@ mod start {
             dir.path(),
             changes,
             RunnerStatus::default(),
-            None,
             None,
             tokio_util::sync::CancellationToken::new(),
         )
@@ -2312,7 +2309,6 @@ mod start {
             &home,
             changes,
             status.clone(),
-            None,
             None,
             tokio_util::sync::CancellationToken::new(),
         )

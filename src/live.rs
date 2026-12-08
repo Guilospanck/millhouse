@@ -379,8 +379,6 @@ impl LineSplitter {
 pub struct ClaudeParser {
     lines: LineSplitter,
     seq: u64,
-    /// The newest `rate_limit_info` object seen.
-    rate_limit: Option<Value>,
 }
 
 impl ClaudeParser {
@@ -396,11 +394,6 @@ impl ClaudeParser {
             seq,
             ..Self::default()
         }
-    }
-
-    /// The newest `rate_limit_info` object of a `rate_limit_event` line fed so far.
-    pub fn rate_limit(&self) -> Option<&Value> {
-        self.rate_limit.as_ref()
     }
 
     /// How many events the lines fed so far made.
@@ -595,11 +588,6 @@ impl ClaudeParser {
                     outcome,
                     duration_ms: v.get("duration_ms").and_then(Value::as_u64),
                 });
-            }
-            Some("rate_limit_event") => {
-                if let Some(info) = v.get("rate_limit_info").filter(|i| i.is_object()) {
-                    self.rate_limit = Some(info.clone());
-                }
             }
             _ => {}
         }
@@ -1265,26 +1253,6 @@ mod tests {
             Value::Null,
         ));
         assert_eq!(ev.len(), 1);
-    }
-
-    #[test]
-    fn parser_keeps_newest_rate_limit_info() {
-        let line = |u: f64| {
-            json!({"type":"rate_limit_event","rate_limit_info":{"status":"allowed",
-                "resetsAt":1795820400,"rateLimitType":"seven_day","unifiedWindows":{
-                "seven_day":{"utilization":u,"resetsAt":1795820400,"status":"allowed"}}}})
-            .to_string()
-        };
-        let text = format!("{}\n{}\n", line(0.02), line(0.4));
-        let mut p = ClaudeParser::new();
-        assert!(p.rate_limit().is_none());
-        assert!(p.feed(&line(0.02)).is_empty());
-        assert!(p.rate_limit().is_none(), "no newline yet");
-        let mut p = ClaudeParser::new();
-        assert!(p.feed(&text).is_empty());
-        let want: Value = serde_json::from_str(&line(0.4)).unwrap();
-        assert_eq!(p.rate_limit(), want.get("rate_limit_info"));
-        assert!(events_of(&text).is_empty());
     }
 
     #[test]

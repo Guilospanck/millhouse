@@ -1446,10 +1446,13 @@ fn rfc3339(t: time::OffsetDateTime) -> Option<String> {
         .ok()
 }
 
-/// Claude's rate limit windows per context, as the runner last saw them.
+/// Claude's rate limit windows as the status line last reported them, or `{}`.
 async fn usage_readings(State(s): State<AppState>) -> Json<serde_json::Value> {
-    let all = s.usage.map(|u| u.all()).unwrap_or_default();
-    Json(serde_json::to_value(all).unwrap_or_default())
+    let reading = s.usage.and_then(|u| u.current());
+    Json(match reading {
+        Some(r) => serde_json::to_value(r).unwrap_or_else(|_| serde_json::json!({})),
+        None => serde_json::json!({}),
+    })
 }
 
 /// The steps the runner would run for ticket `id`, from its project's playbook file.

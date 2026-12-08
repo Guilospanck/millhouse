@@ -2918,17 +2918,23 @@ repo_url_template = "https://github.com/acme/{project}.git"
 
 mod usage {
     use super::*;
-    use millhouse::ticket::Context;
     use millhouse::usage::Usage;
 
     fn app_with_usage() -> App {
         let a = app();
         let home = a._dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
-        let usage = Usage::open(&home).unwrap();
-        let info = json!({"unifiedWindows":{"seven_day":
-            {"utilization":0.02,"resetsAt":1795820400,"status":"allowed"}}});
-        usage.record(Context::Personal, &info).unwrap();
+        let usage = Usage::open(&home);
+        usage
+            .store(millhouse::usage::Reading {
+                windows: vec![millhouse::usage::Window {
+                    name: "week".into(),
+                    utilization: 0.02,
+                    resets: Some("Dec 11 at 11pm".into()),
+                }],
+                read_at: time::OffsetDateTime::now_utc(),
+            })
+            .unwrap();
         let app = millhouse::http::router_with_usage(
             a.store.clone(),
             TOKEN.to_string(),
@@ -2948,14 +2954,12 @@ mod usage {
         let a = app_with_usage();
         let (s, v) = send_json(&a.app, req("GET", "/api/usage", Body::empty())).await;
         assert_eq!(s, StatusCode::OK, "{v}");
-        let p = &v["personal"];
         assert_eq!(
-            p["windows"]["seven_day"],
-            json!({"utilization":0.02,"resets_at":1795820400,"status":"allowed"})
+            v["windows"][0],
+            json!({"name":"week","utilization":0.02,"resets":"Dec 11 at 11pm"})
         );
-        let at = p["read_at"].as_str().unwrap();
+        let at = v["read_at"].as_str().unwrap();
         time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).unwrap();
-        assert!(v.get("work").is_none());
         // Without a usage file the answer is an empty object.
         let (s, v) = send_json(&app().app, req("GET", "/api/usage", Body::empty())).await;
         assert_eq!((s, v), (StatusCode::OK, json!({})));

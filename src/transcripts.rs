@@ -519,15 +519,13 @@ impl TranscriptWriter {
         self
     }
 
-    /// Append `chunk`. Past the save limit the rest is dropped, after one note line; it is
-    /// still read for the newest `rate_limit_info` (see `rate_limit`).
+    /// Append `chunk`. Past the save limit the rest is dropped, after one note line.
     pub fn write(&mut self, chunk: &str) -> io::Result<()> {
         if chunk.is_empty() {
             return Ok(());
         }
         if self.cut {
-            // Nothing more is kept, but the newest `rate_limit_info` is still tracked.
-            let _ = self.parser.feed(chunk);
+            // Nothing more is kept.
             return Ok(());
         }
         let room = self.cap.saturating_sub(self.bytes);
@@ -539,7 +537,6 @@ impl TranscriptWriter {
         self.append(&chunk[..take])?;
         if take < chunk.len() {
             self.cut = true;
-            let _ = self.parser.feed(&chunk[take..]);
             let mut note = String::new();
             if !self.ends_in_newline {
                 note.push('\n');
@@ -549,11 +546,6 @@ impl TranscriptWriter {
             self.append(&note)?;
         }
         Ok(())
-    }
-
-    /// The newest `rate_limit_info` among the lines given to `write`, also past the cap.
-    pub fn rate_limit(&self) -> Option<serde_json::Value> {
-        self.parser.rate_limit().cloned()
     }
 
     /// Feed `text` (about to be written at `self.bytes`) to the parser; at each line start

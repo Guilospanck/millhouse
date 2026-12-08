@@ -579,15 +579,10 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
     let host_paths = HostPaths::new(&cfg.attachment_roots(), std::slice::from_ref(&home));
     // One status shared by the board (`/api/runner`) and the runner that sets it.
     let status = RunnerStatus::default();
-    // Claude's rate limit windows: recorded by the runner, served by the board. A home
-    // that cannot be read leaves them off.
-    let usage = match millhouse::usage::Usage::open(&home) {
-        Ok(u) => Some(u),
-        Err(e) => {
-            eprintln!("usage off: {}: {e}", home.join("usage.json").display());
-            None
-        }
-    };
+    // Claude's rate limit windows: read every 5 minutes with `claude -p /usage`, served by the board.
+    let usage = millhouse::usage::Usage::open(&home);
+    millhouse::usage::spawn_poller(usage.clone(), "claude".to_string(), home.clone());
+    let usage = Some(usage);
     // The owner's agent setup, installed into each sandbox; off when `agent_sync` is false.
     // Kept whole so `Projects` can take a clone too.
     let agent_setup = cfg.osh.agent_sync.then(|| {
@@ -681,7 +676,6 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
         &home,
         changes,
         status.clone(),
-        usage,
         agent_setup,
         shutdown.clone(),
     )
