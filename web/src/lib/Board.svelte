@@ -14,7 +14,6 @@
     search = '',
     selectedId = null,
     onselect,
-    onnext = () => {},
     onpart = () => {},
     onmove = () => {},
   }: {
@@ -26,8 +25,6 @@
     search?: string
     selectedId?: string | null
     onselect: (id: string) => void
-    /** The Next button of the Needs you column. */
-    onnext?: () => void
     /** A click anywhere on the board. */
     onpart?: () => void
     /** A card dropped on a column that accepts it. */
@@ -105,11 +102,6 @@
     >
       <h2>
         {STATUS_LABELS[status]} <span class="count">{groups[status].length}</span>
-        {#if status === 'needs_you'}
-          <button type="button" class="next" title="next ticket that needs you (n)" onclick={onnext}>
-            Next &#8595; <kbd>n</kbd>
-          </button>
-        {/if}
       </h2>
       {#if mark === 'no' && drag}
         <p class="refusal" role="status">{refusalText(drag)}</p>
@@ -185,22 +177,6 @@
     background: var(--card);
     color: var(--del);
     font-size: 0.78rem;
-  }
-  .next {
-    float: right;
-    font: inherit;
-    font-size: 0.72rem;
-    padding: 0.05rem 0.5rem;
-    text-transform: none;
-    letter-spacing: 0;
-    border: 1px solid var(--you);
-    border-radius: 6px;
-    background: var(--card);
-    color: var(--you);
-    cursor: pointer;
-  }
-  .next kbd {
-    font-family: ui-monospace, monospace;
   }
   h2 {
     margin: 0 0 0.6rem;

@@ -38,6 +38,10 @@
   import RemoveProject from './lib/RemoveProject.svelte'
   import TokenBox from './lib/TokenBox.svelte'
   import Usage from './lib/Usage.svelte'
+  import Pane from './lib/Pane.svelte'
+  import { today } from './lib/usage'
+  import StatusLine from './lib/StatusLine.svelte'
+  import { statusCounts, statusHints } from './lib/status-line'
   import TicketDrawer from './lib/TicketDrawer.svelte'
   import type { EventsStatus } from './lib/events'
   import type { CostToday, ProjectEntry, RunnerStatus, Status, Ticket, TicketEntry, UsageReading } from './lib/types'
@@ -717,48 +721,6 @@
 <svelte:window {onkeydown} />
 
 <main>
-  <header>
-    <h1>millhouse</h1>
-    <button type="button" class="new" onclick={() => (creating = true)}>New ticket</button>
-    <button type="button" class="new" onclick={() => {
-        newProjectName = ''
-        creatingProject = true
-      }}>New project</button>
-    <button type="button" class="jump" onclick={() => openOverlay({ kind: 'jump' })}>
-      Jump <kbd>:</kbd><kbd>{mac ? 'cmd-k' : 'ctrl-k'}</kbd>
-    </button>
-    <span class="grow"></span>
-    {#if permission === 'default'}
-      <button type="button" class="notify" onclick={enableNotifications}>○ notify off</button>
-    {/if}
-    <label class="search">
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
-      <span class="sr">Search</span>
-      {#if search !== ''}<span class="active">/</span>{/if}
-      <input
-        bind:this={searchEl}
-        bind:value={search}
-        onkeydown={onsearchkey}
-        placeholder="Search"
-        autocomplete="off"
-      />
-      {#if search === ''}<kbd>/</kbd>{/if}
-    </label>
-    {#if stream === 'unauthorized'}
-      <p class="error" role="status">
-        Access token missing or rejected. Open the URL printed by <code>millhouse serve</code>.
-      </p>
-    {:else if stream === 'reconnecting'}
-      <p class="error" role="status">Connection lost, retrying...</p>
-    {:else if error}
-      <p class="error" role="status">
-        {error} If this persists, open the URL printed by <code>millhouse serve</code>.
-      </p>
-    {/if}
-  </header>
-  {#if flashText}
-    <p class="flash" role="status">{flashText}</p>
-  {/if}
   <div class="layout">
     <div class="rail">
       <ProjectList
@@ -772,7 +734,35 @@
       <div class="grow"></div>
       <Usage reading={usage} {cost} {now} />
     </div>
-    <div class="main-col" class:playbook={overlay?.kind === 'playbook'}>
+    <Pane
+      class="boardpane {overlay?.kind === 'playbook' ? 'tall' : ''}"
+      title="board"
+      sub={projectFilter ?? 'all projects'}
+      focused={focus === 'board'}
+    >
+      {#snippet right()}
+        <input
+          class="search"
+          bind:this={searchEl}
+          bind:value={search}
+          onkeydown={onsearchkey}
+          placeholder="/ search"
+          aria-label="Search"
+          autocomplete="off"
+        />
+      {/snippet}
+      <div class="body">
+        {#if stream === 'unauthorized'}
+          <p class="error" role="status">
+            Access token missing or rejected. Open the URL printed by <code>millhouse serve</code>.
+          </p>
+        {:else if stream === 'reconnecting'}
+          <p class="error" role="status">Connection lost, retrying...</p>
+        {:else if error}
+          <p class="error" role="status">
+            {error} If this persists, open the URL printed by <code>millhouse serve</code>.
+          </p>
+        {/if}
       {#if overlay?.kind === 'playbook'}
         {#key overlay.project}
           <PlaybookEditor
@@ -785,7 +775,7 @@
           />
         {/key}
       {/if}
-      <div class="board-wrap" class:away={overlay?.kind === 'playbook'}>
+        <div class="board-wrap" class:away={overlay?.kind === 'playbook'}>
       <Board
         {entries}
         {projects}
@@ -794,12 +784,15 @@
         {search}
         selectedId={cursorId}
         onselect={pick}
-        onnext={nextTicket}
         onpart={() => part('board')}
         onmove={(t, to) => void move(t, to)}
       />
+        </div>
+      </div>
+    </Pane>
+    {#if overlay?.kind !== 'playbook'}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-        <div class="part" onclick={() => (focus = 'agents')}>
+        <div class="part agents-cell" onclick={() => (focus = 'agents')}>
           <Agents
             bind:this={agentsView}
             {rows}
@@ -811,8 +804,16 @@
             onflash={flash}
           />
         </div>
-      </div>
-    </div>
+    {/if}
+    <StatusLine
+      counts={statusCounts(okTickets)}
+      cost={today(cost).total}
+      flash={flashText}
+      hints={statusHints(mac)}
+      notify={permission === 'default'}
+      onnotify={enableNotifications}
+      onhint={(a) => void perform(a)}
+    />
   </div>
 </main>
 
@@ -913,120 +914,61 @@
 
 <style>
   main {
-    padding: 1rem;
     box-sizing: border-box;
-    min-height: 100vh;
-    display: flex;
-    flex-direction: column;
+    height: 100vh;
+    display: grid;
+    grid-template-columns: 232px minmax(0, 1fr) var(--detw, 0);
+    grid-template-rows: minmax(0, 1fr) minmax(0, 300px) 20px;
+    gap: 12px 4px;
+    padding: 10px 6px 2px;
   }
-  header {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    gap: 1rem;
-  }
-  h1 {
-    margin: 0 0 1rem;
-    font-size: 1.2rem;
-  }
-  .new {
-    margin: 0 0 1rem;
-    font: inherit;
-    padding: 0.3rem 0.8rem;
-    border-radius: 6px;
-    border: 1px solid var(--accent);
-    background: var(--accent);
-    color: #fff;
-    cursor: pointer;
-  }
-  .jump {
-    margin: 0 0 1rem;
-    font: inherit;
-    padding: 0.3rem 0.8rem;
-    border-radius: 6px;
-    border: 1px solid var(--accent);
-    background: transparent;
-    color: var(--accent);
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    gap: 0.4rem;
-  }
-  kbd {
-    font-family: ui-monospace, monospace;
-    font-size: 0.74rem;
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    padding: 0 0.35rem;
-    background: var(--bg);
-    color: var(--text);
+  .layout {
+    display: contents;
   }
   .grow {
     flex: 1;
   }
-  .search {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    gap: 0.35rem;
-    margin: 0 0 1rem;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    background: var(--card);
-    padding: 0.2rem 0.5rem;
-    font-size: 0.85rem;
-    color: var(--muted);
-  }
-  .search input {
-    all: unset;
-    width: 14rem;
-    color: var(--text);
-  }
-  .search input:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
-  }
-  .sr {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-  .active {
-    color: var(--text);
-  }
-  .layout {
-    display: flex;
-    gap: 1rem;
-    flex: 1;
-  }
   .rail {
-    width: 232px;
-    flex: none;
+    grid-column: 1;
+    grid-row: 1 / 3;
     display: flex;
     flex-direction: column;
     gap: 1rem;
     min-height: 0;
+    overflow: auto;
   }
-  .main-col {
-    flex: 1;
-    min-width: 0;
+  :global(.boardpane) {
+    grid-column: 2;
+    grid-row: 1;
   }
-  .main-col.playbook {
-    display: flex;
-    flex-direction: column;
+  :global(.boardpane.tall) {
+    grid-row: 1 / 3;
   }
-  @media (width < 700px) {
-    .layout {
-      flex-direction: column;
-    }
-    .rail {
-      width: auto;
-    }
+  .body {
+    height: 100%;
+    box-sizing: border-box;
+    padding: 10px 8px 4px;
+    overflow: auto;
   }
-  .part,
+  .part.agents-cell {
+    display: block;
+    grid-column: 2;
+    grid-row: 2;
+    min-height: 0;
+    overflow: auto;
+  }
+  .search {
+    all: unset;
+    width: 16ch;
+    color: var(--faint);
+  }
+  .search:focus-visible {
+    outline: 1px solid var(--focus);
+    outline-offset: 1px;
+  }
+  .part {
+    display: contents;
+  }
   .board-wrap {
     display: contents;
   }
@@ -1067,26 +1009,11 @@
     color: var(--text);
     cursor: pointer;
   }
-  .notify {
-    margin: 0 0 1rem;
-    display: inline-flex;
-    align-items: center;
-    gap: 0.4rem;
-    font-size: 0.85rem;
-    color: var(--text);
-  }
-  .flash {
-    margin: 0 0 0.8rem;
-    padding: 0.35rem 0.8rem;
-    border-right: 3px solid var(--accent);
-    background: var(--card);
-    text-align: right;
-    border-radius: 4px;
-    font-size: 0.85rem;
-  }
   .error {
-    margin: 0 0 1rem;
-    font-size: 0.85rem;
-    color: #b42318;
+    margin: 0 0 8px;
+    padding: 4px 8px;
+    border: 1px solid var(--fail);
+    border-radius: 4px;
+    color: var(--fail);
   }
 </style>
