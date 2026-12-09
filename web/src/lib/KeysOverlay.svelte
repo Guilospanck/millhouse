@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { dialogFocus } from './dialog-focus'
   import { helpFor } from './keymap'
 
   let {
@@ -22,7 +23,7 @@
 </script>
 
 <div class="backdrop" role="presentation" onclick={onclose}></div>
-<div class="panel" role="dialog" aria-label="Keys">
+<div class="panel" role="dialog" aria-modal="true" aria-label="Keys" tabindex="-1" use:dialogFocus>
   <h2>Keys</h2>
   <div class="cols">
     {#each columns as col}

@@ -25,6 +25,14 @@
     dirty = text !== original
   })
 
+  // Cmd-W or a reload would drop unsaved edits without asking.
+  $effect(() => {
+    if (!dirty) return
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault()
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  })
+
   onMount(async () => {
     try {
       const v = await getPlaybook(project)

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { dialogFocus } from './dialog-focus'
   import { addProject, createProject } from './api'
   import { confirmDiscard } from './board'
   import { existingProjectBody, newProjectBody } from './projects'
@@ -50,7 +51,7 @@
 <svelte:window onkeydown={(e) => e.key === 'Escape' && cancel()} />
 
 <div class="backdrop" role="presentation" onclick={cancel}></div>
-<form class="panel" onsubmit={submit} aria-label="New project">
+<form class="panel" onsubmit={submit} aria-label="New project" use:dialogFocus>
   <h2>New project</h2>
   {#if reply}
     <div role="status">

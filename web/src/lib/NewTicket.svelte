@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { dialogFocus } from './dialog-focus'
   import { createTicket } from './api'
   import { confirmDiscard, parseTags } from './board'
   import { unknownProject } from './projects'
@@ -53,7 +54,7 @@
 <svelte:window onkeydown={(e) => e.key === 'Escape' && cancel()} />
 
 <div class="backdrop" role="presentation" onclick={cancel}></div>
-<form class="panel" onsubmit={submit} aria-label="New ticket">
+<form class="panel" onsubmit={submit} aria-label="New ticket" use:dialogFocus>
   <h2>New ticket</h2>
   <label>Title <input bind:value={title} required /></label>
   <label>

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte'
+  import { dialogFocus } from './dialog-focus'
   import {
     DELETES,
     KEEPS,
@@ -37,6 +38,7 @@
 <div class="backdrop" role="presentation" onclick={onclose}></div>
 <form
   class="panel"
+  use:dialogFocus
   aria-label={`Remove project ${box.project}`}
   onsubmit={(e) => {
     e.preventDefault()

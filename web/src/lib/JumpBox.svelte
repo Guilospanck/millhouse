@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { dialogFocus } from './dialog-focus'
   import { jumpSel, results, sectionName } from './jump'
   import type { JumpCtx, JumpItem } from './jump'
 
@@ -10,7 +11,6 @@
 
   let query = $state('')
   let sel = $state(0)
-  let input = $state<HTMLInputElement>()
   let panel = $state<HTMLElement>()
 
   const list = $derived(results(query, ctx))
@@ -22,7 +22,6 @@
     }),
   )
 
-  $effect(() => input?.focus())
   // A new query starts at the top.
   $effect(() => {
     void query
@@ -52,20 +51,24 @@
 </script>
 
 <div class="backdrop" role="presentation" onclick={onclose}></div>
-<div class="panel" bind:this={panel} role="dialog" aria-label="Jump box">
+<div class="panel" bind:this={panel} role="dialog" aria-modal="true" aria-label="Jump box" use:dialogFocus>
   <input
-    bind:this={input}
     bind:value={query}
     {onkeydown}
     aria-label="Jump to"
+    role="combobox"
+    aria-expanded="true"
+    aria-controls="jump-results"
+    aria-autocomplete="list"
+    aria-activedescendant={list.length > 0 ? `jump-opt-${sel}` : undefined}
     placeholder="a ticket, a project or a command"
     autocomplete="off"
   />
-  <div role="listbox" aria-label="Results">
+  <div role="listbox" id="jump-results" aria-label="Results">
     {#each rows as r, i}
       {#if r.head}<h3>{r.head}</h3>{/if}
       <!-- svelte-ignore a11y_click_events_have_key_events -->
-      <div role="option" aria-selected={i === sel} class:on={i === sel} tabindex="-1" onclick={() => onrun(r.item)}>
+      <div role="option" id={`jump-opt-${i}`} aria-selected={i === sel} class:on={i === sel} tabindex="-1" onclick={() => onrun(r.item)}>
         {r.line}
       </div>
     {/each}
