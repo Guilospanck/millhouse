@@ -330,7 +330,7 @@
         break
       }
       case 'FocusPart': {
-        const to = focusPart(focus, a.dir ?? 'right', { agents: rows.length > 0, drawer: selectedId !== null })
+        const to = focusPart(focus, a.dir ?? 'right', { agents: true, drawer: selectedId !== null })
         if (to) focus = to
         break
       }
@@ -612,7 +612,6 @@
         onnext={nextTicket}
         onpart={() => (focus = 'board')}
       />
-      {#if rows.length > 0}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
         <div class="part" onclick={() => (focus = 'agents')}>
           <Agents
@@ -626,7 +625,6 @@
             onflash={flash}
           />
         </div>
-      {/if}
     </div>
   </div>
 </main>

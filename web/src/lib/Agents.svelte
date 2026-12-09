@@ -31,6 +31,16 @@
     idle: 'var(--muted)',
   }
 
+  /** `step_name` of the terminal app: the step line without its `i/n` and its try. */
+  function stepName(line: string): string {
+    const head = line.split(' · ')[0]
+    const at = head.lastIndexOf(' ')
+    return at >= 0 && head.slice(at + 1).includes('/') ? head.slice(0, at) : head
+  }
+
+  const placeholder = (r: AgentRow) =>
+    r.onClaudeStep ? "the agent's session is starting…" : `the agent starts when ${stepName(r.stepLine)} is done`
+
   /** The list takes the focus (after leaving the session) so j/k work at once. */
   export function focusList() {
     listEl?.focus()
@@ -47,6 +57,7 @@
   <div class="list-col">
     <h2>Agents <span class="count">{rows.length}</span></h2>
     <div class="list" role="list" aria-label="Agents" tabindex="-1" bind:this={listEl}>
+      {#if rows.length === 0}<p class="none">no agents</p>{/if}
       {#each rows as r, i (r.ticket)}
         {#if starts.has(i)}<h3>{r.project}</h3>{/if}
         <button type="button" class="agent" aria-pressed={r.ticket === sel} onclick={(e) => pick(e, r.ticket)}>
@@ -75,15 +86,21 @@
       </div>
       {#key current.ticket}
         {#if current.hasSession}
-          <Terminal id={current.ticket} active focused={inSession} {onleave} {onflash} />
+          <Terminal id={current.ticket} active focused={inSession} {onleave} {onenter} {onflash} />
+        {:else}
+          <p class="placeholder">{placeholder(current)}</p>
         {/if}
       {/key}
+    {:else}
+      <p class="placeholder">no agent selected</p>
     {/if}
   </div>
 </section>
 
 <style>
   .agents {
+    flex: none;
+    height: 330px;
     display: flex;
     gap: 0.8rem;
     margin-top: 1rem;
@@ -171,6 +188,22 @@
     flex-direction: column;
     gap: 0.4rem;
   }
+  .pane :global(.terminal) {
+    flex: 1;
+    min-height: 0;
+  }
+  .pane :global(.screen) {
+    flex: 1;
+    height: auto;
+    max-height: none;
+    min-height: 10rem;
+  }
+  .list-col {
+    min-height: 0;
+  }
+  .list {
+    overflow-y: auto;
+  }
   .pane-head {
     display: flex;
     align-items: center;
@@ -197,6 +230,12 @@
     color: var(--text);
     cursor: pointer;
   }
+  .placeholder,
+  .none {
+    margin: 0.5rem;
+    color: var(--muted);
+    font-size: 0.85rem;
+  }
   kbd {
     font-family: ui-monospace, monospace;
     font-size: 0.72rem;
@@ -204,6 +243,7 @@
   }
   @media (width < 700px) {
     .agents {
+      height: auto;
       flex-direction: column;
     }
     .list-col {

@@ -2,18 +2,18 @@
   import { Terminal } from '@xterm/xterm'
   import { FitAddon } from '@xterm/addon-fit'
   import '@xterm/xterm/css/xterm.css'
-  import { ApiError, openTerminal } from './api'
+  import { ApiError, openTerminal, paneImage } from './api'
   import { backoff, chunks, debounce, nextStep, parseServerText, resizeFrame, wsUrl } from './terminal'
   import { isLeaveKey } from './keymap'
   import { readImage } from './images'
-  import { paneImage } from './api'
-  import { pasteImage, UPLOADING } from './paste'
+  import { NOT_CONNECTED, pasteImage, UPLOADING } from './paste'
 
   let {
     id,
     active = false,
     focused = false,
     onleave = () => {},
+    onenter = () => {},
     onflash = () => {},
   }: {
     id: string
@@ -22,6 +22,8 @@
     focused?: boolean
     /** Ctrl-] was pressed in the terminal. */
     onleave?: () => void
+    /** The terminal took the focus (a click into the pane). */
+    onenter?: () => void
     onflash?: (text: string) => void
   } = $props()
 
@@ -71,6 +73,7 @@
       return true
     })
     // An image on the clipboard is kept in the sandbox share and its path typed into the pane.
+    let disposed = false
     const onPaste = (e: ClipboardEvent) => {
       const file = [...(e.clipboardData?.files ?? [])].find((f) => f.type.startsWith('image/'))
       if (!file) return
@@ -78,11 +81,16 @@
       e.stopPropagation()
       onflash(UPLOADING)
       void pasteImage(id, file, { read: readImage, upload: paneImage }).then((r) => {
-        if ('type' in r) term.paste(r.type)
-        else onflash(r.error)
+        if ('error' in r) onflash(r.error)
+        else if (disposed || conn.kind !== 'live') onflash(NOT_CONNECTED)
+        else term.paste(r.type)
       })
     }
     host.addEventListener('paste', onPaste, true)
+    const onFocusIn = () => {
+      if (!focused) onenter()
+    }
+    host.addEventListener('focusin', onFocusIn)
     termRef = term
 
     let ws: WebSocket | null = null
@@ -167,6 +175,8 @@
     return () => {
       done = true
       termRef = null
+      disposed = true
+      host.removeEventListener('focusin', onFocusIn)
       host.removeEventListener('paste', onPaste, true)
       clearTimers()
       observer.disconnect()
