@@ -1340,6 +1340,11 @@ pub fn sync_panes(app: &mut App, now: Instant) -> Vec<(String, u64, (u16, u16), 
     for id in gone {
         app.panes.remove(&id);
     }
+    // only the pane of the agent being looked at, inside the session, has focus
+    let in_session = app.in_session;
+    for (id, p) in app.panes.iter_mut() {
+        p.set_focus(in_session && wanted.as_deref() == Some(id.as_str()));
+    }
     let Some(id) = wanted else { return vec![] };
     let size = app.pane_size.get();
     let size = clamp_size(size);

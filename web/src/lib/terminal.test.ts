@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { MAX_FRAME, backoff, chunks, debounce, nextStep, parseServerText, resizeFrame, wsUrl } from './terminal'
+import { MAX_FRAME, backoff, chunks, debounce, focusFrame, nextStep, parseServerText, resizeFrame, wsUrl } from './terminal'
 import { ApiError, openTerminal } from './api'
 
 describe('wsUrl', () => {
@@ -15,6 +15,13 @@ describe('resizeFrame', () => {
     expect(resizeFrame(1, 30)).toBeNull()
     expect(resizeFrame(501, 30)).toBeNull()
     expect(resizeFrame(100, 201)).toBeNull()
+  })
+})
+
+describe('focusFrame', () => {
+  it('builds the frame', () => {
+    expect(focusFrame(true)).toBe('{"type":"focus","on":true}')
+    expect(focusFrame(false)).toBe('{"type":"focus","on":false}')
   })
 })
 

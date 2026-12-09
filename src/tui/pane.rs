@@ -29,6 +29,8 @@ pub enum PaneEv {
 pub enum Frame {
     Bytes(Vec<u8>),
     Resize(u16, u16),
+    /// Whether this viewer is the one being looked at (it then owns the window size).
+    Focus(bool),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +70,8 @@ pub struct Pane {
     retry_at: Option<Instant>,
     /// Failed attempts since the last good connection.
     attempts: u32,
+    /// The focus last handed to the current connection; `None` until it has been told.
+    focus: Option<bool>,
     /// The connection whose events count; others are late and ignored.
     conn: u64,
 }
@@ -83,12 +87,14 @@ impl Pane {
             input: None,
             retry_at: None,
             attempts: 0,
+            focus: None,
         }
     }
 
     /// The channel of the connection just spawned by [`connect`].
     pub fn set_input(&mut self, input: mpsc::Sender<Frame>) {
         self.input = Some(input);
+        self.focus = None;
     }
 
     /// Start a new connection: its events are the only ones taken from now on.
@@ -159,6 +165,18 @@ impl Pane {
         self.parser.screen_mut().set_size(rows, cols);
         if let Some(i) = &self.input {
             let _ = i.try_send(Frame::Resize(cols, rows));
+        }
+    }
+
+    /// Tell the server whether this pane has focus: on a new connection and on each change.
+    pub fn set_focus(&mut self, on: bool) {
+        if self.focus == Some(on) {
+            return;
+        }
+        if let Some(i) = &self.input {
+            if i.try_send(Frame::Focus(on)).is_ok() {
+                self.focus = Some(on);
+            }
         }
     }
 
@@ -279,6 +297,9 @@ where
                     Frame::Resize(cols, rows) => Message::text(
                         serde_json::json!({"type": "resize", "cols": cols, "rows": rows}).to_string(),
                     ),
+                    Frame::Focus(on) => {
+                        Message::text(serde_json::json!({"type": "focus", "on": on}).to_string())
+                    }
                 };
                 ws.send(m).await.map_err(|e| e.to_string())?;
             }
@@ -321,6 +342,23 @@ mod tests {
         assert_eq!(p.parser.screen().size(), (30, 100));
         p.resize(100, 30);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn focus_is_sent_on_a_new_connection_and_on_change() {
+        let mut p = pane();
+        let (tx, mut rx) = mpsc::channel(8);
+        p.set_input(tx);
+        p.set_focus(false);
+        assert_eq!(rx.try_recv().unwrap(), Frame::Focus(false));
+        p.set_focus(false);
+        assert!(rx.try_recv().is_err());
+        p.set_focus(true);
+        assert_eq!(rx.try_recv().unwrap(), Frame::Focus(true));
+        let (tx, mut rx) = mpsc::channel(8);
+        p.set_input(tx);
+        p.set_focus(true);
+        assert_eq!(rx.try_recv().unwrap(), Frame::Focus(true));
     }
 
     #[test]

@@ -12,6 +12,11 @@ export function resizeFrame(cols: number, rows: number): string | null {
   return JSON.stringify({ type: 'resize', cols, rows })
 }
 
+/** The focus text frame: whether this viewer owns the window size. */
+export function focusFrame(on: boolean): string {
+  return JSON.stringify({ type: 'focus', on })
+}
+
 export type ServerText = { type: 'exit'; code: number | null } | null
 
 export function parseServerText(s: string): ServerText {

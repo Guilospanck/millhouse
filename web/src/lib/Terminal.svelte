@@ -3,7 +3,7 @@
   import { FitAddon } from '@xterm/addon-fit'
   import '@xterm/xterm/css/xterm.css'
   import { ApiError, openTerminal, paneImage } from './api'
-  import { backoff, chunks, debounce, nextStep, parseServerText, resizeFrame, wsUrl } from './terminal'
+  import { backoff, chunks, debounce, focusFrame, nextStep, parseServerText, resizeFrame, wsUrl } from './terminal'
   import { isLeaveKey } from './keymap'
   import { readImage } from './images'
   import { NOT_CONNECTED, pasteImage, UPLOADING } from './paste'
@@ -44,6 +44,13 @@
     if (!termRef) return
     if (focused) termRef.focus()
     else termRef.blur()
+  })
+
+  // The socket while it is open, so a focus change reaches the server.
+  let openSocket = $state.raw<WebSocket | null>(null)
+  $effect(() => {
+    const on = focused
+    if (openSocket?.readyState === WebSocket.OPEN) openSocket.send(focusFrame(on))
   })
 
   $effect(() => {
@@ -140,6 +147,8 @@
         conn = { kind: 'live' }
         const f = resizeFrame(term.cols, term.rows)
         if (f) socket.send(f)
+        socket.send(focusFrame(focused))
+        openSocket = socket
       }
       socket.onmessage = (ev) => {
         if (typeof ev.data === 'string') {
@@ -152,6 +161,7 @@
         }
       }
       socket.onclose = () => {
+        if (openSocket === socket) openSocket = null
         if (done || ws !== socket) return
         ws = null
         if (exited) return
