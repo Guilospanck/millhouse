@@ -1,0 +1,73 @@
+# Builds the release archives with the same script a local release uses (scripts/release), one
+# runner per platform, then publishes them and pushes the Homebrew formula to the tap.
+# Push a tag whose version is already in Cargo.toml (`just release` bumps, tags and publishes on
+# its own; use one or the other for a version, not both: both create the GitHub release).
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: macos-14
+            args: ""
+          - os: macos-15-intel
+            args: ""
+          # Linux archives build in a Debian container (glibc 2.36), as they do locally.
+          - os: ubuntu-24.04
+            args: "--no-host --linux amd64"
+          - os: ubuntu-24.04-arm
+            args: "--no-host --linux arm64"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: scripts/release "$GITHUB_REF_NAME" --out dist ${{ matrix.args }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: millhouse-${{ matrix.os }}
+          path: dist/*
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.sha256 --title "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+      # Same renderer and tap as `just release`. The deploy key comes from `just release-setup-ci-key`.
+      - name: Update Homebrew formula in tap
+        env:
+          DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/tap_key
+          chmod 600 ~/.ssh/tap_key
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/tap_key -o StrictHostKeyChecking=accept-new"
+          git clone git@github.com:Guilospanck/homebrew-tap.git tap
+          mkdir -p tap/Formula
+          scripts/render-formula "$GITHUB_REF_NAME" dist > tap/Formula/millhouse.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Formula/millhouse.rb
+          if git diff --cached --quiet; then
+            echo "Formula already up to date; nothing to push."
+          else
+            git commit -m "millhouse ${GITHUB_REF_NAME#v}"
+            git push origin HEAD
+          fi

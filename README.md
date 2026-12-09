@@ -2,6 +2,27 @@
 
 An agent-first ticketing system: you talk to your own Claude, which manages tickets through an MCP (Model Context Protocol) server, and a local board page shows the same data live. A runner hands queued tickets to a sandboxed agent (see "Runner" below).
 
+## Install
+
+With Homebrew (macOS or Linux):
+
+```sh
+brew install Guilospanck/tap/millhouse   # taps Guilospanck/homebrew-tap on first use
+millhouse setup
+```
+
+Or from a release, without Homebrew (macOS or Linux, aarch64 or x86_64; Linux needs glibc 2.36 or newer):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Guilospanck/millhouse/main/install.sh | sh
+```
+
+`install.sh` downloads the archive for this machine from the latest GitHub release, checks its SHA-256 checksum, puts `millhouse` in `~/.local/bin`, then runs `millhouse setup` (which asks before each change). Environment: `MILLHOUSE_VERSION` (a release tag, default the latest), `MILLHOUSE_BIN_DIR` (default `~/.local/bin`), `MILLHOUSE_RELEASE_BASE` (a folder or URL holding the archives, e.g. `file:///tmp/dist`; needs `MILLHOUSE_VERSION`), `MILLHOUSE_NO_SETUP=1` (install the binary only). Upgrade with `brew upgrade millhouse`, or by running `install.sh` again.
+
+An upgrade keeps Claude's connection: `millhouse mcp add` saves the path you run millhouse by (the first `millhouse` on `PATH` that is this program, e.g. `/opt/homebrew/bin/millhouse`), not Homebrew's folder for one version (`.../Cellar/millhouse/<version>/bin/millhouse`), which `brew upgrade` deletes. A registration made otherwise (for example by a millhouse that was not on `PATH`) can point at a deleted file; `millhouse mcp status` then says `registered, headers helper is gone`, and running `millhouse mcp add` again fixes it.
+
+The release binary carries the board page, so it runs from any folder. When `web_dir` is the default (`web/dist`) and the current folder has no `web/dist/index.html`, `serve` uses that built-in copy; a checkout with a built `web/dist` serves the files on disk, as before. millhouse runs ticket work in oh-my-openshell sandboxes: `brew install Guilospanck/tap/oh-my-openshell`.
+
 ## Build and run
 
 ```sh
@@ -313,4 +334,5 @@ Program names must be plain words: letters, digits and `_ . / - + @ %`; a `~` pa
 - Test and lint: `test`, `test-rust`, `test-web`, `lint`, `fmt`, `fmt-check`, and `check` (format, lint and tests: the gate before merging).
 - Claude: `mcp-add`, `mcp-remove`, `mcp-status` manage the MCP registration. `mcp-add` registers at `user` scope (every project), replacing an earlier `millhouse` registration at user scope and a `local` one in this repository from an older `mcp-add`; they call `millhouse mcp add` and `millhouse mcp remove`, and Claude reads the token through `millhouse mcp headers` (see "Token and Claude"), so it never appears in a process list. `mcp-remove` removes the user-scope registration; `mcp-status` runs `claude mcp get millhouse`. `millhouse mcp status` says more.
 - Secrets: `hooks-install` (once per clone; needs `brew install gitleaks`) makes git scan each commit's staged changes with gitleaks and refuse the commit on a finding. `secrets-scan` scans the whole history and the working tree. Remove a flagged secret (and rotate it if real); a false positive goes in `.gitleaksignore` with the reason.
+- Release: `release-setup` (one-time, read-only) checks what a release needs. `just release vX.Y.Z [--notes TEXT] [--no-linux]` runs `scripts/publish`: `just check`, bumps the version in `Cargo.toml`, builds the board and four archives into `dist/` (both macOS CPUs on this Mac; Linux arm64 and amd64 in Debian 12 containers, on Apple Silicon in a separate Colima instance from `scripts/release-colima`), renders the Homebrew formula (`scripts/render-formula`) and lints it, then commits, tags, pushes, creates the GitHub release and pushes `Formula/millhouse.rb` to `Guilospanck/homebrew-tap`. `release-dry-run` stops before anything is pushed and reverts the bump; `release-build` and `release-formula` run single steps. Pushing a `v*` tag instead runs `.github/workflows/release.yml`, which builds the same archives with the same script; it needs the `HOMEBREW_TAP_DEPLOY_KEY` secret from `release-setup-ci-key`. Use one or the other for a version, not both.
 - `check-go` tests the menu itself. `clean` removes the build output only, never the tickets folder or the config.

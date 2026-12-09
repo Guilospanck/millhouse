@@ -229,6 +229,79 @@ secrets-scan:
     gitleaks dir --redact --no-banner .
 
 # ---------------------------------------------------------------------------
+# Release (GitHub release archives + Homebrew formula in Guilospanck/homebrew-tap)
+# ---------------------------------------------------------------------------
+
+[doc("One-time and read-only: checks gh login, the repo is public, push access to the tap, Colima or Docker, brew, pnpm, the other Mac's Rust target")]
+release-setup:
+    #!/usr/bin/env bash
+    set -u
+    bad=0
+    ok() { echo "ok       $1"; }
+    no() { echo "MISSING  $1  ($2)"; bad=1; }
+    command -v gh >/dev/null 2>&1 && ok gh || no gh "brew install gh"
+    if gh auth status >/dev/null 2>&1; then
+        ok "gh logged in"
+        perm="$(gh repo view Guilospanck/homebrew-tap --json viewerPermission --jq .viewerPermission 2>/dev/null)"
+        [[ "$perm" =~ ^(ADMIN|MAINTAIN|WRITE)$ ]] && ok "push access to Guilospanck/homebrew-tap ($perm)" || no "push access to Guilospanck/homebrew-tap (got '${perm:-none}')" "gh auth refresh -s repo; or log in as the owner"
+        [[ "$(gh repo view Guilospanck/millhouse --json visibility --jq .visibility 2>/dev/null)" == PUBLIC ]] && ok "Guilospanck/millhouse is public" || no "Guilospanck/millhouse is public" "Homebrew and install.sh cannot download a private repo's releases"
+    else
+        no "gh login" "run: gh auth login (HTTPS or SSH, scope repo)"
+    fi
+    git ls-remote git@github.com:Guilospanck/homebrew-tap.git HEAD >/dev/null 2>&1 && ok "git over SSH to the tap (the script clones and pushes it)" || no "git over SSH to github.com" "add an SSH key to GitHub: ssh -T git@github.com"
+    command -v brew >/dev/null 2>&1 && ok brew || no brew "https://brew.sh (formula lint)"
+    command -v pnpm >/dev/null 2>&1 && ok pnpm || no pnpm "brew install pnpm (builds the board)"
+    if [[ "$(uname)" == Darwin ]]; then
+        other="$( [[ "$(uname -m)" == arm64 ]] && echo x86_64 || echo aarch64 )-apple-darwin"
+        rustup target list --installed 2>/dev/null | grep -qx "$other" && ok "rust target $other (the other macOS archive)" || no "rust target $other" "rustup target add $other"
+    fi
+    if [[ "$(uname)" == Darwin && "$(uname -m)" == arm64 ]]; then
+        # The Linux archives build in their own Colima instance (scripts/release-colima)
+        command -v colima >/dev/null 2>&1 && command -v limactl >/dev/null 2>&1 && ok "colima, limactl" || no "colima and limactl" "brew install colima lima docker"
+    elif docker info >/dev/null 2>&1 || podman info >/dev/null 2>&1; then ok "container runtime running (Linux archives)"; else no "running Docker or Podman" "start it; or release with --no-linux"; fi
+    exit $bad
+
+[doc("For the release workflow, safe to rerun: a new write deploy key on the tap replaces the earlier one; its private half becomes this repo's HOMEBREW_TAP_DEPLOY_KEY secret")]
+release-setup-ci-key:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    command -v gh >/dev/null || { echo "install gh first: brew install gh" >&2; exit 1; }
+    title="millhouse release CI"
+    tap=Guilospanck/homebrew-tap
+    # Rerunnable: the new key replaces any earlier one with this title, and the old one goes only after the new one works.
+    old_ids="$(gh repo deploy-key list -R "$tap" --json id,title --jq ".[] | select(.title == \"$title\") | .id")"
+    umask 077
+    tmp="$(mktemp -d)"
+    trap 'rm -rf -- "$tmp"' EXIT
+    ssh-keygen -t ed25519 -N "" -C "$title" -f "$tmp/key" >/dev/null
+    gh repo deploy-key add "$tmp/key.pub" -R "$tap" --title "$title" --allow-write
+    public_key="$(awk '{print $1 " " $2}' "$tmp/key.pub")"
+    if ! gh secret set HOMEBREW_TAP_DEPLOY_KEY -R Guilospanck/millhouse < "$tmp/key"; then
+        echo "failed to store the private key; removing the new deploy key (the old one stays)" >&2
+        key_id="$(gh repo deploy-key list -R "$tap" --json id,key --jq ".[] | select(.key == \"$public_key\") | .id" || true)"
+        [[ -n "$key_id" ]] && gh repo deploy-key delete "$key_id" -R "$tap" || echo "remove the new deploy key from homebrew-tap by hand" >&2
+        exit 1
+    fi
+    for id in $old_ids; do gh repo deploy-key delete "$id" -R "$tap" && echo "removed the earlier deploy key $id"; done
+    echo "deploy key added to homebrew-tap (write) and stored as HOMEBREW_TAP_DEPLOY_KEY"
+
+[doc("Build the release archives into dist/ (this machine, Linux arm64 and amd64 in containers, both macOS CPUs on a Mac); uploads nothing. Usage: just release-build v0.2.0")]
+release-build version:
+    scripts/release {{ version }} --linux arm64 amd64 {{ if os() == "macos" { "--macos arm64 amd64" } else { "" } }}
+
+[doc("Print the Homebrew formula for the archives already in dist/. Usage: just release-formula v0.2.0")]
+release-formula version:
+    scripts/render-formula {{ version }} dist
+
+[doc("Everything except pushing: check, version bump, archives, formula lint; then reverts the bump. Needs a clean main level with origin")]
+release-dry-run version *args:
+    scripts/publish {{ version }} --dry-run "${@:2}"
+
+[doc("Full release: check, bump the version (commit), archives, formula lint, tag, push, GitHub release, formula to Guilospanck/homebrew-tap. Usage: just release v0.2.0 [--notes TEXT] [--linux amd64 arm64 | --no-linux]")]
+release version *args:
+    scripts/publish {{ version }} "${@:2}"
+
+# ---------------------------------------------------------------------------
 # Clean
 # ---------------------------------------------------------------------------
 

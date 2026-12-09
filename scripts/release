@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# scripts/release VERSION [--out DIR] [--no-host] [--linux ARCH...] [--macos ARCH...]
+#
+# Builds the millhouse release archive for this machine, with --linux also for Linux in containers
+# (ARCH: amd64, arm64; needs Docker or Podman), and with --macos also for the other Mac CPU
+# (cross-compiled here; needs `rustup target add`). The GitHub workflow runs this same script on one
+# runner per platform, so a local release and a CI release are built the same way.
+#
+#   scripts/release v0.2.0                       this machine only, into dist/
+#   scripts/release v0.2.0 --linux amd64 arm64   plus both Linux architectures, via containers
+#   scripts/release v0.2.0 --macos amd64 arm64   plus both macOS architectures (on a Mac)
+#
+# The board (web/) is built once, here, with pnpm, and compiled into every binary; the containers
+# get the built web/dist with the source. Nothing is emulated: the container runs at the engine's
+# own architecture and cross-compiles the other one with Debian's cross gcc.
+#
+# Writes dist/millhouse-VERSION-OS-ARCH.tar.gz and a .sha256 next to each (OS: darwin|linux,
+# ARCH: x86_64|aarch64). Never uploads: it prints the `gh release create` command to run yourself.
+# --no-host skips this machine's own archive (used to build only the Linux ones).
+# Linux archives are built on Debian 12 (bookworm), so they need glibc 2.36 or newer.
+set -euo pipefail
+
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# The Rust image the Linux archives build in; keep it at or above the toolchain the code needs.
+rust_image="rust:1.99-bookworm"
+version="${1:-}"
+[[ "$version" =~ ^v[0-9][0-9A-Za-z._-]*$ ]] || { echo "usage: scripts/release vX.Y.Z [--out DIR] [--no-host] [--linux amd64|arm64...] [--macos amd64|arm64...]" >&2; exit 2; }
+shift
+out="$repo/dist"
+linux=()
+macos=()
+host=1
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --no-host) host=0 ;;
+    --out) out="$(mkdir -p "$2" && cd "$2" && pwd)"; shift ;;
+    --linux) shift; while [[ $# -gt 0 && "$1" != --* ]]; do
+        case "$1" in amd64|arm64) linux+=("$1") ;; *) echo "unknown architecture $1" >&2; exit 2 ;; esac; shift
+      done; continue ;;
+    --macos) shift; while [[ $# -gt 0 && "$1" != --* ]]; do
+        case "$1" in amd64|arm64) macos+=("$1") ;; *) echo "unknown architecture $1" >&2; exit 2 ;; esac; shift
+      done; continue ;;
+    *) echo "unknown option $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+mkdir -p "$out"
+[[ ${#macos[@]} -eq 0 || "$(uname)" == Darwin ]] || { echo "scripts/release: --macos builds only on a Mac" >&2; exit 2; }
+
+sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+
+# Archives $1 (a built millhouse binary) as millhouse-VERSION-$2-$3.tar.gz in $out.
+package() {
+  local bin="$1" os="$2" arch="$3" stage name
+  name="millhouse-$version-$os-$arch.tar.gz"
+  stage="$(mktemp -d)"
+  install -m 755 "$bin" "$stage/millhouse"
+  COPYFILE_DISABLE=1 tar --no-xattrs -C "$stage" -czf "$out/$name" millhouse
+  (cd "$out" && sha256 "$name" > "$name.sha256")
+  rm -rf "$stage"
+  echo "built $out/$name"
+}
+
+host_arch() { case "$(uname -m)" in arm64|aarch64) echo aarch64 ;; *) echo x86_64 ;; esac; }
+arch_of() { case "$1" in amd64) echo x86_64 ;; arm64) echo aarch64 ;; esac; }
+
+# The board, compiled into each binary below. Built fresh, so no archive carries a stale one.
+command -v pnpm >/dev/null 2>&1 || { echo "scripts/release: pnpm is required to build the board" >&2; exit 1; }
+pnpm --dir "$repo/web" install --frozen-lockfile
+rm -rf "$repo/web/dist"
+pnpm --dir "$repo/web" build
+[[ -f "$repo/web/dist/index.html" ]] || { echo "scripts/release: the board build left no web/dist/index.html" >&2; exit 1; }
+
+# This machine.
+if [[ $host -eq 1 ]]; then
+  cargo build --release --locked --manifest-path "$repo/Cargo.toml"
+  package "$repo/target/release/millhouse" "$(uname | tr '[:upper:]' '[:lower:]')" "$(host_arch)"
+fi
+
+# The other Mac CPU, cross-compiled here (this Mac's own one is the host archive above).
+for a in ${macos[@]+"${macos[@]}"}; do
+  arch="$(arch_of "$a")"
+  [[ "$arch" != "$(host_arch)" ]] || continue
+  triple="$arch-apple-darwin"
+  rustup target list --installed 2>/dev/null | grep -qx "$triple" \
+    || { echo "scripts/release: the Rust target $triple is missing (run: rustup target add $triple)" >&2; exit 1; }
+  cargo build --release --locked --target "$triple" --manifest-path "$repo/Cargo.toml"
+  package "$repo/target/$triple/release/millhouse" darwin "$arch"
+done
+
+# Linux, in containers.
+if [[ ${#linux[@]} -gt 0 ]]; then
+  runtime="$(command -v docker || command -v podman || true)"
+  [[ -n "$runtime" ]] || { echo "scripts/release: --linux needs docker or podman" >&2; exit 1; }
+  for a in "${linux[@]}"; do
+    arch="$(arch_of "$a")"
+    # Under $out, not /tmp: a container VM (Colima, Docker Desktop) shares the home folder, not /var.
+    work="$(mktemp -d "$out/.build.XXXXXX")"
+    name="millhouse-release-$$-$arch"
+    # The container compiles a copy of the tree (tracked and untracked files, plus the built
+    # board, which .gitignore leaves out), not the host's target dir. The engine's own
+    # architecture: no --platform, so nothing runs under emulation.
+    # shellcheck disable=SC2016  # the script expands its variables in the container
+    (cd "$repo" && { COPYFILE_DISABLE=1 git ls-files -z --cached --others --exclude-standard; find web/dist -type f -print0; } |
+      COPYFILE_DISABLE=1 tar --null -T - -cf -) |
+      "$runtime" run --rm -i --name "$name" -e "ARCH=$arch" -v "$work:/out" "$rust_image" bash -c '
+        set -euo pipefail
+        mkdir -p /work && tar --warning=no-unknown-keyword -x -C /work && cd /work
+        if [[ "$(uname -m)" == "$ARCH" ]]; then
+          cargo build --release --locked
+          cp target/release/millhouse /out/millhouse
+          exit 0
+        fi
+        # Cross-compile. The cross glibc comes from the same Debian, so the binary needs the same 2.36.
+        case "$ARCH" in x86_64) gcc=x86-64 libc=amd64 ;; aarch64) gcc=aarch64 libc=arm64 ;; esac
+        apt-get update -qq
+        apt-get install --yes -qq --no-install-recommends "gcc-$gcc-linux-gnu" "g++-$gcc-linux-gnu" "libc6-dev-$libc-cross" >/dev/null
+        triple="$ARCH-unknown-linux-gnu"
+        rustup target add "$triple"
+        t="${triple//-/_}"
+        export "CARGO_TARGET_${t^^}_LINKER=$ARCH-linux-gnu-gcc" "CC_$t=$ARCH-linux-gnu-gcc" "CXX_$t=$ARCH-linux-gnu-g++" "AR_$t=$ARCH-linux-gnu-ar"
+        cargo build --release --locked --target "$triple"
+        cp "target/$triple/release/millhouse" /out/millhouse' \
+      || { "$runtime" rm -f "$name" >/dev/null 2>&1 || true; rm -rf "$work"; exit 1; }
+    [[ -f "$work/millhouse" ]] || { rm -rf "$work"; echo "scripts/release: the container's build did not reach $work; the container engine must share that folder (Colima shares only your home folder)" >&2; exit 1; }
+    package "$work/millhouse" linux "$arch"
+    rm -rf "$work"
+  done
+fi
+
+echo
+echo "Upload by hand when ready:"
+echo "  gh release create $version $out/millhouse-$version-*.tar.gz $out/millhouse-$version-*.sha256 --title $version --generate-notes"
