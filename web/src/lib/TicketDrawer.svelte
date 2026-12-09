@@ -391,7 +391,9 @@
     <button type="button" onclick={requestClose} aria-label="Close">Close</button>
   </header>
 
-  <Ask ticket={current} />
+  {#key current.id}
+    <Ask ticket={current} />
+  {/key}
 
   <Plan {plan} {entry} status={current.status} />
 

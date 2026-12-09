@@ -49,6 +49,7 @@
 
   const state = $derived(cardState(ticket, entry))
   const pr = $derived(safePrUrl(ticket.pr_url))
+  const prNum = $derived(prNumber(ticket.pr_url))
   const title = $derived(ticket.title || '(untitled)')
 </script>
 
@@ -78,7 +79,7 @@
         href={pr}
         target="_blank"
         rel="noopener noreferrer"
-        onclick={(e) => e.stopPropagation()}>PR{prNumber(ticket.pr_url) === null ? '' : ` #${prNumber(ticket.pr_url)}`} ↗</a
+        onclick={(e) => e.stopPropagation()}>PR{prNum === null ? '' : ` #${prNum}`} ↗</a
       >
     {/if}
   </span>

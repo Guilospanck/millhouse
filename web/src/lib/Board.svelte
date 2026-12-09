@@ -148,8 +148,9 @@
   .board {
     display: flex;
     gap: 8px;
-    align-items: flex-start;
+    align-items: stretch;
     min-width: 0;
+    min-height: 100%;
   }
   .lane {
     container-type: inline-size;
