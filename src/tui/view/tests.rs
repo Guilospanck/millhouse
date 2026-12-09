@@ -220,7 +220,7 @@ fn usage_meter_amber_at_80_red_at_95() {
             line.contains(&format!("{}%", (util * 100.0_f64).round())),
             "{line}"
         );
-        let filled: Vec<_> = (0..100).filter(|x| b[(*x, y)].symbol() == "▰").collect();
+        let filled: Vec<_> = (0..100).filter(|x| b[(*x, y)].symbol() == "█").collect();
         assert!(!filled.is_empty());
         assert!(filled.iter().all(|x| b[(*x, y)].fg == want), "{util}");
         assert!(line.contains("12m ago"), "{line}");
@@ -375,7 +375,7 @@ fn details_budget_bar_absent_without_budget() {
     a.set_plan("W-1", plan(json!(null)));
     let (b, _) = render(&a, &zoom(Part::Details), 100, 30);
     let t = all(&b);
-    assert!(!t.contains('▰') && !t.contains("$1.31 /"), "{t}");
+    assert!(!t.contains('█') && !t.contains("$1.31 /"), "{t}");
     for want in [
         "proj",
         "this Mac",
@@ -389,7 +389,7 @@ fn details_budget_bar_absent_without_budget() {
     }
     a.set_plan("W-1", plan(json!(5)));
     let (b, _) = render(&a, &zoom(Part::Details), 100, 30);
-    assert!(all(&b).contains("$1.31 / $5") && all(&b).contains('▰'));
+    assert!(all(&b).contains("$1.31 / $5") && all(&b).contains('█'));
 }
 
 #[test]
@@ -1009,6 +1009,34 @@ fn the_summary_row_takes_drops_for_backlog_and_done() {
             .unwrap_or_else(|| panic!("no drop region for lane {lane}"));
         assert_eq!(r.y, y, "lane {lane} region not on the summary line");
     }
+}
+
+#[test]
+fn a_wider_board_shows_done_then_backlog_as_lanes() {
+    let a = app(vec![ticket("D-1", Status::Done)]);
+    let head = |w: u16| {
+        let (b, hits) = render(&a, &Layout::default(), w, 30);
+        let board = hits.area_of(&Hit::Part(Part::Board)).unwrap();
+        (board, row(&b, board.y + 1), hits)
+    };
+    // narrow: four lanes, backlog and done on the summary line
+    let (_, h, _) = head(120);
+    assert!(!h.contains("done") && h.contains("in review"), "{h}");
+    // room for five: done gets a lane, backlog stays on the summary line
+    let w5 = (60..400).find(|w| head(*w).0.width - 2 >= 5 * 22).unwrap();
+    let (board, h, hits) = head(w5);
+    assert!(h.contains("done 1") && !h.contains("backlog"), "{h}");
+    assert_eq!(hits.area_of(&Hit::Lane(4)).unwrap().height, 1);
+    assert!(hits.area_of(&Hit::Lane(5)).unwrap().height > 1);
+    assert!(row(&a_buf(&a, w5), board.bottom() - 2).contains("backlog 0"));
+    // room for six: every lane, no summary line
+    let w6 = (60..400).find(|w| head(*w).0.width - 2 >= 6 * 22).unwrap();
+    let (_, h, _) = head(w6);
+    assert!(h.contains("backlog") && h.contains("done"), "{h}");
+}
+
+fn a_buf(a: &App, w: u16) -> Buffer {
+    render(a, &Layout::default(), w, 30).0
 }
 
 fn blocked(id: &str, note: &str) -> Ticket {

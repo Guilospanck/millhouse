@@ -25,6 +25,10 @@ const LANES: [(&str, u32); 6] = [
 ];
 const CARD_H: u16 = 4;
 const MIN_COL: u16 = 8;
+/// A lane this wide reads well; the board shows as many lanes as fit at this width.
+const ROOMY_COL: u16 = 22;
+/// The order lanes get a column as the board widens: done before backlog.
+const LANE_PRIORITY: [usize; 6] = [0, 1, 2, 3, 5, 4];
 
 pub fn draw(
     f: &mut Frame,
@@ -77,20 +81,24 @@ pub fn draw(
     let dragged = dragged(app).map(|(_, t)| t.id.clone());
     let target = drop_colour(app);
 
-    let mut n: u16 = if all_lanes { 6 } else { 4 };
+    // at least four lanes (six when zoomed), more as the width allows
+    let mut n: u16 = if all_lanes {
+        6
+    } else {
+        (inner.width / ROOMY_COL).clamp(4, 6)
+    };
     while n > 1 && inner.width / n < MIN_COL {
         n -= 1;
     }
+    let mut shown: Vec<usize> = LANE_PRIORITY[..n as usize].to_vec();
+    shown.sort_unstable();
     let summary_row = n < 6;
     let col_w = inner.width / n;
     let cards_h = inner.height.saturating_sub(1 + u16::from(summary_row));
-    for i in 0..n as usize {
-        let x = inner.x + col_w * i as u16;
-        let w = if i as u16 == n - 1 {
-            inner.right() - x
-        } else {
-            col_w
-        };
+    for (c, &i) in shown.iter().enumerate() {
+        let x = inner.x + col_w * c as u16;
+        let last = c as u16 == n - 1;
+        let w = if last { inner.right() - x } else { col_w };
         let lane = &lanes[i];
         let (label, color) = LANES[i];
         hits.push(Rect::new(x, inner.y, w, 1 + cards_h), Hit::Lane(i));
@@ -120,11 +128,7 @@ pub fn draw(
             .iter()
             .position(|t| app.ticket.as_deref() == Some(t.id.as_str()));
         let first = sel.map_or(0, |s| (s + 1).saturating_sub(visible));
-        let cw = if i as u16 == n - 1 {
-            w
-        } else {
-            w.saturating_sub(1)
-        };
+        let cw = if last { w } else { w.saturating_sub(1) };
         for (k, t) in lane.iter().skip(first).take(visible).enumerate() {
             let r = Rect::new(x, inner.y + 1 + k as u16 * CARD_H, cw, CARD_H);
             card(
@@ -144,8 +148,8 @@ pub fn draw(
         let y = inner.bottom() - 1;
         let mut x = inner.x;
         let mut spans = vec![];
-        for i in n as usize..6 {
-            if i > n as usize {
+        for (k, i) in (0..6).filter(|i| !shown.contains(i)).enumerate() {
+            if k > 0 {
                 spans.push(Span::styled(" · ", theme::faint()));
                 x += 3;
             }
