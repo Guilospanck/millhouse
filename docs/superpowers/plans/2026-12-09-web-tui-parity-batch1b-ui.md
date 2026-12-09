@@ -44,10 +44,10 @@ The coordinator fills this table at Tasks 1 and 8. The implementer builds exactl
 | Jump box and the search field | 1 | A "palette": centred box with all sections (`Jump-A-palette`, https://claude.ai/artifact/TVQ3PRfkDx5dNt4h75fUbp#artboard-Jump-A-palette) |
 | Agents view rows and the session pane with its "leave" button | 1 | A "split": list and session side by side, Leave in the pane header (`Agents-A-split`, https://claude.ai/artifact/TVQ3PRfkDx5dNt4h75fUbp#artboard-Agents-A-split) |
 | Drag preview (dragged copy, dimmed card, green/red column) | 1 | B "card ghost": whole-card copy with a dashed edge (`Drag-B-card-ghost`, https://claude.ai/artifact/TVQ3PRfkDx5dNt4h75fUbp#artboard-Drag-B-card-ghost) |
-| Plan and budget bar in the drawer | 2 | |
-| Remove-project dialog (asking, removing, failed) | 2 | |
-| Playbook editor (with its "playbook not saved" state) | 2 | |
-| Where the project actions live (remove, refresh the Claude setup, edit playbook, GitHub token with token age) | 2 | |
+| Plan and budget bar in the drawer | 2 | A: its own Plan section at the top of the drawer, steps as a list (`PlanA`, https://claude.ai/artifact/1tXo2cL36YBAw9cK9LqDuB#artboard-PlanA) |
+| Remove-project dialog (asking, removing, failed) | 2 | A: centred dialog in the New project look (`RemoveA`, https://claude.ai/artifact/1tXo2cL36YBAw9cK9LqDuB#artboard-RemoveA) |
+| Playbook editor (with its "playbook not saved" state) | 2 | C: the main column becomes the playbook page (`PlaybookC`, https://claude.ai/artifact/1tXo2cL36YBAw9cK9LqDuB#artboard-PlaybookC) |
+| Where the project actions live (remove, refresh the Claude setup, edit playbook, GitHub token with token age) | 2 | A: a menu on the project row in the rail (`ActionsA`, https://claude.ai/artifact/1tXo2cL36YBAw9cK9LqDuB#artboard-ActionsA) |
 
 ---
 
