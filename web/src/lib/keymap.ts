@@ -102,7 +102,8 @@ export function keyName(e: KeyInput, mac: boolean): string | null {
   if (e.metaKey && !e.ctrlKey && !e.altKey && (e.key === 'k' || e.key === 'K')) return 'Cmd-K'
   if (e.ctrlKey && !e.metaKey && !e.altKey) {
     if (mac && ['h', 'j', 'k', 'l'].includes(e.key.toLowerCase())) return `Ctrl-${e.key.toLowerCase()}`
-    if (!mac && e.key.toLowerCase() === 'k') return 'Ctrl-K'
+    // Ctrl-Shift-K is Firefox's web console: left to the browser.
+    if (!mac && !e.shiftKey && e.key.toLowerCase() === 'k') return 'Ctrl-K'
     return null
   }
   if (e.ctrlKey || e.metaKey || e.altKey) return null

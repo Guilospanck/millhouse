@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { BINDINGS, helpFor, isLeaveKey, isMac, isTextTarget, keyAction, type KeyCtx, type KeyInput } from './keymap'
+import rust from '../../../src/tui/input.rs?raw'
+import { BINDINGS, KEY_HELP, keyName, helpFor, isLeaveKey, isMac, isTextTarget, keyAction, type KeyCtx, type KeyInput } from './keymap'
 import type { Part } from './board-nav'
 
 function ev(key: string, mods: Partial<KeyInput> = {}, code = ''): KeyInput {
@@ -19,6 +20,25 @@ function ctx(over: Partial<KeyCtx> = {}): KeyCtx {
 }
 const name = (e: KeyInput, c: Partial<KeyCtx> = {}) => keyAction(e, ctx(c))?.name ?? null
 const on = (focus: Part) => ({ focus })
+
+describe('keyName', () => {
+  it('Ctrl-Shift-K off macOS is the browser console, not the jump box', () => {
+    expect(keyName(ev('K', { ctrlKey: true, shiftKey: true }), false)).toBeNull()
+    expect(keyName(ev('k', { ctrlKey: true }), false)).toBe('Ctrl-K')
+  })
+})
+
+describe('KEY_HELP texts match the terminal app', () => {
+  it.each([
+    ['n', 'next ticket that needs you'],
+    ['R', "refresh the Claude setup (skills, plugins, CLAUDE.md) in the project's sandboxes"],
+    ['/', 'search'],
+    ['N', 'new ticket (on the board) / new project (on the projects part)'],
+  ])('%s', (label, text) => {
+    expect(KEY_HELP.some((r) => r.label === label && r.text === text)).toBe(true)
+    expect(rust.includes(`"${label}",\n        "${text}"`) || rust.includes(`("${label}", "${text}")`)).toBe(true)
+  })
+})
 
 describe('keymap', () => {
   it('letters by part', () => {
