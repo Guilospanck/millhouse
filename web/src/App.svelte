@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte'
+  import { onDestroy, onMount, tick } from 'svelte'
   import { ApiError, getRunnerStatus, handBack, listProjects, listTickets, queue, setAskBefore, setStatus, unqueue } from './lib/api'
   import { askBeforeText, handBackText, NO_PR, NO_TICKET_IN_LIVE, prOpening, runMove } from './lib/actions'
   import { agentRows, selectAgent } from './lib/agents'
@@ -10,7 +10,9 @@
   import { queueCheck, stepTarget, unqueueCheck } from './lib/moves'
   import { nextNeedsYou, NOTHING_NEEDS_YOU } from './lib/needs-you'
   import { clean, NO_TICKET } from './lib/project-actions'
-  import { readSingleKeys } from './lib/settings'
+  import { readSingleKeys, writeSingleKeys } from './lib/settings'
+  import { filterBySearch } from './lib/jump'
+  import type { JumpAct, JumpItem } from './lib/jump'
   import { tokenForTicket, tokenNeededOnProject } from './lib/token-box'
   import { FLASH_LIFE } from './lib/toasts'
   import type { RemoveBox } from './lib/project-actions'
@@ -20,6 +22,8 @@
   import { confirmDiscard, groupByStatus, safePrUrl } from './lib/board'
   import { latestWins } from './lib/latest'
   import { filterByProject } from './lib/projects'
+  import JumpBox from './lib/JumpBox.svelte'
+  import KeysOverlay from './lib/KeysOverlay.svelte'
   import NewProject from './lib/NewProject.svelte'
   import NewTicket from './lib/NewTicket.svelte'
   import ProjectList from './lib/ProjectList.svelte'
@@ -53,6 +57,8 @@
   let agentSel = $state<string | null>(null)
   let inSession = $state(false)
   let editFocus = $state(false)
+  let search = $state('')
+  let searchEl = $state<HTMLInputElement>()
   let flashText = $state<string | null>(null)
   let flashTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -96,7 +102,7 @@
   const okTickets = $derived(entries.flatMap((e) => (e.kind === 'ok' ? [e.ticket] : [])))
   const ticketById = (id: string | null): Ticket | null => okTickets.find((t) => t.id === id) ?? null
   const projectNames = $derived(projects.map((p) => p.name))
-  const groupsFor = (filter: string | null) => groupByStatus(filterByProject(entries, filter))
+  const groupsFor = (filter: string | null) => groupByStatus(filterBySearch(filterByProject(entries, filter), search))
   /** Rust `live_ticket`: the selected agent's ticket, else the open ticket (never the bare cursor). */
   const live = $derived(ticketById(agentSel ?? selectedId))
   const keyed = $derived(ticketById(keyedTicket(focus, cursorId, selectedId, agentSel)))
@@ -224,8 +230,15 @@
         break
       // Wired by the tasks that build their pieces.
       case 'Keys':
+        overlay = { kind: 'keys' }
+        break
       case 'Jump':
+        overlay = { kind: 'jump' }
+        break
       case 'Search':
+        await tick()
+        searchEl?.focus()
+        break
       case 'TokenDialog':
       case 'RefreshAgents':
       case 'RemoveProject':
@@ -235,6 +248,53 @@
       case 'NextTab':
         break
     }
+  }
+
+  const JUMP_ACTION: Partial<Record<JumpAct, WebAction>> = {
+    NewTicket: { name: 'NewTicket' },
+    NewProject: { name: 'NewProject' },
+    Open: { name: 'Open' },
+    Edit: { name: 'Edit' },
+    EditPlaybook: { name: 'EditPlaybook' },
+    Queue: { name: 'Queue' },
+    Unqueue: { name: 'Unqueue' },
+    MoveLeft: { name: 'MoveCard', dir: 'left' },
+    MoveRight: { name: 'MoveCard', dir: 'right' },
+    OpenPr: { name: 'OpenPr' },
+    NextNeedsYou: { name: 'NextNeedsYou' },
+    EnterSession: { name: 'EnterSession' },
+    HandBack: { name: 'HandBack' },
+    AskBefore: { name: 'ToggleAskBefore' },
+    TokenDialog: { name: 'TokenDialog' },
+    RefreshAgents: { name: 'RefreshAgents' },
+    Search: { name: 'Search' },
+    Keys: { name: 'Keys' },
+  }
+
+  /** Enter in the jump box: closes it, then goes to the ticket or project or runs the command. */
+  function runJump(item: JumpItem) {
+    overlay = null
+    if (item.kind === 'project') {
+      projectFilter = item.name
+    } else if (item.kind === 'ticket') {
+      const t = ticketById(item.id)
+      if (!t || !select(item.id)) return
+      cursorId = item.id
+      projectFilter = filterAfterSelect(projectFilter, t.project)
+      focus = 'board'
+    } else {
+      // ProjectToken has no dispatch yet: its box comes with the project token dialog.
+      const a = JUMP_ACTION[item.act]
+      if (a) void perform(a)
+    }
+  }
+
+  function onsearchkey(e: KeyboardEvent) {
+    if (e.key !== 'Escape' && e.key !== 'Enter') return
+    e.preventDefault()
+    e.stopPropagation()
+    if (e.key === 'Escape') search = ''
+    searchEl?.blur()
   }
 
   /** `n` and the button: the cursor and the drawer go to the next ticket that needs the owner. */
@@ -338,6 +398,23 @@
     <h1>millhouse</h1>
     <button type="button" class="new" onclick={() => (creating = true)}>New ticket</button>
     <button type="button" class="new" onclick={() => (creatingProject = true)}>New project</button>
+    <button type="button" class="jump" onclick={() => (overlay = { kind: 'jump' })}>
+      Jump <kbd>:</kbd><kbd>{mac ? 'cmd-k' : 'ctrl-k'}</kbd>
+    </button>
+    <span class="grow"></span>
+    <label class="search">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
+      <span class="sr">Search</span>
+      {#if search !== ''}<span class="active">/</span>{/if}
+      <input
+        bind:this={searchEl}
+        bind:value={search}
+        onkeydown={onsearchkey}
+        placeholder="Search"
+        autocomplete="off"
+      />
+      {#if search === ''}<kbd>/</kbd>{/if}
+    </label>
     {#if stream === 'unauthorized'}
       <p class="error" role="status">
         Access token missing or rejected. Open the URL printed by <code>millhouse serve</code>.
@@ -364,6 +441,7 @@
     {projects}
     project={projectFilter}
     {runner}
+    {search}
     selectedId={cursorId}
     onselect={pick}
     onnext={nextTicket}
@@ -390,6 +468,26 @@
     bind:editFocus
   />
   </div>
+{/if}
+
+{#if overlay?.kind === 'keys'}
+  <KeysOverlay
+    {mac}
+    {singleKeys}
+    onsinglekeys={(on) => {
+      singleKeys = on
+      writeSingleKeys(on, storage())
+    }}
+    onclose={() => (overlay = null)}
+  />
+{/if}
+
+{#if overlay?.kind === 'jump'}
+  <JumpBox
+    ctx={{ tickets: okTickets, projects, project: projectFilter, keyed, agentSel, runner }}
+    onrun={runJump}
+    onclose={() => (overlay = null)}
+  />
 {/if}
 
 {#if creating}
@@ -438,6 +536,61 @@
     background: var(--accent);
     color: #fff;
     cursor: pointer;
+  }
+  .jump {
+    margin: 0 0 1rem;
+    font: inherit;
+    padding: 0.3rem 0.8rem;
+    border-radius: 6px;
+    border: 1px solid var(--accent);
+    background: transparent;
+    color: var(--accent);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+  }
+  kbd {
+    font-family: ui-monospace, monospace;
+    font-size: 0.74rem;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 0 0.35rem;
+    background: var(--bg);
+    color: var(--text);
+  }
+  .grow {
+    flex: 1;
+  }
+  .search {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    margin: 0 0 1rem;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--card);
+    padding: 0.2rem 0.5rem;
+    font-size: 0.85rem;
+    color: var(--muted);
+  }
+  .search input {
+    all: unset;
+    width: 14rem;
+    color: var(--text);
+  }
+  .search input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+  .active {
+    color: var(--text);
   }
   .part {
     display: contents;

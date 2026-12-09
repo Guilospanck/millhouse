@@ -1,6 +1,7 @@
 <script lang="ts">
   import Card from './Card.svelte'
   import { brokenEntries, groupByStatus, runnerBanner, stepLine, STATUS_LABELS, STATUSES } from './board'
+  import { filterBySearch } from './jump'
   import { contextOf, filterByProject } from './projects'
   import type { ProjectEntry, RunnerStatus, TicketEntry } from './types'
 
@@ -9,6 +10,7 @@
     projects = [],
     project = null,
     runner = null,
+    search = '',
     selectedId = null,
     onselect,
     onnext = () => {},
@@ -18,6 +20,8 @@
     projects?: ProjectEntry[]
     project?: string | null
     runner?: RunnerStatus | null
+    /** Only the tickets whose id or title contain this (case ignored). */
+    search?: string
     selectedId?: string | null
     onselect: (id: string) => void
     /** The Next button of the Needs you column. */
@@ -26,7 +30,7 @@
     onpart?: () => void
   } = $props()
 
-  const entries = $derived(filterByProject(all, project))
+  const entries = $derived(filterBySearch(filterByProject(all, project), search))
   const groups = $derived(groupByStatus(entries))
   const broken = $derived(brokenEntries(entries))
   const runnerText = $derived(runnerBanner(runner))

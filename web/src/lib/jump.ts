@@ -1,7 +1,7 @@
 import { keptSession } from './agents'
 import { stepTarget } from './moves'
 import { tokenForProject, tokenForTicket } from './token-box'
-import type { ProjectEntry, RunnerStatus, Ticket } from './types'
+import type { ProjectEntry, RunnerStatus, Ticket, TicketEntry } from './types'
 
 export type Section = { kind: 'ticket'; id: string } | { kind: 'project' } | { kind: 'goto' } | { kind: 'millhouse' }
 
@@ -143,4 +143,10 @@ export function matchesSearch(t: Ticket, q: string): boolean {
   if (q === '') return true
   const n = q.toLowerCase()
   return t.id.toLowerCase().includes(n) || (t.title ?? '').toLowerCase().includes(n)
+}
+
+/** The entries the search lets through: all when empty, else only the tickets that match. */
+export function filterBySearch(entries: TicketEntry[], q: string): TicketEntry[] {
+  if (q === '') return entries
+  return entries.filter((e) => e.kind === 'ok' && matchesSearch(e.ticket, q))
 }

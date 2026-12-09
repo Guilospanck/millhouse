@@ -236,7 +236,7 @@
       "action": "ProjectToken",
       "web": "other",
       "how": "the jump box's github token for <project>, or the project's token button",
-      "where": "web/src/lib/TokenBox.svelte"
+      "where": "web/src/lib/JumpBox.svelte"
     },
     {
       "action": "Click",

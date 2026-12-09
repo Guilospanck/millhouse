@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { commands, jumpSel, matchesSearch, results, sectionName, type JumpCtx } from './jump'
-import type { ProjectEntry, RunnerStatus, Status, Ticket } from './types'
+import { commands, filterBySearch, jumpSel, matchesSearch, results, sectionName, type JumpCtx } from './jump'
+import type { ProjectEntry, RunnerStatus, Status, Ticket, TicketEntry } from './types'
 
 const tk = (id: string, status: Status, o: Partial<Ticket> = {}): Ticket =>
   ({ id, title: 'title one', project: 'p', status, tags: [], history: [], ...o }) as unknown as Ticket
@@ -84,5 +84,12 @@ describe('jumpSel and search', () => {
     expect(matchesSearch(t, 'ONE')).toBe(true)
     expect(matchesSearch(t, 'zzz')).toBe(false)
     expect(matchesSearch(t, '')).toBe(true)
+  })
+  it('filterBySearch keeps the matching tickets and drops broken files while a query is set', () => {
+    const a = { kind: 'ok', ticket: tk('p/T-0001', 'backlog'), problems: [] } as unknown as TicketEntry
+    const b = { kind: 'ok', ticket: tk('p/T-0002', 'backlog', { title: 'other' }), problems: [] } as unknown as TicketEntry
+    const broken = { kind: 'broken', id: 'p/T-0003', error: 'bad' } as unknown as TicketEntry
+    expect(filterBySearch([a, b, broken], '')).toEqual([a, b, broken])
+    expect(filterBySearch([a, b, broken], 'other')).toEqual([b])
   })
 })
