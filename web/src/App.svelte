@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onDestroy, onMount } from 'svelte'
   import { ApiError, getRunnerStatus, handBack, listProjects, listTickets, queue, setAskBefore, setStatus, unqueue } from './lib/api'
   import { askBeforeText, handBackText, NO_PR, NO_TICKET_IN_LIVE, prOpening, runMove } from './lib/actions'
   import { agentRows, selectAgent } from './lib/agents'
@@ -64,6 +64,8 @@
     }
   }
 
+  onDestroy(() => clearTimeout(flashTimer))
+
   /** The last flash shows for FLASH_LIFE. */
   function flash(text: string) {
     flashText = text
@@ -95,6 +97,8 @@
   const ticketById = (id: string | null): Ticket | null => okTickets.find((t) => t.id === id) ?? null
   const projectNames = $derived(projects.map((p) => p.name))
   const groupsFor = (filter: string | null) => groupByStatus(filterByProject(entries, filter))
+  /** Rust `live_ticket`: the selected agent's ticket, else the open ticket (never the bare cursor). */
+  const live = $derived(ticketById(agentSel ?? selectedId))
   const keyed = $derived(ticketById(keyedTicket(focus, cursorId, selectedId, agentSel)))
 
   const mac = typeof navigator === 'undefined' ? false : isMac(navigator as never)
@@ -181,9 +185,9 @@
         break
       }
       case 'HandBack': {
-        if (!keyed) return flash(NO_TICKET_IN_LIVE)
+        if (!live) return flash(NO_TICKET_IN_LIVE)
         try {
-          flash(handBackText((await handBack(keyed.id)).handed_back))
+          flash(handBackText((await handBack(live.id)).handed_back))
         } catch (e) {
           flash(clean(e instanceof Error ? e.message : String(e)))
         }
@@ -191,10 +195,10 @@
         break
       }
       case 'ToggleAskBefore': {
-        if (!keyed) return flash(NO_TICKET_IN_LIVE)
-        const on = !(runner?.tickets?.find((t) => t.id === keyed.id)?.held ?? false)
+        if (!live) return flash(NO_TICKET_IN_LIVE)
+        const on = !(runner?.tickets?.find((t) => t.id === live.id)?.held ?? false)
         try {
-          await setAskBefore(keyed.id, on)
+          await setAskBefore(live.id, on)
           flash(askBeforeText(on))
         } catch (e) {
           flash(clean(e instanceof Error ? e.message : String(e)))
