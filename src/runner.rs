@@ -1485,20 +1485,29 @@ impl<T: OshTransport> Runner<T> {
                     ids.push(t);
                 }
             }
-            for t in &ids {
-                // The failure that matters is the one returned; a session left is retried
-                // by the next removal.
-                if let Err(e) = self
-                    .inner
-                    .osh
-                    .exec_wait(sandbox, &crate::session_ctl::kill_argv(&t.flat()))
-                    .await
-                {
-                    eprintln!(
-                        "millhouse: runner: cannot end the session of {t}: {}",
-                        self.scrub_paths(&e.to_string())
-                    );
+            // One limit for the whole loop, and the first failed call ends it: osh is
+            // likely down, and each call may take its full limit.
+            let kill_all = async {
+                for t in &ids {
+                    if let Err(e) = self
+                        .inner
+                        .osh
+                        .exec_wait(sandbox, &crate::session_ctl::kill_argv(&t.flat()))
+                        .await
+                    {
+                        eprintln!(
+                            "millhouse: runner: cannot end the session of {t}: {}",
+                            self.scrub_paths(&e.to_string())
+                        );
+                        break;
+                    }
                 }
+            };
+            if tokio::time::timeout(PROJECT_STOP_WAIT, kill_all)
+                .await
+                .is_err()
+            {
+                eprintln!("millhouse: runner: ending the sessions of {project} timed out");
             }
         }
         r

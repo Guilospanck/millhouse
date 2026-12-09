@@ -580,7 +580,7 @@ async fn failed_stage_blocks_with_stage_name_and_output_tail() {
         assert!(r.contains(word), "{r}");
         assert!(r.contains("fatal: repository not found"), "{r}");
         // The agent never started.
-        assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 1);
+        assert_eq!(env.fake.sim().exec_failed(), 1);
         assert_eq!(
             calls_of(&env.fake, "job_output")[0]["job"],
             json!("j-prepare")
@@ -836,7 +836,7 @@ async fn timeouts_while_polling_are_retried() {
     run_once(&env).await;
     let t = ticket(&env, &id);
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
-    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 1);
+    assert_eq!(env.fake.sim().exec_failed(), 1);
     assert_eq!(calls_of(&env.fake, "job_status").len(), 4);
 }
 
@@ -850,7 +850,7 @@ async fn timeout_at_exec_start_blocks_as_lost_contact() {
     env.fake.script("job_status", vec![exited(0)]);
     run_once(&env).await;
     assert_eq!(blocked_reason(&ticket(&env, &id)), lost_contact("prepare"));
-    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 1);
+    assert_eq!(env.fake.sim().exec_failed(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1052,7 +1052,7 @@ async fn ten_bad_poll_replies_in_a_row_block_with_stage_and_osh_error() {
     assert!(r.contains("protocol error: garbled reply"), "{r}");
     assert_eq!(calls_of(&env.fake, "job_status").len(), 10);
     // The agent never started.
-    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 1);
+    assert_eq!(env.fake.sim().exec_failed(), 1);
     assert!(env.state.all().is_empty());
 }
 
@@ -1072,7 +1072,7 @@ async fn nine_bad_poll_replies_then_a_good_one_reset_the_count() {
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
     // 20 polls for prepare; the agent is a prompt, with no job of its own.
     assert_eq!(calls_of(&env.fake, "job_status").len(), 20);
-    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 1);
+    assert_eq!(env.fake.sim().exec_failed(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1092,7 +1092,7 @@ async fn refused_poll_blocks_at_once_with_osh_message() {
     assert!(r.contains("prepare"), "{r}");
     assert!(r.contains("no such job j-prepare"), "{r}");
     assert_eq!(calls_of(&env.fake, "job_status").len(), 1);
-    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 1);
+    assert_eq!(env.fake.sim().exec_failed(), 1);
     assert!(env.state.all().is_empty());
 }
 
@@ -1108,7 +1108,7 @@ async fn unreachable_for_many_polls_never_blocks() {
     let t = ticket(&env, &id);
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
     assert_eq!(calls_of(&env.fake, "job_status").len(), 51);
-    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 1);
+    assert_eq!(env.fake.sim().exec_failed(), 1);
 }
 
 fn script_output(fake: &FakeTransport, text: &str) {
@@ -1779,7 +1779,7 @@ async fn unqueue_during_run_cancels_job_and_keeps_status() {
         vec![json!({"job": "j-prepare"})]
     );
     // The agent never started, and the sandbox is kept.
-    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 1);
+    assert_eq!(env.fake.sim().exec_failed(), 1);
     assert!(calls_of(&env.fake, "sandbox_delete").is_empty());
     let after = entries_after_owner_move(&t, "backlog");
     assert_eq!(after.len(), 1, "{after:#?}");
@@ -1803,7 +1803,7 @@ async fn two_overlapping_ticks_start_one_run() {
     let t = ticket(&env, &id);
     assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
     assert_eq!(calls_of(&env.fake, "sandbox_apply").len(), 1);
-    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 1);
+    assert_eq!(env.fake.sim().exec_failed(), 1);
     assert_eq!(env.fake.sim().starts(&id).len(), 1);
     let starts = t
         .history
@@ -4104,7 +4104,7 @@ async fn cancelled_run_collects_no_screenshots() {
 
     let t = ticket(&env, &id);
     assert!(t.attachments.is_empty());
-    assert_eq!(calls_of(&env.fake, "sandbox_exec").len(), 1);
+    assert_eq!(env.fake.sim().exec_failed(), 1);
     // The cancelled job's own output may be read to save it; the screenshot is not.
     assert!(
         calls_of(&env.fake, "job_output")
@@ -10434,6 +10434,21 @@ mod teardown {
         assert_eq!(env.fake.sim().kills("bob/T-0002"), 1);
         assert_eq!(env.fake.sim().kills("other/T-0001"), 0);
         assert!(env.fake.sim().deleted().is_empty());
+    }
+
+    #[tokio::test]
+    async fn clear_sandbox_failure_stops_ending_sessions_at_the_first_exec_error() {
+        let env = setup(1);
+        env.fake.sim().refuse_delete(Some("busy"));
+        env.fake.sim().fail_exec(Some("down"));
+        let tickets = ["bob/T-0001".to_string(), "bob/T-0002".to_string()];
+        let m = env
+            .runner
+            .clear_sandbox("bob", "mh-p-bob", false, &tickets)
+            .await
+            .unwrap_err();
+        assert!(m.contains("busy"), "{m}");
+        assert_eq!(env.fake.sim().exec_failed(), 1);
     }
 
     #[tokio::test]

@@ -219,9 +219,11 @@ const SANDBOX_CALLS_COVERED: u32 = 8;
 /// Time for the files step and for network and scheduling slack.
 const REMOVAL_SLACK: Duration = Duration::from_secs(60);
 
-/// How long a client waits for a removal: longer than the server's own bound, which is
-/// the runs-stop wait, the sandbox step's osh calls (each up to the osh call limit), the
-/// secret call and the files step.
+/// How long a client waits for a removal: the runs-stop wait, `SANDBOX_CALLS_COVERED` osh
+/// calls (each up to the osh call limit), the secret call and the files step, plus slack.
+/// That covers the fixed steps; a shared sandbox's cleanup grows with the ticket count and
+/// can outlast it, which is why a client that times out says the removal may still be
+/// finishing (`removal_timeout_note`).
 pub fn removal_wait() -> Duration {
     crate::runner::PROJECT_STOP_WAIT
         + crate::osh::CALL_TIMEOUT * SANDBOX_CALLS_COVERED
@@ -759,10 +761,9 @@ mod tests {
     #[test]
     fn the_client_wait_outlasts_the_servers_bound() {
         let bound = crate::runner::PROJECT_STOP_WAIT
-            + crate::osh::CALL_TIMEOUT * 3
+            + crate::osh::CALL_TIMEOUT * SANDBOX_CALLS_COVERED
             + crate::github_token::SECRET_LIMIT;
         assert!(removal_wait() > bound, "{:?}", removal_wait());
-        assert!(removal_wait() > Duration::from_secs(360));
     }
 
     #[test]

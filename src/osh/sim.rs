@@ -336,6 +336,10 @@ pub struct SessionSim {
     auto_all: Mutex<Option<AutoReply>>,
     /// While `Some`, every `sandbox_delete` is refused with this text.
     refuse_delete: Mutex<Option<String>>,
+    /// While `Some`, every `sandbox_exec` fails as osh being unreachable (counted in `exec_failed`).
+    fail_exec: Mutex<Option<String>>,
+    /// How many `sandbox_exec` calls `fail_exec` failed.
+    exec_failed: Mutex<usize>,
     /// The sandbox names deleted so far, in order.
     deleted: Mutex<Vec<String>>,
 }
@@ -518,6 +522,16 @@ impl SessionSim {
         *self.refuse_delete.lock().unwrap() = msg.map(String::from);
     }
 
+    /// While `msg` is `Some`, every `sandbox_exec` answers `OshError::Unreachable(msg)`.
+    pub fn fail_exec(&self, msg: Option<&str>) {
+        *self.fail_exec.lock().unwrap() = msg.map(String::from);
+    }
+
+    /// How many `sandbox_exec` calls [`Self::fail_exec`] failed.
+    pub fn exec_failed(&self) -> usize {
+        *self.exec_failed.lock().unwrap()
+    }
+
     /// The sandbox names deleted so far, in order.
     pub fn deleted(&self) -> Vec<String> {
         self.deleted.lock().unwrap().clone()
@@ -668,7 +682,12 @@ impl SessionSim {
                     json!({"name": name, "deleted": false, "already_gone": true})
                 }));
             }
-            "sandbox_exec" => {}
+            "sandbox_exec" => {
+                if let Some(m) = self.fail_exec.lock().unwrap().clone() {
+                    *self.exec_failed.lock().unwrap() += 1;
+                    return Some(Err(OshError::Unreachable(m)));
+                }
+            }
             _ => return None,
         }
         let argv: Vec<&str> = args["argv"]
