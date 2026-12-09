@@ -93,3 +93,8 @@ export function stepName(line: string): string {
   const at = head.lastIndexOf(' ')
   return at >= 0 && head.slice(at + 1).includes('/') ? head.slice(0, at) : head
 }
+
+/** The selected agent's ticket, or null once the ticket is gone. */
+export function staleSelection(sel: string | null, ids: string[]): string | null {
+  return sel !== null && ids.includes(sel) ? sel : null
+}

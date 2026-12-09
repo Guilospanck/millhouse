@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { columnMark, dropResult, refusalText, type CardDrag } from './drag'
+import { columnMark, dropResult, liveDrag, refusalText, type CardDrag } from './drag'
 
 const d = (over: CardDrag['over'], from: CardDrag['from'] = 'blocked', hasPr = false): CardDrag => ({
   id: 'x',
@@ -29,5 +29,16 @@ describe('drag', () => {
   it('says why a drop is refused, in the terminal app words', () => {
     expect(refusalText(d('queued', 'working'))).toBe('working belongs to the runner; it cannot be moved')
     expect(refusalText(d('done'))).toBe('nowhere to move it that way')
+  })
+})
+
+describe('liveDrag', () => {
+  const tk = (id: string, status: string) => ({ id, status }) as never
+  it('keeps a drag whose card is still in its column, drops it otherwise', () => {
+    const drag = d(null, 'blocked')
+    expect(liveDrag(drag, [tk('x', 'blocked')])).toBe(drag)
+    expect(liveDrag(drag, [tk('x', 'working')])).toBeNull()
+    expect(liveDrag(drag, [])).toBeNull()
+    expect(liveDrag(null, [])).toBeNull()
   })
 })

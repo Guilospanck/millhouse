@@ -25,3 +25,9 @@ export function dropResult(d: CardDrag): Status | null {
 export function refusalText(d: CardDrag): string {
   return fixedReason(d.from) ?? 'nowhere to move it that way'
 }
+
+/** A drag whose card was redrawn elsewhere (its status changed, or it is gone) never gets its `dragend`: drop it. */
+export function liveDrag(d: CardDrag | null, tickets: { id: string; status: string }[]): CardDrag | null {
+  if (!d) return null
+  return tickets.some((t) => t.id === d.id && t.status === d.from) ? d : null
+}

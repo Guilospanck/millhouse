@@ -1,7 +1,7 @@
 <script lang="ts">
   import Card from './Card.svelte'
   import { brokenEntries, groupByStatus, runnerBanner, stepLine, STATUS_LABELS, STATUSES } from './board'
-  import { columnMark, dropResult, refusalText, type CardDrag } from './drag'
+  import { columnMark, dropResult, liveDrag, refusalText, type CardDrag } from './drag'
   import { filterBySearch } from './jump'
   import { contextOf, filterByProject } from './projects'
   import type { ProjectEntry, RunnerStatus, Status, Ticket, TicketEntry } from './types'
@@ -55,6 +55,15 @@
     drag = null
     if (to && ticket) onmove(ticket, to)
   }
+
+  // A card redrawn mid-drag (its status changed elsewhere) never gets its `dragend`.
+  $effect(() => {
+    const next = liveDrag(
+      drag,
+      all.flatMap((e) => (e.kind === 'ok' ? [e.ticket] : [])),
+    )
+    if (next !== drag) drag = null
+  })
 
   const entries = $derived(filterBySearch(filterByProject(all, project), search))
   const groups = $derived(groupByStatus(entries))

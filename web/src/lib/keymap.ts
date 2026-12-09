@@ -38,6 +38,8 @@ export interface Binding {
   parts?: Part[]
   /** Absent: every platform. */
   mac?: boolean
+  /** Only inside the agent's session. */
+  session?: true
   /** Only when `ctx.tokenNeeded`. */
   token?: true
 }
@@ -64,7 +66,7 @@ export const BINDINGS: Binding[] = [
   { key: 'Enter', action: { name: 'EnterSession' }, parts: ['agents'] },
   { key: 'Enter', action: { name: 'Open' }, parts: ['projects', 'board'] },
   { key: 'i', action: { name: 'EnterSession' }, parts: ['agents'] },
-  { key: 'Ctrl-]', action: { name: 'LeaveSession' } },
+  { key: 'Ctrl-]', action: { name: 'LeaveSession' }, session: true },
   { key: 'N', action: { name: 'NewTicket' }, parts: ['board'] },
   { key: 'N', action: { name: 'NewProject' }, parts: ['projects'] },
   { key: 'R', action: { name: 'RefreshAgents' } },
@@ -132,6 +134,7 @@ export function keyAction(e: KeyInput, ctx: KeyCtx): WebAction | null {
   const hit = BINDINGS.find(
     (b) =>
       b.key === key &&
+      !b.session &&
       (!b.parts || b.parts.includes(ctx.focus)) &&
       (b.mac === undefined || b.mac === ctx.mac) &&
       (!b.token || ctx.tokenNeeded),

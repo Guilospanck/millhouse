@@ -102,3 +102,20 @@ export function focusPart(
   if (to === 'drawer' && !visible.drawer) return null
   return to
 }
+
+/** What a project change does to the selection: a project row clears it, J/K takes the first card. */
+export function cursorAfterProject(
+  groups: Groups,
+  by: 'row' | 'step',
+): { cursor: string | null; clearAgent: boolean } {
+  return by === 'row'
+    ? { cursor: null, clearAgent: true }
+    : { cursor: firstCard(groups), clearAgent: false }
+}
+
+/** Who answers Escape: the page ('app') or the topmost box that owns it ('other': a dialog, the drawer). */
+export function escapeLayer(s: { overlay: string | null; drawer: boolean; dialog: boolean }): 'app' | 'other' {
+  if (s.dialog) return s.overlay !== null && s.overlay !== 'playbook' ? 'app' : 'other'
+  if (s.drawer && (s.overlay === null || s.overlay === 'playbook')) return 'other'
+  return 'app'
+}

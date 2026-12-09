@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest'
 import { STATUSES } from './board'
 import {
   filterAfterSelect,
+  cursorAfterProject,
+  escapeLayer,
   firstCard,
   focusPart,
   keyedTicket,
@@ -77,5 +79,34 @@ describe('board-nav', () => {
     expect(filterAfterSelect(null, 'p')).toBeNull()
     expect(filterAfterSelect('q', 'p')).toBe('p')
     expect(filterAfterSelect('q', null)).toBe('q')
+  })
+})
+
+describe('a project change', () => {
+  const g = (...ids: string[]) => {
+    const out = Object.fromEntries(STATUSES.map((s) => [s, [] as never[]])) as never as Parameters<typeof firstCard>[0]
+    ids.forEach((id, i) => out[STATUSES[i]].push({ id } as never))
+    return out
+  }
+  it('a project row clears the cursor and the agent (step_left)', () => {
+    expect(cursorAfterProject(g('a', 'b'), 'row')).toEqual({ cursor: null, clearAgent: true })
+  })
+  it('J/K takes the first card, or none, and keeps the agent (step_project)', () => {
+    expect(cursorAfterProject(g('a', 'b'), 'step')).toEqual({ cursor: 'a', clearAgent: false })
+    expect(cursorAfterProject(g(), 'step')).toEqual({ cursor: null, clearAgent: false })
+  })
+})
+
+describe('escape', () => {
+  it('closes exactly the top layer', () => {
+    const base = { overlay: null, drawer: false, dialog: false }
+    expect(escapeLayer(base)).toBe('app')
+    expect(escapeLayer({ ...base, dialog: true })).toBe('other')
+    expect(escapeLayer({ ...base, drawer: true })).toBe('other')
+    expect(escapeLayer({ ...base, overlay: 'jump', drawer: true })).toBe('app')
+    expect(escapeLayer({ ...base, overlay: 'playbook' })).toBe('app')
+    expect(escapeLayer({ ...base, overlay: 'playbook', drawer: true })).toBe('other')
+    expect(escapeLayer({ ...base, overlay: 'playbook', dialog: true })).toBe('other')
+    expect(escapeLayer({ ...base, overlay: 'keys', dialog: true })).toBe('app')
   })
 })

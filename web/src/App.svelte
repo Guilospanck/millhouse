@@ -1,10 +1,10 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte'
   import { addComment, ApiError, getCostToday, getRunnerStatus, getUsage, handBack, listProjects, listTickets, queue, refreshAgentSetup, removalPreview, removeProject, setAskBefore, setStatus, unqueue } from './lib/api'
-  import { askBeforeText, handBackText, NO_PR, NO_TICKET_IN_LIVE, prOpening, runMove } from './lib/actions'
-  import { agentRows, keptSession, nextTab, selectAgent } from './lib/agents'
+  import { askBeforeText, handBackText, NO_PR, NO_TOKEN_HERE, NO_TICKET_IN_LIVE, prOpening, runMove } from './lib/actions'
+  import { agentRows, keptSession, nextTab, selectAgent, staleSelection } from './lib/agents'
   import { NO_AGENT, NOT_CONNECTED, NOT_CONNECTED_YET } from './lib/paste'
-  import { filterAfterSelect, firstCard, focusPart, keyedTicket, stepCard, stepLane, stepProject, stepProjectRow } from './lib/board-nav'
+  import { cursorAfterProject, escapeLayer, filterAfterSelect, focusPart, keyedTicket, stepCard, stepLane, stepProject, stepProjectRow } from './lib/board-nav'
   import type { Part } from './lib/board-nav'
   import { isMac, isTextTarget, keyAction } from './lib/keymap'
   import type { WebAction } from './lib/keymap'
@@ -27,6 +27,7 @@
   import { confirmDiscard, groupByStatus, safePrUrl } from './lib/board'
   import { latestWins } from './lib/latest'
   import { filterByProject } from './lib/projects'
+  import { dialogFocus } from './lib/dialog-focus'
   import JumpBox from './lib/JumpBox.svelte'
   import KeysOverlay from './lib/KeysOverlay.svelte'
   import NewProject from './lib/NewProject.svelte'
@@ -110,12 +111,12 @@
       projectFilter = filterAfterSelect(projectFilter, tk.project)
       focus = 'board'
     } else {
-      projectFilter = t.target.project
+      changeProject(t.target.project, 'row')
     }
   }
 
   /** Queues toasts and posts them as system notifications when the page is not in front. */
-  export function pushToast(t: Toast) {
+  function pushToast(t: Toast) {
     pushToasts([t])
   }
 
@@ -180,6 +181,27 @@
   function pick(id: string) {
     if (select(id)) cursorId = id
     focus = 'board'
+    inSession = false
+  }
+
+  /** A click outside the agent's session pane leaves the session (`pane_mouse`). */
+  function part(p: Part) {
+    focus = p
+    inSession = false
+  }
+
+  /** A project change: the cursor (and, from a project row, the agent) is reset as `step_left` / `step_project` do. */
+  function changeProject(next: string | null, by: 'row' | 'step') {
+    if (next === projectFilter) return
+    const r = cursorAfterProject(groupsFor(next), by)
+    projectFilter = next
+    if (r.clearAgent) agentSel = null
+    if (r.cursor === null) cursorId = null
+    else {
+      // An open drawer follows; when its edits are kept, the cursor still leaves the old project.
+      if (selectedId !== null) select(r.cursor)
+      cursorId = r.cursor
+    }
   }
 
   /** Moves the cursor; an open drawer follows it. */
@@ -217,16 +239,32 @@
     })
     if (!action) return
     // Escape closes one layer: an overlay here; an open drawer or dialog keeps its own Escape.
-    if (action.name === 'Close' && overlay === null && (selectedId !== null || creating || creatingProject)) return
+    if (
+      action.name === 'Close' &&
+      escapeLayer({ overlay: overlay?.kind ?? null, drawer: selectedId !== null, dialog: creating || creatingProject }) === 'other'
+    )
+      return
     e.preventDefault()
     void perform(action)
   }
 
   /** An agent is selected; the board cursor follows its ticket. */
   function chooseAgent(id: string | null) {
+    if (id !== agentSel) inSession = false
     agentSel = id
     if (id !== null) cursorId = id
   }
+
+  // The drawer closed: its part is gone, the keys go back to the board.
+  $effect(() => {
+    if (focus === 'drawer' && selectedId === null) focus = 'board'
+  })
+
+  // The selected agent's ticket is gone.
+  $effect(() => {
+    const keep = staleSelection(agentSel, okTickets.map((t) => t.id))
+    if (keep !== agentSel && entries.length > 0) agentSel = keep
+  })
 
   /** Leaves the session pane: xterm lets go of the keys and the agents list takes the focus. */
   async function leaveSession() {
@@ -268,9 +306,9 @@
     try {
       const box = removeBox(await removalPreview(name))
       if (!box) {
-      flash(PREVIEW_INCOMPLETE)
-      return true
-    }
+        flash(PREVIEW_INCOMPLETE)
+        return true
+      }
       return openOverlay({ kind: 'remove', box })
     } catch (e) {
       flash(errText(e))
@@ -326,7 +364,7 @@
 
   function projectToken(name: string | null): boolean {
     if (!tokenForProject(projects.find((p) => p.name === name))) {
-      flash('nothing here needs a GitHub token')
+      flash(NO_TOKEN_HERE)
       return true
     }
     return openOverlay({ kind: 'token', project: name as string })
@@ -335,18 +373,18 @@
   /** An item of a project row's menu: the project becomes the board's, then the action runs. */
   function projectAction(name: string, a: ProjectAction) {
     // The filter changes only once the action went ahead: answering no to the discard prompt keeps it.
-    if (a === 'remove') void startRemove(name).then((ok) => ok && (projectFilter = name))
+    if (a === 'remove') void startRemove(name).then((ok) => ok && changeProject(name, 'row'))
     else if (a === 'refresh') {
-      projectFilter = name
+      changeProject(name, 'row')
       void refreshSetup(name, null)
-    } else if ((a === 'playbook' ? editPlaybook(name) : projectToken(name))) projectFilter = name
+    } else if ((a === 'playbook' ? editPlaybook(name) : projectToken(name))) changeProject(name, 'row')
   }
 
   async function perform(a: WebAction) {
     const down = a.dir === 'down'
     switch (a.name) {
       case 'Move':
-        if (focus === 'projects') projectFilter = stepProjectRow(projectNames, projectFilter, down)
+        if (focus === 'projects') changeProject(stepProjectRow(projectNames, projectFilter, down), 'row')
         else if (focus === 'agents')
           chooseAgent(selectAgent(rows, agentSel, down ? 1 : -1))
         else if (focus === 'drawer')
@@ -359,8 +397,7 @@
       case 'Project': {
         const next = stepProject(projectNames, projectFilter, down)
         if (next === null) break
-        projectFilter = next
-        moveCursor(firstCard(groupsFor(next)))
+        changeProject(next, 'step')
         break
       }
       case 'Open':
@@ -435,7 +472,7 @@
       }
       case 'FocusPart': {
         const to = focusPart(focus, a.dir ?? 'right', { agents: true, drawer: selectedId !== null })
-        if (to) focus = to
+        if (to) part(to)
         break
       }
       case 'Close':
@@ -446,7 +483,6 @@
           refreshToasts()
         }
         break
-      // Wired by the tasks that build their pieces.
       case 'Keys':
         openOverlay({ kind: 'keys' })
         break
@@ -513,7 +549,7 @@
   function runJump(item: JumpItem) {
     overlay = null
     if (item.kind === 'project') {
-      projectFilter = item.name
+      changeProject(item.name, 'row')
     } else if (item.kind === 'ticket') {
       const t = ticketById(item.id)
       if (!t || !select(item.id)) return
@@ -524,6 +560,7 @@
       projectToken(projectFilter)
     } else {
       const a = JUMP_ACTION[item.act]
+      if (item.act === 'Open') focus = 'board'
       if (a) void perform(a)
     }
   }
@@ -710,9 +747,9 @@
         {projects}
         selected={projectFilter}
         vertical
-        onselect={(n) => (projectFilter = n)}
+        onselect={(n) => changeProject(n, 'row')}
         onaction={projectAction}
-        onpart={() => (focus = 'projects')}
+        onpart={() => part('projects')}
       />
       <div class="grow"></div>
       <Usage reading={usage} {cost} {now} />
@@ -740,7 +777,7 @@
         selectedId={cursorId}
         onselect={pick}
         onnext={nextTicket}
-        onpart={() => (focus = 'board')}
+        onpart={() => part('board')}
         onmove={(t, to) => void move(t, to)}
       />
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
@@ -765,7 +802,7 @@
 
 {#if selected?.kind === 'ok'}
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-  <div class="part" onclick={() => (focus = 'drawer')}>
+  <div class="part" onclick={() => part('drawer')}>
   <TicketDrawer
     ticket={selected.ticket}
     projects={projects.map((p) => p.name)}
@@ -779,7 +816,7 @@
     entry={runner?.tickets?.find((t) => t.id === selected.ticket.id) ?? null}
     onsent={() => void fetchRunner()}
     bind:dirty={drawerDirty}
-    escapeEnabled={!creating && !creatingProject && overlay === null}
+    escapeEnabled={!creating && !creatingProject && (overlay === null || overlay.kind === 'playbook')}
     bind:editFocus
   />
   </div>
@@ -817,7 +854,7 @@
 
 {#if overlay?.kind === 'token'}
   <div class="backdrop" role="presentation" onclick={() => (overlay = null)}></div>
-  <div class="token-panel" role="dialog" aria-label="GitHub token">
+  <div class="token-panel" role="dialog" aria-modal="true" aria-label="GitHub token" use:dialogFocus>
     <TokenBox project={overlay.project} forProject ondone={() => void load()} />
     <button type="button" class="close" onclick={() => (overlay = null)}>Close</button>
   </div>

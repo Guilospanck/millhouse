@@ -67,6 +67,9 @@ describe('keymap', () => {
     expect(name(ev('j'), { overlay: true })).toBeNull()
     expect(keyAction(ev('Escape'), ctx({ overlay: true }))).toEqual({ name: 'Close' })
   })
+  it('ctrl-] outside a session is not bound', () => {
+    expect(name(ev(']', { ctrlKey: true }, 'BracketRight'))).toBeNull()
+  })
   it('the session pane takes every key but ctrl-]', () => {
     expect(name(ev('j'), { inSession: true })).toBeNull()
     expect(name(ev('Escape'), { inSession: true })).toBeNull()

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { agentRows, groupStarts, keptSession, nextTab, selectAgent, stepName, type AgentRow } from './agents'
+import { agentRows, groupStarts, keptSession, nextTab, selectAgent, staleSelection, stepName, type AgentRow } from './agents'
 import type { ProjectEntry, RunnerStatus, Status, Ticket } from './types'
 
 function t(id: string, project: string, status: Status): Ticket {
@@ -101,5 +101,13 @@ describe('stepName', () => {
     expect(stepName('code review 3/5 · try 1')).toBe('code review')
     expect(stepName('implement')).toBe('implement')
     expect(stepName('implement · try 2')).toBe('implement')
+  })
+})
+
+describe('staleSelection', () => {
+  it('keeps a selection whose ticket exists, clears one that is gone', () => {
+    expect(staleSelection('A', ['A', 'B'])).toBe('A')
+    expect(staleSelection('A', ['B'])).toBeNull()
+    expect(staleSelection(null, ['B'])).toBeNull()
   })
 })
