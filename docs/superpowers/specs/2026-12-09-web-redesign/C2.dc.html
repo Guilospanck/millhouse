@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>C: new ticket in the details pane, picker open</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+
+:root{--bg:#161616;--frame:#393939;--focus:#c6c6c6;--text:#a8a8a8;--bright:#f2f4f8;--faint:#5c5c5c;--sel:#262626;
+--shade:#1d2433;--code:#e0af68;--needs:#ff9e64;--you:#7aa2f7;--work:#7dcfff;--review:#bb9af7;--done:#9ece6a;--fail:#f7768e;
+--mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;--sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+color-scheme:dark}
+body{margin:0;background:var(--bg)}
+.pg{position:absolute;inset:0;background:var(--bg);color:var(--text);font:12.5px/1.45 var(--mono);overflow:hidden;transform:translateZ(0)}
+.pg *{box-sizing:border-box}
+.f{color:var(--faint)} .b{color:var(--bright)} .t{color:var(--text)} .bold{font-weight:700}
+.sans{font-family:var(--sans)}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+.spin::before{content:'⠹';color:var(--work);animation:spin 1s steps(1) infinite}
+@keyframes spin{0%{content:'⠋'}10%{content:'⠙'}20%{content:'⠹'}30%{content:'⠸'}40%{content:'⠼'}50%{content:'⠴'}60%{content:'⠦'}70%{content:'⠧'}80%{content:'⠇'}90%{content:'⠏'}}
+/* frame: thin box border, section name in the top border */
+.fr{position:relative;border:1px solid var(--frame);border-radius:6px;min-width:0;min-height:0}
+.fr.on{border-color:var(--focus)}
+.fr>.ft{position:absolute;top:-8px;left:9px;padding:0 5px;background:var(--bg);line-height:14px;color:var(--text);font-weight:700;white-space:nowrap;z-index:2}
+.fr.on>.ft{color:var(--bright)}
+.fr>.fk{position:absolute;top:-8px;right:9px;padding:0 5px;background:var(--bg);line-height:14px;color:var(--faint);z-index:2;white-space:nowrap}
+.tile{display:inline-grid;place-items:center;width:18px;height:16px;border-radius:3px;color:#161616;font-weight:700;font-size:11px;flex:none}
+kbd{font:inherit;color:var(--bright);font-weight:700}
+/* lanes and the three card sizes, chosen by the room a lane has */
+.lane{container-type:inline-size;min-width:0;display:flex;flex-direction:column}
+.cards{display:flex;flex-direction:column;min-width:0}
+.card{position:relative;min-width:0;cursor:pointer}
+.c-title{color:var(--text);overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow-wrap:break-word;hyphens:auto}
+.card.sel .c-title{color:var(--bright);font-weight:700}
+.c-state,.c-meta{display:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.c-meta{color:var(--faint)}
+.tag{color:var(--faint)} .tag::before{content:'#'}
+.pr{color:var(--review)}
+@container (min-width:120px){.c-title{-webkit-line-clamp:1;white-space:nowrap;text-overflow:ellipsis;display:block}.c-state{display:block}}
+@container (min-width:210px){.c-title{white-space:normal;display:-webkit-box;-webkit-line-clamp:2}.c-meta{display:block}}
+.meter{display:flex;gap:6px;align-items:center;white-space:nowrap}
+.scrim{position:absolute;inset:0;background:rgba(10,10,10,.62);z-index:20}
+.caret{display:inline-block;width:1px;height:1.1em;background:var(--bright);vertical-align:-2px;margin-left:1px}
+
+.C{display:grid;grid-template-columns:var(--railw,210px) minmax(0,1fr) var(--detw,372px);grid-template-rows:minmax(0,1fr) minmax(0,var(--agh,270px)) 28px;gap:12px 6px;padding:10px 8px 0;height:100%}
+.pg .rail{grid-column:1;grid-row:1/3;padding:12px 8px 8px;display:flex;flex-direction:column}
+.pg .rrow{padding:2px 6px;display:flex;gap:6px;align-items:center;white-space:nowrap;border-radius:3px}
+.pg .rrow.on{background:var(--sel)}
+.pg .rsub{padding:0 4px 2px 30px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px}
+.pg .board{grid-column:2;grid-row:1;padding:12px 4px 6px;display:flex;flex-direction:column}
+.pg .lanes{display:flex;flex:1;min-height:0}
+.pg .lane{padding:0 7px;border-right:1px solid #232323}
+.pg .lane:last-child{border-right:0}
+.pg .lh{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:6px}
+.pg .cards{gap:3px}
+.pg .card{background:#1b1b1b;border-radius:3px;padding:4px 7px 4px 10px;box-shadow:inset 3px 0 0 var(--bar)}
+.pg .card:hover{background:#202020}
+.pg .card.sel{background:var(--sel);outline:1px solid var(--work);outline-offset:-1px}
+.pg .slim{padding:0;align-items:center;cursor:pointer}
+.pg .slimlab{writing-mode:vertical-rl;white-space:nowrap;padding-top:2px}
+.pg .agents{padding:12px 0 6px 8px;display:grid;grid-template-columns:220px minmax(0,1fr)}
+.pg .arow{padding:0 4px;white-space:nowrap;overflow:hidden;border-radius:3px}
+.pg .arow.on{background:var(--sel);color:var(--bright)}
+.pg .sess{border-left:1px solid var(--frame);padding:0 10px;display:flex;flex-direction:column;min-width:0}
+.pg .det{grid-column:3;grid-row:1/3;padding:0;display:flex;flex-direction:column;overflow:clip;overflow-clip-margin:10px}
+.pg .dtabs{display:flex;border-bottom:1px solid var(--frame)}
+.pg .dtabs span{padding:7px 10px 5px;color:var(--faint);white-space:nowrap}
+.pg .dtabs span.on{color:var(--bright);box-shadow:inset 0 -2px 0 var(--needs)}
+.pg .dbody{padding:10px 12px;overflow:hidden;flex:1}
+.pg .cmd{grid-column:1/-1;grid-row:3;display:flex;align-items:center;gap:12px;white-space:pre;border-top:1px solid var(--frame);margin:0 -8px;padding:0 10px;background:#121212}
+.pg .cmd .in{color:var(--bright)} .pg .cmd .in::before{content:': ';color:var(--work);font-weight:700}
+.pg .choice{border:1px solid var(--frame);border-radius:4px;padding:3px 10px;color:var(--bright)}
+.pg .choice.on{border-color:var(--needs);color:var(--needs);background:#20180f}
+.pg .ta{border:1px solid var(--frame);border-radius:4px;padding:7px 9px;font:14px/1.5 var(--sans);color:var(--faint);min-height:60px}
+.pg .kv{display:grid;grid-template-columns:80px 1fr;gap:4px 8px;align-items:center}
+.pg .pill{border:1px solid var(--frame);border-radius:4px;padding:1px 8px;display:inline-flex;gap:6px;align-items:center;white-space:nowrap}
+.pg .opt{display:inline-flex;gap:6px}
+.pg .opt span{padding:1px 7px;border:1px solid transparent;border-radius:4px;color:var(--faint)}
+.pg .opt span.on{border-color:var(--needs);color:var(--needs)}
+.pg .opt u{text-decoration:none;color:var(--bright)}
+.pg .hd{color:var(--faint);margin:12px 0 4px;display:flex;gap:8px;align-items:center}
+.pg .hd::after{content:'';flex:1;border-top:1px solid #262626}
+.pg .pick{border:1px solid var(--focus);border-radius:5px;background:#1b1b1b;box-shadow:0 12px 30px rgba(0,0,0,.6);margin-top:4px}
+.pg .prow{display:flex;gap:8px;align-items:center;padding:4px 8px;white-space:nowrap}
+.pg .prow.on{background:var(--sel);color:var(--bright);box-shadow:inset 3px 0 0 var(--work)}
+.pg .box{border:1px solid var(--frame);border-radius:4px;padding:4px 8px;color:var(--bright);min-height:26px}
+.pg .box.cur{border-color:var(--focus)}
+
+</style>
+</helmet>
+<div style="width: 1440px; height: 900px; box-sizing: border-box; position: relative; overflow: hidden; background: #161616;">
+<div class="pg"><div class="C"><div class="fr rail"><span class="ft">projects</span><span class="fk">[</span><div class="rrow on"><span style="color:var(--done)">●</span> <span class="b bold">this Mac</span> <span class="f">all</span></div><div class="rrow"><span class="tile" style="background:#ff9e64">K</span> <span class="t">kestrel</span> <span style="color:var(--needs)">◉1</span> <span style="color:var(--fail)">✕1</span></div><div class="rsub"><span style="color:var(--needs)">◉</span> kestrel/T-0004 <span style="color:var(--needs)">agent asks</span></div><div class="rrow"><span class="tile" style="background:#7aa2f7">B</span> <span class="t">bob</span> <span style="color:var(--work)">●1</span></div><div class="rsub"><span class="spin"></span> bob/T-0001 <span class="f">main</span></div><div class="rrow"><span class="tile" style="background:#ff9e64">L</span> <span class="t">larkspur</span> <span style="color:var(--work)">●1</span></div><div class="rsub"><span class="spin"></span> larkspur/T-0002 <span class="f">main</span></div><div style="flex:1"></div><div style="font-size:12px"><div class="f" style="margin-bottom:2px">claude usage</div><div class="meter"><span>week</span><span style="color:var(--work);letter-spacing:-1px">██</span><span class="f" style="letter-spacing:-1px">░░░░░░░░</span><span>24%</span><span class="f">now</span></div><div class="meter"><span>week Fable</span><span style="color:var(--work);letter-spacing:-1px">█</span><span class="f" style="letter-spacing:-1px">░░░░</span><span>7%</span><span class="f">now</span></div><div class="meter"><span>today</span><span class="b bold">$0.00</span><span style="color:var(--work)">▁▁▂▁▃▅▂▁▁▄▂▁</span></div></div></div><div class="fr board"><span class="ft">board · all projects</span><span class="fk">room goes to what needs you</span><div class="lanes"><section class="lane l-backlog" style="flex:1.2 1 0"><header class="lh"><span style="color:var(--text);font-weight:700">backlog</span> <span class="f">4</span></header><div class="cards"><div class="card s-backlog" style="--bar:var(--faint)" title="Cache avatar images on the CDN"><div class="c-title">Cache avatar images on the CDN</div><div class="c-state"><span class="f">· backlog</span></div><div class="c-meta"><span>bob/T-0004</span></div></div><div class="card s-backlog" style="--bar:var(--faint)" title="Show order history on the account page"><div class="c-title">Show order history on the account page</div><div class="c-state"><span class="f">· backlog</span></div><div class="c-meta"><span>kestrel/T-0003</span></div></div><div class="card s-backlog" style="--bar:var(--faint)" title="Write onboarding guide for new contributors"><div class="c-title">Write onboarding guide for new contributors</div><div class="c-state"><span class="f">· backlog</span></div><div class="c-meta"><span>bob/T-0003</span></div></div><div class="card s-backlog" style="--bar:var(--faint)" title="Upgrade the date picker library"><div class="c-title">Upgrade the date picker library</div><div class="c-state"><span class="f">· backlog</span></div><div class="c-meta"><span>larkspur/T-0003</span></div></div></div></section><section class="lane l-queued" style="flex:1 1 0"><header class="lh"><span style="color:var(--text);font-weight:700">queued</span> <span class="f">1</span></header><div class="cards"><div class="card s-queued" style="--bar:var(--faint)" title="Rate-limit the public signup endpoint"><div class="c-title">Rate-limit the public signup endpoint</div><div class="c-state"><span class="f">◌ any free computer</span></div><div class="c-meta"><span>kestrel/T-0001</span></div><div class="c-meta">waits for a computer</div></div></div></section><section class="lane l-working" style="flex:2.2 1 0"><header class="lh"><span style="color:var(--work);font-weight:700">working</span> <span class="f">2</span></header><div class="cards"><div class="card s-working" style="--bar:var(--work)" title="Add dark mode toggle to settings page"><div class="c-title">Add dark mode toggle to settings page</div><div class="c-state"><span style="color:var(--work)">●</span> <span class="spin"></span> agent 3/8</div><div class="c-meta"><span>bob/T-0001</span> <span class="tag">ui</span> <span class="tag">settings</span></div><div class="c-meta">step agent · try 1 · 6m</div></div><div class="card s-working" style="--bar:var(--work)" title="Retry webhook deliveries with backoff"><div class="c-title">Retry webhook deliveries with backoff</div><div class="c-state"><span style="color:var(--work)">●</span> <span class="spin"></span> check 3/4</div><div class="c-meta"><span>larkspur/T-0002</span></div><div class="c-meta">step check · try 1 · 2m</div></div></div></section><section class="lane l-needs_you" style="flex:3.8 1 0"><header class="lh"><span style="color:var(--needs);font-weight:700">needs you</span> <span class="f">1</span></header><div class="cards"><div class="card s-needs_you sel" style="--bar:var(--needs)" title="Pick a retention period for audit logs"><div class="c-title">Pick a retention period for audit logs</div><div class="c-state"><span style="color:var(--needs)">◉ Keep audit logs for 90 days or for one year?</span></div><div class="c-meta"><span>kestrel/T-0004</span> <span class="tag">compliance</span> <span class="tag">backend</span></div><div class="c-meta">asked at step agent · 4m ago</div></div></div></section><section class="lane l-in_review" style="flex:1.6 1 0"><header class="lh"><span style="color:var(--review);font-weight:700">in review</span> <span class="f">1</span></header><div class="cards"><div class="card s-in_review" style="--bar:var(--review)" title="Fix pagination off-by-one on search results"><div class="c-title">Fix pagination off-by-one on search results</div><div class="c-state"><span style="color:var(--review)">◆ PR #42</span></div><div class="c-meta"><span>bob/T-0002</span> <span class="tag">search</span> <span class="tag">bug</span> <span class="pr">PR #42 ↗</span></div></div></div></section><section class="lane l-blocked" style="flex:1.3 1 0"><header class="lh"><span style="color:var(--fail);font-weight:700">blocked</span> <span class="f">1</span></header><div class="cards"><div class="card s-blocked" style="--bar:var(--fail)" title="Migrate cron jobs to the job queue"><div class="c-title">Migrate cron jobs to the job queue</div><div class="c-state"><span style="color:var(--fail)">✕ waiting on the queue</span></div><div class="c-meta"><span>kestrel/T-0002</span></div><div class="c-meta">blocked at step prepare</div></div></div></section><section class="lane slim" style="flex:0 0 34px" aria-label="done"><div class="slimlab" style="color:var(--done)">done <span class="f">1</span></div></section></div></div><div class="fr det on"><div class="dtabs"><span class="on" style="box-shadow:inset 0 -2px 0 var(--work)">new ticket</span><span style="flex:1"></span><span>esc</span></div><div class="dbody"><div class="f" style="margin-bottom:4px">title</div><div class="box sans" style="font-size:14.5px">Rotate the signup API keys every 90 days</div><div class="f" style="margin:10px 0 4px">project <span style="color:var(--bright)">›</span></div><div class="box cur" style="display:flex;gap:8px;align-items:center"><span class="tile" style="background:#ff9e64">K</span>kestrel<span style="flex:1"></span><span class="f">▴ open</span></div><div class="pick"><div style="padding:4px 8px;border-bottom:1px solid var(--frame)" class="f">type to filter · 3 projects</div><div class="prow on"><span class="tile" style="background:#ff9e64">K</span><span style="width:72px">kestrel</span><span style="color:var(--needs)">◉1</span> <span style="color:var(--fail)">✕1</span><span style="flex:1"></span><span class="f">recent</span></div><div class="prow"><span class="tile" style="background:#7aa2f7">B</span><span style="width:72px">bob</span><span style="color:var(--work)">●1</span><span style="flex:1"></span><span class="f"></span></div><div class="prow"><span class="tile" style="background:#ff9e64">L</span><span style="width:72px">larkspur</span><span style="color:var(--work)">●1</span><span style="flex:1"></span><span class="f"></span></div><div class="prow f" style="border-top:1px solid var(--frame)"><span style="width:18px;text-align:center">+</span>new project…</div></div><div class="kv" style="margin-top:10px"><span class="f">priority</span><span class="opt"><span><u>u</u>rgent</span><span class="on"><u>h</u>igh</span><span><u>n</u>ormal</span><span><u>l</u>ow</span></span><span class="f">tags</span><span><span class="tag">security</span> <span class="tag">backend</span> <span class="f">+</span></span><span class="f">computer</span><span class="pill">this Mac / any free <span class="f">▾</span></span></div><div class="f" style="margin:10px 0 4px">description</div><div class="box sans" style="min-height:90px;font-size:14px;line-height:1.5;color:var(--text)">Keys older than 90 days should be rotated automatically, with a 24 hour overlap so clients can switch.</div><div style="display:flex;gap:8px;margin-top:12px;align-items:center"><span class="f" style="font-size:12px;white-space:nowrap"><kbd>tab</kbd> next · <kbd>⌘⏎</kbd> create</span><span style="flex:1"></span><button class="choice">cancel</button><button class="choice" style="border-color:var(--work);color:var(--work);white-space:nowrap">create</button></div></div></div><div style="grid-column:2;grid-row:2;display:grid;min-height:0"><div class="fr agents"><span class="ft">agents</span><span class="fk">=</span><div style="padding-right:8px"><div class="f">this Mac › bob</div><div class="arow on"><span class="spin"></span> bob/T-0001 <span class="t">Add dark mode t…</span></div><div class="f" style="padding-left:14px">agent 3/8 · 6m</div><div class="f" style="margin-top:4px">this Mac › larkspur</div><div class="arow"><span class="spin"></span> larkspur/T-0002 <span class="t">Retry webh…</span></div><div class="f" style="padding-left:14px">check 3/4 · 2m</div><div class="f" style="margin-top:4px">this Mac › kestrel</div><div class="arow"><span style="color:var(--needs)">◆</span> kestrel/T-0004 <span class="t">Pick a ret…</span></div><div style="padding-left:14px;color:var(--needs)">asks you</div></div><div class="sess"><div class="f" style="white-space:nowrap;overflow:hidden">── bob/T-0001 · step agent 3/8 · try 1 ─────────────</div><div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">● Read <span style="color:var(--code)">src/settings/SettingsPage.tsx</span></div><div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">● Read <span style="color:var(--code)">src/theme/index.ts</span></div><div style="background:var(--shade);color:var(--you);padding:2px 6px;margin:3px 0;border-radius:3px"><span class="bold">you</span> <span class=sans>Keep the toggle in the Appearance section, not in the header.</span></div><div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Understood. I will add it under Appearance and store the choice in <span style="color:var(--code)">localStorage</span>.</div><div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">● Edit <span style="color:var(--code)">src/settings/Appearance.tsx</span> <span style="color:var(--done)">+24</span> <span style="color:var(--fail)">-3</span></div><div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">● Bash <span style="color:var(--code)">pnpm test -- theme</span></div><div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis"><span class="spin"></span> running tests… <span class="f">12s</span></div><div style="margin-top:auto;border-top:1px solid var(--frame);padding-top:4px" class="f">› message bob/T-0001 · <kbd>i</kbd> type in the session · <kbd>p</kbd> hand back</div></div></div></div><div class="cmd"><span class="in">new ticket<span class="caret"></span></span><span style="flex:1"></span><span style="color:var(--needs);font-weight:700">◉ 1</span><span style="color:var(--work)">● 2</span><span class="f">$0.00 today · this Mac</span>  <kbd>n</kbd> <span class="f">next needs you</span>  <kbd>N</kbd> <span class="f">new ticket</span>  <kbd>H/L</kbd> <span class="f">move</span>  <kbd>enter</kbd> <span class="f">open</span>  <kbd>?</kbd> <span class="f">keys</span></div></div></div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":900}}'>
+class Component extends DCLogic {
+renderVals() { return {}; }
+}
+</script>
+</body>
+</html>
