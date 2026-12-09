@@ -551,6 +551,7 @@
         else if (keptSession(runner, agentSel) === null) flash(NOT_CONNECTED_YET)
         else {
           focus = 'agents'
+          agentsOpen = true
           inSession = true
         }
         break
@@ -844,7 +845,7 @@
       onhint={(a) => void perform(a)}
     />
 {#if selected?.kind === 'ok'}
-  {#if narrow}<div class="detscrim" role="presentation" onclick={() => (selectedId = null)}></div>{/if}
+  {#if narrow}<div class="detscrim" role="presentation" onclick={() => confirmDiscard(drawerDirty) && (selectedId = null)}></div>{/if}
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
   <div class="part" onclick={() => part('drawer')}>
   <TicketDrawer
