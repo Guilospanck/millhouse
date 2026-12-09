@@ -2,7 +2,8 @@
   import { onDestroy, onMount, tick } from 'svelte'
   import { ApiError, getCostToday, getRunnerStatus, getUsage, handBack, listProjects, listTickets, queue, setAskBefore, setStatus, unqueue } from './lib/api'
   import { askBeforeText, handBackText, NO_PR, NO_TICKET_IN_LIVE, prOpening, runMove } from './lib/actions'
-  import { agentRows, selectAgent } from './lib/agents'
+  import { agentRows, keptSession, nextTab, selectAgent } from './lib/agents'
+  import { NO_AGENT, NOT_CONNECTED, NOT_CONNECTED_YET } from './lib/paste'
   import { filterAfterSelect, firstCard, focusPart, keyedTicket, stepCard, stepLane, stepProject, stepProjectRow } from './lib/board-nav'
   import type { Part } from './lib/board-nav'
   import { isMac, isTextTarget, keyAction } from './lib/keymap'
@@ -22,6 +23,7 @@
   import { subscribe } from './lib/events'
   import { followMove } from './lib/ids'
   import Board from './lib/Board.svelte'
+  import Agents from './lib/Agents.svelte'
   import { confirmDiscard, groupByStatus, safePrUrl } from './lib/board'
   import { latestWins } from './lib/latest'
   import { filterByProject } from './lib/projects'
@@ -67,6 +69,7 @@
   let search = $state('')
   let searchEl = $state<HTMLInputElement>()
   let flashText = $state<string | null>(null)
+  let agentsView = $state<{ focusList: () => void }>()
   let flashTimer: ReturnType<typeof setTimeout> | undefined
 
   function storage(): Storage | null {
@@ -186,6 +189,7 @@
   const groupsFor = (filter: string | null) => groupByStatus(filterBySearch(filterByProject(entries, filter), search))
   /** Rust `live_ticket`: the selected agent's ticket, else the open ticket (never the bare cursor). */
   const live = $derived(ticketById(agentSel ?? selectedId))
+  const rows = $derived(agentRows(okTickets, runner, projects))
   const keyed = $derived(ticketById(keyedTicket(focus, cursorId, selectedId, agentSel)))
 
   const mac = typeof navigator === 'undefined' ? false : isMac(navigator as never)
@@ -212,13 +216,35 @@
     void perform(action)
   }
 
+  /** An agent is selected; the board cursor follows its ticket. */
+  function chooseAgent(id: string | null) {
+    agentSel = id
+    if (id !== null) cursorId = id
+  }
+
+  /** Leaves the session pane: xterm lets go of the keys and the agents list takes the focus. */
+  async function leaveSession() {
+    inSession = false
+    focus = 'agents'
+    await tick()
+    agentsView?.focusList()
+  }
+
+  // The agent's session went away while it was open.
+  $effect(() => {
+    if (inSession && (agentSel === null || keptSession(runner, agentSel) === null)) {
+      inSession = false
+      flash(NOT_CONNECTED)
+    }
+  })
+
   async function perform(a: WebAction) {
     const down = a.dir === 'down'
     switch (a.name) {
       case 'Move':
         if (focus === 'projects') projectFilter = stepProjectRow(projectNames, projectFilter, down)
         else if (focus === 'agents')
-          agentSel = selectAgent(agentRows(okTickets, runner, projects), agentSel, down ? 1 : -1)
+          chooseAgent(selectAgent(rows, agentSel, down ? 1 : -1))
         else if (focus === 'drawer')
           document.querySelector('.drawer')?.scrollBy({ top: down ? 80 : -80 })
         else moveCursor(stepCard(groupsFor(projectFilter), cursorId, down))
@@ -304,7 +330,7 @@
         break
       }
       case 'FocusPart': {
-        const to = focusPart(focus, a.dir ?? 'right', { agents: false, drawer: selectedId !== null })
+        const to = focusPart(focus, a.dir ?? 'right', { agents: rows.length > 0, drawer: selectedId !== null })
         if (to) focus = to
         break
       }
@@ -331,8 +357,18 @@
       case 'RemoveProject':
       case 'EditPlaybook':
       case 'EnterSession':
-      case 'LeaveSession':
+        if (agentSel === null) flash(NO_AGENT)
+        else if (keptSession(runner, agentSel) === null) flash(NOT_CONNECTED_YET)
+        else {
+          focus = 'agents'
+          inSession = true
+        }
+        break
       case 'NextTab':
+        chooseAgent(nextTab(rows, agentSel))
+        break
+      case 'LeaveSession':
+        await leaveSession()
         break
     }
   }
@@ -576,6 +612,21 @@
         onnext={nextTicket}
         onpart={() => (focus = 'board')}
       />
+      {#if rows.length > 0}
+        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+        <div class="part" onclick={() => (focus = 'agents')}>
+          <Agents
+            bind:this={agentsView}
+            {rows}
+            sel={agentSel}
+            {inSession}
+            onselect={chooseAgent}
+            onenter={() => void perform({ name: 'EnterSession' })}
+            onleave={() => void leaveSession()}
+            onflash={flash}
+          />
+        </div>
+      {/if}
     </div>
   </div>
 </main>

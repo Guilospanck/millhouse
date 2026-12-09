@@ -4,8 +4,26 @@
   import '@xterm/xterm/css/xterm.css'
   import { ApiError, openTerminal } from './api'
   import { backoff, chunks, debounce, nextStep, parseServerText, resizeFrame, wsUrl } from './terminal'
+  import { isLeaveKey } from './keymap'
+  import { readImage } from './images'
+  import { paneImage } from './api'
+  import { pasteImage, UPLOADING } from './paste'
 
-  let { id, active = false }: { id: string; active?: boolean } = $props()
+  let {
+    id,
+    active = false,
+    focused = false,
+    onleave = () => {},
+    onflash = () => {},
+  }: {
+    id: string
+    active?: boolean
+    /** True focuses the terminal, false blurs it. */
+    focused?: boolean
+    /** Ctrl-] was pressed in the terminal. */
+    onleave?: () => void
+    onflash?: (text: string) => void
+  } = $props()
 
   type State =
     | { kind: 'connecting' }
@@ -18,6 +36,13 @@
   let conn = $state<State>({ kind: 'connecting' })
   // Bumped by "Reopen" to rebuild the terminal.
   let generation = $state(0)
+  let termRef = $state.raw<Terminal | null>(null)
+
+  $effect(() => {
+    if (!termRef) return
+    if (focused) termRef.focus()
+    else termRef.blur()
+  })
 
   $effect(() => {
     void generation
@@ -37,6 +62,28 @@
     term.loadAddon(fit)
     term.open(host)
     fit.fit()
+    // The terminal would send Ctrl-] to the pane; it leaves the session instead.
+    term.attachCustomKeyEventHandler((e) => {
+      if (e.type === 'keydown' && isLeaveKey(e)) {
+        onleave()
+        return false
+      }
+      return true
+    })
+    // An image on the clipboard is kept in the sandbox share and its path typed into the pane.
+    const onPaste = (e: ClipboardEvent) => {
+      const file = [...(e.clipboardData?.files ?? [])].find((f) => f.type.startsWith('image/'))
+      if (!file) return
+      e.preventDefault()
+      e.stopPropagation()
+      onflash(UPLOADING)
+      void pasteImage(id, file, { read: readImage, upload: paneImage }).then((r) => {
+        if ('type' in r) term.paste(r.type)
+        else onflash(r.error)
+      })
+    }
+    host.addEventListener('paste', onPaste, true)
+    termRef = term
 
     let ws: WebSocket | null = null
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -119,6 +166,8 @@
 
     return () => {
       done = true
+      termRef = null
+      host.removeEventListener('paste', onPaste, true)
       clearTimers()
       observer.disconnect()
       input.dispose()
