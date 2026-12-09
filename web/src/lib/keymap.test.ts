@@ -1,0 +1,112 @@
+import { describe, expect, it } from 'vitest'
+import { BINDINGS, helpFor, isLeaveKey, isMac, isTextTarget, keyAction, type KeyCtx, type KeyInput } from './keymap'
+import type { Part } from './board-nav'
+
+function ev(key: string, mods: Partial<KeyInput> = {}, code = ''): KeyInput {
+  return { key, code, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, ...mods }
+}
+function ctx(over: Partial<KeyCtx> = {}): KeyCtx {
+  return {
+    focus: 'board',
+    inSession: false,
+    typing: false,
+    overlay: false,
+    mac: true,
+    singleKeys: true,
+    tokenNeeded: false,
+    ...over,
+  }
+}
+const name = (e: KeyInput, c: Partial<KeyCtx> = {}) => keyAction(e, ctx(c))?.name ?? null
+const on = (focus: Part) => ({ focus })
+
+describe('keymap', () => {
+  it('letters by part', () => {
+    expect(name(ev('N'), on('board'))).toBe('NewTicket')
+    expect(name(ev('N'), on('projects'))).toBe('NewProject')
+    expect(name(ev('N'), on('agents'))).toBeNull()
+    expect(name(ev('e'), on('projects'))).toBe('EditPlaybook')
+    expect(name(ev('e'), on('board'))).toBe('Edit')
+    expect(name(ev('D'), on('board'))).toBeNull()
+    expect(name(ev('Q'), on('drawer'))).toBeNull()
+    expect(name(ev('h'), on('agents'))).toBeNull()
+    expect(name(ev('H'), on('agents'))).toBeNull()
+    expect(name(ev('Enter'), on('agents'))).toBe('EnterSession')
+    expect(name(ev('Enter'), on('board'))).toBe('Open')
+    expect(name(ev('Tab'), on('board'))).toBeNull()
+    expect(name(ev('Tab'), on('agents'))).toBe('NextTab')
+    expect(name(ev('t'))).toBeNull()
+    expect(name(ev('t'), { tokenNeeded: true })).toBe('TokenDialog')
+    expect(keyAction(ev('J'), ctx())).toEqual({ name: 'Project', dir: 'down' })
+  })
+  it('never acts while typing', () => {
+    for (const e of [ev('j'), ev('?'), ev(':'), ev('k', { metaKey: true })])
+      expect(keyAction(e, ctx({ typing: true }))).toBeNull()
+  })
+  it('a dialog takes everything but Escape', () => {
+    expect(name(ev('j'), { overlay: true })).toBeNull()
+    expect(keyAction(ev('Escape'), ctx({ overlay: true }))).toEqual({ name: 'Close' })
+  })
+  it('the session pane takes every key but ctrl-]', () => {
+    expect(name(ev('j'), { inSession: true })).toBeNull()
+    expect(name(ev('Escape'), { inSession: true })).toBeNull()
+    expect(name(ev(']', { ctrlKey: true }, 'BracketRight'), { inSession: true })).toBe('LeaveSession')
+    expect(name(ev('5', { ctrlKey: true }, 'BracketRight'), { inSession: true })).toBe('LeaveSession')
+    expect(isLeaveKey(ev('5', { ctrlKey: true }, 'BracketRight'))).toBe(true)
+    expect(isLeaveKey(ev(']', {}, 'BracketRight'))).toBe(false)
+  })
+  it('platform keys', () => {
+    const k = ev('k', { ctrlKey: true })
+    expect(keyAction(k, ctx({ mac: true }))).toEqual({ name: 'FocusPart', dir: 'up' })
+    expect(name(k, { mac: false })).toBe('Jump')
+    expect(name(ev('h', { ctrlKey: true }), { mac: false })).toBeNull()
+    expect(name(ev('k', { metaKey: true }), { mac: true })).toBe('Jump')
+    expect(name(ev('k', { metaKey: true }), { mac: false })).toBe('Jump')
+  })
+  it("browser keys stay the browser's", () => {
+    for (const e of [
+      ev('c', { ctrlKey: true }),
+      ev('l', { metaKey: true }),
+      ev('w', { metaKey: true }),
+      ev('t', { metaKey: true }),
+      ev('Tab', { shiftKey: true }),
+      ev('ArrowDown', { shiftKey: true }),
+      ev('j', { altKey: true }),
+    ])
+      expect(keyAction(e, ctx())).toBeNull()
+  })
+  it('unbound terminal app keys are not bound', () => {
+    for (const focus of ['projects', 'board', 'agents', 'drawer'] as Part[])
+      for (const key of ['q', 'S', '[', '-', ']', '=', 'z', 'M'])
+        expect(keyAction(ev(key), ctx({ focus }))).toBeNull()
+  })
+  it('single-letter keys can be turned off', () => {
+    const off = { singleKeys: false }
+    for (const key of ['j', 'n', '?', ':']) expect(name(ev(key), off)).toBeNull()
+    expect(name(ev('Enter'), off)).toBe('Open')
+    expect(name(ev('ArrowDown'), off)).toBe('Move')
+    expect(name(ev('Escape'), off)).toBe('Close')
+    expect(name(ev('k', { metaKey: true }), off)).toBe('Jump')
+    expect(name(ev('k', { ctrlKey: true }), off)).toBe('FocusPart')
+  })
+  it('text targets', () => {
+    for (const tagName of ['INPUT', 'TEXTAREA', 'SELECT']) expect(isTextTarget({ tagName })).toBe(true)
+    expect(isTextTarget({ tagName: 'DIV', isContentEditable: true })).toBe(true)
+    expect(isTextTarget({ tagName: 'DIV', closest: () => ({}) })).toBe(true)
+    expect(isTextTarget({ tagName: 'BUTTON', closest: () => null })).toBe(false)
+    expect(isTextTarget(null)).toBe(false)
+  })
+  it('isMac', () => {
+    expect(isMac({ userAgentData: { platform: 'macOS' } })).toBe(true)
+    expect(isMac({ platform: 'MacIntel' })).toBe(true)
+    expect(isMac({ platform: 'Win32' })).toBe(false)
+    expect(isMac({ userAgentData: { platform: 'Linux' }, platform: 'MacIntel' })).toBe(false)
+  })
+  it('help lists exactly the bound keys', () => {
+    const helped = (mac: boolean) => new Set(helpFor(mac).flatMap((r) => r.keys))
+    const bound = (mac: boolean) =>
+      new Set(BINDINGS.filter((b) => b.mac === undefined || b.mac === mac).map((b) => b.key))
+    expect(helped(true)).toEqual(bound(true))
+    expect(helped(false)).toEqual(bound(false))
+  })
+})
