@@ -1,10 +1,12 @@
 <script lang="ts">
   import { listProjects, storeGithubToken } from './api'
-  import { CHECKING, errorText, ownerRepo, safeLink, steps, summary, title, tokenToSend, why } from './token-box'
+  import { CHECKING, errorText, ownerRepo, projectWhy, safeLink, steps, summary, title, tokenToSend, why } from './token-box'
   import type { ProjectEntry } from './types'
 
-  let { project, reason = null, ondone = () => {} }: {
+  let { project, reason = null, forProject = false, ondone = () => {} }: {
     project: string
+    /** Opened from the project row: the why line is the token's age. */
+    forProject?: boolean
     reason?: string | null
     /** A token was stored: reload the tickets. */
     ondone?: () => void
@@ -51,7 +53,7 @@
 
 <section class="token" aria-label="GitHub token">
   <h3>{title(repo)}</h3>
-  <p>{why(entry?.github_token, reason)}</p>
+  <p>{forProject ? projectWhy(entry?.github_token) : why(entry?.github_token, reason)}</p>
   <ol>
     {#each steps(repo) as s (s)}<li>{s}</li>{/each}
   </ol>

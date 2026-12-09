@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte'
-  import { ApiError, getCostToday, getRunnerStatus, getUsage, handBack, listProjects, listTickets, queue, setAskBefore, setStatus, unqueue } from './lib/api'
+  import { addComment, ApiError, getCostToday, getRunnerStatus, getUsage, handBack, listProjects, listTickets, queue, refreshAgentSetup, removalPreview, removeProject, setAskBefore, setStatus, unqueue } from './lib/api'
   import { askBeforeText, handBackText, NO_PR, NO_TICKET_IN_LIVE, prOpening, runMove } from './lib/actions'
   import { agentRows, keptSession, nextTab, selectAgent } from './lib/agents'
   import { NO_AGENT, NOT_CONNECTED, NOT_CONNECTED_YET } from './lib/paste'
@@ -10,12 +10,12 @@
   import type { WebAction } from './lib/keymap'
   import { queueCheck, stepTarget, unqueueCheck } from './lib/moves'
   import { nextNeedsYou, NOTHING_NEEDS_YOU } from './lib/needs-you'
-  import { clean, NO_TICKET } from './lib/project-actions'
+  import { afterRemoval, clean, NO_PROJECT, NO_TICKET, PREVIEW_INCOMPLETE, refreshing, refreshSummary, removeBox } from './lib/project-actions'
   import { readSingleKeys, writeSingleKeys } from './lib/settings'
   import { filterBySearch } from './lib/jump'
   import type { JumpAct, JumpItem } from './lib/jump'
-  import { tokenForTicket, tokenNeededOnProject } from './lib/token-box'
-  import { announce, FLASH_LIFE, ToastQueue, tokenWarnings, unownedChanges } from './lib/toasts'
+  import { tokenForProject, tokenForTicket, tokenNeededOnProject } from './lib/token-box'
+  import { announce, FLASH_LIFE, removedToast, ToastQueue, tokenWarnings, unownedChanges } from './lib/toasts'
   import type { Toast } from './lib/toasts'
   import { touched } from './lib/own'
   import Toasts from './lib/Toasts.svelte'
@@ -32,6 +32,10 @@
   import NewProject from './lib/NewProject.svelte'
   import NewTicket from './lib/NewTicket.svelte'
   import ProjectList from './lib/ProjectList.svelte'
+  import type { ProjectAction } from './lib/ProjectList.svelte'
+  import PlaybookEditor from './lib/PlaybookEditor.svelte'
+  import RemoveProject from './lib/RemoveProject.svelte'
+  import TokenBox from './lib/TokenBox.svelte'
   import Usage from './lib/Usage.svelte'
   import TicketDrawer from './lib/TicketDrawer.svelte'
   import type { EventsStatus } from './lib/events'
@@ -70,6 +74,7 @@
   let searchEl = $state<HTMLInputElement>()
   let flashText = $state<string | null>(null)
   let agentsView = $state<{ focusList: () => void }>()
+  let playbookView = $state<{ requestClose: () => void }>()
   let flashTimer: ReturnType<typeof setTimeout> | undefined
 
   function storage(): Storage | null {
@@ -238,6 +243,75 @@
     }
   })
 
+  const errText = (e: unknown) => clean(e instanceof Error ? e.message : String(e))
+
+  /** `D`: asks the server what a removal deletes and keeps, then the dialog asks for the name. */
+  async function startRemove(name: string | null) {
+    if (!name) return flash(NO_PROJECT)
+    try {
+      const box = removeBox(await removalPreview(name))
+      if (!box) return flash(PREVIEW_INCOMPLETE)
+      overlay = { kind: 'remove', box }
+    } catch (e) {
+      flash(errText(e))
+    }
+  }
+
+  /** The typed name matched: the removal runs on whether or not the dialog stays open. */
+  async function confirmRemoval() {
+    if (overlay?.kind !== 'remove') return
+    const box = overlay.box
+    const names = projectNames
+    const showing = () => overlay?.kind === 'remove' && overlay.box.project === box.project
+    overlay = { kind: 'remove', box: { ...box, state: { kind: 'removing' } } }
+    try {
+      await removeProject(box.project, box.code)
+      if (showing()) overlay = null
+      pushToast(removedToast(box.project))
+      projectFilter = afterRemoval(names, box.project, projectFilter)
+      cursorId = null
+      if (selectedId?.startsWith(`${box.project}/`)) selectedId = null
+      void load()
+    } catch (e) {
+      const message = errText(e)
+      if (showing()) overlay = { kind: 'remove', box: { ...box, state: { kind: 'failed', message } } }
+      else flash(message)
+      void load()
+    }
+  }
+
+  /** `R`: the Claude setup (skills, plugins, CLAUDE.md) in the project's sandboxes. */
+  async function refreshSetup(project: string | null, ticket: string | null) {
+    if (!project) return flash(NO_PROJECT)
+    flash(refreshing(project))
+    try {
+      const s = refreshSummary(await refreshAgentSetup(project))
+      flash(s.flash)
+      if (s.failed && ticket) await addComment(ticket, s.failed).catch(() => {})
+    } catch (e) {
+      flash(errText(e))
+    }
+  }
+
+  function editPlaybook(name: string | null) {
+    if (!name) return flash(NO_PROJECT)
+    overlay = { kind: 'playbook', project: name }
+  }
+
+  function projectToken(name: string | null) {
+    if (!tokenForProject(projects.find((p) => p.name === name))) return flash('nothing here needs a GitHub token')
+    overlay = { kind: 'token', project: name as string }
+  }
+
+  /** An item of a project row's menu: the project becomes the board's, then the action runs. */
+  function projectAction(name: string, a: ProjectAction) {
+    projectFilter = name
+    if (a === 'remove') void startRemove(name)
+    else if (a === 'refresh') void refreshSetup(name, null)
+    else if (a === 'playbook') editPlaybook(name)
+    else projectToken(name)
+  }
+
   async function perform(a: WebAction) {
     const down = a.dir === 'down'
     switch (a.name) {
@@ -335,7 +409,8 @@
         break
       }
       case 'Close':
-        if (overlay !== null) overlay = null
+        if (overlay?.kind === 'playbook') playbookView?.requestClose()
+        else if (overlay !== null) overlay = null
         else {
           toastQueue.clear()
           refreshToasts()
@@ -353,9 +428,19 @@
         searchEl?.focus()
         break
       case 'TokenDialog':
+        // A blocked ticket's box is in its drawer; otherwise the project's own.
+        if (keyed && tokenForTicket(keyed, projects)) select(keyed.id)
+        else projectToken(projectFilter)
+        break
       case 'RefreshAgents':
+        await refreshSetup(keyed?.project || projectFilter, keyed?.id ?? null)
+        break
       case 'RemoveProject':
+        await startRemove(projectFilter)
+        break
       case 'EditPlaybook':
+        editPlaybook(projectFilter)
+        break
       case 'EnterSession':
         if (agentSel === null) flash(NO_AGENT)
         else if (keptSession(runner, agentSel) === null) flash(NOT_CONNECTED_YET)
@@ -405,8 +490,9 @@
       cursorId = item.id
       projectFilter = filterAfterSelect(projectFilter, t.project)
       focus = 'board'
+    } else if (item.act === 'ProjectToken') {
+      projectToken(projectFilter)
     } else {
-      // ProjectToken has no dispatch yet: its box comes with the project token dialog.
       const a = JUMP_ACTION[item.act]
       if (a) void perform(a)
     }
@@ -595,12 +681,23 @@
         selected={projectFilter}
         vertical
         onselect={(n) => (projectFilter = n)}
+        onaction={projectAction}
         onpart={() => (focus = 'projects')}
       />
       <div class="grow"></div>
       <Usage reading={usage} {cost} {now} />
     </div>
     <div class="main-col">
+      {#if overlay?.kind === 'playbook'}
+        <PlaybookEditor
+          bind:this={playbookView}
+          project={overlay.project}
+          onsaved={() => (overlay = null)}
+          onclose={() => (overlay = null)}
+          onflash={flash}
+        />
+      {/if}
+      <div class="board-wrap" class:away={overlay?.kind === 'playbook'}>
       <Board
         {entries}
         {projects}
@@ -626,6 +723,7 @@
             onflash={flash}
           />
         </div>
+      </div>
     </div>
   </div>
 </main>
@@ -672,6 +770,24 @@
     onrun={runJump}
     onclose={() => (overlay = null)}
   />
+{/if}
+
+{#if overlay?.kind === 'remove'}
+  {@const name = overlay.box.project}
+  <RemoveProject
+    box={overlay.box}
+    entry={projects.find((p) => p.name === name)}
+    onconfirm={() => void confirmRemoval()}
+    onclose={() => (overlay = null)}
+  />
+{/if}
+
+{#if overlay?.kind === 'token'}
+  <div class="backdrop" role="presentation" onclick={() => (overlay = null)}></div>
+  <div class="token-panel" role="dialog" aria-label="GitHub token">
+    <TokenBox project={overlay.project} forProject />
+    <button type="button" class="close" onclick={() => (overlay = null)}>Close</button>
+  </div>
 {/if}
 
 {#if creating}
@@ -800,8 +916,46 @@
       width: auto;
     }
   }
-  .part {
+  .part,
+  .board-wrap {
     display: contents;
+  }
+  .board-wrap.away {
+    display: none;
+  }
+  .backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.4);
+    z-index: 20;
+  }
+  .token-panel {
+    position: fixed;
+    z-index: 21;
+    top: 10vh;
+    left: 50%;
+    transform: translateX(-50%);
+    width: min(32rem, 94vw);
+    max-height: 80vh;
+    overflow-y: auto;
+    box-sizing: border-box;
+    padding: 1rem;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 0.7rem;
+  }
+  .close {
+    align-self: flex-end;
+    font: inherit;
+    padding: 0.4rem 0.9rem;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--text);
+    cursor: pointer;
   }
   .notify {
     margin: 0 0 1rem;
