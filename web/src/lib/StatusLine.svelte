@@ -54,11 +54,26 @@
     white-space: nowrap;
     overflow: hidden;
   }
-  .left,
-  .right {
+  .left {
     display: flex;
     gap: 14px;
     flex: none;
+  }
+  .right {
+    display: flex;
+    gap: 14px;
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+  }
+  .hint {
+    flex: none;
+  }
+  /* Narrow: keys only, so none is cut in half. */
+  @media (width < 1200px) {
+    .hint span:not(.off) {
+      display: none;
+    }
   }
   .flash {
     flex: 1;

@@ -13,6 +13,8 @@
     onenter,
     onleave,
     onflash,
+    compact = false,
+    ontoggle,
   }: {
     rows: AgentRow[]
     focused?: boolean
@@ -22,6 +24,10 @@
     onenter: () => void
     onleave: () => void
     onflash: (t: string) => void
+    /** One line: `glyph id step` per agent, no terminal. */
+    compact?: boolean
+    /** The `= expand` / `= collapse` toggle of the narrow layout. */
+    ontoggle?: () => void
   } = $props()
 
   let listEl = $state<HTMLDivElement>()
@@ -49,8 +55,18 @@
   }
 </script>
 
-<Pane title="agents" {focused} class="agentspane">
-  {#snippet right()}={/snippet}
+<Pane title={compact ? `agents ${rows.length}` : 'agents'} {focused} class="agentspane">
+  {#snippet right()}{#if ontoggle}<button type="button" class="toggle" aria-expanded={!compact} onclick={ontoggle}>= {compact ? 'expand' : 'collapse'}</button>{:else}={/if}{/snippet}
+  {#if compact}
+    <div class="strip" role="list" aria-label="Agents">
+      {#if rows.length === 0}<span class="none">no agents</span>{/if}
+      {#each rows as r (r.ticket)}
+        <button type="button" class="chip" class:on={r.ticket === sel} aria-pressed={r.ticket === sel} onclick={() => onselect(r.ticket)}>
+          <span style:color={COLOR[r.mark]}>{MARK_GLYPH[r.mark]}</span> <span class="id">{r.ticket}</span> <span class="cstep">{r.stepLine}</span>
+        </button>
+      {/each}
+    </div>
+  {:else}
   <div class="agents">
     <div class="list-col">
       <div class="list" role="list" aria-label="Agents" tabindex="-1" bind:this={listEl}>
@@ -91,6 +107,7 @@
       {/if}
     </div>
   </div>
+  {/if}
 </Pane>
 
 <style>
@@ -163,6 +180,36 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .strip {
+    height: 100%;
+    box-sizing: border-box;
+    padding: 0 8px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .chip {
+    display: flex;
+    gap: 6px;
+    min-width: 0;
+    padding: 0 4px;
+    color: var(--text);
+  }
+  .chip.on {
+    background: var(--sel);
+    color: var(--bright);
+  }
+  .cstep {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--faint);
+  }
+  .toggle {
+    color: var(--faint);
   }
   .pane {
     min-width: 0;

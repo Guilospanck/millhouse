@@ -111,7 +111,7 @@
       <label class="row"><span class="lab">description</span><textarea class="fld sans" rows="6" bind:value={description}></textarea></label>
       {#if error}<p class="err" role="alert">{error}</p>{/if}
       <div class="dfoot">
-        <span><kbd>tab</kbd> next field · <kbd>enter</kbd> saves · <kbd>esc</kbd> cancels</span>
+        <span><kbd>tab</kbd> next field · <kbd>⌘⏎</kbd> creates · <kbd>esc</kbd> cancels</span>
         <span class="btns">
           <button type="button" class="btn" onclick={cancel}>cancel <span class="k">esc</span></button>
           <button type="submit" class="btn go" disabled={!ready || busy}>

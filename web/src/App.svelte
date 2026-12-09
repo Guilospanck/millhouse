@@ -60,6 +60,17 @@
   let creatingProject = $state(false)
   let newProjectName = $state('')
   let drawerDirty = $state(false)
+  /** Under 1200 px: the rail folds to tiles, the details open over the board, the agents fold to a strip. */
+  let narrow = $state(typeof matchMedia === 'function' && matchMedia('(width < 1200px)').matches)
+  let agentsOpen = $state(false)
+  $effect(() => {
+    if (typeof matchMedia !== 'function') return
+    const mq = matchMedia('(width < 1200px)')
+    const on = () => (narrow = mq.matches)
+    on()
+    mq.addEventListener('change', on)
+    return () => mq.removeEventListener('change', on)
+  })
 
   /** A box on top of the page; the keys other than Escape wait while one is open. */
   type Overlay =
@@ -727,7 +738,11 @@
 
 <svelte:window {onkeydown} />
 
-<main style:--detw={selected?.kind === 'ok' ? '340px' : '0px'}>
+<main
+  class:narrow
+  class:agentsopen={narrow && agentsOpen}
+  style:--detw={selected?.kind === 'ok' && !narrow ? '340px' : '0px'}
+>
   <div class="layout">
     <Pane class="rail" title="projects" focused={focus === 'projects'}>
       {#snippet right()}[{/snippet}
@@ -739,9 +754,10 @@
           onaction={projectAction}
           onpart={() => part('projects')}
           onnew={() => (creatingProject = true)}
+          compact={narrow}
         />
         <div class="grow"></div>
-        <Usage reading={usage} {cost} {now} />
+        <Usage reading={usage} {cost} {now} compact={narrow} />
       </div>
     </Pane>
     <Pane
@@ -813,6 +829,8 @@
             onenter={() => void perform({ name: 'EnterSession' })}
             onleave={() => void leaveSession()}
             onflash={flash}
+            compact={narrow && !agentsOpen}
+            ontoggle={narrow ? () => (agentsOpen = !agentsOpen) : undefined}
           />
         </div>
     {/if}
@@ -825,12 +843,8 @@
       onnotify={enableNotifications}
       onhint={(a) => void perform(a)}
     />
-  </div>
-</main>
-
-<Toasts toasts={shownToasts} onpick={pickToast} ondismiss={dismissToast} />
-
 {#if selected?.kind === 'ok'}
+  {#if narrow}<div class="detscrim" role="presentation" onclick={() => (selectedId = null)}></div>{/if}
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
   <div class="part" onclick={() => part('drawer')}>
   <TicketDrawer
@@ -855,6 +869,10 @@
   />
   </div>
 {/if}
+  </div>
+</main>
+
+<Toasts toasts={shownToasts} onpick={pickToast} ondismiss={dismissToast} />
 
 {#if overlay?.kind === 'keys'}
   <KeysOverlay
@@ -1002,6 +1020,33 @@
   }
   .board-wrap.away {
     display: none;
+  }
+  @media (width < 1200px) {
+    main {
+      grid-template-columns: 44px minmax(0, 1fr);
+      grid-template-rows: minmax(0, 1fr) 44px 20px;
+    }
+    main.agentsopen {
+      grid-template-rows: minmax(0, 1fr) minmax(0, 300px) 20px;
+    }
+    :global(.drawer) {
+      position: fixed;
+      right: 6px;
+      top: 10px;
+      bottom: 22px;
+      width: min(340px, 100vw);
+      z-index: 10;
+      background: var(--bg);
+    }
+    .detscrim {
+      position: fixed;
+      top: 0;
+      bottom: 0;
+      left: 56px;
+      right: 0;
+      background: rgba(10, 10, 10, 0.62);
+      z-index: 9;
+    }
   }
   .error {
     margin: 0 0 8px;

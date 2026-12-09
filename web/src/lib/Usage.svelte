@@ -7,13 +7,19 @@
     reading,
     cost,
     now,
-  }: { reading: Partial<UsageReading> | null; cost: CostToday | null; now: number } = $props()
+    compact = false,
+  }: { reading: Partial<UsageReading> | null; cost: CostToday | null; now: number; compact?: boolean } = $props()
 
   const rows = $derived(usageRows(reading, now))
   const day = $derived(today(cost))
+  const first = $derived(rows?.[0] ?? null)
+  const vertical = $derived(`${first ? first.value : '--'} · ${day.total}`)
   const COLOR: Record<Level, string> = { ok: 'var(--you)', amber: 'var(--needs)', red: 'var(--fail)' }
 </script>
 
+{#if compact}
+  <section class="vert" aria-label={USAGE_TITLE}><span class="vtext">{vertical}</span></section>
+{:else}
 <section aria-label={USAGE_TITLE}>
   <h3 class="title">{USAGE_TITLE}</h3>
   {#if rows}
@@ -43,8 +49,19 @@
     <span class="spark">{day.spark}</span>
   </div>
 </section>
+{/if}
 
 <style>
+  .vert {
+    padding: 4px 0 6px;
+    align-items: center;
+  }
+  .vtext {
+    writing-mode: vertical-rl;
+    transform: rotate(180deg);
+    white-space: nowrap;
+    color: var(--faint);
+  }
   section {
     display: flex;
     flex-direction: column;

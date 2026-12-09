@@ -16,6 +16,7 @@
     onpart = () => {},
     onaction = () => {},
     onnew = () => {},
+    compact = false,
   }: {
     projects: ProjectEntry[]
     selected?: string | null
@@ -26,10 +27,17 @@
     onaction?: (name: string, action: ProjectAction) => void
     /** The `N new project` row. */
     onnew?: () => void
+    /** The folded rail: one tile per project, marks under it. */
+    compact?: boolean
   } = $props()
 
   let menuFor = $state<string | null>(null)
   let nav = $state<HTMLElement>()
+
+  const markText = (p: ProjectEntry) =>
+    projectMarks(p.counts)
+      .map((m) => `${m.n} ${m.tone === 'needs' ? 'needs you' : m.tone === 'work' ? 'working' : m.tone === 'fail' ? 'failed' : m.tone}`)
+      .join(', ')
 
   async function openMenu(name: string) {
     menuFor = menuFor === name ? null : name
@@ -69,7 +77,28 @@
 <svelte:window onclick={(e) => menuFor !== null && !(e.target as Element | null)?.closest?.('.row') && closeMenu(false)} />
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-<nav bind:this={nav} class="projects" aria-label="Projects" onclick={onpart}>
+<nav bind:this={nav} class="projects" class:compact aria-label="Projects" onclick={onpart}>
+  {#if compact}
+    <button type="button" class="ctile" class:on={selected === null} aria-pressed={selected === null} aria-label="all projects" onclick={() => onselect(null)}>
+      <span class="dot">{selected === null ? '●' : '○'}</span>
+    </button>
+    {#each projects as p (p.name)}
+      <button
+        type="button"
+        class="ctile"
+        class:on={selected === p.name}
+        aria-pressed={selected === p.name}
+        aria-label={markText(p) ? `${p.name}, ${markText(p)}` : p.name}
+        title={p.name}
+        onclick={() => onselect(selected === p.name ? null : p.name)}
+      >
+        <span class="tile" style:background={tileColor(p.name)}>{tileLetter(p.name)}</span>
+        {#each projectMarks(p.counts) as m (m.glyph)}
+          <span class="mark {m.tone}">{m.glyph}{m.n}</span>
+        {/each}
+      </button>
+    {/each}
+  {:else}
   <button type="button" class="all" class:on={selected === null} aria-pressed={selected === null} onclick={() => onselect(null)}>
     <span class="dot">{selected === null ? '●' : '○'}</span> <span class="name">all</span>
   </button>
@@ -126,6 +155,7 @@
     </div>
   {/each}
   <button type="button" class="new" onclick={onnew}><kbd>N</kbd> new project</button>
+  {/if}
 </nav>
 
 <style>
@@ -133,6 +163,32 @@
     display: flex;
     flex-direction: column;
     padding: 10px 4px 4px;
+  }
+  .projects.compact {
+    padding: 6px 0;
+    align-items: stretch;
+    gap: 6px;
+  }
+  .ctile {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 2px 0;
+    font-size: 10px;
+    color: var(--text);
+  }
+  .ctile.on {
+    background: var(--sel);
+  }
+  .ctile .tile {
+    display: inline-grid;
+    place-items: center;
+    width: 18px;
+    height: 16px;
+    border-radius: 3px;
+    color: #161616;
+    font-weight: 700;
+    font-size: 11px;
   }
   .row {
     position: relative;
