@@ -458,7 +458,7 @@ async fn mcp_route_is_behind_bearer_and_host_guard() {
         router(
             store,
             TOKEN.into(),
-            dir.path().into(),
+            dir.path().to_path_buf(),
             changes,
             HostPaths::default(),
         ),

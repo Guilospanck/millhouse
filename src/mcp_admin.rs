@@ -5,7 +5,7 @@ use crate::tui::client::{DEFAULT_PORT, server_port, server_token};
 use serde::Serialize;
 use std::io;
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Limit of the `claude` and `osh` probes inside `status` (they run at the same time, so
@@ -348,6 +348,23 @@ pub fn helper_command(exe: &Path, home: &Path) -> String {
     format!("{} mcp headers --home {}", q(exe), q(home))
 }
 
+/// The path of this program to save in claude's registration: the first entry of `path`
+/// with the program's name that leads to the same file (`/opt/homebrew/bin/millhouse`,
+/// which Homebrew keeps across upgrades), else the real file. The real file under
+/// Homebrew is in a folder per version (`.../Cellar/millhouse/0.1.0/bin`), which
+/// `brew upgrade` deletes.
+pub fn stable_exe(exe: &Path, path: Option<&std::ffi::OsStr>) -> PathBuf {
+    let real = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
+    let (Some(name), Some(path)) = (exe.file_name(), path) else {
+        return real;
+    };
+    std::env::split_paths(path)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join(name))
+        .find(|p| p.canonicalize().is_ok_and(|c| c == real))
+        .unwrap_or(real)
+}
+
 /// Registers the server with claude at user scope. The token is not in the registration:
 /// claude runs the helper on each connection. Earlier `user` and `local` registrations
 /// are dropped first (not found is fine).
@@ -359,8 +376,10 @@ pub fn add(home: &Path, claude: &str) -> io::Result<String> {
         ))
     })?;
     let port = server_port(home)?;
-    let exe = std::env::current_exe()?;
-    let exe = exe.canonicalize().unwrap_or(exe);
+    let exe = stable_exe(
+        &std::env::current_exe()?,
+        std::env::var_os("PATH").as_deref(),
+    );
     let json = serde_json::json!({
         "type": "http",
         "url": format!("http://127.0.0.1:{port}/mcp"),
@@ -628,6 +647,32 @@ pub fn detach(home: &Path, tickets_dir: Option<&Path>, wait: Duration) -> io::Re
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_saved_path_is_the_path_entry_not_the_versioned_file() {
+        // Homebrew's layout: bin/millhouse -> ../Cellar/millhouse/0.1.0/bin/millhouse.
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let cellar = root.join("Cellar/millhouse/0.1.0/bin");
+        std::fs::create_dir_all(&cellar).unwrap();
+        std::fs::write(cellar.join("millhouse"), "x").unwrap();
+        let bin = root.join("bin");
+        let other = root.join("other");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        // A different program with the same name earlier on PATH is skipped.
+        std::fs::write(other.join("millhouse"), "y").unwrap();
+        std::os::unix::fs::symlink(cellar.join("millhouse"), bin.join("millhouse")).unwrap();
+        let path =
+            std::env::join_paths(["relative", other.to_str().unwrap(), bin.to_str().unwrap()])
+                .unwrap();
+        let exe = cellar.join("millhouse");
+        assert_eq!(super::stable_exe(&exe, Some(&path)), bin.join("millhouse"));
+        // Not on PATH, or no PATH: the real file, as before.
+        let only_other = std::env::join_paths([other.to_str().unwrap()]).unwrap();
+        assert_eq!(super::stable_exe(&exe, Some(&only_other)), exe);
+        assert_eq!(super::stable_exe(&bin.join("millhouse"), None), exe);
+    }
+
     #[test]
     fn three_claude_calls_fit_in_the_apps_action_limit() {
         let app = crate::tui::mcp_panel::Limits::default().action;

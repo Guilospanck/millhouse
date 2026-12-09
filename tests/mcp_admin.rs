@@ -254,21 +254,15 @@ fn remove_not_found_is_an_error_exit_with_claudes_message() {
     );
 }
 
-#[test]
-fn add_registers_the_canonical_path_when_run_through_a_symlink() {
-    let home = home_with_token();
-    let bin = tempfile::tempdir().unwrap();
-    let log = bin.path().join("argv.log");
-    logging_claude(bin.path(), &log, 0, "ok");
-    let link = bin.path().join("mh-link");
-    let target = Path::new(env!("CARGO_BIN_EXE_millhouse"))
-        .canonicalize()
-        .unwrap();
-    std::os::unix::fs::symlink(&target, &link).unwrap();
-    let path = format!("{}:/usr/bin:/bin", bin.path().display());
-    let o = Command::new(&link)
+/// Runs `link` (a symlink to the built binary) as `mcp add` with `bin` first on `PATH`,
+/// and returns the `headersHelper` it registered.
+fn helper_registered_through(link: &Path, bin: &Path, home: &Path) -> serde_json::Value {
+    let log = bin.join("argv.log");
+    logging_claude(bin, &log, 0, "ok");
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let o = Command::new(link)
         .args(["mcp", "add"])
-        .env("MILLHOUSE_HOME", home.path())
+        .env("MILLHOUSE_HOME", home)
         .env("PATH", path)
         .output()
         .unwrap();
@@ -281,9 +275,40 @@ fn add_registers_the_canonical_path_when_run_through_a_symlink() {
         .strip_prefix("mcp add-json --scope user millhouse ")
         .unwrap();
     let v: serde_json::Value = serde_json::from_str(json_text).unwrap();
+    v["headersHelper"].clone()
+}
+
+#[test]
+fn add_registers_the_canonical_path_when_run_through_a_symlink_off_path() {
+    let home = home_with_token();
+    let bin = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let link = elsewhere.path().join("mh-link");
+    let target = Path::new(env!("CARGO_BIN_EXE_millhouse"))
+        .canonicalize()
+        .unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
     assert_eq!(
-        v["headersHelper"],
+        helper_registered_through(&link, bin.path(), home.path()),
         millhouse::mcp_admin::helper_command(&target, home.path())
+    );
+}
+
+/// Homebrew's `/opt/homebrew/bin/millhouse` links into a folder per version, which
+/// `brew upgrade` deletes: the link on `PATH` is what gets saved.
+#[test]
+fn add_registers_the_path_entry_when_run_through_a_symlink_on_path() {
+    let home = home_with_token();
+    let bin = tempfile::tempdir().unwrap();
+    let bin_dir = bin.path().canonicalize().unwrap();
+    let link = bin_dir.join("millhouse");
+    let target = Path::new(env!("CARGO_BIN_EXE_millhouse"))
+        .canonicalize()
+        .unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert_eq!(
+        helper_registered_through(&link, &bin_dir, home.path()),
+        millhouse::mcp_admin::helper_command(&link, home.path())
     );
 }
 

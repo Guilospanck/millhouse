@@ -1,6 +1,7 @@
 //! HTTP server: the REST API for the board (bearer token required) and the built web
 //! client (no token). Every error body is JSON `{"error": "..."}`.
 
+use crate::board::Board;
 use crate::follow::seq_of;
 use crate::live::Event as LiveEvent;
 use crate::mcp::{HostPaths, TicketTools};
@@ -41,7 +42,6 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::{BroadcastStream, ReceiverStream, WatchStream};
 use tokio_stream::{Stream, StreamExt};
 use tokio_util::io::ReaderStream;
-use tower_http::services::{ServeDir, ServeFile};
 
 /// Every change made through the REST API is recorded as done by the owner.
 const ACTOR: &str = "owner";
@@ -243,7 +243,7 @@ async fn blocking<T: Send + 'static>(
 pub fn router(
     store: Store,
     token: String,
-    web_dir: PathBuf,
+    web_dir: impl Into<Board>,
     changes: broadcast::Sender<()>,
     host_paths: HostPaths,
 ) -> Router {
@@ -261,7 +261,7 @@ pub fn router(
 pub fn router_with_status(
     store: Store,
     token: String,
-    web_dir: PathBuf,
+    web_dir: impl Into<Board>,
     changes: broadcast::Sender<()>,
     host_paths: HostPaths,
     runner: RunnerStatus,
@@ -273,7 +273,7 @@ pub fn router_with_status(
 pub fn router_with_transcripts(
     store: Store,
     token: String,
-    web_dir: PathBuf,
+    web_dir: impl Into<Board>,
     changes: broadcast::Sender<()>,
     host_paths: HostPaths,
     runner: RunnerStatus,
@@ -296,7 +296,7 @@ pub fn router_with_transcripts(
 pub fn router_with_projects(
     store: Store,
     token: String,
-    web_dir: PathBuf,
+    web_dir: impl Into<Board>,
     changes: broadcast::Sender<()>,
     host_paths: HostPaths,
     runner: RunnerStatus,
@@ -322,7 +322,7 @@ pub fn router_with_projects(
 pub fn router_with_usage(
     store: Store,
     token: String,
-    web_dir: PathBuf,
+    web_dir: impl Into<Board>,
     changes: broadcast::Sender<()>,
     host_paths: HostPaths,
     runner: RunnerStatus,
@@ -351,7 +351,7 @@ pub fn router_with_usage(
 pub fn router_with_plans(
     store: Store,
     token: String,
-    web_dir: PathBuf,
+    web_dir: impl Into<Board>,
     changes: broadcast::Sender<()>,
     host_paths: HostPaths,
     runner: RunnerStatus,
@@ -383,7 +383,7 @@ pub fn router_with_plans(
 pub fn router_with_calls(
     store: Store,
     token: String,
-    web_dir: PathBuf,
+    web_dir: impl Into<Board>,
     changes: broadcast::Sender<()>,
     host_paths: HostPaths,
     runner: RunnerStatus,
@@ -419,7 +419,7 @@ pub fn router_with_calls(
 pub fn router_with_terminals(
     store: Store,
     token: String,
-    web_dir: PathBuf,
+    web_dir: impl Into<Board>,
     changes: broadcast::Sender<()>,
     host_paths: HostPaths,
     runner: RunnerStatus,
@@ -553,15 +553,12 @@ pub fn router_with_terminals(
     let mcp = Router::new()
         .nest_service("/mcp", mcp)
         .layer(middleware::from_fn_with_state(token.clone(), require_token));
-    let index = web_dir.join("index.html");
     let ws = Router::new()
         .route("/ws/terminal/{nonce}", get(terminal_ws))
         .with_state(terminals);
-    Router::new()
-        .nest("/api", api)
-        .merge(mcp)
-        .merge(ws)
-        .fallback_service(ServeDir::new(web_dir).fallback(ServeFile::new(index)))
+    web_dir
+        .into()
+        .fallback(Router::new().nest("/api", api).merge(mcp).merge(ws))
 }
 
 /// `POST /api/shutdown` (bearer token, like the rest of `/api`): answers 202 and cancels

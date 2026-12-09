@@ -1,5 +1,6 @@
 //! Config file and bearer token, both kept in the millhouse home folder.
 
+use crate::board::Board;
 use crate::ticket::Context;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -519,19 +520,25 @@ pub fn server_running(home: &Path) -> bool {
 }
 
 /// Anchor `web_dir` to the current directory (once, at startup) and require that it
-/// holds the built board.
-pub fn resolve_web_dir(web_dir: &Path) -> io::Result<PathBuf> {
+/// holds the built board. When it does not and `web_dir` is the default (`web/dist`, so
+/// not run from a checkout), the board compiled into the binary is used instead.
+pub fn resolve_web_dir(web_dir: &Path) -> io::Result<Board> {
     let abs = std::path::absolute(web_dir)?;
-    if !abs.join("index.html").is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "{}/index.html not found; build the board with `pnpm --dir web build`",
-                abs.display()
-            ),
-        ));
+    if abs.join("index.html").is_file() {
+        return Ok(Board::Dir(abs));
     }
-    Ok(abs)
+    if web_dir == default_web_dir()
+        && let Some(board) = Board::embedded()
+    {
+        return Ok(board);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "{}/index.html not found; build the board with `pnpm --dir web build`",
+            abs.display()
+        ),
+    ))
 }
 
 #[cfg(test)]
@@ -544,7 +551,10 @@ mod tests {
         let err = resolve_web_dir(d.path()).unwrap_err();
         assert!(err.to_string().contains("pnpm --dir web build"), "{err}");
         fs::write(d.path().join("index.html"), "x").unwrap();
-        assert_eq!(resolve_web_dir(d.path()).unwrap(), d.path());
+        assert_eq!(
+            resolve_web_dir(d.path()).unwrap(),
+            Board::Dir(d.path().to_path_buf())
+        );
         // A relative path (built as `../..` up to `/`, then down to the tempdir, so
         // no `set_current_dir`) becomes absolute, anchored at the current directory.
         let cwd = std::env::current_dir().unwrap();
@@ -554,7 +564,9 @@ mod tests {
         }
         rel.push(d.path().strip_prefix("/").unwrap());
         assert!(rel.is_relative());
-        let got = resolve_web_dir(&rel).unwrap();
+        let Board::Dir(got) = resolve_web_dir(&rel).unwrap() else {
+            panic!("expected the folder")
+        };
         assert!(got.is_absolute());
         assert_eq!(got, cwd.join(&rel));
     }

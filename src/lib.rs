@@ -1,4 +1,5 @@
 pub mod agent_setup;
+pub mod board;
 pub mod config;
 pub mod exec;
 pub mod follow;

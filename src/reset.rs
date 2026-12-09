@@ -62,7 +62,7 @@ pub fn check_tickets_dir(tickets_dir: &Path, user_home: Option<&Path>) -> Result
 /// The web folder the restarted server will serve, found the way `serve` finds it (a
 /// relative `web_dir` is anchored at the current directory, which the new server inherits).
 /// Checked before anything is deleted: a server that cannot start must not follow a delete.
-pub fn check_web_dir(web_dir: &Path) -> Result<PathBuf, String> {
+pub fn check_web_dir(web_dir: &Path) -> Result<crate::board::Board, String> {
     config::resolve_web_dir(web_dir).map_err(|e| {
         format!(
             "refusing: the server could not start again from here ({e}); run reset from the millhouse checkout or set web_dir to an absolute path\n{OSH_NOTE}"
@@ -905,7 +905,7 @@ mod tests {
         std::fs::write(d.path().join("ok/index.html"), "x").unwrap();
         assert_eq!(
             check_web_dir(&d.path().join("ok")).unwrap(),
-            d.path().join("ok")
+            crate::board::Board::Dir(d.path().join("ok"))
         );
     }
 

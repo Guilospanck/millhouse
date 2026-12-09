@@ -25,6 +25,7 @@ use tokio::sync::broadcast;
 #[derive(Parser)]
 #[command(
     name = "millhouse",
+    version,
     about = "Agent-first ticketing: Markdown tickets, MCP, board"
 )]
 struct Cli {
