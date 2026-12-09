@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { groupStarts, MARK_GLYPH } from './agents'
+  import { groupStarts, MARK_GLYPH, stepName } from './agents'
   import type { AgentMark, AgentRow } from './agents'
   import Terminal from './Terminal.svelte'
 
@@ -29,13 +29,6 @@
     needs_you: 'var(--you)',
     preparing: 'var(--accent)',
     idle: 'var(--muted)',
-  }
-
-  /** `step_name` of the terminal app: the step line without its `i/n` and its try. */
-  function stepName(line: string): string {
-    const head = line.split(' · ')[0]
-    const at = head.lastIndexOf(' ')
-    return at >= 0 && head.slice(at + 1).includes('/') ? head.slice(0, at) : head
   }
 
   const placeholder = (r: AgentRow) =>

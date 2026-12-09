@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { agentRows, groupStarts, keptSession, nextTab, selectAgent, type AgentRow } from './agents'
+import { agentRows, groupStarts, keptSession, nextTab, selectAgent, stepName, type AgentRow } from './agents'
 import type { ProjectEntry, RunnerStatus, Status, Ticket } from './types'
 
 function t(id: string, project: string, status: Status): Ticket {
@@ -92,5 +92,14 @@ describe('agent rows', () => {
 
   it('group starts', () => {
     expect(groupStarts([row('A', 'p'), row('B', 'p'), row('C', 'q')])).toEqual(new Set([0, 2]))
+  })
+})
+
+describe('stepName', () => {
+  it('drops the i/n counter and everything after the first dot', () => {
+    expect(stepName('plan 2/5 · try 2')).toBe('plan')
+    expect(stepName('code review 3/5 · try 1')).toBe('code review')
+    expect(stepName('implement')).toBe('implement')
+    expect(stepName('implement · try 2')).toBe('implement')
   })
 })

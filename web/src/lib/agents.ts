@@ -86,3 +86,10 @@ export function groupStarts(rows: AgentRow[]): Set<number> {
   })
   return out
 }
+
+/** `step_name` of the terminal app: the step line without its `i/n` and its try. */
+export function stepName(line: string): string {
+  const head = line.split(' · ')[0]
+  const at = head.lastIndexOf(' ')
+  return at >= 0 && head.slice(at + 1).includes('/') ? head.slice(0, at) : head
+}
