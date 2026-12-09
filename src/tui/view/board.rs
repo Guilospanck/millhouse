@@ -23,7 +23,44 @@ const LANES: [(&str, u32); 6] = [
     ("backlog", theme::TEXT),
     ("done", theme::DONE),
 ];
-const CARD_H: u16 = 4;
+/// How much a card shows, chosen per lane from the room it has.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CardSize {
+    /// One row: the state bar and the title.
+    Compact,
+    /// Today's card: title and state line in a box.
+    Normal,
+    /// Title on up to two lines, state line and a meta line (id, tags, PR).
+    Wide,
+}
+
+impl CardSize {
+    fn height(self) -> u16 {
+        match self {
+            CardSize::Compact => 1,
+            CardSize::Normal => 4,
+            CardSize::Wide => 6,
+        }
+    }
+
+    /// The size for a column whose card text is `inner` cells wide, stepping down while
+    /// `count` cards do not all fit `room` rows. Compact is the floor (the lane scrolls).
+    fn pick(inner: u16, count: usize, room: u16) -> CardSize {
+        let mut size = match inner {
+            0..=15 => CardSize::Compact,
+            16..=29 => CardSize::Normal,
+            _ => CardSize::Wide,
+        };
+        while size != CardSize::Compact && count * size.height() as usize > room as usize {
+            size = if size == CardSize::Wide {
+                CardSize::Normal
+            } else {
+                CardSize::Compact
+            };
+        }
+        size
+    }
+}
 const MIN_COL: u16 = 8;
 /// The order lanes get a column as the board widens: done before backlog.
 const LANE_PRIORITY: [usize; 6] = [0, 1, 2, 3, 5, 4];
@@ -113,7 +150,10 @@ pub fn draw(
                 .border_style(theme::fg(colour));
             f.render_widget(block, Rect::new(x, inner.y + 1, w, cards_h));
         }
-        let visible = (cards_h / CARD_H) as usize;
+        let cw = if last { w } else { w.saturating_sub(1) };
+        let size = CardSize::pick(cw.saturating_sub(2), lane.len(), cards_h);
+        let ch = size.height();
+        let visible = (cards_h / ch) as usize;
         if visible == 0 {
             continue;
         }
@@ -121,15 +161,15 @@ pub fn draw(
             .iter()
             .position(|t| app.ticket.as_deref() == Some(t.id.as_str()));
         let first = sel.map_or(0, |s| (s + 1).saturating_sub(visible));
-        let cw = if last { w } else { w.saturating_sub(1) };
         for (k, t) in lane.iter().skip(first).take(visible).enumerate() {
-            let r = Rect::new(x, inner.y + 1 + k as u16 * CARD_H, cw, CARD_H);
+            let r = Rect::new(x, inner.y + 1 + k as u16 * ch, cw, ch);
             card(
                 f,
                 hits,
                 app,
                 t,
                 r,
+                size,
                 app.ticket.as_deref() == Some(t.id.as_str()),
                 dragged.as_deref() == Some(t.id.as_str()),
             );
@@ -246,10 +286,31 @@ fn card(
     app: &App,
     t: &Ticket,
     r: Rect,
+    size: CardSize,
     selected: bool,
     dimmed: bool,
 ) {
-    if r.width < 4 || r.height < CARD_H {
+    if r.width < 4 || r.height < size.height() {
+        return;
+    }
+    if size == CardSize::Compact {
+        let name = t.title.clone().unwrap_or_else(|| t.id.clone());
+        let style = if selected {
+            theme::bold(theme::BRIGHT)
+        } else {
+            theme::text()
+        };
+        f.buffer_mut()[(r.x, r.y)]
+            .set_symbol("▌")
+            .set_style(theme::fg(state_color(t.status)));
+        f.render_widget(
+            Paragraph::new(Line::styled(truncate(&name, r.width as usize - 1), style)),
+            Rect::new(r.x + 1, r.y, r.width - 1, 1),
+        );
+        if dimmed {
+            f.buffer_mut().set_style(r, theme::faint());
+        }
+        hits.push(r, Hit::Ticket(t.id.clone()));
         return;
     }
     let border = if selected {
@@ -274,19 +335,73 @@ fn card(
     } else {
         theme::text()
     };
-    f.render_widget(
-        Paragraph::new(Line::styled(truncate(&name, w), name_style)),
-        Rect::new(inner.x, inner.y, inner.width, 1),
-    );
+    let mut y = inner.y;
+    if size == CardSize::Wide {
+        let (first, rest) = split_title(&name, w);
+        let lines = [Some(first), rest];
+        for line in lines.into_iter().flatten() {
+            let line = truncate(&line, w);
+            f.render_widget(
+                Paragraph::new(Line::styled(line, name_style)),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+            y += 1;
+        }
+        y = inner.y + 2;
+    } else {
+        f.render_widget(
+            Paragraph::new(Line::styled(truncate(&name, w), name_style)),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+        y += 1;
+    }
     f.render_widget(
         Paragraph::new(state_line(app, t, w)),
-        Rect::new(inner.x, inner.y + 1, inner.width, 1),
+        Rect::new(inner.x, y, inner.width, 1),
     );
+    if size == CardSize::Wide {
+        f.render_widget(
+            Paragraph::new(Line::styled(truncate(&meta_line(t), w), theme::faint())),
+            Rect::new(inner.x, y + 1, inner.width, 1),
+        );
+    }
     if dimmed {
         // the card being dragged stays in its lane, faint, until the drop
         f.buffer_mut().set_style(r, theme::faint());
     }
     hits.push(r, Hit::Ticket(t.id.clone()));
+}
+
+/// The title cut into a first line of at most `w` cells and the rest, if any.
+fn split_title(name: &str, w: usize) -> (String, Option<String>) {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= w {
+        return (name.to_string(), None);
+    }
+    // break at the last space that fits, else mid-word
+    let cut = chars[..=w]
+        .iter()
+        .rposition(|c| *c == ' ')
+        .filter(|i| *i > 0)
+        .unwrap_or(w);
+    let first: String = chars[..cut].iter().collect();
+    let rest: String = chars[cut..].iter().collect();
+    (first, Some(rest.trim_start().to_string()))
+}
+
+/// `T-0003 · tag tag · PR #17`; the PR is left out for a card in review, whose state line
+/// already shows it.
+fn meta_line(t: &Ticket) -> String {
+    let mut parts = vec![t.id.clone()];
+    if !t.tags.is_empty() {
+        parts.push(t.tags.join(" "));
+    }
+    if t.status != Status::InReview
+        && let Some(n) = t.pr_url.as_deref().and_then(pr_number)
+    {
+        parts.push(format!("PR #{n}"));
+    }
+    parts.join(" · ")
 }
 
 fn state_line(app: &App, t: &Ticket, w: usize) -> Line<'static> {

@@ -187,7 +187,7 @@ fn card_shows_dot_per_agent_and_count() {
 #[test]
 fn blocked_card_in_needs_you_lane_with_red_x() {
     let a = app(vec![ticket("B-1", Status::Blocked)]);
-    let (b, hits) = render(&a, &Layout::default(), 120, 30);
+    let (b, hits) = render(&a, &Layout::default(), 240, 30);
     let lane = hits.area_of(&Hit::Lane(0)).unwrap();
     let card = hits.area_of(&Hit::Ticket("B-1".into())).unwrap();
     assert!(card.x >= lane.x && card.right() <= lane.right() && card.y >= lane.y);
@@ -336,7 +336,7 @@ fn hitmap_has_cards_agent_rows_and_hide_keys() {
     ]);
     a.followed = Some("W-1".into());
     a.ticket = Some("W-1".into());
-    let (_, hits) = render(&a, &Layout::default(), 120, 30);
+    let (_, hits) = render(&a, &Layout::default(), 240, 30);
     for h in [
         Hit::Ticket("W-1".into()),
         Hit::Ticket("N-1".into()),
@@ -2083,7 +2083,7 @@ fn board_marks_token_tickets_and_expiring_projects() {
     a.set_projects(vec![
         json!({"name": "proj", "github_token": {"link": "l", "days_left": 3}}),
     ]);
-    let (b, _) = render(&a, &Layout::default(), 140, 30);
+    let (b, _) = render(&a, &Layout::default(), 240, 30);
     let text = body(&b);
     // the card and the project row (a wide glyph leaves a blank cell after it)
     assert_eq!(text.matches("🔑").count(), 2, "{text}");
@@ -3003,7 +3003,7 @@ fn target_outline_leaves_the_cards_in_it_whole() {
         ticket("Q-1", Status::Queued),
     ]);
     a.drag = dragging(Some(2), x, y).drag;
-    let (b, hits) = render(&a, &Layout::default(), 120, 30);
+    let (b, hits) = render(&a, &Layout::default(), 240, 30);
     let card = hits.area_of(&Hit::Ticket("Q-1".into())).unwrap();
     // the card keeps its state bar and its own border
     assert_eq!(b[(card.x, card.y + 1)].symbol(), "▌");
@@ -3102,4 +3102,93 @@ fn drag_copy_shows_on_the_zoomed_board() {
     assert_eq!(b[(x - 2, y - 1)].symbol(), "╭");
     assert_eq!(b[(x - 2, y - 1)].fg, paint(theme::WORKING));
     assert!(row(&b, y).contains("title of"), "{}", row(&b, y));
+}
+
+fn first_card(a: &App, w: u16, h: u16, id: &str) -> (Buffer, Rect) {
+    let (b, hits) = render(a, &zoom(Part::Board), w, h);
+    let r = hits.area_of(&Hit::Ticket(id.into())).unwrap();
+    (b, r)
+}
+
+fn card_text(b: &Buffer, r: Rect) -> Vec<String> {
+    (r.y..r.bottom())
+        .map(|y| {
+            (r.x..r.right())
+                .map(|x| b[(x, y)].symbol().to_string())
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_narrow_column_shows_a_one_row_card() {
+    let a = app(vec![ticket("T-1", Status::Working)]);
+    let (b, r) = first_card(&a, 92, 30, "T-1");
+    assert_eq!(r.width - 2, 12);
+    assert_eq!(r.height, 1);
+    let t = card_text(&b, r);
+    assert!(t[0].starts_with("▌title of"), "{t:?}");
+    assert!(!t[0].contains('│') && !t[0].contains('╭'));
+}
+
+#[test]
+fn a_medium_column_shows_the_four_row_card() {
+    let a = app(vec![ticket("T-1", Status::Working)]);
+    let (_, r) = first_card(&a, 140, 30, "T-1");
+    assert_eq!(r.width - 2, 20);
+    assert_eq!(r.height, 4);
+}
+
+#[test]
+fn a_wide_column_wraps_the_title_and_adds_a_meta_line() {
+    let mut t = ticket("T-0003", Status::Working);
+    t.title = Some("a rather long title that needs two lines here".into());
+    t.tags = vec!["tagA".into(), "tagB".into()];
+    t.pr_url = Some("https://github.com/o/r/pull/17".into());
+    let a = app(vec![t]);
+    let (b, r) = first_card(&a, 224, 30, "T-0003");
+    assert_eq!(r.width - 2, 34);
+    assert_eq!(r.height, 6);
+    let t = card_text(&b, r);
+    assert!(t[1].contains("a rather long title"), "{t:?}");
+    assert!(t[2].contains("lines here"), "{t:?}");
+    assert!(t[4].contains("T-0003 · tagA tagB · PR #17"), "{t:?}");
+}
+
+#[test]
+fn an_in_review_meta_line_leaves_the_pr_out() {
+    let mut t = ticket("T-0003", Status::InReview);
+    t.tags = vec!["tagA".into()];
+    t.pr_url = Some("https://github.com/o/r/pull/17".into());
+    let a = app(vec![t]);
+    let (b, r) = first_card(&a, 224, 30, "T-0003");
+    let t = card_text(&b, r);
+    assert!(t[3].contains("PR #17"), "{t:?}");
+    assert!(t[4].contains("T-0003 · tagA"), "{t:?}");
+    assert!(!t[4].contains("PR"), "{t:?}");
+}
+
+#[test]
+fn a_lane_that_does_not_fit_wide_steps_down_to_normal() {
+    // 5 cards: 30 rows at wide, 20 at normal; the lane has 21 rows
+    let ts: Vec<Ticket> = (0..5)
+        .map(|i| ticket(&format!("T-{i}"), Status::Working))
+        .collect();
+    let a = app(ts);
+    let (_, r) = first_card(&a, 224, 24, "T-0");
+    assert_eq!(r.height, 4);
+}
+
+#[test]
+fn a_compact_lane_scrolls_to_the_selection_and_a_click_hits_a_card() {
+    let ts: Vec<Ticket> = (0..40)
+        .map(|i| ticket(&format!("T-{i:02}"), Status::Working))
+        .collect();
+    let mut a = app(ts);
+    a.ticket = Some("T-35".into());
+    let (b, hits) = render(&a, &zoom(Part::Board), 92, 14);
+    let r = hits.area_of(&Hit::Ticket("T-35".into())).unwrap();
+    assert_eq!(r.height, 1);
+    assert!(row(&b, r.y).contains("title of T-35"));
+    assert_eq!(hits.at(r.x + 3, r.y), Some(&Hit::Ticket("T-35".into())));
 }
