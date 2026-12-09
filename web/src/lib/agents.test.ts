@@ -1,0 +1,96 @@
+import { describe, expect, it } from 'vitest'
+import { agentRows, groupStarts, keptSession, nextTab, selectAgent, type AgentRow } from './agents'
+import type { ProjectEntry, RunnerStatus, Status, Ticket } from './types'
+
+function t(id: string, project: string, status: Status): Ticket {
+  return { id, title: `title ${id}`, project, tags: [], priority: 'normal', status, created_at: '', attachments: [], history: [], description: '' } as unknown as Ticket
+}
+
+function runner(entries: [string, string, boolean, boolean][]): RunnerStatus {
+  const chat: Record<string, { session: boolean; session_id: string; queued: []; start: null }> = {}
+  for (const e of entries) if (e[3]) chat[e[0]] = { session: true, session_id: 'sess', queued: [], start: null }
+  return {
+    running: true,
+    reason: null,
+    tickets: entries.map(([id, step, claude]) => ({ id, step, index: 2, total: 4, attempt: 1, claude })),
+    chat,
+  }
+}
+
+const projects = [{ name: 'p' }] as unknown as ProjectEntry[]
+
+function row(ticket: string, project: string): AgentRow {
+  return { project, ticket, title: '', mark: 'working', stepLine: '', hasSession: true, onClaudeStep: true }
+}
+
+describe('agent rows', () => {
+  it('rows follow membership and order', () => {
+    const tickets = [
+      t('R1', 'p', 'in_review'),
+      t('W1', 'p', 'working'),
+      t('P1', 'p', 'working'),
+      t('N1', 'p', 'needs_you'),
+      t('W2', 'p', 'working'),
+      t('B1', 'p', 'backlog'),
+      t('Q1', 'p', 'queued'),
+      t('D1', 'p', 'done'),
+      t('R2', 'p', 'in_review'),
+      t('X1', 'q', 'working'),
+    ]
+    const r = runner([
+      ['R1', 'agent', true, true],
+      ['W1', 'agent', true, true],
+      ['P1', 'prepare', false, false],
+      ['N1', 'agent', true, true],
+      ['W2', 'agent', true, true],
+      ['X1', 'prepare', false, false],
+    ])
+    const rows = agentRows(tickets, r, projects)
+    expect(rows.map((x) => x.ticket)).toEqual(['N1', 'W1', 'W2', 'P1', 'R1', 'X1'])
+    expect(rows[0].mark).toBe('needs_you')
+    expect(rows[1].mark).toBe('working')
+    expect(rows[3].mark).toBe('preparing')
+    expect(rows[3].hasSession).toBe(false)
+    expect(rows[4].mark).toBe('idle')
+    expect(rows[0].project).toBe('p')
+    expect(rows[0].title).toBe('title N1')
+    expect(rows[0].stepLine).toBe('agent 2/4 · try 1')
+  })
+
+  it('in review says in review', () => {
+    const r: RunnerStatus = { running: true, reason: null, chat: { R1: { session: true, session_id: 'sess', queued: [], start: null } } }
+    const rows = agentRows([t('R1', 'p', 'in_review')], r, projects)
+    expect(rows[0].mark).toBe('idle')
+    expect(rows[0].stepLine).toBe('in review')
+  })
+
+  it('preparing ticket shows its prepare line', () => {
+    const r = runner([['P1', 'prepare', false, false]])
+    const rows = agentRows([t('P1', 'p', 'working')], r, projects)
+    expect(rows[0].mark).toBe('preparing')
+    expect(rows[0].stepLine).toBe('prepare')
+    expect(agentRows([t('P1', 'p', 'working')], null, projects)[0].stepLine).toBe('preparing')
+  })
+
+  it('kept session needs a non-empty id', () => {
+    const r = runner([['A', 'agent', true, true]])
+    expect(keptSession(r, 'A')).toBe('sess')
+    expect(keptSession(r, 'B')).toBeNull()
+    expect(keptSession(null, 'A')).toBeNull()
+  })
+
+  it('select and tab', () => {
+    const rows = ['A', 'B', 'C'].map((i) => row(i, 'p'))
+    expect(selectAgent(rows, null, 1)).toBe('A')
+    expect(selectAgent(rows, null, -1)).toBe('C')
+    expect(selectAgent(rows, 'C', 1)).toBe('C')
+    expect(selectAgent(rows, 'A', -1)).toBe('A')
+    expect(nextTab(rows, 'C')).toBe('A')
+    expect(nextTab(rows, null)).toBe('A')
+    expect(nextTab([], null)).toBeNull()
+  })
+
+  it('group starts', () => {
+    expect(groupStarts([row('A', 'p'), row('B', 'p'), row('C', 'q')])).toEqual(new Set([0, 2]))
+  })
+})
