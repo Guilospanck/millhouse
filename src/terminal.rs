@@ -29,7 +29,10 @@ pub type ArgvFn = Arc<dyn Fn(&str, &str) -> Vec<String> + Send + Sync>;
 ///
 /// Before `attach` the chain binds two private keys (see [`IGNORE_SIZE_KEY`]) that flip the
 /// typing client's `ignore-size` flag; they must exist before the server types one, or the
-/// bytes would reach the agent as text.
+/// bytes would reach the agent as text. Flipping the flag alone does not resize the window
+/// (tmux waits for the next key or resize), so each binding then re-sets `window-size` to
+/// the sessions' `latest`, which makes tmux recompute the size at once. `\;` is one element:
+/// it chains the two commands inside the binding, where a bare `;` would end `bind-key`.
 pub fn attach_argv(sandbox: &str, ticket: &str) -> Vec<String> {
     let t = format!("={ticket}");
     let pane = format!("={ticket}:");
@@ -67,6 +70,11 @@ pub fn attach_argv(sandbox: &str, ticket: &str) -> Vec<String> {
         "refresh-client",
         "-f",
         "ignore-size",
+        "\\;",
+        "set-option",
+        "-w",
+        "window-size",
+        "latest",
         ";",
         "bind-key",
         "-n",
@@ -74,6 +82,11 @@ pub fn attach_argv(sandbox: &str, ticket: &str) -> Vec<String> {
         "refresh-client",
         "-f",
         "!ignore-size",
+        "\\;",
+        "set-option",
+        "-w",
+        "window-size",
+        "latest",
         ";",
         "attach",
         "-t",
@@ -335,7 +348,7 @@ impl Terminals {
             master: Mutex::new(pair.master),
             writer: Mutex::new(writer),
             killer: Mutex::new(killer),
-            _slot: slot,
+            slot,
         })
     }
 }
@@ -368,7 +381,7 @@ pub struct Bridge {
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
-    _slot: Slot,
+    slot: Slot,
 }
 
 impl Bridge {
@@ -380,7 +393,7 @@ impl Bridge {
 
     /// The viewer's focus: on makes this bridge the size owner of its ticket.
     pub fn focus(&self, on: bool) {
-        let s = &self._slot;
+        let s = &self.slot;
         s.terminals
             .owners
             .lock()
@@ -479,6 +492,11 @@ mod tests {
                 "refresh-client",
                 "-f",
                 "ignore-size",
+                "\\;",
+                "set-option",
+                "-w",
+                "window-size",
+                "latest",
                 ";",
                 "bind-key",
                 "-n",
@@ -486,6 +504,11 @@ mod tests {
                 "refresh-client",
                 "-f",
                 "!ignore-size",
+                "\\;",
+                "set-option",
+                "-w",
+                "window-size",
+                "latest",
                 ";",
                 "attach",
                 "-t",
@@ -514,6 +537,11 @@ mod tests {
                 "refresh-client",
                 "-f",
                 "ignore-size",
+                "\\;",
+                "set-option",
+                "-w",
+                "window-size",
+                "latest",
                 ";",
             ],
             &[
@@ -524,6 +552,11 @@ mod tests {
                 "refresh-client",
                 "-f",
                 "!ignore-size",
+                "\\;",
+                "set-option",
+                "-w",
+                "window-size",
+                "latest",
                 ";",
             ],
         ] {
