@@ -76,6 +76,14 @@ fn part_keys(p: Part, app: &App) -> Vec<(&'static str, &'static str)> {
         Part::Live => LIVE,
     };
     let mut keys = hint.to_vec();
+    // `D` removes the selected project (it asks first)
+    if p == Part::Left && app.project.is_some() {
+        let at = keys
+            .iter()
+            .position(|(k, _)| *k == "N")
+            .map_or(0, |i| i + 1);
+        keys.insert(at, ("D", "remove project"));
+    }
     // `t` opens the token box on a GitHub project row (no ticket selected)
     if p == Part::Left
         && app.ticket.is_none()
@@ -198,6 +206,17 @@ mod tests {
         a.ticket = Some("T-1".into());
         assert!(!has_t(&a));
         assert!(!has_t(&app("git@gitlab.com:acme/widgets.git")));
+    }
+
+    #[test]
+    fn left_part_hints_remove_project_when_one_is_selected() {
+        let d = ("D", "remove project");
+        let mut a = app("https://github.com/acme/widgets.git");
+        assert!(hint_for(Screen::Focus(Part::Left), &a).contains(&d));
+        assert!(hint_for(Screen::Zoom(Part::Left), &a).contains(&d));
+        assert!(!hint_for(Screen::Focus(Part::Board), &a).contains(&d));
+        a.project = None;
+        assert!(!hint_for(Screen::Focus(Part::Left), &a).contains(&d));
     }
 
     #[test]
