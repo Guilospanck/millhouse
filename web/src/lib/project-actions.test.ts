@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { afterRemoval, confirmRemove, refreshSummary, refreshing, removalProgress, removeBox, REMOVAL_STEPS } from './project-actions'
+import { afterRemoval, mayReplaceOverlay, confirmRemove, refreshSummary, refreshing, removalProgress, removeBox, REMOVAL_STEPS } from './project-actions'
 import type { ProjectEntry } from './types'
 
 describe('project actions', () => {
@@ -31,5 +31,14 @@ describe('project actions', () => {
     const rows = [{ message: 'synced 3 files' }, { message: 'runner: agent setup: boom' }] as never
     expect(refreshSummary(rows)).toEqual({ flash: 'synced 3 files', failed: 'runner: agent setup: boom' })
     expect(refreshing('bob')).toBe("Refreshing the Claude setup in bob's sandboxes...")
+  })
+  it('an open playbook with edits is only replaced after asking', () => {
+    const no = () => false
+    const yes = () => true
+    expect(mayReplaceOverlay('keys', true, no)).toBe(true)
+    expect(mayReplaceOverlay(null, true, no)).toBe(true)
+    expect(mayReplaceOverlay('playbook', false, no)).toBe(true)
+    expect(mayReplaceOverlay('playbook', true, no)).toBe(false)
+    expect(mayReplaceOverlay('playbook', true, yes)).toBe(true)
   })
 })

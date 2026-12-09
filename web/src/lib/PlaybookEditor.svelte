@@ -2,10 +2,12 @@
   import { onMount } from 'svelte'
   import { ApiError, getPlaybook, putPlaybook } from './api'
   import { confirmDiscard } from './board'
-  import { PLAYBOOK_NOT_SAVED, PLAYBOOK_SAVED, PLAYBOOK_UNCHANGED, clean } from './project-actions'
+  import { PLAYBOOK_NOT_SAVED, PLAYBOOK_STEPS_LATER, PLAYBOOK_SAVED, PLAYBOOK_UNCHANGED, clean } from './project-actions'
 
-  let { project, onsaved, onclose, onflash }: {
+  let { project, dirty = $bindable(false), onsaved, onclose, onflash }: {
     project: string
+    /** Unsaved edits. */
+    dirty?: boolean
     onsaved: () => void
     onclose: () => void
     onflash: (t: string) => void
@@ -19,7 +21,9 @@
   let loaded = $state(false)
   let busy = $state(false)
 
-  const dirty = $derived(text !== original)
+  $effect(() => {
+    dirty = text !== original
+  })
 
   onMount(async () => {
     try {
@@ -78,14 +82,12 @@
   {:else if loadError}
     <div class="banner" role="alert"><pre>{loadError}</pre></div>
   {/if}
-  <div class="cols" class:single={steps === null}>
+  <div class="cols">
     <textarea spellcheck="false" aria-label="Playbook" bind:value={text} disabled={!loaded}></textarea>
-    {#if steps !== null}
-      <div class="steps">
-        <h2>steps (read-only)</h2>
-        <pre>{steps}</pre>
-      </div>
-    {/if}
+    <div class="steps">
+      <h2>steps (read-only)</h2>
+      <pre>{steps ?? PLAYBOOK_STEPS_LATER}</pre>
+    </div>
   </div>
 </section>
 
@@ -94,7 +96,7 @@
     display: flex;
     flex-direction: column;
     gap: 0.7rem;
-    height: calc(100vh - 6rem);
+    flex: 1;
     min-height: 20rem;
   }
   .head {
@@ -123,9 +125,6 @@
     gap: 0.9rem;
     flex: 1;
     min-height: 0;
-  }
-  .cols.single {
-    grid-template-columns: 1fr;
   }
   @media (width < 900px) {
     .cols {

@@ -10,7 +10,7 @@
   import type { WebAction } from './lib/keymap'
   import { queueCheck, stepTarget, unqueueCheck } from './lib/moves'
   import { nextNeedsYou, NOTHING_NEEDS_YOU } from './lib/needs-you'
-  import { afterRemoval, clean, NO_PROJECT, NO_TICKET, PREVIEW_INCOMPLETE, refreshing, refreshSummary, removeBox } from './lib/project-actions'
+  import { afterRemoval, clean, NO_PROJECT, NO_TICKET, mayReplaceOverlay, PREVIEW_INCOMPLETE, refreshing, refreshSummary, removeBox } from './lib/project-actions'
   import { readSingleKeys, writeSingleKeys } from './lib/settings'
   import { filterBySearch } from './lib/jump'
   import type { JumpAct, JumpItem } from './lib/jump'
@@ -75,6 +75,7 @@
   let flashText = $state<string | null>(null)
   let agentsView = $state<{ focusList: () => void }>()
   let playbookView = $state<{ requestClose: () => void }>()
+  let playbookDirty = $state(false)
   let flashTimer: ReturnType<typeof setTimeout> | undefined
 
   function storage(): Storage | null {
@@ -243,6 +244,18 @@
     }
   })
 
+  /** Opens `next`; false when an open playbook keeps the owner's unsaved edits instead. */
+  function openOverlay(next: Overlay): boolean {
+    if (!mayReplaceOverlay(overlay?.kind ?? null, playbookDirty, () => confirmDiscard(true))) return false
+    overlay = next
+    return true
+  }
+
+  function closePlaybook() {
+    overlay = null
+    playbookDirty = false
+  }
+
   const errText = (e: unknown) => clean(e instanceof Error ? e.message : String(e))
 
   /** `D`: asks the server what a removal deletes and keeps, then the dialog asks for the name. */
@@ -251,7 +264,7 @@
     try {
       const box = removeBox(await removalPreview(name))
       if (!box) return flash(PREVIEW_INCOMPLETE)
-      overlay = { kind: 'remove', box }
+      openOverlay({ kind: 'remove', box })
     } catch (e) {
       flash(errText(e))
     }
@@ -268,8 +281,8 @@
       await removeProject(box.project, box.code)
       if (showing()) overlay = null
       pushToast(removedToast(box.project))
+      if (projectFilter === box.project) cursorId = null
       projectFilter = afterRemoval(names, box.project, projectFilter)
-      cursorId = null
       if (selectedId?.startsWith(`${box.project}/`)) selectedId = null
       void load()
     } catch (e) {
@@ -295,12 +308,13 @@
 
   function editPlaybook(name: string | null) {
     if (!name) return flash(NO_PROJECT)
-    overlay = { kind: 'playbook', project: name }
+    if (overlay?.kind === 'playbook' && overlay.project === name) return
+    openOverlay({ kind: 'playbook', project: name })
   }
 
   function projectToken(name: string | null) {
     if (!tokenForProject(projects.find((p) => p.name === name))) return flash('nothing here needs a GitHub token')
-    overlay = { kind: 'token', project: name as string }
+    openOverlay({ kind: 'token', project: name as string })
   }
 
   /** An item of a project row's menu: the project becomes the board's, then the action runs. */
@@ -418,10 +432,10 @@
         break
       // Wired by the tasks that build their pieces.
       case 'Keys':
-        overlay = { kind: 'keys' }
+        openOverlay({ kind: 'keys' })
         break
       case 'Jump':
-        overlay = { kind: 'jump' }
+        openOverlay({ kind: 'jump' })
         break
       case 'Search':
         await tick()
@@ -637,7 +651,7 @@
     <h1>millhouse</h1>
     <button type="button" class="new" onclick={() => (creating = true)}>New ticket</button>
     <button type="button" class="new" onclick={() => (creatingProject = true)}>New project</button>
-    <button type="button" class="jump" onclick={() => (overlay = { kind: 'jump' })}>
+    <button type="button" class="jump" onclick={() => openOverlay({ kind: 'jump' })}>
       Jump <kbd>:</kbd><kbd>{mac ? 'cmd-k' : 'ctrl-k'}</kbd>
     </button>
     <span class="grow"></span>
@@ -687,15 +701,18 @@
       <div class="grow"></div>
       <Usage reading={usage} {cost} {now} />
     </div>
-    <div class="main-col">
+    <div class="main-col" class:playbook={overlay?.kind === 'playbook'}>
       {#if overlay?.kind === 'playbook'}
-        <PlaybookEditor
-          bind:this={playbookView}
-          project={overlay.project}
-          onsaved={() => (overlay = null)}
-          onclose={() => (overlay = null)}
-          onflash={flash}
-        />
+        {#key overlay.project}
+          <PlaybookEditor
+            bind:this={playbookView}
+            bind:dirty={playbookDirty}
+            project={overlay.project}
+            onsaved={closePlaybook}
+            onclose={closePlaybook}
+            onflash={flash}
+          />
+        {/key}
       {/if}
       <div class="board-wrap" class:away={overlay?.kind === 'playbook'}>
       <Board
@@ -785,7 +802,7 @@
 {#if overlay?.kind === 'token'}
   <div class="backdrop" role="presentation" onclick={() => (overlay = null)}></div>
   <div class="token-panel" role="dialog" aria-label="GitHub token">
-    <TokenBox project={overlay.project} forProject />
+    <TokenBox project={overlay.project} forProject ondone={() => void load()} />
     <button type="button" class="close" onclick={() => (overlay = null)}>Close</button>
   </div>
 {/if}
@@ -816,6 +833,10 @@
 <style>
   main {
     padding: 1rem;
+    box-sizing: border-box;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
   }
   header {
     display: flex;
@@ -895,6 +916,7 @@
   .layout {
     display: flex;
     gap: 1rem;
+    flex: 1;
   }
   .rail {
     width: 232px;
@@ -907,6 +929,10 @@
   .main-col {
     flex: 1;
     min-width: 0;
+  }
+  .main-col.playbook {
+    display: flex;
+    flex-direction: column;
   }
   @media (width < 700px) {
     .layout {

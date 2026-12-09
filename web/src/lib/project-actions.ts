@@ -88,3 +88,11 @@ export function refreshSummary(rows: SandboxSync[]): { flash: string; failed: st
 export const PLAYBOOK_SAVED = 'playbook saved'
 export const PLAYBOOK_UNCHANGED = 'playbook unchanged'
 export const PLAYBOOK_NOT_SAVED = 'playbook not saved'
+
+/** Shown in the steps column while the playbook file is broken (the PlaybookC look). */
+export const PLAYBOOK_STEPS_LATER = 'shown again once the playbook is saved'
+
+/** Whether a box may take the place of the overlay: an open playbook with edits asks first. */
+export function mayReplaceOverlay(kind: string | null, dirty: boolean, ask: () => boolean): boolean {
+  return kind !== 'playbook' || !dirty || ask()
+}
