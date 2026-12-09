@@ -1,9 +1,10 @@
 <script lang="ts">
   import Card from './Card.svelte'
   import { brokenEntries, groupByStatus, runnerBanner, stepLine, STATUS_LABELS, STATUSES } from './board'
+  import { columnMark, dropResult, refusalText, type CardDrag } from './drag'
   import { filterBySearch } from './jump'
   import { contextOf, filterByProject } from './projects'
-  import type { ProjectEntry, RunnerStatus, TicketEntry } from './types'
+  import type { ProjectEntry, RunnerStatus, Status, Ticket, TicketEntry } from './types'
 
   let {
     entries: all,
@@ -15,6 +16,7 @@
     onselect,
     onnext = () => {},
     onpart = () => {},
+    onmove = () => {},
   }: {
     entries: TicketEntry[]
     projects?: ProjectEntry[]
@@ -28,7 +30,30 @@
     onnext?: () => void
     /** A click anywhere on the board. */
     onpart?: () => void
+    /** A card dropped on a column that accepts it. */
+    onmove?: (t: Ticket, to: Status) => void
   } = $props()
+
+  let drag = $state<CardDrag | null>(null)
+
+  function over(e: DragEvent, status: Status) {
+    if (!drag) return // a file or anything else: not ours
+    if (drag.from !== status) e.preventDefault() // lets the drop happen, and shows the refusal
+    if (drag.over !== status) drag.over = status
+  }
+
+  function drop(e: DragEvent, status: Status) {
+    if (!drag) return
+    const id = drag.id
+    const ticket = Object.values(groups)
+      .flat()
+      .find((t) => t.id === id)
+    e.preventDefault()
+    drag.over = status
+    const to = dropResult(drag)
+    drag = null
+    if (to && ticket) onmove(ticket, to)
+  }
 
   const entries = $derived(filterBySearch(filterByProject(all, project), search))
   const groups = $derived(groupByStatus(entries))
@@ -57,7 +82,17 @@
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 <div class="board" onclick={onpart}>
   {#each STATUSES as status (status)}
-    <section class="column" class:you={status === 'needs_you'} aria-label={STATUS_LABELS[status]}>
+    {@const mark = columnMark(drag, status)}
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <section
+      class="column"
+      class:you={status === 'needs_you'}
+      class:ok={mark === 'ok'}
+      class:no={mark === 'no'}
+      aria-label={STATUS_LABELS[status]}
+      ondragover={(e) => over(e, status)}
+      ondrop={(e) => drop(e, status)}
+    >
       <h2>
         {STATUS_LABELS[status]} <span class="count">{groups[status].length}</span>
         {#if status === 'needs_you'}
@@ -66,6 +101,9 @@
           </button>
         {/if}
       </h2>
+      {#if mark === 'no' && drag}
+        <p class="refusal" role="status">{refusalText(drag)}</p>
+      {/if}
       <div class="cards">
         {#each groups[status] as ticket (ticket.id)}
           <Card
@@ -74,7 +112,10 @@
             context={contextOf(projects, ticket.project)}
             selected={ticket.id === selectedId}
             step={stepLine(runner, ticket.id)}
+            dragging={drag?.id === ticket.id}
             {onselect}
+            ondragbegin={() => (drag = { id: ticket.id, from: ticket.status, hasPr: !!ticket.pr_url, over: null })}
+            ondragfinish={() => (drag = null)}
           />
         {/each}
       </div>
@@ -115,6 +156,25 @@
   }
   .column.you {
     box-shadow: inset 0 3px 0 var(--you);
+  }
+  .column.ok {
+    box-shadow: inset 0 0 0 2px var(--add);
+    outline: 2px dashed var(--add);
+    outline-offset: 3px;
+  }
+  .column.no {
+    box-shadow: inset 0 0 0 2px var(--del);
+    outline: 2px dashed var(--del);
+    outline-offset: 3px;
+  }
+  .refusal {
+    margin: 0 0 0.5rem;
+    padding: 0.3rem 0.5rem;
+    border: 1px solid var(--del);
+    border-radius: 4px;
+    background: var(--card);
+    color: var(--del);
+    font-size: 0.78rem;
   }
   .next {
     float: right;

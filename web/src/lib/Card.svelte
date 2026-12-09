@@ -10,7 +10,10 @@
     context = null,
     selected = false,
     step = null,
+    dragging = false,
     onselect,
+    ondragbegin = () => {},
+    ondragfinish = () => {},
   }: {
     ticket: Ticket
     problems: string[]
@@ -18,8 +21,28 @@
     context?: Context | null
     selected?: boolean
     step?: string | null
+    /** This card is being dragged: the original is dimmed until the drop. */
+    dragging?: boolean
     onselect: (id: string) => void
+    ondragbegin?: () => void
+    ondragfinish?: () => void
   } = $props()
+
+  /** The drag image: a copy of the whole card with a dashed edge, held at the grab offset. */
+  function dragStart(e: DragEvent) {
+    const src = e.currentTarget as HTMLElement
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move'
+      e.dataTransfer.setData('text/plain', ticket.id)
+      const ghost = src.cloneNode(true) as HTMLElement
+      const r = src.getBoundingClientRect()
+      ghost.style.cssText = `position:fixed;top:-1000px;left:0;width:${r.width}px;transform:rotate(-2deg);outline:2px dashed var(--accent);box-shadow:0 10px 24px #00000055`
+      document.body.appendChild(ghost)
+      e.dataTransfer.setDragImage(ghost, e.clientX - r.left, e.clientY - r.top)
+      setTimeout(() => ghost.remove(), 0)
+    }
+    ondragbegin()
+  }
 
   let typed = $state('')
   let sending = $state(false)
@@ -45,7 +68,14 @@
 </script>
 
 <div class="wrap">
-  <button class="card" class:selected onclick={() => onselect(ticket.id)} type="button">
+  <button
+    class="card"
+    class:selected
+    class:dragging
+    draggable="true"
+    ondragstart={dragStart}
+    ondragend={ondragfinish}
+    onclick={() => onselect(ticket.id)} type="button">
     <span class="head">
       <span class="prio {ticket.priority}" title="Priority: {ticket.priority}"></span>
       <span class="title" class:untitled={!ticket.title}>{ticket.title || '(untitled)'}</span>
@@ -182,6 +212,9 @@
   .card:hover,
   .card.selected {
     border-color: var(--accent);
+  }
+  .card.dragging {
+    opacity: 0.35;
   }
   .head {
     display: flex;
