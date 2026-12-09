@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Toggle from './Toggle.svelte'
   import { dialogFocus } from './dialog-focus'
   import { helpFor } from './keymap'
 
@@ -38,10 +39,7 @@
     {/each}
   </div>
   <div class="foot">
-    <label>
-      <input type="checkbox" checked={singleKeys} onchange={(e) => onsinglekeys(e.currentTarget.checked)} />
-      Single-letter keys
-    </label>
+    <Toggle checked={singleKeys} label="single-letter keys" onchange={onsinglekeys} />
     <span class="hint"><kbd>esc</kbd> closes</span>
   </div>
 </div>
@@ -118,17 +116,6 @@
     justify-content: space-between;
     border-top: 1px solid var(--border);
     padding-top: 0.6rem;
-  }
-  label {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    font-size: 0.85rem;
-  }
-  input[type='checkbox'] {
-    width: 1rem;
-    height: 1rem;
-    accent-color: var(--accent);
   }
   .hint {
     font-size: 0.78rem;

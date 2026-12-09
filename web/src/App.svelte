@@ -729,9 +729,7 @@
     </button>
     <span class="grow"></span>
     {#if permission === 'default'}
-      <label class="notify">
-        <input type="checkbox" checked={false} onchange={enableNotifications} /> Turn on notifications
-      </label>
+      <button type="button" class="notify" onclick={enableNotifications}>○ notify off</button>
     {/if}
     <label class="search">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>

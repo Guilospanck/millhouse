@@ -1,4 +1,6 @@
 <script lang="ts">
+  import Cycle from './Cycle.svelte'
+  import Toggle from './Toggle.svelte'
   import { untrack } from 'svelte'
   import Terminal from './LazyTerminal.svelte'
   import { handBack, listRuns, messageAgent, readSavedStep, setAskBefore } from './api'
@@ -477,10 +479,7 @@
       </p>
     {/if}
     {#if view.step?.claude && following}
-      <label class="ask">
-        <input type="checkbox" checked={askOverride ?? askShown} onchange={(e) => toggleAsk(e.currentTarget.checked)} />
-        ask before each step
-      </label>
+      <div class="ask"><Toggle checked={askOverride ?? askShown} label="ask before each step" onchange={toggleAsk} /></div>
     {/if}
     {#if controlError}<p class="error" role="alert">{controlError}</p>{/if}
     {#if stopped === 'not_running'}
@@ -539,8 +538,7 @@
       {#if hint.kind === 'choose'}
         <fieldset class="mode">
           <legend class="muted">A message to a ticket nobody is working on</legend>
-          <label><input type="radio" name="mode-{id}" value="follow_up" bind:group={mode} /> follow-up run</label>
-          <label><input type="radio" name="mode-{id}" value="quick" bind:group={mode} /> type to the session</label>
+          <Cycle values={['follow_up', 'quick']} value={mode} label="Message mode" segmented labels={{ follow_up: 'follow-up run', quick: 'type to the session' }} onchange={(v) => (mode = v as Mode)} />
         </fieldset>
       {/if}
       <textarea

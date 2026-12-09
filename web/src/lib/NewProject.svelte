@@ -1,4 +1,6 @@
 <script lang="ts">
+  import Cycle from './Cycle.svelte'
+  import Toggle from './Toggle.svelte'
   import { untrack } from 'svelte'
   import { dialogFocus } from './dialog-focus'
   import { addProject, createProject } from './api'
@@ -71,21 +73,11 @@
       <button type="button" class="primary" onclick={cancel}>Close</button>
     </div>
   {:else}
-    <fieldset>
-      <label class="inline"><input type="radio" bind:group={mode} value="new" /> New repository</label>
-      <label class="inline"><input type="radio" bind:group={mode} value="existing" /> Existing repository</label>
-    </fieldset>
+    <Cycle values={['new', 'existing']} value={mode} label="Repository" segmented labels={{ new: 'new repository', existing: 'existing repository' }} onchange={(v) => (mode = v as typeof mode)} />
     <label>Name <input bind:value={name} required /></label>
-    <label>
-      Context
-      <select bind:value={context} required>
-        <option value="" disabled>Choose...</option>
-        <option value="personal">personal</option>
-        <option value="work">work</option>
-      </select>
-    </label>
+    <div class="field"><span>Context</span> <Cycle values={['personal', 'work']} value={context} label="Context" onchange={(v) => (context = v as Context)} /></div>
     {#if mode === 'new'}
-      <label class="inline"><input type="checkbox" bind:checked={isPublic} /> Public repository</label>
+      <Toggle bind:checked={isPublic} label="public repository" />
     {:else}
       <label>Repository URL (optional) <input bind:value={repoUrl} /></label>
     {/if}
@@ -129,13 +121,6 @@
     margin: 0;
     font-size: 1.05rem;
   }
-  fieldset {
-    display: flex;
-    gap: 1rem;
-    border: 0;
-    margin: 0;
-    padding: 0;
-  }
   label {
     display: flex;
     flex-direction: column;
@@ -143,16 +128,18 @@
     font-size: 0.82rem;
     color: var(--muted);
   }
-  label.inline {
-    flex-direction: row;
-    align-items: center;
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    font-size: 0.82rem;
+    color: var(--muted);
   }
   p {
     margin: 0;
     overflow-wrap: anywhere;
   }
-  input:not([type='radio']):not([type='checkbox']),
-  select,
+  input,
   textarea {
     font: inherit;
     color: var(--text);

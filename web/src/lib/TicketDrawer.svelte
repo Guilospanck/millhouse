@@ -1,4 +1,6 @@
 <script lang="ts">
+  import Cycle from './Cycle.svelte'
+  const PRIORITIES = ['urgent', 'high', 'normal', 'low'] as const
   import { untrack } from 'svelte'
   import Live from './Live.svelte'
   import Plan from './Plan.svelte'
@@ -416,15 +418,7 @@
     </div>
     {#if projectError}<p class="error" role="alert">{projectError}</p>{/if}
     <label>Tags (comma separated) <input bind:value={tags} /></label>
-    <label>
-      Priority
-      <select bind:value={priority}>
-        <option value="urgent">urgent</option>
-        <option value="high">high</option>
-        <option value="normal">normal</option>
-        <option value="low">low</option>
-      </select>
-    </label>
+    <div class="field"><span>Priority</span> <Cycle values={PRIORITIES} value={priority} label="Priority" segmented onchange={(v) => (priority = v as Priority)} /></div>
     <label>Description <textarea rows="6" bind:value={description}></textarea></label>
     <div class="row">
       <button type="button" class="primary" disabled={!hasEdits || busy || projectError !== null} onclick={save}
@@ -582,7 +576,6 @@
     min-width: 10rem;
   }
   input,
-  select,
   textarea {
     font: inherit;
     color: var(--text);

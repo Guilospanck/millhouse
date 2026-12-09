@@ -1,4 +1,6 @@
 <script lang="ts">
+  import Cycle from './Cycle.svelte'
+  const PRIORITIES = ['urgent', 'high', 'normal', 'low'] as const
   import { dialogFocus } from './dialog-focus'
   import { createTicket } from './api'
   import { confirmDiscard, parseTags } from './board'
@@ -92,15 +94,7 @@
   </div>
   {#if projectError}<p class="error" role="alert">{projectError}</p>{/if}
   <label>Tags (comma separated) <input bind:value={tags} /></label>
-  <label>
-    Priority
-    <select bind:value={priority}>
-      <option value="urgent">urgent</option>
-      <option value="high">high</option>
-      <option value="normal">normal</option>
-      <option value="low">low</option>
-    </select>
-  </label>
+  <div class="field"><span>Priority</span> <Cycle values={PRIORITIES} value={priority} label="Priority" onchange={(v) => (priority = v as Priority)} /></div>
   <label>Description <textarea rows="6" bind:value={description}></textarea></label>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   <div class="actions">
@@ -149,7 +143,6 @@
     color: var(--muted);
   }
   input,
-  select,
   textarea {
     font: inherit;
     color: var(--text);
