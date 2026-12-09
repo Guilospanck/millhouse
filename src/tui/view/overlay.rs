@@ -301,10 +301,10 @@ fn remove_tail(b: &RemoveBox, app: &App, w: usize) -> Vec<Line<'static>> {
             } else {
                 theme::text()
             };
-            v.push(Line::styled(
-                format!("type {} to remove it: {}{CURSOR}", b.project, b.typed),
-                style,
-            ));
+            let prompt = format!("type {} to remove it: {}{CURSOR}", b.project, b.typed);
+            for l in wrap_hard(&prompt, w, "") {
+                v.push(Line::styled(l, style));
+            }
             v.push(Line::styled("enter removes · esc cancels", theme::faint()));
         }
         RemoveState::Removing => {
@@ -845,6 +845,20 @@ mod tests {
             .map(|l| l.trim_matches(|c: char| c == '│' || c.is_whitespace()))
             .collect();
         assert!(joined.contains(&url), "{s}");
+    }
+
+    #[test]
+    fn remove_box_wraps_the_prompt_for_a_long_name() {
+        let name = "n".repeat(70);
+        let mut b = remove_box(crate::tui::remove_box::RemoveState::Asking);
+        b.project = name.clone();
+        let s = screen(&Overlay::Remove(b), 60, 30);
+        let joined: String = s
+            .lines()
+            .map(|l| l.trim_matches(|c: char| c == '│' || c.is_whitespace()))
+            .collect();
+        assert!(joined.contains(&name), "{s}");
+        assert!(s.contains("to remove it:"), "{s}");
     }
 
     #[test]
