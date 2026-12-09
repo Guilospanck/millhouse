@@ -203,11 +203,9 @@ fn keys_follow_the_new_map() {
         "enter/i",
         "agents view: go into the selected agent's session (ctrl-] leaves)"
     )));
-    assert!(
-        !KEYS
-            .iter()
-            .any(|(_, d)| d.contains("transcript") || d.contains("message box"))
-    );
+    assert!(!KEYS
+        .iter()
+        .any(|(_, d)| d.contains("transcript") || d.contains("message box")));
 }
 
 #[test]
@@ -654,4 +652,67 @@ fn capital_d_removes_on_the_projects_part_only() {
     );
     assert_eq!(key_action(k('D'), ctx(Part::Board)), None);
     assert!(KEYS.iter().any(|(key, _)| *key == "D"));
+}
+
+/// `docs/parity.json` names every `Action` variant once, with its web side.
+#[test]
+fn parity_list_names_every_action() {
+    let src = include_str!("../input.rs");
+    let start = src.find("pub enum Action {").expect("Action enum");
+    let body: Vec<&str> = src[start..]
+        .lines()
+        .skip(1)
+        .take_while(|l| *l != "}")
+        .collect();
+    let variants: Vec<String> = body
+        .iter()
+        .filter_map(|l| l.strip_prefix("    "))
+        .filter(|l| l.starts_with(|c: char| c.is_ascii_uppercase()))
+        .map(|l| l.chars().take_while(|c| c.is_alphanumeric()).collect())
+        .collect();
+    assert!(!variants.is_empty());
+
+    let list: serde_json::Value =
+        serde_json::from_str(include_str!("../../../docs/parity.json")).unwrap();
+    let entries = list["actions"].as_array().expect("actions array");
+    let mut named: Vec<&str> = Vec::new();
+    for e in entries {
+        let name = e["action"].as_str().expect("action name");
+        assert!(
+            variants.iter().any(|v| v == name),
+            "{name} is not an Action"
+        );
+        assert!(!named.contains(&name), "{name} appears twice");
+        named.push(name);
+        let text = |f: &str| e[f].as_str().is_some_and(|s| !s.is_empty());
+        let needs: &[&str] = match e["web"].as_str() {
+            Some("key") => {
+                let keys = e["keys"].as_array();
+                assert!(
+                    keys.is_some_and(|k| !k.is_empty()),
+                    "{name}: key needs keys"
+                );
+                &["where"]
+            }
+            Some("other") => &["how", "where"],
+            Some("n/a") | Some("later") => &["why"],
+            other => panic!("{name}: bad web {other:?}"),
+        };
+        for f in needs {
+            assert!(text(f), "{name}: missing {f}");
+        }
+    }
+    let missing: Vec<&String> = variants
+        .iter()
+        .filter(|v| !named.contains(&v.as_str()))
+        .collect();
+    assert!(missing.is_empty(), "not in docs/parity.json: {missing:?}");
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for r in list["rules"].as_array().expect("rules array") {
+        for f in ["rust", "web"] {
+            let p = r[f].as_str().expect("rule path");
+            assert!(root.join(p).exists(), "{p} does not exist");
+        }
+    }
 }

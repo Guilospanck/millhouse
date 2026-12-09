@@ -1,0 +1,374 @@
+{
+  "actions": [
+    {
+      "action": "Move",
+      "web": "key",
+      "keys": [
+        "j",
+        "k",
+        "ArrowDown",
+        "ArrowUp"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "Lane",
+      "web": "key",
+      "keys": [
+        "h",
+        "l",
+        "ArrowLeft",
+        "ArrowRight"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "Project",
+      "web": "key",
+      "keys": [
+        "J",
+        "K"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "NextTab",
+      "web": "key",
+      "keys": [
+        "Tab"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "FocusPart",
+      "web": "key",
+      "keys": [
+        "Ctrl-h",
+        "Ctrl-j",
+        "Ctrl-k",
+        "Ctrl-l"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "NextNeedsYou",
+      "web": "key",
+      "keys": [
+        "n"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "Open",
+      "web": "key",
+      "keys": [
+        "Enter"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "NewTicket",
+      "web": "key",
+      "keys": [
+        "N"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "NewProject",
+      "web": "key",
+      "keys": [
+        "N"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "RefreshAgents",
+      "web": "key",
+      "keys": [
+        "R"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "RemoveProject",
+      "web": "key",
+      "keys": [
+        "D"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "MoveCard",
+      "web": "key",
+      "keys": [
+        "H",
+        "L"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "Edit",
+      "web": "key",
+      "keys": [
+        "e"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "EditPlaybook",
+      "web": "key",
+      "keys": [
+        "e"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "Queue",
+      "web": "key",
+      "keys": [
+        "Q"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "Unqueue",
+      "web": "key",
+      "keys": [
+        "u"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "EnterSession",
+      "web": "key",
+      "keys": [
+        "Enter",
+        "i"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "LeaveSession",
+      "web": "key",
+      "keys": [
+        "Ctrl-]"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "HandBack",
+      "web": "key",
+      "keys": [
+        "p"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "ToggleAskBefore",
+      "web": "key",
+      "keys": [
+        "a"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "OpenPr",
+      "web": "key",
+      "keys": [
+        "o"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "TokenDialog",
+      "web": "key",
+      "keys": [
+        "t"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "Search",
+      "web": "key",
+      "keys": [
+        "/"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "Keys",
+      "web": "key",
+      "keys": [
+        "?"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "Jump",
+      "web": "key",
+      "keys": [
+        ":",
+        "Cmd-K",
+        "Ctrl-K"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
+      "action": "StepEnter",
+      "web": "other",
+      "how": "click a step in the drawer's steps tab",
+      "where": "web/src/lib/Live.svelte"
+    },
+    {
+      "action": "OpenReader",
+      "web": "other",
+      "how": "click a step in the drawer's steps tab",
+      "where": "web/src/lib/Live.svelte"
+    },
+    {
+      "action": "SessionKey",
+      "web": "other",
+      "how": "every key typed in the session pane goes to the xterm terminal",
+      "where": "web/src/lib/Terminal.svelte"
+    },
+    {
+      "action": "ProjectToken",
+      "web": "other",
+      "how": "the jump box's github token for <project>, or the project's token button",
+      "where": "web/src/lib/TokenBox.svelte"
+    },
+    {
+      "action": "Click",
+      "web": "other",
+      "how": "every part is clickable",
+      "where": "web/src/App.svelte"
+    },
+    {
+      "action": "DoubleClick",
+      "web": "other",
+      "how": "a click opens a card; the web page has no separate double click",
+      "where": "web/src/lib/Card.svelte"
+    },
+    {
+      "action": "Scroll",
+      "web": "other",
+      "how": "the browser scrolls",
+      "where": "web/src/App.svelte"
+    },
+    {
+      "action": "Drag",
+      "web": "other",
+      "how": "drag a card onto a column",
+      "where": "web/src/lib/Board.svelte"
+    },
+    {
+      "action": "Hide",
+      "web": "n/a",
+      "why": "the web page has its own layout model"
+    },
+    {
+      "action": "Zoom",
+      "web": "n/a",
+      "why": "the web page has its own layout model"
+    },
+    {
+      "action": "Resize",
+      "web": "n/a",
+      "why": "the web page has its own layout model"
+    },
+    {
+      "action": "ResizeEnd",
+      "web": "n/a",
+      "why": "the web page has its own layout model"
+    },
+    {
+      "action": "Quit",
+      "web": "n/a",
+      "why": "nothing to quit in a browser tab; Ctrl-C stays copy"
+    },
+    {
+      "action": "StartServer",
+      "web": "n/a",
+      "why": "the page needs a running server to load"
+    },
+    {
+      "action": "Shell",
+      "web": "later",
+      "why": "batch 2: a websocket route for the shell in the ticket's sandbox"
+    },
+    {
+      "action": "Mcp",
+      "web": "later",
+      "why": "batch 2: the MCP panel needs routes for register, osh start and stop"
+    }
+  ],
+  "web_only_keys": [
+    {
+      "key": "Escape",
+      "why": "closes the open box; with none open, the toasts"
+    }
+  ],
+  "rules": [
+    {
+      "rule": "next ticket that needs you",
+      "rust": "src/tui/state.rs",
+      "web": "web/src/lib/needs-you.ts"
+    },
+    {
+      "rule": "toasts",
+      "rust": "src/tui/toasts.rs",
+      "web": "web/src/lib/toasts.ts"
+    },
+    {
+      "rule": "notifications",
+      "rust": "src/tui/notify.rs",
+      "web": "web/src/lib/toasts.ts"
+    },
+    {
+      "rule": "card moves",
+      "rust": "src/tui/actions/moves.rs",
+      "web": "web/src/lib/moves.ts"
+    },
+    {
+      "rule": "agents view rows",
+      "rust": "src/tui/agents_view.rs",
+      "web": "web/src/lib/agents.ts"
+    },
+    {
+      "rule": "usage block",
+      "rust": "src/tui/view/usage.rs",
+      "web": "web/src/lib/usage.ts"
+    },
+    {
+      "rule": "budget bar",
+      "rust": "src/tui/view/details.rs",
+      "web": "web/src/lib/plan.ts"
+    },
+    {
+      "rule": "jump box",
+      "rust": "src/tui/forms.rs",
+      "web": "web/src/lib/jump.ts"
+    },
+    {
+      "rule": "keys",
+      "rust": "src/tui/input.rs",
+      "web": "web/src/lib/keymap.ts"
+    },
+    {
+      "rule": "remove box",
+      "rust": "src/tui/remove_box.rs",
+      "web": "web/src/lib/project-actions.ts"
+    },
+    {
+      "rule": "token box",
+      "rust": "src/tui/token_box.rs",
+      "web": "web/src/lib/token-box.ts"
+    },
+    {
+      "rule": "card cursor",
+      "rust": "src/tui/actions/select.rs",
+      "web": "web/src/lib/board-nav.ts"
+    }
+  ]
+}
