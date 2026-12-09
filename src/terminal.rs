@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::Deserialize;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::session_ctl::{valid_sandbox, valid_ticket};
 use crate::ticket_id::TicketId;
@@ -26,9 +26,15 @@ pub type ArgvFn = Arc<dyn Fn(&str, &str) -> Vec<String> + Send + Sync>;
 /// `-u`: the sandbox's shell sets no `LANG`/`LC_*`, so without it the tmux client assumes a
 /// terminal without UTF-8 and draws lines as DEC graphics (`qqqq` in the pane) and other
 /// symbols as `_`.
+///
+/// Before `attach` the chain binds two private keys (see [`IGNORE_SIZE_KEY`]) that flip the
+/// typing client's `ignore-size` flag; they must exist before the server types one, or the
+/// bytes would reach the agent as text.
 pub fn attach_argv(sandbox: &str, ticket: &str) -> Vec<String> {
     let t = format!("={ticket}");
     let pane = format!("={ticket}:");
+    let ignore = std::str::from_utf8(IGNORE_SIZE_KEY).expect("ascii");
+    let use_ = std::str::from_utf8(USE_SIZE_KEY).expect("ascii");
     [
         "openshell",
         "sandbox",
@@ -45,12 +51,110 @@ pub fn attach_argv(sandbox: &str, ticket: &str) -> Vec<String> {
         "mouse",
         "on",
         ";",
+        "set-option",
+        "-g",
+        "user-keys[90]",
+        ignore,
+        ";",
+        "set-option",
+        "-g",
+        "user-keys[91]",
+        use_,
+        ";",
+        "bind-key",
+        "-n",
+        "User90",
+        "refresh-client",
+        "-f",
+        "ignore-size",
+        ";",
+        "bind-key",
+        "-n",
+        "User91",
+        "refresh-client",
+        "-f",
+        "!ignore-size",
+        ";",
         "attach",
         "-t",
         &t,
     ]
     .map(String::from)
     .to_vec()
+}
+
+/// Typed into a viewer's tmux client (`user-keys[90]`, bound to `refresh-client -f
+/// ignore-size`): its size stops counting for the window.
+pub const IGNORE_SIZE_KEY: &[u8] = b"\x1b[9990~";
+/// `user-keys[91]`, bound to `refresh-client -f !ignore-size`: its size counts again.
+pub const USE_SIZE_KEY: &[u8] = b"\x1b[9991~";
+
+/// The key that makes a viewer the size owner (`true`) or not.
+pub fn size_key(owner: bool) -> &'static [u8] {
+    if owner { USE_SIZE_KEY } else { IGNORE_SIZE_KEY }
+}
+
+/// Which viewer of each ticket owns the tmux window size. Every live bridge of a ticket is
+/// a viewer, oldest first; each gets told, through its `watch`, whether it is the owner.
+/// A ticket with viewers always has one owner among them.
+#[derive(Default)]
+struct Owners {
+    next: u64,
+    tickets: HashMap<String, Viewers>,
+}
+
+struct Viewers {
+    /// Oldest first.
+    list: Vec<(u64, watch::Sender<bool>)>,
+    owner: u64,
+}
+
+impl Owners {
+    /// A new viewer owns the size only when the ticket has no viewer yet, so connecting
+    /// never takes the size from the viewer being typed in.
+    fn join(&mut self, ticket: &str, tx: watch::Sender<bool>) -> u64 {
+        self.next += 1;
+        let id = self.next;
+        let v = self.tickets.entry(ticket.to_string()).or_insert(Viewers {
+            list: vec![],
+            owner: id,
+        });
+        let _ = tx.send(v.owner == id);
+        v.list.push((id, tx));
+        id
+    }
+
+    /// Focus on makes `id` the owner and tells every viewer; focus off changes nothing.
+    fn focus(&mut self, ticket: &str, id: u64, on: bool) {
+        let Some(v) = self.tickets.get_mut(ticket) else {
+            return;
+        };
+        if !on || !v.list.iter().any(|(i, _)| *i == id) {
+            return;
+        }
+        v.owner = id;
+        for (i, tx) in &v.list {
+            let _ = tx.send(*i == id);
+        }
+    }
+
+    /// When the owner leaves, the newest remaining viewer owns the size.
+    fn leave(&mut self, ticket: &str, id: u64) {
+        let Some(v) = self.tickets.get_mut(ticket) else {
+            return;
+        };
+        v.list.retain(|(i, _)| *i != id);
+        match v.list.last() {
+            None => {
+                self.tickets.remove(ticket);
+            }
+            Some((newest, tx)) if v.owner == id => {
+                v.owner = *newest;
+                let _ = tx.send(true);
+            }
+            Some(_) => {}
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
@@ -120,6 +224,7 @@ struct State {
 pub struct Terminals {
     argv: ArgvFn,
     state: Mutex<State>,
+    owners: Mutex<Owners>,
 }
 
 impl Terminals {
@@ -127,6 +232,7 @@ impl Terminals {
         Arc::new(Terminals {
             argv,
             state: Mutex::new(State::default()),
+            owners: Mutex::new(Owners::default()),
         })
     }
 
@@ -195,7 +301,13 @@ impl Terminals {
         let killer = child.clone_killer();
 
         self.state.lock().unwrap().open += 1;
-        let slot = Slot(self.clone());
+        let (ktx, keys) = watch::channel(false);
+        let viewer = self.owners.lock().unwrap().join(&p.ticket, ktx);
+        let slot = Slot {
+            terminals: self.clone(),
+            ticket: p.ticket,
+            viewer,
+        };
 
         let (otx, output) = mpsc::channel::<Vec<u8>>(64);
         std::thread::spawn(move || {
@@ -219,6 +331,7 @@ impl Terminals {
         Ok(Bridge {
             output,
             exit,
+            keys,
             master: Mutex::new(pair.master),
             writer: Mutex::new(writer),
             killer: Mutex::new(killer),
@@ -231,11 +344,17 @@ fn spawn_err(e: impl std::fmt::Display) -> TerminalError {
     TerminalError::Spawn(e.to_string())
 }
 
-/// Frees the bridge's slot when dropped.
-struct Slot(Arc<Terminals>);
+/// Frees the bridge's slot and its place among the ticket's viewers when dropped.
+struct Slot {
+    terminals: Arc<Terminals>,
+    ticket: String,
+    viewer: u64,
+}
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut st = self.0.state.lock().unwrap();
+        let t = &self.terminals;
+        t.owners.lock().unwrap().leave(&self.ticket, self.viewer);
+        let mut st = t.state.lock().unwrap();
         st.open = st.open.saturating_sub(1);
     }
 }
@@ -243,6 +362,9 @@ impl Drop for Slot {
 pub struct Bridge {
     pub output: mpsc::Receiver<Vec<u8>>,
     pub exit: oneshot::Receiver<Option<i32>>,
+    /// Whether this bridge owns the window size; on each change, type [`size_key`] into
+    /// the pty. Only the latest value matters.
+    pub keys: watch::Receiver<bool>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
@@ -254,6 +376,16 @@ impl Bridge {
         let mut w = self.writer.lock().unwrap();
         w.write_all(bytes)?;
         w.flush()
+    }
+
+    /// The viewer's focus: on makes this bridge the size owner of its ticket.
+    pub fn focus(&self, on: bool) {
+        let s = &self._slot;
+        s.terminals
+            .owners
+            .lock()
+            .unwrap()
+            .focus(&s.ticket, s.viewer, on);
     }
 
     pub fn resize(&self, size: Size) -> io::Result<()> {
@@ -331,11 +463,182 @@ mod tests {
                 "mouse",
                 "on",
                 ";",
+                "set-option",
+                "-g",
+                "user-keys[90]",
+                "\x1b[9990~",
+                ";",
+                "set-option",
+                "-g",
+                "user-keys[91]",
+                "\x1b[9991~",
+                ";",
+                "bind-key",
+                "-n",
+                "User90",
+                "refresh-client",
+                "-f",
+                "ignore-size",
+                ";",
+                "bind-key",
+                "-n",
+                "User91",
+                "refresh-client",
+                "-f",
+                "!ignore-size",
+                ";",
                 "attach",
                 "-t",
                 "=p-T-0001"
             ]
         );
+    }
+
+    #[test]
+    fn attach_argv_sets_size_keys_before_attach() {
+        let argv = attach_argv("mh-p-x", "p-T-0001");
+        let at = |words: &[&str]| {
+            argv.windows(words.len())
+                .position(|w| w == words)
+                .unwrap_or_else(|| panic!("{words:?} not in {argv:?}"))
+        };
+        let attach = at(&["attach"]);
+        for words in [
+            &[";", "set-option", "-g", "user-keys[90]", "\x1b[9990~", ";"][..],
+            &[";", "set-option", "-g", "user-keys[91]", "\x1b[9991~", ";"],
+            &[
+                ";",
+                "bind-key",
+                "-n",
+                "User90",
+                "refresh-client",
+                "-f",
+                "ignore-size",
+                ";",
+            ],
+            &[
+                ";",
+                "bind-key",
+                "-n",
+                "User91",
+                "refresh-client",
+                "-f",
+                "!ignore-size",
+                ";",
+            ],
+        ] {
+            assert!(at(words) < attach, "{words:?} after attach");
+        }
+        assert_eq!(IGNORE_SIZE_KEY, b"\x1b[9990~");
+        assert_eq!(USE_SIZE_KEY, b"\x1b[9991~");
+    }
+
+    /// The key a viewer was last told to type, if any since the last look.
+    fn typed(rx: &mut watch::Receiver<bool>) -> Option<&'static [u8]> {
+        rx.has_changed()
+            .unwrap()
+            .then(|| size_key(*rx.borrow_and_update()))
+    }
+
+    fn viewer() -> (watch::Sender<bool>, watch::Receiver<bool>) {
+        watch::channel(false)
+    }
+
+    #[test]
+    fn first_viewer_owns_the_size_and_a_new_one_does_not_steal_it() {
+        let mut o = Owners::default();
+        let (a, mut ra) = viewer();
+        let ia = o.join("p/T-1", a);
+        assert_eq!(typed(&mut ra), Some(USE_SIZE_KEY));
+        let (b, mut rb) = viewer();
+        let ib = o.join("p/T-1", b);
+        assert_ne!(ia, ib);
+        assert_eq!(typed(&mut rb), Some(IGNORE_SIZE_KEY));
+        assert_eq!(typed(&mut ra), None);
+    }
+
+    #[test]
+    fn focus_on_moves_the_size_and_focus_off_changes_nothing() {
+        let mut o = Owners::default();
+        let (a, mut ra) = viewer();
+        let ia = o.join("p/T-1", a);
+        let (b, mut rb) = viewer();
+        let ib = o.join("p/T-1", b);
+        typed(&mut ra);
+        typed(&mut rb);
+        o.focus("p/T-1", ib, true);
+        assert_eq!(typed(&mut ra), Some(IGNORE_SIZE_KEY));
+        assert_eq!(typed(&mut rb), Some(USE_SIZE_KEY));
+        o.focus("p/T-1", ib, false);
+        o.focus("p/T-1", ia, false);
+        assert_eq!((typed(&mut ra), typed(&mut rb)), (None, None));
+        o.focus("p/T-1", ia, true);
+        assert_eq!(typed(&mut ra), Some(USE_SIZE_KEY));
+        assert_eq!(typed(&mut rb), Some(IGNORE_SIZE_KEY));
+    }
+
+    #[test]
+    fn the_owner_leaving_hands_the_size_to_the_newest_viewer() {
+        let mut o = Owners::default();
+        let (a, mut ra) = viewer();
+        let ia = o.join("p/T-1", a);
+        let (b, mut rb) = viewer();
+        let ib = o.join("p/T-1", b);
+        let (c, mut rc) = viewer();
+        let ic = o.join("p/T-1", c);
+        for r in [&mut ra, &mut rb, &mut rc] {
+            typed(r);
+        }
+        o.leave("p/T-1", ia);
+        assert_eq!(typed(&mut rc), Some(USE_SIZE_KEY));
+        assert_eq!(typed(&mut rb), None);
+        // A non-owner leaving changes nothing.
+        o.leave("p/T-1", ib);
+        assert_eq!(typed(&mut rc), None);
+        o.leave("p/T-1", ic);
+        // The ticket has no viewers: the next one owns the size again.
+        let (d, mut rd) = viewer();
+        o.join("p/T-1", d);
+        assert_eq!(typed(&mut rd), Some(USE_SIZE_KEY));
+    }
+
+    #[test]
+    fn viewers_of_another_ticket_get_nothing() {
+        let mut o = Owners::default();
+        let (a, mut ra) = viewer();
+        let ia = o.join("p/T-1", a);
+        typed(&mut ra);
+        let (b, mut rb) = viewer();
+        let ib = o.join("p/T-2", b);
+        assert_eq!(typed(&mut rb), Some(USE_SIZE_KEY));
+        let (c, mut rc) = viewer();
+        let ic = o.join("p/T-2", c);
+        typed(&mut rc);
+        o.focus("p/T-2", ic, true);
+        assert_eq!(typed(&mut rc), Some(USE_SIZE_KEY));
+        o.leave("p/T-2", ib);
+        assert_eq!(typed(&mut ra), None);
+        // An id from another ticket does nothing.
+        o.focus("p/T-2", ia, true);
+        o.leave("p/T-2", ia);
+        assert_eq!((typed(&mut ra), typed(&mut rc)), (None, None));
+        o.leave("p/T-1", ia);
+        o.leave("p/T-2", ic);
+        assert!(o.tickets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn bridges_type_the_size_keys() {
+        let t = sh("stty raw -echo; cat");
+        let mut a = t.spawn(pending(&t)).unwrap();
+        assert_eq!(typed(&mut a.keys), Some(USE_SIZE_KEY));
+        let mut b = t.spawn(pending(&t)).unwrap();
+        assert_eq!(typed(&mut b.keys), Some(IGNORE_SIZE_KEY));
+        b.focus(true);
+        assert_eq!(typed(&mut a.keys), Some(IGNORE_SIZE_KEY));
+        assert_eq!(typed(&mut b.keys), Some(USE_SIZE_KEY));
+        drop(b);
+        assert_eq!(typed(&mut a.keys), Some(USE_SIZE_KEY));
     }
 
     #[test]

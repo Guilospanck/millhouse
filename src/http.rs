@@ -10,7 +10,7 @@ use crate::projects::{ExistingProject, NewProject, ProjectError, Projects, Remov
 use crate::runner::{AnswerError, HandBack, HandBackError};
 use crate::runner_state::{LiveSource, RunnerStatus, WaitReason};
 use crate::store::{Filter, NewTicket, Store, StoreError, TicketPatch};
-use crate::terminal::{Bridge, Size, Terminals};
+use crate::terminal::{Bridge, Size, Terminals, size_key};
 use crate::ticket::{Attachment, Status};
 use crate::transcripts::{RunInfo, Transcripts};
 use crate::usage::Usage;
@@ -1255,16 +1255,26 @@ struct Resize {
     rows: u16,
 }
 
+/// `{"type":"focus","on":bool}`: the viewer's focus; on makes this bridge own the size.
+#[derive(Deserialize)]
+struct Focus {
+    #[serde(rename = "type")]
+    kind: String,
+    on: bool,
+}
+
 /// Pumps bytes both ways until the socket goes or the child exits. Dropping the bridge
 /// kills only the attach client.
 async fn bridge_socket(mut ws: WebSocket, mut bridge: Bridge) {
     let mut output = std::mem::replace(&mut bridge.output, mpsc::channel(1).1);
     let mut exit = std::mem::replace(&mut bridge.exit, tokio::sync::oneshot::channel().1);
+    let mut keys = bridge.keys.clone();
     let bridge = Arc::new(bridge);
     // A pty write blocks while the child is not reading; meanwhile output keeps flowing
     // and no more input is taken.
     let mut writing: Option<tokio::task::JoinHandle<io::Result<()>>> = None;
     let mut output_open = true;
+    let mut keys_open = true;
     loop {
         tokio::select! {
             r = async { writing.as_mut().expect("guarded").await }, if writing.is_some() => {
@@ -1300,6 +1310,20 @@ async fn bridge_socket(mut ws: WebSocket, mut bridge: Bridge) {
                 }
                 return;
             }
+            // A size key goes through the same write path as input, between two inputs.
+            // Its failure does not end the socket: the child may be gone already, and
+            // the exit branch reports that.
+            changed = keys.changed(), if writing.is_none() && keys_open => match changed {
+                Ok(()) => {
+                    let key = size_key(*keys.borrow_and_update());
+                    let br = bridge.clone();
+                    writing = Some(tokio::task::spawn_blocking(move || {
+                        let _ = br.write(key);
+                        Ok(())
+                    }));
+                }
+                Err(_) => keys_open = false,
+            },
             msg = ws.recv(), if writing.is_none() => match msg {
                 Some(Ok(Message::Binary(b))) => {
                     if b.len() > MAX_INPUT {
@@ -1314,6 +1338,10 @@ async fn bridge_socket(mut ws: WebSocket, mut bridge: Bridge) {
                         && let Some(size) = Size::checked(r.cols, r.rows)
                     {
                         let _ = bridge.resize(size);
+                    } else if let Ok(f) = serde_json::from_str::<Focus>(t.as_str())
+                        && f.kind == "focus"
+                    {
+                        bridge.focus(f.on);
                     }
                 }
                 // Past tungstenite's own cap the frame is refused unread; still a 1009.

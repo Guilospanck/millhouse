@@ -384,3 +384,24 @@ async fn dropping_the_socket_frees_the_slot() {
         s.path(&id).await;
     }
 }
+
+#[tokio::test]
+async fn focus_frames_move_the_size_keys() {
+    // `cat` echoes what the bridge types into the pty, so the keys come back as output.
+    let s = Server::new(ECHO);
+    let id = s.ticket();
+    let mut a = s.connect(&s.path(&id).await, None).await.unwrap();
+    read_until(&mut a, "\x1b[9991~").await;
+    let mut b = s.connect(&s.path(&id).await, None).await.unwrap();
+    read_until(&mut b, "\x1b[9990~").await;
+    for t in [
+        r#"{"type":"focus","on":false}"#,
+        r#"{"type":"focus","on":true}"#,
+    ] {
+        b.send(Message::text(t)).await.unwrap();
+    }
+    read_until(&mut a, "\x1b[9990~").await;
+    read_until(&mut b, "\x1b[9991~").await;
+    drop(b);
+    read_until(&mut a, "\x1b[9991~").await;
+}
