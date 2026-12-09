@@ -255,7 +255,9 @@ release-setup:
         other="$( [[ "$(uname -m)" == arm64 ]] && echo x86_64 || echo aarch64 )-apple-darwin"
         rustup target list --installed 2>/dev/null | grep -qx "$other" && ok "rust target $other (the other macOS archive)" || no "rust target $other" "rustup target add $other"
     fi
-    if [[ "$(uname)" == Darwin && "$(uname -m)" == arm64 ]]; then
+    if [[ "${MILLHOUSE_RELEASE_NO_LINUX:-}" == 1 ]]; then
+        ok "no Linux archives this run (--no-linux), so no container runtime needed"
+    elif [[ "$(uname)" == Darwin && "$(uname -m)" == arm64 ]]; then
         # The Linux archives build in their own Colima instance (scripts/release-colima)
         command -v colima >/dev/null 2>&1 && command -v limactl >/dev/null 2>&1 && ok "colima, limactl" || no "colima and limactl" "brew install colima lima docker"
     elif docker info >/dev/null 2>&1 || podman info >/dev/null 2>&1; then ok "container runtime running (Linux archives)"; else no "running Docker or Podman" "start it; or release with --no-linux"; fi

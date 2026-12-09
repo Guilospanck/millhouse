@@ -4,6 +4,7 @@
 # The local equivalent of the release workflow, end to end: checks, version bump, archives,
 # formula lint, tag, GitHub release, Homebrew tap. Run it through `just release`.
 #
+#   0. setup       `just release-setup`; anything MISSING stops the release
 #   1. preflight   clean tree, on main and level with origin, tag and release free, tools, tap access
 #   2. just check  fmt, lint, tests
 #   3. bump        Cargo.toml and Cargo.lock to the version (committed only after the build works)
@@ -69,6 +70,14 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
+
+say "release-setup"
+# The same checks as `just release-setup`: gh login, the repo is public, push access to the
+# tap, brew, pnpm, the other Mac's Rust target, Colima or Docker. Anything missing stops here.
+command -v just >/dev/null 2>&1 || die "just is required (brew install just)"
+no_linux=""
+[[ ${#linux[@]} -gt 0 ]] || no_linux=1
+MILLHOUSE_RELEASE_NO_LINUX="$no_linux" just --justfile "$repo/justfile" release-setup || die "release-setup found something missing (MISSING lines above); fix it and run again"
 
 say "preflight"
 for t in git gh just cargo pnpm brew; do command -v "$t" >/dev/null 2>&1 || die "$t is required"; done
