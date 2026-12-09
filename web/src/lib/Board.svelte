@@ -1,5 +1,6 @@
 <script lang="ts">
   import Card from './Card.svelte'
+  import { LANE_TONE, laneWeights } from './lanes'
   import { brokenEntries, groupByStatus, runnerBanner, stepLine, STATUS_LABELS, STATUSES } from './board'
   import { columnMark, dropResult, liveDrag, refusalText, type CardDrag } from './drag'
   import { filterBySearch } from './jump'
@@ -66,6 +67,9 @@
   const groups = $derived(groupByStatus(entries))
   const broken = $derived(brokenEntries(entries))
   const runnerText = $derived(runnerBanner(runner))
+  const weights = $derived(
+    laneWeights(Object.fromEntries(STATUSES.map((s) => [s, groups[s].length])) as Record<Status, number>),
+  )
   const problemsById = $derived(
     new Map(entries.flatMap((e) => (e.kind === 'ok' ? [[e.ticket.id, e.problems] as const] : []))),
   )
@@ -92,16 +96,17 @@
     {@const mark = columnMark(drag, status)}
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <section
-      class="column"
-      class:you={status === 'needs_you'}
+      class="lane"
       class:ok={mark === 'ok'}
       class:no={mark === 'no'}
+      style="flex: {weights[status]} 1 0"
       aria-label={STATUS_LABELS[status]}
       ondragover={(e) => over(e, status)}
       ondrop={(e) => drop(e, status)}
     >
       <h2>
-        {STATUS_LABELS[status]} <span class="count">{groups[status].length}</span>
+        <span class="label tone-{LANE_TONE[status]}">{STATUS_LABELS[status].toLowerCase()}</span>
+        <span class="count">{groups[status].length}</span>
       </h2>
       {#if mark === 'no' && drag}
         <p class="refusal" role="status">{refusalText(drag)}</p>
@@ -114,6 +119,7 @@
             context={contextOf(projects, ticket.project)}
             selected={ticket.id === selectedId}
             step={stepLine(runner, ticket.id)}
+            entry={runner?.tickets?.find((x) => x.id === ticket.id) ?? null}
             dragging={drag?.id === ticket.id}
             {onselect}
             ondragbegin={() => (drag = { id: ticket.id, from: ticket.status, hasPr: !!ticket.pr_url, over: null })}
@@ -127,71 +133,77 @@
 
 <style>
   .banner {
-    margin: 0 0 1rem;
-    padding: 0.6rem 0.9rem;
-    border: 1px solid #d92d20;
-    border-radius: 6px;
-    background: rgba(217, 45, 32, 0.1);
+    margin: 0 0 8px;
+    padding: 4px 8px;
+    border: 1px solid var(--fail);
+    border-radius: 4px;
   }
   .banner.notice {
-    border-color: #b54708;
-    background: rgba(181, 71, 8, 0.1);
+    border-color: var(--needs);
   }
   .banner ul {
     margin: 0.3rem 0 0;
     padding-left: 1.2rem;
   }
   .board {
-    display: grid;
-    grid-auto-flow: column;
-    grid-auto-columns: minmax(16rem, 1fr);
-    gap: 0.9rem;
-    overflow-x: auto;
-    align-items: start;
-    padding-bottom: 0.5rem;
-  }
-  .column {
-    background: var(--column);
-    border-radius: 8px;
-    padding: 0.6rem;
+    display: flex;
+    gap: 8px;
+    align-items: flex-start;
     min-width: 0;
   }
-  .column.you {
-    box-shadow: inset 0 3px 0 var(--you);
+  .lane {
+    container-type: inline-size;
+    min-width: 9ch;
+    display: flex;
+    flex-direction: column;
   }
-  .column.ok {
-    box-shadow: inset 0 0 0 2px var(--add);
-    outline: 2px dashed var(--add);
-    outline-offset: 3px;
+  .lane.ok {
+    outline: 1px dashed var(--done);
+    outline-offset: 2px;
   }
-  .column.no {
-    box-shadow: inset 0 0 0 2px var(--del);
-    outline: 2px dashed var(--del);
-    outline-offset: 3px;
+  .lane.no {
+    outline: 1px dashed var(--fail);
+    outline-offset: 2px;
   }
   .refusal {
-    margin: 0 0 0.5rem;
-    padding: 0.3rem 0.5rem;
-    border: 1px solid var(--del);
-    border-radius: 4px;
-    background: var(--card);
-    color: var(--del);
-    font-size: 0.78rem;
+    margin: 0 0 4px;
+    color: var(--fail);
   }
   h2 {
-    margin: 0 0 0.6rem;
-    font-size: 0.85rem;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--muted);
+    margin: 0 0 4px;
+    font: inherit;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .label {
+    font-weight: 700;
+  }
+  .tone-text {
+    color: var(--text);
+  }
+  .tone-work {
+    color: var(--work);
+  }
+  .tone-needs {
+    color: var(--needs);
+  }
+  .tone-review {
+    color: var(--review);
+  }
+  .tone-fail {
+    color: var(--fail);
+  }
+  .tone-done {
+    color: var(--done);
   }
   .count {
-    margin-left: 0.3rem;
-    font-weight: 400;
+    color: var(--faint);
   }
   .cards {
     display: flex;
     flex-direction: column;
-    gap: 0.5rem;
+    gap: 6px;
+    min-width: 0;
   }
 </style>

@@ -1,8 +1,7 @@
 <script lang="ts">
-  import { answerTicket } from './api'
   import { flagLabel, safePrUrl, stepTitle } from './board'
-  import { answerText } from './question'
-  import type { Context, Ticket } from './types'
+  import { LANE_TONE, cardMeta, cardState, prNumber } from './lanes'
+  import type { Context, RunnerStep, Ticket } from './types'
 
   let {
     ticket,
@@ -10,6 +9,7 @@
     context = null,
     selected = false,
     step = null,
+    entry = null,
     dragging = false,
     onselect,
     ondragbegin = () => {},
@@ -20,7 +20,10 @@
     /** The context of the ticket's project, where it runs. */
     context?: Context | null
     selected?: boolean
+    /** The full-size current-step line. */
     step?: string | null
+    /** The runner's entry for this ticket. */
+    entry?: RunnerStep | null
     /** This card is being dragged: the original is dimmed until the drop. */
     dragging?: boolean
     onselect: (id: string) => void
@@ -44,243 +47,165 @@
     ondragbegin()
   }
 
-  let typed = $state('')
-  let sending = $state(false)
-  let error = $state('')
-
-  async function send(choice: string | null) {
-    const text = answerText(choice, typed)
-    if (text === null) {
-      error = 'Type an answer of 1 to 4000 characters.'
-      return
-    }
-    sending = true
-    error = ''
-    try {
-      await answerTicket(ticket.id, text)
-      typed = ''
-    } catch (e) {
-      error = e instanceof Error ? e.message : String(e)
-    } finally {
-      sending = false
-    }
-  }
+  const state = $derived(cardState(ticket, entry))
+  const pr = $derived(safePrUrl(ticket.pr_url))
+  const title = $derived(ticket.title || '(untitled)')
 </script>
 
-<div class="wrap">
-  <button
-    class="card"
-    class:selected
-    class:dragging
-    draggable="true"
-    ondragstart={dragStart}
-    ondragend={ondragfinish}
-    onclick={() => onselect(ticket.id)} type="button">
-    <span class="head">
-      <span class="prio {ticket.priority}" title="Priority: {ticket.priority}"></span>
-      <span class="title" class:untitled={!ticket.title}>{ticket.title || '(untitled)'}</span>
-    </span>
-    <span class="meta">
-      <span class="id">{ticket.id}</span>
-      {#if ticket.project}<span>{ticket.project}</span>{/if}
-      {#if context}<span class="badge {context}">{context}</span>{/if}
-      {#if safePrUrl(ticket.pr_url)}
-        <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <a
-          class="badge pr"
-          href={safePrUrl(ticket.pr_url)}
-          target="_blank"
-          rel="noopener noreferrer"
-          onclick={(e) => e.stopPropagation()}>PR</a
-        >
-      {/if}
-      {#if problems.length > 0}
-        <span class="badge warn" title={problems.join(', ')}>{flagLabel(problems)}</span>
-      {/if}
-    </span>
-    {#if ticket.status === 'working' && step}
-      <span class="step" title={stepTitle(step)}>{step}</span>
+<button
+  class="card"
+  class:selected
+  class:dragging
+  style="--bar: var(--{LANE_TONE[ticket.status] === 'text' ? 'faint' : LANE_TONE[ticket.status]})"
+  draggable="true"
+  title={title}
+  ondragstart={dragStart}
+  ondragend={ondragfinish}
+  onclick={() => onselect(ticket.id)}
+  type="button">
+  <span class="c-title" class:untitled={!ticket.title}>{title}</span>
+  <span class="c-state tone-{state.tone}">
+    {#if state.spin}<span class="spin"></span>{:else}{state.glyph}{/if}
+    {state.text}
+  </span>
+  <span class="c-meta">
+    {cardMeta(ticket)}
+    {#if context}<span class="ctx {context}">{context}</span>{/if}
+    {#if pr}
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <a
+        class="pr"
+        href={pr}
+        target="_blank"
+        rel="noopener noreferrer"
+        onclick={(e) => e.stopPropagation()}>PR{prNumber(ticket.pr_url) === null ? '' : ` #${prNumber(ticket.pr_url)}`} ↗</a
+      >
     {/if}
-    {#if ticket.tags.length > 0}
-      <span class="tags">
-        {#each ticket.tags as tag (tag)}<span class="tag">{tag}</span>{/each}
-      </span>
-    {/if}
-  </button>
-  {#if ticket.status === 'needs_you' && ticket.question}
-    <div class="ask">
-      <p class="question">{ticket.question.text}</p>
-      {#if ticket.question.choices.length > 0}
-        <div class="choices">
-          {#each ticket.question.choices as choice, i (i)}
-            <button type="button" class="choice" disabled={sending} onclick={() => send(choice)}
-              >{choice}</button
-            >
-          {/each}
-        </div>
-      {/if}
-      <textarea
-        rows="2"
-        placeholder="Your answer"
-        aria-label="Your answer"
-        bind:value={typed}
-        disabled={sending}
-      ></textarea>
-      <button type="button" class="send" disabled={sending} onclick={() => send(null)}>Send</button>
-      {#if error}<p class="error" role="alert">{error}</p>{/if}
-    </div>
+  </span>
+  {#if problems.length > 0}
+    <span class="c-meta flag" title={problems.join(', ')}>{flagLabel(problems)}</span>
   {/if}
-</div>
+  {#if ticket.status === 'working' && step}
+    <span class="c-meta" title={stepTitle(step)}>{step}</span>
+  {/if}
+</button>
 
 <style>
-  .wrap {
-    display: flex;
-    flex-direction: column;
-    gap: 0.3rem;
-  }
-  .ask {
-    display: flex;
-    flex-direction: column;
-    gap: 0.4rem;
-    padding: 0.6rem 0.7rem;
-    border: 1px solid var(--accent);
-    border-radius: 6px;
-    background: var(--card);
-    min-width: 0;
-  }
-  .question {
-    margin: 0;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
-  .choices {
-    display: flex;
-    flex-direction: column;
-    gap: 0.3rem;
-  }
-  .choice,
-  .send {
-    padding: 0.3rem 0.5rem;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    background: var(--card);
-    color: inherit;
-    font: inherit;
-    text-align: left;
-    overflow-wrap: anywhere;
-    cursor: pointer;
-  }
-  .send {
-    align-self: flex-start;
-  }
-  .choice:hover,
-  .send:hover {
-    border-color: var(--accent);
-  }
-  textarea {
-    width: 100%;
-    box-sizing: border-box;
-    font: inherit;
-    resize: vertical;
-  }
-  .error {
-    margin: 0;
-    font-size: 0.78rem;
-    color: #b42318;
-    overflow-wrap: anywhere;
-  }
-  .step {
-    font-size: 0.75rem;
-    color: var(--muted, inherit);
-    font-family: ui-monospace, monospace;
-    overflow-wrap: anywhere;
-  }
   .card {
-    display: flex;
-    flex-direction: column;
-    gap: 0.4rem;
+    position: relative;
+    display: block;
     width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
     text-align: left;
-    padding: 0.6rem 0.7rem;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    background: var(--card);
-    color: inherit;
+    padding: 2px 6px 3px 8px;
+    border: 1px solid var(--frame);
+    border-radius: 4px;
+    color: var(--text);
     font: inherit;
     cursor: pointer;
+  }
+  .card::before {
+    content: '';
+    position: absolute;
+    left: -1px;
+    top: -1px;
+    bottom: -1px;
+    width: 3px;
+    border-radius: 4px 0 0 4px;
+    background: var(--bar);
   }
   .card:hover,
   .card.selected {
-    border-color: var(--accent);
+    border-color: var(--focus);
   }
   .card.dragging {
     opacity: 0.35;
   }
-  .head {
-    display: flex;
-    gap: 0.5rem;
-    align-items: baseline;
+  .c-title {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow: hidden;
+    font-family: var(--sans);
+    color: var(--text);
+    overflow-wrap: normal;
+    word-break: normal;
+    hyphens: none;
   }
-  .title {
-    font-weight: 600;
-    overflow-wrap: anywhere;
+  .card.selected .c-title {
+    color: var(--bright);
+    font-weight: 700;
   }
   .untitled {
     font-style: italic;
-    color: var(--muted);
   }
-  .prio {
-    flex: none;
-    width: 0.6rem;
-    height: 0.6rem;
-    border-radius: 50%;
-    background: var(--muted);
+  .c-state,
+  .c-meta {
+    display: none;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
-  .prio.urgent {
-    background: #d92d20;
+  .c-meta {
+    color: var(--faint);
   }
-  .prio.high {
-    background: #f79009;
+  .tone-needs {
+    color: var(--needs);
   }
-  .prio.normal {
-    background: #2e90fa;
+  .tone-work {
+    color: var(--work);
   }
-  .prio.low {
-    background: #98a2b3;
+  .tone-review {
+    color: var(--review);
   }
-  .meta,
-  .tags {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.35rem;
-    font-size: 0.78rem;
-    color: var(--muted);
+  .tone-done {
+    color: var(--done);
   }
-  .id {
-    font-family: ui-monospace, monospace;
+  .tone-fail {
+    color: var(--fail);
   }
-  .badge,
-  .tag {
-    padding: 0 0.4rem;
-    border-radius: 999px;
-    border: 1px solid var(--border);
+  .tone-faint {
+    color: var(--faint);
   }
-  .badge.work {
-    color: #2e90fa;
-    border-color: #2e90fa;
+  .tone-text {
+    color: var(--text);
   }
-  .badge.personal {
-    color: #7a5af8;
-    border-color: #7a5af8;
-  }
-  .badge.pr {
-    color: var(--accent);
-    border-color: var(--accent);
+  .pr {
+    color: var(--review);
     text-decoration: none;
   }
-  .badge.warn {
-    color: #b54708;
-    border-color: #f79009;
-    background: rgba(247, 144, 9, 0.12);
+  .ctx.work {
+    color: var(--work);
+  }
+  .ctx.personal {
+    color: var(--review);
+  }
+  .flag {
+    color: var(--code);
+  }
+  @container (min-width: 120px) {
+    .c-title {
+      -webkit-line-clamp: 1;
+      line-clamp: 1;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+      display: block;
+    }
+    .c-state {
+      display: block;
+    }
+  }
+  @container (min-width: 210px) {
+    .c-title {
+      white-space: normal;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      line-clamp: 2;
+    }
+    .c-meta {
+      display: block;
+    }
   }
 </style>

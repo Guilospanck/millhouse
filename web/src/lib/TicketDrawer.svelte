@@ -3,6 +3,7 @@
   const PRIORITIES = ['urgent', 'high', 'normal', 'low'] as const
   import { untrack } from 'svelte'
   import Live from './Live.svelte'
+  import Ask from './Ask.svelte'
   import Plan from './Plan.svelte'
   import { latestWins } from './latest'
   import TokenBox from './TokenBox.svelte'
@@ -389,6 +390,8 @@
     <span class="id">{current.id}</span>
     <button type="button" onclick={requestClose} aria-label="Close">Close</button>
   </header>
+
+  <Ask ticket={current} />
 
   <Plan {plan} {entry} status={current.status} />
 
