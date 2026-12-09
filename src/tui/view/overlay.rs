@@ -243,21 +243,44 @@ fn wrap(text: &str, w: usize, indent: &str) -> Vec<String> {
     out
 }
 
-/// `wrap`, but a word longer than a line (a URL) is cut into pieces that fit.
+/// `wrap`, but never splits a word that fits on a full row (a URL): such a word goes on a row
+/// of its own, without the indent if it needs the room. Only a word longer than `w` is cut.
 fn wrap_hard(text: &str, w: usize, indent: &str) -> Vec<String> {
-    let piece = w.saturating_sub(indent.chars().count()).max(1);
-    let spaced: Vec<String> = text
-        .split_whitespace()
-        .flat_map(|word| {
+    let w = w.max(1);
+    let mut rows: Vec<String> = vec![];
+    let mut cur = String::new();
+    let mut started = false;
+    for word in text.split_whitespace() {
+        let len = word.chars().count();
+        if started && cur.chars().count() + 1 + len <= w {
+            cur.push(' ');
+            cur.push_str(word);
+            continue;
+        }
+        if started {
+            rows.push(std::mem::take(&mut cur));
+            started = false;
+        }
+        if len > w {
             let cs: Vec<char> = word.chars().collect();
-            if cs.len() <= piece {
-                vec![word.to_string()]
+            let mut chunks = cs.chunks(w);
+            let last = chunks.next_back().map(|c| c.iter().collect::<String>());
+            rows.extend(chunks.map(|c| c.iter().collect::<String>()));
+            cur = last.unwrap_or_default();
+        } else {
+            let pre = if rows.is_empty() { "" } else { indent };
+            cur = if pre.chars().count() + len <= w {
+                format!("{pre}{word}")
             } else {
-                cs.chunks(piece).map(|c| c.iter().collect()).collect()
-            }
-        })
-        .collect();
-    wrap(&spaced.join(" "), w, indent)
+                word.to_string()
+            };
+        }
+        started = true;
+    }
+    if started || rows.is_empty() {
+        rows.push(cur);
+    }
+    rows
 }
 
 /// The remove-project popup: what goes, what stays, and the prompt or the progress. Every
@@ -845,6 +868,16 @@ mod tests {
             .map(|l| l.trim_matches(|c: char| c == '│' || c.is_whitespace()))
             .collect();
         assert!(joined.contains(&url), "{s}");
+    }
+
+    #[test]
+    fn wrap_hard_keeps_a_url_that_fits_a_row_in_one_piece() {
+        let url = "https://github.com/settings/personal-access-tokens";
+        let rows = wrap_hard(&format!("- revoke it at {url}"), 50, "  ");
+        assert!(rows.iter().any(|r| r.trim() == url), "{rows:?}");
+        assert!(rows.iter().all(|r| r.chars().count() <= 50), "{rows:?}");
+        let rows = wrap_hard(&format!("- {}", "x".repeat(120)), 50, "  ");
+        assert!(rows.len() >= 3 && rows.iter().all(|r| r.chars().count() <= 50), "{rows:?}");
     }
 
     #[test]
