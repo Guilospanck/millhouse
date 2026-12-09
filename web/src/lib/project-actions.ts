@@ -19,15 +19,18 @@ export interface RemoveBox {
   state: RemoveState
 }
 
+/** The string entries of a list; anything else (or a non-list) counts as absent. */
+const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [])
+
 /** The box for a removal preview; null without the project or the confirm code. */
 export function removeBox(p: Partial<RemovalPreview>): RemoveBox | null {
   if (!p.project || !p.confirm_code) return null
   return {
     project: p.project,
     code: p.confirm_code,
-    deletes: (p.deletes ?? []).map(clean),
-    keeps: (p.keeps ?? []).map(clean),
-    unfinished: p.unfinished === undefined ? null : clean(p.unfinished),
+    deletes: strings(p.deletes).map(clean),
+    keeps: strings(p.keeps).map(clean),
+    unfinished: typeof p.unfinished === 'string' ? clean(p.unfinished) : null,
     typed: '',
     wrong: false,
     state: { kind: 'asking' },

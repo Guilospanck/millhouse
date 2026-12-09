@@ -7,6 +7,8 @@ describe('project actions', () => {
     const b = removeBox({ project: 'bob', confirm_code: 'c', deletes: ['a\u0007'], keeps: ['k'] })
     expect(b).toMatchObject({ project: 'bob', code: 'c', deletes: ['a'], keeps: ['k'], unfinished: null, typed: '', wrong: false, state: { kind: 'asking' } })
     expect(removeBox({ project: 'bob' })).toBeNull()
+    const odd = removeBox({ project: 'bob', confirm_code: 'c', deletes: ['a', 7, null], keeps: [{}, 'k'], unfinished: 5 } as never)
+    expect(odd).toMatchObject({ deletes: ['a'], keeps: ['k'], unfinished: null })
   })
   it('confirm needs the exact name', () => {
     const b = removeBox({ project: 'bob', confirm_code: 'c' })!
