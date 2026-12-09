@@ -76,5 +76,6 @@ describe('board-nav', () => {
   it('the board follows a selected ticket', () => {
     expect(filterAfterSelect(null, 'p')).toBeNull()
     expect(filterAfterSelect('q', 'p')).toBe('p')
+    expect(filterAfterSelect('q', null)).toBe('q')
   })
 })

@@ -81,7 +81,7 @@ export function keyedTicket(
 
 /** Selecting a ticket makes the board follow: no filter stays none, else the ticket's project. */
 export function filterAfterSelect(filter: string | null, ticketProject: string | null): string | null {
-  return filter === null ? null : ticketProject
+  return filter === null ? null : (ticketProject ?? filter)
 }
 
 /** ctrl-h/j/k/l: the visible part in that direction, or null. */
