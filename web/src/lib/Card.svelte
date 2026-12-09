@@ -129,6 +129,7 @@
     -webkit-line-clamp: 2;
     line-clamp: 2;
     overflow: hidden;
+    text-overflow: ellipsis;
     font-family: var(--sans);
     color: var(--text);
     overflow-wrap: normal;
