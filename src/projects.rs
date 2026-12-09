@@ -24,7 +24,10 @@ use tokio::sync::broadcast;
 
 mod removal;
 
-pub use removal::{CODE_LIFE, CODE_REFUSED, ConfirmCodes, REVOKE_LINE, RemovalPreview, Removed};
+pub use removal::{
+    CODE_LIFE, CODE_REFUSED, ConfirmCodes, REVOKE_LINE, RemovalPreview, Removed,
+    removal_timeout_note, removal_wait,
+};
 
 pub const PROJECTS_DIR: &str = "projects";
 pub const DESCRIPTION_MAX_CHARS: usize = 4000;

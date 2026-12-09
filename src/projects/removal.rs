@@ -212,6 +212,31 @@ fn id_project(id: &str) -> Option<&str> {
     id.split_once('/').map(|(p, _)| p)
 }
 
+/// osh calls a client waits for in a removal's sandbox step: delete the sandbox, or for a
+/// shared one list, cancel jobs, clean each ticket and remove the clone. A removal of
+/// more tickets than this covers can outlast `removal_wait`; the client then says so.
+const SANDBOX_CALLS_COVERED: u32 = 8;
+/// Time for the files step and for network and scheduling slack.
+const REMOVAL_SLACK: Duration = Duration::from_secs(60);
+
+/// How long a client waits for a removal: longer than the server's own bound, which is
+/// the runs-stop wait, the sandbox step's osh calls (each up to the osh call limit), the
+/// secret call and the files step.
+pub fn removal_wait() -> Duration {
+    crate::runner::PROJECT_STOP_WAIT
+        + crate::osh::CALL_TIMEOUT * SANDBOX_CALLS_COVERED
+        + crate::github_token::SECRET_LIMIT
+        + REMOVAL_SLACK
+}
+
+/// What a client says when it stopped waiting for a removal: the server may be done by now.
+pub fn removal_timeout_note(project: &str) -> String {
+    format!(
+        "no answer yet: the removal of {project} may still be finishing on the server; \
+         check `millhouse project list`, or run the removal again"
+    )
+}
+
 /// The project file of `name`; a file that cannot be parsed is `Unreadable`, saying why.
 fn read_for_removal(
     dir: &std::path::Path,
@@ -729,6 +754,23 @@ mod tests {
             next_number: 13,
             unfinished: None,
         }
+    }
+
+    #[test]
+    fn the_client_wait_outlasts_the_servers_bound() {
+        let bound = crate::runner::PROJECT_STOP_WAIT
+            + crate::osh::CALL_TIMEOUT * 3
+            + crate::github_token::SECRET_LIMIT;
+        assert!(removal_wait() > bound, "{:?}", removal_wait());
+        assert!(removal_wait() > Duration::from_secs(360));
+    }
+
+    #[test]
+    fn the_timeout_note_says_it_may_still_be_finishing() {
+        let m = removal_timeout_note("bob");
+        assert!(m.contains("may still be finishing"), "{m}");
+        assert!(m.contains("millhouse project list"), "{m}");
+        assert!(m.contains("run the removal again"), "{m}");
     }
 
     #[test]

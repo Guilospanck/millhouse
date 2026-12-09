@@ -33,7 +33,6 @@ const PROJECT_WAIT: Duration = Duration::from_secs(90);
 /// a margin so the real row message is not lost to a client timeout.
 const AGENT_SETUP_WAIT: Duration = Duration::from_secs(3600);
 /// A project removal on the server (stopping agents, deleting the sandbox and files).
-const REMOVE_WAIT: Duration = Duration::from_secs(360);
 /// The most a plain reply may hold.
 const REPLY_MAX: usize = 32 << 20;
 /// The most one SSE line or event may hold before the stream is given up and reopened.
@@ -123,9 +122,23 @@ impl ApiErr {
 }
 
 /// What a transport error says, without reqwest's text (which names the URL).
+const TIMEOUT_TEXT: &str = "the server did not answer in time";
+
+/// A removal call that timed out: the server may still be finishing it.
+fn removal_timeout(e: ApiErr, project: &str) -> ApiErr {
+    if e.status.is_none() && e.message == TIMEOUT_TEXT {
+        ApiErr {
+            status: None,
+            message: crate::projects::removal_timeout_note(project),
+        }
+    } else {
+        e
+    }
+}
+
 fn transport_text(e: &reqwest::Error) -> String {
     if e.is_timeout() {
-        "the server did not answer in time".into()
+        TIMEOUT_TEXT.into()
     } else if e.is_connect() {
         "server not reachable".into()
     } else if e.is_body() || e.is_decode() {
@@ -632,9 +645,10 @@ impl Api {
             reqwest::Method::DELETE,
             &format!("/api/projects/{project}"),
             Some(&body),
-            REMOVE_WAIT,
+            crate::projects::removal_wait(),
         )
         .await
+        .map_err(|e| removal_timeout(e, project))
     }
 
     /// Add a comment to a ticket.
@@ -1016,6 +1030,26 @@ pub fn spawn_live_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_timed_out_removal_says_it_may_still_be_finishing() {
+        let e = removal_timeout(
+            ApiErr {
+                status: None,
+                message: TIMEOUT_TEXT.into(),
+            },
+            "bob",
+        );
+        assert!(e.message.contains("may still be finishing"), "{e}");
+        let other = removal_timeout(
+            ApiErr {
+                status: Some(502),
+                message: "osh refused".into(),
+            },
+            "bob",
+        );
+        assert_eq!(other.message, "osh refused");
+    }
 
     #[test]
     fn a_message_waits_longer_than_the_server_may_take() {

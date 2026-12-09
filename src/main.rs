@@ -313,8 +313,6 @@ const ANSWER_WAIT: Duration = Duration::from_secs(30);
 const ANSWER_REPLY_MAX: u64 = 1 << 20;
 /// Above `gh`'s own 60 second limit on the server.
 const PROJECT_WAIT: Duration = Duration::from_secs(90);
-/// Above the server's stop wait, osh call limit and secret limit together.
-const REMOVE_WAIT: Duration = Duration::from_secs(360);
 
 /// Sends one request to the running server; a non 2xx reply becomes the server's `error`
 /// text. Returns the parsed JSON body.
@@ -465,6 +463,18 @@ fn removal_text(v: &serde_json::Value) -> String {
     out
 }
 
+/// The error of a removal call; when we stopped waiting, the server may still be at it.
+fn remove_failure_text(name: &str, error: &str) -> String {
+    if error.contains("did not answer in") {
+        format!(
+            "{error}\n{}",
+            millhouse::projects::removal_timeout_note(name)
+        )
+    } else {
+        error.to_string()
+    }
+}
+
 /// Without a terminal and without `--yes` a removal is refused.
 fn remove_refusal(yes: bool, interactive: bool) -> Option<&'static str> {
     (!yes && !interactive)
@@ -501,7 +511,7 @@ async fn remove_project(name: &str, yes: bool) -> std::io::Result<ExitCode> {
         "DELETE",
         &format!("/api/projects/{name}"),
         Some(&body),
-        REMOVE_WAIT,
+        millhouse::projects::removal_wait(),
     )
     .await
     {
@@ -510,7 +520,7 @@ async fn remove_project(name: &str, yes: bool) -> std::io::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Err(e) => {
-            eprintln!("{e}");
+            eprintln!("{}", remove_failure_text(name, &e.to_string()));
             Ok(ExitCode::FAILURE)
         }
     }
@@ -1003,6 +1013,18 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(sent).unwrap(),
             body
         );
+    }
+
+    #[test]
+    fn a_removal_that_timed_out_says_it_may_still_be_finishing() {
+        let t = remove_failure_text(
+            "bob",
+            "cannot reach the server on port 1: the server did not answer in 700 seconds",
+        );
+        assert!(t.contains("may still be finishing"), "{t}");
+        assert!(t.contains("millhouse project list"), "{t}");
+        let plain = remove_failure_text("bob", "osh refused");
+        assert_eq!(plain, "osh refused");
     }
 
     #[test]
