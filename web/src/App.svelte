@@ -745,8 +745,13 @@
   style:--detw={selected?.kind === 'ok' && !narrow ? '340px' : '0px'}
 >
   <div class="layout">
-    <Pane class="rail" title="projects" focused={focus === 'projects'}>
-      {#snippet right()}[{/snippet}
+    <Pane
+      class="rail"
+      title={narrow ? '⌂' : 'projects'}
+      label="projects"
+      focused={focus === 'projects'}
+    >
+      {#snippet right()}{#if !narrow}[{/if}{/snippet}
       <div class="railbody">
         <ProjectList
           {projects}

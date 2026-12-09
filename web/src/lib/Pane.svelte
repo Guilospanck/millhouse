@@ -3,6 +3,7 @@
 
   let {
     title,
+    label,
     sub,
     focused = false,
     tone = null,
@@ -11,6 +12,8 @@
     class: extra = '',
   }: {
     title: string
+    /** Accessible name when the shown title is only a glyph. */
+    label?: string
     sub?: string
     focused?: boolean
     tone?: 'needs' | null
@@ -20,8 +23,8 @@
   } = $props()
 </script>
 
-<section class="pane {extra}" class:on={focused} class:needs={tone === 'needs'} aria-label={title}>
-  <h2>{title}{#if sub} · {sub}{/if}</h2>
+<section class="pane {extra}" class:on={focused} class:needs={tone === 'needs'} aria-label={label ?? title}>
+  <h2>{title}{#if sub}{' · ' + sub}{/if}</h2>
   {#if right}<span class="fk">{@render right()}</span>{/if}
   {@render children()}
 </section>
@@ -59,6 +62,9 @@
   }
   .pane.needs > h2 {
     color: var(--needs);
+  }
+  .fk:empty {
+    display: none;
   }
   .fk {
     position: absolute;
