@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte'
-  import { ApiError, getRunnerStatus, handBack, listProjects, listTickets, queue, setAskBefore, setStatus, unqueue } from './lib/api'
+  import { ApiError, getCostToday, getRunnerStatus, getUsage, handBack, listProjects, listTickets, queue, setAskBefore, setStatus, unqueue } from './lib/api'
   import { askBeforeText, handBackText, NO_PR, NO_TICKET_IN_LIVE, prOpening, runMove } from './lib/actions'
   import { agentRows, selectAgent } from './lib/agents'
   import { filterAfterSelect, firstCard, focusPart, keyedTicket, stepCard, stepLane, stepProject, stepProjectRow } from './lib/board-nav'
@@ -30,9 +30,10 @@
   import NewProject from './lib/NewProject.svelte'
   import NewTicket from './lib/NewTicket.svelte'
   import ProjectList from './lib/ProjectList.svelte'
+  import Usage from './lib/Usage.svelte'
   import TicketDrawer from './lib/TicketDrawer.svelte'
   import type { EventsStatus } from './lib/events'
-  import type { ProjectEntry, RunnerStatus, Status, Ticket, TicketEntry } from './lib/types'
+  import type { CostToday, ProjectEntry, RunnerStatus, Status, Ticket, TicketEntry, UsageReading } from './lib/types'
 
   let entries = $state<TicketEntry[]>([])
   let runner = $state<RunnerStatus | null>(null)
@@ -40,6 +41,9 @@
   let stream = $state<EventsStatus>('connected')
   let selectedId = $state<string | null>(null)
   let projects = $state<ProjectEntry[]>([])
+  let usage = $state<Partial<UsageReading> | null>(null)
+  let cost = $state<CostToday | null>(null)
+  let now = $state(Date.now())
   let projectFilter = $state<string | null>(null)
   let creating = $state(false)
   let creatingProject = $state(false)
@@ -448,6 +452,26 @@
     },
     () => {},
   )
+  // Usage and cost are secondary: a failed fetch keeps the last known value.
+  const fetchUsage = latestWins(
+    getUsage,
+    (u) => (usage = u),
+    () => {},
+  )
+  const fetchCost = latestWins(
+    getCostToday,
+    (c) => (cost = c),
+    () => {},
+  )
+  function refreshUsage() {
+    now = Date.now()
+    void fetchUsage()
+    void fetchCost()
+  }
+  onMount(() => {
+    const timer = setInterval(refreshUsage, 60_000)
+    return () => clearInterval(timer)
+  })
   // While any ticket is working or a drawer is open, poll the runner status so the step line and chat stay fresh.
   const anyWorking = $derived(entries.some((e) => e.kind === 'ok' && e.ticket.status === 'working'))
   // An open drawer needs the runner's chat (queued messages, kept session) and its entry too.
@@ -464,6 +488,7 @@
     loaded = true
     void fetchRunner()
     void fetchProjects()
+    refreshUsage()
     return fetchList()
   }
 
@@ -527,12 +552,18 @@
   {#if flashText}
     <p class="flash" role="status">{flashText}</p>
   {/if}
-  <ProjectList
-    {projects}
-    selected={projectFilter}
-    onselect={(n) => (projectFilter = n)}
-    onpart={() => (focus = 'projects')}
-  />
+  <div class="layout">
+  <div class="rail">
+    <ProjectList
+      {projects}
+      selected={projectFilter}
+      onselect={(n) => (projectFilter = n)}
+      onpart={() => (focus = 'projects')}
+    />
+    <div class="grow"></div>
+    <Usage reading={usage} {cost} {now} />
+  </div>
+  <div class="main-col">
   <Board
     {entries}
     {projects}
@@ -544,6 +575,8 @@
     onnext={nextTicket}
     onpart={() => (focus = 'board')}
   />
+  </div>
+  </div>
 </main>
 
 <Toasts toasts={shownToasts} onpick={pickToast} ondismiss={dismissToast} />
@@ -690,6 +723,39 @@
   }
   .active {
     color: var(--text);
+  }
+  .layout {
+    display: flex;
+    gap: 1rem;
+  }
+  .rail {
+    width: 232px;
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+    min-height: 0;
+  }
+  .rail :global(.projects) {
+    flex-direction: column;
+    flex-wrap: nowrap;
+    margin: 0;
+  }
+  .rail :global(.projects button) {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    width: 100%;
+    text-align: left;
+    gap: 0.1rem;
+  }
+  .rail :global(.projects .muted) {
+    margin-left: 0;
+    font-size: 0.75rem;
+  }
+  .main-col {
+    flex: 1;
+    min-width: 0;
   }
   .part {
     display: contents;
