@@ -129,15 +129,18 @@ impl Layout {
         !self.hidden.contains(&p)
     }
 
-    /// A missing or unreadable file gives the default layout.
+    /// A missing or unreadable file gives the default layout. The app starts on the
+    /// projects part, or on the board when the projects part is hidden.
     pub fn load(home: &Path) -> Layout {
         let mut l = Layout::default();
-        let Ok(text) = std::fs::read_to_string(home.join("tui.toml")) else {
-            return l;
-        };
-        if let Ok(f) = toml::from_str::<File>(&text) {
+        if let Ok(text) = std::fs::read_to_string(home.join("tui.toml"))
+            && let Ok(f) = toml::from_str::<File>(&text)
+        {
             l.hidden = f.hidden.into_iter().filter(|p| *p != Part::Live).collect();
             l.sizes = f.sizes;
+        }
+        if l.visible(Part::Left) {
+            l.focus = Part::Left;
         }
         l
     }
@@ -217,13 +220,28 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         let back = Layout::load(d.path());
         assert_eq!(back.hidden, l.hidden);
+        // the projects part is hidden, so the app starts on the board
+        assert_eq!(back.focus, Part::Board);
         // saving again over the existing file works and leaves no temp file
         l.save(d.path()).unwrap();
         assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
         assert_eq!(
             Layout::load(tempfile::tempdir().unwrap().path()),
-            Layout::default()
+            Layout {
+                focus: Part::Left,
+                ..Layout::default()
+            }
         );
+    }
+
+    #[test]
+    fn the_app_starts_on_the_projects_part() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(Layout::load(d.path()).focus, Part::Left);
+        let mut l = Layout::default();
+        l.toggle(Part::Details);
+        l.save(d.path()).unwrap();
+        assert_eq!(Layout::load(d.path()).focus, Part::Left);
     }
 
     #[test]
