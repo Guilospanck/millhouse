@@ -64,7 +64,9 @@
   ondragend={ondragfinish}
   onclick={() => onselect(ticket.id)}
   type="button">
-  <span class="c-title" class:untitled={!ticket.title}>{title}</span>
+  <span class="c-title" class:untitled={!ticket.title}
+    >{#if problems.length > 0}<span class="mark" title={problems.join(', ')} aria-label="problems">⚠</span>{/if}{title}</span
+  >
   <span class="c-state tone-{state.tone}">
     {#if state.spin}<span class="spin"></span>{:else}{state.glyph}{/if}
     {state.text}
@@ -184,8 +186,12 @@
   .ctx.personal {
     color: var(--review);
   }
-  .flag {
+  .flag,
+  .mark {
     color: var(--code);
+  }
+  .mark {
+    margin-right: 3px;
   }
   @container (min-width: 120px) {
     .c-title {

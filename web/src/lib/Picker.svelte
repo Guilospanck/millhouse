@@ -12,6 +12,7 @@
     onnew,
     onpick,
     placeholder = '',
+    open = $bindable(false),
   }: {
     value: string
     items: PickItem[]
@@ -22,10 +23,11 @@
     onnew?: (query: string) => void
     onpick?: (value: string) => void
     placeholder?: string
+    /** Whether the list is showing. */
+    open?: boolean
   } = $props()
 
   const uid = $props.id()
-  let open = $state(false)
   let query = $state('')
   let active = $state(0)
 
@@ -78,6 +80,7 @@
 </script>
 
 <div class="picker">
+  <div class="box">
   <input
     class="field"
     role="combobox"
@@ -98,6 +101,7 @@
     {oninput}
   />
   <span class="caret" aria-hidden="true">▾</span>
+  </div>
   {#if open}
     <div class="list">
       <div class="head">{pickerHeader(shown.length, items.length, noun, query)}</div>
@@ -155,7 +159,6 @@
 
 <style>
   .picker {
-    position: relative;
     display: block;
   }
   .field {
@@ -183,12 +186,12 @@
     color: var(--faint);
     pointer-events: none;
   }
+  .box {
+    position: relative;
+  }
+  /* In the flow: the fields below move down while the list is open (A2). */
   .list {
-    position: absolute;
-    z-index: 30;
-    top: calc(100% + 2px);
-    left: 0;
-    right: 0;
+    margin-top: 2px;
     box-sizing: border-box;
     background: var(--bg);
     border: 1px solid var(--focus);

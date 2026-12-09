@@ -18,3 +18,20 @@ export function askHint(n: number): string {
   const list = n === 1 ? nums[0] : `${nums.slice(0, -1).join(', ')} or ${nums[n - 1]}`
   return `press ${list}, or type`
 }
+
+/** The choice a 1 to 9 key answers, or null when the key is not for the ask box right now. */
+export function answerChoice(k: {
+  key: string
+  ctrl: boolean
+  meta: boolean
+  alt: boolean
+  /** Focus is in an input, textarea or terminal. */
+  typing: boolean
+  /** A session or an overlay has the keys. */
+  blocked: boolean
+  choices: string[]
+}): string | null {
+  if (k.typing || k.blocked || k.ctrl || k.meta || k.alt) return null
+  if (!/^[1-9]$/.test(k.key)) return null
+  return k.choices[Number(k.key) - 1] ?? null
+}

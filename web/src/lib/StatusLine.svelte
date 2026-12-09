@@ -27,7 +27,9 @@
     <span class="work">● {counts.working} working</span>
     <span class="cost">{cost} today</span>
   </span>
-  <span class="flash" role="status">{flash ?? ''}</span>
+  <span class="flash-slot" role="status">
+    {#if flash}<span class="flash" title={flash}>{flash}</span>{/if}
+  </span>
   <span class="right">
     {#each hints as h (h.keys)}
       {#if h.action}
@@ -52,7 +54,8 @@
     gap: 16px;
     min-width: 0;
     white-space: nowrap;
-    overflow: hidden;
+    overflow: visible;
+    position: relative;
   }
   .left {
     display: flex;
@@ -75,11 +78,23 @@
       display: none;
     }
   }
-  .flash {
+  .flash-slot {
     flex: 1;
     min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
+  }
+  /* The whole text: a bar over the status line that grows upward and wraps. */
+  .flash {
+    position: absolute;
+    z-index: 20;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    box-sizing: border-box;
+    padding: 2px 8px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    background: var(--bg);
+    border-top: 1px solid var(--frame);
     color: var(--bright);
   }
   .needs {

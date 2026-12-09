@@ -51,6 +51,7 @@
     onmoved = () => {},
     dirty = $bindable(false),
     escapeEnabled = true,
+    keysOn = true,
     editFocus = $bindable(false),
     chat = null,
     active = false,
@@ -72,6 +73,8 @@
     dirty?: boolean
     /** False while a layer on top (the new-ticket form) owns Escape. */
     escapeEnabled?: boolean
+    /** False while a session or an overlay has the keys: the ask box's number keys wait. */
+    keysOn?: boolean
     /** Set by the `e` key: the title field takes the focus, then this resets. */
     editFocus?: boolean
     /** The runner's chat for this ticket (queued messages, kept session). */
@@ -397,7 +400,7 @@
   <div class="title sans">{current.title || '(untitled)'}</div>
 
   {#key current.id}
-    <Ask ticket={current} />
+    <Ask ticket={current} {keysOn} />
   {/key}
 
   {#if flagged}

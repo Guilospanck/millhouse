@@ -51,6 +51,7 @@
     if (confirmDiscard(dirty)) oncancel()
   }
   // A ticket names a registered project and runs in that project's context.
+  let pickerOpen = $state(false)
   const projectError = $derived(unknownProject(project, projects.map((p) => p.name)))
   const ready = $derived(title.trim() !== '' && project.trim() !== '' && projectError === null)
 
@@ -103,9 +104,10 @@
           label="Project"
           newLabel="new project"
           onnew={onnewproject}
+          bind:open={pickerOpen}
         />
       </div>
-      {#if projectError}<p class="err" role="alert">{projectError}</p>{/if}
+      {#if projectError && !pickerOpen}<p class="err" role="alert">{projectError}</p>{/if}
       <label class="row"><span class="lab">tags</span><input class="fld" placeholder="comma separated" bind:value={tags} /></label>
       <div class="row"><span class="lab">priority</span><Cycle values={PRIORITIES} value={priority} label="Priority" onchange={(v) => (priority = v as Priority)} /></div>
       <label class="row"><span class="lab">description</span><textarea class="fld sans" rows="6" bind:value={description}></textarea></label>

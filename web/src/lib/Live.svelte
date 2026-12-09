@@ -564,11 +564,11 @@
         </ul>
       {/if}
       {#if hint.kind === 'refused' || hint.kind === 'answer'}<p class="muted">{hint.text.replace(/^> /, '')}</p>{/if}
-      <label class="pick" class:off={!canType}>
+      <label class="pick btn" class:off={!canType}>
         <input type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple disabled={!canType} onchange={onPick} />
         Add image
       </label>
-      <button type="submit" disabled={!canType || composer.sending || (isBlank(composer.draft) && composer.images.length === 0)}>Send</button>
+      <button type="submit" class="btn go" disabled={!canType || composer.sending || (isBlank(composer.draft) && composer.images.length === 0)}>Send</button>
       {#if composer.error}<p class="error" role="alert">{composer.error}</p>{/if}
       {#if notice}<p class="muted" role="status">{notice}</p>{/if}
     </form>
@@ -826,7 +826,21 @@
     width: 100%;
     box-sizing: border-box;
     font: inherit;
+    font-family: var(--sans);
+    color: var(--bright);
+    background: none;
+    border: 1px solid var(--frame);
+    border-radius: 3px;
+    padding: 6px 8px;
     resize: vertical;
+  }
+  textarea:disabled {
+    background: none;
+    color: var(--faint);
+    cursor: not-allowed;
+  }
+  textarea::placeholder {
+    color: var(--faint);
   }
   form.dragging textarea {
     outline: 2px dashed currentColor;
@@ -866,9 +880,8 @@
     opacity: 0;
   }
   .pick {
+    position: relative;
     cursor: pointer;
-    text-decoration: underline;
-    font-size: 0.9em;
   }
   .pick.off {
     opacity: 0.5;

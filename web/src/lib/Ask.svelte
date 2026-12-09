@@ -1,11 +1,12 @@
 <script lang="ts">
   import { answerTicket } from './api'
-  import { answerText, askHint } from './question'
+  import { answerChoice, answerText, askHint } from './question'
+  import { isTextTarget } from './keymap'
   import { age } from './usage'
   import Pane from './Pane.svelte'
   import type { Ticket } from './types'
 
-  let { ticket }: { ticket: Ticket } = $props()
+  let { ticket, keysOn = true }: { ticket: Ticket; keysOn?: boolean } = $props()
 
   let typed = $state('')
   let sending = $state(false)
@@ -22,16 +23,22 @@
       : '',
   )
 
-  /** 1 to 9 on the ask box (not typing in the text field) sends that choice. */
-  function onkeydown(e: KeyboardEvent) {
-    if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || sending) return
-    if ((e.target as HTMLElement | null)?.tagName === 'TEXTAREA') return
-    const n = /^[1-9]$/.test(e.key) ? Number(e.key) : 0
-    const choices = ticket.question?.choices ?? []
-    if (n === 0 || n > choices.length) return
+  /** 1 to 9 answers with that choice whenever the details are open here, unless the owner is typing. */
+  function onwindowkey(e: KeyboardEvent) {
+    if (e.defaultPrevented || sending) return
+    const choice = answerChoice({
+      key: e.key,
+      ctrl: e.ctrlKey,
+      meta: e.metaKey,
+      alt: e.altKey,
+      typing: isTextTarget(document.activeElement as Element | null),
+      blocked: !keysOn,
+      choices: ticket.question?.choices ?? [],
+    })
+    if (choice === null) return
     e.preventDefault()
     e.stopPropagation()
-    void send(choices[n - 1])
+    void send(choice)
   }
 
   /** Enter in the answer box adds a line; Cmd or Ctrl with Enter sends it. */
@@ -61,10 +68,11 @@
   }
 </script>
 
+<svelte:window onkeydown={onwindowkey} />
+
 {#if ticket.status === 'needs_you' && ticket.question}
   {@const q = ticket.question}
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="ask" {onkeydown}>
+  <div class="ask">
     <Pane title="the agent asks" tone="needs">
       <div class="in">
         <div class="meta">step {q.step}{asked}</div>

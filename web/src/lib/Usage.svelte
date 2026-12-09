@@ -91,7 +91,7 @@
   }
   .bar {
     flex: 0 1 120px;
-    min-width: 24px;
+    min-width: 60px;
     height: 8px;
     display: block;
     background: repeating-linear-gradient(90deg, var(--faint-line) 0 2px, transparent 2px 4px);

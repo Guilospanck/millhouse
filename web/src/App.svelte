@@ -836,7 +836,12 @@
             onleave={() => void leaveSession()}
             onflash={flash}
             compact={narrow && !agentsOpen}
-            ontoggle={narrow ? () => (agentsOpen = !agentsOpen) : undefined}
+            ontoggle={narrow
+              ? () => {
+                  if (agentsOpen) inSession = false
+                  agentsOpen = !agentsOpen
+                }
+              : undefined}
           />
         </div>
     {/if}
@@ -871,6 +876,7 @@
     onsent={() => void fetchRunner()}
     bind:dirty={drawerDirty}
     escapeEnabled={!creating && !creatingProject && (overlay === null || overlay.kind === 'playbook')}
+    keysOn={!inSession && overlay === null && !creating && !creatingProject}
     bind:editFocus
   />
   </div>
