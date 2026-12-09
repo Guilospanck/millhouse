@@ -553,29 +553,30 @@
     <p class="flash" role="status">{flashText}</p>
   {/if}
   <div class="layout">
-  <div class="rail">
-    <ProjectList
-      {projects}
-      selected={projectFilter}
-      onselect={(n) => (projectFilter = n)}
-      onpart={() => (focus = 'projects')}
-    />
-    <div class="grow"></div>
-    <Usage reading={usage} {cost} {now} />
-  </div>
-  <div class="main-col">
-  <Board
-    {entries}
-    {projects}
-    project={projectFilter}
-    {runner}
-    {search}
-    selectedId={cursorId}
-    onselect={pick}
-    onnext={nextTicket}
-    onpart={() => (focus = 'board')}
-  />
-  </div>
+    <div class="rail">
+      <ProjectList
+        {projects}
+        selected={projectFilter}
+        vertical
+        onselect={(n) => (projectFilter = n)}
+        onpart={() => (focus = 'projects')}
+      />
+      <div class="grow"></div>
+      <Usage reading={usage} {cost} {now} />
+    </div>
+    <div class="main-col">
+      <Board
+        {entries}
+        {projects}
+        project={projectFilter}
+        {runner}
+        {search}
+        selectedId={cursorId}
+        onselect={pick}
+        onnext={nextTicket}
+        onpart={() => (focus = 'board')}
+      />
+    </div>
   </div>
 </main>
 
@@ -736,26 +737,17 @@
     gap: 1rem;
     min-height: 0;
   }
-  .rail :global(.projects) {
-    flex-direction: column;
-    flex-wrap: nowrap;
-    margin: 0;
-  }
-  .rail :global(.projects button) {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    width: 100%;
-    text-align: left;
-    gap: 0.1rem;
-  }
-  .rail :global(.projects .muted) {
-    margin-left: 0;
-    font-size: 0.75rem;
-  }
   .main-col {
     flex: 1;
     min-width: 0;
+  }
+  @media (max-width: 699px) {
+    .layout {
+      flex-direction: column;
+    }
+    .rail {
+      width: auto;
+    }
   }
   .part {
     display: contents;

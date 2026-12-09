@@ -7,17 +7,20 @@
     selected = null,
     onselect,
     onpart = () => {},
+    vertical = false,
   }: {
     projects: ProjectEntry[]
     selected?: string | null
     onselect: (name: string | null) => void
     /** A click anywhere on the list. */
     onpart?: () => void
+    /** The left-rail look: one project per row; below 700px it is the wrapping row again. */
+    vertical?: boolean
   } = $props()
 </script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-<nav class="projects" aria-label="Projects" onclick={onpart}>
+<nav class="projects" class:vertical aria-label="Projects" onclick={onpart}>
   <button type="button" class:on={selected === null} aria-pressed={selected === null} onclick={() => onselect(null)}>
     All
   </button>
@@ -62,6 +65,25 @@
   .muted {
     margin-left: 0.3rem;
     opacity: 0.7;
+  }
+  @media (min-width: 700px) {
+    .vertical {
+      flex-direction: column;
+      flex-wrap: nowrap;
+      margin: 0;
+    }
+    .vertical button {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      width: 100%;
+      text-align: left;
+      gap: 0.1rem;
+    }
+    .vertical .muted {
+      margin-left: 0;
+      font-size: 0.75rem;
+    }
   }
   .problem {
     margin-left: 0.3rem;
