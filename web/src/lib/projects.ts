@@ -54,3 +54,19 @@ export function existingProjectBody(f: {
   if (f.description.trim()) body.description = f.description
   return body
 }
+
+export interface ProjectMark {
+  glyph: '◉' | '●' | '✕'
+  n: number
+  tone: 'needs' | 'work' | 'fail'
+}
+
+/** The marks after a project's name in the rail: needs you, working, blocked; zero counts left out. */
+export function projectMarks(c: StatusCounts): ProjectMark[] {
+  const all: ProjectMark[] = [
+    { glyph: '◉', n: c.needs_you, tone: 'needs' },
+    { glyph: '●', n: c.working, tone: 'work' },
+    { glyph: '✕', n: c.blocked, tone: 'fail' },
+  ]
+  return all.filter((m) => m.n > 0)
+}

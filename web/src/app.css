@@ -1,36 +1,92 @@
 :root {
-  color-scheme: light dark;
-  --bg: #f6f7f9;
-  --column: #eceef2;
-  --card: #fff;
-  --border: #d5d9e0;
-  --text: #1d2330;
-  --muted: #667085;
-  --accent: #2e6bf0;
-  --add: #067647;
-  --del: #b42318;
-  --you: #5925dc;
-  font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
-  line-height: 1.4;
-}
+  color-scheme: dark;
+  --bg: #161616;
+  --frame: #393939;
+  --focus: #c6c6c6;
+  --text: #a8a8a8;
+  --bright: #f2f4f8;
+  --faint: #808080;
+  --faint-line: #5c5c5c;
+  --sel: #262626;
+  --shade: #1d2433;
+  --code: #e0af68;
+  --needs: #ff9e64;
+  --you: #7aa2f7;
+  --work: #7dcfff;
+  --review: #bb9af7;
+  --done: #9ece6a;
+  --fail: #f7768e;
+  --mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace;
+  --sans: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #14171f;
-    --column: #1c212c;
-    --card: #252b38;
-    --border: #3a4152;
-    --text: #e6e9ef;
-    --muted: #98a2b3;
-    --accent: #6c9bff;
-    --add: #47cd89;
-    --del: #f97066;
-    --you: #b692f6;
-  }
+  /* Temporary aliases for components not yet restyled; removed in Task 8. */
+  --border: var(--frame);
+  --muted: var(--faint);
+  --accent: var(--you);
+  --add: var(--done);
+  --del: var(--fail);
+  --column: var(--bg);
+  --card: var(--sel);
 }
 
 body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
+  font: 13px/1.45 var(--mono);
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+
+:focus-visible {
+  outline: 1px solid var(--focus);
+  outline-offset: 1px;
+}
+
+kbd {
+  font: inherit;
+  color: var(--bright);
+  font-weight: 700;
+}
+
+.sans {
+  font-family: var(--sans);
+}
+
+.tile {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 16px;
+  border-radius: 3px;
+  color: #161616;
+  font-weight: 700;
+  font-size: 11px;
+  flex: none;
+}
+
+.spin::before {
+  content: '⠹';
+  color: var(--work);
+  animation: spin 1s steps(1) infinite;
+}
+
+@keyframes spin {
+  0% { content: '⠋'; }
+  10% { content: '⠙'; }
+  20% { content: '⠹'; }
+  30% { content: '⠸'; }
+  40% { content: '⠼'; }
+  50% { content: '⠴'; }
+  60% { content: '⠦'; }
+  70% { content: '⠧'; }
+  80% { content: '⠇'; }
+  90% { content: '⠏'; }
 }

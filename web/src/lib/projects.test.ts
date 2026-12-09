@@ -5,6 +5,7 @@ import {
   existingProjectBody,
   filterByProject,
   newProjectBody,
+  projectMarks,
   unknownProject,
 } from './projects'
 import type { ProjectEntry, StatusCounts, TicketEntry } from './types'
@@ -63,5 +64,15 @@ describe('projects', () => {
     expect(existingProjectBody({ ...f, repoUrl: ' https://x/y ', description: ' d ' })).toEqual({
       name: 'a', context: 'work', repo_url: 'https://x/y', description: ' d ',
     })
+  })
+})
+
+describe('projectMarks', () => {
+  it('lists needs you, working and blocked, leaving zeros out', () => {
+    expect(projectMarks({ ...zero, needs_you: 1, blocked: 1 })).toEqual([
+      { glyph: '◉', n: 1, tone: 'needs' },
+      { glyph: '✕', n: 1, tone: 'fail' },
+    ])
+    expect(projectMarks(zero)).toEqual([])
   })
 })

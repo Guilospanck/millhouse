@@ -17,5 +17,6 @@ export default defineConfig({
       },
     },
   },
-  test: { include: ['src/**/*.test.ts'] },
+  // css.include: vitest otherwise empties a .css file, even with ?raw (theme.test.ts reads app.css).
+  test: { include: ['src/**/*.test.ts'], css: { include: /.+/ } },
 })
