@@ -63,7 +63,8 @@ describe('results', () => {
   it('sorts by section rank', () => {
     const t = tk('p/T-0001', 'backlog')
     const ranks = results('', ctx({ tickets: [t], keyed: t })).map((r) => sectionName(r.section).split(' ')[0])
-    expect(ranks).toEqual([...ranks].sort((a, b) => ['Ticket', 'Project', 'Go', 'Millhouse'].indexOf(a) - ['Ticket', 'Project', 'Go', 'Millhouse'].indexOf(b)))
+    const order = ranks.filter((r, i) => r !== ranks[i - 1])
+    expect(order).toEqual(['Ticket', 'Project', 'Go', 'Millhouse'])
     expect(ranks[0]).toBe('Ticket')
     expect(ranks.at(-1)).toBe('Millhouse')
   })
