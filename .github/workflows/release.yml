@@ -1,7 +1,7 @@
 # Builds the release archives with the same script a local release uses (scripts/release), one
 # runner per platform, then publishes them and pushes the Homebrew formula to the tap.
-# Push a tag whose version is already in Cargo.toml (`just release` bumps, tags and publishes on
-# its own; use one or the other for a version, not both: both create the GitHub release).
+# Push a tag whose version is already in Cargo.toml. `just release` publishes on its own and
+# pushes the tag too: the `check` job then finds the release and every other job is skipped.
 name: release
 on:
   push:
@@ -9,11 +9,29 @@ on:
 permissions:
   contents: write
 jobs:
+  # A release made by `just release` already exists when its tag push starts this run.
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      exists: ${{ steps.release.outputs.exists }}
+    steps:
+      - id: release
+        run: |
+          if gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists (made by just release); nothing to do."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
   build:
+    needs: check
+    if: needs.check.outputs.exists == 'false'
     strategy:
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             args: ""
           - os: macos-15-intel
             args: ""
@@ -37,7 +55,8 @@ jobs:
           name: millhouse-${{ matrix.os }}
           path: dist/*
   publish:
-    needs: build
+    needs: [check, build]
+    if: needs.check.outputs.exists == 'false'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
