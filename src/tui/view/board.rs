@@ -390,9 +390,12 @@ fn split_title(name: &str, w: usize) -> (String, Option<String>) {
 }
 
 /// `T-0003 · tag tag · PR #17`; the PR is left out for a card in review, whose state line
-/// already shows it.
+/// already shows it, and the id for a card without a title, whose title line already is it.
 fn meta_line(t: &Ticket) -> String {
-    let mut parts = vec![t.id.clone()];
+    let mut parts = vec![];
+    if t.title.is_some() {
+        parts.push(t.id.clone());
+    }
     if !t.tags.is_empty() {
         parts.push(t.tags.join(" "));
     }

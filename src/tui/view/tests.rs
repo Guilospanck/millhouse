@@ -3156,6 +3156,52 @@ fn a_wide_column_wraps_the_title_and_adds_a_meta_line() {
 }
 
 #[test]
+fn a_wide_card_without_a_title_shows_the_id_once() {
+    let mut t = ticket("T-0003", Status::Working);
+    t.title = None;
+    t.tags = vec!["tagA".into()];
+    let a = app(vec![t]);
+    let (b, r) = first_card(&a, 224, 30, "T-0003");
+    let t = card_text(&b, r);
+    assert!(t[1].contains("T-0003"), "{t:?}");
+    assert_eq!(t[2].trim_matches(['▌', '│', ' ']), "", "{t:?}");
+    assert!(t[4].contains("tagA"), "{t:?}");
+    assert_eq!(t.concat().matches("T-0003").count(), 1, "{t:?}");
+    // nothing else to say: the meta line stays empty
+    let mut t = ticket("T-0004", Status::Working);
+    t.title = None;
+    let a = app(vec![t]);
+    let (b, r) = first_card(&a, 224, 30, "T-0004");
+    let t = card_text(&b, r);
+    assert_eq!(t[4].trim_matches(['▌', '│', ' ']), "", "{t:?}");
+}
+
+#[test]
+fn a_wide_card_without_tags_shows_the_id_alone() {
+    let a = app(vec![ticket("T-0003", Status::Working)]);
+    let (b, r) = first_card(&a, 224, 30, "T-0003");
+    let t = card_text(&b, r);
+    assert_eq!(t[4].trim_matches(['▌', '│', ' ']), "T-0003", "{t:?}");
+}
+
+#[test]
+fn a_wide_card_cuts_a_word_longer_than_the_line() {
+    let word: String = ('a'..='z').cycle().take(80).collect();
+    let mut t = ticket("T-0003", Status::Working);
+    t.title = Some(word.clone());
+    let a = app(vec![t]);
+    let (b, r) = first_card(&a, 224, 30, "T-0003");
+    assert_eq!(r.width - 2, 34);
+    let t = card_text(&b, r);
+    let chars: Vec<char> = word.chars().collect();
+    let first: String = chars[..34].iter().collect();
+    let second: String = chars[34..68].iter().collect();
+    assert_eq!(t[1], format!("▌{first}│"), "{t:?}");
+    assert_eq!(t[2], format!("▌{second}│"), "{t:?}");
+    assert!(t[4].contains("T-0003"), "{t:?}");
+}
+
+#[test]
 fn an_in_review_meta_line_leaves_the_pr_out() {
     let mut t = ticket("T-0003", Status::InReview);
     t.tags = vec!["tagA".into()];
