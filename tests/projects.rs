@@ -1202,13 +1202,23 @@ async fn concurrent_removal_is_refused() {
     let c = code(&t, "bob").await;
     let p = t.p.clone();
     let first = tokio::spawn(async move { p.remove("bob", "bob", &c).await });
-    let mut c2 = String::new();
-    eventually("the running removal in the preview", async || {
-        let p = t.p.removal_preview("bob").await.unwrap();
-        c2 = p.confirm_code;
-        p.unfinished.as_deref() == Some("a removal of bob is running now: stopping agents")
+    // Wait on the hook, not on previews: a preview replaces bob's confirm code, so one
+    // taken before the first removal has checked its code would refuse that removal.
+    eventually("the first removal held at stopping agents", async || {
+        hooks
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| variant(t) == "stop")
     })
     .await;
+    let preview = t.p.removal_preview("bob").await.unwrap();
+    assert_eq!(
+        preview.unfinished.as_deref(),
+        Some("a removal of bob is running now: stopping agents")
+    );
+    let c2 = preview.confirm_code;
     assert!(matches!(
         t.p.remove("bob", "bob", &c2).await,
         Err(ProjectError::Removing(_))
