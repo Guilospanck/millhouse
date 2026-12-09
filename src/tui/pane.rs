@@ -173,10 +173,10 @@ impl Pane {
         if self.focus == Some(on) {
             return;
         }
-        if let Some(i) = &self.input {
-            if i.try_send(Frame::Focus(on)).is_ok() {
-                self.focus = Some(on);
-            }
+        if let Some(i) = &self.input
+            && i.try_send(Frame::Focus(on)).is_ok()
+        {
+            self.focus = Some(on);
         }
     }
 
