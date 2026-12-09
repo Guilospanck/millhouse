@@ -535,13 +535,16 @@
     min-width: 0;
     min-height: 0;
     overflow-y: auto;
-    padding: 16px 18px;
+    padding: 16px 14px;
     display: flex;
     flex-direction: column;
     gap: 18px;
     background: var(--bg);
     border: 1px solid var(--frame);
     border-radius: 6px;
+  }
+  .drawer > :global(*) {
+    flex-shrink: 0;
   }
   .drawer:focus-within {
     border-color: var(--focus);
@@ -553,12 +556,19 @@
   header {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
   }
   .id {
     color: var(--bright);
     font-weight: 700;
-    overflow-wrap: anywhere;
+    white-space: nowrap;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  header :global(.state) {
+    white-space: nowrap;
+    flex-shrink: 0;
   }
   .grow {
     flex: 1;
@@ -579,13 +589,14 @@
   }
   .grid {
     display: grid;
-    grid-template-columns: 110px minmax(0, 1fr);
+    grid-template-columns: 74px minmax(0, 1fr);
     gap: 8px 10px;
-    align-items: center;
+    align-items: start;
   }
   .grid label,
-  .lab {
+  .grid .lab {
     color: var(--faint);
+    padding: 5px 0 0;
   }
   .stack {
     display: flex;

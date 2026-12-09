@@ -87,12 +87,16 @@
     color: var(--faint);
   }
   .seg {
+    display: flex;
+    max-width: 100%;
     gap: 0;
     border: 1px solid var(--faint-line);
   }
   .seg button {
+    flex: 1 1 auto;
+    min-width: 0;
     color: var(--text);
-    padding: 0.15rem 0.7rem;
+    padding: 0.15rem 0.35rem;
   }
   .seg button.on {
     color: var(--bright);
