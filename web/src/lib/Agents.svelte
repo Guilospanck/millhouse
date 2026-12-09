@@ -1,10 +1,12 @@
 <script lang="ts">
   import { groupStarts, MARK_GLYPH, stepName } from './agents'
   import type { AgentMark, AgentRow } from './agents'
+  import Pane from './Pane.svelte'
   import Terminal from './LazyTerminal.svelte'
 
   let {
     rows,
+    focused = false,
     sel,
     inSession,
     onselect,
@@ -13,6 +15,7 @@
     onflash,
   }: {
     rows: AgentRow[]
+    focused?: boolean
     sel: string | null
     inSession: boolean
     onselect: (id: string) => void
@@ -25,10 +28,10 @@
   const starts = $derived(groupStarts(rows))
   const current = $derived(rows.find((r) => r.ticket === sel) ?? null)
   const COLOR: Record<AgentMark, string> = {
-    working: 'var(--add)',
-    needs_you: 'var(--you)',
-    preparing: 'var(--accent)',
-    idle: 'var(--muted)',
+    working: 'var(--work)',
+    needs_you: 'var(--needs)',
+    preparing: 'var(--review)',
+    idle: 'var(--faint)',
   }
 
   const placeholder = (r: AgentRow) =>
@@ -46,140 +49,128 @@
   }
 </script>
 
-<section aria-label="Agents" class="agents">
-  <div class="list-col">
-    <h2>Agents <span class="count">{rows.length}</span></h2>
-    <div class="list" role="list" aria-label="Agents" tabindex="-1" bind:this={listEl}>
-      {#if rows.length === 0}<p class="none">no agents</p>{/if}
-      {#each rows as r, i (r.ticket)}
-        {#if starts.has(i)}<h3>{r.project}</h3>{/if}
-        <button type="button" class="agent" aria-pressed={r.ticket === sel} onclick={(e) => pick(e, r.ticket)}>
-          <span class="glyph" style:color={COLOR[r.mark]}>{MARK_GLYPH[r.mark]}</span>
-          <span class="id">{r.ticket.split('/').pop()}</span>
-          <span class="title">{r.title}</span>
-          <span class="step">{r.stepLine}</span>
-        </button>
-      {/each}
+<Pane title="agents" {focused} class="agentspane">
+  {#snippet right()}={/snippet}
+  <div class="agents">
+    <div class="list-col">
+      <div class="list" role="list" aria-label="Agents" tabindex="-1" bind:this={listEl}>
+        {#if rows.length === 0}<p class="none">no agents</p>{/if}
+        {#each rows as r, i (r.ticket)}
+          {#if starts.has(i)}<h3>this Mac › {r.project}</h3>{/if}
+          <button type="button" class="agent" class:on={r.ticket === sel} aria-pressed={r.ticket === sel} onclick={(e) => pick(e, r.ticket)}>
+            <span class="line1">
+              <span class="glyph" style:color={COLOR[r.mark]}>{MARK_GLYPH[r.mark]}</span>
+              <span class="id">{r.ticket}</span>
+              <span class="title">{r.title}</span>
+            </span>
+            <span class="step">{r.stepLine}</span>
+          </button>
+        {/each}
+      </div>
+    </div>
+    <div class="pane">
+      {#if current}
+        <div class="pane-head">
+          <span style:color={COLOR[current.mark]}>{MARK_GLYPH[current.mark]}</span>
+          <span class="full">{current.ticket}</span>
+          <span class="title">{current.title}</span>
+          <span class="grow"></span>
+          {#if inSession}
+            <button type="button" class="leave" onclick={onleave}>Leave <kbd>ctrl-]</kbd></button>
+          {/if}
+        </div>
+        {#key current.ticket}
+          {#if current.hasSession}
+            <Terminal id={current.ticket} active focused={inSession} {onleave} {onenter} {onflash} />
+          {:else}
+            <p class="placeholder">{placeholder(current)}</p>
+          {/if}
+        {/key}
+      {:else}
+        <p class="placeholder">no agent selected</p>
+      {/if}
     </div>
   </div>
-  <div class="pane">
-    {#if current}
-      <div class="pane-head">
-        <span style:color={COLOR[current.mark]}>{MARK_GLYPH[current.mark]}</span>
-        <span class="full">{current.ticket}</span>
-        <span>{current.title}</span>
-        <span class="step">{current.stepLine}</span>
-        <span class="grow"></span>
-        {#if inSession}
-          <button type="button" class="leave" onclick={onleave}>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"></path></svg>
-            Leave <kbd>ctrl-]</kbd>
-          </button>
-        {/if}
-      </div>
-      {#key current.ticket}
-        {#if current.hasSession}
-          <Terminal id={current.ticket} active focused={inSession} {onleave} {onenter} {onflash} />
-        {:else}
-          <p class="placeholder">{placeholder(current)}</p>
-        {/if}
-      {/key}
-    {:else}
-      <p class="placeholder">no agent selected</p>
-    {/if}
-  </div>
-</section>
+</Pane>
 
 <style>
   .agents {
-    flex: none;
-    height: 330px;
-    display: flex;
-    gap: 0.8rem;
-    margin-top: 1rem;
-    background: var(--column);
-    border-radius: 8px;
-    padding: 0.6rem;
+    height: 100%;
     box-sizing: border-box;
+    padding: 10px 0 6px 8px;
+    display: grid;
+    grid-template-columns: 230px minmax(0, 1fr);
   }
   .list-col {
-    width: 420px;
-    flex: none;
+    min-height: 0;
     display: flex;
     flex-direction: column;
-    border-right: 1px solid var(--border);
-    padding-right: 0.6rem;
-  }
-  h2 {
-    margin: 0;
-    font-size: 0.95rem;
-  }
-  .count {
-    color: var(--muted);
-    font-weight: normal;
+    padding-right: 8px;
   }
   .list {
     display: flex;
     flex-direction: column;
-    gap: 0.1rem;
     outline: none;
+    min-height: 0;
+    overflow-y: auto;
   }
   .list:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
+    outline: 1px solid var(--focus);
+    outline-offset: 1px;
   }
   h3 {
-    margin: 0.35rem 0 0.1rem 0.5rem;
-    font-size: 0.72rem;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--muted);
+    margin: 4px 0 0;
+    font: inherit;
+    color: var(--faint);
+    white-space: nowrap;
+  }
+  h3:first-child {
+    margin-top: 0;
   }
   .agent {
     display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 0.4rem;
-    padding: 0.25rem 0.5rem;
-    font: inherit;
-    font-size: 0.85rem;
-    color: inherit;
+    flex-direction: column;
     text-align: left;
-    cursor: pointer;
-    background: transparent;
-    border: 0;
-    border-radius: 3px;
+    padding: 0 4px;
+    min-width: 0;
+    color: var(--text);
   }
-  .agent[aria-pressed='true'] {
-    background: var(--column);
-    box-shadow: inset 3px 0 0 var(--accent);
+  .agent.on {
+    background: var(--sel);
+    color: var(--bright);
   }
-  .glyph,
-  .id,
-  .step {
+  .line1 {
+    display: flex;
+    gap: 6px;
+    min-width: 0;
+    white-space: nowrap;
+  }
+  .glyph {
     flex: none;
-    font-family: ui-monospace, Menlo, monospace;
   }
   .id {
-    font-size: 0.78rem;
-  }
-  .step {
-    font-size: 0.75rem;
-    color: var(--muted);
+    flex: none;
   }
   .title {
-    flex: 1;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .step {
+    padding-left: 14px;
+    color: var(--faint);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   .pane {
-    flex: 1;
     min-width: 0;
+    min-height: 0;
     display: flex;
     flex-direction: column;
-    gap: 0.4rem;
+    gap: 4px;
+    padding-right: 8px;
   }
   .pane :global(.terminal) {
     flex: 1;
@@ -189,60 +180,37 @@
     flex: 1;
     height: auto;
     max-height: none;
-    min-height: 10rem;
-  }
-  .list-col {
     min-height: 0;
-  }
-  .list {
-    overflow-y: auto;
   }
   .pane-head {
     display: flex;
     align-items: center;
-    gap: 0.6rem;
-    padding-bottom: 0.4rem;
-    border-bottom: 1px solid var(--border);
+    gap: 6px;
+    min-width: 0;
   }
   .full {
-    font-family: ui-monospace, monospace;
-    font-weight: 600;
+    color: var(--bright);
+    font-weight: 700;
+    flex: none;
   }
   .grow {
     flex: 1;
   }
   .leave {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.35rem;
-    font: inherit;
-    padding: 0.25rem 0.6rem;
-    border-radius: 6px;
-    border: 1px solid var(--border);
-    background: var(--card);
+    flex: none;
+    padding: 0 6px;
+    border: 1px solid var(--faint-line);
+    border-radius: 3px;
     color: var(--text);
-    cursor: pointer;
   }
   .placeholder,
   .none {
-    margin: 0.5rem;
-    color: var(--muted);
-    font-size: 0.85rem;
-  }
-  kbd {
-    font-family: ui-monospace, monospace;
-    font-size: 0.72rem;
-    opacity: 0.85;
+    margin: 4px 0;
+    color: var(--faint);
   }
   @media (width < 700px) {
     .agents {
-      height: auto;
-      flex-direction: column;
-    }
-    .list-col {
-      width: auto;
-      border-right: 0;
-      padding-right: 0;
+      grid-template-columns: minmax(0, 1fr);
     }
   }
 </style>

@@ -11,11 +11,11 @@
 
   const rows = $derived(usageRows(reading, now))
   const day = $derived(today(cost))
-  const COLOR: Record<Level, string> = { ok: 'var(--add)', amber: '#f79009', red: '#b42318' }
+  const COLOR: Record<Level, string> = { ok: 'var(--you)', amber: 'var(--needs)', red: 'var(--fail)' }
 </script>
 
 <section aria-label={USAGE_TITLE}>
-  <h3>{USAGE_TITLE}</h3>
+  <h3 class="title">{USAGE_TITLE}</h3>
   {#if rows}
     {#each rows as r (r.name)}
       <div class="row">
@@ -48,68 +48,47 @@
   section {
     display: flex;
     flex-direction: column;
-    gap: 0.45rem;
-    border-top: 1px solid var(--border);
-    padding-top: 0.7rem;
+    gap: 1px;
+    padding: 4px 8px 6px;
   }
-  h3 {
-    margin: 0;
-    font-size: 0.8rem;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--muted);
+  .title {
+    margin: 0 0 2px;
+    font: inherit;
+    font-weight: normal;
+    color: var(--faint);
   }
-  .row {
+  .row,
+  .today {
     display: flex;
     align-items: center;
-    gap: 0.45rem;
-    font-size: 0.78rem;
-  }
-  .name {
-    min-width: 2.6rem;
+    gap: 6px;
+    white-space: nowrap;
+    min-width: 0;
   }
   .bar {
-    flex: 1;
-    min-width: auto;
-    height: 6px;
-    border-radius: 3px;
-    background: var(--border);
-    overflow: hidden;
+    flex: 0 1 120px;
+    min-width: 24px;
+    height: 8px;
     display: block;
+    background: repeating-linear-gradient(90deg, var(--faint-line) 0 2px, transparent 2px 4px);
   }
   .fill {
     display: block;
     height: 100%;
   }
-  .value {
-    font-family: ui-monospace, monospace;
-    min-width: 2.4rem;
-    text-align: right;
-  }
-  .age {
-    color: var(--muted);
-  }
+  .age,
   .none {
     margin: 0;
-    font-size: 0.78rem;
-    color: var(--muted);
+    color: var(--faint);
   }
-  .today {
-    display: flex;
-    align-items: baseline;
-    gap: 0.5rem;
-    font-size: 0.78rem;
-  }
-  .total {
-    font-family: ui-monospace, monospace;
-    font-weight: 600;
+  .today .total {
+    color: var(--bright);
+    font-weight: 700;
   }
   .spark {
-    font-family: ui-monospace, monospace;
-    color: var(--accent);
-    letter-spacing: -0.05em;
+    color: var(--you);
+    letter-spacing: -1px;
     min-width: 0;
     overflow: hidden;
-    white-space: nowrap;
   }
 </style>

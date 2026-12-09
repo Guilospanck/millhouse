@@ -4,7 +4,8 @@
 
 <script lang="ts">
   import { tick } from 'svelte'
-  import { countsLine } from './projects'
+  import { projectMarks } from './projects'
+  import { tileColor, tileLetter } from './theme'
   import { projectWhy, tokenForProject } from './token-box'
   import type { ProjectEntry } from './types'
 
@@ -14,7 +15,7 @@
     onselect,
     onpart = () => {},
     onaction = () => {},
-    vertical = false,
+    onnew = () => {},
   }: {
     projects: ProjectEntry[]
     selected?: string | null
@@ -23,8 +24,8 @@
     onpart?: () => void
     /** An item of a project's actions menu. */
     onaction?: (name: string, action: ProjectAction) => void
-    /** The left-rail look: one project per row; below 700px it is the wrapping row again. */
-    vertical?: boolean
+    /** The `N new project` row. */
+    onnew?: () => void
   } = $props()
 
   let menuFor = $state<string | null>(null)
@@ -68,13 +69,12 @@
 <svelte:window onclick={(e) => menuFor !== null && !(e.target as Element | null)?.closest?.('.row') && closeMenu(false)} />
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-<nav bind:this={nav} class="projects" class:vertical aria-label="Projects" onclick={onpart}>
+<nav bind:this={nav} class="projects" aria-label="Projects" onclick={onpart}>
   <button type="button" class="all" class:on={selected === null} aria-pressed={selected === null} onclick={() => onselect(null)}>
-    All
+    <span class="dot">{selected === null ? '●' : '○'}</span> <span class="name">all</span>
   </button>
   {#each projects as p (p.name)}
-    {@const line = countsLine(p.counts)}
-    <div class="row">
+    <div class="row" class:on={selected === p.name}>
       <button
         type="button"
         class="pick"
@@ -83,21 +83,22 @@
         title={p.problem ?? p.description ?? undefined}
         onclick={() => onselect(selected === p.name ? null : p.name)}
       >
-        {p.name}
-        {#if p.problem}<span class="problem">(broken file)</span>{/if}
-        {#if line}<span class="muted">{line}</span>{/if}
+        <span class="tile" style:background={tileColor(p.name)}>{tileLetter(p.name)}</span>
+        <span class="name">{p.name}</span>
+        {#each projectMarks(p.counts) as m (m.glyph)}
+          <span class="mark {m.tone}">{m.glyph}{m.n}</span>
+        {/each}
+        {#if p.problem}<span class="faint">(broken file)</span>{/if}
       </button>
       <button
         type="button"
         class="more"
         data-more={p.name}
-        aria-label={`${p.name} actions`}
+        aria-label={`actions for ${p.name}`}
         aria-haspopup="menu"
         aria-expanded={menuFor === p.name}
         onclick={() => openMenu(p.name)}
-      >
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"></circle><circle cx="12" cy="12" r="1.8"></circle><circle cx="19" cy="12" r="1.8"></circle></svg>
-      </button>
+      >⋯</button>
       {#if menuFor === p.name}
         <!-- svelte-ignore a11y_interactive_supports_focus -->
         <div class="menu" role="menu" aria-label={`${p.name} actions`} onkeydown={menukeys}>
@@ -124,147 +125,127 @@
       {/if}
     </div>
   {/each}
+  <button type="button" class="new" onclick={onnew}><kbd>N</kbd> new project</button>
 </nav>
 
 <style>
   .projects {
     display: flex;
-    flex-wrap: wrap;
-    gap: 0.4rem;
-    margin: 0 0 1rem;
+    flex-direction: column;
+    padding: 10px 4px 4px;
   }
   .row {
     position: relative;
     display: flex;
-    gap: 0.2rem;
-  }
-  .pick,
-  .all,
-  .more {
-    font: inherit;
-    font-size: 0.82rem;
-    padding: 0.25rem 0.7rem;
-    border-radius: 6px;
-    border: 1px solid var(--border);
-    background: var(--card);
-    color: var(--text);
-    cursor: pointer;
-  }
-  .more {
-    padding: 0.25rem 0.4rem;
-    display: inline-flex;
     align-items: center;
-    color: var(--muted);
   }
-  .pick.on,
+  .row.on,
   .all.on {
-    border-color: var(--accent);
-    background: var(--accent);
-    color: #fff;
+    background: var(--sel);
   }
-  .muted {
-    margin-left: 0.3rem;
-    opacity: 0.7;
+  .all,
+  .pick,
+  .new {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    text-align: left;
+    padding: 1px 4px;
+    color: var(--text);
+    min-width: 0;
+  }
+  .all {
+    width: 100%;
+  }
+  .pick {
+    flex: 1;
+  }
+  .dot {
+    color: var(--done);
+  }
+  .name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .on .name {
+    color: var(--bright);
+    font-weight: 700;
+  }
+  .mark.needs {
+    color: var(--needs);
+  }
+  .mark.work {
+    color: var(--work);
+  }
+  .mark.fail {
+    color: var(--fail);
+  }
+  .faint {
+    color: var(--faint);
+  }
+  .more {
+    padding: 0 4px;
+    color: var(--faint);
+    opacity: 0;
+  }
+  .row:hover .more,
+  .row:focus-within .more,
+  .more[aria-expanded='true'] {
+    opacity: 1;
+  }
+  .new {
+    margin-top: 8px;
+    color: var(--faint);
   }
   .menu {
     position: absolute;
     top: 100%;
-    left: 0;
+    left: 4px;
+    right: 4px;
     z-index: 25;
-    width: min(21rem, 90vw);
-    margin-top: 0.2rem;
-    padding: 0.3rem;
+    padding: 4px;
     display: flex;
     flex-direction: column;
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    box-shadow: 0 6px 18px #0004;
+    background: var(--bg);
+    border: 1px solid var(--faint-line);
+    border-radius: 4px;
   }
   .menu button {
     all: unset;
     cursor: pointer;
     display: flex;
-    gap: 0.55rem;
+    gap: 6px;
     align-items: flex-start;
-    padding: 0.4rem 0.5rem;
-    border-radius: 6px;
-    font-size: 0.85rem;
+    padding: 2px 4px;
     color: var(--text);
   }
   .menu button:hover,
   .menu button:focus-visible {
-    background: var(--bg);
+    background: var(--sel);
+    color: var(--bright);
   }
   .menu button:focus-visible {
-    outline: 2px solid var(--accent);
+    outline: 1px solid var(--focus);
   }
   .menu .danger,
   .menu .danger .icon {
-    color: var(--del);
+    color: var(--fail);
   }
   .icon {
-    margin-top: 0.1rem;
-    color: var(--muted);
+    margin-top: 2px;
+    color: var(--faint);
   }
   .label {
     flex: 1;
   }
   .age {
     display: block;
-    color: var(--muted);
-    font-size: 0.74rem;
-    margin-top: 0.1rem;
+    color: var(--faint);
   }
   .sep {
     height: 1px;
-    background: var(--border);
-    margin: 0.25rem 0;
-  }
-  kbd {
-    font-family: ui-monospace, monospace;
-    font-size: 0.74rem;
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    padding: 0 0.35rem;
-    background: var(--bg);
-    color: var(--text);
-  }
-  @media (min-width: 700px) {
-    .vertical {
-      flex-direction: column;
-      flex-wrap: nowrap;
-      margin: 0;
-    }
-    .vertical .all {
-      width: 100%;
-      text-align: left;
-    }
-    .vertical .pick {
-      display: flex;
-      flex-direction: column;
-      align-items: flex-start;
-      flex: 1;
-      min-width: 0;
-      text-align: left;
-      gap: 0.1rem;
-    }
-    .vertical .muted {
-      margin-left: 0;
-      font-size: 0.75rem;
-    }
-    .vertical .menu {
-      top: 0;
-      left: calc(100% + 0.4rem);
-      margin-top: 0;
-      width: 21rem;
-    }
-  }
-  .problem {
-    margin-left: 0.3rem;
-    color: #b42318;
-  }
-  .pick.on .problem {
-    color: inherit;
+    background: var(--faint-line);
+    margin: 4px 0;
   }
 </style>

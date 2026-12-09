@@ -77,11 +77,14 @@
     const style = getComputedStyle(host)
     const term = new Terminal({
       cursorBlink: true,
-      fontFamily: 'ui-monospace, monospace',
+      fontFamily: style.getPropertyValue('--mono').trim() || 'ui-monospace, monospace',
+      fontSize: 12,
       scrollback: 0, // tmux keeps the scrollback
       theme: {
-        background: style.getPropertyValue('--bg').trim() || undefined,
-        foreground: style.getPropertyValue('--text').trim() || undefined,
+        background: style.getPropertyValue('--bg').trim() || '#161616',
+        foreground: style.getPropertyValue('--text').trim() || '#a8a8a8',
+        cursor: style.getPropertyValue('--bright').trim() || '#f2f4f8',
+        selectionBackground: style.getPropertyValue('--sel').trim() || '#262626',
       },
     })
     const fit = new FitAddon()
@@ -242,17 +245,17 @@
     height: 28rem;
     max-height: 70vh;
     background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    padding: 0.25rem;
+    border: 1px solid var(--faint-line);
+    border-radius: 3px;
+    padding: 2px;
     overflow: hidden;
   }
   .status {
     margin: 0;
     min-height: 1.2em;
-    font-size: 0.78rem;
+    color: var(--faint);
   }
   .muted {
-    color: var(--muted);
+    color: var(--faint);
   }
 </style>

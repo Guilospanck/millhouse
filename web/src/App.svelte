@@ -722,18 +722,21 @@
 
 <main>
   <div class="layout">
-    <div class="rail">
-      <ProjectList
-        {projects}
-        selected={projectFilter}
-        vertical
-        onselect={(n) => changeProject(n, 'row')}
-        onaction={projectAction}
-        onpart={() => part('projects')}
-      />
-      <div class="grow"></div>
-      <Usage reading={usage} {cost} {now} />
-    </div>
+    <Pane class="rail" title="projects" focused={focus === 'projects'}>
+      {#snippet right()}[{/snippet}
+      <div class="railbody">
+        <ProjectList
+          {projects}
+          selected={projectFilter}
+          onselect={(n) => changeProject(n, 'row')}
+          onaction={projectAction}
+          onpart={() => part('projects')}
+          onnew={() => (creatingProject = true)}
+        />
+        <div class="grow"></div>
+        <Usage reading={usage} {cost} {now} />
+      </div>
+    </Pane>
     <Pane
       class="boardpane {overlay?.kind === 'playbook' ? 'tall' : ''}"
       title="board"
@@ -796,6 +799,7 @@
           <Agents
             bind:this={agentsView}
             {rows}
+            focused={focus === 'agents'}
             sel={agentSel}
             {inSession}
             onselect={chooseAgent}
@@ -928,12 +932,14 @@
   .grow {
     flex: 1;
   }
-  .rail {
+  :global(.rail) {
     grid-column: 1;
     grid-row: 1 / 3;
+  }
+  .railbody {
+    height: 100%;
     display: flex;
     flex-direction: column;
-    gap: 1rem;
     min-height: 0;
     overflow: auto;
   }
@@ -950,12 +956,15 @@
     padding: 10px 8px 4px;
     overflow: auto;
   }
+  .part.agents-cell :global(.agentspane) {
+    height: 100%;
+    box-sizing: border-box;
+  }
   .part.agents-cell {
     display: block;
     grid-column: 2;
     grid-row: 2;
     min-height: 0;
-    overflow: auto;
   }
   .search {
     all: unset;
