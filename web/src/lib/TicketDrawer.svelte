@@ -1,12 +1,15 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import Live from './Live.svelte'
+  import Plan from './Plan.svelte'
+  import { latestWins } from './latest'
   import TokenBox from './TokenBox.svelte'
   import { GITHUB_TOKEN_KIND, blockedText } from './token-box'
   import {
     addComment,
     deleteAttachment,
     fetchAttachment,
+    getPlan,
     patchTicket,
     queue,
     setStatus,
@@ -27,7 +30,7 @@
   } from './board'
   import type { FormFields } from './board'
   import { unknownProject } from './projects'
-  import type { Attachment, Chat, Priority, Status, Ticket } from './types'
+  import type { Attachment, Chat, Priority, RunnerStep, Status, Ticket, TicketPlan } from './types'
 
   let {
     ticket,
@@ -42,6 +45,7 @@
     chat = null,
     active = false,
     spent = null,
+    entry = null,
     onsent = () => {},
   }: {
     ticket: Ticket
@@ -64,6 +68,8 @@
     active?: boolean
     /** What the current run has cost (the runner's `spent_usd`). */
     spent?: number | null
+    /** The runner's entry for this ticket (current step, attempt). */
+    entry?: RunnerStep | null
     /** A message went in, was queued or started a run: refresh the runner status. */
     onsent?: () => void
   } = $props()
@@ -309,6 +315,26 @@
     }
   })
 
+  // The plan: fetched when a ticket opens and on each reload; a failed fetch shows nothing.
+  let plan = $state<TicketPlan | null>(null)
+  let planId = ''
+  const loadPlan = latestWins(
+    () => getPlan(planId),
+    (p) => (plan = p),
+    () => (plan = null),
+  )
+  let planFor = ''
+  $effect(() => {
+    void ticket // each list reload hands a new copy: ask for the plan again
+    const id = current.id
+    if (id !== planFor) {
+      plan = null
+      planFor = id
+    }
+    planId = id
+    void loadPlan()
+  })
+
   const isQueued = $derived(current.status === 'queued')
   // Only the runner sets `needs_you`: offer it only as the status the ticket has now.
   const statusOptions = $derived(
@@ -339,6 +365,8 @@
     <span class="id">{current.id}</span>
     <button type="button" onclick={requestClose} aria-label="Close">Close</button>
   </header>
+
+  <Plan {plan} {entry} status={current.status} />
 
   {#if flagged}
     <p class="warn" role="status">Cannot be queued ({flagLabel(problems)}): {problems.join(', ')}</p>
