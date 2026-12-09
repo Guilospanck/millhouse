@@ -1455,7 +1455,56 @@ impl<T: OshTransport> Runner<T> {
     /// `tickets` of the project (and each with a run record) `CLEANUP_SCRIPT` ends its tmux
     /// session and removes its worktree, folder and branch, then `REMOVE_CLONE_SCRIPT`
     /// removes its clone. A shared sandbox that no longer exists is done.
+    ///
+    /// When the delete or the cleaning fails, the project's tickets' tmux sessions are still
+    /// ended (best effort), so no agent goes on until the removal is run again.
     pub async fn clear_sandbox(
+        &self,
+        project: &str,
+        sandbox: &str,
+        shared: bool,
+        tickets: &[String],
+    ) -> Result<(), String> {
+        let r = self
+            .clear_sandbox_inner(project, sandbox, shared, tickets)
+            .await;
+        if r.is_err() {
+            let of = |id: &str| id.parse::<TicketId>().ok().filter(|t| t.project == project);
+            let mut ids: Vec<TicketId> = Vec::new();
+            let recorded: Vec<String> = self
+                .inner
+                .state
+                .all()
+                .into_iter()
+                .map(|r| r.ticket)
+                .collect();
+            for id in tickets.iter().chain(recorded.iter()) {
+                if let Some(t) = of(id)
+                    && !ids.contains(&t)
+                {
+                    ids.push(t);
+                }
+            }
+            for t in &ids {
+                // The failure that matters is the one returned; a session left is retried
+                // by the next removal.
+                if let Err(e) = self
+                    .inner
+                    .osh
+                    .exec_wait(sandbox, &crate::session_ctl::kill_argv(&t.flat()))
+                    .await
+                {
+                    eprintln!(
+                        "millhouse: runner: cannot end the session of {t}: {}",
+                        self.scrub_paths(&e.to_string())
+                    );
+                }
+            }
+        }
+        r
+    }
+
+    async fn clear_sandbox_inner(
         &self,
         project: &str,
         sandbox: &str,

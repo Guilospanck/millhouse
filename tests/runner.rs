@@ -10417,6 +10417,26 @@ mod teardown {
     }
 
     #[tokio::test]
+    async fn clear_sandbox_failure_still_ends_the_projects_sessions() {
+        let env = setup(1);
+        env.fake.sim().start_meanwhile("bob/T-0001", "u1");
+        env.fake.sim().start_meanwhile("bob/T-0002", "u2");
+        env.fake.sim().start_meanwhile("other/T-0001", "u3");
+        env.fake.sim().refuse_delete(Some("busy"));
+        let tickets = ["bob/T-0001".to_string(), "bob/T-0002".to_string()];
+        let m = env
+            .runner
+            .clear_sandbox("bob", "mh-p-bob", false, &tickets)
+            .await
+            .unwrap_err();
+        assert!(m.contains("mh-p-bob") && m.contains("busy"), "{m}");
+        assert_eq!(env.fake.sim().kills("bob/T-0001"), 1);
+        assert_eq!(env.fake.sim().kills("bob/T-0002"), 1);
+        assert_eq!(env.fake.sim().kills("other/T-0001"), 0);
+        assert!(env.fake.sim().deleted().is_empty());
+    }
+
+    #[tokio::test]
     async fn clear_sandbox_shared_cleans_only_the_projects_tickets_and_clone() {
         let env = setup(1);
         shared_sandbox(&env);
