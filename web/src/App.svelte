@@ -113,11 +113,15 @@
     refreshToasts()
     const inFront = document.visibilityState === 'visible' && document.hasFocus()
     announce(list, inFront, permission, (title, body) => {
-      const n = new Notification(title, { body })
-      const t = list.find((x) => x.text === body)
-      n.onclick = () => {
-        window.focus()
-        if (t) pickToast(t)
+      try {
+        const n = new Notification(title, { body })
+        const t = list.find((x) => x.text === body)
+        n.onclick = () => {
+          window.focus()
+          if (t) pickToast(t)
+        }
+      } catch {
+        // Some browsers refuse to construct one: nothing is posted.
       }
     })
   }
@@ -198,6 +202,8 @@
       tokenNeeded,
     })
     if (!action) return
+    // Escape closes one layer: an overlay here; an open drawer or dialog keeps its own Escape.
+    if (action.name === 'Close' && overlay === null && (selectedId !== null || creating || creatingProject)) return
     e.preventDefault()
     void perform(action)
   }
@@ -300,7 +306,7 @@
       }
       case 'Close':
         if (overlay !== null) overlay = null
-        else if (selectedId === null) {
+        else {
           toastQueue.clear()
           refreshToasts()
         }

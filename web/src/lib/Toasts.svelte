@@ -18,7 +18,7 @@
 </script>
 
 {#if toasts.length > 0}
-  <div class="stack">
+  <div class="stack" aria-live="polite">
     {#each toasts as t, i (t)}
       <div class="toast {t.kind}" role="status">
         <div class="top">
