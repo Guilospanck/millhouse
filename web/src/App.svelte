@@ -174,8 +174,15 @@
   function select(id: string): boolean {
     if (id !== selectedId && !confirmDiscard(drawerDirty)) return false
     selectedId = id
+    // Rust `select_ticket`: another ticket than the agent's leaves its session.
+    if (id !== agentSel) inSession = false
     return true
   }
+
+  // A box or form over the page leaves the session: its keys must reach the box, not the pane.
+  $effect(() => {
+    if (overlay !== null || creating || creatingProject) inSession = false
+  })
 
   /** A click on a card: the cursor and the drawer go there, the board has the focus. */
   function pick(id: string) {
