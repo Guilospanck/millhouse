@@ -203,9 +203,11 @@ fn keys_follow_the_new_map() {
         "enter/i",
         "agents view: go into the selected agent's session (ctrl-] leaves)"
     )));
-    assert!(!KEYS
-        .iter()
-        .any(|(_, d)| d.contains("transcript") || d.contains("message box")));
+    assert!(
+        !KEYS
+            .iter()
+            .any(|(_, d)| d.contains("transcript") || d.contains("message box"))
+    );
 }
 
 #[test]
