@@ -80,6 +80,9 @@ export interface RunnerStep {
   attempt: number
   spent_usd?: number
   waiting_until?: string | null
+  claude?: boolean
+  held?: boolean
+  waiting?: string | null
 }
 
 /** How a message is handled when no Claude step runs. */
@@ -107,6 +110,8 @@ export interface ImageIn {
 export interface Chat {
   /** Whether a Claude session is kept to follow up. */
   session: boolean
+  /** The kept Claude session's id; left out when no session is kept. */
+  session_id?: string
   queued: QueuedMessage[]
   /** A follow-up run or a message to type to the session, about to start. */
   start: Mode | null
@@ -170,7 +175,11 @@ export interface ProjectEntry {
   problem?: string
   /** Where to make the repo's GitHub token, and its days left (null: unknown). */
   github_token?: { link: string; days_left: number | null }
+  /** Set while a removal of the project runs or did not finish. */
+  removing?: { step: RemovalStepName; error?: string; started_at: string }
 }
+
+export type RemovalStepName = 'stop_runs' | 'sandbox' | 'secret' | 'files'
 
 export interface NewProject {
   name: string
@@ -202,4 +211,65 @@ export interface AddedProject {
 export interface TokenStored {
   queued: string[]
   not_queued: { id: string; error: string }[]
+}
+
+export interface UsageWindow {
+  name: string
+  utilization: number
+  resets?: string
+}
+
+export interface UsageReading {
+  windows: UsageWindow[]
+  read_at: string
+}
+
+export interface CostToday {
+  total_usd: number
+  /** Spend per hour of the day (UTC), 24 values. */
+  hours: number[]
+}
+
+export interface PlanStep {
+  name: string
+  kind: 'run' | 'instruction' | 'skill'
+}
+
+export interface TicketPlan {
+  files: string[]
+  steps: PlanStep[]
+  run_max_usd: number | null
+  attempts: number
+}
+
+/** What removing a project would do (`GET /api/projects/{name}/removal`). */
+export interface RemovalPreview {
+  project: string
+  context: Context
+  tickets: number
+  running: number
+  sandbox: string
+  confirm_code: string
+  repo_url?: string
+  deletes: string[]
+  keeps: string[]
+  unfinished?: string
+}
+
+export interface Removed {
+  project: string
+  done: string[]
+}
+
+export interface SandboxSync {
+  sandbox: string
+  context: string
+  message: string
+}
+
+export interface PlaybookView {
+  exists: boolean
+  text: string
+  steps: string | null
+  error: string | null
 }

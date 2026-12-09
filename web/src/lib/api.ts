@@ -1,6 +1,7 @@
 import { ticketPath } from './ids'
+import { touch } from './own'
 import { getToken } from './token'
-import type { AddedProject, Attachment, CreatedProject, ExistingProject, ImageIn, MessageReply, Mode, NewProject, NewTicket, ProjectEntry, RunnerStatus, SavedEvents, SavedRun, Status, TokenStored, Ticket, TicketEntry, TicketPatch } from './types'
+import type { AddedProject, Attachment, CostToday, CreatedProject, ExistingProject, ImageIn, MessageReply, Mode, NewProject, NewTicket, PlaybookView, ProjectEntry, RemovalPreview, Removed, RunnerStatus, SandboxSync, SavedEvents, SavedRun, Status, TokenStored, Ticket, TicketEntry, TicketPatch, TicketPlan, UsageReading } from './types'
 
 /** An API failure; `status` is the HTTP status. */
 export class ApiError extends Error {
@@ -50,6 +51,25 @@ export const addProject = (p: ExistingProject) => post<AddedProject>('/api/proje
 /** Store a project's GitHub token (trimmed); the answer lists the tickets queued. */
 export const storeGithubToken = (project: string, token: string) =>
   post<TokenStored>(`/api/projects/${enc(project)}/github-token`, { token: token.trim() })
+export const removalPreview = (name: string) =>
+  json<RemovalPreview>(`/api/projects/${enc(name)}/removal`)
+/** Remove a project; `code` is the preview's `confirm_code`. */
+export const removeProject = (name: string, code: string) =>
+  json<Removed>(`/api/projects/${enc(name)}`, {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ confirm: name, code }),
+  })
+export const refreshAgentSetup = (name: string) =>
+  post<SandboxSync[]>(`/api/projects/${enc(name)}/agent-setup`)
+export const getPlaybook = (name: string) =>
+  json<PlaybookView>(`/api/projects/${enc(name)}/playbook`)
+export const putPlaybook = (name: string, text: string) =>
+  json<PlaybookView>(`/api/projects/${enc(name)}/playbook`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text }),
+  })
 export const getRunnerStatus = () => json<RunnerStatus>('/api/runner')
 export const createTicket = (t: NewTicket) => post<Ticket>('/api/tickets', t)
 export const patchTicket = (id: string, p: TicketPatch) =>
@@ -58,12 +78,22 @@ export const patchTicket = (id: string, p: TicketPatch) =>
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(p),
   })
-export const setStatus = (id: string, status: Status, note?: string) =>
-  post<Ticket>(`${base(id)}/status`, note === undefined ? { status } : { status, note })
-export const queue = (id: string) => post<Ticket>(`${base(id)}/queue`)
-export const unqueue = (id: string) => post<Ticket>(`${base(id)}/unqueue`)
-export const answerTicket = (id: string, text: string) =>
-  post<Ticket>(`${base(id)}/answer`, { text })
+export const setStatus = (id: string, status: Status, note?: string) => {
+  touch(id)
+  return post<Ticket>(`${base(id)}/status`, note === undefined ? { status } : { status, note })
+}
+export const queue = (id: string) => {
+  touch(id)
+  return post<Ticket>(`${base(id)}/queue`)
+}
+export const unqueue = (id: string) => {
+  touch(id)
+  return post<Ticket>(`${base(id)}/unqueue`)
+}
+export const answerTicket = (id: string, text: string) => {
+  touch(id)
+  return post<Ticket>(`${base(id)}/answer`, { text })
+}
 export const messageAgent = (id: string, text: string, mode?: Mode, agent?: string, images?: ImageIn[]) =>
   post<MessageReply>(`${base(id)}/message`, {
     text,
@@ -72,9 +102,23 @@ export const messageAgent = (id: string, text: string, mode?: Mode, agent?: stri
     ...(images && images.length > 0 ? { images } : {}),
   })
 /** Hand the steered session back to the pipeline (`/next`). */
-export const handBack = (id: string) => post<{ handed_back: 'typed' | 'cleared' }>(`${base(id)}/next`)
+export const handBack = (id: string) => {
+  touch(id)
+  return post<{ handed_back: 'typed' | 'cleared' }>(`${base(id)}/next`)
+}
 /** Switch "ask before each step" for the ticket. */
-export const setAskBefore = (id: string, on: boolean) => post<{ ask_before: boolean }>(`${base(id)}/ask-before`, { on })
+export const setAskBefore = (id: string, on: boolean) => {
+  touch(id)
+  return post<{ ask_before: boolean }>(`${base(id)}/ask-before`, { on })
+}
+/** The playbook steps and limits a ticket's run would use. */
+export const getPlan = (id: string) => json<TicketPlan>(`${base(id)}/plan`)
+/** The latest usage reading; `{}` when there is none. */
+export const getUsage = () => json<Partial<UsageReading>>('/api/usage')
+export const getCostToday = () => json<CostToday>('/api/cost/today')
+/** Paste an image into the ticket's session pane; the answer holds the saved path. */
+export const paneImage = (id: string, image: ImageIn) =>
+  post<{ path: string }>(`${base(id)}/pane-image`, { image })
 export const addComment = (id: string, text: string) =>
   post<Ticket>(`${base(id)}/comments`, { text })
 
