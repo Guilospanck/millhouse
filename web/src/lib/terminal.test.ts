@@ -1,5 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { MAX_FRAME, backoff, chunks, debounce, focusFrame, nextStep, parseServerText, resizeFrame, wsUrl } from './terminal'
+import {
+  MAX_FRAME,
+  backoff,
+  chunks,
+  debounce,
+  focusFrame,
+  nextStep,
+  ownsSize,
+  parseServerText,
+  resizeFrame,
+  watchWindowFocus,
+  wsUrl,
+} from './terminal'
 import { ApiError, openTerminal } from './api'
 
 describe('wsUrl', () => {
@@ -22,6 +34,36 @@ describe('focusFrame', () => {
   it('builds the frame', () => {
     expect(focusFrame(true)).toBe('{"type":"focus","on":true}')
     expect(focusFrame(false)).toBe('{"type":"focus","on":false}')
+  })
+})
+
+describe('ownsSize', () => {
+  it('needs the session and the window in front', () => {
+    expect(ownsSize(true, true)).toBe(true)
+    expect(ownsSize(true, false)).toBe(false)
+    expect(ownsSize(false, true)).toBe(false)
+    expect(ownsSize(false, false)).toBe(false)
+  })
+})
+
+describe('watchWindowFocus', () => {
+  it('reports the focus now and on each window focus or blur, until stopped', () => {
+    const win = new EventTarget()
+    const seen: boolean[] = []
+    const stop = watchWindowFocus(win, () => false, (f) => seen.push(f))
+    expect(seen).toEqual([false])
+    win.dispatchEvent(new Event('focus'))
+    win.dispatchEvent(new Event('blur'))
+    expect(seen).toEqual([false, true, false])
+    stop()
+    win.dispatchEvent(new Event('focus'))
+    expect(seen).toEqual([false, true, false])
+  })
+
+  it('starts from hasFocus', () => {
+    const seen: boolean[] = []
+    watchWindowFocus(new EventTarget(), () => true, (f) => seen.push(f))
+    expect(seen).toEqual([true])
   })
 })
 

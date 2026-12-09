@@ -1340,10 +1340,13 @@ pub fn sync_panes(app: &mut App, now: Instant) -> Vec<(String, u64, (u16, u16), 
     for id in gone {
         app.panes.remove(&id);
     }
-    // only the pane of the agent being looked at, inside the session, has focus
-    let in_session = app.in_session;
+    // only the pane of the agent being looked at, inside the session, has focus, and only
+    // while the terminal window is in front: the owner may be in the session here and in the
+    // web page, and types in whichever is in front (a terminal that sends no focus events
+    // counts as in front). A focus event wakes the loop, so this runs again after it.
+    let focused = app.in_session && app.focused != Some(false);
     for (id, p) in app.panes.iter_mut() {
-        p.set_focus(in_session && wanted.as_deref() == Some(id.as_str()));
+        p.set_focus(focused && wanted.as_deref() == Some(id.as_str()));
     }
     let Some(id) = wanted else { return vec![] };
     let size = app.pane_size.get();

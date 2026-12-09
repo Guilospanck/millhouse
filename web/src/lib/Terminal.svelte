@@ -3,7 +3,18 @@
   import { FitAddon } from '@xterm/addon-fit'
   import '@xterm/xterm/css/xterm.css'
   import { ApiError, openTerminal, paneImage } from './api'
-  import { backoff, chunks, debounce, focusFrame, nextStep, parseServerText, resizeFrame, wsUrl } from './terminal'
+  import {
+    backoff,
+    chunks,
+    debounce,
+    focusFrame,
+    nextStep,
+    ownsSize,
+    parseServerText,
+    resizeFrame,
+    watchWindowFocus,
+    wsUrl,
+  } from './terminal'
   import { isLeaveKey } from './keymap'
   import { readImage } from './images'
   import { NOT_CONNECTED, pasteImage, UPLOADING } from './paste'
@@ -18,7 +29,8 @@
   }: {
     id: string
     active?: boolean
-    /** True focuses the terminal, false blurs it. */
+    /** True focuses the terminal, false blurs it; the server hears it as the viewer's focus
+     * while the browser window is in front. */
     focused?: boolean
     /** Ctrl-] was pressed in the terminal. */
     onleave?: () => void
@@ -46,10 +58,15 @@
     else termRef.blur()
   })
 
+  // Whether the browser window has the keyboard; the server hears `focused` only while it does.
+  let windowFocused = $state(true)
+  $effect(() => watchWindowFocus(window, () => document.hasFocus(), (f) => (windowFocused = f)))
+  const owns = $derived(ownsSize(focused, windowFocused))
+
   // The socket while it is open, so a focus change reaches the server.
   let openSocket = $state.raw<WebSocket | null>(null)
   $effect(() => {
-    const on = focused
+    const on = owns
     if (openSocket?.readyState === WebSocket.OPEN) openSocket.send(focusFrame(on))
   })
 
@@ -147,7 +164,7 @@
         conn = { kind: 'live' }
         const f = resizeFrame(term.cols, term.rows)
         if (f) socket.send(f)
-        socket.send(focusFrame(focused))
+        socket.send(focusFrame(owns))
         openSocket = socket
       }
       socket.onmessage = (ev) => {

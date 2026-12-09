@@ -17,6 +17,36 @@ export function focusFrame(on: boolean): string {
   return JSON.stringify({ type: 'focus', on })
 }
 
+/** A viewer owns the window size while it is in the session and its window is in front: the
+ * owner may be in the session here and in the terminal app, and types in whichever is in
+ * front. */
+export function ownsSize(inSession: boolean, windowFocused: boolean): boolean {
+  return inSession && windowFocused
+}
+
+/** Calls `on` with whether the window has the keyboard: now (`hasFocus`) and on each window
+ * `focus`/`blur`. Returns the function that stops watching. */
+export function watchWindowFocus(
+  win: EventTarget,
+  hasFocus: () => boolean,
+  on: (focused: boolean) => void,
+): () => void {
+  // `blur` and `focus` of elements do not bubble, so only the window's own reach here
+  const focus = (e: Event) => {
+    if (e.target === win) on(true)
+  }
+  const blur = (e: Event) => {
+    if (e.target === win) on(false)
+  }
+  win.addEventListener('focus', focus)
+  win.addEventListener('blur', blur)
+  on(hasFocus())
+  return () => {
+    win.removeEventListener('focus', focus)
+    win.removeEventListener('blur', blur)
+  }
+}
+
 export type ServerText = { type: 'exit'; code: number | null } | null
 
 export function parseServerText(s: string): ServerText {

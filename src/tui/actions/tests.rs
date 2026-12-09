@@ -3396,3 +3396,47 @@ async fn run_api_job_removes_the_project() {
     assert_eq!(kind, DoneKind::Remove);
     assert_eq!(result, Ok("bob".to_string()));
 }
+
+/// The focus frames `rx` got since the last look.
+fn focus_frames(rx: &mut tokio::sync::mpsc::Receiver<crate::tui::pane::Frame>) -> Vec<bool> {
+    let mut v = vec![];
+    while let Ok(fr) = rx.try_recv() {
+        if let crate::tui::pane::Frame::Focus(on) = fr {
+            v.push(on);
+        }
+    }
+    v
+}
+
+#[test]
+fn the_pane_has_focus_only_in_the_session_with_the_window_in_front() {
+    use crate::tui::run::note_focus;
+    use crossterm::event::Event;
+    let mut f = fix();
+    with_sessions(&mut f, &["T-1"]);
+    let mut rx = live_pane(&mut f, "T-1", b"");
+    let now = f.now;
+    f.app.in_session = true;
+    sync_panes(&mut f.app, now);
+    assert_eq!(
+        focus_frames(&mut rx),
+        [true],
+        "no focus event yet: in front"
+    );
+    // the owner switched to another app (the web page): the size goes back
+    note_focus(&mut f.app, &Event::FocusLost);
+    sync_panes(&mut f.app, now);
+    assert_eq!(focus_frames(&mut rx), [false]);
+    note_focus(&mut f.app, &Event::FocusGained);
+    sync_panes(&mut f.app, now);
+    assert_eq!(focus_frames(&mut rx), [true]);
+    // in front but out of the session: no focus
+    f.app.in_session = false;
+    sync_panes(&mut f.app, now);
+    assert_eq!(focus_frames(&mut rx), [false]);
+    // back in the session while the window is behind: still none
+    note_focus(&mut f.app, &Event::FocusLost);
+    f.app.in_session = true;
+    sync_panes(&mut f.app, now);
+    assert!(focus_frames(&mut rx).is_empty());
+}
