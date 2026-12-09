@@ -105,6 +105,14 @@ describe('stepName', () => {
 })
 
 describe('staleSelection', () => {
+  it('keeps a selection only while its agent is listed', () => {
+    const rows = agentRows([t('A', 'p', 'working'), t('B', 'p', 'backlog')], runner([['A', 'agent', true, true]]), [])
+    const listed = rows.map((r) => r.ticket)
+    expect(staleSelection('A', listed)).toBe('A')
+    // B still exists but is no agent: the selection goes, as Rust select_from_board.
+    expect(staleSelection('B', listed)).toBeNull()
+  })
+
   it('keeps a selection whose ticket exists, clears one that is gone', () => {
     expect(staleSelection('A', ['A', 'B'])).toBe('A')
     expect(staleSelection('A', ['B'])).toBeNull()

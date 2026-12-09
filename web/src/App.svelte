@@ -200,6 +200,11 @@
   /** A project change: the cursor (and, from a project row, the agent) is reset as `step_left` / `step_project` do. */
   function changeProject(next: string | null, by: 'row' | 'step') {
     if (next === projectFilter) return
+    // A project row closes the ticket (Rust `Hit::Project`: `app.ticket = None`), unsaved edits asked first.
+    if (by === 'row' && selectedId !== null) {
+      if (!confirmDiscard(drawerDirty)) return
+      selectedId = null
+    }
     const r = cursorAfterProject(groupsFor(next), by)
     projectFilter = next
     if (r.clearAgent) agentSel = null
@@ -267,10 +272,13 @@
     if (focus === 'drawer' && selectedId === null) focus = 'board'
   })
 
-  // The selected agent's ticket is gone.
+  // The selected agent left the agents list (Rust `select_from_board`): the selection goes, and so does its session.
   $effect(() => {
-    const keep = staleSelection(agentSel, okTickets.map((t) => t.id))
-    if (keep !== agentSel && entries.length > 0) agentSel = keep
+    const keep = staleSelection(agentSel, rows.map((r) => r.ticket))
+    if (keep !== agentSel && entries.length > 0) {
+      agentSel = keep
+      inSession = false
+    }
   })
 
   /** Leaves the session pane: xterm lets go of the keys and the agents list takes the focus. */
