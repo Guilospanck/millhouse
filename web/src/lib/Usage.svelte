@@ -108,5 +108,8 @@
     font-family: ui-monospace, monospace;
     color: var(--accent);
     letter-spacing: -0.05em;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
   }
 </style>
