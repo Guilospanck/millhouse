@@ -115,8 +115,11 @@
   }
 
   function fromTicket(t: Ticket) {
-    baseline = formFromTicket(t)
-    setForm(baseline)
+    // Use a local copy: reading `baseline` back here would make the reload effect depend on
+    // the state it just wrote and re-trigger itself (effect_update_depth_exceeded).
+    const f = formFromTicket(t)
+    baseline = f
+    setForm(f)
     statusChoice = t.status
   }
 
@@ -315,13 +318,13 @@
     }
   })
 
-  // The plan: fetched when a ticket opens and on each reload; a failed fetch shows nothing.
+  // The plan: fetched when a ticket opens and on each reload; a failed fetch keeps the last plan of the same ticket.
   let plan = $state<TicketPlan | null>(null)
   let planId = ''
   const loadPlan = latestWins(
     () => getPlan(planId),
     (p) => (plan = p),
-    () => (plan = null),
+    () => {}, // keep the last good plan; a ticket switch clears it below
   )
   let planFor = ''
   $effect(() => {
