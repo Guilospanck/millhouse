@@ -7,7 +7,8 @@
 #   0. setup       `just release-setup`; anything MISSING stops the release
 #   1. preflight   clean tree, on main and level with origin, tag and release free, tools, tap access
 #   2. just check  fmt, lint, tests
-#   3. bump        Cargo.toml and Cargo.lock to the version (committed only after the build works)
+#   3. bump        Cargo.toml and Cargo.lock to the version (committed only after the build works;
+#                  skipped when Cargo.toml already has it, e.g. the first release)
 #   4. build       scripts/release: the board, macOS arm64 and x86_64 on this Mac, Linux arm64 and
 #                  amd64 in containers
 #   5. lint        renders the formula and runs `brew style` on it
@@ -116,11 +117,19 @@ echo "ok"
 say "just check"
 just --justfile "$repo/justfile" check
 
-say "bump to $version"
-perl -0pi -e 's/^version = "[^"]*"/version = "'"$version"'"/m' Cargo.toml
+# The first release, or a rerun after one that stopped, can already be at the version:
+# then there is nothing to bump or commit, and the tag goes on the current commit.
+current="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+if [[ "$current" == "$version" ]]; then
+  say "Cargo.toml is already $version: no bump"
+else
+  say "bump $current to $version"
+  perl -0pi -e 's/^version = "[^"]*"/version = "'"$version"'"/m' Cargo.toml
+  # Cargo.lock records the package's version too; the build runs with --locked.
+  cargo update --workspace --quiet
+fi
 rm -rf "$repo/dist"
 "$repo/scripts/release" "$tag" --out "$repo/dist" ${linux[@]+--linux "${linux[@]}"} ${macos[@]+--macos "${macos[@]}"}
-git diff --quiet -- Cargo.toml && die "version bump changed nothing (Cargo.toml is already $version)"
 host_bin="$repo/target/release/millhouse"
 [[ "$("$host_bin" --version)" == "millhouse $version" ]] || die "built binary reports '$("$host_bin" --version)', expected 'millhouse $version'"
 
@@ -138,8 +147,10 @@ if [[ $dry -eq 1 ]]; then
 fi
 
 say "commit, tag, push"
-git add Cargo.toml Cargo.lock
-git commit -q -m "release $tag"
+if ! git diff --quiet -- Cargo.toml Cargo.lock; then
+  git add Cargo.toml Cargo.lock
+  git commit -q -m "release $tag"
+fi
 if [[ -n "${notes//[[:space:]]/}" ]]; then git tag -a "$tag" --cleanup=verbatim -m "$notes"; else git tag "$tag"; fi
 git push origin HEAD
 git push origin "$tag"
