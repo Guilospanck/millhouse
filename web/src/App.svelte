@@ -14,7 +14,10 @@
   import { filterBySearch } from './lib/jump'
   import type { JumpAct, JumpItem } from './lib/jump'
   import { tokenForTicket, tokenNeededOnProject } from './lib/token-box'
-  import { FLASH_LIFE } from './lib/toasts'
+  import { announce, FLASH_LIFE, ToastQueue, tokenWarnings, unownedChanges } from './lib/toasts'
+  import type { Toast } from './lib/toasts'
+  import { touched } from './lib/own'
+  import Toasts from './lib/Toasts.svelte'
   import type { RemoveBox } from './lib/project-actions'
   import { subscribe } from './lib/events'
   import { followMove } from './lib/ids'
@@ -71,6 +74,76 @@
   }
 
   onDestroy(() => clearTimeout(flashTimer))
+
+  const toastQueue = new ToastQueue()
+  const warned = new Set<string>()
+  let shownToasts = $state<Toast[]>([])
+  let permission = $state<NotificationPermission | 'unsupported'>(
+    typeof Notification === 'undefined' ? 'unsupported' : Notification.permission,
+  )
+
+  function refreshToasts() {
+    const next = toastQueue.shown(Date.now())
+    if (next.length !== shownToasts.length || next.some((t, i) => t !== shownToasts[i])) shownToasts = next
+  }
+
+  /** Opens what a toast points at: the ticket's drawer (cursor and filter follow) or the project filter. */
+  function pickToast(t: Toast) {
+    if ('ticket' in t.target) {
+      const id = t.target.ticket
+      const tk = ticketById(id)
+      if (!tk || !select(id)) return
+      cursorId = id
+      projectFilter = filterAfterSelect(projectFilter, tk.project)
+      focus = 'board'
+    } else {
+      projectFilter = t.target.project
+    }
+  }
+
+  /** Queues toasts and posts them as system notifications when the page is not in front. */
+  export function pushToast(t: Toast) {
+    pushToasts([t])
+  }
+
+  function pushToasts(list: Toast[]) {
+    if (list.length === 0) return
+    const now = Date.now()
+    for (const t of list) toastQueue.push(t, now)
+    refreshToasts()
+    const inFront = document.visibilityState === 'visible' && document.hasFocus()
+    announce(list, inFront, permission, (title, body) => {
+      const n = new Notification(title, { body })
+      const t = list.find((x) => x.text === body)
+      n.onclick = () => {
+        window.focus()
+        if (t) pickToast(t)
+      }
+    })
+  }
+
+  /** The control's click is the only caller of `Notification.requestPermission()`. */
+  async function enableNotifications() {
+    if (typeof Notification === 'undefined') return
+    try {
+      permission = await Notification.requestPermission()
+    } catch {
+      permission = Notification.permission
+    }
+  }
+
+  function dismissToast(i: number) {
+    toastQueue.remove(i)
+    refreshToasts()
+  }
+
+  onMount(() => {
+    const timer = setInterval(() => {
+      toastQueue.tick(Date.now())
+      refreshToasts()
+    }, 500)
+    return () => clearInterval(timer)
+  })
 
   /** The last flash shows for FLASH_LIFE. */
   function flash(text: string) {
@@ -227,6 +300,10 @@
       }
       case 'Close':
         if (overlay !== null) overlay = null
+        else if (selectedId === null) {
+          toastQueue.clear()
+          refreshToasts()
+        }
         break
       // Wired by the tasks that build their pieces.
       case 'Keys':
@@ -335,12 +412,18 @@
     entries.find((e) => e.kind === 'ok' && e.ticket.id === selectedId) ?? null,
   )
 
+  let listed = false
+  const okOf = (l: TicketEntry[]) => l.flatMap((e) => (e.kind === 'ok' ? [e.ticket] : []))
   // Loads may overlap (stream events, drawer actions); only the newest response counts.
   const fetchList = latestWins(
     listTickets,
     (list) => {
+      const old = okOf(entries)
+      const first = !listed
+      listed = true
       entries = list
       error = null
+      if (!first) pushToasts(unownedChanges(old, okOf(list), touched, Date.now()))
     },
     (e) => (error = e instanceof Error ? e.message : String(e)),
   )
@@ -353,7 +436,10 @@
   // The project list is secondary too: a failed fetch keeps the last known list.
   const fetchProjects = latestWins(
     listProjects,
-    (list) => (projects = list),
+    (list) => {
+      projects = list
+      pushToasts(tokenWarnings(list, warned))
+    },
     () => {},
   )
   // While any ticket is working or a drawer is open, poll the runner status so the step line and chat stay fresh.
@@ -402,6 +488,11 @@
       Jump <kbd>:</kbd><kbd>{mac ? 'cmd-k' : 'ctrl-k'}</kbd>
     </button>
     <span class="grow"></span>
+    {#if permission === 'default'}
+      <label class="notify">
+        <input type="checkbox" checked={false} onchange={enableNotifications} /> Turn on notifications
+      </label>
+    {/if}
     <label class="search">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
       <span class="sr">Search</span>
@@ -448,6 +539,8 @@
     onpart={() => (focus = 'board')}
   />
 </main>
+
+<Toasts toasts={shownToasts} onpick={pickToast} ondismiss={dismissToast} />
 
 {#if selected?.kind === 'ok'}
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
@@ -594,6 +687,14 @@
   }
   .part {
     display: contents;
+  }
+  .notify {
+    margin: 0 0 1rem;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 0.85rem;
+    color: var(--text);
   }
   .flash {
     margin: 0 0 0.8rem;
