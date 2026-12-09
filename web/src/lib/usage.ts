@@ -56,7 +56,7 @@ export function usageRows(r: Partial<UsageReading> | null, nowMs: number): Usage
       name: w.name ?? '?',
       used: expired ? 0 : used,
       value: expired ? '–' : `${Math.round(used * 100)}%`,
-      level: meterLevel(used),
+      level: meterLevel(expired ? 0 : used),
       age: readAge,
     }
   })

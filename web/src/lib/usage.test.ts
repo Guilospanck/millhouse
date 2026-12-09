@@ -43,6 +43,11 @@ describe('usage', () => {
     expect(rows[0]).toMatchObject({ value: '–', used: 0, age: '31m ago' })
   })
 
+  it('a stale reading has no warning colour', () => {
+    const rows = usageRows({ windows: [{ name: '5h', utilization: 0.97 }], read_at: ago(31) }, NOW)!
+    expect(rows[0]).toMatchObject({ level: 'ok', used: 0, value: '–' })
+  })
+
   it('a reading without read_at is expired', () => {
     const rows = usageRows({ windows }, NOW)!
     expect(rows[0]).toMatchObject({ value: '–', used: 0, age: null })
