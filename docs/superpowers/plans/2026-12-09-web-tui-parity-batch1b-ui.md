@@ -36,14 +36,14 @@ The coordinator fills this table at Tasks 1 and 8. The implementer builds exactl
 
 | Piece | Round | Pick (variant name, artifact link) |
 |---|---|---|
-| Page arrangement: project list column with usage meters and "$ today", agents view placement | 1 | |
-| Keyboard cursor on a card and the focused-part marker | 1 | |
-| "Next ticket that needs you" button | 1 | |
-| Toasts, the flash line and the "turn on notifications" control | 1 | |
-| Keys overlay with the single-letter keys setting | 1 | |
-| Jump box and the search field | 1 | |
-| Agents view rows and the session pane with its "leave" button | 1 | |
-| Drag preview (dragged copy, dimmed card, green/red column) | 1 | |
+| Page arrangement: project list column with usage meters and "$ today", agents view placement | 1 | A "left rail": meters at the foot of the project rail, agents strip under the board (`Arrange-A-left-rail`, https://claude.ai/artifact/TVQ3PRfkDx5dNt4h75fUbp#artboard-Arrange-A-left-rail) |
+| Keyboard cursor on a card and the focused-part marker | 1 | Today: the cursor card uses the existing `.card.selected` style (`web/src/lib/Card.svelte:183`); no extra focused-part marker (`Cursor-today`, https://claude.ai/artifact/TVQ3PRfkDx5dNt4h75fUbp#artboard-Cursor-today) |
+| "Next ticket that needs you" button | 1 | B "column": a Next button in the Needs you column heading (`Next-B-column`, https://claude.ai/artifact/TVQ3PRfkDx5dNt4h75fUbp#artboard-Next-B-column) |
+| Toasts, the flash line and the "turn on notifications" control | 1 | C "labelled": labelled cards with an Open button, flash under the header, notifications checkbox (`Toasts-C-labelled`, https://claude.ai/artifact/TVQ3PRfkDx5dNt4h75fUbp#artboard-Toasts-C-labelled) |
+| Keys overlay with the single-letter keys setting | 1 | C "sheet": wide three-column sheet, setting at the foot (`Keys-C-sheet`, https://claude.ai/artifact/TVQ3PRfkDx5dNt4h75fUbp#artboard-Keys-C-sheet) |
+| Jump box and the search field | 1 | A "palette": centred box with all sections (`Jump-A-palette`, https://claude.ai/artifact/TVQ3PRfkDx5dNt4h75fUbp#artboard-Jump-A-palette) |
+| Agents view rows and the session pane with its "leave" button | 1 | A "split": list and session side by side, Leave in the pane header (`Agents-A-split`, https://claude.ai/artifact/TVQ3PRfkDx5dNt4h75fUbp#artboard-Agents-A-split) |
+| Drag preview (dragged copy, dimmed card, green/red column) | 1 | B "card ghost": whole-card copy with a dashed edge (`Drag-B-card-ghost`, https://claude.ai/artifact/TVQ3PRfkDx5dNt4h75fUbp#artboard-Drag-B-card-ghost) |
 | Plan and budget bar in the drawer | 2 | |
 | Remove-project dialog (asking, removing, failed) | 2 | |
 | Playbook editor (with its "playbook not saved" state) | 2 | |
