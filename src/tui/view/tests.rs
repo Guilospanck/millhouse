@@ -197,7 +197,7 @@ fn blocked_card_in_needs_you_lane_with_red_x() {
 #[test]
 fn needs_you_card_shows_question_start() {
     let a = app(vec![ticket("N-1", Status::NeedsYou)]);
-    let (b, _) = render(&a, &Layout::default(), 140, 30);
+    let (b, _) = render(&a, &Layout::default(), 240, 30);
     assert!(body(&b).contains("which branch"));
 }
 
@@ -998,45 +998,49 @@ fn bottom_hint_follows_what_is_on_screen() {
 
 #[test]
 fn the_summary_row_takes_drops_for_backlog_and_done() {
-    let a = app(vec![ticket("R-1", Status::InReview)]);
-    let (b, hits) = render(&a, &Layout::default(), 120, 30);
+    let hits = zoomed_board(40);
     let board = hits.area_of(&Hit::Part(Part::Board)).unwrap();
     let y = board.bottom() - 2; // the summary line, inside the frame
-    assert!(row(&b, y).contains("backlog"), "{}", row(&b, y));
-    for lane in [4, 5] {
-        let r = hits
-            .area_of(&Hit::Lane(lane))
-            .unwrap_or_else(|| panic!("no drop region for lane {lane}"));
-        assert_eq!(r.y, y, "lane {lane} region not on the summary line");
+    let r = hits
+        .area_of(&Hit::Lane(4))
+        .expect("no drop region for backlog");
+    assert_eq!(r.y, y, "backlog region not on the summary line");
+}
+
+/// Lane regions of a zoomed board whose inner width is `inner`.
+fn zoomed_board(inner: u16) -> HitMap {
+    let l = zoom(Part::Board);
+    render(&app(vec![ticket("D-1", Status::Done)]), &l, inner + 2, 30).1
+}
+
+#[test]
+fn the_board_shows_all_six_lanes_from_48_wide() {
+    for inner in [48, 80, 120] {
+        let hits = zoomed_board(inner);
+        for i in 0..6 {
+            let r = hits.area_of(&Hit::Lane(i)).unwrap();
+            assert!(r.height > 1, "lane {i} at {inner} has no column");
+        }
     }
 }
 
 #[test]
-fn a_wider_board_shows_done_then_backlog_as_lanes() {
+fn the_unzoomed_board_shows_all_six_lanes_too() {
     let a = app(vec![ticket("D-1", Status::Done)]);
-    let head = |w: u16| {
-        let (b, hits) = render(&a, &Layout::default(), w, 30);
-        let board = hits.area_of(&Hit::Part(Part::Board)).unwrap();
-        (board, row(&b, board.y + 1), hits)
-    };
-    // narrow: four lanes, backlog and done on the summary line
-    let (_, h, _) = head(120);
-    assert!(!h.contains("done") && h.contains("in review"), "{h}");
-    // room for five: done gets a lane, backlog stays on the summary line
-    let w5 = (60..400).find(|w| head(*w).0.width - 2 >= 5 * 22).unwrap();
-    let (board, h, hits) = head(w5);
-    assert!(h.contains("done 1") && !h.contains("backlog"), "{h}");
-    assert_eq!(hits.area_of(&Hit::Lane(4)).unwrap().height, 1);
-    assert!(hits.area_of(&Hit::Lane(5)).unwrap().height > 1);
-    assert!(row(&a_buf(&a, w5), board.bottom() - 2).contains("backlog 0"));
-    // room for six: every lane, no summary line
-    let w6 = (60..400).find(|w| head(*w).0.width - 2 >= 6 * 22).unwrap();
-    let (_, h, _) = head(w6);
-    assert!(h.contains("backlog") && h.contains("done"), "{h}");
+    let (b, hits) = render(&a, &Layout::default(), 120, 30);
+    let board = hits.area_of(&Hit::Part(Part::Board)).unwrap();
+    assert!(board.width >= 50, "board is {} wide", board.width);
+    for i in 0..6 {
+        assert!(hits.area_of(&Hit::Lane(i)).unwrap().height > 1, "lane {i}");
+    }
+    assert!(!row(&b, board.bottom() - 2).contains("backlog 0"));
 }
 
-fn a_buf(a: &App, w: u16) -> Buffer {
-    render(a, &Layout::default(), w, 30).0
+#[test]
+fn below_48_the_backlog_goes_to_the_summary_line() {
+    let hits = zoomed_board(47);
+    assert_eq!(hits.area_of(&Hit::Lane(4)).unwrap().height, 1);
+    assert!(hits.area_of(&Hit::Lane(5)).unwrap().height > 1);
 }
 
 fn blocked(id: &str, note: &str) -> Ticket {
@@ -1055,7 +1059,7 @@ fn blocked_card_shows_the_start_of_its_reason() {
         "B-1",
         "sandbox create failed: provider already exists",
     )]);
-    let (b, _) = render(&a, &Layout::default(), 140, 30);
+    let (b, _) = render(&a, &Layout::default(), 240, 30);
     let t = body(&b);
     assert!(t.contains("✕ sandbox crea"), "{t}");
     assert!(!t.contains("set status"), "{t}");
@@ -1096,7 +1100,7 @@ fn a_run_waiting_for_its_sandbox_says_why_on_card_and_details() {
     let mut a = app(vec![ticket("W-1", Status::Working)]);
     a.ticket = Some("W-1".into());
     a.runner = Some(json!({"tickets": [{"id": "W-1", "waiting": why}]}));
-    let (b, _) = render(&a, &Layout::default(), 200, 30);
+    let (b, _) = render(&a, &Layout::default(), 300, 30);
     let t = body(&b);
     assert!(t.contains("◌ waiting for sandbox"), "{t}");
     let (b, _) = render(&a, &zoom(Part::Details), 100, 30);
@@ -2875,7 +2879,7 @@ fn in_lane(i: usize) -> (u16, u16) {
     let (_, hits) = render(
         &app(vec![ticket("B-1", Status::Blocked)]),
         &Layout::default(),
-        120,
+        240,
         30,
     );
     let r = hits.area_of(&Hit::Lane(i)).unwrap();
@@ -2885,7 +2889,7 @@ fn in_lane(i: usize) -> (u16, u16) {
 #[test]
 fn dragged_card_is_dimmed() {
     let (x, y) = in_lane(2);
-    let (b, hits) = render(&dragging(Some(2), x, y), &Layout::default(), 120, 30);
+    let (b, hits) = render(&dragging(Some(2), x, y), &Layout::default(), 240, 30);
     let card = hits.area_of(&Hit::Ticket("B-1".into())).unwrap();
     let faint = theme::faint().fg.unwrap();
     let title = fgs(&b, Rect::new(card.x, card.y + 1, card.width, 1), "t");
@@ -2896,7 +2900,7 @@ fn dragged_card_is_dimmed() {
 #[test]
 fn target_lane_is_green_when_drop_moves_it() {
     let (x, y) = in_lane(2);
-    let (b, hits) = render(&dragging(Some(2), x, y), &Layout::default(), 120, 30);
+    let (b, hits) = render(&dragging(Some(2), x, y), &Layout::default(), 240, 30);
     let lane = hits.area_of(&Hit::Lane(2)).unwrap();
     assert!(fgs(&b, lane, "╭").contains(&paint(theme::DONE)));
     assert!(!fgs(&b, lane, "╭").contains(&paint(theme::FAILED)));
@@ -2905,22 +2909,19 @@ fn target_lane_is_green_when_drop_moves_it() {
 #[test]
 fn target_lane_is_red_when_drop_is_refused() {
     let (x, y) = in_lane(1);
-    let (b, hits) = render(&dragging(Some(1), x, y), &Layout::default(), 120, 30);
+    let (b, hits) = render(&dragging(Some(1), x, y), &Layout::default(), 240, 30);
     let lane = hits.area_of(&Hit::Lane(1)).unwrap();
     assert!(fgs(&b, lane, "╭").contains(&paint(theme::FAILED)));
 }
 
 #[test]
 fn footer_target_is_coloured() {
-    let (_, hits) = render(
-        &app(vec![ticket("B-1", Status::Blocked)]),
-        &Layout::default(),
-        120,
-        30,
-    );
+    let l = zoom(Part::Board);
+    let a = app(vec![ticket("B-1", Status::Blocked)]);
+    let (_, hits) = render(&a, &l, 42, 30);
     let r = hits.area_of(&Hit::Lane(4)).unwrap();
     assert_eq!(r.height, 1, "backlog is on the summary line at this size");
-    let (b, _) = render(&dragging(Some(4), r.x, r.y), &Layout::default(), 120, 30);
+    let (b, _) = render(&dragging(Some(4), r.x, r.y), &l, 42, 30);
     assert!(fgs(&b, r, "b").contains(&paint(theme::DONE)));
 }
 
@@ -2939,7 +2940,7 @@ fn own_lane_gets_no_colour() {
 #[test]
 fn drag_copy_follows_the_pointer() {
     let (x, y) = in_lane(2);
-    let (b, _) = render(&dragging(Some(2), x, y), &Layout::default(), 120, 30);
+    let (b, _) = render(&dragging(Some(2), x, y), &Layout::default(), 240, 30);
     // grab (2, 1): the copy's top border is on row y - 1, its title on row y
     let line = row(&b, y);
     let at = line.find("title of").expect(&line);
@@ -2954,12 +2955,12 @@ fn drag_copy_is_clamped_inside_the_board() {
     let (_, hits) = render(
         &app(vec![ticket("B-1", Status::Blocked)]),
         &Layout::default(),
-        120,
+        240,
         30,
     );
     let board = hits.area_of(&Hit::Part(Part::Board)).unwrap();
     let (x, y) = (board.right() - 1, board.bottom() - 1);
-    let (b, _) = render(&dragging(None, x, y), &Layout::default(), 120, 30);
+    let (b, _) = render(&dragging(None, x, y), &Layout::default(), 240, 30);
     let mut corners = vec![];
     for yy in 0..b.area.height {
         for xx in 0..b.area.width {

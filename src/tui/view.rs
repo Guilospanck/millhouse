@@ -369,14 +369,11 @@ pub fn draw(f: &mut Frame, app: &App, layout: &Layout) -> HitMap {
     );
 
     let focus = |p: Part| layout.focus == p;
-    let part = |f: &mut Frame, hits: &mut HitMap, p: Part, r: Rect| {
-        let all_lanes = layout.zoom == Some(Part::Board) || !layout.visible(Part::Left);
-        match p {
-            Part::Left => left::draw(f, hits, app, r, focus(p)),
-            Part::Board => board::draw(f, hits, app, layout, r, focus(p), all_lanes),
-            Part::Live => live::draw(f, hits, app, r, focus(p)),
-            Part::Details => details::draw(f, hits, app, r, focus(p), layout.zoom == Some(p)),
-        }
+    let part = |f: &mut Frame, hits: &mut HitMap, p: Part, r: Rect| match p {
+        Part::Left => left::draw(f, hits, app, r, focus(p)),
+        Part::Board => board::draw(f, hits, app, layout, r, focus(p)),
+        Part::Live => live::draw(f, hits, app, r, focus(p)),
+        Part::Details => details::draw(f, hits, app, r, focus(p), layout.zoom == Some(p)),
     };
 
     if let Some(z) = layout.zoom.filter(|z| layout.visible(*z)) {

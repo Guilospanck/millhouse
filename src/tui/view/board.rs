@@ -25,8 +25,6 @@ const LANES: [(&str, u32); 6] = [
 ];
 const CARD_H: u16 = 4;
 const MIN_COL: u16 = 8;
-/// A lane this wide reads well; the board shows as many lanes as fit at this width.
-const ROOMY_COL: u16 = 22;
 /// The order lanes get a column as the board widens: done before backlog.
 const LANE_PRIORITY: [usize; 6] = [0, 1, 2, 3, 5, 4];
 
@@ -37,7 +35,6 @@ pub fn draw(
     layout: &Layout,
     area: Rect,
     focused: bool,
-    all_lanes: bool,
 ) {
     let name = if layout.visible(Part::Left) {
         "board".to_string()
@@ -81,12 +78,8 @@ pub fn draw(
     let dragged = dragged(app).map(|(_, t)| t.id.clone());
     let target = drop_colour(app);
 
-    // at least four lanes (six when zoomed), more as the width allows
-    let mut n: u16 = if all_lanes {
-        6
-    } else {
-        (inner.width / ROOMY_COL).clamp(4, 6)
-    };
+    // all six lanes; fewer only when MIN_COL per lane does not fit
+    let mut n: u16 = 6;
     while n > 1 && inner.width / n < MIN_COL {
         n -= 1;
     }
