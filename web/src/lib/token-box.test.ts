@@ -1,6 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { storeGithubToken } from './api'
-import { blockedText, errorText, ownerRepo, safeLink, steps, summary, tokenToSend, why } from './token-box'
+import type { ProjectEntry, Ticket } from './types'
+import {
+  blockedText,
+  errorText,
+  ownerRepo,
+  projectWhy,
+  safeLink,
+  steps,
+  summary,
+  tokenForProject,
+  tokenForTicket,
+  tokenNeededOnProject,
+  tokenToSend,
+  why,
+} from './token-box'
 
 describe('steps copy', () => {
   it('steps copy matches the terminal app (step 1 names the button)', () => {
@@ -85,5 +99,39 @@ describe('storeGithubToken', () => {
     expect(e.message).toContain('checking the token')
     expect(errorText(e, 'tok-test')).not.toContain('tok-test')
     expect(errorText(new Error('x'), '')).toBe('x')
+  })
+})
+
+describe('the project case', () => {
+  const proj = (days: number | null | undefined, repo_url: string | null = 'https://github.com/o/r'): ProjectEntry =>
+    ({
+      name: 'p',
+      context: 'work',
+      repo_url,
+      description: null,
+      counts: {},
+      ...(days === undefined ? {} : { github_token: { link: 'https://github.com/settings/x', days_left: days } }),
+    }) as unknown as ProjectEntry
+  it('project why lines', () => {
+    expect(projectWhy({ link: 'l', days_left: null })).toBe('no token is stored for this repo yet')
+    expect(projectWhy({ link: 'l', days_left: 0 })).toBe('the stored token has expired')
+    expect(projectWhy({ link: 'l', days_left: 5 })).toBe('the stored token expires in 5 days')
+    expect(projectWhy({ link: 'l', days_left: 20 })).toBe('token stored 10 days ago, expires in 20 days')
+  })
+  it('token needed', () => {
+    expect(tokenNeededOnProject(proj(3))).toBe(true)
+    expect(tokenNeededOnProject(proj(null))).toBe(true)
+    expect(tokenNeededOnProject(proj(20))).toBe(false)
+    expect(tokenNeededOnProject(proj(undefined))).toBe(false)
+    expect(tokenForProject(proj(20))).toBe(true)
+    expect(tokenForProject(proj(3, 'https://example.com/o/r'))).toBe(false)
+    expect(tokenForProject(undefined)).toBe(false)
+    const t = (o: Partial<Ticket>) => ({ id: 'p/T-1', project: 'p', status: 'blocked', blocked_kind: 'github_token', ...o }) as Ticket
+    expect(tokenForTicket(t({}), [proj(20)])?.name).toBe('p')
+    expect(tokenForTicket(t({ status: 'working' }), [proj(20)])).toBeNull()
+    expect(tokenForTicket(t({ blocked_kind: null }), [proj(20)])).toBeNull()
+    expect(tokenForTicket(t({}), [proj(undefined)])).toBeNull()
+    expect(tokenForTicket(t({}), [proj(20, null)])).toBeNull()
+    expect(tokenForTicket(t({ project: 'q' }), [proj(20)])).toBeNull()
   })
 })

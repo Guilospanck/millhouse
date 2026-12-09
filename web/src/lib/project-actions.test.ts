@@ -1,0 +1,35 @@
+import { describe, expect, it } from 'vitest'
+import { afterRemoval, confirmRemove, refreshSummary, refreshing, removalProgress, removeBox, REMOVAL_STEPS } from './project-actions'
+import type { ProjectEntry } from './types'
+
+describe('project actions', () => {
+  it('remove box from a preview', () => {
+    const b = removeBox({ project: 'bob', confirm_code: 'c', deletes: ['a\u0007'], keeps: ['k'] })
+    expect(b).toMatchObject({ project: 'bob', code: 'c', deletes: ['a'], keeps: ['k'], unfinished: null, typed: '', wrong: false, state: { kind: 'asking' } })
+    expect(removeBox({ project: 'bob' })).toBeNull()
+  })
+  it('confirm needs the exact name', () => {
+    const b = removeBox({ project: 'bob', confirm_code: 'c' })!
+    expect(confirmRemove({ ...b, typed: 'Bob' })).toMatchObject({ wrong: true })
+    expect(confirmRemove({ ...b, typed: 'bob' })).toBe('confirm')
+  })
+  it('progress marks', () => {
+    const e = { name: 'p', removing: { step: 'secret', started_at: 'x' } } as unknown as ProjectEntry
+    const p = removalProgress(e)
+    expect(p.map((x) => x.mark)).toEqual(['✓', '✓', '…', ' '])
+    expect(p.map((x) => x.label)).toEqual(REMOVAL_STEPS.map((s) => s[1]))
+    expect(removalProgress(undefined).map((x) => x.mark)).toEqual(['…', ' ', ' ', ' '])
+  })
+  it('after removal the board moves on', () => {
+    expect(afterRemoval(['a', 'b', 'c'], 'b', 'b')).toBe('c')
+    expect(afterRemoval(['a', 'b', 'c'], 'c', 'c')).toBe('b')
+    expect(afterRemoval(['a'], 'a', 'a')).toBeNull()
+    expect(afterRemoval(['a', 'b', 'c'], 'b', 'a')).toBe('a')
+  })
+  it('refresh summary', () => {
+    expect(refreshSummary([])).toEqual({ flash: '0 sandboxes refreshed', failed: null })
+    const rows = [{ message: 'synced 3 files' }, { message: 'runner: agent setup: boom' }] as never
+    expect(refreshSummary(rows)).toEqual({ flash: 'synced 3 files', failed: 'runner: agent setup: boom' })
+    expect(refreshing('bob')).toBe("Refreshing the Claude setup in bob's sandboxes...")
+  })
+})

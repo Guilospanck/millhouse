@@ -1,0 +1,87 @@
+import { describe, expect, it } from 'vitest'
+import { commands, jumpSel, matchesSearch, results, sectionName, type JumpCtx } from './jump'
+import type { ProjectEntry, RunnerStatus, Status, Ticket } from './types'
+
+const tk = (id: string, status: Status, o: Partial<Ticket> = {}): Ticket =>
+  ({ id, title: 'title one', project: 'p', status, tags: [], history: [], ...o }) as unknown as Ticket
+const pe = (name: string): ProjectEntry =>
+  ({ name, context: 'work', repo_url: null, description: null, counts: {} }) as unknown as ProjectEntry
+const ctx = (o: Partial<JumpCtx> = {}): JumpCtx => ({
+  tickets: [],
+  projects: [pe('a'), pe('b')],
+  project: null,
+  keyed: null,
+  agentSel: null,
+  runner: null,
+  ...o,
+})
+const names = (c: JumpCtx) => commands(c).map((x) => x.name)
+
+describe('commands', () => {
+  it('commands for a backlog ticket with a project filter', () => {
+    const t = tk('p/T-0001', 'backlog')
+    expect(names(ctx({ tickets: [t], project: 'p', keyed: t, projects: [pe('p')] }))).toEqual([
+      'new ticket',
+      'new project',
+      'edit playbook',
+      'open p/T-0001',
+      'edit p/T-0001',
+      'queue p/T-0001',
+      'move p/T-0001 to queued',
+      'refresh the claude setup in the sandboxes',
+      'search',
+      'keys',
+    ])
+  })
+  it('a working ticket offers hand back and ask before', () => {
+    const t = tk('p/T-0002', 'working')
+    const runner = { running: true, reason: null, tickets: [{ id: 'p/T-0002', held: true }] } as unknown as RunnerStatus
+    const n = names(ctx({ tickets: [t], keyed: t, runner }))
+    expect(n).toContain('hand p/T-0002 back to millhouse')
+    expect(n).toContain('ask before each step off (p/T-0002)')
+    expect(n.some((x) => x.startsWith('queue') || x.startsWith('move'))).toBe(false)
+  })
+  it('needs you and session commands', () => {
+    const t = tk('p/T-0003', 'needs_you')
+    const runner = { running: true, reason: null, chat: { 'p/T-0003': { session_id: 's' } } } as unknown as RunnerStatus
+    const c = commands(ctx({ tickets: [t], agentSel: 'p/T-0003', runner }))
+    expect(c.find((x) => x.name === 'next ticket that needs you')?.section).toEqual({ kind: 'goto' })
+    expect(c.find((x) => x.name === "go into p/T-0003's session")?.section).toEqual({ kind: 'ticket', id: 'p/T-0003' })
+  })
+})
+
+describe('results', () => {
+  it('every word must match, section names count', () => {
+    const c = ctx({ tickets: [tk('p/T-0001', 'backlog')] })
+    expect(results('go to proj', c).map((r) => r.line)).toEqual(['project a', 'project b'])
+    expect(results('keys', c).map((r) => r.line)).toEqual(['keys'])
+    expect(results('', c).some((r) => r.item.kind === 'ticket')).toBe(false)
+    const r = results('T-0001', c)
+    expect(r.find((x) => x.item.kind === 'ticket')).toMatchObject({ line: 'p/T-0001  title one', section: { kind: 'goto' } })
+  })
+  it('sorts by section rank', () => {
+    const t = tk('p/T-0001', 'backlog')
+    const ranks = results('', ctx({ tickets: [t], keyed: t })).map((r) => sectionName(r.section).split(' ')[0])
+    expect(ranks).toEqual([...ranks].sort((a, b) => ['Ticket', 'Project', 'Go', 'Millhouse'].indexOf(a) - ['Ticket', 'Project', 'Go', 'Millhouse'].indexOf(b)))
+    expect(ranks[0]).toBe('Ticket')
+    expect(ranks.at(-1)).toBe('Millhouse')
+  })
+})
+
+describe('jumpSel and search', () => {
+  it('jump selection keys', () => {
+    expect(jumpSel(0, 5, 'ArrowDown', false)).toBe(1)
+    expect(jumpSel(4, 5, 'Tab', false)).toBe(4)
+    expect(jumpSel(0, 5, 'Tab', true)).toBe(0)
+    expect(jumpSel(0, 30, 'PageDown', false)).toBe(12)
+    expect(jumpSel(3, 5, 'End', false)).toBe(4)
+    expect(jumpSel(3, 0, 'ArrowDown', false)).toBe(0)
+  })
+  it('search matches id or title', () => {
+    const t = tk('p/T-0001', 'backlog')
+    expect(matchesSearch(t, 't-0001')).toBe(true)
+    expect(matchesSearch(t, 'ONE')).toBe(true)
+    expect(matchesSearch(t, 'zzz')).toBe(false)
+    expect(matchesSearch(t, '')).toBe(true)
+  })
+})

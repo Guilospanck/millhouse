@@ -1,4 +1,4 @@
-import type { HistoryEntry, ProjectEntry, TokenStored } from './types'
+import type { HistoryEntry, ProjectEntry, Ticket, TokenStored } from './types'
 
 /** The kind a ticket is blocked with when it needs the owner's GitHub token. */
 export const GITHUB_TOKEN_KIND = 'github_token'
@@ -80,4 +80,36 @@ export function errorText(e: unknown, token: string): string {
   const m = e instanceof Error ? e.message : 'the token could not be stored'
   const t = token.trim()
   return t ? m.split(t).join('…') : m
+}
+
+/** The project's entry when it is on GitHub and has a token link (the shared part of both boxes). */
+function githubEntry(p: ProjectEntry | undefined): ProjectEntry | null {
+  return p && ownerRepo(p.repo_url) && p.github_token?.link ? p : null
+}
+
+/** `TokenBox::for_ticket`: a ticket blocked for its GitHub token, in a project that can hold one. */
+export function tokenForTicket(t: Ticket, projects: ProjectEntry[]): ProjectEntry | null {
+  if (t.status !== 'blocked' || t.blocked_kind !== GITHUB_TOKEN_KIND || !t.project) return null
+  return githubEntry(projects.find((p) => p.name === t.project))
+}
+
+/** `TokenBox::for_project`: the project row's box, whatever the token's age. */
+export function tokenForProject(p: ProjectEntry | undefined): boolean {
+  return githubEntry(p) !== null
+}
+
+/** `token_project`: the box for the project is wanted (no token, or one about to expire). */
+export function tokenNeededOnProject(p: ProjectEntry | undefined): boolean {
+  if (!githubEntry(p)) return false
+  const d = p?.github_token?.days_left
+  return d === null || d === undefined || d <= 7
+}
+
+/** Why the box opened from a project row. */
+export function projectWhy(info: ProjectEntry['github_token']): string {
+  const d = info?.days_left
+  if (d === null || d === undefined) return 'no token is stored for this repo yet'
+  if (d <= 0) return 'the stored token has expired'
+  if (d <= 7) return `the stored token expires in ${d} days`
+  return `token stored ${30 - d} days ago, expires in ${d} days`
 }
