@@ -741,7 +741,7 @@
     flex: 1;
     min-width: 0;
   }
-  @media (max-width: 699px) {
+  @media (width < 700px) {
     .layout {
       flex-direction: column;
     }
