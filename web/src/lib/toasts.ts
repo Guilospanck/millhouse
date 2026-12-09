@@ -41,13 +41,7 @@ function ticketToast(t: Ticket, before: Map<string, Ticket['status']>): Toast | 
 
 const statuses = (old: Ticket[]) => new Map(old.map((t) => [t.id, t.status]))
 
-/** One toast per ticket in both lists whose status changed into needs you, blocked, in review or done. */
-export function ticketChanges(old: Ticket[], next: Ticket[]): Toast[] {
-  const before = statuses(old)
-  return next.flatMap((t) => ticketToast(t, before) ?? [])
-}
-
-/** `ticketChanges`, minus tickets in `touched` within `OWN` of `now`. */
+/** One toast per ticket in both lists whose status changed into needs you, blocked, in review or done, minus tickets in `touched` within `OWN` of `now`. */
 export function unownedChanges(old: Ticket[], next: Ticket[], touched: Map<string, number>, now: number): Toast[] {
   const before = statuses(old)
   return next

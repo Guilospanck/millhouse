@@ -25,6 +25,11 @@ const entry = (over: Partial<RunnerStep> = {}): RunnerStep => ({
 })
 
 describe('plan', () => {
+  it('an empty plan has no rows', () => {
+    expect(planRows(plan({ steps: [] }), entry(), 'working')).toEqual([])
+    expect(planRows(plan({ steps: [] }), null, 'done')).toEqual([])
+  })
+
   it('marks steps by the runner index', () => {
     const states = (rows: { state: string }[]) => rows.map((r) => r.state)
     expect(states(planRows(plan(), entry({ index: 2 }), 'working'))).toEqual(['done', 'running', 'not_started', 'not_started'])

@@ -6,7 +6,6 @@ import {
   announce,
   expiryPhrase,
   shouldNotify,
-  ticketChanges,
   tokenWarnings,
   unownedChanges,
   type Toast,
@@ -41,7 +40,7 @@ describe('toasts', () => {
     const blocked = tk('T-2', 'blocked')
     blocked.history = [{ at: '', actor: 'x', text: 'set status working → blocked: no disk' }]
     const next = [tk('T-1', 'needs_you'), blocked, tk('T-3', 'in_review'), tk('T-4', 'done')]
-    const out = ticketChanges(old, next)
+    const out = unownedChanges(old, next, new Map(), 0)
     expect(texts(out)).toEqual(['T-1 needs you: title T-1', 'T-2 blocked: no disk', 'T-3 in review: title T-3', 'T-4 done: title T-4'])
     expect(out.map((t) => t.kind)).toEqual(['needs_you', 'blocked', 'in_review', 'done'])
     expect(out[0].target).toEqual({ ticket: 'T-1' })
@@ -50,7 +49,7 @@ describe('toasts', () => {
   it('nothing for unchanged, new, removed or other statuses', () => {
     const old = [tk('T-1', 'working'), tk('T-2', 'working'), tk('T-3', 'done'), tk('T-4', 'working')]
     const next = [tk('T-1', 'working'), tk('T-2', 'queued'), tk('T-3', 'backlog'), tk('T-5', 'done')]
-    expect(ticketChanges(old, next)).toEqual([])
+    expect(unownedChanges(old, next, new Map(), 0)).toEqual([])
   })
 
   it('five pushed show three newest first and the queue drains', () => {
@@ -105,7 +104,7 @@ describe('toasts', () => {
   })
 
   it('a blocked ticket with no history says no reason given', () => {
-    expect(texts(ticketChanges([tk('T-9', 'working')], [tk('T-9', 'blocked')]))).toEqual(['T-9 blocked: no reason given'])
+    expect(texts(unownedChanges([tk('T-9', 'working')], [tk('T-9', 'blocked')], new Map(), 0))).toEqual(['T-9 blocked: no reason given'])
   })
 
   it('notifies only when not in front and allowed', () => {

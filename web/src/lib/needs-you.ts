@@ -9,8 +9,8 @@ export const NOTHING_NEEDS_YOU = 'nothing needs you'
 export function asking(tickets: Ticket[]): Ticket[] {
   return tickets
     .filter((t) => t.status === 'needs_you' || t.status === 'blocked')
-    .map((t) => ({ t, at: Date.parse(t.question?.asked_at ?? t.created_at) }))
-    .sort((a, b) => a.at - b.at || (a.t.id < b.t.id ? -1 : a.t.id > b.t.id ? 1 : 0))
+    .map((t) => ({ t, at: Date.parse(t.question?.asked_at ?? t.created_at) || Infinity }))
+    .sort((a, b) => (a.at === b.at ? 0 : a.at < b.at ? -1 : 1) || (a.t.id < b.t.id ? -1 : a.t.id > b.t.id ? 1 : 0))
     .map((x) => x.t)
 }
 
