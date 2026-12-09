@@ -58,7 +58,7 @@
     {#each steps(repo) as s (s)}<li>{s}</li>{/each}
   </ol>
   {#if link}
-    <a class="button" href={link} target="_blank" rel="noopener noreferrer">Open GitHub's token page</a>
+    <a class="btn" href={link} target="_blank" rel="noopener noreferrer">Open GitHub's token page</a>
   {/if}
   <form onsubmit={(e) => { e.preventDefault(); save() }}>
     <input
@@ -66,9 +66,39 @@
       autocomplete="off"
       spellcheck="false"
       aria-label="GitHub token"
+      class="fld"
       bind:value={field}
     />
-    <button type="submit" class="primary" disabled={busy}>Save</button>
+    <button type="submit" class="btn go" disabled={busy}>save</button>
   </form>
-  {#if result}<p role={failed ? 'alert' : 'status'} class:error={failed}>{result}</p>{/if}
+  {#if result}<p role={failed ? 'alert' : 'status'} class:err={failed}>{result}</p>{/if}
 </section>
+
+<style>
+  .token {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  h3 {
+    margin: 0;
+    font: inherit;
+    font-weight: 700;
+    color: var(--bright);
+  }
+  p {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+  ol {
+    margin: 0;
+    padding-left: 20px;
+  }
+  .btn {
+    align-self: flex-start;
+  }
+  form {
+    display: flex;
+    gap: 8px;
+  }
+</style>

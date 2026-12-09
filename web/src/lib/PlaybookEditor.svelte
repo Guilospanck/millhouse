@@ -79,8 +79,8 @@
     <h2>{project} · playbook</h2>
     <span class="file">{project}.toml</span>
     <span class="grow"></span>
-    <button type="button" onclick={requestClose}>Back to the board</button>
-    <button type="button" class="primary" disabled={busy || !loaded} onclick={save}>Save</button>
+    <button type="button" class="btn" onclick={requestClose}>back to the board</button>
+    <button type="button" class="btn go" disabled={busy || !loaded} onclick={save}>save</button>
   </div>
   {#if saveError}
     <div class="banner" role="alert">
@@ -91,7 +91,7 @@
     <div class="banner" role="alert"><pre>{loadError}</pre></div>
   {/if}
   <div class="cols">
-    <textarea spellcheck="false" aria-label="Playbook" bind:value={text} disabled={!loaded}></textarea>
+    <textarea class="fld" spellcheck="false" aria-label="Playbook" bind:value={text} disabled={!loaded}></textarea>
     <div class="steps">
       <h2>steps (read-only)</h2>
       <pre>{steps ?? PLAYBOOK_STEPS_LATER}</pre>
@@ -103,7 +103,7 @@
   .page {
     display: flex;
     flex-direction: column;
-    gap: 0.7rem;
+    gap: 10px;
     flex: 1;
     min-height: 20rem;
   }
@@ -111,18 +111,16 @@
     display: flex;
     flex-wrap: wrap;
     align-items: baseline;
-    gap: 0.8rem;
+    gap: 12px;
   }
   h2 {
     margin: 0;
-    font-size: 0.85rem;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--muted);
+    font: inherit;
+    font-weight: 700;
+    color: var(--bright);
   }
   .file {
-    color: var(--muted);
-    font-size: 0.8rem;
+    color: var(--faint);
   }
   .grow {
     flex: 1;
@@ -130,7 +128,7 @@
   .cols {
     display: grid;
     grid-template-columns: 1fr 24rem;
-    gap: 0.9rem;
+    gap: 12px;
     flex: 1;
     min-height: 0;
   }
@@ -141,63 +139,38 @@
     }
   }
   textarea {
-    font-family: ui-monospace, monospace;
-    font-size: 0.8rem;
+    font-family: var(--mono);
     line-height: 1.45;
-    color: var(--text);
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 0.5rem 0.6rem;
     resize: none;
-    box-sizing: border-box;
-    width: 100%;
     height: 100%;
+    padding: 8px 10px;
   }
   .steps {
-    background: var(--column);
-    border-radius: 8px;
-    padding: 0.6rem;
+    border: 1px solid var(--frame);
+    border-radius: 6px;
+    padding: 8px 10px;
     overflow: auto;
   }
   .steps h2 {
-    margin: 0 0 0.5rem;
+    margin: 0 0 8px;
+    color: var(--faint);
   }
   pre {
     margin: 0;
-    font-family: ui-monospace, monospace;
-    font-size: 0.75rem;
+    font-family: var(--mono);
     line-height: 1.45;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     color: var(--text);
   }
   .banner {
-    border: 1px solid #d92d20;
-    background: #d92d201a;
+    border: 1px solid var(--fail);
+    background: var(--sel);
     border-radius: 6px;
-    padding: 0.6rem 0.9rem;
+    padding: 8px 12px;
   }
   .title {
-    font-weight: 600;
-    color: var(--del);
-  }
-  button {
-    font: inherit;
-    padding: 0.4rem 0.9rem;
-    border-radius: 6px;
-    border: 1px solid var(--border);
-    background: var(--card);
-    color: var(--text);
-    cursor: pointer;
-  }
-  button.primary {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #fff;
-  }
-  button:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
+    font-weight: 700;
+    color: var(--fail);
   }
 </style>

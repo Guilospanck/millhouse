@@ -39,7 +39,7 @@
       e.dataTransfer.setData('application/x-millhouse-card', ticket.id)
       const ghost = src.cloneNode(true) as HTMLElement
       const r = src.getBoundingClientRect()
-      ghost.style.cssText = `position:fixed;top:-1000px;left:0;width:${r.width}px;transform:rotate(-2deg);outline:2px dashed var(--accent);box-shadow:0 10px 24px #00000055`
+      ghost.style.cssText = `position:fixed;top:-1000px;left:0;width:${r.width}px;transform:rotate(-2deg);outline:2px dashed var(--you);box-shadow:0 10px 24px #00000055`
       document.body.appendChild(ghost)
       e.dataTransfer.setDragImage(ghost, e.clientX - r.left, e.clientY - r.top)
       setTimeout(() => ghost.remove(), 0)

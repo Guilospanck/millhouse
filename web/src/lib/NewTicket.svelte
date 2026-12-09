@@ -5,6 +5,7 @@
   import { createTicket } from './api'
   import { confirmDiscard, parseTags } from './board'
   import { unknownProject } from './projects'
+  import Pane from './Pane.svelte'
   import Picker from './Picker.svelte'
   import { projectItems } from './picker'
   import { readRecentProject, writeRecentProject } from './settings'
@@ -39,6 +40,7 @@
   let tags = $state('')
   let priority = $state<Priority>('normal')
   let description = $state('')
+  let form = $state<HTMLFormElement>()
   let busy = $state(false)
   let error = $state<string | null>(null)
 
@@ -51,6 +53,14 @@
   // A ticket names a registered project and runs in that project's context.
   const projectError = $derived(unknownProject(project, projects.map((p) => p.name)))
   const ready = $derived(title.trim() !== '' && project.trim() !== '' && projectError === null)
+
+  /** Enter in the description adds a line; Cmd or Ctrl with Enter saves from any field. */
+  function onformkey(e: KeyboardEvent) {
+    if (e.key !== 'Enter' || !(e.metaKey || e.ctrlKey) || e.defaultPrevented) return
+    e.preventDefault()
+    e.stopPropagation()
+    form?.requestSubmit()
+  }
 
   async function submit(e: SubmitEvent) {
     e.preventDefault()
@@ -77,106 +87,38 @@
 
 <svelte:window onkeydown={(e) => e.key === 'Escape' && !e.defaultPrevented && escapeEnabled && cancel()} />
 
-<div class="backdrop" role="presentation" onclick={cancel}></div>
-<form class="panel" onsubmit={submit} aria-label="New ticket" use:dialogFocus>
-  <h2>New ticket</h2>
-  <label>Title <input bind:value={title} required /></label>
-  <div class="field">
-    Project
-    <Picker
-      bind:value={project}
-      items={projectItems(projects, readRecentProject(store()))}
-      noun="projects"
-      label="Project"
-      newLabel="new project"
-      onnew={onnewproject}
-    />
-  </div>
-  {#if projectError}<p class="error" role="alert">{projectError}</p>{/if}
-  <label>Tags (comma separated) <input bind:value={tags} /></label>
-  <div class="field"><span>Priority</span> <Cycle values={PRIORITIES} value={priority} label="Priority" onchange={(v) => (priority = v as Priority)} /></div>
-  <label>Description <textarea rows="6" bind:value={description}></textarea></label>
-  {#if error}<p class="error" role="alert">{error}</p>{/if}
-  <div class="actions">
-    <button type="button" onclick={cancel}>Cancel</button>
-    <button type="submit" class="primary" disabled={!ready || busy}>
-      {busy ? 'Creating...' : 'Create'}
-    </button>
-  </div>
-</form>
-
-<style>
-  .backdrop {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.4);
-    z-index: 20;
-  }
-  .panel {
-    position: fixed;
-    z-index: 21;
-    top: 10vh;
-    left: 50%;
-    transform: translateX(-50%);
-    width: min(32rem, 94vw);
-    max-height: 80vh;
-    overflow-y: auto;
-    box-sizing: border-box;
-    display: flex;
-    flex-direction: column;
-    gap: 0.7rem;
-    padding: 1rem;
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-  }
-  h2 {
-    margin: 0;
-    font-size: 1.05rem;
-  }
-  label,
-  .field {
-    display: flex;
-    flex-direction: column;
-    gap: 0.25rem;
-    font-size: 0.82rem;
-    color: var(--muted);
-  }
-  input,
-  textarea {
-    font: inherit;
-    color: var(--text);
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 0.4rem 0.5rem;
-  }
-  .actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 0.5rem;
-  }
-  button {
-    font: inherit;
-    padding: 0.4rem 0.9rem;
-    border-radius: 6px;
-    border: 1px solid var(--border);
-    background: var(--card);
-    color: var(--text);
-    cursor: pointer;
-  }
-  button.primary {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #fff;
-  }
-  button:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-  }
-  .error {
-    margin: 0;
-    font-size: 0.85rem;
-    color: #b42318;
-  }
-</style>
+<div class="scrim" role="presentation" onclick={cancel}></div>
+<div class="dlg">
+  <Pane title="new ticket" class="dlgp">
+    {#snippet right()}esc{/snippet}
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <form class="dlg-body" bind:this={form} onsubmit={submit} onkeydown={onformkey} aria-label="New ticket" use:dialogFocus>
+      <label class="row"><span class="lab">title</span><input class="fld sans" bind:value={title} required /></label>
+      <div class="row">
+        <span class="lab">project</span>
+        <Picker
+          bind:value={project}
+          items={projectItems(projects, readRecentProject(store()))}
+          noun="projects"
+          label="Project"
+          newLabel="new project"
+          onnew={onnewproject}
+        />
+      </div>
+      {#if projectError}<p class="err" role="alert">{projectError}</p>{/if}
+      <label class="row"><span class="lab">tags</span><input class="fld" placeholder="comma separated" bind:value={tags} /></label>
+      <div class="row"><span class="lab">priority</span><Cycle values={PRIORITIES} value={priority} label="Priority" onchange={(v) => (priority = v as Priority)} /></div>
+      <label class="row"><span class="lab">description</span><textarea class="fld sans" rows="6" bind:value={description}></textarea></label>
+      {#if error}<p class="err" role="alert">{error}</p>{/if}
+      <div class="dfoot">
+        <span><kbd>tab</kbd> next field · <kbd>enter</kbd> saves · <kbd>esc</kbd> cancels</span>
+        <span class="btns">
+          <button type="button" class="btn" onclick={cancel}>cancel <span class="k">esc</span></button>
+          <button type="submit" class="btn go" disabled={!ready || busy}>
+            {busy ? 'creating...' : 'create'} <span class="k">⌘⏎</span>
+          </button>
+        </span>
+      </div>
+    </form>
+  </Pane>
+</div>

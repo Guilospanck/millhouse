@@ -34,6 +34,14 @@
     void send(choices[n - 1])
   }
 
+  /** Enter in the answer box adds a line; Cmd or Ctrl with Enter sends it. */
+  function onanswerkey(e: KeyboardEvent) {
+    if (e.key !== 'Enter' || !(e.metaKey || e.ctrlKey) || e.defaultPrevented || sending) return
+    e.preventDefault()
+    e.stopPropagation()
+    void send(null)
+  }
+
   async function send(choice: string | null) {
     const text = answerText(choice, typed)
     if (text === null) {
@@ -76,11 +84,12 @@
           placeholder="Or write your own answer…"
           aria-label="Your answer"
           bind:value={typed}
+          onkeydown={onanswerkey}
           disabled={sending}
         ></textarea>
         <div class="foot">
           <span class="hint">{askHint(q.choices.length)}</span>
-          <button type="button" class="send" disabled={sending} onclick={() => send(null)}>send ⏎</button>
+          <button type="button" class="send" disabled={sending} onclick={() => send(null)}>send ⌘⏎</button>
         </div>
         {#if error}<p class="error" role="alert">{error}</p>{/if}
       </div>
@@ -121,7 +130,7 @@
     gap: 8px;
     padding: 5px 12px;
     border: 1px solid var(--frame);
-    border-radius: 6px;
+    border-radius: 3px;
     color: var(--bright);
     text-align: left;
     overflow-wrap: anywhere;
@@ -157,7 +166,7 @@
     color: var(--bright);
     background: none;
     border: 1px solid var(--frame);
-    border-radius: 6px;
+    border-radius: 3px;
     resize: vertical;
   }
   textarea::placeholder {

@@ -21,7 +21,7 @@
   .loading {
     margin: 0;
     padding: 0.5rem;
-    color: var(--muted);
+    color: var(--faint);
     font-size: 0.85rem;
   }
 </style>

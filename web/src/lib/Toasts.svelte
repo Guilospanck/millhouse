@@ -22,7 +22,7 @@
     {#each toasts as t, i (t)}
       <div class="toast {t.kind}" role="status">
         <div class="top">
-          <span class="label">{LABEL[t.kind]}</span>
+          <span class="label">{LABEL[t.kind].toLowerCase()}</span>
           <button type="button" class="dismiss" aria-label="Dismiss" onclick={() => ondismiss(i)}>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>
           </button>
@@ -37,40 +37,42 @@
 <style>
   .stack {
     position: fixed;
-    top: 6.4rem;
-    right: 1rem;
-    width: 320px;
-    max-width: calc(100vw - 2rem);
+    bottom: 40px;
+    right: 16px;
+    width: 340px;
+    max-width: calc(100vw - 32px);
     display: flex;
     flex-direction: column;
-    gap: 0.5rem;
+    gap: 8px;
     z-index: 30;
   }
   .toast {
-    --tone: var(--accent);
-    background: var(--card);
+    --tone: var(--frame);
+    background: var(--bg);
     border: 1px solid var(--tone);
-    border-radius: 8px;
-    padding: 0.5rem 0.7rem;
-    box-shadow: 0 6px 18px #00000033;
+    border-radius: 6px;
+    padding: 6px 10px;
     display: flex;
     flex-direction: column;
-    gap: 0.3rem;
+    gap: 4px;
   }
   .toast.needs_you {
-    --tone: var(--you);
+    --tone: var(--needs);
   }
   .toast.blocked {
-    --tone: #d92d20;
+    --tone: var(--fail);
+  }
+  .toast.in_review {
+    --tone: var(--review);
   }
   .toast.done {
-    --tone: var(--add);
+    --tone: var(--done);
   }
   .toast.token_expiring {
-    --tone: #b54708;
+    --tone: var(--code);
   }
   .toast.removed {
-    --tone: var(--muted);
+    --tone: var(--frame);
   }
   .top {
     display: flex;
@@ -78,33 +80,33 @@
     justify-content: space-between;
   }
   .label {
-    font-size: 0.7rem;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
+    font-weight: 700;
     color: var(--tone);
+  }
+  .toast.removed .label {
+    color: var(--faint);
   }
   .dismiss {
     all: unset;
     cursor: pointer;
-    color: var(--muted);
+    color: var(--faint);
     line-height: 0;
   }
+  .dismiss:hover {
+    color: var(--bright);
+  }
   .text {
-    font-size: 0.85rem;
+    color: var(--text);
     overflow-wrap: anywhere;
   }
   .open {
     align-self: flex-start;
-    font: inherit;
-    font-size: 0.78rem;
-    padding: 0.1rem 0.6rem;
-    border: 1px solid var(--border);
-    background: var(--card);
+    padding: 1px 10px;
+    border: 1px solid var(--frame);
+    border-radius: 3px;
     color: var(--text);
-    border-radius: 6px;
-    cursor: pointer;
   }
   .open:hover {
-    border-color: var(--accent);
+    background: var(--sel);
   }
 </style>

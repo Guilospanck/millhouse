@@ -887,10 +887,18 @@
 {/if}
 
 {#if overlay?.kind === 'token'}
-  <div class="backdrop" role="presentation" onclick={() => (overlay = null)}></div>
-  <div class="token-panel" role="dialog" aria-modal="true" aria-label="GitHub token" use:dialogFocus>
-    <TokenBox project={overlay.project} forProject ondone={() => void load()} />
-    <button type="button" class="close" onclick={() => (overlay = null)}>Close</button>
+  <div class="scrim" role="presentation" onclick={() => (overlay = null)}></div>
+  <div class="dlg narrow">
+    <Pane title="github token" class="dlgp">
+      {#snippet right()}esc{/snippet}
+      <div class="dlg-body" role="dialog" aria-modal="true" aria-label="GitHub token" use:dialogFocus>
+        <TokenBox project={overlay.project} forProject ondone={() => void load()} />
+        <div class="dfoot">
+          <span></span>
+          <span class="btns"><button type="button" class="btn" onclick={() => (overlay = null)}>close <span class="k">esc</span></button></span>
+        </div>
+      </div>
+    </Pane>
   </div>
 {/if}
 
@@ -994,40 +1002,6 @@
   }
   .board-wrap.away {
     display: none;
-  }
-  .backdrop {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.4);
-    z-index: 20;
-  }
-  .token-panel {
-    position: fixed;
-    z-index: 21;
-    top: 10vh;
-    left: 50%;
-    transform: translateX(-50%);
-    width: min(32rem, 94vw);
-    max-height: 80vh;
-    overflow-y: auto;
-    box-sizing: border-box;
-    padding: 1rem;
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    display: flex;
-    flex-direction: column;
-    gap: 0.7rem;
-  }
-  .close {
-    align-self: flex-end;
-    font: inherit;
-    padding: 0.4rem 0.9rem;
-    border-radius: 6px;
-    border: 1px solid var(--border);
-    background: var(--card);
-    color: var(--text);
-    cursor: pointer;
   }
   .error {
     margin: 0 0 8px;

@@ -18,15 +18,6 @@
   --fail: #f7768e;
   --mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace;
   --sans: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
-
-  /* Temporary aliases for components not yet restyled; removed in Task 8. */
-  --border: var(--frame);
-  --muted: var(--faint);
-  --accent: var(--you);
-  --add: var(--done);
-  --del: var(--fail);
-  --column: var(--bg);
-  --card: var(--sel);
 }
 
 body {
@@ -89,4 +80,159 @@ kbd {
   70% { content: '⠧'; }
   80% { content: '⠇'; }
   90% { content: '⠏'; }
+}
+
+/* Dialogs and forms: the TUI frame style shared by every overlay. */
+.scrim {
+  position: fixed;
+  inset: 0;
+  background: rgba(10, 10, 10, 0.62);
+  z-index: 20;
+}
+
+.dlg {
+  position: fixed;
+  z-index: 21;
+  top: 10vh;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(640px, 94vw);
+}
+
+.dlg.narrow {
+  width: min(520px, 94vw);
+}
+
+.dlg.wide {
+  width: min(1100px, 94vw);
+}
+
+.dlgp {
+  background: var(--bg);
+}
+
+.dlg-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px 16px 12px;
+  max-height: calc(80vh - 30px);
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+
+.dlg-body p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.row {
+  display: grid;
+  grid-template-columns: 110px minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+}
+
+.lab {
+  position: relative;
+  padding: 4px 0 0 14px;
+  color: var(--faint);
+}
+
+.row:focus-within > .lab {
+  color: var(--bright);
+}
+
+.row:focus-within > .lab::before {
+  content: '>';
+  position: absolute;
+  left: 0;
+  color: var(--you);
+}
+
+.fld {
+  width: 100%;
+  box-sizing: border-box;
+  font: inherit;
+  color: var(--bright);
+  background: var(--bg);
+  border: 1px solid var(--frame);
+  border-radius: 3px;
+  padding: 3px 8px;
+}
+
+textarea.fld {
+  resize: vertical;
+  line-height: 1.45;
+}
+
+.fld:focus {
+  border-color: var(--focus);
+}
+
+.fld.wrong {
+  border-color: var(--fail);
+}
+
+.dfoot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  border-top: 1px solid var(--frame);
+  padding-top: 10px;
+  color: var(--faint);
+}
+
+.dfoot .btns {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 12px;
+  border: 1px solid var(--frame);
+  border-radius: 3px;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.btn:hover {
+  background: var(--sel);
+}
+
+.btn.go {
+  border-color: var(--you);
+  color: var(--you);
+}
+
+.btn.danger {
+  border-color: var(--fail);
+  color: var(--fail);
+}
+
+.btn:disabled {
+  border-color: var(--frame);
+  color: var(--faint);
+  background: none;
+  cursor: not-allowed;
+}
+
+.btn .k {
+  color: var(--faint);
+}
+
+.err {
+  margin: 0;
+  color: var(--fail);
+  overflow-wrap: anywhere;
+}
+
+.hintline {
+  color: var(--faint);
 }

@@ -1,5 +1,6 @@
 <script lang="ts">
   import Cycle from './Cycle.svelte'
+  import Pane from './Pane.svelte'
   import Toggle from './Toggle.svelte'
   import { untrack } from 'svelte'
   import { dialogFocus } from './dialog-focus'
@@ -62,117 +63,40 @@
 
 <svelte:window onkeydown={(e) => e.key === 'Escape' && cancel()} />
 
-<div class="backdrop" role="presentation" onclick={cancel}></div>
-<form class="panel" onsubmit={submit} aria-label="New project" use:dialogFocus>
-  <h2>New project</h2>
-  {#if reply}
-    <div role="status">
-      {#each reply.lines as line}<p><code>{line}</code></p>{/each}
-    </div>
-    <div class="actions">
-      <button type="button" class="primary" onclick={cancel}>Close</button>
-    </div>
-  {:else}
-    <Cycle values={['new', 'existing']} value={mode} label="Repository" segmented labels={{ new: 'new repository', existing: 'existing repository' }} onchange={(v) => (mode = v as typeof mode)} />
-    <label>Name <input bind:value={name} required /></label>
-    <div class="field"><span>Context</span> <Cycle values={['personal', 'work']} value={context} label="Context" onchange={(v) => (context = v as Context)} /></div>
-    {#if mode === 'new'}
-      <Toggle bind:checked={isPublic} label="public repository" />
-    {:else}
-      <label>Repository URL (optional) <input bind:value={repoUrl} /></label>
-    {/if}
-    <label>Description <textarea rows="4" bind:value={description} required={mode === 'new'}></textarea></label>
-    {#if error}<p class="error" role="alert">{error}</p>{/if}
-    <div class="actions">
-      <button type="button" onclick={cancel}>Cancel</button>
-      <button type="submit" class="primary" disabled={!ready || busy}>
-        {busy ? 'Working...' : mode === 'new' ? 'Create' : 'Add'}
-      </button>
-    </div>
-  {/if}
-</form>
-
-<style>
-  .backdrop {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.4);
-    z-index: 20;
-  }
-  .panel {
-    position: fixed;
-    z-index: 21;
-    top: 10vh;
-    left: 50%;
-    transform: translateX(-50%);
-    width: min(32rem, 94vw);
-    max-height: 80vh;
-    overflow-y: auto;
-    box-sizing: border-box;
-    display: flex;
-    flex-direction: column;
-    gap: 0.7rem;
-    padding: 1rem;
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-  }
-  h2 {
-    margin: 0;
-    font-size: 1.05rem;
-  }
-  label {
-    display: flex;
-    flex-direction: column;
-    gap: 0.25rem;
-    font-size: 0.82rem;
-    color: var(--muted);
-  }
-  .field {
-    display: flex;
-    flex-direction: column;
-    gap: 0.25rem;
-    font-size: 0.82rem;
-    color: var(--muted);
-  }
-  p {
-    margin: 0;
-    overflow-wrap: anywhere;
-  }
-  input,
-  textarea {
-    font: inherit;
-    color: var(--text);
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 0.4rem 0.5rem;
-  }
-  .actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 0.5rem;
-  }
-  button {
-    font: inherit;
-    padding: 0.4rem 0.9rem;
-    border-radius: 6px;
-    border: 1px solid var(--border);
-    background: var(--card);
-    color: var(--text);
-    cursor: pointer;
-  }
-  button.primary {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #fff;
-  }
-  button:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-  }
-  .error {
-    font-size: 0.85rem;
-    color: #b42318;
-  }
-</style>
+<div class="scrim" role="presentation" onclick={cancel}></div>
+<div class="dlg narrow">
+  <Pane title="new project" class="dlgp">
+    {#snippet right()}esc{/snippet}
+    <form class="dlg-body" onsubmit={submit} aria-label="New project" use:dialogFocus>
+      {#if reply}
+        <div role="status">
+          {#each reply.lines as line}<p><code>{line}</code></p>{/each}
+        </div>
+        <div class="dfoot">
+          <span></span>
+          <span class="btns"><button type="button" class="btn go" onclick={cancel}>close <span class="k">esc</span></button></span>
+        </div>
+      {:else}
+        <Cycle values={['new', 'existing']} value={mode} label="Repository" segmented labels={{ new: 'new repository', existing: 'existing repository' }} onchange={(v) => (mode = v as typeof mode)} />
+        <label class="row"><span class="lab">name</span><input class="fld" bind:value={name} required /></label>
+        <div class="row"><span class="lab">context</span><Cycle values={['personal', 'work']} value={context} label="Context" onchange={(v) => (context = v as Context)} /></div>
+        {#if mode === 'new'}
+          <Toggle bind:checked={isPublic} label="public repository" />
+        {:else}
+          <label class="row"><span class="lab">repo url</span><input class="fld" placeholder="optional" bind:value={repoUrl} /></label>
+        {/if}
+        <label class="row"><span class="lab">description</span><textarea class="fld sans" rows="4" bind:value={description} required={mode === 'new'}></textarea></label>
+        {#if error}<p class="err" role="alert">{error}</p>{/if}
+        <div class="dfoot">
+          <span><kbd>tab</kbd> next field · <kbd>esc</kbd> cancels</span>
+          <span class="btns">
+            <button type="button" class="btn" onclick={cancel}>cancel <span class="k">esc</span></button>
+            <button type="submit" class="btn go" disabled={!ready || busy}>
+              {busy ? 'working...' : mode === 'new' ? 'create' : 'add'}
+            </button>
+          </span>
+        </div>
+      {/if}
+    </form>
+  </Pane>
+</div>
