@@ -877,7 +877,10 @@ mod tests {
         assert!(rows.iter().any(|r| r.trim() == url), "{rows:?}");
         assert!(rows.iter().all(|r| r.chars().count() <= 50), "{rows:?}");
         let rows = wrap_hard(&format!("- {}", "x".repeat(120)), 50, "  ");
-        assert!(rows.len() >= 3 && rows.iter().all(|r| r.chars().count() <= 50), "{rows:?}");
+        assert!(
+            rows.len() >= 3 && rows.iter().all(|r| r.chars().count() <= 50),
+            "{rows:?}"
+        );
     }
 
     #[test]

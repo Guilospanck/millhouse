@@ -94,19 +94,33 @@ pub fn project_names(dir: &Path) -> io::Result<Vec<String>> {
     Ok(out)
 }
 
-pub fn read_project(dir: &Path, name: &str) -> Result<Option<ProjectFile>, String> {
+/// Why a project file could not be read.
+pub(crate) enum ReadFail {
+    /// The directory or the file could not be read.
+    Io(String),
+    /// The file was read but is not a valid project file.
+    Parse(String),
+}
+
+pub(crate) fn read_project_typed(dir: &Path, name: &str) -> Result<Option<ProjectFile>, ReadFail> {
     if !valid_name(name) {
         return Ok(None);
     }
-    let found = project_names(dir).map_err(|e| format!("project {name}: {e}"))?;
+    let found = project_names(dir).map_err(|e| ReadFail::Io(format!("project {name}: {e}")))?;
     if !found.iter().any(|s| s == name) {
         return Ok(None);
     }
     let text = fs::read_to_string(dir.join(format!("{name}.toml")))
-        .map_err(|e| format!("project {name}: {e}"))?;
+        .map_err(|e| ReadFail::Io(format!("project {name}: {e}")))?;
     toml::from_str(&text)
         .map(Some)
-        .map_err(|e| format!("project {name}: {e}"))
+        .map_err(|e| ReadFail::Parse(format!("project {name}: {e}")))
+}
+
+pub fn read_project(dir: &Path, name: &str) -> Result<Option<ProjectFile>, String> {
+    read_project_typed(dir, name).map_err(|e| match e {
+        ReadFail::Io(m) | ReadFail::Parse(m) => m,
+    })
 }
 
 pub fn write_project(dir: &Path, name: &str, p: &ProjectFile) -> io::Result<()> {
@@ -502,6 +516,8 @@ pub enum ProjectError {
     Partial(String),
     /// Reading or writing the projects or tickets failed.
     Io(String),
+    /// A project file exists but cannot be parsed; the text says which and why.
+    Unreadable(String),
     /// No project of that name is registered or used by a ticket.
     NotFound(String),
     /// osh could not list its sandboxes.
@@ -520,6 +536,7 @@ impl fmt::Display for ProjectError {
             | ProjectError::Gh(m)
             | ProjectError::Partial(m)
             | ProjectError::Io(m)
+            | ProjectError::Unreadable(m)
             | ProjectError::NotFound(m)
             | ProjectError::Osh(m)
             | ProjectError::Removing(m) => f.write_str(m),

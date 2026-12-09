@@ -3,8 +3,8 @@
 
 use super::{
     Inner, ProjectError, Projects, RemovalStep, RemovingMark, blocking, clear_removing,
-    context_key, is_removing, name_taken, project_names, read_project, read_removing,
-    write_removing,
+    context_key, is_removing, name_taken, project_names, read_project, read_project_typed,
+    read_removing, write_removing,
 };
 use crate::gh::github_slug;
 use crate::runner_state::Teardown;
@@ -212,6 +212,22 @@ fn id_project(id: &str) -> Option<&str> {
     id.split_once('/').map(|(p, _)| p)
 }
 
+/// The project file of `name`; a file that cannot be parsed is `Unreadable`, saying why.
+fn read_for_removal(
+    dir: &std::path::Path,
+    name: &str,
+) -> Result<Option<super::ProjectFile>, ProjectError> {
+    read_project_typed(dir, name).map_err(|e| match e {
+        super::ReadFail::Io(m) => ProjectError::Io(m),
+        super::ReadFail::Parse(m) => {
+            let detail = m.strip_prefix(&format!("project {name}: ")).unwrap_or(&m);
+            ProjectError::Unreadable(format!(
+                "project file projects/{name}.toml cannot be read: {detail}"
+            ))
+        }
+    })
+}
+
 impl Projects {
     /// What removing `name` would do, with a new confirm code for it (the project's older
     /// code stops working). Changes nothing else.
@@ -245,8 +261,7 @@ impl Projects {
         let project = name.to_string();
         let mut f = blocking(move || -> Result<Facts, ProjectError> {
             let name = project.as_str();
-            let file = read_project(&i.dir, name)
-                .map_err(ProjectError::Io)?
+            let file = read_for_removal(&i.dir, name)?
                 .ok_or_else(|| ProjectError::NotFound(format!("no project {name}")))?;
             let ticket_ids: Vec<String> = i
                 .store
@@ -326,7 +341,11 @@ impl Projects {
                 unfinished,
             })
         })
-        .await??;
+        .await?
+        .map_err(|e| match e {
+            ProjectError::Unreadable(m) => ProjectError::Unreadable(self.scrub(&m)),
+            e => e,
+        })?;
         if let Some(r) = &self.inner.runner {
             f.running = f.ticket_ids.iter().filter(|id| r.is_active(id)).count();
         }
@@ -376,11 +395,15 @@ impl Projects {
     ) -> Result<Removed, ProjectError> {
         let (dir, n) = (self.inner.dir.clone(), name.to_string());
         let (file, taken, marked) = blocking(move || {
-            let file = read_project(&dir, &n)?.is_some();
-            Ok::<_, String>((file, name_taken(&dir, &n)?, is_removing(&dir, &n)))
+            let file = read_for_removal(&dir, &n)?.is_some();
+            let taken = name_taken(&dir, &n).map_err(ProjectError::Io)?;
+            Ok::<_, ProjectError>((file, taken, is_removing(&dir, &n)))
         })
         .await?
-        .map_err(ProjectError::Io)?;
+        .map_err(|e| match e {
+            ProjectError::Unreadable(m) => ProjectError::Unreadable(self.scrub(&m)),
+            e => e,
+        })?;
         if !file {
             // Only when no project of the name is registered in any case.
             if taken.is_none() && marked {

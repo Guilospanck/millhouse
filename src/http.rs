@@ -103,7 +103,9 @@ impl From<ProjectError> for ApiError {
             ProjectError::Exists(m) => Self::new(StatusCode::CONFLICT, m),
             ProjectError::Gh(m) | ProjectError::Osh(m) => Self::new(StatusCode::BAD_GATEWAY, m),
             ProjectError::NotFound(m) => Self::new(StatusCode::NOT_FOUND, m),
-            ProjectError::Partial(m) => Self::new(StatusCode::INTERNAL_SERVER_ERROR, m),
+            ProjectError::Partial(m) | ProjectError::Unreadable(m) => {
+                Self::new(StatusCode::INTERNAL_SERVER_ERROR, m)
+            }
             ProjectError::Removing(m) => Self::new(StatusCode::CONFLICT, m),
             e @ ProjectError::RemoveFailed { step, .. } => {
                 let code = match step {

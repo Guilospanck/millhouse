@@ -1486,3 +1486,18 @@ async fn a_removal_that_cannot_read_the_project_records_why() {
     assert!(hooks.calls().is_empty());
     assert!(t.dir.join("bob.toml").exists());
 }
+
+#[tokio::test]
+async fn an_unparsable_project_file_is_named_in_the_removal_error() {
+    let t = setup();
+    register(&t, "bob", Context::Personal);
+    std::fs::write(t.dir.join("bob.toml"), "context = \"personal\"\ntypo = 1\n").unwrap();
+    let e = t.p.removal_preview("bob").await.unwrap_err();
+    assert!(matches!(e, ProjectError::Unreadable(_)), "{e:?}");
+    let m = e.to_string();
+    assert!(
+        m.starts_with("project file projects/bob.toml cannot be read: "),
+        "{m}"
+    );
+    assert!(!m.contains(t.path().to_str().unwrap()), "{m}");
+}
