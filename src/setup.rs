@@ -130,6 +130,18 @@ impl Shell for FakeShell {
     }
 }
 
+/// How to install osh, for the owner who has none.
+pub const INSTALL_OSH: &str = "install it with `brew install Guilospanck/tap/oh-my-openshell` or `curl -fsSL https://raw.githubusercontent.com/Guilospanck/oh-my-openshell/main/install.sh | sh`, then run `millhouse setup` again";
+
+/// Why osh could not be run: a missing program says how to install osh.
+fn could_not_run_osh(e: &io::Error) -> String {
+    if e.kind() == io::ErrorKind::NotFound {
+        format!("osh is not installed (no `osh` program found); {INSTALL_OSH}")
+    } else {
+        format!("could not run osh: {e}")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckState {
     Ok,
@@ -399,7 +411,7 @@ pub(crate) fn mcp_on(stdout: &str) -> Option<McpLine> {
 fn server_state(cfg: &Config, shell: &dyn Shell) -> Result<bool, String> {
     let o = shell
         .run(&cfg.osh.program, &["mcp", "status"], false)
-        .map_err(|e| format!("could not run osh: {e}"))?;
+        .map_err(|e| could_not_run_osh(&e))?;
     if o.code != 0 {
         return Err(format!("`osh mcp status` exited with {}", o.code));
     }
@@ -419,7 +431,7 @@ fn check_server(cfg: &Config, shell: &dyn Shell, opts: &SetupOpts) -> Check {
         return Check::needs_you(N, "run: osh mcp start");
     }
     match shell.run(&cfg.osh.program, &["mcp", "start", "--yes"], false) {
-        Err(e) => return Check::failed(N, format!("could not run osh: {e}")),
+        Err(e) => return Check::failed(N, could_not_run_osh(&e)),
         Ok(o) if o.code != 0 => {
             return Check::failed(N, format!("`osh mcp start` exited with {}", o.code));
         }
@@ -450,7 +462,7 @@ fn check_server_age(cfg: &Config, shell: &dyn Shell, opts: &SetupOpts) -> Option
     }
     for step in ["stop", "start"] {
         match shell.run(&cfg.osh.program, &["mcp", step, "--yes"], false) {
-            Err(e) => return Some(Check::failed(N, format!("could not run osh: {e}"))),
+            Err(e) => return Some(Check::failed(N, could_not_run_osh(&e))),
             Ok(o) if o.code != 0 => {
                 return Some(Check::failed(
                     N,
@@ -503,7 +515,7 @@ fn check_token(cfg: &Config, home: &Path, shell: &dyn Shell) -> Check {
     let good = token_file_good(&path);
     let o = match shell.run(&cfg.osh.program, &["mcp", "token"], false) {
         Ok(o) => o,
-        Err(e) => return Check::failed(N, format!("could not run osh: {e}")),
+        Err(e) => return Check::failed(N, could_not_run_osh(&e)),
     };
     let token = o.stdout.trim();
     if o.code != 0 || token.is_empty() {
@@ -526,7 +538,7 @@ fn secret_names(cfg: &Config, shell: &dyn Shell) -> Result<BTreeSet<String>, Str
     match shell.run(&cfg.osh.program, &["mcp", "secret", "list"], false) {
         Ok(o) if o.code == 0 => Ok(o.stdout.lines().map(|l| l.trim().to_string()).collect()),
         Ok(o) => Err(format!("`osh mcp secret list` exited with {}", o.code)),
-        Err(e) => Err(format!("could not run osh: {e}")),
+        Err(e) => Err(could_not_run_osh(&e)),
     }
 }
 
@@ -561,7 +573,7 @@ fn check_secrets(cfg: &Config, home: &Path, shell: &dyn Shell, opts: &SetupOpts)
         match shell.run(&cfg.osh.program, &["mcp", "secret", "set", name], true) {
             Ok(o) if o.code == 0 => {}
             Ok(_) => return Check::needs_you(N, manual),
-            Err(e) => return Check::failed(N, format!("could not run osh: {e}")),
+            Err(e) => return Check::failed(N, could_not_run_osh(&e)),
         }
         // An aborted prompt can still exit 0: trust the list, not the exit code.
         match secret_names(cfg, shell) {
@@ -664,7 +676,7 @@ async fn check_providers<O: OptionsSource>(
         match shell.run(&cfg.osh.program, &["mcp", "provider", "add", p], true) {
             Ok(o) if o.code == 0 => {}
             Ok(_) => return Check::needs_you(N, provider_fix(&need, &unknown)),
-            Err(e) => return Check::failed(N, format!("could not run osh: {e}")),
+            Err(e) => return Check::failed(N, could_not_run_osh(&e)),
         }
     }
     // An aborted prompt can still exit 0: trust osh's own list, not the exit code.
@@ -777,7 +789,7 @@ fn check_shares(cfg: &Config, home: &Path, shell: &dyn Shell, opts: &SetupOpts) 
     ) {
         Ok(o) if o.code == 0 => o.stdout,
         Ok(_) => return Check::needs_you(N, manual),
-        Err(e) => return Check::failed(N, format!("could not run osh: {e}")),
+        Err(e) => return Check::failed(N, could_not_run_osh(&e)),
     };
     let mut roots: Vec<&str> = current
         .trim()
@@ -803,7 +815,7 @@ fn check_shares(cfg: &Config, home: &Path, shell: &dyn Shell, opts: &SetupOpts) 
         match shell.run(&cfg.osh.program, &args, false) {
             Ok(o) if o.code == 0 => {}
             Ok(_) => return Check::needs_you(N, manual),
-            Err(e) => return Check::failed(N, format!("could not run osh: {e}")),
+            Err(e) => return Check::failed(N, could_not_run_osh(&e)),
         }
     }
     Check::fixed(N)
@@ -882,6 +894,23 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_missing_osh_says_how_to_install_it() {
+        let missing = io::Error::new(io::ErrorKind::NotFound, "No such file or directory");
+        let m = could_not_run_osh(&missing);
+        assert!(m.starts_with("osh is not installed"), "{m}");
+        assert!(
+            m.contains("brew install Guilospanck/tap/oh-my-openshell"),
+            "{m}"
+        );
+        assert!(m.contains("oh-my-openshell/main/install.sh | sh"), "{m}");
+        let other = io::Error::new(io::ErrorKind::PermissionDenied, "Permission denied");
+        assert_eq!(
+            could_not_run_osh(&other),
+            "could not run osh: Permission denied"
+        );
+    }
 
     const TOKEN: &str = "s3cr3t-osh-token-value";
 

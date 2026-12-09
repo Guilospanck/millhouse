@@ -1,5 +1,6 @@
 #!/bin/sh
-# Installs the millhouse binary, then runs `millhouse setup` to check and fix its prerequisites.
+# Installs the millhouse binary, installs oh-my-openshell (osh) when it is missing (millhouse runs
+# ticket work in osh sandboxes), then runs `millhouse setup` to check and fix the rest.
 #
 #   curl -fsSL https://raw.githubusercontent.com/Guilospanck/millhouse/main/install.sh | sh
 #
@@ -7,7 +8,8 @@
 #   MILLHOUSE_VERSION       release tag to install (default: the latest release)
 #   MILLHOUSE_BIN_DIR       where to put millhouse (default: ~/.local/bin)
 #   MILLHOUSE_RELEASE_BASE  directory or URL holding the archives, e.g. file:///tmp/dist (default: GitHub)
-#   MILLHOUSE_NO_SETUP=1    install the binary only
+#   MILLHOUSE_NO_OSH=1      do not install osh when it is missing
+#   MILLHOUSE_NO_SETUP=1    install the binary only (no osh, no setup)
 set -eu
 
 repo="Guilospanck/millhouse"
@@ -47,6 +49,27 @@ echo "Installed $bin_dir/millhouse"
 case ":$PATH:" in *":$bin_dir:"*) ;; *) echo "warning: $bin_dir is not on your PATH" >&2 ;; esac
 
 [ "${MILLHOUSE_NO_SETUP:-}" = 1 ] && exit 0
+
+# osh's installer puts it in ~/.local/bin unless OSH_BIN_DIR says otherwise; setup below must find it.
+osh_dir="${OSH_BIN_DIR:-$HOME/.local/bin}"
+PATH="$bin_dir:$osh_dir:$PATH"
+export PATH
+if command -v osh >/dev/null 2>&1; then
+  echo "osh is already installed: $(command -v osh)"
+elif [ "${MILLHOUSE_NO_OSH:-}" = 1 ]; then
+  echo "warning: osh is not installed and MILLHOUSE_NO_OSH=1; millhouse setup will say how to install it" >&2
+else
+  # osh's own installer: it installs the osh binary, then runs `osh setup`, which asks before each step.
+  echo "Installing oh-my-openshell (osh), which millhouse runs its sandboxes with"
+  curl -fsSL "https://raw.githubusercontent.com/Guilospanck/oh-my-openshell/main/install.sh" -o "$tmp/install-osh.sh" \
+    || fail "cannot download osh's installer; install osh yourself (brew install Guilospanck/tap/oh-my-openshell), then run: millhouse setup"
+  sh "$tmp/install-osh.sh" || echo "warning: osh's installer or osh setup did not finish; run \`osh setup\` later" >&2
+  command -v osh >/dev/null 2>&1 || fail "osh is still not installed; install it (brew install Guilospanck/tap/oh-my-openshell), then run: millhouse setup"
+fi
+
+# exec replaces this shell, so the EXIT trap would never clean up.
+rm -rf "$tmp"
+trap - EXIT
 # Piped into sh (curl ... | sh), stdin is the script, not the keyboard: hand setup the terminal so it can
 # ask before each change. Without one it does not ask and prints what is left to do.
 if (exec </dev/tty) 2>/dev/null; then exec "$bin_dir/millhouse" setup </dev/tty; fi

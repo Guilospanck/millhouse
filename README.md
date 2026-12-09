@@ -7,7 +7,8 @@ An agent-first ticketing system: you talk to your own Claude, which manages tick
 With Homebrew (macOS or Linux):
 
 ```sh
-brew install Guilospanck/tap/millhouse   # taps Guilospanck/homebrew-tap on first use
+brew install Guilospanck/tap/millhouse   # taps Guilospanck/homebrew-tap on first use; installs osh too
+osh setup                                # once: OpenShell and its gateway (asks before each step)
 millhouse setup
 ```
 
@@ -17,11 +18,11 @@ Or from a release, without Homebrew (macOS or Linux, aarch64 or x86_64; Linux ne
 curl -fsSL https://raw.githubusercontent.com/Guilospanck/millhouse/main/install.sh | sh
 ```
 
-`install.sh` downloads the archive for this machine from the latest GitHub release, checks its SHA-256 checksum, puts `millhouse` in `~/.local/bin`, then runs `millhouse setup` (which asks before each change). Environment: `MILLHOUSE_VERSION` (a release tag, default the latest), `MILLHOUSE_BIN_DIR` (default `~/.local/bin`), `MILLHOUSE_RELEASE_BASE` (a folder or URL holding the archives, e.g. `file:///tmp/dist`; needs `MILLHOUSE_VERSION`), `MILLHOUSE_NO_SETUP=1` (install the binary only). Upgrade with `brew upgrade millhouse`, or by running `install.sh` again.
+`install.sh` downloads the archive for this machine from the latest GitHub release, checks its SHA-256 checksum, puts `millhouse` in `~/.local/bin`, installs oh-my-openshell (`osh`, which millhouse runs its sandboxes with) with osh's own installer when `osh` is not found (that installer runs `osh setup`), then runs `millhouse setup` (which asks before each change). osh's Linux release needs glibc 2.39 or newer (Ubuntu 24.04, Debian 13). Environment: `MILLHOUSE_VERSION` (a release tag, default the latest), `MILLHOUSE_BIN_DIR` (default `~/.local/bin`), `MILLHOUSE_RELEASE_BASE` (a folder or URL holding the archives, e.g. `file:///tmp/dist`; needs `MILLHOUSE_VERSION`), `MILLHOUSE_NO_OSH=1` (do not install osh), `MILLHOUSE_NO_SETUP=1` (install the binary only: no osh, no setup). Without osh, `millhouse setup` says `osh is not installed` and prints both ways to install it. Upgrade with `brew upgrade millhouse`, or by running `install.sh` again.
 
 An upgrade keeps Claude's connection: `millhouse mcp add` saves the path you run millhouse by (the first `millhouse` on `PATH` that is this program, e.g. `/opt/homebrew/bin/millhouse`), not Homebrew's folder for one version (`.../Cellar/millhouse/<version>/bin/millhouse`), which `brew upgrade` deletes. A registration made otherwise (for example by a millhouse that was not on `PATH`) can point at a deleted file; `millhouse mcp status` then says `registered, headers helper is gone`, and running `millhouse mcp add` again fixes it.
 
-The release binary carries the board page, so it runs from any folder. When `web_dir` is the default (`web/dist`) and the current folder has no `web/dist/index.html`, `serve` uses that built-in copy; a checkout with a built `web/dist` serves the files on disk, as before. millhouse runs ticket work in oh-my-openshell sandboxes: `brew install Guilospanck/tap/oh-my-openshell`.
+The release binary carries the board page, so it runs from any folder. When `web_dir` is the default (`web/dist`) and the current folder has no `web/dist/index.html`, `serve` uses that built-in copy; a checkout with a built `web/dist` serves the files on disk, as before.
 
 ## Build and run
 
