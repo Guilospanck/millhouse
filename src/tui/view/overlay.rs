@@ -259,7 +259,6 @@ fn wrap_hard(text: &str, w: usize, indent: &str) -> Vec<String> {
         }
         if started {
             rows.push(std::mem::take(&mut cur));
-            started = false;
         }
         if len > w {
             let cs: Vec<char> = word.chars().collect();
