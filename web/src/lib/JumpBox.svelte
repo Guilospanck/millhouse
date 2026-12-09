@@ -11,6 +11,7 @@
   let query = $state('')
   let sel = $state(0)
   let input = $state<HTMLInputElement>()
+  let panel = $state<HTMLElement>()
 
   const list = $derived(results(query, ctx))
   /** The rows with a header before the first row of each section. */
@@ -28,7 +29,8 @@
     sel = 0
   })
   $effect(() => {
-    document.querySelector('[role="option"][aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest' })
+    void sel
+    panel?.querySelector('[role="option"][aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest' })
   })
 
   function onkeydown(e: KeyboardEvent) {
@@ -50,7 +52,7 @@
 </script>
 
 <div class="backdrop" role="presentation" onclick={onclose}></div>
-<div class="panel" role="dialog" aria-label="Jump box">
+<div class="panel" bind:this={panel} role="dialog" aria-label="Jump box">
   <input
     bind:this={input}
     bind:value={query}

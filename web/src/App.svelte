@@ -247,6 +247,7 @@
   /** Opens `next`; false when an open playbook keeps the owner's unsaved edits instead. */
   function openOverlay(next: Overlay): boolean {
     if (!mayReplaceOverlay(overlay?.kind ?? null, playbookDirty, () => confirmDiscard(true))) return false
+    if (overlay?.kind === 'playbook') playbookDirty = false
     overlay = next
     return true
   }
@@ -259,14 +260,21 @@
   const errText = (e: unknown) => clean(e instanceof Error ? e.message : String(e))
 
   /** `D`: asks the server what a removal deletes and keeps, then the dialog asks for the name. */
-  async function startRemove(name: string | null) {
-    if (!name) return flash(NO_PROJECT)
+  async function startRemove(name: string | null): Promise<boolean> {
+    if (!name) {
+      flash(NO_PROJECT)
+      return true
+    }
     try {
       const box = removeBox(await removalPreview(name))
-      if (!box) return flash(PREVIEW_INCOMPLETE)
-      openOverlay({ kind: 'remove', box })
+      if (!box) {
+      flash(PREVIEW_INCOMPLETE)
+      return true
+    }
+      return openOverlay({ kind: 'remove', box })
     } catch (e) {
       flash(errText(e))
+      return true
     }
   }
 
@@ -306,24 +314,32 @@
     }
   }
 
-  function editPlaybook(name: string | null) {
-    if (!name) return flash(NO_PROJECT)
-    if (overlay?.kind === 'playbook' && overlay.project === name) return
-    openOverlay({ kind: 'playbook', project: name })
+  /** False only when an open playbook's unsaved edits were kept (the owner said no to the discard prompt). */
+  function editPlaybook(name: string | null): boolean {
+    if (!name) {
+      flash(NO_PROJECT)
+      return true
+    }
+    if (overlay?.kind === 'playbook' && overlay.project === name) return true
+    return openOverlay({ kind: 'playbook', project: name })
   }
 
-  function projectToken(name: string | null) {
-    if (!tokenForProject(projects.find((p) => p.name === name))) return flash('nothing here needs a GitHub token')
-    openOverlay({ kind: 'token', project: name as string })
+  function projectToken(name: string | null): boolean {
+    if (!tokenForProject(projects.find((p) => p.name === name))) {
+      flash('nothing here needs a GitHub token')
+      return true
+    }
+    return openOverlay({ kind: 'token', project: name as string })
   }
 
   /** An item of a project row's menu: the project becomes the board's, then the action runs. */
   function projectAction(name: string, a: ProjectAction) {
-    projectFilter = name
-    if (a === 'remove') void startRemove(name)
-    else if (a === 'refresh') void refreshSetup(name, null)
-    else if (a === 'playbook') editPlaybook(name)
-    else projectToken(name)
+    // The filter changes only once the action went ahead: answering no to the discard prompt keeps it.
+    if (a === 'remove') void startRemove(name).then((ok) => ok && (projectFilter = name))
+    else if (a === 'refresh') {
+      projectFilter = name
+      void refreshSetup(name, null)
+    } else if ((a === 'playbook' ? editPlaybook(name) : projectToken(name))) projectFilter = name
   }
 
   async function perform(a: WebAction) {
@@ -884,6 +900,7 @@
     flex: 1;
   }
   .search {
+    position: relative;
     display: inline-flex;
     align-items: center;
     gap: 0.35rem;
@@ -909,6 +926,8 @@
     width: 1px;
     height: 1px;
     overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
   .active {
     color: var(--text);
