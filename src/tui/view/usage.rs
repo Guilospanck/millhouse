@@ -73,10 +73,10 @@ pub(super) fn lines(app: &App, width: u16, now: i64) -> Vec<Line<'static>> {
                 meter_cells(used, meter_w)
             };
             spans.push(Span::styled(
-                "▰".repeat(filled),
+                "█".repeat(filled),
                 theme::fg(meter_color(used)),
             ));
-            spans.push(Span::styled("▱".repeat(empty), theme::faint()));
+            spans.push(Span::styled("░".repeat(empty), theme::faint()));
             spans.push(Span::raw(" "));
         }
         spans.push(Span::styled(value, theme::bright()));

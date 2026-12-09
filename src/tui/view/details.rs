@@ -188,8 +188,8 @@ fn rows(app: &App, t: &Ticket, w: usize, zoomed: bool, focused: bool) -> Vec<Row
         rows.push(blank());
         rows.push(Row::new(Line::from(vec![
             Span::styled(format!("{:<9}", "budget"), theme::faint()),
-            Span::styled("▰".repeat(filled), theme::fg(meter_color(used))),
-            Span::styled("▱".repeat(empty), theme::faint()),
+            Span::styled("█".repeat(filled), theme::fg(meter_color(used))),
+            Span::styled("░".repeat(empty), theme::faint()),
             Span::styled(
                 format!(" {} / {}", usd(spent), usd_short(max)),
                 theme::bright(),
