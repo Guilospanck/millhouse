@@ -38,6 +38,7 @@
     onmoved = () => {},
     dirty = $bindable(false),
     escapeEnabled = true,
+    editFocus = $bindable(false),
     chat = null,
     active = false,
     spent = null,
@@ -55,6 +56,8 @@
     dirty?: boolean
     /** False while a layer on top (the new-ticket form) owns Escape. */
     escapeEnabled?: boolean
+    /** Set by the `e` key: the title field takes the focus, then this resets. */
+    editFocus?: boolean
     /** The runner's chat for this ticket (queued messages, kept session). */
     chat?: Chat | null
     /** The runner has an entry for this ticket. */
@@ -295,6 +298,14 @@
     if (confirmDiscard(hasEdits)) onclose()
   }
 
+  let titleInput = $state<HTMLInputElement | null>(null)
+  $effect(() => {
+    if (editFocus && titleInput) {
+      titleInput.focus()
+      editFocus = false
+    }
+  })
+
   const isQueued = $derived(current.status === 'queued')
   // Only the runner sets `needs_you`: offer it only as the status the ticket has now.
   const statusOptions = $derived(
@@ -337,7 +348,7 @@
   {/if}
 
   <section>
-    <label>Title <input bind:value={title} /></label>
+    <label>Title <input bind:value={title} bind:this={titleInput} /></label>
     <label>
       Project
       <input bind:value={project} list="drawer-project-names" />

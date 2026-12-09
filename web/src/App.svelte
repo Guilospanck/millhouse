@@ -1,17 +1,31 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { getRunnerStatus, listProjects, listTickets } from './lib/api'
+  import { ApiError, getRunnerStatus, handBack, listProjects, listTickets, queue, setAskBefore, setStatus, unqueue } from './lib/api'
+  import { askBeforeText, handBackText, NO_PR, NO_TICKET_IN_LIVE, prOpening, runMove } from './lib/actions'
+  import { agentRows, selectAgent } from './lib/agents'
+  import { filterAfterSelect, firstCard, focusPart, keyedTicket, stepCard, stepLane, stepProject, stepProjectRow } from './lib/board-nav'
+  import type { Part } from './lib/board-nav'
+  import { isMac, isTextTarget, keyAction } from './lib/keymap'
+  import type { WebAction } from './lib/keymap'
+  import { queueCheck, stepTarget, unqueueCheck } from './lib/moves'
+  import { nextNeedsYou, NOTHING_NEEDS_YOU } from './lib/needs-you'
+  import { clean, NO_TICKET } from './lib/project-actions'
+  import { readSingleKeys } from './lib/settings'
+  import { tokenForTicket, tokenNeededOnProject } from './lib/token-box'
+  import { FLASH_LIFE } from './lib/toasts'
+  import type { RemoveBox } from './lib/project-actions'
   import { subscribe } from './lib/events'
   import { followMove } from './lib/ids'
   import Board from './lib/Board.svelte'
-  import { confirmDiscard } from './lib/board'
+  import { confirmDiscard, groupByStatus, safePrUrl } from './lib/board'
   import { latestWins } from './lib/latest'
+  import { filterByProject } from './lib/projects'
   import NewProject from './lib/NewProject.svelte'
   import NewTicket from './lib/NewTicket.svelte'
   import ProjectList from './lib/ProjectList.svelte'
   import TicketDrawer from './lib/TicketDrawer.svelte'
   import type { EventsStatus } from './lib/events'
-  import type { ProjectEntry, RunnerStatus, TicketEntry } from './lib/types'
+  import type { ProjectEntry, RunnerStatus, Status, Ticket, TicketEntry } from './lib/types'
 
   let entries = $state<TicketEntry[]>([])
   let runner = $state<RunnerStatus | null>(null)
@@ -24,9 +38,233 @@
   let creatingProject = $state(false)
   let drawerDirty = $state(false)
 
-  function select(id: string) {
-    if (id !== selectedId && !confirmDiscard(drawerDirty)) return
+  /** A box on top of the page; the keys other than Escape wait while one is open. */
+  type Overlay =
+    | { kind: 'keys' }
+    | { kind: 'jump' }
+    | { kind: 'remove'; box: RemoveBox }
+    | { kind: 'playbook'; project: string }
+    | { kind: 'token'; project: string }
+
+  let focus = $state<Part>('board')
+  let cursorId = $state<string | null>(null)
+  let overlay = $state<Overlay | null>(null)
+  let singleKeys = $state(readSingleKeys(storage()))
+  let agentSel = $state<string | null>(null)
+  let inSession = $state(false)
+  let editFocus = $state(false)
+  let flashText = $state<string | null>(null)
+  let flashTimer: ReturnType<typeof setTimeout> | undefined
+
+  function storage(): Storage | null {
+    try {
+      return localStorage
+    } catch {
+      return null
+    }
+  }
+
+  /** The last flash shows for FLASH_LIFE. */
+  function flash(text: string) {
+    flashText = text
+    clearTimeout(flashTimer)
+    flashTimer = setTimeout(() => (flashText = null), FLASH_LIFE)
+  }
+
+  /** Opens the drawer on `id`; false when the owner keeps unsaved edits instead. */
+  function select(id: string): boolean {
+    if (id !== selectedId && !confirmDiscard(drawerDirty)) return false
     selectedId = id
+    return true
+  }
+
+  /** A click on a card: the cursor and the drawer go there, the board has the focus. */
+  function pick(id: string) {
+    if (select(id)) cursorId = id
+    focus = 'board'
+  }
+
+  /** Moves the cursor; an open drawer follows it. */
+  function moveCursor(id: string | null) {
+    if (id === null || id === cursorId) return
+    if (selectedId !== null && !select(id)) return
+    cursorId = id
+  }
+
+  const okTickets = $derived(entries.flatMap((e) => (e.kind === 'ok' ? [e.ticket] : [])))
+  const ticketById = (id: string | null): Ticket | null => okTickets.find((t) => t.id === id) ?? null
+  const projectNames = $derived(projects.map((p) => p.name))
+  const groupsFor = (filter: string | null) => groupByStatus(filterByProject(entries, filter))
+  const keyed = $derived(ticketById(keyedTicket(focus, cursorId, selectedId, agentSel)))
+
+  const mac = typeof navigator === 'undefined' ? false : isMac(navigator as never)
+
+  function onkeydown(e: KeyboardEvent) {
+    // Enter on a focused button or link is its own click.
+    if (e.key === 'Enter' && (e.target as Element | null)?.closest?.('button, a')) return
+    const tokenNeeded =
+      (keyed !== null && tokenForTicket(keyed, projects) !== null) ||
+      (focus === 'projects' && tokenNeededOnProject(projects.find((p) => p.name === projectFilter)))
+    const action = keyAction(e, {
+      focus,
+      inSession,
+      typing: isTextTarget(document.activeElement as Element | null),
+      overlay: overlay !== null || creating || creatingProject,
+      mac,
+      singleKeys,
+      tokenNeeded,
+    })
+    if (!action) return
+    e.preventDefault()
+    void perform(action)
+  }
+
+  async function perform(a: WebAction) {
+    const down = a.dir === 'down'
+    switch (a.name) {
+      case 'Move':
+        if (focus === 'projects') projectFilter = stepProjectRow(projectNames, projectFilter, down)
+        else if (focus === 'agents')
+          agentSel = selectAgent(agentRows(okTickets, runner, projects), agentSel, down ? 1 : -1)
+        else if (focus === 'drawer')
+          document.querySelector('.drawer')?.scrollBy({ top: down ? 80 : -80 })
+        else moveCursor(stepCard(groupsFor(projectFilter), cursorId, down))
+        break
+      case 'Lane':
+        moveCursor(stepLane(groupsFor(projectFilter), cursorId, a.dir === 'left' ? 'left' : 'right'))
+        break
+      case 'Project': {
+        const next = stepProject(projectNames, projectFilter, down)
+        if (next === null) break
+        projectFilter = next
+        moveCursor(firstCard(groupsFor(next)))
+        break
+      }
+      case 'Open':
+        if (focus === 'projects') focus = 'board'
+        else if (cursorId === null) flash(NO_TICKET)
+        else select(cursorId)
+        break
+      case 'NextNeedsYou':
+        nextTicket()
+        break
+      case 'NewTicket':
+        creating = true
+        break
+      case 'NewProject':
+        creatingProject = true
+        break
+      case 'Edit': {
+        if (!keyed) return flash(NO_TICKET)
+        if (select(keyed.id)) editFocus = true
+        break
+      }
+      case 'MoveCard': {
+        if (!keyed) return flash(NO_TICKET)
+        const r = stepTarget(keyed.status, a.dir === 'left' ? 'left' : 'right', !!keyed.pr_url)
+        if ('err' in r) return flash(r.err)
+        await move(keyed, r.ok)
+        break
+      }
+      case 'Queue': {
+        if (!keyed) return flash(NO_TICKET)
+        const c = queueCheck(keyed)
+        if ('err' in c) return flash(c.err)
+        await move(keyed, 'queued')
+        break
+      }
+      case 'Unqueue': {
+        if (!keyed) return flash(NO_TICKET)
+        const c = unqueueCheck(keyed)
+        if ('err' in c) return flash(c.err)
+        await move(keyed, 'backlog')
+        break
+      }
+      case 'HandBack': {
+        if (!keyed) return flash(NO_TICKET_IN_LIVE)
+        try {
+          flash(handBackText((await handBack(keyed.id)).handed_back))
+        } catch (e) {
+          flash(clean(e instanceof Error ? e.message : String(e)))
+        }
+        void load()
+        break
+      }
+      case 'ToggleAskBefore': {
+        if (!keyed) return flash(NO_TICKET_IN_LIVE)
+        const on = !(runner?.tickets?.find((t) => t.id === keyed.id)?.held ?? false)
+        try {
+          await setAskBefore(keyed.id, on)
+          flash(askBeforeText(on))
+        } catch (e) {
+          flash(clean(e instanceof Error ? e.message : String(e)))
+        }
+        void load()
+        break
+      }
+      case 'OpenPr': {
+        if (!keyed) return flash(NO_TICKET)
+        const url = safePrUrl(keyed.pr_url)
+        if (!url) return flash(NO_PR(keyed.id))
+        window.open(url, '_blank', 'noopener,noreferrer')
+        flash(prOpening(url))
+        break
+      }
+      case 'FocusPart': {
+        const to = focusPart(focus, a.dir ?? 'right', { agents: false, drawer: selectedId !== null })
+        if (to) focus = to
+        break
+      }
+      case 'Close':
+        if (overlay !== null) overlay = null
+        break
+      // Wired by the tasks that build their pieces.
+      case 'Keys':
+      case 'Jump':
+      case 'Search':
+      case 'TokenDialog':
+      case 'RefreshAgents':
+      case 'RemoveProject':
+      case 'EditPlaybook':
+      case 'EnterSession':
+      case 'LeaveSession':
+      case 'NextTab':
+        break
+    }
+  }
+
+  /** `n` and the button: the cursor and the drawer go to the next ticket that needs the owner. */
+  function nextTicket() {
+    const id = nextNeedsYou(okTickets, cursorId)
+    const t = ticketById(id)
+    if (!id || !t) return flash(NOTHING_NEEDS_YOU)
+    if (!select(id)) return
+    cursorId = id
+    projectFilter = filterAfterSelect(projectFilter, t.project)
+    focus = 'board'
+  }
+
+  /** Runs a move; a refused queue opens the drawer with the message, any other error flashes. */
+  async function move(t: Ticket, to: Status) {
+    let refused = false
+    const api = {
+      queue: async (id: string) => {
+        try {
+          return await queue(id)
+        } catch (e) {
+          refused = e instanceof ApiError && [400, 409, 422].includes(e.status)
+          throw e
+        }
+      },
+      unqueue,
+      setStatus,
+    }
+    const err = await runMove(t, to, api)
+    if (err !== null) {
+      if (to === 'queued' && refused) select(t.id)
+      flash(err)
+    }
+    void load()
   }
 
   const selected = $derived(
@@ -89,6 +327,8 @@
   )
 </script>
 
+<svelte:window {onkeydown} />
+
 <main>
   <header>
     <h1>millhouse</h1>
@@ -106,11 +346,30 @@
       </p>
     {/if}
   </header>
-  <ProjectList {projects} selected={projectFilter} onselect={(n) => (projectFilter = n)} />
-  <Board {entries} {projects} project={projectFilter} {runner} {selectedId} onselect={select} />
+  {#if flashText}
+    <p class="flash" role="status">{flashText}</p>
+  {/if}
+  <ProjectList
+    {projects}
+    selected={projectFilter}
+    onselect={(n) => (projectFilter = n)}
+    onpart={() => (focus = 'projects')}
+  />
+  <Board
+    {entries}
+    {projects}
+    project={projectFilter}
+    {runner}
+    selectedId={cursorId}
+    onselect={pick}
+    onnext={nextTicket}
+    onpart={() => (focus = 'board')}
+  />
 </main>
 
 {#if selected?.kind === 'ok'}
+  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+  <div class="part" onclick={() => (focus = 'drawer')}>
   <TicketDrawer
     ticket={selected.ticket}
     projects={projects.map((p) => p.name)}
@@ -123,8 +382,10 @@
     spent={runner?.tickets?.find((t) => t.id === selected.ticket.id)?.spent_usd ?? null}
     onsent={() => void fetchRunner()}
     bind:dirty={drawerDirty}
-    escapeEnabled={!creating && !creatingProject}
+    escapeEnabled={!creating && !creatingProject && overlay === null}
+    bind:editFocus
   />
+  </div>
 {/if}
 
 {#if creating}
@@ -173,6 +434,18 @@
     background: var(--accent);
     color: #fff;
     cursor: pointer;
+  }
+  .part {
+    display: contents;
+  }
+  .flash {
+    margin: 0 0 0.8rem;
+    padding: 0.35rem 0.8rem;
+    border-right: 3px solid var(--accent);
+    background: var(--card);
+    text-align: right;
+    border-radius: 4px;
+    font-size: 0.85rem;
   }
   .error {
     margin: 0 0 1rem;

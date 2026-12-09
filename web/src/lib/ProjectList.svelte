@@ -6,10 +6,18 @@
     projects,
     selected = null,
     onselect,
-  }: { projects: ProjectEntry[]; selected?: string | null; onselect: (name: string | null) => void } = $props()
+    onpart = () => {},
+  }: {
+    projects: ProjectEntry[]
+    selected?: string | null
+    onselect: (name: string | null) => void
+    /** A click anywhere on the list. */
+    onpart?: () => void
+  } = $props()
 </script>
 
-<nav class="projects" aria-label="Projects">
+<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+<nav class="projects" aria-label="Projects" onclick={onpart}>
   <button type="button" class:on={selected === null} aria-pressed={selected === null} onclick={() => onselect(null)}>
     All
   </button>

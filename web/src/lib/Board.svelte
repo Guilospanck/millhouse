@@ -11,6 +11,8 @@
     runner = null,
     selectedId = null,
     onselect,
+    onnext = () => {},
+    onpart = () => {},
   }: {
     entries: TicketEntry[]
     projects?: ProjectEntry[]
@@ -18,6 +20,10 @@
     runner?: RunnerStatus | null
     selectedId?: string | null
     onselect: (id: string) => void
+    /** The Next button of the Needs you column. */
+    onnext?: () => void
+    /** A click anywhere on the board. */
+    onpart?: () => void
   } = $props()
 
   const entries = $derived(filterByProject(all, project))
@@ -44,10 +50,18 @@
   </div>
 {/if}
 
-<div class="board">
+<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+<div class="board" onclick={onpart}>
   {#each STATUSES as status (status)}
-    <section class="column" aria-label={STATUS_LABELS[status]}>
-      <h2>{STATUS_LABELS[status]} <span class="count">{groups[status].length}</span></h2>
+    <section class="column" class:you={status === 'needs_you'} aria-label={STATUS_LABELS[status]}>
+      <h2>
+        {STATUS_LABELS[status]} <span class="count">{groups[status].length}</span>
+        {#if status === 'needs_you'}
+          <button type="button" class="next" title="next ticket that needs you (n)" onclick={onnext}>
+            Next &#8595; <kbd>n</kbd>
+          </button>
+        {/if}
+      </h2>
       <div class="cards">
         {#each groups[status] as ticket (ticket.id)}
           <Card
@@ -94,6 +108,25 @@
     border-radius: 8px;
     padding: 0.6rem;
     min-width: 0;
+  }
+  .column.you {
+    box-shadow: inset 0 3px 0 var(--you);
+  }
+  .next {
+    float: right;
+    font: inherit;
+    font-size: 0.72rem;
+    padding: 0.05rem 0.5rem;
+    text-transform: none;
+    letter-spacing: 0;
+    border: 1px solid var(--you);
+    border-radius: 6px;
+    background: var(--card);
+    color: var(--you);
+    cursor: pointer;
+  }
+  .next kbd {
+    font-family: ui-monospace, monospace;
   }
   h2 {
     margin: 0 0 0.6rem;
