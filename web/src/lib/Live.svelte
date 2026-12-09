@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte'
-  import Terminal from './Terminal.svelte'
+  import Terminal from './LazyTerminal.svelte'
   import { handBack, listRuns, messageAgent, readSavedStep, setAskBefore } from './api'
   import {
     agentsOf,

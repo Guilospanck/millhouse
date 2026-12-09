@@ -1,7 +1,7 @@
 <script lang="ts">
   import { groupStarts, MARK_GLYPH, stepName } from './agents'
   import type { AgentMark, AgentRow } from './agents'
-  import Terminal from './Terminal.svelte'
+  import Terminal from './LazyTerminal.svelte'
 
   let {
     rows,
