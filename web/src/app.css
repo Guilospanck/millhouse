@@ -236,3 +236,8 @@ textarea.fld {
 .hintline {
   color: var(--faint);
 }
+
+::placeholder {
+  color: var(--faint);
+  opacity: 1;
+}

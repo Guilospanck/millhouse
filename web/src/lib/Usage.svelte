@@ -82,6 +82,13 @@
     white-space: nowrap;
     min-width: 0;
   }
+  .name {
+    flex: 0 0 10ch;
+  }
+  .value {
+    flex: 0 0 4ch;
+    text-align: right;
+  }
   .bar {
     flex: 0 1 120px;
     min-width: 24px;

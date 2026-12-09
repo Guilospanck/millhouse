@@ -467,7 +467,7 @@
 
   <div class="live">
     <header>
-      <span class="who">{#if agents[0]}<span class={tone(agents[0])}>{mark(agents[0])}</span> {/if}{id}{#if title}<span class="title"> {title}</span>{/if}</span>
+      <span class="who">{#if agents[0]}<span class={tone(agents[0])}>{mark(agents[0])}</span> {/if}{id}{#if title}{" "}<span class="title">{title}</span>{/if}</span>
       <span class="muted">{headerRight(view.step, agents[0]?.tookMs ?? null, cost ?? null)}</span>
     </header>
     {#if view.waiting}
