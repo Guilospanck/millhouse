@@ -8,8 +8,7 @@ With Homebrew (macOS or Linux):
 
 ```sh
 brew install Guilospanck/tap/millhouse   # taps Guilospanck/homebrew-tap on first use; installs osh too
-osh setup                                # once: OpenShell and its gateway (asks before each step)
-millhouse setup
+millhouse setup                          # runs `osh setup` first when osh is not set up yet
 ```
 
 Or from a release, without Homebrew (macOS or Linux, aarch64 or x86_64; Linux needs glibc 2.36 or newer):
@@ -96,7 +95,7 @@ cargo run -- setup --yes
 cargo run -- serve
 ```
 
-`setup` always allows osh to share the shares folder with sandboxes (that is how attachments reach them). It is `<home>/shares`, except when osh would refuse a folder there: osh never shares from under `~/.config`, `~/.ssh`, `~/.local`, `~/Library` and similar, so with the default home (`~/.config/millhouse`) the shares folder is `~/.millhouse/shares`. If you installed millhouse before project sandboxes, run `millhouse setup` once after upgrading. `setup` checks the prerequisites and fixes what it can: it starts osh's MCP server, writes the osh token file (`osh-token` in the config folder, mode 600), restarts osh's MCP server (`osh mcp stop`, `osh mcp start`) when it started before the installed `osh` binary was last changed, so a `brew upgrade` of osh takes effect (nothing is said when the age cannot be told), saves osh settings, checks that each context's image is one osh has (an image not built yet is built by osh on the first run, which then takes several minutes), and prints what remains. Without `--yes` it asks before each change. What stays with you:
+`setup` always allows osh to share the shares folder with sandboxes (that is how attachments reach them). It is `<home>/shares`, except when osh would refuse a folder there: osh never shares from under `~/.config`, `~/.ssh`, `~/.local`, `~/Library` and similar, so with the default home (`~/.config/millhouse`) the shares folder is `~/.millhouse/shares`. If you installed millhouse before project sandboxes, run `millhouse setup` once after upgrading. `setup` checks the prerequisites and fixes what it can. First it runs `osh doctor`; when osh itself is not set up (no OpenShell, container runtime or ssh), it offers to run `osh setup`, which asks before each of its own steps, and without a terminal it says `run: osh setup` and stops there (`--yes` skips only millhouse's question, never osh's). Then it starts osh's MCP server, writes the osh token file (`osh-token` in the config folder, mode 600), restarts osh's MCP server (`osh mcp stop`, `osh mcp start`) when it started before the installed `osh` binary was last changed, so a `brew upgrade` of osh takes effect (nothing is said when the age cannot be told), saves osh settings, checks that each context's image is one osh has (an image not built yet is built by osh on the first run, which then takes several minutes), and prints what remains. Without `--yes` it asks before each change. What stays with you:
 
 1. Paste a GitHub fine-grained token for each project's secret (`MILLHOUSE_GITHUB_TOKEN` for `millhouse`) at osh's hidden `secret set` prompt (setup prints the command; see "GitHub tokens").
 2. Run `claude setup-token`, then `osh mcp provider add claude-code`.

@@ -63,10 +63,10 @@ $macos$linux
 
   def caveats
     <<~EOS
-      millhouse runs ticket work in oh-my-openshell (osh) sandboxes. Homebrew
-      installed the osh program; run \`osh setup\` once for OpenShell and its
-      gateway (it asks before each step).
-      Then run \`millhouse setup\` (it asks before each change) and \`millhouse serve\`.
+      millhouse runs ticket work in oh-my-openshell (osh) sandboxes; Homebrew
+      installed the osh program. Run \`millhouse setup\`: it runs \`osh setup\`
+      first when osh is not set up yet, and asks before each change.
+      Then run \`millhouse serve\`.
     EOS
   end
 

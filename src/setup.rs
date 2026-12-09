@@ -420,6 +420,59 @@ fn server_state(cfg: &Config, shell: &dyn Shell) -> Result<bool, String> {
         .ok_or_else(|| "`osh mcp status` printed an unexpected answer".to_string())
 }
 
+/// What `osh doctor` reports missing or broken, one line each; `None` when it passes
+/// (exit 0: OpenShell, a container runtime where one is needed and ssh are there).
+fn osh_doctor(cfg: &Config, shell: &dyn Shell) -> Result<Option<String>, String> {
+    let o = shell
+        .run(&cfg.osh.program, &["doctor"], false)
+        .map_err(|e| could_not_run_osh(&e))?;
+    if o.code == 0 {
+        return Ok(None);
+    }
+    let missing: Vec<&str> = o
+        .stdout
+        .lines()
+        .filter(|l| l.starts_with("MISSING") || l.starts_with("BROKEN"))
+        .map(str::trim)
+        .collect();
+    Ok(Some(if missing.is_empty() {
+        format!("`osh doctor` exited with {}", o.code)
+    } else {
+        missing.join("; ")
+    }))
+}
+
+/// osh itself is set up (`osh doctor`); when not, offers to run `osh setup`, which asks
+/// before each of its own steps. It installs software, so it needs a terminal: `--yes`
+/// only skips millhouse's question, never osh's.
+fn check_osh_setup(cfg: &Config, shell: &dyn Shell, opts: &SetupOpts) -> Check {
+    const N: &str = "osh_setup";
+    let missing = match osh_doctor(cfg, shell) {
+        Err(e) => return Check::failed(N, e),
+        Ok(None) => return Check::ok(N),
+        Ok(Some(m)) => m,
+    };
+    let manual = format!("osh is not set up ({missing}); run: osh setup");
+    if !opts.interactive
+        || !opts.allowed(&format!(
+            "osh is not set up yet ({missing}). Run `osh setup` now (it asks before each step)?"
+        ))
+    {
+        return Check::needs_you(N, manual);
+    }
+    // Its exit code is not trusted: doctor below says whether osh is set up now.
+    if let Err(e) = shell.run(&cfg.osh.program, &["setup"], true) {
+        return Check::failed(N, could_not_run_osh(&e));
+    }
+    match osh_doctor(cfg, shell) {
+        Ok(None) => Check::fixed(N),
+        Ok(Some(m)) => {
+            Check::needs_you(N, format!("osh is still not set up ({m}); run: osh setup"))
+        }
+        Err(e) => Check::failed(N, e),
+    }
+}
+
 fn check_server(cfg: &Config, shell: &dyn Shell, opts: &SetupOpts) -> Check {
     const N: &str = "osh_server";
     match server_state(cfg, shell) {
@@ -833,6 +886,13 @@ pub async fn run_setup<O: OptionsSource>(
 ) -> Vec<Check> {
     let failed = |c: &Check| matches!(c.state, CheckState::Failed(_));
     let mut out = Vec::new();
+    // Everything below runs osh: without a set-up osh each of it would fail too.
+    let c = check_osh_setup(cfg, shell, opts);
+    let stop = !matches!(c.state, CheckState::Ok | CheckState::Fixed);
+    out.push(c);
+    if stop {
+        return out;
+    }
     let server = check_server(cfg, shell, opts);
     let server_up = server.state != CheckState::NeedsYou;
     let stop = failed(&server);
@@ -986,6 +1046,85 @@ mod tests {
         assert!(all_clear(&cs));
     }
 
+    /// What `osh doctor` prints and exits with on a machine without OpenShell.
+    fn doctor_missing() -> Output {
+        Output {
+            code: 1,
+            stdout: "MISSING  openshell  (osh setup installs it)\nok       ssh\n".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn osh_not_set_up_without_a_terminal_says_so_and_stops() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let sh = healthy_in(d.path());
+        sh.script("doctor", vec![doctor_missing()]);
+        let mut o = opts(true, true);
+        o.interactive = false;
+        let cs = run_setup(&c, d.path(), &sh, &o, &good_options()).await;
+        assert_eq!(cs.len(), 1, "{}", render(&cs));
+        assert_eq!(
+            render(&cs),
+            "osh_setup: you: osh is not set up (MISSING  openshell  (osh setup installs it)); run: osh setup\n"
+        );
+        assert!(!sh.calls().iter().any(|(a, _)| a == "setup"));
+    }
+
+    #[tokio::test]
+    async fn osh_not_set_up_and_declined_runs_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let sh = healthy_in(d.path());
+        sh.script("doctor", vec![doctor_missing()]);
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, false), &good_options()).await;
+        assert_eq!(state(&cs, "osh_setup"), &CheckState::NeedsYou);
+        assert_eq!(cs.len(), 1);
+        assert!(!sh.calls().iter().any(|(a, _)| a == "setup"));
+    }
+
+    #[tokio::test]
+    async fn osh_not_set_up_runs_osh_setup_with_the_terminal_then_goes_on() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        write_token(&c, 0o600);
+        let sh = healthy_in(d.path());
+        sh.script(
+            "doctor",
+            vec![doctor_missing(), out("ok       openshell\n")],
+        );
+        sh.script("setup", vec![out("")]);
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, true), &good_options()).await;
+        assert_eq!(state(&cs, "osh_setup"), &CheckState::Fixed);
+        // osh's own questions need the terminal: interactive, never --yes.
+        assert!(
+            sh.calls().contains(&("setup".to_string(), true)),
+            "{:?}",
+            sh.calls()
+        );
+        assert!(cs.len() > 1, "the other checks ran: {}", render(&cs));
+    }
+
+    #[tokio::test]
+    async fn osh_still_not_set_up_after_osh_setup_needs_you() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let sh = healthy_in(d.path());
+        sh.script("doctor", vec![doctor_missing()]);
+        sh.script(
+            "setup",
+            vec![Output {
+                code: 1,
+                stdout: String::new(),
+            }],
+        );
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, true), &good_options()).await;
+        assert_eq!(
+            render(&cs),
+            "osh_setup: you: osh is still not set up (MISSING  openshell  (osh setup installs it)); run: osh setup\n"
+        );
+    }
+
     #[tokio::test]
     async fn image_not_built_is_ok_with_a_note() {
         let d = tempfile::tempdir().unwrap();
@@ -1052,6 +1191,7 @@ mod tests {
     /// A shell where everything is already fine.
     fn healthy() -> FakeShell {
         let s = FakeShell::new();
+        s.script("doctor", vec![out("ok       openshell\n")]);
         s.script("mcp status", vec![on()]);
         s.script("mcp token", vec![out(&format!("{TOKEN}\n"))]);
         s.script("mcp secret list", vec![out("MILLHOUSE_GITHUB_TOKEN\n")]);
@@ -1236,7 +1376,7 @@ mod tests {
         sh.script("mcp status", vec![off()]);
         let cs = run_setup(&c, d.path(), &sh, &opts(false, false), &good_options()).await;
         assert_eq!(state(&cs, "osh_server"), &CheckState::NeedsYou);
-        assert!(cs[0].fix.contains("osh mcp start"), "{}", cs[0].fix);
+        assert!(cs[1].fix.contains("osh mcp start"), "{}", cs[1].fix);
         assert!(!sh.calls().iter().any(|(a, _)| a == "mcp start --yes"));
         assert!(!all_clear(&cs));
     }
@@ -1333,6 +1473,7 @@ mod tests {
         assert_eq!(
             names,
             [
+                "osh_setup",
                 "osh_server",
                 "osh_token",
                 "repo_secret",
@@ -1664,7 +1805,8 @@ mod tests {
         );
         let cs = run_setup(&c, d.path(), &sh, &opts(false, true), &good_options()).await;
         assert!(matches!(state(&cs, "osh_token"), CheckState::Failed(_)));
-        assert_eq!(cs.len(), 2);
+        // osh_setup, osh_server, osh_token
+        assert_eq!(cs.len(), 3);
         assert!(!sh.calls().iter().any(|(a, _)| a.starts_with("mcp secret")));
         assert!(!all_clear(&cs));
     }
