@@ -1,6 +1,8 @@
 <script lang="ts">
   import { answerTicket } from './api'
-  import { answerText } from './question'
+  import { answerText, askHint } from './question'
+  import { age } from './usage'
+  import Pane from './Pane.svelte'
   import type { Ticket } from './types'
 
   let { ticket }: { ticket: Ticket } = $props()
@@ -8,6 +10,29 @@
   let typed = $state('')
   let sending = $state(false)
   let error = $state('')
+
+  const asked = $derived(
+    ticket.question
+      ? (() => {
+          const ms = Date.parse(ticket.question.asked_at)
+          if (Number.isNaN(ms)) return ''
+          const a = age((Date.now() - ms) / 1000)
+          return ` · ${a === 'now' ? 'just now' : a}`
+        })()
+      : '',
+  )
+
+  /** 1 to 9 on the ask box (not typing in the text field) sends that choice. */
+  function onkeydown(e: KeyboardEvent) {
+    if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || sending) return
+    if ((e.target as HTMLElement | null)?.tagName === 'TEXTAREA') return
+    const n = /^[1-9]$/.test(e.key) ? Number(e.key) : 0
+    const choices = ticket.question?.choices ?? []
+    if (n === 0 || n > choices.length) return
+    e.preventDefault()
+    e.stopPropagation()
+    void send(choices[n - 1])
+  }
 
   async function send(choice: string | null) {
     const text = answerText(choice, typed)
@@ -29,78 +54,118 @@
 </script>
 
 {#if ticket.status === 'needs_you' && ticket.question}
-  <div class="ask">
-    <p class="question">{ticket.question.text}</p>
-    {#if ticket.question.choices.length > 0}
-      <div class="choices">
-        {#each ticket.question.choices as choice, i (i)}
-          <button type="button" class="choice" disabled={sending} onclick={() => send(choice)}
-            >{choice}</button
-          >
-        {/each}
+  {@const q = ticket.question}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="ask" {onkeydown}>
+    <Pane title="the agent asks" tone="needs">
+      <div class="in">
+        <div class="meta">step {q.step}{asked}</div>
+        <p class="question sans">{q.text}</p>
+        {#if q.choices.length > 0}
+          <div class="choices">
+            {#each q.choices as choice, i (i)}
+              <button type="button" class="choice" disabled={sending} onclick={() => send(choice)}
+                ><span class="k">{i + 1}</span>{choice}</button
+              >
+            {/each}
+          </div>
+        {/if}
+        <textarea
+          class="sans"
+          rows="2"
+          placeholder="Or write your own answer…"
+          aria-label="Your answer"
+          bind:value={typed}
+          disabled={sending}
+        ></textarea>
+        <div class="foot">
+          <span class="hint">{askHint(q.choices.length)}</span>
+          <button type="button" class="send" disabled={sending} onclick={() => send(null)}>send ⏎</button>
+        </div>
+        {#if error}<p class="error" role="alert">{error}</p>{/if}
       </div>
-    {/if}
-    <textarea
-      rows="2"
-      placeholder="Your answer"
-      aria-label="Your answer"
-      bind:value={typed}
-      disabled={sending}
-    ></textarea>
-    <button type="button" class="send" disabled={sending} onclick={() => send(null)}>Send</button>
-    {#if error}<p class="error" role="alert">{error}</p>{/if}
+    </Pane>
   </div>
 {/if}
 
 <style>
   .ask {
+    min-width: 0;
+  }
+  .in {
     display: flex;
     flex-direction: column;
-    gap: 0.4rem;
-    padding: 0.6rem 0.7rem;
-    border: 1px solid var(--accent);
-    border-radius: 6px;
-    background: var(--card);
-    min-width: 0;
+    gap: 8px;
+    padding: 14px 12px 10px;
+  }
+  .meta,
+  .hint {
+    font-size: 12px;
+    color: var(--faint);
   }
   .question {
     margin: 0;
+    font-size: 15px;
+    color: var(--bright);
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
   .choices {
     display: flex;
-    flex-direction: column;
-    gap: 0.3rem;
+    flex-wrap: wrap;
+    gap: 8px;
   }
   .choice,
   .send {
-    padding: 0.3rem 0.5rem;
-    border: 1px solid var(--border);
+    display: inline-flex;
+    gap: 8px;
+    padding: 5px 12px;
+    border: 1px solid var(--frame);
     border-radius: 6px;
-    background: var(--card);
-    color: inherit;
-    font: inherit;
+    color: var(--bright);
     text-align: left;
     overflow-wrap: anywhere;
-    cursor: pointer;
   }
-  .send {
-    align-self: flex-start;
+  .choice .k {
+    color: var(--faint);
   }
   .choice:hover,
-  .send:hover {
-    border-color: var(--accent);
+  .choice:focus-visible {
+    border-color: var(--needs);
+  }
+  .send {
+    border-color: var(--needs);
+    color: var(--needs);
+  }
+  .foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
   }
   textarea {
     width: 100%;
     box-sizing: border-box;
-    font: inherit;
+    min-height: 56px;
+    padding: 8px 10px;
+    font-size: 14px;
+    line-height: 1.5;
+    color: var(--bright);
+    background: none;
+    border: 1px solid var(--frame);
+    border-radius: 6px;
     resize: vertical;
+  }
+  textarea::placeholder {
+    color: var(--faint);
   }
   .error {
     margin: 0;
-    font-size: 0.78rem;
+    font-size: 12px;
     color: var(--fail);
     overflow-wrap: anywhere;
   }

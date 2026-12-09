@@ -28,6 +28,7 @@ export type ActionName =
   | 'Keys'
   | 'Jump'
   | 'Close'
+  | 'Hide'
 
 export type WebAction = { name: ActionName; dir?: Dir }
 
@@ -86,6 +87,7 @@ export const BINDINGS: Binding[] = [
   { key: ':', action: { name: 'Jump' } },
   { key: 'Cmd-K', action: { name: 'Jump' } },
   { key: 'Ctrl-K', action: { name: 'Jump' }, mac: false },
+  { key: ']', action: { name: 'Hide', dir: 'right' } },
   { key: 'Escape', action: { name: 'Close' } },
 ]
 
@@ -237,6 +239,7 @@ export const KEY_HELP: HelpRow[] = [
     text: 'jump box: a ticket, a project or a command',
     mac: false,
   },
+  { label: ']', keys: [']'], text: 'show / hide the details pane' },
   { label: 'esc', keys: ['Escape'], text: 'close the open box; with none open, the toasts' },
 ]
 

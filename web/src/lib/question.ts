@@ -10,3 +10,11 @@ export function answerText(choice: string | null, typed: string): string | null 
   if (text.length === 0 || [...text].length > MAX_ANSWER_CHARS) return null
   return text
 }
+
+/** The hint under the ask box: which number keys answer, by the choice count. */
+export function askHint(n: number): string {
+  if (n <= 0) return 'type an answer'
+  const nums = Array.from({ length: n }, (_, i) => String(i + 1))
+  const list = n === 1 ? nums[0] : `${nums.slice(0, -1).join(', ')} or ${nums[n - 1]}`
+  return `press ${list}, or type`
+}

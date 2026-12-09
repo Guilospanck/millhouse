@@ -100,7 +100,7 @@ describe('keymap', () => {
   })
   it('unbound terminal app keys are not bound', () => {
     for (const focus of ['projects', 'board', 'agents', 'drawer'] as Part[])
-      for (const key of ['q', 'S', '[', '-', ']', '=', 'z', 'M'])
+      for (const key of ['q', 'S', '[', '-', '=', 'z', 'M'])
         expect(keyAction(ev(key), ctx({ focus }))).toBeNull()
   })
   it('single-letter keys can be turned off', () => {
@@ -131,5 +131,13 @@ describe('keymap', () => {
       new Set(BINDINGS.filter((b) => b.mac === undefined || b.mac === mac).map((b) => b.key))
     expect(helped(true)).toEqual(bound(true))
     expect(helped(false)).toEqual(bound(false))
+  })
+})
+
+describe(']', () => {
+  it('toggles the details pane, but not while typing or under an overlay', () => {
+    expect(keyAction(ev(']'), ctx())).toEqual({ name: 'Hide', dir: 'right' })
+    expect(keyAction(ev(']'), ctx({ typing: true }))).toBeNull()
+    expect(keyAction(ev(']'), ctx({ overlay: true }))).toBeNull()
   })
 })

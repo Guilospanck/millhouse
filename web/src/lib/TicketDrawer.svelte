@@ -5,6 +5,8 @@
   import Live from './Live.svelte'
   import Ask from './Ask.svelte'
   import Plan from './Plan.svelte'
+  import Pane from './Pane.svelte'
+  import { hhmm } from './live'
   import { latestWins } from './latest'
   import TokenBox from './TokenBox.svelte'
   import { GITHUB_TOKEN_KIND, blockedText } from './token-box'
@@ -367,7 +369,7 @@
   )
   const flagged = $derived(problems.length > 0)
   const queueBlocked = $derived(flagged && !isQueued)
-  const fmt = (s: string) => s.replace('T', ' ').replace(/\.\d+/, '').replace('Z', ' UTC')
+  const fullAt = (s: string) => s.replace('T', ' ').replace(/\.\d+/, '').replace('Z', ' UTC')
 </script>
 
 <svelte:window onkeydown={(e) => e.key === 'Escape' && !e.defaultPrevented && escapeEnabled && requestClose()} />
@@ -388,14 +390,15 @@
 >
   <header>
     <span class="id">{current.id}</span>
-    <button type="button" onclick={requestClose} aria-label="Close">Close</button>
+    <span class="state" style:color={STATUS_DOT[current.status]}>● {STATUS_LABELS[current.status].toLowerCase()}</span>
+    <span class="grow"></span>
+    <button type="button" class="btn" onclick={requestClose} aria-label="close details">close <span class="f">esc</span></button>
   </header>
+  <div class="title sans">{current.title || '(untitled)'}</div>
 
   {#key current.id}
     <Ask ticket={current} />
   {/key}
-
-  <Plan {plan} {entry} status={current.status} />
 
   {#if flagged}
     <p class="warn" role="status">Cannot be queued ({flagLabel(problems)}): {problems.join(', ')}</p>
@@ -408,174 +411,186 @@
     {/key}
   {/if}
 
-  <section>
-    <label>Title <input bind:value={title} bind:this={titleInput} /></label>
-    <div class="field">
-      Project
-      <Picker
-        bind:value={project}
-        items={projectItems(projects, readRecentProject(typeof localStorage === 'undefined' ? null : localStorage))}
-        noun="projects"
-        label="Project"
-        newLabel="new project"
-        onnew={onnewproject}
-      />
-    </div>
-    {#if projectError}<p class="error" role="alert">{projectError}</p>{/if}
-    <label>Tags (comma separated) <input bind:value={tags} /></label>
-    <div class="field"><span>Priority</span> <Cycle values={PRIORITIES} value={priority} label="Priority" segmented onchange={(v) => (priority = v as Priority)} /></div>
-    <label>Description <textarea rows="6" bind:value={description}></textarea></label>
-    <div class="row">
-      <button type="button" class="primary" disabled={!hasEdits || busy || projectError !== null} onclick={save}
-        >Save</button
-      >
-      <button type="button" disabled={!hasEdits || busy} onclick={() => fromTicket(current)}>
-        Revert
-      </button>
-    </div>
-  </section>
-
-  <section>
-    <h3>Status</h3>
-    <div class="row">
-      <div class="statuspick">
-        <Picker bind:value={statusChoice} items={statusItems} noun="statuses" label="Status" filter={false} />
+  <Pane title="ticket">
+    <div class="in grid">
+      <label for="t-title">title</label>
+      <input id="t-title" class="sans" bind:value={title} bind:this={titleInput} />
+      <span class="lab">project</span>
+      <div>
+        <Picker
+          bind:value={project}
+          items={projectItems(projects, readRecentProject(typeof localStorage === 'undefined' ? null : localStorage))}
+          noun="projects"
+          label="Project"
+          newLabel="new project"
+          onnew={onnewproject}
+        />
+        {#if projectError}<p class="error" role="alert">{projectError}</p>{/if}
       </div>
-      {#if statusChoice === 'blocked'}
-        <input bind:value={note} placeholder="Why is it blocked?" aria-label="Blocked note" />
-      {/if}
-      <button
-        type="button"
-        disabled={busy || statusChoice === current.status}
-        onclick={changeStatus}
-      >
-        Set status
-      </button>
-    </div>
-    <div class="row">
-      <button
-        type="button"
-        disabled={busy || queueBlocked}
-        title={queueBlocked ? problems.join(', ') : ''}
-        onclick={toggleQueue}
-      >
-        {isQueued ? 'Unqueue' : 'Queue'}
-      </button>
-      {#if queueBlocked}<span class="warn">Cannot queue: {problems.join(', ')}</span>{/if}
-    </div>
-  </section>
-
-  <section>
-    <h3>Attachments</h3>
-    <ul class="attachments">
-      {#each current.attachments as a (a.name)}
-        <li>
-          {#if previews[a.name]}
-            <img src={previews[a.name]} alt={a.name} />
-          {/if}
-          <div class="att-row">
-            <button type="button" class="link" onclick={() => download(a)}>{a.name}</button>
-            <span class="muted">{a.media_type}, {a.size} bytes</span>
-            <button type="button" disabled={busy} onclick={() => removeAttachment(a)}>
-              Delete
-            </button>
+      <span class="lab">priority</span>
+      <div><Cycle values={PRIORITIES} value={priority} label="Priority" segmented onchange={(v) => (priority = v as Priority)} /></div>
+      <span class="lab">status</span>
+      <div class="stack">
+        <div class="row">
+          <div class="statuspick">
+            <Picker bind:value={statusChoice} items={statusItems} noun="statuses" label="Status" filter={false} />
           </div>
-        </li>
-      {/each}
-    </ul>
-    <label class="picker">
-      Add files, or drop or paste them here
-      <input type="file" multiple onchange={onpick} disabled={uploading} />
-    </label>
-    {#if uploading}<p class="muted" role="status">Uploading...</p>{/if}
-  </section>
-
-  <section>
-    <h3>Comment</h3>
-    <textarea rows="3" bind:value={comment} aria-label="Comment"></textarea>
-    <div class="row">
-      <button
-        type="button"
-        disabled={busy || comment.trim() === ''}
-        onclick={sendComment}
-      >
-        Add comment
-      </button>
+          <button type="button" class="btn" disabled={busy || statusChoice === current.status} onclick={changeStatus}>set status</button>
+        </div>
+        {#if statusChoice === 'blocked'}
+          <input bind:value={note} placeholder="Why is it blocked?" aria-label="Blocked note" />
+        {/if}
+      </div>
+      <label for="t-tags">tags</label>
+      <input id="t-tags" bind:value={tags} placeholder="comma separated" />
+      <span class="lab">queue</span>
+      <div class="row">
+        <button
+          type="button"
+          class="btn"
+          disabled={busy || queueBlocked}
+          title={queueBlocked ? problems.join(', ') : ''}
+          onclick={toggleQueue}
+        >
+          {isQueued ? 'unqueue' : 'queue'}
+        </button>
+        {#if queueBlocked}<span class="warn">Cannot queue: {problems.join(', ')}</span>{/if}
+      </div>
     </div>
-  </section>
+  </Pane>
+
+  <Pane title="description">
+    <div class="in stack">
+      <textarea class="sans" rows="6" aria-label="Description" bind:value={description}></textarea>
+      <div class="row">
+        <button type="button" class="btn primary" disabled={!hasEdits || busy || projectError !== null} onclick={save}>save</button>
+        <button type="button" class="btn" disabled={!hasEdits || busy} onclick={() => fromTicket(current)}>revert</button>
+      </div>
+    </div>
+  </Pane>
+
+  <Plan {plan} {entry} status={current.status} />
+
+  <Pane title="attachments">
+    <div class="in stack">
+      {#if current.attachments.length > 0}
+        <ul class="attachments">
+          {#each current.attachments as a (a.name)}
+            <li>
+              {#if previews[a.name]}
+                <img src={previews[a.name]} alt={a.name} />
+              {/if}
+              <div class="att-row">
+                <button type="button" class="link" onclick={() => download(a)}>{a.name}</button>
+                <span class="muted">{a.media_type}, {a.size} bytes</span>
+                <button type="button" class="btn" disabled={busy} onclick={() => removeAttachment(a)}>delete</button>
+              </div>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+      <label class="btn picker" class:off={uploading}>
+        add files, or drop or paste them here
+        <input type="file" multiple onchange={onpick} disabled={uploading} />
+      </label>
+      {#if uploading}<p class="muted" role="status">Uploading...</p>{/if}
+    </div>
+  </Pane>
+
+  <Pane title="comment">
+    <div class="in stack">
+      <textarea class="sans" rows="3" bind:value={comment} aria-label="Comment"></textarea>
+      <div class="row">
+        <button type="button" class="btn" disabled={busy || comment.trim() === ''} onclick={sendComment}>add comment</button>
+      </div>
+    </div>
+  </Pane>
 
   {#if safePrUrl(current.pr_url)}
-    <section>
-      <h3>Pull request</h3>
-      <a href={safePrUrl(current.pr_url)} target="_blank" rel="noopener noreferrer">{current.pr_url}</a>
-    </section>
+    <Pane title="pull request">
+      <div class="in">
+        <a href={safePrUrl(current.pr_url)} target="_blank" rel="noopener noreferrer">{current.pr_url}</a>
+      </div>
+    </Pane>
   {/if}
 
   <Live id={current.id} title={current.title} {spent} status={current.status} {chat} {active} {onsent} />
 
-  <section>
-    <h3>History</h3>
-    <ol class="history">
+  <Pane title="history">
+    <ol class="in history">
       {#each [...current.history].reverse() as h, i (current.history.length - i)}
-        <li>
-          <span class="muted">{fmt(h.at)} {h.actor}</span>
-          <span class="text">{h.text}</span>
+        <li title={`${fullAt(h.at)} ${h.actor}: ${h.text}`}>
+          <span class="f">{hhmm(h.at) ?? ''}</span>
+          <span class="bright">{h.actor}</span>
+          <span class="f text">{h.text}</span>
         </li>
       {/each}
     </ol>
-  </section>
+  </Pane>
 </aside>
 
 <style>
   .drawer {
-    position: fixed;
-    z-index: 10;
-    top: 0;
-    right: 0;
-    bottom: 0;
-    width: min(30rem, 100vw);
     box-sizing: border-box;
+    min-width: 0;
+    min-height: 0;
     overflow-y: auto;
-    padding: 1rem;
+    padding: 16px 18px;
     display: flex;
     flex-direction: column;
-    gap: 1rem;
-    background: var(--card);
-    border-left: 1px solid var(--border);
-    box-shadow: -4px 0 16px rgba(0, 0, 0, 0.15);
+    gap: 18px;
+    background: var(--bg);
+    border: 1px solid var(--frame);
+    border-radius: 6px;
+  }
+  .drawer:focus-within {
+    border-color: var(--focus);
   }
   .drawer.dragging {
-    outline: 2px dashed var(--accent);
+    outline: 2px dashed var(--you);
     outline-offset: -6px;
   }
   header {
     display: flex;
-    justify-content: space-between;
     align-items: center;
+    gap: 10px;
   }
   .id {
-    font-family: ui-monospace, monospace;
+    color: var(--bright);
+    font-weight: 700;
+    overflow-wrap: anywhere;
+  }
+  .grow {
+    flex: 1;
+  }
+  .title {
+    margin-top: -8px;
+    font-size: 16px;
     font-weight: 600;
+    color: var(--bright);
+    overflow-wrap: anywhere;
   }
-  section {
+  .f {
+    color: var(--faint);
+  }
+  .in {
+    padding: 14px 12px 10px;
+    min-width: 0;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: 110px minmax(0, 1fr);
+    gap: 8px 10px;
+    align-items: center;
+  }
+  .grid label,
+  .lab {
+    color: var(--faint);
+  }
+  .stack {
     display: flex;
     flex-direction: column;
-    gap: 0.6rem;
-  }
-  h3 {
-    margin: 0;
-    font-size: 0.8rem;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--muted);
-  }
-  label,
-  .field {
-    display: flex;
-    flex-direction: column;
-    gap: 0.25rem;
-    font-size: 0.82rem;
-    color: var(--muted);
+    gap: 8px;
   }
   .statuspick {
     min-width: 10rem;
@@ -583,41 +598,74 @@
   input,
   textarea {
     font: inherit;
-    color: var(--text);
-    background: var(--bg);
-    border: 1px solid var(--border);
+    color: var(--bright);
+    background: none;
+    border: 1px solid var(--frame);
     border-radius: 6px;
-    padding: 0.4rem 0.5rem;
+    padding: 4px 8px;
     min-width: 0;
+    box-sizing: border-box;
+  }
+  input.sans,
+  textarea.sans {
+    font-family: var(--sans);
+  }
+  textarea {
+    width: 100%;
+    font-size: 14px;
+    line-height: 1.55;
+    resize: vertical;
+  }
+  input[type='file'] {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+    overflow: hidden;
+  }
+  .picker {
+    position: relative;
+    align-self: flex-start;
+  }
+  .picker:focus-within {
+    outline: 1px solid var(--focus);
+    outline-offset: 1px;
+  }
+  .picker.off {
+    opacity: 0.5;
   }
   .row {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 0.5rem;
+    gap: 8px;
   }
-  button {
-    font: inherit;
-    padding: 0.35rem 0.8rem;
+  .btn {
+    display: inline-flex;
+    gap: 8px;
+    align-items: center;
+    padding: 2px 8px;
+    border: 1px solid var(--frame);
     border-radius: 6px;
-    border: 1px solid var(--border);
-    background: var(--card);
-    color: var(--text);
+    color: var(--bright);
     cursor: pointer;
   }
-  button.primary {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #fff;
+  .btn:hover:not(:disabled) {
+    border-color: var(--focus);
+  }
+  .btn.primary {
+    border-color: var(--work);
+    color: var(--work);
   }
   button.link {
-    border: none;
-    background: none;
-    padding: 0;
-    color: var(--accent);
+    color: var(--you);
     text-decoration: underline;
     overflow-wrap: anywhere;
     text-align: left;
+  }
+  a {
+    color: var(--review);
+    overflow-wrap: anywhere;
   }
   button:disabled {
     opacity: 0.5;
@@ -625,17 +673,16 @@
   }
   .error {
     margin: 0;
-    font-size: 0.85rem;
-    color: #b42318;
+    color: var(--fail);
+    overflow-wrap: anywhere;
   }
   .warn {
     margin: 0;
-    font-size: 0.85rem;
-    color: #b54708;
+    color: var(--needs);
   }
   .muted {
-    font-size: 0.78rem;
-    color: var(--muted);
+    font-size: 12px;
+    color: var(--faint);
   }
   ul,
   ol {
@@ -646,31 +693,34 @@
   .attachments li {
     display: flex;
     flex-direction: column;
-    gap: 0.3rem;
-    margin-bottom: 0.6rem;
+    gap: 4px;
+    margin-bottom: 6px;
   }
   .attachments img {
     max-width: 100%;
     max-height: 14rem;
     object-fit: contain;
     align-self: flex-start;
-    border: 1px solid var(--border);
+    border: 1px solid var(--frame);
     border-radius: 6px;
   }
   .att-row {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 0.5rem;
+    gap: 8px;
   }
   .history li {
     display: flex;
-    flex-direction: column;
-    padding: 0.35rem 0;
-    border-top: 1px solid var(--border);
+    gap: 10px;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .history .bright {
+    color: var(--bright);
   }
   .history .text {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 </style>

@@ -119,3 +119,8 @@ export function escapeLayer(s: { overlay: string | null; drawer: boolean; dialog
   if (s.drawer && (s.overlay === null || s.overlay === 'playbook')) return 'other'
   return 'app'
 }
+
+/** `]`: an open details pane closes; a closed one opens on the cursor (none without one). */
+export function toggleDetails(selectedId: string | null, cursorId: string | null): string | null {
+  return selectedId !== null ? null : cursorId
+}

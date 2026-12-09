@@ -4,7 +4,7 @@
   import { askBeforeText, handBackText, NO_PR, NO_TOKEN_HERE, NO_TICKET_IN_LIVE, prOpening, runMove } from './lib/actions'
   import { agentRows, keptSession, nextTab, selectAgent, staleSelection } from './lib/agents'
   import { NO_AGENT, NOT_CONNECTED, NOT_CONNECTED_YET } from './lib/paste'
-  import { cursorAfterProject, escapeLayer, filterAfterSelect, focusPart, keyedTicket, stepCard, stepLane, stepProject, stepProjectRow } from './lib/board-nav'
+  import { cursorAfterProject, escapeLayer, filterAfterSelect, focusPart, keyedTicket, stepCard, stepLane, stepProject, stepProjectRow, toggleDetails } from './lib/board-nav'
   import type { Part } from './lib/board-nav'
   import { isMac, isTextTarget, keyAction } from './lib/keymap'
   import type { WebAction } from './lib/keymap'
@@ -504,6 +504,13 @@
           refreshToasts()
         }
         break
+      case 'Hide': {
+        const to = toggleDetails(selectedId, cursorId)
+        if (to === null) {
+          if (selectedId !== null && confirmDiscard(drawerDirty)) selectedId = null
+        } else select(to)
+        break
+      }
       case 'Keys':
         openOverlay({ kind: 'keys' })
         break
@@ -720,7 +727,7 @@
 
 <svelte:window {onkeydown} />
 
-<main>
+<main style:--detw={selected?.kind === 'ok' ? '340px' : '0px'}>
   <div class="layout">
     <Pane class="rail" title="projects" focused={focus === 'projects'}>
       {#snippet right()}[{/snippet}
@@ -977,6 +984,10 @@
   }
   .part {
     display: contents;
+  }
+  :global(.drawer) {
+    grid-column: 3;
+    grid-row: 1 / 3;
   }
   .board-wrap {
     display: contents;

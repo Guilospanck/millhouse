@@ -4,6 +4,7 @@
   import { untrack } from 'svelte'
   import Terminal from './LazyTerminal.svelte'
   import { handBack, listRuns, messageAgent, readSavedStep, setAskBefore } from './api'
+  import Pane from './Pane.svelte'
   import {
     agentsOf,
     applyEvent,
@@ -435,8 +436,8 @@
   {/if}
 {/snippet}
 
-<section>
-  <h3>Live</h3>
+<Pane title="session">
+<div class="in">
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   {#if !following}
     {#if runs.length === 0 && !error}
@@ -573,20 +574,15 @@
     </form>
     {/if}
   </div>
-</section>
+</div>
+</Pane>
 
 <style>
-  section {
+  .in {
     display: flex;
     flex-direction: column;
     gap: 0.6rem;
-  }
-  h3 {
-    margin: 0;
-    font-size: 0.8rem;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--muted);
+    padding: 14px 12px 10px;
   }
   p {
     margin: 0;
@@ -604,8 +600,8 @@
     gap: 0.3rem;
   }
   .tabs button[aria-selected='true'] {
-    border-color: var(--accent);
-    color: var(--accent);
+    border-color: var(--you);
+    color: var(--you);
   }
   .ask {
     display: flex;
@@ -615,29 +611,26 @@
   }
   .muted {
     font-size: 0.78rem;
-    color: var(--muted);
+    color: var(--faint);
   }
   .error {
     font-size: 0.85rem;
-    color: var(--del);
+    color: var(--fail);
   }
   .go {
-    color: var(--accent);
+    color: var(--you);
   }
   .ok {
-    color: var(--add);
+    color: var(--done);
   }
   .bad {
-    color: var(--del);
+    color: var(--fail);
   }
   .live {
     container-type: inline-size;
     display: flex;
     flex-direction: column;
     gap: 0.4rem;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 0.4rem 0.6rem;
     font-family: ui-monospace, monospace;
     font-size: 0.78rem;
   }
@@ -645,7 +638,7 @@
     display: flex;
     justify-content: space-between;
     gap: 0.6rem;
-    border-bottom: 1px solid var(--border);
+    border-bottom: 1px solid var(--frame);
     padding-bottom: 0.3rem;
   }
   .who {
@@ -667,7 +660,7 @@
     display: flex;
     flex-direction: column;
     gap: 0.1rem;
-    border-right: 1px solid var(--border);
+    border-right: 1px solid var(--frame);
     padding-right: 0.5rem;
   }
   .agent {
@@ -687,7 +680,7 @@
     padding-left: 1.1rem;
   }
   .agent[aria-pressed='true'] {
-    background: var(--column);
+    background: var(--sel);
   }
   .note {
     margin-top: 0.4rem;
@@ -736,20 +729,20 @@
     font-weight: 700;
   }
   .code {
-    background: var(--column);
+    background: var(--sel);
     padding: 0.2rem 0.4rem;
     border-radius: 3px;
     font: inherit;
     overflow-x: auto;
   }
   code {
-    color: var(--accent);
+    color: var(--you);
     font: inherit;
   }
   .you {
     display: flex;
     gap: 0.4rem;
-    background: var(--column);
+    background: var(--sel);
     border-radius: 4px;
     padding: 0.3rem 0.5rem;
   }
@@ -776,7 +769,7 @@
   .nested {
     display: flex;
     flex-direction: column;
-    border-left: 1px solid var(--border);
+    border-left: 1px solid var(--frame);
     margin-left: 0.3rem;
     padding-left: 0.6rem;
   }
@@ -787,7 +780,7 @@
   .result {
     display: flex;
     flex-direction: column;
-    color: var(--muted);
+    color: var(--faint);
     padding-left: 1rem;
   }
   .diff,
@@ -797,13 +790,13 @@
     padding-left: 1rem;
   }
   .add {
-    color: var(--add);
+    color: var(--done);
   }
   .del {
-    color: var(--del);
+    color: var(--fail);
   }
   .done {
-    color: var(--muted);
+    color: var(--faint);
     text-decoration: line-through;
   }
   .toggle {
@@ -812,7 +805,7 @@
     background: none;
     padding: 0;
     font: inherit;
-    color: var(--accent);
+    color: var(--you);
     cursor: pointer;
   }
   .step[aria-pressed='true'] {

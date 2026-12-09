@@ -264,8 +264,11 @@
     },
     {
       "action": "Hide",
-      "web": "n/a",
-      "why": "the web page has its own layout model"
+      "web": "key",
+      "keys": [
+        "]"
+      ],
+      "where": "web/src/lib/keymap.ts"
     },
     {
       "action": "Zoom",

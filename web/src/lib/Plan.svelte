@@ -1,17 +1,18 @@
 <script lang="ts">
-  import { budget, planRows, playbookLine, tryLine } from './plan'
+  import { budget, planRows, tryLine } from './plan'
   import type { StepState } from './plan'
+  import Pane from './Pane.svelte'
   import type { Level } from './usage'
   import type { RunnerStep, Status, TicketPlan } from './types'
 
   let { plan, entry, status }: { plan: TicketPlan | null; entry: RunnerStep | null; status: Status } = $props()
 
-  const COLOR: Record<Level, string> = { ok: 'var(--add)', amber: '#f79009', red: '#b42318' }
+  const COLOR: Record<Level, string> = { ok: 'var(--done)', amber: 'var(--needs)', red: 'var(--fail)' }
   const GLYPH: Record<StepState, string> = { done: '✓', running: '●', not_started: '·' }
   const GLYPH_COLOR: Record<StepState, string> = {
-    done: 'var(--add)',
-    running: 'var(--accent)',
-    not_started: 'var(--muted)',
+    done: 'var(--done)',
+    running: 'var(--work)',
+    not_started: 'var(--faint)',
   }
 
   const rows = $derived(plan ? planRows(plan, entry, status) : [])
@@ -20,84 +21,72 @@
 </script>
 
 {#if plan}
-  <section aria-label="Plan">
-    <h3>Plan</h3>
-    <dl>
-      <dt>playbook</dt>
-      <dd class="mono">{playbookLine(plan)}</dd>
-      {#if tryText}
-        <dt>try</dt>
-        <dd class="mono">{tryText}</dd>
+  <Pane title="plan">
+    {#snippet right()}{plan.files.length > 0 ? plan.files.join(', ') : 'built-in'}{/snippet}
+    <div class="in">
+      {#if tryText || bar}
+        <dl>
+          {#if tryText}
+            <dt>try</dt>
+            <dd>{tryText}</dd>
+          {/if}
+          {#if bar}
+            <dt>budget</dt>
+            <dd class="budget">
+              <span
+                class="bar"
+                role="meter"
+                aria-valuemin="0"
+                aria-valuemax="100"
+                aria-valuenow={Math.round(Math.min(bar.used, 1) * 100)}
+                aria-label="budget used"
+              >
+                <span class="fill" style:width="{Math.round(Math.min(bar.used, 1) * 100)}%" style:background={COLOR[bar.level]}></span>
+              </span>
+              <span class="small">{bar.text}</span>
+            </dd>
+          {/if}
+        </dl>
       {/if}
-      {#if bar}
-        <dt>budget</dt>
-        <dd class="budget">
-          <span
-            class="bar"
-            role="meter"
-            aria-valuemin="0"
-            aria-valuemax="100"
-            aria-valuenow={Math.round(Math.min(bar.used, 1) * 100)}
-            aria-label="budget used"
-          >
-            <span class="fill" style:width="{Math.round(Math.min(bar.used, 1) * 100)}%" style:background={COLOR[bar.level]}></span>
-          </span>
-          <span class="mono small">{bar.text}</span>
-        </dd>
+      {#if rows.length > 0}
+        <ol aria-label="Steps">
+          {#each rows as r (r.index)}
+            <li>
+              <span class="glyph" style:color={GLYPH_COLOR[r.state]}>{GLYPH[r.state]}</span>
+              <span class="name" class:running={r.state === 'running'} class:rest={r.state === 'not_started'}>{r.name}</span>
+              <span class="kind">{r.kind}</span>
+            </li>
+          {/each}
+        </ol>
       {/if}
-    </dl>
-    {#if rows.length > 0}
-      <ol aria-label="Steps">
-        {#each rows as r (r.index)}
-          <li>
-            <span class="glyph mono" style:color={GLYPH_COLOR[r.state]}>{GLYPH[r.state]}</span>
-            <span class="num mono">{r.index}</span>
-            <span class="name" class:running={r.state === 'running'} class:rest={r.state === 'not_started'}>{r.name}</span>
-            <span class="kind">{r.kind}</span>
-          </li>
-        {/each}
-      </ol>
-    {/if}
-  </section>
+    </div>
+  </Pane>
 {/if}
 
 <style>
-  section {
-    display: flex;
-    flex-direction: column;
-    gap: 0.6rem;
-  }
-  h3 {
-    margin: 0;
-    font-size: 0.8rem;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--muted);
+  .in {
+    padding: 14px 12px 10px;
   }
   dl {
     display: grid;
-    grid-template-columns: 5rem 1fr;
-    gap: 0.3rem 0.5rem;
-    margin: 0;
-    font-size: 0.85rem;
+    grid-template-columns: 110px minmax(0, 1fr);
+    gap: 4px 10px;
+    margin: 0 0 6px;
     align-items: center;
   }
   dt {
-    color: var(--muted);
+    color: var(--faint);
   }
   dd {
     margin: 0;
     overflow-wrap: anywhere;
   }
-  .mono {
-    font-family: ui-monospace, monospace;
-  }
   .small {
-    font-size: 0.8rem;
+    font-size: 12px;
   }
   .budget {
     display: flex;
-    gap: 0.5rem;
+    gap: 8px;
     align-items: center;
   }
   .bar {
@@ -106,7 +95,7 @@
     display: block;
     overflow: hidden;
     border-radius: 3px;
-    background: var(--border);
+    background: var(--frame);
   }
   .fill {
     display: block;
@@ -114,36 +103,33 @@
   }
   ol {
     margin: 0;
-    padding: 0.4rem 0 0;
+    padding: 0;
     list-style: none;
-    border-top: 1px solid var(--border);
   }
   li {
     display: flex;
-    gap: 0.5rem;
+    gap: 10px;
     align-items: baseline;
-    padding: 0.12rem 0;
-    font-size: 0.85rem;
+    padding: 2px 0;
   }
   .glyph {
-    width: 1rem;
+    width: 12px;
     text-align: center;
   }
-  .num {
-    width: 1.2rem;
-    color: var(--muted);
-  }
   .name {
-    flex: 1;
+    min-width: 70px;
+    color: var(--bright);
   }
   .name.running {
-    font-weight: 600;
+    font-weight: 700;
   }
   .name.rest {
-    color: var(--muted);
+    color: var(--text);
   }
   .kind {
-    font-size: 0.78rem;
-    color: var(--muted);
+    flex: 1;
+    min-width: 0;
+    color: var(--faint);
+    overflow-wrap: anywhere;
   }
 </style>
