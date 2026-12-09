@@ -715,4 +715,9 @@ fn parity_list_names_every_action() {
             assert!(root.join(p).exists(), "{p} does not exist");
         }
     }
+    for e in entries {
+        if let Some(p) = e["where"].as_str() {
+            assert!(root.join(p).exists(), "{p} does not exist");
+        }
+    }
 }
