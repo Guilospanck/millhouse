@@ -234,7 +234,10 @@
     }
   }
 
+  const hasFiles = (e: DragEvent) => !!e.dataTransfer?.types.includes('Files')
+
   function ondrop(e: DragEvent) {
+    if (!hasFiles(e)) return
     e.preventDefault()
     dragging = false
     if (e.dataTransfer?.files) void upload(e.dataTransfer.files)
@@ -325,6 +328,7 @@
   aria-label="Ticket {current.id}"
   {onpaste}
   ondragover={(e) => {
+    if (!hasFiles(e)) return
     e.preventDefault()
     dragging = true
   }}

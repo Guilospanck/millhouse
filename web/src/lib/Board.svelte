@@ -39,6 +39,7 @@
   function over(e: DragEvent, status: Status) {
     if (!drag) return // a file or anything else: not ours
     if (drag.from !== status) e.preventDefault() // lets the drop happen, and shows the refusal
+    if (e.dataTransfer) e.dataTransfer.dropEffect = columnMark({ ...drag, over: status }, status) === 'no' ? 'none' : 'move'
     if (drag.over !== status) drag.over = status
   }
 
