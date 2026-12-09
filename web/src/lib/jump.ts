@@ -113,7 +113,7 @@ export function results(query: string, ctx: JumpCtx): { section: Section; item: 
   }
   const goto: Section = { kind: 'goto' }
   for (const p of ctx.projects) {
-    if (ok(`${sectionName(goto)} project ${p.name}`)) out.push({ section: goto, item: { kind: 'project', name: p.name }, line: `project ${p.name}` })
+    if (ok(`${sectionName(goto)} ${p.name}`)) out.push({ section: goto, item: { kind: 'project', name: p.name }, line: `project ${p.name}` })
   }
   if (words.length > 0) {
     for (const t of ctx.tickets) {

@@ -53,7 +53,8 @@ describe('commands', () => {
 describe('results', () => {
   it('every word must match, section names count', () => {
     const c = ctx({ tickets: [tk('p/T-0001', 'backlog')] })
-    expect(results('go to proj', c).map((r) => r.line)).toEqual(['project a', 'project b'])
+    expect(results('go to b', c).map((r) => r.line)).toEqual(['project b'])
+    expect(results('proj', c).filter((r) => r.item.kind === 'project')).toEqual([])
     expect(results('keys', c).map((r) => r.line)).toEqual(['keys'])
     expect(results('', c).some((r) => r.item.kind === 'ticket')).toBe(false)
     const r = results('T-0001', c)
