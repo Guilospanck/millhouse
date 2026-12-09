@@ -17,3 +17,22 @@ export function writeSingleKeys(on: boolean, store: Pick<Storage, 'setItem'> | n
     // storage is unavailable: the setting just does not persist
   }
 }
+
+/** localStorage key of the project the last ticket was made in. */
+export const RECENT_PROJECT = 'millhouse.recent-project'
+
+export function readRecentProject(store: Pick<Storage, 'getItem'> | null): string | null {
+  try {
+    return store?.getItem(RECENT_PROJECT) ?? null
+  } catch {
+    return null
+  }
+}
+
+export function writeRecentProject(name: string, store: Pick<Storage, 'setItem'> | null): void {
+  try {
+    store?.setItem(RECENT_PROJECT, name)
+  } catch {
+    // storage is unavailable: the project just is not remembered
+  }
+}

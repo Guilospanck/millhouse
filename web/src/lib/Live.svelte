@@ -32,6 +32,7 @@
   } from './live'
   import { addImages, dataUrl, imageLabel, notesOf, type ImageNote } from './images'
   import { blocks, type Inline } from './markdown'
+  import Picker from './Picker.svelte'
   import type { Chat, Mode, SavedRun, SavedStep, Status } from './types'
 
   let {
@@ -510,11 +511,15 @@
         <span class="muted note">sub-agents run inside main; your messages go to main{item?.agentId ? ', which forwards them' : ''}</span>
       </nav>
       <div class="main">
-        <select class="pick" aria-label="Agent" bind:value={selected}>
-          {#each agents as a (a.key)}
-            <option value={a.key}>{mark(a)} {a.label}</option>
-          {/each}
-        </select>
+        <div class="pick">
+          <Picker
+            bind:value={selected}
+            items={agents.map((a) => ({ value: a.key, label: `${mark(a)} ${a.label}` }))}
+            noun="agents"
+            label="Agent"
+            filter={false}
+          />
+        </div>
         <div class="rows">
           {#each shown as { row, i } (i)}
             {@render transcriptRow(row, i)}

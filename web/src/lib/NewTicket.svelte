@@ -3,13 +3,34 @@
   import { createTicket } from './api'
   import { confirmDiscard, parseTags } from './board'
   import { unknownProject } from './projects'
-  import type { Priority, Ticket } from './types'
+  import Picker from './Picker.svelte'
+  import { projectItems } from './picker'
+  import { readRecentProject, writeRecentProject } from './settings'
+  import type { Priority, ProjectEntry, Ticket } from './types'
+
+  const store = () => {
+    try {
+      return localStorage
+    } catch {
+      return null
+    }
+  }
 
   let {
     oncreated,
     oncancel,
     projects = [],
-  }: { oncreated: (t: Ticket) => void; oncancel: () => void; projects?: string[] } = $props()
+    onnewproject,
+    escapeEnabled = true,
+  }: {
+    oncreated: (t: Ticket) => void
+    oncancel: () => void
+    projects?: ProjectEntry[]
+    /** The `+ new project` row of the picker: open the new-project form with this name. */
+    onnewproject?: (name: string) => void
+    /** False while a layer on top (the new-project form) owns Escape. */
+    escapeEnabled?: boolean
+  } = $props()
 
   let title = $state('')
   let project = $state('')
@@ -26,7 +47,7 @@
     if (confirmDiscard(dirty)) oncancel()
   }
   // A ticket names a registered project and runs in that project's context.
-  const projectError = $derived(unknownProject(project, projects))
+  const projectError = $derived(unknownProject(project, projects.map((p) => p.name)))
   const ready = $derived(title.trim() !== '' && project.trim() !== '' && projectError === null)
 
   async function submit(e: SubmitEvent) {
@@ -42,6 +63,7 @@
         priority,
         description,
       })
+      writeRecentProject(project.trim(), store())
       oncreated(t)
     } catch (err) {
       error = err instanceof Error ? err.message : String(err)
@@ -51,19 +73,23 @@
   }
 </script>
 
-<svelte:window onkeydown={(e) => e.key === 'Escape' && cancel()} />
+<svelte:window onkeydown={(e) => e.key === 'Escape' && !e.defaultPrevented && escapeEnabled && cancel()} />
 
 <div class="backdrop" role="presentation" onclick={cancel}></div>
 <form class="panel" onsubmit={submit} aria-label="New ticket" use:dialogFocus>
   <h2>New ticket</h2>
   <label>Title <input bind:value={title} required /></label>
-  <label>
+  <div class="field">
     Project
-    <input bind:value={project} list="project-names" required />
-    <datalist id="project-names">
-      {#each projects as p (p)}<option value={p}></option>{/each}
-    </datalist>
-  </label>
+    <Picker
+      bind:value={project}
+      items={projectItems(projects, readRecentProject(store()))}
+      noun="projects"
+      label="Project"
+      newLabel="new project"
+      onnew={onnewproject}
+    />
+  </div>
   {#if projectError}<p class="error" role="alert">{projectError}</p>{/if}
   <label>Tags (comma separated) <input bind:value={tags} /></label>
   <label>
@@ -114,7 +140,8 @@
     margin: 0;
     font-size: 1.05rem;
   }
-  label {
+  label,
+  .field {
     display: flex;
     flex-direction: column;
     gap: 0.25rem;

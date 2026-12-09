@@ -54,6 +54,7 @@
   let projectFilter = $state<string | null>(null)
   let creating = $state(false)
   let creatingProject = $state(false)
+  let newProjectName = $state('')
   let drawerDirty = $state(false)
 
   /** A box on top of the page; the keys other than Escape wait while one is open. */
@@ -427,6 +428,7 @@
         creating = true
         break
       case 'NewProject':
+        newProjectName = ''
         creatingProject = true
         break
       case 'Edit': {
@@ -718,7 +720,10 @@
   <header>
     <h1>millhouse</h1>
     <button type="button" class="new" onclick={() => (creating = true)}>New ticket</button>
-    <button type="button" class="new" onclick={() => (creatingProject = true)}>New project</button>
+    <button type="button" class="new" onclick={() => {
+        newProjectName = ''
+        creatingProject = true
+      }}>New project</button>
     <button type="button" class="jump" onclick={() => openOverlay({ kind: 'jump' })}>
       Jump <kbd>:</kbd><kbd>{mac ? 'cmd-k' : 'ctrl-k'}</kbd>
     </button>
@@ -820,7 +825,11 @@
   <div class="part" onclick={() => part('drawer')}>
   <TicketDrawer
     ticket={selected.ticket}
-    projects={projects.map((p) => p.name)}
+    {projects}
+    onnewproject={(name) => {
+      newProjectName = name
+      creatingProject = true
+    }}
     problems={selected.problems}
     onclose={() => (selectedId = null)}
     onchange={load}
@@ -877,7 +886,12 @@
 
 {#if creating}
   <NewTicket
-    projects={projects.map((p) => p.name)}
+    {projects}
+    onnewproject={(name) => {
+      newProjectName = name
+      creatingProject = true
+    }}
+    escapeEnabled={!creatingProject}
     oncancel={() => (creating = false)}
     oncreated={(t) => {
       creating = false
@@ -889,6 +903,7 @@
 
 {#if creatingProject}
   <NewProject
+    name={newProjectName}
     oncancel={() => (creatingProject = false)}
     oncreated={(id) => {
       creatingProject = false

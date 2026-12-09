@@ -30,12 +30,17 @@
   } from './board'
   import type { FormFields } from './board'
   import { unknownProject } from './projects'
-  import type { Attachment, Chat, Priority, RunnerStep, Status, Ticket, TicketPlan } from './types'
+  import Picker from './Picker.svelte'
+  import { projectItems } from './picker'
+  import type { PickItem } from './picker'
+  import { readRecentProject } from './settings'
+  import type { Attachment, ProjectEntry, Chat, Priority, RunnerStep, Status, Ticket, TicketPlan } from './types'
 
   let {
     ticket,
     problems,
     projects = [],
+    onnewproject,
     onclose,
     onchange,
     onmoved = () => {},
@@ -50,8 +55,10 @@
   }: {
     ticket: Ticket
     problems: string[]
-    /** The registered project names; the ticket runs in its project's context. */
-    projects?: string[]
+    /** The registered projects; the ticket runs in its project's context. */
+    projects?: ProjectEntry[]
+    /** The `+ new project` row of the picker: open the new-project form with this name. */
+    onnewproject?: (name: string) => void
     onclose: () => void
     onchange: () => void | Promise<void>
     /** A save moved the ticket to another project: its new full name. */
@@ -134,7 +141,7 @@
   const patch = $derived(formPatch(form, baseline))
   const hasEdits = $derived(Object.keys(patch).length > 0)
   // Only a changed project is checked: a flagged ticket can still be saved otherwise.
-  const projectError = $derived(patch.project === undefined ? null : unknownProject(project, projects))
+  const projectError = $derived(patch.project === undefined ? null : unknownProject(project, projects.map((p) => p.name)))
   $effect(() => {
     dirty = hasEdits
     return () => (dirty = false)
@@ -343,6 +350,18 @@
   const statusOptions = $derived(
     STATUSES.filter((s) => s !== 'needs_you' || s === current.status),
   )
+  const STATUS_DOT: Record<Status, string> = {
+    backlog: 'var(--faint)',
+    queued: 'var(--text)',
+    working: 'var(--work)',
+    needs_you: 'var(--needs)',
+    in_review: 'var(--review)',
+    blocked: 'var(--fail)',
+    done: 'var(--done)',
+  }
+  const statusItems = $derived<PickItem[]>(
+    statusOptions.map((s) => ({ value: s, label: STATUS_LABELS[s].toLowerCase(), dot: STATUS_DOT[s] })),
+  )
   const flagged = $derived(problems.length > 0)
   const queueBlocked = $derived(flagged && !isQueued)
   const fmt = (s: string) => s.replace('T', ' ').replace(/\.\d+/, '').replace('Z', ' UTC')
@@ -384,13 +403,17 @@
 
   <section>
     <label>Title <input bind:value={title} bind:this={titleInput} /></label>
-    <label>
+    <div class="field">
       Project
-      <input bind:value={project} list="drawer-project-names" />
-      <datalist id="drawer-project-names">
-        {#each projects as p (p)}<option value={p}></option>{/each}
-      </datalist>
-    </label>
+      <Picker
+        bind:value={project}
+        items={projectItems(projects, readRecentProject(typeof localStorage === 'undefined' ? null : localStorage))}
+        noun="projects"
+        label="Project"
+        newLabel="new project"
+        onnew={onnewproject}
+      />
+    </div>
     {#if projectError}<p class="error" role="alert">{projectError}</p>{/if}
     <label>Tags (comma separated) <input bind:value={tags} /></label>
     <label>
@@ -416,11 +439,9 @@
   <section>
     <h3>Status</h3>
     <div class="row">
-      <select bind:value={statusChoice} aria-label="Status">
-        {#each statusOptions as s (s)}
-          <option value={s}>{STATUS_LABELS[s]}</option>
-        {/each}
-      </select>
+      <div class="statuspick">
+        <Picker bind:value={statusChoice} items={statusItems} noun="statuses" label="Status" filter={false} />
+      </div>
       {#if statusChoice === 'blocked'}
         <input bind:value={note} placeholder="Why is it blocked?" aria-label="Blocked note" />
       {/if}
@@ -549,12 +570,16 @@
     letter-spacing: 0.04em;
     color: var(--muted);
   }
-  label {
+  label,
+  .field {
     display: flex;
     flex-direction: column;
     gap: 0.25rem;
     font-size: 0.82rem;
     color: var(--muted);
+  }
+  .statuspick {
+    min-width: 10rem;
   }
   input,
   select,

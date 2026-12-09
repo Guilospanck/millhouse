@@ -1,14 +1,24 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
   import { dialogFocus } from './dialog-focus'
   import { addProject, createProject } from './api'
   import { confirmDiscard } from './board'
   import { existingProjectBody, newProjectBody } from './projects'
   import type { Context } from './types'
 
-  let { oncreated, oncancel }: { oncreated: (ticketId: string | null) => void; oncancel: () => void } = $props()
+  let {
+    oncreated,
+    oncancel,
+    name: initialName = '',
+  }: {
+    oncreated: (ticketId: string | null) => void
+    oncancel: () => void
+    /** Pre-fills the name field (from the picker's `+ new project` row). */
+    name?: string
+  } = $props()
 
   let mode = $state<'new' | 'existing'>('new')
-  let name = $state('')
+  let name = $state(untrack(() => initialName))
   let context = $state<Context | ''>('')
   let description = $state('')
   let isPublic = $state(false)
