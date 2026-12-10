@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte'
   import { Terminal } from '@xterm/xterm'
   import { FitAddon } from '@xterm/addon-fit'
   import '@xterm/xterm/css/xterm.css'
@@ -8,13 +9,17 @@
     chunks,
     debounce,
     focusFrame,
+    MIN_FONT,
     nextStep,
     ownsSize,
     parseServerText,
     resizeFrame,
+    scaledFont,
     watchWindowFocus,
     wsUrl,
   } from './terminal'
+  import type { Grid } from './terminal'
+  import { Keyed } from './keyed'
   import { isLeaveKey } from './keymap'
   import { readImage } from './images'
   import { NOT_CONNECTED, pasteImage, UPLOADING } from './paste'
@@ -51,6 +56,9 @@
   // Bumped by "Reopen" to rebuild the terminal.
   let generation = $state(0)
   let termRef = $state.raw<Terminal | null>(null)
+  /** The window's size while another viewer owns it and this terminal shows it scaled. */
+  let scaled = $state.raw<Grid | null>(null)
+  const FONT = 12
 
   $effect(() => {
     if (!termRef) return
@@ -70,15 +78,20 @@
     if (openSocket?.readyState === WebSocket.OPEN) openSocket.send(focusFrame(on))
   })
 
+  // The terminal and its socket. Restarted only for another ticket, pane element or
+  // "Reopen": the effect also re-runs when the parent's row object is replaced (every runner
+  // status poll), and that must not reconnect.
+  const session = new Keyed()
+  onDestroy(() => session.stop())
   $effect(() => {
-    void generation
+    session.update([generation, active, el, id], () => {
     if (!active || !el) return
     const host = el
     const style = getComputedStyle(host)
     const term = new Terminal({
       cursorBlink: true,
       fontFamily: style.getPropertyValue('--mono').trim() || 'ui-monospace, monospace',
-      fontSize: 12,
+      fontSize: FONT,
       scrollback: 0, // tmux keeps the scrollback
       theme: {
         background: style.getPropertyValue('--bg').trim() || '#161616',
@@ -125,6 +138,38 @@
     let tick: ReturnType<typeof setInterval> | undefined
     let attempt = 0
     let done = false
+    // What the server last said of the tmux window: its size and whether it is ours.
+    let view: (Grid & { owner: boolean }) | null = null
+    let sent: string | null = null
+
+    // Sizes the terminal. The window is ours (or nothing is known yet): the normal font,
+    // as many cells as fit the pane. Another viewer's: exactly that viewer's cells, with
+    // the font scaled so they fill the pane; cells past the window would be tmux's dots.
+    const layout = () => {
+      term.options.fontSize = FONT
+      const natural = view && !view.owner ? fit.proposeDimensions() : undefined
+      if (view && natural && natural.cols > 0 && natural.rows > 0) {
+        let size = scaledFont(FONT, natural, view)
+        term.options.fontSize = size
+        let room = fit.proposeDimensions()
+        // Cell sizes are not exactly proportional to the font: step down until it fits.
+        while (room && size > MIN_FONT && (room.cols < view.cols || room.rows < view.rows)) {
+          size -= 0.25
+          term.options.fontSize = size
+          room = fit.proposeDimensions()
+        }
+        term.resize(Math.min(view.cols, room?.cols ?? view.cols), Math.min(view.rows, room?.rows ?? view.rows))
+        scaled = { cols: view.cols, rows: view.rows }
+      } else {
+        fit.fit()
+        scaled = null
+      }
+      const f = resizeFrame(term.cols, term.rows)
+      if (f && f !== sent && ws?.readyState === WebSocket.OPEN) {
+        ws.send(f)
+        sent = f
+      }
+    }
 
     const clearTimers = () => {
       clearTimeout(timer)
@@ -162,19 +207,25 @@
       socket.binaryType = 'arraybuffer'
       ws = socket
       let exited = false
+      view = null
       socket.onopen = () => {
         attempt = 0
         conn = { kind: 'live' }
         const f = resizeFrame(term.cols, term.rows)
         if (f) socket.send(f)
+        sent = f
         socket.send(focusFrame(owns))
         openSocket = socket
       }
       socket.onmessage = (ev) => {
         if (typeof ev.data === 'string') {
-          if (parseServerText(ev.data)?.type === 'exit') {
+          const msg = parseServerText(ev.data)
+          if (msg?.type === 'exit') {
             exited = true
             conn = { kind: 'ended' }
+          } else if (msg?.type === 'size' && ws === socket) {
+            view = msg
+            layout()
           }
         } else {
           term.write(new Uint8Array(ev.data as ArrayBuffer))
@@ -193,11 +244,7 @@
       if (ws?.readyState !== WebSocket.OPEN) return
       for (const c of chunks(new TextEncoder().encode(d))) ws.send(c as Uint8Array<ArrayBuffer>)
     })
-    const onResize = debounce(() => {
-      fit.fit()
-      const f = resizeFrame(term.cols, term.rows)
-      if (f && ws?.readyState === WebSocket.OPEN) ws.send(f)
-    }, 100)
+    const onResize = debounce(layout, 100)
     const observer = new ResizeObserver(onResize)
     observer.observe(host)
     void connect()
@@ -215,7 +262,9 @@
       ws = null
       s?.close()
       term.dispose()
+      scaled = null
     }
+    })
   })
 </script>
 
@@ -224,6 +273,8 @@
   <p class="status muted" role="status">
     {#if conn.kind === 'connecting'}
       connecting…
+    {:else if conn.kind === 'live' && scaled}
+      {scaled.cols}×{scaled.rows} · the size of the viewer typed in last
     {:else if conn.kind === 'lost'}
       connection lost · retrying in {conn.secs}s
     {:else if conn.kind === 'ended'}

@@ -109,7 +109,9 @@ pub fn size_key(owner: bool) -> &'static [u8] {
 
 /// Which viewer of each ticket owns the tmux window size. Every live bridge of a ticket is
 /// a viewer, oldest first; each gets told, through its `watch`, whether it is the owner.
-/// A ticket with viewers always has one owner among them.
+/// A ticket with viewers always has one owner among them. Each viewer is also told the
+/// owner's size (its [`View`]): that is the size of the tmux window, so a viewer that does
+/// not own it can show the window whole.
 #[derive(Default)]
 struct Owners {
     next: u64,
@@ -118,22 +120,75 @@ struct Owners {
 
 struct Viewers {
     /// Oldest first.
-    list: Vec<(u64, watch::Sender<bool>)>,
+    list: Vec<Viewer>,
     owner: u64,
+}
+
+struct Viewer {
+    id: u64,
+    keys: watch::Sender<bool>,
+    view: watch::Sender<View>,
+    /// The size of this viewer's own pseudo-terminal.
+    size: Size,
+}
+
+/// What a viewer is told about its ticket's window: whether it owns the size, and the size
+/// the owner gave the window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct View {
+    pub owner: bool,
+    pub size: Size,
+}
+
+impl Viewers {
+    /// Tell every viewer its [`View`]; one whose view did not change hears nothing.
+    fn tell(&self) {
+        let Some(size) = self
+            .list
+            .iter()
+            .find(|v| v.id == self.owner)
+            .map(|v| v.size)
+        else {
+            return;
+        };
+        for v in &self.list {
+            let next = View {
+                owner: v.id == self.owner,
+                size,
+            };
+            v.view.send_if_modified(|cur| {
+                let changed = *cur != next;
+                *cur = next;
+                changed
+            });
+        }
+    }
 }
 
 impl Owners {
     /// A new viewer owns the size only when the ticket has no viewer yet, so connecting
     /// never takes the size from the viewer being typed in.
-    fn join(&mut self, ticket: &str, tx: watch::Sender<bool>) -> u64 {
+    fn join(
+        &mut self,
+        ticket: &str,
+        keys: watch::Sender<bool>,
+        view: watch::Sender<View>,
+        size: Size,
+    ) -> u64 {
         self.next += 1;
         let id = self.next;
         let v = self.tickets.entry(ticket.to_string()).or_insert(Viewers {
             list: vec![],
             owner: id,
         });
-        let _ = tx.send(v.owner == id);
-        v.list.push((id, tx));
+        let _ = keys.send(v.owner == id);
+        v.list.push(Viewer {
+            id,
+            keys,
+            view,
+            size,
+        });
+        v.tell();
         id
     }
 
@@ -143,12 +198,25 @@ impl Owners {
             return;
         };
         // already the owner: nothing to tell (a typing viewer repeats focus on per key)
-        if !on || v.owner == id || !v.list.iter().any(|(i, _)| *i == id) {
+        if !on || v.owner == id || !v.list.iter().any(|w| w.id == id) {
             return;
         }
         v.owner = id;
-        for (i, tx) in &v.list {
-            let _ = tx.send(*i == id);
+        for w in &v.list {
+            let _ = w.keys.send(w.id == id);
+        }
+        v.tell();
+    }
+
+    /// Viewer `id`'s pseudo-terminal has a new size; when it owns the window, that is the
+    /// window's new size and every viewer hears it.
+    fn resize(&mut self, ticket: &str, id: u64, size: Size) {
+        let Some(v) = self.tickets.get_mut(ticket) else {
+            return;
+        };
+        if let Some(w) = v.list.iter_mut().find(|w| w.id == id) {
+            w.size = size;
+            v.tell();
         }
     }
 
@@ -157,14 +225,15 @@ impl Owners {
         let Some(v) = self.tickets.get_mut(ticket) else {
             return;
         };
-        v.list.retain(|(i, _)| *i != id);
+        v.list.retain(|w| w.id != id);
         match v.list.last() {
             None => {
                 self.tickets.remove(ticket);
             }
-            Some((newest, tx)) if v.owner == id => {
-                v.owner = *newest;
-                let _ = tx.send(true);
+            Some(newest) if v.owner == id => {
+                v.owner = newest.id;
+                let _ = newest.keys.send(true);
+                v.tell();
             }
             Some(_) => {}
         }
@@ -316,7 +385,15 @@ impl Terminals {
 
         self.state.lock().unwrap().open += 1;
         let (ktx, keys) = watch::channel(false);
-        let viewer = self.owners.lock().unwrap().join(&p.ticket, ktx);
+        let (vtx, view) = watch::channel(View {
+            owner: false,
+            size: p.size,
+        });
+        let viewer = self
+            .owners
+            .lock()
+            .unwrap()
+            .join(&p.ticket, ktx, vtx, p.size);
         let slot = Slot {
             terminals: self.clone(),
             ticket: p.ticket,
@@ -346,6 +423,7 @@ impl Terminals {
             output,
             exit,
             keys,
+            view,
             master: Mutex::new(pair.master),
             writer: Mutex::new(writer),
             killer: Mutex::new(killer),
@@ -379,6 +457,8 @@ pub struct Bridge {
     /// Whether this bridge owns the window size; on each change, type [`size_key`] into
     /// the pty. Only the latest value matters.
     pub keys: watch::Receiver<bool>,
+    /// This bridge's [`View`] of the window: the first value is there from the start.
+    pub view: watch::Receiver<View>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
@@ -407,7 +487,14 @@ impl Bridge {
             .lock()
             .unwrap()
             .resize(size.pty())
-            .map_err(|e| io::Error::other(e.to_string()))
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let s = &self.slot;
+        s.terminals
+            .owners
+            .lock()
+            .unwrap()
+            .resize(&s.ticket, s.viewer, size);
+        Ok(())
     }
 }
 
@@ -578,14 +665,72 @@ mod tests {
         watch::channel(false)
     }
 
+    /// Joins with a view nobody reads and the default size.
+    fn join(o: &mut Owners, ticket: &str, keys: watch::Sender<bool>) -> u64 {
+        join_sized(o, ticket, keys, Size::default()).0
+    }
+
+    fn join_sized(
+        o: &mut Owners,
+        ticket: &str,
+        keys: watch::Sender<bool>,
+        size: Size,
+    ) -> (u64, watch::Receiver<View>) {
+        let (tx, rx) = watch::channel(View { owner: false, size });
+        (o.join(ticket, keys, tx, size), rx)
+    }
+
+    fn size(cols: u16, rows: u16) -> Size {
+        Size { cols, rows }
+    }
+
+    /// The view a viewer was last told, if it changed since the last look.
+    fn told(rx: &mut watch::Receiver<View>) -> Option<(bool, u16, u16)> {
+        rx.has_changed().unwrap().then(|| {
+            let v = *rx.borrow_and_update();
+            (v.owner, v.size.cols, v.size.rows)
+        })
+    }
+
+    #[test]
+    fn every_viewer_is_told_the_owners_size() {
+        let mut o = Owners::default();
+        let (a, _ka) = viewer();
+        let (ia, mut va) = join_sized(&mut o, "p/T-1", a, size(80, 24));
+        assert_eq!(told(&mut va), Some((true, 80, 24)));
+        // A second, bigger viewer does not own the window: it hears the owner's size.
+        let (b, _kb) = viewer();
+        let (ib, mut vb) = join_sized(&mut o, "p/T-1", b, size(200, 50));
+        assert_eq!(told(&mut vb), Some((false, 80, 24)));
+        assert_eq!(told(&mut va), None);
+        // The owner resizes: both hear it. The other viewer resizing changes nothing.
+        o.resize("p/T-1", ia, size(90, 30));
+        assert_eq!(told(&mut va), Some((true, 90, 30)));
+        assert_eq!(told(&mut vb), Some((false, 90, 30)));
+        o.resize("p/T-1", ib, size(90, 30));
+        o.resize("p/T-1", ib, size(190, 48));
+        assert_eq!((told(&mut va), told(&mut vb)), (None, None));
+        // Focus moves the window to the other viewer, at that viewer's size.
+        o.focus("p/T-1", ib, true);
+        assert_eq!(told(&mut va), Some((false, 190, 48)));
+        assert_eq!(told(&mut vb), Some((true, 190, 48)));
+        // The owner leaves: the one left owns the window at its own size.
+        o.leave("p/T-1", ib);
+        assert_eq!(told(&mut va), Some((true, 90, 30)));
+        // Unknown tickets and viewers are ignored.
+        o.resize("p/T-9", ia, size(10, 10));
+        o.resize("p/T-1", 999, size(10, 10));
+        assert_eq!(told(&mut va), None);
+    }
+
     #[test]
     fn first_viewer_owns_the_size_and_a_new_one_does_not_steal_it() {
         let mut o = Owners::default();
         let (a, mut ra) = viewer();
-        let ia = o.join("p/T-1", a);
+        let ia = join(&mut o, "p/T-1", a);
         assert_eq!(typed(&mut ra), Some(USE_SIZE_KEY));
         let (b, mut rb) = viewer();
-        let ib = o.join("p/T-1", b);
+        let ib = join(&mut o, "p/T-1", b);
         assert_ne!(ia, ib);
         assert_eq!(typed(&mut rb), Some(IGNORE_SIZE_KEY));
         assert_eq!(typed(&mut ra), None);
@@ -595,9 +740,9 @@ mod tests {
     fn focus_on_moves_the_size_and_focus_off_changes_nothing() {
         let mut o = Owners::default();
         let (a, mut ra) = viewer();
-        let ia = o.join("p/T-1", a);
+        let ia = join(&mut o, "p/T-1", a);
         let (b, mut rb) = viewer();
-        let ib = o.join("p/T-1", b);
+        let ib = join(&mut o, "p/T-1", b);
         typed(&mut ra);
         typed(&mut rb);
         o.focus("p/T-1", ib, true);
@@ -615,11 +760,11 @@ mod tests {
     fn the_owner_leaving_hands_the_size_to_the_newest_viewer() {
         let mut o = Owners::default();
         let (a, mut ra) = viewer();
-        let ia = o.join("p/T-1", a);
+        let ia = join(&mut o, "p/T-1", a);
         let (b, mut rb) = viewer();
-        let ib = o.join("p/T-1", b);
+        let ib = join(&mut o, "p/T-1", b);
         let (c, mut rc) = viewer();
-        let ic = o.join("p/T-1", c);
+        let ic = join(&mut o, "p/T-1", c);
         for r in [&mut ra, &mut rb, &mut rc] {
             typed(r);
         }
@@ -632,7 +777,7 @@ mod tests {
         o.leave("p/T-1", ic);
         // The ticket has no viewers: the next one owns the size again.
         let (d, mut rd) = viewer();
-        o.join("p/T-1", d);
+        join(&mut o, "p/T-1", d);
         assert_eq!(typed(&mut rd), Some(USE_SIZE_KEY));
     }
 
@@ -640,13 +785,13 @@ mod tests {
     fn viewers_of_another_ticket_get_nothing() {
         let mut o = Owners::default();
         let (a, mut ra) = viewer();
-        let ia = o.join("p/T-1", a);
+        let ia = join(&mut o, "p/T-1", a);
         typed(&mut ra);
         let (b, mut rb) = viewer();
-        let ib = o.join("p/T-2", b);
+        let ib = join(&mut o, "p/T-2", b);
         assert_eq!(typed(&mut rb), Some(USE_SIZE_KEY));
         let (c, mut rc) = viewer();
-        let ic = o.join("p/T-2", c);
+        let ic = join(&mut o, "p/T-2", c);
         typed(&mut rc);
         o.focus("p/T-2", ic, true);
         assert_eq!(typed(&mut rc), Some(USE_SIZE_KEY));

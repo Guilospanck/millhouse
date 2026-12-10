@@ -47,7 +47,11 @@ export function watchWindowFocus(
   }
 }
 
-export type ServerText = { type: 'exit'; code: number | null } | null
+export type ServerText =
+  | { type: 'exit'; code: number | null }
+  /** The tmux window's size (its owner's) and whether this viewer is that owner. */
+  | { type: 'size'; cols: number; rows: number; owner: boolean }
+  | null
 
 export function parseServerText(s: string): ServerText {
   try {
@@ -55,10 +59,35 @@ export function parseServerText(s: string): ServerText {
     if (v && v.type === 'exit') {
       return { type: 'exit', code: typeof v.code === 'number' ? v.code : null }
     }
+    if (v && v.type === 'size' && Number.isInteger(v.cols) && Number.isInteger(v.rows) && v.cols >= 2 && v.rows >= 2) {
+      return { type: 'size', cols: v.cols, rows: v.rows, owner: v.owner === true }
+    }
   } catch {
     // not JSON
   }
   return null
+}
+
+export interface Grid {
+  cols: number
+  rows: number
+}
+
+/** The smallest and largest the font gets when the terminal shows another viewer's window. */
+export const MIN_FONT = 6
+export const MAX_FONT_SCALE = 2
+
+/**
+ * The font size at which a window of `want` cells fills a pane that holds `natural` cells at
+ * font size `base`: the window of the viewer that owns the size is shown whole, with no
+ * unused cells around it (tmux draws those as dots). Rounded down to a quarter pixel, at
+ * least `MIN_FONT` and at most `MAX_FONT_SCALE` times `base`.
+ */
+export function scaledFont(base: number, natural: Grid, want: Grid): number {
+  if (natural.cols < 1 || natural.rows < 1 || want.cols < 1 || want.rows < 1) return base
+  const scale = Math.min(natural.cols / want.cols, natural.rows / want.rows)
+  const size = Math.floor(base * scale * 4) / 4
+  return Math.max(MIN_FONT, Math.min(base * MAX_FONT_SCALE, size))
 }
 
 /** Split input into frames of at most `max` bytes. */

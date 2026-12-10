@@ -5,10 +5,12 @@ import {
   chunks,
   debounce,
   focusFrame,
+  MIN_FONT,
   nextStep,
   ownsSize,
   parseServerText,
   resizeFrame,
+  scaledFont,
   watchWindowFocus,
   wsUrl,
 } from './terminal'
@@ -153,5 +155,39 @@ describe('openTerminal', () => {
     expect(err).toBeInstanceOf(ApiError)
     expect(err.status).toBe(409)
     expect(err.message).toBe('no session')
+  })
+})
+
+describe('size frames', () => {
+  it('parses the window size and its owner', () => {
+    expect(parseServerText('{"type":"size","cols":80,"rows":24,"owner":false}')).toEqual({ type: 'size', cols: 80, rows: 24, owner: false })
+    expect(parseServerText('{"type":"size","cols":80,"rows":24,"owner":true}')).toEqual({ type: 'size', cols: 80, rows: 24, owner: true })
+  })
+  it('refuses a size without whole cols and rows', () => {
+    expect(parseServerText('{"type":"size","cols":"80","rows":24,"owner":false}')).toBeNull()
+    expect(parseServerText('{"type":"size","cols":1,"rows":24,"owner":false}')).toBeNull()
+    expect(parseServerText('{"type":"size","owner":false}')).toBeNull()
+  })
+})
+
+describe('scaledFont', () => {
+  // The pane holds 160x40 cells at 12 px.
+  const natural = { cols: 160, rows: 40 }
+  it('shrinks the font so a bigger window fits whole', () => {
+    // 200 cols need 160/200 of the width, 50 rows 40/50 of the height: 0.8 either way.
+    expect(scaledFont(12, natural, { cols: 200, rows: 50 })).toBe(9.5)
+    // The tighter side decides: 320 cols need half the font.
+    expect(scaledFont(12, natural, { cols: 320, rows: 50 })).toBe(6)
+  })
+  it('grows the font so a smaller window fills the pane, up to twice the size', () => {
+    expect(scaledFont(12, natural, { cols: 120, rows: 30 })).toBe(16)
+    expect(scaledFont(12, natural, { cols: 40, rows: 10 })).toBe(24)
+  })
+  it('keeps the font for a window of the pane\'s own size', () => {
+    expect(scaledFont(12, natural, natural)).toBe(12)
+  })
+  it('never goes under the smallest font, and keeps the font when a size is unknown', () => {
+    expect(scaledFont(12, natural, { cols: 500, rows: 200 })).toBe(MIN_FONT)
+    expect(scaledFont(12, { cols: 0, rows: 0 }, { cols: 80, rows: 24 })).toBe(12)
   })
 })

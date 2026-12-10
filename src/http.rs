@@ -1269,6 +1269,10 @@ async fn bridge_socket(mut ws: WebSocket, mut bridge: Bridge) {
     let mut output = std::mem::replace(&mut bridge.output, mpsc::channel(1).1);
     let mut exit = std::mem::replace(&mut bridge.exit, tokio::sync::oneshot::channel().1);
     let mut keys = bridge.keys.clone();
+    let mut view = bridge.view.clone();
+    // The first view goes out at once, so the viewer knows the window's size from the start.
+    view.mark_changed();
+    let mut view_open = true;
     let bridge = Arc::new(bridge);
     // A pty write blocks while the child is not reading; meanwhile output keeps flowing
     // and no more input is taken.
@@ -1323,6 +1327,24 @@ async fn bridge_socket(mut ws: WebSocket, mut bridge: Bridge) {
                     }));
                 }
                 Err(_) => keys_open = false,
+            },
+            // `{"type":"size","cols":N,"rows":N,"owner":bool}`: the window's size (its
+            // owner's), and whether this viewer is that owner.
+            changed = view.changed(), if view_open => match changed {
+                Ok(()) => {
+                    let v = *view.borrow_and_update();
+                    let text = serde_json::json!({
+                        "type": "size",
+                        "cols": v.size.cols,
+                        "rows": v.size.rows,
+                        "owner": v.owner,
+                    })
+                    .to_string();
+                    if ws.send(Message::Text(text.into())).await.is_err() {
+                        return;
+                    }
+                }
+                Err(_) => view_open = false,
             },
             msg = ws.recv(), if writing.is_none() => match msg {
                 Some(Ok(Message::Binary(b))) => {

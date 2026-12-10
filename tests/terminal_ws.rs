@@ -331,7 +331,14 @@ async fn exit_frame_then_close() {
             _ => None,
         })
         .collect();
-    assert_eq!(texts, [serde_json::json!({"type": "exit", "code": 0})]);
+    // The window's size comes first (the default: the POST had no body), then the exit.
+    assert_eq!(
+        texts,
+        [
+            serde_json::json!({"type": "size", "cols": 120, "rows": 40, "owner": true}),
+            serde_json::json!({"type": "exit", "code": 0}),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -404,4 +411,69 @@ async fn focus_frames_move_the_size_keys() {
     read_until(&mut b, "\x1b[9991~").await;
     drop(b);
     read_until(&mut a, "\x1b[9991~").await;
+}
+
+/// The next text frame of type `size`, as `(cols, rows, owner)`.
+async fn next_size(ws: &mut Ws) -> (u64, u64, bool) {
+    tokio::time::timeout(WAIT, async {
+        while let Some(Ok(m)) = ws.next().await {
+            if let Message::Text(t) = m {
+                let v: serde_json::Value = serde_json::from_str(t.as_str()).unwrap();
+                if v["type"] == "size" {
+                    return (
+                        v["cols"].as_u64().unwrap(),
+                        v["rows"].as_u64().unwrap(),
+                        v["owner"].as_bool().unwrap(),
+                    );
+                }
+            }
+        }
+        panic!("socket ended without a size frame");
+    })
+    .await
+    .expect("no size frame")
+}
+
+#[tokio::test]
+async fn size_frames_tell_each_viewer_the_window_size_and_its_owner() {
+    let s = Server::new(ECHO);
+    let id = s.ticket();
+    let sized = |cols: u16, rows: u16| {
+        let (s, id) = (&s, id.clone());
+        async move {
+            let res = s
+                .http
+                .post(format!(
+                    "http://127.0.0.1:{}/api/tickets/{id}/terminal",
+                    s.port
+                ))
+                .bearer_auth(TOKEN)
+                .json(&serde_json::json!({"cols": cols, "rows": rows}))
+                .send()
+                .await
+                .unwrap();
+            let v: serde_json::Value = res.json().await.unwrap();
+            v["path"].as_str().unwrap().to_string()
+        }
+    };
+    // The first viewer owns the window; the second, bigger one is told the first's size.
+    let mut a = s.connect(&sized(80, 24).await, None).await.unwrap();
+    assert_eq!(next_size(&mut a).await, (80, 24, true));
+    let mut b = s.connect(&sized(200, 50).await, None).await.unwrap();
+    assert_eq!(next_size(&mut b).await, (80, 24, false));
+    // The owner resizes: both hear the new size.
+    a.send(Message::text(r#"{"type":"resize","cols":90,"rows":30}"#))
+        .await
+        .unwrap();
+    assert_eq!(next_size(&mut a).await, (90, 30, true));
+    assert_eq!(next_size(&mut b).await, (90, 30, false));
+    // Focus on moves the window to the second viewer, at its own size.
+    b.send(Message::text(r#"{"type":"focus","on":true}"#))
+        .await
+        .unwrap();
+    assert_eq!(next_size(&mut b).await, (200, 50, true));
+    assert_eq!(next_size(&mut a).await, (200, 50, false));
+    // The owner goes: the viewer left owns the window at its own size.
+    drop(b);
+    assert_eq!(next_size(&mut a).await, (90, 30, true));
 }
