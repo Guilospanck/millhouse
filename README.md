@@ -292,6 +292,12 @@ model = "haiku"
 - Subscription limit: when Claude says you hit your session or weekly limit, the ticket stays `working` and does not use a retry. It gives up its run slot, so other tickets can run meanwhile. After the pause it runs again the step that hit the limit. Finished steps, spend and retries carry over. The pause is per context (`work` and `personal` may use different logins): no new ticket whose project has that context is claimed and its Claude steps wait; `run` steps go on. It lasts 15 minutes, then doubles on further hits up to 60, and goes back to 15 after a Claude step ends without a hit. The board shows a banner for each paused context. Moving the ticket out of `working` cancels the wait.
 - `millhouse playbook show` prints the resolved budget of each Claude step, and `run budget: $X` when set.
 
+## Web
+
+The board page (`web/`, a Svelte app) is the web client: it shows the same tickets as the terminal app and the MCP (Model Context Protocol) tools, live, and lets you create and edit tickets, queue them, answer questions, and message an agent and watch its live view. `millhouse serve` serves the built page from `web_dir` (default `web/dist`; the release binary carries a built-in copy). Open the `board:` URL that `serve` prints; it carries the access token in the `#token=` fragment.
+
+For development: `pnpm --dir web dev` (Vite dev server), `pnpm --dir web build`, `pnpm --dir web test` and `pnpm --dir web check`.
+
 ## Terminal app
 
 `millhouse tui` opens a terminal app over the running server (`millhouse serve` must be running, or press `S` to start it, see below). It reads the port from `config.toml` and the token from `<home>/token` itself, like `millhouse answer`; no token is passed on a command line. It needs a terminal; it takes over the screen and puts it back when it quits, also on an error, a crash or SIGTERM.
