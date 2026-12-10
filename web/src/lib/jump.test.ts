@@ -70,6 +70,17 @@ describe('results', () => {
   })
 })
 
+describe('the view commands', () => {
+  const base: JumpCtx = { tickets: [], projects: [], project: null, keyed: null, agentSel: null, runner: null }
+  const names = (c: JumpCtx) => commands(c).map((x) => x.name)
+  it('unzoom shows only while zoomed, reset only when the view differs from the default', () => {
+    expect(names(base)).not.toContain('unzoom')
+    expect(names(base)).not.toContain('reset view to default')
+    expect(commands({ ...base, zoomed: true }).find((x) => x.name === 'unzoom')?.act).toBe('Unzoom')
+    expect(commands({ ...base, layoutChanged: true }).find((x) => x.name === 'reset view to default')?.act).toBe('LayoutReset')
+  })
+})
+
 describe('jumpSel and search', () => {
   it('jump selection keys', () => {
     expect(jumpSel(0, 5, 'ArrowDown', false)).toBe(1)

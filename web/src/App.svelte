@@ -4,7 +4,9 @@
   import { askBeforeText, handBackText, NO_PR, NO_TOKEN_HERE, NO_TICKET_IN_LIVE, prOpening, runMove } from './lib/actions'
   import { agentRows, keptSession, nextTab, selectAgent, staleSelection } from './lib/agents'
   import { NO_AGENT, NOT_CONNECTED, NOT_CONNECTED_YET } from './lib/paste'
-  import { cursorAfterProject, escapeLayer, filterAfterSelect, focusPart, keyedTicket, stepCard, stepLane, stepProject, stepProjectRow, toggleDetails } from './lib/board-nav'
+  import { cursorAfterProject, escapeLayer, filterAfterSelect, focusPart, keyedTicket, stepCard, stepLane, stepProject, stepProjectRow } from './lib/board-nav'
+  import { clampEdge, DEFAULT_LAYOUT, focusOn, isDefault, NEEDS_WIDE, pageGrid, PARTS, readLayout, resetEdge, resize, toggle, visible, writeLayout, zoomed, zoomToggle } from './lib/layout'
+  import type { Edge, Layout } from './lib/layout'
   import type { Part } from './lib/board-nav'
   import { isMac, isTextTarget, keyAction } from './lib/keymap'
   import type { WebAction } from './lib/keymap'
@@ -84,6 +86,10 @@
   let cursorId = $state<string | null>(null)
   let overlay = $state<Overlay | null>(null)
   let singleKeys = $state(readSingleKeys(storage()))
+  /** The owner's layout of the wide page, remembered in this browser; `hidden` never names the details part. */
+  let layout = $state.raw<Layout>(readLayout(storage()))
+  let dragging = $state<Edge | null>(null)
+  let mainEl = $state<HTMLElement>()
   let agentSel = $state<string | null>(null)
   let inSession = $state(false)
   let editFocus = $state(false)
@@ -104,6 +110,100 @@
   }
 
   onDestroy(() => clearTimeout(flashTimer))
+
+  /**
+   * The layout in effect. The details part is on screen only while a ticket is open. The
+   * narrow page has its own fixed parts, and an open playbook takes the whole middle.
+   */
+  const eff = $derived.by((): Layout => {
+    const drawer: Part[] = selected?.kind === 'ok' ? [] : ['drawer']
+    if (narrow) return { ...DEFAULT_LAYOUT, hidden: drawer }
+    if (overlay?.kind === 'playbook') {
+      return { hidden: [...layout.hidden.filter((p) => p !== 'board' && p !== 'agents'), 'agents', ...drawer], zoom: null, sizes: layout.sizes }
+    }
+    return { ...layout, hidden: [...layout.hidden, ...drawer] }
+  })
+  const grid = $derived(pageGrid(eff))
+  const zoom = $derived(zoomed(eff))
+
+  /** Changes the layout and remembers it (the zoom is not kept, as in the terminal app). */
+  function setLayout(next: Layout) {
+    layout = { ...next, hidden: next.hidden.filter((p) => p !== 'drawer') }
+    writeLayout(layout, storage())
+  }
+
+  /** `[` `-` `=` `]` and the keys in the part titles: hide or show a part. */
+  function hidePart(p: Part) {
+    if (overlay !== null || creating || creatingProject) return
+    if (narrow && p !== 'drawer') return flash(NEEDS_WIDE)
+    const r = toggle(eff, focus, p)
+    const [has, wants] = [visible(eff, 'drawer'), visible(r.layout, 'drawer')]
+    if (has && !wants) {
+      // Closing the details part closes its ticket: unsaved edits are asked about first.
+      if (!confirmDiscard(drawerDirty)) return
+      selectedId = null
+    } else if (!has && wants && (cursorId === null || !select(cursorId)) && p === 'drawer') {
+      return flash(NO_TICKET)
+    }
+    if (!narrow) setLayout(r.layout)
+    focus = r.focus
+    // The agent's session is not on screen any more.
+    if (!visible(r.layout, 'agents')) inSession = false
+  }
+
+  /** `z`: zoom the focused part, or go back. */
+  function toggleZoom() {
+    if (narrow) return flash(NEEDS_WIDE)
+    setLayout(zoom !== null ? { ...layout, zoom: null } : zoomToggle({ ...layout, zoom: null }, focus))
+  }
+
+  // The focus is always on a part that is on screen; with nothing left on screen (the
+  // details part closed while it was the only one), the board comes back.
+  $effect(() => {
+    if (PARTS.every((p) => !visible(eff, p))) setLayout({ ...layout, hidden: layout.hidden.filter((p) => p !== 'board') })
+    else if (!visible(eff, focus)) focus = focusOn(eff, focus)
+  })
+
+  // Something moved the focus to another part than the zoomed one (the next ticket that
+  // needs you, a toast, going into a session), or the zoomed part left the screen (its
+  // ticket closed): the zoom ends.
+  $effect(() => {
+    if (layout.zoom !== null && (zoom === null || focus !== zoom)) setLayout({ ...layout, zoom: null })
+  })
+
+  /** Where a dragged edge is, in per-mille of what it divides. */
+  function edgeAt(e: Edge, ev: PointerEvent): number | null {
+    if (!mainEl) return null
+    const r = mainEl.getBoundingClientRect()
+    const cs = getComputedStyle(mainEl)
+    const [left, right] = [r.left + parseFloat(cs.paddingLeft), r.right - parseFloat(cs.paddingRight)]
+    if (e === 'left') return clampEdge(e, ((ev.clientX - left) / (right - left)) * 1000, right - left)
+    if (e === 'details') return clampEdge(e, ((right - ev.clientX) / (right - left)) * 1000, right - left)
+    const b = mainEl.querySelector('.boardpane')?.getBoundingClientRect()
+    const a = mainEl.querySelector('.agents-cell')?.getBoundingClientRect()
+    if (!b || !a) return null
+    return clampEdge(e, ((ev.clientY - b.top) / (a.bottom - b.top)) * 1000, a.bottom - b.top)
+  }
+
+  function dragStart(e: Edge, ev: PointerEvent) {
+    if (ev.button !== 0) return
+    ev.preventDefault()
+    ;(ev.currentTarget as Element).setPointerCapture?.(ev.pointerId)
+    dragging = e
+  }
+
+  function dragMove(e: Edge, ev: PointerEvent) {
+    if (dragging !== e) return
+    const v = edgeAt(e, ev)
+    if (v !== null && v !== layout.sizes[e]) layout = resize(layout, e, v)
+  }
+
+  /** The button went up: the sizes are saved. */
+  function dragEnd(e: Edge) {
+    if (dragging !== e) return
+    dragging = null
+    writeLayout(layout, storage())
+  }
 
   const toastQueue = new ToastQueue()
   const warned = new Set<string>()
@@ -189,6 +289,8 @@
   /** Opens the drawer on `id`; false when the owner keeps unsaved edits instead. */
   function select(id: string): boolean {
     if (id !== selectedId && !confirmDiscard(drawerDirty)) return false
+    // Opening the details part while another part is zoomed: the zoom ends so it shows.
+    if (selectedId === null && layout.zoom !== null) setLayout({ ...layout, zoom: null })
     selectedId = id
     // Rust `select_ticket`: another ticket than the agent's leaves its session.
     if (id !== agentSel) inSession = false
@@ -253,6 +355,12 @@
   function onkeydown(e: KeyboardEvent) {
     // Enter on a focused button or link is its own click.
     if (e.key === 'Enter' && (e.target as Element | null)?.closest?.('button, a')) return
+    // Escape leaves the zoom first (the terminal app's `esc`), also from a field of the zoomed part.
+    if (e.key === 'Escape' && zoom !== null && !inSession && overlay === null && !creating && !creatingProject && !e.defaultPrevented) {
+      e.preventDefault()
+      setLayout({ ...layout, zoom: null })
+      return
+    }
     const tokenNeeded =
       (keyed !== null && tokenForTicket(keyed, projects) !== null) ||
       (focus === 'projects' && tokenNeededOnProject(projects.find((p) => p.name === projectFilter)))
@@ -282,11 +390,6 @@
     agentSel = id
     if (id !== null) cursorId = id
   }
-
-  // The drawer closed: its part is gone, the keys go back to the board.
-  $effect(() => {
-    if (focus === 'drawer' && selectedId === null) focus = 'board'
-  })
 
   // The selected agent left the agents list (Rust `select_from_board`): the selection goes, and so does its session.
   $effect(() => {
@@ -503,7 +606,10 @@
         break
       }
       case 'FocusPart': {
-        const to = focusPart(focus, a.dir ?? 'right', { agents: true, drawer: selectedId !== null })
+        // A zoomed part is alone on screen.
+        if (zoom !== null) break
+        const on = (p: Part) => visible(eff, p)
+        const to = focusPart(focus, a.dir ?? 'right', { projects: on('projects'), board: on('board'), agents: on('agents'), drawer: on('drawer') })
         if (to) part(to)
         break
       }
@@ -515,13 +621,12 @@
           refreshToasts()
         }
         break
-      case 'Hide': {
-        const to = toggleDetails(selectedId, cursorId)
-        if (to === null) {
-          if (selectedId !== null && confirmDiscard(drawerDirty)) selectedId = null
-        } else select(to)
+      case 'Hide':
+        hidePart(a.part ?? 'drawer')
         break
-      }
+      case 'Zoom':
+        toggleZoom()
+        break
       case 'Keys':
         openOverlay({ kind: 'keys' })
         break
@@ -529,6 +634,8 @@
         openOverlay({ kind: 'jump' })
         break
       case 'Search':
+        // The search field is in the board's title: a hidden board comes back for it.
+        if (!narrow && !grid.cells.board) setLayout({ ...layout, zoom: null, hidden: layout.hidden.filter((p) => p !== 'board') })
         await tick()
         searchEl?.focus()
         break
@@ -550,6 +657,8 @@
         if (agentSel === null) flash(NO_AGENT)
         else if (keptSession(runner, agentSel) === null) flash(NOT_CONNECTED_YET)
         else {
+          // A hidden agents part comes back for its session.
+          if (!narrow && !visible(layout, 'agents')) setLayout({ ...layout, hidden: layout.hidden.filter((p) => p !== 'agents') })
           focus = 'agents'
           agentsOpen = true
           inSession = true
@@ -583,6 +692,7 @@
     RefreshAgents: { name: 'RefreshAgents' },
     Search: { name: 'Search' },
     Keys: { name: 'Keys' },
+    Unzoom: { name: 'Zoom' },
   }
 
   /** Enter in the jump box: closes it, then goes to the ticket or project or runs the command. */
@@ -598,6 +708,8 @@
       focus = 'board'
     } else if (item.act === 'ProjectToken') {
       projectToken(projectFilter)
+    } else if (item.act === 'LayoutReset') {
+      setLayout(DEFAULT_LAYOUT)
     } else {
       const a = JUMP_ACTION[item.act]
       if (item.act === 'Open') focus = 'board'
@@ -740,18 +852,32 @@
 <svelte:window {onkeydown} />
 
 <main
+  bind:this={mainEl}
   class:narrow
+  class:wide={!narrow}
+  class:resizing={dragging !== null}
   class:agentsopen={narrow && agentsOpen}
   style:--detw={selected?.kind === 'ok' && !narrow ? '340px' : '0px'}
+  style:--cols={grid.columns}
+  style:--rows={grid.rows}
+  style:--status-r={grid.statusRow}
+  style:--rail-c={grid.cells.projects?.col}
+  style:--rail-r={grid.cells.projects?.row}
+  style:--board-c={grid.cells.board?.col}
+  style:--board-r={grid.cells.board?.row}
+  style:--agents-c={grid.cells.agents?.col}
+  style:--agents-r={grid.cells.agents?.row}
+  style:--det-c={grid.cells.drawer?.col}
+  style:--det-r={grid.cells.drawer?.row}
 >
   <div class="layout">
     <Pane
-      class="rail"
+      class="rail {grid.cells.projects ? '' : 'off'}"
       title={narrow ? '⌂' : 'projects'}
       label="projects"
       focused={focus === 'projects'}
     >
-      {#snippet right()}{#if !narrow}[{/if}{/snippet}
+      {#snippet right()}{#if !narrow}<button type="button" class="hk" title="hide the projects part ([)" aria-label="Hide the projects part" onclick={() => hidePart('projects')}>[</button>{/if}{/snippet}
       <div class="railbody">
         <ProjectList
           {projects}
@@ -767,7 +893,7 @@
       </div>
     </Pane>
     <Pane
-      class="boardpane {overlay?.kind === 'playbook' ? 'tall' : ''}"
+      class="boardpane {overlay?.kind === 'playbook' ? 'tall' : ''} {grid.cells.board ? '' : 'off'}"
       title="board"
       sub={projectFilter ?? 'all projects'}
       focused={focus === 'board'}
@@ -781,7 +907,7 @@
           placeholder="/ search"
           aria-label="Search"
           autocomplete="off"
-        />
+        />{#if !narrow}<button type="button" class="hk" title="hide the board (-)" aria-label="Hide the board" onclick={() => hidePart('board')}>-</button>{/if}
       {/snippet}
       <div class="body">
         {#if stream === 'unauthorized'}
@@ -822,9 +948,9 @@
         </div>
       </div>
     </Pane>
-    {#if overlay?.kind !== 'playbook'}
+    {#if overlay?.kind !== 'playbook' && visible(eff, 'agents')}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-        <div class="part agents-cell" onclick={() => (focus = 'agents')}>
+        <div class="part agents-cell" class:off={!grid.cells.agents} onclick={() => (focus = 'agents')}>
           <Agents
             bind:this={agentsView}
             {rows}
@@ -836,6 +962,7 @@
             onleave={() => void leaveSession()}
             onflash={flash}
             compact={narrow && !agentsOpen}
+            onhide={() => hidePart('agents')}
             ontoggle={narrow
               ? () => {
                   if (agentsOpen) inSession = false
@@ -849,7 +976,7 @@
       counts={statusCounts(okTickets)}
       cost={today(cost).total}
       flash={flashText}
-      hints={statusHints(mac)}
+      hints={statusHints(mac, zoom !== null)}
       notify={permission === 'default'}
       onnotify={enableNotifications}
       onhint={(a) => void perform(a)}
@@ -857,7 +984,7 @@
 {#if selected?.kind === 'ok'}
   {#if narrow}<div class="detscrim" role="presentation" onclick={() => confirmDiscard(drawerDirty) && (selectedId = null)}></div>{/if}
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-  <div class="part" onclick={() => part('drawer')}>
+  <div class="part" class:off={!narrow && !grid.cells.drawer} onclick={() => part('drawer')}>
   <TicketDrawer
     ticket={selected.ticket}
     {projects}
@@ -875,12 +1002,29 @@
     entry={runner?.tickets?.find((t) => t.id === selected.ticket.id) ?? null}
     onsent={() => void fetchRunner()}
     bind:dirty={drawerDirty}
-    escapeEnabled={!creating && !creatingProject && (overlay === null || overlay.kind === 'playbook')}
+    escapeEnabled={zoom === null && !creating && !creatingProject && (overlay === null || overlay.kind === 'playbook')}
     keysOn={!inSession && overlay === null && !creating && !creatingProject}
     bind:editFocus
   />
   </div>
 {/if}
+    {#if !narrow}
+      {#each grid.edges as e (e)}
+        <div
+          class="edge {e}"
+          class:dragging={dragging === e}
+          role="separator"
+          aria-orientation={e === 'board' ? 'horizontal' : 'vertical'}
+          aria-label={e === 'left' ? 'Resize the projects part' : e === 'details' ? 'Resize the details part' : 'Resize the board and the agents part'}
+          title="drag to resize · double click for the built-in size"
+          onpointerdown={(ev) => dragStart(e, ev)}
+          onpointermove={(ev) => dragMove(e, ev)}
+          onpointerup={() => dragEnd(e)}
+          onpointercancel={() => dragEnd(e)}
+          ondblclick={() => setLayout(resetEdge(layout, e))}
+        ></div>
+      {/each}
+    {/if}
   </div>
 </main>
 
@@ -900,7 +1044,7 @@
 
 {#if overlay?.kind === 'jump'}
   <JumpBox
-    ctx={{ tickets: okTickets, projects, project: projectFilter, keyed, agentSel, runner }}
+    ctx={{ tickets: okTickets, projects, project: projectFilter, keyed, agentSel, runner, zoomed: zoom !== null, layoutChanged: !narrow && !isDefault(layout) }}
     onrun={runJump}
     onclose={() => (overlay = null)}
   />
@@ -970,6 +1114,103 @@
     grid-template-rows: minmax(0, 1fr) minmax(0, 300px) 20px;
     gap: 12px 4px;
     padding: 10px 6px 2px;
+  }
+  /* The wide page: the grid and each part's cell come from the layout (lib/layout.ts). */
+  main.wide {
+    grid-template-columns: var(--cols);
+    grid-template-rows: var(--rows);
+  }
+  main.wide :global(.rail) {
+    grid-column: var(--rail-c);
+    grid-row: var(--rail-r);
+  }
+  main.wide :global(.boardpane) {
+    grid-column: var(--board-c);
+    grid-row: var(--board-r);
+  }
+  main.wide .part.agents-cell {
+    grid-column: var(--agents-c);
+    grid-row: var(--agents-r);
+  }
+  main.wide :global(.drawer) {
+    grid-column: var(--det-c);
+    grid-row: var(--det-r);
+  }
+  main.wide :global(.status) {
+    grid-row: var(--status-r);
+  }
+  /* A part that is hidden, or behind the zoomed one. */
+  main.wide :global(.pane.off),
+  main.wide .part.off {
+    display: none;
+  }
+  main.resizing {
+    user-select: none;
+  }
+  .hk {
+    color: var(--faint);
+  }
+  .hk:hover {
+    color: var(--bright);
+  }
+  .search + .hk {
+    margin-left: 1ch;
+  }
+  /* The edge between two parts: it takes the gap and both borders, and is dragged to resize. */
+  .edge {
+    position: relative;
+    z-index: 1;
+    touch-action: none;
+  }
+  .edge::after {
+    content: '';
+    position: absolute;
+    background: var(--focus);
+    border-radius: 1px;
+    opacity: 0;
+    transition: opacity 0.12s;
+  }
+  .edge:hover::after,
+  .edge.dragging::after {
+    opacity: 1;
+  }
+  .edge.left,
+  .edge.details {
+    width: 8px;
+    cursor: col-resize;
+  }
+  .edge.left::after,
+  .edge.details::after {
+    top: 6px;
+    bottom: 0;
+    left: 3px;
+    width: 2px;
+  }
+  .edge.left {
+    grid-column: var(--rail-c);
+    grid-row: var(--rail-r);
+    justify-self: end;
+    margin-right: -6px;
+  }
+  .edge.details {
+    grid-column: var(--det-c);
+    grid-row: var(--det-r);
+    justify-self: start;
+    margin-left: -6px;
+  }
+  .edge.board {
+    grid-column: var(--board-c);
+    grid-row: var(--board-r);
+    align-self: end;
+    height: 8px;
+    margin-bottom: -10px;
+    cursor: row-resize;
+  }
+  .edge.board::after {
+    left: 0;
+    right: 0;
+    top: 3px;
+    height: 2px;
   }
   .layout {
     display: contents;

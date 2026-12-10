@@ -15,6 +15,7 @@
     onflash,
     compact = false,
     ontoggle,
+    onhide,
   }: {
     rows: AgentRow[]
     focused?: boolean
@@ -28,6 +29,8 @@
     compact?: boolean
     /** The `= expand` / `= collapse` toggle of the narrow layout. */
     ontoggle?: () => void
+    /** The `=` key in the title of the wide layout: hide the part. */
+    onhide?: () => void
   } = $props()
 
   let listEl = $state<HTMLDivElement>()
@@ -56,7 +59,7 @@
 </script>
 
 <Pane title={compact ? `agents ${rows.length}` : 'agents'} {focused} class="agentspane">
-  {#snippet right()}{#if ontoggle}<button type="button" class="toggle" aria-expanded={!compact} onclick={ontoggle}>= {compact ? 'expand' : 'collapse'}</button>{:else}={/if}{/snippet}
+  {#snippet right()}{#if ontoggle}<button type="button" class="toggle" aria-expanded={!compact} onclick={ontoggle}>= {compact ? 'expand' : 'collapse'}</button>{:else if onhide}<button type="button" class="toggle" title="hide the agents part (=)" aria-label="Hide the agents part" onclick={(e) => { e.stopPropagation(); onhide() }}>=</button>{:else}={/if}{/snippet}
   {#if compact}
     <div class="strip" role="list" aria-label="Agents">
       {#if rows.length === 0}<span class="none">no agents</span>{/if}
@@ -210,6 +213,9 @@
   }
   .toggle {
     color: var(--faint);
+  }
+  .toggle:hover {
+    color: var(--bright);
   }
   .pane {
     min-width: 0;

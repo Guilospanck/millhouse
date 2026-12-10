@@ -34,6 +34,8 @@ describe('KEY_HELP texts match the terminal app', () => {
     ['R', "refresh the Claude setup (skills, plugins, CLAUDE.md) in the project's sandboxes"],
     ['/', 'search'],
     ['N', 'new ticket (on the board) / new project (on the projects part)'],
+    ['[ / - / = / ]', 'hide or show the left part / board / agents / details'],
+    ['z', 'zoom the focused part (z or esc goes back)'],
   ])('%s', (label, text) => {
     expect(KEY_HELP.some((r) => r.label === label && r.text === text)).toBe(true)
     expect(rust.includes(`"${label}",\n        "${text}"`) || rust.includes(`("${label}", "${text}")`)).toBe(true)
@@ -100,7 +102,7 @@ describe('keymap', () => {
   })
   it('unbound terminal app keys are not bound', () => {
     for (const focus of ['projects', 'board', 'agents', 'drawer'] as Part[])
-      for (const key of ['q', 'S', '[', '-', '=', 'z', 'M'])
+      for (const key of ['q', 'S', 'M'])
         expect(keyAction(ev(key), ctx({ focus }))).toBeNull()
   })
   it('single-letter keys can be turned off', () => {
@@ -134,10 +136,25 @@ describe('keymap', () => {
   })
 })
 
-describe(']', () => {
-  it('toggles the details pane, but not while typing or under an overlay', () => {
-    expect(keyAction(ev(']'), ctx())).toEqual({ name: 'Hide', dir: 'right' })
-    expect(keyAction(ev(']'), ctx({ typing: true }))).toBeNull()
-    expect(keyAction(ev(']'), ctx({ overlay: true }))).toBeNull()
+describe('the layout keys', () => {
+  const parts: [string, Part][] = [
+    ['[', 'projects'],
+    ['-', 'board'],
+    ['=', 'agents'],
+    [']', 'drawer'],
+  ]
+  it('[ - = ] hide or show a part and z zooms, on every part', () => {
+    for (const focus of ['projects', 'board', 'agents', 'drawer'] as Part[]) {
+      for (const [key, part] of parts) expect(keyAction(ev(key), ctx({ focus }))).toEqual({ name: 'Hide', part })
+      expect(keyAction(ev('z'), ctx({ focus }))).toEqual({ name: 'Zoom' })
+    }
+  })
+  it('not while typing, under an overlay, in the session or with the single-letter keys off', () => {
+    for (const key of ['[', '-', '=', ']', 'z']) {
+      expect(keyAction(ev(key), ctx({ typing: true }))).toBeNull()
+      expect(keyAction(ev(key), ctx({ overlay: true }))).toBeNull()
+      expect(keyAction(ev(key), ctx({ inSession: true }))).toBeNull()
+      expect(keyAction(ev(key), ctx({ singleKeys: false }))).toBeNull()
+    }
   })
 })

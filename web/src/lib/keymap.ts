@@ -29,8 +29,10 @@ export type ActionName =
   | 'Jump'
   | 'Close'
   | 'Hide'
+  | 'Zoom'
 
-export type WebAction = { name: ActionName; dir?: Dir }
+/** `part`: the part `Hide` hides or shows. */
+export type WebAction = { name: ActionName; dir?: Dir; part?: Part }
 
 export interface Binding {
   key: string
@@ -87,7 +89,11 @@ export const BINDINGS: Binding[] = [
   { key: ':', action: { name: 'Jump' } },
   { key: 'Cmd-K', action: { name: 'Jump' } },
   { key: 'Ctrl-K', action: { name: 'Jump' }, mac: false },
-  { key: ']', action: { name: 'Hide', dir: 'right' } },
+  { key: '[', action: { name: 'Hide', part: 'projects' } },
+  { key: '-', action: { name: 'Hide', part: 'board' } },
+  { key: '=', action: { name: 'Hide', part: 'agents' } },
+  { key: ']', action: { name: 'Hide', part: 'drawer' } },
+  { key: 'z', action: { name: 'Zoom' } },
   { key: 'Escape', action: { name: 'Close' } },
 ]
 
@@ -239,8 +245,13 @@ export const KEY_HELP: HelpRow[] = [
     text: 'jump box: a ticket, a project or a command',
     mac: false,
   },
-  { label: ']', keys: [']'], text: 'show / hide the details pane' },
-  { label: 'esc', keys: ['Escape'], text: 'close the open box; with none open, the toasts' },
+  {
+    label: '[ / - / = / ]',
+    keys: ['[', '-', '=', ']'],
+    text: 'hide or show the left part / board / agents / details',
+  },
+  { label: 'z', keys: ['z'], text: 'zoom the focused part (z or esc goes back)' },
+  { label: 'esc', keys: ['Escape'], text: 'leave zoom; else close the open box; with none open, the toasts' },
 ]
 
 export function helpFor(mac: boolean): HelpRow[] {

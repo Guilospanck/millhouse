@@ -84,23 +84,23 @@ export function filterAfterSelect(filter: string | null, ticketProject: string |
   return filter === null ? null : (ticketProject ?? filter)
 }
 
-/** ctrl-h/j/k/l: the visible part in that direction, or null. */
+/**
+ * ctrl-h/j/k/l: the visible part in that direction, or null. The parts sit as projects,
+ * middle (board over agents), details; a hidden part is stepped over, and going into the
+ * middle lands on the board, or on the agents part when the board is hidden.
+ */
 export function focusPart(
   focus: Part,
   dir: Dir,
-  visible: { agents: boolean; drawer: boolean },
+  visible: { projects?: boolean; board?: boolean; agents: boolean; drawer: boolean },
 ): Part | null {
-  let to: Part
-  if ((focus === 'board' || focus === 'agents') && dir === 'left') to = 'projects'
-  else if (focus === 'drawer' && dir === 'left') to = 'board'
-  else if (focus === 'projects' && dir === 'right') to = 'board'
-  else if ((focus === 'board' || focus === 'agents') && dir === 'right') to = 'drawer'
-  else if (focus === 'board' && dir === 'down') to = 'agents'
-  else if (focus === 'agents' && dir === 'up') to = 'board'
-  else return null
-  if (to === 'agents' && !visible.agents) return null
-  if (to === 'drawer' && !visible.drawer) return null
-  return to
+  const on: Record<Part, boolean> = { projects: visible.projects ?? true, board: visible.board ?? true, agents: visible.agents, drawer: visible.drawer }
+  const first = (...ps: Part[]) => ps.find((p) => on[p]) ?? null
+  const inMiddle = focus === 'board' || focus === 'agents'
+  if (dir === 'left') return inMiddle ? first('projects') : focus === 'drawer' ? first('board', 'agents', 'projects') : null
+  if (dir === 'right') return inMiddle ? first('drawer') : focus === 'projects' ? first('board', 'agents', 'drawer') : null
+  if (dir === 'down') return focus === 'board' ? first('agents') : null
+  return focus === 'agents' ? first('board') : null
 }
 
 /** What a project change does to the selection: a project row clears it, J/K takes the first card. */

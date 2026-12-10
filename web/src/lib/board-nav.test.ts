@@ -76,6 +76,25 @@ describe('board-nav', () => {
     expect(focusPart('board', 'down', { agents: false, drawer: true })).toBeNull()
   })
 
+  it('focus steps over a hidden part', () => {
+    const v = (hidden: string[]) => ({
+      projects: !hidden.includes('projects'),
+      board: !hidden.includes('board'),
+      agents: !hidden.includes('agents'),
+      drawer: !hidden.includes('drawer'),
+    })
+    // No board: the agents part is the middle.
+    expect(focusPart('projects', 'right', v(['board']))).toBe('agents')
+    expect(focusPart('drawer', 'left', v(['board']))).toBe('agents')
+    expect(focusPart('agents', 'up', v(['board']))).toBeNull()
+    // No middle at all: the side parts are neighbours.
+    expect(focusPart('projects', 'right', v(['board', 'agents']))).toBe('drawer')
+    expect(focusPart('drawer', 'left', v(['board', 'agents']))).toBe('projects')
+    // No projects part: nothing to the left of the middle.
+    expect(focusPart('board', 'left', v(['projects']))).toBeNull()
+    expect(focusPart('projects', 'right', v(['board', 'agents', 'drawer']))).toBeNull()
+  })
+
   it('the board follows a selected ticket', () => {
     expect(filterAfterSelect(null, 'p')).toBeNull()
     expect(filterAfterSelect('q', 'p')).toBe('p')

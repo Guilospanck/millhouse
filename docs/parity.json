@@ -266,24 +266,32 @@
       "action": "Hide",
       "web": "key",
       "keys": [
+        "[",
+        "-",
+        "=",
         "]"
       ],
       "where": "web/src/lib/keymap.ts"
     },
     {
       "action": "Zoom",
-      "web": "n/a",
-      "why": "the web page has its own layout model"
+      "web": "key",
+      "keys": [
+        "z"
+      ],
+      "where": "web/src/lib/keymap.ts"
     },
     {
       "action": "Resize",
-      "web": "n/a",
-      "why": "the web page has its own layout model"
+      "web": "other",
+      "how": "drag the edge between two parts (double click: back to the built-in size)",
+      "where": "web/src/App.svelte"
     },
     {
       "action": "ResizeEnd",
-      "web": "n/a",
-      "why": "the web page has its own layout model"
+      "web": "other",
+      "how": "letting go of the edge saves the sizes in the browser (localStorage)",
+      "where": "web/src/lib/layout.ts"
     },
     {
       "action": "Quit",
@@ -309,7 +317,7 @@
   "web_only_keys": [
     {
       "key": "Escape",
-      "why": "closes the open box; with none open, the toasts"
+      "why": "leaves zoom (as in the terminal app); else closes the open box; with none open, the toasts"
     }
   ],
   "rules": [
@@ -372,6 +380,11 @@
       "rule": "card cursor",
       "rust": "src/tui/actions/select.rs",
       "web": "web/src/lib/board-nav.ts"
+    },
+    {
+      "rule": "layout",
+      "rust": "src/tui/layout.rs",
+      "web": "web/src/lib/layout.ts"
     }
   ]
 }

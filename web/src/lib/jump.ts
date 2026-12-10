@@ -40,6 +40,8 @@ export type JumpAct =
   | 'RefreshAgents'
   | 'Search'
   | 'Keys'
+  | 'Unzoom'
+  | 'LayoutReset'
 
 export interface JumpCtx {
   tickets: Ticket[]
@@ -48,6 +50,9 @@ export interface JumpCtx {
   keyed: Ticket | null
   agentSel: string | null
   runner: RunnerStatus | null
+  /** The page's layout: a part is zoomed; something differs from the default view. */
+  zoomed?: boolean
+  layoutChanged?: boolean
 }
 
 export function commands(ctx: JumpCtx): { section: Section; name: string; act: JumpAct }[] {
@@ -94,6 +99,8 @@ export function commands(ctx: JumpCtx): { section: Section; name: string; act: J
   }
   if (ctx.project || t?.project) add(project, 'refresh the claude setup in the sandboxes', 'RefreshAgents')
   add({ kind: 'goto' }, 'search', 'Search')
+  if (ctx.zoomed) add({ kind: 'millhouse' }, 'unzoom', 'Unzoom')
+  if (ctx.layoutChanged) add({ kind: 'millhouse' }, 'reset view to default', 'LayoutReset')
   add({ kind: 'millhouse' }, 'keys', 'Keys')
   return v
 }

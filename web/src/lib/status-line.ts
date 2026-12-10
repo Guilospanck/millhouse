@@ -10,9 +10,11 @@ export interface StatusHint {
   key?: string
 }
 
-/** The key hints of the bottom status line, as the terminal app shows them. */
-export function statusHints(mac: boolean): StatusHint[] {
+/** The key hints of the bottom status line, as the terminal app shows them; zoomed, the way back comes first. */
+export function statusHints(mac: boolean, zoomed = false): StatusHint[] {
+  const back: StatusHint[] = zoomed ? [{ keys: 'z/esc', text: 'leave zoom', action: { name: 'Zoom' }, key: 'z' }] : []
   return [
+    ...back,
     { keys: 'n', text: 'next needs you', action: { name: 'NextNeedsYou' }, key: 'n' },
     mac
       ? { keys: '⌘K', text: 'jump', action: { name: 'Jump' }, key: 'Cmd-K' }

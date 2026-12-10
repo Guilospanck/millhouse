@@ -10,9 +10,13 @@ describe('statusHints', () => {
     expect(statusHints(true).map((h) => h.keys)).toEqual(['n', '⌘K', 'H/L', 'Q', 'N', 'enter', '?'])
     expect(statusHints(false)[1].keys).toBe('ctrl-K')
   })
+  it('zoomed, the way back comes first', () => {
+    expect(statusHints(true, true).map((h) => h.keys)).toEqual(['z/esc', 'n', '⌘K', 'H/L', 'Q', 'N', 'enter', '?'])
+    expect(statusHints(true, true)[0].action).toEqual({ name: 'Zoom' })
+  })
   it('every clickable hint is a real binding', () => {
     for (const mac of [true, false]) {
-      for (const h of statusHints(mac)) {
+      for (const h of [...statusHints(mac), ...statusHints(mac, true)]) {
         if (!h.action) continue
         expect(BINDINGS.some((b) => b.key === h.key && b.action.name === h.action!.name)).toBe(true)
       }

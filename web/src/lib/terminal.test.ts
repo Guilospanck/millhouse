@@ -129,6 +129,27 @@ describe('debounce', () => {
     expect(f).toHaveBeenCalledTimes(1)
     expect(f).toHaveBeenCalledWith(3)
   })
+
+  it('with no timer given, calls the global timers as plain functions (a browser refuses them as methods)', () => {
+    const real = { set: globalThis.setTimeout, clear: globalThis.clearTimeout }
+    const strict = (name: 'set' | 'clear') =>
+      function (this: unknown, ...a: unknown[]) {
+        if (this !== undefined && this !== globalThis) throw new TypeError('Illegal invocation')
+        return (real[name] as (...a: unknown[]) => unknown)(...a)
+      }
+    vi.stubGlobal('setTimeout', strict('set'))
+    vi.stubGlobal('clearTimeout', strict('clear'))
+    try {
+      const f = vi.fn()
+      const d = debounce(f, 1)
+      expect(() => {
+        d()
+        d()
+      }).not.toThrow()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
 })
 
 describe('openTerminal', () => {

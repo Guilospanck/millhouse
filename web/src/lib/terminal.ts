@@ -73,8 +73,12 @@ export interface Grid {
   rows: number
 }
 
-/** The smallest and largest the font gets when the terminal shows another viewer's window. */
-export const MIN_FONT = 6
+/**
+ * The smallest and largest the font gets when the terminal shows another viewer's window.
+ * The floor is low on purpose: under it the window is cut off at the bottom, where the
+ * agent's prompt is, and a whole window in small type can be zoomed (`z`) to read.
+ */
+export const MIN_FONT = 4
 export const MAX_FONT_SCALE = 2
 
 /**
@@ -115,7 +119,12 @@ export function nextStep(status: number | null, attempt: number): Step {
 export function debounce<A extends unknown[]>(
   f: (...a: A) => void,
   ms: number,
-  timer: { set: typeof setTimeout; clear: typeof clearTimeout } = { set: setTimeout, clear: clearTimeout },
+  // Wrapped: a browser's `setTimeout` throws "Illegal invocation" when called as a method
+  // of another object (`timer.set(...)`), which left the terminal unfitted after a resize.
+  timer: { set: typeof setTimeout; clear: typeof clearTimeout } = {
+    set: ((f: () => void, t?: number) => setTimeout(f, t)) as typeof setTimeout,
+    clear: ((h?: ReturnType<typeof setTimeout>) => clearTimeout(h)) as typeof clearTimeout,
+  },
 ): (...a: A) => void {
   let handle: ReturnType<typeof setTimeout> | undefined
   return (...a: A) => {
