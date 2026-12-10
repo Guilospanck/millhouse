@@ -142,7 +142,8 @@ impl Owners {
         let Some(v) = self.tickets.get_mut(ticket) else {
             return;
         };
-        if !on || !v.list.iter().any(|(i, _)| *i == id) {
+        // already the owner: nothing to tell (a typing viewer repeats focus on per key)
+        if !on || v.owner == id || !v.list.iter().any(|(i, _)| *i == id) {
             return;
         }
         v.owner = id;

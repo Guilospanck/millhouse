@@ -998,12 +998,32 @@ fn live_pane(
     rx
 }
 
+/// The typed bytes sent so far; focus and resize frames are skipped.
 fn bytes(rx: &mut tokio::sync::mpsc::Receiver<crate::tui::pane::Frame>) -> Vec<Vec<u8>> {
     let mut v = vec![];
-    while let Ok(crate::tui::pane::Frame::Bytes(b)) = rx.try_recv() {
-        v.push(b);
+    while let Ok(f) = rx.try_recv() {
+        if let crate::tui::pane::Frame::Bytes(b) = f {
+            v.push(b);
+        }
     }
     v
+}
+
+#[tokio::test]
+async fn typing_claims_the_size_only_when_the_terminal_reports_no_focus() {
+    use crate::tui::pane::Frame;
+    let mut f = fix();
+    let mut rx = live_pane(&mut f, "T-1", b"");
+    f.app.in_session = true;
+    // no focus event yet: each key goes with focus on, so typing here takes the size back
+    f.key(KeyCode::Char('a')).await;
+    assert_eq!(rx.try_recv().unwrap(), Frame::Focus(true));
+    assert_eq!(rx.try_recv().unwrap(), Frame::Bytes(b"a".to_vec()));
+    // the terminal reports focus: the focus frames carry it, keys are only keys
+    f.app.focused = Some(true);
+    f.key(KeyCode::Char('b')).await;
+    assert_eq!(rx.try_recv().unwrap(), Frame::Bytes(b"b".to_vec()));
+    assert!(rx.try_recv().is_err());
 }
 
 #[tokio::test]

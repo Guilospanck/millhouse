@@ -155,6 +155,17 @@ impl Pane {
         }
     }
 
+    /// Bytes the owner typed here. With `claim`, focus on goes first: a terminal that sends
+    /// no focus events can't tell us it is in front, so typing in it takes the size back.
+    pub fn send_typed(&self, bytes: Vec<u8>, claim: bool) {
+        if let Some(i) = &self.input {
+            if claim {
+                let _ = i.try_send(Frame::Focus(true));
+            }
+            let _ = i.try_send(Frame::Bytes(bytes));
+        }
+    }
+
     /// Resize the screen, and tell the server when the size changed.
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let (cols, rows) = clamp_size((cols, rows));
@@ -359,6 +370,19 @@ mod tests {
         p.set_input(tx);
         p.set_focus(true);
         assert_eq!(rx.try_recv().unwrap(), Frame::Focus(true));
+    }
+
+    #[test]
+    fn typing_with_claim_sends_focus_on_before_the_bytes() {
+        let mut p = pane();
+        let (tx, mut rx) = mpsc::channel(8);
+        p.set_input(tx);
+        p.send_typed(b"a".to_vec(), true);
+        assert_eq!(rx.try_recv().unwrap(), Frame::Focus(true));
+        assert_eq!(rx.try_recv().unwrap(), Frame::Bytes(b"a".to_vec()));
+        p.send_typed(b"b".to_vec(), false);
+        assert_eq!(rx.try_recv().unwrap(), Frame::Bytes(b"b".to_vec()));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

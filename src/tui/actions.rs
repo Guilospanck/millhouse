@@ -749,7 +749,7 @@ impl<A: ApiLike> Actor<A> {
                 .and_then(|id| app.panes.get(id))
                 .filter(|p| p.state == PaneState::Live)
             {
-                p.send(encode_paste(text, p.modes()));
+                p.send_typed(encode_paste(text, p.modes()), app.focused.is_none());
                 app.in_session = true;
             }
             return;
@@ -1014,7 +1014,7 @@ impl<A: ApiLike> Actor<A> {
                     }
                     Some(p) if p.state == PaneState::Live => {
                         if let Some(bytes) = encode_key(&k, p.modes()) {
-                            p.send(bytes);
+                            p.send_typed(bytes, app.focused.is_none());
                         }
                     }
                     // the one key that acts while paused: `enter` reopens an ended session
@@ -1343,7 +1343,8 @@ pub fn sync_panes(app: &mut App, now: Instant) -> Vec<(String, u64, (u16, u16), 
     // only the pane of the agent being looked at, inside the session, has focus, and only
     // while the terminal window is in front: the owner may be in the session here and in the
     // web page, and types in whichever is in front (a terminal that sends no focus events
-    // counts as in front). A focus event wakes the loop, so this runs again after it.
+    // counts as in front, and typing in it takes the size back). A focus event wakes the loop,
+    // so this runs again after it.
     let focused = app.in_session && app.focused != Some(false);
     for (id, p) in app.panes.iter_mut() {
         p.set_focus(focused && wanted.as_deref() == Some(id.as_str()));

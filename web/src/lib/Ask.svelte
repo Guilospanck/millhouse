@@ -12,12 +12,19 @@
   let sending = $state(false)
   let error = $state('')
 
+  // a clock for the "asked 4m ago" age, so it keeps counting while the details stay open
+  let now = $state(Date.now())
+  $effect(() => {
+    const t = setInterval(() => (now = Date.now()), 15_000)
+    return () => clearInterval(t)
+  })
+
   const asked = $derived(
     ticket.question
       ? (() => {
           const ms = Date.parse(ticket.question.asked_at)
           if (Number.isNaN(ms)) return ''
-          const a = age((Date.now() - ms) / 1000)
+          const a = age((now - ms) / 1000)
           return ` · ${a === 'now' ? 'just now' : a}`
         })()
       : '',
