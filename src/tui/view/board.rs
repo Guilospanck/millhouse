@@ -323,9 +323,9 @@ fn card(
         .border_style(theme::fg(border));
     let inner = block.inner(r);
     f.render_widget(block, r);
-    // the state bar replaces the left border beside the two text lines
+    // the state bar replaces the whole left border, corners included, so it spans the card
     let bar = theme::fg(state_color(t.status));
-    for y in inner.y..inner.bottom() {
+    for y in r.y..r.bottom() {
         f.buffer_mut()[(r.x, y)].set_symbol("▌").set_style(bar);
     }
     let w = inner.width as usize;

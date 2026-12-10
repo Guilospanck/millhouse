@@ -3005,10 +3005,13 @@ fn target_outline_leaves_the_cards_in_it_whole() {
     a.drag = dragging(Some(2), x, y).drag;
     let (b, hits) = render(&a, &Layout::default(), 240, 30);
     let card = hits.area_of(&Hit::Ticket("Q-1".into())).unwrap();
-    // the card keeps its state bar and its own border
-    assert_eq!(b[(card.x, card.y + 1)].symbol(), "▌");
-    assert_eq!(b[(card.x, card.y)].symbol(), "╭");
-    assert_eq!(b[(card.x, card.y)].fg, paint(theme::FRAME));
+    // the card keeps its state bar, the full height of the card, and its own border
+    for y in card.y..card.bottom() {
+        assert_eq!(b[(card.x, y)].symbol(), "▌", "row {y}");
+    }
+    let right = card.right() - 1;
+    assert_eq!(b[(right, card.y)].symbol(), "╮");
+    assert_eq!(b[(right, card.y)].fg, paint(theme::FRAME));
     // the lane's name shows the colour even when its cards fill it
     let lane = hits.area_of(&Hit::Lane(2)).unwrap();
     assert_eq!(b[(lane.x, lane.y)].fg, paint(theme::DONE));
