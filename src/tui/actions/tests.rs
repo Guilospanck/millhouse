@@ -1875,7 +1875,7 @@ fn a_server_reason_is_stripped_of_control_characters() {
 
 // ---- the MCP panel
 
-use crate::tui::computers::Computer;
+use crate::computers::Computer;
 use crate::tui::mcp_panel::{BlockState, McpWhat};
 
 fn two_computers() -> Vec<Computer> {

@@ -4,8 +4,8 @@
 
 use super::actions::{Job, clean};
 use super::client::{Api, DoneKind, Msg};
-use super::computers::{Computer, Outcome, Runner, outcome_text};
 use super::view::Hit;
+use crate::computers::{Computer, Outcome, Runner, outcome_text};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -434,7 +434,7 @@ pub fn local_hms(rfc3339: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::computers::Computer;
+    use crate::computers::Computer;
     use crate::tui::view::Hit;
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
     use serde_json::json;

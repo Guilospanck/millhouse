@@ -124,6 +124,40 @@ enum Command {
         #[command(subcommand)]
         command: PlaybookCmd,
     },
+    /// List, add or remove the other computers whose board can be shown
+    /// (`<home>/computers.toml`).
+    Computers {
+        #[command(subcommand)]
+        command: ComputersCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ComputersCmd {
+    /// List the computers: this Mac first, then those of computers.toml.
+    List,
+    /// Check a computer over ssh (key login, `millhouse` there, its token), then add it.
+    /// A failed check saves nothing unless `--anyway` is given.
+    Add {
+        /// The name shown in the app: 1 to 64 letters, digits, spaces, . _ or -.
+        name: String,
+        /// The ssh target: user@host, host, or a Host from ~/.ssh/config.
+        ssh: String,
+        /// The `millhouse` program there (default: found on its PATH).
+        #[arg(long, value_name = "PATH")]
+        millhouse: Option<String>,
+        /// The `osh` program there (default: found on its PATH).
+        #[arg(long, value_name = "PATH")]
+        osh: Option<String>,
+        /// The `claude` program there (default: found on its PATH).
+        #[arg(long, value_name = "PATH")]
+        claude: Option<String>,
+        /// Save the computer even when the check fails.
+        #[arg(long)]
+        anyway: bool,
+    },
+    /// Remove a computer from computers.toml (its tickets and server there are untouched).
+    Remove { name: String },
 }
 
 #[derive(Subcommand)]
@@ -650,6 +684,99 @@ fn reset(yes: bool) -> std::io::Result<ExitCode> {
     Ok(ExitCode::from(code))
 }
 
+/// `millhouse computers ...`: the same library code the server's routes and the terminal
+/// app use, straight on `<home>/computers.toml` (no server needed).
+async fn computers(command: ComputersCmd) -> std::io::Result<ExitCode> {
+    use millhouse::computers::{self as comp, file};
+    let home = config::default_home()?;
+    match command {
+        ComputersCmd::List => {
+            let list = comp::load(&home).map_err(std::io::Error::other)?;
+            for c in list {
+                match &c.ssh {
+                    None => println!("{}  (this computer)", c.name),
+                    Some(t) => {
+                        let mut extra = vec![];
+                        let d = comp::Computer::this_mac();
+                        for (k, v, def) in [
+                            ("millhouse", &c.millhouse, &d.millhouse),
+                            ("osh", &c.osh, &d.osh),
+                            ("claude", &c.claude, &d.claude),
+                        ] {
+                            if v != def {
+                                extra.push(format!("{k}={v}"));
+                            }
+                        }
+                        let extra = if extra.is_empty() {
+                            String::new()
+                        } else {
+                            format!("  {}", extra.join(" "))
+                        };
+                        println!("{}  ssh {t}{extra}", c.name);
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ComputersCmd::Add {
+            name,
+            ssh,
+            millhouse,
+            osh,
+            claude,
+            anyway,
+        } => {
+            let n = file::NewComputer {
+                name,
+                ssh,
+                millhouse,
+                osh,
+                claude,
+            };
+            let existing = comp::load(&home).map_err(std::io::Error::other)?;
+            let c = n.validate(&existing).map_err(std::io::Error::other)?;
+            println!("checking {} ...", c.name);
+            let check = comp::check::check(&c).await;
+            for l in check.lines() {
+                println!("{l}");
+            }
+            if !check.ok && !anyway {
+                println!();
+                println!("not saved (use --anyway to save it all the same)");
+                return Ok(ExitCode::FAILURE);
+            }
+            file::add(&home, &n).map_err(std::io::Error::other)?;
+            println!("saved {} to {}", c.name, file::path(&home).display());
+            Ok(ExitCode::SUCCESS)
+        }
+        ComputersCmd::Remove { name } => {
+            file::remove(&home, &name).map_err(std::io::Error::other)?;
+            println!("removed {name}");
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+/// On SIGTERM or SIGINT the process ends at once, as it would without a handler, but
+/// first kills the ssh tunnels it started (an ended process runs no destructors, and
+/// the children of a detached server are in no terminal's process group).
+fn kill_tunnels_on_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    for (kind, code) in [
+        (SignalKind::terminate(), 143),
+        (SignalKind::interrupt(), 130),
+    ] {
+        if let Ok(mut s) = signal(kind) {
+            tokio::spawn(async move {
+                if s.recv().await.is_some() {
+                    millhouse::computers::tunnel::kill_all();
+                    std::process::exit(code);
+                }
+            });
+        }
+    }
+}
+
 async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<()> {
     let home = config::default_home()?;
     // One instance only, held until the process ends: a second one would block or cancel
@@ -748,8 +875,11 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
         });
     }
     let shutdown = tokio_util::sync::CancellationToken::new();
+    // The other computers' boards, for the web page: tunnels opened on first use.
+    let remotes = millhouse::computers::remotes::Remotes::new(home.clone());
+    kill_tunnels_on_signal();
     let app = http::guard_host(
-        http::router_with_calls(
+        http::router_with_remotes(
             store.clone(),
             token.clone(),
             web_dir,
@@ -762,6 +892,8 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
             Some(home.join(runner::PLAYBOOKS_DIR)),
             cfg.runner.max_concurrent,
             millhouse::mcp_calls::McpCalls::default(),
+            millhouse::terminal::Terminals::openshell(),
+            Some(remotes.clone()),
         )
         .merge(http::shutdown_route(token.clone(), shutdown.clone())),
         cfg.port,
@@ -810,13 +942,17 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
     let stop = shutdown.clone();
     let served =
         axum::serve(listener, app).with_graceful_shutdown(async move { stop.cancelled().await });
-    tokio::select! {
+    let r = tokio::select! {
         r = served => r,
         () = async {
             shutdown.cancelled().await;
             tokio::time::sleep(SHUTDOWN_GRACE).await;
         } => Ok(()),
-    }
+    };
+    // The tunnels' ssh children end with the server.
+    remotes.close_all();
+    millhouse::computers::tunnel::kill_all();
+    r
 }
 
 #[tokio::main]
@@ -859,6 +995,7 @@ async fn main() -> ExitCode {
                     tickets_dir,
                 },
         } => playbook_show(ticket_id.as_deref(), project.as_deref(), tickets_dir),
+        Command::Computers { command } => computers(command).await,
     };
     match r {
         Ok(code) => code,

@@ -4,8 +4,8 @@
 //! [`Backoff::default`] delays when it dies. Dropping the [`Tunnel`] stops the task and so
 //! kills the child.
 
-use super::client::Backoff;
-use super::computers::{Computer, ssh_target_ok};
+use super::{Computer, ssh_target_ok};
+use crate::backoff::Backoff;
 use std::collections::BTreeSet;
 use std::io;
 use std::process::Stdio;

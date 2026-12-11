@@ -624,7 +624,7 @@ fn jump_box_shows_a_quit_row_for_q() {
 
 // ---- the MCP panel
 
-use crate::tui::computers::Computer;
+use crate::computers::Computer;
 use crate::tui::mcp_panel::{BlockState, McpPanel};
 use std::time::Instant;
 

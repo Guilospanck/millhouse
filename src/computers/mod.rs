@@ -1,5 +1,11 @@
-//! The computers the app can show a board of (`<home>/computers.toml`, read only), and the
-//! `Runner` that runs a program on one of them: directly on this Mac, or over `ssh`.
+//! The computers whose board the terminal app and the web page can show
+//! (`<home>/computers.toml`), the `Runner` that runs a program on one of them (directly on
+//! this Mac, or over `ssh`), and the way to reach another computer's server: its port, its
+//! token and an ssh tunnel ([`open_remote`]).
+//!
+//! The terminal app, the server (which proxies the web page's requests, see [`remotes`]) and
+//! the `millhouse computers` command all use this module; [`file`] adds and removes
+//! entries, [`check`] tries a computer before it is saved.
 //!
 //! A remote token is fetched into memory by [`fetch_token`] and appears in no argument
 //! list, no log and no error text. Error texts hold stderr at most, never stdout.
@@ -10,6 +16,13 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+
+pub mod check;
+pub mod file;
+pub mod remotes;
+pub mod tunnel;
+
+use tunnel::Tunnel;
 
 /// The name of the computer the app runs on; always first, never in the file.
 pub const THIS_MAC: &str = "this Mac";
@@ -48,7 +61,7 @@ pub fn ssh_target_ok(s: &str) -> bool {
 }
 
 /// A program name the remote shell takes as one plain word.
-fn program_ok(s: &str) -> bool {
+pub fn program_ok(s: &str) -> bool {
     !s.is_empty()
         && !s.starts_with('-')
         && s.chars().all(|c| {
@@ -325,6 +338,58 @@ pub async fn fetch_token(r: &Runner, c: &Computer) -> Result<String, String> {
     }
 }
 
+/// What [`open_remote`] gives: the tunnel (its ssh child dies with it), the port the
+/// server listens on over there (the `Host` header must name it), and its token.
+pub struct Opened {
+    pub tunnel: Tunnel,
+    pub remote_port: u16,
+    pub token: String,
+    /// `server.running` of the status, when it says.
+    pub running: Option<bool>,
+}
+
+/// Reach another computer's server: its port from `mcp status --json`, its token over
+/// ssh, then a tunnel to the port. The error is a short text; it never holds the token.
+pub async fn open_remote(c: &Computer) -> Result<Opened, String> {
+    let runner = Runner::for_computer(c);
+    let o = runner
+        .run(
+            &c.millhouse,
+            &[
+                "mcp", "status", "--json", "--claude", &c.claude, "--osh", &c.osh,
+            ],
+            CALL_LIMIT,
+        )
+        .await;
+    let (remote_port, running) = match o {
+        Outcome::Ok { stdout } => (
+            remote_port(&stdout)?,
+            serde_json::from_str::<Value>(stdout.trim())
+                .ok()
+                .and_then(|v| v["server"]["running"].as_bool()),
+        ),
+        o => return Err(outcome_text(&o, "millhouse server")),
+    };
+    let token = fetch_token(&runner, c).await?;
+    let tunnel = Tunnel::open(c, remote_port)
+        .map_err(|e| format!("could not open the ssh tunnel: {}", e.kind()))?;
+    Ok(Opened {
+        tunnel,
+        remote_port,
+        token,
+        running,
+    })
+}
+
+/// `server.port` of `mcp status --json`.
+pub fn remote_port(stdout: &str) -> Result<u16, String> {
+    serde_json::from_str::<Value>(stdout.trim())
+        .ok()
+        .and_then(|v| v["server"]["port"].as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .ok_or_else(|| "the status reply is not what was expected".to_string())
+}
+
 fn parse_token(stdout: &str) -> Result<String, String> {
     let bad = || "the token reply is not what was expected".to_string();
     let v: Value = serde_json::from_str(stdout.trim()).map_err(|_| bad())?;
@@ -485,5 +550,12 @@ mod tests {
         );
         assert!(parse_token("{\"Authorization\":\"Basic abc\"}").is_err());
         assert!(parse_token("not json abc").is_err());
+    }
+    #[test]
+    fn the_remote_port_comes_from_the_status_json() {
+        let j = r#"{"server":{"running":false,"port":7001,"url":"x"},"claude":{},"osh":{}}"#;
+        assert_eq!(remote_port(j), Ok(7001));
+        assert!(remote_port("nope").is_err());
+        assert!(remote_port(r#"{"server":{"port":99999}}"#).is_err());
     }
 }

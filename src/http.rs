@@ -2,6 +2,9 @@
 //! client (no token). Every error body is JSON `{"error": "..."}`.
 
 use crate::board::Board;
+use crate::computers::check::Check;
+use crate::computers::file::NewComputer;
+use crate::computers::remotes::Remotes;
 use crate::follow::seq_of;
 use crate::live::Event as LiveEvent;
 use crate::mcp::{HostPaths, TicketTools};
@@ -16,7 +19,9 @@ use crate::transcripts::{RunInfo, Transcripts};
 use crate::usage::Usage;
 use crate::ws::{self, Message};
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Extension, FromRequest, FromRequestParts, Request, State};
+use axum::extract::{
+    DefaultBodyLimit, Extension, FromRequest, FromRequestParts, OriginalUri, Request, State,
+};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -224,6 +229,9 @@ struct AppState {
     mcp_calls: McpCalls,
     /// The open and pending ticket terminals.
     terminals: Arc<Terminals>,
+    /// The other computers of `computers.toml` and the links to them; none when the
+    /// server does not offer them.
+    remotes: Option<Remotes>,
 }
 
 /// Run blocking store work off the async threads.
@@ -433,6 +441,46 @@ pub fn router_with_terminals(
     calls: McpCalls,
     terminals: Arc<Terminals>,
 ) -> Router {
+    router_with_remotes(
+        store,
+        token,
+        web_dir,
+        changes,
+        host_paths,
+        runner,
+        transcripts,
+        projects,
+        usage,
+        playbooks_dir,
+        max_concurrent,
+        calls,
+        terminals,
+        None,
+    )
+}
+
+/// [`router_with_terminals`] that can also show other computers' boards (`remotes`):
+/// `GET /api/computers` lists them, `POST /api/computers` adds one (after a check over
+/// ssh), `DELETE /api/computers/{name}` removes one, `/api/computers/{name}/proxy/...`
+/// forwards the web page's requests to that computer's server, and
+/// `GET /ws/computers/{name}/terminal/{nonce}` its terminal websocket.
+#[allow(clippy::too_many_arguments)]
+pub fn router_with_remotes(
+    store: Store,
+    token: String,
+    web_dir: impl Into<Board>,
+    changes: broadcast::Sender<()>,
+    host_paths: HostPaths,
+    runner: RunnerStatus,
+    transcripts: Option<Transcripts>,
+    projects: Option<Projects>,
+    usage: Option<Usage>,
+    playbooks_dir: Option<PathBuf>,
+    max_concurrent: usize,
+    calls: McpCalls,
+    terminals: Arc<Terminals>,
+    remotes: Option<Remotes>,
+) -> Router {
     // One byte over the store's own limit, so an oversize body is cut off while it is
     // read and the store's check still sees a body that is too large.
     let upload_limit =
@@ -517,7 +565,20 @@ pub fn router_with_terminals(
         .route("/events", get(events))
         .route("/runner", get(runner_status))
         .route("/usage", get(usage_readings))
-        .route("/computers", get(computers))
+        .route(
+            "/computers",
+            get(computers)
+                .post(add_computer)
+                .layer(DefaultBodyLimit::max(8192)),
+        )
+        .route(
+            "/computers/{name}",
+            delete(remove_computer).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/computers/{name}/proxy/{*rest}",
+            axum::routing::any(proxy_computer),
+        )
         .route("/mcp/calls", get(mcp_calls_list))
         .route("/cost/today", get(cost_today))
         .fallback(api_not_found)
@@ -534,6 +595,7 @@ pub fn router_with_terminals(
             max_concurrent,
             mcp_calls: calls,
             terminals: terminals.clone(),
+            remotes: remotes.clone(),
         });
     // Stateless: a fresh handler per request, no sessions kept.
     let mcp = StreamableHttpService::new(
@@ -557,7 +619,15 @@ pub fn router_with_terminals(
         .layer(middleware::from_fn_with_state(token.clone(), require_token));
     let ws = Router::new()
         .route("/ws/terminal/{nonce}", get(terminal_ws))
-        .with_state(terminals);
+        .with_state(terminals)
+        .merge(
+            Router::new()
+                .route(
+                    "/ws/computers/{name}/terminal/{nonce}",
+                    get(remote_terminal_ws),
+                )
+                .with_state(remotes),
+        );
     web_dir
         .into()
         .fallback(Router::new().nest("/api", api).merge(mcp).merge(ws))
@@ -632,7 +702,7 @@ fn host_allowed(headers: &HeaderMap, authority: Option<&str>, allowed: &[String;
 
 /// The `host:port` forms [`guard_host`] allows, handed to the routes that check `Origin`.
 #[derive(Clone)]
-struct AllowedHosts(Arc<[String; 2]>);
+pub(crate) struct AllowedHosts(Arc<[String; 2]>);
 
 async fn check_host(
     State(allowed): State<Arc<[String; 2]>>,
@@ -649,7 +719,7 @@ async fn check_host(
 
 /// A missing `Origin` (a non-browser client) is fine; a present one must be
 /// `http://<an allowed host:port>`. Without [`guard_host`] no `Origin` is allowed.
-fn origin_allowed(headers: &HeaderMap, allowed: Option<&AllowedHosts>) -> bool {
+pub(crate) fn origin_allowed(headers: &HeaderMap, allowed: Option<&AllowedHosts>) -> bool {
     let origins: Vec<&HeaderValue> = headers.get_all(header::ORIGIN).iter().collect();
     match origins[..] {
         [] => true,
@@ -1584,10 +1654,187 @@ async fn computers(State(s): State<AppState>) -> Json<serde_json::Value> {
         .iter()
         .filter(|(_, p)| p.waiting.is_none())
         .count();
-    Json(serde_json::json!([{
+    let mut list = vec![serde_json::json!({
         "name": "this Mac", "local": true, "max_concurrent": s.max_concurrent,
         "in_use": in_use, "seen": rfc3339(time::OffsetDateTime::now_utc())
-    }]))
+    })];
+    if let Some(r) = &s.remotes {
+        let r = r.clone();
+        match tokio::task::spawn_blocking(move || r.states()).await {
+            Ok(Ok(states)) => list.extend(states.into_iter().map(|c| {
+                let mut v = serde_json::json!({
+                    "name": c.name, "local": false, "ssh": c.ssh, "state": c.state
+                });
+                if let Some(e) = c.error {
+                    v["error"] = e.into();
+                }
+                v
+            })),
+            // A broken file is shown on the list; this Mac's board still works.
+            Ok(Err(e)) => list[0]["computers_error"] = e.into(),
+            Err(_) => {}
+        }
+    }
+    Json(serde_json::Value::Array(list))
+}
+
+fn remotes_of(s: &AppState) -> Result<&Remotes, ApiError> {
+    s.remotes.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "this server shows no other computers",
+        )
+    })
+}
+
+fn check_origin(
+    headers: &HeaderMap,
+    allowed: Option<&Extension<AllowedHosts>>,
+) -> Result<(), ApiError> {
+    if origin_allowed(headers, allowed.map(|Extension(a)| a)) {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "unexpected Origin header",
+        ))
+    }
+}
+
+/// The body of `POST /api/computers`: the entry, and whether to save it when the check
+/// fails.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddComputerBody {
+    name: String,
+    ssh: String,
+    #[serde(default)]
+    millhouse: Option<String>,
+    #[serde(default)]
+    osh: Option<String>,
+    #[serde(default)]
+    claude: Option<String>,
+    #[serde(default)]
+    anyway: bool,
+}
+
+/// Checks the computer over ssh, then saves it to `computers.toml` when the check passed
+/// (or `anyway`). The answer is `{"saved": bool, "check": ...}`; a bad field is 400.
+async fn add_computer(
+    State(s): State<AppState>,
+    allowed: Option<Extension<AllowedHosts>>,
+    headers: HeaderMap,
+    ApiBytes(body): ApiBytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    check_origin(&headers, allowed.as_ref())?;
+    let r = remotes_of(&s)?.clone();
+    let b: AddComputerBody = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let anyway = b.anyway;
+    let computer = NewComputer {
+        name: b.name,
+        ssh: b.ssh,
+        millhouse: b.millhouse,
+        osh: b.osh,
+        claude: b.claude,
+    };
+    let bad = |e: String| ApiError::new(StatusCode::BAD_REQUEST, e);
+    let existing = crate::computers::load(r.home()).map_err(bad)?;
+    let c = computer.validate(&existing).map_err(bad)?;
+    let check: Check = r.check(&c).await;
+    let saved = if check.ok || anyway {
+        let home = r.home().to_path_buf();
+        tokio::task::spawn_blocking(move || crate::computers::file::add(&home, &computer))
+            .await
+            .map_err(|_| ApiError::internal())?
+            .map_err(bad)?;
+        true
+    } else {
+        false
+    };
+    Ok(Json(serde_json::json!({
+        "name": c.name, "saved": saved, "check": check
+    })))
+}
+
+/// Removes the computer from `computers.toml` and closes its link.
+async fn remove_computer(
+    State(s): State<AppState>,
+    allowed: Option<Extension<AllowedHosts>>,
+    headers: HeaderMap,
+    ApiPath(name): ApiPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    check_origin(&headers, allowed.as_ref())?;
+    let r = remotes_of(&s)?.clone();
+    let home = r.home().to_path_buf();
+    let n = name.clone();
+    tokio::task::spawn_blocking(move || crate::computers::file::remove(&home, &n))
+        .await
+        .map_err(|_| ApiError::internal())?
+        .map_err(|e| {
+            if e.starts_with("no computer") {
+                ApiError::new(StatusCode::NOT_FOUND, e)
+            } else {
+                ApiError::new(StatusCode::BAD_REQUEST, e)
+            }
+        })?;
+    r.close(&name).await;
+    Ok(Json(serde_json::json!({ "removed": name })))
+}
+
+/// `/api/computers/{name}/proxy/<rest>`: the request, checked, to that computer's
+/// `/api/<rest>` (see `crate::computers::remotes`). The raw path is used, so an encoded
+/// `/` stays inside its segment and is refused there.
+async fn proxy_computer(
+    State(s): State<AppState>,
+    allowed: Option<Extension<AllowedHosts>>,
+    OriginalUri(uri): OriginalUri,
+    req: Request,
+) -> Result<Response, ApiError> {
+    check_origin(req.headers(), allowed.as_ref())?;
+    let r = remotes_of(&s)?.clone();
+    let not_found = || ApiError::new(StatusCode::NOT_FOUND, "no such API route");
+    let rest = uri
+        .path()
+        .strip_prefix("/api/computers/")
+        .ok_or_else(not_found)?;
+    let (raw_name, rest) = rest.split_once("/proxy/").ok_or_else(not_found)?;
+    let segs = crate::computers::remotes::segments(raw_name).ok_or_else(not_found)?;
+    let [name] = &segs[..] else {
+        return Err(not_found());
+    };
+    let (parts, body) = req.into_parts();
+    Ok(
+        r.forward(name, parts.method, rest, uri.query(), &parts.headers, body)
+            .await,
+    )
+}
+
+/// The terminal websocket of another computer's ticket. Outside the bearer token like
+/// [`terminal_ws`]: `Origin` must be ours, and the remote's one-time nonce is the
+/// credential (the remote checks it).
+async fn remote_terminal_ws(
+    State(remotes): State<Option<Remotes>>,
+    ApiPath((name, nonce)): ApiPath<(String, String)>,
+    allowed: Option<Extension<AllowedHosts>>,
+    headers: HeaderMap,
+    upgrade: ws::Upgrade,
+) -> Result<Response, ApiError> {
+    check_origin(&headers, allowed.as_ref())?;
+    let remotes = remotes.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "this server shows no other computers",
+        )
+    })?;
+    let remote = match remotes.terminal(&name, &nonce).await {
+        Ok(r) => r,
+        Err(resp) => return Ok(*resp),
+    };
+    let config = WebSocketConfig::default()
+        .max_frame_size(Some(2 * MAX_INPUT))
+        .max_message_size(Some(2 * MAX_INPUT));
+    Ok(upgrade.on_upgrade(config, move |ws| remote.bridge(ws, MAX_INPUT)))
 }
 
 /// Dollars per UTC hour today: saved steps by their run's start, plus what the running

@@ -13,15 +13,15 @@ use super::client::{
     Api, ApiErr, DoneKind, Msg, server_port, server_token, spawn_events, spawn_live,
 };
 use super::clipboard::MacClipboard;
-use super::computers::{self, Computer, Outcome, Runner, fetch_token, outcome_text};
 use super::layout::{Layout, Part};
 use super::mcp_panel::{Limits, done_text, run_job_with_calls};
 use super::notify::{Notifier, Osascript, announce};
 use super::pane;
 use super::reader::PAGE;
 use super::state::App;
-use super::tunnel::Tunnel;
 use super::view::{self, HitMap, overlay};
+use crate::computers::tunnel::Tunnel;
+use crate::computers::{self, Computer, Outcome, Runner, fetch_token, outcome_text};
 use crate::ticket::{Status, Ticket};
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
@@ -199,7 +199,7 @@ fn enter() -> io::Result<(TermGuard, bool)> {
         std::panic::set_hook(Box::new(move |info| {
             restore();
             // `exit` runs no destructors, so the ssh tunnels are stopped here.
-            super::tunnel::kill_all();
+            crate::computers::tunnel::kill_all();
             previous(info);
             // A panic in a background task must not leave the loop running on a restored screen.
             std::process::exit(101);
@@ -334,23 +334,12 @@ async fn connect_raw(c: &Computer, home: &Path) -> Result<Connection, String> {
             source,
         ));
     };
-    let runner = Runner::for_computer(c);
-    let o = runner
-        .run(
-            &c.millhouse,
-            &[
-                "mcp", "status", "--json", "--claude", &c.claude, "--osh", &c.osh,
-            ],
-            computers::CALL_LIMIT,
-        )
-        .await;
-    let remote_port = match o {
-        Outcome::Ok { stdout } => remote_port(&stdout)?,
-        o => return Err(outcome_text(&o, "millhouse server")),
-    };
-    let token = fetch_token(&runner, c).await?;
-    let tunnel = Tunnel::open(c, remote_port)
-        .map_err(|e| format!("could not open the ssh tunnel: {}", e.kind()))?;
+    let computers::Opened {
+        tunnel,
+        remote_port,
+        token,
+        ..
+    } = computers::open_remote(c).await?;
     let local = tunnel.local_port();
     let comp = c.clone();
     let source: TokenSource = Arc::new(move || {
@@ -365,15 +354,6 @@ async fn connect_raw(c: &Computer, home: &Path) -> Result<Connection, String> {
         Some(tunnel),
         source,
     ))
-}
-
-/// `server.port` of `mcp status --json`.
-fn remote_port(stdout: &str) -> Result<u16, String> {
-    serde_json::from_str::<serde_json::Value>(stdout.trim())
-        .ok()
-        .and_then(|v| v["server"]["port"].as_u64())
-        .and_then(|p| u16::try_from(p).ok())
-        .ok_or_else(|| "the status reply is not what was expected".to_string())
 }
 
 /// Remember whether the terminal window is in front, from its focus events.
@@ -1532,13 +1512,5 @@ mod tests {
             start_server_within(&Runner::for_computer(&c), &c, Duration::from_millis(400)).await;
         assert_eq!(r, Err("no answer in time".into()));
         assert!(t.elapsed() < Duration::from_secs(5));
-    }
-
-    #[test]
-    fn the_remote_port_comes_from_the_status_json() {
-        let j = r#"{"server":{"running":false,"port":7001,"url":"x"},"claude":{},"osh":{}}"#;
-        assert_eq!(remote_port(j), Ok(7001));
-        assert!(remote_port("nope").is_err());
-        assert!(remote_port(r#"{"server":{"port":99999}}"#).is_err());
     }
 }

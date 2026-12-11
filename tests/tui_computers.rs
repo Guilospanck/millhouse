@@ -4,11 +4,11 @@
 //! The fake picks its behaviour from the ssh target's name, so tests share one `PATH`:
 //! `denied*` refuses the key, `gone*` exits 127, `hang*` sleeps, `tok*` serves a token,
 //! `err*` prints the token and fails, `dies*` lets the first tunnel die at once.
+use millhouse::computers::tunnel::Tunnel;
+use millhouse::computers::{Computer, Outcome, Runner, fetch_token};
 use millhouse::tui::client::{DoneKind, Msg};
-use millhouse::tui::computers::{Computer, Outcome, Runner, fetch_token};
 use millhouse::tui::mcp_panel::{BlockState, Limits, McpWhat, run_job, split_done};
 use millhouse::tui::run::connect;
-use millhouse::tui::tunnel::Tunnel;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;

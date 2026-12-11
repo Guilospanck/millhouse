@@ -5,7 +5,6 @@
 
 use super::client::{Api, ApiErr, DoneKind, Msg};
 use super::clipboard::Clipboard;
-use super::computers::Computer;
 use super::editor::Editor;
 use super::forms::{JumpBox, ProjectForm, TicketForm};
 use super::input::{Action, Dir, KeyCtx, Mouse, key_action};
@@ -19,6 +18,7 @@ use super::tmux;
 use super::toasts::{Kind, Target, Toast};
 use super::token_box::{Secret, TokenBox, TokenState};
 use super::view::{Hit, HitMap, project_names};
+use crate::computers::Computer;
 use crate::store::{NewTicket, TicketPatch};
 use crate::ticket::{Context, Status, Ticket};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
