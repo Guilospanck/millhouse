@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { dialogFocus, restoringFocus } from './dialog-focus'
+import { dialogFocus, onGiveBack, restoringFocus } from './dialog-focus'
 
 const el = (log: string[], name: string, connected = true) => ({ focus: () => log.push(name), isConnected: connected })
 
@@ -25,5 +25,18 @@ describe('dialogFocus', () => {
     a.destroy()
     seen.push(restoringFocus())
     expect(seen).toEqual([false, true, false])
+  })
+  it('a give-back hook decides where the focus goes instead', () => {
+    const log: string[] = []
+    const node = { ...el(log, 'node'), querySelector: () => null }
+    const handed: string[] = []
+    onGiveBack(() => handed.push('hook'))
+    try {
+      dialogFocus(node, () => el(log, 'opener')).destroy()
+    } finally {
+      onGiveBack(null)
+    }
+    expect(log).toEqual(['node'])
+    expect(handed).toEqual(['hook'])
   })
 })

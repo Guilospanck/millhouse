@@ -8,7 +8,7 @@
   import { clampEdge, closesDetails, DEFAULT_LAYOUT, focusOn, isDefault, NEEDS_WIDE, pageGrid, PARTS, readLayout, resetEdge, resize, toggle, visible, writeLayout, zoomed, zoomToggle } from './lib/layout'
   import type { Edge, Layout } from './lib/layout'
   import { answerKeysOn } from './lib/question'
-  import { enterClicks, rowFocus, strayFocus } from './lib/part-focus'
+  import { focusReturn, keyClicks, rowFocus, selectedRow, strayFocus } from './lib/part-focus'
   import type { RowKeys } from './lib/part-focus'
   import type { Part } from './lib/board-nav'
   import { isKeyboardControl, isMac, isTextTarget, keyAction } from './lib/keymap'
@@ -32,7 +32,7 @@
   import { confirmDiscard, groupByStatus, safePrUrl } from './lib/board'
   import { latestWins } from './lib/latest'
   import { filterByProject } from './lib/projects'
-  import { dialogFocus, restoringFocus } from './lib/dialog-focus'
+  import { dialogFocus, giveFocus, onGiveBack, restoringFocus } from './lib/dialog-focus'
   import JumpBox from './lib/JumpBox.svelte'
   import KeysOverlay from './lib/KeysOverlay.svelte'
   import NewProject from './lib/NewProject.svelte'
@@ -355,6 +355,25 @@
     if (strayFocus(el, focus)) (el as HTMLElement).blur()
   })
 
+  // A closing dialog gives the focus back to where it came from only while that is still the
+  // selection; else to the selected row of the selected part, or to nothing (the page keys).
+  // After a tick: the dialog's action (a jump) has redrawn the parts by then.
+  onMount(() => {
+    onGiveBack((before) => {
+      void tick().then(() => {
+        // Something else took the focus meanwhile (the session's terminal, another dialog).
+        if (document.activeElement && document.activeElement !== document.body) return
+        const el = before as unknown as HTMLElement
+        const to = focusReturn(el, focus, rowKeys)
+        if (to === 'back') return el.isConnected && giveFocus(el)
+        const key = rowKeys[focus]
+        const row = to === 'row' && key != null ? document.querySelector<HTMLElement>(`[data-part="${focus}"] [data-row="${CSS.escape(key)}"]`) : null
+        if (row) giveFocus(row)
+      })
+    })
+    return () => onGiveBack(null)
+  })
+
   // ...and the selected row: after the keys move a selection, the row a click focused hands
   // the focus to the selected one, so its focus ring and Enter agree with the highlight.
   $effect(() => {
@@ -407,7 +426,12 @@
     // Tab moves the focus by keyboard: what it reaches was not pressed.
     if (e.key === 'Tab') pressed = null
     // Enter on a focused button or link is its own click, but on the selected row it is the page's Enter.
-    if (e.key === 'Enter' && enterClicks(e.target as Element | null, rowKeys)) return
+    if (e.key === 'Enter' && keyClicks(e.target as Element | null, rowKeys)) return
+    // Space on the selected row does nothing, as from the keys alone (its click would toggle or reopen it).
+    if (e.key === ' ' && selectedRow(e.target as Element | null, rowKeys)) {
+      e.preventDefault()
+      return
+    }
     // Escape leaves the zoom first (the terminal app's `esc`), also from a field of the zoomed part.
     if (e.key === 'Escape' && zoom !== null && !inSession && overlay === null && !creating && !creatingProject && !e.defaultPrevented) {
       e.preventDefault()

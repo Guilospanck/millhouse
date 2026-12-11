@@ -21,6 +21,26 @@ export function restoringFocus(): boolean {
   return restoring
 }
 
+/** Focuses `el` as a dialog's give-back: `restoringFocus()` is true meanwhile. */
+export function giveFocus(el: Focusable) {
+  restoring = true
+  try {
+    el.focus()
+  } finally {
+    restoring = false
+  }
+}
+
+let giveBack: ((before: Focusable) => void) | null = null
+
+/**
+ * The page decides where a closing dialog's focus goes: what the dialog did may have moved
+ * the selection away from where the focus came from. Unset, it goes straight back.
+ */
+export function onGiveBack(fn: ((before: Focusable) => void) | null) {
+  giveBack = fn
+}
+
 /** Svelte action: focus the first control of `node` (else `node` itself); on destroy, focus what had it before. */
 export function dialogFocus(node: Scope, active: () => Focusable | null = () => document.activeElement as Focusable | null) {
   const before = active()
@@ -28,12 +48,8 @@ export function dialogFocus(node: Scope, active: () => Focusable | null = () => 
   return {
     destroy() {
       if (!before || before.isConnected === false) return
-      restoring = true
-      try {
-        before.focus()
-      } finally {
-        restoring = false
-      }
+      if (giveBack) giveBack(before)
+      else giveFocus(before)
     },
   }
 }

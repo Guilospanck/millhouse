@@ -46,16 +46,35 @@ export function rowFocus(el: FocusEl | null, rows: RowKeys): string | null | und
 }
 
 /**
- * Enter on a focused button or link is its own click, except on the selected row of its part
- * (the card under the cursor, the selected agent, the selected project): there Enter does
- * what it does from the keyboard alone.
+ * Enter or Space on a focused button or link is its own click, except on the selected row of
+ * its part (the card under the cursor, the selected agent, the selected project): there the
+ * key does what it does from the keyboard alone (Enter opens or goes in, Space nothing).
  */
-export function enterClicks(el: FocusEl | null, rows: RowKeys): boolean {
+export function keyClicks(el: FocusEl | null, rows: RowKeys): boolean {
   const control = el?.closest('button, a') ?? null
   if (control === null) return false
-  // The control itself must be the row: a link inside a card keeps its own Enter.
+  // The control itself must be the row: a link inside a card keeps its own keys.
   const row = control.getAttribute('data-row')
   const p = partOf(control)
   if (row === null || p === null) return true
   return rows[p] !== row
+}
+
+/** A control the keys would click although it is not one: the selected row, for Space. */
+export function selectedRow(el: FocusEl | null, rows: RowKeys): boolean {
+  return el?.closest('button, a') != null && !keyClicks(el, rows)
+}
+
+/**
+ * Where a closing dialog's focus goes, given where it came from (`el`): `'back'` to it when it
+ * is outside the parts, or in the selected part and not a row the selection has left;
+ * otherwise `'row'`, the selected row of the selected part, or `'none'` when that part has no
+ * selected row (the keys then act on the selected part from the page).
+ */
+export function focusReturn(el: FocusEl | null, focus: Part, rows: RowKeys): 'back' | 'row' | 'none' {
+  const p = partOf(el)
+  if (p === null) return 'back'
+  if (p === focus && rowFocus(el, rows) === undefined) return 'back'
+  const want = rows[focus]
+  return want === undefined || want === null ? 'none' : 'row'
 }
