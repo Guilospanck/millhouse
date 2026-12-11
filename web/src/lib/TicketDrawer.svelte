@@ -59,7 +59,10 @@
     spent = null,
     entry = null,
     onsent = () => {},
+    focused = false,
   }: {
+    /** The details part is the selected part: its frame lights up like the other panes'. */
+    focused?: boolean
     ticket: Ticket
     problems: string[]
     /** The registered projects; the ticket runs in its project's context. */
@@ -387,6 +390,7 @@
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <aside
   class="drawer"
+  class:on={focused}
   class:dragging
   aria-label="Ticket {current.id}"
   {onpaste}
@@ -556,6 +560,7 @@
   .drawer > :global(*) {
     flex-shrink: 0;
   }
+  .drawer.on,
   .drawer:focus-within {
     border-color: var(--focus);
   }

@@ -1017,6 +1017,7 @@
       detailsShown: narrow || grid.cells.drawer !== null,
     })}
     bind:editFocus
+    focused={focus === 'drawer'}
   />
   </div>
 {/if}
