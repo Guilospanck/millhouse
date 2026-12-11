@@ -61,6 +61,18 @@ pub fn new_name_ok(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-'))
 }
 
+/// An ssh target a new computer may take: `ssh_target_ok`, and only the characters of a
+/// host name, a user, an IPv6 address or a `Host` alias: letters, digits and `. _ - @ : %
+/// [ ]`. No shell character can then reach a `ProxyCommand` or `Match exec` of the
+/// user's ssh config through `%h`. (A hand-written file keeps the looser rule.)
+pub fn new_ssh_ok(ssh: &str) -> bool {
+    ssh_target_ok(ssh)
+        && ssh.len() <= SSH_MAX
+        && ssh.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | ':' | '%' | '[' | ']')
+        })
+}
+
 fn trimmed(s: &Option<String>) -> Option<&str> {
     s.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
@@ -83,10 +95,10 @@ impl NewComputer {
             return Err(format!("there is already a computer named `{name}`"));
         }
         let ssh = self.ssh.trim();
-        if !ssh_target_ok(ssh) || ssh.len() > SSH_MAX {
+        if !new_ssh_ok(ssh) {
             return Err(
-                "the ssh target must be a host, user@host or a Host from ~/.ssh/config \
-                 (no spaces, not starting with -)"
+                "the ssh target must be a host, user@host or a Host from ~/.ssh/config: \
+                 letters, digits and . _ - @ : % [ ], not starting with -"
                     .into(),
             );
         }
@@ -355,6 +367,27 @@ mod tests {
         assert!(new("m", "a b").validate(&here).is_err());
         assert!(new("m", "").validate(&here).is_err());
         assert!(new("m", &"h".repeat(256)).validate(&here).is_err());
+        for bad in [
+            "$(touch${IFS}/tmp/x)",
+            "a;id",
+            "a|b",
+            "a`b`",
+            "a'b",
+            "h/x",
+            "a&b",
+            "a>b",
+        ] {
+            assert!(new("m", bad).validate(&here).is_err(), "{bad}");
+        }
+        for ok in [
+            "me@mini.local",
+            "mini",
+            "10.0.0.2",
+            "[fe80::1%en0]",
+            "me@h_2-x",
+        ] {
+            assert!(new("m", ok).validate(&here).is_ok(), "{ok}");
+        }
         let mut n = new("m", "h");
         n.millhouse = Some("x; rm -rf /".into());
         assert!(n.validate(&here).is_err());

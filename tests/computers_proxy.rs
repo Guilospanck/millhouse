@@ -129,6 +129,8 @@ struct Fake {
     connects: AtomicUsize,
     closed: Mutex<Vec<Arc<AtomicBool>>>,
     fail: Mutex<Option<String>>,
+    /// How many times the token was fetched again.
+    renews: AtomicUsize,
 }
 
 impl Fake {
@@ -140,6 +142,7 @@ impl Fake {
             connects: AtomicUsize::new(0),
             closed: Mutex::new(vec![]),
             fail: Mutex::new(None),
+            renews: AtomicUsize::new(0),
         })
     }
 
@@ -175,8 +178,13 @@ impl Connector for FakeConnector {
     }
 
     fn token(&self, _c: &Computer) -> BoxFut<Result<String, String>> {
+        self.0.renews.fetch_add(1, Ordering::SeqCst);
         let t = self.0.renewed.lock().unwrap().clone();
-        Box::pin(async move { Ok(t) })
+        Box::pin(async move {
+            // ssh takes a moment: concurrent requests overlap here.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok(t)
+        })
     }
 }
 
@@ -378,6 +386,11 @@ async fn origin_and_host_checks_hold_for_the_new_routes() {
 
 /// A server that answers every request with what it saw.
 async fn spy() -> (u16, Arc<Mutex<Vec<(String, HeaderMap)>>>) {
+    spy_with(200).await
+}
+
+/// [`spy`] answering `status`.
+async fn spy_with(status: u16) -> (u16, Arc<Mutex<Vec<(String, HeaderMap)>>>) {
     let seen: Arc<Mutex<Vec<(String, HeaderMap)>>> = Arc::default();
     let s2 = seen.clone();
     let app = Router::new().fallback(move |req: axum::extract::Request| {
@@ -387,7 +400,11 @@ async fn spy() -> (u16, Arc<Mutex<Vec<(String, HeaderMap)>>>) {
                 .unwrap()
                 .push((req.uri().to_string(), req.headers().clone()));
             axum::response::Response::builder()
+                .status(status)
                 .header("content-type", "application/json")
+                .header("content-security-policy", "default-src *")
+                .header("x-content-type-options", "whatever")
+                .header("content-disposition", "inline; filename=x.html")
                 .header("set-cookie", "a=b")
                 .header("x-evil", "1")
                 .header("access-control-allow-origin", "*")
@@ -425,6 +442,10 @@ async fn only_a_few_headers_pass_either_way() {
     assert_eq!(r.status(), 200);
     let h = r.headers();
     assert_eq!(h["content-type"], "application/json");
+    // Ours, whatever the remote said: never sniffed, never a page; an attachment downloads.
+    assert_eq!(h["x-content-type-options"], "nosniff");
+    assert_eq!(h["content-security-policy"], "sandbox; default-src 'none'");
+    assert_eq!(h["content-disposition"], "attachment");
     for gone in ["set-cookie", "x-evil", "access-control-allow-origin"] {
         assert!(!h.contains_key(gone), "{gone} came back");
     }
@@ -821,4 +842,117 @@ async fn many_first_requests_open_one_link() {
         assert_eq!(h.await.unwrap(), 200);
     }
     assert_eq!(l.fake.connects.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remote_that_refuses_every_token_costs_one_renewal() {
+    let (port, _) = spy_with(401).await;
+    let l = Arc::new(local(port, Duration::from_secs(300)).await);
+    let mut hs = vec![];
+    for _ in 0..8 {
+        let l = l.clone();
+        hs.push(tokio::spawn(async move {
+            l.get("/api/computers/mini/proxy/runner").await.0
+        }));
+    }
+    for h in hs {
+        assert_eq!(h.await.unwrap(), 502);
+    }
+    assert_eq!(l.fake.renews.load(Ordering::SeqCst), 1);
+    // And right after, still none: a renewal at most every few seconds.
+    let (s, _) = l.get("/api/computers/mini/proxy/runner").await;
+    assert_eq!(s, 502);
+    assert_eq!(l.fake.renews.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_websocket_without_an_open_link_never_starts_one() {
+    let remote = board(REMOTE, None).await;
+    let l = local(remote.port, Duration::from_secs(300)).await;
+    let e = ws(l.board.port, "/ws/computers/mini/terminal/abcdef", None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(status_of(e), 502);
+    assert_eq!(l.fake.connects.load(Ordering::SeqCst), 0);
+}
+
+async fn open_stream(
+    l: &Local,
+) -> impl futures_util::Stream<Item = reqwest::Result<axum::body::Bytes>> {
+    let r = l
+        .http
+        .get(l.url("/api/computers/mini/proxy/events"))
+        .bearer_auth(LOCAL)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    r.bytes_stream()
+}
+
+async fn ends(
+    mut body: impl futures_util::Stream<Item = reqwest::Result<axum::body::Bytes>> + Unpin,
+) -> bool {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(_)) = body.next().await {}
+    })
+    .await
+    .is_ok()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_a_computer_ends_its_streams_and_websockets() {
+    let remote = board(REMOTE, None).await;
+    let id = ticket(&remote.store, "t");
+    let l = local(remote.port, Duration::from_secs(300)).await;
+    let body = Box::pin(open_stream(&l).await);
+    let (s, v) = l
+        .send(
+            "POST",
+            &format!("/api/computers/mini/proxy/tickets/{id}/terminal"),
+            Some(serde_json::json!({"cols": 80, "rows": 24})),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    let nonce = v["path"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("/ws/terminal/")
+        .unwrap()
+        .to_string();
+    let mut sock = ws(
+        l.board.port,
+        &format!("/ws/computers/mini/terminal/{nonce}"),
+        None,
+    )
+    .await
+    .unwrap();
+    let (s, _) = l.send("DELETE", "/api/computers/mini", None).await;
+    assert_eq!(s, 200);
+    assert!(ends(body).await, "the event stream outlived the removal");
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match sock.next().await {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return true,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(closed, "the websocket outlived the removal");
+    assert!(until(Duration::from_secs(3), || l.fake.last_closed()).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_computer_removed_in_the_file_loses_its_streams_too() {
+    let remote = board(REMOTE, None).await;
+    // short idle: the janitor looks often; the open stream keeps the link from idling
+    let l = local(remote.port, Duration::from_millis(200)).await;
+    let body = Box::pin(open_stream(&l).await);
+    // By hand, the CLI or the terminal app: only the file changes.
+    std::fs::write(l.home.path().join("computers.toml"), "").unwrap();
+    assert!(ends(body).await, "the event stream outlived the entry");
+    assert!(until(Duration::from_secs(3), || l.fake.last_closed()).await);
 }

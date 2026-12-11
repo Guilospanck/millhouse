@@ -4,7 +4,7 @@ vi.mock('./token', () => ({ getToken: () => 'tok' }))
 
 import { addComputer, listComputers, listTickets, openTerminal, removeComputer } from './api'
 import {
-  THIS_MAC, addBody, apiPath, checkSummary, chooseComputer, currentComputer, nameOk, sshOk, stepLine, wsPath,
+  THIS_MAC, addBody, leaveShown, apiPath, checkSummary, chooseComputer, currentComputer, nameOk, sshOk, stepLine, wsPath,
 } from './computer'
 import { subscribe } from './events'
 import { followLive } from './live'
@@ -56,6 +56,23 @@ describe('base path', () => {
     expect(wsPath('/ws/terminal/abc', 'mini')).toBe('/ws/computers/mini/terminal/abc')
   })
 
+  it('a terminal path is rebuilt from the nonce only; anything else is refused', () => {
+    for (const bad of [
+      '@evil.example/x',
+      '/ws/terminal/../../../terminal/n',
+      '/ws/terminal/a/b',
+      '/ws/terminal/',
+      '/ws/terminal/a%2Fb',
+      '//evil.example/ws/terminal/n',
+      '/ws/terminal/' + 'x'.repeat(129),
+      '/other/x',
+    ]) {
+      expect(() => wsPath(bad, 'mini'), bad).toThrow()
+      expect(() => wsPath(bad, null), bad).toThrow()
+    }
+    expect(wsPath('/ws/terminal/ab_C-1', null)).toBe('/ws/terminal/ab_C-1')
+  })
+
   it('the computers routes always stay on this server', () => {
     for (const p of ['/api/computers', '/api/computers/mini', '/api/computers?x=1']) {
       expect(apiPath(p, 'mini')).toBe(p)
@@ -64,7 +81,6 @@ describe('base path', () => {
     expect(apiPath('/api/computersx', 'mini')).toBe('/api/computers/mini/proxy/computersx')
     // Not an API path: left alone.
     expect(apiPath('/index.html', 'mini')).toBe('/index.html')
-    expect(wsPath('/other/x', 'mini')).toBe('/other/x')
   })
 
   it('the choice is remembered in localStorage and this Mac clears it', () => {
@@ -130,7 +146,7 @@ describe('the add form', () => {
     for (const ok of ['mini', 'Office Mac', 'box-2', 'a.b_c']) expect(nameOk(ok), ok).toBe(true)
     for (const bad of ['', ' ', '-x', '.x', 'a/b', 'this mac', 'x'.repeat(65), 'ü']) expect(nameOk(bad), bad).toBe(false)
     for (const ok of ['me@mini.local', 'mini', 'h:22']) expect(sshOk(ok), ok).toBe(true)
-    for (const bad of ['', '-oProxyCommand=x', 'a b', 'a\tb', 'x'.repeat(256)]) expect(sshOk(bad), bad).toBe(false)
+    for (const bad of ['', '-oProxyCommand=x', 'a b', 'a\tb', 'x'.repeat(256), 'a;id', '$(x)', 'a|b']) expect(sshOk(bad), bad).toBe(false)
   })
 
   it('the body leaves out empty programs and says anyway only when asked', () => {
@@ -147,5 +163,17 @@ describe('the add form', () => {
     expect(checkSummary(failed, false)).toMatch(/nothing was saved/)
     expect(checkSummary(failed, true)).toMatch(/Saved, although/)
     expect(checkSummary({ ...failed, ok: true }, true)).toMatch(/passed/)
+  })
+})
+
+describe('the computer shown is gone', () => {
+  const mac = { name: 'this Mac', local: true }
+  it('goes back to this Mac only when the file was read and lacks it', () => {
+    expect(leaveShown([mac, { name: 'mini', local: false }], 'mini')).toBe(false)
+    expect(leaveShown([mac], 'mini')).toBe(true)
+    expect(leaveShown([mac], 'this Mac')).toBe(false)
+    expect(leaveShown([], 'mini')).toBe(false)
+    // A file that cannot be read keeps the choice.
+    expect(leaveShown([{ ...mac, computers_error: 'computers.toml: bad' }], 'mini')).toBe(false)
   })
 })

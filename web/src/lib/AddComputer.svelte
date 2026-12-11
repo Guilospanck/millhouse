@@ -29,7 +29,7 @@
     f.name !== '' && !nameOk(f.name)
       ? 'name: 1 to 64 letters, digits, spaces, . _ or -, starting with a letter or digit'
       : f.ssh !== '' && !sshOk(f.ssh)
-        ? 'ssh: a host, user@host or a Host of ~/.ssh/config; no spaces, not starting with -'
+        ? 'ssh: a host, user@host or a Host of ~/.ssh/config: letters, digits and . _ - @ : % [ ], not starting with -'
         : null,
   )
 

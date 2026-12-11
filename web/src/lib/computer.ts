@@ -8,7 +8,7 @@
  * The choice is remembered per browser (localStorage); without storage it lasts for this
  * page load.
  */
-import type { Check, CheckStep, NewComputer } from './types'
+import type { Check, CheckStep, ComputerEntry, NewComputer } from './types'
 
 export const THIS_MAC = 'this Mac'
 const KEY = 'millhouse-computer'
@@ -51,11 +51,20 @@ export function apiPath(path: string, computer: string | null = current): string
   return `/api/computers/${encodeURIComponent(computer)}/proxy/${path.slice('/api/'.length)}`
 }
 
-/** The websocket path the server handed out, for the computer shown. */
+/** A terminal path as a server hands it out: `/ws/terminal/<nonce>`, the nonce a plain word. */
+const TERMINAL_PATH = /^\/ws\/terminal\/([A-Za-z0-9_-]{1,128})$/
+
+/**
+ * The websocket path for the computer shown, built from our own base path and the nonce
+ * only. Anything else the server (or another computer through it) answers is refused, so
+ * the page never opens a socket to a path or host a remote chose.
+ */
 export function wsPath(path: string, computer: string | null = current): string {
-  const pre = '/ws/terminal/'
-  if (computer === null || !path.startsWith(pre)) return path
-  return `/ws/computers/${encodeURIComponent(computer)}/terminal/${path.slice(pre.length)}`
+  const m = TERMINAL_PATH.exec(path)
+  if (!m) throw new Error('the server answered an unexpected terminal path')
+  const nonce = m[1]
+  if (computer === null) return `/ws/terminal/${nonce}`
+  return `/ws/computers/${encodeURIComponent(computer)}/terminal/${nonce}`
 }
 
 /** The line a check step shows: a mark, then its text. */
@@ -76,10 +85,10 @@ export function nameOk(name: string): boolean {
   return /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/.test(n) && n.toLowerCase() !== THIS_MAC.toLowerCase()
 }
 
-/** An ssh target as the server takes it: not empty, no spaces, not starting with `-`. */
+/** An ssh target as the server takes it (`new_ssh_ok`): letters, digits and `. _ - @ : % [ ]`, not starting with `-`. */
 export function sshOk(ssh: string): boolean {
   const s = ssh.trim()
-  return s !== '' && s.length <= 255 && !s.startsWith('-') && !/[\s\x00-\x1f\x7f]/.test(s)
+  return s.length <= 255 && /^[A-Za-z0-9._@:%[\]][A-Za-z0-9._@:%[\]-]*$/.test(s)
 }
 
 /** The add request: empty program fields are left out (the defaults are used there). */
@@ -90,4 +99,14 @@ export function addBody(f: { name: string; ssh: string; millhouse: string; osh: 
   }
   if (anyway) body.anyway = true
   return body
+}
+
+/**
+ * Whether the page goes back to this Mac after the list came: only when the file was read
+ * and the computer shown is really gone from it. A file that cannot be read now (a
+ * half-saved hand edit) keeps the choice; the list shows its error.
+ */
+export function leaveShown(list: ComputerEntry[], shown: string): boolean {
+  if (shown === THIS_MAC || list.length === 0 || list[0].computers_error) return false
+  return !list.some((c) => c.name === shown)
 }

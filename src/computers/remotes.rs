@@ -32,6 +32,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self as tung, Message};
+use tokio_util::sync::CancellationToken;
 
 pub type BoxFut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
@@ -105,6 +106,11 @@ struct Live {
     used: Mutex<Instant>,
     /// Event streams and websockets going through it now: it is not idle while any runs.
     streams: AtomicUsize,
+    /// Cancelled when the link is closed (removed, changed in the file, idle, broken, the
+    /// server stops): the streams and websockets still on it end then.
+    cancel: CancellationToken,
+    /// One token renewal at a time, and when the last one ran.
+    renewing: tokio::sync::Mutex<Option<Instant>>,
     _keep: Option<Box<dyn Any + Send + Sync>>,
 }
 
@@ -144,6 +150,30 @@ struct Entry {
     /// The last failure and when: asked again within [`RETRY_AFTER`], it is the answer.
     failed: Option<(String, Instant)>,
 }
+
+impl Entry {
+    /// Close the link: new requests get a new one, and its streams end.
+    fn retire(&mut self) {
+        if let Some(l) = self.live.take() {
+            l.cancel.cancel();
+        }
+    }
+}
+
+/// Retire the link of `entry` now if its lock is free, else as soon as it is (a connect
+/// that is under way then lands in an entry nobody uses any more, and is retired too).
+fn retire_soon(entry: Arc<tokio::sync::Mutex<Entry>>) {
+    if let Ok(mut e) = entry.try_lock() {
+        e.retire();
+        return;
+    }
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::spawn(async move { entry.lock().await.retire() });
+    }
+}
+
+/// A renewal within this long of the last one is not tried again.
+const RENEW_EVERY: Duration = Duration::from_secs(5);
 
 /// How long a failure to connect is the answer before a new try.
 const RETRY_AFTER: Duration = Duration::from_secs(3);
@@ -286,7 +316,7 @@ impl Remotes {
                 return Ok(l.clone());
             }
             // The entry was changed in the file: a new link for it.
-            e.live = None;
+            e.retire();
         }
         if let Some((t, at)) = &e.failed
             && at.elapsed() < RETRY_AFTER
@@ -332,12 +362,25 @@ impl Remotes {
             token: Mutex::new(link.token),
             used: Mutex::new(Instant::now()),
             streams: AtomicUsize::new(0),
+            cancel: CancellationToken::new(),
+            renewing: tokio::sync::Mutex::new(None),
             _keep: link.keep,
         }))
     }
 
-    /// The remote refused the token: fetch it again. Whether a new one came.
-    async fn renew(&self, l: &Live) -> bool {
+    /// The remote refused `used` (the token a request was sent with): fetch the token
+    /// again, one fetch at a time and at most once every [`RENEW_EVERY`]. Whether there is
+    /// a newer token than `used` now.
+    async fn renew(&self, l: &Live, used: &str) -> bool {
+        let mut last = l.renewing.lock().await;
+        if *lock(&l.token) != used {
+            // Renewed by another request meanwhile.
+            return true;
+        }
+        if last.is_some_and(|t| t.elapsed() < RENEW_EVERY) {
+            return false;
+        }
+        *last = Some(Instant::now());
         match self.inner.connector.token(&l.computer).await {
             Ok(t) => {
                 let mut old = lock(&l.token);
@@ -349,12 +392,12 @@ impl Remotes {
         }
     }
 
-    /// Close the link to `name` (its tunnel's ssh is killed).
+    /// Close the link to `name`: its tunnel's ssh is killed and its streams end. Does not
+    /// wait for a connect that is under way.
     pub async fn close(&self, name: &str) {
         let entry = lock(&self.inner.entries).remove(name);
         if let Some(entry) = entry {
-            let mut e = entry.lock().await;
-            e.live = None;
+            retire_soon(entry);
         }
     }
 
@@ -362,9 +405,7 @@ impl Remotes {
     pub fn close_all(&self) {
         let all: Vec<_> = lock(&self.inner.entries).drain().collect();
         for (_, entry) in all {
-            if let Ok(mut e) = entry.try_lock() {
-                e.live = None;
-            }
+            retire_soon(entry);
         }
     }
 
@@ -443,6 +484,7 @@ impl Remotes {
         if let Some(n) = length {
             pass.insert(header::CONTENT_LENGTH, HeaderValue::from(n));
         }
+        let used = lock(&l.token).clone();
         let send = |body: Option<Body>| {
             let mut h = pass.clone();
             h.insert(header::HOST, l.host.clone());
@@ -463,7 +505,7 @@ impl Remotes {
         {
             // The remote's token was renewed: fetch it; a request without a body is sent
             // again, one with a body (already spent) is answered with a plain error.
-            if self.renew(&l).await && bodiless {
+            if self.renew(&l, &used).await && bodiless {
                 res = send(None).await;
             }
         }
@@ -501,11 +543,15 @@ impl Remotes {
                 }
             }
         }
+        harden(&mut out, &method, &path);
         let guard = StreamGuard::new(&l);
-        let stream = res.bytes_stream().map(move |c| {
-            let _ = &guard;
-            c.map_err(std::io::Error::other)
-        });
+        let stream = res
+            .bytes_stream()
+            .take_until(l.cancel.clone().cancelled_owned())
+            .map(move |c| {
+                let _ = &guard;
+                c.map_err(std::io::Error::other)
+            });
         let mut resp = Response::new(Body::from_stream(stream));
         *resp.status_mut() = status;
         *resp.headers_mut() = out;
@@ -516,7 +562,28 @@ impl Remotes {
         let entry = self.entry(name);
         let mut e = entry.lock().await;
         if e.live.as_ref().is_some_and(|x| Arc::ptr_eq(x, l)) {
-            e.live = None;
+            e.retire();
+        }
+    }
+
+    /// The link to `name` when one is open now; never opens one.
+    async fn existing(&self, name: &str) -> Result<Arc<Live>, Fail> {
+        let c = self
+            .computers()?
+            .into_iter()
+            .find(|c| c.name == name && name != THIS_MAC)
+            .ok_or_else(|| Fail::Unknown(name.into()))?;
+        let entry = lock(&self.inner.entries).get(name).cloned();
+        let Some(entry) = entry else {
+            return Err(Fail::Down(format!("{name}: not connected")));
+        };
+        let e = entry.lock().await;
+        match &e.live {
+            Some(l) if l.computer == c => {
+                l.touch();
+                Ok(l.clone())
+            }
+            _ => Err(Fail::Down(format!("{name}: not connected"))),
         }
     }
 
@@ -529,7 +596,13 @@ impl Remotes {
                 "unknown or expired terminal",
             )));
         }
-        let l = self.get(name).await.map_err(|f| Box::new(f.response()))?;
+        // Only a link that is open already: a nonce comes from a POST through the proxy,
+        // which needs the token and opened it, so a request without the token never makes
+        // this server start ssh.
+        let l = self
+            .existing(name)
+            .await
+            .map_err(|f| Box::new(f.response()))?;
         let mut req = format!("ws://127.0.0.1:{}/ws/terminal/{nonce}", l.port)
             .into_client_request()
             .map_err(|_| Box::new(error(StatusCode::BAD_GATEWAY, "bad terminal path")))?;
@@ -581,9 +654,25 @@ impl RemoteSocket {
     /// Pump frames both ways between the browser's socket and the remote's until one
     /// closes. A close from the remote (with its code) reaches the browser.
     pub async fn bridge(self, mut local: crate::ws::Socket, local_max: usize) {
-        let RemoteSocket { mut ws, _guard } = self;
+        let RemoteSocket {
+            mut ws,
+            _guard: guard,
+        } = self;
+        let cancel = guard.0.cancel.clone();
         loop {
             tokio::select! {
+                () = cancel.cancelled() => {
+                    let _ = ws
+                        .close(Some(tung::protocol::CloseFrame {
+                            code: CloseCode::Away,
+                            reason: "".into(),
+                        }))
+                        .await;
+                    drop(ws);
+                    // The link goes now, not after the browser's close handshake.
+                    drop(guard);
+                    return crate::ws::close(local, 1001).await;
+                }
                 m = ws.next() => match m {
                     Some(Ok(Message::Close(f))) => {
                         let code = f.map_or(1000, |f| u16::from(f.code));
@@ -646,16 +735,24 @@ async fn janitor(inner: Weak<Inner>) {
     loop {
         tokio::time::sleep(every).await;
         let Some(i) = inner.upgrade() else { return };
+        // A computer removed or changed by hand, by the CLI or by the terminal app: its link
+        // closes too (a file that cannot be read changes nothing).
+        let listed = load(&i.home).ok();
         let entries: Vec<_> = lock(&i.entries).values().cloned().collect();
         for entry in entries {
             let Ok(mut e) = entry.try_lock() else {
                 continue;
             };
-            let idle = e.live.as_ref().is_some_and(|l| {
-                l.streams.load(Ordering::SeqCst) == 0 && lock(&l.used).elapsed() >= i.idle
+            let stale = e.live.as_ref().is_some_and(|l| {
+                let idle =
+                    l.streams.load(Ordering::SeqCst) == 0 && lock(&l.used).elapsed() >= i.idle;
+                let gone = listed
+                    .as_ref()
+                    .is_some_and(|v| !v.iter().any(|c| *c == l.computer));
+                idle || gone
             });
-            if idle {
-                e.live = None;
+            if stale {
+                e.retire();
             }
         }
     }
@@ -747,7 +844,6 @@ pub fn allowed(method: &Method, segs: &[String]) -> bool {
         (&["events"], "GET"),
         (&["runner"], "GET"),
         (&["usage"], "GET"),
-        (&["computers"], "GET"),
         (&["mcp", "calls"], "GET"),
         (&["cost", "today"], "GET"),
     ];
@@ -767,6 +863,38 @@ pub fn allowed(method: &Method, segs: &[String]) -> bool {
                 .all(|(p, s)| *p == "*" || *p == s.as_str())
             && methods.split(' ').any(|x| x == m)
     })
+}
+
+/// Headers set here on every proxied answer, whatever the remote sent: nothing from another
+/// computer is ever sniffed or run as a page of this origin, and an attachment is always a
+/// download.
+fn harden(h: &mut HeaderMap, method: &Method, path: &str) {
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
+    let segs: Vec<&str> = path.split('/').collect();
+    // ["", "api", "tickets", p, n, "attachments", name]
+    let attachment = *method == Method::GET && segs.len() == 7 && segs[5] == "attachments";
+    if attachment
+        && !h
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("attachment")
+            })
+    {
+        h.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment"),
+        );
+    }
 }
 
 /// `/api/<rest>` with each segment checked and encoded again, when the route is allowed.
@@ -817,6 +945,7 @@ mod tests {
             "shutdown",
             "mcp",
             "computers/mini/proxy/tickets",
+            "computers",
             "computers/x",
             "tickets/a/b/c/d/e/f/g",
             "http://evil/tickets",

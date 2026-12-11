@@ -241,10 +241,12 @@ async fn tunnel_argv_matches_the_spec() {
         log("tun1@h").trim(),
         format!(
             "-N -o ExitOnForwardFailure=yes -o BatchMode=yes -o ServerAliveInterval=15 \
-             -L 127.0.0.1:{}:127.0.0.1:7878 tun1@h",
-            t.local_port()
+             -o StreamLocalBindUnlink=yes -L {}:127.0.0.1:7878 tun1@h",
+            t.socket_path().display()
         )
     );
+    // The port the clients use is ours, not ssh's.
+    assert!(std::net::TcpListener::bind(("127.0.0.1", t.local_port())).is_err());
 }
 
 #[tokio::test]
@@ -494,4 +496,21 @@ async fn no_token_in_any_recorded_argv() {
             assert!(!text.contains("Bearer"), "{}", p.display());
         }
     }
+}
+
+#[tokio::test]
+async fn a_dropped_run_kills_its_ssh() {
+    fake();
+    let r = Runner::for_computer(&computer("hang9@h"));
+    let task = tokio::spawn(async move { r.run("millhouse", &["x"], LIMIT).await });
+    assert!(until(Duration::from_secs(3), || !pids("hang9@h").is_empty()).await);
+    let pid = pids("hang9@h")[0];
+    assert!(alive(pid));
+    // The caller gives up (ctrl-c in `millhouse computers add`, a closed request).
+    task.abort();
+    let _ = task.await;
+    assert!(
+        until(Duration::from_secs(3), || !alive(pid)).await,
+        "the ssh of a dropped run is still running"
+    );
 }

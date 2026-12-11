@@ -222,7 +222,15 @@
         return
       }
       if (done) return
-      const socket = new WebSocket(wsUrl(location, wsPath(path)))
+      let url: string
+      try {
+        url = wsUrl(location, wsPath(path))
+      } catch (e) {
+        // A path this page did not expect: no socket is opened, and no retry.
+        conn = { kind: 'stopped', message: e instanceof Error ? e.message : String(e) }
+        return
+      }
+      const socket = new WebSocket(url)
       socket.binaryType = 'arraybuffer'
       ws = socket
       let exited = false

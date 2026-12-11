@@ -268,6 +268,9 @@ impl Runner {
             Err(e) => return Outcome::Failed(format!("could not start {}: {}", argv[0], e.kind())),
         };
         let pid = child.id();
+        // Dropping this run (a caller gave up, ctrl-c in the CLI) kills the whole group, not
+        // only the direct child: `kill_on_drop` alone would leave what it started.
+        let mut group = GroupGuard(pid);
         let mut out = child.stdout.take().expect("piped");
         let mut err = child.stderr.take().expect("piped");
         let work = async {
@@ -281,14 +284,18 @@ impl Runner {
             );
             (o, e, status)
         };
-        let Ok((o, e, status)) = tokio::time::timeout(limit, work).await else {
+        let done = tokio::time::timeout(limit, work).await;
+        let Ok((o, e, status)) = done else {
             if let Some(pid) = pid {
                 // SAFETY: killpg on the group this call created for the child.
                 unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
             }
+            group.0 = None;
             let _ = child.kill().await;
             return Outcome::TimedOut;
         };
+        // Waited for: its pid may be reused from now on.
+        group.0 = None;
         let Ok(status) = status else {
             return Outcome::Failed("the program could not be waited for".into());
         };
@@ -316,6 +323,18 @@ impl Runner {
         } else {
             text
         })
+    }
+}
+
+/// Kills the process group of a run that is dropped before its child was waited for.
+struct GroupGuard(Option<u32>);
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            // SAFETY: killpg on the group `Runner::run` created for a child not yet reaped.
+            unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
+        }
     }
 }
 

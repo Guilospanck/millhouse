@@ -2,7 +2,11 @@ export const MAX_FRAME = 131072
 
 /** `ws://` (or `wss://` on https) + host + the one-time path. The token is never in the URL. */
 export function wsUrl(loc: { protocol: string; host: string }, path: string): string {
-  return `${loc.protocol === 'https:' ? 'wss:' : 'ws:'}//${loc.host}${path}`
+  const base = `${loc.protocol === 'https:' ? 'wss:' : 'ws:'}//${loc.host}`
+  // Built by the URL parser, then checked: a path can never change the host.
+  const u = new URL(path, base)
+  if (u.host !== loc.host || !path.startsWith('/ws/')) throw new Error('unexpected terminal path')
+  return u.href
 }
 
 /** The resize text frame, or null when the size is outside what the server accepts. */

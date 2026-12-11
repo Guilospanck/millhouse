@@ -736,9 +736,16 @@ async fn computers(command: ComputersCmd) -> std::io::Result<ExitCode> {
             let existing = comp::load(&home).map_err(std::io::Error::other)?;
             let shown = n.validate(&existing).map_err(std::io::Error::other)?;
             println!("checking {} ...", shown.name);
-            let (c, check, saved) = comp::check::check_and_add(&home, &n, anyway, "ssh")
-                .await
-                .map_err(std::io::Error::other)?;
+            // ctrl-c drops the check, which kills its ssh (and what that started).
+            let (c, check, saved) = tokio::select! {
+                r = comp::check::check_and_add(&home, &n, anyway, "ssh") => {
+                    r.map_err(std::io::Error::other)?
+                }
+                _ = tokio::signal::ctrl_c() => {
+                    eprintln!("stopped; nothing was saved");
+                    return Ok(ExitCode::from(130));
+                }
+            };
             for l in check.lines() {
                 println!("{l}");
             }
@@ -760,22 +767,36 @@ async fn computers(command: ComputersCmd) -> std::io::Result<ExitCode> {
 
 /// On SIGTERM or SIGINT the process ends at once, as it would without a handler, but
 /// first kills the ssh tunnels it started (an ended process runs no destructors, and
-/// the children of a detached server are in no terminal's process group).
+/// the children of a detached server are in no terminal's process group). The signals are
+/// taken on a thread of their own with its own small runtime, so a stuck main runtime
+/// cannot hold them up. (When even that fails, `millhouse stop` ends with SIGKILL to the
+/// server's whole process group, tunnels included.)
 fn kill_tunnels_on_signal() {
-    use tokio::signal::unix::{SignalKind, signal};
-    for (kind, code) in [
-        (SignalKind::terminate(), 143),
-        (SignalKind::interrupt(), 130),
-    ] {
-        if let Ok(mut s) = signal(kind) {
-            tokio::spawn(async move {
-                if s.recv().await.is_some() {
-                    millhouse::computers::tunnel::kill_all();
-                    std::process::exit(code);
-                }
+    let _ = std::thread::Builder::new()
+        .name("signals".into())
+        .spawn(|| {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async {
+                use tokio::signal::unix::{SignalKind, signal};
+                let (Ok(mut term), Ok(mut int)) = (
+                    signal(SignalKind::terminate()),
+                    signal(SignalKind::interrupt()),
+                ) else {
+                    return;
+                };
+                let code = tokio::select! {
+                    _ = term.recv() => 143,
+                    _ = int.recv() => 130,
+                };
+                millhouse::computers::tunnel::kill_all();
+                std::process::exit(code);
             });
-        }
-    }
+        });
 }
 
 async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<()> {

@@ -33,6 +33,8 @@ trait Ops {
     /// (the server may be hung).
     fn request_shutdown(&self, limit: Duration);
     fn signal(&self, pid: i32, sig: i32);
+    /// Whether `pid` leads its own process group (a detached server does: `setsid`).
+    fn leads_group(&self, pid: i32) -> bool;
 }
 
 struct Real<'a> {
@@ -87,6 +89,11 @@ impl Ops for Real<'_> {
     fn signal(&self, pid: i32, sig: i32) {
         // SAFETY: `kill` takes plain integers; `pid` is above 1 (see `serve_pid`).
         unsafe { libc::kill(pid, sig) };
+    }
+
+    fn leads_group(&self, pid: i32) -> bool {
+        // SAFETY: `getpgid` reads a plain integer.
+        unsafe { libc::getpgid(pid) == pid }
     }
 }
 
@@ -157,8 +164,10 @@ fn gone(ops: &dyn Ops, until: Duration) -> bool {
 
 /// Signal the holder of the lock, but only if the lock is still held right now; the pid
 /// is read after that check, so a pid from a lock nobody holds is never signalled.
-/// `Ok(false)`: the lock was free, nothing was sent.
-fn signal_holder(ops: &dyn Ops, sig: i32) -> io::Result<bool> {
+/// `Ok(false)`: the lock was free, nothing was sent. With `group`, a holder that leads its
+/// process group gets the signal for the whole group: its ssh tunnels (and other children)
+/// end with it even when it could not run its own handler (SIGKILL runs none).
+fn signal_holder(ops: &dyn Ops, sig: i32, group: bool) -> io::Result<bool> {
     if !ops.running() {
         return Ok(false);
     }
@@ -167,7 +176,11 @@ fn signal_holder(ops: &dyn Ops, sig: i32) -> io::Result<bool> {
             "the server does not shut down and its pid is unknown (it started before serve.lock held one, and lsof found no single millhouse process holding it); stop it by hand with: pkill -f \"millhouse serve\"",
         ));
     };
-    ops.signal(pid, sig);
+    if group && ops.leads_group(pid) {
+        ops.signal(-pid, sig);
+    } else {
+        ops.signal(pid, sig);
+    }
     Ok(true)
 }
 
@@ -182,10 +195,10 @@ fn stop_with(
     }
     // Both limits count from here, the request included.
     ops.request_shutdown(REQUEST_LIMIT.min(wait));
-    if gone(ops, wait) || !signal_holder(ops, libc::SIGTERM)? {
+    if gone(ops, wait) || !signal_holder(ops, libc::SIGTERM, false)? {
         return Ok(Stopped::Stopped);
     }
-    if gone(ops, wait + kill_after) || !signal_holder(ops, libc::SIGKILL)? {
+    if gone(ops, wait + kill_after) || !signal_holder(ops, libc::SIGKILL, true)? {
         return Ok(Stopped::Forced);
     }
     if gone(ops, wait + kill_after + settle) {
@@ -223,6 +236,8 @@ mod tests {
         calls: RefCell<Vec<String>>,
         /// When each signal was sent.
         signals: RefCell<Vec<(i32, Duration)>>,
+        /// The server leads its process group.
+        leader: bool,
     }
 
     impl Fake {
@@ -237,6 +252,7 @@ mod tests {
                 clock: Cell::default(),
                 calls: RefCell::default(),
                 signals: RefCell::default(),
+                leader: false,
             }
         }
     }
@@ -267,6 +283,9 @@ mod tests {
             if sig == self.dies_on {
                 self.alive.set(false);
             }
+        }
+        fn leads_group(&self, pid: i32) -> bool {
+            self.leader && pid > 1
         }
     }
 
@@ -317,6 +336,22 @@ mod tests {
         assert_eq!(kill.calls.borrow().len(), 3);
         let never = Fake::new(true, Some(4242), 0, false);
         assert!(stop_with(&never, WAIT, KILL, SETTLE).is_err());
+    }
+
+    #[test]
+    fn sigkill_goes_to_the_whole_group_of_a_detached_server() {
+        let mut f = Fake::new(true, Some(4242), libc::SIGKILL, false);
+        f.leader = true;
+        assert_eq!(stop_with(&f, WAIT, KILL, SETTLE).unwrap(), Stopped::Forced);
+        assert_eq!(
+            *f.calls.borrow(),
+            [
+                "request".to_string(),
+                // SIGTERM stays the server's own: it kills its tunnels itself.
+                format!("signal 4242 {}", libc::SIGTERM),
+                format!("signal -4242 {}", libc::SIGKILL),
+            ]
+        );
     }
 
     #[test]
@@ -387,6 +422,54 @@ mod tests {
         fn signal(&self, pid: i32, sig: i32) {
             unsafe { libc::kill(pid, sig) };
         }
+        fn leads_group(&self, pid: i32) -> bool {
+            unsafe { libc::getpgid(pid) == pid }
+        }
+    }
+
+    #[test]
+    fn a_stuck_group_leader_is_killed_with_its_children() {
+        use std::os::unix::process::CommandExt;
+        let d = tempfile::tempdir().unwrap();
+        let pidfile = d.path().join("child");
+        // A "server" that ignores SIGTERM (a stuck runtime) and has a child (its ssh).
+        let script = format!(
+            "trap '' TERM; sleep 60 & echo $! > '{}'; wait",
+            pidfile.display()
+        );
+        let p = Proc(
+            RefCell::new(
+                Command::new("sh")
+                    .args(["-c", &script])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .process_group(0)
+                    .spawn()
+                    .unwrap(),
+            ),
+            Instant::now(),
+        );
+        let start = Instant::now();
+        let child: i32 = loop {
+            if let Some(n) = std::fs::read_to_string(&pidfile)
+                .ok()
+                .and_then(|t| t.trim().parse().ok())
+            {
+                break n;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "no child");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(
+            stop_with(&p, SHORT, SHORT, Duration::from_secs(3)).unwrap(),
+            Stopped::Forced
+        );
+        // The orphaned child is reparented and reaped by init; it must be gone.
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            unsafe { libc::kill(child, 0) != 0 }
+        });
+        assert!(gone, "the child of the killed server survived");
     }
 
     fn spawn(script: &str) -> Proc {

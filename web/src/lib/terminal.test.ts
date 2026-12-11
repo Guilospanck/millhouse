@@ -21,6 +21,12 @@ describe('wsUrl', () => {
     expect(wsUrl({ protocol: 'http:', host: 'h:1' }, '/ws/terminal/n')).toBe('ws://h:1/ws/terminal/n')
     expect(wsUrl({ protocol: 'https:', host: 'h' }, '/ws/terminal/n')).toBe('wss://h/ws/terminal/n')
   })
+  it('a path never changes the host', () => {
+    const loc = { protocol: 'http:', host: '127.0.0.1:7878' }
+    for (const bad of ['@evil.example/x', '//evil.example/ws/x', 'http://evil.example/ws/x', 'ws/terminal/n']) {
+      expect(() => wsUrl(loc, bad), bad).toThrow()
+    }
+  })
 })
 
 describe('resizeFrame', () => {

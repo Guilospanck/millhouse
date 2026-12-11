@@ -31,7 +31,7 @@
   import AddComputer from './lib/AddComputer.svelte'
   import Computers from './lib/Computers.svelte'
   import RemoveComputer from './lib/RemoveComputer.svelte'
-  import { chooseComputer, currentComputer, THIS_MAC } from './lib/computer'
+  import { chooseComputer, currentComputer, leaveShown, THIS_MAC } from './lib/computer'
   import Agents from './lib/Agents.svelte'
   import { confirmDiscard, groupByStatus, safePrUrl } from './lib/board'
   import { latestWins } from './lib/latest'
@@ -889,7 +889,7 @@
     (list) => {
       computers = list
       // The computer shown was taken off the list: back to this Mac.
-      if (remote && !list.some((c) => c.name === shown)) {
+      if (leaveShown(list, shown)) {
         chooseComputer(null)
         location.reload()
       }
