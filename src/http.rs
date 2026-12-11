@@ -14,8 +14,8 @@ use crate::terminal::{Bridge, Size, Terminals, size_key};
 use crate::ticket::{Attachment, Status};
 use crate::transcripts::{RunInfo, Transcripts};
 use crate::usage::Usage;
+use crate::ws::{self, Message};
 use axum::body::{Body, Bytes};
-use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Extension, FromRequest, FromRequestParts, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -24,6 +24,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use futures_util::SinkExt;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde::Deserialize;
@@ -41,6 +42,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::{BroadcastStream, ReceiverStream, WatchStream};
 use tokio_stream::{Stream, StreamExt};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_util::io::ReaderStream;
 
 /// Every change made through the REST API is recorded as done by the owner.
@@ -1223,7 +1225,7 @@ async fn terminal_ws(
     ApiPath(nonce): ApiPath<String>,
     allowed: Option<Extension<AllowedHosts>>,
     headers: HeaderMap,
-    upgrade: WebSocketUpgrade,
+    upgrade: ws::Upgrade,
 ) -> Result<Response, ApiError> {
     if !origin_allowed(&headers, allowed.as_ref().map(|Extension(a)| a)) {
         return Err(ApiError::new(
@@ -1237,15 +1239,17 @@ async fn terminal_ws(
     let bridge = terminals
         .spawn(pending)
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    // Headroom over the input limit, so an oversize frame is read and closed with 1009.
-    Ok(upgrade
-        .max_frame_size(2 * MAX_INPUT)
-        .max_message_size(2 * MAX_INPUT)
-        .on_upgrade(move |ws| bridge_socket(ws, bridge)))
+    // No frame over twice the input limit is held in memory.
+    let config = WebSocketConfig::default()
+        .max_frame_size(Some(2 * MAX_INPUT))
+        .max_message_size(Some(2 * MAX_INPUT));
+    Ok(upgrade.on_upgrade(config, move |ws| bridge_socket(ws, bridge)))
 }
 
 /// The largest binary frame a client may send.
 const MAX_INPUT: usize = 131072;
+/// The close code for a frame over [`MAX_INPUT`] (message too big).
+const TOO_BIG: u16 = 1009;
 
 #[derive(Deserialize)]
 struct Resize {
@@ -1265,7 +1269,7 @@ struct Focus {
 
 /// Pumps bytes both ways until the socket goes or the child exits. Dropping the bridge
 /// kills only the attach client.
-async fn bridge_socket(mut ws: WebSocket, mut bridge: Bridge) {
+async fn bridge_socket(mut ws: ws::Socket, mut bridge: Bridge) {
     let mut output = std::mem::replace(&mut bridge.output, mpsc::channel(1).1);
     let mut exit = std::mem::replace(&mut bridge.exit, tokio::sync::oneshot::channel().1);
     let mut keys = bridge.keys.clone();
@@ -1302,7 +1306,7 @@ async fn bridge_socket(mut ws: WebSocket, mut bridge: Bridge) {
                     while let Some(c) = output.recv().await {
                         ws.send(Message::Binary(c.into())).await?;
                     }
-                    Ok::<_, axum::Error>(())
+                    Ok::<_, ws::Error>(())
                 };
                 if let Ok(Err(_)) = tokio::time::timeout(Duration::from_millis(500), drain).await {
                     return;
@@ -1310,7 +1314,7 @@ async fn bridge_socket(mut ws: WebSocket, mut bridge: Bridge) {
                 let code = code.map_or("null".to_string(), |c| c.to_string());
                 let text = format!(r#"{{"type":"exit","code":{code}}}"#);
                 if ws.send(Message::Text(text.into())).await.is_ok() {
-                    let _ = ws.send(close(1000)).await;
+                    ws::close(ws, 1000).await;
                 }
                 return;
             }
@@ -1346,10 +1350,10 @@ async fn bridge_socket(mut ws: WebSocket, mut bridge: Bridge) {
                 }
                 Err(_) => view_open = false,
             },
-            msg = ws.recv(), if writing.is_none() => match msg {
+            msg = ws.next(), if writing.is_none() => match msg {
                 Some(Ok(Message::Binary(b))) => {
                     if b.len() > MAX_INPUT {
-                        return too_big(ws).await;
+                        return ws::close(ws, TOO_BIG).await;
                     }
                     let br = bridge.clone();
                     writing = Some(tokio::task::spawn_blocking(move || br.write(&b)));
@@ -1366,40 +1370,13 @@ async fn bridge_socket(mut ws: WebSocket, mut bridge: Bridge) {
                         bridge.focus(f.on);
                     }
                 }
-                // Past tungstenite's own cap the frame is refused unread; still a 1009.
-                Some(Err(e)) if is_capacity(&e) => return too_big(ws).await,
+                // Past the socket's own cap the frame is refused with its payload unread.
+                Some(Err(ws::Error::Capacity(_))) => return ws::close(ws, TOO_BIG).await,
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
                 Some(Ok(_)) => {}
             },
         }
     }
-}
-
-fn is_capacity(e: &axum::Error) -> bool {
-    use tokio_tungstenite::tungstenite::Error;
-    matches!(
-        std::error::Error::source(e).and_then(|e| e.downcast_ref::<Error>()),
-        Some(Error::Capacity(_))
-    )
-}
-
-/// Closes with 1009 for an input frame over [`MAX_INPUT`], then reads off what the client
-/// still sends (bounded), so the close frame is not lost to a TCP reset.
-async fn too_big(mut ws: WebSocket) {
-    if ws.send(close(1009)).await.is_err() {
-        return;
-    }
-    let _ = tokio::time::timeout(Duration::from_secs(1), async {
-        while ws.recv().await.is_some() {}
-    })
-    .await;
-}
-
-fn close(code: u16) -> Message {
-    Message::Close(Some(CloseFrame {
-        code,
-        reason: "".into(),
-    }))
 }
 
 #[derive(Deserialize)]

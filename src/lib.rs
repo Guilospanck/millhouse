@@ -33,3 +33,4 @@ pub mod transcripts;
 pub mod tui;
 pub mod usage;
 pub mod watch;
+mod ws;

@@ -827,18 +827,21 @@ mod pane {
         );
     }
 
-    async fn until_event(rx: &mut mpsc::Receiver<Msg>, want: impl Fn(&PaneEv) -> bool) {
+    /// The first event that `want` holds for, or panic after `WAIT` or when no connection
+    /// is left to send one.
+    async fn until_event(rx: &mut mpsc::Receiver<Msg>, want: impl Fn(&PaneEv) -> bool) -> PaneEv {
         let r = tokio::time::timeout(WAIT, async {
             while let Some(m) = rx.recv().await {
                 if let Msg::Pane { ev, .. } = m
                     && want(&ev)
                 {
-                    return;
+                    return ev;
                 }
             }
+            panic!("every connection ended before the event");
         })
         .await;
-        assert!(r.is_ok(), "the event did not come");
+        r.expect("the event did not come")
     }
 
     #[tokio::test]
@@ -869,10 +872,22 @@ mod pane {
         rt.shutdown_background();
         until_event(&mut rx, |e| matches!(e, PaneEv::Lost(_))).await;
         // Back, on the same port and store; the owner's loop connects again with a
-        // fresh nonce.
+        // fresh nonce, and once more after a loss: the client may still hold its
+        // connection to the dead server, and the request sent on that one fails.
         let (rt2, _) = serve("stty raw -echo; cat", port, dir.path());
-        let input = connect(api, port, id, 2, (80, 24), tx);
-        until_event(&mut rx, |e| *e == PaneEv::Connected).await;
+        let mut conn = 2;
+        let input = loop {
+            let input = connect(api.clone(), port, id.clone(), conn, (80, 24), tx.clone());
+            let ev = until_event(&mut rx, |e| {
+                matches!(e, PaneEv::Connected | PaneEv::Lost(_))
+            })
+            .await;
+            match ev {
+                PaneEv::Connected => break input,
+                ev => assert!(conn < 5, "attempt {conn}: {ev:?}"),
+            }
+            conn += 1;
+        };
         input.send(Frame::Bytes(b"again".to_vec())).await.unwrap();
         until_output(&mut rx, "again").await;
         rt2.shutdown_background();
