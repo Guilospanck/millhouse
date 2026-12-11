@@ -239,7 +239,7 @@
     {
       "action": "ProjectToken",
       "web": "other",
-      "how": "the jump box's github token for <project>, or the project's token button",
+      "how": "the jump box's github token for <project>, t on a GitHub project's row (as the bottom line says), or the row's ⋯ menu",
       "where": "web/src/lib/JumpBox.svelte"
     },
     {
@@ -413,6 +413,21 @@
       "rule": "add computer form and its check",
       "rust": "src/tui/computer_box.rs",
       "web": "web/src/lib/computer.ts"
+    },
+    {
+      "rule": "left part (computer row, projects, their agents, token rows)",
+      "rust": "src/tui/view/left.rs",
+      "web": "web/src/lib/left.ts"
+    },
+    {
+      "rule": "bottom line (counts, computer, the selected part's keys)",
+      "rust": "src/tui/view/bottom.rs",
+      "web": "web/src/lib/status-line.ts"
+    },
+    {
+      "rule": "board lanes (needs you with blocked, working, queued, in review, backlog, done)",
+      "rust": "src/tui/actions/moves.rs",
+      "web": "web/src/lib/board.ts"
     }
   ]
 }
