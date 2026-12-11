@@ -63,7 +63,10 @@ else
   echo "Installing oh-my-openshell (osh), which millhouse runs its sandboxes with"
   curl -fsSL "https://raw.githubusercontent.com/Guilospanck/oh-my-openshell/main/install.sh" -o "$tmp/install-osh.sh" \
     || fail "cannot download osh's installer; install osh yourself (brew install Guilospanck/tap/oh-my-openshell), then run: millhouse setup"
-  sh "$tmp/install-osh.sh" || echo "warning: osh's installer or osh setup did not finish; run \`osh setup\` later" >&2
+  # Its stdin must not be this script (curl ... | sh): it would read the rest of it. With a terminal it gets
+  # the terminal, so `osh setup` can ask; without one, nothing.
+  if (exec </dev/tty) 2>/dev/null; then osh_in=/dev/tty; else osh_in=/dev/null; fi
+  sh "$tmp/install-osh.sh" <"$osh_in" || echo "warning: osh's installer or osh setup did not finish; run \`osh setup\` later" >&2
   command -v osh >/dev/null 2>&1 || fail "osh is still not installed; install it (brew install Guilospanck/tap/oh-my-openshell), then run: millhouse setup"
 fi
 

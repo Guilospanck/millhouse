@@ -12,7 +12,8 @@
 #   4. build       scripts/release: the board, macOS arm64 and x86_64 on this Mac, Linux arm64 and
 #                  amd64 in containers
 #   5. lint        renders the formula and runs `brew style` on it
-#   6. publish     commits the bump, pushes it and the tag, `gh release create`, pushes the tap
+#   6. publish     commits the bump and pushes it, `gh release create` (makes the tag, so the
+#                  workflow's check job sees the release), pushes the tap
 #
 # The Linux archives build in containers (both by default, see --linux); the one that is not the
 # engine's own architecture is cross-compiled, not emulated. On an Apple Silicon Mac that is a
@@ -146,20 +147,21 @@ if [[ $dry -eq 1 ]]; then
   exit 0
 fi
 
-say "commit, tag, push"
+say "commit, push, GitHub release"
 if ! git diff --quiet -- Cargo.toml Cargo.lock; then
   git add Cargo.toml Cargo.lock
   git commit -q -m "release $tag"
 fi
-if [[ -n "${notes//[[:space:]]/}" ]]; then git tag -a "$tag" --cleanup=verbatim -m "$notes"; else git tag "$tag"; fi
 git push origin HEAD
-git push origin "$tag"
-
-say "GitHub release"
+# The release goes first and creates the tag itself (at this commit): the tag-triggered
+# workflow's `check` job then always finds the release. Pushing the tag first left a window
+# in which it ran before the release existed and built everything for nothing.
 notes_args=()
 [[ -z "${notes//[[:space:]]/}" ]] || notes_args=(--notes "$notes")
 gh release create "$tag" "$repo"/dist/*.tar.gz "$repo"/dist/*.sha256 \
+  --target "$(git rev-parse HEAD)" \
   --title "$tag" ${notes_args[@]+"${notes_args[@]}"} --generate-notes
+git fetch --quiet origin "refs/tags/$tag:refs/tags/$tag"
 
 say "Homebrew tap"
 git clone --quiet "git@github.com:$tap_repo.git" "$tmp/tap"

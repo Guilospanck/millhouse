@@ -1,7 +1,8 @@
 # Builds the release archives with the same script a local release uses (scripts/release), one
 # runner per platform, then publishes them and pushes the Homebrew formula to the tap.
 # Push a tag whose version is already in Cargo.toml. `just release` publishes on its own and
-# pushes the tag too: the `check` job then finds the release and every other job is skipped.
+# creates the release first (and with it the tag): the `check` job then finds the release and
+# every other job is skipped.
 name: release
 on:
   push:
