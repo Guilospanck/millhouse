@@ -101,9 +101,13 @@
       fontFamily: style.getPropertyValue('--mono').trim() || 'ui-monospace, monospace',
       fontSize: FONT,
       scrollback: 0, // tmux keeps the scrollback
+      // Bold keeps its colour, as in most terminals: bold black on a coloured tmux
+      // status bar would otherwise turn grey and become hard to read.
+      drawBoldTextInBrightColors: false,
       theme: {
         background: style.getPropertyValue('--bg').trim() || '#161616',
-        foreground: style.getPropertyValue('--text').trim() || '#a8a8a8',
+        // The agent's text in white: the grey --text was too close to the background.
+        foreground: style.getPropertyValue('--bright').trim() || '#f2f4f8',
         cursor: style.getPropertyValue('--bright').trim() || '#f2f4f8',
         selectionBackground: style.getPropertyValue('--sel').trim() || '#262626',
         ...ANSI,
