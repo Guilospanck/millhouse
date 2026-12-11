@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import rust from '../../../src/tui/input.rs?raw'
-import { BINDINGS, KEY_HELP, keyName, helpFor, isLeaveKey, isMac, isTextTarget, keyAction, type KeyCtx, type KeyInput } from './keymap'
+import { BINDINGS, KEY_HELP, keyName, helpFor, isKeyboardControl, isLeaveKey, isMac, isTextTarget, keyAction, type KeyCtx, type KeyInput } from './keymap'
 import type { Part } from './board-nav'
 
 function ev(key: string, mods: Partial<KeyInput> = {}, code = ''): KeyInput {
@@ -156,5 +156,28 @@ describe('the layout keys', () => {
       expect(keyAction(ev(key), ctx({ inSession: true }))).toBeNull()
       expect(keyAction(ev(key), ctx({ singleKeys: false }))).toBeNull()
     }
+  })
+})
+
+describe('part focus off macOS', () => {
+  it('Alt-h/j/k/l move the part focus; on macOS they are not bound', () => {
+    expect(keyName(ev('h', { altKey: true }, 'KeyH'), false)).toBe('Alt-h')
+    expect(name(ev('h', { altKey: true }, 'KeyH'), { mac: false, focus: 'agents' })).toBe('FocusPart')
+    expect(keyName(ev('h', { altKey: true }, 'KeyH'), true)).toBeNull()
+    expect(keyName(ev('x', { altKey: true }, 'KeyX'), false)).toBeNull()
+  })
+})
+
+describe('isKeyboardControl', () => {
+  const el = (inDrawer: boolean, control: boolean, visible: boolean) => ({
+    closest: (s: string) => (s === '.drawer' ? inDrawer : control) || null,
+    matches: () => visible,
+  })
+  it('only a Tab-focused control of the details part', () => {
+    expect(isKeyboardControl(el(true, true, true))).toBe(true)
+    expect(isKeyboardControl(el(true, true, false))).toBe(false)
+    expect(isKeyboardControl(el(false, true, true))).toBe(false)
+    expect(isKeyboardControl(el(true, false, true))).toBe(false)
+    expect(isKeyboardControl(null)).toBe(false)
   })
 })

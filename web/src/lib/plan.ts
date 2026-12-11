@@ -21,11 +21,6 @@ export function planRows(plan: TicketPlan, entry: RunnerStep | null, status: Sta
   })
 }
 
-/** The playbook files, or a dash. */
-export function playbookLine(plan: TicketPlan | null): string {
-  return plan && plan.files.length > 0 ? plan.files.join(', ') : '–'
-}
-
 /** "2 of 3" when the attempt and the attempt limit are both known. */
 export function tryLine(entry: RunnerStep | null, plan: TicketPlan | null): string | null {
   if (!entry || !plan) return null

@@ -46,7 +46,11 @@
         "Ctrl-h",
         "Ctrl-j",
         "Ctrl-k",
-        "Ctrl-l"
+        "Ctrl-l",
+        "Alt-h",
+        "Alt-j",
+        "Alt-k",
+        "Alt-l"
       ],
       "where": "web/src/lib/keymap.ts"
     },

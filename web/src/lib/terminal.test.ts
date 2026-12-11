@@ -107,7 +107,33 @@ describe('backoff and nextStep', () => {
   })
 })
 
+describe('ownsSize with the keyboard inside the terminal', () => {
+  it('owns when the DOM focus is in the terminal even without the parent saying so', () => {
+    expect(ownsSize(false, true)).toBe(false)
+    expect(ownsSize(false, true, true)).toBe(true)
+    expect(ownsSize(false, false, true)).toBe(false)
+  })
+})
+
 describe('debounce', () => {
+  it('cancel drops a pending call', () => {
+    const pending = new Map<number, () => void>()
+    let next = 1
+    const timer = {
+      set: ((f: () => void) => {
+        pending.set(next, f)
+        return next++
+      }) as unknown as typeof setTimeout,
+      clear: ((h: number) => void pending.delete(h)) as unknown as typeof clearTimeout,
+    }
+    const f = vi.fn()
+    const d = debounce(f, 100, timer)
+    d()
+    d.cancel()
+    pending.forEach((fire) => fire())
+    expect(f).not.toHaveBeenCalled()
+  })
+
   it('calls once, with the last args, after a burst', () => {
     const pending = new Map<number, () => void>()
     let next = 1

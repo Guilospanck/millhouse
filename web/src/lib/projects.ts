@@ -1,17 +1,9 @@
-import { STATUS_LABELS, STATUSES } from './board'
 import type { Context, ExistingProject, NewProject, ProjectEntry, StatusCounts, TicketEntry } from './types'
 
 /** Entries of one project (exact name); with no name, all of them, broken ones included. */
 export function filterByProject(entries: TicketEntry[], name: string | null): TicketEntry[] {
   if (name === null) return entries
   return entries.filter((e) => e.kind === 'ok' && e.ticket.project === name)
-}
-
-/** Non-zero counts in board order, e.g. `Queued 1, Blocked 2`. */
-export function countsLine(c: StatusCounts): string {
-  return STATUSES.filter((s) => c[s] > 0)
-    .map((s) => `${STATUS_LABELS[s]} ${c[s]}`)
-    .join(', ')
 }
 
 /** The context of project `name` (the one its tickets run in), when it is listed with one. */

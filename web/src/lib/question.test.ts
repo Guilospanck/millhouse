@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { answerChoice, answerText, askHint } from './question'
+import { answerChoice, answerKeysOn, answerText, askHint } from './question'
 
 describe('answerText', () => {
   it('a choice wins over typed text', () => {
@@ -48,5 +48,15 @@ describe('answerChoice', () => {
   })
   it('is null with no choices', () => {
     expect(answerChoice({ ...base, choices: [] })).toBeNull()
+  })
+})
+
+describe('answerKeysOn', () => {
+  it('needs the page keys, single-letter keys on and the details on screen', () => {
+    const on = { pageKeys: true, singleKeys: true, detailsShown: true }
+    expect(answerKeysOn(on)).toBe(true)
+    expect(answerKeysOn({ ...on, detailsShown: false })).toBe(false)
+    expect(answerKeysOn({ ...on, singleKeys: false })).toBe(false)
+    expect(answerKeysOn({ ...on, pageKeys: false })).toBe(false)
   })
 })

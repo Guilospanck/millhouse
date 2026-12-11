@@ -5,10 +5,11 @@
   import { agentRows, keptSession, nextTab, selectAgent, staleSelection } from './lib/agents'
   import { NO_AGENT, NOT_CONNECTED, NOT_CONNECTED_YET } from './lib/paste'
   import { cursorAfterProject, escapeLayer, filterAfterSelect, focusPart, keyedTicket, stepCard, stepLane, stepProject, stepProjectRow } from './lib/board-nav'
-  import { clampEdge, DEFAULT_LAYOUT, focusOn, isDefault, NEEDS_WIDE, pageGrid, PARTS, readLayout, resetEdge, resize, toggle, visible, writeLayout, zoomed, zoomToggle } from './lib/layout'
+  import { clampEdge, closesDetails, DEFAULT_LAYOUT, focusOn, isDefault, NEEDS_WIDE, pageGrid, PARTS, readLayout, resetEdge, resize, toggle, visible, writeLayout, zoomed, zoomToggle } from './lib/layout'
   import type { Edge, Layout } from './lib/layout'
+  import { answerKeysOn } from './lib/question'
   import type { Part } from './lib/board-nav'
-  import { isMac, isTextTarget, keyAction } from './lib/keymap'
+  import { isKeyboardControl, isMac, isTextTarget, keyAction } from './lib/keymap'
   import type { WebAction } from './lib/keymap'
   import { queueCheck, stepTarget, unqueueCheck } from './lib/moves'
   import { nextNeedsYou, NOTHING_NEEDS_YOU } from './lib/needs-you'
@@ -65,6 +66,8 @@
   /** Under 1200 px: the rail folds to tiles, the details open over the board, the agents fold to a strip. */
   let narrow = $state(typeof matchMedia === 'function' && matchMedia('(width < 1200px)').matches)
   let agentsOpen = $state(false)
+  /** Bumped by a click on the agents part while in a session: the terminal takes the keyboard back. */
+  let refocus = $state(0)
   $effect(() => {
     if (typeof matchMedia !== 'function') return
     const mq = matchMedia('(width < 1200px)')
@@ -132,13 +135,21 @@
     writeLayout(layout, storage())
   }
 
+  /** Expands or collapses the agents strip of the narrow page. */
+  function toggleAgentsStrip() {
+    if (agentsOpen) inSession = false
+    agentsOpen = !agentsOpen
+  }
+
   /** `[` `-` `=` `]` and the keys in the part titles: hide or show a part. */
   function hidePart(p: Part) {
     if (overlay !== null || creating || creatingProject) return
+    // Narrow: `=` is the strip's expand/collapse, as its title says.
+    if (narrow && p === 'agents') return toggleAgentsStrip()
     if (narrow && p !== 'drawer') return flash(NEEDS_WIDE)
     const r = toggle(eff, focus, p)
     const [has, wants] = [visible(eff, 'drawer'), visible(r.layout, 'drawer')]
-    if (has && !wants) {
+    if (closesDetails(p, has, wants)) {
       // Closing the details part closes its ticket: unsaved edits are asked about first.
       if (!confirmDiscard(drawerDirty)) return
       selectedId = null
@@ -367,7 +378,7 @@
     const action = keyAction(e, {
       focus,
       inSession,
-      typing: isTextTarget(document.activeElement as Element | null),
+      typing: isTextTarget(document.activeElement as Element | null) || isKeyboardControl(document.activeElement as Element | null),
       overlay: overlay !== null || creating || creatingProject,
       mac,
       singleKeys,
@@ -857,7 +868,6 @@
   class:wide={!narrow}
   class:resizing={dragging !== null}
   class:agentsopen={narrow && agentsOpen}
-  style:--detw={selected?.kind === 'ok' && !narrow ? '340px' : '0px'}
   style:--cols={grid.columns}
   style:--rows={grid.rows}
   style:--status-r={grid.statusRow}
@@ -950,13 +960,14 @@
     </Pane>
     {#if overlay?.kind !== 'playbook' && visible(eff, 'agents')}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-        <div class="part agents-cell" class:off={!grid.cells.agents} onclick={() => (focus = 'agents')}>
+        <div class="part agents-cell" class:off={!grid.cells.agents} onclick={() => { focus = 'agents'; if (inSession) refocus++ }}>
           <Agents
             bind:this={agentsView}
             {rows}
             focused={focus === 'agents'}
             sel={agentSel}
             {inSession}
+            {refocus}
             onselect={chooseAgent}
             onenter={() => void perform({ name: 'EnterSession' })}
             onleave={() => void leaveSession()}
@@ -964,10 +975,7 @@
             compact={narrow && !agentsOpen}
             onhide={() => hidePart('agents')}
             ontoggle={narrow
-              ? () => {
-                  if (agentsOpen) inSession = false
-                  agentsOpen = !agentsOpen
-                }
+              ? toggleAgentsStrip
               : undefined}
           />
         </div>
@@ -1003,7 +1011,11 @@
     onsent={() => void fetchRunner()}
     bind:dirty={drawerDirty}
     escapeEnabled={zoom === null && !creating && !creatingProject && (overlay === null || overlay.kind === 'playbook')}
-    keysOn={!inSession && overlay === null && !creating && !creatingProject}
+    keysOn={answerKeysOn({
+      pageKeys: !inSession && overlay === null && !creating && !creatingProject,
+      singleKeys,
+      detailsShown: narrow || grid.cells.drawer !== null,
+    })}
     bind:editFocus
   />
   </div>
@@ -1110,7 +1122,7 @@
     box-sizing: border-box;
     height: 100vh;
     display: grid;
-    grid-template-columns: 232px minmax(0, 1fr) var(--detw, 0);
+    grid-template-columns: 232px minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr) minmax(0, 300px) 20px;
     gap: 12px 4px;
     padding: 10px 6px 2px;

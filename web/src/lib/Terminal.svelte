@@ -29,6 +29,7 @@
     id,
     active = false,
     focused = false,
+    refocus = 0,
     onleave = () => {},
     onenter = () => {},
     onflash = () => {},
@@ -38,6 +39,8 @@
     /** True focuses the terminal, false blurs it; the server hears it as the viewer's focus
      * while the browser window is in front. */
     focused?: boolean
+    /** Bumped to take the keyboard back while `focused` stays true (a click moved it away). */
+    refocus?: number
     /** Ctrl-] was pressed in the terminal. */
     onleave?: () => void
     /** The terminal took the focus (a click into the pane). */
@@ -63,6 +66,7 @@
 
   $effect(() => {
     if (!termRef) return
+    void refocus
     if (focused) termRef.focus()
     else termRef.blur()
   })
@@ -70,7 +74,10 @@
   // Whether the browser window has the keyboard; the server hears `focused` only while it does.
   let windowFocused = $state(true)
   $effect(() => watchWindowFocus(window, () => document.hasFocus(), (f) => (windowFocused = f)))
-  const owns = $derived(ownsSize(focused, windowFocused))
+  // `focused` is the parent's say; the drawer passes none, so the keyboard being inside the
+  // terminal counts too (typing there claims the window's size).
+  let hostFocus = $state(false)
+  const owns = $derived(ownsSize(focused, windowFocused, hostFocus))
 
   // The socket while it is open, so a focus change reaches the server.
   let openSocket = $state.raw<WebSocket | null>(null)
@@ -130,9 +137,14 @@
     }
     host.addEventListener('paste', onPaste, true)
     const onFocusIn = () => {
+      hostFocus = true
       if (!focused) onenter()
     }
+    const onFocusOut = (e: FocusEvent) => {
+      if (!(e.relatedTarget instanceof Node && host.contains(e.relatedTarget))) hostFocus = false
+    }
     host.addEventListener('focusin', onFocusIn)
+    host.addEventListener('focusout', onFocusOut)
     termRef = term
 
     let ws: WebSocket | null = null
@@ -256,6 +268,9 @@
       termRef = null
       disposed = true
       host.removeEventListener('focusin', onFocusIn)
+      host.removeEventListener('focusout', onFocusOut)
+      hostFocus = false
+      onResize.cancel()
       host.removeEventListener('paste', onPaste, true)
       clearTimers()
       observer.disconnect()

@@ -20,8 +20,8 @@ export function focusFrame(on: boolean): string {
 /** A viewer owns the window size while it is in the session and its window is in front: the
  * owner may be in the session here and in the terminal app, and types in whichever is in
  * front. */
-export function ownsSize(inSession: boolean, windowFocused: boolean): boolean {
-  return inSession && windowFocused
+export function ownsSize(inSession: boolean, windowFocused: boolean, domFocus = false): boolean {
+  return (inSession || domFocus) && windowFocused
 }
 
 /** Calls `on` with whether the window has the keyboard: now (`hasFocus`) and on each window
@@ -125,13 +125,19 @@ export function debounce<A extends unknown[]>(
     set: ((f: () => void, t?: number) => setTimeout(f, t)) as typeof setTimeout,
     clear: ((h?: ReturnType<typeof setTimeout>) => clearTimeout(h)) as typeof clearTimeout,
   },
-): (...a: A) => void {
+): ((...a: A) => void) & { cancel: () => void } {
   let handle: ReturnType<typeof setTimeout> | undefined
-  return (...a: A) => {
+  const call = (...a: A) => {
     if (handle !== undefined) timer.clear(handle)
     handle = timer.set(() => {
       handle = undefined
       f(...a)
     }, ms)
   }
+  /** Drops a call that is still waiting. */
+  call.cancel = () => {
+    if (handle !== undefined) timer.clear(handle)
+    handle = undefined
+  }
+  return call
 }

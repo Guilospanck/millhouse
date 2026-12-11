@@ -9,6 +9,7 @@
     focused = false,
     sel,
     inSession,
+    refocus = 0,
     onselect,
     onenter,
     onleave,
@@ -21,6 +22,8 @@
     focused?: boolean
     sel: string | null
     inSession: boolean
+    /** Bumped to give the session terminal the keyboard back. */
+    refocus?: number
     onselect: (id: string) => void
     onenter: () => void
     onleave: () => void
@@ -100,7 +103,7 @@
         </div>
         {#key current.ticket}
           {#if current.hasSession}
-            <Terminal id={current.ticket} active focused={inSession} {onleave} {onenter} {onflash} />
+            <Terminal id={current.ticket} active focused={inSession} {refocus} {onleave} {onenter} {onflash} />
           {:else}
             <p class="placeholder">{placeholder(current)}</p>
           {/if}

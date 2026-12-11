@@ -1,6 +1,17 @@
 import { describe, expect, it } from 'vitest'
-import { dropTarget, moveCalls, queueCheck, stepTarget, TUI_LANE as T, unqueueCheck } from './moves'
+import { dropTarget, moveCalls, queueCheck, stepTarget, unqueueCheck } from './moves'
 import type { Status, Ticket } from './types'
+
+/** The terminal app's lanes (Rust `lane_of`). */
+const T: Record<Status, number> = {
+  needs_you: 0,
+  blocked: 0,
+  working: 1,
+  queued: 2,
+  in_review: 3,
+  backlog: 4,
+  done: 5,
+}
 
 const ticket = (status: Status, pr_url?: string) => ({ status, pr_url }) as Ticket
 

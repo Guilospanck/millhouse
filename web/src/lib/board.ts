@@ -82,6 +82,18 @@ export interface FormFields {
   description: string
 }
 
+/**
+ * The status picker's choice after the ticket prop changed: the ticket's own status when
+ * another ticket opened or its status changed; otherwise the choice made and not yet applied.
+ */
+export function nextStatusChoice(
+  prev: { id: string; status: Status },
+  t: { id: string; status: Status },
+  choice: Status,
+): Status {
+  return t.id !== prev.id || t.status !== prev.status ? t.status : choice
+}
+
 export function formFromTicket(t: Ticket): FormFields {
   return {
     title: t.title ?? '',

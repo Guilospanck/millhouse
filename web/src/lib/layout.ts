@@ -204,3 +204,12 @@ export function writeLayout(l: Layout, store: Pick<Storage, 'setItem'> | null): 
     // storage is unavailable: the layout just does not persist
   }
 }
+
+/**
+ * Whether a hide/show key closes the open ticket: only the details part's own key does.
+ * Another part's key, pressed while a part is zoomed, also drops the details from the
+ * layout it computes; the ticket must stay open then (its unsaved edits with it).
+ */
+export function closesDetails(p: Part, hadDetails: boolean, wantsDetails: boolean): boolean {
+  return p === 'drawer' && hadDetails && !wantsDetails
+}

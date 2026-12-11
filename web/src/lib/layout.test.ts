@@ -8,6 +8,7 @@ import {
   pageGrid,
   readLayout,
   resetEdge,
+  closesDetails,
   resize,
   toggle,
   visible,
@@ -182,5 +183,14 @@ describe('the saved layout', () => {
   })
   it('uses its own key', () => {
     expect(LAYOUT_KEY).toBe('millhouse.layout')
+  })
+})
+
+describe('closesDetails', () => {
+  it('only the details key closes the open ticket', () => {
+    expect(closesDetails('drawer', true, false)).toBe(true)
+    expect(closesDetails('projects', true, false)).toBe(false)
+    expect(closesDetails('drawer', false, false)).toBe(false)
+    expect(closesDetails('drawer', true, true)).toBe(false)
   })
 })

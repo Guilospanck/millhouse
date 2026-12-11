@@ -115,10 +115,6 @@ export class ToastQueue {
     const n = started[i]
     if (n !== undefined) this.items.splice(n, 1)
   }
-
-  isEmpty(): boolean {
-    return this.items.length === 0
-  }
 }
 
 /** True only when the page is not in front and the owner granted permission. */

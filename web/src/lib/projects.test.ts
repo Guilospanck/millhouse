@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
   contextOf,
-  countsLine,
   existingProjectBody,
   filterByProject,
   newProjectBody,
@@ -29,10 +28,6 @@ describe('projects', () => {
     const entries = [t('1', 'foo'), t('2', 'Foo'), t('3', 'bar'), broken]
     expect(filterByProject(entries, 'foo')).toEqual([entries[0]])
     expect(filterByProject(entries, null)).toEqual(entries)
-  })
-  it('countsLine lists non-zero statuses in board order', () => {
-    expect(countsLine({ ...zero, queued: 1, blocked: 2 })).toBe('Queued 1, Blocked 2')
-    expect(countsLine(zero)).toBe('')
   })
   it('contextOf gives the context of the named project', () => {
     const p = (name: string, context: ProjectEntry['context']): ProjectEntry => ({

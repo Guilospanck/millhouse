@@ -5,6 +5,7 @@ import {
   extensionFor,
   flagLabel,
   formFromTicket,
+  nextStatusChoice,
   formPatch,
   groupByStatus,
   isDuplicateNameError,
@@ -318,5 +319,14 @@ describe('stepLine', () => {
     expect(stepLine(status, 'zzz')).toBeNull()
     expect(stepLine(null, 'a')).toBeNull()
     expect(stepLine({ running: true, reason: null }, 'a')).toBeNull()
+  })
+})
+
+describe('nextStatusChoice', () => {
+  it('keeps a picked status over a reload that changed nothing, follows a real change', () => {
+    const prev = { id: 'a/T-1', status: 'backlog' as const }
+    expect(nextStatusChoice(prev, { id: 'a/T-1', status: 'backlog' }, 'queued')).toBe('queued')
+    expect(nextStatusChoice(prev, { id: 'a/T-1', status: 'in_review' }, 'queued')).toBe('in_review')
+    expect(nextStatusChoice(prev, { id: 'a/T-2', status: 'backlog' }, 'queued')).toBe('backlog')
   })
 })

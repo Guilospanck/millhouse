@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { budget, planRows, playbookLine, tryLine } from './plan'
+import { budget, planRows, tryLine } from './plan'
 import type { RunnerStep, TicketPlan } from './types'
 
 const plan = (over: Partial<TicketPlan> = {}): TicketPlan => ({
@@ -38,11 +38,7 @@ describe('plan', () => {
     expect(planRows(plan(), null, 'queued')[0]).toMatchObject({ index: 1, name: 'a', kind: 'run' })
   })
 
-  it('playbook and try lines', () => {
-    expect(playbookLine(plan({ files: ['bob.toml'] }))).toBe('bob.toml')
-    expect(playbookLine(plan({ files: ['a.toml', 'b.toml'] }))).toBe('a.toml, b.toml')
-    expect(playbookLine(plan())).toBe('–')
-    expect(playbookLine(null)).toBe('–')
+  it('try line', () => {
     expect(tryLine(entry({ attempt: 2 }), plan({ attempts: 3 }))).toBe('2 of 3')
     expect(tryLine(null, plan())).toBeNull()
     expect(tryLine(entry(), null)).toBeNull()

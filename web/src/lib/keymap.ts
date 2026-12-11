@@ -65,6 +65,11 @@ export const BINDINGS: Binding[] = [
   { key: 'Ctrl-j', action: { name: 'FocusPart', dir: 'down' }, mac: true },
   { key: 'Ctrl-k', action: { name: 'FocusPart', dir: 'up' }, mac: true },
   { key: 'Ctrl-l', action: { name: 'FocusPart', dir: 'right' }, mac: true },
+  // Off macOS Ctrl-h/j/k/l belong to the browser, so the part focus uses Alt.
+  { key: 'Alt-h', action: { name: 'FocusPart', dir: 'left' }, mac: false },
+  { key: 'Alt-j', action: { name: 'FocusPart', dir: 'down' }, mac: false },
+  { key: 'Alt-k', action: { name: 'FocusPart', dir: 'up' }, mac: false },
+  { key: 'Alt-l', action: { name: 'FocusPart', dir: 'right' }, mac: false },
   { key: 'n', action: { name: 'NextNeedsYou' } },
   { key: 'Enter', action: { name: 'EnterSession' }, parts: ['agents'] },
   { key: 'Enter', action: { name: 'Open' }, parts: ['projects', 'board'] },
@@ -116,6 +121,10 @@ export function keyName(e: KeyInput, mac: boolean): string | null {
     if (!mac && !e.shiftKey && e.key.toLowerCase() === 'k') return 'Ctrl-K'
     return null
   }
+  if (!mac && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+    const k = { KeyH: 'h', KeyJ: 'j', KeyK: 'k', KeyL: 'l' }[e.code as 'KeyH']
+    return k ? `Alt-${k}` : null
+  }
   if (e.ctrlKey || e.metaKey || e.altKey) return null
   if (e.shiftKey && (e.key.startsWith('Arrow') || e.key === 'Tab')) return null
   return e.key
@@ -165,6 +174,20 @@ export function isTextTarget(
   return Boolean(el.closest?.('.xterm'))
 }
 
+/**
+ * A control (button, link, radio) that the keyboard Tab reached inside the details part: the
+ * board keys must not act from there, as the control has its own keys. A mouse click does
+ * not count (it is not `:focus-visible`), so the details' own keys still work after one.
+ */
+export function isKeyboardControl(
+  el: { closest?: (s: string) => unknown; matches?: (s: string) => boolean } | null,
+): boolean {
+  if (!el?.closest) return false
+  if (!el.closest('.drawer')) return false
+  if (!el.closest('button, a, [role="radio"], [role="radiogroup"], [role="switch"]')) return false
+  return Boolean(el.matches?.(':focus-visible'))
+}
+
 export function isMac(nav: { userAgentData?: { platform?: string }; platform?: string }): boolean {
   return /mac/i.test(nav.userAgentData?.platform ?? nav.platform ?? '')
 }
@@ -196,6 +219,12 @@ export const KEY_HELP: HelpRow[] = [
     keys: ['Ctrl-h', 'Ctrl-j', 'Ctrl-k', 'Ctrl-l'],
     text: 'focus the part to the left / below / above / right',
     mac: true,
+  },
+  {
+    label: 'alt-h/j/k/l',
+    keys: ['Alt-h', 'Alt-j', 'Alt-k', 'Alt-l'],
+    text: 'focus the part to the left / below / above / right',
+    mac: false,
   },
   { label: 'n', keys: ['n'], text: 'next ticket that needs you' },
   { label: 'enter', keys: ['Enter'], text: 'open the ticket, or answer its question' },
@@ -242,7 +271,7 @@ export const KEY_HELP: HelpRow[] = [
   {
     label: ': or ctrl-k',
     keys: [':', 'Cmd-K', 'Ctrl-K'],
-    text: 'jump box: a ticket, a project or a command',
+    text: "jump box: a ticket, a project or a command (ctrl-k takes the browser's search-bar shortcut; : does not)",
     mac: false,
   },
   {

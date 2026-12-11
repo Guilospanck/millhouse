@@ -27,6 +27,7 @@
     formFromTicket,
     formPatch,
     mergeForm,
+    nextStatusChoice,
     pastedName,
     safePrUrl,
     STATUS_LABELS,
@@ -135,7 +136,6 @@
     const f = formFromTicket(t)
     baseline = f
     setForm(f)
-    statusChoice = t.status
   }
 
   /** A newer copy while editing: refresh the fields the user has not touched. */
@@ -157,9 +157,14 @@
 
   // The list reloaded or another ticket was opened: take the new copy, but keep unsaved edits.
   let shownId = untrack(() => ticket.id)
+  let shownStatus = untrack(() => ticket.status)
   $effect(() => {
     const t = ticket
     const wasDirty = untrack(() => hasEdits)
+    // A status picked but not yet set survives a reload that did not change the ticket's status.
+    const choice = untrack(() => statusChoice)
+    statusChoice = nextStatusChoice({ id: shownId, status: shownStatus }, t, choice)
+    shownStatus = t.status
     current = t
     if (t.id !== shownId || !wasDirty) {
       fromTicket(t)
@@ -186,8 +191,10 @@
       const movedTo = t && t.id !== current.id ? t.id : null
       if (t) {
         current = t
-        if (resync || !hadEdits) fromTicket(t)
-        else {
+        if (resync || !hadEdits) {
+          fromTicket(t)
+          statusChoice = t.status
+        } else {
           mergeTicket(t)
           statusChoice = t.status
         }

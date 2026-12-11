@@ -63,7 +63,6 @@ describe('toasts', () => {
     expect(q.shown(t0 + LIFE + 5000)).toHaveLength(2)
     q.tick(t0 + 2 * LIFE)
     expect(q.shown(t0 + 2 * LIFE)).toEqual([])
-    expect(q.isEmpty()).toBe(true)
   })
 
   it('clear and remove', () => {
@@ -77,7 +76,6 @@ describe('toasts', () => {
     expect(q.shown(t0)).toHaveLength(3)
     q.clear()
     expect(q.shown(t0)).toEqual([])
-    expect(q.isEmpty()).toBe(true)
   })
 
   it('token warnings once per project', () => {

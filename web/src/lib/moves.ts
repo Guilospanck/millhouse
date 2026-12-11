@@ -5,17 +5,6 @@ import type { Status, Ticket } from './types'
 
 export type Side = 'left' | 'right'
 
-/** The terminal app's lanes (Rust `lane_of`). */
-export const TUI_LANE: Record<Status, number> = {
-  needs_you: 0,
-  blocked: 0,
-  working: 1,
-  queued: 2,
-  in_review: 3,
-  backlog: 4,
-  done: 5,
-}
-
 /** The web board's columns: one per status, in `STATUSES` order. */
 export const WEB_LANE = Object.fromEntries(STATUSES.map((s, i) => [s, i])) as Record<Status, number>
 

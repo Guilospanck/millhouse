@@ -35,3 +35,12 @@ export function answerChoice(k: {
   if (!/^[1-9]$/.test(k.key)) return null
   return k.choices[Number(k.key) - 1] ?? null
 }
+
+/**
+ * Whether the number keys may answer: the page has the keys (no session, overlay or
+ * dialog), single-letter keys are on, and the details part is on screen, so the question
+ * is in view (a zoomed board hides it while the drawer stays mounted).
+ */
+export function answerKeysOn(c: { pageKeys: boolean; singleKeys: boolean; detailsShown: boolean }): boolean {
+  return c.pageKeys && c.singleKeys && c.detailsShown
+}

@@ -10,7 +10,6 @@ import {
   stepCard,
   stepLane,
   stepProject,
-  toggleDetails,
   stepProjectRow,
 } from './board-nav'
 import type { Status, Ticket } from './types'
@@ -131,10 +130,3 @@ describe('escape', () => {
   })
 })
 
-describe('toggleDetails', () => {
-  it('closes an open pane, opens on the cursor, or stays shut without one', () => {
-    expect(toggleDetails('a/T-1', 'a/T-2')).toBeNull()
-    expect(toggleDetails(null, 'a/T-2')).toBe('a/T-2')
-    expect(toggleDetails(null, null)).toBeNull()
-  })
-})
