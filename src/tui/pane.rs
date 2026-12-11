@@ -76,6 +76,14 @@ pub struct Pane {
     conn: u64,
 }
 
+/// Whether typing in the pane sends focus on first. Only a terminal that reported losing
+/// focus does not: one that reports focus events can still have lost the size to a viewer
+/// elsewhere (a web page, a second terminal app), so typing here takes it back; the server
+/// ignores the repeat when this viewer already owns the size.
+pub fn claims_size(focused: Option<bool>) -> bool {
+    focused != Some(false)
+}
+
 impl Pane {
     /// A pane that is connecting; `size` is `(cols, rows)`. No scrollback: tmux keeps it.
     pub fn new(size: (u16, u16)) -> Pane {
@@ -155,8 +163,8 @@ impl Pane {
         }
     }
 
-    /// Bytes the owner typed here. With `claim`, focus on goes first: a terminal that sends
-    /// no focus events can't tell us it is in front, so typing in it takes the size back.
+    /// Bytes the owner typed here. With `claim`, focus on goes first, so typing takes the
+    /// size back from another viewer (see `claims_size`).
     pub fn send_typed(&self, bytes: Vec<u8>, claim: bool) {
         if let Some(i) = &self.input {
             if claim {
@@ -383,6 +391,13 @@ mod tests {
         p.send_typed(b"b".to_vec(), false);
         assert_eq!(rx.try_recv().unwrap(), Frame::Bytes(b"b".to_vec()));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn typing_claims_the_size_unless_the_window_lost_focus() {
+        assert!(claims_size(None));
+        assert!(claims_size(Some(true)));
+        assert!(!claims_size(Some(false)));
     }
 
     #[test]

@@ -749,7 +749,7 @@ impl<A: ApiLike> Actor<A> {
                 .and_then(|id| app.panes.get(id))
                 .filter(|p| p.state == PaneState::Live)
             {
-                p.send_typed(encode_paste(text, p.modes()), app.focused.is_none());
+                p.send_typed(encode_paste(text, p.modes()), super::pane::claims_size(app.focused));
                 app.in_session = true;
             }
             return;
@@ -1014,7 +1014,7 @@ impl<A: ApiLike> Actor<A> {
                     }
                     Some(p) if p.state == PaneState::Live => {
                         if let Some(bytes) = encode_key(&k, p.modes()) {
-                            p.send_typed(bytes, app.focused.is_none());
+                            p.send_typed(bytes, super::pane::claims_size(app.focused));
                         }
                     }
                     // the one key that acts while paused: `enter` reopens an ended session
