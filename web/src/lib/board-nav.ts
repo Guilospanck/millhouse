@@ -1,4 +1,4 @@
-import { STATUSES } from './board'
+import { laneCards } from './board'
 import type { Status, Ticket } from './types'
 
 /** The parts of the page focus moves between (the terminal app's Left, Board, Live, Details). */
@@ -7,16 +7,17 @@ export type Dir = 'left' | 'right' | 'up' | 'down'
 
 type Groups = Record<Status, Ticket[]>
 
-/** The first card of the first non-empty column. */
+/** The first card of the first non-empty lane. */
 export function firstCard(groups: Groups): string | null {
-  for (const s of STATUSES) if (groups[s].length > 0) return groups[s][0].id
+  for (const l of laneCards(groups)) if (l.length > 0) return l[0].id
   return null
 }
 
 function locate(groups: Groups, id: string | null): { col: number; row: number } | null {
   if (id === null) return null
-  for (let col = 0; col < STATUSES.length; col++) {
-    const row = groups[STATUSES[col]].findIndex((t) => t.id === id)
+  const lanes = laneCards(groups)
+  for (let col = 0; col < lanes.length; col++) {
+    const row = lanes[col].findIndex((t) => t.id === id)
     if (row >= 0) return { col, row }
   }
   return null
@@ -26,7 +27,7 @@ function locate(groups: Groups, id: string | null): { col: number; row: number }
 export function stepCard(groups: Groups, cursor: string | null, down: boolean): string | null {
   const at = locate(groups, cursor)
   if (!at) return firstCard(groups)
-  const col = groups[STATUSES[at.col]]
+  const col = laneCards(groups)[at.col]
   const row = down ? Math.min(at.row + 1, col.length - 1) : Math.max(at.row - 1, 0)
   return col[row].id
 }
@@ -40,8 +41,9 @@ export function stepLane(
   const at = locate(groups, cursor)
   if (!at) return firstCard(groups)
   const step = side === 'left' ? -1 : 1
-  for (let c = at.col + step; c >= 0 && c < STATUSES.length; c += step) {
-    const col = groups[STATUSES[c]]
+  const lanes = laneCards(groups)
+  for (let c = at.col + step; c >= 0 && c < lanes.length; c += step) {
+    const col = lanes[c]
     if (col.length > 0) return col[Math.min(at.row, col.length - 1)].id
   }
   return cursor

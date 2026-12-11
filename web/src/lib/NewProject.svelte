@@ -1,7 +1,6 @@
 <script lang="ts">
   import Cycle from './Cycle.svelte'
   import Pane from './Pane.svelte'
-  import Toggle from './Toggle.svelte'
   import { untrack } from 'svelte'
   import { dialogFocus } from './dialog-focus'
   import { addProject, createProject } from './api'
@@ -20,7 +19,6 @@
     name?: string
   } = $props()
 
-  let mode = $state<'new' | 'existing'>('new')
   let name = $state(untrack(() => initialName))
   let context = $state<Context | ''>('')
   let description = $state('')
@@ -35,7 +33,9 @@
     if (reply) oncreated(reply.ticketId)
     else if (confirmDiscard(dirty)) oncancel()
   }
-  const ready = $derived(name.trim() !== '' && context !== '' && (mode !== 'new' || description.trim() !== ''))
+  /** As in the terminal app's form: a repository adds that existing one; none creates a new repository. */
+  const existing = $derived(repoUrl.trim() !== '')
+  const ready = $derived(name.trim() !== '' && context !== '' && (existing || description.trim() !== ''))
 
   async function submit(e: SubmitEvent) {
     e.preventDefault()
@@ -43,7 +43,7 @@
     busy = true
     error = null
     try {
-      if (mode === 'new') {
+      if (!existing) {
         const r = await createProject(newProjectBody({ name, context, description, isPublic }))
         reply = {
           lines: [`Created ${r.repo_url}.`, `Ticket ${r.ticket_id} was added. Clone it with:`, r.clone_command],
@@ -77,22 +77,19 @@
           <span class="btns"><button type="button" class="btn go" onclick={cancel}>close <span class="k">esc</span></button></span>
         </div>
       {:else}
-        <Cycle values={['new', 'existing']} value={mode} label="Repository" segmented labels={{ new: 'new repository', existing: 'existing repository' }} onchange={(v) => (mode = v as typeof mode)} />
         <label class="row"><span class="lab">name</span><input class="fld" bind:value={name} required /></label>
         <div class="row"><span class="lab">context</span><Cycle values={['personal', 'work']} value={context} label="Context" onchange={(v) => (context = v as Context)} /></div>
-        {#if mode === 'new'}
-          <Toggle bind:checked={isPublic} label="public repository" />
-        {:else}
-          <label class="row"><span class="lab">repo url</span><input class="fld" placeholder="optional" bind:value={repoUrl} /></label>
-        {/if}
-        <label class="row"><span class="lab">description</span><textarea class="fld sans" rows="4" bind:value={description} required={mode === 'new'}></textarea></label>
+        <label class="row"><span class="lab">description</span><input class="fld sans" bind:value={description} required={!existing} /></label>
+        <label class="row"><span class="lab">repository</span><input class="fld" placeholder="an existing repository's URL, or empty" bind:value={repoUrl} /></label>
+        <div class="row"><span class="lab">visibility</span><Cycle values={['private', 'public']} value={isPublic ? 'public' : 'private'} label="Visibility" onchange={(v) => (isPublic = v === 'public')} /></div>
+        <p class="faint">{existing ? 'adds the existing repository' : 'creates a new repository (leave repository empty)'}</p>
         {#if error}<p class="err" role="alert">{error}</p>{/if}
         <div class="dfoot">
-          <span><kbd>tab</kbd> next field · <kbd>esc</kbd> cancels</span>
+          <span><kbd>tab</kbd> next field · <kbd>enter</kbd> saves · <kbd>esc</kbd> cancels</span>
           <span class="btns">
             <button type="button" class="btn" onclick={cancel}>cancel <span class="k">esc</span></button>
             <button type="submit" class="btn go" disabled={!ready || busy}>
-              {busy ? 'working...' : mode === 'new' ? 'create' : 'add'}
+              {busy ? 'working...' : existing ? 'add' : 'create'} <span class="k">⏎</span>
             </button>
           </span>
         </div>
@@ -100,3 +97,10 @@
     </form>
   </Pane>
 </div>
+
+<style>
+  .faint {
+    color: var(--faint);
+    margin: 0;
+  }
+</style>

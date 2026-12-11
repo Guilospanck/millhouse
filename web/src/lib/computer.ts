@@ -75,8 +75,8 @@ export function stepLine(s: CheckStep): string {
 
 /** What the add form says after the check. */
 export function checkSummary(c: Check, saved: boolean): string {
-  if (saved) return c.ok ? 'The check passed; the computer is saved.' : 'Saved, although the check failed.'
-  return 'The check failed, so nothing was saved. Fix it on that computer and try again, or save it anyway.'
+  if (saved) return c.ok ? 'saved' : 'saved, although the check failed'
+  return 'not saved: the check failed'
 }
 
 /** A new computer's name as the server takes it (see `new_name_ok` in src/computers/file.rs). */

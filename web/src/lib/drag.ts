@@ -1,4 +1,5 @@
 // Dragging a card to another column. The rules are the terminal app's (moves.ts).
+import { laneOf } from './board'
 import { dropTarget, fixedReason } from './moves'
 import type { Status } from './types'
 
@@ -12,7 +13,8 @@ export interface CardDrag {
 
 /** How a column looks while a card is dragged over it. */
 export function columnMark(d: CardDrag | null, column: Status): 'ok' | 'no' | null {
-  if (!d || d.over !== column || d.from === column) return null
+  // Over its own lane (blocked shares the needs you lane): nothing to show.
+  if (!d || d.over !== column || laneOf(d.from) === laneOf(column)) return null
   return dropTarget(d.from, column, d.hasPr) ? 'ok' : 'no'
 }
 

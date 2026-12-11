@@ -1285,7 +1285,7 @@
     onclose={() => (removingComputer = null)}
     onremoved={(name) => {
       removingComputer = null
-      flash(`removed ${name}`)
+      flash(`removed computer ${name}`)
       void fetchComputers()
     }}
   />

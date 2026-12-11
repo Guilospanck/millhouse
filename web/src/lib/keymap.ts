@@ -233,6 +233,7 @@ export const KEY_HELP: HelpRow[] = [
   },
   { label: 'n', keys: ['n'], text: 'next ticket that needs you' },
   { label: 'enter', keys: ['Enter'], text: 'open the ticket, or answer its question' },
+  { label: 'shift-enter', keys: [], text: 'new line in the answer box' },
   {
     label: 'N',
     keys: ['N'],
@@ -252,6 +253,13 @@ export const KEY_HELP: HelpRow[] = [
   { label: 'o', keys: ['o'], text: "open the ticket's pull request in the browser" },
   { label: 'Q', keys: ['Q'], text: 'queue the selected ticket (on the board)' },
   { label: 'u', keys: ['u'], text: 'unqueue the ticket' },
+  {
+    label: '[ / - / = / ]',
+    keys: ['[', '-', '=', ']'],
+    text: 'hide or show the left part / board / agents / details',
+  },
+  { label: 'z', keys: ['z'], text: 'zoom the focused part (z or esc goes back)' },
+  { label: 'esc', keys: ['Escape'], text: 'leave zoom; else close the open box; with none open, the toasts' },
   {
     label: 'enter/i',
     keys: ['i'],
@@ -279,13 +287,6 @@ export const KEY_HELP: HelpRow[] = [
     text: "jump box: a ticket, a project or a command (ctrl-k takes the browser's search-bar shortcut; : does not)",
     mac: false,
   },
-  {
-    label: '[ / - / = / ]',
-    keys: ['[', '-', '=', ']'],
-    text: 'hide or show the left part / board / agents / details',
-  },
-  { label: 'z', keys: ['z'], text: 'zoom the focused part (z or esc goes back)' },
-  { label: 'esc', keys: ['Escape'], text: 'leave zoom; else close the open box; with none open, the toasts' },
 ]
 
 export function helpFor(mac: boolean): HelpRow[] {

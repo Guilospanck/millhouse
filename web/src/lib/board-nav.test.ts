@@ -30,12 +30,14 @@ describe('board-nav', () => {
     expect(firstCard(g)).toBe('A')
   })
 
-  it('h and l skip empty columns and keep the row', () => {
-    const g = groups({ backlog: ['A', 'B'], working: ['C'] })
-    expect(stepLane(g, 'B', 'right')).toBe('C')
-    expect(stepLane(g, 'C', 'left')).toBe('A')
-    expect(stepLane(g, 'A', 'left')).toBe('A')
-    expect(stepLane(g, null, 'right')).toBe('A')
+  it('h and l skip empty lanes and keep the row, in the terminal app lane order', () => {
+    // needs you (with blocked), working, queued, in review, backlog, done
+    const g = groups({ backlog: ['A', 'B'], working: ['C'], blocked: ['D'] })
+    expect(stepLane(g, 'B', 'left')).toBe('C')
+    expect(stepLane(g, 'C', 'right')).toBe('A')
+    expect(stepLane(g, 'C', 'left')).toBe('D')
+    expect(stepLane(g, 'B', 'right')).toBe('B')
+    expect(stepLane(g, null, 'right')).toBe('D')
   })
 
   it('J and K wrap over projects', () => {
@@ -111,7 +113,8 @@ describe('a project change', () => {
     expect(cursorAfterProject(g('a', 'b'), 'row')).toEqual({ cursor: null, clearAgent: true })
   })
   it('J/K takes the first card, or none, and keeps the agent (step_project)', () => {
-    expect(cursorAfterProject(g('a', 'b'), 'step')).toEqual({ cursor: 'a', clearAgent: false })
+    // `a` is in backlog, `b` in queued: the queued lane comes first
+    expect(cursorAfterProject(g('a', 'b'), 'step')).toEqual({ cursor: 'b', clearAgent: false })
     expect(cursorAfterProject(g(), 'step')).toEqual({ cursor: null, clearAgent: false })
   })
 })

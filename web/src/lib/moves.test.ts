@@ -38,15 +38,15 @@ describe('moves', () => {
     expect(dropTarget('backlog', 'in_review', false)).toBeNull()
   })
 
-  it('steps along the web columns', () => {
-    expect(stepTarget('blocked', 'left', false)).toEqual({ ok: 'queued' })
-    expect(stepTarget('blocked', 'right', false)).toEqual({ err: 'nowhere to move it that way' })
-    expect(stepTarget('in_review', 'left', false)).toEqual({ ok: 'backlog' })
-    expect(stepTarget('in_review', 'right', false)).toEqual({ ok: 'done' })
-    expect(stepTarget('backlog', 'right', false)).toEqual({ ok: 'queued' })
-    expect(stepTarget('queued', 'right', false)).toEqual({ ok: 'done' })
-    expect(stepTarget('done', 'left', false)).toEqual({ ok: 'queued' })
-    expect(stepTarget('done', 'left', true)).toEqual({ ok: 'in_review' })
+  it('steps along the lanes as the terminal app does (its `table` test)', () => {
+    expect(stepTarget('blocked', 'right', false)).toEqual({ ok: 'queued' })
+    expect(stepTarget('blocked', 'left', false)).toEqual({ err: 'nowhere to move it that way' })
+    expect(stepTarget('in_review', 'right', false)).toEqual({ ok: 'backlog' })
+    expect(stepTarget('backlog', 'left', false)).toEqual({ ok: 'queued' })
+    expect(stepTarget('backlog', 'right', false)).toEqual({ ok: 'done' })
+    expect(stepTarget('done', 'left', false)).toEqual({ ok: 'backlog' })
+    expect(stepTarget('queued', 'right', false)).toEqual({ ok: 'backlog' })
+    expect(stepTarget('done', 'left', true)).toEqual({ ok: 'backlog' })
     expect(stepTarget('needs_you', 'left', false)).toEqual({
       err: 'answer the question first; a ticket that needs you cannot be moved',
     })

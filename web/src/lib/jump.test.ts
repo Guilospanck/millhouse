@@ -28,6 +28,7 @@ describe('commands', () => {
       'edit p/T-0001',
       'queue p/T-0001',
       'move p/T-0001 to queued',
+      'move p/T-0001 to done',
       'refresh the claude setup in the sandboxes',
       'search',
       'keys',

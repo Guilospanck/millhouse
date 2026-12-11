@@ -1,12 +1,12 @@
 // Which moves of a card are offered. Ported from src/tui/actions/moves.rs and run_move in
 // src/tui/actions.rs. The server decides in the end; these are the moves worth asking.
-import { STATUSES } from './board'
+import { laneOf, STATUSES } from './board'
 import type { Status, Ticket } from './types'
 
 export type Side = 'left' | 'right'
 
-/** The web board's columns: one per status, in `STATUSES` order. */
-export const WEB_LANE = Object.fromEntries(STATUSES.map((s, i) => [s, i])) as Record<Status, number>
+/** The lane each status is drawn in, as in the terminal app (`lane_of`). */
+export const WEB_LANE = Object.fromEntries(STATUSES.map((s) => [s, laneOf(s)])) as Record<Status, number>
 
 /** Why a card cannot be moved by hand at all. */
 export function fixedReason(s: Status): string | null {

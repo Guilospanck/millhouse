@@ -1,7 +1,7 @@
 <script lang="ts">
   import Card from './Card.svelte'
   import { LANE_TONE, laneWeights } from './lanes'
-  import { brokenEntries, groupByStatus, runnerBanner, stepLine, STATUS_LABELS, STATUSES } from './board'
+  import { brokenEntries, groupByStatus, laneCards, laneOf, LANES, runnerBanner, stepLine, STATUS_LABELS } from './board'
   import { columnMark, dropResult, liveDrag, refusalText, type CardDrag } from './drag'
   import { filterBySearch } from './jump'
   import { contextOf, filterByProject } from './projects'
@@ -33,7 +33,7 @@
 
   function over(e: DragEvent, status: Status) {
     if (!drag) return // a file or anything else: not ours
-    if (drag.from !== status) e.preventDefault() // lets the drop happen, and shows the refusal
+    if (laneOf(drag.from) !== laneOf(status)) e.preventDefault() // lets the drop happen, and shows the refusal
     if (e.dataTransfer) e.dataTransfer.dropEffect = columnMark({ ...drag, over: status }, status) === 'no' ? 'none' : 'move'
     if (drag.over !== status) drag.over = status
   }
@@ -64,8 +64,9 @@
   const groups = $derived(groupByStatus(entries))
   const broken = $derived(brokenEntries(entries))
   const runnerText = $derived(runnerBanner(runner))
+  const lanes = $derived(laneCards(groups))
   const weights = $derived(
-    laneWeights(Object.fromEntries(STATUSES.map((s) => [s, groups[s].length])) as Record<Status, number>),
+    laneWeights(Object.fromEntries(LANES.map((l, i) => [l.status, lanes[i].length])) as Record<Status, number>),
   )
   const problemsById = $derived(
     new Map(entries.flatMap((e) => (e.kind === 'ok' ? [[e.ticket.id, e.problems] as const] : []))),
@@ -88,7 +89,8 @@
 {/if}
 
 <div class="board">
-  {#each STATUSES as status (status)}
+  {#each LANES as lane, i (lane.status)}
+    {@const status = lane.status}
     {@const mark = columnMark(drag, status)}
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <section
@@ -101,14 +103,14 @@
       ondrop={(e) => drop(e, status)}
     >
       <h2>
-        <span class="label tone-{LANE_TONE[status]}">{STATUS_LABELS[status].toLowerCase()}</span>
-        <span class="count">{groups[status].length}</span>
+        <span class="label tone-{LANE_TONE[status]}">{lane.label}</span>
+        <span class="count">{lanes[i].length}</span>
       </h2>
       {#if mark === 'no' && drag}
         <p class="refusal" role="status">{refusalText(drag)}</p>
       {/if}
       <div class="cards">
-        {#each groups[status] as ticket (ticket.id)}
+        {#each lanes[i] as ticket (ticket.id)}
           <Card
             {ticket}
             problems={problemsById.get(ticket.id) ?? []}

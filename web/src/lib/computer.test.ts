@@ -1,3 +1,4 @@
+import rust from '../../../src/tui/view/overlay.rs?raw'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('./token', () => ({ getToken: () => 'tok' }))
@@ -160,9 +161,11 @@ describe('the add form', () => {
     expect(stepLine({ what: 'ssh', ok: false, text: 'ssh needs a key' })).toBe('✗ ssh needs a key')
     expect(stepLine({ what: 'token', ok: null, text: 'x' })).toBe('· x')
     const failed = { ok: false, steps: [], advice: null }
-    expect(checkSummary(failed, false)).toMatch(/nothing was saved/)
-    expect(checkSummary(failed, true)).toMatch(/Saved, although/)
-    expect(checkSummary({ ...failed, ok: true }, true)).toMatch(/passed/)
+    // the terminal app's words (computer_lines in src/tui/view/overlay.rs)
+    expect(checkSummary(failed, false)).toBe('not saved: the check failed')
+    expect(checkSummary(failed, true)).toBe('saved, although the check failed')
+    expect(checkSummary({ ...failed, ok: true }, true)).toBe('saved')
+    for (const ok of [true, false]) for (const saved of [true, false]) expect(rust).toContain(`"${checkSummary({ ...failed, ok }, saved)}"`)
   })
 })
 

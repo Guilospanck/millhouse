@@ -134,6 +134,14 @@ describe('keymap', () => {
     expect(isMac({ platform: 'Win32' })).toBe(false)
     expect(isMac({ userAgentData: { platform: 'Linux' }, platform: 'MacIntel' })).toBe(false)
   })
+  it("help rows come in the terminal app's order", () => {
+    const block = rust.slice(rust.indexOf('pub const KEYS'), rust.indexOf('];', rust.indexOf('pub const KEYS')))
+    const order = [...block.matchAll(/\(\s*"([^"]+)",/g)].map((m) => m[1])
+    order.splice(order.indexOf('enter') + 1, 0, 'shift-enter')
+    const web = KEY_HELP.map((r) => r.label).filter((l) => order.includes(l))
+    expect(web.length).toBeGreaterThan(20)
+    expect(web).toEqual(order.filter((l) => web.includes(l)))
+  })
   it('help lists exactly the bound keys', () => {
     const helped = (mac: boolean) => new Set(helpFor(mac).flatMap((r) => r.keys))
     const bound = (mac: boolean) =>

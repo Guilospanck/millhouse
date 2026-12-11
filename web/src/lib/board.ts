@@ -20,6 +20,30 @@ export const STATUS_LABELS: Record<Status, string> = {
   done: 'Done',
 }
 
+/**
+ * The board's lanes, as the terminal app draws them (src/tui/view/board.rs `LANES`, `lane_of`
+ * in src/tui/actions/moves.rs): blocked cards wait for the owner too, so they share the needs
+ * you lane. `status` is what a card dropped on the lane would take.
+ */
+export const LANES: { status: Status; label: string; has: Status[] }[] = [
+  { status: 'needs_you', label: 'needs you', has: ['needs_you', 'blocked'] },
+  { status: 'working', label: 'working', has: ['working'] },
+  { status: 'queued', label: 'queued', has: ['queued'] },
+  { status: 'in_review', label: 'in review', has: ['in_review'] },
+  { status: 'backlog', label: 'backlog', has: ['backlog'] },
+  { status: 'done', label: 'done', has: ['done'] },
+]
+
+/** The lane a status is drawn in (`lane_of`). */
+export function laneOf(s: Status): number {
+  return LANES.findIndex((l) => l.has.includes(s))
+}
+
+/** The cards of each lane, in lane order. */
+export function laneCards(groups: Record<Status, Ticket[]>): Ticket[][] {
+  return LANES.map((l) => l.has.flatMap((s) => groups[s]))
+}
+
 const PRIORITY_RANK: Record<Priority, number> = { urgent: 0, high: 1, normal: 2, low: 3 }
 
 function compare(a: Ticket, b: Ticket): number {

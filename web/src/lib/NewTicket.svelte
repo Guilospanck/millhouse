@@ -1,6 +1,8 @@
 <script lang="ts">
   import Cycle from './Cycle.svelte'
   const PRIORITIES = ['urgent', 'high', 'normal', 'low'] as const
+  /** Where the ticket runs, as the terminal app's form says (`COMPUTER_NOTE`). */
+  const COMPUTER_NOTE = 'this Mac / any free'
   import { dialogFocus } from './dialog-focus'
   import { createTicket } from './api'
   import { confirmDiscard, parseTags } from './board'
@@ -55,9 +57,15 @@
   const projectError = $derived(unknownProject(project, projects.map((p) => p.name)))
   const ready = $derived(title.trim() !== '' && project.trim() !== '' && projectError === null)
 
-  /** Enter in the description adds a line; Cmd or Ctrl with Enter saves from any field. */
+  /**
+   * As in the terminal app's form: enter saves from any field (shift-enter or alt-enter adds a
+   * line to the description), and ctrl-s saves.
+   */
   function onformkey(e: KeyboardEvent) {
-    if (e.key !== 'Enter' || !(e.metaKey || e.ctrlKey) || e.defaultPrevented) return
+    if (e.defaultPrevented || e.isComposing) return
+    const save = (e.key === 's' || e.key === 'S') && (e.ctrlKey || e.metaKey) && !e.altKey
+    const enter = e.key === 'Enter' && !e.shiftKey && !e.altKey
+    if (!save && !enter) return
     e.preventDefault()
     e.stopPropagation()
     form?.requestSubmit()
@@ -109,18 +117,25 @@
       </div>
       {#if projectError && !pickerOpen}<p class="err" role="alert">{projectError}</p>{/if}
       <label class="row"><span class="lab">tags</span><input class="fld" placeholder="comma separated" bind:value={tags} /></label>
-      <div class="row"><span class="lab">priority</span><Cycle values={PRIORITIES} value={priority} label="Priority" onchange={(v) => (priority = v as Priority)} /></div>
       <label class="row"><span class="lab">description</span><textarea class="fld sans" rows="6" bind:value={description}></textarea></label>
+      <div class="row"><span class="lab">priority</span><Cycle values={PRIORITIES} value={priority} label="Priority" onchange={(v) => (priority = v as Priority)} /></div>
+      <div class="row"><span class="lab">computer</span><span class="faint">{COMPUTER_NOTE}</span></div>
       {#if error}<p class="err" role="alert">{error}</p>{/if}
       <div class="dfoot">
-        <span><kbd>tab</kbd> next field · <kbd>⌘⏎</kbd> creates · <kbd>esc</kbd> cancels</span>
+        <span><kbd>tab</kbd> next field · <kbd>enter</kbd> saves · <kbd>ctrl-s</kbd> saves · <kbd>esc</kbd> cancels</span>
         <span class="btns">
           <button type="button" class="btn" onclick={cancel}>cancel <span class="k">esc</span></button>
           <button type="submit" class="btn go" disabled={!ready || busy}>
-            {busy ? 'creating...' : 'create'} <span class="k">⌘⏎</span>
+            {busy ? 'creating...' : 'create'} <span class="k">⏎</span>
           </button>
         </span>
       </div>
     </form>
   </Pane>
 </div>
+
+<style>
+  .faint {
+    color: var(--faint);
+  }
+</style>

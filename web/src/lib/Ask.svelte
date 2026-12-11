@@ -48,9 +48,9 @@
     void send(choice)
   }
 
-  /** Enter in the answer box adds a line; Cmd or Ctrl with Enter sends it. */
+  /** As in the terminal app's answer box: enter sends; shift-enter or alt-enter adds a line. */
   function onanswerkey(e: KeyboardEvent) {
-    if (e.key !== 'Enter' || !(e.metaKey || e.ctrlKey) || e.defaultPrevented || sending) return
+    if (e.key !== 'Enter' || e.shiftKey || e.altKey || e.isComposing || e.defaultPrevented || sending) return
     e.preventDefault()
     e.stopPropagation()
     void send(null)
@@ -103,8 +103,8 @@
           disabled={sending}
         ></textarea>
         <div class="foot">
-          <span class="hint">{askHint(q.choices.length)}</span>
-          <button type="button" class="send" disabled={sending} onclick={() => send(null)}>send ⌘⏎</button>
+          <span class="hint">{askHint(q.choices.length)} · enter sends · shift-enter new line</span>
+          <button type="button" class="send" disabled={sending} onclick={() => send(null)}>send ⏎</button>
         </div>
         {#if error}<p class="error" role="alert">{error}</p>{/if}
       </div>

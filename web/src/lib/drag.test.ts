@@ -42,3 +42,11 @@ describe('liveDrag', () => {
     expect(liveDrag(null, [])).toBeNull()
   })
 })
+
+describe('the lanes', () => {
+  it('a blocked card over the needs you lane is over its own lane: no mark, no move', () => {
+    expect(columnMark(d('needs_you', 'blocked'), 'needs_you')).toBeNull()
+    expect(dropResult(d('needs_you', 'blocked'))).toBeNull()
+    expect(columnMark(d('needs_you', 'queued'), 'needs_you')).toBe('no')
+  })
+})
