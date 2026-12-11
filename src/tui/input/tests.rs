@@ -656,6 +656,18 @@ fn capital_d_removes_on_the_projects_part_only() {
     assert!(KEYS.iter().any(|(key, _)| *key == "D"));
 }
 
+#[test]
+fn capital_c_adds_a_computer_on_the_projects_part_only() {
+    assert_eq!(
+        key_action(k('C'), ctx(Part::Left)),
+        Some(Action::AddComputer)
+    );
+    for p in [Part::Board, Part::Details, Part::Live] {
+        assert_eq!(key_action(k('C'), ctx(p)), None, "{p:?}");
+    }
+    assert!(KEYS.iter().any(|(key, _)| *key == "C"));
+}
+
 /// `docs/parity.json` names every `Action` variant once, with its web side.
 #[test]
 fn parity_list_names_every_action() {

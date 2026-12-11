@@ -31,7 +31,12 @@ type Hint = &'static [(&'static str, &'static str)];
 const GLOBAL: Hint = &[("n", "next needs you"), ("⌘K", "jump")];
 const TAIL_FOCUS: Hint = &[("z", "zoom"), ("q", "quit"), ("?", "keys")];
 const TAIL_ZOOM: Hint = &[("z/esc", "unzoom"), ("q", "quit"), ("?", "keys")];
-const LEFT: Hint = &[("J/K", "project"), ("N", "new project"), ("e", "playbook")];
+const LEFT: Hint = &[
+    ("J/K", "project"),
+    ("N", "new project"),
+    ("C", "add computer"),
+    ("e", "playbook"),
+];
 const BOARD: Hint = &[
     ("H/L", "move card"),
     ("Q", "queue"),
@@ -217,6 +222,27 @@ mod tests {
         assert!(!hint_for(Screen::Focus(Part::Board), &a).contains(&d));
         a.project = None;
         assert!(!hint_for(Screen::Focus(Part::Left), &a).contains(&d));
+    }
+
+    #[test]
+    fn left_part_hints_add_computer_and_only_there() {
+        let c = ("C", "add computer");
+        let mut a = app("https://github.com/acme/widgets.git");
+        assert!(hint_for(Screen::Focus(Part::Left), &a).contains(&c));
+        assert!(hint_for(Screen::Zoom(Part::Left), &a).contains(&c));
+        a.project = None;
+        assert!(hint_for(Screen::Focus(Part::Left), &a).contains(&c));
+        for p in [Part::Board, Part::Details, Part::Live] {
+            assert!(!hint_for(Screen::Focus(p), &a).contains(&c), "{p:?}");
+        }
+        // after new project and remove project, before the playbook
+        a.project = Some("proj".into());
+        let keys: Vec<_> = hint_for(Screen::Focus(Part::Left), &a)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        let at = |k: &str| keys.iter().position(|x| *x == k).unwrap();
+        assert!(at("N") < at("D") && at("D") < at("C") && at("C") < at("e"));
     }
 
     #[test]

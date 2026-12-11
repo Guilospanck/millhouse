@@ -80,7 +80,8 @@ pub enum Action {
     StartServer,
     /// Open the MCP panel.
     Mcp,
-    /// The jump box's `add computer`: the form that checks and saves one.
+    /// `C` on the projects part, or the jump box's `add computer`: the form that checks
+    /// and saves one.
     AddComputer,
     /// The jump box's `remove computer <name>`: asks, then takes it off the list.
     RemoveComputer(String),
@@ -120,6 +121,10 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     ("J / K", "next / previous project"),
     ("D", "on the projects part: remove the project (asks first)"),
+    (
+        "C",
+        "on the projects part: add a computer (checks it over ssh, then saves it)",
+    ),
     ("tab", "next agent"),
     (
         "ctrl-h/j/k/l",
@@ -257,6 +262,7 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
             'N' if ctx.focus == Part::Left => NewProject,
             'R' => RefreshAgents,
             'D' if ctx.focus == Part::Left => RemoveProject,
+            'C' if ctx.focus == Part::Left => AddComputer,
             // the agents view's keys are its own: `H`/`L` move cards from the other parts only
             'H' | 'L' if on_live => return None,
             'H' => MoveCard(Dir::Left),
