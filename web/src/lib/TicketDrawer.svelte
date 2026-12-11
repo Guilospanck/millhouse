@@ -474,7 +474,7 @@
       <textarea class="sans" rows="6" aria-label="Description" bind:value={description}></textarea>
       <div class="row">
         <button type="button" class="btn primary" disabled={!hasEdits || busy || projectError !== null} onclick={save}>save</button>
-        <button type="button" class="btn" disabled={!hasEdits || busy} onclick={() => fromTicket(current)}>revert</button>
+        <button type="button" class="btn" disabled={!hasEdits || busy} onclick={() => { fromTicket(current); statusChoice = current.status }}>revert</button>
       </div>
     </div>
   </Pane>

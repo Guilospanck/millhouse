@@ -161,7 +161,9 @@ notes_args=()
 gh release create "$tag" "$repo"/dist/*.tar.gz "$repo"/dist/*.sha256 \
   --target "$(git rev-parse HEAD)" \
   --title "$tag" ${notes_args[@]+"${notes_args[@]}"} --generate-notes
-git fetch --quiet origin "refs/tags/$tag:refs/tags/$tag"
+# nothing below needs the tag locally: a failed fetch must not stop the tap update
+git fetch --quiet origin "refs/tags/$tag:refs/tags/$tag" ||
+  echo "warning: could not fetch tag $tag; run: git fetch origin tag $tag" >&2
 
 say "Homebrew tap"
 git clone --quiet "git@github.com:$tap_repo.git" "$tmp/tap"

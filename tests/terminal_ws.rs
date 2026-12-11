@@ -312,7 +312,15 @@ async fn far_oversized_input_closes_1009() {
     let s = Server::new(ECHO);
     let path = s.path(&s.ticket()).await;
     let mut ws = s.connect(&path, None).await.unwrap();
-    ws.send(Message::binary(vec![b'a'; 300000])).await.unwrap();
+    // The server may refuse and close while this large frame is still being written; the
+    // write then fails with a reset, which is the same refusal seen from this side.
+    if let Err(e) = ws.send(Message::binary(vec![b'a'; 300000])).await {
+        assert!(
+            matches!(&e, WsError::Io(io) if io.kind() == std::io::ErrorKind::ConnectionReset),
+            "{e:?}"
+        );
+        return;
+    }
     let (_, code) = close_code(&mut ws).await;
     assert_eq!(code, Some(CloseCode::Size));
 }

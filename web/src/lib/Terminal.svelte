@@ -256,6 +256,9 @@
 
     const input = term.onData((d) => {
       if (ws?.readyState !== WebSocket.OPEN) return
+      // typing here claims the size again, also after another viewer took it by typing
+      // (the server ignores the claim from the viewer that already owns it)
+      if (owns) ws.send(focusFrame(true))
       for (const c of chunks(new TextEncoder().encode(d))) ws.send(c as Uint8Array<ArrayBuffer>)
     })
     const onResize = debounce(layout, 100)
