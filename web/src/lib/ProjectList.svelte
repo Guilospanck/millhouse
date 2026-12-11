@@ -13,7 +13,6 @@
     projects,
     selected = null,
     onselect,
-    onpart = () => {},
     onaction = () => {},
     onnew = () => {},
     compact = false,
@@ -21,8 +20,6 @@
     projects: ProjectEntry[]
     selected?: string | null
     onselect: (name: string | null) => void
-    /** A click anywhere on the list. */
-    onpart?: () => void
     /** An item of a project's actions menu. */
     onaction?: (name: string, action: ProjectAction) => void
     /** The `N new project` row. */
@@ -76,16 +73,16 @@
 
 <svelte:window onclick={(e) => menuFor !== null && !(e.target as Element | null)?.closest?.('.row') && closeMenu(false)} />
 
-<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-<nav bind:this={nav} class="projects" class:compact aria-label="Projects" onclick={onpart}>
+<nav bind:this={nav} class="projects" class:compact aria-label="Projects">
   {#if compact}
-    <button type="button" class="ctile" class:on={selected === null} aria-pressed={selected === null} aria-label="all projects" onclick={() => onselect(null)}>
+    <button type="button" class="ctile" data-row="" class:on={selected === null} aria-pressed={selected === null} aria-label="all projects" onclick={() => onselect(null)}>
       <span class="dot">{selected === null ? '●' : '○'}</span>
     </button>
     {#each projects as p (p.name)}
       <button
         type="button"
         class="ctile"
+        data-row={p.name}
         class:on={selected === p.name}
         aria-pressed={selected === p.name}
         aria-label={markText(p) ? `${p.name}, ${markText(p)}` : p.name}
@@ -99,7 +96,7 @@
       </button>
     {/each}
   {:else}
-  <button type="button" class="all" class:on={selected === null} aria-pressed={selected === null} onclick={() => onselect(null)}>
+  <button type="button" class="all" data-row="" class:on={selected === null} aria-pressed={selected === null} onclick={() => onselect(null)}>
     <span class="dot">{selected === null ? '●' : '○'}</span> <span class="name">all</span>
   </button>
   {#each projects as p (p.name)}
@@ -107,6 +104,7 @@
       <button
         type="button"
         class="pick"
+        data-row={p.name}
         class:on={selected === p.name}
         aria-pressed={selected === p.name}
         title={p.problem ?? p.description ?? undefined}

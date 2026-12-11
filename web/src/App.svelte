@@ -8,6 +8,8 @@
   import { clampEdge, closesDetails, DEFAULT_LAYOUT, focusOn, isDefault, NEEDS_WIDE, pageGrid, PARTS, readLayout, resetEdge, resize, toggle, visible, writeLayout, zoomed, zoomToggle } from './lib/layout'
   import type { Edge, Layout } from './lib/layout'
   import { answerKeysOn } from './lib/question'
+  import { enterClicks, rowFocus, strayFocus } from './lib/part-focus'
+  import type { RowKeys } from './lib/part-focus'
   import type { Part } from './lib/board-nav'
   import { isKeyboardControl, isMac, isTextTarget, keyAction } from './lib/keymap'
   import type { WebAction } from './lib/keymap'
@@ -30,7 +32,7 @@
   import { confirmDiscard, groupByStatus, safePrUrl } from './lib/board'
   import { latestWins } from './lib/latest'
   import { filterByProject } from './lib/projects'
-  import { dialogFocus } from './lib/dialog-focus'
+  import { dialogFocus, restoringFocus } from './lib/dialog-focus'
   import JumpBox from './lib/JumpBox.svelte'
   import KeysOverlay from './lib/KeysOverlay.svelte'
   import NewProject from './lib/NewProject.svelte'
@@ -326,6 +328,44 @@
     inSession = false
   }
 
+  /** A part's hide glyph: the click neither selects the part going away nor leaves the browser's focus on it. */
+  function hideClick(p: Part) {
+    return (e: MouseEvent) => {
+      e.stopPropagation()
+      hidePart(p)
+    }
+  }
+  const keepFocus = (e: MouseEvent) => e.preventDefault()
+
+  /** The browser's focus came into a part: the owner chose it (a field, Tab), unless a closing box gives the focus back. */
+  function focusIn(p: Part) {
+    if (!restoringFocus()) part(p)
+  }
+
+  /** What the last mouse or touch press was on: a control it focused is not one the keyboard reached. */
+  let pressed: EventTarget | null = null
+
+  /** The selected row of each part with rows, as its button's `data-row`. */
+  const rowKeys = $derived<RowKeys>({ board: cursorId, agents: agentSel, projects: projectFilter ?? '' })
+
+  // The browser's focus follows the selected part: a click can have left it in another part
+  // (a project row, a field), where Enter and typed text would still go.
+  $effect(() => {
+    const el = document.activeElement
+    if (strayFocus(el, focus)) (el as HTMLElement).blur()
+  })
+
+  // ...and the selected row: after the keys move a selection, the row a click focused hands
+  // the focus to the selected one, so its focus ring and Enter agree with the highlight.
+  $effect(() => {
+    const el = document.activeElement as HTMLElement | null
+    const to = rowFocus(el, rowKeys)
+    if (to === undefined) return
+    const next = to === null ? null : el?.closest('[data-part]')?.querySelector<HTMLElement>(`[data-row="${CSS.escape(to)}"]`)
+    if (next) next.focus({ preventScroll: true })
+    else el?.blur()
+  })
+
   /** A project change: the cursor (and, from a project row, the agent) is reset as `step_left` / `step_project` do. */
   function changeProject(next: string | null, by: 'row' | 'step') {
     if (next === projectFilter) return
@@ -364,8 +404,10 @@
   const mac = typeof navigator === 'undefined' ? false : isMac(navigator as never)
 
   function onkeydown(e: KeyboardEvent) {
-    // Enter on a focused button or link is its own click.
-    if (e.key === 'Enter' && (e.target as Element | null)?.closest?.('button, a')) return
+    // Tab moves the focus by keyboard: what it reaches was not pressed.
+    if (e.key === 'Tab') pressed = null
+    // Enter on a focused button or link is its own click, but on the selected row it is the page's Enter.
+    if (e.key === 'Enter' && enterClicks(e.target as Element | null, rowKeys)) return
     // Escape leaves the zoom first (the terminal app's `esc`), also from a field of the zoomed part.
     if (e.key === 'Escape' && zoom !== null && !inSession && overlay === null && !creating && !creatingProject && !e.defaultPrevented) {
       e.preventDefault()
@@ -378,7 +420,9 @@
     const action = keyAction(e, {
       focus,
       inSession,
-      typing: isTextTarget(document.activeElement as Element | null) || isKeyboardControl(document.activeElement as Element | null),
+      typing:
+        isTextTarget(document.activeElement as Element | null) ||
+        isKeyboardControl(document.activeElement as Element | null, !!document.activeElement?.contains(pressed as Node | null)),
       overlay: overlay !== null || creating || creatingProject,
       mac,
       singleKeys,
@@ -860,7 +904,7 @@
   )
 </script>
 
-<svelte:window {onkeydown} />
+<svelte:window {onkeydown} onpointerdowncapture={(e) => (pressed = e.target)} />
 
 <main
   bind:this={mainEl}
@@ -881,20 +925,22 @@
   style:--det-r={grid.cells.drawer?.row}
 >
   <div class="layout">
+    <!-- A click or the browser's focus anywhere in a part selects it. -->
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+    <div class="part" data-part="projects" onclick={() => part('projects')} onfocusin={() => focusIn('projects')}>
     <Pane
       class="rail {grid.cells.projects ? '' : 'off'}"
       title={narrow ? '⌂' : 'projects'}
       label="projects"
       focused={focus === 'projects'}
     >
-      {#snippet right()}{#if !narrow}<button type="button" class="hk" title="hide the projects part ([)" aria-label="Hide the projects part" onclick={() => hidePart('projects')}>[</button>{/if}{/snippet}
+      {#snippet right()}{#if !narrow}<button type="button" class="hk" title="hide the projects part ([)" aria-label="Hide the projects part" onmousedown={keepFocus} onclick={hideClick('projects')}>[</button>{/if}{/snippet}
       <div class="railbody">
         <ProjectList
           {projects}
           selected={projectFilter}
           onselect={(n) => changeProject(n, 'row')}
           onaction={projectAction}
-          onpart={() => part('projects')}
           onnew={() => (creatingProject = true)}
           compact={narrow}
         />
@@ -902,6 +948,9 @@
         <Usage reading={usage} {cost} {now} compact={narrow} />
       </div>
     </Pane>
+    </div>
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+    <div class="part" data-part="board" onclick={() => part('board')} onfocusin={() => focusIn('board')}>
     <Pane
       class="boardpane {overlay?.kind === 'playbook' ? 'tall' : ''} {grid.cells.board ? '' : 'off'}"
       title="board"
@@ -917,7 +966,7 @@
           placeholder="/ search"
           aria-label="Search"
           autocomplete="off"
-        />{#if !narrow}<button type="button" class="hk" title="hide the board (-)" aria-label="Hide the board" onclick={() => hidePart('board')}>-</button>{/if}
+        />{#if !narrow}<button type="button" class="hk" title="hide the board (-)" aria-label="Hide the board" onmousedown={keepFocus} onclick={hideClick('board')}>-</button>{/if}
       {/snippet}
       <div class="body">
         {#if stream === 'unauthorized'}
@@ -952,15 +1001,15 @@
         {search}
         selectedId={cursorId}
         onselect={pick}
-        onpart={() => part('board')}
         onmove={(t, to) => void move(t, to)}
       />
         </div>
       </div>
     </Pane>
+    </div>
     {#if overlay?.kind !== 'playbook' && visible(eff, 'agents')}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-        <div class="part agents-cell" class:off={!grid.cells.agents} onclick={() => { focus = 'agents'; if (inSession) refocus++ }}>
+        <div class="part agents-cell" data-part="agents" class:off={!grid.cells.agents} onclick={() => { focus = 'agents'; if (inSession) refocus++ }} onfocusin={() => restoringFocus() || (focus = 'agents')}>
           <Agents
             bind:this={agentsView}
             {rows}
@@ -992,7 +1041,7 @@
 {#if selected?.kind === 'ok'}
   {#if narrow}<div class="detscrim" role="presentation" onclick={() => confirmDiscard(drawerDirty) && (selectedId = null)}></div>{/if}
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-  <div class="part" class:off={!narrow && !grid.cells.drawer} onclick={() => part('drawer')}>
+  <div class="part" data-part="drawer" class:off={!narrow && !grid.cells.drawer} onclick={() => part('drawer')} onfocusin={() => focusIn('drawer')}>
   <TicketDrawer
     ticket={selected.ticket}
     {projects}

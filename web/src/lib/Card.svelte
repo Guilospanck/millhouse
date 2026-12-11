@@ -55,6 +55,7 @@
 
 <button
   class="card"
+  data-row={ticket.id}
   class:selected
   class:dragging
   style="--bar: var(--{LANE_TONE[ticket.status] === 'text' ? 'faint' : LANE_TONE[ticket.status]})"

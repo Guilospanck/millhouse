@@ -180,4 +180,7 @@ describe('isKeyboardControl', () => {
     expect(isKeyboardControl(el(true, false, true))).toBe(false)
     expect(isKeyboardControl(null)).toBe(false)
   })
+  it('a control the mouse focused does not count, though a key made it :focus-visible', () => {
+    expect(isKeyboardControl(el(true, true, true), true)).toBe(false)
+  })
 })

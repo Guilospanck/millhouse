@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { dialogFocus } from './dialog-focus'
+import { dialogFocus, restoringFocus } from './dialog-focus'
 
 const el = (log: string[], name: string, connected = true) => ({ focus: () => log.push(name), isConnected: connected })
 
@@ -16,5 +16,14 @@ describe('dialogFocus', () => {
     const node = { ...el(log, 'node'), querySelector: () => null }
     dialogFocus(node, () => el(log, 'opener', false)).destroy()
     expect(log).toEqual(['node'])
+  })
+  it('says it is giving the focus back only while it does', () => {
+    const seen: boolean[] = []
+    const node = { focus: () => {}, querySelector: () => null }
+    const a = dialogFocus(node, () => ({ focus: () => seen.push(restoringFocus()) }))
+    seen.push(restoringFocus())
+    a.destroy()
+    seen.push(restoringFocus())
+    expect(seen).toEqual([false, true, false])
   })
 })

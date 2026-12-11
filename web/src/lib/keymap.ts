@@ -176,13 +176,15 @@ export function isTextTarget(
 
 /**
  * A control (button, link, radio) that the keyboard Tab reached inside the details part: the
- * board keys must not act from there, as the control has its own keys. A mouse click does
- * not count (it is not `:focus-visible`), so the details' own keys still work after one.
+ * board keys must not act from there, as the control has its own keys. A control the mouse
+ * focused (`clicked`) does not count, so the page's keys still work after a click; the
+ * browser makes it `:focus-visible` at the first key, so that alone cannot tell.
  */
 export function isKeyboardControl(
   el: { closest?: (s: string) => unknown; matches?: (s: string) => boolean } | null,
+  clicked = false,
 ): boolean {
-  if (!el?.closest) return false
+  if (clicked || !el?.closest) return false
   if (!el.closest('.drawer')) return false
   if (!el.closest('button, a, [role="radio"], [role="radiogroup"], [role="switch"]')) return false
   return Boolean(el.matches?.(':focus-visible'))

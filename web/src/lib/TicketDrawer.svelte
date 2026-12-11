@@ -560,8 +560,7 @@
   .drawer > :global(*) {
     flex-shrink: 0;
   }
-  .drawer.on,
-  .drawer:focus-within {
+  .drawer.on {
     border-color: var(--focus);
   }
   .drawer.dragging {

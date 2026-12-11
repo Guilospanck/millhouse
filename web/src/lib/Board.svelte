@@ -15,7 +15,6 @@
     search = '',
     selectedId = null,
     onselect,
-    onpart = () => {},
     onmove = () => {},
   }: {
     entries: TicketEntry[]
@@ -26,8 +25,6 @@
     search?: string
     selectedId?: string | null
     onselect: (id: string) => void
-    /** A click anywhere on the board. */
-    onpart?: () => void
     /** A card dropped on a column that accepts it. */
     onmove?: (t: Ticket, to: Status) => void
   } = $props()
@@ -90,8 +87,7 @@
   </div>
 {/if}
 
-<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-<div class="board" onclick={onpart}>
+<div class="board">
   {#each STATUSES as status (status)}
     {@const mark = columnMark(drag, status)}
     <!-- svelte-ignore a11y_no_static_element_interactions -->

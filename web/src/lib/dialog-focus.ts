@@ -10,13 +10,30 @@ interface Scope extends Focusable {
   querySelector: (s: string) => Focusable | null
 }
 
+let restoring = false
+
+/**
+ * True while a closing dialog gives the focus back. The page's parts select themselves when
+ * the focus comes into them; this focus is not the owner choosing a part, and what the
+ * dialog did (a jump to a ticket, a session) may have selected another one.
+ */
+export function restoringFocus(): boolean {
+  return restoring
+}
+
 /** Svelte action: focus the first control of `node` (else `node` itself); on destroy, focus what had it before. */
 export function dialogFocus(node: Scope, active: () => Focusable | null = () => document.activeElement as Focusable | null) {
   const before = active()
   ;(node.querySelector(FIRST) ?? node).focus()
   return {
     destroy() {
-      if (before && before.isConnected !== false) before.focus()
+      if (!before || before.isConnected === false) return
+      restoring = true
+      try {
+        before.focus()
+      } finally {
+        restoring = false
+      }
     },
   }
 }

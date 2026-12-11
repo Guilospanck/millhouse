@@ -62,12 +62,12 @@
 </script>
 
 <Pane title={compact ? `agents ${rows.length}` : 'agents'} {focused} class="agentspane">
-  {#snippet right()}{#if ontoggle}<button type="button" class="toggle" aria-expanded={!compact} onclick={ontoggle}>= {compact ? 'expand' : 'collapse'}</button>{:else if onhide}<button type="button" class="toggle" title="hide the agents part (=)" aria-label="Hide the agents part" onclick={(e) => { e.stopPropagation(); onhide() }}>=</button>{:else}={/if}{/snippet}
+  {#snippet right()}{#if ontoggle}<button type="button" class="toggle" aria-expanded={!compact} onclick={ontoggle}>= {compact ? 'expand' : 'collapse'}</button>{:else if onhide}<button type="button" class="toggle" title="hide the agents part (=)" aria-label="Hide the agents part" onmousedown={(e) => e.preventDefault()} onclick={(e) => { e.stopPropagation(); onhide() }}>=</button>{:else}={/if}{/snippet}
   {#if compact}
     <div class="strip" role="list" aria-label="Agents">
       {#if rows.length === 0}<span class="none">no agents</span>{/if}
       {#each rows as r (r.ticket)}
-        <button type="button" class="chip" class:on={r.ticket === sel} aria-pressed={r.ticket === sel} onclick={() => onselect(r.ticket)}>
+        <button type="button" class="chip" data-row={r.ticket} class:on={r.ticket === sel} aria-pressed={r.ticket === sel} onclick={() => onselect(r.ticket)}>
           <span style:color={COLOR[r.mark]}>{MARK_GLYPH[r.mark]}</span> <span class="id">{r.ticket}</span> <span class="cstep">{r.stepLine}</span>
         </button>
       {/each}
@@ -79,7 +79,7 @@
         {#if rows.length === 0}<p class="none">no agents</p>{/if}
         {#each rows as r, i (r.ticket)}
           {#if starts.has(i)}<h3>this Mac › {r.project}</h3>{/if}
-          <button type="button" class="agent" class:on={r.ticket === sel} aria-pressed={r.ticket === sel} onclick={(e) => pick(e, r.ticket)}>
+          <button type="button" class="agent" data-row={r.ticket} class:on={r.ticket === sel} aria-pressed={r.ticket === sel} onclick={(e) => pick(e, r.ticket)}>
             <span class="line1">
               <span class="glyph" style:color={COLOR[r.mark]}>{MARK_GLYPH[r.mark]}</span>
               <span class="id">{r.ticket}</span>
