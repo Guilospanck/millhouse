@@ -197,6 +197,12 @@ pub enum Msg {
         ticket: String,
         step: super::actions::PasteStep,
     },
+    /// The add computer form's check is done: what it found and whether the computer was
+    /// saved, or why nothing could be tried (a bad field, the file).
+    ComputerCheck {
+        name: String,
+        result: Result<(crate::computers::check::Check, bool), String>,
+    },
     /// A page of the saved step the reader shows: `Ok` is the events and the `after` for
     /// the next page when more remain.
     ReaderPage {
@@ -224,6 +230,8 @@ pub enum DoneKind {
     Token,
     /// A project removal; its text is the project's name.
     Remove,
+    /// A computer taken off `computers.toml`; its text is the computer's name.
+    ComputerRemoved,
 }
 
 pub use crate::backoff::Backoff;

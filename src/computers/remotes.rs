@@ -252,11 +252,9 @@ impl Remotes {
         *lock(&self.inner.ssh_program) = program.into();
     }
 
-    /// The check a computer goes through before it is added.
-    pub async fn check(&self, c: &Computer) -> super::check::Check {
-        let program = lock(&self.inner.ssh_program).clone();
-        let runner = super::Runner::for_computer(c).with_ssh_program(&program);
-        super::check::check_with(c, &runner, super::CALL_LIMIT).await
+    /// The program the add check runs as `ssh`.
+    pub fn ssh_program(&self) -> String {
+        lock(&self.inner.ssh_program).clone()
     }
 
     pub fn home(&self) -> &std::path::Path {

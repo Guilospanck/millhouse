@@ -316,6 +316,18 @@
       "action": "Mcp",
       "web": "later",
       "why": "batch 2: the MCP panel needs routes for register, osh start and stop"
+    },
+    {
+      "action": "AddComputer",
+      "web": "other",
+      "how": "the jump box's add computer, or + add computer under the computers list: the same check over ssh, then save (or save anyway)",
+      "where": "web/src/lib/AddComputer.svelte"
+    },
+    {
+      "action": "RemoveComputer",
+      "web": "other",
+      "how": "the jump box's remove computer <name>, or the × on a computer's row; asks first",
+      "where": "web/src/lib/RemoveComputer.svelte"
     }
   ],
   "web_only_keys": [
@@ -389,6 +401,16 @@
       "rule": "layout",
       "rust": "src/tui/layout.rs",
       "web": "web/src/lib/layout.ts"
+    },
+    {
+      "rule": "computer switch (computer <name> in the jump box)",
+      "rust": "src/tui/forms.rs",
+      "web": "web/src/lib/jump.ts"
+    },
+    {
+      "rule": "add computer form and its check",
+      "rust": "src/tui/computer_box.rs",
+      "web": "web/src/lib/computer.ts"
     }
   ]
 }

@@ -665,6 +665,9 @@ fn apply_msg(app: &mut App, ui: &mut Ui, m: Msg) {
             }
         }
         Msg::PanePaste { ticket, step } => paste_step(app, &ticket, step, Instant::now()),
+        Msg::ComputerCheck { name, result } => {
+            super::actions::computer_checked(app, ui, &name, result, Instant::now())
+        }
         m => app.apply(m),
     }
 }
@@ -675,7 +678,10 @@ fn keep_results(rx: &mut mpsc::Receiver<Msg>, app: &mut App, ui: &mut Ui) {
     while let Ok(m) = rx.try_recv() {
         if matches!(
             m,
-            Msg::Done { .. } | Msg::McpStatus { .. } | Msg::PanePaste { .. }
+            Msg::Done { .. }
+                | Msg::McpStatus { .. }
+                | Msg::PanePaste { .. }
+                | Msg::ComputerCheck { .. }
         ) {
             apply_msg(app, ui, m);
         }
@@ -792,7 +798,7 @@ struct Pending {
 
 async fn event_loop(
     mut conn: Connection,
-    computers: Vec<Computer>,
+    mut computers: Vec<Computer>,
     home: std::path::PathBuf,
     mut shift_enter: bool,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
@@ -896,6 +902,18 @@ async fn event_loop(
         if ui.quit {
             break Ok(());
         }
+        if std::mem::take(&mut ui.reload_computers) {
+            // Added or removed here: the list, the jump box and the MCP panel follow.
+            match computers::load(&home) {
+                Ok(mut v) => {
+                    use_running_binary(&mut v, std::env::current_exe());
+                    computers = v;
+                    app.computer_names = computers.iter().map(|c| c.name.clone()).collect();
+                    ui.computers = computers.clone();
+                }
+                Err(e) => app.set_flash(clean(&e), Instant::now()),
+            }
+        }
         if let Some(name) = ui.switch.take() {
             match computers.iter().find(|c| c.name == name) {
                 Some(_) if name == conn.name => {
@@ -964,6 +982,35 @@ async fn event_loop(
                     let _ = tx
                         .send(Msg::Done {
                             kind: DoneKind::Server,
+                            result,
+                        })
+                        .await;
+                });
+                continue;
+            }
+            if let Job::AddComputer { new, anyway } = &job {
+                let (home, new, anyway, tx) = (home.clone(), new.clone(), *anyway, tx.clone());
+                tokio::spawn(async move {
+                    let name = new.name.trim().to_string();
+                    let result = computers::check::check_and_add(&home, &new, anyway, "ssh")
+                        .await
+                        .map(|(_, check, saved)| (check, saved));
+                    let _ = tx.send(Msg::ComputerCheck { name, result }).await;
+                });
+                continue;
+            }
+            if let Job::RemoveComputer { name } = &job {
+                let (home, name, tx) = (home.clone(), name.clone(), tx.clone());
+                tokio::spawn(async move {
+                    let n = name.clone();
+                    let result =
+                        tokio::task::spawn_blocking(move || computers::file::remove(&home, &n))
+                            .await
+                            .unwrap_or_else(|_| Err("the removal failed".into()))
+                            .map(|()| name);
+                    let _ = tx
+                        .send(Msg::Done {
+                            kind: DoneKind::ComputerRemoved,
                             result,
                         })
                         .await;

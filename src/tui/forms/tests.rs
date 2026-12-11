@@ -556,3 +556,37 @@ fn the_wheel_moves_three() {
     j.wheel(&a, false);
     assert_eq!(j.sel, 0);
 }
+
+#[test]
+fn add_and_remove_computer_are_in_the_jump_box() {
+    let mut a = app();
+    a.computer_names = vec!["this Mac".into(), "mini".into()];
+    let j = JumpBox {
+        query: "computer".into(),
+        ..JumpBox::default()
+    };
+    let r: Vec<_> = j
+        .results(&a)
+        .into_iter()
+        .filter(|(s, _, _)| *s == Section::Millhouse)
+        .collect();
+    assert_eq!(
+        r,
+        vec![
+            (
+                Section::Millhouse,
+                JumpItem::Command(JumpCmd::Act(JumpAct::AddComputer)),
+                "add computer".to_string()
+            ),
+            (
+                Section::Millhouse,
+                JumpItem::RemoveComputer("mini".into()),
+                "remove computer mini".to_string()
+            ),
+        ]
+    );
+    assert_eq!(
+        JumpAct::AddComputer.action(),
+        crate::tui::input::Action::AddComputer
+    );
+}

@@ -5,6 +5,7 @@
 
 use super::client::{Api, ApiErr, DoneKind, Msg};
 use super::clipboard::Clipboard;
+use super::computer_box::{ComputerForm, RemoveCompState, RemoveComputerBox};
 use super::editor::Editor;
 use super::forms::{JumpBox, ProjectForm, TicketForm};
 use super::input::{Action, Dir, KeyCtx, Mouse, key_action};
@@ -141,6 +142,10 @@ pub enum Overlay {
     Remove(RemoveBox),
     /// The MCP panel.
     Mcp(McpPanel),
+    /// The add computer form.
+    Computer(Box<ComputerForm>),
+    /// "Remove this computer from the list?"
+    RemoveComputer(RemoveComputerBox),
     /// The transcript reader of a step (full screen).
     Reader(Box<super::reader::Reader>),
     /// A playbook save the server refused (or could not take): the edited text is kept here
@@ -162,6 +167,8 @@ pub struct Ui {
     pub switch: Option<String>,
     /// Slow actions the UI loop has yet to start in the background.
     pub jobs: Vec<Job>,
+    /// `computers.toml` changed: the UI loop reads it again.
+    pub reload_computers: bool,
     /// The project form while its request runs, to reopen with the error if it fails.
     pub pending_project: Option<ProjectForm>,
     /// Where the layout is saved; None keeps it in memory only.
@@ -210,6 +217,14 @@ pub enum Job {
     StoreToken { project: String, token: Secret },
     /// Remove a project on the server (after the typed confirmation).
     RemoveProject { project: String, code: String },
+    /// Check a computer over ssh, then add it to `computers.toml` when the check passed
+    /// (or `anyway`). The UI loop runs it with the home folder.
+    AddComputer {
+        new: crate::computers::file::NewComputer,
+        anyway: bool,
+    },
+    /// Take a computer off `computers.toml`.
+    RemoveComputer { name: String },
     /// `o` in the token dialog: open GitHub's token page in the browser.
     OpenLink { url: String },
     /// `e` on a project: its playbook in the owner's editor. `None` fetches the current text
@@ -416,6 +431,8 @@ pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
         | Job::RemoveProject { .. }
         | Job::OpenLink { .. }
         | Job::EditPlaybook { .. }
+        | Job::AddComputer { .. }
+        | Job::RemoveComputer { .. }
         | Job::Mcp { .. } => Err("not a tmux job".into()),
     };
     Msg::Done {
@@ -496,8 +513,56 @@ pub fn finish(
                 app.set_flash(m, now);
             }
         },
+        (DoneKind::ComputerRemoved, Ok(name)) => {
+            if matches!(&ui.overlay, Some(Overlay::RemoveComputer(b)) if b.name == name) {
+                ui.overlay = None;
+            }
+            ui.reload_computers = true;
+            // Its board cannot stay: back to this Mac.
+            if app.computer == name {
+                ui.switch = Some(crate::computers::THIS_MAC.to_string());
+            }
+            app.set_flash(format!("removed computer {}", clean(&name)), now);
+        }
+        (DoneKind::ComputerRemoved, Err(m)) => match &mut ui.overlay {
+            Some(Overlay::RemoveComputer(b)) if b.state == RemoveCompState::Removing => {
+                b.state = RemoveCompState::Failed(clean(&m));
+            }
+            _ => app.set_flash(clean(&m), now),
+        },
         (DoneKind::Tmux, Ok(_)) => {}
         (DoneKind::Tmux, Err(m)) => app.set_flash(m, now),
+    }
+}
+
+/// The add computer form's check came back: shown in the form when it is still open,
+/// else flashed. A saved computer makes the UI loop read the list again.
+pub fn computer_checked(
+    app: &mut App,
+    ui: &mut Ui,
+    name: &str,
+    result: Result<(crate::computers::check::Check, bool), String>,
+    now: Instant,
+) {
+    use super::computer_box::CompState;
+    let saved = matches!(result, Ok((_, true)));
+    match (&mut ui.overlay, result) {
+        (Some(Overlay::Computer(f)), r) if f.state == CompState::Checking => match r {
+            Ok((check, saved)) => f.state = CompState::Checked { check, saved },
+            Err(m) => {
+                f.state = CompState::Editing;
+                f.error = Some(clean(&m));
+            }
+        },
+        (_, Ok((_, true))) => app.set_flash(format!("added computer {}", clean(name)), now),
+        (_, Ok((_, false))) => app.set_flash(
+            format!("{}: the check failed; nothing was saved", clean(name)),
+            now,
+        ),
+        (_, Err(m)) => app.set_flash(clean(&m), now),
+    }
+    if saved {
+        ui.reload_computers = true;
     }
 }
 
@@ -879,6 +944,10 @@ impl<A: ApiLike> Actor<A> {
             }
             Action::StartServer => start_server(app, ui, now),
             Action::Mcp => open_mcp(app, ui, now),
+            Action::AddComputer => ui.overlay = Some(Overlay::Computer(Box::default())),
+            Action::RemoveComputer(name) => {
+                ui.overlay = Some(Overlay::RemoveComputer(RemoveComputerBox::new(&name)))
+            }
             Action::NewProject => ui.overlay = Some(Overlay::Project(ProjectForm::new())),
             Action::RemoveProject => {
                 let Some(p) = app.project.clone() else {

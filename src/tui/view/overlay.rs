@@ -2,6 +2,9 @@
 
 use crate::projects::RemovalStep;
 use crate::tui::actions::{AnswerBox, Overlay};
+use crate::tui::computer_box::{
+    CompField, CompState, ComputerForm, RemoveCompState, RemoveComputerBox,
+};
 use crate::tui::editor::{Editor, Mode};
 use crate::tui::forms::{
     COMPUTER_NOTE, JumpBox, JumpItem, JumpRow, ProjectField, ProjectForm, SHOWN, TicketField,
@@ -120,6 +123,11 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
             ticket_lines(t),
         ),
         Overlay::Project(p) => ("new project".into(), project_lines(p)),
+        Overlay::Computer(c) => ("add computer".into(), computer_lines(c, text_w(f.area()))),
+        Overlay::RemoveComputer(b) => (
+            format!("remove {}", b.name),
+            remove_computer_lines(b, text_w(f.area())),
+        ),
         Overlay::Token(b) => (b.title(), token_lines(b, text_w(f.area()))),
         Overlay::Remove(b) => (
             format!("remove {}", b.project),
@@ -574,6 +582,117 @@ fn project_lines(p: &ProjectForm) -> Vec<Line<'static>> {
     v
 }
 
+/// The add computer form: its fields, then while it checks a note, and after the check
+/// each step, what to do on that computer, and the keys that go on.
+fn computer_lines(c: &ComputerForm, w: usize) -> Vec<Line<'static>> {
+    let editing = c.state == CompState::Editing;
+    let at = |f| editing && c.focus == f;
+    let mut v = vec![
+        field("name", c.name.clone(), at(CompField::Name)),
+        field("ssh", c.ssh.clone(), at(CompField::Ssh)),
+        field("millhouse", c.millhouse.clone(), at(CompField::Millhouse)),
+        field("osh", c.osh.clone(), at(CompField::Osh)),
+        field("claude", c.claude.clone(), at(CompField::Claude)),
+    ];
+    let wrapped = |v: &mut Vec<Line<'static>>, text: &str, style| {
+        for l in wrap_hard(text, w, "") {
+            v.push(Line::styled(l, style));
+        }
+    };
+    match &c.state {
+        CompState::Editing => {
+            wrapped(
+                &mut v,
+                "ssh: user@host or a Host of ~/.ssh/config, with a key. The programs: only when \
+                 they are not on that computer's PATH.",
+                theme::faint(),
+            );
+            if let Some(e) = &c.error {
+                wrapped(&mut v, e, theme::fg(theme::FAILED));
+            }
+            v.push(Line::styled(
+                "tab next field · enter checks and adds · esc cancels",
+                theme::faint(),
+            ));
+        }
+        CompState::Checking => {
+            v.push(Line::raw(""));
+            v.push(Line::styled("checking over ssh...", theme::text()));
+            v.push(Line::styled(
+                "esc closes (the answer is flashed)",
+                theme::faint(),
+            ));
+        }
+        CompState::Checked { check, saved } => {
+            v.push(Line::raw(""));
+            for s in &check.steps {
+                let (mark, style) = match s.ok {
+                    Some(true) => ("✓", theme::fg(theme::DONE)),
+                    Some(false) => ("✗", theme::fg(theme::FAILED)),
+                    None => ("·", theme::faint()),
+                };
+                wrapped(&mut v, &format!("{mark} {}", s.text), style);
+            }
+            if let Some(a) = &check.advice {
+                v.push(Line::raw(""));
+                wrapped(&mut v, a, theme::text());
+            }
+            v.push(Line::raw(""));
+            if *saved {
+                v.push(Line::styled(
+                    if check.ok {
+                        "saved"
+                    } else {
+                        "saved, although the check failed"
+                    },
+                    theme::bold(theme::BRIGHT),
+                ));
+                v.push(Line::styled(
+                    "enter shows its board · esc closes",
+                    theme::faint(),
+                ));
+            } else {
+                v.push(Line::styled(
+                    "not saved: the check failed",
+                    theme::fg(theme::FAILED),
+                ));
+                v.push(Line::styled(
+                    "a saves anyway · r checks again · e edits · esc closes",
+                    theme::faint(),
+                ));
+            }
+        }
+    }
+    v
+}
+
+fn remove_computer_lines(b: &RemoveComputerBox, w: usize) -> Vec<Line<'static>> {
+    let mut v = vec![];
+    for l in wrap_hard(
+        &format!(
+            "Remove {} from this Mac's list of computers (computers.toml)? Its server, \
+             tickets and agents over there are not touched.",
+            b.name
+        ),
+        w,
+        "",
+    ) {
+        v.push(Line::styled(l, theme::text()));
+    }
+    v.push(Line::raw(""));
+    match &b.state {
+        RemoveCompState::Asking => v.push(Line::styled("y removes · esc cancels", theme::faint())),
+        RemoveCompState::Removing => v.push(Line::styled("removing...", theme::text())),
+        RemoveCompState::Failed(m) => {
+            for l in wrap_hard(m, w, "") {
+                v.push(Line::styled(l, theme::fg(theme::FAILED)));
+            }
+            v.push(Line::styled("esc closes", theme::faint()));
+        }
+    }
+    v
+}
+
 fn jump_lines(app: &App, j: &JumpBox) -> Vec<Line<'static>> {
     let mut v = vec![Line::from(vec![
         Span::styled(": ", theme::faint()),
@@ -913,5 +1032,50 @@ mod tests {
         let s = screen(&Overlay::Remove(b), 100, 9);
         assert!(s.contains("type bob to remove it:"), "{s}");
         assert!(s.contains("enter removes"), "{s}");
+    }
+
+    #[test]
+    fn the_add_computer_form_shows_its_fields_then_the_check() {
+        use crate::computers::check::{Check, Step};
+        use crate::tui::computer_box::{CompState, ComputerForm};
+        let mut f = ComputerForm::new();
+        f.name = "mini".into();
+        f.ssh = "me@mini".into();
+        let s = screen(&Overlay::Computer(Box::new(f.clone())), 100, 30);
+        assert!(s.contains("add computer"), "{s}");
+        assert!(s.contains("> name") && s.contains("mini"), "{s}");
+        assert!(s.contains("enter checks and adds"), "{s}");
+        f.state = CompState::Checked {
+            check: Check {
+                ok: false,
+                steps: vec![
+                    Step {
+                        what: "ssh",
+                        ok: Some(false),
+                        text: "ssh needs a key".into(),
+                    },
+                    Step {
+                        what: "millhouse",
+                        ok: None,
+                        text: "find `millhouse` there".into(),
+                    },
+                ],
+                advice: Some("Set up key login".into()),
+            },
+            saved: false,
+        };
+        let s = screen(&Overlay::Computer(Box::new(f)), 100, 30);
+        assert!(s.contains("✗ ssh needs a key"), "{s}");
+        assert!(s.contains("· find `millhouse` there"), "{s}");
+        assert!(s.contains("Set up key login"), "{s}");
+        assert!(s.contains("a saves anyway"), "{s}");
+    }
+
+    #[test]
+    fn the_remove_computer_box_asks() {
+        let b = crate::tui::computer_box::RemoveComputerBox::new("mini");
+        let s = screen(&Overlay::RemoveComputer(b), 100, 30);
+        assert!(s.contains("remove mini"), "{s}");
+        assert!(s.contains("y removes"), "{s}");
     }
 }

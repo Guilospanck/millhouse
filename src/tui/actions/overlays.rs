@@ -1,6 +1,7 @@
 //! Keys while an overlay is open.
 
 use super::{Actor, ApiLike, Job, Overlay, Ui, open_link, select, store};
+use crate::tui::computer_box::{CompOut, CompState, RemoveCompState, RemoveComputerBox};
 use crate::tui::editor::EditorOut;
 use crate::tui::forms::{FormOut, JumpCmd, JumpItem, JumpOut};
 use crate::tui::input::typable;
@@ -132,6 +133,43 @@ impl<A: ApiLike> Actor<A> {
                     ui.overlay = Some(Overlay::Remove(b));
                 }
             },
+            Overlay::Computer(mut f) => match f.key(k) {
+                CompOut::None => ui.overlay = Some(Overlay::Computer(f)),
+                CompOut::Cancel => {}
+                CompOut::Show(name) => ui.switch = Some(name),
+                CompOut::Submit { anyway } => {
+                    let new = f.new_computer();
+                    let known = if ui.computers.is_empty() {
+                        vec![crate::computers::Computer::this_mac()]
+                    } else {
+                        ui.computers.clone()
+                    };
+                    // A bad field is told at once, before any ssh runs.
+                    match new.validate(&known) {
+                        Err(m) => {
+                            f.state = CompState::Editing;
+                            f.error = Some(m);
+                        }
+                        Ok(_) => {
+                            f.state = CompState::Checking;
+                            f.error = None;
+                            ui.jobs.push(Job::AddComputer { new, anyway });
+                        }
+                    }
+                    ui.overlay = Some(Overlay::Computer(f));
+                }
+            },
+            Overlay::RemoveComputer(mut b) => match b.key(k) {
+                FormOut::None => ui.overlay = Some(Overlay::RemoveComputer(b)),
+                FormOut::Cancel => {}
+                FormOut::Submit => {
+                    ui.jobs.push(Job::RemoveComputer {
+                        name: b.name.clone(),
+                    });
+                    b.state = RemoveCompState::Removing;
+                    ui.overlay = Some(Overlay::RemoveComputer(b));
+                }
+            },
             Overlay::Mcp(mut p) => match p.key(k) {
                 PanelOut::None => ui.overlay = Some(Overlay::Mcp(p)),
                 PanelOut::Close => {}
@@ -238,6 +276,9 @@ fn run_jump(app: &mut App, layout: &mut Layout, ui: &mut Ui, item: JumpItem, now
     match item {
         JumpItem::Quit => ui.quit = true,
         JumpItem::Computer(n) => ui.switch = Some(n),
+        JumpItem::RemoveComputer(n) => {
+            ui.overlay = Some(Overlay::RemoveComputer(RemoveComputerBox::new(&n)))
+        }
         JumpItem::Ticket(id) => {
             select::select_ticket(app, &id);
             layout.focus = if layout.visible(Part::Board) {

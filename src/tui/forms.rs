@@ -473,6 +473,7 @@ pub enum JumpAct {
     RefreshAgents,
     Search,
     Keys,
+    AddComputer,
 }
 
 impl JumpAct {
@@ -499,6 +500,7 @@ impl JumpAct {
             JumpAct::RefreshAgents => Action::RefreshAgents,
             JumpAct::Search => Action::Search,
             JumpAct::Keys => Action::Keys,
+            JumpAct::AddComputer => Action::AddComputer,
         }
     }
 }
@@ -510,6 +512,8 @@ pub enum JumpItem {
     Command(JumpCmd),
     /// Switch the board to this computer.
     Computer(String),
+    /// Take this computer off the list (asks first).
+    RemoveComputer(String),
     Quit,
 }
 
@@ -791,6 +795,12 @@ pub fn commands(app: &App, layout: &Layout) -> Vec<(Section, String, JumpCmd)> {
         JumpCmd::StartServer,
     ));
     v.push((Section::Millhouse, "mcp".into(), JumpCmd::Mcp));
+    act(
+        &mut v,
+        Section::Millhouse,
+        "add computer".into(),
+        JumpAct::AddComputer,
+    );
     v
 }
 
@@ -842,6 +852,20 @@ impl JumpBox {
             let line = format!("computer {n}");
             if in_sec(&Section::GoTo, &line) {
                 out.push((Section::GoTo, JumpItem::Computer(n.clone()), line));
+            }
+        }
+        for n in app
+            .computer_names
+            .iter()
+            .filter(|n| *n != crate::computers::THIS_MAC)
+        {
+            let line = format!("remove computer {n}");
+            if in_sec(&Section::Millhouse, &line) {
+                out.push((
+                    Section::Millhouse,
+                    JumpItem::RemoveComputer(n.clone()),
+                    line,
+                ));
             }
         }
         for p in super::view::project_names(app) {
@@ -907,8 +931,9 @@ impl JumpBox {
             self.top = 0;
             return;
         };
-        if r < self.top {
-            let head = r > 0 && matches!(rows[r - 1], JumpRow::Header(_));
+        let head = r > 0 && matches!(rows[r - 1], JumpRow::Header(_));
+        // On the window's first row, a section's first item still shows its header.
+        if r < self.top || (head && r == self.top) {
             self.top = if head { r - 1 } else { r };
         } else if r >= self.top + SHOWN {
             self.top = r + 1 - SHOWN;

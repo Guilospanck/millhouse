@@ -80,6 +80,10 @@ pub enum Action {
     StartServer,
     /// Open the MCP panel.
     Mcp,
+    /// The jump box's `add computer`: the form that checks and saves one.
+    AddComputer,
+    /// The jump box's `remove computer <name>`: asks, then takes it off the list.
+    RemoveComputer(String),
     Click(Hit),
     DoubleClick(Hit),
     Scroll(Part, i32),

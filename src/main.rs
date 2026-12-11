@@ -734,18 +734,19 @@ async fn computers(command: ComputersCmd) -> std::io::Result<ExitCode> {
                 claude,
             };
             let existing = comp::load(&home).map_err(std::io::Error::other)?;
-            let c = n.validate(&existing).map_err(std::io::Error::other)?;
-            println!("checking {} ...", c.name);
-            let check = comp::check::check(&c).await;
+            let shown = n.validate(&existing).map_err(std::io::Error::other)?;
+            println!("checking {} ...", shown.name);
+            let (c, check, saved) = comp::check::check_and_add(&home, &n, anyway, "ssh")
+                .await
+                .map_err(std::io::Error::other)?;
             for l in check.lines() {
                 println!("{l}");
             }
-            if !check.ok && !anyway {
+            if !saved {
                 println!();
                 println!("not saved (use --anyway to save it all the same)");
                 return Ok(ExitCode::FAILURE);
             }
-            file::add(&home, &n).map_err(std::io::Error::other)?;
             println!("saved {} to {}", c.name, file::path(&home).display());
             Ok(ExitCode::SUCCESS)
         }

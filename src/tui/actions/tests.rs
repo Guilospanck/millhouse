@@ -3462,3 +3462,72 @@ fn the_pane_has_focus_only_in_the_session_with_the_window_in_front() {
     sync_panes(&mut f.app, now);
     assert!(focus_frames(&mut rx).is_empty());
 }
+
+// ---- computers
+
+fn check(ok: bool) -> crate::computers::check::Check {
+    crate::computers::check::Check {
+        ok,
+        steps: vec![],
+        advice: None,
+    }
+}
+
+#[test]
+fn a_check_lands_in_the_open_form_and_a_save_reloads_the_list() {
+    use crate::tui::computer_box::{CompState, ComputerForm};
+    let (mut app, mut ui) = (App::new(), Ui::default());
+    let now = Instant::now();
+    let mut f = ComputerForm::new();
+    f.state = CompState::Checking;
+    ui.overlay = Some(Overlay::Computer(Box::new(f)));
+    computer_checked(&mut app, &mut ui, "mini", Ok((check(false), false)), now);
+    assert!(matches!(
+        &ui.overlay,
+        Some(Overlay::Computer(f)) if f.state == CompState::Checked { check: check(false), saved: false }
+    ));
+    assert!(!ui.reload_computers);
+    // closed meanwhile: flashed, and a saved one reloads the list
+    ui.overlay = None;
+    computer_checked(&mut app, &mut ui, "mini", Ok((check(true), true)), now);
+    assert!(ui.reload_computers);
+    assert_eq!(app.flash.as_ref().unwrap().0, "added computer mini");
+    // a bad field goes back to editing with the reason
+    let mut f = ComputerForm::new();
+    f.state = CompState::Checking;
+    ui.overlay = Some(Overlay::Computer(Box::new(f)));
+    computer_checked(&mut app, &mut ui, "x", Err("bad name".into()), now);
+    assert!(matches!(
+        &ui.overlay,
+        Some(Overlay::Computer(f)) if f.state == CompState::Editing && f.error.as_deref() == Some("bad name")
+    ));
+}
+
+#[test]
+fn removing_the_shown_computer_goes_back_to_this_mac() {
+    use crate::tui::computer_box::RemoveComputerBox;
+    let (mut app, mut ui) = (App::new(), Ui::default());
+    let now = Instant::now();
+    app.computer = "mini".into();
+    ui.overlay = Some(Overlay::RemoveComputer(RemoveComputerBox::new("mini")));
+    finish(
+        &mut app,
+        &mut ui,
+        DoneKind::ComputerRemoved,
+        Ok("mini".into()),
+        now,
+    );
+    assert!(ui.overlay.is_none());
+    assert!(ui.reload_computers);
+    assert_eq!(ui.switch.as_deref(), Some("this Mac"));
+    // another one: the board stays
+    let mut ui = Ui::default();
+    finish(
+        &mut app,
+        &mut ui,
+        DoneKind::ComputerRemoved,
+        Ok("box".into()),
+        now,
+    );
+    assert_eq!(ui.switch, None);
+}

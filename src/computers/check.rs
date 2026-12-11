@@ -228,6 +228,31 @@ pub async fn check_with(c: &Computer, runner: &Runner, limit: Duration) -> Check
     }
 }
 
+/// What adding a computer comes to: the saved entry (or the one that was checked), the
+/// check, and whether it was saved. The server's `POST /api/computers`, the terminal app's
+/// form and `millhouse computers add` all come here. `ssh_program` stands in for `ssh`
+/// (tests point it at a fake). A bad field or a file that cannot be changed is an error
+/// text; a failed check is not an error: it is saved only with `anyway`.
+pub async fn check_and_add(
+    home: &std::path::Path,
+    n: &super::file::NewComputer,
+    anyway: bool,
+    ssh_program: &str,
+) -> Result<(Computer, Check, bool), String> {
+    let existing = super::load(home)?;
+    let c = n.validate(&existing)?;
+    let runner = Runner::for_computer(&c).with_ssh_program(ssh_program);
+    let check = check_with(&c, &runner, CALL_LIMIT).await;
+    if !check.ok && !anyway {
+        return Ok((c, check, false));
+    }
+    let (home, n) = (home.to_path_buf(), n.clone());
+    let saved = tokio::task::spawn_blocking(move || super::file::add(&home, &n))
+        .await
+        .map_err(|_| "the save failed".to_string())??;
+    Ok((saved, check, true))
+}
+
 /// [`check_with`] over the real `ssh`.
 pub async fn check(c: &Computer) -> Check {
     check_with(c, &Runner::for_computer(c), CALL_LIMIT).await

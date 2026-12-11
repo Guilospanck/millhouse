@@ -2,7 +2,6 @@
 //! client (no token). Every error body is JSON `{"error": "..."}`.
 
 use crate::board::Board;
-use crate::computers::check::Check;
 use crate::computers::file::NewComputer;
 use crate::computers::remotes::Remotes;
 use crate::follow::seq_of;
@@ -1738,20 +1737,10 @@ async fn add_computer(
         osh: b.osh,
         claude: b.claude,
     };
-    let bad = |e: String| ApiError::new(StatusCode::BAD_REQUEST, e);
-    let existing = crate::computers::load(r.home()).map_err(bad)?;
-    let c = computer.validate(&existing).map_err(bad)?;
-    let check: Check = r.check(&c).await;
-    let saved = if check.ok || anyway {
-        let home = r.home().to_path_buf();
-        tokio::task::spawn_blocking(move || crate::computers::file::add(&home, &computer))
+    let (c, check, saved) =
+        crate::computers::check::check_and_add(r.home(), &computer, anyway, &r.ssh_program())
             .await
-            .map_err(|_| ApiError::internal())?
-            .map_err(bad)?;
-        true
-    } else {
-        false
-    };
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(serde_json::json!({
         "name": c.name, "saved": saved, "check": check
     })))

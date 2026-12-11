@@ -5,6 +5,7 @@ pub mod agents;
 pub mod agents_view;
 pub mod client;
 pub mod clipboard;
+pub mod computer_box;
 pub mod editor;
 pub mod exted;
 pub mod follow;
