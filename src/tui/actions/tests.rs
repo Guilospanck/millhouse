@@ -1010,7 +1010,7 @@ fn bytes(rx: &mut tokio::sync::mpsc::Receiver<crate::tui::pane::Frame>) -> Vec<V
 }
 
 #[tokio::test]
-async fn typing_claims_the_size_only_when_the_terminal_reports_no_focus() {
+async fn typing_claims_the_size_unless_the_window_lost_focus() {
     use crate::tui::pane::Frame;
     let mut f = fix();
     let mut rx = live_pane(&mut f, "T-1", b"");
@@ -1019,9 +1019,11 @@ async fn typing_claims_the_size_only_when_the_terminal_reports_no_focus() {
     f.key(KeyCode::Char('a')).await;
     assert_eq!(rx.try_recv().unwrap(), Frame::Focus(true));
     assert_eq!(rx.try_recv().unwrap(), Frame::Bytes(b"a".to_vec()));
-    // the terminal reports focus: the focus frames carry it, keys are only keys
+    // the terminal reports focus: typing still claims the size, since another viewer
+    // (a web page, a second terminal app) may have taken it meanwhile
     f.app.focused = Some(true);
     f.key(KeyCode::Char('b')).await;
+    assert_eq!(rx.try_recv().unwrap(), Frame::Focus(true));
     assert_eq!(rx.try_recv().unwrap(), Frame::Bytes(b"b".to_vec()));
     assert!(rx.try_recv().is_err());
 }
