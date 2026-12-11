@@ -1,7 +1,8 @@
+import { apiPath } from './computer'
 import { ticketPath } from './ids'
 import { touch } from './own'
 import { getToken } from './token'
-import type { AddedProject, Attachment, CostToday, CreatedProject, ExistingProject, ImageIn, MessageReply, Mode, NewProject, NewTicket, PlaybookView, ProjectEntry, RemovalPreview, Removed, RunnerStatus, SandboxSync, SavedEvents, SavedRun, Status, TokenStored, Ticket, TicketEntry, TicketPatch, TicketPlan, UsageReading } from './types'
+import type { AddedComputer, AddedProject, ComputerEntry, NewComputer, Attachment, CostToday, CreatedProject, ExistingProject, ImageIn, MessageReply, Mode, NewProject, NewTicket, PlaybookView, ProjectEntry, RemovalPreview, Removed, RunnerStatus, SandboxSync, SavedEvents, SavedRun, Status, TokenStored, Ticket, TicketEntry, TicketPatch, TicketPlan, UsageReading } from './types'
 
 /** An API failure; `status` is the HTTP status. */
 export class ApiError extends Error {
@@ -15,7 +16,7 @@ async function request(path: string, init: RequestInit = {}): Promise<Response> 
   if (!token) throw new Error('No access token. Open the URL printed by `millhouse serve`.')
   const headers = new Headers(init.headers)
   headers.set('Authorization', `Bearer ${token}`)
-  const res = await fetch(path, { ...init, headers })
+  const res = await fetch(apiPath(path), { ...init, headers })
   if (!res.ok) {
     let message = `${res.status} ${res.statusText}`.trim()
     try {
@@ -146,3 +147,10 @@ export async function openTerminal(id: string, size: { cols: number; rows: numbe
   const reply = await post<{ path: string }>(`${base(id)}/terminal`, size)
   return reply.path
 }
+
+/** This server's computers: this Mac first, then those of `computers.toml` with their link state. */
+export const listComputers = () => json<ComputerEntry[]>('/api/computers')
+/** Check a computer over ssh, then save it (when the check passed, or `anyway`). */
+export const addComputer = (c: NewComputer) => post<AddedComputer>('/api/computers', c)
+export const removeComputer = (name: string) =>
+  json<{ removed: string }>(`/api/computers/${enc(name)}`, { method: 'DELETE' })

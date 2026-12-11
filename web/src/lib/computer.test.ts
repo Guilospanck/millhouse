@@ -1,0 +1,151 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+vi.mock('./token', () => ({ getToken: () => 'tok' }))
+
+import { addComputer, listComputers, listTickets, openTerminal, removeComputer } from './api'
+import {
+  THIS_MAC, addBody, apiPath, checkSummary, chooseComputer, currentComputer, nameOk, sshOk, stepLine, wsPath,
+} from './computer'
+import { subscribe } from './events'
+import { followLive } from './live'
+
+const fetchMock = vi.fn()
+
+/** The page's localStorage, in memory (the tests run without a browser). */
+class Mem {
+  m = new Map<string, string>()
+  getItem(k: string) {
+    return this.m.get(k) ?? null
+  }
+  setItem(k: string, v: string) {
+    this.m.set(k, v)
+  }
+  removeItem(k: string) {
+    this.m.delete(k)
+  }
+  clear() {
+    this.m.clear()
+  }
+}
+let localStorage = new Mem()
+
+beforeEach(() => {
+  localStorage = new Mem()
+  vi.stubGlobal('localStorage', localStorage)
+  chooseComputer(null)
+  fetchMock.mockReset()
+  fetchMock.mockImplementation(async () => new Response(JSON.stringify({ path: '/ws/terminal/n1' })))
+  vi.stubGlobal('fetch', fetchMock)
+})
+afterEach(() => chooseComputer(null))
+
+const urls = () => fetchMock.mock.calls.map((c) => c[0] as string)
+
+describe('base path', () => {
+  it('this Mac keeps every path', () => {
+    expect(apiPath('/api/tickets')).toBe('/api/tickets')
+    expect(wsPath('/ws/terminal/abc')).toBe('/ws/terminal/abc')
+  })
+
+  it('another computer goes through the proxy, its name encoded', () => {
+    expect(apiPath('/api/tickets', 'mini')).toBe('/api/computers/mini/proxy/tickets')
+    expect(apiPath('/api/tickets/a%20b/T-1/live?job=x&after=2', 'Office Mac')).toBe(
+      '/api/computers/Office%20Mac/proxy/tickets/a%20b/T-1/live?job=x&after=2',
+    )
+    expect(apiPath('/api/tickets', 'a/b')).toBe('/api/computers/a%2Fb/proxy/tickets')
+    expect(wsPath('/ws/terminal/abc', 'mini')).toBe('/ws/computers/mini/terminal/abc')
+  })
+
+  it('the computers routes always stay on this server', () => {
+    for (const p of ['/api/computers', '/api/computers/mini', '/api/computers?x=1']) {
+      expect(apiPath(p, 'mini')).toBe(p)
+    }
+    // A path that only starts the same is not one of them.
+    expect(apiPath('/api/computersx', 'mini')).toBe('/api/computers/mini/proxy/computersx')
+    // Not an API path: left alone.
+    expect(apiPath('/index.html', 'mini')).toBe('/index.html')
+    expect(wsPath('/other/x', 'mini')).toBe('/other/x')
+  })
+
+  it('the choice is remembered in localStorage and this Mac clears it', () => {
+    chooseComputer('mini')
+    expect(currentComputer()).toBe('mini')
+    expect(localStorage.getItem('millhouse-computer')).toBe('mini')
+    chooseComputer(THIS_MAC)
+    expect(currentComputer()).toBeNull()
+    expect(localStorage.getItem('millhouse-computer')).toBeNull()
+  })
+
+  it('a storage that throws does not stop the switch', () => {
+    vi.stubGlobal('localStorage', {
+      setItem: () => {
+        throw new Error('quota')
+      },
+      removeItem: () => {
+        throw new Error('blocked')
+      },
+    })
+    chooseComputer('mini')
+    expect(currentComputer()).toBe('mini')
+    chooseComputer(null)
+    expect(currentComputer()).toBeNull()
+  })
+})
+
+describe('every request follows the chosen computer', () => {
+  it('api calls, the event stream, the live feed and the terminal', async () => {
+    chooseComputer('mini')
+    await listTickets()
+    expect(await openTerminal('web/T-0001', { cols: 80, rows: 24 })).toBe('/ws/terminal/n1')
+    const stop = subscribe(() => {}, { fetch: fetchMock, delay: () => new Promise(() => {}) })
+    const stop2 = followLive('web/T-0001', () => {}, { fetch: fetchMock, delay: () => new Promise(() => {}) })
+    await new Promise((r) => setTimeout(r, 0))
+    stop()
+    stop2()
+    expect(urls()).toEqual([
+      '/api/computers/mini/proxy/tickets',
+      '/api/computers/mini/proxy/tickets/web/T-0001/terminal',
+      '/api/computers/mini/proxy/events',
+      '/api/computers/mini/proxy/tickets/web/T-0001/live',
+    ])
+    // The page's own token only: the remote's never comes near the browser.
+    for (const c of fetchMock.mock.calls) {
+      expect(new Headers((c[1] as RequestInit).headers).get('Authorization')).toBe('Bearer tok')
+    }
+  })
+
+  it('the computers routes go to this server whatever is shown', async () => {
+    chooseComputer('mini')
+    await listComputers()
+    await addComputer({ name: 'box', ssh: 'me@box' })
+    await removeComputer('Office Mac')
+    expect(urls()).toEqual(['/api/computers', '/api/computers', '/api/computers/Office%20Mac'])
+    expect(fetchMock.mock.calls[2][1].method).toBe('DELETE')
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ name: 'box', ssh: 'me@box' })
+  })
+})
+
+describe('the add form', () => {
+  it('names and ssh targets as the server takes them', () => {
+    for (const ok of ['mini', 'Office Mac', 'box-2', 'a.b_c']) expect(nameOk(ok), ok).toBe(true)
+    for (const bad of ['', ' ', '-x', '.x', 'a/b', 'this mac', 'x'.repeat(65), 'ü']) expect(nameOk(bad), bad).toBe(false)
+    for (const ok of ['me@mini.local', 'mini', 'h:22']) expect(sshOk(ok), ok).toBe(true)
+    for (const bad of ['', '-oProxyCommand=x', 'a b', 'a\tb', 'x'.repeat(256)]) expect(sshOk(bad), bad).toBe(false)
+  })
+
+  it('the body leaves out empty programs and says anyway only when asked', () => {
+    const f = { name: ' mini ', ssh: ' me@mini ', millhouse: '', osh: ' /opt/osh ', claude: '' }
+    expect(addBody(f, false)).toEqual({ name: 'mini', ssh: 'me@mini', osh: '/opt/osh' })
+    expect(addBody(f, true)).toEqual({ name: 'mini', ssh: 'me@mini', osh: '/opt/osh', anyway: true })
+  })
+
+  it('check lines and the summary', () => {
+    expect(stepLine({ what: 'ssh', ok: true, text: 'logged in' })).toBe('✓ logged in')
+    expect(stepLine({ what: 'ssh', ok: false, text: 'ssh needs a key' })).toBe('✗ ssh needs a key')
+    expect(stepLine({ what: 'token', ok: null, text: 'x' })).toBe('· x')
+    const failed = { ok: false, steps: [], advice: null }
+    expect(checkSummary(failed, false)).toMatch(/nothing was saved/)
+    expect(checkSummary(failed, true)).toMatch(/Saved, although/)
+    expect(checkSummary({ ...failed, ok: true }, true)).toMatch(/passed/)
+  })
+})

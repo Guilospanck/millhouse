@@ -31,6 +31,7 @@ describe('commands', () => {
       'refresh the claude setup in the sandboxes',
       'search',
       'keys',
+      'add computer',
     ])
   })
   it('a working ticket offers hand back and ask before', () => {
@@ -103,5 +104,21 @@ describe('jumpSel and search', () => {
     const broken = { kind: 'broken', id: 'p/T-0003', error: 'bad' } as unknown as TicketEntry
     expect(filterBySearch([a, b, broken], '')).toEqual([a, b, broken])
     expect(filterBySearch([a, b, broken], 'other')).toEqual([b])
+  })
+})
+
+describe('computers in the jump box', () => {
+  const c = ctx({ computers: ['this Mac', 'mini', 'Office Mac'], computer: 'mini' })
+  it('`computer <name>` for each, this Mac first, as in the terminal app', () => {
+    const r = results('computer', c).filter((x) => x.item.kind === 'computer')
+    expect(r.map((x) => x.line)).toEqual(['computer this Mac', 'computer mini', 'computer Office Mac'])
+    expect(r[1]).toMatchObject({ section: { kind: 'goto' }, item: { kind: 'computer', name: 'mini' } })
+    expect(results('office', c).map((x) => x.line)).toEqual(['computer Office Mac', 'remove computer Office Mac'])
+  })
+  it('add, and remove for every computer but this Mac', () => {
+    const r = results('computer', c).filter((x) => x.section.kind === 'millhouse')
+    expect(r.map((x) => x.line)).toEqual(['add computer', 'remove computer mini', 'remove computer Office Mac'])
+    expect(r[1].item).toEqual({ kind: 'removeComputer', name: 'mini' })
+    expect(results('add computer', ctx()).map((x) => x.item)).toEqual([{ kind: 'command', act: 'AddComputer' }])
   })
 })

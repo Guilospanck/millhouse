@@ -3,6 +3,7 @@
   import type { StatusHint } from './status-line'
 
   let {
+    computer = null,
     counts,
     cost,
     flash,
@@ -11,6 +12,8 @@
     onnotify,
     onhint,
   }: {
+    /** Another computer whose board is shown; null for this Mac. */
+    computer?: string | null
     counts: { needs: number; working: number }
     cost: string
     flash: string | null
@@ -23,6 +26,7 @@
 
 <footer class="status">
   <span class="left">
+    {#if computer}<span class="on-computer" title="the board of another computer">⇄ {computer}</span>{/if}
     <span class="needs" class:zero={counts.needs === 0}>◉ {counts.needs} needs you</span>
     <span class="work">● {counts.working} working</span>
     <span class="cost">{cost} today</span>
@@ -46,6 +50,13 @@
 </footer>
 
 <style>
+  .on-computer {
+    color: var(--bg);
+    background: var(--work);
+    padding: 0 6px;
+    border-radius: 3px;
+    font-weight: 700;
+  }
   .status {
     grid-column: 1 / -1;
     grid-row: 3;

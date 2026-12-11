@@ -4,6 +4,7 @@
   import { FitAddon } from '@xterm/addon-fit'
   import '@xterm/xterm/css/xterm.css'
   import { ApiError, openTerminal, paneImage } from './api'
+  import { wsPath } from './computer'
   import {
     backoff,
     chunks,
@@ -221,7 +222,7 @@
         return
       }
       if (done) return
-      const socket = new WebSocket(wsUrl(location, path))
+      const socket = new WebSocket(wsUrl(location, wsPath(path)))
       socket.binaryType = 'arraybuffer'
       ws = socket
       let exited = false

@@ -273,3 +273,50 @@ export interface PlaybookView {
   steps: string | null
   error: string | null
 }
+
+/** A computer of `GET /api/computers`: this Mac first (with its run slots), then those of `computers.toml`. */
+export interface ComputerEntry {
+  name: string
+  local: boolean
+  /** This Mac only. */
+  max_concurrent?: number
+  in_use?: number
+  seen?: string
+  /** This Mac only: `computers.toml` could not be read. */
+  computers_error?: string
+  /** The others: the ssh target, and the server's link to it. */
+  ssh?: string
+  state?: 'connected' | 'connecting' | 'error' | 'idle'
+  error?: string
+}
+
+/** One line of the check a computer goes through before it is added. */
+export interface CheckStep {
+  what: string
+  /** null: not tried, an earlier step failed. */
+  ok: boolean | null
+  text: string
+}
+
+export interface Check {
+  ok: boolean
+  steps: CheckStep[]
+  advice: string | null
+}
+
+/** The answer of `POST /api/computers`. */
+export interface AddedComputer {
+  name: string
+  saved: boolean
+  check: Check
+}
+
+/** The fields of the add computer form. */
+export interface NewComputer {
+  name: string
+  ssh: string
+  millhouse?: string
+  osh?: string
+  claude?: string
+  anyway?: boolean
+}

@@ -6,8 +6,9 @@ export default defineConfig({
   plugins: [svelte()],
   server: {
     // changeOrigin: the backend only accepts Host 127.0.0.1:<port> or localhost:<port>.
+    // The computers routes refuse a foreign Origin too; the dev page's is localhost:5173.
     proxy: {
-      '/api': { target: 'http://127.0.0.1:7878', changeOrigin: true },
+      '/api': { target: 'http://127.0.0.1:7878', changeOrigin: true, headers: { origin: 'http://127.0.0.1:7878' } },
       // The websocket route refuses a foreign Origin; the dev page's is localhost:5173.
       '/ws': {
         target: 'http://127.0.0.1:7878',

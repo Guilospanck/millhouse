@@ -1,4 +1,5 @@
 import { keptSession } from './agents'
+import { THIS_MAC } from './computer'
 import { stepTarget } from './moves'
 import { tokenForProject, tokenForTicket } from './token-box'
 import type { ProjectEntry, RunnerStatus, Ticket, TicketEntry } from './types'
@@ -42,6 +43,7 @@ export type JumpAct =
   | 'Keys'
   | 'Unzoom'
   | 'LayoutReset'
+  | 'AddComputer'
 
 export interface JumpCtx {
   tickets: Ticket[]
@@ -53,6 +55,9 @@ export interface JumpCtx {
   /** The page's layout: a part is zoomed; something differs from the default view. */
   zoomed?: boolean
   layoutChanged?: boolean
+  /** The computers of the list (this Mac first) and the one shown (null: this Mac). */
+  computers?: string[]
+  computer?: string | null
 }
 
 export function commands(ctx: JumpCtx): { section: Section; name: string; act: JumpAct }[] {
@@ -102,10 +107,18 @@ export function commands(ctx: JumpCtx): { section: Section; name: string; act: J
   if (ctx.zoomed) add({ kind: 'millhouse' }, 'unzoom', 'Unzoom')
   if (ctx.layoutChanged) add({ kind: 'millhouse' }, 'reset view to default', 'LayoutReset')
   add({ kind: 'millhouse' }, 'keys', 'Keys')
+  add({ kind: 'millhouse' }, 'add computer', 'AddComputer')
   return v
 }
 
-export type JumpItem = { kind: 'command'; act: JumpAct } | { kind: 'project'; name: string } | { kind: 'ticket'; id: string }
+export type JumpItem =
+  | { kind: 'command'; act: JumpAct }
+  | { kind: 'project'; name: string }
+  | { kind: 'ticket'; id: string }
+  /** Show this computer's board (this Mac: `this Mac`). */
+  | { kind: 'computer'; name: string }
+  /** Remove this computer from the list (asks first). */
+  | { kind: 'removeComputer'; name: string }
 
 /** Every match, grouped by section; every word of the query must be in the line (case ignored). */
 export function results(query: string, ctx: JumpCtx): { section: Section; item: JumpItem; line: string }[] {
@@ -119,6 +132,16 @@ export function results(query: string, ctx: JumpCtx): { section: Section; item: 
     if (ok(`${sectionName(c.section)} ${c.name}`)) out.push({ section: c.section, item: { kind: 'command', act: c.act }, line: c.name })
   }
   const goto: Section = { kind: 'goto' }
+  // As in the terminal app: `computer <name>`, every computer, this Mac first.
+  for (const n of ctx.computers ?? []) {
+    const line = `computer ${n}`
+    if (ok(`${sectionName(goto)} ${line}`)) out.push({ section: goto, item: { kind: 'computer', name: n }, line })
+  }
+  const mh: Section = { kind: 'millhouse' }
+  for (const n of (ctx.computers ?? []).filter((n) => n !== THIS_MAC)) {
+    const line = `remove computer ${n}`
+    if (ok(`${sectionName(mh)} ${line}`)) out.push({ section: mh, item: { kind: 'removeComputer', name: n }, line })
+  }
   for (const p of ctx.projects) {
     if (ok(`${sectionName(goto)} ${p.name}`)) out.push({ section: goto, item: { kind: 'project', name: p.name }, line: `project ${p.name}` })
   }

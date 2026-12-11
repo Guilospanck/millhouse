@@ -1,3 +1,4 @@
+import { apiPath } from './computer'
 import { createSseParser } from './sse'
 import { parseMove, type TicketMove } from './ids'
 import { getToken } from './token'
@@ -52,7 +53,7 @@ export function subscribe(onChange: (move: TicketMove | null) => void, opts: Sub
         return
       }
       try {
-        const res = await doFetch('/api/events', {
+        const res = await doFetch(apiPath('/api/events'), {
           headers: { Authorization: `Bearer ${token}`, Accept: 'text/event-stream' },
           signal: ctrl.signal,
         })

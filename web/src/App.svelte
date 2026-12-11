@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte'
-  import { addComment, ApiError, getCostToday, getRunnerStatus, getUsage, handBack, listProjects, listTickets, queue, refreshAgentSetup, removalPreview, removeProject, setAskBefore, setStatus, unqueue } from './lib/api'
+  import { addComment, ApiError, getCostToday, getRunnerStatus, getUsage, handBack, listComputers, listProjects, listTickets, queue, refreshAgentSetup, removalPreview, removeProject, setAskBefore, setStatus, unqueue } from './lib/api'
   import { askBeforeText, handBackText, NO_PR, NO_TOKEN_HERE, NO_TICKET_IN_LIVE, prOpening, runMove } from './lib/actions'
   import { agentRows, keptSession, nextTab, selectAgent, staleSelection } from './lib/agents'
   import { NO_AGENT, NOT_CONNECTED, NOT_CONNECTED_YET } from './lib/paste'
@@ -28,6 +28,10 @@
   import { subscribe } from './lib/events'
   import { followMove } from './lib/ids'
   import Board from './lib/Board.svelte'
+  import AddComputer from './lib/AddComputer.svelte'
+  import Computers from './lib/Computers.svelte'
+  import RemoveComputer from './lib/RemoveComputer.svelte'
+  import { chooseComputer, currentComputer, THIS_MAC } from './lib/computer'
   import Agents from './lib/Agents.svelte'
   import { confirmDiscard, groupByStatus, safePrUrl } from './lib/board'
   import { latestWins } from './lib/latest'
@@ -49,7 +53,7 @@
   import { statusCounts, statusHints } from './lib/status-line'
   import TicketDrawer from './lib/TicketDrawer.svelte'
   import type { EventsStatus } from './lib/events'
-  import type { CostToday, ProjectEntry, RunnerStatus, Status, Ticket, TicketEntry, UsageReading } from './lib/types'
+  import type { ComputerEntry, CostToday, ProjectEntry, RunnerStatus, Status, Ticket, TicketEntry, UsageReading } from './lib/types'
 
   let entries = $state<TicketEntry[]>([])
   let runner = $state<RunnerStatus | null>(null)
@@ -65,6 +69,15 @@
   let creatingProject = $state(false)
   let newProjectName = $state('')
   let drawerDirty = $state(false)
+  /** The computers of the list (this Mac first) and the one whose board is shown. */
+  let computers = $state<ComputerEntry[]>([{ name: THIS_MAC, local: true }])
+  const shown = currentComputer() ?? THIS_MAC
+  const remote = shown !== THIS_MAC
+  let addingComputer = $state(false)
+  let removingComputer = $state<string | null>(null)
+  /** A dialog of its own is open (it keeps its own Escape). */
+  const dialogOpen = $derived(creating || creatingProject || addingComputer || removingComputer !== null)
+  if (remote && typeof document !== 'undefined') document.title = `millhouse · ${shown}`
   /** Under 1200 px: the rail folds to tiles, the details open over the board, the agents fold to a strip. */
   let narrow = $state(typeof matchMedia === 'function' && matchMedia('(width < 1200px)').matches)
   let agentsOpen = $state(false)
@@ -145,7 +158,7 @@
 
   /** `[` `-` `=` `]` and the keys in the part titles: hide or show a part. */
   function hidePart(p: Part) {
-    if (overlay !== null || creating || creatingProject) return
+    if (overlay !== null || dialogOpen) return
     // Narrow: `=` is the strip's expand/collapse, as its title says.
     if (narrow && p === 'agents') return toggleAgentsStrip()
     if (narrow && p !== 'drawer') return flash(NEEDS_WIDE)
@@ -312,7 +325,7 @@
 
   // A box or form over the page leaves the session: its keys must reach the box, not the pane.
   $effect(() => {
-    if (overlay !== null || creating || creatingProject) inSession = false
+    if (overlay !== null || dialogOpen) inSession = false
   })
 
   /** A click on a card: the cursor and the drawer go there, the board has the focus. */
@@ -433,7 +446,7 @@
       return
     }
     // Escape leaves the zoom first (the terminal app's `esc`), also from a field of the zoomed part.
-    if (e.key === 'Escape' && zoom !== null && !inSession && overlay === null && !creating && !creatingProject && !e.defaultPrevented) {
+    if (e.key === 'Escape' && zoom !== null && !inSession && overlay === null && !dialogOpen && !e.defaultPrevented) {
       e.preventDefault()
       setLayout({ ...layout, zoom: null })
       return
@@ -447,7 +460,7 @@
       typing:
         isTextTarget(document.activeElement as Element | null) ||
         isKeyboardControl(document.activeElement as Element | null, !!document.activeElement?.contains(pressed as Node | null)),
-      overlay: overlay !== null || creating || creatingProject,
+      overlay: overlay !== null || dialogOpen,
       mac,
       singleKeys,
       tokenNeeded,
@@ -456,7 +469,7 @@
     // Escape closes one layer: an overlay here; an open drawer or dialog keeps its own Escape.
     if (
       action.name === 'Close' &&
-      escapeLayer({ overlay: overlay?.kind ?? null, drawer: selectedId !== null, dialog: creating || creatingProject }) === 'other'
+      escapeLayer({ overlay: overlay?.kind ?? null, drawer: selectedId !== null, dialog: dialogOpen }) === 'other'
     )
       return
     e.preventDefault()
@@ -777,7 +790,13 @@
   /** Enter in the jump box: closes it, then goes to the ticket or project or runs the command. */
   function runJump(item: JumpItem) {
     overlay = null
-    if (item.kind === 'project') {
+    if (item.kind === 'computer') {
+      switchComputer(item.name)
+    } else if (item.kind === 'removeComputer') {
+      removingComputer = item.name
+    } else if (item.kind === 'command' && item.act === 'AddComputer') {
+      addingComputer = true
+    } else if (item.kind === 'project') {
       changeProject(item.name, 'row')
     } else if (item.kind === 'ticket') {
       const t = ticketById(item.id)
@@ -857,6 +876,26 @@
     },
     (e) => (error = e instanceof Error ? e.message : String(e)),
   )
+  /** Show `name`'s board: the page loads again for it, with the same layout and keys. */
+  function switchComputer(name: string) {
+    if (name === shown) return flash(`already on ${name}`)
+    if (!confirmDiscard(drawerDirty)) return
+    chooseComputer(name)
+    location.reload()
+  }
+  // The computers list always comes from this server; a failed fetch keeps the last one.
+  const fetchComputers = latestWins(
+    listComputers,
+    (list) => {
+      computers = list
+      // The computer shown was taken off the list: back to this Mac.
+      if (remote && !list.some((c) => c.name === shown)) {
+        chooseComputer(null)
+        location.reload()
+      }
+    },
+    () => {},
+  )
   // The runner banner is secondary: a failed fetch keeps the last known status.
   const fetchRunner = latestWins(
     getRunnerStatus,
@@ -908,6 +947,7 @@
     loaded = true
     void fetchRunner()
     void fetchProjects()
+    void fetchComputers()
     refreshUsage()
     return fetchList()
   }
@@ -960,6 +1000,14 @@
     >
       {#snippet right()}{#if !narrow}<button type="button" class="hk" title="hide the projects part ([)" aria-label="Hide the projects part" onmousedown={keepFocus} onclick={hideClick('projects')}>[</button>{/if}{/snippet}
       <div class="railbody">
+        <Computers
+          {computers}
+          {shown}
+          onpick={switchComputer}
+          onadd={() => (addingComputer = true)}
+          onremove={(n) => (removingComputer = n)}
+          compact={narrow}
+        />
         <ProjectList
           {projects}
           selected={projectFilter}
@@ -978,7 +1026,7 @@
     <Pane
       class="boardpane {overlay?.kind === 'playbook' ? 'tall' : ''} {grid.cells.board ? '' : 'off'}"
       title="board"
-      sub={projectFilter ?? 'all projects'}
+      sub={remote ? `${shown} · ${projectFilter ?? 'all projects'}` : projectFilter ?? 'all projects'}
       focused={focus === 'board'}
     >
       {#snippet right()}
@@ -993,7 +1041,11 @@
         />{#if !narrow}<button type="button" class="hk" title="hide the board (-)" aria-label="Hide the board" onmousedown={keepFocus} onclick={hideClick('board')}>-</button>{/if}
       {/snippet}
       <div class="body">
-        {#if stream === 'unauthorized'}
+        {#if remote && error}
+          <p class="error" role="status">
+            {error} Retrying; pick <b>this Mac</b> in the computers list to go back.
+          </p>
+        {:else if stream === 'unauthorized'}
           <p class="error" role="status">
             Access token missing or rejected. Open the URL printed by <code>millhouse serve</code>.
           </p>
@@ -1054,6 +1106,7 @@
         </div>
     {/if}
     <StatusLine
+      computer={remote ? shown : null}
       counts={statusCounts(okTickets)}
       cost={today(cost).total}
       flash={flashText}
@@ -1083,9 +1136,9 @@
     entry={runner?.tickets?.find((t) => t.id === selected.ticket.id) ?? null}
     onsent={() => void fetchRunner()}
     bind:dirty={drawerDirty}
-    escapeEnabled={zoom === null && !creating && !creatingProject && (overlay === null || overlay.kind === 'playbook')}
+    escapeEnabled={zoom === null && !dialogOpen && (overlay === null || overlay.kind === 'playbook')}
     keysOn={answerKeysOn({
-      pageKeys: !inSession && overlay === null && !creating && !creatingProject,
+      pageKeys: !inSession && overlay === null && !dialogOpen,
       singleKeys,
       detailsShown: narrow || grid.cells.drawer !== null,
     })}
@@ -1130,7 +1183,7 @@
 
 {#if overlay?.kind === 'jump'}
   <JumpBox
-    ctx={{ tickets: okTickets, projects, project: projectFilter, keyed, agentSel, runner, zoomed: zoom !== null, layoutChanged: !narrow && !isDefault(layout) }}
+    ctx={{ tickets: okTickets, projects, project: projectFilter, keyed, agentSel, runner, zoomed: zoom !== null, layoutChanged: !narrow && !isDefault(layout), computers: computers.map((c) => c.name), computer: remote ? shown : null }}
     onrun={runJump}
     onclose={() => (overlay = null)}
   />
@@ -1175,6 +1228,29 @@
       creating = false
       select(t.id)
       load()
+    }}
+  />
+{/if}
+
+{#if addingComputer}
+  <AddComputer
+    onclose={() => (addingComputer = false)}
+    onsaved={() => void fetchComputers()}
+    onshow={(name) => {
+      addingComputer = false
+      switchComputer(name)
+    }}
+  />
+{/if}
+
+{#if removingComputer !== null}
+  <RemoveComputer
+    name={removingComputer}
+    onclose={() => (removingComputer = null)}
+    onremoved={(name) => {
+      removingComputer = null
+      flash(`removed ${name}`)
+      void fetchComputers()
     }}
   />
 {/if}
