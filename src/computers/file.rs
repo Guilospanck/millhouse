@@ -212,7 +212,8 @@ fn with_added(text: &str, c: &Computer) -> Result<String, String> {
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
-    if !out.trim().is_empty() {
+    // One blank line before the new entry, not more.
+    if !out.trim().is_empty() && !out.ends_with("\n\n") {
         out.push('\n');
     }
     out.push_str(&entry_text(c));
@@ -277,6 +278,12 @@ fn with_removed(text: &str, name: &str) -> Result<String, String> {
         out.push_str(rest.strip_prefix('\n').unwrap_or(&rest));
     } else {
         out.push_str(&rest);
+    }
+    // The last entry went: no blank lines left at the end.
+    if rest.is_empty() {
+        while out.ends_with("\n\n") {
+            out.pop();
+        }
     }
     let new = parse(&out).map_err(|_| HAND_EDIT.to_string())?;
     let want: Vec<Computer> = old.into_iter().filter(|c| c.name != name).collect();
@@ -467,7 +474,14 @@ mod tests {
         remove(d.path(), "last").unwrap();
         assert_eq!(
             std::fs::read_to_string(path(d.path())).unwrap(),
-            "# top\n\n# the box in the office\n[[computers]]\nname = \"box\"\nssh = \"b\"\n\n"
+            "# top\n\n# the box in the office\n[[computers]]\nname = \"box\"\nssh = \"b\"\n"
+        );
+        // added again after that: one blank line between
+        add(d.path(), &new("again", "a")).unwrap();
+        assert!(
+            std::fs::read_to_string(path(d.path()))
+                .unwrap()
+                .ends_with("ssh = \"b\"\n\n[[computers]]\nname = \"again\"\nssh = \"a\"\n")
         );
         assert!(
             remove(d.path(), "nope")
@@ -478,7 +492,7 @@ mod tests {
         let v = super::super::load(d.path()).unwrap();
         assert_eq!(
             v.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
-            ["this Mac", "box"]
+            ["this Mac", "box", "again"]
         );
     }
 

@@ -82,8 +82,9 @@
     padding: 8px 4px 0;
   }
   .computers.compact {
-    padding: 6px 0 0;
+    padding: 6px 0 6px;
     gap: 4px;
+    border-bottom: 1px solid var(--faint-line);
   }
   .head {
     color: var(--faint);
