@@ -319,14 +319,16 @@
     },
     {
       "action": "AddComputer",
-      "web": "other",
-      "how": "the jump box's add computer, or + add computer under the computers list: the same check over ssh, then save (or save anyway)",
-      "where": "web/src/lib/AddComputer.svelte"
+      "web": "key",
+      "keys": [
+        "C"
+      ],
+      "where": "web/src/lib/keymap.ts"
     },
     {
       "action": "RemoveComputer",
       "web": "other",
-      "how": "the jump box's remove computer <name>, or the × on a computer's row; asks first",
+      "how": "the jump box's remove computer <name>, as in the terminal app; asks first",
       "where": "web/src/lib/RemoveComputer.svelte"
     }
   ],

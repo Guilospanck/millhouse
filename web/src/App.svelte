@@ -4,7 +4,7 @@
   import { askBeforeText, handBackText, NO_PR, NO_TOKEN_HERE, NO_TICKET_IN_LIVE, prOpening, runMove } from './lib/actions'
   import { agentRows, keptSession, nextTab, selectAgent, staleSelection } from './lib/agents'
   import { NO_AGENT, NOT_CONNECTED, NOT_CONNECTED_YET } from './lib/paste'
-  import { cursorAfterProject, escapeLayer, filterAfterSelect, focusPart, keyedTicket, stepCard, stepLane, stepProject, stepProjectRow } from './lib/board-nav'
+  import { cursorAfterProject, escapeLayer, filterAfterSelect, focusPart, keyedTicket, stepCard, stepLane, stepProject } from './lib/board-nav'
   import { clampEdge, closesDetails, DEFAULT_LAYOUT, focusOn, isDefault, NEEDS_WIDE, pageGrid, PARTS, readLayout, resetEdge, resize, toggle, visible, writeLayout, zoomed, zoomToggle } from './lib/layout'
   import type { Edge, Layout } from './lib/layout'
   import { answerKeysOn } from './lib/question'
@@ -19,7 +19,7 @@
   import { readSingleKeys, writeSingleKeys } from './lib/settings'
   import { filterBySearch } from './lib/jump'
   import type { JumpAct, JumpItem } from './lib/jump'
-  import { tokenForProject, tokenForTicket, tokenNeededOnProject } from './lib/token-box'
+  import { tokenForProject, tokenForTicket } from './lib/token-box'
   import { announce, FLASH_LIFE, removedToast, ToastQueue, tokenWarnings, unownedChanges } from './lib/toasts'
   import type { Toast } from './lib/toasts'
   import { touched } from './lib/own'
@@ -29,9 +29,9 @@
   import { followMove } from './lib/ids'
   import Board from './lib/Board.svelte'
   import AddComputer from './lib/AddComputer.svelte'
-  import Computers from './lib/Computers.svelte'
   import RemoveComputer from './lib/RemoveComputer.svelte'
   import { chooseComputer, currentComputer, leaveShown, THIS_MAC } from './lib/computer'
+  import { computerHead, leftRows, rowKey, stepLeft, walkRows } from './lib/left'
   import Agents from './lib/Agents.svelte'
   import { confirmDiscard, groupByStatus, safePrUrl } from './lib/board'
   import { latestWins } from './lib/latest'
@@ -358,9 +358,6 @@
   /** What the last mouse or touch press was on: a control it focused is not one the keyboard reached. */
   let pressed: EventTarget | null = null
 
-  /** The selected row of each part with rows, as its button's `data-row`. */
-  const rowKeys = $derived<RowKeys>({ board: cursorId, agents: agentSel, projects: projectFilter ?? '' })
-
   // The browser's focus follows the selected part: a click can have left it in another part
   // (a project row, a field), where Enter and typed text would still go.
   $effect(() => {
@@ -400,7 +397,8 @@
 
   /** A project change: the cursor (and, from a project row, the agent) is reset as `step_left` / `step_project` do. */
   function changeProject(next: string | null, by: 'row' | 'step') {
-    if (next === projectFilter) return
+    // A project row of the project already selected still leaves the ticket, as `step_left` does.
+    if (next === projectFilter && !(by === 'row' && (cursorId !== null || selectedId !== null))) return
     // A project row closes the ticket (Rust `Hit::Project`: `app.ticket = None`), unsaved edits asked first.
     if (by === 'row' && selectedId !== null) {
       if (!confirmDiscard(drawerDirty)) return
@@ -415,6 +413,15 @@
       if (selectedId !== null) select(r.cursor)
       cursorId = r.cursor
     }
+  }
+
+  /** An agent row of the left part (Rust `Hit::Agent`): its ticket is selected, with its project. */
+  function pickLeftAgent(id: string) {
+    const t = ticketById(id)
+    if (!t) return
+    if (selectedId !== null && !select(id)) return
+    cursorId = id
+    if (t.project) projectFilter = t.project
   }
 
   /** Moves the cursor; an open drawer follows it. */
@@ -433,7 +440,28 @@
   const rows = $derived(agentRows(okTickets, runner, projects))
   const keyed = $derived(ticketById(keyedTicket(focus, cursorId, selectedId, agentSel)))
 
+  /** The left part's rows, as the terminal app draws them: projects, each with its agents. */
+  const left = $derived(leftRows(projects, okTickets, runner, { project: projectFilter, ticket: cursorId }))
+  const leftWalk = $derived(walkRows(left))
+  /** The cursor's ticket when it is one of the left part's agent rows. */
+  const leftTicket = $derived(leftWalk.some((r) => 'ticket' in r && r.ticket === cursorId) ? cursorId : null)
+
+  /** The selected row of each part with rows, as its button's `data-row`. */
+  const rowKeys = $derived<RowKeys>({
+    board: cursorId,
+    agents: agentSel,
+    projects: leftTicket !== null ? rowKey({ ticket: leftTicket, project: projectFilter ?? '' }) : (projectFilter ?? ''),
+  })
+
+  // As in the terminal app, a project is always selected once there is one: the first.
+  $effect(() => {
+    if (projectFilter === null && projects.length > 0) projectFilter = projects[0].name
+  })
+
+
   const mac = typeof navigator === 'undefined' ? false : isMac(navigator as never)
+  /** The left part is on a GitHub project's row (no ticket): `t` opens its token box, as the bottom line says. */
+  const tokenOnLeft = $derived(focus === 'projects' && cursorId === null && tokenForProject(projects.find((p) => p.name === projectFilter)))
 
   function onkeydown(e: KeyboardEvent) {
     // Tab moves the focus by keyboard: what it reaches was not pressed.
@@ -451,9 +479,7 @@
       setLayout({ ...layout, zoom: null })
       return
     }
-    const tokenNeeded =
-      (keyed !== null && tokenForTicket(keyed, projects) !== null) ||
-      (focus === 'projects' && tokenNeededOnProject(projects.find((p) => p.name === projectFilter)))
+    const tokenNeeded = (keyed !== null && tokenForTicket(keyed, projects) !== null) || tokenOnLeft
     const action = keyAction(e, {
       focus,
       inSession,
@@ -610,7 +636,11 @@
     const down = a.dir === 'down'
     switch (a.name) {
       case 'Move':
-        if (focus === 'projects') changeProject(stepProjectRow(projectNames, projectFilter, down), 'row')
+        if (focus === 'projects') {
+          const r = stepLeft(leftWalk, { project: projectFilter, ticket: leftTicket }, down)
+          if (r && 'ticket' in r) pickLeftAgent(r.ticket)
+          else if (r) changeProject(r.project, 'row')
+        }
         else if (focus === 'agents')
           chooseAgent(selectAgent(rows, agentSel, down ? 1 : -1))
         else if (focus === 'drawer')
@@ -627,7 +657,8 @@
         break
       }
       case 'Open':
-        if (focus === 'projects') focus = 'board'
+        // The left part: an agent row opens its ticket; a project row shows its board.
+        if (focus === 'projects' && leftTicket === null) focus = 'board'
         else if (cursorId === null) flash(NO_TICKET)
         else select(cursorId)
         break
@@ -640,6 +671,9 @@
       case 'NewProject':
         newProjectName = ''
         creatingProject = true
+        break
+      case 'AddComputer':
+        addingComputer = true
         break
       case 'Edit': {
         if (!keyed) return flash(NO_TICKET)
@@ -808,6 +842,12 @@
       projectToken(projectFilter)
     } else if (item.act === 'LayoutReset') {
       setLayout(DEFAULT_LAYOUT)
+    } else if ((item.act === 'Hide' || item.act === 'Show') && item.part) {
+      hidePart(item.part)
+    } else if (item.act === 'Zoom' && item.part) {
+      // Rust `JumpCmd::Zoom`: the part gets the focus and the whole page.
+      focus = item.part
+      setLayout({ ...layout, zoom: item.part })
     } else {
       const a = JUMP_ACTION[item.act]
       if (item.act === 'Open') focus = 'board'
@@ -1000,20 +1040,15 @@
     >
       {#snippet right()}{#if !narrow}<button type="button" class="hk" title="hide the projects part ([)" aria-label="Hide the projects part" onmousedown={keepFocus} onclick={hideClick('projects')}>[</button>{/if}{/snippet}
       <div class="railbody">
-        <Computers
-          {computers}
-          {shown}
-          onpick={switchComputer}
-          onadd={() => (addingComputer = true)}
-          onremove={(n) => (removingComputer = n)}
-          compact={narrow}
-        />
         <ProjectList
+          head={computerHead(computers, shown, now)}
+          rows={left}
           {projects}
           selected={projectFilter}
+          ticket={leftTicket}
           onselect={(n) => changeProject(n, 'row')}
+          onagent={pickLeftAgent}
           onaction={projectAction}
-          onnew={() => (creatingProject = true)}
           compact={narrow}
         />
         <div class="grow"></div>
@@ -1026,7 +1061,7 @@
     <Pane
       class="boardpane {overlay?.kind === 'playbook' ? 'tall' : ''} {grid.cells.board ? '' : 'off'}"
       title="board"
-      sub={remote ? `${shown} · ${projectFilter ?? 'all projects'}` : projectFilter ?? 'all projects'}
+      sub={visible(eff, 'projects') ? undefined : (projectFilter ?? undefined)}
       focused={focus === 'board'}
     >
       {#snippet right()}
@@ -1043,7 +1078,7 @@
       <div class="body">
         {#if remote && error}
           <p class="error" role="status">
-            {error} Retrying; pick <b>this Mac</b> in the computers list to go back.
+            {error} Retrying; type <b>computer this Mac</b> in the jump box to go back.
           </p>
         {:else if stream === 'unauthorized'}
           <p class="error" role="status">
@@ -1106,11 +1141,12 @@
         </div>
     {/if}
     <StatusLine
-      computer={remote ? shown : null}
+      computer={shown}
       counts={statusCounts(okTickets)}
       cost={today(cost).total}
       flash={flashText}
-      hints={statusHints(mac, zoom !== null)}
+      {search}
+      hints={statusHints({ mac, focus, zoom, inSession, project: projectFilter !== null, tokenProject: tokenOnLeft })}
       notify={permission === 'default'}
       onnotify={enableNotifications}
       onhint={(a) => void perform(a)}
@@ -1183,7 +1219,7 @@
 
 {#if overlay?.kind === 'jump'}
   <JumpBox
-    ctx={{ tickets: okTickets, projects, project: projectFilter, keyed, agentSel, runner, zoomed: zoom !== null, layoutChanged: !narrow && !isDefault(layout), computers: computers.map((c) => c.name), computer: remote ? shown : null }}
+    ctx={{ tickets: okTickets, projects, project: projectFilter, keyed, agentSel, runner, view: narrow ? undefined : { visible: PARTS.filter((p) => visible(eff, p)), zoom, changed: !isDefault(layout) }, computers: computers.map((c) => c.name), computer: remote ? shown : null }}
     onrun={runJump}
     onclose={() => (overlay = null)}
   />

@@ -66,6 +66,8 @@ describe('results', () => {
     const ranks = results('', ctx({ tickets: [t], keyed: t })).map((r) => sectionName(r.section).split(' ')[0])
     const order = ranks.filter((r, i) => r !== ranks[i - 1])
     expect(order).toEqual(['Ticket', 'Project', 'Go', 'Millhouse'])
+    const v = results('', ctx({ tickets: [t], keyed: t, view: { visible: ['board'], zoom: null, changed: false } }))
+    expect(sectionName(v[0].section)).toBe('View')
     expect(ranks[0]).toBe('Ticket')
     expect(ranks.at(-1)).toBe('Millhouse')
   })
@@ -73,12 +75,37 @@ describe('results', () => {
 
 describe('the view commands', () => {
   const base: JumpCtx = { tickets: [], projects: [], project: null, keyed: null, agentSel: null, runner: null }
-  const names = (c: JumpCtx) => commands(c).map((x) => x.name)
+  const all = ['projects', 'board', 'agents', 'drawer'] as const
+  const view = (visible: readonly string[], zoom: string | null = null, changed = false) =>
+    commands({ ...base, view: { visible: [...visible] as never, zoom: zoom as never, changed } }).filter((c) => c.section.kind === 'view')
+  it('under View, first in the box: hide what is shown, show what is hidden, zoom, as in the terminal app', () => {
+    expect(view(all).map((c) => c.name)).toEqual([
+      'hide projects',
+      'hide board',
+      'hide agents',
+      'hide details',
+      'zoom projects',
+      'zoom board',
+      'zoom agents',
+      'zoom details',
+    ])
+    expect(view(['board', 'agents']).map((c) => c.name)).toEqual(['show projects', 'hide board', 'hide agents', 'show details', 'zoom board', 'zoom agents'])
+    expect(view(['board']).map((c) => c.name)).toEqual(['show projects', 'show agents', 'show details', 'zoom board'])
+    expect(view(all).find((c) => c.name === 'hide details')).toMatchObject({ act: 'Hide', part: 'drawer' })
+    expect(results('zoom board', { ...base, view: { visible: [...all], zoom: null, changed: false } })[0]).toMatchObject({
+      section: { kind: 'view' },
+      item: { kind: 'command', act: 'Zoom', part: 'board' },
+    })
+  })
   it('unzoom shows only while zoomed, reset only when the view differs from the default', () => {
-    expect(names(base)).not.toContain('unzoom')
-    expect(names(base)).not.toContain('reset view to default')
-    expect(commands({ ...base, zoomed: true }).find((x) => x.name === 'unzoom')?.act).toBe('Unzoom')
-    expect(commands({ ...base, layoutChanged: true }).find((x) => x.name === 'reset view to default')?.act).toBe('LayoutReset')
+    expect(view(all).map((c) => c.name)).not.toContain('unzoom')
+    expect(view(all).map((c) => c.name)).not.toContain('reset view to default')
+    expect(view(all, 'board').find((x) => x.name === 'unzoom')?.act).toBe('Unzoom')
+    expect(view(all, 'board').map((c) => c.name)).not.toContain('zoom board')
+    expect(view(all, null, true).find((x) => x.name === 'reset view to default')?.act).toBe('LayoutReset')
+  })
+  it('none on the narrow page, whose parts are fixed', () => {
+    expect(commands(base).some((c) => c.section.kind === 'view')).toBe(false)
   })
 })
 

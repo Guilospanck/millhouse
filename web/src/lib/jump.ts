@@ -1,13 +1,16 @@
 import { keptSession } from './agents'
+import type { Part } from './board-nav'
 import { THIS_MAC } from './computer'
 import { stepTarget } from './moves'
 import { tokenForProject, tokenForTicket } from './token-box'
 import type { ProjectEntry, RunnerStatus, Ticket, TicketEntry } from './types'
 
-export type Section = { kind: 'ticket'; id: string } | { kind: 'project' } | { kind: 'goto' } | { kind: 'millhouse' }
+export type Section = { kind: 'view' } | { kind: 'ticket'; id: string } | { kind: 'project' } | { kind: 'goto' } | { kind: 'millhouse' }
 
 export function sectionName(s: Section): string {
   switch (s.kind) {
+    case 'view':
+      return 'View'
     case 'ticket':
       return `Ticket ${s.id}`
     case 'project':
@@ -19,7 +22,15 @@ export function sectionName(s: Section): string {
   }
 }
 
-const rank = (s: Section) => ({ ticket: 1, project: 2, goto: 3, millhouse: 4 })[s.kind]
+const rank = (s: Section) => ({ view: 0, ticket: 1, project: 2, goto: 3, millhouse: 4 })[s.kind]
+
+/** The parts as the terminal app's `ALL` lists them, with their jump box names (`part_name`). */
+export const VIEW_PARTS: [Part, string][] = [
+  ['projects', 'projects'],
+  ['board', 'board'],
+  ['agents', 'agents'],
+  ['drawer', 'details'],
+]
 
 export type JumpAct =
   | 'NewTicket'
@@ -41,6 +52,9 @@ export type JumpAct =
   | 'RefreshAgents'
   | 'Search'
   | 'Keys'
+  | 'Hide'
+  | 'Show'
+  | 'Zoom'
   | 'Unzoom'
   | 'LayoutReset'
   | 'AddComputer'
@@ -52,17 +66,40 @@ export interface JumpCtx {
   keyed: Ticket | null
   agentSel: string | null
   runner: RunnerStatus | null
-  /** The page's layout: a part is zoomed; something differs from the default view. */
-  zoomed?: boolean
-  layoutChanged?: boolean
+  /**
+   * The wide page's layout, for the View commands: the parts on screen, the zoomed one,
+   * whether it differs from the default view. Absent on the narrow page, whose parts are fixed.
+   */
+  view?: { visible: Part[]; zoom: Part | null; changed: boolean }
   /** The computers of the list (this Mac first) and the one shown (null: this Mac). */
   computers?: string[]
   computer?: string | null
 }
 
-export function commands(ctx: JumpCtx): { section: Section; name: string; act: JumpAct }[] {
-  const v: { section: Section; name: string; act: JumpAct }[] = []
-  const add = (section: Section, name: string, act: JumpAct) => v.push({ section, name, act })
+export interface JumpCommand {
+  section: Section
+  name: string
+  act: JumpAct
+  /** The part a View command acts on. */
+  part?: Part
+}
+
+export function commands(ctx: JumpCtx): JumpCommand[] {
+  const v: JumpCommand[] = []
+  const add = (section: Section, name: string, act: JumpAct, part?: Part) => v.push({ section, name, act, ...(part ? { part } : {}) })
+  // View, as the terminal app's `commands`: only what changes something.
+  if (ctx.view) {
+    const view: Section = { kind: 'view' }
+    const on = (p: Part) => ctx.view!.visible.includes(p)
+    const shown = VIEW_PARTS.filter(([p]) => on(p)).length
+    for (const [p, n] of VIEW_PARTS) {
+      if (on(p) && shown > 1) add(view, `hide ${n}`, 'Hide', p)
+      if (!on(p)) add(view, `show ${n}`, 'Show', p)
+    }
+    for (const [p, n] of VIEW_PARTS) if (on(p) && ctx.view.zoom !== p) add(view, `zoom ${n}`, 'Zoom', p)
+    if (ctx.view.zoom !== null) add(view, 'unzoom', 'Unzoom')
+    if (ctx.view.changed) add(view, 'reset view to default', 'LayoutReset')
+  }
   const project: Section = { kind: 'project' }
   add(project, 'new ticket', 'NewTicket')
   add(project, 'new project', 'NewProject')
@@ -104,15 +141,13 @@ export function commands(ctx: JumpCtx): { section: Section; name: string; act: J
   }
   if (ctx.project || t?.project) add(project, 'refresh the claude setup in the sandboxes', 'RefreshAgents')
   add({ kind: 'goto' }, 'search', 'Search')
-  if (ctx.zoomed) add({ kind: 'millhouse' }, 'unzoom', 'Unzoom')
-  if (ctx.layoutChanged) add({ kind: 'millhouse' }, 'reset view to default', 'LayoutReset')
   add({ kind: 'millhouse' }, 'keys', 'Keys')
   add({ kind: 'millhouse' }, 'add computer', 'AddComputer')
   return v
 }
 
 export type JumpItem =
-  | { kind: 'command'; act: JumpAct }
+  | { kind: 'command'; act: JumpAct; part?: Part }
   | { kind: 'project'; name: string }
   | { kind: 'ticket'; id: string }
   /** Show this computer's board (this Mac: `this Mac`). */
@@ -129,7 +164,7 @@ export function results(query: string, ctx: JumpCtx): { section: Section; item: 
   }
   const out: { section: Section; item: JumpItem; line: string }[] = []
   for (const c of commands(ctx)) {
-    if (ok(`${sectionName(c.section)} ${c.name}`)) out.push({ section: c.section, item: { kind: 'command', act: c.act }, line: c.name })
+    if (ok(`${sectionName(c.section)} ${c.name}`)) out.push({ section: c.section, item: { kind: 'command', act: c.act, ...(c.part ? { part: c.part } : {}) }, line: c.name })
   }
   const goto: Section = { kind: 'goto' }
   // As in the terminal app: `computer <name>`, every computer, this Mac first.

@@ -1,41 +1,71 @@
 <script lang="ts">
+  import { tick } from 'svelte'
   import type { WebAction } from './keymap'
   import type { StatusHint } from './status-line'
 
   let {
-    computer = null,
+    computer,
     counts,
     cost,
     flash,
+    search = '',
     hints,
     notify,
     onnotify,
     onhint,
   }: {
-    /** Another computer whose board is shown; null for this Mac. */
-    computer?: string | null
+    /** The computer whose board is shown (`this Mac` or another's name), named as the terminal app does. */
+    computer: string
     counts: { needs: number; working: number }
     cost: string
     flash: string | null
+    /** The board's search, shown as `/ text` while it has text. */
+    search?: string
     hints: StatusHint[]
     notify: boolean
     onnotify: () => void
     onhint: (a: WebAction) => void
   } = $props()
+
+  let right = $state<HTMLElement>()
+  /** How many pairs are left out from the front so the rest fits (`fit_hint`): the last ones stay. */
+  let dropped = $state(0)
+  let width = $state(0)
+  const shown = $derived(hints.slice(dropped))
+
+  $effect(() => {
+    void hints.map((h) => h.keys + h.text).join()
+    void width
+    void flash
+    void search
+    dropped = 0
+    let live = true
+    void (async () => {
+      await tick()
+      while (live && right && right.scrollWidth > right.clientWidth + 1 && dropped < hints.length) {
+        dropped++
+        await tick()
+      }
+    })()
+    return () => (live = false)
+  })
 </script>
+
+<svelte:window bind:innerWidth={width} />
 
 <footer class="status">
   <span class="left">
-    {#if computer}<span class="on-computer" title="the board of another computer">⇄ {computer}</span>{/if}
-    <span class="needs" class:zero={counts.needs === 0}>◉ {counts.needs} needs you</span>
-    <span class="work">● {counts.working} working</span>
+    <span class="needs" class:zero={counts.needs === 0}>{counts.needs} need you</span>
+    <span class="work">{counts.working} working</span>
     <span class="cost">{cost} today</span>
+    <span class="computer" title="the computer whose board is shown">{computer}</span>
+    {#if search}<span class="search">/ {search}</span>{/if}
   </span>
   <span class="flash-slot" role="status">
     {#if flash}<span class="flash" title={flash}>{flash}</span>{/if}
   </span>
-  <span class="right">
-    {#each hints as h (h.keys)}
+  <span class="right" bind:this={right}>
+    {#each shown as h (h.keys)}
       {#if h.action}
         {@const a = h.action}
         <button type="button" class="hint" onclick={() => onhint(a)}><kbd>{h.keys}</kbd> <span>{h.text}</span></button>
@@ -43,19 +73,18 @@
         <span class="hint"><kbd>{h.keys}</kbd> <span>{h.text}</span></span>
       {/if}
     {/each}
-    {#if notify}
-      <button type="button" class="hint" onclick={onnotify}><span class="off">○ notify off</span></button>
-    {/if}
   </span>
+  {#if notify}
+    <button type="button" class="hint" onclick={onnotify}><span class="off">○ notify off</span></button>
+  {/if}
 </footer>
 
 <style>
-  .on-computer {
-    color: var(--bg);
-    background: var(--work);
-    padding: 0 6px;
-    border-radius: 3px;
-    font-weight: 700;
+  .computer {
+    color: var(--faint);
+  }
+  .search {
+    color: var(--needs);
   }
   .status {
     grid-column: 1 / -1;
@@ -82,12 +111,6 @@
   }
   .hint {
     flex: none;
-  }
-  /* Narrow: keys only, so none is cut in half. */
-  @media (width < 1200px) {
-    .hint span:not(.off) {
-      display: none;
-    }
   }
   .flash-slot {
     flex: 1;
@@ -118,7 +141,7 @@
     color: var(--work);
   }
   .cost {
-    color: var(--faint);
+    color: var(--text);
   }
   .hint span {
     color: var(--faint);

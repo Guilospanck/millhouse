@@ -1,26 +1,59 @@
 import { describe, expect, it } from 'vitest'
+import rust from '../../../src/tui/view/bottom.rs?raw'
+import type { Part } from './board-nav'
 import { BINDINGS } from './keymap'
-import { statusCounts, statusHints } from './status-line'
+import { statusCounts, statusHints, type HintScreen } from './status-line'
 import type { Status, Ticket } from './types'
 
 const t = (status: Status) => ({ id: status, status, created_at: '2026-01-01T00:00:00Z' }) as Ticket
+const keys = (s: Partial<HintScreen> & { focus: Part }) => statusHints({ mac: true, ...s }).map((h) => h.keys)
+const line = (s: Partial<HintScreen> & { focus: Part }) =>
+  statusHints({ mac: true, ...s })
+    .map((h) => `${h.keys} ${h.text}`)
+    .join(' ')
 
-describe('statusHints', () => {
-  it('lists the keys in order', () => {
-    expect(statusHints(true).map((h) => h.keys)).toEqual(['n', '⌘K', 'H/L', 'Q', 'N', 'enter', '?'])
-    expect(statusHints(false)[1].keys).toBe('ctrl-K')
+describe('statusHints: the bottom line follows the selected part, as in the terminal app', () => {
+  it('the projects part', () => {
+    expect(line({ focus: 'projects' })).toBe('n next needs you ⌘K jump J/K project N new project C add computer e playbook z zoom ? keys')
+    expect(keys({ focus: 'projects', project: true })).toEqual(['n', '⌘K', 'J/K', 'N', 'D', 'C', 'e', 'z', '?'])
+    expect(keys({ focus: 'projects', project: true, tokenProject: true })).toEqual(['n', '⌘K', 'J/K', 'N', 'D', 'C', 'e', 't', 'z', '?'])
   })
-  it('zoomed, the way back comes first', () => {
-    expect(statusHints(true, true).map((h) => h.keys)).toEqual(['z/esc', 'n', '⌘K', 'H/L', 'Q', 'N', 'enter', '?'])
-    expect(statusHints(true, true)[0].action).toEqual({ name: 'Zoom' })
+  it('the board', () => {
+    expect(line({ focus: 'board' })).toBe('n next needs you ⌘K jump H/L move card Q queue N new ticket enter open z zoom ? keys')
+  })
+  it('the details part', () => {
+    expect(line({ focus: 'drawer' })).toBe('n next needs you ⌘K jump o open PR e edit z zoom ? keys')
+  })
+  it('the agents part, and in a session only the key that leaves it', () => {
+    expect(line({ focus: 'agents' })).toBe('n next needs you ⌘K jump enter/i go in o open PR p hand back a ask before each step z zoom ? keys')
+    expect(line({ focus: 'agents', inSession: true })).toBe('ctrl-] leave the session')
+    expect(line({ focus: 'agents', zoom: 'agents', inSession: true })).toBe('ctrl-] leave the session')
+  })
+  it('zoomed: the part keys, then the way back', () => {
+    expect(line({ focus: 'board', zoom: 'board' })).toBe('H/L move card Q queue N new ticket enter open z/esc unzoom ? keys')
+    expect(keys({ focus: 'projects', zoom: 'projects', project: true })).toEqual(['J/K', 'N', 'D', 'C', 'e', 'z/esc', '?'])
+  })
+  it('add computer only on the projects part', () => {
+    for (const focus of ['board', 'agents', 'drawer'] as Part[]) expect(keys({ focus })).not.toContain('C')
+  })
+  it('off macOS the jump key is ctrl-K', () => {
+    expect(keys({ focus: 'board', mac: false })[1]).toBe('ctrl-K')
+  })
+  it("every pair is one of the terminal app's, with its words", () => {
+    const parts: Part[] = ['projects', 'board', 'agents', 'drawer']
+    for (const focus of parts)
+      for (const s of [{ focus }, { focus, zoom: focus }, { focus, project: true, tokenProject: true }])
+        for (const h of statusHints({ mac: true, ...s })) expect(rust, `${h.keys} ${h.text}`).toContain(`("${h.keys}", "${h.text}")`)
   })
   it('every clickable hint is a real binding', () => {
-    for (const mac of [true, false]) {
-      for (const h of [...statusHints(mac), ...statusHints(mac, true)]) {
-        if (!h.action) continue
-        expect(BINDINGS.some((b) => b.key === h.key && b.action.name === h.action!.name)).toBe(true)
-      }
-    }
+    const parts: Part[] = ['projects', 'board', 'agents', 'drawer']
+    for (const mac of [true, false])
+      for (const focus of parts)
+        for (const s of [{ focus }, { focus, zoom: focus }, { focus, inSession: true, project: true, tokenProject: true }])
+          for (const h of statusHints({ mac, ...s })) {
+            if (!h.action) continue
+            expect(BINDINGS.some((b) => b.key === h.key && b.action.name === h.action!.name), `${h.keys}`).toBe(true)
+          }
   })
 })
 

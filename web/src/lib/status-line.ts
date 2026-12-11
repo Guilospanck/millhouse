@@ -1,3 +1,4 @@
+import type { Part } from './board-nav'
 import { asking } from './needs-you'
 import type { WebAction } from './keymap'
 import type { Ticket } from './types'
@@ -10,20 +11,75 @@ export interface StatusHint {
   key?: string
 }
 
-/** The key hints of the bottom status line, as the terminal app shows them; zoomed, the way back comes first. */
-export function statusHints(mac: boolean, zoomed = false): StatusHint[] {
-  const back: StatusHint[] = zoomed ? [{ keys: 'z/esc', text: 'leave zoom', action: { name: 'Zoom' }, key: 'z' }] : []
+/** What decides the keys of the bottom line (`Screen` and the `App` fields of src/tui/view/bottom.rs). */
+export interface HintScreen {
+  mac: boolean
+  /** The selected part. */
+  focus: Part
+  /** The zoomed part, if any. */
+  zoom?: Part | null
+  /** In an agent's session every key but ctrl-] goes to it. */
+  inSession?: boolean
+  /** A project is selected (`D remove project`). */
+  project?: boolean
+  /** The left part is on a GitHub project row (`t github token`). */
+  tokenProject?: boolean
+}
+
+const h = (keys: string, text: string, action?: WebAction, key?: string): StatusHint => ({ keys, text, action, key })
+
+/** The keys of a part, the same zoomed or not (`part_keys`). Only keys the page binds are listed. */
+function partKeys(s: HintScreen, p: Part): StatusHint[] {
+  switch (p) {
+    case 'projects': {
+      const keys = [
+        h('J/K', 'project'),
+        h('N', 'new project', { name: 'NewProject' }, 'N'),
+        h('C', 'add computer', { name: 'AddComputer' }, 'C'),
+        h('e', 'playbook', { name: 'EditPlaybook' }, 'e'),
+      ]
+      if (s.project) keys.splice(2, 0, h('D', 'remove project', { name: 'RemoveProject' }, 'D'))
+      if (s.tokenProject) keys.push(h('t', 'github token', { name: 'TokenDialog' }, 't'))
+      return keys
+    }
+    case 'board':
+      return [
+        h('H/L', 'move card'),
+        h('Q', 'queue', { name: 'Queue' }, 'Q'),
+        h('N', 'new ticket', { name: 'NewTicket' }, 'N'),
+        h('enter', 'open', { name: 'Open' }, 'Enter'),
+      ]
+    // The terminal app's `enter open` here walks the steps summary; the page's steps are clicked.
+    case 'drawer':
+      return [h('o', 'open PR', { name: 'OpenPr' }, 'o'), h('e', 'edit', { name: 'Edit' }, 'e')]
+    // The terminal app's `t shell` has no web side yet (docs/parity.json, Shell: later).
+    case 'agents':
+      return [
+        h('enter/i', 'go in', { name: 'EnterSession' }, 'i'),
+        h('o', 'open PR', { name: 'OpenPr' }, 'o'),
+        h('p', 'hand back', { name: 'HandBack' }, 'p'),
+        h('a', 'ask before each step', { name: 'ToggleAskBefore' }, 'a'),
+      ]
+  }
+}
+
+/**
+ * The keys on the right of the bottom line, as the terminal app's `hint_for` builds them:
+ * `n` and the jump box, the selected part's keys, then zoom and `?`; zoomed, the part's keys
+ * then the way back; in an agent's session only the key that leaves it. `q quit` has no web
+ * side (nothing to quit in a tab), so it is left out.
+ */
+export function statusHints(s: HintScreen): StatusHint[] {
+  const part = s.zoom ?? s.focus
+  if (part === 'agents' && s.inSession) return [h('ctrl-]', 'leave the session', { name: 'LeaveSession' }, 'Ctrl-]')]
+  const keys = h('?', 'keys', { name: 'Keys' }, '?')
+  if (s.zoom) return [...partKeys(s, part), h('z/esc', 'unzoom', { name: 'Zoom' }, 'z'), keys]
   return [
-    ...back,
-    { keys: 'n', text: 'next needs you', action: { name: 'NextNeedsYou' }, key: 'n' },
-    mac
-      ? { keys: '⌘K', text: 'jump', action: { name: 'Jump' }, key: 'Cmd-K' }
-      : { keys: 'ctrl-K', text: 'jump', action: { name: 'Jump' }, key: 'Ctrl-K' },
-    { keys: 'H/L', text: 'move card' },
-    { keys: 'Q', text: 'queue', action: { name: 'Queue' }, key: 'Q' },
-    { keys: 'N', text: 'new ticket', action: { name: 'NewTicket' }, key: 'N' },
-    { keys: 'enter', text: 'open', action: { name: 'Open' }, key: 'Enter' },
-    { keys: '?', text: 'keys', action: { name: 'Keys' }, key: '?' },
+    h('n', 'next needs you', { name: 'NextNeedsYou' }, 'n'),
+    s.mac ? h('⌘K', 'jump', { name: 'Jump' }, 'Cmd-K') : h('ctrl-K', 'jump', { name: 'Jump' }, 'Ctrl-K'),
+    ...partKeys(s, part),
+    h('z', 'zoom', { name: 'Zoom' }, 'z'),
+    keys,
   ]
 }
 

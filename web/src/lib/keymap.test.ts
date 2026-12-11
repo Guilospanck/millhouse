@@ -36,6 +36,7 @@ describe('KEY_HELP texts match the terminal app', () => {
     ['N', 'new ticket (on the board) / new project (on the projects part)'],
     ['[ / - / = / ]', 'hide or show the left part / board / agents / details'],
     ['z', 'zoom the focused part (z or esc goes back)'],
+    ['C', 'on the projects part: add a computer (checks it over ssh, then saves it)'],
   ])('%s', (label, text) => {
     expect(KEY_HELP.some((r) => r.label === label && r.text === text)).toBe(true)
     expect(rust.includes(`"${label}",\n        "${text}"`) || rust.includes(`("${label}", "${text}")`)).toBe(true)
@@ -60,6 +61,12 @@ describe('keymap', () => {
     expect(name(ev('t'))).toBeNull()
     expect(name(ev('t'), { tokenNeeded: true })).toBe('TokenDialog')
     expect(keyAction(ev('J'), ctx())).toEqual({ name: 'Project', dir: 'down' })
+  })
+  it('C adds a computer on the projects part only, as in the terminal app', () => {
+    expect(name(ev('C'), on('projects'))).toBe('AddComputer')
+    for (const p of ['board', 'agents', 'drawer'] as Part[]) expect(name(ev('C'), on(p))).toBeNull()
+    expect(rust.includes(`'C' if ctx.focus == Part::Left => AddComputer`)).toBe(true)
+    expect(name(ev('C'), { focus: 'projects', singleKeys: false })).toBeNull()
   })
   it('never acts while typing', () => {
     for (const e of [ev('j'), ev('?'), ev(':'), ev('k', { metaKey: true })])
