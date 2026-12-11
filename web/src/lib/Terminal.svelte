@@ -22,6 +22,7 @@
   import { Keyed } from './keyed'
   import { isLeaveKey } from './keymap'
   import { readImage } from './images'
+  import { ANSI } from './theme'
   import { NOT_CONNECTED, pasteImage, UPLOADING } from './paste'
 
   let {
@@ -98,6 +99,7 @@
         foreground: style.getPropertyValue('--text').trim() || '#a8a8a8',
         cursor: style.getPropertyValue('--bright').trim() || '#f2f4f8',
         selectionBackground: style.getPropertyValue('--sel').trim() || '#262626',
+        ...ANSI,
       },
     })
     const fit = new FitAddon()

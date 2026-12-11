@@ -3006,9 +3006,13 @@ fn target_outline_leaves_the_cards_in_it_whole() {
     let (b, hits) = render(&a, &Layout::default(), 240, 30);
     let card = hits.area_of(&Hit::Ticket("Q-1".into())).unwrap();
     // the card keeps its state bar, the full height of the card, and its own border
-    for y in card.y..card.bottom() {
-        assert_eq!(b[(card.x, y)].symbol(), "▌", "row {y}");
+    let last = card.bottom() - 1;
+    assert_eq!(b[(card.x, card.y)].symbol(), "┎");
+    for y in card.y + 1..last {
+        assert_eq!(b[(card.x, y)].symbol(), "┃", "row {y}");
     }
+    assert_eq!(b[(card.x, last)].symbol(), "┖");
+    assert_eq!(b[(card.x, last)].fg, b[(card.x, card.y)].fg);
     let right = card.right() - 1;
     assert_eq!(b[(right, card.y)].symbol(), "╮");
     assert_eq!(b[(right, card.y)].fg, paint(theme::FRAME));
@@ -3167,7 +3171,7 @@ fn a_wide_card_without_a_title_shows_the_id_once() {
     let (b, r) = first_card(&a, 224, 30, "T-0003");
     let t = card_text(&b, r);
     assert!(t[1].contains("T-0003"), "{t:?}");
-    assert_eq!(t[2].trim_matches(['▌', '│', ' ']), "", "{t:?}");
+    assert_eq!(t[2].trim_matches(['┃', '│', ' ']), "", "{t:?}");
     assert!(t[4].contains("tagA"), "{t:?}");
     assert_eq!(t.concat().matches("T-0003").count(), 1, "{t:?}");
     // nothing else to say: the meta line stays empty
@@ -3176,7 +3180,7 @@ fn a_wide_card_without_a_title_shows_the_id_once() {
     let a = app(vec![t]);
     let (b, r) = first_card(&a, 224, 30, "T-0004");
     let t = card_text(&b, r);
-    assert_eq!(t[4].trim_matches(['▌', '│', ' ']), "", "{t:?}");
+    assert_eq!(t[4].trim_matches(['┃', '│', ' ']), "", "{t:?}");
 }
 
 #[test]
@@ -3184,7 +3188,7 @@ fn a_wide_card_without_tags_shows_the_id_alone() {
     let a = app(vec![ticket("T-0003", Status::Working)]);
     let (b, r) = first_card(&a, 224, 30, "T-0003");
     let t = card_text(&b, r);
-    assert_eq!(t[4].trim_matches(['▌', '│', ' ']), "T-0003", "{t:?}");
+    assert_eq!(t[4].trim_matches(['┃', '│', ' ']), "T-0003", "{t:?}");
 }
 
 #[test]
@@ -3199,8 +3203,8 @@ fn a_wide_card_cuts_a_word_longer_than_the_line() {
     let chars: Vec<char> = word.chars().collect();
     let first: String = chars[..34].iter().collect();
     let second: String = chars[34..68].iter().collect();
-    assert_eq!(t[1], format!("▌{first}│"), "{t:?}");
-    assert_eq!(t[2], format!("▌{second}│"), "{t:?}");
+    assert_eq!(t[1], format!("┃{first}│"), "{t:?}");
+    assert_eq!(t[2], format!("┃{second}│"), "{t:?}");
     assert!(t[4].contains("T-0003"), "{t:?}");
 }
 

@@ -30,3 +30,27 @@ export function contrast(fg: string, bg: string): number {
   const [a, b] = [luminance(fg), luminance(bg)]
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
 }
+
+/**
+ * The 16 ANSI colours for the session terminal, from the app's own tokens. xterm.js's default
+ * palette has a dark blue that turns tmux's status bar into dim text on navy; in the TUI the
+ * owner's terminal palette draws it light with dark text, and this keeps the web close to that.
+ */
+export const ANSI = {
+  black: '#262626',
+  red: '#f7768e',
+  green: '#9ece6a',
+  yellow: '#e0af68',
+  blue: '#7aa2f7',
+  magenta: '#bb9af7',
+  cyan: '#7dcfff',
+  white: '#a8a8a8',
+  brightBlack: '#808080',
+  brightRed: '#ff8fa3',
+  brightGreen: '#b3e28a',
+  brightYellow: '#ffc777',
+  brightBlue: '#9ab8ff',
+  brightMagenta: '#cdb2ff',
+  brightCyan: '#a4e0ff',
+  brightWhite: '#f2f4f8',
+} as const

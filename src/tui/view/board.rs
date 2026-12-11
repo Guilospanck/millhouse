@@ -323,10 +323,17 @@ fn card(
         .border_style(theme::fg(border));
     let inner = block.inner(r);
     f.render_widget(block, r);
-    // the state bar replaces the whole left border, corners included, so it spans the card
+    // the state colour takes the whole left border, a heavy line from corner to corner that
+    // joins the light top and bottom borders (as the web card's thick left border does)
     let bar = theme::fg(state_color(t.status));
+    let last = r.bottom().saturating_sub(1);
     for y in r.y..r.bottom() {
-        f.buffer_mut()[(r.x, y)].set_symbol("▌").set_style(bar);
+        let symbol = match y {
+            y if y == r.y => "┎",
+            y if y == last => "┖",
+            _ => "┃",
+        };
+        f.buffer_mut()[(r.x, y)].set_symbol(symbol).set_style(bar);
     }
     let w = inner.width as usize;
     let name = t.title.clone().unwrap_or_else(|| t.id.clone());

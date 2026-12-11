@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import css from '../app.css?raw'
-import { TILES, contrast, tileColor, tileLetter } from './theme'
+import { ANSI, TILES, contrast, tileColor, tileLetter } from './theme'
 
 function token(name: string): string {
   const root = css.match(/:root\s*{([^}]*)}/)![1]
@@ -35,5 +35,20 @@ describe('theme', () => {
       expect(contrast(token(n), bg), n).toBeGreaterThanOrEqual(4.5)
     }
     expect(token('--faint-line')).toBe('#5c5c5c')
+  })
+})
+
+describe('ANSI', () => {
+  it('keeps dark text readable on every colour, as tmux draws its status bar', () => {
+    for (const [name, c] of Object.entries(ANSI)) {
+      if (name === 'black' || name === 'brightBlack') continue
+      expect(contrast(ANSI.black, c), name).toBeGreaterThanOrEqual(4.5)
+    }
+  })
+  it('keeps every colour readable as text on the page background', () => {
+    for (const [name, c] of Object.entries(ANSI)) {
+      if (name === 'black') continue
+      expect(contrast(c, token('--bg')), name).toBeGreaterThanOrEqual(4.5)
+    }
   })
 })
