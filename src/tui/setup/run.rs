@@ -255,7 +255,7 @@ where
             let fx = tokio::select! {
                 ev = events.recv() => match ev {
                     None => vec![Effect::Quit],
-                    Some(Event::Key(k)) => g.key(k),
+                    Some(Event::Key(k)) => g.key(k, OffsetDateTime::now_utc()),
                     Some(Event::Paste(t)) => g.paste(&t),
                     Some(_) => Vec::new(),
                 },

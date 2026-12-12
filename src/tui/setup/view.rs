@@ -115,14 +115,14 @@ fn draw_hint(f: &mut Frame, g: &Guided, area: Rect) {
 // ---- the list ----
 
 fn spinning(g: &Guided, s: StepId) -> bool {
-    g.views[&s] == StepView::Running || (s == StepId::OshSandboxes && g.pane_running)
+    *g.view(s) == StepView::Running || (s == StepId::OshSandboxes && g.pane_running)
 }
 
 fn glyph(g: &Guided, s: StepId) -> Span<'static> {
     if spinning(g, s) {
         return sp(theme::spinner(g.tick).to_string(), fg(theme::WORKING));
     }
-    match &g.views[&s] {
+    match g.view(s) {
         StepView::NotYet | StepView::Running => sp("·", faint()),
         StepView::NeedsYou(_) => sp("◉", fg(theme::NEEDS_YOU)),
         StepView::Passed { .. } => sp("✓", fg(theme::DONE)),
@@ -198,7 +198,7 @@ fn titles(g: &Guided) -> (String, Option<Span<'static>>) {
             Some(sp("✓ 5 of 5", fg(theme::DONE))),
         ),
         Row::Step(s) => {
-            let right = match &g.views[&s] {
+            let right = match g.view(s) {
                 StepView::Failed { earlier: true, .. } => {
                     sp("✕ failed last time", fg(theme::FAILED))
                 }
@@ -332,6 +332,48 @@ fn coded(s: &str, base: Style) -> Vec<Span<'static>> {
     out
 }
 
+/// A paragraph whose `backticked` parts are code: wrapped to `w` by words, indented, the
+/// code in the code colour and without its backticks.
+fn ticked(s: &str, w: usize, out: &mut Vec<Line<'static>>) {
+    // (word, code, glued): a glued word follows the one before it with no space between
+    // (the `,` after a closing backtick), so it stays on that word's line.
+    let mut words: Vec<(&str, bool, bool)> = Vec::new();
+    let mut prev = "";
+    for (i, part) in s.split('`').enumerate() {
+        let tight = !prev.ends_with(char::is_whitespace) && !part.starts_with(char::is_whitespace);
+        prev = part;
+        for (j, x) in part.split_whitespace().enumerate() {
+            words.push((x, i % 2 == 1, j == 0 && tight && !words.is_empty()));
+        }
+    }
+    let mut lines: Vec<Vec<(&str, bool, bool)>> = vec![Vec::new()];
+    let mut used = 0;
+    for (word, code, glued) in words {
+        let n = word.chars().count() + usize::from(!glued);
+        if used > 0 && !glued && used + n > w {
+            lines.push(Vec::new());
+            used = 0;
+        }
+        let cur = lines.last_mut().expect("one line");
+        used += if cur.is_empty() {
+            n - usize::from(!glued)
+        } else {
+            n
+        };
+        cur.push((word, code, glued));
+    }
+    for l in lines.into_iter().filter(|l| !l.is_empty()) {
+        let mut spans = Vec::new();
+        for (i, (word, code, glued)) in l.into_iter().enumerate() {
+            if i > 0 && !glued {
+                spans.push(Span::raw(" "));
+            }
+            spans.push(sp(word, if code { fg(theme::CODE) } else { bright() }));
+        }
+        out.push(ind(spans));
+    }
+}
+
 /// A paragraph: wrapped to `w`, indented, commands coloured.
 fn para(s: &str, w: usize, out: &mut Vec<Line<'static>>) {
     if s.is_empty() {
@@ -408,7 +450,7 @@ fn kept_before(g: &Guided, s: StepId) -> usize {
     StepId::ALL
         .iter()
         .take_while(|x| **x != s)
-        .filter(|x| matches!(g.views[*x], StepView::Passed { .. }))
+        .filter(|x| matches!(g.view(**x), StepView::Passed { .. }))
         .count()
 }
 
@@ -421,13 +463,21 @@ fn intro(g: &Guided, s: StepId) -> Vec<String> {
             "asks before each of its own steps. Answer it in the pane below.",
             "when it ends, millhouse runs osh doctor to check",
         ]),
+        // Broken by hand like the mockup's bodies, within the 80 columns the 120-column
+        // screen gives, and never inside a command (its colour is per line).
         StepId::OshMcp => v(&[
-            "osh's MCP server is how millhouse asks osh for sandboxes. Setup starts it (osh mcp start), restarts it when it runs an older osh than the one installed, and saves its token in osh-token (mode 600).",
+            "osh's MCP server is how millhouse asks osh for sandboxes. Setup starts it",
+            "(osh mcp start), restarts it when it runs an older osh than the one installed,",
+            "and saves its token in osh-token (mode 600).",
         ]),
-        StepId::Attachments => vec![format!(
-            "Attachments reach a sandbox through a folder osh shares with it. Setup lets osh share {} (osh config set mcp.allow_share, mcp.share_roots).",
-            shares_label()
-        )],
+        StepId::Attachments => vec![
+            "Attachments reach a sandbox through a folder osh shares with it. Setup lets osh"
+                .into(),
+            format!(
+                "share {} (osh config set mcp.allow_share, mcp.share_roots).",
+                shares_label()
+            ),
+        ],
         StepId::ClaudeAgents => v(&[
             "Agents run Claude Code in the sandboxes. They need a long-lived token from your Claude subscription.",
         ]),
@@ -526,8 +576,8 @@ fn done(g: &Guided, w: usize, out: &mut Vec<Line<'static>>) {
     ));
     out.push(next("N", "on the board: a ticket for that project"));
     out.push(next("Q", "queue it: an agent picks it up"));
-    let skipped = g.views[&StepId::ConnectClaude] == StepView::Skipped;
-    let note = match &g.views[&StepId::ClaudeAgents] {
+    let skipped = *g.view(StepId::ConnectClaude) == StepView::Skipped;
+    let note = match g.view(StepId::ClaudeAgents) {
         StepView::Passed { note: Some(n) } => Some(n.clone()),
         _ => None,
     };
@@ -555,7 +605,7 @@ fn done(g: &Guided, w: usize, out: &mut Vec<Line<'static>>) {
 
 /// The lines of a step; true when the osh setup pane goes under them.
 fn step_body(g: &Guided, s: StepId, w: usize, out: &mut Vec<Line<'static>>) -> bool {
-    let view = g.views[&s].clone();
+    let view = g.view(s).clone();
     let here = g.shown == g.current;
     let with_pane = s == StepId::OshSandboxes
         && g.pane.is_some()
@@ -669,7 +719,7 @@ fn not_passed(
     match view {
         StepView::NeedsYou(NeedsYou::InstallOsh) => {
             para("osh is not installed.", w, out);
-            para(INSTALL_OSH, w, out);
+            ticked(INSTALL_OSH, w, out);
             out.push(blank());
             out.push(ind(keyed("r", "check again")));
         }
@@ -685,54 +735,37 @@ fn not_passed(
             para("do it in another terminal, then r check again", w, out);
         }
         StepView::NeedsYou(NeedsYou::NotConnected { why }) => {
-            let (word, note) = match why {
-                Some(y) => ("not registered", format!(" ({y})")),
-                None => ("not registered", String::new()),
-            };
-            out.push(ind(vec![
-                sp("claude ", faint()),
-                sp("●", fg(theme::NEEDS_YOU)),
-                sp(format!(" {word}{note}"), bright()),
-            ]));
-            out.push(blank());
-            let mut keys = keyed("enter", "connect now");
-            keys.push(Span::raw("   "));
-            keys.extend(keyed("s", "skip, do it later"));
-            out.push(ind(keys));
-            out.push(blank());
-            paras(
-                &[
-                    "Later: M opens the MCP panel on the board, where r registers; or run millhouse mcp add in a terminal.",
-                ],
-                w,
-                out,
-            );
+            not_registered(why.as_deref(), w, out);
         }
         _ => match s {
             StepId::OshSandboxes => out.push(press("run osh setup")),
             StepId::OshMcp | StepId::MillhouseServer => out.push(press("start it")),
             StepId::Attachments => out.push(press("allow it")),
             StepId::ClaudeAgents => out.push(press("begin")),
-            StepId::ConnectClaude => {
-                out.push(ind(vec![
-                    sp("claude ", faint()),
-                    sp("●", fg(theme::NEEDS_YOU)),
-                    sp(" not registered", bright()),
-                ]));
-                out.push(blank());
-                let mut keys = keyed("enter", "connect now");
-                keys.push(Span::raw("   "));
-                keys.extend(keyed("s", "skip, do it later"));
-                out.push(ind(keys));
-                out.push(blank());
-                para(
-                    "Later: M opens the MCP panel on the board, where r registers; or run millhouse mcp add in a terminal.",
-                    w,
-                    out,
-                );
-            }
+            StepId::ConnectClaude => not_registered(None, w, out),
         },
     }
+}
+
+/// The connect-your-Claude step not done: its state (with why, when known) and its keys.
+fn not_registered(why: Option<&str>, w: usize, out: &mut Vec<Line<'static>>) {
+    let note = why.map(|y| format!(" ({y})")).unwrap_or_default();
+    out.push(ind(vec![
+        sp("claude ", faint()),
+        sp("●", fg(theme::NEEDS_YOU)),
+        sp(format!(" not registered{note}"), bright()),
+    ]));
+    out.push(blank());
+    let mut keys = keyed("enter", "connect now");
+    keys.push(Span::raw("   "));
+    keys.extend(keyed("s", "skip, do it later"));
+    out.push(ind(keys));
+    out.push(blank());
+    para(
+        "Later: M opens the MCP panel on the board, where r registers; or run millhouse mcp add in a terminal.",
+        w,
+        out,
+    );
 }
 
 /// The token step: numbered steps and the masked field. The field is drawn by its length

@@ -68,7 +68,7 @@ fn a_fresh_state_starts_on_welcome_and_enter_goes_to_step_one() {
     assert!(fx.is_empty());
     assert_eq!(g.current, Row::Welcome);
     assert_eq!(g.shown, Row::Welcome);
-    let fx = g.key(code(KeyCode::Enter));
+    let fx = g.key(code(KeyCode::Enter), NOW);
     assert!(fx.is_empty());
     assert_eq!(g.current, Row::Step(StepId::OshSandboxes));
     assert_eq!(g.shown, Row::Step(StepId::OshSandboxes));
@@ -104,6 +104,37 @@ fn a_step_that_no_longer_holds_goes_back_to_not_yet() {
 }
 
 #[test]
+fn a_step_whose_check_now_fails_shows_failed_and_goes_back() {
+    let st = state(&[(StepId::OshSandboxes, passed()), (StepId::OshMcp, passed())]);
+    let mut g = Guided::new(&st, None, Then::OpenBoard, 7878).0;
+    assert_eq!(g.current, Row::Step(StepId::Attachments));
+    let fx = g.report(
+        StepId::OshSandboxes,
+        Job::Verify,
+        rep(Outcome::Failed("osh doctor: exit 3".into())),
+        NOW,
+    );
+    assert!(matches!(
+        &g.views[&StepId::OshSandboxes],
+        StepView::Failed { error, earlier: false, .. } if error == "osh doctor: exit 3"
+    ));
+    assert!(matches!(
+        &fx[..],
+        [Effect::Record(StepId::OshSandboxes, Some(StepResult::Failed { error, .. }))]
+            if error == "osh doctor: exit 3"
+    ));
+    assert_eq!(g.current, Row::Step(StepId::OshSandboxes));
+    assert_eq!(g.shown, Row::Step(StepId::OshSandboxes));
+}
+
+#[test]
+fn a_missing_step_reads_as_not_yet() {
+    let mut g = fresh();
+    g.views.remove(&StepId::OshMcp);
+    assert_eq!(*g.view(StepId::OshMcp), StepView::NotYet);
+}
+
+#[test]
 fn a_failure_last_time_starts_there_and_r_tries_again() {
     let st = state(&[
         (StepId::OshSandboxes, passed()),
@@ -125,15 +156,15 @@ fn a_failure_last_time_starts_there_and_r_tries_again() {
         StepView::Failed { earlier: true, error, .. } if error == "boom"
     ));
     assert_eq!(g.current, Row::Step(StepId::OshMcp));
-    let fx = g.key(key('r'));
+    let fx = g.key(key('r'), NOW);
     assert!(matches!(fx[..], [Effect::Run(StepId::OshMcp, Job::Act)]));
 }
 
 #[test]
 fn act_wanting_osh_setup_starts_the_pane() {
     let mut g = fresh();
-    g.key(code(KeyCode::Enter));
-    let fx = g.key(code(KeyCode::Enter));
+    g.key(code(KeyCode::Enter), NOW);
+    let fx = g.key(code(KeyCode::Enter), NOW);
     assert!(matches!(
         fx[..],
         [Effect::Run(StepId::OshSandboxes, Job::Act)]
@@ -157,6 +188,12 @@ fn pane_exit_rechecks_with_doctor() {
         [Effect::Run(StepId::OshSandboxes, Job::AfterPane)]
     ));
     assert!(!g.pane_running && !g.in_pane);
+    // checking: enter does not start a second pane before osh doctor answers
+    assert_eq!(g.views[&StepId::OshSandboxes], StepView::Running);
+    g.current = Row::Step(StepId::OshSandboxes);
+    g.shown = g.current;
+    assert!(g.key(code(KeyCode::Enter), NOW).is_empty());
+    assert!(!g.pane_running);
 }
 
 #[test]
@@ -165,17 +202,20 @@ fn ctrl_bracket_leaves_the_pane_and_other_keys_go_in() {
     let mut rx = with_pane(&mut g, 1);
     g.pane_running = true;
     g.in_pane = true;
-    assert!(g.key(key('q')).is_empty());
+    assert!(g.key(key('q'), NOW).is_empty());
     assert!(g.in_pane);
     let mut got = Vec::new();
     while let Ok(f) = rx.try_recv() {
         got.push(f);
     }
     assert!(got.contains(&Frame::Bytes(b"q".to_vec())));
-    g.key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
+    g.key(
+        KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL),
+        NOW,
+    );
     assert!(!g.in_pane);
     g.in_pane = true;
-    g.key(key('\u{1d}'));
+    g.key(key('\u{1d}'), NOW);
     assert!(!g.in_pane);
 }
 
@@ -183,30 +223,30 @@ fn ctrl_bracket_leaves_the_pane_and_other_keys_go_in() {
 fn q_while_the_pane_runs_asks_again() {
     let mut g = fresh();
     g.pane_running = true;
-    assert!(g.key(key('q')).is_empty());
+    assert!(g.key(key('q'), NOW).is_empty());
     assert!(g.quit_armed);
     assert!(g.flash.as_deref().unwrap().contains("q again stops it"));
-    assert!(matches!(g.key(key('q'))[..], [Effect::Quit]));
+    assert!(matches!(g.key(key('q'), NOW)[..], [Effect::Quit]));
 }
 
 #[test]
 fn the_token_field_takes_only_a_paste() {
     let mut g = on_token_step();
-    g.key(key('a'));
+    g.key(key('a'), NOW);
     assert_eq!(g.token.len(), 0);
     g.paste(&"x".repeat(24));
     assert_eq!(g.token.len(), 24);
-    assert!(g.key(key('q')).is_empty());
+    assert!(g.key(key('q'), NOW).is_empty());
 }
 
 #[test]
 fn an_odd_token_is_warned_once_then_stored() {
     let mut g = on_token_step();
-    let fx = g.key(code(KeyCode::Enter));
+    let fx = g.key(code(KeyCode::Enter), NOW);
     assert!(fx.is_empty());
     assert_eq!(g.flash.as_deref(), Some("paste the token first"));
     g.paste("not-a-token");
-    assert!(g.key(code(KeyCode::Enter)).is_empty());
+    assert!(g.key(code(KeyCode::Enter), NOW).is_empty());
     assert!(g.token_warned);
     assert!(
         g.flash
@@ -214,13 +254,13 @@ fn an_odd_token_is_warned_once_then_stored() {
             .unwrap()
             .contains("enter again to store it anyway")
     );
-    let fx = g.key(code(KeyCode::Enter));
+    let fx = g.key(code(KeyCode::Enter), NOW);
     assert!(matches!(fx[..], [Effect::StoreToken(_)]));
     assert_eq!(g.views[&StepId::ClaudeAgents], StepView::Running);
     // a good, padded token is trimmed
     let mut g = on_token_step();
     g.paste("  sk-ant-oat01-abc \n");
-    let fx = g.key(code(KeyCode::Enter));
+    let fx = g.key(code(KeyCode::Enter), NOW);
     match &fx[..] {
         [Effect::StoreToken(s)] => assert_eq!(s.expose(), "sk-ant-oat01-abc"),
         other => panic!("{other:?}"),
@@ -228,7 +268,7 @@ fn an_odd_token_is_warned_once_then_stored() {
     // a blank paste counts as empty
     let mut g = on_token_step();
     g.paste("   ");
-    assert!(g.key(code(KeyCode::Enter)).is_empty());
+    assert!(g.key(code(KeyCode::Enter), NOW).is_empty());
     assert_eq!(g.flash.as_deref(), Some("paste the token first"));
 }
 
@@ -236,7 +276,7 @@ fn an_odd_token_is_warned_once_then_stored() {
 fn store_token_effect_debug_shows_no_token() {
     let mut g = on_token_step();
     g.paste("sk-ant-oat01-supersecretvalue");
-    let fx = g.key(code(KeyCode::Enter));
+    let fx = g.key(code(KeyCode::Enter), NOW);
     let shown = format!("{fx:?}");
     assert!(shown.contains("StoreToken"));
     assert!(!shown.contains("supersecret"));
@@ -245,19 +285,20 @@ fn store_token_effect_debug_shows_no_token() {
 #[test]
 fn s_skips_only_the_optional_step() {
     let mut g = fresh();
-    g.key(code(KeyCode::Enter));
-    assert!(g.key(key('s')).is_empty());
+    g.key(code(KeyCode::Enter), NOW);
+    assert!(g.key(key('s'), NOW).is_empty());
     assert_eq!(g.current, Row::Step(StepId::OshSandboxes));
     let st = state(&StepId::REQUIRED.map(|s| (s, passed())));
     let (mut g, _) = Guided::new(&st, None, Then::OpenBoard, 7878);
     assert_eq!(g.current, Row::Step(StepId::ConnectClaude));
-    let fx = g.key(key('s'));
+    let at = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let fx = g.key(key('s'), at);
     assert!(matches!(
         fx[..],
         [Effect::Record(
             StepId::ConnectClaude,
-            Some(StepResult::Skipped { .. })
-        )]
+            Some(StepResult::Skipped { at: t })
+        )] if t == at
     ));
     assert_eq!(g.current, Row::Done);
 }
@@ -265,18 +306,18 @@ fn s_skips_only_the_optional_step() {
 #[test]
 fn j_k_only_look_and_enter_returns_to_the_current_step() {
     let mut g = fresh();
-    g.key(code(KeyCode::Enter));
-    g.key(key('j'));
-    g.key(code(KeyCode::Down));
+    g.key(code(KeyCode::Enter), NOW);
+    g.key(key('j'), NOW);
+    g.key(code(KeyCode::Down), NOW);
     assert_eq!(g.shown, Row::Step(StepId::Attachments));
     assert_eq!(g.current, Row::Step(StepId::OshSandboxes));
-    g.key(key('k'));
+    g.key(key('k'), NOW);
     assert_eq!(g.shown, Row::Step(StepId::OshMcp));
-    let fx = g.key(code(KeyCode::Enter));
+    let fx = g.key(code(KeyCode::Enter), NOW);
     assert!(fx.is_empty());
     assert_eq!(g.shown, g.current);
-    g.key(key('j'));
-    g.key(code(KeyCode::Esc));
+    g.key(key('j'), NOW);
+    g.key(code(KeyCode::Esc), NOW);
     assert_eq!(g.shown, g.current);
 }
 
@@ -312,7 +353,7 @@ fn hints_follow_the_screen() {
             ("q", "quit")
         ]
     );
-    g.key(key('s'));
+    g.key(key('s'), NOW);
     assert_eq!(keys(&g), [("enter", "open the board"), ("q", "quit")]);
     g.then = Then::Continue;
     assert_eq!(keys(&g), [("enter", "continue"), ("q", "quit")]);

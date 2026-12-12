@@ -172,8 +172,10 @@ impl Guided {
         self.shown = self.current;
     }
 
-    fn view(&self, s: StepId) -> &StepView {
-        &self.views[&s]
+    /// The step's view; `NotYet` for a step missing from the map (`new` puts every step in).
+    pub fn view(&self, s: StepId) -> &StepView {
+        static NOT_YET: StepView = StepView::NotYet;
+        self.views.get(&s).unwrap_or(&NOT_YET)
     }
 
     pub fn required_done(&self) -> usize {
@@ -229,6 +231,10 @@ impl Guided {
                 self.step_back(step);
             }
             Outcome::Failed(error) => {
+                // A step that passed before and now fails its check goes back, as above.
+                if job == Job::Verify {
+                    self.step_back(step);
+                }
                 self.views.insert(
                     step,
                     StepView::Failed {
@@ -273,6 +279,8 @@ impl Guided {
         }
         self.pane_running = false;
         self.in_pane = false;
+        // Running until osh doctor answers, so `enter` cannot start a second pane meanwhile.
+        self.views.insert(StepId::OshSandboxes, StepView::Running);
         vec![Effect::Run(StepId::OshSandboxes, Job::AfterPane)]
     }
 
@@ -292,7 +300,8 @@ impl Guided {
         Vec::new()
     }
 
-    pub fn key(&mut self, k: KeyEvent) -> Vec<Effect> {
+    /// `now` stamps what a key records (a skip).
+    pub fn key(&mut self, k: KeyEvent, now: OffsetDateTime) -> Vec<Effect> {
         if k.kind == KeyEventKind::Release {
             return Vec::new();
         }
@@ -343,7 +352,7 @@ impl Guided {
             KeyCode::Esc => self.shown = self.current,
             KeyCode::Enter => return self.enter(),
             KeyCode::Char('r') => return self.retry(),
-            KeyCode::Char('s') => return self.skip(),
+            KeyCode::Char('s') => return self.skip(now),
             _ => {}
         }
         Vec::new()
@@ -409,6 +418,8 @@ impl Guided {
         let Some(step) = self.current_step() else {
             return Vec::new();
         };
+        // Only on the step the work is at: r/s on a row just looked at would act on a step
+        // the owner cannot see the state of.
         if self.shown != self.current || self.running() {
             return Vec::new();
         }
@@ -418,7 +429,8 @@ impl Guided {
         }
     }
 
-    fn skip(&mut self) -> Vec<Effect> {
+    fn skip(&mut self, now: OffsetDateTime) -> Vec<Effect> {
+        // As in `retry`: only on the step the work is at.
         if self.current != Row::Step(StepId::ConnectClaude)
             || self.shown != self.current
             || self.running()
@@ -430,9 +442,7 @@ impl Guided {
         self.advance();
         vec![Effect::Record(
             StepId::ConnectClaude,
-            Some(StepResult::Skipped {
-                at: OffsetDateTime::now_utc(),
-            }),
+            Some(StepResult::Skipped { at: now }),
         )]
     }
 

@@ -296,3 +296,60 @@ fn the_help_box_lists_the_keys() {
     assert!(row(&b, y).contains("j/k"));
     find(&b, "leave the pane");
 }
+
+#[test]
+fn install_osh_draws_its_commands_in_the_code_colour() {
+    let mut g = guided(&[]);
+    g.current = Row::Step(StepId::OshSandboxes);
+    g.shown = g.current;
+    g.views.insert(
+        StepId::OshSandboxes,
+        StepView::NeedsYou(NeedsYou::InstallOsh),
+    );
+    let (b, _) = render(&g, 120, 34);
+    for y in 0..34 {
+        assert!(!row(&b, y).contains('`'), "row {y}: {}", row(&b, y));
+    }
+    let (x, y) = find(&b, "brew install");
+    assert_eq!(b[(x, y)].fg, paint(theme::CODE));
+    let (x, y) = find(&b, "install it with");
+    assert_ne!(b[(x, y)].fg, paint(theme::CODE));
+    let (x, y) = find(&b, "millhouse setup");
+    assert_eq!(b[(x, y)].fg, paint(theme::CODE));
+    // the comma after the closing backtick stays on its word, without a space
+    find(&b, "sh, then run");
+}
+
+#[test]
+fn steps_two_and_three_break_like_the_mockup_bodies() {
+    let mut g = guided(&first(1));
+    g.current = Row::Step(StepId::OshMcp);
+    g.shown = g.current;
+    let (b, _) = render(&g, 120, 34);
+    let (x, y) = find(&b, "osh's MCP server is how");
+    assert!(row(&b, y).contains("Setup starts it  "));
+    assert_eq!(find(&b, "(osh mcp start), restarts it"), (x, y + 1));
+    assert_eq!(b[(x + 1, y + 1)].fg, paint(theme::CODE), "osh mcp start");
+    assert_eq!(find(&b, "and saves its token"), (x, y + 2));
+    g.views
+        .insert(StepId::OshMcp, StepView::Passed { note: None });
+    g.current = Row::Step(StepId::Attachments);
+    g.shown = g.current;
+    let (b, _) = render(&g, 120, 34);
+    let (x, y) = find(&b, "Attachments reach a sandbox");
+    assert!(row(&b, y).contains("Setup lets osh  "));
+    assert_eq!(
+        find(&b, "share ~/.millhouse/shares (osh config"),
+        (x, y + 1)
+    );
+}
+
+#[test]
+fn a_step_missing_from_the_views_draws_without_panicking() {
+    let mut g = guided(&[]);
+    g.current = Row::Step(StepId::OshMcp);
+    g.shown = g.current;
+    g.views.clear();
+    let (b, _) = render(&g, 120, 34);
+    find(&b, "osh's MCP server is how");
+}
