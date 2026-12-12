@@ -1,0 +1,210 @@
+=== a welcome
+╭ setup ─────────────────────────╮╭ welcome to millhouse ──────────────────────────────────────────────────────────────╮
+│required                        ││                                                                                    │
+│> · osh sandboxes               ││  millhouse hands each ticket to a Claude agent inside an osh sandbox.              │
+│  · osh MCP server              ││  Before the board opens, five things must be ready. Setup does each one in turn    │
+│  · attachments folder          ││  and asks before it changes anything; one more step is optional.                   │
+│  · Claude for agents           ││                                                                                    │
+│  · millhouse server            ││  1  osh sandboxes         osh setup: OpenShell, a container runtime, ssh           │
+│                                ││  2  osh MCP server        osh mcp start, then save its token                       │
+│optional                        ││  3  attachments folder    let osh share ~/.millhouse/shares                        │
+│  · connect your Claude         ││  4  Claude for agents     paste a token from claude setup-token                    │
+│                                ││  5  millhouse server      millhouse serve --detach (port 7878)                     │
+│                                ││                                                                                    │
+│                                ││  +  connect your Claude   optional: millhouse mcp add                              │
+│                                ││                                                                                    │
+│                                ││  No project is made here: you create one on the board when setup is done.          │
+│                                ││                                                                                    │
+│                                ││  press enter to start with osh sandboxes                                           │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│required ░░░░░░░░░░░░░░░ 0/5    ││                                                                                    │
+│setup keeps what passed and     ││                                                                                    │
+│resumes where it stopped        ││                                                                                    │
+╰────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────╯
+0 of 5 required done  this Mac                                                        j/k step enter start q quit ? keys
+=== b osh setup in the pane
+╭ setup ─────────────────────────╮╭ osh sandboxes ───────────────────────────────────────────────────────────── 1 of 5 ╮
+│required                        ││                                                                                    │
+│> ⠹ osh sandboxes               ││  osh setup installs what sandboxes need (OpenShell, a container runtime, ssh) and  │
+│  · osh MCP server              ││  asks before each of its own steps. Answer it in the pane below.                   │
+│  · attachments folder          ││  when it ends, millhouse runs osh doctor to check                                  │
+│  · Claude for agents           ││                                                                                    │
+│  · millhouse server            ││ ╭ osh setup ────────────────────────────────────────────────────────── ⠹ running ╮ │
+│                                ││ │ $ osh setup                                                                    │ │
+│optional                        ││ │ MISSING  openshell  (osh setup installs it)                                    │ │
+│  · connect your Claude         ││ │ MISSING  container runtime                                                     │ │
+│                                ││ │ ok       ssh                                                                   │ │
+│                                ││ │ ok       tmux                                                                  │ │
+│                                ││ │                                                                                │ │
+│                                ││ │ Install OpenShell now? [y/N] y                                                 │ │
+│                                ││ │ ==> Installing openshell                                                       │ │
+│                                ││ │ ==> Pouring openshell bottle                                                   │ │
+│                                ││ │ ok       openshell                                                             │ │
+│                                ││ │ Install the container runtime now? [y/N] █                                     │ │
+│                                ││ │                                                                                │ │
+│                                ││ │                                                                                │ │
+│                                ││ │                                                                                │ │
+│                                ││ │                                                                                │ │
+│                                ││ │                                                                                │ │
+│                                ││ │                                                                                │ │
+│                                ││ │                                                                                │ │
+│                                ││ │                                                                                │ │
+│                                ││ │                                                                                │ │
+│                                ││ │                                                                                │ │
+│                                ││ │                                                                                │ │
+│required ░░░░░░░░░░░░░░░ 0/5    ││ │                                                                                │ │
+│setup keeps what passed and     ││ ╰──────────────────────────────────────────────────────── ctrl-] leaves the pane ╯ │
+│resumes where it stopped        ││                                                                                    │
+╰────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────╯
+keys go to osh setup  0 of 5 required done  this Mac                                               ctrl-] leave the pane
+=== c Claude token
+╭ setup ─────────────────────────╮╭ Claude for agents ───────────────────────────────────────────────────────── 4 of 5 ╮
+│required                        ││                                                                                    │
+│  ✓ osh sandboxes               ││  Agents run Claude Code in the sandboxes. They need a long-lived token from your   │
+│  ✓ osh MCP server              ││  Claude subscription.                                                              │
+│  ✓ attachments folder          ││                                                                                    │
+│> ◉ Claude for agents           ││  1  open another terminal                                                          │
+│  · millhouse server            ││  2  run claude setup-token and sign in in the browser page it opens                │
+│                                ││  3  copy the token it prints (it starts with sk-ant-oat01-)                        │
+│optional                        ││  4  paste it below                                                                 │
+│  · connect your Claude         ││                                                                                    │
+│                                ││  token  ••••••••••••••••••••••••▏                                                  │
+│                                ││  paste only (typing is off) · backspace clears · enter stores · esc back           │
+│                                ││                                                                                    │
+│                                ││  The token goes straight to osh (osh mcp provider add claude-code). millhouse      │
+│                                ││  never writes it to its files, never shows it, and forgets it once osh has it.     │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│required █████████░░░░░░ 3/5    ││                                                                                    │
+│setup keeps what passed and     ││                                                                                    │
+│resumes where it stopped        ││                                                                                    │
+╰────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────╯
+3 of 5 required done  this Mac                                                      enter store backspace clear esc back
+=== d connect your Claude
+╭ setup ─────────────────────────╮╭ connect your Claude ───────────────────────────────────────────────────── optional ╮
+│required                        ││                                                                                    │
+│  ✓ osh sandboxes               ││  Let the Claude Code you use every day make and manage tickets: you ask it "make   │
+│  ✓ osh MCP server              ││  a ticket to fix the login redirect" and it lands on the board.                    │
+│  ✓ attachments folder          ││                                                                                    │
+│  ✓ Claude for agents           ││  runs  millhouse mcp add                                                           │
+│  ✓ millhouse server            ││  which  claude mcp add-json --scope user millhouse                                 │
+│                                ││         Claude gets a helper that reads the token file, never the token itself.    │
+│optional                        ││  claude ● not registered                                                           │
+│> ◉ connect your Claude         ││                                                                                    │
+│                                ││  enter connect now   s skip, do it later                                           │
+│                                ││                                                                                    │
+│                                ││  Later: M opens the MCP panel on the board, where r registers; or run millhouse    │
+│                                ││  mcp add in a terminal.                                                            │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│required ███████████████ 5/5    ││                                                                                    │
+│setup keeps what passed and     ││                                                                                    │
+│resumes where it stopped        ││                                                                                    │
+╰────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────╯
+5 of 5 required done  this Mac                                         enter connect s skip, do it later esc back q quit
+=== e failed, on resume
+╭ setup ─────────────────────────╮╭ osh MCP server ──────────────────────────────────────────────── ✕ failed last time ╮
+│required                        ││                                                                                    │
+│  ✓ osh sandboxes               ││  Welcome back. Setup stopped here last time; the step before it is kept.           │
+│> ✕ osh MCP server              ││                                                                                    │
+│  · attachments folder          ││  last run  12 Dec 18:04                                                            │
+│  · Claude for agents           ││  error     osh's MCP server is still off after `osh mcp start`                     │
+│  · millhouse server            ││                                                                                    │
+│                                ││  what setup ran                                                                    │
+│optional                        ││    osh mcp status    MCP server: off                                               │
+│  · connect your Claude         ││    osh mcp start --yes                                                             │
+│                                ││    osh mcp status    MCP server: off                                               │
+│                                ││                                                                                    │
+│                                ││  Often the container runtime is not up yet, or another osh MCP server holds port   │
+│                                ││  17800. You can check with osh mcp status in another terminal.                     │
+│                                ││                                                                                    │
+│                                ││  r try again                                                                       │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│required ███░░░░░░░░░░░░ 1/5    ││                                                                                    │
+│setup keeps what passed and     ││                                                                                    │
+│resumes where it stopped        ││                                                                                    │
+╰────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────╯
+1 of 5 required done  this Mac                                                        r try again j/k step q quit ? keys
+=== f done
+╭ setup ─────────────────────────╮╭ setup is done ─────────────────────────────────────────────────────────── ✓ 5 of 5 ╮
+│required                        ││                                                                                    │
+│  ✓ osh sandboxes               ││  millhouse is set up. The server runs in the background on port 7878.              │
+│  ✓ osh MCP server              ││                                                                                    │
+│  ✓ attachments folder          ││  Next, on the board:                                                               │
+│  ✓ Claude for agents           ││    N   on the projects part: create a project (a new GitHub repo, or one you have) │
+│  ✓ millhouse server            ││    N   on the board: a ticket for that project                                     │
+│                                ││    Q   queue it: an agent picks it up                                              │
+│optional                        ││                                                                                    │
+│> – connect your Claude         ││  skipped  connect your Claude · M then r on the board, any time                    │
+│                                ││                                                                                    │
+│                                ││  press enter to open the board                                                     │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│                                ││                                                                                    │
+│required ███████████████ 5/5    ││                                                                                    │
+│setup keeps what passed and     ││                                                                                    │
+│resumes where it stopped        ││                                                                                    │
+╰────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────╯
+5 of 5 required done  this Mac                                                               enter open the board q quit
