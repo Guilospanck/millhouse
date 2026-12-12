@@ -175,7 +175,8 @@
           {#if a.asking}
             <span class="mark needs">{'◉ '}</span>{a.ticket}<span class="mark needs">{'  agent asks'}</span>
           {:else}
-            <span class={a.runs ? 'mark work' : 'faint'}>{a.runs ? '● ' : '· '}</span>{a.ticket}<span class="faint">{'  main'}</span>
+            <!-- a running agent spins, as in the terminal app -->
+            {#if a.runs}<span class="mark work"><span class="spin"></span>{' '}</span>{:else}<span class="faint">{'· '}</span>{/if}{a.ticket}<span class="faint">{'  main'}</span>
           {/if}
         </button>
       {/each}
