@@ -2,7 +2,7 @@
 //! `claude` and `osh` programs first on `PATH`.
 mod common;
 
-use common::mark_setup_done;
+use common::{OSH_CLOSED, free_port, mark_setup_done};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -360,11 +360,6 @@ struct Rig {
     port: u16,
 }
 
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
-
 fn rig() -> Rig {
     rig_on(free_port())
 }
@@ -380,7 +375,7 @@ fn rig_on(port: u16) -> Rig {
     std::fs::write(
         home.path().join("config.toml"),
         format!(
-            "tickets_dir = {:?}\nport = {port}\nweb_dir = {:?}\n",
+            "tickets_dir = {:?}\nport = {port}\nweb_dir = {:?}\n{OSH_CLOSED}",
             tickets.path(),
             web.path()
         ),
@@ -567,24 +562,21 @@ fn a_failed_detach_also_prints_the_reason_on_stderr() {
 
 #[test]
 fn detach_passes_tickets_dir_through() {
-    let home = home_with_token();
-    let bin = tempfile::tempdir().unwrap();
-    fake(bin.path(), "osh", "echo 'MCP server: off'");
-    mark_setup_done(home.path(), bin.path());
+    // The rig's config (its own port, osh on a closed port) names other tickets: the
+    // server must serve the folder given on the command line.
+    let r = rig();
     let tickets = tempfile::tempdir().unwrap();
     let mut reaper = Reaper(vec![]);
-    let o = Command::new(env!("CARGO_BIN_EXE_millhouse"))
-        .args(["serve", "--detach", "--tickets-dir"])
+    let o = detach_cmd(&r)
+        .arg("--tickets-dir")
         .arg(tickets.path())
-        .env("MILLHOUSE_HOME", home.path())
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
         .output()
         .unwrap();
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     reaper.watch(&v);
-    let cfg = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
-    assert!(
-        cfg.contains(tickets.path().to_str().unwrap()),
-        "{cfg} / {v}"
-    );
+    assert_eq!(v["started"], true, "{v}");
+    assert_eq!(v["port"], r.port, "{v}");
+    let log = std::fs::read_to_string(r.home.path().join("serve.log")).unwrap();
+    let want = format!("millhouse serving {}", tickets.path().display());
+    assert!(log.contains(&want), "{want} not in {log}");
 }

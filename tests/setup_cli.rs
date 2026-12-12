@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::mark_setup_done;
+use common::{OSH_CLOSED, free_port, mark_setup_done};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -20,11 +20,6 @@ struct Rig {
     port: u16,
 }
 
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
-
 fn fake(dir: &Path, name: &str, body: &str) {
     let p = dir.join(name);
     std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -36,8 +31,8 @@ fn secret(path: &Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
-/// A home with a config (free port, temp tickets and web folders, `extra` appended) and
-/// an empty `bin`.
+/// A home with a config (free port, temp tickets and web folders, osh's URL on a closed
+/// port unless `extra` has an `[osh]` table, `extra` appended) and an empty `bin`.
 fn rig_with(extra: &str) -> Rig {
     let home = tempfile::tempdir().unwrap();
     let bin = tempfile::tempdir().unwrap();
@@ -46,10 +41,15 @@ fn rig_with(extra: &str) -> Rig {
     std::fs::write(web.path().join("index.html"), "<html></html>").unwrap();
     let port = free_port();
     assert_ne!(port, 7878);
+    let osh = if extra.contains("[osh]") {
+        ""
+    } else {
+        OSH_CLOSED
+    };
     std::fs::write(
         home.path().join("config.toml"),
         format!(
-            "tickets_dir = {:?}\nport = {port}\nweb_dir = {:?}\n{extra}",
+            "tickets_dir = {:?}\nport = {port}\nweb_dir = {:?}\n{extra}{osh}",
             tickets.path(),
             web.path()
         ),
@@ -268,13 +268,87 @@ fn a_foreground_serve_ends_on_sighup() {
     assert_eq!(status.code(), Some(129), "{status:?} {:?}", status.signal());
 }
 
+#[test]
+fn a_foreground_serve_under_nohup_keeps_ignoring_sighup() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::time::{Duration, Instant};
+    let r = rig();
+    let _stop = Stopper(&r);
+    fake(r.bin.path(), "osh", "exit 0");
+    secret(&r.home.path().join("osh-token"), "test-osh-token\n");
+    secret(&r.home.path().join("token"), &format!("{SERVE_TOKEN}\n"));
+    write_state(
+        r.home.path(),
+        &["osh_sandboxes", "osh_mcp", "attachments", "claude_agents"],
+    );
+    let mut c = cmd(&r, &["serve"]);
+    c.stdout(Stdio::null()).stderr(Stdio::null());
+    // As `nohup` starts it: SIGHUP ignored.
+    // SAFETY: only a signal disposition is set in the child before exec.
+    unsafe {
+        c.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut child = c.spawn().unwrap();
+    let pid = child.id() as i32;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while std::net::TcpStream::connect(("127.0.0.1", r.port)).is_err() {
+        if Instant::now() > deadline || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            panic!("serve never listened");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // An ignored signal is dropped when it is sent; a handled one would end it with 129.
+    // SAFETY: the server this test started.
+    unsafe {
+        libc::kill(pid, libc::SIGHUP);
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("serve still ran after SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(143), "{status:?} {:?}", status.signal());
+}
+
+#[test]
+fn a_detached_start_without_setup_names_the_exact_fix_in_one_line() {
+    let r = rig();
+    fake(r.bin.path(), "osh", "exit 0");
+    let o = run(&r, &["serve", "--detach"]);
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    assert_eq!(
+        err(&o),
+        "setup isn't finished: osh sandboxes (not done yet); run: millhouse setup --yes\n"
+    );
+    assert!(!r.home.path().join("serve.log").exists());
+}
+
+#[test]
+fn tui_for_another_computer_skips_this_macs_setup() {
+    let r = rig();
+    let o = run(&r, &["tui", "--computer", "mini"]);
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    // It goes straight to the board, which needs a terminal; nothing is started here.
+    assert_eq!(err(&o), "millhouse tui needs a terminal\n");
+    assert!(!r.home.path().join("serve.log").exists());
+}
+
 const FAKE_OSH_TOKEN: &str = "fake-osh-token-0123456789";
 
 #[test]
-fn an_old_home_passes_the_check_after_plain_setup() {
-    // Nothing listens on `closed`: the provider check cannot reach osh.
-    let closed = free_port();
-    let r = rig_with(&format!("[osh]\nurl = \"http://127.0.0.1:{closed}/mcp\"\n"));
+fn setup_yes_records_an_old_homes_steps_and_the_check_names_what_is_left() {
+    // osh's URL is on a closed port: the provider check cannot reach osh.
+    let r = rig();
     // The server-age check looks for osh's MCP server with `ps`: a `ps` that finds nothing
     // keeps the owner's own processes out of the test.
     fake(r.bin.path(), "ps", "exit 1");

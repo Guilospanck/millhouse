@@ -74,7 +74,8 @@ restart-server: build
     set -euo pipefail
     home={{ quote(home) }}
     bin=./target/release/millhouse
-    "$bin" setup --yes
+    # Fixes without asking; stdin from /dev/null, so nothing (not even osh setup) waits.
+    "$bin" setup --yes </dev/null
     # The port the server listens on: config.toml's, else the default 7878.
     port=
     if [ -r "$home/config.toml" ]; then
