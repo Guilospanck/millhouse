@@ -224,6 +224,50 @@ fn serve_records_the_server_step() {
     assert_eq!(mode, 0o600);
 }
 
+#[test]
+fn a_foreground_serve_ends_on_sighup() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::{Duration, Instant};
+    let r = rig();
+    let _stop = Stopper(&r);
+    fake(r.bin.path(), "osh", "exit 0");
+    secret(&r.home.path().join("osh-token"), "test-osh-token\n");
+    secret(&r.home.path().join("token"), &format!("{SERVE_TOKEN}\n"));
+    write_state(
+        r.home.path(),
+        &["osh_sandboxes", "osh_mcp", "attachments", "claude_agents"],
+    );
+    let mut child = cmd(&r, &["serve"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id() as i32;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    // up once it answers on its port
+    while std::net::TcpStream::connect(("127.0.0.1", r.port)).is_err() {
+        if Instant::now() > deadline || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            panic!("serve never listened");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // SAFETY: the server this test started.
+    unsafe { libc::kill(pid, libc::SIGHUP) };
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("serve still ran after SIGHUP");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // ended by its own handler (tunnels killed first), as a shell reports SIGHUP
+    assert_eq!(status.code(), Some(129), "{status:?} {:?}", status.signal());
+}
+
 const FAKE_OSH_TOKEN: &str = "fake-osh-token-0123456789";
 
 #[test]
@@ -231,18 +275,24 @@ fn an_old_home_passes_the_check_after_plain_setup() {
     // Nothing listens on `closed`: the provider check cannot reach osh.
     let closed = free_port();
     let r = rig_with(&format!("[osh]\nurl = \"http://127.0.0.1:{closed}/mcp\"\n"));
+    // The server-age check looks for osh's MCP server with `ps`: a `ps` that finds nothing
+    // keeps the owner's own processes out of the test.
+    fake(r.bin.path(), "ps", "exit 1");
+    let calls = r.bin.path().join("calls");
     fake(
         r.bin.path(),
         "osh",
         &format!(
-            r#"case "$1 $2" in
+            r#"echo "$1 $2" >> '{}'
+case "$1 $2" in
   "doctor "*) exit 0;;
   "mcp status") echo 'MCP server: on, listening on 127.0.0.1:17800, 1 client';;
   "mcp token") echo '{FAKE_OSH_TOKEN}';;
   "mcp secret") exit 0;;
   "config get") echo '[]';;
 esac
-exit 0"#
+exit 0"#,
+            calls.display()
         ),
     );
     assert!(!r.home.path().join("setup-state.json").exists());
@@ -255,6 +305,8 @@ exit 0"#
     assert!(s["steps"].get("attachments").is_none(), "{s}");
     let text = std::fs::read_to_string(r.home.path().join("setup-state.json")).unwrap();
     assert!(!text.contains(FAKE_OSH_TOKEN), "{text}");
+    let calls = std::fs::read_to_string(&calls).unwrap();
+    assert!(!calls.contains("mcp stop"), "{calls}");
 
     let o = run(&r, &["project", "list"]);
     assert_eq!(o.status.code(), Some(1));

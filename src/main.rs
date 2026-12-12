@@ -25,6 +25,8 @@ use std::io::{IsTerminal, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
 use tokio::sync::broadcast;
 
@@ -338,6 +340,8 @@ trait GateIo {
 /// The gate on the real terminal and home.
 struct RealGate<'a> {
     home: &'a Path,
+    /// For a command with no signal handling of its own: started before the guided setup.
+    exit_on_signal: Option<ExitOnSignal>,
 }
 
 impl GateIo for RealGate<'_> {
@@ -354,6 +358,9 @@ impl GateIo for RealGate<'_> {
         SetupState::load(self.home).steps.is_empty()
     }
     async fn guided(&mut self, start: Option<StepId>, then: Then) -> std::io::Result<GuidedEnd> {
+        if let Some(e) = &mut self.exit_on_signal {
+            e.listen();
+        }
         run_guided(self.home, None, start, then).await
     }
 }
@@ -446,35 +453,73 @@ fn signal_exit_code(signal: i32) -> i32 {
 
 /// The guided setup takes SIGINT, SIGTERM and SIGHUP with tokio, which never gives them
 /// back their default (ending the process). For a command that goes on after it and has no
-/// handling of its own (`follow` streams until stopped), end the process on them as the
-/// default would, from a thread with its own small runtime.
-fn exit_on_signal() {
-    let _ = std::thread::Builder::new()
-        .name("signals".into())
-        .spawn(|| {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                return;
-            };
-            rt.block_on(async {
-                use tokio::signal::unix::{SignalKind, signal};
-                let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
-                    signal(SignalKind::interrupt()),
-                    signal(SignalKind::terminate()),
-                    signal(SignalKind::hangup()),
-                ) else {
+/// handling of its own (`follow` streams until stopped), this ends the process on them as
+/// the default would, from a thread with its own small runtime.
+///
+/// It listens from before the guided setup starts, so no signal falls between the setup's
+/// handlers and this one; until [`ExitOnSignal::arm`] it only notes the signal (the setup
+/// quits on it itself), and `arm` ends the process on a noted one.
+#[derive(Default)]
+struct ExitOnSignal {
+    armed: Arc<AtomicBool>,
+    /// The first signal seen, 0 for none.
+    seen: Arc<AtomicI32>,
+    listening: bool,
+}
+
+impl ExitOnSignal {
+    fn listen(&mut self) {
+        if self.listening {
+            return;
+        }
+        self.listening = true;
+        let (armed, seen) = (self.armed.clone(), self.seen.clone());
+        let (ready_tx, ready) = std::sync::mpsc::channel::<()>();
+        let _ = std::thread::Builder::new()
+            .name("signals".into())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
                     return;
                 };
-                let sig = tokio::select! {
-                    _ = int.recv() => libc::SIGINT,
-                    _ = term.recv() => libc::SIGTERM,
-                    _ = hup.recv() => libc::SIGHUP,
-                };
-                std::process::exit(signal_exit_code(sig));
+                rt.block_on(async {
+                    use tokio::signal::unix::{SignalKind, signal};
+                    let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
+                        signal(SignalKind::interrupt()),
+                        signal(SignalKind::terminate()),
+                        signal(SignalKind::hangup()),
+                    ) else {
+                        return;
+                    };
+                    drop(ready_tx);
+                    loop {
+                        let sig = tokio::select! {
+                            _ = int.recv() => libc::SIGINT,
+                            _ = term.recv() => libc::SIGTERM,
+                            _ = hup.recv() => libc::SIGHUP,
+                        };
+                        let _ = seen.compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst);
+                        if armed.load(Ordering::SeqCst) {
+                            std::process::exit(signal_exit_code(sig));
+                        }
+                    }
+                });
             });
-        });
+        // Registered before the setup's own handlers (the thread drops `ready_tx` then, or
+        // on its way out when it could not register).
+        let _ = ready.recv();
+    }
+
+    /// From now on a signal ends the process; one seen before ends it now.
+    fn arm(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+        let sig = self.seen.load(Ordering::SeqCst);
+        if sig != 0 {
+            std::process::exit(signal_exit_code(sig));
+        }
+    }
 }
 
 /// Start the server in the background when it is not running, and say so.
@@ -537,8 +582,7 @@ async fn web(home: &Path, print: bool) -> std::io::Result<ExitCode> {
     let port = server_port(home)?;
     // The same characters `mcp headers` allows: nothing that could break out of the
     // script's quotes. The error names the token file, never the token.
-    mcp_admin::headers(home)?;
-    let token = server_token(home)?;
+    let token = mcp_admin::plain_token(home)?;
     let link = board_link(port, &token);
     if print {
         println!("{link}");
@@ -1090,7 +1134,7 @@ async fn computers(command: ComputersCmd) -> std::io::Result<ExitCode> {
     }
 }
 
-/// On SIGTERM or SIGINT the process ends at once, as it would without a handler, but
+/// On SIGTERM, SIGINT or SIGHUP the process ends at once, as it would without a handler, but
 /// first kills the ssh tunnels it started (an ended process runs no destructors, and
 /// the children of a detached server are in no terminal's process group). The signals are
 /// taken on a thread of their own with its own small runtime, so a stuck main runtime
@@ -1108,15 +1152,19 @@ fn kill_tunnels_on_signal() {
             };
             rt.block_on(async {
                 use tokio::signal::unix::{SignalKind, signal};
-                let (Ok(mut term), Ok(mut int)) = (
+                // SIGHUP too: the guided setup before a foreground `serve` took it with
+                // tokio, which never gives a signal back its default.
+                let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (
                     signal(SignalKind::terminate()),
                     signal(SignalKind::interrupt()),
+                    signal(SignalKind::hangup()),
                 ) else {
                     return;
                 };
                 let code = tokio::select! {
-                    _ = term.recv() => 143,
-                    _ = int.recv() => 130,
+                    _ = term.recv() => signal_exit_code(libc::SIGTERM),
+                    _ = int.recv() => signal_exit_code(libc::SIGINT),
+                    _ = hup.recv() => signal_exit_code(libc::SIGHUP),
                 };
                 millhouse::computers::tunnel::kill_all();
                 std::process::exit(code);
@@ -1325,7 +1373,11 @@ async fn main() -> ExitCode {
         };
         let then = then_of(cli.command.as_ref());
         let plain = cli.command.is_none();
-        let gated = match gate(&mut RealGate { home: &home }, need, then, plain).await {
+        let mut io = RealGate {
+            home: &home,
+            exit_on_signal: (!own_signals(cli.command.as_ref())).then(ExitOnSignal::default),
+        };
+        let gated = match gate(&mut io, need, then, plain).await {
             Ok(g) => g,
             Err(code) => return code,
         };
@@ -1335,8 +1387,10 @@ async fn main() -> ExitCode {
             println!("{text}");
             return ExitCode::SUCCESS;
         }
-        if gated == Gated::AfterGuided && !own_signals(cli.command.as_ref()) {
-            exit_on_signal();
+        if gated == Gated::AfterGuided
+            && let Some(e) = &io.exit_on_signal
+        {
+            e.arm();
         }
     }
     let Some(command) = cli.command else {
@@ -1593,6 +1647,15 @@ mod tests {
             None
         );
         assert_eq!(serving_in_background(None, Gated::AfterGuided, never), None);
+    }
+
+    #[test]
+    fn arming_without_a_signal_seen_goes_on() {
+        // Not listening here: that would take the test process's own signals.
+        let e = ExitOnSignal::default();
+        e.arm();
+        assert!(e.armed.load(Ordering::SeqCst));
+        assert!(!e.listening);
     }
 
     #[test]

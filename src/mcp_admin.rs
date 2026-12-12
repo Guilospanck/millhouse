@@ -120,6 +120,13 @@ pub fn probe_server_within(home: &Path, limit: Duration) -> bool {
 /// (no newline). Only the characters `scripts/mcp-headers.sh` accepts are allowed, so
 /// no JSON escaping is needed; any error names the token file, never the token.
 pub fn headers(home: &Path) -> io::Result<String> {
+    let token = plain_token(home)?;
+    Ok(format!("{{\"Authorization\":\"Bearer {token}\"}}"))
+}
+
+/// The server's token, read once, holding only the characters [`headers`] allows (none
+/// that needs quoting in JSON or a script). The error names the token file, never the token.
+pub fn plain_token(home: &Path) -> io::Result<String> {
     let token = server_token(home)?;
     if !token
         .chars()
@@ -130,7 +137,7 @@ pub fn headers(home: &Path) -> io::Result<String> {
             home.join("token").display()
         )));
     }
-    Ok(format!("{{\"Authorization\":\"Bearer {token}\"}}"))
+    Ok(token)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
