@@ -636,7 +636,8 @@ fn fetch_reader(api: &Api, ui: &mut Ui, tx: &mpsc::Sender<Msg>) {
 
 // ---- the loop
 
-pub(crate) async fn signalled() {
+/// The first of SIGTERM, SIGHUP or SIGINT, as its number.
+pub(crate) async fn signalled() -> i32 {
     use tokio::signal::unix::{SignalKind, signal};
     let (Ok(mut a), Ok(mut b), Ok(mut c)) = (
         signal(SignalKind::terminate()),
@@ -645,7 +646,11 @@ pub(crate) async fn signalled() {
     ) else {
         return std::future::pending().await;
     };
-    tokio::select! { _ = a.recv() => {}, _ = b.recv() => {}, _ = c.recv() => {} }
+    tokio::select! {
+        _ = a.recv() => libc::SIGTERM,
+        _ = b.recv() => libc::SIGHUP,
+        _ = c.recv() => libc::SIGINT,
+    }
 }
 
 /// A message from a stream or a background action.
@@ -897,7 +902,7 @@ async fn event_loop(
                 }
             }
             _ = tick.tick() => app.tick = app.tick.wrapping_add(1),
-            () = &mut stop => break Ok(()),
+            _ = &mut stop => break Ok(()),
         }
         if ui.quit {
             break Ok(());

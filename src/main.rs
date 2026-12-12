@@ -11,8 +11,8 @@ use millhouse::setup::{
     RealOptions, RealProbe, RealShell, SetupOpts, all_clear, render, run_setup,
 };
 use millhouse::setup_state::{
-    Missing, Need, SetupState, StepId, StepResult, finish_question, not_finished_text, quick_check,
-    record, record_checks,
+    Missing, Need, SetupState, StepId, StepResult, finish_question, not_finished_line,
+    not_finished_text, quick_check, record, record_checks,
 };
 use millhouse::stop::OSH_NOTE;
 use millhouse::store::Store;
@@ -267,7 +267,7 @@ fn need_of(c: Option<&Command>) -> Option<Need> {
     match c {
         None
         | Some(
-            Command::Tui { .. }
+            Command::Tui { computer: None }
             | Command::Web { .. }
             | Command::Answer { .. }
             | Command::Move { .. }
@@ -283,7 +283,9 @@ fn need_of(c: Option<&Command>) -> Option<Need> {
             detached: false, ..
         }) => Some(Need::BeforeServer),
         Some(
-            Command::Serve { detached: true, .. }
+            // Only another computer's board: this Mac's setup and server are not used.
+            Command::Tui { computer: Some(_) }
+            | Command::Serve { detached: true, .. }
             | Command::Setup { .. }
             | Command::Stop
             | Command::Reset { .. }
@@ -378,16 +380,25 @@ enum Gated {
 /// setup now: plain `millhouse` (`plain`) opens the guided setup at once (on its welcome
 /// screen on a first run), every other command asks first. Any other way it says what is
 /// missing and fails.
+///
+/// A signal during the guided setup ends the command with 128 + the signal, before
+/// anything is checked again. Without a terminal the missing step is said with
+/// `headless` (one line for `serve --detach`, which another computer's board runs over ssh).
 async fn gate<G: GateIo>(
     io: &mut G,
     need: Need,
     then: Then,
     plain: bool,
+    headless: fn(&Missing) -> String,
 ) -> Result<Gated, ExitCode> {
     let Some(mut m) = io.check(need) else {
         return Ok(Gated::Passed);
     };
-    if io.interactive() && (plain || io.ask(&finish_question(&m))) {
+    if !io.interactive() {
+        eprintln!("{}", headless(&m));
+        return Err(ExitCode::FAILURE);
+    }
+    if plain || io.ask(&finish_question(&m)) {
         let start = if plain && io.fresh() {
             None
         } else {
@@ -395,6 +406,7 @@ async fn gate<G: GateIo>(
         };
         match io.guided(start, then).await {
             Ok(GuidedEnd::Done) => return Ok(Gated::AfterGuided),
+            Ok(GuidedEnd::Signalled(sig)) => return Err(signal_exit(sig)),
             Ok(GuidedEnd::Quit) => {}
             Err(e) => eprintln!("millhouse: {e}"),
         }
@@ -451,6 +463,21 @@ fn signal_exit_code(signal: i32) -> i32 {
     128 + signal
 }
 
+/// [`signal_exit_code`] as this process's exit.
+fn signal_exit(signal: i32) -> ExitCode {
+    ExitCode::from(u8::try_from(signal_exit_code(signal)).unwrap_or(u8::MAX))
+}
+
+/// What a command whose gate cannot ask says about the missing step: `serve --detach`
+/// gives one line with the exact command (another computer's board shows only the first
+/// line of what it printed), the others today's text.
+fn headless_text(c: Option<&Command>) -> fn(&Missing) -> String {
+    match c {
+        Some(Command::Serve { detach: true, .. }) => not_finished_line,
+        _ => not_finished_text,
+    }
+}
+
 /// The guided setup takes SIGINT, SIGTERM and SIGHUP with tokio, which never gives them
 /// back their default (ending the process). For a command that goes on after it and has no
 /// handling of its own (`follow` streams until stopped), this ends the process on them as
@@ -459,21 +486,39 @@ fn signal_exit_code(signal: i32) -> i32 {
 /// It listens from before the guided setup starts, so no signal falls between the setup's
 /// handlers and this one; until [`ExitOnSignal::arm`] it only notes the signal (the setup
 /// quits on it itself), and `arm` ends the process on a noted one.
-#[derive(Default)]
 struct ExitOnSignal {
     armed: Arc<AtomicBool>,
     /// The first signal seen, 0 for none.
     seen: Arc<AtomicI32>,
     listening: bool,
+    /// Ends the process with the code it is given (tests put a recorder here).
+    exit: Arc<dyn Fn(i32) + Send + Sync>,
+}
+
+impl Default for ExitOnSignal {
+    fn default() -> Self {
+        ExitOnSignal {
+            armed: Arc::default(),
+            seen: Arc::default(),
+            listening: false,
+            exit: Arc::new(|code| std::process::exit(code)),
+        }
+    }
 }
 
 impl ExitOnSignal {
     fn listen(&mut self) {
+        self.listen_to(&[libc::SIGINT, libc::SIGTERM, libc::SIGHUP]);
+    }
+
+    /// [`Self::listen`] for the signals `signals` (tests use one nobody else sends).
+    fn listen_to(&mut self, signals: &[i32]) {
         if self.listening {
             return;
         }
         self.listening = true;
-        let (armed, seen) = (self.armed.clone(), self.seen.clone());
+        let (armed, seen, exit) = (self.armed.clone(), self.seen.clone(), self.exit.clone());
+        let signals = signals.to_vec();
         let (ready_tx, ready) = std::sync::mpsc::channel::<()>();
         let _ = std::thread::Builder::new()
             .name("signals".into())
@@ -486,23 +531,25 @@ impl ExitOnSignal {
                 };
                 rt.block_on(async {
                     use tokio::signal::unix::{SignalKind, signal};
-                    let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
-                        signal(SignalKind::interrupt()),
-                        signal(SignalKind::terminate()),
-                        signal(SignalKind::hangup()),
-                    ) else {
-                        return;
-                    };
-                    drop(ready_tx);
-                    loop {
-                        let sig = tokio::select! {
-                            _ = int.recv() => libc::SIGINT,
-                            _ = term.recv() => libc::SIGTERM,
-                            _ = hup.recv() => libc::SIGHUP,
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<i32>();
+                    for sig in signals {
+                        let Ok(mut s) = signal(SignalKind::from_raw(sig)) else {
+                            return;
                         };
+                        let tx = tx.clone();
+                        tokio::spawn(async move {
+                            while s.recv().await.is_some() {
+                                if tx.send(sig).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    drop(ready_tx);
+                    while let Some(sig) = rx.recv().await {
                         let _ = seen.compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst);
                         if armed.load(Ordering::SeqCst) {
-                            std::process::exit(signal_exit_code(sig));
+                            exit(signal_exit_code(sig));
                         }
                     }
                 });
@@ -512,12 +559,14 @@ impl ExitOnSignal {
         let _ = ready.recv();
     }
 
-    /// From now on a signal ends the process; one seen before ends it now.
+    /// From now on a signal ends the process; one seen before ends it now. (A signal
+    /// during the guided setup already ended the command at the gate; this covers one
+    /// that came between the setup's end and here.)
     fn arm(&self) {
         self.armed.store(true, Ordering::SeqCst);
         let sig = self.seen.load(Ordering::SeqCst);
         if sig != 0 {
-            std::process::exit(signal_exit_code(sig));
+            (self.exit)(signal_exit_code(sig));
         }
     }
 }
@@ -605,6 +654,7 @@ async fn setup(yes: bool, tickets_dir: Option<PathBuf>) -> std::io::Result<ExitC
     if !yes && interactive() {
         return match run_guided(&home, tickets_dir, None, Then::OpenBoard).await? {
             GuidedEnd::Done => open_board(&home).await,
+            GuidedEnd::Signalled(sig) => Ok(signal_exit(sig)),
             GuidedEnd::Quit => Ok(
                 if quick_check(&home, Need::All, path_var().as_deref()).is_none() {
                     ExitCode::SUCCESS
@@ -1140,10 +1190,19 @@ async fn computers(command: ComputersCmd) -> std::io::Result<ExitCode> {
 /// taken on a thread of their own with its own small runtime, so a stuck main runtime
 /// cannot hold them up. (When even that fails, `millhouse stop` ends with SIGKILL to the
 /// server's whole process group, tunnels included.)
+///
+/// SIGHUP is left alone when this process started with it ignored (`nohup millhouse
+/// serve`): a handler would replace that, and the server would end with its terminal.
 fn kill_tunnels_on_signal() {
+    let mut signals = vec![libc::SIGTERM, libc::SIGINT];
+    if !HANGUP_IGNORED.load(Ordering::SeqCst) {
+        // SIGHUP too: the guided setup before a foreground `serve` took it with tokio,
+        // which never gives a signal back its default.
+        signals.push(libc::SIGHUP);
+    }
     let _ = std::thread::Builder::new()
         .name("signals".into())
-        .spawn(|| {
+        .spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -1152,24 +1211,37 @@ fn kill_tunnels_on_signal() {
             };
             rt.block_on(async {
                 use tokio::signal::unix::{SignalKind, signal};
-                // SIGHUP too: the guided setup before a foreground `serve` took it with
-                // tokio, which never gives a signal back its default.
-                let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (
-                    signal(SignalKind::terminate()),
-                    signal(SignalKind::interrupt()),
-                    signal(SignalKind::hangup()),
-                ) else {
-                    return;
-                };
-                let code = tokio::select! {
-                    _ = term.recv() => signal_exit_code(libc::SIGTERM),
-                    _ = int.recv() => signal_exit_code(libc::SIGINT),
-                    _ = hup.recv() => signal_exit_code(libc::SIGHUP),
-                };
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<i32>();
+                for sig in signals {
+                    let Ok(mut s) = signal(SignalKind::from_raw(sig)) else {
+                        return;
+                    };
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        if s.recv().await.is_some() {
+                            let _ = tx.send(sig);
+                        }
+                    });
+                }
+                let Some(sig) = rx.recv().await else { return };
                 millhouse::computers::tunnel::kill_all();
-                std::process::exit(code);
+                std::process::exit(signal_exit_code(sig));
             });
         });
+}
+
+/// This process started with SIGHUP ignored (under `nohup`), read in `main` before any
+/// handler is set.
+static HANGUP_IGNORED: AtomicBool = AtomicBool::new(false);
+
+/// SIGHUP's disposition is "ignore" now.
+fn hangup_ignored() -> bool {
+    // SAFETY: reads the disposition only (a null new action changes nothing).
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut old) == 0
+            && old.sa_sigaction == libc::SIG_IGN
+    }
 }
 
 async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<()> {
@@ -1360,8 +1432,23 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
     r
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    // Both before the runtime starts its threads and before any signal handler is set.
+    millhouse::tui::setup::model::read_local_offset();
+    HANGUP_IGNORED.store(hangup_ignored(), Ordering::SeqCst);
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt.block_on(run_main()),
+        Err(e) => {
+            eprintln!("millhouse: could not start the runtime: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_main() -> ExitCode {
     let cli = Cli::parse();
     if let Some(need) = need_of(cli.command.as_ref()) {
         let home = match config::default_home() {
@@ -1377,7 +1464,8 @@ async fn main() -> ExitCode {
             home: &home,
             exit_on_signal: (!own_signals(cli.command.as_ref())).then(ExitOnSignal::default),
         };
-        let gated = match gate(&mut io, need, then, plain).await {
+        let headless = headless_text(cli.command.as_ref());
+        let gated = match gate(&mut io, need, then, plain, headless).await {
             Ok(g) => g,
             Err(code) => return code,
         };
@@ -1428,8 +1516,10 @@ async fn main() -> ExitCode {
         Command::Move { ticket_id, project } => move_ticket(&ticket_id, &project).await,
         Command::Project { command } => project(command).await,
         Command::Tui { computer } => {
-            // Without a terminal `run` says so; no server is started for that.
-            if interactive()
+            // Without a terminal `run` says so; no server is started for that, nor for
+            // another computer's board.
+            if computer.is_none()
+                && interactive()
                 && let Ok(home) = config::default_home()
                 && let Err(e) = ensure_server(&home)
             {
@@ -1534,7 +1624,7 @@ mod tests {
     async fn plain_millhouse_opens_the_welcome_on_a_first_run_without_asking() {
         let mut io = FakeGate::new(vec![missing(StepId::OshSandboxes)], GuidedEnd::Done);
         io.fresh = true;
-        let r = gate(&mut io, Need::All, Then::OpenBoard, true).await;
+        let r = gate(&mut io, Need::All, Then::OpenBoard, true, not_finished_text).await;
         assert_eq!(r.ok(), Some(Gated::AfterGuided));
         assert!(io.asked.is_empty(), "{:?}", io.asked);
         assert_eq!(io.started, vec![None]);
@@ -1543,7 +1633,7 @@ mod tests {
     #[tokio::test]
     async fn plain_millhouse_resumes_at_the_missing_step_without_asking() {
         let mut io = FakeGate::new(vec![missing(StepId::Attachments)], GuidedEnd::Done);
-        let r = gate(&mut io, Need::All, Then::OpenBoard, true).await;
+        let r = gate(&mut io, Need::All, Then::OpenBoard, true, not_finished_text).await;
         assert_eq!(r.ok(), Some(Gated::AfterGuided));
         assert!(io.asked.is_empty(), "{:?}", io.asked);
         assert_eq!(io.started, vec![Some(StepId::Attachments)]);
@@ -1553,7 +1643,7 @@ mod tests {
     async fn other_commands_still_ask_first() {
         let mut io = FakeGate::new(vec![missing(StepId::OshMcp)], GuidedEnd::Done);
         io.fresh = true;
-        let r = gate(&mut io, Need::All, Then::Continue, false).await;
+        let r = gate(&mut io, Need::All, Then::Continue, false, not_finished_text).await;
         assert_eq!(r.ok(), Some(Gated::AfterGuided));
         assert_eq!(io.asked.len(), 1);
         assert!(
@@ -1566,7 +1656,7 @@ mod tests {
         let mut no = FakeGate::new(vec![missing(StepId::OshMcp)], GuidedEnd::Done);
         no.answer = false;
         assert!(
-            gate(&mut no, Need::All, Then::Continue, false)
+            gate(&mut no, Need::All, Then::Continue, false, not_finished_text)
                 .await
                 .is_err()
         );
@@ -1578,7 +1668,7 @@ mod tests {
         let mut io = FakeGate::new(vec![missing(StepId::OshSandboxes)], GuidedEnd::Done);
         io.tty = false;
         assert!(
-            gate(&mut io, Need::All, Then::OpenBoard, true)
+            gate(&mut io, Need::All, Then::OpenBoard, true, not_finished_text)
                 .await
                 .is_err()
         );
@@ -1588,7 +1678,7 @@ mod tests {
     #[tokio::test]
     async fn quitting_with_nothing_missing_is_done() {
         let mut io = FakeGate::new(vec![missing(StepId::OshSandboxes), None], GuidedEnd::Quit);
-        let r = gate(&mut io, Need::All, Then::Continue, false).await;
+        let r = gate(&mut io, Need::All, Then::Continue, false, not_finished_text).await;
         assert_eq!(r.ok(), Some(Gated::AfterGuided));
     }
 
@@ -1599,7 +1689,7 @@ mod tests {
             GuidedEnd::Quit,
         );
         assert!(
-            gate(&mut io, Need::All, Then::Continue, false)
+            gate(&mut io, Need::All, Then::Continue, false, not_finished_text)
                 .await
                 .is_err()
         );
@@ -1609,7 +1699,7 @@ mod tests {
     #[tokio::test]
     async fn a_done_setup_passes_without_anything() {
         let mut io = FakeGate::new(vec![None], GuidedEnd::Quit);
-        let r = gate(&mut io, Need::All, Then::OpenBoard, true).await;
+        let r = gate(&mut io, Need::All, Then::OpenBoard, true, not_finished_text).await;
         assert_eq!(r.ok(), Some(Gated::Passed));
         assert!(io.asked.is_empty() && io.started.is_empty());
     }
@@ -1649,13 +1739,123 @@ mod tests {
         assert_eq!(serving_in_background(None, Gated::AfterGuided, never), None);
     }
 
+    /// An `ExitOnSignal` whose exit sends the code to the receiver instead.
+    fn recording_exit() -> (ExitOnSignal, std::sync::mpsc::Receiver<i32>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let e = ExitOnSignal {
+            exit: Arc::new(move |code| {
+                let _ = tx.lock().unwrap().send(code);
+            }),
+            ..ExitOnSignal::default()
+        };
+        (e, rx)
+    }
+
     #[test]
     fn arming_without_a_signal_seen_goes_on() {
-        // Not listening here: that would take the test process's own signals.
-        let e = ExitOnSignal::default();
+        let (e, exits) = recording_exit();
         e.arm();
         assert!(e.armed.load(Ordering::SeqCst));
-        assert!(!e.listening);
+        assert!(exits.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_signal_seen_before_arming_ends_the_process_at_arm() {
+        let (e, exits) = recording_exit();
+        e.seen.store(libc::SIGHUP, Ordering::SeqCst);
+        e.arm();
+        assert_eq!(exits.try_recv(), Ok(129));
+    }
+
+    #[test]
+    fn an_armed_listener_ends_the_process_with_128_plus_the_signal() {
+        // SIGUSR2, which nothing else here sends or listens for: the usual three would
+        // take the test process's own signals.
+        let (mut e, exits) = recording_exit();
+        e.listen_to(&[libc::SIGUSR2]);
+        // Noted only, before it is armed.
+        // SAFETY: a signal to this process, which now has a handler for it.
+        unsafe { libc::kill(libc::getpid(), libc::SIGUSR2) };
+        let noted = std::time::Instant::now() + Duration::from_secs(5);
+        while e.seen.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < noted,
+                "the signal was never noted"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(exits.try_recv().is_err());
+        // Arming ends it at once on the noted one, and on the next one too.
+        e.arm();
+        assert_eq!(exits.try_recv(), Ok(128 + libc::SIGUSR2));
+        // SAFETY: as above.
+        unsafe { libc::kill(libc::getpid(), libc::SIGUSR2) };
+        assert_eq!(
+            exits.recv_timeout(Duration::from_secs(5)),
+            Ok(128 + libc::SIGUSR2)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_signal_during_the_setup_ends_the_command_before_any_recheck() {
+        // One scripted check: a re-check would panic.
+        let mut io = FakeGate::new(
+            vec![missing(StepId::MillhouseServer)],
+            GuidedEnd::Signalled(libc::SIGTERM),
+        );
+        let r = gate(&mut io, Need::All, Then::Continue, true, not_finished_text).await;
+        assert_eq!(r.err(), Some(ExitCode::from(143)));
+        let mut io = FakeGate::new(
+            vec![missing(StepId::OshSandboxes)],
+            GuidedEnd::Signalled(libc::SIGHUP),
+        );
+        let r = gate(
+            &mut io,
+            Need::BeforeServer,
+            Then::Continue,
+            false,
+            not_finished_text,
+        )
+        .await;
+        assert_eq!(r.err(), Some(ExitCode::from(129)));
+    }
+
+    #[test]
+    fn a_detached_start_without_a_terminal_names_the_exact_fix() {
+        let m = Missing {
+            step: StepId::OshMcp,
+            why: "not done yet".into(),
+        };
+        let detach = serve_cmd(true, false);
+        let text = headless_text(Some(&detach))(&m);
+        assert_eq!(
+            text,
+            "setup isn't finished: osh MCP server (not done yet); run: millhouse setup --yes"
+        );
+        assert!(!text.contains('\n'));
+        assert_eq!(headless_text(None)(&m), not_finished_text(&m));
+    }
+
+    #[test]
+    fn an_ignored_hangup_is_seen() {
+        // SAFETY: SIGHUP's action is saved, set to "ignore", then put back; nothing in
+        // these tests sends or handles SIGHUP.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut old), 0);
+            let mut ign: libc::sigaction = std::mem::zeroed();
+            ign.sa_sigaction = libc::SIG_IGN;
+            assert_eq!(libc::sigaction(libc::SIGHUP, &ign, std::ptr::null_mut()), 0);
+            let seen = hangup_ignored();
+            let mut dfl: libc::sigaction = std::mem::zeroed();
+            dfl.sa_sigaction = libc::SIG_DFL;
+            assert_eq!(libc::sigaction(libc::SIGHUP, &dfl, std::ptr::null_mut()), 0);
+            let default_seen = hangup_ignored();
+            assert_eq!(libc::sigaction(libc::SIGHUP, &old, std::ptr::null_mut()), 0);
+            assert!(seen);
+            assert!(!default_seen);
+        }
     }
 
     #[test]
@@ -1981,6 +2181,7 @@ mod tests {
         let cases: &[(&[&str], Option<Need>)] = &[
             (&[], Some(All)),
             (&["tui"], Some(All)),
+            (&["tui", "--computer", "mini"], None),
             (&["web"], Some(All)),
             (&["web", "--print"], Some(All)),
             (&["answer", "a/T-0001", "x"], Some(All)),

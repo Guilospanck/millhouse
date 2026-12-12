@@ -27,6 +27,8 @@ use tokio_stream::StreamExt;
 pub enum GuidedEnd {
     Done,
     Quit,
+    /// A signal (its number) ended it: the command ends too, with 128 + the number.
+    Signalled(i32),
 }
 
 /// The spinner's beat.
@@ -34,8 +36,9 @@ const TICK: Duration = Duration::from_millis(100);
 /// The pane's size before the first draw says better.
 const PANE_SIZE: (u16, u16) = (78, 23);
 /// How long the end of the setup waits for `osh setup` to be killed (its pane's SIGHUP,
-/// then SIGKILL after 200 ms, run in a task that needs this runtime alive to do it).
-const PANE_EXIT_WAIT: Duration = Duration::from_secs(1);
+/// then SIGKILL after 200 ms, run in a task that needs this runtime alive to do it). The
+/// wait ends at the child's exit; the limit is only for one that cannot be reaped.
+const PANE_EXIT_WAIT: Duration = Duration::from_secs(3);
 /// How long the end of the setup waits for a step job still running, so a step that just
 /// passed or failed is still saved. A longer job (its osh call has its own limit) is left
 /// to finish on its own: nothing is saved for it, and the next start checks that step again.
@@ -208,7 +211,7 @@ async fn close_pane(g: &mut Guided, pane_rx: &mut mpsc::Receiver<(u64, PaneEv)>)
 }
 
 /// The loop: draws, then waits for a key, a report, pane output, the spinner's tick or
-/// `stop` (a signal: it quits). Every way out kills a running `osh setup` and waits for it.
+/// `stop` (a signal, whose number it gives: it ends with [`GuidedEnd::Signalled`]). Every way out kills a running `osh setup` and waits for it.
 /// `idle` (tests) gets the current row each time a report leaves nothing queued or running.
 pub(crate) async fn drive<B, O, S>(
     terminal: &mut Terminal<B>,
@@ -223,7 +226,7 @@ where
     B: Backend,
     B::Error: std::fmt::Display,
     O: OptionsSource + Send + Sync + 'static,
-    S: Future<Output = ()>,
+    S: Future<Output = i32>,
 {
     let state = SetupState::load(&env.home);
     let (mut g, fx) = Guided::new(&state, start, then, env.cfg.port);
@@ -285,7 +288,7 @@ where
                     g.tick = g.tick.wrapping_add(1);
                     Vec::new()
                 },
-                () = &mut stop => vec![Effect::Quit],
+                sig = &mut stop => return Ok(GuidedEnd::Signalled(sig)),
             };
             if let Some(end) = lp.apply(&mut g, fx) {
                 return Ok(end);

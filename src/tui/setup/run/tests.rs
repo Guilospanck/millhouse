@@ -135,18 +135,6 @@ async fn idle(rx: &mut mpsc::UnboundedReceiver<Row>) -> Row {
     timeout(LIMIT, rx.recv()).await.unwrap().unwrap()
 }
 
-fn screen(t: &Terminal<TestBackend>) -> String {
-    let b = t.backend().buffer();
-    let mut s = String::new();
-    for y in 0..b.area.height {
-        for x in 0..b.area.width {
-            s.push_str(b[(x, y)].symbol());
-        }
-        s.push('\n');
-    }
-    s
-}
-
 /// A `TestBackend` that keeps the screen of every draw, so a test can look at screens
 /// that are gone by the time `drive` returns.
 struct Recording {
@@ -406,7 +394,12 @@ async fn quit_with_the_pane_running_kills_it() {
         );
         r.shell
             .script("doctor", vec![out(1, "MISSING  openshell\n")]);
-        let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        let screens = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut term = Terminal::new(Recording {
+            inner: TestBackend::new(120, 34),
+            screens: screens.clone(),
+        })
+        .unwrap();
         let (tx, rx) = mpsc::channel(64);
         let (itx, mut irx) = mpsc::unbounded_channel();
         let run = drive(
@@ -422,17 +415,9 @@ async fn quit_with_the_pane_running_kills_it() {
             tx.send(press(KeyCode::Enter)).await.unwrap();
             tx.send(press(KeyCode::Enter)).await.unwrap();
             idle(&mut irx).await;
-            let pid: i32 = loop {
-                if let Some(n) = std::fs::read_to_string(&pid)
-                    .ok()
-                    .and_then(|s| s.trim().parse().ok())
-                {
-                    break n;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            };
-            // let the pane's output reach a draw
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            let pid = read_pid(&pid).await;
+            // the pane's output reached a draw
+            drawn(&screens, "Install?").await;
             // leave the pane (ctrl-]), then q twice
             tx.send(ctrl(']')).await.unwrap();
             tx.send(press(KeyCode::Char('q'))).await.unwrap();
@@ -441,7 +426,8 @@ async fn quit_with_the_pane_running_kills_it() {
         };
         let (end, pid) = tokio::join!(run, script);
         assert_eq!(end.unwrap(), GuidedEnd::Quit);
-        assert!(screen(&term).contains("Install?"), "{}", screen(&term));
+        let last = screens.lock().unwrap().last().cloned().unwrap_or_default();
+        assert!(last.contains("Install?"), "{last}");
         let gone = async {
             // SAFETY: signal 0 only checks that the process exists.
             while unsafe { libc::kill(pid, 0) } == 0 {
@@ -454,6 +440,18 @@ async fn quit_with_the_pane_running_kills_it() {
     })
     .await
     .unwrap();
+}
+
+/// Waits until a draw put `text` on the screen (a draw follows every pane event and the
+/// spinner's tick).
+async fn drawn(screens: &std::sync::Mutex<Vec<String>>, text: &str) {
+    timeout(LIMIT, async {
+        while !screens.lock().unwrap().iter().any(|s| s.contains(text)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{text} was never drawn"));
 }
 
 /// The pid `osh setup` (the fake) wrote, once it is there.
@@ -489,12 +487,21 @@ async fn ends_with_child_gone(by_signal: bool) {
     );
     r.shell
         .script("doctor", vec![out(1, "MISSING  openshell\n")]);
-    let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+    let screens = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut term = Terminal::new(Recording {
+        inner: TestBackend::new(120, 34),
+        screens: screens.clone(),
+    })
+    .unwrap();
     let (tx, rx) = mpsc::channel(64);
     let (itx, mut irx) = mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let stop = async move {
-        let _ = stop_rx.await;
+        // A sender dropped without sending (the key case) is no signal.
+        match stop_rx.await {
+            Ok(()) => libc::SIGTERM,
+            Err(_) => std::future::pending().await,
+        }
     };
     let run = drive(
         &mut term,
@@ -509,8 +516,9 @@ async fn ends_with_child_gone(by_signal: bool) {
         tx.send(press(KeyCode::Enter)).await.unwrap();
         tx.send(press(KeyCode::Enter)).await.unwrap();
         idle(&mut irx).await;
+        // The fake wrote its pid after its `trap`, and its prompt is on the screen.
         let pid = read_pid(&pid).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        drawn(&screens, "Install?").await;
         if by_signal {
             stop_tx.send(()).unwrap();
         } else {
@@ -521,7 +529,12 @@ async fn ends_with_child_gone(by_signal: bool) {
         pid
     };
     let (end, pid) = tokio::join!(run, script);
-    assert_eq!(end.unwrap(), GuidedEnd::Quit);
+    let want = if by_signal {
+        GuidedEnd::Signalled(libc::SIGTERM)
+    } else {
+        GuidedEnd::Quit
+    };
+    assert_eq!(end.unwrap(), want);
     let still = alive(pid);
     if still {
         // SAFETY: our own test child.
@@ -536,7 +549,7 @@ async fn quit_returns_only_once_a_hangup_ignoring_child_is_killed() {
 }
 
 #[tokio::test]
-async fn a_signal_quits_and_waits_for_the_child_too() {
+async fn a_signal_ends_with_its_number_and_waits_for_the_child_too() {
     timeout(LIMIT, ends_with_child_gone(true)).await.unwrap();
 }
 

@@ -193,6 +193,17 @@ pub fn not_finished_text(m: &Missing) -> String {
     )
 }
 
+/// [`not_finished_text`] in one line with the fix that needs no terminal, for a server
+/// start another computer runs over ssh (its board shows the first line). A home from
+/// before the guided setup has no state file yet; `setup --yes` records its steps.
+pub fn not_finished_line(m: &Missing) -> String {
+    format!(
+        "setup isn't finished: {} ({}); run: millhouse setup --yes",
+        m.step.name(),
+        m.why
+    )
+}
+
 pub fn finish_question(m: &Missing) -> String {
     format!(
         "Setup isn't finished: {}. Finish it now? [Y/n] ",
