@@ -305,6 +305,20 @@ fn a_foreground_serve_under_nohup_keeps_ignoring_sighup() {
     // SAFETY: the server this test started.
     unsafe {
         libc::kill(pid, libc::SIGHUP);
+    }
+    // A handled SIGHUP ends the server at once; give it a second to do so.
+    let alive_until = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < alive_until {
+        // SAFETY: signal 0 only checks that the process exists.
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(
+            alive && child.try_wait().unwrap().is_none(),
+            "SIGHUP ended a server that should ignore it"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // SAFETY: the server this test started.
+    unsafe {
         libc::kill(pid, libc::SIGTERM);
     }
     let status = loop {

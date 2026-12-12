@@ -118,11 +118,11 @@ fn a_step_whose_check_now_fails_shows_failed_and_goes_back() {
         &g.views[&StepId::OshSandboxes],
         StepView::Failed { error, earlier: false, .. } if error == "osh doctor: exit 3"
     ));
-    assert!(matches!(
-        &fx[..],
-        [Effect::Record(StepId::OshSandboxes, Some(StepResult::Failed { error, .. }))]
-            if error == "osh doctor: exit 3"
-    ));
+    // The check itself errored: the Passed record stays.
+    assert!(
+        fx.iter().all(|e| !matches!(e, Effect::Record(..))),
+        "{fx:?}"
+    );
     assert_eq!(g.current, Row::Step(StepId::OshSandboxes));
     assert_eq!(g.shown, Row::Step(StepId::OshSandboxes));
 }

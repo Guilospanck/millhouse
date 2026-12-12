@@ -12,10 +12,8 @@ use tokio_util::sync::CancellationToken;
 const TOKEN: &str = "test-token-0123456789abcdef";
 const WAIT: Duration = Duration::from_secs(5);
 
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
+mod common;
+use common::free_port;
 
 async fn call(port: u16, token: &str, method: &str, path: &str) -> u16 {
     api_request(port, token, method, path, None, WAIT, 1 << 20)

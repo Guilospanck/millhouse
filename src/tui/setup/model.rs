@@ -279,14 +279,18 @@ impl Guided {
                         earlier: false,
                     },
                 );
-                fx.push(Effect::Record(
-                    step,
-                    Some(StepResult::Failed {
-                        at: now,
-                        error,
-                        ran: r.ran,
-                    }),
-                ));
+                // A verify whose check itself errored or timed out does not say the step
+                // is undone: its Passed record stays.
+                if job != Job::Verify {
+                    fx.push(Effect::Record(
+                        step,
+                        Some(StepResult::Failed {
+                            at: now,
+                            error,
+                            ran: r.ran,
+                        }),
+                    ));
+                }
             }
         }
         fx

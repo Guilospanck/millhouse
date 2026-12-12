@@ -2,6 +2,8 @@
 //! The server runs in its own runtime so that dropping it cuts every connection, like a
 //! killed process.
 
+mod common;
+use common::free_port;
 use millhouse::http::{guard_host, router_with_status};
 use millhouse::live::Event as LiveEvent;
 use millhouse::runner::AnswerError;
@@ -779,11 +781,6 @@ mod pane {
             let _ = axum::serve(listener, app).await;
         });
         (rt, store)
-    }
-
-    fn free_port() -> u16 {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
     }
 
     fn new_ticket(store: &Store) -> String {

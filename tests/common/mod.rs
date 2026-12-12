@@ -30,6 +30,7 @@ pub fn free_port() -> u16 {
 /// Make `home` pass the quick check: an `osh` stub in `bin` (when there is none), a good
 /// `osh-token` and a `setup-state.json` with the five required steps passed. Keep `bin`
 /// on the child's `PATH`.
+#[allow(dead_code)]
 pub fn mark_setup_done(home: &Path, bin: &Path) {
     let osh = bin.join("osh");
     if !osh.exists() {
