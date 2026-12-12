@@ -430,9 +430,13 @@ fn serving_in_background(
 }
 
 /// Commands that take SIGINT/SIGTERM/SIGHUP themselves: the board (it restores the
-/// terminal first) and the server (it kills its tunnels first).
+/// terminal first), the server (it kills its tunnels first) and `computers` (`add` drops
+/// its ssh check on SIGINT, which kills the ssh process group).
 fn own_signals(c: Option<&Command>) -> bool {
-    matches!(c, None | Some(Command::Tui { .. } | Command::Serve { .. }))
+    matches!(
+        c,
+        None | Some(Command::Tui { .. } | Command::Serve { .. } | Command::Computers { .. })
+    )
 }
 
 /// The exit code a shell gives a process ended by `signal`.
@@ -1596,6 +1600,12 @@ mod tests {
         assert!(own_signals(None));
         assert!(own_signals(Some(&Command::Tui { computer: None })));
         assert!(own_signals(Some(&serve_cmd(false, false))));
+        for command in [
+            ComputersCmd::List,
+            ComputersCmd::Remove { name: "x".into() },
+        ] {
+            assert!(own_signals(Some(&Command::Computers { command })));
+        }
         let follow = Command::Follow {
             ticket_id: "p/T-0001".into(),
             agent: None,
