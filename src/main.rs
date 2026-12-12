@@ -11,8 +11,8 @@ use millhouse::setup::{
     RealOptions, RealProbe, RealShell, SetupOpts, all_clear, render, run_setup,
 };
 use millhouse::setup_state::{
-    Missing, Need, SetupState, StepId, StepResult, finish_question, not_finished_line,
-    not_finished_text, quick_check, record, record_checks,
+    Missing, Need, SetupState, StepId, StepResult, finish_question, moved_aside_text,
+    not_finished_line, not_finished_text, quick_check, record, record_checks,
 };
 use millhouse::stop::OSH_NOTE;
 use millhouse::store::Store;
@@ -677,8 +677,10 @@ async fn setup(yes: bool, tickets_dir: Option<PathBuf>) -> std::io::Result<ExitC
     };
     let checks = run_setup(&cfg, &home, &RealShell, &opts, &options).await;
     print!("{}", render(&checks));
-    if let Err(e) = record_checks(&home, &checks, time::OffsetDateTime::now_utc()) {
-        eprintln!("millhouse: could not save the setup state: {e}");
+    match record_checks(&home, &checks, time::OffsetDateTime::now_utc()) {
+        Ok(None) => {}
+        Ok(Some(aside)) => eprintln!("millhouse: {}", moved_aside_text(&aside)),
+        Err(e) => eprintln!("millhouse: could not save the setup state: {e}"),
     }
     Ok(if all_clear(&checks) {
         ExitCode::SUCCESS
@@ -1370,14 +1372,16 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, cfg.port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     // Step 5 of the setup is a server that started; failing to note it stops nothing.
-    if let Err(e) = record(
+    match record(
         &home,
         StepId::MillhouseServer,
         Some(StepResult::Passed {
             at: time::OffsetDateTime::now_utc(),
         }),
     ) {
-        eprintln!("warning: could not record the server step in the setup state: {e}");
+        Ok(None) => {}
+        Ok(Some(aside)) => eprintln!("warning: {}", moved_aside_text(&aside)),
+        Err(e) => eprintln!("warning: could not record the server step in the setup state: {e}"),
     }
     // Keep the handle alive for the whole process; a runner that cannot start leaves
     // the board and MCP running.

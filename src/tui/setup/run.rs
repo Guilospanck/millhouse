@@ -134,11 +134,13 @@ impl<O: OptionsSource + Send + Sync + 'static> Loop<O> {
                 Effect::Run(s, j) => self.queue.push_back(Work::Run(s, j)),
                 Effect::StoreToken(t) => self.queue.push_back(Work::Store(t)),
                 Effect::RunPane(_) => self.run_pane(g),
-                // A small file, written in place: kept on this thread so records land in
-                // order (each one reads the file, changes one step and writes it back).
+                // A small file, replaced with a rename under its lock: kept on this thread
+                // so records land in order (each reads the file, changes one step, writes).
                 Effect::Record(step, result) => {
-                    if let Err(e) = setup_state::record(&self.env.home, step, result) {
-                        g.flash = Some(format!("could not save setup's progress: {e}"));
+                    match setup_state::record(&self.env.home, step, result) {
+                        Ok(None) => {}
+                        Ok(Some(aside)) => g.flash = Some(setup_state::moved_aside_text(&aside)),
+                        Err(e) => g.flash = Some(format!("could not save setup's progress: {e}")),
                     }
                 }
                 Effect::Finish => return Some(GuidedEnd::Done),

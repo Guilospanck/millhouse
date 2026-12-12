@@ -9,10 +9,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use time::OffsetDateTime;
 
 pub const SETUP_STATE_FILE: &str = "setup-state.json";
+/// Held while the state file is changed.
+const SETUP_STATE_LOCK: &str = "setup-state.lock";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -100,11 +102,12 @@ pub struct SetupState {
 }
 
 impl SetupState {
-    /// A missing, unreadable or unparsable file is an empty state.
+    /// A missing, unreadable or unparsable file is an empty state. A step or result this
+    /// version does not know (a newer one wrote it) is left out, not the whole file.
     pub fn load(home: &Path) -> SetupState {
         std::fs::read_to_string(home.join(SETUP_STATE_FILE))
             .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
+            .and_then(|t| parse(&t))
             .unwrap_or_default()
     }
 
@@ -118,14 +121,89 @@ impl SetupState {
     }
 }
 
-/// Load, set the step (or remove it on `None`), save.
-pub fn record(home: &Path, step: StepId, result: Option<StepResult>) -> io::Result<()> {
-    let mut state = SetupState::load(home);
+/// The state in `text`, keeping each step this version reads; `None` when `text` is not a
+/// state file at all (not JSON, or `steps` is not an object).
+fn parse(text: &str) -> Option<SetupState> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let steps = match v.as_object()?.get("steps") {
+        None => return Some(SetupState::default()),
+        Some(s) => s.as_object()?,
+    };
+    let steps = steps
+        .iter()
+        .filter_map(|(k, v)| {
+            let id = serde_json::from_value(serde_json::Value::String(k.clone())).ok()?;
+            let r = serde_json::from_value(v.clone()).ok()?;
+            Some((id, r))
+        })
+        .collect();
+    Some(SetupState { steps })
+}
+
+/// The lock that keeps two processes (the setup and the server it started, say) from
+/// changing the state file at once; held until the file is dropped.
+fn lock_state(home: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(home.join(SETUP_STATE_LOCK))?;
+    loop {
+        // SAFETY: flock on a file this function owns; released when it is closed.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(f);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+/// The state file for a change: a file that is there but is no state file is moved aside
+/// (to `setup-state.json.unreadable-<unix time>`, returned) instead of being overwritten.
+fn load_for_change(home: &Path) -> io::Result<(SetupState, Option<PathBuf>)> {
+    let path = home.join(SETUP_STATE_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((SetupState::default(), None)),
+        Err(e) => return Err(e),
+    };
+    if let Some(s) = parse(&text) {
+        return Ok((s, None));
+    }
+    let secs = OffsetDateTime::now_utc().unix_timestamp();
+    let aside = home.join(format!("{SETUP_STATE_FILE}.unreadable-{secs}"));
+    std::fs::rename(&path, &aside)?;
+    Ok((SetupState::default(), Some(aside)))
+}
+
+/// What to say about a state file [`record`] moved aside.
+pub fn moved_aside_text(aside: &Path) -> String {
+    format!(
+        "{SETUP_STATE_FILE} could not be read; it was kept as {} and setup starts over",
+        aside.file_name().unwrap_or_default().to_string_lossy()
+    )
+}
+
+/// Load, set the step (or remove it on `None`), save, under the state file's lock. Gives
+/// where an unreadable state file was moved, when it was (see [`moved_aside_text`]).
+pub fn record(
+    home: &Path,
+    step: StepId,
+    result: Option<StepResult>,
+) -> io::Result<Option<PathBuf>> {
+    let _lock = lock_state(home)?;
+    let (mut state, aside) = load_for_change(home)?;
     match result {
         Some(r) => state.steps.insert(step, r),
         None => state.steps.remove(&step),
     };
-    state.save(home)
+    state.save(home)?;
+    Ok(aside)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,9 +300,15 @@ fn step_of(check: &str) -> Option<StepId> {
 }
 
 /// Record what `millhouse setup`'s checks say about the steps they cover. A step none of
-/// whose checks are present is left alone.
-pub fn record_checks(home: &Path, checks: &[Check], now: OffsetDateTime) -> io::Result<()> {
-    let mut state = SetupState::load(home);
+/// whose checks are present is left alone. Gives where an unreadable state file was moved,
+/// as [`record`] does.
+pub fn record_checks(
+    home: &Path,
+    checks: &[Check],
+    now: OffsetDateTime,
+) -> io::Result<Option<PathBuf>> {
+    let _lock = lock_state(home)?;
+    let (mut state, aside) = load_for_change(home)?;
     let mut touched = false;
     for step in StepId::ALL {
         let mut mine = checks.iter().filter(|c| step_of(c.name) == Some(step));
@@ -246,7 +330,7 @@ pub fn record_checks(home: &Path, checks: &[Check], now: OffsetDateTime) -> io::
     if touched {
         state.save(home)?;
     }
-    Ok(())
+    Ok(aside)
 }
 
 #[cfg(test)]
@@ -323,6 +407,75 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join(SETUP_STATE_FILE), "not json").unwrap();
         assert_eq!(SetupState::load(d.path()), SetupState::default());
+    }
+
+    #[test]
+    fn steps_and_results_this_version_does_not_know_are_left_out() {
+        let d = tempfile::tempdir().unwrap();
+        let at = "2026-12-12T00:00:00Z";
+        std::fs::write(
+            d.path().join(SETUP_STATE_FILE),
+            format!(
+                r#"{{"steps":{{"osh_sandboxes":{{"result":"passed","at":"{at}"}},
+                "a_newer_step":{{"result":"passed","at":"{at}"}},
+                "osh_mcp":{{"result":"maybe_later","at":"{at}"}}}},"more":1}}"#
+            ),
+        )
+        .unwrap();
+        let s = SetupState::load(d.path());
+        assert_eq!(s.steps.len(), 1, "{s:?}");
+        assert!(s.passed(StepId::OshSandboxes));
+    }
+
+    #[test]
+    fn record_moves_an_unreadable_file_aside_instead_of_overwriting_it() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join(SETUP_STATE_FILE);
+        std::fs::write(&path, "{ half a file").unwrap();
+        let aside = record(d.path(), StepId::MillhouseServer, Some(passed()))
+            .unwrap()
+            .expect("moved aside");
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "{ half a file");
+        let name = aside.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("setup-state.json.unreadable-"), "{name}");
+        assert!(moved_aside_text(&aside).contains(&name));
+        let s = SetupState::load(d.path());
+        assert_eq!(s.steps.len(), 1);
+        assert!(s.passed(StepId::MillhouseServer));
+        // A readable file is changed in place, nothing moved.
+        assert_eq!(
+            record(d.path(), StepId::OshMcp, Some(passed())).unwrap(),
+            None
+        );
+        // record_checks does the same.
+        std::fs::write(&path, "[]").unwrap();
+        let checks = [chk("shares", CheckState::Ok, "")];
+        assert!(record_checks(d.path(), &checks, at()).unwrap().is_some());
+        assert!(SetupState::load(d.path()).passed(StepId::Attachments));
+    }
+
+    #[test]
+    fn records_from_two_writers_at_once_are_all_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().to_path_buf();
+        let writers: Vec<_> = [StepId::OshSandboxes, StepId::MillhouseServer]
+            .into_iter()
+            .map(|step| {
+                let home = home.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        record(&home, step, None).unwrap();
+                        record(&home, step, Some(passed())).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let s = SetupState::load(&home);
+        assert!(s.passed(StepId::OshSandboxes), "{s:?}");
+        assert!(s.passed(StepId::MillhouseServer), "{s:?}");
     }
 
     #[test]
