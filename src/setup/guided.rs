@@ -351,6 +351,8 @@ pub async fn act<O: OptionsSource>(env: &GuidedEnv<O>, step: StepId) -> Report {
 
 /// Sends the pasted Claude token to osh (stdin only), then checks the step again.
 pub async fn store_claude_token<O: OptionsSource>(env: &GuidedEnv<O>, token: &str) -> Report {
+    // osh trims what it reads, so osh's errors hold the trimmed token: redact that one.
+    let token = token.trim();
     let cmd = "osh mcp provider add claude-code".to_string();
     let (note, failure) = match env.provider.add("claude-code", token) {
         Ok(()) => ("token sent on stdin".to_string(), None),
@@ -389,13 +391,16 @@ fn osh_sandboxes<O>(env: &GuidedEnv<O>) -> Report {
     rec.report(outcome)
 }
 
-/// On, and its token saved in a good file. Anything else (an osh error too) is "not yet":
-/// `act` says what is wrong.
+/// On, and its token saved in a good file. Off or no good token file is "not yet" (`act`
+/// starts it and saves the token); an osh error is the failure, shown as it is.
 fn verify_osh_mcp<O>(env: &GuidedEnv<O>) -> Report {
     let rec = Recorder::new(&*env.shell);
-    let done = server_state(&env.cfg, &rec) == Ok(true)
-        && token_file_good(&env.home.join(&env.cfg.osh.token_file));
-    rec.report(if done { PASSED } else { not_yet() })
+    let outcome = match server_state(&env.cfg, &rec) {
+        Err(e) => Outcome::Failed(e),
+        Ok(true) if token_file_good(&env.home.join(&env.cfg.osh.token_file)) => PASSED,
+        Ok(_) => not_yet(),
+    };
+    rec.report(outcome)
 }
 
 /// Today's `osh_server`, `osh_server_age` and `osh_token` checks; the first that is not

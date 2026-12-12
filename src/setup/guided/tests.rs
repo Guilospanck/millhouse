@@ -545,6 +545,75 @@ fn a_token_cut_off_at_the_end_of_stderr_is_redacted() {
     assert_eq!(redact_line("all fine", token), "all fine");
 }
 
+/// The env of `rig` with the real `OshProviderAdd` running `program`.
+fn with_osh_add(r: &mut Rig, program: String) {
+    r.env.provider = Box::new(OshProviderAdd {
+        program,
+        limit: Duration::from_secs(10),
+    });
+}
+
+#[tokio::test]
+async fn a_token_cut_off_by_the_stderr_limit_is_still_redacted() {
+    let d = tempfile::tempdir().unwrap();
+    let mut r = rig(d.path(), good_options());
+    // 390 characters, then the token osh read: stderr is kept only to 400 characters, so
+    // the line ends in the token's first 10 characters
+    let program = script(
+        d.path(),
+        &format!(
+            "read t; printf '%s %s\\n' '{}' \"$t\" >&2; exit 1",
+            "x".repeat(389)
+        ),
+    );
+    with_osh_add(&mut r, program);
+    let token = "sk-ant-oat01-abcdefghijklmnop";
+    let rep = store_claude_token(&r.env, token).await;
+    let Outcome::Failed(why) = &rep.outcome else {
+        panic!("{:?}", rep.outcome)
+    };
+    assert!(why.ends_with("x [token]"), "{why}");
+    let shown = format!("{rep:?}");
+    assert!(!shown.contains(&token[..9]), "{shown}");
+}
+
+#[tokio::test]
+async fn a_padded_token_is_trimmed_before_it_is_sent_and_redacted() {
+    let d = tempfile::tempdir().unwrap();
+    let mut r = rig(d.path(), good_options());
+    let stdin = d.path().join("stdin");
+    // osh trims what it reads, and its error holds the trimmed token
+    let program = script(
+        d.path(),
+        &format!(
+            "cat > '{}'; t=$(tr -d ' \\n' < '{}'); echo \"bad $t\" >&2; exit 1",
+            stdin.display(),
+            stdin.display()
+        ),
+    );
+    with_osh_add(&mut r, program);
+    let rep = store_claude_token(&r.env, "  sk-ant-oat01-test \n").await;
+    assert_eq!(
+        std::fs::read_to_string(&stdin).unwrap(),
+        "sk-ant-oat01-test"
+    );
+    let shown = format!("{rep:?}");
+    assert!(shown.contains("bad [token]"), "{shown}");
+    assert!(!shown.contains("sk-ant-oat01-test"), "{shown}");
+}
+
+#[tokio::test]
+async fn osh_mcp_verify_shows_an_osh_error() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rig(d.path(), good_options());
+    r.shell.script("mcp status", vec![out(2, "")]);
+    let rep = verify(&r.env, StepId::OshMcp).await;
+    assert_eq!(
+        rep.outcome,
+        Outcome::Failed("`osh mcp status` exited with 2".into())
+    );
+}
+
 #[test]
 fn provider_add_has_a_hard_limit() {
     let d = tempfile::tempdir().unwrap();
