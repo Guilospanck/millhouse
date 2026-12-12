@@ -322,7 +322,7 @@ impl ServerProbe for FakeProbe {
 
 /// The real file of the `osh` program: looked up on `path` unless it has a folder part,
 /// with symlinks followed (`/opt/homebrew/bin/osh` points into the Cellar).
-fn resolve_program(program: &Path, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+pub(crate) fn resolve_program(program: &Path, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     if program.components().count() > 1 || program.is_absolute() {
         return fs::canonicalize(program).ok();
     }
@@ -528,14 +528,14 @@ fn check_server_age(cfg: &Config, shell: &dyn Shell, opts: &SetupOpts) -> Option
     Some(Check::fixed(N))
 }
 
-fn token_file_good(path: &Path) -> bool {
+pub(crate) fn token_file_good(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .map(|m| m.is_file() && m.len() > 0 && m.permissions().mode() & 0o777 == 0o600)
         .unwrap_or(false)
 }
 
 /// Write `text` to `path` with mode 0600 set at creation, via a temp file and a rename.
-fn write_secret_file(path: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn write_secret_file(path: &Path, text: &str) -> io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::DirBuilder::new()
             .recursive(true)
