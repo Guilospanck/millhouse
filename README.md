@@ -2,6 +2,10 @@
 
 An agent-first ticketing system: you talk to your own Claude, which manages tickets through an MCP (Model Context Protocol) server, and a local board page shows the same data live. A runner hands queued tickets to a sandboxed agent (see "Runner" below).
 
+## UI (user interface)
+
+millhouse has two UIs with the same layout and keys: the web board in the browser (see "Web board") and the terminal app (see "Terminal app"). Both show the same data live.
+
 ## Install
 
 With Homebrew (macOS or Linux):
