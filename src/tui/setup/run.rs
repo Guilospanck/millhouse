@@ -1,1 +1,262 @@
-//! The guided setup screen loop.
+//! The guided setup screen loop: keys and pane output in, the model's effects out. One step
+//! job runs at a time on its own thread; the owner's `osh setup` runs in a local pane.
+
+use super::model::{Effect, Guided, Job, Row, Then};
+use super::view;
+use crate::setup::OptionsSource;
+use crate::setup::guided::{GuidedEnv, Outcome, Report, act, store_claude_token, verify};
+use crate::setup_state::{self, SetupState, StepId};
+use crate::tui::pane::local::spawn_local;
+use crate::tui::pane::{Pane, PaneEv, next_conn};
+use crate::tui::run::{enter, signalled};
+use crate::tui::token_box::Secret;
+use crossterm::event::{Event, EventStream};
+use ratatui::Terminal;
+use ratatui::backend::{Backend, CrosstermBackend};
+use std::collections::VecDeque;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use time::OffsetDateTime;
+use tokio::sync::mpsc;
+use tokio_stream::StreamExt;
+
+/// How the guided setup ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuidedEnd {
+    Done,
+    Quit,
+}
+
+/// The spinner's beat.
+const TICK: Duration = Duration::from_millis(100);
+/// The pane's size before the first draw says better.
+const PANE_SIZE: (u16, u16) = (78, 23);
+
+/// Run the guided setup on the real terminal until it is done or the owner quits.
+pub async fn run_guided(
+    home: &Path,
+    tickets_dir: Option<PathBuf>,
+    start: Option<StepId>,
+    then: Then,
+) -> io::Result<GuidedEnd> {
+    // Before the screen is entered, so a bad config is reported on the normal screen.
+    let env = Arc::new(GuidedEnv::real(home, tickets_dir)?);
+    // Dropped on every way out (return, `?`, unwinding), and the panic hook restores too.
+    let (_guard, _enhanced) = enter()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    terminal.clear()?;
+    let (tx, rx) = mpsc::channel::<Event>(64);
+    let forward = tokio::spawn(async move {
+        let mut stream = EventStream::new();
+        while let Some(Ok(ev)) = stream.next().await {
+            if tx.send(ev).await.is_err() {
+                break;
+            }
+        }
+    });
+    let end = tokio::select! {
+        r = drive(&mut terminal, rx, env, start, then, None) => r,
+        () = signalled() => Ok(GuidedEnd::Quit),
+    };
+    forward.abort();
+    end
+}
+
+/// What a worker thread does.
+enum Work {
+    Run(StepId, Job),
+    Store(Secret),
+}
+
+fn oe<E: std::fmt::Display>(e: E) -> io::Error {
+    io::Error::other(e.to_string())
+}
+
+/// Run one job on its own thread with its own runtime (the `probe_server_within` pattern);
+/// a `Secret` moves in and is dropped there.
+fn spawn_work<O: OptionsSource + Send + Sync + 'static>(
+    env: Arc<GuidedEnv<O>>,
+    work: Work,
+    tx: mpsc::UnboundedSender<(StepId, Job, Report)>,
+) {
+    std::thread::spawn(move || {
+        let (step, job) = match &work {
+            Work::Run(s, j) => (*s, *j),
+            Work::Store(_) => (StepId::ClaudeAgents, Job::Store),
+        };
+        let report = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Err(e) => Report {
+                outcome: Outcome::Failed(format!("could not start a worker: {e}")),
+                ran: Vec::new(),
+            },
+            Ok(rt) => rt.block_on(async {
+                match &work {
+                    Work::Run(s, Job::Verify) => verify(&env, *s).await,
+                    Work::Run(s, _) => act(&env, *s).await,
+                    Work::Store(t) => store_claude_token(&env, t.expose()).await,
+                }
+            }),
+        };
+        drop(work);
+        let _ = tx.send((step, job, report));
+    });
+}
+
+struct Loop<O> {
+    env: Arc<GuidedEnv<O>>,
+    queue: VecDeque<Work>,
+    running: bool,
+    results: mpsc::UnboundedSender<(StepId, Job, Report)>,
+    pane_tx: mpsc::Sender<(u64, PaneEv)>,
+    pane_size: (u16, u16),
+}
+
+impl<O: OptionsSource + Send + Sync + 'static> Loop<O> {
+    /// Carry out the model's effects; `Some` ends the loop.
+    fn apply(&mut self, g: &mut Guided, fx: Vec<Effect>) -> Option<GuidedEnd> {
+        for e in fx {
+            match e {
+                Effect::Run(s, j) => self.queue.push_back(Work::Run(s, j)),
+                Effect::StoreToken(t) => self.queue.push_back(Work::Store(t)),
+                Effect::RunPane(_) => self.run_pane(g),
+                Effect::Record(step, result) => {
+                    if let Err(e) = setup_state::record(&self.env.home, step, result) {
+                        g.flash = Some(format!("could not save setup's progress: {e}"));
+                    }
+                }
+                Effect::Finish => return Some(GuidedEnd::Done),
+                Effect::Quit => {
+                    // Dropping the pane's sender kills `osh setup`.
+                    g.pane = None;
+                    return Some(GuidedEnd::Quit);
+                }
+            }
+        }
+        None
+    }
+
+    fn run_pane(&mut self, g: &mut Guided) {
+        let conn = next_conn();
+        let size = self.pane_size;
+        let mut pane = Pane::new(size);
+        match spawn_local(
+            &self.env.cfg.osh.program,
+            &["setup"],
+            size,
+            conn,
+            self.pane_tx.clone(),
+        ) {
+            Ok(input) => {
+                pane.set_input(input);
+                pane.begin(conn);
+                g.pane = Some(pane);
+                g.pane_running = true;
+                g.in_pane = true;
+            }
+            Err(e) => {
+                g.pane_running = false;
+                g.in_pane = false;
+                g.flash = Some(format!("could not run osh setup: {e}"));
+            }
+        }
+    }
+
+    /// Start the next queued job when none runs.
+    fn pump(&mut self) {
+        if self.running {
+            return;
+        }
+        if let Some(w) = self.queue.pop_front() {
+            self.running = true;
+            spawn_work(self.env.clone(), w, self.results.clone());
+        }
+    }
+}
+
+/// The loop: draws, then waits for a key, a report, pane output or the spinner's tick.
+/// `idle` (tests) gets the current row each time a report leaves nothing queued or running.
+pub(crate) async fn drive<B, O>(
+    terminal: &mut Terminal<B>,
+    mut events: mpsc::Receiver<Event>,
+    env: Arc<GuidedEnv<O>>,
+    start: Option<StepId>,
+    then: Then,
+    idle: Option<mpsc::UnboundedSender<Row>>,
+) -> io::Result<GuidedEnd>
+where
+    B: Backend,
+    B::Error: std::fmt::Display,
+    O: OptionsSource + Send + Sync + 'static,
+{
+    let state = SetupState::load(&env.home);
+    let (mut g, fx) = Guided::new(&state, start, then, env.cfg.port);
+    let (results, mut results_rx) = mpsc::unbounded_channel();
+    // Spare room: the pty reader sends `Connected` with `try_send`.
+    let (pane_tx, mut pane_rx) = mpsc::channel(256);
+    let mut lp = Loop {
+        env,
+        queue: VecDeque::new(),
+        running: false,
+        results,
+        pane_tx,
+        pane_size: PANE_SIZE,
+    };
+    if let Some(end) = lp.apply(&mut g, fx) {
+        return Ok(end);
+    }
+    lp.pump();
+    let mut tick = tokio::time::interval(TICK);
+    loop {
+        let mut rect = None;
+        terminal.draw(|f| rect = view::draw(f, &g)).map_err(oe)?;
+        if let Some(r) = rect {
+            let size = (r.width, r.height);
+            if size != lp.pane_size {
+                lp.pane_size = size;
+                if let Some(p) = g.pane.as_mut() {
+                    p.resize(size.0, size.1);
+                }
+            }
+        }
+        let fx = tokio::select! {
+            ev = events.recv() => match ev {
+                None => vec![Effect::Quit],
+                Some(Event::Key(k)) => g.key(k),
+                Some(Event::Paste(t)) => g.paste(&t),
+                Some(_) => Vec::new(),
+            },
+            Some((step, job, report)) = results_rx.recv() => {
+                lp.running = false;
+                let fx = g.report(step, job, report, OffsetDateTime::now_utc());
+                let end = lp.apply(&mut g, fx);
+                if let Some(end) = end {
+                    return Ok(end);
+                }
+                lp.pump();
+                if !lp.running && lp.queue.is_empty()
+                    && let Some(tx) = &idle
+                {
+                    let _ = tx.send(g.current);
+                }
+                Vec::new()
+            },
+            Some((conn, ev)) = pane_rx.recv() => g.pane_event(conn, ev),
+            _ = tick.tick() => {
+                g.tick = g.tick.wrapping_add(1);
+                Vec::new()
+            },
+        };
+        if let Some(end) = lp.apply(&mut g, fx) {
+            return Ok(end);
+        }
+        lp.pump();
+    }
+}
+
+#[cfg(test)]
+mod tests;

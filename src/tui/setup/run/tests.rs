@@ -1,0 +1,369 @@
+use super::*;
+use crate::config::Config;
+use crate::osh::OshError;
+use crate::setup::guided::{ClaudeLink, ProviderAdd, ServerStart};
+use crate::setup::{FakeProbe, FakeShell, Output, Shell};
+use crate::setup_state::StepResult;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::backend::TestBackend;
+use serde_json::{Value, json};
+use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use tokio::time::timeout;
+
+const LIMIT: Duration = Duration::from_secs(10);
+const TOKEN: &str = "sk-ant-oat01-secretsecretsecret";
+
+struct Shared(Arc<FakeShell>);
+impl Shell for Shared {
+    fn run(&self, p: &Path, a: &[&str], i: bool) -> io::Result<Output> {
+        self.0.run(p, a, i)
+    }
+}
+
+/// Providers missing until the fake provider has been given a token.
+struct Flip(Arc<AtomicBool>);
+impl OptionsSource for Flip {
+    async fn sandbox_options(&self) -> Result<Value, OshError> {
+        Ok(if self.0.load(Ordering::SeqCst) {
+            json!({
+                "providers_to_name": [{"provider": "claude-code", "needs_credential": true}],
+                "providers_existing": [{"provider": "claude-code", "type": "claude"}],
+                "images": [{"image": "claude-code:latest", "built": true}],
+            })
+        } else {
+            json!({
+                "providers_to_name": [{"provider": "claude-code", "needs_credential": true}],
+                "providers_existing": [],
+            })
+        })
+    }
+}
+
+struct Provider(Arc<AtomicBool>);
+impl ProviderAdd for Provider {
+    fn add(&self, _: &str, _: &str) -> Result<(), String> {
+        self.0.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+struct Server(Arc<AtomicU32>);
+impl ServerStart for Server {
+    fn running(&self, _: &Path) -> bool {
+        false
+    }
+    fn start(&self, _: &Path) -> Result<(), String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+struct Claude;
+impl ClaudeLink for Claude {
+    fn registered(&self, _: &Path) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn add(&self, _: &Path) -> Result<String, String> {
+        Ok("added".into())
+    }
+}
+
+fn out(code: i32, s: &str) -> Output {
+    Output {
+        code,
+        stdout: s.into(),
+    }
+}
+
+struct Rig {
+    env: Arc<GuidedEnv<Flip>>,
+    shell: Arc<FakeShell>,
+    home: PathBuf,
+}
+
+/// A temp home, a fake `osh` program (`body`), a scripted shell.
+fn rig(home: &Path, body: &str) -> Rig {
+    let mut cfg = Config::load_or_init(home, Some(home.join("tickets"))).unwrap();
+    let osh = home.join("osh");
+    std::fs::write(&osh, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&osh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    cfg.osh.program = osh;
+    let shell = Arc::new(FakeShell::new());
+    let added = Arc::new(AtomicBool::new(false));
+    let env = Arc::new(GuidedEnv {
+        cfg,
+        home: home.to_path_buf(),
+        shell: Box::new(Shared(shell.clone())),
+        probe: Arc::new(FakeProbe::default()),
+        options: Flip(added.clone()),
+        provider: Box::new(Provider(added)),
+        server: Box::new(Server(Arc::new(AtomicU32::new(0)))),
+        claude: Box::new(Claude),
+    });
+    Rig {
+        env,
+        shell,
+        home: home.to_path_buf(),
+    }
+}
+
+fn press(c: KeyCode) -> Event {
+    Event::Key(KeyEvent::new(c, KeyModifiers::NONE))
+}
+
+fn ctrl(c: char) -> Event {
+    Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+}
+
+async fn idle(rx: &mut mpsc::UnboundedReceiver<Row>) -> Row {
+    timeout(LIMIT, rx.recv()).await.unwrap().unwrap()
+}
+
+fn screen(t: &Terminal<TestBackend>) -> String {
+    let b = t.backend().buffer();
+    let mut s = String::new();
+    for y in 0..b.area.height {
+        for x in 0..b.area.width {
+            s.push_str(b[(x, y)].symbol());
+        }
+        s.push('\n');
+    }
+    s
+}
+
+#[tokio::test]
+async fn drive_walks_a_fresh_mac_to_done() {
+    timeout(LIMIT, async {
+        let d = tempfile::tempdir().unwrap();
+        let r = rig(d.path(), "exit 0");
+        let dir = crate::runner::shares_dir(d.path()).display().to_string();
+        r.shell.script("doctor", vec![out(0, "ok\n")]);
+        r.shell.script(
+            "mcp status",
+            vec![
+                out(0, "MCP server: off\n"),
+                out(0, "MCP server: on, listening on 127.0.0.1:1, 0 clients\n"),
+            ],
+        );
+        r.shell.script("mcp start --yes", vec![out(0, "")]);
+        r.shell.script("mcp token", vec![out(0, "osh-secret\n")]);
+        r.shell
+            .script("config get mcp.share_roots", vec![out(0, "\n")]);
+        r.shell
+            .script("config set mcp.allow_share true", vec![out(0, "")]);
+        r.shell.script(
+            &format!("config set mcp.share_roots {dir}"),
+            vec![out(0, "")],
+        );
+        let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        let (tx, rx) = mpsc::channel(64);
+        let (itx, mut irx) = mpsc::unbounded_channel();
+        let run = drive(
+            &mut term,
+            rx,
+            r.env.clone(),
+            None,
+            Then::Continue,
+            Some(itx),
+        );
+        let script = async {
+            tx.send(press(KeyCode::Enter)).await.unwrap(); // welcome
+            for _ in 0..3 {
+                tx.send(press(KeyCode::Enter)).await.unwrap();
+                idle(&mut irx).await;
+            }
+            // Claude for agents: asks for the token
+            tx.send(press(KeyCode::Enter)).await.unwrap();
+            assert_eq!(idle(&mut irx).await, Row::Step(StepId::ClaudeAgents));
+            tx.send(Event::Paste(TOKEN.into())).await.unwrap();
+            tx.send(press(KeyCode::Enter)).await.unwrap();
+            assert_eq!(idle(&mut irx).await, Row::Step(StepId::MillhouseServer));
+            tx.send(press(KeyCode::Enter)).await.unwrap();
+            assert_eq!(idle(&mut irx).await, Row::Step(StepId::ConnectClaude));
+            tx.send(press(KeyCode::Enter)).await.unwrap();
+            assert_eq!(idle(&mut irx).await, Row::Done);
+            tx.send(press(KeyCode::Enter)).await.unwrap();
+        };
+        let (end, ()) = tokio::join!(run, script);
+        assert_eq!(end.unwrap(), GuidedEnd::Done);
+        let st = SetupState::load(&r.home);
+        for s in StepId::REQUIRED {
+            assert!(
+                matches!(st.steps.get(&s), Some(StepResult::Passed { .. })),
+                "{s:?}"
+            );
+        }
+        assert!(matches!(
+            st.steps.get(&StepId::ConnectClaude),
+            Some(StepResult::Passed { .. })
+        ));
+        let file = std::fs::read_to_string(r.home.join("setup-state.json")).unwrap();
+        assert!(!file.contains("secretsecret"), "{file}");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn drive_runs_osh_setup_in_the_pane_then_rechecks() {
+    timeout(LIMIT, async {
+        let d = tempfile::tempdir().unwrap();
+        let answer = d.path().join("answer");
+        let r = rig(
+            d.path(),
+            &format!(
+                "printf 'Install? '; read a; echo \"$a\" > '{}'; echo ok",
+                answer.display()
+            ),
+        );
+        r.shell.script(
+            "doctor",
+            vec![
+                out(1, "MISSING  openshell  (osh setup installs it)\n"),
+                out(0, "ok\n"),
+            ],
+        );
+        let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        let (tx, rx) = mpsc::channel(64);
+        let (itx, mut irx) = mpsc::unbounded_channel();
+        let run = drive(
+            &mut term,
+            rx,
+            r.env.clone(),
+            None,
+            Then::Continue,
+            Some(itx),
+        );
+        let script = async {
+            tx.send(press(KeyCode::Enter)).await.unwrap();
+            tx.send(press(KeyCode::Enter)).await.unwrap();
+            assert_eq!(idle(&mut irx).await, Row::Step(StepId::OshSandboxes));
+            tx.send(press(KeyCode::Char('y'))).await.unwrap();
+            tx.send(press(KeyCode::Enter)).await.unwrap();
+            assert_eq!(idle(&mut irx).await, Row::Step(StepId::OshMcp));
+            tx.send(press(KeyCode::Char('q'))).await.unwrap();
+        };
+        let (end, ()) = tokio::join!(run, script);
+        assert_eq!(end.unwrap(), GuidedEnd::Quit);
+        assert_eq!(std::fs::read_to_string(&answer).unwrap().trim(), "y");
+        let doctors = r
+            .shell
+            .calls()
+            .iter()
+            .filter(|(a, _)| a == "doctor")
+            .count();
+        assert_eq!(doctors, 2);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn quit_with_the_pane_running_kills_it() {
+    timeout(LIMIT, async {
+        let d = tempfile::tempdir().unwrap();
+        let pid = d.path().join("pid");
+        let r = rig(
+            d.path(),
+            &format!(
+                "printf 'Install? '; echo $$ > '{}'; exec sleep 30",
+                pid.display()
+            ),
+        );
+        r.shell
+            .script("doctor", vec![out(1, "MISSING  openshell\n")]);
+        let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        let (tx, rx) = mpsc::channel(64);
+        let (itx, mut irx) = mpsc::unbounded_channel();
+        let run = drive(
+            &mut term,
+            rx,
+            r.env.clone(),
+            None,
+            Then::Continue,
+            Some(itx),
+        );
+        let script = async {
+            tx.send(press(KeyCode::Enter)).await.unwrap();
+            tx.send(press(KeyCode::Enter)).await.unwrap();
+            idle(&mut irx).await;
+            let pid: i32 = loop {
+                if let Some(n) = std::fs::read_to_string(&pid)
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+                {
+                    break n;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            // let the pane's output reach a draw
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            // leave the pane (ctrl-]), then q twice
+            tx.send(ctrl(']')).await.unwrap();
+            tx.send(press(KeyCode::Char('q'))).await.unwrap();
+            tx.send(press(KeyCode::Char('q'))).await.unwrap();
+            pid
+        };
+        let (end, pid) = tokio::join!(run, script);
+        assert_eq!(end.unwrap(), GuidedEnd::Quit);
+        assert!(screen(&term).contains("Install?"), "{}", screen(&term));
+        let gone = async {
+            // SAFETY: signal 0 only checks that the process exists.
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        timeout(Duration::from_secs(5), gone)
+            .await
+            .expect("child still alive");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_step_is_kept_for_next_time() {
+    timeout(LIMIT, async {
+        let d = tempfile::tempdir().unwrap();
+        let r = rig(d.path(), "exit 0");
+        r.shell.script("doctor", vec![out(0, "ok\n")]);
+        r.shell
+            .script("mcp status", vec![out(0, "MCP server: off\n")]);
+        r.shell.script("mcp start --yes", vec![out(0, "")]);
+        let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        let (tx, rx) = mpsc::channel(64);
+        let (itx, mut irx) = mpsc::unbounded_channel();
+        let run = drive(
+            &mut term,
+            rx,
+            r.env.clone(),
+            None,
+            Then::Continue,
+            Some(itx),
+        );
+        let script = async {
+            tx.send(press(KeyCode::Enter)).await.unwrap();
+            tx.send(press(KeyCode::Enter)).await.unwrap();
+            assert_eq!(idle(&mut irx).await, Row::Step(StepId::OshMcp));
+            tx.send(press(KeyCode::Enter)).await.unwrap();
+            idle(&mut irx).await;
+            tx.send(press(KeyCode::Char('q'))).await.unwrap();
+        };
+        let (end, ()) = tokio::join!(run, script);
+        assert_eq!(end.unwrap(), GuidedEnd::Quit);
+        let st = SetupState::load(&r.home);
+        match st.steps.get(&StepId::OshMcp) {
+            Some(StepResult::Failed { ran, error, .. }) => {
+                assert!(!error.is_empty());
+                assert!(
+                    ran.iter().any(|x| x.cmd == "osh mcp start --yes"),
+                    "{ran:?}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    })
+    .await
+    .unwrap();
+}

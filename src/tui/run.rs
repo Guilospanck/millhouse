@@ -166,7 +166,7 @@ fn restore_modes(out: &mut impl io::Write, enhanced: bool, modify_other_keys: bo
 }
 
 /// Restores the terminal when dropped, so every way out of `run` does it.
-struct TermGuard;
+pub(crate) struct TermGuard;
 
 impl Drop for TermGuard {
     fn drop(&mut self) {
@@ -191,7 +191,7 @@ fn push_enhancement(
 }
 
 /// Put the terminal in the app's mode; also says whether the keyboard enhancement is on.
-fn enter() -> io::Result<(TermGuard, bool)> {
+pub(crate) fn enter() -> io::Result<(TermGuard, bool)> {
     static HOOK: std::sync::Once = std::sync::Once::new();
     HOOK.call_once(|| {
         // The hook restores first so the panic message lands on the normal screen.
@@ -636,7 +636,7 @@ fn fetch_reader(api: &Api, ui: &mut Ui, tx: &mpsc::Sender<Msg>) {
 
 // ---- the loop
 
-async fn signalled() {
+pub(crate) async fn signalled() {
     use tokio::signal::unix::{SignalKind, signal};
     let (Ok(mut a), Ok(mut b), Ok(mut c)) = (
         signal(SignalKind::terminate()),
