@@ -41,6 +41,7 @@ pub fn spawn_local(
     let mut reader = pair.master.try_clone_reader().map_err(io_err)?;
     let mut writer = pair.master.take_writer().map_err(io_err)?;
     let mut killer = child.clone_killer();
+    let pid = child.process_id().map(|p| p as i32);
     let master = pair.master;
 
     let _ = tx.try_send((conn, PaneEv::Connected));
@@ -89,7 +90,22 @@ pub fn spawn_local(
                     }
                     Some(Frame::Focus(_)) => {}
                     None => {
-                        let _ = killer.kill();
+                        // portable-pty runs the child in its own session, so its pid
+                        // is the group id: hang up the whole group, then escalate.
+                        match pid {
+                            Some(pid) => {
+                                // SAFETY: plain signal to the child's own process group.
+                                unsafe { libc::killpg(pid, libc::SIGHUP) };
+                                let grace = Duration::from_millis(200);
+                                if tokio::time::timeout(grace, &mut exited).await.is_err() {
+                                    // The waiter has not reaped the pid yet, so it is ours.
+                                    unsafe { libc::killpg(pid, libc::SIGKILL) };
+                                }
+                            }
+                            None => {
+                                let _ = killer.kill();
+                            }
+                        }
                         break;
                     }
                 },
@@ -188,6 +204,30 @@ mod tests {
             let input =
                 spawn_local(Path::new("/bin/sh"), &["-c", "sleep 30"], (80, 24), 7, tx).unwrap();
             assert_eq!(rx.recv().await, Some((7, PaneEv::Connected)));
+            drop(input);
+            let (_, code) = timeout(Duration::from_secs(5), collect(&mut rx))
+                .await
+                .unwrap();
+            assert!(code.is_some());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_child_that_ignores_hangup_is_still_killed() {
+        timeout(Duration::from_secs(10), async {
+            let (tx, mut rx) = mpsc::channel(64);
+            let input = spawn_local(
+                Path::new("/bin/sh"),
+                &["-c", "trap '' HUP; sleep 30"],
+                (80, 24),
+                7,
+                tx,
+            )
+            .unwrap();
+            assert_eq!(rx.recv().await, Some((7, PaneEv::Connected)));
+            tokio::time::sleep(Duration::from_millis(300)).await;
             drop(input);
             let (_, code) = timeout(Duration::from_secs(5), collect(&mut rx))
                 .await

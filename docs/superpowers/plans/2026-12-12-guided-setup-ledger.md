@@ -9,4 +9,4 @@
   - Result: piped stdin works, one line per key, no prompt printed.
 - Task 2: DONE. setup state file and quick check (src/setup_state.rs); `cargo test --lib setup_state` 12 passed, `cargo test --lib setup::tests` 58 passed. Commit: see git log (feat(setup): setup state file and the quick check).
 - Task 3: DONE. guided steps (src/setup/guided.rs, tests in src/setup/guided/tests.rs); `cargo test --lib setup::guided` 24 passed, `cargo test --lib setup::tests` 58 passed. Commit: see git log (feat(setup): the guided steps, one at a time).
-- Task 4: DONE. local pane source in a pty (src/tui/pane/local.rs); `cargo test --lib tui::pane::local` 5 passed, `cargo test --lib tui::pane` 20 passed. Commit: see git log (feat(tui): local pane source in a pseudo-terminal).
+- Task 4: DONE. local pane source in a pty (src/tui/pane/local.rs); `cargo test --lib tui::pane::local` 6 passed (after fix round 1), `cargo test --lib tui::pane` 21 passed. Commit: see git log (feat(tui): local pane source in a pseudo-terminal).
