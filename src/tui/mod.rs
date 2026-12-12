@@ -19,6 +19,7 @@ pub mod pane;
 pub mod reader;
 pub mod remove_box;
 pub mod run;
+pub mod setup;
 pub mod state;
 pub mod steps;
 pub mod theme;

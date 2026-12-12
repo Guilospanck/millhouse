@@ -1,0 +1,533 @@
+//! The guided setup screen's state and keys. No drawing and no I/O: a key or a report goes
+//! in, the [`Effect`]s the runner must carry out come out.
+
+use crate::setup::guided::{CLAUDE_TOKEN_PREFIX, NeedsYou, Outcome, Report};
+use crate::setup_state::{Ran, SetupState, StepId, StepResult};
+use crate::tui::forms::FormOut;
+use crate::tui::pane::keys::{encode_key, encode_paste};
+use crate::tui::pane::{Pane, PaneEv};
+use crate::tui::token_box::{Masked, Secret};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::collections::BTreeMap;
+use time::{OffsetDateTime, UtcOffset};
+
+/// A line of the setup list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Row {
+    Welcome,
+    Step(StepId),
+    Done,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StepView {
+    NotYet,
+    Running,
+    NeedsYou(NeedsYou),
+    Passed {
+        note: Option<String>,
+    },
+    Failed {
+        error: String,
+        at: OffsetDateTime,
+        ran: Vec<Ran>,
+        /// Read from the state file at start: the screen says "failed last time".
+        earlier: bool,
+    },
+    Skipped,
+}
+
+/// What `enter` does on the done screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Then {
+    OpenBoard,
+    Continue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Job {
+    Verify,
+    Act,
+    Store,
+    AfterPane,
+}
+
+/// Work for the runner.
+#[derive(Debug)]
+pub enum Effect {
+    Run(StepId, Job),
+    StoreToken(Secret),
+    RunPane(StepId),
+    Record(StepId, Option<StepResult>),
+    Finish,
+    Quit,
+}
+
+pub struct Guided {
+    pub views: BTreeMap<StepId, StepView>,
+    /// The row on show (j/k only look).
+    pub shown: Row,
+    /// The row the work is at.
+    pub current: Row,
+    pub pane: Option<Pane>,
+    pub pane_running: bool,
+    pub in_pane: bool,
+    pub token: Masked,
+    pub token_focus: bool,
+    pub token_warned: bool,
+    pub flash: Option<String>,
+    pub help: bool,
+    pub quit_armed: bool,
+    pub then: Then,
+    pub port: u16,
+    pub tz: UtcOffset,
+    pub tick: usize,
+}
+
+fn position(r: Row) -> usize {
+    match r {
+        Row::Welcome => 0,
+        Row::Step(s) => 1 + StepId::ALL.iter().position(|x| *x == s).unwrap_or(0),
+        Row::Done => StepId::ALL.len() + 1,
+    }
+}
+
+fn is_ctrl_bracket(k: &KeyEvent) -> bool {
+    (k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char(']' | '5')))
+        || k.code == KeyCode::Char('\u{1d}')
+}
+
+impl Guided {
+    pub fn new(
+        state: &SetupState,
+        start: Option<StepId>,
+        then: Then,
+        port: u16,
+    ) -> (Guided, Vec<Effect>) {
+        let mut views = BTreeMap::new();
+        let mut effects = Vec::new();
+        for id in StepId::ALL {
+            let view = match state.steps.get(&id) {
+                Some(StepResult::Passed { .. }) => {
+                    effects.push(Effect::Run(id, Job::Verify));
+                    StepView::Passed { note: None }
+                }
+                Some(StepResult::Failed { at, error, ran }) => StepView::Failed {
+                    error: error.clone(),
+                    at: *at,
+                    ran: ran.clone(),
+                    earlier: true,
+                },
+                Some(StepResult::Skipped { .. }) => StepView::Skipped,
+                None => StepView::NotYet,
+            };
+            views.insert(id, view);
+        }
+        let mut g = Guided {
+            views,
+            shown: Row::Welcome,
+            current: Row::Welcome,
+            pane: None,
+            pane_running: false,
+            in_pane: false,
+            token: Masked::default(),
+            token_focus: false,
+            token_warned: false,
+            flash: None,
+            help: false,
+            quit_armed: false,
+            then,
+            port,
+            tz: UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC),
+            tick: 0,
+        };
+        g.current = match start {
+            Some(s) => Row::Step(s),
+            None if state.steps.is_empty() => Row::Welcome,
+            None => g.next_row(),
+        };
+        g.shown = g.current;
+        (g, effects)
+    }
+
+    /// The first required step not passed, else the optional one when neither passed nor
+    /// skipped, else done.
+    fn next_row(&self) -> Row {
+        let passed = |s: StepId| matches!(self.views.get(&s), Some(StepView::Passed { .. }));
+        if let Some(s) = StepId::REQUIRED.iter().find(|s| !passed(**s)) {
+            return Row::Step(*s);
+        }
+        let skipped = matches!(
+            self.views.get(&StepId::ConnectClaude),
+            Some(StepView::Skipped)
+        );
+        if !passed(StepId::ConnectClaude) && !skipped {
+            return Row::Step(StepId::ConnectClaude);
+        }
+        Row::Done
+    }
+
+    fn advance(&mut self) {
+        self.current = self.next_row();
+        self.shown = self.current;
+    }
+
+    fn view(&self, s: StepId) -> &StepView {
+        &self.views[&s]
+    }
+
+    pub fn required_done(&self) -> usize {
+        StepId::REQUIRED
+            .iter()
+            .filter(|s| matches!(self.view(**s), StepView::Passed { .. }))
+            .count()
+    }
+
+    fn current_step(&self) -> Option<StepId> {
+        match self.current {
+            Row::Step(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn report(
+        &mut self,
+        step: StepId,
+        job: Job,
+        r: Report,
+        now: OffsetDateTime,
+    ) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        match r.outcome {
+            Outcome::Passed { note } => {
+                self.views.insert(step, StepView::Passed { note });
+                if job != Job::Verify {
+                    fx.push(Effect::Record(step, Some(StepResult::Passed { at: now })));
+                    self.advance();
+                }
+            }
+            Outcome::NeedsYou(n) => {
+                if job == Job::Act && matches!(n, NeedsYou::RunOshSetup { .. }) {
+                    self.views.insert(step, StepView::NeedsYou(n));
+                    self.pane_running = true;
+                    self.in_pane = true;
+                    fx.push(Effect::RunPane(StepId::OshSandboxes));
+                    return fx;
+                }
+                if job != Job::Verify && n == NeedsYou::ClaudeToken {
+                    self.token_focus = true;
+                }
+                self.views.insert(step, StepView::NeedsYou(n));
+                if job == Job::Verify {
+                    fx.push(Effect::Record(step, None));
+                    self.step_back(step);
+                }
+            }
+            Outcome::Failed(e) if e.is_empty() => {
+                self.views.insert(step, StepView::NotYet);
+                fx.push(Effect::Record(step, None));
+                self.step_back(step);
+            }
+            Outcome::Failed(error) => {
+                self.views.insert(
+                    step,
+                    StepView::Failed {
+                        error: error.clone(),
+                        at: now,
+                        ran: r.ran.clone(),
+                        earlier: false,
+                    },
+                );
+                fx.push(Effect::Record(
+                    step,
+                    Some(StepResult::Failed {
+                        at: now,
+                        error,
+                        ran: r.ran,
+                    }),
+                ));
+            }
+        }
+        fx
+    }
+
+    /// A step that no longer holds, before the current one: go back to it.
+    fn step_back(&mut self, step: StepId) {
+        if position(Row::Step(step)) < position(self.current) {
+            self.current = Row::Step(step);
+            self.shown = self.current;
+        }
+    }
+
+    pub fn pane_event(&mut self, conn: u64, ev: PaneEv) -> Vec<Effect> {
+        let Some(p) = self.pane.as_mut() else {
+            return Vec::new();
+        };
+        if p.conn() != conn {
+            return Vec::new();
+        }
+        let exit = matches!(ev, PaneEv::Exit(_));
+        p.apply(ev);
+        if !exit {
+            return Vec::new();
+        }
+        self.pane_running = false;
+        self.in_pane = false;
+        vec![Effect::Run(StepId::OshSandboxes, Job::AfterPane)]
+    }
+
+    pub fn paste(&mut self, text: &str) -> Vec<Effect> {
+        if self.in_pane {
+            if let Some(p) = &self.pane {
+                p.send_typed(encode_paste(text, p.modes()), true);
+            }
+        } else if self.token_focus {
+            self.token.paste(text);
+            self.token_warned = false;
+            self.flash = None;
+            if self.token.take_refused() {
+                self.flash = Some("that paste is too long for a token".into());
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn key(&mut self, k: KeyEvent) -> Vec<Effect> {
+        if k.kind == KeyEventKind::Release {
+            return Vec::new();
+        }
+        if self.in_pane {
+            if is_ctrl_bracket(&k) {
+                self.in_pane = false;
+            } else if let Some(p) = &self.pane
+                && let Some(bytes) = encode_key(&k, p.modes())
+            {
+                p.send_typed(bytes, true);
+            }
+            return Vec::new();
+        }
+        self.flash = None;
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && k.code == KeyCode::Char('c') {
+            return vec![Effect::Quit];
+        }
+        if self.help {
+            self.help = false;
+            return Vec::new();
+        }
+        if self.token_focus {
+            return self.token_key(k);
+        }
+        if ctrl
+            || k.modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::SUPER)
+        {
+            return Vec::new();
+        }
+        if k.code != KeyCode::Char('q') {
+            self.quit_armed = false;
+        }
+        match k.code {
+            KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('q') => {
+                if self.pane_running && !self.quit_armed {
+                    self.quit_armed = true;
+                    self.flash =
+                        Some("osh setup is still running: q again stops it and quits".into());
+                } else {
+                    return vec![Effect::Quit];
+                }
+            }
+            KeyCode::Char('j') | KeyCode::Down => self.look(1),
+            KeyCode::Char('k') | KeyCode::Up => self.look(-1),
+            KeyCode::Esc => self.shown = self.current,
+            KeyCode::Enter => return self.enter(),
+            KeyCode::Char('r') => return self.retry(),
+            KeyCode::Char('s') => return self.skip(),
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn look(&mut self, d: isize) {
+        let rows = StepId::ALL.len() as isize;
+        let at = position(self.shown) as isize;
+        let to = (at + d).clamp(1, rows);
+        // from the welcome or done screen, k stays out of the way: j goes to step one,
+        // k from done goes to the last step
+        self.shown = Row::Step(StepId::ALL[(to - 1) as usize]);
+    }
+
+    fn running(&self) -> bool {
+        self.current_step()
+            .is_some_and(|s| *self.view(s) == StepView::Running)
+    }
+
+    fn enter(&mut self) -> Vec<Effect> {
+        if self.shown != self.current {
+            self.shown = self.current;
+            return Vec::new();
+        }
+        if self.current == Row::Welcome {
+            self.current = Row::Step(StepId::OshSandboxes);
+            self.shown = self.current;
+            return Vec::new();
+        }
+        let Some(step) = self.current_step() else {
+            return vec![Effect::Finish];
+        };
+        if self.running() {
+            return Vec::new();
+        }
+        match self.view(step).clone() {
+            StepView::NotYet => self.act(step),
+            StepView::NeedsYou(NeedsYou::RunOshSetup { .. }) => {
+                if self.pane_running {
+                    self.in_pane = true;
+                    Vec::new()
+                } else {
+                    self.pane_running = true;
+                    self.in_pane = true;
+                    vec![Effect::RunPane(StepId::OshSandboxes)]
+                }
+            }
+            StepView::NeedsYou(NeedsYou::ClaudeToken) => {
+                self.token_focus = true;
+                Vec::new()
+            }
+            StepView::NeedsYou(_) => self.act(step),
+            _ => Vec::new(),
+        }
+    }
+
+    fn act(&mut self, step: StepId) -> Vec<Effect> {
+        self.views.insert(step, StepView::Running);
+        vec![Effect::Run(step, Job::Act)]
+    }
+
+    fn retry(&mut self) -> Vec<Effect> {
+        let Some(step) = self.current_step() else {
+            return Vec::new();
+        };
+        if self.shown != self.current || self.running() {
+            return Vec::new();
+        }
+        match self.view(step) {
+            StepView::Failed { .. } | StepView::NeedsYou(_) => self.act(step),
+            _ => Vec::new(),
+        }
+    }
+
+    fn skip(&mut self) -> Vec<Effect> {
+        if self.current != Row::Step(StepId::ConnectClaude)
+            || self.shown != self.current
+            || self.running()
+            || matches!(self.view(StepId::ConnectClaude), StepView::Passed { .. })
+        {
+            return Vec::new();
+        }
+        self.views.insert(StepId::ConnectClaude, StepView::Skipped);
+        self.advance();
+        vec![Effect::Record(
+            StepId::ConnectClaude,
+            Some(StepResult::Skipped {
+                at: OffsetDateTime::now_utc(),
+            }),
+        )]
+    }
+
+    fn token_key(&mut self, k: KeyEvent) -> Vec<Effect> {
+        match self.token.key(k) {
+            FormOut::None => Vec::new(),
+            FormOut::Cancel => {
+                self.token_focus = false;
+                self.token_warned = false;
+                Vec::new()
+            }
+            FormOut::Submit => {
+                // keep only the trimmed text in the field
+                let taken = self.token.take();
+                let t = taken.expose().trim();
+                if t.is_empty() {
+                    self.flash = Some("paste the token first".into());
+                    return Vec::new();
+                }
+                let odd = !t.starts_with(CLAUDE_TOKEN_PREFIX);
+                self.token.paste(t);
+                drop(taken);
+                if odd && !self.token_warned {
+                    self.token_warned = true;
+                    self.flash = Some(format!(
+                        "this does not start with {CLAUDE_TOKEN_PREFIX}: enter again to store it anyway"
+                    ));
+                    return Vec::new();
+                }
+                self.token_focus = false;
+                self.token_warned = false;
+                self.views.insert(StepId::ClaudeAgents, StepView::Running);
+                vec![Effect::StoreToken(self.token.take())]
+            }
+        }
+    }
+
+    /// The bottom line: its left words and its key pairs.
+    pub fn hint(&self) -> (Vec<String>, Vec<(&'static str, &'static str)>) {
+        let mut left = vec![
+            format!("{} of 5 required done", self.required_done()),
+            "this Mac".to_string(),
+        ];
+        if self.in_pane {
+            left.insert(0, "keys go to osh setup".into());
+            return (left, vec![("ctrl-]", "leave the pane")]);
+        }
+        let keys = if self.token_focus {
+            vec![("enter", "store"), ("backspace", "clear"), ("esc", "back")]
+        } else {
+            match self.shown {
+                Row::Welcome => vec![
+                    ("j/k", "step"),
+                    ("enter", "start"),
+                    ("q", "quit"),
+                    ("?", "keys"),
+                ],
+                Row::Done => vec![
+                    (
+                        "enter",
+                        match self.then {
+                            Then::OpenBoard => "open the board",
+                            Then::Continue => "continue",
+                        },
+                    ),
+                    ("q", "quit"),
+                ],
+                Row::Step(s) => match self.view(s) {
+                    StepView::Failed { .. } => vec![
+                        ("r", "try again"),
+                        ("j/k", "step"),
+                        ("q", "quit"),
+                        ("?", "keys"),
+                    ],
+                    StepView::Running | StepView::Passed { .. } | StepView::Skipped => {
+                        vec![("j/k", "step"), ("q", "quit"), ("?", "keys")]
+                    }
+                    _ if s == StepId::ConnectClaude => vec![
+                        ("enter", "connect"),
+                        ("s", "skip, do it later"),
+                        ("esc", "back"),
+                        ("q", "quit"),
+                    ],
+                    _ => vec![
+                        ("enter", "go"),
+                        ("j/k", "step"),
+                        ("q", "quit"),
+                        ("?", "keys"),
+                    ],
+                },
+            }
+        };
+        (left, keys)
+    }
+}
+
+#[cfg(test)]
+mod tests;

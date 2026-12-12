@@ -1,0 +1,343 @@
+use super::*;
+use crate::setup::guided::{NeedsYou, Outcome, Report};
+use crate::setup_state::{Ran, SetupState, StepId, StepResult};
+use crate::tui::pane::{Frame, Pane, PaneEv};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use time::OffsetDateTime;
+
+const NOW: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
+
+fn key(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+}
+fn code(c: KeyCode) -> KeyEvent {
+    KeyEvent::new(c, KeyModifiers::NONE)
+}
+fn passed() -> StepResult {
+    StepResult::Passed { at: NOW }
+}
+fn state(steps: &[(StepId, StepResult)]) -> SetupState {
+    let mut s = SetupState::default();
+    for (id, r) in steps {
+        s.steps.insert(*id, r.clone());
+    }
+    s
+}
+fn fresh() -> Guided {
+    Guided::new(&SetupState::default(), None, Then::OpenBoard, 7878).0
+}
+fn rep(outcome: Outcome) -> Report {
+    Report {
+        outcome,
+        ran: Vec::new(),
+    }
+}
+fn needs_setup() -> Outcome {
+    Outcome::NeedsYou(NeedsYou::RunOshSetup {
+        missing: "openshell".into(),
+    })
+}
+fn with_pane(g: &mut Guided, conn: u64) -> tokio::sync::mpsc::Receiver<Frame> {
+    let mut p = Pane::new((80, 24));
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    p.set_input(tx);
+    p.begin(conn);
+    g.pane = Some(p);
+    rx
+}
+fn on_token_step() -> Guided {
+    let st = state(&[
+        (StepId::OshSandboxes, passed()),
+        (StepId::OshMcp, passed()),
+        (StepId::Attachments, passed()),
+    ]);
+    let mut g = Guided::new(&st, None, Then::OpenBoard, 7878).0;
+    g.report(
+        StepId::ClaudeAgents,
+        Job::Act,
+        rep(Outcome::NeedsYou(NeedsYou::ClaudeToken)),
+        NOW,
+    );
+    assert!(g.token_focus);
+    g
+}
+
+#[test]
+fn a_fresh_state_starts_on_welcome_and_enter_goes_to_step_one() {
+    let (mut g, fx) = Guided::new(&SetupState::default(), None, Then::OpenBoard, 7878);
+    assert!(fx.is_empty());
+    assert_eq!(g.current, Row::Welcome);
+    assert_eq!(g.shown, Row::Welcome);
+    let fx = g.key(code(KeyCode::Enter));
+    assert!(fx.is_empty());
+    assert_eq!(g.current, Row::Step(StepId::OshSandboxes));
+    assert_eq!(g.shown, Row::Step(StepId::OshSandboxes));
+}
+
+#[test]
+fn passed_steps_are_reverified_on_start() {
+    let st = state(&[(StepId::OshSandboxes, passed()), (StepId::OshMcp, passed())]);
+    let (g, fx) = Guided::new(&st, None, Then::OpenBoard, 7878);
+    assert!(matches!(
+        fx[0],
+        Effect::Run(StepId::OshSandboxes, Job::Verify)
+    ));
+    assert!(matches!(fx[1], Effect::Run(StepId::OshMcp, Job::Verify)));
+    assert_eq!(fx.len(), 2);
+    assert_eq!(g.current, Row::Step(StepId::Attachments));
+}
+
+#[test]
+fn a_step_that_no_longer_holds_goes_back_to_not_yet() {
+    let st = state(&[(StepId::OshSandboxes, passed()), (StepId::OshMcp, passed())]);
+    let mut g = Guided::new(&st, None, Then::OpenBoard, 7878).0;
+    let fx = g.report(
+        StepId::OshMcp,
+        Job::Verify,
+        rep(Outcome::Failed(String::new())),
+        NOW,
+    );
+    assert_eq!(g.views[&StepId::OshMcp], StepView::NotYet);
+    assert!(matches!(fx[..], [Effect::Record(StepId::OshMcp, None)]));
+    assert_eq!(g.current, Row::Step(StepId::OshMcp));
+    assert_eq!(g.shown, Row::Step(StepId::OshMcp));
+}
+
+#[test]
+fn a_failure_last_time_starts_there_and_r_tries_again() {
+    let st = state(&[
+        (StepId::OshSandboxes, passed()),
+        (
+            StepId::OshMcp,
+            StepResult::Failed {
+                at: NOW,
+                error: "boom".into(),
+                ran: vec![Ran {
+                    cmd: "osh mcp start".into(),
+                    note: "x".into(),
+                }],
+            },
+        ),
+    ]);
+    let (mut g, _) = Guided::new(&st, None, Then::OpenBoard, 7878);
+    assert!(matches!(
+        &g.views[&StepId::OshMcp],
+        StepView::Failed { earlier: true, error, .. } if error == "boom"
+    ));
+    assert_eq!(g.current, Row::Step(StepId::OshMcp));
+    let fx = g.key(key('r'));
+    assert!(matches!(fx[..], [Effect::Run(StepId::OshMcp, Job::Act)]));
+}
+
+#[test]
+fn act_wanting_osh_setup_starts_the_pane() {
+    let mut g = fresh();
+    g.key(code(KeyCode::Enter));
+    let fx = g.key(code(KeyCode::Enter));
+    assert!(matches!(
+        fx[..],
+        [Effect::Run(StepId::OshSandboxes, Job::Act)]
+    ));
+    let fx = g.report(StepId::OshSandboxes, Job::Act, rep(needs_setup()), NOW);
+    assert!(matches!(fx[..], [Effect::RunPane(StepId::OshSandboxes)]));
+    assert!(g.pane_running);
+}
+
+#[test]
+fn pane_exit_rechecks_with_doctor() {
+    let mut g = fresh();
+    with_pane(&mut g, 5);
+    g.pane_running = true;
+    g.in_pane = true;
+    assert!(g.pane_event(9, PaneEv::Exit(Some(0))).is_empty());
+    assert!(g.pane_running);
+    let fx = g.pane_event(5, PaneEv::Exit(Some(0)));
+    assert!(matches!(
+        fx[..],
+        [Effect::Run(StepId::OshSandboxes, Job::AfterPane)]
+    ));
+    assert!(!g.pane_running && !g.in_pane);
+}
+
+#[test]
+fn ctrl_bracket_leaves_the_pane_and_other_keys_go_in() {
+    let mut g = fresh();
+    let mut rx = with_pane(&mut g, 1);
+    g.pane_running = true;
+    g.in_pane = true;
+    assert!(g.key(key('q')).is_empty());
+    assert!(g.in_pane);
+    let mut got = Vec::new();
+    while let Ok(f) = rx.try_recv() {
+        got.push(f);
+    }
+    assert!(got.contains(&Frame::Bytes(b"q".to_vec())));
+    g.key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
+    assert!(!g.in_pane);
+    g.in_pane = true;
+    g.key(key('\u{1d}'));
+    assert!(!g.in_pane);
+}
+
+#[test]
+fn q_while_the_pane_runs_asks_again() {
+    let mut g = fresh();
+    g.pane_running = true;
+    assert!(g.key(key('q')).is_empty());
+    assert!(g.quit_armed);
+    assert!(g.flash.as_deref().unwrap().contains("q again stops it"));
+    assert!(matches!(g.key(key('q'))[..], [Effect::Quit]));
+}
+
+#[test]
+fn the_token_field_takes_only_a_paste() {
+    let mut g = on_token_step();
+    g.key(key('a'));
+    assert_eq!(g.token.len(), 0);
+    g.paste(&"x".repeat(24));
+    assert_eq!(g.token.len(), 24);
+    assert!(g.key(key('q')).is_empty());
+}
+
+#[test]
+fn an_odd_token_is_warned_once_then_stored() {
+    let mut g = on_token_step();
+    let fx = g.key(code(KeyCode::Enter));
+    assert!(fx.is_empty());
+    assert_eq!(g.flash.as_deref(), Some("paste the token first"));
+    g.paste("not-a-token");
+    assert!(g.key(code(KeyCode::Enter)).is_empty());
+    assert!(g.token_warned);
+    assert!(
+        g.flash
+            .as_deref()
+            .unwrap()
+            .contains("enter again to store it anyway")
+    );
+    let fx = g.key(code(KeyCode::Enter));
+    assert!(matches!(fx[..], [Effect::StoreToken(_)]));
+    assert_eq!(g.views[&StepId::ClaudeAgents], StepView::Running);
+    // a good, padded token is trimmed
+    let mut g = on_token_step();
+    g.paste("  sk-ant-oat01-abc \n");
+    let fx = g.key(code(KeyCode::Enter));
+    match &fx[..] {
+        [Effect::StoreToken(s)] => assert_eq!(s.expose(), "sk-ant-oat01-abc"),
+        other => panic!("{other:?}"),
+    }
+    // a blank paste counts as empty
+    let mut g = on_token_step();
+    g.paste("   ");
+    assert!(g.key(code(KeyCode::Enter)).is_empty());
+    assert_eq!(g.flash.as_deref(), Some("paste the token first"));
+}
+
+#[test]
+fn store_token_effect_debug_shows_no_token() {
+    let mut g = on_token_step();
+    g.paste("sk-ant-oat01-supersecretvalue");
+    let fx = g.key(code(KeyCode::Enter));
+    let shown = format!("{fx:?}");
+    assert!(shown.contains("StoreToken"));
+    assert!(!shown.contains("supersecret"));
+}
+
+#[test]
+fn s_skips_only_the_optional_step() {
+    let mut g = fresh();
+    g.key(code(KeyCode::Enter));
+    assert!(g.key(key('s')).is_empty());
+    assert_eq!(g.current, Row::Step(StepId::OshSandboxes));
+    let st = state(&StepId::REQUIRED.map(|s| (s, passed())));
+    let (mut g, _) = Guided::new(&st, None, Then::OpenBoard, 7878);
+    assert_eq!(g.current, Row::Step(StepId::ConnectClaude));
+    let fx = g.key(key('s'));
+    assert!(matches!(
+        fx[..],
+        [Effect::Record(
+            StepId::ConnectClaude,
+            Some(StepResult::Skipped { .. })
+        )]
+    ));
+    assert_eq!(g.current, Row::Done);
+}
+
+#[test]
+fn j_k_only_look_and_enter_returns_to_the_current_step() {
+    let mut g = fresh();
+    g.key(code(KeyCode::Enter));
+    g.key(key('j'));
+    g.key(code(KeyCode::Down));
+    assert_eq!(g.shown, Row::Step(StepId::Attachments));
+    assert_eq!(g.current, Row::Step(StepId::OshSandboxes));
+    g.key(key('k'));
+    assert_eq!(g.shown, Row::Step(StepId::OshMcp));
+    let fx = g.key(code(KeyCode::Enter));
+    assert!(fx.is_empty());
+    assert_eq!(g.shown, g.current);
+    g.key(key('j'));
+    g.key(code(KeyCode::Esc));
+    assert_eq!(g.shown, g.current);
+}
+
+fn keys(g: &Guided) -> Vec<(&'static str, &'static str)> {
+    g.hint().1
+}
+
+#[test]
+fn hints_follow_the_screen() {
+    let g = fresh();
+    assert_eq!(
+        keys(&g),
+        [
+            ("j/k", "step"),
+            ("enter", "start"),
+            ("q", "quit"),
+            ("?", "keys")
+        ]
+    );
+    let g = on_token_step();
+    assert_eq!(
+        keys(&g),
+        [("enter", "store"), ("backspace", "clear"), ("esc", "back")]
+    );
+    let st = state(&StepId::REQUIRED.map(|s| (s, passed())));
+    let mut g = Guided::new(&st, None, Then::OpenBoard, 7878).0;
+    assert_eq!(
+        keys(&g),
+        [
+            ("enter", "connect"),
+            ("s", "skip, do it later"),
+            ("esc", "back"),
+            ("q", "quit")
+        ]
+    );
+    g.key(key('s'));
+    assert_eq!(keys(&g), [("enter", "open the board"), ("q", "quit")]);
+    g.then = Then::Continue;
+    assert_eq!(keys(&g), [("enter", "continue"), ("q", "quit")]);
+    let st = state(&[(
+        StepId::OshSandboxes,
+        StepResult::Failed {
+            at: NOW,
+            error: "e".into(),
+            ran: vec![],
+        },
+    )]);
+    let g = Guided::new(&st, None, Then::OpenBoard, 7878).0;
+    assert_eq!(
+        keys(&g),
+        [
+            ("r", "try again"),
+            ("j/k", "step"),
+            ("q", "quit"),
+            ("?", "keys")
+        ]
+    );
+    let mut g = fresh();
+    g.pane_running = true;
+    g.in_pane = true;
+    let (left, k) = g.hint();
+    assert!(left[0].starts_with("keys go to osh setup"));
+    assert_eq!(k, [("ctrl-]", "leave the pane")]);
+}
