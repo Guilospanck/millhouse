@@ -1,0 +1,463 @@
+//! The guided setup's steps, one at a time: `verify` only looks, `act` does the step's
+//! work. No drawing and no terminal here; the screen calls these.
+//!
+//! Every osh call is recorded (`Ran`) for the screen and the state file. A note keeps
+//! osh's output only for `osh mcp status` and `osh doctor`, so the osh token that
+//! `osh mcp token` prints never reaches a note. The Claude token goes to osh on stdin only,
+//! and any osh error after it is redacted before it is kept.
+
+use super::{
+    Check, CheckState, OptionsSource, Output, RealOptions, RealProbe, RealShell, ServerProbe,
+    SetupOpts, Shell, check_server, check_server_age, check_shares, check_token, could_not_run_osh,
+    image_problems, missing_providers, osh_doctor, provider_fix, resolve_program, server_state,
+    token_file_good,
+};
+use crate::config::Config;
+use crate::exec::{run_limited, run_limited_stdin};
+use crate::github_token::redact;
+use crate::mcp_admin::{self, Detached};
+use crate::runner::shares_dir;
+use crate::setup_state::{Ran, StepId};
+use std::cell::RefCell;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+/// What every Claude subscription token (`claude setup-token`) starts with.
+pub const CLAUDE_TOKEN_PREFIX: &str = "sk-ant-oat01-";
+
+/// Hands a provider's credential to osh.
+pub trait ProviderAdd: Send + Sync {
+    fn add(&self, name: &str, credential: &str) -> Result<(), String>;
+}
+
+/// `osh mcp provider add <name>`, with the credential on stdin (never an argument).
+pub struct OshProviderAdd {
+    pub program: String,
+    pub limit: Duration,
+}
+
+impl ProviderAdd for OshProviderAdd {
+    fn add(&self, name: &str, credential: &str) -> Result<(), String> {
+        let args: Vec<String> = ["mcp", "provider", "add", name].map(String::from).to_vec();
+        let c = run_limited_stdin(&self.program, &args, credential.as_bytes(), self.limit)
+            .map_err(|e| redact(&could_not_run_osh(&e), credential))?;
+        if c.timed_out {
+            return Err(format!(
+                "osh mcp provider add did not finish in {}",
+                limit_text(self.limit)
+            ));
+        }
+        if c.code == Some(0) {
+            return Ok(());
+        }
+        let code = c.code.map_or("a signal".to_string(), |n| n.to_string());
+        let last = c
+            .stderr
+            .lines()
+            .map(str::trim)
+            .rfind(|l| !l.is_empty())
+            .map(|l| format!(": {}", redact_line(l, credential)))
+            .unwrap_or_default();
+        Err(format!("osh mcp provider add exited with {code}{last}"))
+    }
+}
+
+/// `60 s`, or `500 ms` for a limit that is not whole seconds.
+fn limit_text(d: Duration) -> String {
+    if d.subsec_nanos() == 0 {
+        format!("{} s", d.as_secs())
+    } else {
+        format!("{} ms", d.as_millis())
+    }
+}
+
+/// [`redact`], and also a token cut off at the end of the line (stderr is kept only up to
+/// a length, so its last line can end in the token's first part).
+fn redact_line(line: &str, token: &str) -> String {
+    let r = redact(line, token);
+    for k in (8..token.len()).rev() {
+        if let Some(head) = token.get(..k)
+            && let Some(rest) = r.strip_suffix(head)
+        {
+            return format!("{rest}[token]");
+        }
+    }
+    r
+}
+
+/// The millhouse server in the background.
+pub trait ServerStart: Send + Sync {
+    fn running(&self, home: &Path) -> bool;
+    fn start(&self, home: &Path) -> Result<(), String>;
+}
+
+/// `serve --detach`, and the serve lock for "is it running".
+pub struct RealServer;
+
+impl ServerStart for RealServer {
+    fn running(&self, home: &Path) -> bool {
+        crate::config::server_running(home)
+    }
+    fn start(&self, home: &Path) -> Result<(), String> {
+        match mcp_admin::detach(home, None, Duration::from_secs(10)) {
+            Ok(Detached::Started { .. } | Detached::AlreadyRunning { .. }) => Ok(()),
+            Ok(Detached::Failed(r)) => Err(r),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// The owner's own Claude and its `millhouse` MCP registration.
+pub trait ClaudeLink: Send + Sync {
+    fn registered(&self, home: &Path) -> Result<bool, String>;
+    fn add(&self, home: &Path) -> Result<String, String>;
+}
+
+/// The `claude` program.
+pub struct RealClaude {
+    pub program: String,
+}
+
+impl ClaudeLink for RealClaude {
+    fn registered(&self, home: &Path) -> Result<bool, String> {
+        let args: Vec<String> = ["mcp", "get", "millhouse"].map(String::from).to_vec();
+        let out = run_limited(&self.program, &args, Duration::from_secs(8))
+            .map_err(|e| format!("could not run {}: {e}", self.program))?;
+        let port =
+            crate::tui::client::server_port(home).unwrap_or(crate::tui::client::DEFAULT_PORT);
+        let s = mcp_admin::claude_state(&out, &format!("http://127.0.0.1:{port}/mcp"));
+        match s.error {
+            Some(e) => Err(e),
+            None => Ok(s.registered && s.points_here),
+        }
+    }
+    fn add(&self, home: &Path) -> Result<String, String> {
+        mcp_admin::add(home, &self.program).map_err(|e| e.to_string())
+    }
+}
+
+/// Everything the steps work on.
+pub struct GuidedEnv<O> {
+    pub cfg: Config,
+    pub home: PathBuf,
+    pub shell: Box<dyn Shell + Send + Sync>,
+    pub probe: Arc<dyn ServerProbe + Send + Sync>,
+    pub options: O,
+    pub provider: Box<dyn ProviderAdd>,
+    pub server: Box<dyn ServerStart>,
+    pub claude: Box<dyn ClaudeLink>,
+}
+
+impl GuidedEnv<RealOptions> {
+    /// The real programs, with the config of `home` (written on first run, as `setup` does).
+    pub fn real(home: &Path, tickets_dir: Option<PathBuf>) -> io::Result<Self> {
+        let cfg = Config::load_or_init(home, tickets_dir)?;
+        let options = RealOptions {
+            url: cfg.osh.url.clone(),
+            token_file: home.join(&cfg.osh.token_file),
+        };
+        let provider = OshProviderAdd {
+            program: cfg.osh.program.display().to_string(),
+            limit: Duration::from_secs(60),
+        };
+        Ok(GuidedEnv {
+            cfg,
+            home: home.to_path_buf(),
+            shell: Box::new(RealShell),
+            probe: Arc::new(RealProbe),
+            options,
+            provider: Box::new(provider),
+            server: Box::new(RealServer),
+            claude: Box::new(RealClaude {
+                program: "claude".into(),
+            }),
+        })
+    }
+}
+
+/// What the owner has to do before a step can pass.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NeedsYou {
+    InstallOsh,
+    RunOshSetup { missing: String },
+    ClaudeToken,
+    OtherProviders { fix: String },
+    NotConnected { why: Option<String> },
+}
+
+/// How a step stands. From `verify`, `Failed("")` means "not done yet".
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Passed { note: Option<String> },
+    NeedsYou(NeedsYou),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Report {
+    pub outcome: Outcome,
+    pub ran: Vec<Ran>,
+}
+
+impl Report {
+    fn bare(outcome: Outcome) -> Self {
+        Report {
+            outcome,
+            ran: Vec::new(),
+        }
+    }
+}
+
+const PASSED: Outcome = Outcome::Passed { note: None };
+
+fn not_yet() -> Outcome {
+    Outcome::Failed(String::new())
+}
+
+/// A `Shell` that keeps a `Ran` for every call.
+struct Recorder<'a> {
+    inner: &'a dyn Shell,
+    ran: RefCell<Vec<Ran>>,
+}
+
+impl<'a> Recorder<'a> {
+    fn new(inner: &'a dyn Shell) -> Self {
+        Recorder {
+            inner,
+            ran: RefCell::new(Vec::new()),
+        }
+    }
+    fn report(self, outcome: Outcome) -> Report {
+        Report {
+            outcome,
+            ran: self.ran.into_inner(),
+        }
+    }
+}
+
+impl Shell for Recorder<'_> {
+    fn run(&self, program: &Path, args: &[&str], interactive: bool) -> io::Result<Output> {
+        let r = self.inner.run(program, args, interactive);
+        // Only these two print nothing secret; `osh mcp token` prints the token.
+        let shows_output = matches!(args, ["mcp", "status"] | ["doctor"]);
+        let note = match &r {
+            Err(_) => "could not run".to_string(),
+            Ok(o) => {
+                let first = o
+                    .stdout
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .filter(|_| shows_output);
+                match first {
+                    Some(l) => l.chars().take(80).collect(),
+                    None if o.code == 0 => String::new(),
+                    None => format!("exit {}", o.code),
+                }
+            }
+        };
+        self.ran.borrow_mut().push(Ran {
+            cmd: format!("osh {}", args.join(" ")),
+            note,
+        });
+        r
+    }
+}
+
+/// Lets the checks' `SetupOpts` (which owns a `Box`) use the env's shared probe.
+struct SharedProbe(Arc<dyn ServerProbe + Send + Sync>);
+
+impl ServerProbe for SharedProbe {
+    fn binary_modified(&self, program: &Path) -> Option<SystemTime> {
+        self.0.binary_modified(program)
+    }
+    fn server_started(&self) -> Option<SystemTime> {
+        self.0.server_started()
+    }
+}
+
+/// The owner's `enter` on the step is the consent: no questions, no terminal.
+fn consented<O>(env: &GuidedEnv<O>) -> SetupOpts {
+    SetupOpts {
+        yes: true,
+        interactive: false,
+        confirm: Box::new(|_| true),
+        probe: Box::new(SharedProbe(env.probe.clone())),
+    }
+}
+
+/// A check's outcome: a failure's reason or what the owner must do is the step's failure.
+fn outcome_of(c: &Check) -> Outcome {
+    match &c.state {
+        CheckState::Ok | CheckState::Fixed => PASSED,
+        CheckState::NeedsYou => Outcome::Failed(c.fix.clone()),
+        CheckState::Failed(why) => Outcome::Failed(why.clone()),
+    }
+}
+
+/// Only looks: runs nothing that starts, sets or stops anything, and writes no file.
+pub async fn verify<O: OptionsSource>(env: &GuidedEnv<O>, step: StepId) -> Report {
+    match step {
+        StepId::OshSandboxes => osh_sandboxes(env),
+        StepId::OshMcp => verify_osh_mcp(env),
+        StepId::Attachments => verify_attachments(env),
+        StepId::ClaudeAgents => claude_agents(env).await,
+        StepId::MillhouseServer => Report::bare(if env.server.running(&env.home) {
+            PASSED
+        } else {
+            not_yet()
+        }),
+        StepId::ConnectClaude => Report::bare(match env.claude.registered(&env.home) {
+            Ok(true) => PASSED,
+            Ok(false) => Outcome::NeedsYou(NeedsYou::NotConnected { why: None }),
+            Err(e) => Outcome::NeedsYou(NeedsYou::NotConnected { why: Some(e) }),
+        }),
+    }
+}
+
+/// Does the step's work (the owner said yes by pressing `enter` on it).
+pub async fn act<O: OptionsSource>(env: &GuidedEnv<O>, step: StepId) -> Report {
+    match step {
+        // The screen runs `osh setup` in its pane; here it is only checked.
+        StepId::OshSandboxes => osh_sandboxes(env),
+        StepId::OshMcp => act_osh_mcp(env),
+        StepId::Attachments => {
+            let rec = Recorder::new(&*env.shell);
+            let c = check_shares(&env.cfg, &env.home, &rec, &consented(env));
+            rec.report(outcome_of(&c))
+        }
+        StepId::ClaudeAgents => claude_agents(env).await,
+        StepId::MillhouseServer => {
+            let (outcome, note) = match env.server.start(&env.home) {
+                Ok(()) => (PASSED, String::new()),
+                Err(r) => (Outcome::Failed(r.clone()), r),
+            };
+            Report {
+                outcome,
+                ran: vec![Ran {
+                    cmd: "millhouse serve --detach".into(),
+                    note,
+                }],
+            }
+        }
+        StepId::ConnectClaude => Report::bare(match env.claude.add(&env.home) {
+            Ok(_) => PASSED,
+            Err(e) => Outcome::Failed(e),
+        }),
+    }
+}
+
+/// Sends the pasted Claude token to osh (stdin only), then checks the step again.
+pub async fn store_claude_token<O: OptionsSource>(env: &GuidedEnv<O>, token: &str) -> Report {
+    let cmd = "osh mcp provider add claude-code".to_string();
+    let (note, failure) = match env.provider.add("claude-code", token) {
+        Ok(()) => ("token sent on stdin".to_string(), None),
+        Err(e) => {
+            let e = redact_line(&e, token);
+            // Already there: the re-check below says whether that is enough.
+            let failure = (!e.contains("already exists")).then(|| e.clone());
+            (e, failure)
+        }
+    };
+    let ran = Ran { cmd, note };
+    if let Some(why) = failure {
+        return Report {
+            outcome: Outcome::Failed(why),
+            ran: vec![ran],
+        };
+    }
+    let mut r = verify(env, StepId::ClaudeAgents).await;
+    r.ran.insert(0, ran);
+    r
+}
+
+fn osh_sandboxes<O>(env: &GuidedEnv<O>) -> Report {
+    let path = std::env::var_os("PATH");
+    if resolve_program(&env.cfg.osh.program, path.as_deref()).is_none() {
+        return Report::bare(Outcome::NeedsYou(NeedsYou::InstallOsh));
+    }
+    let rec = Recorder::new(&*env.shell);
+    let outcome = match osh_doctor(&env.cfg, &rec) {
+        Ok(None) => PASSED,
+        Ok(Some(missing)) => Outcome::NeedsYou(NeedsYou::RunOshSetup { missing }),
+        // Gone between the lookup and the call.
+        Err(e) if e.starts_with("osh is not installed") => Outcome::NeedsYou(NeedsYou::InstallOsh),
+        Err(e) => Outcome::Failed(e),
+    };
+    rec.report(outcome)
+}
+
+/// On, and its token saved in a good file. Anything else (an osh error too) is "not yet":
+/// `act` says what is wrong.
+fn verify_osh_mcp<O>(env: &GuidedEnv<O>) -> Report {
+    let rec = Recorder::new(&*env.shell);
+    let done = server_state(&env.cfg, &rec) == Ok(true)
+        && token_file_good(&env.home.join(&env.cfg.osh.token_file));
+    rec.report(if done { PASSED } else { not_yet() })
+}
+
+/// Today's `osh_server`, `osh_server_age` and `osh_token` checks; the first that is not
+/// fine is the step's failure.
+fn act_osh_mcp<O>(env: &GuidedEnv<O>) -> Report {
+    let rec = Recorder::new(&*env.shell);
+    let opts = consented(env);
+    let server = check_server(&env.cfg, &rec, &opts);
+    if outcome_of(&server) != PASSED {
+        return rec.report(outcome_of(&server));
+    }
+    // A server just started runs the installed osh: only one already on can be old.
+    if server.state == CheckState::Ok
+        && let Some(age) = check_server_age(&env.cfg, &rec, &opts)
+        && outcome_of(&age) != PASSED
+    {
+        return rec.report(outcome_of(&age));
+    }
+    let token = check_token(&env.cfg, &env.home, &rec);
+    rec.report(outcome_of(&token))
+}
+
+/// osh may share, and the shares folder is one of its roots.
+fn verify_attachments<O>(env: &GuidedEnv<O>) -> Report {
+    let rec = Recorder::new(&*env.shell);
+    let get = |key: &str| -> Option<String> {
+        rec.run(&env.cfg.osh.program, &["config", "get", key], false)
+            .ok()
+            .filter(|o| o.code == 0)
+            .map(|o| o.stdout)
+    };
+    let dir = shares_dir(&env.home).display().to_string();
+    let done = get("mcp.allow_share").is_some_and(|s| s.trim() == "true")
+        && get("mcp.share_roots").is_some_and(|s| s.trim().split(':').any(|r| r == dir));
+    rec.report(if done { PASSED } else { not_yet() })
+}
+
+/// The providers the contexts want, from osh's own list. An image not built yet is a
+/// note: osh builds it on the first run.
+async fn claude_agents<O: OptionsSource>(env: &GuidedEnv<O>) -> Report {
+    let v = match env.options.sandbox_options().await {
+        Ok(v) => v,
+        Err(e) => return Report::bare(Outcome::Failed(e.to_string())),
+    };
+    let (need, unknown) = missing_providers(&v, &env.cfg);
+    if need.iter().any(|p| p == "claude-code") {
+        return Report::bare(Outcome::NeedsYou(NeedsYou::ClaudeToken));
+    }
+    if !need.is_empty() || !unknown.is_empty() {
+        return Report::bare(Outcome::NeedsYou(NeedsYou::OtherProviders {
+            fix: provider_fix(&need, &unknown),
+        }));
+    }
+    let (_, unbuilt) = image_problems(&v, &env.cfg);
+    let note = (!unbuilt.is_empty()).then(|| {
+        format!(
+            "{} not built yet: osh builds it on the first run",
+            unbuilt.join(", ")
+        )
+    });
+    Report::bare(Outcome::Passed { note })
+}
+
+#[cfg(test)]
+mod tests;

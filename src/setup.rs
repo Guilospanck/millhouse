@@ -4,6 +4,8 @@
 //! from osh's stdout straight into a 0600 file, and repo secrets are typed into osh's own
 //! hidden prompt.
 
+pub mod guided;
+
 use crate::config::{self, Config};
 use crate::osh::{HttpTransport, OshClient, OshError};
 use crate::runner::{create_private_dir, shares_dir};

@@ -1,0 +1,575 @@
+use super::*;
+use crate::osh::OshError;
+use crate::setup::{FakeOptions, FakeProbe, FakeShell, Output};
+use serde_json::{Value, json};
+use std::os::unix::fs::PermissionsExt;
+use std::sync::Mutex;
+use std::time::Instant;
+
+/// Lets a test keep a handle on the `FakeShell` the env owns.
+struct Shared(Arc<FakeShell>);
+
+impl Shell for Shared {
+    fn run(&self, program: &Path, args: &[&str], interactive: bool) -> io::Result<Output> {
+        self.0.run(program, args, interactive)
+    }
+}
+
+#[derive(Default)]
+struct FakeProvider {
+    reply: Mutex<Option<String>>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl ProviderAdd for Arc<FakeProvider> {
+    fn add(&self, name: &str, _credential: &str) -> Result<(), String> {
+        self.calls.lock().unwrap().push(name.to_string());
+        match self.reply.lock().unwrap().clone() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct FakeServer {
+    running: bool,
+    starts: Mutex<u32>,
+}
+
+impl ServerStart for Arc<FakeServer> {
+    fn running(&self, _: &Path) -> bool {
+        self.running
+    }
+    fn start(&self, _: &Path) -> Result<(), String> {
+        *self.starts.lock().unwrap() += 1;
+        Ok(())
+    }
+}
+
+struct FakeClaude {
+    registered: Result<bool, String>,
+    adds: Mutex<u32>,
+}
+
+impl ClaudeLink for Arc<FakeClaude> {
+    fn registered(&self, _: &Path) -> Result<bool, String> {
+        self.registered.clone()
+    }
+    fn add(&self, _: &Path) -> Result<String, String> {
+        *self.adds.lock().unwrap() += 1;
+        Ok("added".into())
+    }
+}
+
+struct Rig {
+    env: GuidedEnv<FakeOptions>,
+    shell: Arc<FakeShell>,
+    provider: Arc<FakeProvider>,
+    server: Arc<FakeServer>,
+    claude: Arc<FakeClaude>,
+}
+
+fn out(code: i32, s: &str) -> Output {
+    Output {
+        code,
+        stdout: s.into(),
+    }
+}
+fn on() -> Output {
+    out(
+        0,
+        "MCP server: on, listening on 127.0.0.1:17800, 0 clients\n",
+    )
+}
+fn off() -> Output {
+    out(0, "MCP server: off\n")
+}
+
+fn good_options() -> Value {
+    json!({
+        "providers_to_name": [{"provider": "claude-code", "needs_credential": true}],
+        "providers_existing": [{"provider": "claude-code", "type": "claude"}],
+        "images": [{"image": "claude-code:latest", "built": true}],
+    })
+}
+
+/// An env in `home` whose osh program is an (empty) file there, so it is "installed".
+fn rig(home: &Path, options: Value) -> Rig {
+    let mut cfg = Config::load_or_init(home, Some(home.join("tickets"))).unwrap();
+    let osh = home.join("bin/osh");
+    std::fs::create_dir_all(osh.parent().unwrap()).unwrap();
+    std::fs::write(&osh, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&osh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    cfg.osh.program = osh;
+    let shell = Arc::new(FakeShell::new());
+    let provider = Arc::new(FakeProvider::default());
+    let server = Arc::new(FakeServer::default());
+    let claude = Arc::new(FakeClaude {
+        registered: Ok(true),
+        adds: Mutex::new(0),
+    });
+    let env = GuidedEnv {
+        cfg,
+        home: home.to_path_buf(),
+        shell: Box::new(Shared(shell.clone())),
+        probe: Arc::new(FakeProbe::default()),
+        options: FakeOptions(Ok(options)),
+        provider: Box::new(provider.clone()),
+        server: Box::new(server.clone()),
+        claude: Box::new(claude.clone()),
+    };
+    Rig {
+        env,
+        shell,
+        provider,
+        server,
+        claude,
+    }
+}
+
+fn ran(r: &Report) -> Vec<(&str, &str)> {
+    r.ran
+        .iter()
+        .map(|x| (x.cmd.as_str(), x.note.as_str()))
+        .collect()
+}
+
+#[tokio::test]
+async fn missing_osh_needs_install() {
+    let d = tempfile::tempdir().unwrap();
+    let mut r = rig(d.path(), good_options());
+    r.env.cfg.osh.program = d.path().join("nope");
+    let rep = verify(&r.env, StepId::OshSandboxes).await;
+    assert_eq!(rep.outcome, Outcome::NeedsYou(NeedsYou::InstallOsh));
+    assert!(r.shell.calls().is_empty(), "{:?}", r.shell.calls());
+    let rep = act(&r.env, StepId::OshSandboxes).await;
+    assert_eq!(rep.outcome, Outcome::NeedsYou(NeedsYou::InstallOsh));
+}
+
+#[tokio::test]
+async fn doctor_missing_asks_for_osh_setup() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rig(d.path(), good_options());
+    r.shell.script(
+        "doctor",
+        vec![out(
+            1,
+            "MISSING  openshell  (osh setup installs it)\nok       ssh\n",
+        )],
+    );
+    let rep = verify(&r.env, StepId::OshSandboxes).await;
+    assert_eq!(
+        rep.outcome,
+        Outcome::NeedsYou(NeedsYou::RunOshSetup {
+            missing: "MISSING  openshell  (osh setup installs it)".into()
+        })
+    );
+    assert_eq!(
+        ran(&rep),
+        [("osh doctor", "MISSING  openshell  (osh setup installs it)")]
+    );
+    r.shell
+        .script("doctor", vec![out(0, "ok       openshell\n")]);
+    let rep = act(&r.env, StepId::OshSandboxes).await;
+    assert_eq!(rep.outcome, Outcome::Passed { note: None });
+}
+
+#[tokio::test]
+async fn osh_mcp_act_starts_and_saves_the_token() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rig(d.path(), good_options());
+    r.shell.script("mcp status", vec![off(), on()]);
+    r.shell.script("mcp start --yes", vec![out(0, "")]);
+    r.shell.script("mcp token", vec![out(0, "s3cr3t\n")]);
+    let rep = act(&r.env, StepId::OshMcp).await;
+    assert_eq!(rep.outcome, Outcome::Passed { note: None });
+    let file = d.path().join("osh-token");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "s3cr3t\n");
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    // Now it is done, and verify says so.
+    let rep = verify(&r.env, StepId::OshMcp).await;
+    assert_eq!(rep.outcome, Outcome::Passed { note: None });
+}
+
+#[tokio::test]
+async fn osh_mcp_still_off_fails_with_todays_text() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rig(d.path(), good_options());
+    r.shell.script("mcp status", vec![off(), off()]);
+    r.shell.script("mcp start --yes", vec![out(0, "")]);
+    let rep = act(&r.env, StepId::OshMcp).await;
+    assert_eq!(
+        rep.outcome,
+        Outcome::Failed("osh's MCP server is still off after `osh mcp start`".into())
+    );
+    assert_eq!(
+        ran(&rep),
+        [
+            ("osh mcp status", "MCP server: off"),
+            ("osh mcp start --yes", ""),
+            ("osh mcp status", "MCP server: off"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn osh_mcp_verify_off_is_not_yet() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rig(d.path(), good_options());
+    r.shell.script("mcp status", vec![off()]);
+    let rep = verify(&r.env, StepId::OshMcp).await;
+    assert_eq!(rep.outcome, Outcome::Failed(String::new()));
+    // On, but no token file yet: still not done.
+    r.shell.script("mcp status", vec![on()]);
+    let rep = verify(&r.env, StepId::OshMcp).await;
+    assert_eq!(rep.outcome, Outcome::Failed(String::new()));
+}
+
+#[tokio::test]
+async fn ran_keeps_output_only_of_status_and_doctor() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rig(d.path(), good_options());
+    r.shell.script("mcp status", vec![on()]);
+    r.shell.script("mcp token", vec![out(0, "s3cr3t-osh\n")]);
+    let rep = act(&r.env, StepId::OshMcp).await;
+    assert_eq!(rep.outcome, Outcome::Passed { note: None });
+    for x in &rep.ran {
+        assert!(!x.note.contains("s3cr3t-osh"), "{x:?}");
+    }
+    assert!(
+        ran(&rep).contains(&("osh mcp token", "")),
+        "{:?}",
+        ran(&rep)
+    );
+    assert!(
+        ran(&rep).contains(&(
+            "osh mcp status",
+            "MCP server: on, listening on 127.0.0.1:17800, 0 clients"
+        )),
+        "{:?}",
+        ran(&rep)
+    );
+}
+
+#[tokio::test]
+async fn ran_notes_a_bad_exit_and_a_spawn_error() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rig(d.path(), good_options());
+    r.shell.script("mcp status", vec![on()]);
+    r.shell.script("mcp token", vec![out(3, "")]);
+    let rep = act(&r.env, StepId::OshMcp).await;
+    assert!(matches!(rep.outcome, Outcome::Failed(ref w) if w.contains("gave no token")));
+    assert!(ran(&rep).contains(&("osh mcp token", "exit 3")));
+    // No script for `config get ...`: the fake's spawn error.
+    let rep = act(&r.env, StepId::Attachments).await;
+    assert!(
+        ran(&rep).contains(&("osh config get mcp.share_roots", "could not run")),
+        "{:?}",
+        ran(&rep)
+    );
+}
+
+#[tokio::test]
+async fn attachments_verify_and_act() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rig(d.path(), good_options());
+    let dir = crate::runner::shares_dir(d.path()).display().to_string();
+    r.shell
+        .script("config get mcp.allow_share", vec![out(0, "false\n")]);
+    r.shell
+        .script("config get mcp.share_roots", vec![out(0, "/elsewhere\n")]);
+    let rep = verify(&r.env, StepId::Attachments).await;
+    assert_eq!(rep.outcome, Outcome::Failed(String::new()));
+    r.shell
+        .script("config set mcp.allow_share true", vec![out(0, "")]);
+    r.shell.script(
+        &format!("config set mcp.share_roots /elsewhere:{dir}"),
+        vec![out(0, "")],
+    );
+    let rep = act(&r.env, StepId::Attachments).await;
+    assert_eq!(rep.outcome, Outcome::Passed { note: None });
+    r.shell
+        .script("config get mcp.allow_share", vec![out(0, "true\n")]);
+    r.shell.script(
+        "config get mcp.share_roots",
+        vec![out(0, &format!("/elsewhere:{dir}\n"))],
+    );
+    let rep = verify(&r.env, StepId::Attachments).await;
+    assert_eq!(rep.outcome, Outcome::Passed { note: None });
+}
+
+#[tokio::test]
+async fn verify_changes_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rig(d.path(), good_options());
+    r.shell.script("doctor", vec![out(0, "ok\n")]);
+    r.shell.script("mcp status", vec![off()]);
+    r.shell
+        .script("config get mcp.allow_share", vec![out(0, "false\n")]);
+    r.shell
+        .script("config get mcp.share_roots", vec![out(0, "\n")]);
+    let list = |p: &Path| -> Vec<String> {
+        walk(p)
+            .into_iter()
+            .map(|x| x.display().to_string())
+            .collect()
+    };
+    let before = list(d.path());
+    for step in StepId::ALL {
+        let _ = verify(&r.env, step).await;
+    }
+    for (c, _) in r.shell.calls() {
+        for bad in ["start", "set", "stop", "token"] {
+            assert!(!c.contains(bad), "verify ran `osh {c}`");
+        }
+    }
+    assert_eq!(*r.server.starts.lock().unwrap(), 0);
+    assert_eq!(*r.claude.adds.lock().unwrap(), 0);
+    assert!(r.provider.calls.lock().unwrap().is_empty());
+    assert_eq!(list(d.path()), before);
+}
+
+fn walk(p: &Path) -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    for e in std::fs::read_dir(p).unwrap().flatten() {
+        v.push(e.path());
+        if e.path().is_dir() {
+            v.extend(walk(&e.path()));
+        }
+    }
+    v.sort();
+    v
+}
+
+#[tokio::test]
+async fn claude_agents_without_the_provider_wants_the_token() {
+    let d = tempfile::tempdir().unwrap();
+    let mut o = good_options();
+    o["providers_existing"] = json!([]);
+    let r = rig(d.path(), o);
+    let rep = verify(&r.env, StepId::ClaudeAgents).await;
+    assert_eq!(rep.outcome, Outcome::NeedsYou(NeedsYou::ClaudeToken));
+    let rep = act(&r.env, StepId::ClaudeAgents).await;
+    assert_eq!(rep.outcome, Outcome::NeedsYou(NeedsYou::ClaudeToken));
+}
+
+#[tokio::test]
+async fn claude_agents_other_providers_get_the_fix() {
+    let d = tempfile::tempdir().unwrap();
+    let mut r = rig(d.path(), good_options());
+    r.env
+        .cfg
+        .contexts
+        .get_mut("personal")
+        .unwrap()
+        .providers
+        .push("nonesuch".into());
+    let rep = verify(&r.env, StepId::ClaudeAgents).await;
+    assert_eq!(
+        rep.outcome,
+        Outcome::NeedsYou(NeedsYou::OtherProviders {
+            fix: "osh has no provider or profile named nonesuch: fix `providers` in the millhouse config".into()
+        })
+    );
+}
+
+#[tokio::test]
+async fn claude_agents_options_error_fails() {
+    let d = tempfile::tempdir().unwrap();
+    let mut r = rig(d.path(), good_options());
+    r.env.options = FakeOptions(Err(OshError::Bad("no osh".into())));
+    let rep = verify(&r.env, StepId::ClaudeAgents).await;
+    assert!(matches!(rep.outcome, Outcome::Failed(ref w) if w.contains("no osh")));
+}
+
+#[tokio::test]
+async fn an_unbuilt_image_is_a_note_not_a_failure() {
+    let d = tempfile::tempdir().unwrap();
+    let mut o = good_options();
+    o["images"] = json!([{"image": "claude-code:latest", "built": false}]);
+    let r = rig(d.path(), o);
+    let rep = verify(&r.env, StepId::ClaudeAgents).await;
+    assert_eq!(
+        rep.outcome,
+        Outcome::Passed {
+            note: Some("claude-code:latest not built yet: osh builds it on the first run".into())
+        }
+    );
+}
+
+#[tokio::test]
+async fn provider_already_there_passes_on_reverify() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rig(d.path(), good_options());
+    *r.provider.reply.lock().unwrap() =
+        Some("osh mcp provider add exited with 1: provider claude-code already exists".into());
+    let rep = store_claude_token(&r.env, "sk-ant-oat01-test").await;
+    assert_eq!(rep.outcome, Outcome::Passed { note: None });
+    assert_eq!(*r.provider.calls.lock().unwrap(), ["claude-code"]);
+    assert_eq!(rep.ran[0].cmd, "osh mcp provider add claude-code");
+}
+
+#[tokio::test]
+async fn stored_token_is_sent_and_reverified() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rig(d.path(), good_options());
+    let rep = store_claude_token(&r.env, "sk-ant-oat01-test").await;
+    assert_eq!(rep.outcome, Outcome::Passed { note: None });
+    assert_eq!(
+        ran(&rep),
+        [("osh mcp provider add claude-code", "token sent on stdin")]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_add_is_a_failure_without_the_token() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rig(d.path(), good_options());
+    *r.provider.reply.lock().unwrap() =
+        Some("osh mcp provider add exited with 2: bad sk-ant-oat01-test".into());
+    let rep = store_claude_token(&r.env, "sk-ant-oat01-test").await;
+    let Outcome::Failed(why) = &rep.outcome else {
+        panic!("{:?}", rep.outcome)
+    };
+    assert!(why.contains("exited with 2"), "{why}");
+    assert!(!why.contains("sk-ant-oat01-test"), "{why}");
+    assert!(!format!("{rep:?}").contains("sk-ant-oat01-test"));
+}
+
+#[tokio::test]
+async fn server_step_starts_then_passes() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rig(d.path(), good_options());
+    let rep = verify(&r.env, StepId::MillhouseServer).await;
+    assert_eq!(rep.outcome, Outcome::Failed(String::new()));
+    let rep = act(&r.env, StepId::MillhouseServer).await;
+    assert_eq!(rep.outcome, Outcome::Passed { note: None });
+    assert_eq!(*r.server.starts.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn connect_claude_reports_not_registered() {
+    let d = tempfile::tempdir().unwrap();
+    let mut r = rig(d.path(), good_options());
+    let claude = Arc::new(FakeClaude {
+        registered: Ok(false),
+        adds: Mutex::new(0),
+    });
+    r.env.claude = Box::new(claude.clone());
+    let rep = verify(&r.env, StepId::ConnectClaude).await;
+    assert_eq!(
+        rep.outcome,
+        Outcome::NeedsYou(NeedsYou::NotConnected { why: None })
+    );
+    r.env.claude = Box::new(Arc::new(FakeClaude {
+        registered: Err("claude did not answer in time".into()),
+        adds: Mutex::new(0),
+    }));
+    let rep = verify(&r.env, StepId::ConnectClaude).await;
+    assert_eq!(
+        rep.outcome,
+        Outcome::NeedsYou(NeedsYou::NotConnected {
+            why: Some("claude did not answer in time".into())
+        })
+    );
+    r.env.claude = Box::new(claude.clone());
+    let rep = act(&r.env, StepId::ConnectClaude).await;
+    assert_eq!(rep.outcome, Outcome::Passed { note: None });
+    assert_eq!(*claude.adds.lock().unwrap(), 1);
+}
+
+/// A fake `osh` script in a temp dir.
+fn script(dir: &Path, body: &str) -> String {
+    let p = dir.join("osh");
+    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p.display().to_string()
+}
+
+#[test]
+fn provider_add_sends_the_token_on_stdin_only() {
+    let d = tempfile::tempdir().unwrap();
+    let argv = d.path().join("argv");
+    let stdin = d.path().join("stdin");
+    let program = script(
+        d.path(),
+        &format!(
+            "echo \"$@\" > '{}'; cat > '{}'",
+            argv.display(),
+            stdin.display()
+        ),
+    );
+    let p = OshProviderAdd {
+        program,
+        limit: Duration::from_secs(10),
+    };
+    assert_eq!(p.add("claude-code", "sk-ant-oat01-test"), Ok(()));
+    assert_eq!(
+        std::fs::read_to_string(&argv).unwrap().trim(),
+        "mcp provider add claude-code"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&stdin).unwrap(),
+        "sk-ant-oat01-test"
+    );
+}
+
+#[test]
+fn provider_add_error_is_redacted() {
+    let d = tempfile::tempdir().unwrap();
+    let program = script(
+        d.path(),
+        "cat >/dev/null; echo \"bad sk-ant-oat01-test\" >&2; exit 1",
+    );
+    let p = OshProviderAdd {
+        program,
+        limit: Duration::from_secs(10),
+    };
+    let e = p.add("claude-code", "sk-ant-oat01-test").unwrap_err();
+    assert!(
+        e.starts_with("osh mcp provider add exited with 1: bad"),
+        "{e}"
+    );
+    assert!(!e.contains("sk-ant-oat01-test"), "{e}");
+}
+
+#[test]
+fn a_token_cut_off_at_the_end_of_stderr_is_redacted() {
+    let token = "sk-ant-oat01-abcdefghijklmnop";
+    assert_eq!(
+        redact_line("bad sk-ant-oat01-abcdefg", token),
+        "bad [token]"
+    );
+    assert_eq!(redact_line("all fine", token), "all fine");
+}
+
+#[test]
+fn provider_add_has_a_hard_limit() {
+    let d = tempfile::tempdir().unwrap();
+    let program = script(d.path(), "exec sleep 30");
+    let p = OshProviderAdd {
+        program,
+        limit: Duration::from_millis(500),
+    };
+    let t = Instant::now();
+    let e = p.add("claude-code", "sk-ant-oat01-test").unwrap_err();
+    assert!(e.contains("did not finish"), "{e}");
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+}
+
+#[test]
+fn the_token_prefix_is_claudes() {
+    assert_eq!(CLAUDE_TOKEN_PREFIX, "sk-ant-oat01-");
+}
+
+#[test]
+fn the_step_futures_can_be_spawned() {
+    fn send<T: Send>(_: &T) {}
+    let d = tempfile::tempdir().unwrap();
+    let r = rig(d.path(), good_options());
+    send(&verify(&r.env, StepId::OshMcp));
+    send(&act(&r.env, StepId::ClaudeAgents));
+    send(&store_claude_token(&r.env, "x"));
+}

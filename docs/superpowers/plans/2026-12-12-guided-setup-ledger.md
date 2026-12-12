@@ -8,3 +8,4 @@
   - Binary strings: "input is hidden" count 2; "(the credential is asked for, never an argument)" present.
   - Result: piped stdin works, one line per key, no prompt printed.
 - Task 2: DONE. setup state file and quick check (src/setup_state.rs); `cargo test --lib setup_state` 12 passed, `cargo test --lib setup::tests` 58 passed. Commit: see git log (feat(setup): setup state file and the quick check).
+- Task 3: DONE. guided steps (src/setup/guided.rs, tests in src/setup/guided/tests.rs); `cargo test --lib setup::guided` 24 passed, `cargo test --lib setup::tests` 58 passed. Commit: see git log (feat(setup): the guided steps, one at a time).
