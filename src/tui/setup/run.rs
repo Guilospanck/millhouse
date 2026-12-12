@@ -33,6 +33,9 @@ pub enum GuidedEnd {
 const TICK: Duration = Duration::from_millis(100);
 /// The pane's size before the first draw says better.
 const PANE_SIZE: (u16, u16) = (78, 23);
+/// How long the end of the setup waits for `osh setup` to be killed (its pane's SIGHUP,
+/// then SIGKILL after 200 ms, run in a task that needs this runtime alive to do it).
+const PANE_EXIT_WAIT: Duration = Duration::from_secs(1);
 
 /// Run the guided setup on the real terminal until it is done or the owner quits.
 pub async fn run_guided(
@@ -56,11 +59,11 @@ pub async fn run_guided(
             }
         }
     });
-    let end = tokio::select! {
-        r = drive(&mut terminal, rx, env, start, then, None) => r,
-        () = signalled() => Ok(GuidedEnd::Quit),
-    };
+    // The signal is a branch of the loop, so quitting on it waits for `osh setup` to end
+    // like `q q` does.
+    let end = drive(&mut terminal, rx, env, start, then, signalled(), None).await;
     forward.abort();
+    let _ = forward.await;
     end
 }
 
@@ -130,11 +133,8 @@ impl<O: OptionsSource + Send + Sync + 'static> Loop<O> {
                     }
                 }
                 Effect::Finish => return Some(GuidedEnd::Done),
-                Effect::Quit => {
-                    // Dropping the pane's sender kills `osh setup`.
-                    g.pane = None;
-                    return Some(GuidedEnd::Quit);
-                }
+                // `drive` kills `osh setup` and waits for it on the way out.
+                Effect::Quit => return Some(GuidedEnd::Quit),
             }
         }
         None
@@ -178,20 +178,46 @@ impl<O: OptionsSource + Send + Sync + 'static> Loop<O> {
     }
 }
 
-/// The loop: draws, then waits for a key, a report, pane output or the spinner's tick.
+/// Kill `osh setup` when it still runs (dropping the pane's sender hangs up its process
+/// group) and wait, up to `PANE_EXIT_WAIT`, for its `Exit`: the kill runs in a task that
+/// only works while this runtime lives, and the caller may return out of `main` next.
+async fn close_pane(g: &mut Guided, pane_rx: &mut mpsc::Receiver<(u64, PaneEv)>) {
+    let Some(pane) = g.pane.take() else {
+        return;
+    };
+    if !g.pane_running {
+        return;
+    }
+    let conn = pane.conn();
+    drop(pane);
+    let exited = async {
+        while let Some((c, ev)) = pane_rx.recv().await {
+            if c == conn && matches!(ev, PaneEv::Exit(_)) {
+                return;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(PANE_EXIT_WAIT, exited).await;
+    g.pane_running = false;
+}
+
+/// The loop: draws, then waits for a key, a report, pane output, the spinner's tick or
+/// `stop` (a signal: it quits). Every way out kills a running `osh setup` and waits for it.
 /// `idle` (tests) gets the current row each time a report leaves nothing queued or running.
-pub(crate) async fn drive<B, O>(
+pub(crate) async fn drive<B, O, S>(
     terminal: &mut Terminal<B>,
     mut events: mpsc::Receiver<Event>,
     env: Arc<GuidedEnv<O>>,
     start: Option<StepId>,
     then: Then,
+    stop: S,
     idle: Option<mpsc::UnboundedSender<Row>>,
 ) -> io::Result<GuidedEnd>
 where
     B: Backend,
     B::Error: std::fmt::Display,
     O: OptionsSource + Send + Sync + 'static,
+    S: Future<Output = ()>,
 {
     let state = SetupState::load(&env.home);
     let (mut g, fx) = Guided::new(&state, start, then, env.cfg.port);
@@ -211,51 +237,59 @@ where
     }
     lp.pump();
     let mut tick = tokio::time::interval(TICK);
-    loop {
-        let mut rect = None;
-        terminal.draw(|f| rect = view::draw(f, &g)).map_err(oe)?;
-        if let Some(r) = rect {
-            let size = (r.width, r.height);
-            if size != lp.pane_size {
-                lp.pane_size = size;
-                if let Some(p) = g.pane.as_mut() {
-                    p.resize(size.0, size.1);
+    let mut stop = std::pin::pin!(stop);
+    // An async block, so its `return`s and `?`s all come out at `close_pane` below.
+    let end = async {
+        loop {
+            let mut rect = None;
+            terminal.draw(|f| rect = view::draw(f, &g)).map_err(oe)?;
+            if let Some(r) = rect {
+                let size = (r.width, r.height);
+                if size != lp.pane_size {
+                    lp.pane_size = size;
+                    if let Some(p) = g.pane.as_mut() {
+                        p.resize(size.0, size.1);
+                    }
                 }
             }
+            let fx = tokio::select! {
+                ev = events.recv() => match ev {
+                    None => vec![Effect::Quit],
+                    Some(Event::Key(k)) => g.key(k),
+                    Some(Event::Paste(t)) => g.paste(&t),
+                    Some(_) => Vec::new(),
+                },
+                Some((step, job, report)) = results_rx.recv() => {
+                    lp.running = false;
+                    let fx = g.report(step, job, report, OffsetDateTime::now_utc());
+                    let end = lp.apply(&mut g, fx);
+                    if let Some(end) = end {
+                        return Ok(end);
+                    }
+                    lp.pump();
+                    if !lp.running && lp.queue.is_empty()
+                        && let Some(tx) = &idle
+                    {
+                        let _ = tx.send(g.current);
+                    }
+                    Vec::new()
+                },
+                Some((conn, ev)) = pane_rx.recv() => g.pane_event(conn, ev),
+                _ = tick.tick() => {
+                    g.tick = g.tick.wrapping_add(1);
+                    Vec::new()
+                },
+                () = &mut stop => vec![Effect::Quit],
+            };
+            if let Some(end) = lp.apply(&mut g, fx) {
+                return Ok(end);
+            }
+            lp.pump();
         }
-        let fx = tokio::select! {
-            ev = events.recv() => match ev {
-                None => vec![Effect::Quit],
-                Some(Event::Key(k)) => g.key(k),
-                Some(Event::Paste(t)) => g.paste(&t),
-                Some(_) => Vec::new(),
-            },
-            Some((step, job, report)) = results_rx.recv() => {
-                lp.running = false;
-                let fx = g.report(step, job, report, OffsetDateTime::now_utc());
-                let end = lp.apply(&mut g, fx);
-                if let Some(end) = end {
-                    return Ok(end);
-                }
-                lp.pump();
-                if !lp.running && lp.queue.is_empty()
-                    && let Some(tx) = &idle
-                {
-                    let _ = tx.send(g.current);
-                }
-                Vec::new()
-            },
-            Some((conn, ev)) = pane_rx.recv() => g.pane_event(conn, ev),
-            _ = tick.tick() => {
-                g.tick = g.tick.wrapping_add(1);
-                Vec::new()
-            },
-        };
-        if let Some(end) = lp.apply(&mut g, fx) {
-            return Ok(end);
-        }
-        lp.pump();
     }
+    .await;
+    close_pane(&mut g, &mut pane_rx).await;
+    end
 }
 
 #[cfg(test)]

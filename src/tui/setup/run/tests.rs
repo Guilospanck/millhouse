@@ -165,6 +165,7 @@ async fn drive_walks_a_fresh_mac_to_done() {
             r.env.clone(),
             None,
             Then::Continue,
+            std::future::pending(),
             Some(itx),
         );
         let script = async {
@@ -233,6 +234,7 @@ async fn drive_runs_osh_setup_in_the_pane_then_rechecks() {
             r.env.clone(),
             None,
             Then::Continue,
+            std::future::pending(),
             Some(itx),
         );
         let script = async {
@@ -282,6 +284,7 @@ async fn quit_with_the_pane_running_kills_it() {
             r.env.clone(),
             None,
             Then::Continue,
+            std::future::pending(),
             Some(itx),
         );
         let script = async {
@@ -322,6 +325,90 @@ async fn quit_with_the_pane_running_kills_it() {
     .unwrap();
 }
 
+/// The pid `osh setup` (the fake) wrote, once it is there.
+async fn read_pid(path: &Path) -> i32 {
+    loop {
+        if let Some(n) = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+        {
+            return n;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Opens `osh setup` (a fake that ignores SIGHUP) in the pane, ends the setup with `end`
+/// (keys, or firing the stop signal), and checks the child is gone the moment `drive`
+/// returns: nothing is left for a task the runtime may never poll again.
+async fn ends_with_child_gone(by_signal: bool) {
+    let d = tempfile::tempdir().unwrap();
+    let pid = d.path().join("pid");
+    let r = rig(
+        d.path(),
+        &format!(
+            "trap '' HUP; printf 'Install? '; echo $$ > '{}'; exec sleep 30",
+            pid.display()
+        ),
+    );
+    r.shell
+        .script("doctor", vec![out(1, "MISSING  openshell\n")]);
+    let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+    let (tx, rx) = mpsc::channel(64);
+    let (itx, mut irx) = mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let stop = async move {
+        let _ = stop_rx.await;
+    };
+    let run = drive(
+        &mut term,
+        rx,
+        r.env.clone(),
+        None,
+        Then::Continue,
+        stop,
+        Some(itx),
+    );
+    let script = async {
+        tx.send(press(KeyCode::Enter)).await.unwrap();
+        tx.send(press(KeyCode::Enter)).await.unwrap();
+        idle(&mut irx).await;
+        let pid = read_pid(&pid).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if by_signal {
+            stop_tx.send(()).unwrap();
+        } else {
+            tx.send(ctrl(']')).await.unwrap();
+            tx.send(press(KeyCode::Char('q'))).await.unwrap();
+            tx.send(press(KeyCode::Char('q'))).await.unwrap();
+        }
+        pid
+    };
+    let (end, pid) = tokio::join!(run, script);
+    assert_eq!(end.unwrap(), GuidedEnd::Quit);
+    let still = alive(pid);
+    if still {
+        // SAFETY: our own test child.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(!still, "osh setup still ran when the setup returned");
+}
+
+#[tokio::test]
+async fn quit_returns_only_once_a_hangup_ignoring_child_is_killed() {
+    timeout(LIMIT, ends_with_child_gone(false)).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_signal_quits_and_waits_for_the_child_too() {
+    timeout(LIMIT, ends_with_child_gone(true)).await.unwrap();
+}
+
 #[tokio::test]
 async fn a_failed_step_is_kept_for_next_time() {
     timeout(LIMIT, async {
@@ -340,6 +427,7 @@ async fn a_failed_step_is_kept_for_next_time() {
             r.env.clone(),
             None,
             Then::Continue,
+            std::future::pending(),
             Some(itx),
         );
         let script = async {
