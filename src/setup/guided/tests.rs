@@ -74,6 +74,7 @@ fn out(code: i32, s: &str) -> Output {
     Output {
         code,
         stdout: s.into(),
+        ..Default::default()
     }
 }
 fn on() -> Output {
@@ -641,4 +642,156 @@ fn the_step_futures_can_be_spawned() {
     send(&verify(&r.env, StepId::OshMcp));
     send(&act(&r.env, StepId::ClaudeAgents));
     send(&store_claude_token(&r.env, "x"));
+}
+
+/// The env of `rig` with the real guided shell running the fake `osh` script `body`.
+fn with_guided_shell(r: &mut Rig, dir: &Path, body: &str) {
+    let program = script(dir, body);
+    r.env.cfg.osh.program = PathBuf::from(program);
+    r.env.shell = Box::new(GuidedShell::new(dir.join("osh-token")));
+}
+
+#[tokio::test]
+async fn osh_errors_go_into_the_step_not_onto_the_screen() {
+    let d = tempfile::tempdir().unwrap();
+    let mut r = rig(d.path(), good_options());
+    with_guided_shell(
+        &mut r,
+        d.path(),
+        "echo 'some progress' >&2; echo 'osh: mcp: the container runtime is not running' >&2; exit 2",
+    );
+    let rep = verify(&r.env, StepId::OshMcp).await;
+    assert_eq!(
+        rep.outcome,
+        Outcome::Failed(
+            "`osh mcp status` exited with 2: osh: mcp: the container runtime is not running".into()
+        )
+    );
+    assert_eq!(
+        ran(&rep),
+        [(
+            "osh mcp status",
+            "exit 2: osh: mcp: the container runtime is not running"
+        )]
+    );
+}
+
+#[tokio::test]
+async fn the_osh_token_is_cut_out_of_osh_errors() {
+    let d = tempfile::tempdir().unwrap();
+    let mut r = rig(d.path(), good_options());
+    crate::setup::write_secret_file(&d.path().join("osh-token"), "osh-tok-0123456789\n").unwrap();
+    with_guided_shell(
+        &mut r,
+        d.path(),
+        "echo 'refused osh-tok-0123456789 here' >&2; exit 1",
+    );
+    let rep = verify(&r.env, StepId::OshMcp).await;
+    let shown = format!("{rep:?}");
+    assert!(shown.contains("refused [token] here"), "{shown}");
+    assert!(!shown.contains("osh-tok-0123456789"), "{shown}");
+}
+
+#[test]
+fn the_guided_shell_keeps_nothing_osh_mcp_token_says_on_stderr() {
+    let d = tempfile::tempdir().unwrap();
+    let program = script(d.path(), "echo 'tok-on-stderr' >&2; exit 1");
+    let sh = GuidedShell::new(d.path().join("osh-token"));
+    let o = sh
+        .run(Path::new(&program), &["mcp", "token"], false)
+        .unwrap();
+    assert_eq!((o.code, o.stderr.as_str()), (1, ""));
+    let o = sh.run(Path::new(&program), &["doctor"], false).unwrap();
+    assert_eq!(o.stderr, "tok-on-stderr");
+}
+
+#[test]
+fn the_guided_shell_never_takes_the_terminal() {
+    let d = tempfile::tempdir().unwrap();
+    let program = script(d.path(), "exit 0");
+    let sh = GuidedShell::new(d.path().join("osh-token"));
+    let e = sh
+        .run(Path::new(&program), &["mcp", "secret", "set", "x"], true)
+        .err()
+        .unwrap();
+    assert!(e.to_string().contains("needs a terminal"), "{e}");
+}
+
+#[test]
+fn a_hung_osh_check_is_killed_with_its_children_at_the_limit() {
+    let d = tempfile::tempdir().unwrap();
+    let pid_file = d.path().join("pid");
+    let program = script(
+        d.path(),
+        &format!("sleep 30 & echo $! > '{}'; wait", pid_file.display()),
+    );
+    let mut sh = GuidedShell::new(d.path().join("osh-token"));
+    sh.check_limit = Duration::from_millis(300);
+    let t = Instant::now();
+    let e = sh
+        .run(Path::new(&program), &["doctor"], false)
+        .err()
+        .unwrap();
+    assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+    assert!(
+        e.to_string()
+            .contains("`osh doctor` did not finish in 300 ms"),
+        "{e}"
+    );
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // The grandchild got SIGKILL with the group; it is gone once its new parent reaped it.
+    let gone = Instant::now() + Duration::from_secs(5);
+    // SAFETY: signal 0 only asks whether the pid exists.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(
+            Instant::now() < gone,
+            "the child osh started is still alive"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[tokio::test]
+async fn an_osh_server_older_than_osh_is_not_yet_and_act_restarts_it() {
+    let d = tempfile::tempdir().unwrap();
+    let mut r = rig(d.path(), good_options());
+    crate::setup::write_secret_file(&d.path().join("osh-token"), "s3cr3t\n").unwrap();
+    let at = |s: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+    r.env.probe = Arc::new(FakeProbe {
+        binary: Some(at(2_000)),
+        started: Some(at(1_000)),
+    });
+    r.shell.script("mcp status", vec![on()]);
+    let rep = verify(&r.env, StepId::OshMcp).await;
+    assert_eq!(rep.outcome, Outcome::Failed(String::new()));
+    // Verify only looks: nothing was stopped or started.
+    assert_eq!(
+        r.shell.calls(),
+        [("mcp status".to_string(), false)],
+        "{:?}",
+        r.shell.calls()
+    );
+    r.shell.script("mcp stop --yes", vec![out(0, "")]);
+    r.shell.script("mcp start --yes", vec![out(0, "")]);
+    r.shell.script("mcp token", vec![out(0, "s3cr3t\n")]);
+    let rep = act(&r.env, StepId::OshMcp).await;
+    assert_eq!(rep.outcome, Outcome::Passed { note: None });
+    let calls: Vec<String> = r.shell.calls().into_iter().map(|c| c.0).collect();
+    assert!(
+        calls.contains(&"mcp stop --yes".to_string())
+            && calls.contains(&"mcp start --yes".to_string()),
+        "{calls:?}"
+    );
+    // A server that started after the binary was written passes.
+    r.env.probe = Arc::new(FakeProbe {
+        binary: Some(at(1_000)),
+        started: Some(at(2_000)),
+    });
+    let rep = verify(&r.env, StepId::OshMcp).await;
+    assert_eq!(rep.outcome, Outcome::Passed { note: None });
 }

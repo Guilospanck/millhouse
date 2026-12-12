@@ -7,8 +7,8 @@
 //! and any osh error after it is redacted before it is kept.
 
 use super::{
-    Check, CheckState, OptionsSource, Output, RealOptions, RealProbe, RealShell, ServerProbe,
-    SetupOpts, Shell, check_server, check_server_age, check_shares, check_token, could_not_run_osh,
+    Check, CheckState, OptionsSource, Output, RealOptions, RealProbe, ServerProbe, SetupOpts,
+    Shell, check_server, check_server_age, check_shares, check_token, could_not_run_osh,
     image_problems, missing_providers, osh_doctor, provider_fix, resolve_program, server_state,
     token_file_good,
 };
@@ -77,6 +77,9 @@ fn limit_text(d: Duration) -> String {
 /// a length, so its last line can end in the token's first part).
 fn redact_line(line: &str, token: &str) -> String {
     let r = redact(line, token);
+    if token.is_empty() {
+        return r;
+    }
     for k in (8..token.len()).rev() {
         if let Some(head) = token.get(..k)
             && let Some(rest) = r.strip_suffix(head)
@@ -85,6 +88,74 @@ fn redact_line(line: &str, token: &str) -> String {
         }
     }
     r
+}
+
+/// How long the guided setup waits for one osh check (the plain `setup` waits 300 s).
+pub const CHECK_LIMIT: Duration = Duration::from_secs(60);
+/// How long it waits for `osh mcp start` or `osh mcp stop` (they install and start the
+/// gateway).
+pub const START_LIMIT: Duration = Duration::from_secs(180);
+/// How many characters of osh's last stderr line are kept.
+const STDERR_LINE: usize = 200;
+
+/// The guided setup's [`Shell`]: osh's stderr is captured, never written onto the screen,
+/// and its last line is kept (redacted) for the step's error. Each call has a time limit
+/// at which the call's whole process group is killed. It never runs a command that needs
+/// the terminal (`osh setup` runs in the screen's own pane).
+pub struct GuidedShell {
+    /// The osh token file: its token is cut out of what osh prints on stderr.
+    pub token_file: PathBuf,
+    pub check_limit: Duration,
+    pub start_limit: Duration,
+}
+
+impl GuidedShell {
+    pub fn new(token_file: PathBuf) -> Self {
+        GuidedShell {
+            token_file,
+            check_limit: CHECK_LIMIT,
+            start_limit: START_LIMIT,
+        }
+    }
+}
+
+impl Shell for GuidedShell {
+    fn run(&self, program: &Path, args: &[&str], interactive: bool) -> io::Result<Output> {
+        let what = format!("osh {}", args.join(" "));
+        if interactive {
+            return Err(io::Error::other(format!("{what} needs a terminal")));
+        }
+        let limit = match args {
+            ["mcp", "start" | "stop", ..] => self.start_limit,
+            _ => self.check_limit,
+        };
+        let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let c = run_limited(&program.display().to_string(), &owned, limit)?;
+        if c.timed_out {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("`{what}` did not finish in {}", limit_text(limit)),
+            ));
+        }
+        // `osh mcp token` prints the token: nothing it says is kept but stdout.
+        let stderr = if matches!(args, ["mcp", "token"]) {
+            String::new()
+        } else {
+            let token = std::fs::read_to_string(&self.token_file).unwrap_or_default();
+            c.stderr
+                .lines()
+                .map(str::trim)
+                .rfind(|l| !l.is_empty())
+                .map(|l| redact_line(l, token.trim()))
+                .map(|l| l.chars().take(STDERR_LINE).collect())
+                .unwrap_or_default()
+        };
+        Ok(Output {
+            code: c.code.unwrap_or(-1),
+            stdout: c.stdout,
+            stderr,
+        })
+    }
 }
 
 /// The millhouse server in the background.
@@ -162,10 +233,11 @@ impl GuidedEnv<RealOptions> {
             program: cfg.osh.program.display().to_string(),
             limit: Duration::from_secs(60),
         };
+        let shell = GuidedShell::new(home.join(&cfg.osh.token_file));
         Ok(GuidedEnv {
             cfg,
             home: home.to_path_buf(),
-            shell: Box::new(RealShell),
+            shell: Box::new(shell),
             probe: Arc::new(RealProbe),
             options,
             provider: Box::new(provider),
@@ -254,7 +326,8 @@ impl Shell for Recorder<'_> {
                 match first {
                     Some(l) => l.chars().take(80).collect(),
                     None if o.code == 0 => String::new(),
-                    None => format!("exit {}", o.code),
+                    None if o.stderr.is_empty() => format!("exit {}", o.code),
+                    None => format!("exit {}: {}", o.code, o.stderr),
                 }
             }
         };
@@ -391,16 +464,30 @@ fn osh_sandboxes<O>(env: &GuidedEnv<O>) -> Report {
     rec.report(outcome)
 }
 
-/// On, and its token saved in a good file. Off or no good token file is "not yet" (`act`
-/// starts it and saves the token); an osh error is the failure, shown as it is.
+/// On, not older than the installed osh, and its token saved in a good file. Off, older
+/// (osh was upgraded since it started) or no good token file is "not yet": `act` starts
+/// or restarts it and saves the token. An osh error is the failure, shown as it is.
 fn verify_osh_mcp<O>(env: &GuidedEnv<O>) -> Report {
     let rec = Recorder::new(&*env.shell);
     let outcome = match server_state(&env.cfg, &rec) {
         Err(e) => Outcome::Failed(e),
+        Ok(true) if server_older_than_osh(env) => not_yet(),
         Ok(true) if token_file_good(&env.home.join(&env.cfg.osh.token_file)) => PASSED,
         Ok(_) => not_yet(),
     };
     rec.report(outcome)
+}
+
+/// The running osh MCP server started before the installed osh binary was written (the
+/// test `check_server_age` makes, without restarting anything). Unknown is not older.
+fn server_older_than_osh<O>(env: &GuidedEnv<O>) -> bool {
+    match (
+        env.probe.binary_modified(&env.cfg.osh.program),
+        env.probe.server_started(),
+    ) {
+        (Some(binary), Some(started)) => started < binary,
+        _ => false,
+    }
 }
 
 /// Today's `osh_server`, `osh_server_age` and `osh_token` checks; the first that is not

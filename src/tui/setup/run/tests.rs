@@ -84,6 +84,7 @@ fn out(code: i32, s: &str) -> Output {
     Output {
         code,
         stdout: s.into(),
+        ..Default::default()
     }
 }
 

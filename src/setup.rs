@@ -25,10 +25,27 @@ const OSH_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// What a command printed on stdout and how it ended. Deliberately not `Debug`: stdout
 /// may hold a token.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Output {
     pub code: i32,
     pub stdout: String,
+    /// The last line the command printed on stderr, when the shell keeps it (the guided
+    /// setup's does; [`RealShell`] passes stderr on to the terminal and leaves this empty).
+    pub stderr: String,
+}
+
+/// `` `osh <what>` exited with N``, and osh's own last line on stderr when it was kept.
+fn exited(what: &str, o: &Output) -> String {
+    with_stderr(format!("`osh {what}` exited with {}", o.code), o)
+}
+
+/// `text`, and `: <osh's last line on stderr>` when there is one.
+fn with_stderr(text: String, o: &Output) -> String {
+    if o.stderr.is_empty() {
+        text
+    } else {
+        format!("{text}: {}", o.stderr)
+    }
 }
 
 pub trait Shell {
@@ -47,7 +64,7 @@ impl Shell for RealShell {
             let status = cmd.status()?;
             return Ok(Output {
                 code: status.code().unwrap_or(-1),
-                stdout: String::new(),
+                ..Output::default()
             });
         }
         let mut child = cmd
@@ -84,6 +101,7 @@ impl Shell for RealShell {
         Ok(Output {
             code: status.code().unwrap_or(-1),
             stdout: reader.join().unwrap_or_default(),
+            stderr: String::new(),
         })
     }
 }
@@ -415,7 +433,7 @@ fn server_state(cfg: &Config, shell: &dyn Shell) -> Result<bool, String> {
         .run(&cfg.osh.program, &["mcp", "status"], false)
         .map_err(|e| could_not_run_osh(&e))?;
     if o.code != 0 {
-        return Err(format!("`osh mcp status` exited with {}", o.code));
+        return Err(exited("mcp status", &o));
     }
     mcp_on(&o.stdout)
         .map(|m| m.on)
@@ -438,7 +456,7 @@ fn osh_doctor(cfg: &Config, shell: &dyn Shell) -> Result<Option<String>, String>
         .map(str::trim)
         .collect();
     Ok(Some(if missing.is_empty() {
-        format!("`osh doctor` exited with {}", o.code)
+        exited("doctor", &o)
     } else {
         missing.join("; ")
     }))
@@ -488,7 +506,7 @@ fn check_server(cfg: &Config, shell: &dyn Shell, opts: &SetupOpts) -> Check {
     match shell.run(&cfg.osh.program, &["mcp", "start", "--yes"], false) {
         Err(e) => return Check::failed(N, could_not_run_osh(&e)),
         Ok(o) if o.code != 0 => {
-            return Check::failed(N, format!("`osh mcp start` exited with {}", o.code));
+            return Check::failed(N, exited("mcp start", &o));
         }
         Ok(_) => {}
     }
@@ -519,10 +537,7 @@ fn check_server_age(cfg: &Config, shell: &dyn Shell, opts: &SetupOpts) -> Option
         match shell.run(&cfg.osh.program, &["mcp", step, "--yes"], false) {
             Err(e) => return Some(Check::failed(N, could_not_run_osh(&e))),
             Ok(o) if o.code != 0 => {
-                return Some(Check::failed(
-                    N,
-                    format!("`osh mcp {step}` exited with {}", o.code),
-                ));
+                return Some(Check::failed(N, exited(&format!("mcp {step}"), &o)));
             }
             Ok(_) => {}
         }
@@ -576,7 +591,10 @@ fn check_token(cfg: &Config, home: &Path, shell: &dyn Shell) -> Check {
     if o.code != 0 || token.is_empty() {
         return Check::failed(
             N,
-            format!("`osh mcp token` gave no token (exit {})", o.code),
+            with_stderr(
+                format!("`osh mcp token` gave no token (exit {})", o.code),
+                &o,
+            ),
         );
     }
     // A rotated osh token must not leave a stale file behind.
@@ -592,7 +610,7 @@ fn check_token(cfg: &Config, home: &Path, shell: &dyn Shell) -> Check {
 fn secret_names(cfg: &Config, shell: &dyn Shell) -> Result<BTreeSet<String>, String> {
     match shell.run(&cfg.osh.program, &["mcp", "secret", "list"], false) {
         Ok(o) if o.code == 0 => Ok(o.stdout.lines().map(|l| l.trim().to_string()).collect()),
-        Ok(o) => Err(format!("`osh mcp secret list` exited with {}", o.code)),
+        Ok(o) => Err(exited("mcp secret list", &o)),
         Err(e) => Err(could_not_run_osh(&e)),
     }
 }
@@ -843,7 +861,7 @@ fn check_shares(cfg: &Config, home: &Path, shell: &dyn Shell, opts: &SetupOpts) 
         false,
     ) {
         Ok(o) if o.code == 0 => o.stdout,
-        Ok(_) => return Check::needs_you(N, manual),
+        Ok(o) => return Check::needs_you(N, with_stderr(manual, &o)),
         Err(e) => return Check::failed(N, could_not_run_osh(&e)),
     };
     let mut roots: Vec<&str> = current
@@ -869,7 +887,7 @@ fn check_shares(cfg: &Config, home: &Path, shell: &dyn Shell, opts: &SetupOpts) 
         let args: Vec<&str> = step.iter().map(String::as_str).collect();
         match shell.run(&cfg.osh.program, &args, false) {
             Ok(o) if o.code == 0 => {}
-            Ok(_) => return Check::needs_you(N, manual),
+            Ok(o) => return Check::needs_you(N, with_stderr(manual, &o)),
             Err(e) => return Check::failed(N, could_not_run_osh(&e)),
         }
     }
@@ -1002,18 +1020,21 @@ mod tests {
         Output {
             code: 0,
             stdout: "MCP server: on, listening on 127.0.0.1:17800, 0 clients\n".into(),
+            ..Default::default()
         }
     }
     fn off() -> Output {
         Output {
             code: 0,
             stdout: "MCP server: off\n".into(),
+            ..Default::default()
         }
     }
     fn out(s: &str) -> Output {
         Output {
             code: 0,
             stdout: s.into(),
+            ..Default::default()
         }
     }
     fn good_options() -> FakeOptions {
@@ -1053,6 +1074,7 @@ mod tests {
         Output {
             code: 1,
             stdout: "MISSING  openshell  (osh setup installs it)\nok       ssh\n".into(),
+            ..Default::default()
         }
     }
 
@@ -1118,6 +1140,7 @@ mod tests {
             vec![Output {
                 code: 1,
                 stdout: String::new(),
+                ..Default::default()
             }],
         );
         let cs = run_setup(&c, d.path(), &sh, &opts(false, true), &good_options()).await;
@@ -1803,6 +1826,7 @@ mod tests {
             vec![Output {
                 code: 2,
                 stdout: String::new(),
+                ..Default::default()
             }],
         );
         let cs = run_setup(&c, d.path(), &sh, &opts(false, true), &good_options()).await;
