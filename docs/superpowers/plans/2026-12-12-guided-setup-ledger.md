@@ -1,0 +1,9 @@
+# Guided setup ledger
+
+- Task 1: DONE. SPIKE=stdin
+  - `osh --version` = `osh 0.8.0`; `oh-my-openshell` tag `v0.8.0` (match).
+  - `tui/src/mcpcmd.rs:558` `provider_add_cmd` gets keys from `osh_core::ops::provider_keys` (providers/claude-code.yaml: `CLAUDE_CODE_OAUTH_TOKEN`) and calls `read_hidden` per key (line 571 area).
+  - `tui/src/mcpcmd.rs:460-467` `read_hidden`: when stdin is not a terminal it does `stdin().read_line` and returns before printing any prompt (the prompt is printed at line 468, terminal only).
+  - `tui/src/mcpcmd.rs:575-578`: value trimmed; empty gives `... is empty; nothing was created`, exit 2. A `provider_keys` error (e.g. provider already exists) gives exit 1.
+  - Binary strings: "input is hidden" count 2; "(the credential is asked for, never an argument)" present.
+  - Result: piped stdin works, one line per key, no prompt printed.
