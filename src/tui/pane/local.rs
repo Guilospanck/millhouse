@@ -25,6 +25,10 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
 /// Run `program` in a pty. Sends `(conn, Connected)`, then `(conn, Output)` per
 /// read, then `(conn, Exit(code))`. Dropping the returned sender kills the child.
 /// Must be called inside a tokio runtime.
+///
+/// `Exit` waits up to 500 ms for the reader to see the end of the pty, then goes anyway (a
+/// grandchild can hold the pty open): output read after that arrives after `Exit`, and a
+/// receiver that stops at `Exit` drops it.
 pub fn spawn_local(
     program: &Path,
     args: &[&str],
@@ -40,27 +44,39 @@ pub fn spawn_local(
     cmd.env("TERM", "xterm-256color");
     let mut child = pair.slave.spawn_command(cmd).map_err(io_err)?;
     drop(pair.slave);
-    let mut reader = pair.master.try_clone_reader().map_err(io_err)?;
-    let mut writer = pair.master.take_writer().map_err(io_err)?;
+    let ends = pair
+        .master
+        .try_clone_reader()
+        .and_then(|r| Ok((r, pair.master.take_writer()?)));
+    let (mut reader, mut writer) = match ends {
+        Ok(ends) => ends,
+        Err(e) => {
+            // Nobody would ever reap it otherwise.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io_err(e));
+        }
+    };
     let mut killer = child.clone_killer();
     let pid = child.process_id().map(|p| p as i32);
     let master = pair.master;
 
-    let _ = tx.try_send((conn, PaneEv::Connected));
-
     let (read_done_tx, read_done) = std::sync::mpsc::channel::<()>();
     let out = tx.clone();
     std::thread::spawn(move || {
-        let mut buf = vec![0u8; 8192];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if out
-                        .blocking_send((conn, PaneEv::Output(buf[..n].to_vec())))
-                        .is_err()
-                    {
-                        break;
+        // Waits for room, so `Connected` is never dropped and comes before any output.
+        if out.blocking_send((conn, PaneEv::Connected)).is_ok() {
+            let mut buf = vec![0u8; 8192];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if out
+                            .blocking_send((conn, PaneEv::Output(buf[..n].to_vec())))
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                 }
             }
@@ -78,6 +94,17 @@ pub fn spawn_local(
         let _ = exited_tx.send(());
     });
 
+    // Writes block when the child does not read, so they run on their own thread, not on
+    // the runtime. The thread ends (dropping the writer) when `typed` is dropped below.
+    let (typed, typed_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        for b in typed_rx {
+            if writer.write_all(&b).and_then(|_| writer.flush()).is_err() {
+                break;
+            }
+        }
+    });
+
     let (ftx, mut frames) = mpsc::channel::<Frame>(64);
     tokio::spawn(async move {
         loop {
@@ -85,7 +112,7 @@ pub fn spawn_local(
                 _ = &mut exited => break,
                 f = frames.recv() => match f {
                     Some(Frame::Bytes(b)) => {
-                        let _ = writer.write_all(&b).and_then(|_| writer.flush());
+                        let _ = typed.send(b);
                     }
                     Some(Frame::Resize(c, r)) => {
                         let _ = master.resize(pty_size((c, r)));
@@ -113,7 +140,7 @@ pub fn spawn_local(
                 },
             }
         }
-        // The master and writer drop here, closing the pty.
+        // The master drops here and `typed` with it, which ends the writer thread.
     });
     Ok(ftx)
 }
@@ -235,6 +262,24 @@ mod tests {
                 .await
                 .unwrap();
             assert!(code.is_some());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn connected_waits_for_room_instead_of_being_dropped() {
+        timeout(Duration::from_secs(10), async {
+            let (tx, mut rx) = mpsc::channel(1);
+            // the channel is full before the pane starts
+            tx.send((99, PaneEv::Exit(None))).await.unwrap();
+            let _in =
+                spawn_local(Path::new("/bin/sh"), &["-c", "printf hi"], (80, 24), 7, tx).unwrap();
+            assert_eq!(rx.recv().await, Some((99, PaneEv::Exit(None))));
+            assert_eq!(rx.recv().await, Some((7, PaneEv::Connected)));
+            let (out, code) = collect(&mut rx).await;
+            assert!(String::from_utf8_lossy(&out).contains("hi"));
+            assert_eq!(code, Some(Some(0)));
         })
         .await
         .unwrap();
