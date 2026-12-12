@@ -14,6 +14,7 @@ use std::time::Instant;
 
 mod board;
 mod bottom;
+pub(crate) use bottom::fit_hint;
 mod details;
 mod left;
 pub use left::project_names;

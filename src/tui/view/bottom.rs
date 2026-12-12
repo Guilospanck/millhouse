@@ -168,7 +168,7 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect, screen: Screen) {
 
 /// The hint pairs that fit in `room` columns: pairs are dropped from the front, so the
 /// last ones (`? keys`, `esc close`) stay. Empty when not even the last fits.
-fn fit_hint(pairs: &[(&'static str, &'static str)], room: usize) -> Vec<Span<'static>> {
+pub(crate) fn fit_hint(pairs: &[(&'static str, &'static str)], room: usize) -> Vec<Span<'static>> {
     for first in 0..pairs.len() {
         let mut hint = vec![];
         for (i, (k, w)) in pairs[first..].iter().enumerate() {

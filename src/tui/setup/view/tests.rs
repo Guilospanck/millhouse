@@ -1,0 +1,298 @@
+use super::*;
+use crate::setup::guided::NeedsYou;
+use crate::setup_state::{Ran, SetupState, StepId, StepResult};
+use crate::tui::pane::Pane;
+use crate::tui::setup::model::{Row, StepView, Then};
+use crate::tui::theme::{self, paint};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::buffer::Buffer;
+use time::OffsetDateTime;
+use time::UtcOffset;
+use time::format_description::well_known::Rfc3339;
+
+const SCREENS: &str = include_str!("../../../../tests/fixtures/setup-screens.txt");
+
+/// The 34 rows of block `letter` of the mockup file.
+fn block(letter: char) -> Vec<String> {
+    let mark = format!("=== {letter} ");
+    let mut lines = SCREENS.lines();
+    lines.find(|l| l.starts_with(&mark)).expect("block");
+    lines.take(34).map(str::to_string).collect()
+}
+
+fn render(g: &Guided, w: u16, h: u16) -> (Buffer, Option<Rect>) {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    let mut rect = None;
+    term.draw(|f| rect = draw(f, g)).unwrap();
+    (term.backend().buffer().clone(), rect)
+}
+
+fn row(b: &Buffer, y: u16) -> String {
+    (0..b.area.width)
+        .map(|x| b[(x, y)].symbol().to_string())
+        .collect()
+}
+
+fn same_as(letter: char, b: &Buffer, skip: &[(u16, u16)]) {
+    for (y, want) in block(letter).iter().enumerate() {
+        let got = row(b, y as u16);
+        let mut want: Vec<char> = want.chars().collect();
+        let mut got: Vec<char> = got.chars().collect();
+        for (sx, sy) in skip {
+            if *sy as usize == y {
+                want[*sx as usize] = '?';
+                got[*sx as usize] = '?';
+            }
+        }
+        let (want, got): (String, String) = (want.into_iter().collect(), got.into_iter().collect());
+        assert_eq!(got, want, "block {letter}, row {y}");
+    }
+}
+
+fn at() -> OffsetDateTime {
+    OffsetDateTime::parse("2026-12-12T18:04:00Z", &Rfc3339).unwrap()
+}
+
+fn state(passed: &[StepId]) -> SetupState {
+    let mut s = SetupState::default();
+    for id in passed {
+        s.steps.insert(*id, StepResult::Passed { at: at() });
+    }
+    s
+}
+
+fn guided(passed: &[StepId]) -> Guided {
+    let (mut g, _) = Guided::new(&state(passed), None, Then::OpenBoard, 7878);
+    g.tz = UtcOffset::UTC;
+    g
+}
+
+fn first(n: usize) -> Vec<StepId> {
+    StepId::REQUIRED[..n].to_vec()
+}
+
+fn pane_state() -> Guided {
+    let mut g = guided(&[]);
+    g.current = Row::Step(StepId::OshSandboxes);
+    g.shown = g.current;
+    g.views.insert(
+        StepId::OshSandboxes,
+        StepView::NeedsYou(NeedsYou::RunOshSetup {
+            missing: "openshell".into(),
+        }),
+    );
+    let mut p = Pane::new((78, 23));
+    let text = [
+        "$ osh setup",
+        "MISSING  openshell  (osh setup installs it)",
+        "MISSING  container runtime",
+        "ok       ssh",
+        "ok       tmux",
+        "",
+        "Install OpenShell now? [y/N] y",
+        "==> Installing openshell",
+        "==> Pouring openshell bottle",
+        "ok       openshell",
+        "Install the container runtime now? [y/N] ",
+    ]
+    .join("\r\n");
+    p.parser.process(text.as_bytes());
+    g.pane = Some(p);
+    g.pane_running = true;
+    g.in_pane = true;
+    g.tick = 2;
+    g
+}
+
+#[test]
+fn welcome_matches_the_mockup() {
+    let g = guided(&[]);
+    let (b, rect) = render(&g, 120, 34);
+    same_as('a', &b, &[]);
+    assert_eq!(rect, None);
+}
+
+#[test]
+fn osh_setup_pane_matches_the_mockup() {
+    let g = pane_state();
+    let (b, _) = render(&g, 120, 34);
+    // the cursor cell: after "[y/N] " on pane row 10
+    same_as('b', &b, &[(38 + 41, 17)]);
+}
+
+#[test]
+fn claude_token_matches_the_mockup() {
+    let mut g = guided(&first(3));
+    g.views.insert(
+        StepId::ClaudeAgents,
+        StepView::NeedsYou(NeedsYou::ClaudeToken),
+    );
+    g.token_focus = true;
+    g.token.paste(&"x".repeat(24));
+    let (b, _) = render(&g, 120, 34);
+    same_as('c', &b, &[]);
+}
+
+#[test]
+fn connect_your_claude_matches_the_mockup() {
+    let mut g = guided(&first(5));
+    g.views.insert(
+        StepId::ConnectClaude,
+        StepView::NeedsYou(NeedsYou::NotConnected { why: None }),
+    );
+    let (b, _) = render(&g, 120, 34);
+    same_as('d', &b, &[]);
+}
+
+#[test]
+fn failed_on_resume_matches_the_mockup() {
+    let mut s = state(&[StepId::OshSandboxes]);
+    s.steps.insert(
+        StepId::OshMcp,
+        StepResult::Failed {
+            at: at(),
+            error: "osh's MCP server is still off after `osh mcp start`".into(),
+            ran: vec![
+                Ran {
+                    cmd: "osh mcp status".into(),
+                    note: "MCP server: off".into(),
+                },
+                Ran {
+                    cmd: "osh mcp start --yes".into(),
+                    note: String::new(),
+                },
+                Ran {
+                    cmd: "osh mcp status".into(),
+                    note: "MCP server: off".into(),
+                },
+            ],
+        },
+    );
+    let (mut g, _) = Guided::new(&s, None, Then::OpenBoard, 7878);
+    g.tz = UtcOffset::UTC;
+    let (b, _) = render(&g, 120, 34);
+    same_as('e', &b, &[]);
+}
+
+#[test]
+fn done_matches_the_mockup() {
+    let mut s = state(&StepId::REQUIRED);
+    s.steps
+        .insert(StepId::ConnectClaude, StepResult::Skipped { at: at() });
+    let (mut g, _) = Guided::new(&s, None, Then::OpenBoard, 7878);
+    g.tz = UtcOffset::UTC;
+    assert_eq!(g.shown, Row::Done);
+    let (b, _) = render(&g, 120, 34);
+    same_as('f', &b, &[]);
+}
+
+fn find(b: &Buffer, needle: &str) -> (u16, u16) {
+    for y in 0..b.area.height {
+        let r: Vec<String> = (0..b.area.width)
+            .map(|x| b[(x, y)].symbol().to_string())
+            .collect();
+        let line = r.concat();
+        if let Some(i) = line.find(needle) {
+            let x = line[..i].chars().count() as u16;
+            return (x, y);
+        }
+    }
+    panic!("{needle:?} not on screen");
+}
+
+#[test]
+fn glyph_and_frame_colours() {
+    let mut g = guided(&first(1));
+    g.views
+        .insert(StepId::OshMcp, StepView::NeedsYou(NeedsYou::ClaudeToken));
+    g.views.insert(
+        StepId::Attachments,
+        StepView::Failed {
+            error: "no".into(),
+            at: at(),
+            ran: vec![],
+            earlier: false,
+        },
+    );
+    g.views.insert(StepId::MillhouseServer, StepView::Running);
+    g.current = Row::Step(StepId::OshMcp);
+    g.shown = g.current;
+    let (b, _) = render(&g, 120, 34);
+    let fg = |x: u16, y: u16| b[(x, y)].fg;
+    assert_eq!(fg(3, 2), paint(theme::DONE), "done glyph");
+    assert_eq!(fg(3, 3), paint(theme::NEEDS_YOU), "needs you glyph");
+    assert_eq!(fg(3, 4), paint(theme::FAILED), "failed glyph");
+    assert_eq!(fg(3, 6), paint(theme::WORKING), "working glyph");
+    // the selected row's background
+    assert_eq!(b[(10, 3)].bg, paint(theme::SELECTION));
+    assert_ne!(b[(10, 2)].bg, paint(theme::SELECTION));
+    // frames
+    assert_eq!(fg(0, 0), paint(theme::FRAME));
+    assert_eq!(fg(34, 0), paint(theme::FRAME_FOCUS));
+    // commands in the body
+    g.views.insert(
+        StepId::ClaudeAgents,
+        StepView::NeedsYou(NeedsYou::ClaudeToken),
+    );
+    g.views
+        .insert(StepId::OshMcp, StepView::Passed { note: None });
+    g.views
+        .insert(StepId::Attachments, StepView::Passed { note: None });
+    g.current = Row::Step(StepId::ClaudeAgents);
+    g.shown = g.current;
+    g.token_focus = true;
+    let (b, _) = render(&g, 120, 34);
+    let (x, y) = find(&b, "claude setup-token");
+    assert_eq!(b[(x, y)].fg, paint(theme::CODE));
+}
+
+#[test]
+fn the_token_is_never_drawn() {
+    let mut g = guided(&first(3));
+    g.views.insert(
+        StepId::ClaudeAgents,
+        StepView::NeedsYou(NeedsYou::ClaudeToken),
+    );
+    g.token_focus = true;
+    g.token.paste("sk-ant-oat01-SECRET");
+    let (b, _) = render(&g, 120, 34);
+    for y in 0..34 {
+        assert!(!row(&b, y).contains("SECRET"), "row {y}");
+        assert!(!row(&b, y).contains("sk-ant-oat01-S"), "row {y}");
+    }
+    assert!(row(&b, 10).contains(&"•".repeat(19)));
+}
+
+#[test]
+fn a_narrow_terminal_hides_the_list() {
+    let g = guided(&[]);
+    let (b, _) = render(&g, 60, 34);
+    assert!(!row(&b, 0).contains("╭ setup"));
+    assert!(row(&b, 0).contains("welcome to millhouse"));
+}
+
+#[test]
+fn a_tiny_terminal_shows_one_line() {
+    let g = guided(&[]);
+    let (b, rect) = render(&g, 30, 8);
+    assert!(row(&b, 0).contains("make the window larger"));
+    assert_eq!(rect, None);
+}
+
+#[test]
+fn draw_returns_the_pane_rect() {
+    let g = pane_state();
+    let (_, rect) = render(&g, 120, 34);
+    assert_eq!(rect, Some(Rect::new(38, 7, 78, 23)));
+}
+
+#[test]
+fn the_help_box_lists_the_keys() {
+    let mut g = guided(&[]);
+    g.help = true;
+    let (b, _) = render(&g, 120, 34);
+    let (_, y) = find(&b, "look at another step");
+    assert!(row(&b, y).contains("j/k"));
+    find(&b, "leave the pane");
+}
