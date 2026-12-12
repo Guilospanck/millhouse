@@ -48,23 +48,34 @@ impl ProviderAdd for Provider {
     }
 }
 
-struct Server(Arc<AtomicU32>);
+/// Running once started. With a gate, `start` says it began, then waits for the gate.
+struct Server {
+    starts: Arc<AtomicU32>,
+    gate: Option<std::sync::Mutex<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+}
 impl ServerStart for Server {
     fn running(&self, _: &Path) -> bool {
-        false
+        self.starts.load(Ordering::SeqCst) > 0
     }
     fn start(&self, _: &Path) -> Result<(), String> {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        if let Some(g) = &self.gate {
+            let g = g.lock().unwrap();
+            let _ = g.0.send(());
+            let _ = g.1.recv_timeout(LIMIT);
+        }
+        self.starts.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
 
-struct Claude;
+/// Registered once added, as the real `claude mcp add-json` does.
+struct Claude(AtomicBool);
 impl ClaudeLink for Claude {
     fn registered(&self, _: &Path) -> Result<bool, String> {
-        Ok(false)
+        Ok(self.0.load(Ordering::SeqCst))
     }
     fn add(&self, _: &Path) -> Result<String, String> {
+        self.0.store(true, Ordering::SeqCst);
         Ok("added".into())
     }
 }
@@ -98,8 +109,11 @@ fn rig(home: &Path, body: &str) -> Rig {
         probe: Arc::new(FakeProbe::default()),
         options: Flip(added.clone()),
         provider: Box::new(Provider(added)),
-        server: Box::new(Server(Arc::new(AtomicU32::new(0)))),
-        claude: Box::new(Claude),
+        server: Box::new(Server {
+            starts: Arc::new(AtomicU32::new(0)),
+            gate: None,
+        }),
+        claude: Box::new(Claude(AtomicBool::new(false))),
     });
     Rig {
         env,
@@ -132,6 +146,63 @@ fn screen(t: &Terminal<TestBackend>) -> String {
     s
 }
 
+/// A `TestBackend` that keeps the screen of every draw, so a test can look at screens
+/// that are gone by the time `drive` returns.
+struct Recording {
+    inner: TestBackend,
+    screens: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl ratatui::backend::Backend for Recording {
+    type Error = <TestBackend as ratatui::backend::Backend>::Error;
+    fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
+    where
+        I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+    {
+        self.inner.draw(content)
+    }
+    fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+        self.inner.hide_cursor()
+    }
+    fn show_cursor(&mut self) -> Result<(), Self::Error> {
+        self.inner.show_cursor()
+    }
+    fn get_cursor_position(&mut self) -> Result<ratatui::layout::Position, Self::Error> {
+        self.inner.get_cursor_position()
+    }
+    fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+        &mut self,
+        p: P,
+    ) -> Result<(), Self::Error> {
+        self.inner.set_cursor_position(p)
+    }
+    fn clear(&mut self) -> Result<(), Self::Error> {
+        self.inner.clear()
+    }
+    fn clear_region(&mut self, t: ratatui::backend::ClearType) -> Result<(), Self::Error> {
+        self.inner.clear_region(t)
+    }
+    fn size(&self) -> Result<ratatui::layout::Size, Self::Error> {
+        self.inner.size()
+    }
+    fn window_size(&mut self) -> Result<ratatui::backend::WindowSize, Self::Error> {
+        self.inner.window_size()
+    }
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.inner.flush()?;
+        let b = self.inner.buffer();
+        let mut s = String::new();
+        for y in 0..b.area.height {
+            for x in 0..b.area.width {
+                s.push_str(b[(x, y)].symbol());
+            }
+            s.push('\n');
+        }
+        self.screens.lock().unwrap().push(s);
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn drive_walks_a_fresh_mac_to_done() {
     timeout(LIMIT, async {
@@ -148,8 +219,12 @@ async fn drive_walks_a_fresh_mac_to_done() {
         );
         r.shell.script("mcp start --yes", vec![out(0, "")]);
         r.shell.script("mcp token", vec![out(0, "osh-secret\n")]);
+        r.shell.script(
+            "config get mcp.share_roots",
+            vec![out(0, "\n"), out(0, &format!("{dir}\n"))],
+        );
         r.shell
-            .script("config get mcp.share_roots", vec![out(0, "\n")]);
+            .script("config get mcp.allow_share", vec![out(0, "true\n")]);
         r.shell
             .script("config set mcp.allow_share true", vec![out(0, "")]);
         r.shell.script(
@@ -201,6 +276,31 @@ async fn drive_walks_a_fresh_mac_to_done() {
         ));
         let file = std::fs::read_to_string(r.home.join("setup-state.json")).unwrap();
         assert!(!file.contains("secretsecret"), "{file}");
+        // the next start checks every step again, Claude's registration too, and is done
+        let (tx, rx) = mpsc::channel(64);
+        let (itx, mut irx) = mpsc::unbounded_channel();
+        let run = drive(
+            &mut term,
+            rx,
+            r.env.clone(),
+            None,
+            Then::Continue,
+            std::future::pending(),
+            Some(itx),
+        );
+        let script = async {
+            assert_eq!(idle(&mut irx).await, Row::Done);
+            tx.send(press(KeyCode::Enter)).await.unwrap();
+        };
+        let (end, ()) = tokio::join!(run, script);
+        assert_eq!(end.unwrap(), GuidedEnd::Done);
+        let st = SetupState::load(&r.home);
+        for s in StepId::ALL {
+            assert!(
+                matches!(st.steps.get(&s), Some(StepResult::Passed { .. })),
+                "{s:?} after the recheck"
+            );
+        }
     })
     .await
     .unwrap();
@@ -225,7 +325,12 @@ async fn drive_runs_osh_setup_in_the_pane_then_rechecks() {
                 out(0, "ok\n"),
             ],
         );
-        let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        let screens = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut term = Terminal::new(Recording {
+            inner: TestBackend::new(120, 34),
+            screens: screens.clone(),
+        })
+        .unwrap();
         let (tx, rx) = mpsc::channel(64);
         let (itx, mut irx) = mpsc::unbounded_channel();
         let run = drive(
@@ -241,6 +346,31 @@ async fn drive_runs_osh_setup_in_the_pane_then_rechecks() {
             tx.send(press(KeyCode::Enter)).await.unwrap();
             tx.send(press(KeyCode::Enter)).await.unwrap();
             assert_eq!(idle(&mut irx).await, Row::Step(StepId::OshSandboxes));
+            // the prompt is drawn in the pane's box before it is answered
+            timeout(LIMIT, async {
+                loop {
+                    let drawn = screens.lock().unwrap().iter().any(|s| {
+                        s.lines()
+                            .any(|l| l.contains("│ │ Install?") || l.contains("│ Install?"))
+                    });
+                    if drawn {
+                        break;
+                    }
+                    // a draw follows every pane event and the spinner's tick
+                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the pane's prompt was never drawn");
+            assert!(
+                screens
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.contains("╭ osh setup ")),
+                "no pane box"
+            );
             tx.send(press(KeyCode::Char('y'))).await.unwrap();
             tx.send(press(KeyCode::Enter)).await.unwrap();
             assert_eq!(idle(&mut irx).await, Row::Step(StepId::OshMcp));
@@ -451,6 +581,56 @@ async fn a_failed_step_is_kept_for_next_time() {
             }
             other => panic!("{other:?}"),
         }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn quit_waits_for_a_running_step_and_saves_it() {
+    timeout(LIMIT, async {
+        let d = tempfile::tempdir().unwrap();
+        let mut r = rig(d.path(), "exit 0");
+        let (began_tx, began) = std::sync::mpsc::channel();
+        let (release, gate_rx) = std::sync::mpsc::channel();
+        Arc::get_mut(&mut r.env).unwrap().server = Box::new(Server {
+            starts: Arc::new(AtomicU32::new(0)),
+            gate: Some(std::sync::Mutex::new((began_tx, gate_rx))),
+        });
+        let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        let (tx, rx) = mpsc::channel(64);
+        let run = drive(
+            &mut term,
+            rx,
+            r.env.clone(),
+            Some(StepId::MillhouseServer),
+            Then::Continue,
+            std::future::pending(),
+            None,
+        );
+        let script = async {
+            tx.send(press(KeyCode::Enter)).await.unwrap();
+            // the start is under way on its worker
+            let began = tokio::task::spawn_blocking(move || began.recv_timeout(LIMIT));
+            began.await.unwrap().expect("start never began");
+            tx.send(press(KeyCode::Char('q'))).await.unwrap();
+            // let the loop take the q (it is in this task) before the start ends
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            release.send(()).unwrap();
+        };
+        let (end, ()) = tokio::join!(run, script);
+        assert_eq!(end.unwrap(), GuidedEnd::Quit);
+        let st = SetupState::load(&r.home);
+        assert!(
+            matches!(
+                st.steps.get(&StepId::MillhouseServer),
+                Some(StepResult::Passed { .. })
+            ),
+            "{:?}",
+            st.steps
+        );
     })
     .await
     .unwrap();

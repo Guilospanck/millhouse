@@ -36,6 +36,10 @@ const PANE_SIZE: (u16, u16) = (78, 23);
 /// How long the end of the setup waits for `osh setup` to be killed (its pane's SIGHUP,
 /// then SIGKILL after 200 ms, run in a task that needs this runtime alive to do it).
 const PANE_EXIT_WAIT: Duration = Duration::from_secs(1);
+/// How long the end of the setup waits for a step job still running, so a step that just
+/// passed or failed is still saved. A longer job (its osh call has its own limit) is left
+/// to finish on its own: nothing is saved for it, and the next start checks that step again.
+const WORK_EXIT_WAIT: Duration = Duration::from_secs(2);
 
 /// Run the guided setup on the real terminal until it is done or the owner quits.
 pub async fn run_guided(
@@ -127,6 +131,8 @@ impl<O: OptionsSource + Send + Sync + 'static> Loop<O> {
                 Effect::Run(s, j) => self.queue.push_back(Work::Run(s, j)),
                 Effect::StoreToken(t) => self.queue.push_back(Work::Store(t)),
                 Effect::RunPane(_) => self.run_pane(g),
+                // A small file, written in place: kept on this thread so records land in
+                // order (each one reads the file, changes one step and writes it back).
                 Effect::Record(step, result) => {
                     if let Err(e) = setup_state::record(&self.env.home, step, result) {
                         g.flash = Some(format!("could not save setup's progress: {e}"));
@@ -222,7 +228,7 @@ where
     let state = SetupState::load(&env.home);
     let (mut g, fx) = Guided::new(&state, start, then, env.cfg.port);
     let (results, mut results_rx) = mpsc::unbounded_channel();
-    // Spare room: the pty reader sends `Connected` with `try_send`.
+    // Room for a burst of pty output before the loop reads it.
     let (pane_tx, mut pane_rx) = mpsc::channel(256);
     let mut lp = Loop {
         env,
@@ -289,6 +295,17 @@ where
     }
     .await;
     close_pane(&mut g, &mut pane_rx).await;
+    if lp.running
+        && let Ok(Some((step, job, report))) =
+            tokio::time::timeout(WORK_EXIT_WAIT, results_rx.recv()).await
+    {
+        // Only its record: the screen is gone, so nothing else is started.
+        for e in g.report(step, job, report, OffsetDateTime::now_utc()) {
+            if let Effect::Record(step, result) = e {
+                let _ = setup_state::record(&lp.env.home, step, result);
+            }
+        }
+    }
     end
 }
 
