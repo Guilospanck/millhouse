@@ -11,8 +11,8 @@ use millhouse::setup::{
     RealOptions, RealProbe, RealShell, SetupOpts, all_clear, render, run_setup,
 };
 use millhouse::setup_state::{
-    Need, StepId, StepResult, finish_question, not_finished_text, quick_check, record,
-    record_checks,
+    Missing, Need, SetupState, StepId, StepResult, finish_question, not_finished_text, quick_check,
+    record, record_checks,
 };
 use millhouse::stop::OSH_NOTE;
 use millhouse::store::Store;
@@ -323,25 +323,154 @@ fn path_var() -> Option<std::ffi::OsString> {
     std::env::var_os("PATH")
 }
 
+/// What the gate needs from the world; tests script it.
+trait GateIo {
+    /// The quick check, now.
+    fn check(&self, need: Need) -> Option<Missing>;
+    fn interactive(&self) -> bool;
+    /// Ask a `[Y/n]` question.
+    fn ask(&mut self, question: &str) -> bool;
+    /// No step was ever recorded (a first run).
+    fn fresh(&self) -> bool;
+    async fn guided(&mut self, start: Option<StepId>, then: Then) -> std::io::Result<GuidedEnd>;
+}
+
+/// The gate on the real terminal and home.
+struct RealGate<'a> {
+    home: &'a Path,
+}
+
+impl GateIo for RealGate<'_> {
+    fn check(&self, need: Need) -> Option<Missing> {
+        quick_check(self.home, need, path_var().as_deref())
+    }
+    fn interactive(&self) -> bool {
+        interactive()
+    }
+    fn ask(&mut self, question: &str) -> bool {
+        ask_yes(question)
+    }
+    fn fresh(&self) -> bool {
+        SetupState::load(self.home).steps.is_empty()
+    }
+    async fn guided(&mut self, start: Option<StepId>, then: Then) -> std::io::Result<GuidedEnd> {
+        run_guided(self.home, None, start, then).await
+    }
+}
+
+/// How a command got past the gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gated {
+    /// Setup was already done.
+    Passed,
+    /// The guided setup ran (and setup is done now).
+    AfterGuided,
+}
+
 /// The quick check before a command. Missing a step, in a terminal, the owner may finish
-/// setup now; any other way it says what is missing and fails.
-async fn gate(home: &Path, need: Need, then: Then) -> Result<(), ExitCode> {
-    let Some(mut m) = quick_check(home, need, path_var().as_deref()) else {
-        return Ok(());
+/// setup now: plain `millhouse` (`plain`) opens the guided setup at once (on its welcome
+/// screen on a first run), every other command asks first. Any other way it says what is
+/// missing and fails.
+async fn gate<G: GateIo>(
+    io: &mut G,
+    need: Need,
+    then: Then,
+    plain: bool,
+) -> Result<Gated, ExitCode> {
+    let Some(mut m) = io.check(need) else {
+        return Ok(Gated::Passed);
     };
-    if interactive() && ask_yes(&finish_question(&m)) {
-        match run_guided(home, None, Some(m.step), then).await {
-            Ok(GuidedEnd::Done) => return Ok(()),
+    if io.interactive() && (plain || io.ask(&finish_question(&m))) {
+        let start = if plain && io.fresh() {
+            None
+        } else {
+            Some(m.step)
+        };
+        match io.guided(start, then).await {
+            Ok(GuidedEnd::Done) => return Ok(Gated::AfterGuided),
             Ok(GuidedEnd::Quit) => {}
             Err(e) => eprintln!("millhouse: {e}"),
         }
-        // Quitting runs nothing; it says what is missing now, not before the setup.
-        if let Some(now) = quick_check(home, need, path_var().as_deref()) {
-            m = now;
+        // Quitting runs nothing; it says what is missing now, not before the setup. Quit
+        // with every needed step done (on the optional last one, say) is done.
+        match io.check(need) {
+            None => return Ok(Gated::AfterGuided),
+            Some(now) => m = now,
         }
     }
     eprintln!("{}", not_finished_text(&m));
     Err(ExitCode::FAILURE)
+}
+
+/// A foreground `serve` whose gate ran the guided setup finds the server already running:
+/// the setup's last step started it in the background. Says so instead of failing on the
+/// serve lock. `running` (the server's port, when it runs) is asked only for that command.
+fn serving_in_background(
+    c: Option<&Command>,
+    gated: Gated,
+    running: impl FnOnce() -> Option<Option<u16>>,
+) -> Option<String> {
+    let foreground = matches!(
+        c,
+        Some(Command::Serve {
+            detach: false,
+            detached: false,
+            ..
+        })
+    );
+    if !foreground || gated != Gated::AfterGuided {
+        return None;
+    }
+    let port = running()?;
+    let at = port.map(|p| format!(" (port {p})")).unwrap_or_default();
+    Some(format!(
+        "the millhouse server is already running in the background{at}; \
+         to run it in this terminal: millhouse stop, then millhouse serve"
+    ))
+}
+
+/// Commands that take SIGINT/SIGTERM/SIGHUP themselves: the board (it restores the
+/// terminal first) and the server (it kills its tunnels first).
+fn own_signals(c: Option<&Command>) -> bool {
+    matches!(c, None | Some(Command::Tui { .. } | Command::Serve { .. }))
+}
+
+/// The exit code a shell gives a process ended by `signal`.
+fn signal_exit_code(signal: i32) -> i32 {
+    128 + signal
+}
+
+/// The guided setup takes SIGINT, SIGTERM and SIGHUP with tokio, which never gives them
+/// back their default (ending the process). For a command that goes on after it and has no
+/// handling of its own (`follow` streams until stopped), end the process on them as the
+/// default would, from a thread with its own small runtime.
+fn exit_on_signal() {
+    let _ = std::thread::Builder::new()
+        .name("signals".into())
+        .spawn(|| {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async {
+                use tokio::signal::unix::{SignalKind, signal};
+                let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
+                    signal(SignalKind::interrupt()),
+                    signal(SignalKind::terminate()),
+                    signal(SignalKind::hangup()),
+                ) else {
+                    return;
+                };
+                let sig = tokio::select! {
+                    _ = int.recv() => libc::SIGINT,
+                    _ = term.recv() => libc::SIGTERM,
+                    _ = hup.recv() => libc::SIGHUP,
+                };
+                std::process::exit(signal_exit_code(sig));
+            });
+        });
 }
 
 /// Start the server in the background when it is not running, and say so.
@@ -1190,8 +1319,20 @@ async fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        if let Err(code) = gate(&home, need, then_of(cli.command.as_ref())).await {
-            return code;
+        let then = then_of(cli.command.as_ref());
+        let plain = cli.command.is_none();
+        let gated = match gate(&mut RealGate { home: &home }, need, then, plain).await {
+            Ok(g) => g,
+            Err(code) => return code,
+        };
+        if let Some(text) = serving_in_background(cli.command.as_ref(), gated, || {
+            config::server_running(&home).then(|| server_port(&home).ok())
+        }) {
+            println!("{text}");
+            return ExitCode::SUCCESS;
+        }
+        if gated == Gated::AfterGuided && !own_signals(cli.command.as_ref()) {
+            exit_on_signal();
         }
     }
     let Some(command) = cli.command else {
@@ -1275,6 +1416,196 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A scripted gate: `checks` are the quick check's answers in turn.
+    struct FakeGate {
+        checks: std::cell::RefCell<std::collections::VecDeque<Option<Missing>>>,
+        tty: bool,
+        answer: bool,
+        fresh: bool,
+        end: GuidedEnd,
+        asked: Vec<String>,
+        started: Vec<Option<StepId>>,
+    }
+
+    impl FakeGate {
+        fn new(checks: Vec<Option<Missing>>, end: GuidedEnd) -> FakeGate {
+            FakeGate {
+                checks: std::cell::RefCell::new(checks.into()),
+                tty: true,
+                answer: true,
+                fresh: false,
+                end,
+                asked: Vec::new(),
+                started: Vec::new(),
+            }
+        }
+    }
+
+    impl GateIo for FakeGate {
+        fn check(&self, _: Need) -> Option<Missing> {
+            self.checks
+                .borrow_mut()
+                .pop_front()
+                .expect("an unscripted check")
+        }
+        fn interactive(&self) -> bool {
+            self.tty
+        }
+        fn ask(&mut self, question: &str) -> bool {
+            self.asked.push(question.to_string());
+            self.answer
+        }
+        fn fresh(&self) -> bool {
+            self.fresh
+        }
+        async fn guided(&mut self, start: Option<StepId>, _: Then) -> std::io::Result<GuidedEnd> {
+            self.started.push(start);
+            Ok(self.end)
+        }
+    }
+
+    fn missing(step: StepId) -> Option<Missing> {
+        Some(Missing {
+            step,
+            why: "not done yet".into(),
+        })
+    }
+
+    #[tokio::test]
+    async fn plain_millhouse_opens_the_welcome_on_a_first_run_without_asking() {
+        let mut io = FakeGate::new(vec![missing(StepId::OshSandboxes)], GuidedEnd::Done);
+        io.fresh = true;
+        let r = gate(&mut io, Need::All, Then::OpenBoard, true).await;
+        assert_eq!(r.ok(), Some(Gated::AfterGuided));
+        assert!(io.asked.is_empty(), "{:?}", io.asked);
+        assert_eq!(io.started, vec![None]);
+    }
+
+    #[tokio::test]
+    async fn plain_millhouse_resumes_at_the_missing_step_without_asking() {
+        let mut io = FakeGate::new(vec![missing(StepId::Attachments)], GuidedEnd::Done);
+        let r = gate(&mut io, Need::All, Then::OpenBoard, true).await;
+        assert_eq!(r.ok(), Some(Gated::AfterGuided));
+        assert!(io.asked.is_empty(), "{:?}", io.asked);
+        assert_eq!(io.started, vec![Some(StepId::Attachments)]);
+    }
+
+    #[tokio::test]
+    async fn other_commands_still_ask_first() {
+        let mut io = FakeGate::new(vec![missing(StepId::OshMcp)], GuidedEnd::Done);
+        io.fresh = true;
+        let r = gate(&mut io, Need::All, Then::Continue, false).await;
+        assert_eq!(r.ok(), Some(Gated::AfterGuided));
+        assert_eq!(io.asked.len(), 1);
+        assert!(
+            io.asked[0].contains("Finish it now? [Y/n]"),
+            "{:?}",
+            io.asked
+        );
+        assert_eq!(io.started, vec![Some(StepId::OshMcp)]);
+
+        let mut no = FakeGate::new(vec![missing(StepId::OshMcp)], GuidedEnd::Done);
+        no.answer = false;
+        assert!(
+            gate(&mut no, Need::All, Then::Continue, false)
+                .await
+                .is_err()
+        );
+        assert!(no.started.is_empty());
+    }
+
+    #[tokio::test]
+    async fn without_a_terminal_nothing_opens_even_for_plain_millhouse() {
+        let mut io = FakeGate::new(vec![missing(StepId::OshSandboxes)], GuidedEnd::Done);
+        io.tty = false;
+        assert!(
+            gate(&mut io, Need::All, Then::OpenBoard, true)
+                .await
+                .is_err()
+        );
+        assert!(io.asked.is_empty() && io.started.is_empty());
+    }
+
+    #[tokio::test]
+    async fn quitting_with_nothing_missing_is_done() {
+        let mut io = FakeGate::new(vec![missing(StepId::OshSandboxes), None], GuidedEnd::Quit);
+        let r = gate(&mut io, Need::All, Then::Continue, false).await;
+        assert_eq!(r.ok(), Some(Gated::AfterGuided));
+    }
+
+    #[tokio::test]
+    async fn quitting_with_a_step_missing_fails() {
+        let mut io = FakeGate::new(
+            vec![missing(StepId::OshSandboxes), missing(StepId::ClaudeAgents)],
+            GuidedEnd::Quit,
+        );
+        assert!(
+            gate(&mut io, Need::All, Then::Continue, false)
+                .await
+                .is_err()
+        );
+        assert!(io.checks.borrow().is_empty(), "the re-check ran");
+    }
+
+    #[tokio::test]
+    async fn a_done_setup_passes_without_anything() {
+        let mut io = FakeGate::new(vec![None], GuidedEnd::Quit);
+        let r = gate(&mut io, Need::All, Then::OpenBoard, true).await;
+        assert_eq!(r.ok(), Some(Gated::Passed));
+        assert!(io.asked.is_empty() && io.started.is_empty());
+    }
+
+    fn serve_cmd(detach: bool, detached: bool) -> Command {
+        Command::Serve {
+            tickets_dir: None,
+            detach,
+            detached,
+        }
+    }
+
+    #[test]
+    fn foreground_serve_after_the_guided_setup_points_at_the_background_server() {
+        let fg = serve_cmd(false, false);
+        let t = serving_in_background(Some(&fg), Gated::AfterGuided, || Some(Some(41234)))
+            .expect("a note");
+        assert!(
+            t.contains("already running in the background (port 41234)"),
+            "{t}"
+        );
+        assert!(t.contains("millhouse stop, then millhouse serve"), "{t}");
+        // Not running: serve goes on.
+        assert_eq!(
+            serving_in_background(Some(&fg), Gated::AfterGuided, || None),
+            None
+        );
+        // Setup was already done: the server is not even looked at.
+        let never = || -> Option<Option<u16>> { panic!("looked at the server") };
+        assert_eq!(serving_in_background(Some(&fg), Gated::Passed, never), None);
+        // Other commands never.
+        let bg = serve_cmd(true, false);
+        assert_eq!(
+            serving_in_background(Some(&bg), Gated::AfterGuided, never),
+            None
+        );
+        assert_eq!(serving_in_background(None, Gated::AfterGuided, never), None);
+    }
+
+    #[test]
+    fn signals_end_commands_that_do_not_take_them_themselves() {
+        assert!(own_signals(None));
+        assert!(own_signals(Some(&Command::Tui { computer: None })));
+        assert!(own_signals(Some(&serve_cmd(false, false))));
+        let follow = Command::Follow {
+            ticket_id: "p/T-0001".into(),
+            agent: None,
+        };
+        assert!(!own_signals(Some(&follow)));
+        assert!(!own_signals(Some(&Command::Web { print: true })));
+        assert_eq!(signal_exit_code(libc::SIGINT), 130);
+        assert_eq!(signal_exit_code(libc::SIGTERM), 143);
+        assert_eq!(signal_exit_code(libc::SIGHUP), 129);
+    }
 
     async fn listener() -> (tokio::net::TcpListener, u16) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
