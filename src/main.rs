@@ -10,14 +10,20 @@ use millhouse::runner_state::RunnerStatus;
 use millhouse::setup::{
     RealOptions, RealProbe, RealShell, SetupOpts, all_clear, render, run_setup,
 };
+use millhouse::setup_state::{
+    Need, StepId, StepResult, finish_question, not_finished_text, quick_check, record,
+    record_checks,
+};
 use millhouse::stop::OSH_NOTE;
 use millhouse::store::Store;
 use millhouse::ticket_id::TicketId;
 use millhouse::tui::client::{server_port, server_token};
+use millhouse::tui::setup::model::Then;
+use millhouse::tui::setup::run::{GuidedEnd, run_guided};
 use millhouse::watch;
 use std::io::{IsTerminal, Write};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -29,8 +35,9 @@ use tokio::sync::broadcast;
     about = "Agent-first ticketing: Markdown tickets, MCP, board"
 )]
 struct Cli {
+    /// Without one: the guided setup when it is not finished, then the terminal app.
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -81,6 +88,11 @@ enum Command {
         /// Show the board of this computer from `computers.toml` (default: this Mac).
         #[arg(long, value_name = "NAME")]
         computer: Option<String>,
+    },
+    /// Open the board in the browser (the link carries the token); --print prints the link instead.
+    Web {
+        #[arg(long)]
+        print: bool,
     },
     /// Print the live feed of a ticket (asks the running server).
     Follow {
@@ -246,8 +258,185 @@ fn ask(question: &str) -> bool {
     std::io::stdin().read_line(&mut line).is_ok() && matches!(line.trim(), "y" | "Y" | "yes")
 }
 
+/// Which setup steps a command needs done before it runs; `None`: it runs regardless.
+/// `serve` needs only steps 1 to 4 (step 5 is starting it), so the guided setup's own
+/// `serve --detach` never loops.
+fn need_of(c: Option<&Command>) -> Option<Need> {
+    match c {
+        None
+        | Some(
+            Command::Tui { .. }
+            | Command::Web { .. }
+            | Command::Answer { .. }
+            | Command::Move { .. }
+            | Command::Project { .. }
+            | Command::Follow { .. }
+            | Command::Computers { .. }
+            | Command::Mcp {
+                command: McpCmd::Add,
+                ..
+            },
+        ) => Some(Need::All),
+        Some(Command::Serve {
+            detached: false, ..
+        }) => Some(Need::BeforeServer),
+        Some(
+            Command::Serve { detached: true, .. }
+            | Command::Setup { .. }
+            | Command::Stop
+            | Command::Reset { .. }
+            | Command::Playbook { .. }
+            | Command::Mcp {
+                command: McpCmd::Status { .. } | McpCmd::Remove | McpCmd::Headers { .. },
+                ..
+            },
+        ) => None,
+    }
+}
+
+/// What the guided setup's done screen leads to for this command.
+fn then_of(c: Option<&Command>) -> Then {
+    match c {
+        None | Some(Command::Tui { .. } | Command::Web { .. }) => Then::OpenBoard,
+        Some(_) => Then::Continue,
+    }
+}
+
+/// Both stdin and stdout are terminals.
+fn interactive() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+/// Ask `question` (it carries its own `[Y/n]`); empty, `y` and `yes` are yes.
+fn ask_yes(question: &str) -> bool {
+    print!("{question}");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
+        // End of input is no answer.
+        return false;
+    }
+    matches!(line.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes")
+}
+
+fn path_var() -> Option<std::ffi::OsString> {
+    std::env::var_os("PATH")
+}
+
+/// The quick check before a command. Missing a step, in a terminal, the owner may finish
+/// setup now; any other way it says what is missing and fails.
+async fn gate(home: &Path, need: Need, then: Then) -> Result<(), ExitCode> {
+    let Some(mut m) = quick_check(home, need, path_var().as_deref()) else {
+        return Ok(());
+    };
+    if interactive() && ask_yes(&finish_question(&m)) {
+        match run_guided(home, None, Some(m.step), then).await {
+            Ok(GuidedEnd::Done) => return Ok(()),
+            Ok(GuidedEnd::Quit) => {}
+            Err(e) => eprintln!("millhouse: {e}"),
+        }
+        // Quitting runs nothing; it says what is missing now, not before the setup.
+        if let Some(now) = quick_check(home, need, path_var().as_deref()) {
+            m = now;
+        }
+    }
+    eprintln!("{}", not_finished_text(&m));
+    Err(ExitCode::FAILURE)
+}
+
+/// Start the server in the background when it is not running, and say so.
+fn ensure_server(home: &Path) -> Result<(), String> {
+    if config::server_running(home) {
+        return Ok(());
+    }
+    match mcp_admin::detach(home, None, Duration::from_secs(10)).map_err(|e| e.to_string())? {
+        mcp_admin::Detached::Started { port, .. } => {
+            eprintln!("started the millhouse server in the background (port {port})");
+            Ok(())
+        }
+        mcp_admin::Detached::AlreadyRunning { .. } => Ok(()),
+        mcp_admin::Detached::Failed(reason) => Err(reason),
+    }
+}
+
+/// The board's link with the token in its `#token=` part (never sent to the server).
+fn board_link(port: u16, token: &str) -> String {
+    format!("http://127.0.0.1:{port}/#token={token}")
+}
+
+/// The AppleScript that opens `link` in the default browser.
+fn open_script(link: &str) -> String {
+    format!("open location \"{link}\"\n")
+}
+
+/// Open `link` in the default browser. The link carries the board token, so it goes to
+/// `osascript` on stdin, never as an argument (other users can read command lines).
+fn open_in_browser(link: &str) -> Result<(), String> {
+    const NO: &str = "could not open a browser without putting the token on a command line; run: millhouse web --print";
+    if !cfg!(target_os = "macos") {
+        return Err(NO.into());
+    }
+    match millhouse::exec::run_limited_stdin(
+        "osascript",
+        &["-".to_string()],
+        open_script(link).as_bytes(),
+        Duration::from_secs(10),
+    ) {
+        Ok(c) if c.code == Some(0) && !c.timed_out => Ok(()),
+        _ => Err(NO.into()),
+    }
+}
+
+/// Start the server when needed (a failure is printed; the board shows the server off and
+/// `S` starts it), then open the terminal app.
+async fn open_board(home: &Path) -> std::io::Result<ExitCode> {
+    if let Err(e) = ensure_server(home) {
+        eprintln!("millhouse: {e}");
+    }
+    millhouse::tui::run::run(None).await
+}
+
+async fn web(home: &Path, print: bool) -> std::io::Result<ExitCode> {
+    if let Err(e) = ensure_server(home) {
+        eprintln!("millhouse: {e}");
+        return Ok(ExitCode::FAILURE);
+    }
+    let port = server_port(home)?;
+    // The same characters `mcp headers` allows: nothing that could break out of the
+    // script's quotes. The error names the token file, never the token.
+    mcp_admin::headers(home)?;
+    let token = server_token(home)?;
+    let link = board_link(port, &token);
+    if print {
+        println!("{link}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    match open_in_browser(&link) {
+        Ok(()) => {
+            println!("opened the board: http://127.0.0.1:{port}/");
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(e) => {
+            eprintln!("millhouse: {e}");
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
 async fn setup(yes: bool, tickets_dir: Option<PathBuf>) -> std::io::Result<ExitCode> {
     let home = config::default_home()?;
+    if !yes && interactive() {
+        return match run_guided(&home, tickets_dir, None, Then::OpenBoard).await? {
+            GuidedEnd::Done => open_board(&home).await,
+            GuidedEnd::Quit => Ok(
+                if quick_check(&home, Need::All, path_var().as_deref()).is_none() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                },
+            ),
+        };
+    }
     let cfg = Config::load_or_init(&home, tickets_dir)?;
     let opts = SetupOpts {
         yes,
@@ -261,6 +450,9 @@ async fn setup(yes: bool, tickets_dir: Option<PathBuf>) -> std::io::Result<ExitC
     };
     let checks = run_setup(&cfg, &home, &RealShell, &opts, &options).await;
     print!("{}", render(&checks));
+    if let Err(e) = record_checks(&home, &checks, time::OffsetDateTime::now_utc()) {
+        eprintln!("millhouse: could not save the setup state: {e}");
+    }
     Ok(if all_clear(&checks) {
         ExitCode::SUCCESS
     } else {
@@ -924,6 +1116,16 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
     // starts, so a port in use stops the process before it claims any ticket.
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, cfg.port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    // Step 5 of the setup is a server that started; failing to note it stops nothing.
+    if let Err(e) = record(
+        &home,
+        StepId::MillhouseServer,
+        Some(StepResult::Passed {
+            at: time::OffsetDateTime::now_utc(),
+        }),
+    ) {
+        eprintln!("warning: could not record the server step in the setup state: {e}");
+    }
     // Keep the handle alive for the whole process; a runner that cannot start leaves
     // the board and MCP running.
     let _runner = match runner::start(
@@ -980,7 +1182,34 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    let r = match cli.command {
+    if let Some(need) = need_of(cli.command.as_ref()) {
+        let home = match config::default_home() {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("millhouse: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(code) = gate(&home, need, then_of(cli.command.as_ref())).await {
+            return code;
+        }
+    }
+    let Some(command) = cli.command else {
+        // Without a terminal nothing is opened and no server is started.
+        if !interactive() {
+            eprintln!("millhouse tui needs a terminal");
+            return ExitCode::FAILURE;
+        }
+        return match config::default_home() {
+            Ok(home) => open_board(&home).await,
+            Err(e) => Err(e),
+        }
+        .unwrap_or_else(|e| {
+            eprintln!("millhouse: {e}");
+            ExitCode::FAILURE
+        });
+    };
+    let r = match command {
         Command::Serve {
             tickets_dir,
             detach: true,
@@ -999,7 +1228,20 @@ async fn main() -> ExitCode {
         Command::Answer { ticket_id, text } => answer(&ticket_id, &text).await,
         Command::Move { ticket_id, project } => move_ticket(&ticket_id, &project).await,
         Command::Project { command } => project(command).await,
-        Command::Tui { computer } => millhouse::tui::run::run(computer).await,
+        Command::Tui { computer } => {
+            // Without a terminal `run` says so; no server is started for that.
+            if interactive()
+                && let Ok(home) = config::default_home()
+                && let Err(e) = ensure_server(&home)
+            {
+                eprintln!("millhouse: {e}");
+            }
+            millhouse::tui::run::run(computer).await
+        }
+        Command::Web { print } => match config::default_home() {
+            Ok(home) => web(&home, print).await,
+            Err(e) => Err(e),
+        },
         Command::Follow { ticket_id, agent } => match ticket_id.parse::<TicketId>() {
             Ok(id) => millhouse::tui::follow::run(&id.to_string(), agent).await,
             Err(e) => Err(std::io::Error::other(e)),
@@ -1319,6 +1561,53 @@ mod tests {
                 "foo  personal  queued 1, blocked 2",
                 "bad  -  problem: unknown field typo"
             ]
+        );
+    }
+
+    fn need(args: &[&str]) -> Option<Need> {
+        let mut all = vec!["millhouse"];
+        all.extend_from_slice(args);
+        let cli = Cli::try_parse_from(all).unwrap();
+        need_of(cli.command.as_ref())
+    }
+
+    #[test]
+    fn the_command_split_is_exact() {
+        use Need::{All, BeforeServer};
+        let cases: &[(&[&str], Option<Need>)] = &[
+            (&[], Some(All)),
+            (&["tui"], Some(All)),
+            (&["web"], Some(All)),
+            (&["web", "--print"], Some(All)),
+            (&["answer", "a/T-0001", "x"], Some(All)),
+            (&["move", "a/T-0001", "b"], Some(All)),
+            (&["project", "list"], Some(All)),
+            (&["follow", "a/T-0001"], Some(All)),
+            (&["computers", "list"], Some(All)),
+            (&["mcp", "add"], Some(All)),
+            (&["serve"], Some(BeforeServer)),
+            (&["serve", "--detach"], Some(BeforeServer)),
+            (&["serve", "--detached"], None),
+            (&["setup"], None),
+            (&["setup", "--yes"], None),
+            (&["stop"], None),
+            (&["reset", "--yes"], None),
+            (&["playbook", "show", "--project", "x"], None),
+            (&["mcp", "status"], None),
+            (&["mcp", "remove"], None),
+            (&["mcp", "headers"], None),
+        ];
+        for (args, want) in cases {
+            assert_eq!(need(args), *want, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn the_board_link_and_script() {
+        assert_eq!(board_link(7999, "abc"), "http://127.0.0.1:7999/#token=abc");
+        assert_eq!(
+            open_script("http://x/#token=abc"),
+            "open location \"http://x/#token=abc\"\n"
         );
     }
 

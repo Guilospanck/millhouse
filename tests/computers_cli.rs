@@ -1,6 +1,9 @@
 //! `millhouse computers list|add|remove` on a temporary home, with a fake `ssh` first on
 //! the child's `PATH` (no real ssh runs).
 
+mod common;
+
+use common::mark_setup_done;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -47,6 +50,7 @@ fn add_list_remove() {
     let home = tempfile::tempdir().unwrap();
     let bin = tempfile::tempdir().unwrap();
     fake_bin(bin.path());
+    mark_setup_done(home.path(), bin.path());
 
     let o = run(home.path(), bin.path(), &["computers", "list"]);
     assert!(o.status.success(), "{}", text(&o));

@@ -1,5 +1,8 @@
 //! `millhouse mcp headers` and `mcp status --json`, run as the built binary with fake
 //! `claude` and `osh` programs first on `PATH`.
+mod common;
+
+use common::mark_setup_done;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -177,6 +180,7 @@ fn add_removes_old_registrations_then_add_json() {
     let bin = tempfile::tempdir().unwrap();
     let log = bin.path().join("argv.log");
     logging_claude(bin.path(), &log, 0, "ok");
+    mark_setup_done(home.path(), bin.path());
     let o = run(home.path(), bin.path(), &["mcp", "add"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let logged = std::fs::read_to_string(&log).unwrap();
@@ -205,6 +209,7 @@ fn add_without_token_file_fails_before_calling_claude() {
     let bin = tempfile::tempdir().unwrap();
     let log = bin.path().join("argv.log");
     logging_claude(bin.path(), &log, 0, "ok");
+    mark_setup_done(home.path(), bin.path());
     let o = run(home.path(), bin.path(), &["mcp", "add"]);
     assert!(!o.status.success());
     assert!(!log.exists() || std::fs::read_to_string(&log).unwrap().is_empty());
@@ -214,6 +219,7 @@ fn add_without_token_file_fails_before_calling_claude() {
 fn add_with_missing_claude_names_it() {
     let home = home_with_token();
     let bin = tempfile::tempdir().unwrap();
+    mark_setup_done(home.path(), bin.path());
     let o = run(home.path(), bin.path(), &["mcp", "add"]);
     assert!(!o.status.success());
     let err = String::from_utf8_lossy(&o.stderr);
@@ -259,6 +265,7 @@ fn remove_not_found_is_an_error_exit_with_claudes_message() {
 fn helper_registered_through(link: &Path, bin: &Path, home: &Path) -> serde_json::Value {
     let log = bin.join("argv.log");
     logging_claude(bin, &log, 0, "ok");
+    mark_setup_done(home, bin);
     let path = format!("{}:/usr/bin:/bin", bin.display());
     let o = Command::new(link)
         .args(["mcp", "add"])
@@ -369,6 +376,7 @@ fn rig_on(port: u16) -> Rig {
     let tickets = tempfile::tempdir().unwrap();
     let web = tempfile::tempdir().unwrap();
     std::fs::write(web.path().join("index.html"), "<html></html>").unwrap();
+    mark_setup_done(home.path(), bin.path());
     std::fs::write(
         home.path().join("config.toml"),
         format!(
@@ -562,6 +570,7 @@ fn detach_passes_tickets_dir_through() {
     let home = home_with_token();
     let bin = tempfile::tempdir().unwrap();
     fake(bin.path(), "osh", "echo 'MCP server: off'");
+    mark_setup_done(home.path(), bin.path());
     let tickets = tempfile::tempdir().unwrap();
     let mut reaper = Reaper(vec![]);
     let o = Command::new(env!("CARGO_BIN_EXE_millhouse"))
