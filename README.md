@@ -8,8 +8,10 @@ With Homebrew (macOS or Linux):
 
 ```sh
 brew install Guilospanck/tap/millhouse   # taps Guilospanck/homebrew-tap on first use; installs osh too
-millhouse setup                          # runs `osh setup` first when osh is not set up yet
+millhouse                                # opens the guided setup, then the board
 ```
+
+The guided setup (`millhouse`, or `millhouse setup`, in a terminal) walks you through the steps in order: osh sandboxes, osh MCP server, attachments folder, Claude for agents, millhouse server, and connect your Claude (optional). It runs `osh setup` first when osh is not set up yet. Each step says what it will change and asks first. For Claude for agents, run `claude setup-token` in another terminal and paste the token it prints into the hidden prompt. Press `q` to quit; the next run resumes where it stopped, and `r` retries a failed step.
 
 Or from a release, without Homebrew (macOS or Linux, aarch64 or x86_64; Linux needs glibc 2.36 or newer):
 
@@ -17,11 +19,13 @@ Or from a release, without Homebrew (macOS or Linux, aarch64 or x86_64; Linux ne
 curl -fsSL https://raw.githubusercontent.com/Guilospanck/millhouse/main/install.sh | sh
 ```
 
-`install.sh` downloads the archive for this machine from the latest GitHub release, checks its SHA-256 checksum, puts `millhouse` in `~/.local/bin`, installs oh-my-openshell (`osh`, which millhouse runs its sandboxes with) with osh's own installer when `osh` is not found (that installer runs `osh setup`), then runs `millhouse setup` (which asks before each change). osh's Linux release needs glibc 2.39 or newer (Ubuntu 24.04, Debian 13). Environment: `MILLHOUSE_VERSION` (a release tag, default the latest), `MILLHOUSE_BIN_DIR` (default `~/.local/bin`), `MILLHOUSE_RELEASE_BASE` (a folder or URL holding the archives, e.g. `file:///tmp/dist`; needs `MILLHOUSE_VERSION`), `MILLHOUSE_NO_OSH=1` (do not install osh), `MILLHOUSE_NO_SETUP=1` (install the binary only: no osh, no setup). Without osh, `millhouse setup` says `osh is not installed` and prints both ways to install it. Upgrade with `brew upgrade millhouse`, or by running `install.sh` again.
+`install.sh` downloads the archive for this machine from the latest GitHub release, checks its SHA-256 checksum, puts `millhouse` in `~/.local/bin`, installs oh-my-openshell (`osh`, which millhouse runs its sandboxes with) with osh's own installer when `osh` is not found (that installer runs `osh setup`), then runs `millhouse setup` (in a terminal that opens the guided setup, which asks before each change; without one it prints the plain checks). osh's Linux release needs glibc 2.39 or newer (Ubuntu 24.04, Debian 13). Environment: `MILLHOUSE_VERSION` (a release tag, default the latest), `MILLHOUSE_BIN_DIR` (default `~/.local/bin`), `MILLHOUSE_RELEASE_BASE` (a folder or URL holding the archives, e.g. `file:///tmp/dist`; needs `MILLHOUSE_VERSION`), `MILLHOUSE_NO_OSH=1` (do not install osh), `MILLHOUSE_NO_SETUP=1` (install the binary only: no osh, no setup). Without osh, `millhouse setup` says `osh is not installed` and prints both ways to install it. Upgrade with `brew upgrade millhouse`, or by running `install.sh` again.
 
 An upgrade keeps Claude's connection: `millhouse mcp add` saves the path you run millhouse by (the first `millhouse` on `PATH` that is this program, e.g. `/opt/homebrew/bin/millhouse`), not Homebrew's folder for one version (`.../Cellar/millhouse/<version>/bin/millhouse`), which `brew upgrade` deletes. A registration made otherwise (for example by a millhouse that was not on `PATH`) can point at a deleted file; `millhouse mcp status` then says `registered, headers helper is gone`, and running `millhouse mcp add` again fixes it.
 
 The release binary carries the board page, so it runs from any folder. When `web_dir` is the default (`web/dist`) and the current folder has no `web/dist/index.html`, `serve` uses that built-in copy; a checkout with a built `web/dist` serves the files on disk, as before.
+
+**Setup check.** These commands check setup first: plain `millhouse`, `tui`, `web`, `answer`, `move`, `project`, `follow`, `computers`, `mcp add`, and `serve` in the foreground (which needs only the first four steps). `serve --detach`, `setup`, `stop`, `reset`, `playbook`, `mcp status`, `mcp remove` and `mcp headers` do not check. When a step is missing, in a terminal the command asks whether to finish setup now (`Y` opens the guided setup; `n` stops the command). Without a terminal it never asks or waits: it prints what is missing (`setup isn't finished: ...`) and exits 1. For scripts, `millhouse setup --yes` runs the checks and fixes without asking. The state of the steps is `<home>/setup-state.json` (mode 0600); it holds no secret, and `reset` keeps it. A remote computer (see "Other computers") upgraded to this version must run `millhouse setup` there once; until then pressing `S` for it on the board shows `setup isn't finished`.
 
 ## Build and run
 
@@ -47,7 +51,7 @@ It runs `millhouse mcp add`, which calls `claude mcp add-json --scope user millh
 - `millhouse mcp headers [--home <path>]` prints the header JSON; it is what Claude runs, not something to paste anywhere.
 - `--claude <program>` and `--osh <program>` (before or after the subcommand) pick other `claude` and `osh` programs.
 - `millhouse serve --detach` starts the server in the background and prints JSON (`started`, with its pid, or `already running`). Its log is `<home>/serve.log`; the token is not written to it.
-- `just restart-server` (from a checkout) builds, runs `millhouse setup`, stops the server listening on the configured port (SIGTERM, then SIGKILL after 10 s; only a `millhouse serve` process), and starts the new build with `serve --detach`. Runs in progress resume when it starts.
+- `just restart-server` (from a checkout) builds, runs `millhouse setup --yes` (a recipe never opens the setup screen), stops the server listening on the configured port (SIGTERM, then SIGKILL after 10 s; only a `millhouse serve` process), and starts the new build with `serve --detach`. Runs in progress resume when it starts.
 
 The server listens on 127.0.0.1 only.
 
@@ -58,7 +62,7 @@ The MCP tool `add_attachment` takes the file either as `content_base64`, which w
 - `millhouse stop` asks the server to shut down (`POST /api/shutdown`), waits up to 10 s, then sends SIGTERM and, 5 s later, SIGKILL. It prints `not running` when no server holds the lock, else `stopped` (or `stopped (forced)`). Exit 0 when the server is gone, 1 otherwise.
 - `millhouse reset [--yes]` stops the server, deletes millhouse's data and starts the server again (`serve --detach`), leaving an empty board. It lists what it will delete and keep, then asks `type reset to continue:` (anything else aborts, exit 1). Without a terminal it refuses (exit 2) unless `--yes` is given. If the server cannot be stopped, nothing is deleted.
   - Deleted: in `tickets_dir`, the per-project ticket folders (`<project>/T-<n>.md`, `<project>/T-<n>.attachments/`, leftover temp files) and any old flat `T-<n>.md` files; in the config folder, `projects/`, `runs/`, `runner-state.json`, `usage.json`, `tui.toml`, `github-tokens.toml` and `serve.log`.
-  - Kept: `config.toml`, `token`, `playbooks/`, `osh-token`, `osh-sync-cwd/`, `shares/`, the ticket number counters (`ticket-numbers.toml` in the config folder, so a number is never reused in a project) and every other file in `tickets_dir`. Not touched: sandboxes and their tmux sessions, osh secrets, the Claude MCP registration, anything on GitHub.
+  - Kept: `config.toml`, `token`, `playbooks/`, `osh-token`, `osh-sync-cwd/`, `shares/`, `setup-state.json`, the ticket number counters (`ticket-numbers.toml` in the config folder, so a number is never reused in a project) and every other file in `tickets_dir`. Not touched: sandboxes and their tmux sessions, osh secrets, the Claude MCP registration, anything on GitHub.
   - It refuses a `tickets_dir` that is `/`, your home folder or not a folder. When `tickets_dir` is under `/tmp` it warns that macOS empties that folder and suggests a persistent one (it does not change the config).
 - Both print the note: agents running in osh keep running (their sandboxes and tmux sessions were not stopped).
 
@@ -294,6 +298,8 @@ model = "haiku"
 
 ## Web board
 
+`millhouse web` opens the board in the browser. On macOS it runs `osascript` with the link (token included) on its stdin, so the token never appears on a command line; the command then prints the link without the token. `millhouse web --print` prints the full link, token included, for you to open yourself; on Linux use `--print`.
+
 The board in the browser has the terminal app's layout and keys. The same four parts: projects, the board, the agents part (every agent on the left, the selected agent's session terminal on the right) and the ticket details, which are on screen only while a ticket is open.
 
 - Left part: as in the terminal app. Its first row names the computer whose board is shown (`● this Mac  local`, `ssh` for another computer, `off` in red when it was not seen lately), then the projects with their marks (`◉` needs you, `●` working, `✕` blocked, `🔑 token`, `removing`), and under each project its asking and working tickets (`◉ <id>  agent asks`, `● <id>  main`); the selected project shows `t: set the GitHub token` (or `renew`) when its token is missing or expiring, and `⚠ token expires in N days` at 7 days or fewer. The usage block is at the bottom. A project is always selected (the first at start); `j/k` walk the project and agent rows, a click on a project row selects it, on an agent row its ticket. The `⋯` on a project row (mouse only) lists the project's keys as a menu.
@@ -310,7 +316,7 @@ The board in the browser has the terminal app's layout and keys. The same four p
 
 ## Terminal app
 
-`millhouse tui` opens a terminal app over the running server (`millhouse serve` must be running, or press `S` to start it, see below). It reads the port from `config.toml` and the token from `<home>/token` itself, like `millhouse answer`; no token is passed on a command line. It needs a terminal; it takes over the screen and puts it back when it quits, also on an error, a crash or SIGTERM.
+`millhouse tui` opens a terminal app over the running server; when the server is not running it starts it first (as `millhouse serve --detach` does). Press `S` to start it later, see below. It reads the port from `config.toml` and the token from `<home>/token` itself, like `millhouse answer`; no token is passed on a command line. It needs a terminal; it takes over the screen and puts it back when it quits, also on an error, a crash or SIGTERM.
 
 - Quit: `q`, or type `:` and then `q`, `wq`, `q!`, `qa`, `qa!`, `wqa` or `x` and press Enter (vim style; nothing is saved or discarded, they all just quit).
 - Server: if the server of the board's computer is not running, the app says so and `S` starts it (the same as `millhouse serve --detach`). `millhouse tui --computer <name>` shows the board of another computer, see "Other computers" below.

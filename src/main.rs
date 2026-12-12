@@ -123,7 +123,7 @@ enum Command {
     /// Deletes the ticket files and attachment folders in `tickets_dir` (nothing else there)
     /// and, in the config folder, `projects/`, `runs/`, `runner-state.json`, `usage.json`,
     /// `tui.toml`, `github-tokens.toml` and `serve.log`. Keeps `config.toml`, `token`,
-    /// `playbooks/`, `osh-token`, `osh-sync-cwd/`, `shares/` and the ticket id counter.
+    /// `playbooks/`, `osh-token`, `osh-sync-cwd/`, `shares/`, `setup-state.json` and the ticket id counter.
     /// Asks you to type `reset` first. Agents running in osh keep running (their sandboxes
     /// and tmux sessions are not stopped).
     Reset {

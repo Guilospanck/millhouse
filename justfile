@@ -74,7 +74,7 @@ restart-server: build
     set -euo pipefail
     home={{ quote(home) }}
     bin=./target/release/millhouse
-    "$bin" setup
+    "$bin" setup --yes
     # The port the server listens on: config.toml's, else the default 7878.
     port=
     if [ -r "$home/config.toml" ]; then

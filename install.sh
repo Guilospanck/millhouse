@@ -1,6 +1,7 @@
 #!/bin/sh
 # Installs the millhouse binary, installs oh-my-openshell (osh) when it is missing (millhouse runs
-# ticket work in osh sandboxes), then runs `millhouse setup` to check and fix the rest.
+# ticket work in osh sandboxes), then runs `millhouse setup` to check and fix the rest: in a terminal
+# that opens the guided setup; without one it runs the plain checks.
 #
 #   curl -fsSL https://raw.githubusercontent.com/Guilospanck/millhouse/main/install.sh | sh
 #
@@ -73,7 +74,8 @@ fi
 # exec replaces this shell, so the EXIT trap would never clean up.
 rm -rf "$tmp"
 trap - EXIT
-# Piped into sh (curl ... | sh), stdin is the script, not the keyboard: hand setup the terminal so it can
-# ask before each change. Without one it does not ask and prints what is left to do.
+# Piped into sh (curl ... | sh), stdin is the script, not the keyboard: hand setup the terminal. With one,
+# setup opens the guided setup, which asks before each change. Without one it does not ask and prints
+# what is left to do.
 if (exec </dev/tty) 2>/dev/null; then exec "$bin_dir/millhouse" setup </dev/tty; fi
 exec "$bin_dir/millhouse" setup
