@@ -32,7 +32,9 @@ pub fn spawn_local(
     conn: u64,
     tx: mpsc::Sender<(u64, PaneEv)>,
 ) -> io::Result<mpsc::Sender<Frame>> {
-    let pair = native_pty_system().openpty(pty_size(size)).map_err(io_err)?;
+    let pair = native_pty_system()
+        .openpty(pty_size(size))
+        .map_err(io_err)?;
     let mut cmd = CommandBuilder::new(program);
     cmd.args(args);
     cmd.env("TERM", "xterm-256color");
