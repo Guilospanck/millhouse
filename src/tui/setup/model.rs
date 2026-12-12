@@ -9,7 +9,25 @@ use crate::tui::pane::{Pane, PaneEv};
 use crate::tui::token_box::{Masked, Secret};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 use time::{OffsetDateTime, UtcOffset};
+
+/// This computer's UTC offset, read by [`read_local_offset`].
+static LOCAL_OFFSET: OnceLock<UtcOffset> = OnceLock::new();
+
+/// Read this computer's UTC offset for the "last run" times. Call it before a second
+/// thread starts (before the tokio runtime): the `time` crate refuses to read it later.
+pub fn read_local_offset() {
+    if let Ok(o) = UtcOffset::current_local_offset() {
+        let _ = LOCAL_OFFSET.set(o);
+    }
+}
+
+/// The offset read at start, else one read now (refused with more than one thread), else
+/// UTC.
+fn local_offset(read: Option<UtcOffset>, now: impl FnOnce() -> Option<UtcOffset>) -> UtcOffset {
+    read.or_else(now).unwrap_or(UtcOffset::UTC)
+}
 
 /// A line of the setup list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +102,9 @@ pub struct Guided {
     pub tick: usize,
 }
 
+/// What `r` and `s` say while `osh setup` still runs in the pane.
+const PANE_STILL_RUNS: &str = "osh setup is still running: enter goes back to it";
+
 fn position(r: Row) -> usize {
     match r {
         Row::Welcome => 0,
@@ -138,7 +159,9 @@ impl Guided {
             quit_armed: false,
             then,
             port,
-            tz: UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC),
+            tz: local_offset(LOCAL_OFFSET.get().copied(), || {
+                UtcOffset::current_local_offset().ok()
+            }),
             tick: 0,
         };
         g.current = match start {
@@ -211,23 +234,35 @@ impl Guided {
             Outcome::NeedsYou(n) => {
                 if job == Job::Act && matches!(n, NeedsYou::RunOshSetup { .. }) {
                     self.views.insert(step, StepView::NeedsYou(n));
-                    self.pane_running = true;
-                    self.in_pane = true;
-                    fx.push(Effect::RunPane(StepId::OshSandboxes));
+                    // One `osh setup` at a time: a second pane would kill the first.
+                    if !self.pane_running {
+                        self.pane_running = true;
+                        self.in_pane = true;
+                        fx.push(Effect::RunPane(StepId::OshSandboxes));
+                    }
                     return fx;
                 }
                 if job != Job::Verify && n == NeedsYou::ClaudeToken {
                     self.token_focus = true;
                 }
+                // The optional step's check itself failing (`claude` timed out, say) does
+                // not say it is undone: its record stays.
+                let check_failed = matches!(n, NeedsYou::NotConnected { why: Some(_) });
                 self.views.insert(step, StepView::NeedsYou(n));
                 if job == Job::Verify {
-                    fx.push(Effect::Record(step, None));
+                    if !check_failed {
+                        fx.push(Effect::Record(step, None));
+                    }
                     self.step_back(step);
                 }
             }
             Outcome::Failed(e) if e.is_empty() => {
                 self.views.insert(step, StepView::NotYet);
-                fx.push(Effect::Record(step, None));
+                // The server step's fix is automatic (any gated command starts the server),
+                // so a server that is merely not running now keeps its record.
+                if step != StepId::MillhouseServer {
+                    fx.push(Effect::Record(step, None));
+                }
                 self.step_back(step);
             }
             Outcome::Failed(error) => {
@@ -423,6 +458,11 @@ impl Guided {
         if self.shown != self.current || self.running() {
             return Vec::new();
         }
+        // `osh setup` still runs in the pane: as `enter`, never a second one.
+        if self.pane_running {
+            self.flash = Some(PANE_STILL_RUNS.into());
+            return Vec::new();
+        }
         match self.view(step) {
             StepView::Failed { .. } | StepView::NeedsYou(_) => self.act(step),
             _ => Vec::new(),
@@ -431,6 +471,10 @@ impl Guided {
 
     fn skip(&mut self, now: OffsetDateTime) -> Vec<Effect> {
         // As in `retry`: only on the step the work is at.
+        if self.pane_running {
+            self.flash = Some(PANE_STILL_RUNS.into());
+            return Vec::new();
+        }
         if self.current != Row::Step(StepId::ConnectClaude)
             || self.shown != self.current
             || self.running()

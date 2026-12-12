@@ -127,7 +127,12 @@ pub fn spawn_local(
                                 unsafe { libc::killpg(pid, libc::SIGHUP) };
                                 let grace = Duration::from_millis(200);
                                 if tokio::time::timeout(grace, &mut exited).await.is_err() {
-                                    // The waiter has not reaped the pid yet, so it is ours.
+                                    // Not exited yet: the child itself still runs, or the
+                                    // waiter reaped it and now waits for a grandchild that
+                                    // holds the pty open. SIGKILL to the group reaches both;
+                                    // the group id being reused in this short window is not
+                                    // a real risk.
+                                    // SAFETY: plain signal to the child's process group.
                                     unsafe { libc::killpg(pid, libc::SIGKILL) };
                                 }
                             }
@@ -249,19 +254,35 @@ mod tests {
             let (tx, mut rx) = mpsc::channel(64);
             let input = spawn_local(
                 Path::new("/bin/sh"),
-                &["-c", "trap '' HUP; sleep 30"],
+                &["-c", "trap '' HUP; echo trapped; sleep 30"],
                 (80, 24),
                 7,
                 tx,
             )
             .unwrap();
             assert_eq!(rx.recv().await, Some((7, PaneEv::Connected)));
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            // Only once the trap is set: before it, the plain SIGHUP would end the child.
+            let mut out = Vec::new();
+            while !String::from_utf8_lossy(&out).contains("trapped") {
+                match rx.recv().await {
+                    Some((_, PaneEv::Output(b))) => out.extend(b),
+                    Some((_, PaneEv::Exit(c))) => panic!("ended early: {c:?}"),
+                    Some(_) => {}
+                    None => panic!("the pane closed"),
+                }
+            }
+            let t = std::time::Instant::now();
             drop(input);
             let (_, code) = timeout(Duration::from_secs(5), collect(&mut rx))
                 .await
                 .unwrap();
             assert!(code.is_some());
+            // The SIGHUP did nothing: it took the SIGKILL after the grace.
+            assert!(
+                t.elapsed() >= Duration::from_millis(200),
+                "{:?}",
+                t.elapsed()
+            );
         })
         .await
         .unwrap();

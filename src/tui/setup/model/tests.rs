@@ -382,3 +382,89 @@ fn hints_follow_the_screen() {
     assert!(left[0].starts_with("keys go to osh setup"));
     assert_eq!(k, [("ctrl-]", "leave the pane")]);
 }
+
+#[test]
+fn r_and_s_while_osh_setup_runs_start_nothing() {
+    let mut g = fresh();
+    g.key(code(KeyCode::Enter), NOW);
+    g.key(code(KeyCode::Enter), NOW);
+    let fx = g.report(StepId::OshSandboxes, Job::Act, rep(needs_setup()), NOW);
+    assert!(matches!(fx[..], [Effect::RunPane(StepId::OshSandboxes)]));
+    // The owner leaves the pane; osh setup still runs.
+    g.key(
+        KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL),
+        NOW,
+    );
+    assert!(!g.in_pane && g.pane_running);
+    assert!(g.key(key('r'), NOW).is_empty());
+    assert!(g.flash.as_deref().unwrap().contains("still running"));
+    assert!(g.key(key('s'), NOW).is_empty());
+    assert!(g.pane_running);
+    // Enter goes back into the running pane, without a second one.
+    assert!(g.key(code(KeyCode::Enter), NOW).is_empty());
+    assert!(g.in_pane);
+}
+
+#[test]
+fn an_act_report_while_the_pane_runs_starts_no_second_pane() {
+    let mut g = fresh();
+    g.current = Row::Step(StepId::OshSandboxes);
+    g.shown = g.current;
+    g.pane_running = true;
+    let fx = g.report(StepId::OshSandboxes, Job::Act, rep(needs_setup()), NOW);
+    assert!(fx.is_empty(), "{fx:?}");
+}
+
+#[test]
+fn a_server_not_running_now_keeps_its_record() {
+    let st = state(&StepId::REQUIRED.map(|s| (s, passed())));
+    let mut g = Guided::new(&st, None, Then::OpenBoard, 7878).0;
+    let fx = g.report(
+        StepId::MillhouseServer,
+        Job::Verify,
+        rep(Outcome::Failed(String::new())),
+        NOW,
+    );
+    assert!(fx.is_empty(), "{fx:?}");
+    // The screen still shows it to do.
+    assert_eq!(g.views[&StepId::MillhouseServer], StepView::NotYet);
+    assert_eq!(g.current, Row::Step(StepId::MillhouseServer));
+}
+
+#[test]
+fn the_optional_step_keeps_its_record_when_its_check_failed() {
+    let mut steps: Vec<(StepId, StepResult)> =
+        StepId::REQUIRED.iter().map(|s| (*s, passed())).collect();
+    steps.push((StepId::ConnectClaude, passed()));
+    let st = state(&steps);
+    let mut g = Guided::new(&st, None, Then::OpenBoard, 7878).0;
+    let fx = g.report(
+        StepId::ConnectClaude,
+        Job::Verify,
+        rep(Outcome::NeedsYou(NeedsYou::NotConnected {
+            why: Some("claude did not answer in 8 s".into()),
+        })),
+        NOW,
+    );
+    assert!(fx.is_empty(), "{fx:?}");
+    // Not registered (the check worked) does drop it.
+    let fx = g.report(
+        StepId::ConnectClaude,
+        Job::Verify,
+        rep(Outcome::NeedsYou(NeedsYou::NotConnected { why: None })),
+        NOW,
+    );
+    assert!(matches!(
+        fx[..],
+        [Effect::Record(StepId::ConnectClaude, None)]
+    ));
+}
+
+#[test]
+fn the_offset_read_at_start_wins() {
+    let two = UtcOffset::from_hms(2, 0, 0).unwrap();
+    let three = UtcOffset::from_hms(3, 0, 0).unwrap();
+    assert_eq!(local_offset(Some(two), || Some(three)), two);
+    assert_eq!(local_offset(None, || Some(three)), three);
+    assert_eq!(local_offset(None, || None), UtcOffset::UTC);
+}
