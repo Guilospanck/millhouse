@@ -2,6 +2,7 @@
 //! terminal bridge, feeding a `vt100` screen. Drawing and keys are elsewhere.
 
 pub mod keys;
+pub mod local;
 
 use super::client::{Api, Msg};
 use futures_util::{SinkExt, StreamExt};

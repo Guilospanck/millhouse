@@ -1,0 +1,208 @@
+//! A pane source that runs a program in a local pseudo-terminal and speaks the
+//! same `Frame` / `PaneEv` channel protocol as a session pane's websocket.
+
+use super::{Frame, PaneEv, clamp_size};
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+
+fn pty_size((cols, rows): (u16, u16)) -> PtySize {
+    let (cols, rows) = clamp_size((cols, rows));
+    PtySize {
+        rows,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    }
+}
+
+fn io_err(e: impl std::fmt::Display) -> io::Error {
+    io::Error::other(e.to_string())
+}
+
+/// Run `program` in a pty. Sends `(conn, Connected)`, then `(conn, Output)` per
+/// read, then `(conn, Exit(code))`. Dropping the returned sender kills the child.
+/// Must be called inside a tokio runtime.
+pub fn spawn_local(
+    program: &Path,
+    args: &[&str],
+    size: (u16, u16),
+    conn: u64,
+    tx: mpsc::Sender<(u64, PaneEv)>,
+) -> io::Result<mpsc::Sender<Frame>> {
+    let pair = native_pty_system().openpty(pty_size(size)).map_err(io_err)?;
+    let mut cmd = CommandBuilder::new(program);
+    cmd.args(args);
+    cmd.env("TERM", "xterm-256color");
+    let mut child = pair.slave.spawn_command(cmd).map_err(io_err)?;
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().map_err(io_err)?;
+    let mut writer = pair.master.take_writer().map_err(io_err)?;
+    let mut killer = child.clone_killer();
+    let master = pair.master;
+
+    let _ = tx.try_send((conn, PaneEv::Connected));
+
+    let (read_done_tx, read_done) = std::sync::mpsc::channel::<()>();
+    let out = tx.clone();
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if out
+                        .blocking_send((conn, PaneEv::Output(buf[..n].to_vec())))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = read_done_tx.send(());
+    });
+
+    let (exited_tx, mut exited) = oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        let code = child.wait().ok().map(|s| s.exit_code() as i32);
+        // Let the last output through first, but do not wait on a grandchild
+        // that keeps the pty open.
+        let _ = read_done.recv_timeout(Duration::from_millis(500));
+        let _ = tx.blocking_send((conn, PaneEv::Exit(code)));
+        let _ = exited_tx.send(());
+    });
+
+    let (ftx, mut frames) = mpsc::channel::<Frame>(64);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut exited => break,
+                f = frames.recv() => match f {
+                    Some(Frame::Bytes(b)) => {
+                        let _ = writer.write_all(&b).and_then(|_| writer.flush());
+                    }
+                    Some(Frame::Resize(c, r)) => {
+                        let _ = master.resize(pty_size((c, r)));
+                    }
+                    Some(Frame::Focus(_)) => {}
+                    None => {
+                        let _ = killer.kill();
+                        break;
+                    }
+                },
+            }
+        }
+        // The master and writer drop here, closing the pty.
+    });
+    Ok(ftx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::{Duration, timeout};
+
+    async fn collect(rx: &mut mpsc::Receiver<(u64, PaneEv)>) -> (Vec<u8>, Option<Option<i32>>) {
+        let mut out = Vec::new();
+        while let Some((c, ev)) = rx.recv().await {
+            assert_eq!(c, 7);
+            match ev {
+                PaneEv::Output(b) => out.extend(b),
+                PaneEv::Exit(code) => return (out, Some(code)),
+                _ => {}
+            }
+        }
+        (out, None)
+    }
+
+    #[tokio::test]
+    async fn output_and_exit_code_arrive() {
+        timeout(Duration::from_secs(10), async {
+            let (tx, mut rx) = mpsc::channel(64);
+            let _in = spawn_local(
+                Path::new("/bin/sh"),
+                &["-c", "printf hi; exit 3"],
+                (80, 24),
+                7,
+                tx,
+            )
+            .unwrap();
+            assert_eq!(rx.recv().await, Some((7, PaneEv::Connected)));
+            let (out, code) = collect(&mut rx).await;
+            assert!(String::from_utf8_lossy(&out).contains("hi"));
+            assert_eq!(code, Some(Some(3)));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn typed_bytes_reach_the_child() {
+        timeout(Duration::from_secs(10), async {
+            let (tx, mut rx) = mpsc::channel(64);
+            let input = spawn_local(
+                Path::new("/bin/sh"),
+                &["-c", "read x; echo got:$x"],
+                (80, 24),
+                7,
+                tx,
+            )
+            .unwrap();
+            input.send(Frame::Bytes(b"yo\r".to_vec())).await.unwrap();
+            let (out, code) = collect(&mut rx).await;
+            assert!(String::from_utf8_lossy(&out).contains("got:yo"));
+            assert_eq!(code, Some(Some(0)));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn resize_reaches_the_child() {
+        timeout(Duration::from_secs(10), async {
+            let (tx, mut rx) = mpsc::channel(64);
+            let input = spawn_local(
+                Path::new("/bin/sh"),
+                &["-c", "read x; stty size"],
+                (80, 24),
+                7,
+                tx,
+            )
+            .unwrap();
+            input.send(Frame::Resize(100, 30)).await.unwrap();
+            input.send(Frame::Bytes(b"\r".to_vec())).await.unwrap();
+            let (out, _) = collect(&mut rx).await;
+            assert!(String::from_utf8_lossy(&out).contains("30 100"));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_the_input_kills_the_child() {
+        timeout(Duration::from_secs(10), async {
+            let (tx, mut rx) = mpsc::channel(64);
+            let input =
+                spawn_local(Path::new("/bin/sh"), &["-c", "sleep 30"], (80, 24), 7, tx).unwrap();
+            assert_eq!(rx.recv().await, Some((7, PaneEv::Connected)));
+            drop(input);
+            let (_, code) = timeout(Duration::from_secs(5), collect(&mut rx))
+                .await
+                .unwrap();
+            assert!(code.is_some());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn a_missing_program_is_an_error() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _g = rt.enter();
+        let (tx, _rx) = mpsc::channel(4);
+        assert!(spawn_local(Path::new("/no/such/program"), &[], (80, 24), 1, tx).is_err());
+    }
+}
