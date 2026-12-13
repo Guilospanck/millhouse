@@ -212,24 +212,23 @@ impl Pane {
 }
 
 /// Open a bridge for `ticket` at `size` (`cols`, `rows`) and keep it until the returned
-/// channel is dropped, the server ends it or it breaks (then `PaneEv::Lost`). `port` is
-/// the one `api` talks to, so a forwarded remote server works.
+/// channel is dropped, the server ends it or it breaks (then `PaneEv::Lost`). The
+/// websocket goes where `api` goes (`Api::ws_url`), so a forwarded server and a relayed
+/// computer work.
 pub fn connect(
     api: Api,
-    port: u16,
     ticket: String,
     conn: u64,
     size: (u16, u16),
     tx: mpsc::Sender<Msg>,
 ) -> mpsc::Sender<Frame> {
-    connect_with(api, port, ticket, conn, size, true, tx)
+    connect_with(api, ticket, conn, size, true, tx)
 }
 
 /// [`connect`], where `start` says whether the server may start the session when it is not
 /// running; when not, such a session ends the attempt with `PaneEv::Closed`.
 pub fn connect_with(
     api: Api,
-    port: u16,
     ticket: String,
     conn: u64,
     size: (u16, u16),
@@ -243,7 +242,7 @@ pub fn connect_with(
             let (tx, ticket) = (tx.clone(), ticket.clone());
             async move { tx.send(Msg::Pane { ticket, conn, ev }).await.is_ok() }
         };
-        match run(&api, port, &ticket, size, start, rx, &send).await {
+        match run(&api, &ticket, size, start, rx, &send).await {
             Ok(Some(ev)) => {
                 send(ev).await;
             }
@@ -260,7 +259,6 @@ pub fn connect_with(
 /// letting go (or the UI gone), `Err` a loss.
 async fn run<F, Fut>(
     api: &Api,
-    port: u16,
     ticket: &str,
     size: (u16, u16),
     start: bool,
@@ -276,7 +274,9 @@ where
         Err(e) if e.status == Some(SESSION_CLOSED) => return Ok(Some(PaneEv::Closed)),
         Err(e) => return Err(e.message),
     };
-    let mut req = format!("ws://127.0.0.1:{port}{path}")
+    let mut req = api
+        .ws_url(&path)
+        .map_err(|e| e.message)?
         .into_client_request()
         .map_err(|e| e.to_string())?;
     if let Some(h) = api.host_header() {

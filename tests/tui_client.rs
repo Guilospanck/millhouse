@@ -848,7 +848,7 @@ mod pane {
         let (rt, store) = serve("stty raw -echo; cat", port, dir.path());
         let id = new_ticket(&store);
         let (tx, mut rx) = mpsc::channel(64);
-        let input = connect(Api::new(port, TOKEN.into()), port, id, 1, (80, 24), tx);
+        let input = connect(Api::new(port, TOKEN.into()), id, 1, (80, 24), tx);
         until_event(&mut rx, |e| *e == PaneEv::Connected).await;
         input.send(Frame::Bytes(b"x".to_vec())).await.unwrap();
         until_output(&mut rx, "x").await;
@@ -863,7 +863,7 @@ mod pane {
         let id = new_ticket(&store);
         let api = Api::new(port, TOKEN.into());
         let (tx, mut rx) = mpsc::channel(64);
-        let _input = connect(api.clone(), port, id.clone(), 1, (80, 24), tx.clone());
+        let _input = connect(api.clone(), id.clone(), 1, (80, 24), tx.clone());
         until_event(&mut rx, |e| *e == PaneEv::Connected).await;
         // The server dies: the socket drops.
         rt.shutdown_background();
@@ -874,7 +874,7 @@ mod pane {
         let (rt2, _) = serve("stty raw -echo; cat", port, dir.path());
         let mut conn = 2;
         let input = loop {
-            let input = connect(api.clone(), port, id.clone(), conn, (80, 24), tx.clone());
+            let input = connect(api.clone(), id.clone(), conn, (80, 24), tx.clone());
             let ev = until_event(&mut rx, |e| {
                 matches!(e, PaneEv::Connected | PaneEv::Lost(_))
             })
@@ -888,5 +888,130 @@ mod pane {
         input.send(Frame::Bytes(b"again".to_vec())).await.unwrap();
         until_output(&mut rx, "again").await;
         rt2.shutdown_background();
+    }
+}
+
+/// The client through this Mac's server to another computer: a local board whose
+/// `computers.toml` names `mini`, and a remote board behind a fake link.
+mod relay {
+    use super::*;
+    use common::remote::{Board, Fake, FakeConnector, LOCAL, REMOTE, board, hung_server, ticket};
+    use millhouse::computers::remotes::Remotes;
+    use millhouse::tui::client::spawn_overview_events_with;
+    use millhouse::tui::pane::{Frame, PaneEv, connect_with};
+
+    struct Local {
+        board: Board,
+        _home: tempfile::TempDir,
+    }
+
+    async fn local(remote_port: u16) -> Local {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("computers.toml"),
+            "[[computers]]\nname = \"mini\"\nssh = \"me@mini\"\n",
+        )
+        .unwrap();
+        let fake = Fake::new(remote_port);
+        let remotes = Remotes::with_connector(
+            home.path().to_path_buf(),
+            Arc::new(FakeConnector(fake)),
+            Duration::from_secs(300),
+        );
+        Local {
+            board: board(LOCAL, Some(remotes)).await,
+            _home: home,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn api_for_computer_reaches_the_remote_board_through_the_relay() {
+        let remote = board(REMOTE, None).await;
+        let id = ticket(&remote.store, "Far away");
+        let l = local(remote.port).await;
+        let api = Api::new(l.board.port, LOCAL.into());
+        let far = api.for_computer("mini").tickets().await.unwrap();
+        assert_eq!(far.len(), 1);
+        assert_eq!(far[0].id, id);
+        assert!(api.tickets().await.unwrap().is_empty());
+        assert!(
+            api.for_computer("this Mac")
+                .tickets()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_relay_session_pane_connects_through_the_relay() {
+        let remote = board(REMOTE, None).await;
+        let id = ticket(&remote.store, "Far away");
+        let l = local(remote.port).await;
+        let api = Api::new(l.board.port, LOCAL.into()).for_computer("mini");
+        let (tx, mut rx) = mpsc::channel(64);
+        let input = connect_with(api, id, 1, (80, 24), true, tx);
+        let mut seen = Vec::new();
+        let r = tokio::time::timeout(WAIT, async {
+            let mut sent = false;
+            while let Some(m) = rx.recv().await {
+                if let Msg::Pane { ev, .. } = m {
+                    match ev {
+                        PaneEv::Connected if !sent => {
+                            sent = true;
+                            input.send(Frame::Bytes(b"hello".to_vec())).await.unwrap();
+                        }
+                        PaneEv::Output(b) => {
+                            seen.extend(b);
+                            if String::from_utf8_lossy(&seen).contains("hello") {
+                                return;
+                            }
+                        }
+                        PaneEv::Lost(why) => panic!("lost: {why}"),
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(r.is_ok(), "no echo in {:?}", String::from_utf8_lossy(&seen));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overview_events_reach_the_tui_as_computer_changed() {
+        let remote = board(REMOTE, None).await;
+        let l = local(remote.port).await;
+        let api = Api::new(l.board.port, LOCAL.into());
+        let (tx, mut rx) = mpsc::channel(64);
+        let h = spawn_overview_events_with(api.clone(), tx, fast());
+        until(&mut rx, |m| {
+            matches!(m, Msg::ComputerChanged { computer: None }).then_some(())
+        })
+        .await;
+        until(&mut rx, |m| match m {
+            Msg::ComputerChanged { computer: Some(n) } if n == "mini" => Some(()),
+            _ => None,
+        })
+        .await;
+        let list = api.overview().await.unwrap();
+        assert_eq!(
+            list.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["this Mac", "mini"]
+        );
+        h.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_relay_call_to_a_hung_computer_gives_up_at_its_limit() {
+        let l = local(hung_server().await).await;
+        let api = Api::new(l.board.port, LOCAL.into())
+            .for_computer("mini")
+            .with_call_wait(Duration::from_millis(500));
+        let started = std::time::Instant::now();
+        let r = tokio::time::timeout(Duration::from_secs(2), api.tickets())
+            .await
+            .expect("the call gave up in time");
+        assert!(r.is_err(), "{r:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

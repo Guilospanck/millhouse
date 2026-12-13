@@ -5,6 +5,8 @@
 //! (marked sensitive); it is in no URL, no argument list, no error text and no `Debug`
 //! output. Requests go straight to 127.0.0.1: no proxy, no redirect.
 
+use crate::computers::THIS_MAC;
+use crate::computers::overview::Summary;
 use crate::live::Event as LiveEvent;
 use crate::store::{NewTicket, TicketPatch};
 use crate::ticket::{Status, Ticket};
@@ -212,6 +214,11 @@ pub enum Msg {
         after: u64,
         result: Result<(Vec<LiveEvent>, Option<u64>), String>,
     },
+    /// What this Mac's server knows of a computer changed: `Some(name)` for one computer,
+    /// `None` for every one of them (the overview stream was (re)connected).
+    ComputerChanged { computer: Option<String> },
+    /// The overview of every computer, as this Mac's server built it.
+    Overview(Vec<Summary>),
 }
 
 /// Which slow action a [`Msg::Done`] ends.
@@ -245,6 +252,11 @@ pub struct Api {
     http: reqwest::Client,
     /// No total time limit: streams live as long as they live.
     streams: reqwest::Client,
+    /// The computer whose server calls go to through this Mac's relay (its name and the
+    /// name percent encoded); `None` for this Mac.
+    relay: Option<(String, String)>,
+    /// How long a plain `get` may take.
+    call_wait: Duration,
 }
 
 impl std::fmt::Debug for Api {
@@ -295,7 +307,28 @@ impl Api {
             http: build(Some(CALL_WAIT)),
             streams: build(None),
             headers,
+            relay: None,
+            call_wait: CALL_WAIT,
         }
+    }
+
+    /// The same, with a plain `get` limited to `wait` (the product limit is `CALL_WAIT`).
+    pub fn with_call_wait(mut self, wait: Duration) -> Api {
+        self.call_wait = wait;
+        self
+    }
+
+    /// The same port, token and clients, reaching computer `name` through this Mac's
+    /// server. This Mac is a plain copy.
+    pub fn for_computer(&self, name: &str) -> Api {
+        let mut api = self.clone();
+        api.relay = (name != THIS_MAC).then(|| (name.to_string(), encode_name(name)));
+        api
+    }
+
+    /// The computer calls are relayed to; `None` for this Mac.
+    pub fn computer(&self) -> Option<&str> {
+        self.relay.as_ref().map(|(name, _)| name.as_str())
     }
 
     /// For a forwarded port: the `Host` header names `host_port` (the port the server
@@ -308,8 +341,43 @@ impl Api {
         Api::with_headers(self.port, headers)
     }
 
+    /// The URL of `path`. Through the relay `/api/<rest>` becomes
+    /// `/api/computers/<name>/proxy/<rest>`, except `/api/computers...` and
+    /// `/api/overview...`, which are this Mac's own (the web page's `apiPath` rule).
     fn url(&self, path: &str) -> String {
+        let local = path.starts_with("/api/computers") || path.starts_with("/api/overview");
+        let path = match (&self.relay, path.strip_prefix("/api/")) {
+            (Some((_, enc)), Some(rest)) if !local => {
+                format!("/api/computers/{enc}/proxy/{rest}")
+            }
+            _ => path.to_string(),
+        };
         format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    /// The websocket URL for the terminal path the server gave: only `/ws/terminal/<nonce>`
+    /// is taken, and the host and port are always ours.
+    pub fn ws_url(&self, path: &str) -> Result<String, ApiErr> {
+        let nonce = path
+            .strip_prefix("/ws/terminal/")
+            .filter(|n| {
+                (1..=128).contains(&n.len())
+                    && n.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+            .ok_or_else(|| ApiErr::local("the server answered an unexpected terminal path"))?;
+        Ok(match &self.relay {
+            Some((_, enc)) => format!(
+                "ws://127.0.0.1:{}/ws/computers/{enc}/terminal/{nonce}",
+                self.port
+            ),
+            None => format!("ws://127.0.0.1:{}/ws/terminal/{nonce}", self.port),
+        })
+    }
+
+    /// The overview of every computer (always this Mac's server's own, never relayed).
+    pub async fn overview(&self) -> Result<Vec<Summary>, ApiErr> {
+        self.get("/api/overview").await
     }
 
     async fn call<T: DeserializeOwned>(
@@ -360,7 +428,8 @@ impl Api {
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiErr> {
-        self.call(reqwest::Method::GET, path, None, CALL_WAIT).await
+        self.call(reqwest::Method::GET, path, None, self.call_wait)
+            .await
     }
 
     async fn post<T: DeserializeOwned>(
@@ -754,6 +823,19 @@ impl SseParser {
     }
 }
 
+/// A computer's name as one path segment: every byte but the unreserved ones as `%XX`.
+fn encode_name(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// What the live stream of one ticket resumes from.
 #[derive(Default)]
 struct Resume {
@@ -826,6 +908,8 @@ struct Stream<P, H> {
     ends: bool,
     tx: mpsc::Sender<Msg>,
     backoff: Backoff,
+    /// Sent each time the stream (re)connects, before its events.
+    hello: Option<Msg>,
 }
 
 impl<P, H> Stream<P, H>
@@ -891,6 +975,11 @@ where
                 return End::Gone;
             }
         }
+        if let Some(m) = self.hello.clone()
+            && self.tx.send(m).await.is_err()
+        {
+            return End::Gone;
+        }
         let mut body = Box::pin(res.bytes_stream());
         let mut parser = SseParser::default();
         loop {
@@ -945,6 +1034,41 @@ pub fn spawn_events_with(api: Api, tx: mpsc::Sender<Msg>, backoff: Backoff) -> J
         ends: false,
         tx,
         backoff,
+        hello: None,
+    };
+    tokio::spawn(stream.run())
+}
+
+/// Follow `GET /api/overview/events` of this Mac's server: `Msg::ComputerChanged` with
+/// the computer's name for each `computer` event, and with `None` (reload them all) each
+/// time the stream (re)connects.
+pub fn spawn_overview_events(api: Api, tx: mpsc::Sender<Msg>) -> JoinHandle<()> {
+    spawn_overview_events_with(api, tx, Backoff::default())
+}
+
+pub fn spawn_overview_events_with(
+    api: Api,
+    tx: mpsc::Sender<Msg>,
+    backoff: Backoff,
+) -> JoinHandle<()> {
+    #[derive(serde::Deserialize)]
+    struct Named {
+        computer: String,
+    }
+    let stream = Stream {
+        api: api.for_computer(THIS_MAC),
+        what: "overview".into(),
+        request: || ("/api/overview/events".to_string(), Vec::new()),
+        handle: |e: SseEvent| match (e.event.as_deref(), serde_json::from_str::<Named>(&e.data)) {
+            (Some("computer"), Ok(n)) => vec![Msg::ComputerChanged {
+                computer: Some(n.computer),
+            }],
+            _ => Vec::new(),
+        },
+        ends: false,
+        tx,
+        backoff,
+        hello: Some(Msg::ComputerChanged { computer: None }),
     };
     tokio::spawn(stream.run())
 }
@@ -998,6 +1122,7 @@ pub fn spawn_live_with(
         ends: true,
         tx,
         backoff,
+        hello: None,
     };
     tokio::spawn(stream.run())
 }
@@ -1204,6 +1329,61 @@ mod tests {
         let b = Backoff::default();
         let secs: Vec<u64> = (0..7).map(|n| b.delay(n).as_secs()).collect();
         assert_eq!(secs, vec![1, 2, 4, 8, 10, 10, 10]);
+    }
+
+    #[test]
+    fn relay_paths_follow_the_web_rule() {
+        let a = Api::new(1, "t".into()).for_computer("my mini");
+        assert_eq!(
+            a.url("/api/tickets/web/T-0001/plan"),
+            "http://127.0.0.1:1/api/computers/my%20mini/proxy/tickets/web/T-0001/plan"
+        );
+        assert_eq!(a.url("/api/overview"), "http://127.0.0.1:1/api/overview");
+        assert_eq!(a.url("/api/computers"), "http://127.0.0.1:1/api/computers");
+        assert_eq!(a.computer(), Some("my mini"));
+        let mac = Api::new(1, "t".into()).for_computer("this Mac");
+        assert_eq!(mac.url("/api/tickets"), "http://127.0.0.1:1/api/tickets");
+        assert_eq!(mac.computer(), None);
+    }
+
+    #[test]
+    fn ws_url_builds_the_relay_path_from_the_nonce_only() {
+        let base = Api::new(1, "t".into());
+        assert_eq!(
+            base.for_computer("mini")
+                .ws_url("/ws/terminal/ab-1_C")
+                .unwrap(),
+            "ws://127.0.0.1:1/ws/computers/mini/terminal/ab-1_C"
+        );
+        assert_eq!(
+            base.for_computer("my mini")
+                .ws_url("/ws/terminal/ab")
+                .unwrap(),
+            "ws://127.0.0.1:1/ws/computers/my%20mini/terminal/ab"
+        );
+        assert_eq!(
+            base.ws_url("/ws/terminal/ab-1_C").unwrap(),
+            "ws://127.0.0.1:1/ws/terminal/ab-1_C"
+        );
+    }
+
+    #[test]
+    fn ws_url_refuses_a_foreign_path() {
+        let a = Api::new(1, "t".into()).for_computer("mini");
+        let long = format!("/ws/terminal/{}", "x".repeat(129));
+        let ok_long = format!("/ws/terminal/{}", "x".repeat(128));
+        for bad in [
+            "/ws/x/abc",
+            "ws://evil/ws/terminal/a",
+            "/ws/terminal/a/b",
+            "/ws/terminal/",
+            "/ws/terminal/a?b=1",
+            long.as_str(),
+        ] {
+            let e = a.ws_url(bad).unwrap_err();
+            assert_eq!(e.message, "the server answered an unexpected terminal path");
+        }
+        assert!(a.ws_url(&ok_long).is_ok());
     }
 
     #[test]

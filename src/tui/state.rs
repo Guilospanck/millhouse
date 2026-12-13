@@ -453,7 +453,10 @@ impl App {
             | Msg::ComputerCheck { .. }
             | Msg::McpStatus { .. }
             | Msg::PanePaste { .. }
-            | Msg::ReaderPage { .. } => {}
+            | Msg::ReaderPage { .. }
+            // Task 6 reads these.
+            | Msg::ComputerChanged { .. }
+            | Msg::Overview(_) => {}
         }
     }
 
