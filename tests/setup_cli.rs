@@ -348,12 +348,17 @@ fn a_detached_start_without_setup_names_the_exact_fix_in_one_line() {
 }
 
 #[test]
-fn tui_for_another_computer_skips_this_macs_setup() {
+fn tui_for_another_computer_checks_this_macs_setup() {
+    // Like plain `tui`, it needs this Mac's setup and server: with setup not done and no
+    // terminal it says what is missing, and starts nothing.
     let r = rig();
     let o = run(&r, &["tui", "--computer", "mini"]);
     assert_eq!(o.status.code(), Some(1), "{}", err(&o));
-    // It goes straight to the board, which needs a terminal; nothing is started here.
-    assert_eq!(err(&o), "millhouse tui needs a terminal\n");
+    assert_eq!(
+        err(&o),
+        "setup isn't finished: osh sandboxes (osh is not installed)\nrun: millhouse setup (in a terminal)\n"
+    );
+    assert!(out(&o).is_empty(), "{}", out(&o));
     assert!(!r.home.path().join("serve.log").exists());
 }
 
