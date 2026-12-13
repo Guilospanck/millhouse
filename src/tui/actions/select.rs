@@ -155,12 +155,14 @@ pub fn step_lane(app: &mut App, dir: Dir) {
 
 /// Show a board: on the board's computer the choice is selected here (the ticket, else the
 /// project with no ticket); on another computer it is asked of the UI loop, which shows that
-/// computer's board and selects the ticket once the board has it.
+/// computer's board and selects the ticket once the board has it. A choice on the board's
+/// computer drops a request not yet taken (a quick `j` then `k` does not switch).
 pub fn choose(app: &mut App, c: BoardChoice) {
     if c.computer != app.computer {
         app.board_request = Some(c);
         return;
     }
+    app.board_request = None;
     match (c.ticket, c.project) {
         (Some(id), _) => select_ticket(app, &id),
         (None, Some(p)) => {
@@ -177,6 +179,7 @@ pub fn choose(app: &mut App, c: BoardChoice) {
 /// already chosen (the selection stays).
 pub fn choose_computer(app: &mut App, name: &str) {
     if name == app.computer && app.project.is_some() {
+        app.board_request = None;
         return;
     }
     let c = app.first_project_of(name);
@@ -324,25 +327,42 @@ fn board_left_rows(app: &App, rows: &mut Vec<LeftRow>) {
 }
 
 /// `j/k` in the left part: one row, no wrapping, across computers. Landing on a project row
-/// clears the ticket.
+/// clears the ticket. A step counts from a board asked for and not yet shown, so `j` then `k`
+/// comes back and a second `j` goes on.
 pub fn step_left(app: &mut App, down: bool, n: usize) {
     let rows = left_rows(app);
     if rows.is_empty() {
         return;
     }
-    let cur = rows.iter().position(|r| match (r, &app.ticket) {
-        (
-            LeftRow::Agent {
-                computer,
-                ticket,
-                key,
-            },
-            Some(t),
-        ) => *computer == app.computer && ticket == t && *key == app.agent,
-        (LeftRow::Project { computer, name }, None) => {
-            *computer == app.computer && app.project.as_ref() == Some(name)
-        }
-        _ => false,
+    let asked = app.board_request.as_ref().map(|c| {
+        rows.iter().position(|r| match (r, &c.ticket) {
+            (
+                LeftRow::Agent {
+                    computer, ticket, ..
+                },
+                Some(t),
+            ) => *computer == c.computer && ticket == t,
+            (LeftRow::Project { computer, name }, None) => {
+                *computer == c.computer && c.project.as_ref() == Some(name)
+            }
+            _ => false,
+        })
+    });
+    let cur = asked.unwrap_or_else(|| {
+        rows.iter().position(|r| match (r, &app.ticket) {
+            (
+                LeftRow::Agent {
+                    computer,
+                    ticket,
+                    key,
+                },
+                Some(t),
+            ) => *computer == app.computer && ticket == t && *key == app.agent,
+            (LeftRow::Project { computer, name }, None) => {
+                *computer == app.computer && app.project.as_ref() == Some(name)
+            }
+            _ => false,
+        })
     });
     let i = match (cur, down) {
         (None, true) => 0,

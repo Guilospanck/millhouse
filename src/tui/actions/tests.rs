@@ -3797,6 +3797,23 @@ async fn j_walks_from_this_mac_into_the_next_computer() {
 }
 
 #[tokio::test]
+async fn a_quick_j_then_k_stays_on_this_board() {
+    let mut f = on_two();
+    f.app.project = Some("other".into());
+    f.app.ticket = None;
+    f.key(KeyCode::Char('j')).await;
+    assert_eq!(f.app.board_request, Some(choice("mini", "api", None)));
+    // before the UI loop takes the request: back on this Mac's row, so no switch
+    f.key(KeyCode::Char('k')).await;
+    assert_eq!(f.app.board_request, None);
+    assert_eq!(f.app.project.as_deref(), Some("other"));
+    // two quick j: the second goes on from the row asked for
+    f.key(KeyCode::Char('j')).await;
+    f.key(KeyCode::Char('j')).await;
+    assert_eq!(f.app.board_request, Some(choice("mini", "ops", None)));
+}
+
+#[tokio::test]
 async fn capital_j_walks_projects_across_computers() {
     let mut f = on_two();
     f.app.project = Some("other".into());
