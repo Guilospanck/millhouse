@@ -8,7 +8,6 @@ use millhouse::computers::tunnel::Tunnel;
 use millhouse::computers::{Computer, Outcome, Runner, fetch_token};
 use millhouse::tui::client::{DoneKind, Msg};
 use millhouse::tui::mcp_panel::{BlockState, Limits, McpWhat, run_job, split_done};
-use millhouse::tui::run::connect;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -279,52 +278,6 @@ async fn tunnel_reopens_after_the_child_dies() {
     let ps = pids("dies1@h");
     drop(t);
     assert!(until(Duration::from_secs(3), || ps.iter().all(|p| !alive(*p))).await);
-}
-
-#[tokio::test]
-async fn connect_asks_the_status_then_the_token_then_opens_the_tunnel() {
-    fake();
-    let home = tempfile::tempdir().unwrap();
-    let conn = connect(&computer("cn1@h"), home.path()).await.unwrap();
-    assert_eq!(conn.name, "cn1@h");
-    assert!(until(Duration::from_secs(3), || log("cn1@h").lines().count() >= 3).await);
-    let l = log("cn1@h");
-    let lines: Vec<&str> = l.lines().collect();
-    assert_eq!(
-        lines[0],
-        "-o BatchMode=yes -o ConnectTimeout=5 cn1@h -- millhouse mcp status --json --claude claude --osh osh"
-    );
-    assert!(lines[1].ends_with("-- millhouse mcp headers"), "{l}");
-    assert!(
-        lines[2].starts_with("-N ") && lines[2].ends_with(":127.0.0.1:7001 cn1@h"),
-        "{l}"
-    );
-    assert!(!l.contains(SECRET));
-    let ps = pids("cn1@h");
-    drop(conn);
-    assert!(until(Duration::from_secs(3), || !alive(*ps.last().unwrap())).await);
-}
-
-#[tokio::test]
-async fn connect_failures_are_short_texts() {
-    fake();
-    let home = tempfile::tempdir().unwrap();
-    let e = connect(&computer("denied2@h"), home.path())
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(e, "ssh needs a key");
-    let e = connect(&computer("gone2@h"), home.path())
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(e, "no millhouse server");
-    // text from the remote never reaches the screen with a control character in it
-    let e = connect(&computer("esc2@h"), home.path())
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(e, "bad[31m reason");
 }
 
 // ---- the MCP panel's jobs

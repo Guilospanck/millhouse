@@ -11,6 +11,7 @@ use super::actions::{
 };
 use super::client::{
     Api, ApiErr, DoneKind, Msg, server_port, server_token, spawn_events, spawn_live,
+    spawn_overview_events,
 };
 use super::clipboard::MacClipboard;
 use super::layout::{Layout, Part};
@@ -18,10 +19,9 @@ use super::mcp_panel::{Limits, done_text, run_job_with_calls};
 use super::notify::{Notifier, Osascript, announce};
 use super::pane;
 use super::reader::PAGE;
-use super::state::App;
+use super::state::{App, BoardChoice};
 use super::view::{self, HitMap, overlay};
-use crate::computers::tunnel::Tunnel;
-use crate::computers::{self, Computer, Outcome, Runner, fetch_token, outcome_text};
+use crate::computers::{self, Computer, Outcome, Runner, outcome_text};
 use crate::ticket::{Status, Ticket};
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
@@ -252,46 +252,25 @@ fn set_modes() -> io::Result<bool> {
 
 // ---- connections
 
-/// Gives the server token again (read from the file, or fetched over ssh). The token is
-/// kept in memory only.
+/// Gives this Mac's server token again (read from the file). The token is kept in memory
+/// only.
 pub type TokenSource =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>> + Send + Sync>;
 
-/// How the app reaches one computer's server.
+/// How the app reaches this Mac's server. Every other computer's board is reached through
+/// it (see [`Api::for_computer`]).
 #[derive(Clone)]
 pub struct Connection {
-    pub name: String,
     pub api: Api,
     port: u16,
-    host_port: Option<u16>,
-    /// Shared with the copies made by a reconnect; killed when the last one is dropped.
-    _tunnel: Option<Arc<Tunnel>>,
     token_source: TokenSource,
 }
 
-fn build_api(port: u16, token: String, host_port: Option<u16>) -> Api {
-    let api = Api::new(port, token);
-    match host_port {
-        Some(h) => api.with_host_port(h),
-        None => api,
-    }
-}
-
 impl Connection {
-    pub fn new(
-        name: String,
-        port: u16,
-        host_port: Option<u16>,
-        token: String,
-        tunnel: Option<Tunnel>,
-        token_source: TokenSource,
-    ) -> Connection {
+    pub fn new(port: u16, token: String, token_source: TokenSource) -> Connection {
         Connection {
-            name,
-            api: build_api(port, token, host_port),
+            api: Api::new(port, token),
             port,
-            host_port,
-            _tunnel: tunnel.map(Arc::new),
             token_source,
         }
     }
@@ -302,59 +281,24 @@ impl Connection {
 pub async fn reconnect_after_401(c: &Connection) -> Connection {
     match (c.token_source)().await {
         Ok(token) => Connection {
-            api: build_api(c.port, token, c.host_port),
+            api: Api::new(c.port, token),
             ..c.clone()
         },
         Err(_) => c.clone(),
     }
 }
 
-/// Connect to `c`. This Mac: the port and token of `home`. Another computer: its server
-/// port from `mcp status --json`, its token over ssh, and a tunnel to the port. The error
-/// is a short text for the screen; it never holds the token.
-pub async fn connect(c: &Computer, home: &Path) -> Result<Connection, String> {
-    // Whatever a remote printed is shown, so it never carries a control character.
-    connect_raw(c, home).await.map_err(|e| clean(&e))
-}
-
-async fn connect_raw(c: &Computer, home: &Path) -> Result<Connection, String> {
-    let Some(_) = &c.ssh else {
-        let port = server_port(home).map_err(|e| e.to_string())?;
-        let token = server_token(home).map_err(|e| e.to_string())?;
-        let home = home.to_path_buf();
-        let source: TokenSource = Arc::new(move || {
-            let home = home.clone();
-            Box::pin(async move { server_token(&home).map_err(|e| e.to_string()) })
-        });
-        return Ok(Connection::new(
-            c.name.clone(),
-            port,
-            None,
-            token,
-            None,
-            source,
-        ));
-    };
-    let computers::Opened {
-        tunnel,
-        remote_port,
-        token,
-        ..
-    } = computers::open_remote(c).await?;
-    let local = tunnel.local_port();
-    let comp = c.clone();
+/// Connect to this Mac's server: the port and token of `home`. The error is a short text
+/// for the screen; it never holds the token.
+pub fn connect(home: &Path) -> Result<Connection, String> {
+    let port = server_port(home).map_err(|e| e.to_string())?;
+    let token = server_token(home).map_err(|e| e.to_string())?;
+    let home = home.to_path_buf();
     let source: TokenSource = Arc::new(move || {
-        let (r, comp) = (Runner::for_computer(&comp), comp.clone());
-        Box::pin(async move { fetch_token(&r, &comp).await })
+        let home = home.clone();
+        Box::pin(async move { server_token(&home).map_err(|e| e.to_string()) })
     });
-    Ok(Connection::new(
-        c.name.clone(),
-        local,
-        Some(remote_port),
-        token,
-        Some(tunnel),
-        source,
-    ))
+    Ok(Connection::new(port, token, source))
 }
 
 /// Remember whether the terminal window is in front, from its focus events.
@@ -534,6 +478,60 @@ fn sync_streams(
             streams.insert(id, (status, h));
         }
     }
+}
+
+/// Stop the board's events and live streams.
+fn stop_board(events: &JoinHandle<()>, streams: &mut Streams) {
+    events.abort();
+    for (_, h) in streams.values() {
+        h.abort();
+    }
+    streams.clear();
+}
+
+/// Show board `c`: the old board's events and live streams stop, the app forgets the old
+/// board, and the open overlay closes. While `c`'s computer is on, its events are followed.
+/// Returns the board's `Api` (reaching `c`'s computer through this Mac's server, `base`),
+/// which the keys and the jobs use from then on.
+pub fn switch_board(
+    c: BoardChoice,
+    base: &Api,
+    app: &mut App,
+    ui: &mut Ui,
+    events: &mut JoinHandle<()>,
+    streams: &mut Streams,
+    tx: &mpsc::Sender<Msg>,
+) -> Api {
+    stop_board(events, streams);
+    app.reset_board(&c);
+    ui.overlay = None;
+    let api = base.for_computer(&c.computer);
+    if !app.off {
+        *events = spawn_events(api.clone(), tx.clone());
+    }
+    api
+}
+
+/// Start a fetch of the overview from this Mac's server (`base`) when one is wanted
+/// (`dirty`) and none is out; its result comes back as a [`Msg::Overview`]. A change seen
+/// while one is out keeps `dirty`, so one more fetch follows it.
+fn start_overview(
+    base: &Api,
+    tx: &mpsc::Sender<Msg>,
+    fetch: &mut Option<JoinHandle<()>>,
+    dirty: &mut bool,
+) {
+    if !*dirty || fetch.as_ref().is_some_and(|h| !h.is_finished()) {
+        return;
+    }
+    *dirty = false;
+    let (base, tx) = (base.clone(), tx.clone());
+    *fetch = Some(tokio::spawn(async move {
+        // A failure waits for the next change; the stream says one when it reconnects.
+        if let Ok(v) = base.overview().await {
+            let _ = tx.send(Msg::Overview(v)).await;
+        }
+    }));
 }
 
 /// Something the selected ticket's or project's screens need.
@@ -799,10 +797,11 @@ fn apply_msg(app: &mut App, ui: &mut Ui, m: Msg) {
     }
 }
 
-/// Empty the queue when the connection changes: what the old streams sent is dropped, but
-/// the results of jobs (`Done`, `McpStatus`, `Called`, `Fetched`) are applied, so no job is
-/// left "running". A board load is dropped; true when one for this board was among them
-/// (the load in flight ended).
+/// Empty the queue when the connection or the board changes: what the old streams sent is
+/// dropped, but the results of jobs (`Done`, `McpStatus`, `Called`, `Fetched`, `Overview`)
+/// are applied, so no job is left "running". A board load is dropped; true when one for
+/// this board was among them (the load in flight ended). An overview change is dropped
+/// too: the caller fetches the overview again.
 fn keep_results(rx: &mut mpsc::Receiver<Msg>, app: &mut App, ui: &mut Ui) -> bool {
     let mut load_ended = false;
     while let Ok(m) = rx.try_recv() {
@@ -813,7 +812,8 @@ fn keep_results(rx: &mut mpsc::Receiver<Msg>, app: &mut App, ui: &mut Ui) -> boo
             | Msg::PanePaste { .. }
             | Msg::ComputerCheck { .. }
             | Msg::Called { .. }
-            | Msg::Fetched(_) => apply_msg(app, ui, m),
+            | Msg::Fetched(_)
+            | Msg::Overview(_) => apply_msg(app, ui, m),
             _ => {}
         }
     }
@@ -902,30 +902,33 @@ async fn run_edit_playbook(
     }
 }
 
-/// A connection being built in the background: a switch to another computer, or a token
-/// refresh after a 401.
-struct Pending {
-    refresh: bool,
-    task: JoinHandle<Result<Connection, String>>,
-}
-
 async fn event_loop(
     mut conn: Connection,
     mut computers: Vec<Computer>,
     home: std::path::PathBuf,
+    start_computer: Option<String>,
     mut shift_enter: bool,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
 ) -> io::Result<()> {
-    let mut api = conn.api.clone();
+    // `base` reaches this Mac's server; `api` is the board's (through it, for another
+    // computer). This Mac's board is shown until the first overview chooses one.
+    let mut base = conn.api.clone();
+    let mut api = base.clone();
     let (tx, mut rx) = mpsc::channel::<Msg>(1024);
     let mut events = spawn_events(api.clone(), tx.clone());
+    // Whether `events` follows the board (not while its computer is off).
+    let mut board_live = true;
+    let mut overview_events = spawn_overview_events(base.clone(), tx.clone());
+    let mut overview_fetch: Option<JoinHandle<()>> = None;
+    let mut overview_dirty = false;
     let mut streams: Streams = BTreeMap::new();
     let mut app = App::new();
-    app.computer = conn.name.clone();
+    app.start_computer = start_computer;
     app.computer_names = computers.iter().map(|c| c.name.clone()).collect();
     app.shift_enter = shift_enter;
     app.needs_reload = true;
-    let mut pending: Option<Pending> = None;
+    // A token refresh after a 401, built in the background.
+    let mut reauth: Option<JoinHandle<Connection>> = None;
     let mut last_refresh: Option<Instant> = None;
     let mut layout = Layout::load(&home);
     let mut ui = Ui {
@@ -971,6 +974,7 @@ async fn event_loop(
                     for _ in 0..257 {
                         match next.take() {
                             Some(Msg::Loaded(l)) => loads.push(*l),
+                            Some(Msg::ComputerChanged { .. }) => overview_dirty = true,
                             Some(m) => apply_msg(&mut app, &mut ui, m),
                             None => break,
                         }
@@ -978,46 +982,24 @@ async fn event_loop(
                     }
                 }
             }
-            built = async { (&mut pending.as_mut().expect("guarded").task).await },
-                if pending.is_some() =>
-            {
-                let refresh = pending.take().is_some_and(|p| p.refresh);
-                match built {
-                    Ok(Ok(c)) => {
-                        events.abort();
-                        for (_, h) in streams.values() {
-                            h.abort();
-                        }
-                        streams.clear();
-                        conn = c;
-                        api = conn.api.clone();
-                        actor = Actor { api: api.clone() };
-                        events = spawn_events(api.clone(), tx.clone());
-                        if !refresh {
-                            // A new computer: a new board, the same layout. What was asked
-                            // of the old board is not applied to this one.
-                            let r#gen = app.board_gen + 1;
-                            app = App::new();
-                            app.board_gen = r#gen;
-                            reload_inflight = false;
-                            app.shift_enter = shift_enter;
-                            app.computer = conn.name.clone();
-                            app.computer_names = computers.iter().map(|c| c.name.clone()).collect();
-                            ui.overlay = None;
-                            tried.clear();
-                            last_focus = None;
-                            last_flash = None;
-                            hits = HitMap::default();
-                        }
-                        // After the reset, so a result that was queued still lands.
-                        if keep_results(&mut rx, &mut app, &mut ui) {
-                            reload_inflight = false;
-                        }
-                        app.needs_reload = true;
-                        debounce = Debounce::new(RELOAD_EVERY);
+            built = async { reauth.as_mut().expect("guarded").await }, if reauth.is_some() => {
+                reauth = None;
+                if let Ok(c) = built {
+                    // Every stream starts again with the new token.
+                    stop_board(&events, &mut streams);
+                    overview_events.abort();
+                    conn = c;
+                    base = conn.api.clone();
+                    api = base.for_computer(&app.computer);
+                    actor = Actor { api: api.clone() };
+                    overview_events = spawn_overview_events(base.clone(), tx.clone());
+                    board_live = false;
+                    if keep_results(&mut rx, &mut app, &mut ui) {
+                        reload_inflight = false;
                     }
-                    Ok(Err(e)) if !refresh => app.set_flash(e, Instant::now()),
-                    _ => {}
+                    overview_dirty = true;
+                    app.needs_reload = true;
+                    debounce = Debounce::new(RELOAD_EVERY);
                 }
             }
             _ = tick.tick() => app.tick = app.tick.wrapping_add(1),
@@ -1038,25 +1020,34 @@ async fn event_loop(
                 Err(e) => app.set_flash(clean(&e), Instant::now()),
             }
         }
-        if let Some(name) = ui.switch.take() {
-            match computers.iter().find(|c| c.name == name) {
-                Some(_) if name == conn.name => {
-                    app.set_flash(format!("already on {name}"), Instant::now());
-                }
-                Some(c) => {
-                    if let Some(p) = pending.take() {
-                        p.task.abort();
-                    }
-                    app.set_flash(format!("connecting to {name}..."), Instant::now());
-                    let (c, home) = (c.clone(), home.clone());
-                    pending = Some(Pending {
-                        refresh: false,
-                        task: tokio::spawn(async move { connect(&c, &home).await }),
-                    });
-                }
-                None => app.set_flash(format!("no computer named {name}"), Instant::now()),
-            }
+        // The board follows the selection: a new board, the same layout. What was asked of
+        // the old board is not applied to this one.
+        while let Some(c) = app.board_request.take() {
+            api = switch_board(c, &base, &mut app, &mut ui, &mut events, &mut streams, &tx);
+            actor = Actor { api: api.clone() };
+            board_live = !app.off;
+            reload_inflight = false;
+            // what the old board's streams had queued is dropped
+            keep_results(&mut rx, &mut app, &mut ui);
+            overview_dirty = true;
+            tried.clear();
+            last_focus = None;
+            last_flash = None;
+            hits = HitMap::default();
+            debounce = Debounce::new(RELOAD_EVERY);
         }
+        // The board's computer went off (nothing of it is followed) or came back.
+        if app.off && board_live {
+            stop_board(&events, &mut streams);
+            board_live = false;
+            reload_inflight = false;
+            keep_results(&mut rx, &mut app, &mut ui);
+            overview_dirty = true;
+        } else if !app.off && !board_live {
+            events = spawn_events(api.clone(), tx.clone());
+            board_live = true;
+        }
+        start_overview(&base, &tx, &mut overview_fetch, &mut overview_dirty);
         mcp_tick(&mut ui, Instant::now());
         for job in std::mem::take(&mut ui.jobs) {
             if let Job::Call { r#gen, call } = job {
@@ -1107,7 +1098,7 @@ async fn event_loop(
             }
             if let Job::Mcp { computer, what } = &job {
                 let c = computers.iter().find(|c| c.name == *computer).cloned();
-                let board = (conn.name == *computer).then(|| api.clone());
+                let board = (app.computer == *computer).then(|| api.clone());
                 let (tx, what, computer) = (tx.clone(), *what, computer.clone());
                 tokio::spawn(async move {
                     let m = match c {
@@ -1189,15 +1180,12 @@ async fn event_loop(
             reload_inflight = false;
             let (ok, unauthorized) = apply_loaded(&mut app, l, &mut last_flash, &Osascript);
             if unauthorized
-                && pending.is_none()
+                && reauth.is_none()
                 && last_refresh.is_none_or(|t| now.duration_since(t) >= REAUTH_EVERY)
             {
                 last_refresh = Some(now);
                 let c = conn.clone();
-                pending = Some(Pending {
-                    refresh: true,
-                    task: tokio::spawn(async move { Ok(reconnect_after_401(&c).await) }),
-                });
+                reauth = Some(tokio::spawn(async move { reconnect_after_401(&c).await }));
             }
             if ok {
                 tried.clear();
@@ -1209,7 +1197,7 @@ async fn event_loop(
             }
             reloaded = true;
         }
-        if app.needs_reload && !reload_inflight && debounce.take(now) {
+        if app.needs_reload && !app.off && !reload_inflight && debounce.take(now) {
             app.needs_reload = false;
             start_reload(&api, app.board_gen, &tx, &mut reload_inflight);
         }
@@ -1230,8 +1218,10 @@ async fn event_loop(
         }
         let details = reading
             || layout.visible(Part::Details) && layout.zoom.is_none_or(|z| z == Part::Details);
-        let wanted = fetch_for(&mut app, &mut tried, details);
-        start_fetches(&api, app.board_gen, wanted, &tx);
+        if !app.off {
+            let wanted = fetch_for(&mut app, &mut tried, details);
+            start_fetches(&api, app.board_gen, wanted, &tx);
+        }
         auto_open_token(&app, &mut ui);
         fetch_reader(&api, &mut ui, &tx);
         if let Err(e) = terminal.size() {
@@ -1262,12 +1252,13 @@ async fn event_loop(
             }
         }
     };
-    events.abort();
-    for (_, h) in streams.values() {
+    stop_board(&events, &mut streams);
+    overview_events.abort();
+    if let Some(h) = overview_fetch {
         h.abort();
     }
-    if let Some(p) = pending {
-        p.task.abort();
+    if let Some(h) = reauth {
+        h.abort();
     }
     result
 }
@@ -1298,16 +1289,19 @@ pub async fn run(computer: Option<String>) -> io::Result<ExitCode> {
         }
     };
     use_running_binary(&mut computers, std::env::current_exe());
-    let want = computer.unwrap_or_else(|| computers::THIS_MAC.to_string());
-    let Some(chosen) = computers.iter().find(|c| c.name == want) else {
+    if let Some(want) = &computer
+        && !computers.iter().any(|c| c.name == *want)
+    {
         let known: Vec<&str> = computers.iter().map(|c| c.name.as_str()).collect();
         eprintln!(
             "millhouse tui: no computer named {want}; known: {}",
             known.join(", ")
         );
         return Ok(ExitCode::FAILURE);
-    };
-    let conn = match connect(chosen, &home).await {
+    }
+    // Every board is reached through this Mac's server; `--computer` only says which
+    // computer's first project is selected at start.
+    let conn = match connect(&home) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("millhouse tui: {}", clean(&e));
@@ -1316,7 +1310,7 @@ pub async fn run(computer: Option<String>) -> io::Result<ExitCode> {
     };
     let (_guard, shift_enter) = enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    event_loop(conn, computers, home, shift_enter, &mut terminal).await?;
+    event_loop(conn, computers, home, computer, shift_enter, &mut terminal).await?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1489,6 +1483,109 @@ mod tests {
             }
         });
         port
+    }
+
+    fn mini_choice() -> BoardChoice {
+        BoardChoice {
+            computer: "mini".into(),
+            project: Some("api".into()),
+            ticket: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn switch_board_points_the_api_at_the_relay() {
+        let base = Api::new(hung_server().await, "t".into());
+        let (tx, _rx) = mpsc::channel::<Msg>(16);
+        let mut app = App::new();
+        let mut ui = Ui {
+            overlay: Some(Overlay::Keys),
+            ..Ui::default()
+        };
+        let mut events = spawn_events(base.clone(), tx.clone());
+        let old = events.abort_handle();
+        let mut streams: Streams = BTreeMap::new();
+        let live = tokio::spawn(std::future::pending::<()>());
+        let live_abort = live.abort_handle();
+        streams.insert("p/T-1".into(), (Status::Working, live));
+        let api = switch_board(
+            mini_choice(),
+            &base,
+            &mut app,
+            &mut ui,
+            &mut events,
+            &mut streams,
+            &tx,
+        );
+        assert_eq!(api.computer(), Some("mini"));
+        assert_eq!(app.computer, "mini");
+        assert_eq!(app.project.as_deref(), Some("api"));
+        assert!(ui.overlay.is_none() && streams.is_empty());
+        let gone = tokio::time::timeout(Duration::from_secs(5), async {
+            while !(old.is_finished() && live_abort.is_finished()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(gone.is_ok(), "the old board's streams were stopped");
+        assert!(!events.is_finished(), "mini's events follow");
+        events.abort();
+    }
+
+    #[tokio::test]
+    async fn one_overview_fetch_is_out_and_a_change_meanwhile_asks_for_one_more() {
+        let base = Api::new(hung_server().await, "t".into());
+        let (tx, _rx) = mpsc::channel::<Msg>(4);
+        let (mut fetch, mut dirty) = (None, false);
+        start_overview(&base, &tx, &mut fetch, &mut dirty);
+        assert!(fetch.is_none(), "nothing changed");
+        dirty = true;
+        start_overview(&base, &tx, &mut fetch, &mut dirty);
+        assert!(!dirty && fetch.is_some());
+        let first = fetch.as_ref().unwrap().abort_handle();
+        // a change while it is out: kept for later
+        dirty = true;
+        start_overview(&base, &tx, &mut fetch, &mut dirty);
+        assert!(dirty);
+        first.abort();
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            while !first.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(ended.is_ok());
+        start_overview(&base, &tx, &mut fetch, &mut dirty);
+        assert!(!dirty, "the one more fetch started");
+        fetch.unwrap().abort();
+    }
+
+    #[tokio::test]
+    async fn a_late_reload_of_an_old_board_is_dropped() {
+        let base = Api::new(hung_server().await, "t".into());
+        let (tx, _rx) = mpsc::channel::<Msg>(16);
+        let mut app = App::new();
+        let mut ui = Ui::default();
+        let mut events = tokio::spawn(async {});
+        let mut streams: Streams = BTreeMap::new();
+        let before = app.board_gen;
+        switch_board(
+            mini_choice(),
+            &base,
+            &mut app,
+            &mut ui,
+            &mut events,
+            &mut streams,
+            &tx,
+        );
+        events.abort();
+        let l = Loaded {
+            tickets: Ok(vec![ticket("T-1", Status::Backlog, 0)]),
+            ..loaded(before)
+        };
+        let mut last = None;
+        apply_loaded(&mut app, l, &mut last, &Quiet);
+        assert!(app.tickets.is_empty() && !app.loaded_once);
     }
 
     #[tokio::test]
@@ -1696,16 +1793,13 @@ mod tests {
             let n = c2.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move { Ok(format!("token-{n}")) })
         });
-        let c = Connection::new("mini".into(), 4000, Some(7878), "old".into(), None, source);
+        let c = Connection::new(4000, "old".into(), source);
         let c = reconnect_after_401(&c).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            (c.name.as_str(), c.port, c.host_port),
-            ("mini", 4000, Some(7878))
-        );
+        assert_eq!(c.port, 4000);
         // a source that fails keeps the connection as it was
         let failing: TokenSource = Arc::new(|| Box::pin(async { Err("down".to_string()) }));
-        let c = Connection::new("m".into(), 1, None, "t".into(), None, failing);
+        let c = Connection::new(1, "t".into(), failing);
         assert_eq!(reconnect_after_401(&c).await.port, 1);
     }
 

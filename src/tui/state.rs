@@ -3,6 +3,8 @@
 use super::agents::{AgentKey, Agents};
 use super::client::Msg;
 use super::toasts::{self, Toast, Toasts};
+use crate::computers::THIS_MAC;
+use crate::computers::overview::{LinkState, Summary};
 use crate::live::Event;
 use crate::ticket::{Context, Status, Ticket};
 use crate::transcripts::RunInfo;
@@ -29,9 +31,28 @@ pub struct SaveWait {
     /// When it is due again (`None`: now).
     pub next: Option<Instant>,
 }
+/// A board to show: a computer, and the project and ticket selected on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardChoice {
+    pub computer: String,
+    pub project: Option<String>,
+    pub ticket: Option<String>,
+}
+
 pub struct App {
     /// The computer whose board this is: `this Mac` or a name from `computers.toml`.
     pub computer: String,
+    /// Every computer as this Mac's server last summed it up (this Mac first).
+    pub overview: Vec<Summary>,
+    /// The board's computer is off (or its server is not running): the board is empty and
+    /// says so; nothing is loaded until it is back.
+    pub off: bool,
+    /// The board the UI loop is to show next (it takes it, see `run::switch_board`).
+    pub board_request: Option<BoardChoice>,
+    /// The computer `tui --computer NAME` named: its first project is chosen at start.
+    pub start_computer: Option<String>,
+    /// Whether a board was chosen yet (the first overview chooses one, once).
+    pub chosen: bool,
     /// Every computer name the jump box can switch to (this Mac first).
     pub computer_names: Vec<String>,
     pub tickets: Vec<Ticket>,
@@ -134,7 +155,12 @@ pub struct App {
 impl Default for App {
     fn default() -> App {
         App {
-            computer: "this Mac".to_string(),
+            computer: THIS_MAC.to_string(),
+            overview: vec![],
+            off: false,
+            board_request: None,
+            start_computer: None,
+            chosen: false,
             computer_names: vec![],
             tickets: vec![],
             projects: vec![],
@@ -461,9 +487,118 @@ impl App {
             | Msg::Loaded(_)
             | Msg::Fetched(_)
             | Msg::Called { .. }
-            // Task 6 reads these.
-            | Msg::ComputerChanged { .. }
-            | Msg::Overview(_) => {}
+            | Msg::ComputerChanged { .. } => {}
+            Msg::Overview(v) => self.set_overview(v),
+        }
+    }
+
+    /// What the overview says of computer `name`.
+    pub fn summary(&self, name: &str) -> Option<&Summary> {
+        self.overview.iter().find(|s| s.name == name)
+    }
+
+    /// Computer `name`'s board with its first project selected (none when the overview
+    /// lists no project for it).
+    pub fn first_project_of(&self, name: &str) -> BoardChoice {
+        BoardChoice {
+            computer: name.to_string(),
+            project: self
+                .summary(name)
+                .and_then(|s| s.projects.first())
+                .map(|p| p.name.clone()),
+            ticket: None,
+        }
+    }
+
+    /// Whether the overview has computer `name` off or with its server not running.
+    fn is_off(&self, name: &str) -> bool {
+        self.summary(name)
+            .is_some_and(|s| matches!(s.state, LinkState::Off | LinkState::NotRunning))
+    }
+
+    /// Take a new overview. The board follows it: a board whose computer left the list
+    /// goes to this Mac's first project; a board whose computer went off is cleared (the
+    /// selection stays) and is loaded again when it is back; the first overview chooses
+    /// the start computer's first project.
+    pub fn set_overview(&mut self, v: Vec<Summary>) {
+        self.overview = v;
+        let state = self.summary(&self.computer).map(|s| s.state);
+        match state {
+            None if self.chosen => self.board_request = Some(self.first_project_of(THIS_MAC)),
+            None => {}
+            Some(LinkState::Off | LinkState::NotRunning) if !self.off => self.go_off(),
+            Some(LinkState::Local | LinkState::Connected) if self.off => {
+                self.off = false;
+                self.needs_reload = true;
+            }
+            Some(_) => {}
+        }
+        if !self.chosen && self.board_request.is_none() {
+            let start = self.start_computer.as_deref().unwrap_or(THIS_MAC);
+            self.board_request = Some(self.first_project_of(start));
+            self.chosen = true;
+        }
+    }
+
+    /// Empty everything shown of the board's computer, for another board or while it is
+    /// off. The overview, toasts, focus and the keys' state stay.
+    fn clear_board(&mut self) {
+        self.tickets.clear();
+        self.projects.clear();
+        self.runner = None;
+        self.cost = None;
+        self.usage = None;
+        self.plans.clear();
+        self.playbooks.clear();
+        self.playbook_errors.clear();
+        self.agents.clear();
+        self.runs.clear();
+        self.runs_stale.clear();
+        self.running_seen.clear();
+        self.step_seen.clear();
+        self.save_waits.clear();
+        self.panes.clear();
+        self.resume.clear();
+        self.followed = None;
+        self.agent_sel = None;
+        self.in_session = false;
+        self.details_step = None;
+        self.details_scroll = 0;
+        self.loaded_once = false;
+        self.board_gen += 1;
+    }
+
+    /// Show board `c`: nothing of the old board stays, and what was asked of it is not
+    /// applied to this one (`board_gen`). It is loaded unless its computer is off.
+    pub fn reset_board(&mut self, c: &BoardChoice) {
+        self.clear_board();
+        self.computer = c.computer.clone();
+        self.project = c.project.clone();
+        self.ticket = c.ticket.clone();
+        self.chosen = true;
+        self.reachable = true;
+        self.off = self.is_off(&c.computer);
+        self.needs_reload = !self.off;
+    }
+
+    /// The board's computer went off: the board, details and session pane clear at once;
+    /// the selected project and ticket stay.
+    pub fn go_off(&mut self) {
+        self.clear_board();
+        self.off = true;
+        self.needs_reload = false;
+    }
+
+    /// What the board says while its computer is off.
+    pub fn off_text(&self) -> Option<String> {
+        if !self.off {
+            return None;
+        }
+        let name = super::actions::clean(&self.computer);
+        match self.summary(&self.computer)?.state {
+            LinkState::Off => Some(format!("{name} is off")),
+            LinkState::NotRunning => Some(format!("server not running on {name}")),
+            _ => None,
         }
     }
 
@@ -876,6 +1011,153 @@ mod tests {
         a.set_flash("hi", now);
         assert_eq!(a.flash_text(now + Duration::from_secs(4)), Some("hi"));
         assert_eq!(a.flash_text(now + Duration::from_secs(5)), None);
+    }
+}
+
+#[cfg(test)]
+mod overview_tests {
+    use super::*;
+    use crate::computers::THIS_MAC;
+    use crate::computers::overview::{LinkState, ProjectSummary, Summary};
+    use crate::ticket::Status;
+
+    fn project(name: &str) -> ProjectSummary {
+        serde_json::from_value(serde_json::json!({
+            "name": name, "needs_you": 0, "working": 0, "blocked": 0
+        }))
+        .unwrap()
+    }
+
+    fn summary(name: &str, state: LinkState, projects: &[&str]) -> Summary {
+        Summary {
+            state,
+            projects: projects.iter().map(|p| project(p)).collect(),
+            ..Summary::idle(name)
+        }
+    }
+
+    fn choice(computer: &str, project: Option<&str>) -> BoardChoice {
+        BoardChoice {
+            computer: computer.into(),
+            project: project.map(str::to_string),
+            ticket: None,
+        }
+    }
+
+    /// An app showing mini's board, project `api`, ticket `api/T-1`, with a board loaded.
+    fn on_mini() -> App {
+        let mut a = App::new();
+        a.overview = vec![
+            summary(THIS_MAC, LinkState::Local, &["web"]),
+            summary("mini", LinkState::Connected, &["api", "ops"]),
+        ];
+        a.reset_board(&BoardChoice {
+            ticket: Some("api/T-1".into()),
+            ..choice("mini", Some("api"))
+        });
+        a.set_tickets(vec![crate::tui::forms::tests::ticket(
+            "api/T-1",
+            "x",
+            Status::Working,
+        )]);
+        a.set_plan("api/T-1", serde_json::json!({}));
+        a.panes
+            .insert("api/T-1".into(), crate::tui::pane::Pane::new((80, 24)));
+        a.loaded();
+        a
+    }
+
+    #[test]
+    fn the_first_overview_selects_the_start_computers_first_project() {
+        let mut a = App::new();
+        a.start_computer = Some("mini".into());
+        a.set_overview(vec![
+            summary(THIS_MAC, LinkState::Local, &["web"]),
+            summary("mini", LinkState::Connected, &["api", "ops"]),
+        ]);
+        assert_eq!(a.board_request.take(), Some(choice("mini", Some("api"))));
+        // once: a later overview chooses nothing
+        a.set_overview(a.overview.clone());
+        assert_eq!(a.board_request, None);
+        // without a start computer: this Mac's first project
+        let mut a = App::new();
+        a.set_overview(vec![summary(THIS_MAC, LinkState::Local, &["web"])]);
+        assert_eq!(a.board_request, Some(choice(THIS_MAC, Some("web"))));
+    }
+
+    #[test]
+    fn going_off_clears_the_board_and_keeps_the_selection() {
+        let mut a = on_mini();
+        let r#gen = a.board_gen;
+        a.set_overview(vec![
+            summary(THIS_MAC, LinkState::Local, &["web"]),
+            summary("mini", LinkState::Off, &[]),
+        ]);
+        assert!(a.off);
+        assert!(a.tickets.is_empty() && a.plans.is_empty() && a.panes.is_empty());
+        assert_eq!(a.project.as_deref(), Some("api"));
+        assert_eq!(a.ticket.as_deref(), Some("api/T-1"));
+        assert!(a.board_gen > r#gen);
+        assert_eq!(a.off_text().as_deref(), Some("mini is off"));
+        assert_eq!(a.board_request, None, "the selection stays");
+        // not running: its own words
+        a.overview[1].state = LinkState::NotRunning;
+        assert_eq!(a.off_text().as_deref(), Some("server not running on mini"));
+        // back
+        a.needs_reload = false;
+        a.set_overview(vec![
+            summary(THIS_MAC, LinkState::Local, &["web"]),
+            summary("mini", LinkState::Connected, &["api"]),
+        ]);
+        assert!(!a.off && a.needs_reload);
+        assert_eq!(a.project.as_deref(), Some("api"));
+        assert_eq!(a.off_text(), None);
+    }
+
+    #[test]
+    fn a_board_computer_that_left_the_overview_goes_to_this_mac() {
+        let mut a = on_mini();
+        a.set_overview(vec![summary(THIS_MAC, LinkState::Local, &["web", "x"])]);
+        assert_eq!(a.board_request, Some(choice(THIS_MAC, Some("web"))));
+    }
+
+    #[test]
+    fn reset_board_keeps_the_overview_and_toasts() {
+        let mut a = on_mini();
+        let now = Instant::now();
+        a.toasts.push(
+            crate::tui::toasts::Toast {
+                kind: crate::tui::toasts::Kind::Done,
+                text: "t".into(),
+                target: crate::tui::toasts::Target::Ticket("api/T-1".into()),
+            },
+            now,
+        );
+        a.focused = Some(true);
+        a.shift_enter = true;
+        a.touch("api/T-1", now);
+        a.in_session = true;
+        a.agent_sel = Some("api/T-1".into());
+        a.followed = Some("api/T-1".into());
+        let r#gen = a.board_gen;
+        a.reset_board(&choice(THIS_MAC, Some("web")));
+        assert_eq!(a.overview.len(), 2);
+        assert_eq!(a.toasts.shown(now).len(), 1);
+        assert_eq!(a.focused, Some(true));
+        assert!(a.shift_enter && a.touched.contains_key("api/T-1"));
+        assert!(a.tickets.is_empty() && a.plans.is_empty() && a.panes.is_empty());
+        assert!(!a.in_session && a.agent_sel.is_none() && a.followed.is_none());
+        assert_eq!(a.computer, THIS_MAC);
+        assert_eq!(
+            (a.project.as_deref(), a.ticket.as_deref()),
+            (Some("web"), None)
+        );
+        assert!(!a.loaded_once && !a.off && a.needs_reload);
+        assert!(a.board_gen > r#gen);
+        // a computer that is off: no load
+        a.overview[1].state = LinkState::Off;
+        a.reset_board(&choice("mini", None));
+        assert!(a.off && !a.needs_reload);
     }
 }
 

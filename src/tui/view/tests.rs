@@ -274,6 +274,31 @@ fn server_down_says_not_running_on_the_computer_and_s() {
 }
 
 #[test]
+fn an_off_board_says_so() {
+    use crate::computers::overview::{LinkState, Summary};
+    let mut a = app(vec![ticket("A-1", Status::Working)]);
+    a.computer = "mini".into();
+    a.off = true;
+    a.overview = vec![Summary {
+        state: LinkState::Off,
+        ..Summary::idle("mini")
+    }];
+    let (b, hits) = render(&a, &Layout::default(), 100, 30);
+    assert!(body(&b).contains("mini is off"), "{}", body(&b));
+    assert!(!body(&b).contains("needs you") && !body(&b).contains("in review"));
+    assert!(hits.area_of(&Hit::Ticket("A-1".into())).is_none());
+    // before the first load too
+    a.loaded_once = false;
+    let (b, _) = render(&a, &Layout::default(), 100, 30);
+    assert!(body(&b).contains("mini is off") && !body(&b).contains("loading..."));
+    // not running: today's two lines
+    a.overview[0].state = LinkState::NotRunning;
+    let (b, _) = render(&a, &Layout::default(), 100, 30);
+    assert!(body(&b).contains("server not reachable"));
+    assert!(body(&b).contains("server not running on mini  S start it"));
+}
+
+#[test]
 fn server_down_name_is_clean_of_control_characters() {
     let mut a = app(vec![]);
     a.reachable = false;

@@ -672,14 +672,7 @@ async fn a_new_token_after_401_is_picked_up() {
     use millhouse::tui::run::{Connection, TokenSource, reconnect_after_401};
     let s = Server::new();
     let source: TokenSource = std::sync::Arc::new(|| Box::pin(async { Ok(TOKEN.to_string()) }));
-    let old = Connection::new(
-        "this Mac".into(),
-        s.port,
-        None,
-        "stale".into(),
-        None,
-        source,
-    );
+    let old = Connection::new(s.port, "stale".into(), source);
     assert_eq!(old.api.tickets().await.unwrap_err().status, Some(401));
     let fresh = reconnect_after_401(&old).await;
     assert!(fresh.api.tickets().await.unwrap().is_empty());

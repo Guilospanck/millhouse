@@ -3609,6 +3609,15 @@ fn removing_the_shown_computer_goes_back_to_this_mac() {
     let (mut app, mut ui) = (App::new(), Ui::default());
     let now = Instant::now();
     app.computer = "mini".into();
+    app.overview = vec![crate::computers::overview::Summary {
+        projects: vec![
+            serde_json::from_value(
+                serde_json::json!({"name": "web", "needs_you": 0, "working": 0, "blocked": 0}),
+            )
+            .unwrap(),
+        ],
+        ..crate::computers::overview::Summary::idle("this Mac")
+    }];
     ui.overlay = Some(Overlay::RemoveComputer(RemoveComputerBox::new("mini")));
     finish(
         &mut app,
@@ -3619,7 +3628,14 @@ fn removing_the_shown_computer_goes_back_to_this_mac() {
     );
     assert!(ui.overlay.is_none());
     assert!(ui.reload_computers);
-    assert_eq!(ui.switch.as_deref(), Some("this Mac"));
+    assert_eq!(
+        app.board_request.take(),
+        Some(crate::tui::state::BoardChoice {
+            computer: "this Mac".into(),
+            project: Some("web".into()),
+            ticket: None,
+        })
+    );
     // another one: the board stays
     let mut ui = Ui::default();
     finish(
@@ -3629,7 +3645,7 @@ fn removing_the_shown_computer_goes_back_to_this_mac() {
         Ok("box".into()),
         now,
     );
-    assert_eq!(ui.switch, None);
+    assert_eq!(app.board_request, None);
 }
 
 // ---- calls to the server run in tasks

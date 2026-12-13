@@ -174,8 +174,6 @@ pub enum Overlay {
 pub struct Ui {
     pub overlay: Option<Overlay>,
     pub quit: bool,
-    /// The computer the jump box asked to switch to; the UI loop takes it.
-    pub switch: Option<String>,
     /// Slow actions the UI loop has yet to start in the background.
     pub jobs: Vec<Job>,
     /// `computers.toml` changed: the UI loop reads it again.
@@ -775,9 +773,9 @@ pub fn finish(
                 ui.overlay = None;
             }
             ui.reload_computers = true;
-            // Its board cannot stay: back to this Mac.
+            // Its board cannot stay: back to this Mac's first project.
             if app.computer == name {
-                ui.switch = Some(crate::computers::THIS_MAC.to_string());
+                app.board_request = Some(app.first_project_of(crate::computers::THIS_MAC));
             }
             app.set_flash(format!("removed computer {}", clean(&name)), now);
         }

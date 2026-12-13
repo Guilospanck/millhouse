@@ -7,6 +7,7 @@ use super::super::theme::{self, truncate};
 use super::{
     Hit, HitMap, blocked_text, frame, pr_number, runner_entry, ticket_runs, title, wait_text,
 };
+use crate::computers::overview::LinkState;
 use crate::ticket::{Status, Ticket};
 use crate::tui::actions::moves::{drop_target, lane_of};
 use crate::tui::input::CardDrag;
@@ -88,7 +89,17 @@ pub fn draw(
     let msg = |f: &mut Frame, lines: Vec<Line<'static>>| {
         f.render_widget(Paragraph::new(lines), inner);
     };
-    if !app.reachable {
+    // Off: nothing of before is shown, whatever was loaded.
+    let off = app
+        .summary(&app.computer)
+        .map(|s| s.state)
+        .filter(|_| app.off);
+    if off == Some(LinkState::Off)
+        && let Some(t) = app.off_text()
+    {
+        return msg(f, vec![Line::styled(t, theme::bold(theme::FAILED))]);
+    }
+    if !app.reachable || off == Some(LinkState::NotRunning) {
         let second = if app.starting {
             "starting server...".to_string()
         } else {
