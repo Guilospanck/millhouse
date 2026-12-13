@@ -27,6 +27,7 @@
   import Toasts from './lib/Toasts.svelte'
   import type { RemoveBox } from './lib/project-actions'
   import { subscribe, subscribeOverview } from './lib/events'
+  import { accepts, goOff } from './lib/board-follow'
   import { followMove } from './lib/ids'
   import Board from './lib/Board.svelte'
   import AddComputer from './lib/AddComputer.svelte'
@@ -459,7 +460,13 @@
 
   /** The board's data goes (the computer changed or is off); the selection stays unless `selection`. */
   function clearBoard(selection: boolean) {
-    boardGen++
+    if (!selection) {
+      // Going off: the agent and its session go with the data, the project and cursor stay.
+      const f = goOff({ computer: shown, project: projectFilter, cursor: cursorId, drawer: selectedId, agentSel, inSession, gen: boardGen, loaded: boardLoaded, pending: pendingTicket })
+      boardGen = f.gen
+      agentSel = f.agentSel
+      inSession = f.inSession
+    } else boardGen++
     entries = []
     runner = null
     projects = []
@@ -1033,7 +1040,7 @@
   const forBoard = <T,>(load: () => Promise<T>) => async (): Promise<T> => {
     const gen = boardGen
     const v = await load()
-    if (gen !== boardGen) throw STALE
+    if (!accepts(boardGen, gen)) throw STALE
     return v
   }
   const fetchList = latestWins(
