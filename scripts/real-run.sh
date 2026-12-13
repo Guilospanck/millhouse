@@ -4,7 +4,7 @@
 # Usage: real-run.sh [TICKET_ID]
 #
 # Without an argument it creates a ticket (project millhouse, which must be registered; it
-# runs in that project's context; a trivial README change), prints its id, and queues it. With TICKET_ID (such as T-0007) it creates
+# runs in that project's context; a trivial README change), prints its id, and queues it. With TICKET_ID (project/T-n, such as millhouse/T-0007) it creates
 # nothing and follows that ticket instead, queueing it only if it is in `backlog`; use it to
 # pick up a run again after this script stopped. It then polls every 10 seconds (at most 30
 # minutes) and prints each status change; a `needs_you` ticket counts as still running and
@@ -48,8 +48,8 @@ if [ "$#" -gt 1 ]; then
   exit 2
 fi
 EXISTING="${1:-}"
-if [ -n "$EXISTING" ] && ! [[ "$EXISTING" =~ ^T-[0-9]+$ ]]; then
-  echo "not a ticket id: $EXISTING (expected T-0007 or similar)" >&2
+if [ -n "$EXISTING" ] && ! [[ "$EXISTING" =~ ^[A-Za-z0-9._-]+/T-[0-9]+$ ]]; then
+  echo "not a ticket id: $EXISTING (expected project/T-n, e.g. millhouse/T-0007)" >&2
   exit 2
 fi
 
