@@ -90,7 +90,7 @@ pub(super) fn group_rows(app: &App, s: &Summary, now: OffsetDateTime) -> Vec<Row
 
 /// The rows of a computer known by the overview only.
 fn summary_rows(app: &App, s: &Summary, rows: &mut Vec<Row>) {
-    if s.projects.is_empty() {
+    if s.projects.is_empty() && matches!(s.state, LinkState::Local | LinkState::Connected) {
         rows.push(Row::new(Line::styled("  no projects", theme::faint())));
     }
     for p in &s.projects {

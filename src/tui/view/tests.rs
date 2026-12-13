@@ -3371,7 +3371,20 @@ fn an_off_computer_shows_no_projects() {
 fn the_board_computer_keeps_its_sub_agents() {
     let mut a = app(vec![ticket("T-1", Status::Working)]);
     a.runner = Some(json!({"tickets": [{"id": "T-1"}]}));
-    a.agents.entry("T-1".into()).or_default();
+    a.agents
+        .entry("T-1".into())
+        .or_default()
+        .apply(&Event::Tool {
+            seq: 1,
+            id: "toolu_1".into(),
+            parent: None,
+            tool: "Agent".into(),
+            summary: String::new(),
+            diff: None,
+            todos: None,
+            to: None,
+            description: Some("explore the parser".into()),
+        });
     let mut s = crate::computers::overview::Summary::idle("this Mac");
     s.state = crate::computers::overview::LinkState::Local;
     a.overview = vec![s];
@@ -3379,6 +3392,7 @@ fn the_board_computer_keeps_its_sub_agents() {
     assert_eq!(t[0], "● this Mac  local");
     assert!(t.iter().any(|l| l.contains("proj")), "{t:?}");
     assert!(t.iter().any(|l| l.contains("T-1  main")), "{t:?}");
+    assert!(t.iter().any(|l| l.contains("explore the parser")), "{t:?}");
     assert!(
         super::left::tree_rows(&a)
             .iter()
@@ -3399,4 +3413,24 @@ fn usage_title_names_another_computer() {
     assert_eq!(first(&a), "claude usage");
     a.computer = "mini".into();
     assert_eq!(first(&a), "claude usage · mini");
+}
+
+#[test]
+fn no_projects_shows_only_for_a_computer_that_is_on() {
+    use crate::computers::overview::LinkState;
+    let mut a = App::new();
+    let mut s = crate::computers::overview::Summary::idle("mini");
+    for (state, shown) in [
+        (LinkState::Idle, false),
+        (LinkState::Connecting, false),
+        (LinkState::Connected, true),
+        (LinkState::Local, true),
+    ] {
+        s.state = state;
+        a.overview = vec![s.clone()];
+        let has = left_texts(&a).iter().any(|l| l.contains("no projects"));
+        assert_eq!(has, shown, "{state:?}");
+    }
+    a.overview.clear();
+    assert!(!left_texts(&a).iter().any(|l| l.contains("no projects")));
 }
