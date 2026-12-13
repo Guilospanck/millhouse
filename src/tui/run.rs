@@ -1710,7 +1710,10 @@ mod tests {
         .await;
         assert!(started.is_ok(), "the reload waited on the server");
         assert!(inflight);
-        assert!(rx.try_recv().is_err(), "the load is still out");
+        // the load is out in its task: while the server hangs, no result comes back
+        let none = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await;
+        assert!(none.is_err(), "a result came back from a hung server");
+        assert!(inflight);
     }
 
     fn view(exists: bool) -> crate::playbooks::PlaybookView {

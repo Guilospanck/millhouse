@@ -1004,7 +1004,10 @@ mod relay {
         let r = tokio::time::timeout(Duration::from_secs(2), api.tickets())
             .await
             .expect("the call gave up in time");
-        assert!(r.is_err(), "{r:?}");
+        // the call's own limit ended it, not a refusal (a 404 "no computer named" has a status)
+        let e = r.expect_err("a hung computer gives no answer");
+        assert_eq!(e.status, None, "{e:?}");
+        assert_eq!(e.message, "the server did not answer in time");
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

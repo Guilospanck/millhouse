@@ -185,7 +185,9 @@ async fn a_hung_computer_does_not_delay_another() {
     let remote = board(REMOTE, None).await;
     let hung = hung_server().await;
     let file = format!("[[computers]]\nname = \"slow\"\nssh = \"me@slow\"\n\n{MINI}");
-    let s = setup_with(&file, remote.port, Duration::from_secs(1));
+    // `slow` is cut off only at the fetch limit, well after `mini` is up, even under a
+    // loaded test run
+    let s = setup_with(&file, remote.port, Duration::from_secs(3));
     s.fake.set("slow", hung);
     let _w = s.overview.watch();
     let mut slow_then = None;
@@ -340,6 +342,13 @@ async fn no_summary_or_error_holds_the_remote_token() {
     let text = serde_json::to_string(&s.overview.summaries()).unwrap();
     assert!(!text.contains(REMOTE), "{text}");
     assert!(!text.contains("wrong"), "{text}");
+    // the error of a request with the refused token does not hold it either
+    let e = s
+        .remotes
+        .fetch_json("mini", "tickets", Duration::from_secs(2))
+        .await
+        .expect_err("the token is refused");
+    assert!(!e.contains(REMOTE) && !e.contains("wrong"), "{e}");
 }
 
 // ---- the routes of this Mac's server ----
