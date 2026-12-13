@@ -4,7 +4,7 @@
 
 <script lang="ts">
   import { tick } from 'svelte'
-  import type { Group, ProjectRow } from './left'
+  import { dotTone, type Group, type ProjectRow } from './left'
   import { tileColor, tileLetter } from './theme'
   import { projectWhy, tokenForProject } from './token-box'
   import type { ProjectEntry } from './types'
@@ -100,7 +100,7 @@
         aria-label={`${g.name}, ${g.note}`}
         onclick={() => oncomputer(g.name)}
       >
-        <span class="dot" class:off={!g.on}>●</span>
+        <span class="dot {dotTone(g.state)}">●</span>
       </button>
       {#each g.rows as r (r.name)}
         {@const on = here && selected === r.name}
@@ -122,7 +122,7 @@
       {/each}
     {:else}
       <button type="button" class="head" data-computer={g.name} title={g.note} onclick={() => oncomputer(g.name)}>
-        <span class="dot" class:off={!g.on}>●</span>
+        <span class="dot {dotTone(g.state)}">●</span>
         <span class="hname">{g.name}</span>
         <span class="note" class:off={!g.on}>{g.note}</span>
       </button>
@@ -232,6 +232,9 @@
   .note.off,
   .dot.off {
     color: var(--fail);
+  }
+  .dot.connecting {
+    color: var(--work);
   }
   .sub {
     padding: 0 4px 0 32px;

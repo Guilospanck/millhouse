@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import app from '../App.svelte?raw'
 import list from './ProjectList.svelte?raw'
-import { groupNote, groupRows, leftRows, projectHint, rowKey, stepLeft, walkGroups, type BoardData } from './left'
+import { dotTone, groupNote, groupRows, leftRows, projectHint, rowKey, stepLeft, walkGroups, type BoardData } from './left'
 import type { ProjectEntry, RunnerStatus, Status, Summary, Ticket } from './types'
 
 const proj = (name: string, over: Partial<ProjectEntry> = {}) =>
@@ -77,6 +77,10 @@ describe('the groups of every computer', () => {
     expect(groupNote(sum('a', 'connected'), now)).toBe('ssh')
     expect(groupNote(sum('a', 'connecting'), now)).toBe('connecting…')
     expect(groupNote(sum('a', 'idle'), now)).toBe('connecting…')
+    // the header dot: green when up, the working colour while connecting, red when off (`group_rows`)
+    expect(['local', 'connected', 'connecting', 'idle', 'off', 'not_running'].map((st) => dotTone(st as Summary['state']))).toEqual(['up', 'up', 'connecting', 'connecting', 'off', 'off'])
+    expect(list.match(/class="dot [^"]*"/g)?.length).toBe(2)
+    expect(list.match(/class="dot \{dotTone\(g\.state\)\}"/g)?.length).toBe(2)
     expect(groupNote(sum('a', 'not_running'), now)).toBe('server not running')
     expect(groupNote(sum('a', 'off', { why: 'ssh needs a key' }), now)).toBe('ssh needs a key')
     expect(groupNote(sum('a', 'off', { seen: '2026-12-11T09:00:00Z' }), now)).toBe('off · seen 3h ago')

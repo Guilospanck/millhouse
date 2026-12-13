@@ -27,13 +27,13 @@
   import Toasts from './lib/Toasts.svelte'
   import type { RemoveBox } from './lib/project-actions'
   import { subscribe, subscribeOverview } from './lib/events'
-  import { accepts, goOff } from './lib/board-follow'
+  import * as bf from './lib/board-follow'
   import { followMove } from './lib/ids'
   import Board from './lib/Board.svelte'
   import AddComputer from './lib/AddComputer.svelte'
   import RemoveComputer from './lib/RemoveComputer.svelte'
   import { chooseComputer, currentComputer, leaveShown, THIS_MAC } from './lib/computer'
-  import { groupRows, isOff, rowKey, stepLeft, walkGroups } from './lib/left'
+  import { groupRows, rowKey, stepLeft, walkGroups } from './lib/left'
   import Agents from './lib/Agents.svelte'
   import { confirmDiscard, groupByStatus, safePrUrl } from './lib/board'
   import { latestWins } from './lib/latest'
@@ -81,16 +81,13 @@
   /** The board's projects are in (and its computer is on): the group of `shown` is drawn from the board. */
   let boardLoaded = $state(false)
   const summaryOf = (name: string) => overview.find((s) => s.name === name)
-  /** The board's computer is off, or its server is not running: its board is empty. */
-  const boardOff = $derived(isOff(summaryOf(shown)))
-  /** What the board says while its computer is off (`off_text`). */
-  const offText = $derived.by(() => {
-    const s = summaryOf(shown)
-    if (!s) return null
-    if (s.state === 'off') return `${clean(shown)} is off`
-    if (s.state === 'not_running') return `server not running on ${clean(shown)}`
-    return null
-  })
+  /** The board went off and its computer is not up again yet (`App::off`; see `bf.followLink`). */
+  let wentOff = $state(false)
+  const linkState = $derived(summaryOf(shown)?.state)
+  /** The board's computer is off, or its server is not running, or it is connecting again after going off: its board is empty. */
+  const boardOff = $derived(bf.boardIsOff(linkState, wentOff))
+  /** What the board, and a key that acts on it, says while its computer is off (`off_text`). */
+  const offText = $derived(bf.offText(clean(shown), linkState, wentOff))
   let addingComputer = $state(false)
   let removingComputer = $state<string | null>(null)
   /** A dialog of its own is open (it keeps its own Escape). */
@@ -458,15 +455,24 @@
   let boardGen = 0
   const STALE = new Error('stale')
 
-  /** The board's data goes (the computer changed or is off); the selection stays unless `selection`. */
-  function clearBoard(selection: boolean) {
-    if (!selection) {
-      // Going off: the agent and its session go with the data, the project and cursor stay.
-      const f = goOff({ computer: shown, project: projectFilter, cursor: cursorId, drawer: selectedId, agentSel, inSession, gen: boardGen, loaded: boardLoaded, pending: pendingTicket })
-      boardGen = f.gen
-      agentSel = f.agentSel
-      inSession = f.inSession
-    } else boardGen++
+  /** The board's state that `board-follow.ts` decides on. */
+  const follow = (): bf.Follow => ({ computer: shown, project: projectFilter, cursor: cursorId, drawer: selectedId, agentSel, inSession, gen: boardGen, loaded: boardLoaded, pending: pendingTicket, wentOff })
+  /** Applies a decision of `board-follow.ts`. */
+  function applyFollow(f: bf.Follow) {
+    shown = f.computer
+    projectFilter = f.project
+    cursorId = f.cursor
+    selectedId = f.drawer
+    agentSel = f.agentSel
+    inSession = f.inSession
+    boardGen = f.gen
+    boardLoaded = f.loaded
+    pendingTicket = f.pending
+    wentOff = f.wentOff
+  }
+
+  /** The board's data goes (another board, or its computer is off). */
+  function clearData() {
     entries = []
     runner = null
     projects = []
@@ -475,50 +481,40 @@
     boardLoaded = false
     listed = false
     error = null
-    if (selection) {
-      selectedId = null
-      cursorId = null
-      agentSel = null
-      inSession = false
-      projectFilter = null
-    }
   }
 
   /** Shows the board of `computer`: its project, and the ticket once the board has it. No question asked. */
   function showBoard(computer: string, project: string | null, ticket: string | null) {
     chooseComputer(computer)
-    shown = computer
-    clearBoard(true)
-    projectFilter = project
-    pendingTicket = ticket
+    clearData()
+    applyFollow(bf.showBoard(follow(), computer, project, ticket))
     drawerDirty = false
+  }
+
+  /** Does what a selection decided (`bf.selectBoard`, `bf.chooseComputerRow`). The drawer's discard prompt comes before another board. */
+  function applyChoice(c: bf.Choice) {
+    switch (c.kind) {
+      case 'ticket':
+        return pickLeftAgent(c.ticket)
+      case 'project':
+        return changeProject(c.project, 'row')
+      case 'board':
+        if (!confirmDiscard(drawerDirty)) return
+        return showBoard(c.computer, c.project, c.ticket)
+    }
   }
 
   /**
    * Selects a project (or a ticket) of any computer. On another computer the board follows:
-   * its data is cleared and loaded again (`choose`, src/tui/actions/select.rs). The drawer's
-   * discard prompt comes first.
+   * its data is cleared and loaded again (`choose`, src/tui/actions/select.rs).
    */
   function selectBoard(computer: string, project: string | null, ticket: string | null = null) {
-    if (computer === shown) {
-      if (ticket !== null) pickLeftAgent(ticket)
-      else if (project !== null) changeProject(project, 'row')
-      return
-    }
-    if (!confirmDiscard(drawerDirty)) return
-    showBoard(computer, project, ticket)
+    applyChoice(bf.selectBoard(shown, computer, project, ticket))
   }
 
   /** A click on a computer's header (or its jump box line): its first project; the computer shown keeps its project. */
   function chooseComputerRow(name: string) {
-    if (name === shown) {
-      if (projectFilter === null) {
-        const first = firstProjectOf(name)
-        if (first !== null) changeProject(first, 'row')
-      }
-      return
-    }
-    selectBoard(name, firstProjectOf(name))
+    applyChoice(bf.chooseComputerRow(shown, projectFilter, name, firstProjectOf(name)))
   }
 
   /** The agent row of the left part: an agent of this board, or of another computer (its board is shown). */
@@ -1040,7 +1036,7 @@
   const forBoard = <T,>(load: () => Promise<T>) => async (): Promise<T> => {
     const gen = boardGen
     const v = await load()
-    if (!accepts(boardGen, gen)) throw STALE
+    if (!bf.accepts(boardGen, gen)) throw STALE
     return v
   }
   const fetchList = latestWins(
@@ -1179,14 +1175,17 @@
   )
 
   // The board's own stream follows the computer shown: it restarts when that changes, and
-  // stays closed while that computer is off (`go_off`; the selection stays).
+  // stays closed while that computer is off (`go_off`; the selection stays), until it is up
+  // again (`bf.followLink`).
   $effect(() => {
     void shown
-    if (boardOff) {
-      untrack(() => clearBoard(false))
-      return
-    }
+    void boardOff
     return untrack(() => {
+      const before = follow()
+      const { follow: f, live } = bf.followLink(before, linkState)
+      if (f.gen !== before.gen) clearData()
+      applyFollow(f)
+      if (!live) return
       loaded = false
       // Every (re)connection triggers a load, the first one included. When the stream
       // never connects (no or bad token, server trouble), load once anyway so the board

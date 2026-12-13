@@ -32,6 +32,21 @@ export function groupNote(s: Summary, nowMs: number): string {
   }
 }
 
+/** The colour of a computer's header dot (`group_rows`, src/tui/view/left.rs): `up` green, `connecting` the working colour, `off` red. */
+export function dotTone(state: LinkState): 'up' | 'connecting' | 'off' {
+  switch (state) {
+    case 'local':
+    case 'connected':
+      return 'up'
+    case 'connecting':
+    case 'idle':
+      return 'connecting'
+    case 'off':
+    case 'not_running':
+      return 'off'
+  }
+}
+
 /** Off, or its millhouse server is not running: nothing of it is shown. */
 export const isOff = (s: Summary | undefined): boolean => s?.state === 'off' || s?.state === 'not_running'
 
