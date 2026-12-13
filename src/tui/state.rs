@@ -589,7 +589,9 @@ impl App {
         self.needs_reload = false;
     }
 
-    /// What the board says while its computer is off.
+    /// What the board (and a key that acts on it) says while its computer is off. The
+    /// board stays off until the overview has it up again, so a computer that is connecting
+    /// again after going off says so too (the web page's `offText`, board-follow.ts).
     pub fn off_text(&self) -> Option<String> {
         if !self.off {
             return None;
@@ -598,7 +600,8 @@ impl App {
         match self.summary(&self.computer)?.state {
             LinkState::Off => Some(format!("{name} is off")),
             LinkState::NotRunning => Some(format!("server not running on {name}")),
-            _ => None,
+            LinkState::Connecting | LinkState::Idle => Some(format!("{name} is connecting…")),
+            LinkState::Local | LinkState::Connected => None,
         }
     }
 
@@ -1220,6 +1223,23 @@ mod overview_tests {
         assert!(!a.off && a.needs_reload);
         assert_eq!(a.project.as_deref(), Some("api"));
         assert_eq!(a.off_text(), None);
+    }
+
+    #[test]
+    fn an_off_board_that_is_connecting_again_still_says_so() {
+        let mut a = on_mini();
+        let overview = |mini| {
+            vec![
+                summary(THIS_MAC, LinkState::Local, &["web"]),
+                summary("mini", mini, &[]),
+            ]
+        };
+        a.set_overview(overview(LinkState::Off));
+        for state in [LinkState::Idle, LinkState::Connecting] {
+            a.set_overview(overview(state));
+            assert!(a.off && !a.needs_reload, "{state:?}: nothing loads");
+            assert_eq!(a.off_text().as_deref(), Some("mini is connecting…"));
+        }
     }
 
     #[test]

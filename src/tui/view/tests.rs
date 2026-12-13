@@ -291,6 +291,14 @@ fn an_off_board_says_so() {
     a.loaded_once = false;
     let (b, _) = render(&a, &Layout::default(), 100, 30);
     assert!(body(&b).contains("mini is off") && !body(&b).contains("loading..."));
+    // off, and connecting again: still nothing of before, and it says so
+    for state in [LinkState::Connecting, LinkState::Idle] {
+        a.overview[0].state = state;
+        let (b, hits) = render(&a, &Layout::default(), 100, 30);
+        assert!(body(&b).contains("mini is connecting…"), "{}", body(&b));
+        assert!(!body(&b).contains("needs you") && !body(&b).contains("loading..."));
+        assert!(hits.area_of(&Hit::Ticket("A-1".into())).is_none());
+    }
     // not running: today's two lines
     a.overview[0].state = LinkState::NotRunning;
     let (b, _) = render(&a, &Layout::default(), 100, 30);

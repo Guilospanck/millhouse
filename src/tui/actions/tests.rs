@@ -3906,6 +3906,21 @@ async fn n_goes_to_the_oldest_question_on_any_computer() {
 }
 
 #[tokio::test]
+async fn board_keys_say_an_off_computer_is_connecting() {
+    use crate::computers::overview::LinkState;
+    let mut f = on_two();
+    f.app.computer = "mini".into();
+    f.app.overview[1].state = LinkState::Off;
+    f.app.go_off();
+    f.app.overview[1].state = LinkState::Connecting;
+    f.app.project = Some("api".into());
+    f.layout.focus = Part::Left;
+    f.key(KeyCode::Char('N')).await;
+    assert_eq!(f.flash().as_deref(), Some("mini is connecting…"));
+    assert!(f.ui.jobs.is_empty() && f.ui.overlay.is_none());
+}
+
+#[tokio::test]
 async fn board_keys_say_the_computer_is_off() {
     use crate::computers::overview::LinkState;
     let mut f = on_two();

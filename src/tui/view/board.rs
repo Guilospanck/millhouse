@@ -94,10 +94,14 @@ pub fn draw(
         .summary(&app.computer)
         .map(|s| s.state)
         .filter(|_| app.off);
-    if off == Some(LinkState::Off)
+    if let Some(state @ (LinkState::Off | LinkState::Connecting | LinkState::Idle)) = off
         && let Some(t) = app.off_text()
     {
-        return msg(f, vec![Line::styled(t, theme::bold(theme::FAILED))]);
+        let colour = match state {
+            LinkState::Off => theme::FAILED,
+            _ => theme::WORKING,
+        };
+        return msg(f, vec![Line::styled(t, theme::bold(colour))]);
     }
     if !app.reachable || off == Some(LinkState::NotRunning) {
         let second = if app.starting {
