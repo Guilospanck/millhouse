@@ -4,6 +4,7 @@
 
 use super::theme;
 use super::view::blocked_text;
+use crate::computers::overview::{LinkState, Summary};
 use crate::ticket::{Status, Ticket};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -23,6 +24,11 @@ pub const WARN_DAYS: i64 = 7;
 pub enum Target {
     Ticket(String),
     Project(String),
+    /// A ticket of another computer.
+    Remote {
+        computer: String,
+        ticket: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +80,45 @@ fn ticket_toast(t: &Ticket, before: &HashMap<&str, Status>) -> Option<Toast> {
         text,
         target: Target::Ticket(t.id.clone()),
     })
+}
+
+/// One toast for each agent of a computer other than `board` that needs you in `new` and
+/// was listed with another status in `old`. A computer that was not on (this Mac or
+/// connected) in `old` gives none: a first load or a reconnect is no news.
+pub fn overview_changes(old: &[Summary], new: &[Summary], board: &str) -> Vec<Toast> {
+    let mut out = vec![];
+    for s in new.iter().filter(|s| s.name != board) {
+        let Some(was) = old
+            .iter()
+            .find(|o| o.name == s.name)
+            .filter(|o| matches!(o.state, LinkState::Local | LinkState::Connected))
+        else {
+            continue;
+        };
+        for a in s.agents.iter().filter(|a| a.status == Status::NeedsYou) {
+            if !was
+                .agents
+                .iter()
+                .any(|b| b.ticket == a.ticket && b.status != Status::NeedsYou)
+            {
+                continue;
+            }
+            let title = if a.title.is_empty() {
+                &a.ticket
+            } else {
+                &a.title
+            };
+            out.push(Toast {
+                kind: Kind::NeedsYou,
+                text: format!("{} › {} needs you: {title}", s.name, a.ticket),
+                target: Target::Remote {
+                    computer: s.name.clone(),
+                    ticket: a.ticket.clone(),
+                },
+            });
+        }
+    }
+    out
 }
 
 /// How a token with `days` days left is worded, in the project row and in the toast.
@@ -387,5 +432,99 @@ mod tests {
         assert!(lines("", 20).is_empty() || lines("", 20) == [""]);
         // quotes and backslashes pass through untouched
         assert_eq!(lines("say \"hi\" \\ there", 30), ["say \"hi\" \\ there"]);
+    }
+
+    fn agent(ticket: &str, status: Status) -> crate::computers::overview::AgentSummary {
+        crate::computers::overview::AgentSummary {
+            ticket: ticket.into(),
+            project: "api".into(),
+            title: format!("title {ticket}"),
+            status,
+            since: "2026-01-01T00:00:00Z".into(),
+            step: None,
+            index: None,
+            total: None,
+            attempt: None,
+            claude: false,
+            has_session: true,
+        }
+    }
+    fn comp(
+        name: &str,
+        state: LinkState,
+        agents: Vec<crate::computers::overview::AgentSummary>,
+    ) -> Summary {
+        Summary {
+            state,
+            agents,
+            ..Summary::idle(name)
+        }
+    }
+
+    #[test]
+    fn a_question_on_another_computer_toasts() {
+        let old = vec![
+            comp("this Mac", LinkState::Local, vec![]),
+            comp(
+                "mini",
+                LinkState::Connected,
+                vec![agent("api/T-1", Status::Working)],
+            ),
+        ];
+        let new = vec![
+            comp("this Mac", LinkState::Local, vec![]),
+            comp(
+                "mini",
+                LinkState::Connected,
+                vec![agent("api/T-1", Status::NeedsYou)],
+            ),
+        ];
+        let got = overview_changes(&old, &new, "this Mac");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].kind, Kind::NeedsYou);
+        assert_eq!(got[0].text, "mini › api/T-1 needs you: title api/T-1");
+        assert_eq!(
+            got[0].target,
+            Target::Remote {
+                computer: "mini".into(),
+                ticket: "api/T-1".into()
+            }
+        );
+        // this Mac toasts too when the board shows another computer
+        let old = vec![comp(
+            "this Mac",
+            LinkState::Local,
+            vec![agent("web/T-2", Status::Working)],
+        )];
+        let new = vec![comp(
+            "this Mac",
+            LinkState::Local,
+            vec![agent("web/T-2", Status::NeedsYou)],
+        )];
+        assert_eq!(overview_changes(&old, &new, "mini").len(), 1);
+    }
+
+    #[test]
+    fn no_toast_for_the_board_computer_or_a_first_load() {
+        let working = vec![comp(
+            "mini",
+            LinkState::Connected,
+            vec![agent("api/T-1", Status::Working)],
+        )];
+        let asking = vec![comp(
+            "mini",
+            LinkState::Connected,
+            vec![agent("api/T-1", Status::NeedsYou)],
+        )];
+        // the board's own computer is toasted from its board
+        assert!(overview_changes(&working, &asking, "mini").is_empty());
+        // a first load, a computer that was not on, and an agent never listed before
+        assert!(overview_changes(&[], &asking, "this Mac").is_empty());
+        let off = vec![comp("mini", LinkState::Off, vec![])];
+        assert!(overview_changes(&off, &asking, "this Mac").is_empty());
+        let none = vec![comp("mini", LinkState::Connected, vec![])];
+        assert!(overview_changes(&none, &asking, "this Mac").is_empty());
+        // already asking: no news
+        assert!(overview_changes(&asking, &asking, "this Mac").is_empty());
     }
 }

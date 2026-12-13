@@ -709,6 +709,70 @@ impl App {
         Some(next.id.clone())
     }
 
+    /// Every agent waiting for an answer on a computer that is on, as (computer, ticket),
+    /// oldest question first (ties: the overview's order). The board's computer is listed
+    /// from the board once it has tickets, else from the overview like the others.
+    fn asking_anywhere(&self) -> Vec<(String, String)> {
+        use time::OffsetDateTime;
+        use time::format_description::well_known::Rfc3339;
+        let mut v: Vec<(OffsetDateTime, usize, String, String)> = vec![];
+        if self.overview.is_empty() {
+            let at = |t: &Ticket| t.question.as_ref().map_or(t.created_at, |q| q.asked_at);
+            v.extend(
+                self.asking()
+                    .into_iter()
+                    .map(|t| (at(t), 0, self.computer.clone(), t.id.clone())),
+            );
+        }
+        for (n, s) in self.overview.iter().enumerate() {
+            if !matches!(s.state, LinkState::Local | LinkState::Connected) {
+                continue;
+            }
+            if s.name == self.computer && !self.off && !self.tickets.is_empty() {
+                let at = |t: &Ticket| t.question.as_ref().map_or(t.created_at, |q| q.asked_at);
+                v.extend(
+                    self.asking()
+                        .into_iter()
+                        .map(|t| (at(t), n, s.name.clone(), t.id.clone())),
+                );
+                continue;
+            }
+            for a in s.agents.iter().filter(|a| a.status == Status::NeedsYou) {
+                let at =
+                    OffsetDateTime::parse(&a.since, &Rfc3339).unwrap_or(OffsetDateTime::UNIX_EPOCH);
+                v.push((at, n, s.name.clone(), a.ticket.clone()));
+            }
+        }
+        v.sort();
+        v.into_iter().map(|(_, _, c, t)| (c, t)).collect()
+    }
+
+    /// The next agent that needs an answer on any computer that is on, after the selected
+    /// ticket of the board's computer, oldest first, cycling: (computer, ticket).
+    pub fn next_needs_you_anywhere(&self) -> Option<(String, String)> {
+        let v = self.asking_anywhere();
+        let at = self
+            .ticket
+            .as_deref()
+            .and_then(|s| v.iter().position(|(c, t)| *c == self.computer && t == s));
+        match at {
+            Some(i) => v.get((i + 1) % v.len()).cloned(),
+            None => v.first().cloned(),
+        }
+    }
+
+    /// Take a new overview and raise the toasts of questions that came up on other
+    /// computers (see [`toasts::overview_changes`]).
+    pub fn note_overview(&mut self, v: Vec<Summary>, now: Instant) -> Vec<Toast> {
+        let old = std::mem::take(&mut self.overview);
+        self.set_overview(v);
+        let new = toasts::overview_changes(&old, &self.overview, &self.computer);
+        for t in &new {
+            self.toasts.push(t.clone(), now);
+        }
+        new
+    }
+
     pub fn needs_you_count(&self) -> usize {
         self.asking().len()
     }
@@ -1202,6 +1266,87 @@ mod overview_tests {
         a.overview[1].state = LinkState::Off;
         a.reset_board(&choice("mini", None));
         assert!(a.off && !a.needs_reload);
+    }
+
+    #[test]
+    fn next_needs_you_anywhere_goes_oldest_first_across_computers() {
+        use crate::computers::overview::AgentSummary;
+        let ask = |ticket: &str, project: &str, since: &str| AgentSummary {
+            ticket: ticket.into(),
+            project: project.into(),
+            title: "t".into(),
+            status: Status::NeedsYou,
+            since: since.into(),
+            step: None,
+            index: None,
+            total: None,
+            attempt: None,
+            claude: false,
+            has_session: true,
+        };
+        let mut a = App::new();
+        a.overview = vec![
+            Summary {
+                agents: vec![ask("web/T-2", "web", "2026-01-01T10:05:00Z")],
+                ..summary(THIS_MAC, LinkState::Local, &["web"])
+            },
+            Summary {
+                agents: vec![ask("api/T-1", "api", "2026-01-01T10:00:00Z")],
+                ..summary("mini", LinkState::Connected, &["api"])
+            },
+            Summary {
+                agents: vec![ask("x/T-9", "x", "2026-01-01T09:00:00Z")],
+                ..summary("box", LinkState::Off, &["x"])
+            },
+        ];
+        let t = |c: &str, id: &str| Some((c.to_string(), id.to_string()));
+        assert_eq!(a.next_needs_you_anywhere(), t("mini", "api/T-1"));
+        a.computer = "mini".into();
+        a.ticket = Some("api/T-1".into());
+        assert_eq!(a.next_needs_you_anywhere(), t(THIS_MAC, "web/T-2"));
+        a.computer = THIS_MAC.into();
+        a.ticket = Some("web/T-2".into());
+        assert_eq!(a.next_needs_you_anywhere(), t("mini", "api/T-1"));
+        a.overview.clear();
+        assert_eq!(a.next_needs_you_anywhere(), None);
+    }
+
+    #[test]
+    fn a_new_overview_toasts_a_question_on_another_computer() {
+        use crate::computers::overview::AgentSummary;
+        let agent = |status| AgentSummary {
+            ticket: "api/T-1".into(),
+            project: "api".into(),
+            title: "t".into(),
+            status,
+            since: "2026-01-01T00:00:00Z".into(),
+            step: None,
+            index: None,
+            total: None,
+            attempt: None,
+            claude: false,
+            has_session: true,
+        };
+        let mini = |status| Summary {
+            agents: vec![agent(status)],
+            ..summary("mini", LinkState::Connected, &["api"])
+        };
+        let mut a = App::new();
+        a.chosen = true;
+        a.set_overview(vec![
+            summary(THIS_MAC, LinkState::Local, &["web"]),
+            mini(Status::Working),
+        ]);
+        let now = Instant::now();
+        let got = a.note_overview(
+            vec![
+                summary(THIS_MAC, LinkState::Local, &["web"]),
+                mini(Status::NeedsYou),
+            ],
+            now,
+        );
+        assert_eq!(got.len(), 1);
+        assert_eq!(a.toasts.shown(now).len(), 1);
     }
 }
 

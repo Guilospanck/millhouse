@@ -14,7 +14,7 @@ use super::mcp_panel::{self, McpPanel, McpWhat, PanelOut};
 use super::pane::keys::{encode_key, encode_mouse, encode_paste};
 use super::pane::{Pane, PaneState, claims_size, clamp_size, next_conn};
 use super::remove_box::{RemoveBox, RemoveState};
-use super::state::App;
+use super::state::{App, BoardChoice};
 use super::tmux;
 use super::toasts::{Kind, Target, Toast};
 use super::token_box::{Secret, TokenBox, TokenState};
@@ -32,7 +32,39 @@ pub(crate) mod moves;
 mod overlays;
 mod select;
 
-pub use select::{after_reload, follow_working, initial_selection, select_ticket};
+pub use select::{
+    after_reload, choose, choose_ticket, follow_working, initial_selection, select_ticket,
+};
+
+/// Whether the action works on the board's computer (and so says that it is off instead of
+/// acting when it is). Moving the selection, the layout and the computers' own forms do
+/// not; `StartServer` does not either, so `S` works where the server is not running.
+pub fn acts_on_board(a: &Action) -> bool {
+    matches!(
+        a,
+        Action::Open
+            | Action::StepEnter
+            | Action::OpenReader(_)
+            | Action::NewTicket
+            | Action::NewProject
+            | Action::RefreshAgents
+            | Action::RemoveProject
+            | Action::MoveCard(_)
+            | Action::Edit
+            | Action::EditPlaybook
+            | Action::Queue
+            | Action::Unqueue
+            | Action::EnterSession
+            | Action::HandBack
+            | Action::ToggleAskBefore
+            | Action::OpenPr
+            | Action::Shell
+            | Action::TokenDialog
+            | Action::ProjectToken
+            | Action::Search
+            | Action::Drag(..)
+    )
+}
 
 #[allow(async_fn_in_trait)]
 pub trait ApiLike {
@@ -775,7 +807,8 @@ pub fn finish(
             ui.reload_computers = true;
             // Its board cannot stay: back to this Mac's first project.
             if app.computer == name {
-                app.board_request = Some(app.first_project_of(crate::computers::THIS_MAC));
+                let c = app.first_project_of(crate::computers::THIS_MAC);
+                select::choose(app, c);
             }
             app.set_flash(format!("removed computer {}", clean(&name)), now);
         }
@@ -1134,6 +1167,11 @@ impl<A: ApiLike> Actor<A> {
         a: Action,
         now: Instant,
     ) {
+        if acts_on_board(&a)
+            && let Some(text) = app.off_text()
+        {
+            return app.set_flash(text, now);
+        }
         let followed = app.followed.clone();
         self.perform_inner(app, layout, ui, a, now).await;
         if app.followed != followed {
@@ -1168,9 +1206,9 @@ impl<A: ApiLike> Actor<A> {
                 app.in_session = false;
                 select::focus_part(layout, d)
             }
-            Action::NextNeedsYou => match app.next_needs_you() {
-                Some(id) => {
-                    select_ticket(app, &id);
+            Action::NextNeedsYou => match app.next_needs_you_anywhere() {
+                Some((computer, id)) => {
+                    select::choose_ticket(app, &computer, &id);
                     layout.focus = if layout.visible(Part::Board) {
                         Part::Board
                     } else {
@@ -1709,13 +1747,23 @@ fn click(app: &mut App, layout: &mut Layout, ui: &mut Ui, h: Hit, now: Instant) 
             }
             save_layout(app, layout, ui, now);
         }
-        // What these do is Task 8's: nothing yet.
-        Hit::Computer(_) | Hit::OtherAgent(..) => {}
-        Hit::Project(_, p) => {
-            app.project = Some(p);
-            app.ticket = None;
-            app.agent_sel = None;
-            app.details_scroll = 0;
+        Hit::Computer(n) => {
+            select::choose_computer(app, &n);
+            layout.focus = Part::Left;
+        }
+        Hit::Project(computer, p) => {
+            select::choose(
+                app,
+                BoardChoice {
+                    computer,
+                    project: Some(p),
+                    ticket: None,
+                },
+            );
+            layout.focus = Part::Left;
+        }
+        Hit::OtherAgent(computer, id) => {
+            select::choose_ticket(app, &computer, &id);
             layout.focus = Part::Left;
         }
         Hit::Lane(i) => {
@@ -1755,6 +1803,10 @@ fn click(app: &mut App, layout: &mut Layout, ui: &mut Ui, h: Hit, now: Instant) 
                         app.agent_sel = None;
                         app.details_scroll = 0;
                         focus_if_shown(layout, Part::Left);
+                    }
+                    Target::Remote { computer, ticket } => {
+                        select::choose_ticket(app, &computer, &ticket);
+                        focus_if_shown(layout, Part::Board);
                     }
                 }
             }

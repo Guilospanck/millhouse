@@ -1,10 +1,11 @@
 //! Moving the selection and the focus: pure changes to `App` and `Layout`.
 
+use crate::computers::overview::LinkState;
 use crate::ticket::Status;
 use crate::tui::agents::AgentKey;
 use crate::tui::input::Dir;
 use crate::tui::layout::{Layout, Part};
-use crate::tui::state::App;
+use crate::tui::state::{App, BoardChoice};
 use crate::tui::view::project_names;
 
 /// Select a ticket (and its project); a new choice resets the details scroll. Choosing
@@ -152,9 +153,68 @@ pub fn step_lane(app: &mut App, dir: Dir) {
     }
 }
 
-/// `J/K`: the next or previous project, wrapping; selects its first card.
+/// Show a board: on the board's computer the choice is selected here (the ticket, else the
+/// project with no ticket); on another computer it is asked of the UI loop, which shows that
+/// computer's board and selects the ticket once the board has it.
+pub fn choose(app: &mut App, c: BoardChoice) {
+    if c.computer != app.computer {
+        app.board_request = Some(c);
+        return;
+    }
+    match (c.ticket, c.project) {
+        (Some(id), _) => select_ticket(app, &id),
+        (None, Some(p)) => {
+            app.project = Some(p);
+            app.ticket = None;
+            app.details_scroll = 0;
+            app.agent_sel = None;
+        }
+        (None, None) => {}
+    }
+}
+
+/// Show computer `name`: its first project, unless it is the board's computer with a project
+/// already chosen (the selection stays).
+pub fn choose_computer(app: &mut App, name: &str) {
+    if name == app.computer && app.project.is_some() {
+        return;
+    }
+    let c = app.first_project_of(name);
+    choose(app, c);
+}
+
+/// The choice of ticket `ticket` of computer `computer`, in the project the overview lists
+/// it under (the board's own tickets name theirs).
+pub fn choose_ticket(app: &mut App, computer: &str, ticket: &str) {
+    let project = app
+        .summary(computer)
+        .and_then(|s| s.agents.iter().find(|a| a.ticket == ticket))
+        .map(|a| a.project.clone())
+        .or_else(|| {
+            (computer == app.computer)
+                .then(|| app.find(ticket).and_then(|t| t.project.clone()))
+                .flatten()
+        });
+    choose(
+        app,
+        BoardChoice {
+            computer: computer.to_string(),
+            project,
+            ticket: Some(ticket.to_string()),
+        },
+    );
+}
+
+/// `J/K`: the next or previous project of the groups in order, wrapping; on the board's
+/// computer its first card is selected.
 pub fn step_project(app: &mut App, down: bool) {
-    let names = project_names(app);
+    let names: Vec<(String, String)> = left_rows(app)
+        .into_iter()
+        .filter_map(|r| match r {
+            LeftRow::Project { computer, name } => Some((computer, name)),
+            LeftRow::Agent { .. } => None,
+        })
+        .collect();
     if names.is_empty() {
         return;
     }
@@ -162,58 +222,126 @@ pub fn step_project(app: &mut App, down: bool) {
     let i = app
         .project
         .as_ref()
-        .and_then(|p| names.iter().position(|x| x == p));
+        .and_then(|p| names.iter().position(|(c, x)| *c == app.computer && x == p));
     let next = match (i, down) {
         (Some(i), true) => (i + 1) % n,
         (Some(i), false) => (i + n - 1) % n,
         (None, true) => 0,
         (None, false) => n - 1,
     };
-    let name = names[next].clone();
-    app.ticket = first_card(app, &name);
-    app.details_scroll = 0;
-    app.details_step = None;
-    app.project = Some(name);
-    crate::tui::agents_view::select_from_board(app);
+    let (computer, name) = names[next].clone();
+    let ticket = (computer == app.computer)
+        .then(|| first_card(app, &name))
+        .flatten();
+    choose(
+        app,
+        BoardChoice {
+            computer,
+            project: Some(name),
+            ticket,
+        },
+    );
 }
 
 /// A row of the left part that the keys walk over.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LeftRow {
-    Project(String),
-    Agent(String, AgentKey),
+    Project {
+        computer: String,
+        name: String,
+    },
+    Agent {
+        computer: String,
+        ticket: String,
+        key: AgentKey,
+    },
 }
 
-/// Projects, each followed by the agents of its working and asking tickets, as drawn.
+/// The rows as drawn, group by group: the board's computer (loaded and on) gives its projects
+/// each followed by the agents of its working and asking tickets; another computer gives
+/// what the overview says of it; an off one gives none.
 pub fn left_rows(app: &App) -> Vec<LeftRow> {
     let mut rows = vec![];
-    for name in project_names(app) {
-        rows.push(LeftRow::Project(name.clone()));
-        let lanes = app.all_lanes(&name);
-        for t in lanes[0].iter().chain(lanes[1].iter()) {
-            if !matches!(t.status, Status::Working | Status::NeedsYou) {
-                continue;
-            }
-            rows.push(LeftRow::Agent(t.id.clone(), AgentKey::Main));
-            if let Some(a) = app.agents.get(&t.id) {
-                for v in a.list().into_iter().filter(|v| v.key != AgentKey::Main) {
-                    rows.push(LeftRow::Agent(t.id.clone(), v.key));
-                }
+    if app.overview.is_empty() {
+        board_left_rows(app, &mut rows);
+        return rows;
+    }
+    for s in &app.overview {
+        if matches!(s.state, LinkState::Off | LinkState::NotRunning) {
+            continue;
+        }
+        if s.name == app.computer && !app.off && !app.projects.is_empty() {
+            board_left_rows(app, &mut rows);
+            continue;
+        }
+        for p in &s.projects {
+            rows.push(LeftRow::Project {
+                computer: s.name.clone(),
+                name: p.name.clone(),
+            });
+            for a in s.agents.iter().filter(|a| {
+                a.project == p.name && matches!(a.status, Status::Working | Status::NeedsYou)
+            }) {
+                rows.push(LeftRow::Agent {
+                    computer: s.name.clone(),
+                    ticket: a.ticket.clone(),
+                    key: AgentKey::Main,
+                });
             }
         }
     }
     rows
 }
 
-/// `j/k` in the left part: one row, no wrapping. Landing on a project row clears the ticket.
+fn board_left_rows(app: &App, rows: &mut Vec<LeftRow>) {
+    let computer = &app.computer;
+    for name in project_names(app) {
+        rows.push(LeftRow::Project {
+            computer: computer.clone(),
+            name: name.clone(),
+        });
+        let lanes = app.all_lanes(&name);
+        for t in lanes[0].iter().chain(lanes[1].iter()) {
+            if !matches!(t.status, Status::Working | Status::NeedsYou) {
+                continue;
+            }
+            rows.push(LeftRow::Agent {
+                computer: computer.clone(),
+                ticket: t.id.clone(),
+                key: AgentKey::Main,
+            });
+            if let Some(a) = app.agents.get(&t.id) {
+                for v in a.list().into_iter().filter(|v| v.key != AgentKey::Main) {
+                    rows.push(LeftRow::Agent {
+                        computer: computer.clone(),
+                        ticket: t.id.clone(),
+                        key: v.key,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// `j/k` in the left part: one row, no wrapping, across computers. Landing on a project row
+/// clears the ticket.
 pub fn step_left(app: &mut App, down: bool, n: usize) {
     let rows = left_rows(app);
     if rows.is_empty() {
         return;
     }
     let cur = rows.iter().position(|r| match (r, &app.ticket) {
-        (LeftRow::Agent(id, k), Some(t)) => id == t && *k == app.agent,
-        (LeftRow::Project(p), None) => app.project.as_ref() == Some(p),
+        (
+            LeftRow::Agent {
+                computer,
+                ticket,
+                key,
+            },
+            Some(t),
+        ) => *computer == app.computer && ticket == t && *key == app.agent,
+        (LeftRow::Project { computer, name }, None) => {
+            *computer == app.computer && app.project.as_ref() == Some(name)
+        }
         _ => false,
     });
     let i = match (cur, down) {
@@ -223,15 +351,24 @@ pub fn step_left(app: &mut App, down: bool, n: usize) {
         (Some(i), false) => i.saturating_sub(n),
     };
     match rows[i].clone() {
-        LeftRow::Project(p) => {
-            app.project = Some(p);
-            app.ticket = None;
-            app.details_scroll = 0;
-            app.agent_sel = None;
-        }
-        LeftRow::Agent(id, key) => {
-            select_ticket(app, &id);
-            app.agent = key;
+        LeftRow::Project { computer, name } => choose(
+            app,
+            BoardChoice {
+                computer,
+                project: Some(name),
+                ticket: None,
+            },
+        ),
+        LeftRow::Agent {
+            computer,
+            ticket,
+            key,
+        } => {
+            let here = computer == app.computer;
+            choose_ticket(app, &computer, &ticket);
+            if here {
+                app.agent = key;
+            }
         }
     }
 }

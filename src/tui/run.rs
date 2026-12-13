@@ -802,6 +802,10 @@ fn apply_msg(app: &mut App, ui: &mut Ui, m: Msg) {
             result,
         } => called(app, ui, call, result, r#gen, Instant::now()),
         Msg::Fetched(f) => apply_fetched(app, f),
+        Msg::Overview(v) => {
+            let new = app.note_overview(v, Instant::now());
+            announce(&Osascript, app.focused, &new);
+        }
         m => app.apply(m),
     }
 }

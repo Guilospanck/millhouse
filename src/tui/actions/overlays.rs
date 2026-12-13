@@ -136,7 +136,7 @@ impl<A: ApiLike> Actor<A> {
             Overlay::Computer(mut f) => match f.key(k) {
                 CompOut::None => ui.overlay = Some(Overlay::Computer(f)),
                 CompOut::Cancel => {}
-                CompOut::Show(name) => app.board_request = Some(app.first_project_of(&name)),
+                CompOut::Show(name) => select::choose_computer(app, &name),
                 CompOut::Submit { anyway } => {
                     let new = f.new_computer();
                     let known = if ui.computers.is_empty() {
@@ -274,7 +274,7 @@ impl<A: ApiLike> Actor<A> {
 fn run_jump(app: &mut App, layout: &mut Layout, ui: &mut Ui, item: JumpItem, now: Instant) {
     match item {
         JumpItem::Quit => ui.quit = true,
-        JumpItem::Computer(n) => app.board_request = Some(app.first_project_of(&n)),
+        JumpItem::Computer(n) => select::choose_computer(app, &n),
         JumpItem::RemoveComputer(n) => {
             ui.overlay = Some(Overlay::RemoveComputer(RemoveComputerBox::new(&n)))
         }

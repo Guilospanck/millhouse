@@ -1,7 +1,7 @@
 //! The agents view's model: which agents are listed, in what order, with what text, and the
 //! selection that keeps the board cursor and the list in step. Pure; no I/O, no drawing.
 
-use super::actions::{kept_session, on_follow, select_ticket};
+use super::actions::{choose_ticket, kept_session, on_follow, select_ticket};
 use super::state::App;
 use super::view::{project_names, runner_entry};
 use crate::computers::overview::{AgentSummary, LinkState};
@@ -283,7 +283,13 @@ pub fn select_agent(app: &mut App, dir: i32) {
         (Some(i), true) => (i + 1).min(rows.len() - 1),
         (Some(i), false) => i.saturating_sub(1),
     };
-    select_ticket(app, &rows[i].ticket.clone());
+    let row = &rows[i];
+    if row.computer == app.computer {
+        select_ticket(app, &row.ticket.clone());
+    } else {
+        let (computer, ticket) = (row.computer.clone(), row.ticket.clone());
+        choose_ticket(app, &computer, &ticket);
+    }
     reveal(app);
 }
 

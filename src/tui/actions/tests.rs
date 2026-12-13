@@ -3611,7 +3611,7 @@ fn a_check_lands_in_the_open_form_and_a_save_reloads_the_list() {
 }
 
 #[test]
-fn removing_the_shown_computer_goes_back_to_this_mac() {
+fn removing_the_board_computer_goes_to_this_mac() {
     use crate::tui::computer_box::RemoveComputerBox;
     let (mut app, mut ui) = (App::new(), Ui::default());
     let now = Instant::now();
@@ -3653,6 +3653,254 @@ fn removing_the_shown_computer_goes_back_to_this_mac() {
         now,
     );
     assert_eq!(app.board_request, None);
+}
+
+// ---- selection across computers
+
+fn pj(name: &str) -> crate::computers::overview::ProjectSummary {
+    serde_json::from_value(json!({"name": name, "needs_you": 0, "working": 0, "blocked": 0}))
+        .unwrap()
+}
+
+fn asking(ticket: &str, project: &str, since: &str) -> crate::computers::overview::AgentSummary {
+    crate::computers::overview::AgentSummary {
+        ticket: ticket.into(),
+        project: project.into(),
+        title: "t".into(),
+        status: Status::NeedsYou,
+        since: since.into(),
+        step: None,
+        index: None,
+        total: None,
+        attempt: None,
+        claude: false,
+        has_session: true,
+    }
+}
+
+/// `fix()` (this Mac's board with `proj` and `other`) beside a connected `mini` with `api`.
+fn on_two() -> Fix {
+    use crate::computers::overview::{LinkState, Summary};
+    let mut f = fix();
+    f.app.overview = vec![
+        Summary {
+            state: LinkState::Local,
+            projects: vec![pj("proj"), pj("other")],
+            ..Summary::idle("this Mac")
+        },
+        Summary {
+            state: LinkState::Connected,
+            projects: vec![pj("api"), pj("ops")],
+            ..Summary::idle("mini")
+        },
+    ];
+    f.app.computer_names = vec!["this Mac".into(), "mini".into()];
+    f.layout.focus = Part::Left;
+    f
+}
+
+fn choice(computer: &str, project: &str, ticket: Option<&str>) -> crate::tui::state::BoardChoice {
+    crate::tui::state::BoardChoice {
+        computer: computer.into(),
+        project: Some(project.into()),
+        ticket: ticket.map(String::from),
+    }
+}
+
+#[tokio::test]
+async fn j_walks_from_this_mac_into_the_next_computer() {
+    let mut f = on_two();
+    f.app.project = Some("other".into());
+    f.app.ticket = None;
+    f.key(KeyCode::Char('j')).await;
+    assert_eq!(f.app.board_request, Some(choice("mini", "api", None)));
+    // and k from a project of the other computer walks back into this Mac
+    let mut f = on_two();
+    f.app.computer = "mini".into();
+    f.app.project = Some("api".into());
+    f.app.ticket = None;
+    f.app.projects = vec![];
+    f.key(KeyCode::Char('k')).await;
+    assert_eq!(f.app.board_request, Some(choice("this Mac", "other", None)));
+}
+
+#[tokio::test]
+async fn capital_j_walks_projects_across_computers() {
+    let mut f = on_two();
+    f.app.project = Some("other".into());
+    f.app.ticket = None;
+    f.key(KeyCode::Char('J')).await;
+    assert_eq!(f.app.board_request, Some(choice("mini", "api", None)));
+    // inside this Mac it still selects the next project's first card
+    let mut f = on_two();
+    f.key(KeyCode::Char('J')).await;
+    assert_eq!(f.app.board_request, None);
+    assert_eq!(f.app.project.as_deref(), Some("other"));
+}
+
+#[tokio::test]
+async fn clicking_a_computer_header_selects_its_first_project() {
+    let mut f = on_two();
+    let mut ui = Ui::default();
+    click(
+        &mut f.app,
+        &mut f.layout,
+        &mut ui,
+        Hit::Computer("mini".into()),
+        f.now,
+    );
+    assert_eq!(
+        f.app.board_request.take(),
+        Some(choice("mini", "api", None))
+    );
+    // the computer already shown keeps its selection
+    f.app.project = Some("other".into());
+    f.app.ticket = Some("T-9".into());
+    click(
+        &mut f.app,
+        &mut f.layout,
+        &mut ui,
+        Hit::Computer("this Mac".into()),
+        f.now,
+    );
+    assert_eq!(f.app.board_request, None);
+    assert_eq!(f.app.project.as_deref(), Some("other"));
+    assert_eq!(f.app.ticket.as_deref(), Some("T-9"));
+    // a project and another computer's agent
+    click(
+        &mut f.app,
+        &mut f.layout,
+        &mut ui,
+        Hit::Project("mini".into(), "ops".into()),
+        f.now,
+    );
+    assert_eq!(
+        f.app.board_request.take(),
+        Some(choice("mini", "ops", None))
+    );
+    f.app.overview[1].agents = vec![asking("api/T-1", "api", "2026-01-01T10:00:00Z")];
+    click(
+        &mut f.app,
+        &mut f.layout,
+        &mut ui,
+        Hit::OtherAgent("mini".into(), "api/T-1".into()),
+        f.now,
+    );
+    assert_eq!(
+        f.app.board_request.take(),
+        Some(choice("mini", "api", Some("api/T-1")))
+    );
+}
+
+#[tokio::test]
+async fn the_jump_box_computer_selects_its_first_project() {
+    let mut f = on_two();
+    f.key(KeyCode::Char(':')).await;
+    f.type_str("computer mini").await;
+    f.key(KeyCode::Enter).await;
+    assert_eq!(
+        f.app.board_request.take(),
+        Some(choice("mini", "api", None))
+    );
+    // the shown computer keeps its project
+    f.key(KeyCode::Char(':')).await;
+    f.type_str("computer this Mac").await;
+    f.key(KeyCode::Enter).await;
+    assert_eq!(f.app.board_request, None);
+    assert_eq!(f.app.project.as_deref(), Some("proj"));
+}
+
+#[tokio::test]
+async fn n_goes_to_the_oldest_question_on_any_computer() {
+    let mut f = on_two();
+    // the board has no ticket asking: this Mac's question comes from the overview
+    f.app.set_tickets(vec![]);
+    f.app.overview[0].agents = vec![asking("web/T-2", "web", "2026-01-01T10:05:00Z")];
+    f.app.overview[1].agents = vec![asking("api/T-1", "api", "2026-01-01T10:00:00Z")];
+    f.app.ticket = None;
+    f.key(KeyCode::Char('n')).await;
+    assert_eq!(
+        f.app.board_request.take(),
+        Some(choice("mini", "api", Some("api/T-1")))
+    );
+    // on mini with api/T-1 selected, the next is this Mac's
+    f.app.computer = "mini".into();
+    f.app.ticket = Some("api/T-1".into());
+    f.key(KeyCode::Char('n')).await;
+    assert_eq!(
+        f.app.board_request.take(),
+        Some(choice("this Mac", "web", Some("web/T-2")))
+    );
+}
+
+#[tokio::test]
+async fn board_keys_say_the_computer_is_off() {
+    use crate::computers::overview::LinkState;
+    let mut f = on_two();
+    f.app.computer = "mini".into();
+    f.app.overview[1].state = LinkState::Off;
+    f.app.go_off();
+    f.app.project = Some("api".into());
+    for (focus, code) in [
+        (Part::Board, 'Q'),
+        (Part::Left, 'N'),
+        (Part::Left, 'e'),
+        (Part::Board, 'e'),
+    ] {
+        f.layout.focus = focus;
+        f.app.flash = None;
+        f.key(KeyCode::Char(code)).await;
+        assert_eq!(f.flash().as_deref(), Some("mini is off"), "key {code}");
+        assert!(f.ui.jobs.is_empty());
+        assert!(f.ui.overlay.is_none());
+    }
+    f.app.flash = None;
+    f.key(KeyCode::Enter).await;
+    assert_eq!(f.flash().as_deref(), Some("mini is off"));
+    // S starts the server; j/k and n still move
+    f.app.flash = None;
+    f.key(KeyCode::Char('S')).await;
+    assert_eq!(
+        f.ui.jobs,
+        [Job::StartServer {
+            computer: "mini".into()
+        }]
+    );
+    f.app.overview[0].agents = vec![asking("web/T-2", "web", "2026-01-01T10:05:00Z")];
+    f.key(KeyCode::Char('n')).await;
+    assert_eq!(
+        f.app.board_request.take(),
+        Some(choice("this Mac", "web", Some("web/T-2")))
+    );
+    f.layout.focus = Part::Left;
+    f.key(KeyCode::Char('k')).await;
+    assert_eq!(
+        f.app.board_request.take(),
+        Some(choice("this Mac", "other", None))
+    );
+}
+
+#[tokio::test]
+async fn a_remote_toast_click_chooses_its_ticket() {
+    use crate::tui::toasts::{Kind, Target, Toast};
+    let mut f = on_two();
+    f.app.overview[1].agents = vec![asking("api/T-1", "api", "2026-01-01T10:00:00Z")];
+    f.app.toasts.push(
+        Toast {
+            kind: Kind::NeedsYou,
+            text: "mini › api/T-1 needs you: t".into(),
+            target: Target::Remote {
+                computer: "mini".into(),
+                ticket: "api/T-1".into(),
+            },
+        },
+        f.now,
+    );
+    click(&mut f.app, &mut f.layout, &mut f.ui, Hit::Toast(0), f.now);
+    assert_eq!(
+        f.app.board_request.take(),
+        Some(choice("mini", "api", Some("api/T-1")))
+    );
 }
 
 // ---- calls to the server run in tasks
