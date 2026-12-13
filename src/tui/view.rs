@@ -34,11 +34,16 @@ pub enum Hit {
     PartTitle(Part),
     /// A part's hide key at the right of its top border.
     HideKey(Part),
-    Project(String),
+    /// A computer's header row.
+    Computer(String),
+    /// A project of a computer: (computer, project).
+    Project(String, String),
     /// A lane of the board by index (0 needs you, 1 working, 2 queued, 3 in review, 4 backlog, 5 done).
     Lane(usize),
     Ticket(String),
     Agent(String, AgentKey),
+    /// A main agent of another computer: (computer, ticket).
+    OtherAgent(String, String),
     /// A row of the agents view: the ticket.
     AgentRow(String),
     /// The session pane's area (mouse goes into the session).
@@ -234,17 +239,6 @@ pub(super) fn runner_entry<'a>(app: &'a App, id: &str) -> Option<&'a Value> {
         .as_array()?
         .iter()
         .find(|t| t.get("id").and_then(Value::as_str) == Some(id))
-}
-
-/// The name of the first computer, else "this Mac".
-pub(super) fn computer_name(app: &App) -> String {
-    app.computers
-        .as_ref()
-        .and_then(|c| c.get(0))
-        .and_then(|c| c.get("name"))
-        .and_then(Value::as_str)
-        .unwrap_or("this Mac")
-        .to_string()
 }
 
 /// Glyph and colour of an agent's state; the working one spins.

@@ -1419,7 +1419,10 @@ fn hits() -> HitMap {
     h.push(Rect::new(30, 1, 30, 9), Hit::Lane(5));
     h.push(Rect::new(0, 2, 29, 4), Hit::Ticket("T-6".into()));
     h.push(Rect::new(0, 60, 10, 5), Hit::Part(Part::Left));
-    h.push(Rect::new(0, 60, 10, 1), Hit::Project("other".into()));
+    h.push(
+        Rect::new(0, 60, 10, 1),
+        Hit::Project("this Mac".into(), "other".into()),
+    );
     h.push(
         Rect::new(0, 61, 10, 1),
         Hit::Agent("T-1".into(), AgentKey::Main),
@@ -1613,7 +1616,11 @@ async fn esc_cancels_a_card_drag() {
 #[tokio::test]
 async fn other_clicks_select_and_focus() {
     let mut f = fix();
-    f.act(Action::Click(Hit::Project("other".into()))).await;
+    f.act(Action::Click(Hit::Project(
+        "this Mac".into(),
+        "other".into(),
+    )))
+    .await;
     assert_eq!(f.app.project.as_deref(), Some("other"));
     assert_eq!(f.layout.focus, Part::Left);
     f.act(Action::Click(Hit::Agent("T-1".into(), AgentKey::Main)))

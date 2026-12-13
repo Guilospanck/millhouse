@@ -4,7 +4,9 @@ use super::super::agents::{AgentKey, AgentState};
 use super::super::layout::Part;
 use super::super::state::App;
 use super::super::theme;
-use super::{Hit, HitMap, Row, computer_name, frame, paint_rows, ticket_agent_glyph, title, usage};
+use super::{Hit, HitMap, Row, frame, paint_rows, ticket_agent_glyph, title, usage};
+use crate::computers::THIS_MAC;
+use crate::computers::overview::{LinkState, Summary, header_note};
 use crate::ticket::Status;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -12,7 +14,6 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 
 pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bool) {
     let inner = frame(f, hits, area, Part::Left, title("projects"), focused);
@@ -38,56 +39,138 @@ pub fn project_names(app: &App) -> Vec<String> {
         .collect()
 }
 
-/// Is the computer seen in the last 2 minutes? Unknown counts as seen.
-fn computer_on(c: Option<&Value>) -> bool {
-    let seen = c
-        .and_then(|c| c.get("seen"))
-        .and_then(Value::as_str)
-        .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok());
-    match seen {
-        Some(t) => (OffsetDateTime::now_utc() - t).whole_seconds() < 120,
-        None => true,
+/// The groups of the projects part: one per computer of the overview, in its order. Before
+/// the first overview arrives, one `this Mac` group says it is connecting.
+pub(super) fn tree_rows(app: &App) -> Vec<Row> {
+    let now = OffsetDateTime::now_utc();
+    if app.overview.is_empty() {
+        return group_rows(app, &Summary::idle(THIS_MAC), now);
+    }
+    app.overview
+        .iter()
+        .flat_map(|s| group_rows(app, s, now))
+        .collect()
+}
+
+/// A computer's header and what it holds. The board's computer, once loaded and not off,
+/// shows the board's projects, hints, tokens, agents and sub-agents; any other computer
+/// shows what the overview says of it; an off one only its header.
+pub(super) fn group_rows(app: &App, s: &Summary, now: OffsetDateTime) -> Vec<Row> {
+    let off = matches!(s.state, LinkState::Off | LinkState::NotRunning);
+    let dot = match s.state {
+        LinkState::Local | LinkState::Connected => theme::DONE,
+        LinkState::Connecting | LinkState::Idle => theme::WORKING,
+        LinkState::Off | LinkState::NotRunning => theme::FAILED,
+    };
+    let mut rows = vec![
+        Row::new(Line::from(vec![
+            Span::styled("● ", theme::fg(dot)),
+            Span::styled(s.name.clone(), theme::bold(theme::BRIGHT)),
+            Span::styled(
+                format!("  {}", header_note(s, now)),
+                if off {
+                    theme::fg(theme::FAILED)
+                } else {
+                    theme::faint()
+                },
+            ),
+        ]))
+        .hit(Hit::Computer(s.name.clone())),
+    ];
+    if off {
+        return rows;
+    }
+    if s.name == app.computer && !app.off && !app.projects.is_empty() {
+        board_rows(app, &s.name, &mut rows);
+    } else {
+        summary_rows(app, s, &mut rows);
+    }
+    rows
+}
+
+/// The rows of a computer known by the overview only.
+fn summary_rows(app: &App, s: &Summary, rows: &mut Vec<Row>) {
+    if s.projects.is_empty() {
+        rows.push(Row::new(Line::styled("  no projects", theme::faint())));
+    }
+    for p in &s.projects {
+        let sel = app.computer == s.name && app.project.as_deref() == Some(p.name.as_str());
+        let mut spans = project_spans(&p.name, sel);
+        if p.removing {
+            spans.push(Span::styled(" removing", theme::faint()));
+        }
+        marks(&mut spans, p.needs_you, p.working, p.blocked);
+        if p.token_blocked {
+            spans.push(Span::styled(" 🔑 token", theme::fg(theme::NEEDS_YOU)));
+        }
+        rows.push(
+            Row::new(Line::from(spans))
+                .hit(Hit::Project(s.name.clone(), p.name.clone()))
+                .selected(sel),
+        );
+        for a in s.agents.iter().filter(|a| {
+            a.project == p.name && matches!(a.status, Status::Working | Status::NeedsYou)
+        }) {
+            let mut spans = vec![Span::raw("    ")];
+            if a.status == Status::NeedsYou {
+                spans.push(Span::styled("◉ ", theme::fg(theme::NEEDS_YOU)));
+                spans.push(Span::styled(a.ticket.clone(), theme::text()));
+                spans.push(Span::styled("  agent asks", theme::fg(theme::NEEDS_YOU)));
+            } else {
+                let (g, c) = super::agent_glyph(AgentState::Working, app.tick);
+                spans.push(Span::styled(format!("{g} "), theme::fg(c)));
+                spans.push(Span::styled(a.ticket.clone(), theme::text()));
+                spans.push(Span::styled("  main", theme::faint()));
+            }
+            rows.push(
+                Row::new(Line::from(spans)).hit(Hit::OtherAgent(s.name.clone(), a.ticket.clone())),
+            );
+        }
     }
 }
 
-fn tree_rows(app: &App) -> Vec<Row> {
-    let mut rows = vec![];
-    let comp = app.computers.as_ref().and_then(|c| c.get(0));
-    let on = computer_on(comp);
-    let local = comp
-        .and_then(|c| c.get("local"))
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let mut spans = vec![
+/// ` <tile> <name>` of a project row.
+fn project_spans(name: &str, sel: bool) -> Vec<Span<'static>> {
+    let letter = name
+        .chars()
+        .next()
+        .unwrap_or('?')
+        .to_uppercase()
+        .to_string();
+    let tile = Style::default()
+        .fg(theme::paint(theme::BG))
+        .bg(theme::tile_color(name));
+    vec![
+        Span::raw(" "),
+        Span::styled(format!(" {letter} "), tile),
+        Span::raw(" "),
         Span::styled(
-            "● ",
-            theme::fg(if on { theme::DONE } else { theme::FAILED }),
-        ),
-        Span::styled(computer_name(app), theme::bold(theme::BRIGHT)),
-        Span::styled(
-            if !on {
-                "  off"
-            } else if local {
-                "  local"
+            name.to_string(),
+            if sel {
+                theme::bold(theme::BRIGHT)
             } else {
-                "  ssh"
-            },
-            if on {
-                theme::faint()
-            } else {
-                theme::fg(theme::FAILED)
+                theme::text()
             },
         ),
-    ];
-    if spans.is_empty() {
-        spans.push(Span::raw(""));
-    }
-    rows.push(Row::new(Line::from(spans)));
+    ]
+}
 
-    let names = project_names(app);
-    if names.is_empty() {
-        rows.push(Row::new(Line::styled("  no projects", theme::faint())));
+/// The `◉n ●n ✕n` marks.
+fn marks(spans: &mut Vec<Span<'static>>, asks: usize, work: usize, blocked: usize) {
+    for (n, glyph, color) in [
+        (asks, '◉', theme::NEEDS_YOU),
+        (work, '●', theme::WORKING),
+        (blocked, '✕', theme::FAILED),
+    ] {
+        if n > 0 {
+            spans.push(Span::styled(format!(" {glyph}{n}"), theme::fg(color)));
+        }
     }
+}
+
+/// The rows of the board's computer, from the board itself.
+fn board_rows(app: &App, computer: &str, rows: &mut Vec<Row>) {
+    let names = project_names(app);
     for name in names {
         let lanes = app.all_lanes(&name);
         let count = |s: Status| {
@@ -102,29 +185,8 @@ fn tree_rows(app: &App) -> Vec<Row> {
             count(Status::Working),
             count(Status::Blocked),
         );
-        let letter = name
-            .chars()
-            .next()
-            .unwrap_or('?')
-            .to_uppercase()
-            .to_string();
-        let tile = Style::default()
-            .fg(theme::paint(theme::BG))
-            .bg(theme::tile_color(&name));
         let sel = app.project.as_deref() == Some(name.as_str());
-        let mut spans = vec![
-            Span::raw(" "),
-            Span::styled(format!(" {letter} "), tile),
-            Span::raw(" "),
-            Span::styled(
-                name.clone(),
-                if sel {
-                    theme::bold(theme::BRIGHT)
-                } else {
-                    theme::text()
-                },
-            ),
-        ];
+        let mut spans = project_spans(&name, sel);
         let removing = app
             .projects
             .iter()
@@ -133,15 +195,7 @@ fn tree_rows(app: &App) -> Vec<Row> {
         if removing {
             spans.push(Span::styled(" removing", theme::faint()));
         }
-        for (n, glyph, color) in [
-            (asks, '◉', theme::NEEDS_YOU),
-            (work, '●', theme::WORKING),
-            (blocked, '✕', theme::FAILED),
-        ] {
-            if n > 0 {
-                spans.push(Span::styled(format!(" {glyph}{n}"), theme::fg(color)));
-            }
-        }
+        marks(&mut spans, asks, work, blocked);
         let token = lanes[0].iter().chain(lanes[1].iter()).any(|t| {
             t.status == Status::Blocked
                 && t.blocked_kind.as_deref() == Some(crate::github_token::GITHUB_TOKEN_KIND)
@@ -151,7 +205,7 @@ fn tree_rows(app: &App) -> Vec<Row> {
         }
         rows.push(
             Row::new(Line::from(spans))
-                .hit(Hit::Project(name.clone()))
+                .hit(Hit::Project(computer.to_string(), name.clone()))
                 .selected(sel),
         );
 
@@ -224,5 +278,4 @@ fn tree_rows(app: &App) -> Vec<Row> {
             }
         }
     }
-    rows
 }

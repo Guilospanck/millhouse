@@ -374,7 +374,7 @@ fn hitmap_has_cards_agent_rows_and_hide_keys() {
         Hit::PartTitle(Part::Board),
         Hit::PartTitle(Part::Live),
         Hit::PartTitle(Part::Details),
-        Hit::Project("proj".into()),
+        Hit::Project("this Mac".into(), "proj".into()),
         Hit::Agent("W-1".into(), AgentKey::Main),
         Hit::Lane(0),
         Hit::Lane(1),
@@ -3270,4 +3270,133 @@ fn a_compact_lane_scrolls_to_the_selection_and_a_click_hits_a_card() {
     assert_eq!(r.height, 1);
     assert!(row(&b, r.y).contains("title of T-35"));
     assert_eq!(hits.at(r.x + 3, r.y), Some(&Hit::Ticket("T-35".into())));
+}
+
+fn group_app() -> App {
+    use crate::computers::overview::{AgentSummary, LinkState, ProjectSummary, Summary};
+    let project = |name: &str, needs_you, working| ProjectSummary {
+        name: name.into(),
+        needs_you,
+        working,
+        blocked: 0,
+        token_blocked: false,
+        removing: false,
+    };
+    let mut mac = Summary::idle("this Mac");
+    mac.state = LinkState::Local;
+    mac.projects = vec![project("web", 0, 1)];
+    let mut mini = Summary::idle("mini");
+    mini.state = LinkState::Connected;
+    mini.projects = vec![project("api", 1, 0)];
+    mini.agents = vec![AgentSummary {
+        ticket: "api/T-1".into(),
+        project: "api".into(),
+        title: "t".into(),
+        status: Status::NeedsYou,
+        since: "2026-01-01T00:00:00Z".into(),
+        step: None,
+        index: None,
+        total: None,
+        attempt: None,
+        claude: false,
+        has_session: true,
+    }];
+    let mut boxed = Summary::idle("box");
+    boxed.state = LinkState::Off;
+    boxed.why = Some("ssh needs a key".into());
+    let mut a = App::new();
+    a.overview = vec![mac, mini, boxed];
+    a
+}
+
+fn left_texts(a: &App) -> Vec<String> {
+    super::left::tree_rows(a)
+        .iter()
+        .map(|r| {
+            r.line
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn the_left_part_draws_a_group_per_computer() {
+    let a = group_app();
+    assert_eq!(
+        left_texts(&a),
+        [
+            "● this Mac  local",
+            "  W  web ●1",
+            "● mini  ssh",
+            "  A  api ◉1",
+            "    ◉ api/T-1  agent asks",
+            "● box  ssh needs a key",
+        ]
+    );
+    let rows = super::left::tree_rows(&a);
+    assert_eq!(rows[2].hit, Some(Hit::Computer("mini".into())));
+    assert_eq!(rows[3].hit, Some(Hit::Project("mini".into(), "api".into())));
+    assert_eq!(
+        rows[4].hit,
+        Some(Hit::OtherAgent("mini".into(), "api/T-1".into()))
+    );
+    // and it is drawn
+    let (b, _) = render(&a, &Layout::default(), 120, 34);
+    assert!(all(&b).contains("● mini  ssh") && all(&b).contains("◉ api/T-1  agent asks"));
+}
+
+#[test]
+fn an_off_computer_shows_no_projects() {
+    let mut a = group_app();
+    a.overview[2].why = None;
+    a.overview[2].seen = Some(
+        (OffsetDateTime::now_utc() - time::Duration::hours(3))
+            .format(&Rfc3339)
+            .unwrap(),
+    );
+    a.overview.push(a.overview[0].clone());
+    a.overview[3].name = "last".into();
+    let t = left_texts(&a);
+    assert_eq!(t[5], "● box  off · seen 3h ago");
+    assert_eq!(t[6], "● last  local");
+    assert!(!t.iter().any(|l| l.contains("no projects")));
+}
+
+#[test]
+fn the_board_computer_keeps_its_sub_agents() {
+    let mut a = app(vec![ticket("T-1", Status::Working)]);
+    a.runner = Some(json!({"tickets": [{"id": "T-1"}]}));
+    a.agents.entry("T-1".into()).or_default();
+    let mut s = crate::computers::overview::Summary::idle("this Mac");
+    s.state = crate::computers::overview::LinkState::Local;
+    a.overview = vec![s];
+    let t = left_texts(&a);
+    assert_eq!(t[0], "● this Mac  local");
+    assert!(t.iter().any(|l| l.contains("proj")), "{t:?}");
+    assert!(t.iter().any(|l| l.contains("T-1  main")), "{t:?}");
+    assert!(
+        super::left::tree_rows(&a)
+            .iter()
+            .any(|r| r.hit == Some(Hit::Project("this Mac".into(), "proj".into())))
+    );
+}
+
+#[test]
+fn before_the_first_overview_it_is_one_group_connecting() {
+    let a = app(vec![]);
+    assert_eq!(left_texts(&a)[0], "● this Mac  connecting…");
+}
+
+#[test]
+fn usage_title_names_another_computer() {
+    let mut a = app(vec![]);
+    let first = |a: &App| usage::lines(a, 40, 0)[0].to_string();
+    assert_eq!(first(&a), "claude usage");
+    a.computer = "mini".into();
+    assert_eq!(first(&a), "claude usage · mini");
 }

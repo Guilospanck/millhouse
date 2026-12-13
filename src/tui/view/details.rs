@@ -5,8 +5,8 @@ use super::super::layout::Part;
 use super::super::state::App;
 use super::super::theme::{self, meter_cells, meter_color, usd, usd_short, wrap};
 use super::{
-    HitMap, Row, blocked_hint, blocked_text, computer_name, frame, paint_rows, pr_number,
-    runner_entry, ticket_agent_glyph, title, wait_text,
+    HitMap, Row, blocked_hint, blocked_text, frame, paint_rows, pr_number, runner_entry,
+    ticket_agent_glyph, title, wait_text,
 };
 use crate::ticket::Ticket;
 use ratatui::Frame;
@@ -143,7 +143,7 @@ fn rows(app: &App, t: &Ticket, w: usize, zoomed: bool, focused: bool) -> Vec<Row
         "project",
         t.project.clone().unwrap_or_else(|| "–".into()),
     ));
-    rows.push(kv("computer", computer_name(app)));
+    rows.push(kv("computer", app.computer.clone()));
     let playbook = plan
         .and_then(|p| p.get("files"))
         .and_then(Value::as_array)

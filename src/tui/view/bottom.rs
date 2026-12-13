@@ -8,7 +8,6 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use serde_json::Value;
 use std::time::Instant;
 
 /// What fills the screen, which decides the keys the hint shows.
@@ -121,13 +120,8 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect, screen: Screen) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let needs = app.needs_you_count();
-    let today = app
-        .cost
-        .as_ref()
-        .and_then(|c| c.get("total_usd"))
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
+    let needs = app.needs_you_total();
+    let today = app.cost_total();
     let mut left = vec![
         Span::styled(
             format!("{needs} need you"),
@@ -139,7 +133,7 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect, screen: Screen) {
         ),
         Span::raw("  "),
         Span::styled(
-            format!("{} working", app.working_count()),
+            format!("{} working", app.working_total()),
             theme::fg(theme::WORKING),
         ),
         Span::raw("  "),
@@ -257,5 +251,39 @@ mod tests {
         }
         let h = hint_for(Screen::Focus(Part::Board), &a);
         assert!(h.contains(&("n", "next needs you")) && h.contains(&("⌘K", "jump")));
+    }
+
+    #[test]
+    fn the_bottom_line_counts_across_computers() {
+        use crate::computers::overview::{LinkState, ProjectSummary, Summary};
+        let mk = |name: &str, state, needs, work, cost| {
+            let mut s = Summary::idle(name);
+            s.state = state;
+            s.cost_today_usd = cost;
+            s.projects = vec![ProjectSummary {
+                name: "p".into(),
+                needs_you: needs,
+                working: work,
+                blocked: 0,
+                token_blocked: false,
+                removing: false,
+            }];
+            s
+        };
+        let mut a = App::new();
+        a.overview = vec![
+            mk("this Mac", LinkState::Local, 1, 2, Some(1.0)),
+            mk("mini", LinkState::Connected, 2, 1, Some(0.5)),
+            mk("box", LinkState::Off, 0, 0, Some(9.0)),
+        ];
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 1)).unwrap();
+        term.draw(|f| draw(f, &a, f.area(), Screen::Focus(Part::Left)))
+            .unwrap();
+        let line: String = (0..120)
+            .map(|x| term.backend().buffer()[(x, 0)].symbol().to_string())
+            .collect();
+        assert!(line.contains("3 need you"), "{line}");
+        assert!(line.contains("3 working"), "{line}");
+        assert!(line.contains("$1.50 today"), "{line}");
     }
 }

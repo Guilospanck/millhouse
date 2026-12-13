@@ -4,6 +4,7 @@
 use super::actions::{kept_session, on_follow, select_ticket};
 use super::state::App;
 use super::view::{project_names, runner_entry};
+use crate::computers::overview::{AgentSummary, LinkState};
 use crate::live::Event;
 use crate::ticket::{Status, Ticket};
 use serde_json::Value;
@@ -123,11 +124,71 @@ fn step_line(app: &App, t: &Ticket, mark: AgentMark) -> String {
     s
 }
 
+/// The second line of another computer's agent, from the overview.
+pub fn summary_step_line(a: &AgentSummary) -> String {
+    if a.status == Status::InReview {
+        return "in review".to_string();
+    }
+    let (Some(step), Some(i), Some(n)) = (&a.step, a.index, a.total) else {
+        return if a.has_session {
+            String::new()
+        } else {
+            "preparing".to_string()
+        };
+    };
+    let mut s = format!("{step} {i}/{n}");
+    if let Some(t) = a.attempt {
+        s.push_str(&format!(" · try {t}"));
+    }
+    s
+}
+
 /// Every listed agent, grouped by project (the left part's order), within a project: needs
 /// you, working, preparing, in review; within each, board order. A ticket is listed when it
 /// is `working`, `needs_you` or `in_review` and has a kept session, or is `working` without
 /// one yet (preparing).
 pub fn agent_rows(app: &App) -> Vec<AgentRow> {
+    if app.overview.is_empty() {
+        return board_agent_rows(app);
+    }
+    let mut rows = vec![];
+    for s in &app.overview {
+        if s.name == app.computer {
+            rows.extend(board_agent_rows(app));
+        } else if !matches!(s.state, LinkState::Off | LinkState::NotRunning) {
+            rows.extend(
+                s.agents
+                    .iter()
+                    .filter_map(|a| other_row(s.name.as_str(), a)),
+            );
+        }
+    }
+    rows
+}
+
+/// A row of another computer's agent; none when it is not listed.
+fn other_row(computer: &str, a: &AgentSummary) -> Option<AgentRow> {
+    let mark = match (a.status, a.has_session) {
+        (Status::NeedsYou, true) => AgentMark::NeedsYou,
+        (Status::Working, true) => AgentMark::Working,
+        (Status::Working, false) => AgentMark::Preparing,
+        (Status::InReview, true) => AgentMark::Idle,
+        _ => return None,
+    };
+    Some(AgentRow {
+        computer: computer.to_string(),
+        project: a.project.clone(),
+        ticket: a.ticket.clone(),
+        title: a.title.clone(),
+        mark,
+        step_line: summary_step_line(a),
+        has_session: a.has_session,
+        on_claude_step: a.claude,
+    })
+}
+
+/// The agents of the board's computer, from the board.
+fn board_agent_rows(app: &App) -> Vec<AgentRow> {
     let mut projects = project_names(app);
     for t in &app.tickets {
         let p = t.project.clone().unwrap_or_default();
@@ -546,5 +607,77 @@ mod tests {
         crate::tui::actions::after_reload(&mut a);
         assert_eq!(a.agent_sel, None);
         assert_eq!(a.ticket.as_deref(), Some("W1"));
+    }
+
+    fn summaries() -> Vec<crate::computers::overview::Summary> {
+        use crate::computers::overview::{AgentSummary, LinkState, Summary};
+        let agent = |project: &str, ticket: &str, status, step: Option<&str>| AgentSummary {
+            ticket: ticket.into(),
+            project: project.into(),
+            title: format!("title {ticket}"),
+            status,
+            since: "2026-01-01T00:00:00Z".into(),
+            step: step.map(String::from),
+            index: step.map(|_| 2),
+            total: step.map(|_| 5),
+            attempt: step.map(|_| 1),
+            claude: false,
+            has_session: true,
+        };
+        let mut mini = Summary::idle("mini");
+        mini.state = LinkState::Connected;
+        mini.agents = vec![
+            agent("api", "api/T-1", Status::Working, Some("build")),
+            agent("api", "api/T-2", Status::InReview, None),
+            agent("web", "web/T-3", Status::NeedsYou, None),
+        ];
+        let mut boxed = Summary::idle("box");
+        boxed.state = LinkState::Off;
+        boxed.agents = mini.agents.clone();
+        let mut mac = Summary::idle("this Mac");
+        mac.state = LinkState::Local;
+        vec![mac, mini, boxed]
+    }
+
+    #[test]
+    fn agents_of_every_computer_are_grouped() {
+        let mut a = App::new();
+        a.overview = summaries();
+        let rows = agent_rows(&a);
+        let keys: Vec<_> = rows
+            .iter()
+            .map(|r| (r.computer.as_str(), r.project.as_str(), r.ticket.as_str()))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                ("mini", "api", "api/T-1"),
+                ("mini", "api", "api/T-2"),
+                ("mini", "web", "web/T-3")
+            ]
+        );
+        assert_eq!(rows[0].step_line, "build 2/5 · try 1");
+        assert_eq!(rows[1].step_line, "in review");
+        assert_eq!(rows[1].mark, AgentMark::Idle);
+        assert_eq!(rows[2].mark, AgentMark::NeedsYou);
+    }
+
+    #[test]
+    fn an_off_computer_has_no_agents() {
+        let mut a = App::new();
+        a.overview = summaries();
+        assert!(agent_rows(&a).iter().all(|r| r.computer != "box"));
+        a.overview[1].state = crate::computers::overview::LinkState::NotRunning;
+        assert!(agent_rows(&a).is_empty());
+    }
+
+    #[test]
+    fn a_working_agent_without_a_session_is_preparing() {
+        let mut s = summaries();
+        let mut x = s[1].agents[0].clone();
+        x.step = None;
+        x.has_session = false;
+        assert_eq!(summary_step_line(&x), "preparing");
+        s.clear();
     }
 }

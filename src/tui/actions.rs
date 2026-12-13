@@ -1709,7 +1709,9 @@ fn click(app: &mut App, layout: &mut Layout, ui: &mut Ui, h: Hit, now: Instant) 
             }
             save_layout(app, layout, ui, now);
         }
-        Hit::Project(p) => {
+        // What these do is Task 8's: nothing yet.
+        Hit::Computer(_) | Hit::OtherAgent(..) => {}
+        Hit::Project(_, p) => {
             app.project = Some(p);
             app.ticket = None;
             app.agent_sel = None;

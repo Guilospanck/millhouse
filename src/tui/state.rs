@@ -713,6 +713,50 @@ impl App {
         self.asking().len()
     }
 
+    /// Tickets that need the owner, across every computer of the overview (before the
+    /// first overview: the board's).
+    pub fn needs_you_total(&self) -> usize {
+        if self.overview.is_empty() {
+            return self.needs_you_count();
+        }
+        self.overview
+            .iter()
+            .flat_map(|s| &s.projects)
+            .map(|p| p.needs_you)
+            .sum()
+    }
+
+    /// Tickets being worked on, across every computer of the overview (before the first
+    /// overview: the board's).
+    pub fn working_total(&self) -> usize {
+        if self.overview.is_empty() {
+            return self.working_count();
+        }
+        self.overview
+            .iter()
+            .flat_map(|s| &s.projects)
+            .map(|p| p.working)
+            .sum()
+    }
+
+    /// Today's cost across the computers that are on (before the first overview: the
+    /// board's).
+    pub fn cost_total(&self) -> f64 {
+        if self.overview.is_empty() {
+            return self
+                .cost
+                .as_ref()
+                .and_then(|c| c.get("total_usd"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+        }
+        self.overview
+            .iter()
+            .filter(|s| matches!(s.state, LinkState::Local | LinkState::Connected))
+            .filter_map(|s| s.cost_today_usd)
+            .sum()
+    }
+
     pub fn working_count(&self) -> usize {
         self.tickets
             .iter()

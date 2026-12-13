@@ -28,7 +28,12 @@ const STALE_SECS: i64 = 30 * 60;
 
 pub(super) fn lines(app: &App, width: u16, now: i64) -> Vec<Line<'static>> {
     let w = width as usize;
-    let mut out = vec![Line::styled("claude usage", theme::faint())];
+    let title = if app.computer == crate::computers::THIS_MAC {
+        "claude usage".to_string()
+    } else {
+        format!("claude usage · {}", app.computer)
+    };
+    let mut out = vec![Line::styled(title, theme::faint())];
     let reading = app.usage.as_ref();
     let windows = reading
         .and_then(|r| r.get("windows"))
