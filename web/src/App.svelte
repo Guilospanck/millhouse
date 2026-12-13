@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { onDestroy, onMount, tick } from 'svelte'
-  import { addComment, ApiError, getCostToday, getRunnerStatus, getUsage, handBack, listComputers, listProjects, listTickets, queue, refreshAgentSetup, removalPreview, removeProject, setAskBefore, setStatus, unqueue } from './lib/api'
+  import { onDestroy, onMount, tick, untrack } from 'svelte'
+  import { addComment, ApiError, getCostToday, getOverview, getRunnerStatus, getUsage, handBack, listComputers, listProjects, listTickets, queue, refreshAgentSetup, removalPreview, removeProject, setAskBefore, setStatus, unqueue } from './lib/api'
   import { askBeforeText, handBackText, NO_PR, NO_TOKEN_HERE, NO_TICKET_IN_LIVE, prOpening, runMove } from './lib/actions'
-  import { agentRows, keptSession, nextTab, selectAgent, staleSelection } from './lib/agents'
+  import { agentRows, keptSession, nextTab, overviewAgentRows, selectAgent, staleSelection } from './lib/agents'
+  import type { AgentRow } from './lib/agents'
   import { NO_AGENT, NOT_CONNECTED, NOT_CONNECTED_YET } from './lib/paste'
   import { cursorAfterProject, escapeLayer, filterAfterSelect, focusPart, keyedTicket, stepCard, stepLane, stepProject } from './lib/board-nav'
   import { clampEdge, closesDetails, DEFAULT_LAYOUT, focusOn, isDefault, NEEDS_WIDE, pageGrid, PARTS, readLayout, resetEdge, resize, toggle, visible, writeLayout, zoomed, zoomToggle } from './lib/layout'
@@ -14,24 +15,24 @@
   import { isKeyboardControl, isMac, isTextTarget, keyAction } from './lib/keymap'
   import type { WebAction } from './lib/keymap'
   import { queueCheck, stepTarget, unqueueCheck } from './lib/moves'
-  import { nextNeedsYou, NOTHING_NEEDS_YOU } from './lib/needs-you'
+  import { nextNeedsYouAnywhere, NOTHING_NEEDS_YOU } from './lib/needs-you'
   import { afterRemoval, clean, NO_PROJECT, NO_TICKET, mayReplaceOverlay, PREVIEW_INCOMPLETE, refreshing, refreshSummary, removeBox } from './lib/project-actions'
   import { readSingleKeys, writeSingleKeys } from './lib/settings'
   import { filterBySearch } from './lib/jump'
   import type { JumpAct, JumpItem } from './lib/jump'
   import { tokenForProject, tokenForTicket } from './lib/token-box'
-  import { announce, FLASH_LIFE, removedToast, ToastQueue, tokenWarnings, unownedChanges } from './lib/toasts'
+  import { announce, FLASH_LIFE, overviewChanges, removedToast, ToastQueue, tokenWarnings, unownedChanges } from './lib/toasts'
   import type { Toast } from './lib/toasts'
   import { touched } from './lib/own'
   import Toasts from './lib/Toasts.svelte'
   import type { RemoveBox } from './lib/project-actions'
-  import { subscribe } from './lib/events'
+  import { subscribe, subscribeOverview } from './lib/events'
   import { followMove } from './lib/ids'
   import Board from './lib/Board.svelte'
   import AddComputer from './lib/AddComputer.svelte'
   import RemoveComputer from './lib/RemoveComputer.svelte'
   import { chooseComputer, currentComputer, leaveShown, THIS_MAC } from './lib/computer'
-  import { computerHead, leftRows, rowKey, stepLeft, walkRows } from './lib/left'
+  import { groupRows, isOff, rowKey, stepLeft, walkGroups } from './lib/left'
   import Agents from './lib/Agents.svelte'
   import { confirmDiscard, groupByStatus, safePrUrl } from './lib/board'
   import { latestWins } from './lib/latest'
@@ -48,12 +49,12 @@
   import TokenBox from './lib/TokenBox.svelte'
   import Usage from './lib/Usage.svelte'
   import Pane from './lib/Pane.svelte'
-  import { today } from './lib/usage'
+  import { today, usd } from './lib/usage'
   import StatusLine from './lib/StatusLine.svelte'
-  import { statusCounts, statusHints } from './lib/status-line'
+  import { overviewCounts, statusCounts, statusHints } from './lib/status-line'
   import TicketDrawer from './lib/TicketDrawer.svelte'
   import type { EventsStatus } from './lib/events'
-  import type { ComputerEntry, CostToday, ProjectEntry, RunnerStatus, Status, Ticket, TicketEntry, UsageReading } from './lib/types'
+  import type { ComputerEntry, CostToday, ProjectEntry, RunnerStatus, Status, Summary, Ticket, TicketEntry, UsageReading } from './lib/types'
 
   let entries = $state<TicketEntry[]>([])
   let runner = $state<RunnerStatus | null>(null)
@@ -71,13 +72,32 @@
   let drawerDirty = $state(false)
   /** The computers of the list (this Mac first) and the one whose board is shown. */
   let computers = $state<ComputerEntry[]>([{ name: THIS_MAC, local: true }])
-  const shown = currentComputer() ?? THIS_MAC
-  const remote = shown !== THIS_MAC
+  /** The computer whose board is shown; it changes with the selection (`selectBoard`). */
+  let shown = $state(currentComputer() ?? THIS_MAC)
+  const remote = $derived(shown !== THIS_MAC)
+  /** What `/api/overview` says of every computer, this Mac first. */
+  let overview = $state<Summary[]>([])
+  /** The board's projects are in (and its computer is on): the group of `shown` is drawn from the board. */
+  let boardLoaded = $state(false)
+  const summaryOf = (name: string) => overview.find((s) => s.name === name)
+  /** The board's computer is off, or its server is not running: its board is empty. */
+  const boardOff = $derived(isOff(summaryOf(shown)))
+  /** What the board says while its computer is off (`off_text`). */
+  const offText = $derived.by(() => {
+    const s = summaryOf(shown)
+    if (!s) return null
+    if (s.state === 'off') return `${clean(shown)} is off`
+    if (s.state === 'not_running') return `server not running on ${clean(shown)}`
+    return null
+  })
   let addingComputer = $state(false)
   let removingComputer = $state<string | null>(null)
   /** A dialog of its own is open (it keeps its own Escape). */
   const dialogOpen = $derived(creating || creatingProject || addingComputer || removingComputer !== null)
-  if (remote && typeof document !== 'undefined') document.title = `millhouse · ${shown}`
+  const baseTitle = typeof document === 'undefined' ? '' : document.title
+  $effect(() => {
+    if (typeof document !== 'undefined') document.title = remote ? `millhouse · ${shown}` : baseTitle
+  })
   /** Under 1200 px: the rail folds to tiles, the details open over the board, the agents fold to a strip. */
   let narrow = $state(typeof matchMedia === 'function' && matchMedia('(width < 1200px)').matches)
   let agentsOpen = $state(false)
@@ -245,7 +265,11 @@
 
   /** Opens what a toast points at: the ticket's drawer (cursor and filter follow) or the project filter. */
   function pickToast(t: Toast) {
-    if ('ticket' in t.target) {
+    if ('computer' in t.target) {
+      const { computer, ticket } = t.target
+      selectBoard(computer, summaryOf(computer)?.agents.find((a) => a.ticket === ticket)?.project ?? null, ticket)
+      focus = 'board'
+    } else if ('ticket' in t.target) {
       const id = t.target.ticket
       const tk = ticketById(id)
       if (!tk || !select(id)) return
@@ -424,6 +448,77 @@
     if (t.project) projectFilter = t.project
   }
 
+  /** The first project of a computer's group, as the overview lists it. */
+  const firstProjectOf = (computer: string): string | null => groups.find((g) => g.name === computer)?.rows[0]?.name ?? summaryOf(computer)?.projects[0]?.name ?? null
+
+  /** A ticket to select once the board of the computer just chosen has it. */
+  let pendingTicket: string | null = null
+  /** Bumped when the board's computer changes or goes off: an answer of the board before is dropped. */
+  let boardGen = 0
+  const STALE = new Error('stale')
+
+  /** The board's data goes (the computer changed or is off); the selection stays unless `selection`. */
+  function clearBoard(selection: boolean) {
+    boardGen++
+    entries = []
+    runner = null
+    projects = []
+    usage = null
+    cost = null
+    boardLoaded = false
+    listed = false
+    error = null
+    if (selection) {
+      selectedId = null
+      cursorId = null
+      agentSel = null
+      inSession = false
+      projectFilter = null
+    }
+  }
+
+  /** Shows the board of `computer`: its project, and the ticket once the board has it. No question asked. */
+  function showBoard(computer: string, project: string | null, ticket: string | null) {
+    chooseComputer(computer)
+    shown = computer
+    clearBoard(true)
+    projectFilter = project
+    pendingTicket = ticket
+    drawerDirty = false
+  }
+
+  /**
+   * Selects a project (or a ticket) of any computer. On another computer the board follows:
+   * its data is cleared and loaded again (`choose`, src/tui/actions/select.rs). The drawer's
+   * discard prompt comes first.
+   */
+  function selectBoard(computer: string, project: string | null, ticket: string | null = null) {
+    if (computer === shown) {
+      if (ticket !== null) pickLeftAgent(ticket)
+      else if (project !== null) changeProject(project, 'row')
+      return
+    }
+    if (!confirmDiscard(drawerDirty)) return
+    showBoard(computer, project, ticket)
+  }
+
+  /** A click on a computer's header (or its jump box line): its first project; the computer shown keeps its project. */
+  function chooseComputerRow(name: string) {
+    if (name === shown) {
+      if (projectFilter === null) {
+        const first = firstProjectOf(name)
+        if (first !== null) changeProject(first, 'row')
+      }
+      return
+    }
+    selectBoard(name, firstProjectOf(name))
+  }
+
+  /** The agent row of the left part: an agent of this board, or of another computer (its board is shown). */
+  function pickLeftRow(computer: string, id: string) {
+    selectBoard(computer, summaryOf(computer)?.agents.find((a) => a.ticket === id)?.project ?? null, id)
+  }
+
   /** Moves the cursor; an open drawer follows it. */
   function moveCursor(id: string | null) {
     if (id === null || id === cursorId) return
@@ -437,20 +532,24 @@
   const groupsFor = (filter: string | null) => groupByStatus(filterBySearch(filterByProject(entries, filter), search))
   /** Rust `live_ticket`: the selected agent's ticket, else the open ticket (never the bare cursor). */
   const live = $derived(ticketById(agentSel ?? selectedId))
-  const rows = $derived(agentRows(okTickets, runner, projects))
+  const boardRows = $derived(agentRows(okTickets, runner, projects, shown))
+  /** The agents of every computer, grouped as `<computer> › <project>`. */
+  const rows = $derived(overviewAgentRows(overview, shown, boardRows))
   const keyed = $derived(ticketById(keyedTicket(focus, cursorId, selectedId, agentSel)))
 
   /** The left part's rows, as the terminal app draws them: projects, each with its agents. */
-  const left = $derived(leftRows(projects, okTickets, runner, { project: projectFilter, ticket: cursorId }))
-  const leftWalk = $derived(walkRows(left))
-  /** The cursor's ticket when it is one of the left part's agent rows. */
-  const leftTicket = $derived(leftWalk.some((r) => 'ticket' in r && r.ticket === cursorId) ? cursorId : null)
+  const groups = $derived(
+    groupRows(overview, { computer: shown, projects, tickets: okTickets, runner, loaded: boardLoaded, off: boardOff }, { computer: shown, project: projectFilter, ticket: cursorId }, now),
+  )
+  const leftWalk = $derived(walkGroups(groups))
+  /** The cursor's ticket when it is one of the left part's agent rows of the board's computer. */
+  const leftTicket = $derived(leftWalk.some((r) => 'ticket' in r && r.computer === shown && r.ticket === cursorId) ? cursorId : null)
 
   /** The selected row of each part with rows, as its button's `data-row`. */
   const rowKeys = $derived<RowKeys>({
     board: cursorId,
-    agents: agentSel,
-    projects: leftTicket !== null ? rowKey({ ticket: leftTicket, project: projectFilter ?? '' }) : (projectFilter ?? ''),
+    agents: agentSel === null ? null : `${shown}|${agentSel}`,
+    projects: leftTicket !== null ? rowKey({ computer: shown, ticket: leftTicket, project: projectFilter ?? '' }) : rowKey({ computer: shown, project: projectFilter ?? '' }),
   })
 
   // As in the terminal app, a project is always selected once there is one: the first.
@@ -458,6 +557,13 @@
     if (projectFilter === null && projects.length > 0) projectFilter = projects[0].name
   })
 
+
+  /** The bottom line counts across computers (before the first overview: the board's). */
+  const statusLine = $derived.by(() => {
+    if (overview.length === 0) return { counts: statusCounts(okTickets), cost: today(cost).total }
+    const c = overviewCounts(overview)
+    return { counts: { needs: c.needs, working: c.working }, cost: usd(c.today) }
+  })
 
   const mac = typeof navigator === 'undefined' ? false : isMac(navigator as never)
   /** The left part is on a GitHub project's row (no ticket): `t` opens its token box, as the bottom line says. */
@@ -503,7 +609,9 @@
   }
 
   /** An agent is selected; the board cursor follows its ticket. */
-  function chooseAgent(id: string | null) {
+  function chooseAgent(row: AgentRow | null) {
+    if (row !== null && row.computer !== shown) return selectBoard(row.computer, row.project, row.ticket)
+    const id = row?.ticket ?? null
     if (id !== agentSel) inSession = false
     agentSel = id
     if (id !== null) cursorId = id
@@ -511,7 +619,7 @@
 
   // The selected agent left the agents list (Rust `select_from_board`): the selection goes, and so does its session.
   $effect(() => {
-    const keep = staleSelection(agentSel, rows.map((r) => r.ticket))
+    const keep = staleSelection(agentSel, boardRows.map((r) => r.ticket))
     if (keep !== agentSel && entries.length > 0) {
       agentSel = keep
       inSession = false
@@ -632,17 +740,23 @@
     } else if ((a === 'playbook' ? editPlaybook(name) : projectToken(name))) changeProject(name, 'row')
   }
 
+  /** The actions that act on the board's computer: they say it is off instead (`acts_on_board`). */
+  const BOARD_ACTIONS = new Set<WebAction['name']>([
+    'Open', 'NewTicket', 'NewProject', 'RefreshAgents', 'RemoveProject', 'MoveCard', 'Edit', 'EditPlaybook', 'Queue', 'Unqueue', 'EnterSession', 'HandBack', 'ToggleAskBefore', 'OpenPr', 'TokenDialog', 'Search',
+  ])
+
   async function perform(a: WebAction) {
+    if (BOARD_ACTIONS.has(a.name) && offText !== null) return flash(offText)
     const down = a.dir === 'down'
     switch (a.name) {
       case 'Move':
         if (focus === 'projects') {
-          const r = stepLeft(leftWalk, { project: projectFilter, ticket: leftTicket }, down)
-          if (r && 'ticket' in r) pickLeftAgent(r.ticket)
-          else if (r) changeProject(r.project, 'row')
+          const r = stepLeft(leftWalk, { computer: shown, project: projectFilter, ticket: leftTicket }, down)
+          if (r && 'ticket' in r) pickLeftRow(r.computer, r.ticket)
+          else if (r) selectBoard(r.computer, r.project)
         }
         else if (focus === 'agents')
-          chooseAgent(selectAgent(rows, agentSel, down ? 1 : -1))
+          chooseAgent(selectAgent(rows, agentSel, down ? 1 : -1, shown))
         else if (focus === 'drawer')
           document.querySelector('.drawer')?.scrollBy({ top: down ? 80 : -80 })
         else moveCursor(stepCard(groupsFor(projectFilter), cursorId, down))
@@ -651,9 +765,14 @@
         moveCursor(stepLane(groupsFor(projectFilter), cursorId, a.dir === 'left' ? 'left' : 'right'))
         break
       case 'Project': {
-        const next = stepProject(projectNames, projectFilter, down)
-        if (next === null) break
-        changeProject(next, 'step')
+        // Across computers, in the order of the groups; on the board's computer the first card goes with it.
+        const names = leftWalk.filter((r) => !('ticket' in r))
+        const key = (c: string, p: string) => `${c}|${p}`
+        const next = stepProject(names.map((r) => key(r.computer, r.project)), projectFilter === null ? null : key(shown, projectFilter), down)
+        const to = names.find((r) => key(r.computer, r.project) === next)
+        if (!to) break
+        if (to.computer === shown) changeProject(to.project, 'step')
+        else selectBoard(to.computer, to.project)
         break
       }
       case 'Open':
@@ -791,7 +910,7 @@
         }
         break
       case 'NextTab':
-        chooseAgent(nextTab(rows, agentSel))
+        chooseAgent(nextTab(rows, agentSel, shown))
         break
       case 'LeaveSession':
         await leaveSession()
@@ -825,7 +944,7 @@
   function runJump(item: JumpItem) {
     overlay = null
     if (item.kind === 'computer') {
-      switchComputer(item.name)
+      chooseComputerRow(item.name)
     } else if (item.kind === 'removeComputer') {
       removingComputer = item.name
     } else if (item.kind === 'command' && item.act === 'AddComputer') {
@@ -865,10 +984,16 @@
 
   /** `n` and the button: the cursor and the drawer go to the next ticket that needs the owner. */
   function nextTicket() {
-    const id = nextNeedsYou(okTickets, cursorId)
+    const next = nextNeedsYouAnywhere(overview, cursorId === null ? null : { computer: shown, ticket: cursorId })
+    if (!next) return flash(NOTHING_NEEDS_YOU)
+    if (next.computer !== shown) {
+      selectBoard(next.computer, summaryOf(next.computer)?.agents.find((a) => a.ticket === next.ticket)?.project ?? null, next.ticket)
+      focus = 'board'
+      return
+    }
+    const id = next.ticket
     const t = ticketById(id)
-    if (!id || !t) return flash(NOTHING_NEEDS_YOU)
-    if (!select(id)) return
+    if (!t || !select(id)) return
     cursorId = id
     projectFilter = filterAfterSelect(projectFilter, t.project)
     focus = 'board'
@@ -904,8 +1029,15 @@
   let listed = false
   const okOf = (l: TicketEntry[]) => l.flatMap((e) => (e.kind === 'ok' ? [e.ticket] : []))
   // Loads may overlap (stream events, drawer actions); only the newest response counts.
+  /** A loader whose answer is dropped when the board's computer changed (or went off) meanwhile. */
+  const forBoard = <T,>(load: () => Promise<T>) => async (): Promise<T> => {
+    const gen = boardGen
+    const v = await load()
+    if (gen !== boardGen) throw STALE
+    return v
+  }
   const fetchList = latestWins(
-    listTickets,
+    forBoard(listTickets),
     (list) => {
       const old = okOf(entries)
       const first = !listed
@@ -913,57 +1045,94 @@
       entries = list
       error = null
       if (!first) pushToasts(unownedChanges(old, okOf(list), touched, Date.now()))
+      if (pendingTicket !== null) {
+        const t = okOf(list).find((x) => x.id === pendingTicket)
+        pendingTicket = null
+        if (t) {
+          cursorId = t.id
+          projectFilter = filterAfterSelect(projectFilter, t.project)
+        }
+      }
     },
-    (e) => (error = e instanceof Error ? e.message : String(e)),
+    (e) => e !== STALE && (error = e instanceof Error ? e.message : String(e)),
   )
-  /** Show `name`'s board: the page loads again for it, with the same layout and keys. */
-  function switchComputer(name: string) {
-    if (name === shown) return flash(`already on ${name}`)
-    if (!confirmDiscard(drawerDirty)) return
-    chooseComputer(name)
-    location.reload()
+  /** The computer shown is gone: this Mac's first project. */
+  function goHome() {
+    showBoard(THIS_MAC, firstProjectOf(THIS_MAC), null)
   }
+
+  /** Takes a new overview: toasts for questions on other computers, the board follows its computer. */
+  function applyOverview(next: Summary[]) {
+    const old = overview
+    pushToasts(overviewChanges(old, next, shown))
+    overview = next
+    // The computer shown left the list: back to this Mac (the first overview may name none).
+    if (next.length > 0 && !next.some((s) => s.name === shown)) goHome()
+  }
+
+  // One fetch at a time; a change that comes meanwhile asks for one more.
+  let overviewBusy = false
+  let overviewAgain = false
+  async function fetchOverview() {
+    if (overviewBusy) {
+      overviewAgain = true
+      return
+    }
+    overviewBusy = true
+    try {
+      do {
+        overviewAgain = false
+        try {
+          applyOverview(await getOverview())
+        } catch {
+          // a failed fetch keeps the last overview; the next change asks again
+        }
+      } while (overviewAgain)
+    } finally {
+      overviewBusy = false
+    }
+  }
+
   // The computers list always comes from this server; a failed fetch keeps the last one.
   const fetchComputers = latestWins(
     listComputers,
     (list) => {
       computers = list
-      // The computer shown was taken off the list: back to this Mac.
-      if (leaveShown(list, shown)) {
-        chooseComputer(null)
-        location.reload()
-      }
+      // The computer shown was taken off the list: back to this Mac's first project.
+      if (leaveShown(list, shown)) goHome()
     },
     () => {},
   )
   // The runner banner is secondary: a failed fetch keeps the last known status.
   const fetchRunner = latestWins(
-    getRunnerStatus,
+    forBoard(getRunnerStatus),
     (s) => (runner = s),
     () => {},
   )
   // The project list is secondary too: a failed fetch keeps the last known list.
   const fetchProjects = latestWins(
-    listProjects,
+    forBoard(listProjects),
     (list) => {
       projects = list
+      boardLoaded = true
       pushToasts(tokenWarnings(list, warned))
     },
     () => {},
   )
   // Usage and cost are secondary: a failed fetch keeps the last known value.
   const fetchUsage = latestWins(
-    getUsage,
+    forBoard(getUsage),
     (u) => (usage = u),
     () => {},
   )
   const fetchCost = latestWins(
-    getCostToday,
+    forBoard(getCostToday),
     (c) => (cost = c),
     () => {},
   )
   function refreshUsage() {
     now = Date.now()
+    if (boardOff) return
     void fetchUsage()
     void fetchCost()
   }
@@ -984,6 +1153,7 @@
   // Resolves once the ticket list is in, so a drawer that moved its ticket can select the
   // new name only when the list has it.
   function load(): Promise<void> {
+    if (boardOff) return Promise.resolve()
     loaded = true
     void fetchRunner()
     void fetchProjects()
@@ -992,20 +1162,39 @@
     return fetchList()
   }
 
+  // The page keeps one overview stream for its life; every change fetches the overview again.
   onMount(() =>
-    // Every (re)connection triggers a load, the first one included. When the stream
-    // never connects (no or bad token, server trouble), load once anyway so the board
-    // and its error message still show.
-    subscribe((m) => {
-      if (m) selectedId = followMove(selectedId, m)
-      load()
-    }, {
-      onStatus: (s) => {
-        stream = s
-        if (s !== 'connected' && !loaded) load()
+    subscribeOverview(() => void fetchOverview(), {
+      onStatus: (st) => {
+        if (st !== 'connected') void fetchOverview()
       },
     }),
   )
+
+  // The board's own stream follows the computer shown: it restarts when that changes, and
+  // stays closed while that computer is off (`go_off`; the selection stays).
+  $effect(() => {
+    void shown
+    if (boardOff) {
+      untrack(() => clearBoard(false))
+      return
+    }
+    return untrack(() => {
+      loaded = false
+      // Every (re)connection triggers a load, the first one included. When the stream
+      // never connects (no or bad token, server trouble), load once anyway so the board
+      // and its error message still show.
+      return subscribe((m) => {
+        if (m) selectedId = followMove(selectedId, m)
+        load()
+      }, {
+        onStatus: (st) => {
+          stream = st
+          if (st !== 'connected' && !loaded) load()
+        },
+      })
+    })
+  })
 </script>
 
 <svelte:window {onkeydown} onpointerdowncapture={(e) => (pressed = e.target)} />
@@ -1041,18 +1230,20 @@
       {#snippet right()}{#if !narrow}<button type="button" class="hk" title="hide the projects part ([)" aria-label="Hide the projects part" onmousedown={keepFocus} onclick={hideClick('projects')}>[</button>{/if}{/snippet}
       <div class="railbody">
         <ProjectList
-          head={computerHead(computers, shown, now)}
-          rows={left}
+          {groups}
           {projects}
+          board={shown}
+          selectedComputer={shown}
           selected={projectFilter}
           ticket={leftTicket}
-          onselect={(n) => changeProject(n, 'row')}
-          onagent={pickLeftAgent}
+          onselect={(c, n) => selectBoard(c, n)}
+          oncomputer={chooseComputerRow}
+          onagent={pickLeftRow}
           onaction={projectAction}
           compact={narrow}
         />
         <div class="grow"></div>
-        <Usage reading={usage} {cost} {now} compact={narrow} />
+        <Usage reading={usage} {cost} {now} compact={narrow} computer={shown} />
       </div>
     </Pane>
     </div>
@@ -1104,6 +1295,9 @@
         {/key}
       {/if}
         <div class="board-wrap" class:away={overlay?.kind === 'playbook'}>
+      {#if offText}
+        <p class="error" role="status">{offText}</p>
+      {:else}
       <Board
         {entries}
         {projects}
@@ -1114,6 +1308,7 @@
         onselect={pick}
         onmove={(t, to) => void move(t, to)}
       />
+      {/if}
         </div>
       </div>
     </Pane>
@@ -1126,9 +1321,10 @@
             {rows}
             focused={focus === 'agents'}
             sel={agentSel}
+            selComputer={shown}
             {inSession}
             {refocus}
-            onselect={chooseAgent}
+            onselect={(c, id) => chooseAgent(rows.find((r) => r.computer === c && r.ticket === id) ?? null)}
             onenter={() => void perform({ name: 'EnterSession' })}
             onleave={() => void leaveSession()}
             onflash={flash}
@@ -1142,8 +1338,8 @@
     {/if}
     <StatusLine
       computer={shown}
-      counts={statusCounts(okTickets)}
-      cost={today(cost).total}
+      counts={statusLine.counts}
+      cost={statusLine.cost}
       flash={flashText}
       {search}
       hints={statusHints({ mac, focus, zoom, inSession, project: projectFilter !== null, tokenProject: tokenOnLeft })}
@@ -1272,9 +1468,11 @@
   <AddComputer
     onclose={() => (addingComputer = false)}
     onsaved={() => void fetchComputers()}
-    onshow={(name) => {
+    onshow={async (name) => {
       addingComputer = false
-      switchComputer(name)
+      // The new computer is in the overview before its board is chosen.
+      await fetchOverview()
+      chooseComputerRow(name)
     }}
   />
 {/if}

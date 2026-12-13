@@ -84,6 +84,14 @@ describe('base path', () => {
     expect(apiPath('/index.html', 'mini')).toBe('/index.html')
   })
 
+  it('the overview routes are never relayed', () => {
+    for (const p of ['/api/overview', '/api/overview/events']) {
+      expect(apiPath(p, 'mini')).toBe(p)
+      expect(apiPath(p, null)).toBe(p)
+    }
+    expect(apiPath('/api/overviewx', 'mini')).toBe('/api/computers/mini/proxy/overviewx')
+  })
+
   it('the choice is remembered in localStorage and this Mac clears it', () => {
     chooseComputer('mini')
     expect(currentComputer()).toBe('mini')

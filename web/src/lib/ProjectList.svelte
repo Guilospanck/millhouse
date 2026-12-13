@@ -4,34 +4,39 @@
 
 <script lang="ts">
   import { tick } from 'svelte'
-  import type { ComputerHead, ProjectRow } from './left'
+  import type { Group, ProjectRow } from './left'
   import { tileColor, tileLetter } from './theme'
   import { projectWhy, tokenForProject } from './token-box'
   import type { ProjectEntry } from './types'
 
   let {
-    head,
-    rows,
+    groups,
     projects,
+    board,
+    selectedComputer,
     selected = null,
     ticket = null,
     onselect,
+    oncomputer = () => {},
     onagent = () => {},
     onaction = () => {},
     compact = false,
   }: {
-    /** The computer whose board is shown, the first row as in the terminal app. */
-    head: ComputerHead
-    /** The projects with their agents (lib/left.ts). */
-    rows: ProjectRow[]
-    /** The project entries, for the actions menu. */
+    /** One group per computer, each with its header row (lib/left.ts). */
+    groups: Group[]
+    /** The board's computer's project entries, for the actions menu. */
     projects: ProjectEntry[]
+    /** The computer whose board is shown: only its projects have the actions menu. */
+    board: string
+    /** The computer and project selected, and the ticket selected on an agent row (the board's cursor). */
+    selectedComputer: string
     selected?: string | null
-    /** The ticket selected on an agent row (the board's cursor). */
     ticket?: string | null
-    onselect: (name: string) => void
-    /** A click on an agent row: its ticket. */
-    onagent?: (ticket: string) => void
+    onselect: (computer: string, name: string) => void
+    /** A click on a computer's header row. */
+    oncomputer?: (computer: string) => void
+    /** A click on an agent row: its computer and ticket. */
+    onagent?: (computer: string, ticket: string) => void
     /** An item of a project's actions menu. */
     onaction?: (name: string, action: ProjectAction) => void
     /** The folded rail: one tile per project, marks under it. */
@@ -85,65 +90,78 @@
 <svelte:window onclick={(e) => menuFor !== null && !(e.target as Element | null)?.closest?.('.row') && closeMenu(false)} />
 
 <nav bind:this={nav} class="projects" class:compact aria-label="Projects">
-  {#if compact}
-    <div class="ctile chead" title={`${head.name}  ${head.note}`} aria-label={`${head.name}, ${head.note}`}>
-      <span class="dot" class:off={!head.on}>●</span>
-    </div>
-    {#each rows as r (r.name)}
+  {#each groups as g (g.name)}
+    {@const here = selectedComputer === g.name}
+    {#if compact}
       <button
         type="button"
-        class="ctile"
-        data-row={r.name}
-        class:on={selected === r.name}
-        aria-pressed={selected === r.name}
-        aria-label={markText(r) ? `${r.name}, ${markText(r)}` : r.name}
-        title={r.name}
-        onclick={() => onselect(r.name)}
+        class="ctile chead"
+        title={`${g.name}  ${g.note}`}
+        aria-label={`${g.name}, ${g.note}`}
+        onclick={() => oncomputer(g.name)}
       >
-        <span class="tile" style:background={tileColor(r.name)}>{tileLetter(r.name)}</span>
-        {#each r.marks as m (m.glyph)}
-          <span class="mark {m.tone}">{m.glyph}{m.n}</span>
-        {/each}
+        <span class="dot" class:off={!g.on}>●</span>
       </button>
-    {/each}
-  {:else}
-    <div class="head" title={head.note === 'local' ? 'this computer' : head.note === 'off' ? 'not seen lately' : 'over ssh'}>
-      <span class="dot" class:off={!head.on}>●</span>
-      <span class="hname">{head.name}</span>
-      <span class="note" class:off={!head.on}>{head.note}</span>
-    </div>
-    {#if rows.length === 0}<div class="faint sub">no projects</div>{/if}
-    {#each rows as r (r.name)}
-      <div class="row" class:on={selected === r.name}>
+      {#each g.rows as r (r.name)}
+        {@const on = here && selected === r.name}
         <button
           type="button"
-          class="pick"
-          data-row={r.name}
-          class:on={selected === r.name}
-          aria-pressed={selected === r.name}
-          title={r.problem ?? entry(r.name)?.description ?? undefined}
-          onclick={() => onselect(r.name)}
+          class="ctile"
+          data-row={`${g.name}|${r.name}`}
+          class:on
+          aria-pressed={on}
+          aria-label={markText(r) ? `${r.name}, ${markText(r)}` : r.name}
+          title={r.name}
+          onclick={() => onselect(g.name, r.name)}
         >
           <span class="tile" style:background={tileColor(r.name)}>{tileLetter(r.name)}</span>
-          <span class="name">{r.name}</span>
-          {#if r.removing}<span class="faint">removing</span>{/if}
           {#each r.marks as m (m.glyph)}
             <span class="mark {m.tone}">{m.glyph}{m.n}</span>
           {/each}
-          {#if r.token}<span class="mark needs">🔑 token</span>{/if}
-          {#if r.problem}<span class="faint">(broken file)</span>{/if}
         </button>
-        <button
-          type="button"
-          class="more"
-          data-more={r.name}
-          aria-label={`actions for ${r.name}`}
-          aria-haspopup="menu"
-          aria-expanded={menuFor === r.name}
-          onclick={() => openMenu(r.name)}
-        >⋯</button>
-        {#if menuFor === r.name}
-          {@const p = entry(r.name)}
+      {/each}
+    {:else}
+      <button type="button" class="head" data-computer={g.name} title={g.note} onclick={() => oncomputer(g.name)}>
+        <span class="dot" class:off={!g.on}>●</span>
+        <span class="hname">{g.name}</span>
+        <span class="note" class:off={!g.on}>{g.note}</span>
+      </button>
+      {#if g.on && g.rows.length === 0 && (g.state === 'local' || g.state === 'connected')}<div class="faint sub">no projects</div>{/if}
+      {#each g.rows as r (r.name)}
+        {@const on = here && selected === r.name}
+        {@const mine = g.name === board}
+        <div class="row" class:on>
+          <button
+            type="button"
+            class="pick"
+            data-row={`${g.name}|${r.name}`}
+            class:on
+            aria-pressed={on}
+            title={r.problem ?? (mine ? entry(r.name)?.description : undefined) ?? undefined}
+            onclick={() => onselect(g.name, r.name)}
+          >
+            <span class="tile" style:background={tileColor(r.name)}>{tileLetter(r.name)}</span>
+            <span class="name">{r.name}</span>
+            {#if r.removing}<span class="faint">removing</span>{/if}
+            {#each r.marks as m (m.glyph)}
+              <span class="mark {m.tone}">{m.glyph}{m.n}</span>
+            {/each}
+            {#if r.token}<span class="mark needs">🔑 token</span>{/if}
+            {#if r.problem}<span class="faint">(broken file)</span>{/if}
+          </button>
+          {#if mine}
+          <button
+            type="button"
+            class="more"
+            data-more={r.name}
+            aria-label={`actions for ${r.name}`}
+            aria-haspopup="menu"
+            aria-expanded={menuFor === r.name}
+            onclick={() => openMenu(r.name)}
+          >⋯</button>
+          {/if}
+          {#if mine && menuFor === r.name}
+{@const p = entry(r.name)}
           <!-- svelte-ignore a11y_interactive_supports_focus -->
           <div class="menu" role="menu" aria-label={`${r.name} actions`} onkeydown={menukeys}>
             <button type="button" role="menuitem" onclick={() => choose(r.name, 'playbook')}>
@@ -166,22 +184,24 @@
               <span class="label">Remove project</span><kbd>D</kbd>
             </button>
           </div>
-        {/if}
-      </div>
-      {#if r.hint}<div class="sub faint">{r.hint}</div>{/if}
-      {#if r.warn}<div class="sub warn">{r.warn}</div>{/if}
-      {#each r.agents as a (a.ticket)}
-        <button type="button" class="agent" class:on={ticket === a.ticket} data-row={`@${a.ticket}`} aria-pressed={ticket === a.ticket} onclick={() => onagent(a.ticket)}>
-          {#if a.asking}
-            <span class="mark needs">{'◉ '}</span>{a.ticket}<span class="mark needs">{'  agent asks'}</span>
-          {:else}
-            <!-- a running agent spins, as in the terminal app -->
-            {#if a.runs}<span class="mark work"><span class="spin"></span>{' '}</span>{:else}<span class="faint">{'· '}</span>{/if}{a.ticket}<span class="faint">{'  main'}</span>
           {/if}
-        </button>
+        </div>
+        {#if r.hint}<div class="sub faint">{r.hint}</div>{/if}
+        {#if r.warn}<div class="sub warn">{r.warn}</div>{/if}
+        {#each r.agents as a (a.ticket)}
+          {@const sel = here && ticket === a.ticket}
+          <button type="button" class="agent" class:on={sel} data-row={`${g.name}|@${a.ticket}`} aria-pressed={sel} onclick={() => onagent(g.name, a.ticket)}>
+            {#if a.asking}
+              <span class="mark needs">{'◉ '}</span>{a.ticket}<span class="mark needs">{'  agent asks'}</span>
+            {:else}
+              <!-- a running agent spins, as in the terminal app -->
+              {#if a.runs}<span class="mark work"><span class="spin"></span>{' '}</span>{:else}<span class="faint">{'· '}</span>{/if}{a.ticket}<span class="faint">{'  main'}</span>
+            {/if}
+          </button>
+        {/each}
       {/each}
-    {/each}
-  {/if}
+    {/if}
+  {/each}
 </nav>
 
 <style>
@@ -191,6 +211,10 @@
     padding: 4px 4px 4px;
   }
   .head {
+    all: unset;
+    cursor: pointer;
+    box-sizing: border-box;
+    width: 100%;
     display: flex;
     gap: 6px;
     padding: 1px 4px;

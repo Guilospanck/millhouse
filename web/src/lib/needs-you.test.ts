@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { asking, nextNeedsYou } from './needs-you'
-import type { Status, Ticket } from './types'
+import { asking, nextNeedsYou, nextNeedsYouAnywhere } from './needs-you'
+import type { Status, Summary, Ticket } from './types'
 
 const t = (id: string, status: Status, secs: number) =>
   ({
@@ -35,5 +35,23 @@ describe('needs you', () => {
     const a = { ...t('A', 'needs_you', 10), question: { text: '?', choices: [], step: 's', asked_at: '2026-01-01T00:00:40Z' } } as Ticket
     const b = t('B', 'needs_you', 30)
     expect(asking([a, b]).map((x) => x.id)).toEqual(['B', 'A'])
+  })
+})
+
+describe('nextNeedsYouAnywhere', () => {
+  const ag = (ticket: string, since: string, status: Status = 'needs_you') => ({ ticket, project: 'p', title: '', status, since })
+  const sum = (name: string, state: Summary['state'], agents: ReturnType<typeof ag>[]): Summary => ({ name, state, projects: [], agents })
+  it('picks the oldest question on any computer and cycles', () => {
+    const overview = [
+      sum('this Mac', 'local', [ag('p/3', '2026-01-03T00:00:00Z'), ag('p/w', '2026-01-01T00:00:00Z', 'working')]),
+      sum('mini', 'connected', [ag('p/1', '2026-01-01T00:00:00Z'), ag('p/2', '2026-01-02T00:00:00Z')]),
+      sum('box', 'off', [ag('p/0', '2025-01-01T00:00:00Z')]),
+    ]
+    expect(nextNeedsYouAnywhere(overview, null)).toEqual({ computer: 'mini', ticket: 'p/1' })
+    expect(nextNeedsYouAnywhere(overview, { computer: 'mini', ticket: 'p/1' })).toEqual({ computer: 'mini', ticket: 'p/2' })
+    expect(nextNeedsYouAnywhere(overview, { computer: 'mini', ticket: 'p/2' })).toEqual({ computer: 'this Mac', ticket: 'p/3' })
+    expect(nextNeedsYouAnywhere(overview, { computer: 'this Mac', ticket: 'p/3' })).toEqual({ computer: 'mini', ticket: 'p/1' })
+    expect(nextNeedsYouAnywhere(overview, { computer: 'this Mac', ticket: 'nope' })).toEqual({ computer: 'mini', ticket: 'p/1' })
+    expect(nextNeedsYouAnywhere([], null)).toBeNull()
   })
 })

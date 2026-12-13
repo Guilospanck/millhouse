@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { NO_READING, today, USAGE_TITLE, usageRows } from './usage'
+  import { NO_READING, today, usageRows, usageTitle } from './usage'
   import type { Level } from './usage'
   import type { CostToday, UsageReading } from './types'
 
@@ -8,7 +8,10 @@
     cost,
     now,
     compact = false,
-  }: { reading: Partial<UsageReading> | null; cost: CostToday | null; now: number; compact?: boolean } = $props()
+    computer = 'this Mac',
+  }: { reading: Partial<UsageReading> | null; cost: CostToday | null; now: number; compact?: boolean; computer?: string } = $props()
+
+  const title = $derived(usageTitle(computer))
 
   const rows = $derived(usageRows(reading, now))
   const day = $derived(today(cost))
@@ -18,10 +21,10 @@
 </script>
 
 {#if compact}
-  <section class="vert" aria-label={USAGE_TITLE}><span class="vtext">{vertical}</span></section>
+  <section class="vert" aria-label={title}><span class="vtext">{vertical}</span></section>
 {:else}
-<section aria-label={USAGE_TITLE}>
-  <h3 class="title">{USAGE_TITLE}</h3>
+<section aria-label={title}>
+  <h3 class="title">{title}</h3>
   {#if rows}
     {#each rows as r (r.name)}
       <div class="row">

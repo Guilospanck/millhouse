@@ -320,3 +320,42 @@ export interface NewComputer {
   claude?: string
   anyway?: boolean
 }
+
+/** How this Mac reaches a computer now (`LinkState` of src/computers/overview.rs). */
+export type LinkState = 'local' | 'connected' | 'connecting' | 'idle' | 'off' | 'not_running'
+
+export interface ProjectSummary {
+  name: string
+  needs_you: number
+  working: number
+  blocked: number
+  token_blocked?: boolean
+  removing?: boolean
+}
+
+/** One ticket an agent works on, waits on the owner for, or keeps a session of. */
+export interface AgentSummary {
+  ticket: string
+  project: string
+  title: string
+  status: Status
+  /** When its question was asked, else when the ticket was created (RFC 3339). */
+  since: string
+  step?: string | null
+  index?: number | null
+  total?: number | null
+  attempt?: number | null
+  claude?: boolean
+  has_session?: boolean
+}
+
+/** What `/api/overview` says of one computer. */
+export interface Summary {
+  name: string
+  state: LinkState
+  why?: string
+  seen?: string
+  projects: ProjectSummary[]
+  agents: AgentSummary[]
+  cost_today_usd?: number
+}

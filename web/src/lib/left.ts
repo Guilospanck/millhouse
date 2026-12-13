@@ -9,29 +9,31 @@ import { THIS_MAC } from './computer'
 import { projectMarks, type ProjectMark } from './projects'
 import { expiryPhrase } from './toasts'
 import { tokenForProject } from './token-box'
-import type { ComputerEntry, ProjectEntry, RunnerStatus, Ticket } from './types'
+import { age } from './usage'
+import type { ProjectEntry, RunnerStatus, StatusCounts, Summary, LinkState, Ticket } from './types'
 
-/** The head row: `● name  local` (or `ssh`; `off` in red when it was not seen lately). */
-export interface ComputerHead {
-  name: string
-  on: boolean
-  note: 'local' | 'ssh' | 'off'
+/** The note of a computer's header row (`header_note`, src/computers/overview.rs). */
+export function groupNote(s: Summary, nowMs: number): string {
+  switch (s.state) {
+    case 'local':
+      return 'local'
+    case 'connected':
+      return 'ssh'
+    case 'connecting':
+    case 'idle':
+      return 'connecting…'
+    case 'not_running':
+      return 'server not running'
+    case 'off': {
+      if (s.why) return s.why
+      const at = s.seen ? Date.parse(s.seen) : NaN
+      return Number.isNaN(at) ? 'off' : `off · seen ${age(Math.floor((nowMs - at) / 1000))}`
+    }
+  }
 }
 
-/** Seen in the last 2 minutes; unknown counts as seen (`computer_on`). */
-export function computerOn(c: ComputerEntry | undefined, now: number): boolean {
-  if (c?.state === 'error') return false
-  const t = c?.seen ? Date.parse(c.seen) : NaN
-  return Number.isNaN(t) || now - t < 120_000
-}
-
-/** The head row for the computer shown, from the list of computers (this Mac first). */
-export function computerHead(list: ComputerEntry[], shown: string, now: number): ComputerHead {
-  const c = list.find((x) => x.name === shown) ?? (shown === THIS_MAC ? list[0] : undefined)
-  const on = computerOn(c, now)
-  const local = c?.local ?? shown === THIS_MAC
-  return { name: shown, on, note: !on ? 'off' : local ? 'local' : 'ssh' }
-}
+/** Off, or its millhouse server is not running: nothing of it is shown. */
+export const isOff = (s: Summary | undefined): boolean => s?.state === 'off' || s?.state === 'not_running'
 
 /** A row under a project: an agent of one of its asking or working tickets. */
 export interface AgentLine {
@@ -90,20 +92,89 @@ export function leftRows(
   })
 }
 
-/** A row the keys walk: a project, or an agent (its ticket). */
-export type LeftRow = { project: string } | { ticket: string; project: string }
-
-export function walkRows(rows: ProjectRow[]): LeftRow[] {
-  return rows.flatMap((r) => [{ project: r.name }, ...r.agents.map((a) => ({ ticket: a.ticket, project: r.name }))])
+/** One computer of the project list: its header row and the rows under it. */
+export interface Group {
+  name: string
+  state: LinkState
+  note: string
+  /** Not off: its header is not red. */
+  on: boolean
+  rows: ProjectRow[]
 }
 
-/** `j/k` on the left part: one row, no wrapping; none selected: the first or the last. */
-export function stepLeft(rows: LeftRow[], sel: { project: string | null; ticket: string | null }, down: boolean): LeftRow | null {
+/** The board as the page holds it (the computer it shows, and whether that data is in and not off). */
+export interface BoardData {
+  computer: string
+  projects: ProjectEntry[]
+  tickets: Ticket[]
+  runner: RunnerStatus | null
+  loaded: boolean
+  off: boolean
+}
+
+/** The rows of a computer known by the overview only (`summary_rows`). */
+function summaryRows(s: Summary): ProjectRow[] {
+  return s.projects.map((p) => ({
+    name: p.name,
+    marks: projectMarks({ needs_you: p.needs_you, working: p.working, blocked: p.blocked } as StatusCounts),
+    removing: !!p.removing,
+    token: !!p.token_blocked,
+    hint: null,
+    warn: null,
+    agents: s.agents
+      .filter((a) => a.project === p.name && (a.status === 'working' || a.status === 'needs_you'))
+      .map((a) => ({ ticket: a.ticket, asking: a.status === 'needs_you', runs: a.status === 'working' })),
+  }))
+}
+
+/**
+ * The groups of the project list, one per computer of the overview in its order (before the
+ * first overview: one `this Mac` group that is connecting). The board's computer, once its
+ * board is in and not off, is drawn from the board itself; the others from their summary;
+ * an off one has its header only.
+ */
+export function groupRows(
+  overview: Summary[],
+  board: BoardData,
+  sel: { computer: string; project: string | null; ticket: string | null },
+  nowMs: number = Date.now(),
+): Group[] {
+  const list: Summary[] = overview.length > 0 ? overview : [{ name: THIS_MAC, state: 'idle', projects: [], agents: [] }]
+  return list.map((s) => {
+    const off = isOff(s)
+    let rows: ProjectRow[] = []
+    if (!off) {
+      rows =
+        s.name === board.computer && board.loaded && !board.off && board.projects.length > 0
+          ? leftRows(board.projects, board.tickets, board.runner, sel.computer === s.name ? sel : { project: null, ticket: null })
+          : summaryRows(s)
+    }
+    return { name: s.name, state: s.state, note: groupNote(s, nowMs), on: !off, rows }
+  })
+}
+
+/** A row the keys walk: a project, or an agent (its ticket), of a computer. */
+export type LeftRow = { computer: string; project: string } | { computer: string; ticket: string; project: string }
+
+export function walkGroups(groups: Group[]): LeftRow[] {
+  return groups.flatMap((g) =>
+    g.rows.flatMap((r) => [{ computer: g.name, project: r.name }, ...r.agents.map((a) => ({ computer: g.name, ticket: a.ticket, project: r.name }))]),
+  )
+}
+
+/** `j/k` on the left part: one row across computers, no wrapping; none selected: the first or the last. */
+export function stepLeft(
+  rows: LeftRow[],
+  sel: { computer: string; project: string | null; ticket: string | null },
+  down: boolean,
+): LeftRow | null {
   if (rows.length === 0) return null
-  const cur = rows.findIndex((r) => ('ticket' in r ? r.ticket === sel.ticket : sel.ticket === null && r.project === sel.project))
+  const cur = rows.findIndex((r) =>
+    r.computer === sel.computer && ('ticket' in r ? r.ticket === sel.ticket : sel.ticket === null && r.project === sel.project),
+  )
   const i = cur < 0 ? (down ? 0 : rows.length - 1) : Math.min(Math.max(cur + (down ? 1 : -1), 0), rows.length - 1)
   return rows[i]
 }
 
-/** The `data-row` of a left row: the project's name, or `@` and the ticket of an agent row. */
-export const rowKey = (r: LeftRow): string => ('ticket' in r ? `@${r.ticket}` : r.project)
+/** The `data-row` of a left row: the computer, then the project's name, or `@` and the ticket of an agent row. */
+export const rowKey = (r: LeftRow): string => `${r.computer}|${'ticket' in r ? `@${r.ticket}` : r.project}`

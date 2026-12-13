@@ -40,8 +40,9 @@ export function chooseComputer(name: string | null): void {
   }
 }
 
-/** The routes that always belong to this server: the list of computers, adding and removing one. */
+/** The routes that always belong to this server: the list of computers, adding and removing one, the overview. */
 function local(path: string): boolean {
+  if (path === '/api/overview' || path.startsWith('/api/overview/')) return true
   return path === '/api/computers' || path.startsWith('/api/computers/') || path.startsWith('/api/computers?')
 }
 

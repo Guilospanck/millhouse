@@ -1,7 +1,7 @@
 import type { Part } from './board-nav'
 import { asking } from './needs-you'
 import type { WebAction } from './keymap'
-import type { Ticket } from './types'
+import type { Summary, Ticket } from './types'
 
 export interface StatusHint {
   keys: string
@@ -85,4 +85,17 @@ export function statusHints(s: HintScreen): StatusHint[] {
 
 export function statusCounts(tickets: Ticket[]): { needs: number; working: number } {
   return { needs: asking(tickets).length, working: tickets.filter((t) => t.status === 'working').length }
+}
+
+/**
+ * The bottom line across computers: needs you and working summed over every computer of the
+ * overview, and today's cost over those that answered (this Mac or connected).
+ */
+export function overviewCounts(overview: Summary[]): { needs: number; working: number; today: number } {
+  const ps = overview.flatMap((s) => s.projects)
+  return {
+    needs: ps.reduce((n, p) => n + p.needs_you, 0),
+    working: ps.reduce((n, p) => n + p.working, 0),
+    today: overview.filter((s) => s.state === 'local' || s.state === 'connected').reduce((n, s) => n + (s.cost_today_usd ?? 0), 0),
+  }
 }

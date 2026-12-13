@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { agentRows, groupStarts, keptSession, nextTab, selectAgent, staleSelection, stepName, type AgentRow } from './agents'
-import type { ProjectEntry, RunnerStatus, Status, Ticket } from './types'
+import { agentRows, groupStarts, keptSession, nextTab, overviewAgentRows, selectAgent, staleSelection, stepName, type AgentRow } from './agents'
+import type { ProjectEntry, RunnerStatus, Status, Summary, Ticket } from './types'
 
 function t(id: string, project: string, status: Status): Ticket {
   return { id, title: `title ${id}`, project, tags: [], priority: 'normal', status, created_at: '', attachments: [], history: [], description: '' } as unknown as Ticket
@@ -20,7 +20,7 @@ function runner(entries: [string, string, boolean, boolean][]): RunnerStatus {
 const projects = [{ name: 'p' }] as unknown as ProjectEntry[]
 
 function row(ticket: string, project: string): AgentRow {
-  return { project, ticket, title: '', mark: 'working', stepLine: '', hasSession: true, onClaudeStep: true }
+  return { computer: 'this Mac', project, ticket, title: '', mark: 'working', stepLine: '', hasSession: true, onClaudeStep: true }
 }
 
 describe('agent rows', () => {
@@ -81,12 +81,12 @@ describe('agent rows', () => {
 
   it('select and tab', () => {
     const rows = ['A', 'B', 'C'].map((i) => row(i, 'p'))
-    expect(selectAgent(rows, null, 1)).toBe('A')
-    expect(selectAgent(rows, null, -1)).toBe('C')
-    expect(selectAgent(rows, 'C', 1)).toBe('C')
-    expect(selectAgent(rows, 'A', -1)).toBe('A')
-    expect(nextTab(rows, 'C')).toBe('A')
-    expect(nextTab(rows, null)).toBe('A')
+    expect(selectAgent(rows, null, 1)?.ticket).toBe('A')
+    expect(selectAgent(rows, null, -1)?.ticket).toBe('C')
+    expect(selectAgent(rows, 'C', 1)?.ticket).toBe('C')
+    expect(selectAgent(rows, 'A', -1)?.ticket).toBe('A')
+    expect(nextTab(rows, 'C')?.ticket).toBe('A')
+    expect(nextTab(rows, null)?.ticket).toBe('A')
     expect(nextTab([], null)).toBeNull()
   })
 
@@ -117,5 +117,39 @@ describe('staleSelection', () => {
     expect(staleSelection('A', ['A', 'B'])).toBe('A')
     expect(staleSelection('A', ['B'])).toBeNull()
     expect(staleSelection(null, ['B'])).toBeNull()
+  })
+})
+
+describe('overviewAgentRows', () => {
+  it('groups agents of every computer, the board one from the board', () => {
+    const ag = (ticket: string, status: Status, over = {}) => ({ ticket, project: 'api', title: `title ${ticket}`, status, since: '', has_session: true, ...over })
+    const overview: Summary[] = [
+      { name: 'this Mac', state: 'local', projects: [], agents: [ag('stale/1', 'working')] },
+      {
+        name: 'mini',
+        state: 'connected',
+        projects: [],
+        agents: [
+          ag('api/T-1', 'needs_you'),
+          ag('api/T-2', 'working', { step: 'build', index: 2, total: 5, attempt: 2, claude: true }),
+          ag('api/T-3', 'working', { has_session: false }),
+          ag('api/T-4', 'in_review'),
+          ag('api/T-5', 'blocked'),
+        ],
+      },
+      { name: 'box', state: 'off', projects: [], agents: [ag('api/T-9', 'working')] },
+    ]
+    const boardRows = [{ ...row('B1', 'p'), computer: 'this Mac' }]
+    const got = overviewAgentRows(overview, 'this Mac', boardRows)
+    expect(got.map((r) => [r.computer, r.ticket, r.mark, r.stepLine])).toEqual([
+      ['this Mac', 'B1', 'working', ''],
+      ['mini', 'api/T-1', 'needs_you', ''],
+      ['mini', 'api/T-2', 'working', 'build 2/5 · try 2'],
+      ['mini', 'api/T-3', 'preparing', 'preparing'],
+      ['mini', 'api/T-4', 'idle', 'in review'],
+    ])
+    expect(got[2].onClaudeStep).toBe(true)
+    expect(groupStarts(got)).toEqual(new Set([0, 1]))
+    expect(overviewAgentRows([], 'this Mac', boardRows)).toEqual(boardRows)
   })
 })

@@ -5,12 +5,13 @@ import {
   ToastQueue,
   announce,
   expiryPhrase,
+  overviewChanges,
   shouldNotify,
   tokenWarnings,
   unownedChanges,
   type Toast,
 } from './toasts'
-import type { ProjectEntry, Status, Ticket } from './types'
+import type { ProjectEntry, Status, Summary, Ticket } from './types'
 
 function tk(id: string, status: Status): Ticket {
   return {
@@ -119,5 +120,20 @@ describe('toasts', () => {
     const none: [string, string][] = []
     announce([one, two], true, 'granted', (t, b) => none.push([t, b]))
     expect(none).toEqual([])
+  })
+})
+
+describe('overviewChanges', () => {
+  const ag = (status: Status) => ({ ticket: 'api/T-1', project: 'api', title: 'the title', status, since: '' })
+  const comp = (name: string, state: Summary['state'], status: Status): Summary => ({ name, state, projects: [], agents: [ag(status)] })
+  it('a question on another computer toasts, the board computer and a first load do not', () => {
+    const old = [comp('this Mac', 'local', 'working'), comp('mini', 'connected', 'working')]
+    const next = [comp('this Mac', 'local', 'working'), comp('mini', 'connected', 'needs_you')]
+    expect(overviewChanges(old, next, 'this Mac')).toEqual([
+      { kind: 'needs_you', text: 'mini › api/T-1 needs you: the title', target: { computer: 'mini', ticket: 'api/T-1' } },
+    ])
+    expect(overviewChanges(old, next, 'mini')).toEqual([])
+    expect(overviewChanges([comp('mini', 'off', 'working')], next, 'this Mac')).toEqual([])
+    expect(overviewChanges([], next, 'this Mac')).toEqual([])
   })
 })

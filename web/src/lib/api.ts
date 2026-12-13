@@ -2,7 +2,7 @@ import { apiPath } from './computer'
 import { ticketPath } from './ids'
 import { touch } from './own'
 import { getToken } from './token'
-import type { AddedComputer, AddedProject, ComputerEntry, NewComputer, Attachment, CostToday, CreatedProject, ExistingProject, ImageIn, MessageReply, Mode, NewProject, NewTicket, PlaybookView, ProjectEntry, RemovalPreview, Removed, RunnerStatus, SandboxSync, SavedEvents, SavedRun, Status, TokenStored, Ticket, TicketEntry, TicketPatch, TicketPlan, UsageReading } from './types'
+import type { AddedComputer, AddedProject, ComputerEntry, NewComputer, Attachment, CostToday, CreatedProject, ExistingProject, ImageIn, MessageReply, Mode, NewProject, NewTicket, PlaybookView, ProjectEntry, RemovalPreview, Removed, RunnerStatus, SandboxSync, SavedEvents, SavedRun, Status, Summary, TokenStored, Ticket, TicketEntry, TicketPatch, TicketPlan, UsageReading } from './types'
 
 /** An API failure; `status` is the HTTP status. */
 export class ApiError extends Error {
@@ -154,3 +154,6 @@ export const listComputers = () => json<ComputerEntry[]>('/api/computers')
 export const addComputer = (c: NewComputer) => post<AddedComputer>('/api/computers', c)
 export const removeComputer = (name: string) =>
   json<{ removed: string }>(`/api/computers/${enc(name)}`, { method: 'DELETE' })
+
+/** Every computer's summary, from this Mac's server (never relayed). */
+export const getOverview = () => json<Summary[]>('/api/overview')

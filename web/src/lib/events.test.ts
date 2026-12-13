@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { subscribe, type EventsStatus } from './events'
+import { chooseComputer } from './computer'
+import { subscribe, subscribeOverview, type EventsStatus } from './events'
 import type { TicketMove } from './ids'
 
 const enc = new TextEncoder()
@@ -109,5 +110,32 @@ describe('events subscribe', () => {
     await new Promise((r) => setTimeout(r, 0))
     expect(signal?.aborted).toBe(true)
     expect(calls).toBe(1)
+  })
+})
+
+describe('subscribeOverview', () => {
+  it('subscribeOverview reads the overview stream, not the relay', async () => {
+    chooseComputer('mini')
+    try {
+      const urls: string[] = []
+      const got: (string | null)[] = []
+      let calls = 0
+      let done!: () => void
+      const finished = new Promise<void>((r) => (done = r))
+      subscribeOverview((n) => got.push(n), {
+        token: () => 't',
+        fetch: async (u) => {
+          urls.push(String(u))
+          return calls++ === 0 ? stream(['event: computer\ndata: {"computer":"mini"}\n\n', ': keep\n\n', 'event: computer\ndata: nope\n\n']) : unauthorized()
+        },
+        delay: async () => {},
+        onStatus: (s) => s === 'unauthorized' && done(),
+      })
+      await finished
+      expect(urls).toEqual(['/api/overview/events', '/api/overview/events'])
+      expect(got).toEqual([null, 'mini'])
+    } finally {
+      chooseComputer(null)
+    }
   })
 })

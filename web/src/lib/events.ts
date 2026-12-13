@@ -39,6 +39,38 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
  * stops it and reports 'unauthorized'. Returns a function that stops it.
  */
 export function subscribe(onChange: (move: TicketMove | null) => void, opts: SubscribeOptions = {}): () => void {
+  return follow(apiPath('/api/events'), (name, data) => name === 'changed' && onChange(parseMove(data)), () => onChange(null), opts)
+}
+
+/**
+ * Calls `onComputer(name)` for every `computer` event of /api/overview/events (the computers
+ * whose summary changed) and `onComputer(null)` on every (re)connection. The route is always
+ * this Mac's own, never relayed to the computer shown. Backoff and 401 as `subscribe`.
+ */
+export function subscribeOverview(onComputer: (name: string | null) => void, opts: SubscribeOptions = {}): () => void {
+  return follow(
+    '/api/overview/events',
+    (name, data) => {
+      if (name !== 'computer') return
+      try {
+        const c = (JSON.parse(data) as { computer?: unknown }).computer
+        if (typeof c === 'string') onComputer(c)
+      } catch {
+        // a malformed event: ignored
+      }
+    },
+    () => onComputer(null),
+    opts,
+  )
+}
+
+/** One stream: reconnects with backoff, reports 401, hands every event and every connection on. */
+function follow(
+  path: string,
+  onEvent: (name: string, data: string) => void,
+  onOpen: () => void,
+  opts: SubscribeOptions,
+): () => void {
   const ctrl = new AbortController()
   const doFetch = opts.fetch ?? ((...a: Parameters<typeof fetch>) => fetch(...a))
   const delay = opts.delay ?? sleep
@@ -53,7 +85,7 @@ export function subscribe(onChange: (move: TicketMove | null) => void, opts: Sub
         return
       }
       try {
-        const res = await doFetch(apiPath('/api/events'), {
+        const res = await doFetch(path, {
           headers: { Authorization: `Bearer ${token}`, Accept: 'text/event-stream' },
           signal: ctrl.signal,
         })
@@ -64,10 +96,8 @@ export function subscribe(onChange: (move: TicketMove | null) => void, opts: Sub
         if (!res.ok || !res.body) throw new Error(`events: ${res.status}`)
         backoff = MIN_BACKOFF_MS
         opts.onStatus?.('connected')
-        onChange(null)
-        const feed = createSseParser((name, data) => {
-          if (name === 'changed') onChange(parseMove(data))
-        })
+        onOpen()
+        const feed = createSseParser(onEvent)
         const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
         for (;;) {
           const { value, done } = await reader.read()

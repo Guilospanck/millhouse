@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import app from '../App.svelte?raw'
 import list from './ProjectList.svelte?raw'
-import { computerHead, leftRows, projectHint, rowKey, stepLeft, walkRows } from './left'
-import type { ComputerEntry, ProjectEntry, RunnerStatus, Status, Ticket } from './types'
+import { groupNote, groupRows, leftRows, projectHint, rowKey, stepLeft, walkGroups, type BoardData } from './left'
+import type { ProjectEntry, RunnerStatus, Status, Summary, Ticket } from './types'
 
 const proj = (name: string, over: Partial<ProjectEntry> = {}) =>
   ({ name, counts: { needs_you: 0, working: 0, blocked: 0 }, ...over }) as unknown as ProjectEntry
@@ -12,20 +12,6 @@ const runner = (ids: string[]) => ({ tickets: ids.map((id) => ({ id })) }) as un
 const none = { project: null, ticket: null }
 
 describe('the left part, as the terminal app draws it', () => {
-  it('names the computer shown in its first row, with local, ssh or off', () => {
-    const now = Date.parse('2026-12-11T12:00:00Z')
-    const list: ComputerEntry[] = [
-      { name: 'this Mac', local: true, seen: '2026-12-11T11:59:30Z' },
-      { name: 'studio', local: false, ssh: 'me@studio', state: 'idle' },
-      { name: 'mini', local: false, ssh: 'me@mini', state: 'error' },
-    ]
-    expect(computerHead(list, 'this Mac', now)).toEqual({ name: 'this Mac', on: true, note: 'local' })
-    expect(computerHead(list, 'studio', now)).toEqual({ name: 'studio', on: true, note: 'ssh' })
-    expect(computerHead(list, 'mini', now)).toEqual({ name: 'mini', on: false, note: 'off' })
-    const old = [{ name: 'this Mac', local: true, seen: '2026-12-11T11:50:00Z' }]
-    expect(computerHead(old, 'this Mac', now).note).toBe('off')
-  })
-
   it('lists under each project the agents of its asking and working tickets', () => {
     const tickets = [t('a/1', 'a', 'working'), t('a/2', 'a', 'needs_you'), t('a/3', 'a', 'backlog'), t('b/1', 'b', 'working')]
     const rows = leftRows([proj('a'), proj('b')], tickets, runner(['a/1']), none)
@@ -57,15 +43,95 @@ describe('the left part, as the terminal app draws it', () => {
   })
 
   it('j/k walk the project and agent rows, without wrapping', () => {
-    const rows = walkRows(leftRows([proj('a'), proj('b')], [t('a/1', 'a', 'working')], null, none))
-    expect(rows.map(rowKey)).toEqual(['a', '@a/1', 'b'])
-    expect(stepLeft(rows, none, true)).toEqual({ project: 'a' })
-    expect(stepLeft(rows, none, false)).toEqual({ project: 'b' })
-    expect(stepLeft(rows, { project: 'a', ticket: null }, true)).toEqual({ ticket: 'a/1', project: 'a' })
-    expect(stepLeft(rows, { project: 'a', ticket: 'a/1' }, true)).toEqual({ project: 'b' })
-    expect(stepLeft(rows, { project: 'b', ticket: null }, true)).toEqual({ project: 'b' })
-    expect(stepLeft(rows, { project: 'a', ticket: null }, false)).toEqual({ project: 'a' })
+    const none = { computer: 'this Mac', project: null, ticket: null }
+    const groups = groupRows([sum('this Mac', 'local')], board([proj('a'), proj('b')], [t('a/1', 'a', 'working')]), none)
+    const rows = walkGroups(groups)
+    expect(rows.map(rowKey)).toEqual(['this Mac|a', 'this Mac|@a/1', 'this Mac|b'])
+    const at = (project: string | null, ticket: string | null) => ({ computer: 'this Mac', project, ticket })
+    expect(stepLeft(rows, none, true)).toEqual({ computer: 'this Mac', project: 'a' })
+    expect(stepLeft(rows, none, false)).toEqual({ computer: 'this Mac', project: 'b' })
+    expect(stepLeft(rows, at('a', null), true)).toEqual({ computer: 'this Mac', ticket: 'a/1', project: 'a' })
+    expect(stepLeft(rows, at('a', 'a/1'), true)).toEqual({ computer: 'this Mac', project: 'b' })
+    expect(stepLeft(rows, at('b', null), true)).toEqual({ computer: 'this Mac', project: 'b' })
+    expect(stepLeft(rows, at('a', null), false)).toEqual({ computer: 'this Mac', project: 'a' })
     expect(stepLeft([], none, true)).toBeNull()
+  })
+})
+
+const sum = (name: string, state: Summary['state'], over: Partial<Summary> = {}): Summary => ({ name, state, projects: [], agents: [], ...over })
+const board = (projects: ProjectEntry[], tickets: Ticket[], over: Partial<BoardData> = {}): BoardData => ({
+  computer: 'this Mac',
+  projects,
+  tickets,
+  runner: null,
+  loaded: true,
+  off: false,
+  ...over,
+})
+
+describe('the groups of every computer', () => {
+  const now = Date.parse('2026-12-11T12:00:00Z')
+
+  it('groupNote has the header words', () => {
+    expect(groupNote(sum('a', 'local'), now)).toBe('local')
+    expect(groupNote(sum('a', 'connected'), now)).toBe('ssh')
+    expect(groupNote(sum('a', 'connecting'), now)).toBe('connecting…')
+    expect(groupNote(sum('a', 'idle'), now)).toBe('connecting…')
+    expect(groupNote(sum('a', 'not_running'), now)).toBe('server not running')
+    expect(groupNote(sum('a', 'off', { why: 'ssh needs a key' }), now)).toBe('ssh needs a key')
+    expect(groupNote(sum('a', 'off', { seen: '2026-12-11T09:00:00Z' }), now)).toBe('off · seen 3h ago')
+    expect(groupNote(sum('a', 'off'), now)).toBe('off')
+  })
+
+  it('groupRows draws every computer, the board one from its own data', () => {
+    const mini = sum('mini', 'connected', {
+      projects: [{ name: 'api', needs_you: 1, working: 2, blocked: 0, token_blocked: true }],
+      agents: [
+        { ticket: 'api/T-1', project: 'api', title: 't', status: 'needs_you', since: '2026-01-01T00:00:00Z', has_session: true },
+        { ticket: 'api/T-2', project: 'api', title: 't', status: 'working', since: '2026-01-01T00:00:00Z', has_session: true },
+        { ticket: 'api/T-3', project: 'api', title: 't', status: 'in_review', since: '2026-01-01T00:00:00Z', has_session: true },
+      ],
+    })
+    const here = sum('this Mac', 'local', { projects: [{ name: 'stale', needs_you: 0, working: 0, blocked: 0 }] })
+    const box = sum('box', 'off', { projects: [{ name: 'old', needs_you: 9, working: 0, blocked: 0 }] })
+    const sel = { computer: 'this Mac', project: null, ticket: null }
+    const g = groupRows([here, mini, box], board([proj('a')], []), sel, now)
+    expect(g.map((x) => [x.name, x.note, x.on])).toEqual([
+      ['this Mac', 'local', true],
+      ['mini', 'ssh', true],
+      ['box', 'off', false],
+    ])
+    expect(g[0].rows.map((r) => r.name)).toEqual(['a'])
+    expect(g[2].rows).toEqual([])
+    expect(g[1].rows[0]).toMatchObject({ name: 'api', token: true })
+    expect(g[1].rows[0].marks.map((m) => `${m.glyph}${m.n}`)).toEqual(['◉1', '●2'])
+    expect(g[1].rows[0].agents).toEqual([
+      { ticket: 'api/T-1', asking: true, runs: false },
+      { ticket: 'api/T-2', asking: false, runs: true },
+    ])
+  })
+
+  it('groupRows draws the board computer from its summary until its board is in, and one connecting group before any overview', () => {
+    const here = sum('this Mac', 'local', { projects: [{ name: 'p', needs_you: 0, working: 1, blocked: 0 }] })
+    const sel = { computer: 'this Mac', project: null, ticket: null }
+    expect(groupRows([here], board([], [], { loaded: false }), sel, now)[0].rows.map((r) => r.name)).toEqual(['p'])
+    expect(groupRows([here], board([proj('q')], [], { off: true }), sel, now)[0].rows.map((r) => r.name)).toEqual(['p'])
+    const first = groupRows([], board([], []), sel, now)
+    expect(first.map((x) => [x.name, x.note])).toEqual([['this Mac', 'connecting…']])
+  })
+
+  it('walkGroups walks into the next computer', () => {
+    const mini = sum('mini', 'connected', {
+      projects: [{ name: 'api', needs_you: 0, working: 1, blocked: 0 }],
+      agents: [{ ticket: 'api/T-1', project: 'api', title: 't', status: 'working', since: '', has_session: true }],
+    })
+    const box = sum('box', 'off')
+    const sel = { computer: 'this Mac', project: 'a', ticket: null }
+    const groups = groupRows([sum('this Mac', 'local'), mini, box], board([proj('a')], []), sel, now)
+    const rows = walkGroups(groups)
+    expect(rows.map(rowKey)).toEqual(['this Mac|a', 'mini|api', 'mini|@api/T-1'])
+    expect(stepLeft(rows, sel, true)).toEqual({ computer: 'mini', project: 'api' })
+    expect(stepLeft(rows, { computer: 'mini', project: 'api', ticket: 'api/T-1' }, false)).toEqual({ computer: 'mini', project: 'api' })
   })
 })
 

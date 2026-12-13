@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { age, meterLevel, NO_READING, today, usageRows, usd, usdShort, USAGE_TITLE } from './usage'
+import { age, meterLevel, NO_READING, today, usageRows, usd, usdShort, USAGE_TITLE, usageTitle } from './usage'
 
 const NOW = Date.parse('2026-12-09T12:00:00Z')
 const ago = (min: number) => new Date(NOW - min * 60_000).toISOString()
@@ -67,5 +67,12 @@ describe('usage', () => {
     expect(t.total).toBe('$7.00')
     expect(t.spark.startsWith('▁▃▅█')).toBe(true)
     expect([...t.spark]).toHaveLength(24)
+  })
+})
+
+describe('usageTitle', () => {
+  it('names another computer', () => {
+    expect(usageTitle('this Mac')).toBe('claude usage')
+    expect(usageTitle('mini')).toBe('claude usage · mini')
   })
 })

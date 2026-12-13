@@ -1,5 +1,5 @@
 import { blockedText } from './token-box'
-import type { ProjectEntry, Ticket } from './types'
+import type { ProjectEntry, Summary, Ticket } from './types'
 
 /** Most toasts shown at once; the rest wait in the queue. */
 export const SHOW = 3
@@ -13,7 +13,7 @@ export const WARN_DAYS = 7
 export const FLASH_LIFE = 5000
 
 export type ToastKind = 'needs_you' | 'blocked' | 'in_review' | 'done' | 'token_expiring' | 'removed'
-export type ToastTarget = { ticket: string } | { project: string }
+export type ToastTarget = { ticket: string } | { project: string } | { computer: string; ticket: string }
 export interface Toast {
   kind: ToastKind
   text: string
@@ -50,6 +50,28 @@ export function unownedChanges(old: Ticket[], next: Ticket[], touched: Map<strin
       return at === undefined || now - at >= OWN
     })
     .flatMap((t) => ticketToast(t, before) ?? [])
+}
+
+/**
+ * One toast for each agent of a computer other than `board` that needs you in `next` and was
+ * listed with another status in `old`. A computer that was not on (this Mac or connected) in
+ * `old` gives none: a first load or a reconnect is no news (`overview_changes`).
+ */
+export function overviewChanges(old: Summary[], next: Summary[], board: string): Toast[] {
+  const on = (s: Summary) => s.state === 'local' || s.state === 'connected'
+  return next
+    .filter((s) => s.name !== board)
+    .flatMap((s) => {
+      const was = old.find((o) => o.name === s.name)
+      if (!was || !on(was)) return []
+      return s.agents
+        .filter((a) => a.status === 'needs_you' && was.agents.some((b) => b.ticket === a.ticket && b.status !== 'needs_you'))
+        .map((a): Toast => ({
+          kind: 'needs_you',
+          text: `${s.name} › ${a.ticket} needs you: ${a.title === '' ? a.ticket : a.title}`,
+          target: { computer: s.name, ticket: a.ticket },
+        }))
+    })
 }
 
 /** How a token with `days` days left is worded. */

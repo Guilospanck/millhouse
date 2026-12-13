@@ -1,3 +1,4 @@
+import { THIS_MAC } from './computer'
 import type { CostToday, UsageReading } from './types'
 
 /** A reading older than this shows a dash. */
@@ -5,6 +6,9 @@ export const STALE_MS = 30 * 60 * 1000
 export const SPARK = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█']
 export const NO_READING = 'no reading yet'
 export const USAGE_TITLE = 'claude usage'
+
+/** The block's title: the computer is named when it is not this Mac. */
+export const usageTitle = (computer: string): string => (computer === THIS_MAC ? USAGE_TITLE : `${USAGE_TITLE} · ${computer}`)
 
 export type Level = 'ok' | 'amber' | 'red'
 

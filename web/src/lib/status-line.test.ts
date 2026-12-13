@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest'
 import rust from '../../../src/tui/view/bottom.rs?raw'
 import type { Part } from './board-nav'
 import { BINDINGS } from './keymap'
-import { statusCounts, statusHints, type HintScreen } from './status-line'
-import type { Status, Ticket } from './types'
+import { overviewCounts, statusCounts, statusHints, type HintScreen } from './status-line'
+import type { Status, Summary, Ticket } from './types'
 
 const t = (status: Status) => ({ id: status, status, created_at: '2026-01-01T00:00:00Z' }) as Ticket
 const keys = (s: Partial<HintScreen> & { focus: Part }) => statusHints({ mac: true, ...s }).map((h) => h.keys)
@@ -61,5 +61,21 @@ describe('statusCounts', () => {
   it('counts needs you and working', () => {
     expect(statusCounts([t('needs_you'), t('needs_you'), t('working'), t('done')])).toEqual({ needs: 2, working: 1 })
     expect(statusCounts([])).toEqual({ needs: 0, working: 0 })
+  })
+})
+
+describe('overviewCounts', () => {
+  it('sums computers that answered', () => {
+    // The same numbers as the_bottom_line_counts_across_computers (src/tui/view/bottom.rs).
+    const mk = (name: string, state: Summary['state'], needs: number, working: number, cost: number): Summary => ({
+      name,
+      state,
+      projects: [{ name: 'p', needs_you: needs, working, blocked: 0 }],
+      agents: [],
+      cost_today_usd: cost,
+    })
+    const c = overviewCounts([mk('this Mac', 'local', 1, 2, 1), mk('mini', 'connected', 2, 1, 0.5), mk('box', 'off', 0, 0, 9)])
+    expect(c).toEqual({ needs: 3, working: 3, today: 1.5 })
+    expect(overviewCounts([])).toEqual({ needs: 0, working: 0, today: 0 })
   })
 })

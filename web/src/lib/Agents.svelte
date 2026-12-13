@@ -8,6 +8,7 @@
     rows,
     focused = false,
     sel,
+    selComputer,
     inSession,
     refocus = 0,
     onselect,
@@ -21,10 +22,12 @@
     rows: AgentRow[]
     focused?: boolean
     sel: string | null
+    /** The computer whose board is shown: the selected agent is that computer's. */
+    selComputer: string
     inSession: boolean
     /** Bumped to give the session terminal the keyboard back. */
     refocus?: number
-    onselect: (id: string) => void
+    onselect: (computer: string, id: string) => void
     onenter: () => void
     onleave: () => void
     onflash: (t: string) => void
@@ -38,7 +41,8 @@
 
   let listEl = $state<HTMLDivElement>()
   const starts = $derived(groupStarts(rows))
-  const current = $derived(rows.find((r) => r.ticket === sel) ?? null)
+  const current = $derived(rows.find((r) => r.ticket === sel && r.computer === selComputer) ?? null)
+  const isSel = (r: AgentRow) => r.ticket === sel && r.computer === selComputer
   const COLOR: Record<AgentMark, string> = {
     working: 'var(--work)',
     needs_you: 'var(--needs)',
@@ -55,8 +59,8 @@
   }
 
   /** A click selects; a click made by Enter or Space on the focused row (no pointer) also enters. */
-  function pick(e: MouseEvent, id: string) {
-    onselect(id)
+  function pick(e: MouseEvent, computer: string, id: string) {
+    onselect(computer, id)
     if (e.detail === 0) onenter()
   }
 </script>
@@ -66,8 +70,8 @@
   {#if compact}
     <div class="strip" role="list" aria-label="Agents">
       {#if rows.length === 0}<span class="none">no agents</span>{/if}
-      {#each rows as r (r.ticket)}
-        <button type="button" class="chip" data-row={r.ticket} class:on={r.ticket === sel} aria-pressed={r.ticket === sel} onclick={() => onselect(r.ticket)}>
+      {#each rows as r (`${r.computer}|${r.ticket}`)}
+        <button type="button" class="chip" data-row={`${r.computer}|${r.ticket}`} class:on={isSel(r)} aria-pressed={isSel(r)} onclick={() => onselect(r.computer, r.ticket)}>
           <span style:color={COLOR[r.mark]}>{MARK_GLYPH[r.mark]}</span> <span class="id">{r.ticket}</span> <span class="cstep">{r.stepLine}</span>
         </button>
       {/each}
@@ -77,9 +81,9 @@
     <div class="list-col">
       <div class="list" role="list" aria-label="Agents" tabindex="-1" bind:this={listEl}>
         {#if rows.length === 0}<p class="none">no agents</p>{/if}
-        {#each rows as r, i (r.ticket)}
-          {#if starts.has(i)}<h3>this Mac › {r.project}</h3>{/if}
-          <button type="button" class="agent" data-row={r.ticket} class:on={r.ticket === sel} aria-pressed={r.ticket === sel} onclick={(e) => pick(e, r.ticket)}>
+        {#each rows as r, i (`${r.computer}|${r.ticket}`)}
+          {#if starts.has(i)}<h3>{r.computer} › {r.project}</h3>{/if}
+          <button type="button" class="agent" data-row={`${r.computer}|${r.ticket}`} class:on={isSel(r)} aria-pressed={isSel(r)} onclick={(e) => pick(e, r.computer, r.ticket)}>
             <span class="line1">
               <span class="glyph" style:color={COLOR[r.mark]}>{MARK_GLYPH[r.mark]}</span>
               <span class="id">{r.ticket}</span>
