@@ -3,7 +3,7 @@
 #   just go           open the terminal menu (tools/go)
 #   just serve        build the board if needed and run the server
 #   just build        web client + release binary
-#   just check        fmt-check + lint + tests: the pre-merge gate
+#   just check        fmt-check + lint + tests + check-go: the pre-merge gate
 #   just url          print the board URL (contains the token)
 #   just mcp-add      register the MCP server with Claude (millhouse mcp add)
 #   just hooks-install  scan every commit for secrets (gitleaks)
@@ -100,7 +100,7 @@ restart-server: build
     done
     "$bin" serve --detach
 
-[doc("Print the playbook files that fit a ticket and the steps the runner would run, e.g. just playbook-show T-0007")]
+[doc("Print the playbook file of a ticket's project and the steps the runner would run, e.g. just playbook-show bob/T-0007")]
 playbook-show ID:
     cargo run --release --quiet -- playbook show "$1"
 

@@ -24,10 +24,10 @@ forge (a previous project) spent two months rebuilding sandboxing, credential ha
 
 ## Tickets
 
-Required: `title`, `project`, `context` (`personal` or `work`).
+Required: `title`, `project`. The project's context (`personal` or `work`) applies to the ticket; a `context` key in a ticket file is ignored (see README, "Projects").
 Optional: `tags` (free text, any number), `description`, `priority`.
 Defaults: `priority: normal`. Priority values: `urgent`, `high`, `normal`, `low` **(my call; the owner has not chosen the set)**.
-Status: `backlog`, `queued`, `working`, `in_review`, `blocked`, `done` **(my call)**.
+Status: `backlog`, `queued`, `working`, `needs_you`, `in_review`, `blocked`, `done` **(my call; `needs_you` was added later, for the agent's questions)**.
 A ticket missing a required field is never run; it is flagged.
 Storage: one Markdown file per ticket with front matter, in a folder the owner chooses **(my call)**. Every change is appended to the ticket's history (who, when, what).
 
@@ -45,7 +45,7 @@ An MCP server over the ticket folder. Tools **(my guess; refine while building)*
 
 ## Runner
 
-- Polls for `queued` tickets and takes them in priority order, then oldest first. Runs as many tickets at once as the machine can handle (owner's decision). The limit can be changed at runtime, without a restart, from the page or through MCP; worktrees keep tickets apart (one sandbox per project, see `docs/superpowers/specs/2026-11-23-project-sandboxes-design.md`).
+- Polls for `queued` tickets and takes them in priority order, then oldest first. Runs as many tickets at once as the machine can handle (owner's decision). The limit is `[runner] max_concurrent` in `config.toml` (default `0`, no limit), not changeable at runtime; worktrees keep tickets apart (one sandbox per project, see `docs/superpowers/specs/2026-11-23-project-sandboxes-design.md`).
 - Resolves the ticket: `context` selects the settings (parent folder, GitHub owner, OpenShell providers); `project` selects the directory `<root>/<project>`.
 - If the directory exists, use it. If not, create it, check whether the repository exists on the owner's GitHub, create it if it does not, then clone or initialise.
 - Creates a git worktree per ticket on a branch `millhouse/<ticket id>` inside the project's sandbox, so work on one project never collides. Superseded in part: see `docs/superpowers/specs/2026-11-23-project-sandboxes-design.md`.
@@ -53,9 +53,9 @@ An MCP server over the ticket folder. Tools **(my guess; refine while building)*
 - Runs the playbook stages itself, as separate steps, not just as text in the prompt **(my call)**, so the agent cannot skip them.
 - Mounts the ticket's attachments read-only (see Attachments).
 - Moves the ticket's status as work progresses and, at the end, makes sure a pull request is open and links it on the ticket.
-- **Sandboxes are kept by default** after a ticket ends (so retries, fallbacks and the owner's inspection can reuse them). A setting deletes them instead, immediately or after a delay.
+- **Sandboxes are kept** after a ticket ends (so retries, fallbacks and the owner's inspection can reuse them). No setting deletes them; only removing the project does.
 - **Git access** uses the `osh` repository provider: a fine-grained token for one repository, held on the host; the sandbox only sees a placeholder, and the policy allows `git push` to that repository only. The agent commits and pushes from inside the sandbox. `osh` opens GitHub's token page with defaults (`contents`, `pull_requests` and `workflows` write, 30 days), and the owner may change them (for example a 90-day expiry). Work and personal use different repositories and therefore different tokens, so credentials never cross contexts.
-- **Pull requests (decided):** the profile `osh` generates keeps `api.github.com` read-only, so `gh pr create` from inside the sandbox would be blocked by the sandbox policy (the token itself allows it). The runner adds one rule to the repository's profile: `POST /repos/OWNER/REPO/pulls`. The agent or a playbook step then runs `gh pr create` inside the sandbox, and the token never leaves OpenShell. The runner links the PR on the ticket afterwards.
+- **Pull requests (decided):** the profile `osh` generates keeps `api.github.com` read-only, so `gh pr create` from inside the sandbox would be blocked by the sandbox policy (the token itself allows it). The runner adds one rule to the repository's profile: `POST /repos/OWNER/REPO/pulls`. The agent or a playbook step then runs `gh pr create` inside the sandbox, and the token never leaves OpenShell. The runner links the PR on the ticket afterwards. (As built, the runner's last step has the ticket's Claude session open the pull request with `gh pr create`; the code adds no profile rule. See README, "Runner".)
 - **The agent never merges:** the playbook and the agent's instructions say so, and the runner never merges. The branch is named per ticket, and the runner pushes only that branch.
 
 ## Playbooks
@@ -64,13 +64,13 @@ A playbook is a file of ordered steps. Each step is a skill to run, a command, o
 - `before`: run before the agent starts.
 - `after`: run when the agent says it is done (tests, lint, summary, PR text).
 - `on_roadblock`: what to do when the agent is stuck.
-- Tag rules: a ticket with tag `visual` adds steps to run the app and take screenshots and attach them to the PR. Which steps apply is chosen by `context`, `project` and `tags`, so `work` may be stricter than `personal`.
+- Tag rules: a ticket with tag `visual` adds steps to run the app and take screenshots and attach them to the PR. Which steps apply was meant to be chosen by `context`, `project` and `tags`; as built there is one playbook file per project and no tag rules (see README, "Playbooks").
 
 Roadblock: the agent reports it cannot proceed, an `after` step fails, or the time or token budget runs out. Then the runner tries a fallback (for example a different approach or a fresh session with notes about what failed) up to a limit, default 2 attempts **(my call)**, configurable per playbook. After the limit the ticket becomes `blocked` with a note saying what was tried.
 
 ## Live view
 
-A local web page **(my call: the owner mentioned "a local page (or GUI app)")**. It shows the board, the running agents, sandboxes and worktrees, and lets the owner open any ticket or sandbox. Text editing is modal like vim. Shortcuts follow tmux conventions and are loaded from a config file the owner can replace. Opening a sandbox's terminal in the page is part of this.
+A local web page **(my call: the owner mentioned "a local page (or GUI app)")**. It shows the board, the running agents, sandboxes and worktrees, and lets the owner open any ticket or sandbox. Text editing is modal like vim. Shortcuts follow tmux conventions; as built they are fixed, not loaded from a config file (see README, "Terminal app" and "Web board"). Opening a sandbox's terminal in the page is part of this.
 
 ## Constraints
 
@@ -106,7 +106,7 @@ My calls (change any of them):
 - **Repository:** this repository (`unnamed-project`) is the new one; it calls the `openshell` CLI and `osh` stays the sandbox manager.
 - **Git access and pull requests:** use the `osh` repository provider (a per-repository token held on the host), not host-side `gh` logins. Replaces the earlier proposal of one `gh` login per context.
 - **Pull requests:** opened from inside the sandbox, with a `POST /repos/OWNER/REPO/pulls` rule added to the repository profile (see Runner).
-- **Sandboxes are kept** after a ticket by default; a setting deletes them.
+- **Sandboxes are kept** after a ticket; no setting deletes them (only removing the project does).
 - **Attachments** on tickets, passed to the agent as context.
 
 ## Accepted for now
@@ -115,7 +115,7 @@ Priority levels (`urgent/high/normal/low`), the status set, and Markdown-file st
 
 ## Handoff for the next session (new machine)
 
-State: the design above is approved (2026-11-13). Nothing has been built yet. The owner dislikes interview-style questions: propose concretely and let them correct.
+State when written: the design above is approved (2026-11-13). Nothing had been built yet (the README describes what exists now). The owner dislikes interview-style questions: propose concretely and let them correct.
 
 Read these before proposing anything (they were read on 2026-11-11):
 - `oh-my-openshell` (`github.com/Guilospanck/oh-my-openshell`): a Rust ratatui app (`tui/src/`, about 41k lines). It shells out to the `openshell` CLI for everything. Sandbox creation is built in `tui/src/app.rs` (`sandbox_steps`): `openshell sandbox create --policy --name --from <image> --cpu --memory --driver-config-json <bind mount> --label --provider <p> --no-keep -- sh -c <command>` (or `--detach`, then `exec`). Folder sharing is a bind mount (`share_config`, source host path, target `/sandbox/<name>`, read-only flag). `ghrepo.rs` already handles GitHub repositories. The built-in editor (`editor.rs`) is not modal, so vim-style editing is new. `providers/claude-code.yaml` handles a Claude subscription token (`CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token`).
