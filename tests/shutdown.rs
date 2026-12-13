@@ -71,3 +71,47 @@ async fn shutdown_route_needs_the_token_and_stops_the_server() {
     assert!(ended.is_ok(), "the server did not stop after the request");
     assert!(shutdown.is_cancelled());
 }
+
+#[tokio::test]
+async fn real_ops_see_an_old_server_as_older() {
+    use axum::{Router, http::StatusCode, routing::get};
+    use millhouse::server_check::{RealServerOps, ServerOps};
+
+    async fn serve_on(port: u16, app: Router) -> tokio::task::JoinHandle<()> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        })
+    }
+    async fn probe(home: std::path::PathBuf) -> Option<bool> {
+        tokio::task::spawn_blocking(move || RealServerOps { home: &home }.has_overview())
+            .await
+            .unwrap()
+    }
+
+    let old = free_port();
+    let new = free_port();
+    let old_home = tempfile::tempdir().unwrap();
+    let new_home = tempfile::tempdir().unwrap();
+    for (home, port) in [(&old_home, old), (&new_home, new)] {
+        std::fs::write(home.path().join("config.toml"), format!("port = {port}\n")).unwrap();
+        std::fs::write(home.path().join("token"), TOKEN).unwrap();
+    }
+    let fallback = || async { StatusCode::NOT_FOUND };
+    let old_app = Router::new()
+        .route("/api/computers", get(|| async { "[]" }))
+        .fallback(fallback);
+    let new_app = Router::new()
+        .route("/api/computers", get(|| async { "[]" }))
+        .route("/api/overview", get(|| async { "{}" }))
+        .fallback(fallback);
+    let a = serve_on(old, old_app).await;
+    let b = serve_on(new, new_app).await;
+
+    assert_eq!(probe(old_home.path().to_path_buf()).await, Some(false));
+    assert_eq!(probe(new_home.path().to_path_buf()).await, Some(true));
+    a.abort();
+    b.abort();
+}

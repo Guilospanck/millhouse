@@ -7,6 +7,7 @@ use millhouse::playbooks;
 use millhouse::projects::PROJECTS_DIR;
 use millhouse::runner;
 use millhouse::runner_state::RunnerStatus;
+use millhouse::server_check::{self, RealServerOps};
 use millhouse::setup::{
     RealOptions, RealProbe, RealShell, SetupOpts, all_clear, render, run_setup,
 };
@@ -267,7 +268,7 @@ fn need_of(c: Option<&Command>) -> Option<Need> {
     match c {
         None
         | Some(
-            Command::Tui { computer: None }
+            Command::Tui { .. }
             | Command::Web { .. }
             | Command::Answer { .. }
             | Command::Move { .. }
@@ -283,9 +284,7 @@ fn need_of(c: Option<&Command>) -> Option<Need> {
             detached: false, ..
         }) => Some(Need::BeforeServer),
         Some(
-            // Only another computer's board: this Mac's setup and server are not used.
-            Command::Tui { computer: Some(_) }
-            | Command::Serve { detached: true, .. }
+            Command::Serve { detached: true, .. }
             | Command::Setup { .. }
             | Command::Stop
             | Command::Reset { .. }
@@ -571,19 +570,13 @@ impl ExitOnSignal {
     }
 }
 
-/// Start the server in the background when it is not running, and say so.
+/// Start the server in the background when it is not running, restart it when it is an
+/// older build without `/api/overview`, and say so.
 fn ensure_server(home: &Path) -> Result<(), String> {
-    if config::server_running(home) {
-        return Ok(());
+    if let Some(line) = server_check::ensure_current(&RealServerOps { home })? {
+        eprintln!("{line}");
     }
-    match mcp_admin::detach(home, None, Duration::from_secs(10)).map_err(|e| e.to_string())? {
-        mcp_admin::Detached::Started { port, .. } => {
-            eprintln!("started the millhouse server in the background (port {port})");
-            Ok(())
-        }
-        mcp_admin::Detached::AlreadyRunning { .. } => Ok(()),
-        mcp_admin::Detached::Failed(reason) => Err(reason),
-    }
+    Ok(())
 }
 
 /// The board's link with the token in its `#token=` part (never sent to the server).
@@ -1520,10 +1513,8 @@ async fn run_main() -> ExitCode {
         Command::Move { ticket_id, project } => move_ticket(&ticket_id, &project).await,
         Command::Project { command } => project(command).await,
         Command::Tui { computer } => {
-            // Without a terminal `run` says so; no server is started for that, nor for
-            // another computer's board.
-            if computer.is_none()
-                && interactive()
+            // Without a terminal `run` says so; no server is started for that.
+            if interactive()
                 && let Ok(home) = config::default_home()
                 && let Err(e) = ensure_server(&home)
             {
@@ -2185,7 +2176,7 @@ mod tests {
         let cases: &[(&[&str], Option<Need>)] = &[
             (&[], Some(All)),
             (&["tui"], Some(All)),
-            (&["tui", "--computer", "mini"], None),
+            (&["tui", "--computer", "mini"], Some(All)),
             (&["web"], Some(All)),
             (&["web", "--print"], Some(All)),
             (&["answer", "a/T-0001", "x"], Some(All)),
