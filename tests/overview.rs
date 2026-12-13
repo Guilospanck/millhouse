@@ -357,6 +357,10 @@ struct Local {
 }
 
 async fn local(file: Option<&str>, port: u16, fetch_limit: Duration) -> Local {
+    local_with(file, port, times(fetch_limit)).await
+}
+
+async fn local_with(file: Option<&str>, port: u16, t: Times) -> Local {
     let home = tempfile::tempdir().unwrap();
     let (remotes, fake) = match file {
         Some(file) => {
@@ -365,7 +369,7 @@ async fn local(file: Option<&str>, port: u16, fetch_limit: Duration) -> Local {
             let r = Remotes::with_times(
                 home.path().to_path_buf(),
                 Arc::new(FakeConnector(fake.clone())),
-                times(fetch_limit),
+                t,
             );
             (Some(r), Some(fake))
         }
@@ -422,6 +426,14 @@ struct Events {
 }
 
 impl Events {
+    /// Read and drop everything that arrives until nothing has for `quiet`.
+    async fn drain(&mut self, quiet: Duration) {
+        self.seen.clear();
+        while let Ok(Some(Ok(b))) = tokio::time::timeout(quiet, self.body.next()).await {
+            let _ = self.parser.push(&b);
+        }
+    }
+
     /// Whether a `computer` event for `name` arrives within the wait.
     async fn until(&mut self, name: &str) -> bool {
         let want = json!({ "computer": name }).to_string();
@@ -542,7 +554,13 @@ async fn overview_answers_at_once_while_a_computer_hangs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deleting_a_watched_computer_tells_the_watchers() {
     let remote = board(REMOTE, None).await;
-    let l = local(Some(MINI), remote.port, Duration::from_millis(300)).await;
+    // The file is read again only every 30 s: the delete's own rescan is the only way the
+    // watchers hear of it in time.
+    let t = Times {
+        rescan_every: Duration::from_secs(30),
+        ..times(Duration::from_millis(300))
+    };
+    let l = local_with(Some(MINI), remote.port, t).await;
     let mut ev = l.stream().await;
     assert!(ev.until("mini").await);
     let end = std::time::Instant::now() + WAIT;
@@ -550,6 +568,8 @@ async fn deleting_a_watched_computer_tells_the_watchers() {
         assert!(std::time::Instant::now() < end, "never connected");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // Earlier events (connecting, connected) must not count as the delete's.
+    ev.drain(Duration::from_millis(500)).await;
     let r = l
         .http
         .delete(l.url("/api/computers/mini"))
@@ -558,7 +578,19 @@ async fn deleting_a_watched_computer_tells_the_watchers() {
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
-    assert!(ev.until("mini").await);
+    assert!(ev.until("mini").await, "no event after the delete");
+    // Closing the link alone makes the follower announce "mini", so the event does not
+    // prove the rescan. The rescan drops the summary: with `computers.toml` unreadable the
+    // overview falls back on the summaries it holds, and `mini` must not be among them.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    std::fs::write(l._home.path().join("computers.toml"), "not [valid").unwrap();
+    let (_, v) = l.get("/api/overview").await;
+    assert_eq!(
+        names(&v),
+        ["this Mac"],
+        "the removed computer's summary stayed"
+    );
+    std::fs::write(l._home.path().join("computers.toml"), "").unwrap();
     let (_, v) = l.get("/api/overview").await;
     assert_eq!(names(&v), ["this Mac"]);
 }
