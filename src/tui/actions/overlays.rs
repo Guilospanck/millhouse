@@ -1,6 +1,6 @@
 //! Keys while an overlay is open.
 
-use super::{Actor, ApiLike, Job, Overlay, Ui, open_link, select, store};
+use super::{Actor, ApiLike, Call, Job, Overlay, Ui, ask, open_link, select};
 use crate::tui::computer_box::{CompOut, CompState, RemoveCompState, RemoveComputerBox};
 use crate::tui::editor::EditorOut;
 use crate::tui::forms::{FormOut, JumpCmd, JumpItem, JumpOut};
@@ -188,6 +188,13 @@ impl<A: ApiLike> Actor<A> {
                 JumpOut::Run(item) => run_jump(app, layout, ui, item, now),
             },
             Overlay::Answer(mut b) => {
+                // the answer is on its way: only `esc` closes (its outcome is then flashed)
+                if b.sending {
+                    if k.code != KeyCode::Esc {
+                        ui.overlay = Some(Overlay::Answer(b));
+                    }
+                    return;
+                }
                 // a new line (alt-enter always; shift-enter where the terminal reports it)
                 if k.code == KeyCode::Enter
                     && k.modifiers
@@ -207,46 +214,38 @@ impl<A: ApiLike> Actor<A> {
                     ui.overlay = Some(Overlay::Answer(b));
                     return;
                 };
-                match self.api.answer(&b.ticket, &text).await {
-                    Ok(t) => store(app, t),
-                    Err(e) => {
-                        b.error = Some(e.message);
-                        ui.overlay = Some(Overlay::Answer(b));
-                    }
+                let id = b.ticket.clone();
+                ask(app, ui, Call::Answer { id, text });
+                b.sending = true;
+                b.error = None;
+                ui.overlay = Some(Overlay::Answer(b));
+            }
+            // the save is on its way: only `esc` closes (its outcome is then flashed)
+            Overlay::Ticket(f) if f.sending => {
+                if k.code != KeyCode::Esc {
+                    ui.overlay = Some(Overlay::Ticket(f));
                 }
             }
             Overlay::Ticket(mut f) => match f.key(k) {
                 FormOut::None => ui.overlay = Some(Overlay::Ticket(f)),
                 FormOut::Cancel => {}
                 FormOut::Submit => {
-                    let sent = match &f.id {
-                        Some(id) => match f.to_patch() {
-                            Ok(p) => Some(self.api.patch(id, &p).await),
-                            Err(m) => {
-                                f.error = Some(m);
-                                None
-                            }
-                        },
-                        None => match f.to_new() {
-                            Ok(n) => Some(self.api.create(&n).await),
-                            Err(m) => {
-                                f.error = Some(m);
-                                None
-                            }
-                        },
+                    let call = match &f.id {
+                        Some(id) => f.to_patch().map(|patch| Call::Patch {
+                            id: id.clone(),
+                            patch,
+                        }),
+                        None => f.to_new().map(|new| Call::Create { new }),
                     };
-                    match sent {
-                        Some(Ok(t)) => {
-                            let id = t.id.clone();
-                            store(app, t);
-                            select::select_ticket(app, &id);
+                    match call {
+                        Ok(call) => {
+                            ask(app, ui, call);
+                            f.sending = true;
+                            f.error = None;
                         }
-                        Some(Err(e)) => {
-                            f.error = Some(e.message);
-                            ui.overlay = Some(Overlay::Ticket(f));
-                        }
-                        None => ui.overlay = Some(Overlay::Ticket(f)),
+                        Err(m) => f.error = Some(m),
                     }
+                    ui.overlay = Some(Overlay::Ticket(f));
                 }
             },
             Overlay::Project(mut f) => match f.key(k) {

@@ -23,6 +23,8 @@ struct Fake {
     handed: RefCell<Option<String>>,
     /// What storing a token answers.
     stored: RefCell<Value>,
+    /// A queue that never answers.
+    hang_queue: std::cell::Cell<bool>,
 }
 
 impl Fake {
@@ -54,6 +56,9 @@ impl ApiLike for &Fake {
         Ok(ticket(id, "moved", s))
     }
     async fn queue(&self, id: &str) -> Result<Ticket, ApiErr> {
+        if self.hang_queue.get() {
+            std::future::pending::<()>().await;
+        }
         self.log(format!("queue {id}"))?;
         Ok(ticket(id, "queued", Status::Queued))
     }
@@ -125,6 +130,38 @@ impl ApiLike for &Fake {
     async fn pane_image(&self, id: &str, image: &[u8]) -> Result<String, ApiErr> {
         self.log(format!("pane_image {id} {}", image.len()))?;
         Ok(format!("/sandbox/attachments/{id}/pane/x.png"))
+    }
+    async fn playbook(&self, project: &str) -> Result<PlaybookView, ApiErr> {
+        self.log(format!("playbook {project}"))?;
+        Ok(playbook_view(&format!("steps of {project}")))
+    }
+    async fn save_playbook(&self, project: &str, text: &str) -> Result<PlaybookView, ApiErr> {
+        self.log(format!("save_playbook {project} {text}"))?;
+        Ok(playbook_view(text))
+    }
+}
+
+fn playbook_view(text: &str) -> PlaybookView {
+    PlaybookView {
+        exists: true,
+        text: text.into(),
+        steps: None,
+        error: None,
+    }
+}
+
+/// Take every queued [`Job::Call`] out of the jobs, run it against the fake server and
+/// apply its result, as the UI loop does when the call's task ends.
+async fn settle(f: &mut Fix) {
+    let (calls, rest): (Vec<Job>, Vec<Job>) = std::mem::take(&mut f.ui.jobs)
+        .into_iter()
+        .partition(|j| matches!(j, Job::Call { .. }));
+    f.ui.jobs = rest;
+    for job in calls {
+        if let Job::Call { r#gen, call } = job {
+            let result = run_call(&&f.fake, &call).await;
+            called(&mut f.app, &mut f.ui, call, result, r#gen, f.now);
+        }
     }
 }
 
@@ -217,6 +254,7 @@ impl Fix {
     }
     /// Run the queued background jobs against the fakes and apply their results.
     async fn run_jobs(&mut self) {
+        settle(self).await;
         for job in std::mem::take(&mut self.ui.jobs) {
             let m = match job {
                 Job::Project { .. }
@@ -287,6 +325,7 @@ async fn working_card_does_not_move() {
     f.act(Action::Drag("T-1".into(), 4)).await;
     f.act(Action::Queue).await;
     f.act(Action::Unqueue).await;
+    settle(&mut f).await;
     assert!(f.fake.calls().is_empty());
     assert_eq!(f.status("T-1"), Status::Working);
     assert!(f.flash().unwrap().contains("runner"));
@@ -297,9 +336,11 @@ async fn needs_you_card_does_not_move_but_says_why() {
     let mut f = fix();
     f.select("T-2");
     f.act(Action::MoveCard(Dir::Right)).await;
+    settle(&mut f).await;
     assert!(f.fake.calls().is_empty());
     assert!(f.flash().unwrap().contains("answer"));
     f.act(Action::Drag("T-2".into(), 5)).await;
+    settle(&mut f).await;
     assert!(f.fake.calls().is_empty());
 }
 
@@ -308,6 +349,7 @@ async fn blocked_moves_to_queued_with_queue_call() {
     let mut f = fix();
     f.select("T-3");
     f.act(Action::MoveCard(Dir::Right)).await;
+    settle(&mut f).await;
     assert_eq!(f.fake.calls(), ["queue T-3"]);
     assert_eq!(f.status("T-3"), Status::Queued);
     assert!(f.app.needs_reload);
@@ -319,6 +361,7 @@ async fn blocked_has_nothing_to_its_left() {
     let mut f = fix();
     f.select("T-3");
     f.act(Action::MoveCard(Dir::Left)).await;
+    settle(&mut f).await;
     assert!(f.fake.calls().is_empty());
     assert!(f.flash().is_some());
 }
@@ -328,9 +371,11 @@ async fn blocked_dragged_to_backlog_sets_status() {
     let mut f = fix();
     f.select("T-3");
     f.act(Action::Drag("T-3".into(), 4)).await;
+    settle(&mut f).await;
     assert_eq!(f.fake.calls(), ["set_status T-3 Backlog"]);
     f.reset("T-3", Status::Blocked);
     f.act(Action::Drag("T-3".into(), 5)).await; // blocked cannot go to done
+    settle(&mut f).await;
     assert_eq!(f.fake.calls().len(), 1);
 }
 
@@ -339,11 +384,15 @@ async fn in_review_goes_to_backlog_or_done_only() {
     let mut f = fix();
     f.select("T-5");
     f.act(Action::MoveCard(Dir::Right)).await;
+    settle(&mut f).await;
     f.reset("T-5", Status::InReview);
     f.act(Action::Drag("T-5".into(), 5)).await;
+    settle(&mut f).await;
     f.reset("T-5", Status::InReview);
     f.act(Action::Drag("T-5".into(), 2)).await;
+    settle(&mut f).await;
     f.act(Action::MoveCard(Dir::Left)).await;
+    settle(&mut f).await;
     assert_eq!(
         f.fake.calls(),
         ["set_status T-5 Backlog", "set_status T-5 Done"]
@@ -354,14 +403,18 @@ async fn in_review_goes_to_backlog_or_done_only() {
 async fn backlog_queued_and_done_move_among_themselves() {
     let mut f = fix();
     f.select("T-6");
-    f.act(Action::MoveCard(Dir::Left)).await; // backlog -> queued
+    f.act(Action::MoveCard(Dir::Left)).await;
+    settle(&mut f).await; // backlog -> queued
     f.select("T-4");
-    f.act(Action::MoveCard(Dir::Right)).await; // queued -> backlog (skips in review)
+    f.act(Action::MoveCard(Dir::Right)).await;
+    settle(&mut f).await; // queued -> backlog (skips in review)
     f.select("T-8");
-    f.act(Action::MoveCard(Dir::Left)).await; // done -> backlog
+    f.act(Action::MoveCard(Dir::Left)).await;
+    settle(&mut f).await; // done -> backlog
     f.reset("T-6", Status::Backlog);
     f.select("T-6");
-    f.act(Action::MoveCard(Dir::Right)).await; // backlog -> done
+    f.act(Action::MoveCard(Dir::Right)).await;
+    settle(&mut f).await; // backlog -> done
     assert_eq!(
         f.fake.calls(),
         [
@@ -378,8 +431,10 @@ async fn queued_dragged_to_done_unqueues_then_sets_done() {
     let mut f = fix();
     f.select("T-4");
     f.act(Action::Drag("T-4".into(), 5)).await;
+    settle(&mut f).await;
     assert_eq!(f.fake.calls(), ["unqueue T-4", "set_status T-4 Done"]);
-    f.act(Action::Drag("T-4".into(), 2)).await; // same lane as its old status? now done -> queued
+    f.act(Action::Drag("T-4".into(), 2)).await;
+    settle(&mut f).await; // same lane as its old status? now done -> queued
     assert_eq!(f.fake.calls()[2], "queue T-4");
 }
 
@@ -393,6 +448,7 @@ async fn drag_to_own_lane_or_runner_lane_does_nothing() {
     f.act(Action::Drag("T-6".into(), 3)).await;
     f.act(Action::Drag("T-6".into(), 77)).await;
     f.act(Action::Drag("nope".into(), 5)).await;
+    settle(&mut f).await;
     assert!(f.fake.calls().is_empty());
 }
 
@@ -401,11 +457,14 @@ async fn queue_and_unqueue_keys() {
     let mut f = fix();
     f.select("T-6");
     f.key(KeyCode::Char('Q')).await;
+    settle(&mut f).await;
     f.select("T-4");
     f.key(KeyCode::Char('u')).await;
+    settle(&mut f).await;
     f.reset("T-6", Status::Backlog);
     f.select("T-6");
-    f.key(KeyCode::Char('u')).await; // not queued: no call
+    f.key(KeyCode::Char('u')).await;
+    settle(&mut f).await; // not queued: no call
     assert_eq!(f.fake.calls(), ["queue T-6", "unqueue T-4"]);
     assert!(f.flash().unwrap().contains("not queued"));
 }
@@ -416,6 +475,7 @@ async fn refused_queue_opens_edit_form_with_reason() {
     f.select("T-7");
     f.fake.fail_with(Some(422), "cannot queue: needs a project");
     f.act(Action::Queue).await;
+    settle(&mut f).await;
     match &f.ui.overlay {
         Some(Overlay::Ticket(form)) => {
             assert_eq!(form.id.as_deref(), Some("T-7"));
@@ -432,12 +492,14 @@ async fn other_refusals_flash_and_change_nothing() {
     f.select("T-6");
     f.fake.fail_with(Some(409), "someone else moved it");
     f.act(Action::MoveCard(Dir::Right)).await;
+    settle(&mut f).await;
     assert_eq!(f.flash().as_deref(), Some("someone else moved it"));
     assert_eq!(f.status("T-6"), Status::Backlog);
     assert!(f.ui.overlay.is_none());
     // a transport error while queueing also flashes and opens no form
     f.fake.fail_with(None, "server not reachable");
     f.act(Action::Queue).await;
+    settle(&mut f).await;
     assert_eq!(f.flash().as_deref(), Some("server not reachable"));
     assert!(f.ui.overlay.is_none());
     // the flash ends after 5 seconds
@@ -454,6 +516,7 @@ async fn answer_send_posts_and_closes_box() {
     assert!(matches!(f.ui.overlay, Some(Overlay::Answer(_))));
     f.type_str("hi").await;
     f.key(KeyCode::Enter).await;
+    settle(&mut f).await;
     assert_eq!(f.fake.calls(), ["answer T-2 hi"]);
     assert!(f.ui.overlay.is_none());
     assert_eq!(f.status("T-2"), Status::Working);
@@ -467,6 +530,7 @@ async fn answer_error_stays_in_box() {
     f.type_str("hi").await;
     f.fake.fail_with(Some(409), "not waiting for an answer");
     f.key(KeyCode::Enter).await;
+    settle(&mut f).await;
     match &f.ui.overlay {
         Some(Overlay::Answer(b)) => {
             assert_eq!(b.error.as_deref(), Some("not waiting for an answer"));
@@ -486,8 +550,10 @@ async fn alt_or_shift_enter_adds_a_line_in_the_answer_box() {
         f.type_str("use").await;
         f.key_mod(KeyCode::Enter, m).await;
         f.type_str("main").await;
+        settle(&mut f).await;
         assert!(f.fake.calls().is_empty(), "{m:?} sent");
         f.key(KeyCode::Enter).await;
+        settle(&mut f).await;
         assert_eq!(f.fake.calls(), ["answer T-2 use\nmain"], "{m:?}");
     }
 }
@@ -499,6 +565,7 @@ async fn digit_in_normal_mode_sends_that_choice() {
     f.key(KeyCode::Enter).await;
     f.key(KeyCode::Esc).await;
     f.key(KeyCode::Char('2')).await;
+    settle(&mut f).await;
     assert_eq!(f.fake.calls(), ["answer T-2 y"]);
     // a digit past the choices sends nothing
     f.select("T-2");
@@ -512,6 +579,7 @@ async fn digit_in_normal_mode_sends_that_choice() {
     f.key(KeyCode::Enter).await;
     f.key(KeyCode::Esc).await;
     f.key(KeyCode::Char('5')).await;
+    settle(&mut f).await;
     assert_eq!(f.fake.calls().len(), 1);
 }
 
@@ -581,6 +649,7 @@ async fn jump_box_runs_what_a_key_does() {
     f.key(KeyCode::Char(':')).await;
     f.type_str("queue T-6").await;
     f.key(KeyCode::Enter).await;
+    settle(&mut f).await;
     assert!(
         f.fake.calls().iter().any(|c| c.contains("T-6")),
         "{:?}",
@@ -608,6 +677,7 @@ async fn question_mark_opens_keys_and_any_key_closes_it() {
     f.select("T-6");
     f.key(KeyCode::Char('q')).await; // swallowed: only closes the list
     assert!(f.ui.overlay.is_none());
+    settle(&mut f).await;
     assert!(f.fake.calls().is_empty());
 }
 
@@ -634,6 +704,7 @@ async fn new_ticket_form_posts_create_and_selects_it() {
     f.type_str("New thing").await;
     f.key(KeyCode::Tab).await;
     f.key(KeyCode::Enter).await;
+    settle(&mut f).await;
     let calls = f.fake.calls();
     assert_eq!(calls.len(), 1);
     assert!(calls[0].starts_with("create ") && calls[0].contains("\"title\":\"New thing\""));
@@ -648,6 +719,7 @@ async fn invalid_form_makes_no_call_and_server_error_keeps_it_open() {
     let mut f = fix();
     f.key(KeyCode::Char('N')).await;
     f.key(KeyCode::Enter).await;
+    settle(&mut f).await;
     assert!(f.fake.calls().is_empty());
     match &f.ui.overlay {
         Some(Overlay::Ticket(form)) => {
@@ -661,6 +733,7 @@ async fn invalid_form_makes_no_call_and_server_error_keeps_it_open() {
     f.key(KeyCode::Right).await;
     f.fake.fail_with(Some(400), "bad project");
     f.key(KeyCode::Enter).await;
+    settle(&mut f).await;
     match &f.ui.overlay {
         Some(Overlay::Ticket(form)) => assert_eq!(form.error.as_deref(), Some("bad project")),
         _ => panic!(),
@@ -674,6 +747,7 @@ async fn edit_form_patches_only_changes() {
     f.key(KeyCode::Char('e')).await;
     f.type_str("!").await;
     f.key(KeyCode::Enter).await;
+    settle(&mut f).await;
     assert_eq!(f.fake.calls().len(), 1);
     assert!(f.fake.calls()[0].starts_with("patch T-6 {\"title\":\"title T-6!\"}"));
     assert!(f.ui.overlay.is_none());
@@ -686,6 +760,7 @@ async fn an_edit_that_moves_the_ticket_selects_its_new_name() {
     f.key(KeyCode::Char('e')).await;
     f.type_str(" moved").await;
     f.key(KeyCode::Enter).await;
+    settle(&mut f).await;
     assert!(f.ui.overlay.is_none());
     assert_eq!(f.app.ticket.as_deref(), Some("b/T-0001"));
 }
@@ -701,6 +776,7 @@ async fn a_refused_move_keeps_the_form_open_with_the_reason() {
         "only a ticket in backlog can move to another project",
     );
     f.key(KeyCode::Enter).await;
+    settle(&mut f).await;
     match &f.ui.overlay {
         Some(Overlay::Ticket(form)) => assert_eq!(
             form.error.as_deref(),
@@ -1283,10 +1359,12 @@ async fn p_hands_the_session_back_and_says_how() {
     f.layout.focus = Part::Live;
     f.app.agent_sel = Some("T-1".into());
     f.key(KeyCode::Char('p')).await;
+    settle(&mut f).await;
     assert_eq!(f.fake.calls(), ["hand_back T-1"]);
     assert_eq!(f.flash().as_deref(), Some("handed back: /next typed"));
     *f.fake.handed.borrow_mut() = Some("cleared".into());
     f.key(KeyCode::Char('p')).await;
+    settle(&mut f).await;
     assert_eq!(
         f.flash().as_deref(),
         Some("handed back: the next step starts when the agent stops")
@@ -1294,6 +1372,7 @@ async fn p_hands_the_session_back_and_says_how() {
     f.fake
         .fail_with(Some(409), "no run follows a session of this ticket");
     f.key(KeyCode::Char('p')).await;
+    settle(&mut f).await;
     assert_eq!(
         f.flash().as_deref(),
         Some("no run follows a session of this ticket")
@@ -1307,10 +1386,12 @@ async fn a_toggles_ask_before_each_step_from_what_the_runner_shows() {
     f.app.agent_sel = Some("T-1".into());
     f.app.runner = Some(json!({"tickets": [{"id": "T-1", "held": false}], "chat": {}}));
     f.key(KeyCode::Char('a')).await;
+    settle(&mut f).await;
     assert_eq!(f.fake.calls(), ["ask_before T-1 true"]);
     assert_eq!(f.flash().as_deref(), Some("ask before each step: on"));
     f.app.runner = Some(json!({"tickets": [{"id": "T-1", "held": true}], "chat": {}}));
     f.key(KeyCode::Char('a')).await;
+    settle(&mut f).await;
     assert_eq!(f.fake.calls()[1], "ask_before T-1 false");
     assert_eq!(f.flash().as_deref(), Some("ask before each step: off"));
 }
@@ -1322,6 +1403,7 @@ async fn capital_l_on_the_board_still_moves_the_card() {
     f.app.followed = None;
     f.select("T-6");
     f.key(KeyCode::Char('L')).await;
+    settle(&mut f).await;
     assert_eq!(f.fake.calls(), ["set_status T-6 Done"]);
     assert!(f.ui.jobs.is_empty());
 }
@@ -1465,6 +1547,7 @@ async fn drag_card_to_lane_moves() {
         .await;
     f.mouse(MouseEventKind::Up(MouseButton::Left), 40, 5, &h)
         .await;
+    settle(&mut f).await;
     assert_eq!(f.fake.calls(), ["set_status T-6 Done"]);
 }
 
@@ -1482,6 +1565,7 @@ async fn card_drag_shows_in_app_while_dragging() {
     f.mouse(MouseEventKind::Up(MouseButton::Left), 40, 5, &h)
         .await;
     assert_eq!(f.app.drag, None);
+    settle(&mut f).await;
     assert_eq!(f.fake.calls(), ["set_status T-6 Done"]);
 }
 
@@ -1505,6 +1589,7 @@ async fn a_release_the_board_does_not_see_ends_the_drag() {
     f.mouse(MouseEventKind::Up(MouseButton::Left), 40, 6, &h)
         .await;
     assert_eq!(f.app.drag, None);
+    settle(&mut f).await;
     assert!(f.fake.calls().is_empty(), "{:?}", f.fake.calls());
 }
 
@@ -1520,6 +1605,7 @@ async fn esc_cancels_a_card_drag() {
     assert_eq!(f.app.drag, None);
     f.mouse(MouseEventKind::Up(MouseButton::Left), 40, 5, &h)
         .await;
+    settle(&mut f).await;
     assert!(f.fake.calls().is_empty(), "{:?}", f.fake.calls());
     assert_eq!(f.status("T-6"), Status::Backlog);
 }
@@ -1579,6 +1665,7 @@ async fn queue_refused_with_a_login_or_missing_error_flashes_and_opens_no_form()
         f.select("T-6");
         f.fake.fail_with(Some(status), "nope");
         f.act(Action::Queue).await;
+        settle(&mut f).await;
         assert!(f.ui.overlay.is_none(), "status {status}");
         assert_eq!(f.flash().as_deref(), Some("nope"));
     }
@@ -1587,6 +1674,7 @@ async fn queue_refused_with_a_login_or_missing_error_flashes_and_opens_no_form()
         f.select("T-6");
         f.fake.fail_with(Some(status), "fix the ticket");
         f.act(Action::Queue).await;
+        settle(&mut f).await;
         assert!(
             matches!(f.ui.overlay, Some(Overlay::Ticket(_))),
             "status {status}"
@@ -1756,9 +1844,11 @@ async fn capital_q_queues_only_on_the_board() {
         f.layout.focus = part;
         f.key(KeyCode::Char('Q')).await;
     }
+    settle(&mut f).await;
     assert!(f.fake.calls().is_empty(), "{:?}", f.fake.calls());
     f.layout.focus = Part::Board;
     f.key(KeyCode::Char('Q')).await;
+    settle(&mut f).await;
     assert_eq!(f.fake.calls(), ["queue T-6"]);
     assert!(!f.ui.quit);
 }
@@ -1768,6 +1858,7 @@ async fn capital_q_without_a_selected_ticket_queues_nothing() {
     let mut f = fix();
     f.app.ticket = None;
     f.key(KeyCode::Char('Q')).await;
+    settle(&mut f).await;
     assert!(f.fake.calls().is_empty(), "{:?}", f.fake.calls());
     assert!(!f.ui.quit);
 }
@@ -1778,6 +1869,7 @@ async fn q_quits() {
     f.select("T-6");
     f.key(KeyCode::Char('q')).await;
     assert!(f.ui.quit);
+    settle(&mut f).await;
     assert!(f.fake.calls().is_empty());
 }
 
@@ -2380,6 +2472,7 @@ async fn a_dead_pane_keeps_the_session_and_enter_reopens() {
     sync_panes(&mut f.app, now);
     assert!(f.app.in_session, "an ended pane does not leave the session");
     f.key(KeyCode::Char('p')).await;
+    settle(&mut f).await;
     assert!(f.fake.calls().is_empty(), "{:?}", f.fake.calls());
     f.key(KeyCode::Enter).await;
     assert!(f.app.in_session);
@@ -2390,6 +2483,7 @@ async fn a_dead_pane_keeps_the_session_and_enter_reopens() {
     // the fresh pane is connecting: keys stay paused, ctrl-] leaves
     assert_eq!(sync_panes(&mut f.app, now).len(), 1);
     f.key(KeyCode::Char('q')).await;
+    settle(&mut f).await;
     assert!(f.fake.calls().is_empty() && f.app.in_session);
     f.key_mod(KeyCode::Char(']'), KeyModifiers::CONTROL).await;
     assert!(!f.app.in_session);
@@ -3031,11 +3125,12 @@ async fn e_on_a_project_edits_its_playbook() {
     f.layout.focus = Part::Left;
     f.app.project = Some("x".into());
     f.key(KeyCode::Char('e')).await;
+    settle(&mut f).await;
     assert_eq!(
         f.ui.jobs,
         vec![Job::EditPlaybook {
             project: "x".into(),
-            text: None
+            text: Some("steps of x".into())
         }]
     );
     assert!(f.ui.overlay.is_none());
@@ -3265,11 +3360,13 @@ async fn the_owners_own_keys_mark_the_ticket_touched() {
     let mut f = fix();
     f.select("T-6");
     f.key(KeyCode::Char('Q')).await;
+    settle(&mut f).await;
     assert!(f.app.touched.contains_key("T-6"));
     f.select("T-2");
     f.key(KeyCode::Enter).await;
     f.type_str("hi").await;
     f.key(KeyCode::Enter).await;
+    settle(&mut f).await;
     assert!(f.app.touched.contains_key("T-2"));
 }
 
@@ -3291,6 +3388,7 @@ fn remove_fix() -> Fix {
 async fn d_on_a_project_opens_the_remove_box_with_the_preview_lines() {
     let mut f = remove_fix();
     f.key(KeyCode::Char('D')).await;
+    settle(&mut f).await;
     assert!(f.fake.calls().contains(&"removal_preview bob".to_string()));
     let Some(Overlay::Remove(b)) = &f.ui.overlay else {
         panic!("no remove box")
@@ -3304,6 +3402,7 @@ async fn d_on_a_project_opens_the_remove_box_with_the_preview_lines() {
 async fn remove_box_needs_the_exact_name() {
     let mut f = remove_fix();
     f.key(KeyCode::Char('D')).await;
+    settle(&mut f).await;
     f.type_str("Bob").await;
     f.key(KeyCode::Enter).await;
     let Some(Overlay::Remove(b)) = &f.ui.overlay else {
@@ -3334,6 +3433,7 @@ async fn remove_box_needs_the_exact_name() {
 async fn esc_cancels_and_removes_nothing() {
     let mut f = remove_fix();
     f.key(KeyCode::Char('D')).await;
+    settle(&mut f).await;
     f.type_str("bob").await;
     f.key(KeyCode::Esc).await;
     assert!(f.ui.overlay.is_none());
@@ -3530,4 +3630,169 @@ fn removing_the_shown_computer_goes_back_to_this_mac() {
         now,
     );
     assert_eq!(ui.switch, None);
+}
+
+// ---- calls to the server run in tasks
+
+#[tokio::test]
+async fn a_key_never_waits_on_a_call() {
+    let mut f = fix();
+    f.fake.hang_queue.set(true);
+    f.select("T-6");
+    let ticket = f.app.find("T-6").unwrap().clone();
+    let k = KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::NONE);
+    let actor = Actor { api: &f.fake };
+    let key = actor.key(&mut f.app, &mut f.layout, &mut f.ui, k, f.now);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), key)
+            .await
+            .is_ok(),
+        "the key waited on the server"
+    );
+    assert_eq!(
+        f.ui.jobs,
+        [Job::Call {
+            r#gen: 0,
+            call: Call::Move {
+                ticket,
+                to: Status::Queued
+            }
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_refused_queue_still_opens_the_form() {
+    let mut f = fix();
+    f.select("T-6");
+    f.act(Action::Queue).await;
+    assert!(f.ui.overlay.is_none(), "nothing opens before the answer");
+    f.fake.fail_with(Some(422), "no plan");
+    settle(&mut f).await;
+    match &f.ui.overlay {
+        Some(Overlay::Ticket(form)) => {
+            assert_eq!(form.id.as_deref(), Some("T-6"));
+            assert_eq!(form.top.as_deref(), Some("no plan"));
+        }
+        _ => panic!("expected the edit form"),
+    }
+    assert_eq!(f.status("T-6"), Status::Backlog);
+}
+
+#[tokio::test]
+async fn a_late_call_result_for_an_old_board_is_not_stored() {
+    let mut f = fix();
+    let before = f.app.tickets.clone();
+    let t = f.app.find("T-6").unwrap().clone();
+    let call = Call::Move {
+        ticket: t.clone(),
+        to: Status::Queued,
+    };
+    f.app.board_gen = 1;
+    let mut queued = t;
+    queued.status = Status::Queued;
+    let (app, ui, now) = (&mut f.app, &mut f.ui, f.now);
+    called(app, ui, call.clone(), Ok(CallOk::Ticket(queued)), 0, now);
+    assert_eq!(f.app.tickets, before);
+    assert!(!f.app.needs_reload && f.flash().is_none());
+    let refused = ApiErr {
+        status: Some(422),
+        message: "no plan".into(),
+    };
+    called(&mut f.app, &mut f.ui, call, Err(refused), 0, f.now);
+    assert_eq!(f.app.tickets, before);
+    assert!(f.ui.overlay.is_none(), "no form for another board's ticket");
+    assert_eq!(f.flash().as_deref(), Some("no plan"));
+}
+
+#[tokio::test]
+async fn the_answer_box_says_sending_until_called() {
+    let mut f = fix();
+    f.select("T-2");
+    f.key(KeyCode::Enter).await;
+    f.type_str("hi").await;
+    f.key(KeyCode::Enter).await;
+    let Some(Overlay::Answer(b)) = &f.ui.overlay else {
+        panic!("the box closed before the answer")
+    };
+    assert!(b.sending);
+    assert_eq!(f.ui.jobs.len(), 1);
+    f.key(KeyCode::Enter).await;
+    assert_eq!(f.ui.jobs.len(), 1, "a second enter sends nothing");
+    assert!(matches!(&f.ui.overlay, Some(Overlay::Answer(b)) if b.sending));
+    settle(&mut f).await;
+    assert_eq!(f.fake.calls(), ["answer T-2 hi"]);
+    assert!(f.ui.overlay.is_none());
+    assert_eq!(f.status("T-2"), Status::Working);
+}
+
+#[tokio::test]
+async fn the_ticket_form_says_sending_until_called() {
+    let mut f = fix();
+    f.select("T-6");
+    f.key(KeyCode::Char('e')).await;
+    f.type_str("!").await;
+    f.key(KeyCode::Enter).await;
+    assert!(matches!(&f.ui.overlay, Some(Overlay::Ticket(t)) if t.sending));
+    f.key(KeyCode::Enter).await;
+    assert_eq!(f.ui.jobs.len(), 1, "a second enter sends nothing");
+    f.fake.fail_with(Some(400), "bad project");
+    settle(&mut f).await;
+    match &f.ui.overlay {
+        Some(Overlay::Ticket(t)) => {
+            assert!(!t.sending);
+            assert_eq!(t.error.as_deref(), Some("bad project"));
+        }
+        _ => panic!("the form closed on a refusal"),
+    }
+}
+
+#[tokio::test]
+async fn playbook_edit_fetches_the_text_in_a_task() {
+    let mut f = fix();
+    f.layout.focus = Part::Left;
+    f.app.project = Some("x".into());
+    f.key(KeyCode::Char('e')).await;
+    assert_eq!(
+        f.ui.jobs,
+        [Job::Call {
+            r#gen: 0,
+            call: Call::PlaybookText {
+                project: "x".into()
+            }
+        }]
+    );
+    let Some(Job::Call { r#gen, call }) = f.ui.jobs.pop() else {
+        unreachable!()
+    };
+    let text = Ok(CallOk::Value(json!({"exists": true, "text": "steps"})));
+    called(&mut f.app, &mut f.ui, call, text, r#gen, f.now);
+    assert_eq!(
+        f.ui.jobs,
+        [Job::EditPlaybook {
+            project: "x".into(),
+            text: Some("steps".into())
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_playbook_save_is_stored_or_reopened_from_called() {
+    let mut f = fix();
+    let save = Call::SavePlaybook {
+        project: "x".into(),
+        text: "T2".into(),
+    };
+    let saved = run_call(&&f.fake, &save).await;
+    called(&mut f.app, &mut f.ui, save.clone(), saved, 0, f.now);
+    assert_eq!(f.app.playbooks["x"].text, "T2");
+    assert_eq!(f.flash().as_deref(), Some("playbook saved"));
+    f.fake.fail_with(Some(422), "line 3: bad");
+    let refused = run_call(&&f.fake, &save).await;
+    called(&mut f.app, &mut f.ui, save, refused, 0, f.now);
+    assert!(matches!(
+        &f.ui.overlay,
+        Some(Overlay::PlaybookError { project, text, error, confirm_discard: false })
+            if project == "x" && text == "T2" && error == "line 3: bad"
+    ));
 }

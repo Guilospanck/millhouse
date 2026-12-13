@@ -53,6 +53,8 @@ pub enum Confirm {
     OshStop(usize),
 }
 
+// Returned and moved at once, not kept: the size gap (a job) is fine.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum PanelOut {
     None,

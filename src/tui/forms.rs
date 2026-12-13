@@ -104,6 +104,8 @@ pub struct TicketForm {
     pub top: Option<String>,
     /// The last error from the server; the form stays open.
     pub error: Option<String>,
+    /// The save is on its way: the form says so and takes no second `enter`.
+    pub sending: bool,
     pub title: String,
     pub project: String,
     pub tags: String,
@@ -120,6 +122,7 @@ impl TicketForm {
             id: None,
             top: None,
             error: None,
+            sending: false,
             title: String::new(),
             project: project.unwrap_or_default().to_string(),
             tags: String::new(),
@@ -136,6 +139,7 @@ impl TicketForm {
             id: Some(t.id.clone()),
             top,
             error: None,
+            sending: false,
             title: t.title.clone().unwrap_or_default(),
             project: t.project.clone().unwrap_or_default(),
             tags: t.tags.join(", "),

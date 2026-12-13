@@ -522,6 +522,7 @@ fn the_answer_box_wraps_a_long_multiline_question_and_its_choices() {
         choices: vec!["use the release branch that was cut last week for the audit".into()],
         editor: crate::tui::editor::Editor::new(),
         error: None,
+        sending: false,
     });
     let b = draw_overlay(&a, &o, 80, 30);
     let t = all(&b);

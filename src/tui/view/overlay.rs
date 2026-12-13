@@ -102,6 +102,9 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
             if let Some(e) = &b.error {
                 rest.push(Line::styled(e.clone(), theme::fg(theme::FAILED)));
             }
+            if b.sending {
+                rest.push(Line::styled("sending…", theme::faint()));
+            }
             rest.push(Line::styled(
                 format!(
                     "enter sends · {} new line · esc normal mode · esc again closes",
@@ -536,6 +539,9 @@ fn ticket_lines(t: &TicketForm) -> Vec<Line<'static>> {
     if let Some(e) = &t.error {
         v.push(Line::styled(e.clone(), theme::fg(theme::FAILED)));
     }
+    if t.sending {
+        v.push(Line::styled("sending…", theme::faint()));
+    }
     v.push(Line::styled(
         "tab next field · enter saves · ctrl-s saves · esc cancels",
         theme::faint(),
@@ -871,6 +877,7 @@ mod tests {
             choices: vec!["main".into(), "dev".into()],
             editor: Editor::with_text("hi"),
             error: Some("not waiting".into()),
+            sending: false,
         };
         let s = screen(&Overlay::Answer(b), 80, 24);
         for w in [
@@ -918,6 +925,7 @@ mod tests {
                 choices: vec![],
                 editor: Editor::new(),
                 error: None,
+                sending: false,
             };
             let ans = screen_of(&app, &Overlay::Answer(answer), 80, 24);
             let keys = screen_of(&app, &Overlay::Keys, 100, 45);

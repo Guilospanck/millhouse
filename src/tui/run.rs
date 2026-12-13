@@ -5,9 +5,9 @@
 //! reloads) are separate functions with tests.
 
 use super::actions::{
-    Actor, Job, Overlay, RealTmux, Ui, after_reload, apply_mcp, auto_open_token, clean, finish,
-    initial_selection, mcp_tick, paste_step, run_api_job, run_open_job, run_pane_paste,
-    run_tmux_job, sync_panes,
+    Actor, Call, Job, Overlay, RealTmux, Ui, after_reload, apply_mcp, auto_open_token, called,
+    clean, finish, initial_selection, mcp_tick, paste_step, run_api_job, run_call, run_open_job,
+    run_pane_paste, run_tmux_job, sync_panes,
 };
 use super::client::{
     Api, ApiErr, DoneKind, Msg, server_port, server_token, spawn_events, spawn_live,
@@ -35,6 +35,7 @@ use crossterm::terminal::{
 use crossterm::{cursor, execute};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::{self, IsTerminal, Write};
@@ -367,24 +368,65 @@ pub fn note_focus(app: &mut App, ev: &Event) {
 
 // ---- loading
 
-/// Load everything the screens show. Each part that loads replaces the old one; on any
-/// failure the app is marked unreachable and keeps what it had. Returns whether all
-/// loaded and whether the server refused the token (401).
-async fn reload(
-    api: &Api,
-    app: &mut App,
-    last_flash: &mut Option<String>,
-    notifier: &dyn Notifier,
-) -> (bool, bool) {
-    let (t, p, r, c, k, u) = tokio::join!(
+/// What a board load brought back (see [`load_board`]), for the board of generation `gen`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Loaded {
+    pub r#gen: u64,
+    pub tickets: Result<Vec<Ticket>, ApiErr>,
+    pub projects: Result<Vec<Value>, ApiErr>,
+    pub runner: Result<Value, ApiErr>,
+    pub cost: Result<Value, ApiErr>,
+    pub usage: Result<Value, ApiErr>,
+}
+
+/// Ask for everything the board shows, the calls side by side. Run it in a task (see
+/// [`start_reload`]): it waits on the server.
+pub async fn load_board(api: Api, r#gen: u64) -> Loaded {
+    let (tickets, projects, runner, cost, usage) = tokio::join!(
         api.tickets(),
         api.projects(),
         api.runner(),
-        api.computers(),
         api.cost_today(),
         api.usage()
     );
-    let tickets_ok = t.is_ok();
+    Loaded {
+        r#gen,
+        tickets,
+        projects,
+        runner,
+        cost,
+        usage,
+    }
+}
+
+/// Start a [`load_board`] in a task; its result comes back as a [`Msg::Loaded`]. The loop
+/// keeps one at a time (`inflight`).
+fn start_reload(api: &Api, r#gen: u64, tx: &mpsc::Sender<Msg>, inflight: &mut bool) {
+    *inflight = true;
+    let (api, tx) = (api.clone(), tx.clone());
+    tokio::spawn(async move {
+        let l = load_board(api, r#gen).await;
+        let _ = tx.send(Msg::Loaded(Box::new(l))).await;
+    });
+}
+
+/// Apply a board load. Each part that loaded replaces the old one; on any failure the app
+/// is marked unreachable and keeps what it had. Returns whether all loaded and whether the
+/// server refused the token (401). A load for another board (`gen`) changes nothing and
+/// returns `(false, false)`.
+///
+/// The loop clears `needs_reload` when it starts a load: a load that did not bring the
+/// board asks for another one, and a change seen while the load was out keeps its ask.
+pub fn apply_loaded(
+    app: &mut App,
+    l: Loaded,
+    last_flash: &mut Option<String>,
+    notifier: &dyn Notifier,
+) -> (bool, bool) {
+    if l.r#gen != app.board_gen {
+        return (false, false);
+    }
+    let tickets_ok = l.tickets.is_ok();
     // the tickets as they were, for the toasts; nothing is announced for the first list
     let old = app.tickets.clone();
     let first = !app.loaded_once;
@@ -397,12 +439,11 @@ async fn reload(
             }
         };
     }
-    take!(t, set_tickets);
-    take!(p, set_projects);
-    take!(r, set_runner);
-    take!(c, set_computers);
-    take!(k, set_cost);
-    take!(u, set_usage);
+    take!(l.tickets, set_tickets);
+    take!(l.projects, set_projects);
+    take!(l.runner, set_runner);
+    take!(l.cost, set_cost);
+    take!(l.usage, set_usage);
     // Where new toasts are pushed; they are announced as notifications too when the window
     // is not in front.
     let new_toasts = app.note_changes(&old, first || !tickets_ok, Instant::now());
@@ -410,8 +451,13 @@ async fn reload(
     let v = judge(tickets_ok, &errs);
     if v.unreachable {
         app.reachable = false;
+        app.needs_reload = true;
     } else if v.loaded {
+        let again = app.needs_reload;
         app.loaded();
+        app.needs_reload = again;
+    } else {
+        app.needs_reload = true;
     }
     if let Some(m) = v.flash {
         // The same message is shown once, not on every retry.
@@ -490,27 +536,97 @@ fn sync_streams(
     }
 }
 
-/// Fetch what the selected ticket's screens need and the app does not have yet.
-async fn fetch_missing(api: &Api, app: &mut App, tried: &mut Vec<String>, details: bool) {
+/// Something the selected ticket's or project's screens need.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Fetch {
+    /// A project's playbook.
+    Playbook(String),
+    /// A ticket's plan.
+    Plan(String),
+    /// A ticket's saved runs.
+    Runs(String),
+}
+
+/// A [`Fetch`] that came back, for the board of generation `gen`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fetched {
+    pub r#gen: u64,
+    pub what: Fetch,
+    pub result: Result<Value, ApiErr>,
+}
+
+/// What the selected ticket's screens need and the app does not have yet (each once per
+/// reload, `tried`). The fetches run in tasks ([`start_fetches`]).
+fn fetch_for(app: &mut App, tried: &mut Vec<String>, details: bool) -> Vec<Fetch> {
+    let mut v = Vec::new();
     if let Some(p) = playbook_to_fetch(app, tried) {
-        match api.playbook(&p).await {
-            Ok(v) => app.set_playbook(&p, v),
-            Err(e) => {
-                app.playbook_errors.insert(p, e.to_string());
-            }
-        }
+        v.push(Fetch::Playbook(p));
     }
-    let Some(id) = app.ticket.clone() else { return };
+    let Some(id) = app.ticket.clone() else {
+        return v;
+    };
     if !app.plans.contains_key(&id) && !tried.contains(&format!("plan {id}")) {
         tried.push(format!("plan {id}"));
-        if let Ok(p) = api.plan(&id).await {
-            app.set_plan(&id, p);
-        }
+        v.push(Fetch::Plan(id.clone()));
     }
-    if runs_to_fetch(app, tried, details)
-        && let Ok(r) = api.runs(&id).await
-    {
-        app.set_runs(&id, r);
+    if runs_to_fetch(app, tried, details) {
+        v.push(Fetch::Runs(id));
+    }
+    v
+}
+
+/// Run each fetch in a task; each result comes back as a [`Msg::Fetched`].
+fn start_fetches(api: &Api, r#gen: u64, what: Vec<Fetch>, tx: &mpsc::Sender<Msg>) {
+    fn value<T: serde::Serialize>(r: Result<T, ApiErr>) -> Result<Value, ApiErr> {
+        r.and_then(|v| {
+            serde_json::to_value(v).map_err(|_| ApiErr {
+                status: None,
+                message: "the server's reply could not be read".into(),
+            })
+        })
+    }
+    for what in what {
+        let (api, tx) = (api.clone(), tx.clone());
+        tokio::spawn(async move {
+            let result = match &what {
+                Fetch::Playbook(p) => value(api.playbook(p).await),
+                Fetch::Plan(id) => api.plan(id).await,
+                Fetch::Runs(id) => value(api.runs(id).await),
+            };
+            let _ = tx
+                .send(Msg::Fetched(Fetched {
+                    r#gen,
+                    what,
+                    result,
+                }))
+                .await;
+        });
+    }
+}
+
+/// Put a fetch's result in the app, when it is for this board.
+fn apply_fetched(app: &mut App, f: Fetched) {
+    if f.r#gen != app.board_gen {
+        return;
+    }
+    match (f.what, f.result) {
+        (Fetch::Playbook(p), Ok(v)) => match serde_json::from_value(v) {
+            Ok(view) => app.set_playbook(&p, view),
+            Err(_) => {
+                let m = "the server's reply could not be read".to_string();
+                app.playbook_errors.insert(p, m);
+            }
+        },
+        (Fetch::Playbook(p), Err(e)) => {
+            app.playbook_errors.insert(p, e.to_string());
+        }
+        (Fetch::Plan(id), Ok(v)) => app.set_plan(&id, v),
+        (Fetch::Runs(id), Ok(v)) => {
+            if let Ok(r) = serde_json::from_value(v) {
+                app.set_runs(&id, r);
+            }
+        }
+        (Fetch::Plan(_) | Fetch::Runs(_), Err(_)) => {}
     }
 }
 
@@ -673,24 +789,35 @@ fn apply_msg(app: &mut App, ui: &mut Ui, m: Msg) {
         Msg::ComputerCheck { name, result } => {
             super::actions::computer_checked(app, ui, &name, result, Instant::now())
         }
+        Msg::Called {
+            r#gen,
+            call,
+            result,
+        } => called(app, ui, call, result, r#gen, Instant::now()),
+        Msg::Fetched(f) => apply_fetched(app, f),
         m => app.apply(m),
     }
 }
 
 /// Empty the queue when the connection changes: what the old streams sent is dropped, but
-/// the results of jobs (`Done`, `McpStatus`) are applied, so no job is left "running".
-fn keep_results(rx: &mut mpsc::Receiver<Msg>, app: &mut App, ui: &mut Ui) {
+/// the results of jobs (`Done`, `McpStatus`, `Called`, `Fetched`) are applied, so no job is
+/// left "running". A board load is dropped; true when one for this board was among them
+/// (the load in flight ended).
+fn keep_results(rx: &mut mpsc::Receiver<Msg>, app: &mut App, ui: &mut Ui) -> bool {
+    let mut load_ended = false;
     while let Ok(m) = rx.try_recv() {
-        if matches!(
-            m,
+        match m {
+            Msg::Loaded(l) => load_ended |= l.r#gen == app.board_gen,
             Msg::Done { .. }
-                | Msg::McpStatus { .. }
-                | Msg::PanePaste { .. }
-                | Msg::ComputerCheck { .. }
-        ) {
-            apply_msg(app, ui, m);
+            | Msg::McpStatus { .. }
+            | Msg::PanePaste { .. }
+            | Msg::ComputerCheck { .. }
+            | Msg::Called { .. }
+            | Msg::Fetched(_) => apply_msg(app, ui, m),
+            _ => {}
         }
     }
+    load_ended
 }
 
 /// At most one token refresh this often after a 401.
@@ -704,15 +831,15 @@ fn start_over<B: ratatui::backend::Backend>(terminal: &mut Terminal<B>, backend:
     }
 }
 
-/// `e` on a project: fetch its playbook text (unless a refused save's text is given), hand
-/// it to the owner's editor on a private temp copy with the terminal given over, then save
-/// what came back. This owns the terminal, so it runs inline in the loop, not as a job; every
-/// decision before and after the suspend is in `exted` and the overlay, which have tests.
-#[allow(clippy::too_many_arguments)]
+/// `e` on a project: hand its playbook text (fetched by a [`Call::PlaybookText`], or a
+/// refused save's text) to the owner's editor on a private temp copy with the terminal given
+/// over, then ask for a [`Call::SavePlaybook`] of what came back (a refused save reopens the
+/// editor from `called`). This owns the terminal, so it runs inline in the loop, not as a
+/// job; it waits on the editor, never on a server. Every decision before and after the
+/// suspend is in `exted` and the overlay, which have tests.
 async fn run_edit_playbook(
-    api: &Api,
     project: String,
-    text: Option<String>,
+    text: String,
     app: &mut App,
     ui: &mut Ui,
     keys: &mut Option<EventStream>,
@@ -721,13 +848,6 @@ async fn run_edit_playbook(
 ) {
     use super::exted::{EditOutcome, edit_copy, editor_argv, program_on_path};
     let now = Instant::now;
-    let text = match text {
-        Some(t) => t,
-        None => match api.playbook(&project).await {
-            Ok(v) => v.text,
-            Err(e) => return app.set_flash(clean(&e.message), now()),
-        },
-    };
     let Some(argv) = editor_argv(|k| std::env::var(k).ok(), program_on_path) else {
         return app.set_flash("no editor found: set $EDITOR", now());
     };
@@ -773,24 +893,12 @@ async fn run_edit_playbook(
         EditOutcome::Failed(_) => {
             app.set_flash("editor exited with an error; nothing saved", now());
         }
-        EditOutcome::Changed(t) => match api.save_playbook(&project, &t).await {
-            Ok(view) => {
-                app.playbooks.insert(project, view);
-                app.set_flash("playbook saved", now());
-            }
-            Err(e) => {
-                // 422 is the parser's reason; any other failure also keeps the text.
-                if e.status != Some(422) {
-                    app.set_flash(clean(&e.message), now());
-                }
-                ui.overlay = Some(Overlay::PlaybookError {
-                    project,
-                    text: t,
-                    error: e.message,
-                    confirm_discard: false,
-                });
-            }
-        },
+        EditOutcome::Changed(text) => {
+            ui.jobs.push(Job::Call {
+                r#gen: app.board_gen,
+                call: Call::SavePlaybook { project, text },
+            });
+        }
     }
 }
 
@@ -834,6 +942,9 @@ async fn event_loop(
     let mut tried: Vec<String> = Vec::new();
     let mut last_focus: Option<Part> = None;
     let mut last_flash: Option<String> = None;
+    // At most one board load is out; its result comes back as `Msg::Loaded`.
+    let mut reload_inflight = false;
+    let mut loads: Vec<Loaded> = Vec::new();
     let stop = signalled();
     tokio::pin!(stop);
 
@@ -855,13 +966,15 @@ async fn event_loop(
             },
             m = rx.recv() => {
                 if let Some(m) = m {
-                    apply_msg(&mut app, &mut ui, m);
-                    // Take what is already queued before drawing.
-                    for _ in 0..256 {
-                        match rx.try_recv() {
-                            Ok(m) => apply_msg(&mut app, &mut ui, m),
-                            Err(_) => break,
+                    // Take what is already queued before drawing; loads are applied below.
+                    let mut next = Some(m);
+                    for _ in 0..257 {
+                        match next.take() {
+                            Some(Msg::Loaded(l)) => loads.push(*l),
+                            Some(m) => apply_msg(&mut app, &mut ui, m),
+                            None => break,
                         }
+                        next = rx.try_recv().ok();
                     }
                 }
             }
@@ -881,8 +994,12 @@ async fn event_loop(
                         actor = Actor { api: api.clone() };
                         events = spawn_events(api.clone(), tx.clone());
                         if !refresh {
-                            // A new computer: a new board, the same layout.
+                            // A new computer: a new board, the same layout. What was asked
+                            // of the old board is not applied to this one.
+                            let r#gen = app.board_gen + 1;
                             app = App::new();
+                            app.board_gen = r#gen;
+                            reload_inflight = false;
                             app.shift_enter = shift_enter;
                             app.computer = conn.name.clone();
                             app.computer_names = computers.iter().map(|c| c.name.clone()).collect();
@@ -893,7 +1010,9 @@ async fn event_loop(
                             hits = HitMap::default();
                         }
                         // After the reset, so a result that was queued still lands.
-                        keep_results(&mut rx, &mut app, &mut ui);
+                        if keep_results(&mut rx, &mut app, &mut ui) {
+                            reload_inflight = false;
+                        }
                         app.needs_reload = true;
                         debounce = Debounce::new(RELOAD_EVERY);
                     }
@@ -940,9 +1059,38 @@ async fn event_loop(
         }
         mcp_tick(&mut ui, Instant::now());
         for job in std::mem::take(&mut ui.jobs) {
-            if let Job::EditPlaybook { project, text } = job {
+            if let Job::Call { r#gen, call } = job {
+                let (api, tx) = (api.clone(), tx.clone());
+                tokio::spawn(async move {
+                    let result = run_call(&api, &call).await;
+                    let _ = tx
+                        .send(Msg::Called {
+                            r#gen,
+                            call,
+                            result,
+                        })
+                        .await;
+                });
+                continue;
+            }
+            if let Job::EditPlaybook {
+                project,
+                text: None,
+            } = job
+            {
+                // the text is fetched first; its result starts the editor
+                ui.jobs.push(Job::Call {
+                    r#gen: app.board_gen,
+                    call: Call::PlaybookText { project },
+                });
+                continue;
+            }
+            if let Job::EditPlaybook {
+                project,
+                text: Some(text),
+            } = job
+            {
                 run_edit_playbook(
-                    &api,
                     project,
                     text,
                     &mut app,
@@ -1033,8 +1181,13 @@ async fn event_loop(
         }
         let now = Instant::now();
         let mut reloaded = false;
-        if app.needs_reload && debounce.take(now) {
-            let (ok, unauthorized) = reload(&api, &mut app, &mut last_flash, &Osascript).await;
+        for l in std::mem::take(&mut loads) {
+            // a load for an older board: the one in flight (if any) is this board's
+            if l.r#gen != app.board_gen {
+                continue;
+            }
+            reload_inflight = false;
+            let (ok, unauthorized) = apply_loaded(&mut app, l, &mut last_flash, &Osascript);
             if unauthorized
                 && pending.is_none()
                 && last_refresh.is_none_or(|t| now.duration_since(t) >= REAUTH_EVERY)
@@ -1056,6 +1209,10 @@ async fn event_loop(
             }
             reloaded = true;
         }
+        if app.needs_reload && !reload_inflight && debounce.take(now) {
+            app.needs_reload = false;
+            start_reload(&api, app.board_gen, &tx, &mut reload_inflight);
+        }
         sync_streams(&api, &app, &tx, &mut streams, reloaded);
         app.note_run_ends();
         // the reader looks again at where its step's transcript is (and waits for its save)
@@ -1071,14 +1228,10 @@ async fn event_loop(
             last_focus = Some(layout.focus);
             app.focus_changed(layout.focus);
         }
-        fetch_missing(
-            &api,
-            &mut app,
-            &mut tried,
-            reading
-                || layout.visible(Part::Details) && layout.zoom.is_none_or(|z| z == Part::Details),
-        )
-        .await;
+        let details = reading
+            || layout.visible(Part::Details) && layout.zoom.is_none_or(|z| z == Part::Details);
+        let wanted = fetch_for(&mut app, &mut tried, details);
+        start_fetches(&api, app.board_gen, wanted, &tx);
         auto_open_token(&app, &mut ui);
         fetch_reader(&api, &mut ui, &tx);
         if let Err(e) = terminal.size() {
@@ -1185,21 +1338,171 @@ mod tests {
     }
 
     #[test]
-    fn the_selected_projects_playbook_is_asked_for_once() {
+    fn fetch_for_keeps_the_tried_rules() {
+        // the selected project's playbook is asked for once
         let mut app = App::new();
         app.project = Some("x".into());
         let mut tried = vec![];
         assert_eq!(
-            playbook_to_fetch(&app, &mut tried),
-            None,
+            fetch_for(&mut app, &mut tried, true),
+            [],
             "details show tickets"
         );
         app.details_project = true;
-        assert_eq!(playbook_to_fetch(&app, &mut tried).as_deref(), Some("x"));
-        assert_eq!(playbook_to_fetch(&app, &mut tried), None, "only once");
+        let playbook = Fetch::Playbook("x".into());
+        assert_eq!(fetch_for(&mut app, &mut tried, true), [playbook]);
+        assert_eq!(fetch_for(&mut app, &mut tried, true), [], "only once");
         tried.clear();
         app.set_playbook("x", view(true));
-        assert_eq!(playbook_to_fetch(&app, &mut tried), None, "cached");
+        assert_eq!(fetch_for(&mut app, &mut tried, true), [], "cached");
+
+        // runs are asked for once when the details show the ticket, again after its run ends
+        let mut app = App::new();
+        let mut t = ticket("T-1", Status::Working, 0);
+        t.id = "T-1".into();
+        app.set_tickets(vec![t.clone()]);
+        app.ticket = Some("T-1".into());
+        app.set_runner(
+            serde_json::json!({"tickets": [{"id": "T-1", "step": "a", "index": 1, "total": 2}]}),
+        );
+        let mut tried = vec![];
+        let runs = |v: Vec<Fetch>| v.contains(&Fetch::Runs("T-1".into()));
+        let first = fetch_for(&mut app, &mut tried, false);
+        assert_eq!(first, [Fetch::Plan("T-1".into())], "details not shown");
+        app.note_run_ends();
+        assert!(runs(fetch_for(&mut app, &mut tried, true)), "shown: asked");
+        assert!(
+            !runs(fetch_for(&mut app, &mut tried, true)),
+            "not on the next frame"
+        );
+        app.set_runs("T-1", vec![]);
+        assert!(!runs(fetch_for(&mut app, &mut tried, true)));
+        // the run ends
+        t.status = Status::InReview;
+        app.set_tickets(vec![t]);
+        app.set_runner(serde_json::json!({"tickets": []}));
+        app.note_run_ends();
+        assert!(runs(fetch_for(&mut app, &mut tried, true)), "asked again");
+        assert!(
+            !runs(fetch_for(&mut app, &mut tried, true)),
+            "and only once"
+        );
+        // the plan was asked for once only
+        assert_eq!(tried.iter().filter(|k| *k == "plan T-1").count(), 1);
+    }
+
+    #[test]
+    fn a_fetch_for_an_old_board_is_dropped() {
+        let mut app = App::new();
+        app.board_gen = 1;
+        let plan = |r#gen| Fetched {
+            r#gen,
+            what: Fetch::Plan("T-1".into()),
+            result: Ok(serde_json::json!({"steps": []})),
+        };
+        apply_fetched(&mut app, plan(0));
+        assert!(app.plans.is_empty());
+        apply_fetched(&mut app, plan(1));
+        assert!(app.plans.contains_key("T-1"));
+    }
+
+    fn loaded(r#gen: u64) -> Loaded {
+        Loaded {
+            r#gen,
+            tickets: Ok(vec![]),
+            projects: Ok(vec![]),
+            runner: Ok(serde_json::json!({})),
+            cost: Ok(serde_json::json!({})),
+            usage: Ok(serde_json::json!({})),
+        }
+    }
+
+    struct Quiet;
+    impl Notifier for Quiet {
+        fn post(&self, _: &str, _: &str) {}
+    }
+
+    #[test]
+    fn apply_loaded_drops_an_old_generation() {
+        let mut app = App::new();
+        app.board_gen = 2;
+        let l = Loaded {
+            tickets: Ok(vec![ticket("T-1", Status::Backlog, 0)]),
+            ..loaded(1)
+        };
+        let mut last = None;
+        assert_eq!(apply_loaded(&mut app, l, &mut last, &Quiet), (false, false));
+        assert!(app.tickets.is_empty() && !app.loaded_once);
+        let l = Loaded {
+            tickets: Ok(vec![ticket("T-1", Status::Backlog, 0)]),
+            ..loaded(2)
+        };
+        assert_eq!(apply_loaded(&mut app, l, &mut last, &Quiet), (true, false));
+        assert_eq!(app.tickets.len(), 1);
+    }
+
+    #[test]
+    fn apply_loaded_keeps_todays_verdicts() {
+        let mut app = App::new();
+        let mut last = None;
+        // one HTTP error: still reachable, the board loaded, the message flashed once
+        let l = || Loaded {
+            projects: Err(err(Some(500))),
+            ..loaded(0)
+        };
+        assert_eq!(
+            apply_loaded(&mut app, l(), &mut last, &Quiet),
+            (false, false)
+        );
+        assert!(app.reachable && app.loaded_once && !app.needs_reload);
+        assert_eq!(app.flash.as_ref().map(|f| f.0.as_str()), Some("m"));
+        app.flash = None;
+        apply_loaded(&mut app, l(), &mut last, &Quiet);
+        assert!(app.flash.is_none(), "the same message is not flashed again");
+        // a transport error: unreachable, and another load is wanted
+        let l = Loaded {
+            runner: Err(err(None)),
+            ..loaded(0)
+        };
+        apply_loaded(&mut app, l, &mut last, &Quiet);
+        assert!(!app.reachable && app.needs_reload);
+        // a 401 says so
+        let l = Loaded {
+            tickets: Err(err(Some(401))),
+            ..loaded(0)
+        };
+        assert_eq!(apply_loaded(&mut app, l, &mut last, &Quiet), (false, true));
+        // a change seen while the load was out keeps its ask
+        app.needs_reload = true;
+        apply_loaded(&mut app, loaded(0), &mut last, &Quiet);
+        assert!(app.reachable && app.needs_reload);
+    }
+
+    /// A server that accepts connections and never answers; its port.
+    async fn hung_server() -> u16 {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = vec![];
+            while let Ok((s, _)) = l.accept().await {
+                held.push(s);
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn reload_runs_in_a_task() {
+        let api = Api::new(hung_server().await, "t".into());
+        let (tx, mut rx) = mpsc::channel::<Msg>(4);
+        let mut inflight = false;
+        let started = tokio::time::timeout(Duration::from_secs(1), async {
+            start_reload(&api, 0, &tx, &mut inflight)
+        })
+        .await;
+        assert!(started.is_ok(), "the reload waited on the server");
+        assert!(inflight);
+        assert!(rx.try_recv().is_err(), "the load is still out");
     }
 
     fn view(exists: bool) -> crate::playbooks::PlaybookView {
@@ -1233,38 +1536,6 @@ mod tests {
         app.playbook_errors.insert("x".into(), "e".into());
         app.drop_fetched();
         assert!(app.playbooks.is_empty() && app.playbook_errors.is_empty());
-    }
-
-    #[test]
-    fn runs_are_requested_once_when_details_show_the_ticket_and_again_after_its_run_ends() {
-        let mut app = App::new();
-        let mut t = ticket("T-1", Status::Working, 0);
-        t.id = "T-1".into();
-        app.set_tickets(vec![t.clone()]);
-        app.ticket = Some("T-1".into());
-        app.set_runner(
-            serde_json::json!({"tickets": [{"id": "T-1", "step": "a", "index": 1, "total": 2}]}),
-        );
-        let mut tried = vec![];
-        assert!(
-            !runs_to_fetch(&mut app, &mut tried, false),
-            "details not shown"
-        );
-        app.note_run_ends();
-        assert!(runs_to_fetch(&mut app, &mut tried, true), "shown: asked");
-        assert!(
-            !runs_to_fetch(&mut app, &mut tried, true),
-            "not on the next frame"
-        );
-        app.set_runs("T-1", vec![]);
-        assert!(!runs_to_fetch(&mut app, &mut tried, true));
-        // the run ends
-        t.status = Status::InReview;
-        app.set_tickets(vec![t]);
-        app.set_runner(serde_json::json!({"tickets": []}));
-        app.note_run_ends();
-        assert!(runs_to_fetch(&mut app, &mut tried, true), "asked again");
-        assert!(!runs_to_fetch(&mut app, &mut tried, true), "and only once");
     }
 
     fn ticket(id: &str, status: Status, age_secs: i64) -> Ticket {

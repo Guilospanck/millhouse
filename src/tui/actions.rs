@@ -20,6 +20,7 @@ use super::toasts::{Kind, Target, Toast};
 use super::token_box::{Secret, TokenBox, TokenState};
 use super::view::{Hit, HitMap, project_names};
 use crate::computers::Computer;
+use crate::playbooks::PlaybookView;
 use crate::store::{NewTicket, TicketPatch};
 use crate::ticket::{Context, Status, Ticket};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
@@ -54,6 +55,8 @@ pub trait ApiLike {
     async fn ask_before(&self, id: &str, on: bool) -> Result<(), ApiErr>;
     /// Upload an image pasted into the session; its path in the sandbox.
     async fn pane_image(&self, id: &str, image: &[u8]) -> Result<String, ApiErr>;
+    async fn playbook(&self, project: &str) -> Result<PlaybookView, ApiErr>;
+    async fn save_playbook(&self, project: &str, text: &str) -> Result<PlaybookView, ApiErr>;
 }
 
 impl ApiLike for Api {
@@ -105,6 +108,12 @@ impl ApiLike for Api {
     async fn pane_image(&self, id: &str, image: &[u8]) -> Result<String, ApiErr> {
         Api::pane_image(self, id, image).await
     }
+    async fn playbook(&self, project: &str) -> Result<PlaybookView, ApiErr> {
+        Api::playbook(self, project).await
+    }
+    async fn save_playbook(&self, project: &str, text: &str) -> Result<PlaybookView, ApiErr> {
+        Api::save_playbook(self, project, text).await
+    }
 }
 
 /// What the app asks of tmux.
@@ -127,6 +136,8 @@ pub struct AnswerBox {
     pub choices: Vec<String>,
     pub editor: Editor,
     pub error: Option<String>,
+    /// The answer is on its way: the box says so and takes no second `enter`.
+    pub sending: bool,
 }
 
 pub enum Overlay {
@@ -186,6 +197,8 @@ pub struct Ui {
 
 /// A slow action that runs in the background so the screen and the keys stay alive. The UI
 /// loop starts each one and sends back a [`Msg::Done`].
+// A job is made once per key and moved, not kept: the size gap (a ticket in a call) is fine.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Job {
     /// Create (or add an existing) project; it can take a minute.
@@ -227,13 +240,256 @@ pub enum Job {
     RemoveComputer { name: String },
     /// `o` in the token dialog: open GitHub's token page in the browser.
     OpenLink { url: String },
-    /// `e` on a project: its playbook in the owner's editor. `None` fetches the current text
-    /// first; `Some` reopens the text of a refused save. The UI loop runs it inline (it owns
-    /// the terminal while the editor runs).
+    /// `e` on a project: its playbook in the owner's editor, with the text a
+    /// [`Call::PlaybookText`] fetched or the text of a refused save. `None` fetches the text
+    /// first. The UI loop runs it inline (it owns the terminal while the editor runs).
     EditPlaybook {
         project: String,
         text: Option<String>,
     },
+    /// A request to the board's server that a key asked for. The UI loop runs it in a task
+    /// and sends back a [`Msg::Called`]; `gen` is the board's generation when it was asked.
+    Call { r#gen: u64, call: Call },
+}
+
+/// A request to the board's server that a key asked for (see [`run_call`] and [`called`]).
+// Made once per key and moved, not kept: the size gap (a whole ticket in `Move`) is fine.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum Call {
+    Answer {
+        id: String,
+        text: String,
+    },
+    Patch {
+        id: String,
+        patch: TicketPatch,
+    },
+    Create {
+        new: NewTicket,
+    },
+    /// A card move: queue, unqueue, or a status (see [`run_call`]).
+    Move {
+        ticket: Ticket,
+        to: Status,
+    },
+    HandBack {
+        id: String,
+    },
+    AskBefore {
+        id: String,
+        on: bool,
+    },
+    RemovalPreview {
+        project: String,
+    },
+    /// The playbook's text, for the editor.
+    PlaybookText {
+        project: String,
+    },
+    SavePlaybook {
+        project: String,
+        text: String,
+    },
+}
+
+/// What a [`Call`] answered.
+// Made once per answer and moved, not kept: the size gap (a whole ticket) is fine.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallOk {
+    Ticket(Ticket),
+    Value(Value),
+    Text(String),
+    Unit,
+}
+
+/// Run a [`Call`] against the server (in a task: never in the UI loop).
+pub async fn run_call<A: ApiLike>(api: &A, call: &Call) -> Result<CallOk, ApiErr> {
+    let as_value = |v: PlaybookView| {
+        serde_json::to_value(v)
+            .map(CallOk::Value)
+            .map_err(|_| ApiErr {
+                status: None,
+                message: "the playbook could not be read".into(),
+            })
+    };
+    match call {
+        Call::Answer { id, text } => api.answer(id, text).await.map(CallOk::Ticket),
+        Call::Patch { id, patch } => api.patch(id, patch).await.map(CallOk::Ticket),
+        Call::Create { new } => api.create(new).await.map(CallOk::Ticket),
+        Call::Move { ticket, to } => run_move(api, ticket, *to).await.map(CallOk::Ticket),
+        Call::HandBack { id } => api.hand_back(id).await.map(CallOk::Text),
+        Call::AskBefore { id, on } => api.ask_before(id, *on).await.map(|()| CallOk::Unit),
+        Call::RemovalPreview { project } => api.removal_preview(project).await.map(CallOk::Value),
+        Call::PlaybookText { project } => api.playbook(project).await.and_then(as_value),
+        Call::SavePlaybook { project, text } => {
+            api.save_playbook(project, text).await.and_then(as_value)
+        }
+    }
+}
+
+/// A move of `t` to `to`: a queue, an unqueue (then a status for done), or a status.
+async fn run_move<A: ApiLike>(api: &A, t: &Ticket, to: Status) -> Result<Ticket, ApiErr> {
+    match (t.status, to) {
+        (_, Status::Queued) => api.queue(&t.id).await,
+        (Status::Queued, Status::Done) => {
+            api.unqueue(&t.id).await?;
+            api.set_status(&t.id, Status::Done).await
+        }
+        (Status::Queued, _) => api.unqueue(&t.id).await,
+        _ => api.set_status(&t.id, to).await,
+    }
+}
+
+/// Ask for a call to the board's server; the UI loop runs it in a task.
+fn ask(app: &App, ui: &mut Ui, call: Call) {
+    ui.jobs.push(Job::Call {
+        r#gen: app.board_gen,
+        call,
+    });
+}
+
+/// A [`Call`] came back: do what the key would have done after the answer. A result for an
+/// older board (`gen`) stores nothing; only its error is flashed.
+pub fn called(
+    app: &mut App,
+    ui: &mut Ui,
+    call: Call,
+    result: Result<CallOk, ApiErr>,
+    r#gen: u64,
+    now: Instant,
+) {
+    if r#gen != app.board_gen {
+        if let Err(e) = result {
+            app.set_flash(clean(&e.message), now);
+        }
+        return;
+    }
+    match (call, result) {
+        (Call::Answer { id, .. }, r) => {
+            let mine = |ui: &Ui| matches!(&ui.overlay, Some(Overlay::Answer(b)) if b.sending && b.ticket == id);
+            match r {
+                Ok(CallOk::Ticket(t)) => {
+                    if mine(ui) {
+                        ui.overlay = None;
+                    }
+                    store(app, t);
+                }
+                Ok(_) => {}
+                Err(e) => match &mut ui.overlay {
+                    Some(Overlay::Answer(b)) if b.sending && b.ticket == id => {
+                        b.sending = false;
+                        b.error = Some(e.message);
+                    }
+                    _ => app.set_flash(e.message, now),
+                },
+            }
+        }
+        (Call::Patch { .. } | Call::Create { .. }, r) => {
+            let sending = matches!(&ui.overlay, Some(Overlay::Ticket(f)) if f.sending);
+            match r {
+                Ok(CallOk::Ticket(t)) => {
+                    if sending {
+                        ui.overlay = None;
+                    }
+                    let id = t.id.clone();
+                    store(app, t);
+                    select::select_ticket(app, &id);
+                }
+                Ok(_) => {}
+                Err(e) => match &mut ui.overlay {
+                    Some(Overlay::Ticket(f)) if f.sending => {
+                        f.sending = false;
+                        f.error = Some(e.message);
+                    }
+                    _ => app.set_flash(e.message, now),
+                },
+            }
+        }
+        (Call::Move { ticket, to }, r) => match r {
+            Ok(CallOk::Ticket(new)) => store(app, new),
+            Ok(_) => {}
+            // A refused queue opens the edit form with the server's reason.
+            Err(e)
+                if to == Status::Queued
+                    && matches!(e.status, Some(400 | 409 | 422))
+                    && ui.overlay.is_none() =>
+            {
+                let f = TicketForm::edit(&ticket, project_names(app), Some(e.message));
+                ui.overlay = Some(Overlay::Ticket(Box::new(f)));
+            }
+            Err(e) => app.set_flash(e.message, now),
+        },
+        (Call::HandBack { .. }, r) => {
+            match r {
+                Ok(CallOk::Text(how)) if how == "typed" => {
+                    app.set_flash("handed back: /next typed", now)
+                }
+                Ok(_) => app.set_flash(
+                    "handed back: the next step starts when the agent stops",
+                    now,
+                ),
+                Err(e) => app.set_flash(e.message, now),
+            }
+            app.needs_reload = true;
+        }
+        (Call::AskBefore { on, .. }, r) => {
+            match r {
+                Ok(_) => app.set_flash(
+                    if on {
+                        "ask before each step: on"
+                    } else {
+                        "ask before each step: off"
+                    },
+                    now,
+                ),
+                Err(e) => app.set_flash(e.message, now),
+            }
+            app.needs_reload = true;
+        }
+        (Call::RemovalPreview { .. }, r) => match r {
+            Ok(CallOk::Value(v)) => match RemoveBox::from_preview(&v) {
+                Some(b) if ui.overlay.is_none() => ui.overlay = Some(Overlay::Remove(b)),
+                Some(_) => {}
+                None => app.set_flash("the server's preview was incomplete", now),
+            },
+            Ok(_) => app.set_flash("the server's preview was incomplete", now),
+            Err(e) => app.set_flash(clean(&e.message), now),
+        },
+        (Call::PlaybookText { project }, r) => match r {
+            Ok(CallOk::Value(v)) => match v.get("text").and_then(Value::as_str) {
+                Some(text) => ui.jobs.push(Job::EditPlaybook {
+                    project,
+                    text: Some(text.to_string()),
+                }),
+                None => app.set_flash("the playbook could not be read", now),
+            },
+            Ok(_) => app.set_flash("the playbook could not be read", now),
+            Err(e) => app.set_flash(clean(&e.message), now),
+        },
+        (Call::SavePlaybook { project, text }, r) => match r {
+            Ok(CallOk::Value(v)) => {
+                if let Ok(view) = serde_json::from_value::<PlaybookView>(v) {
+                    app.playbooks.insert(project, view);
+                }
+                app.set_flash("playbook saved", now);
+            }
+            Ok(_) => app.set_flash("playbook saved", now),
+            Err(e) => {
+                // 422 is the parser's reason; any other failure also keeps the text.
+                if e.status != Some(422) {
+                    app.set_flash(clean(&e.message), now);
+                }
+                ui.overlay = Some(Overlay::PlaybookError {
+                    project,
+                    text,
+                    error: e.message,
+                    confirm_discard: false,
+                });
+            }
+        },
+    }
 }
 
 /// How a `ctrl-v` in the session goes on (see [`Job::PanePaste`]).
@@ -433,6 +689,7 @@ pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
         | Job::EditPlaybook { .. }
         | Job::AddComputer { .. }
         | Job::RemoveComputer { .. }
+        | Job::Call { .. }
         | Job::Mcp { .. } => Err("not a tmux job".into()),
     };
     Msg::Done {
@@ -953,13 +1210,7 @@ impl<A: ApiLike> Actor<A> {
                 let Some(p) = app.project.clone() else {
                     return app.set_flash("no project selected", now);
                 };
-                match self.api.removal_preview(&p).await {
-                    Ok(v) => match RemoveBox::from_preview(&v) {
-                        Some(b) => ui.overlay = Some(Overlay::Remove(b)),
-                        None => app.set_flash("the server's preview was incomplete", now),
-                    },
-                    Err(e) => app.set_flash(clean(&e.message), now),
-                }
+                ask(app, ui, Call::RemovalPreview { project: p });
             }
             Action::RefreshAgents => {
                 let ticket = selected_id(app);
@@ -984,10 +1235,7 @@ impl<A: ApiLike> Actor<A> {
                 None => app.set_flash("no ticket selected", now),
             },
             Action::EditPlaybook => match app.project.clone() {
-                Some(project) => ui.jobs.push(Job::EditPlaybook {
-                    project,
-                    text: None,
-                }),
+                Some(project) => ask(app, ui, Call::PlaybookText { project }),
                 None => app.set_flash("no project selected", now),
             },
             Action::MoveCard(d) => {
@@ -995,7 +1243,7 @@ impl<A: ApiLike> Actor<A> {
                     return app.set_flash("no ticket selected", now);
                 };
                 match moves::step_target(t.status, d, t.pr_url.is_some()) {
-                    Ok(to) => self.run_move(app, ui, now, &t, to).await,
+                    Ok(to) => ask(app, ui, Call::Move { ticket: t, to }),
                     Err(why) => app.set_flash(why, now),
                 }
             }
@@ -1007,7 +1255,14 @@ impl<A: ApiLike> Actor<A> {
                     return app.set_flash("already queued", now);
                 }
                 match moves::targets(t.status, t.pr_url.is_some()).contains(&Status::Queued) {
-                    true => self.run_move(app, ui, now, &t, Status::Queued).await,
+                    true => ask(
+                        app,
+                        ui,
+                        Call::Move {
+                            ticket: t,
+                            to: Status::Queued,
+                        },
+                    ),
                     false => app.set_flash(
                         moves::fixed_reason(t.status).unwrap_or("it cannot be queued from here"),
                         now,
@@ -1019,7 +1274,8 @@ impl<A: ApiLike> Actor<A> {
                     return app.set_flash("no ticket selected", now);
                 };
                 if t.status == Status::Queued {
-                    self.run_move(app, ui, now, &t, Status::Backlog).await;
+                    let to = Status::Backlog;
+                    ask(app, ui, Call::Move { ticket: t, to });
                 } else {
                     app.set_flash(moves::fixed_reason(t.status).unwrap_or("not queued"), now);
                 }
@@ -1028,7 +1284,7 @@ impl<A: ApiLike> Actor<A> {
                 if let Some(t) = app.find(&id).cloned()
                     && let Some(to) = moves::drop_target(t.status, lane, t.pr_url.is_some())
                 {
-                    self.run_move(app, ui, now, &t, to).await;
+                    ask(app, ui, Call::Move { ticket: t, to });
                 }
             }
             Action::Hide(p) => {
@@ -1104,15 +1360,7 @@ impl<A: ApiLike> Actor<A> {
                     return app.set_flash("no ticket in the live part", now);
                 };
                 app.touch(&t.id, now);
-                match self.api.hand_back(&t.id).await {
-                    Ok(how) if how == "typed" => app.set_flash("handed back: /next typed", now),
-                    Ok(_) => app.set_flash(
-                        "handed back: the next step starts when the agent stops",
-                        now,
-                    ),
-                    Err(e) => app.set_flash(e.message, now),
-                }
-                app.needs_reload = true;
+                ask(app, ui, Call::HandBack { id: t.id });
             }
             Action::ToggleAskBefore => {
                 let Some(t) = live_ticket(app) else {
@@ -1122,18 +1370,7 @@ impl<A: ApiLike> Actor<A> {
                     .and_then(|e| e.get("held"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                match self.api.ask_before(&t.id, on).await {
-                    Ok(()) => app.set_flash(
-                        if on {
-                            "ask before each step: on"
-                        } else {
-                            "ask before each step: off"
-                        },
-                        now,
-                    ),
-                    Err(e) => app.set_flash(e.message, now),
-                }
-                app.needs_reload = true;
+                ask(app, ui, Call::AskBefore { id: t.id, on });
             }
             Action::TokenDialog => {
                 let found = shell_ticket(app, zoomed_live)
@@ -1250,6 +1487,7 @@ impl<A: ApiLike> Actor<A> {
                     choices: q.choices.clone(),
                     editor: Editor::new(),
                     error: None,
+                    sending: false,
                 }));
             }
             (Status::Working, _) => {
@@ -1271,28 +1509,6 @@ impl<A: ApiLike> Actor<A> {
                     layout.zoom = Some(Part::Details);
                 }
             }
-        }
-    }
-
-    /// Ask the server for a move. A refused queue opens the edit form with the server's reason;
-    /// any other failure is flashed.
-    async fn run_move(&self, app: &mut App, ui: &mut Ui, now: Instant, t: &Ticket, to: Status) {
-        let res = match (t.status, to) {
-            (_, Status::Queued) => self.api.queue(&t.id).await,
-            (Status::Queued, Status::Done) => match self.api.unqueue(&t.id).await {
-                Ok(_) => self.api.set_status(&t.id, Status::Done).await,
-                Err(e) => Err(e),
-            },
-            (Status::Queued, _) => self.api.unqueue(&t.id).await,
-            _ => self.api.set_status(&t.id, to).await,
-        };
-        match res {
-            Ok(new) => store(app, new),
-            Err(e) if to == Status::Queued && matches!(e.status, Some(400 | 409 | 422)) => {
-                let f = TicketForm::edit(t, project_names(app), Some(e.message));
-                ui.overlay = Some(Overlay::Ticket(Box::new(f)));
-            }
-            Err(e) => app.set_flash(e.message, now),
         }
     }
 }

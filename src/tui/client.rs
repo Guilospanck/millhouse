@@ -158,6 +158,9 @@ struct TicketMove {
 }
 
 /// What reaches the UI loop from the streams.
+// A message is moved through the channel and applied, not kept: the size gap (a call's
+// ticket in `Called`) is fine.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Msg {
     /// The board changed: reload.
@@ -219,6 +222,17 @@ pub enum Msg {
     ComputerChanged { computer: Option<String> },
     /// The overview of every computer, as this Mac's server built it.
     Overview(Vec<Summary>),
+    /// A board load (`run::load_board`) ended.
+    Loaded(Box<super::run::Loaded>),
+    /// A fetch of what the selected ticket's or project's screens need ended.
+    Fetched(super::run::Fetched),
+    /// A call a key asked for ended (see `actions::called`). `gen` is the board's
+    /// generation when the call was made.
+    Called {
+        r#gen: u64,
+        call: super::actions::Call,
+        result: Result<super::actions::CallOk, ApiErr>,
+    },
 }
 
 /// Which slow action a [`Msg::Done`] ends.
@@ -478,10 +492,6 @@ impl Api {
     pub async fn plan(&self, id: &str) -> Result<Value, ApiErr> {
         let tid = check_id(id)?;
         self.get(&format!("{}/plan", tid.api_path())).await
-    }
-
-    pub async fn computers(&self) -> Result<Value, ApiErr> {
-        self.get("/api/computers").await
     }
 
     /// The server's recent MCP tool calls, newest first.

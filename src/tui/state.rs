@@ -70,6 +70,9 @@ pub struct App {
     pub needs_reload: bool,
     /// True once a board load has succeeded; before it the board says "loading...".
     pub loaded_once: bool,
+    /// The board's generation: raised when the board is replaced, so a load, fetch or call
+    /// that was started for the old board is not applied to the new one.
+    pub board_gen: u64,
     /// Animation step for spinners; the UI loop bumps it.
     pub tick: usize,
     /// Ticket id -> its saved runs, fetched when the details show the ticket and again when
@@ -157,6 +160,7 @@ impl Default for App {
             flash: None,
             needs_reload: false,
             loaded_once: false,
+            board_gen: 0,
             tick: 0,
             runs: BTreeMap::new(),
             runs_stale: Default::default(),
@@ -454,6 +458,9 @@ impl App {
             | Msg::McpStatus { .. }
             | Msg::PanePaste { .. }
             | Msg::ReaderPage { .. }
+            | Msg::Loaded(_)
+            | Msg::Fetched(_)
+            | Msg::Called { .. }
             // Task 6 reads these.
             | Msg::ComputerChanged { .. }
             | Msg::Overview(_) => {}
