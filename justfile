@@ -312,3 +312,8 @@ release version *args:
 clean:
     cargo clean
     rm -rf web/dist tools/go/target
+
+[doc("Remove millhouse from this machine: server, Homebrew/install.sh/cargo copies, Claude's MCP registration, its osh sandboxes, secrets and share roots, the config home and tickets. Asks first; --dry-run only lists, --yes does not ask")]
+[no-exit-message]
+purge *ARGS:
+    @scripts/purge "$@"

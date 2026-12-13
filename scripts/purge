@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# Remove everything millhouse put on this machine, however it was installed:
+#   - the running server (and the ssh tunnels it holds),
+#   - the program: Homebrew's formula, install.sh's copy (~/.local/bin or $MILLHOUSE_BIN_DIR),
+#     `cargo install`'s copy (~/.cargo/bin),
+#   - Claude's MCP registration (`claude mcp remove --scope user millhouse`),
+#   - what millhouse made in osh: the `mh-*` sandboxes, the GitHub token secrets it stored,
+#     and its shares folders in osh's mcp.share_roots,
+#   - the config home ($MILLHOUSE_HOME, else ~/.config/millhouse), the old ~/.millhouse,
+#     and the tickets folder when config.toml points outside the home.
+#
+# Kept: this repo and its build output (`just clean` removes that), osh itself, the Homebrew tap
+# (it also holds osh), osh's `claude-code` provider (osh cannot remove one), mcp.allow_share,
+# and other computers listed in computers.toml (run this on each of them).
+#
+# usage: scripts/purge [--yes] [--dry-run]
+#   --yes      do not ask
+#   --dry-run  only print what would be removed
+set -uo pipefail
+
+yes=0
+dry=0
+for a in "$@"; do
+    case "$a" in
+        --yes | -y) yes=1 ;;
+        --dry-run | -n) dry=1 ;;
+        *) echo "usage: scripts/purge [--yes] [--dry-run]" >&2; exit 2 ;;
+    esac
+done
+
+user_home=${HOME:?HOME is not set}
+home=${MILLHOUSE_HOME:-$user_home/.config/millhouse}
+legacy=$user_home/.millhouse
+limit() { if command -v gtimeout >/dev/null; then gtimeout -k 5 "$@"; elif command -v timeout >/dev/null; then timeout -k 5 "$@"; else shift; "$@"; fi; }
+
+# --- What is there -----------------------------------------------------------
+
+config=$home/config.toml
+port=7878
+tickets=
+if [ -r "$config" ]; then
+    p=$(sed -n 's/^port[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$config" | head -n1)
+    port=${p:-7878}
+    tickets=$(sed -n 's/^tickets_dir[[:space:]]*=[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$config" | head -n1)
+fi
+
+# A tickets folder outside the home is removed only when it is a real, safe folder:
+# not /, not the user's home and not a folder holding it.
+outside_tickets=
+if [ -n "$tickets" ] && [ -d "$tickets" ]; then
+    real=$(cd "$tickets" && pwd -P)
+    real_home=$(cd "$home" 2>/dev/null && pwd -P || echo "$home")
+    real_user=$(cd "$user_home" && pwd -P)
+    case "$real/" in
+        "$real_home"/*) ;; # inside the home: goes with it
+        *)
+            case "$real_user/" in
+                "$real"/*) echo "warning: tickets_dir $tickets holds your home folder; not removing it" >&2 ;;
+                *) outside_tickets=$real ;;
+            esac
+            ;;
+    esac
+fi
+
+bins=()
+for b in "${MILLHOUSE_BIN_DIR:-}" "$user_home/.local/bin" "$user_home/.cargo/bin"; do
+    [ -n "$b" ] && [ -e "$b/millhouse" ] && bins+=("$b/millhouse")
+done
+# shellcheck disable=SC2207
+bins=($(printf '%s\n' "${bins[@]+"${bins[@]}"}" | awk 'NF && !seen[$0]++'))
+
+brew_formula=0
+command -v brew >/dev/null && brew list --formula millhouse >/dev/null 2>&1 && brew_formula=1
+cargo_crate=0
+command -v cargo >/dev/null && cargo install --list 2>/dev/null | grep -q '^millhouse v' && cargo_crate=1
+
+server_pids=()
+for pid in $(lsof -nP -t -iTCP:"$port" -sTCP:LISTEN 2>/dev/null || true); do
+    case "$(ps -o command= -p "$pid" 2>/dev/null)" in
+        *millhouse*serve*) server_pids+=("$pid") ;;
+        *) ;;
+    esac
+done
+
+claude_reg=0
+command -v claude >/dev/null && limit 20 claude mcp get millhouse >/dev/null 2>&1 && claude_reg=1
+
+have_osh=0
+command -v osh >/dev/null && have_osh=1
+sandboxes=()
+secrets=()
+roots=
+new_roots=
+if [ "$have_osh" = 1 ]; then
+    # shellcheck disable=SC2207
+    sandboxes=($(limit 30 osh sandbox list </dev/null 2>/dev/null | grep -oE '"name"[[:space:]]*:[[:space:]]*"mh-[^"]*"' | sed -E 's/.*"(mh-[^"]*)"$/\1/' | sort -u))
+    # Secrets millhouse stored: the ones its token file names, plus the fallback name.
+    known=$( { [ -r "$home/github-tokens.toml" ] && sed -n 's/^secret[[:space:]]*=[[:space:]]*"\(.*\)".*/\1/p' "$home/github-tokens.toml"; echo MILLHOUSE_GITHUB_TOKEN; } | sort -u)
+    stored=$(limit 15 osh mcp secret list </dev/null 2>/dev/null | sort -u)
+    # shellcheck disable=SC2207
+    secrets=($(comm -12 <(echo "$known") <(echo "$stored")))
+    roots=$(limit 15 osh config get mcp.share_roots </dev/null 2>/dev/null || true)
+    new_roots=$(printf '%s' "$roots" | tr ':' '\n' | grep -vxF -e "$home/shares" -e "$legacy/shares" | paste -sd: -)
+fi
+
+dirs=()
+[ -e "$home" ] && dirs+=("$home")
+[ -e "$legacy" ] && dirs+=("$legacy")
+[ -n "$outside_tickets" ] && dirs+=("$outside_tickets")
+
+# --- The plan ----------------------------------------------------------------
+
+n=0
+item() { echo "  - $*"; n=$((n + 1)); }
+echo "millhouse purge will remove:"
+for p in "${server_pids[@]+"${server_pids[@]}"}"; do item "the server on port $port (pid $p)"; done
+[ "$brew_formula" = 1 ] && item "the Homebrew formula (brew uninstall millhouse)"
+[ "$cargo_crate" = 1 ] && item "the cargo install (cargo uninstall millhouse)"
+for b in "${bins[@]+"${bins[@]}"}"; do item "$b"; done
+[ "$claude_reg" = 1 ] && item "Claude's MCP registration (claude mcp remove --scope user millhouse)"
+for s in "${sandboxes[@]+"${sandboxes[@]}"}"; do item "osh sandbox $s"; done
+for s in "${secrets[@]+"${secrets[@]}"}"; do item "osh secret $s"; done
+[ "$have_osh" = 1 ] && [ "$roots" != "$new_roots" ] && item "millhouse's shares folders from osh's mcp.share_roots (left: ${new_roots:-nothing})"
+[ -e "$home" ] && item "$home (config, tokens, playbooks: everything in it)"
+[ -e "$legacy" ] && item "$legacy (an old millhouse folder)"
+[ -n "$outside_tickets" ] && item "$outside_tickets (the tickets folder from config.toml)"
+if [ "$n" = 0 ]; then
+    echo "  nothing: millhouse is not on this machine."
+    exit 0
+fi
+others=$(type -ap millhouse 2>/dev/null | grep -vxF -f <(printf '%s\n' "${bins[@]+"${bins[@]}"}" "$(brew --prefix 2>/dev/null)/bin/millhouse") || true)
+[ -n "$others" ] && printf 'Not removed (another copy on PATH, e.g. a build in a checkout):\n%s\n' "$others"
+echo "Kept: this repo and its build output (just clean), osh, the Homebrew tap, osh's claude-code provider, mcp.allow_share, other computers."
+[ "$dry" = 1 ] && exit 0
+
+if [ "$yes" != 1 ]; then
+    if [ ! -t 0 ]; then
+        echo "no terminal to ask; run with --yes to remove these" >&2
+        exit 2
+    fi
+    printf 'Remove all of this? This cannot be undone. [y/N] '
+    read -r answer
+    case "$answer" in y | Y | yes) ;; *) echo "nothing removed"; exit 1 ;; esac
+fi
+
+# --- Do it -------------------------------------------------------------------
+
+failed=0
+run() {
+    if "$@"; then return 0; fi
+    echo "failed: $*" >&2
+    failed=1
+}
+
+# The server first, while its program is still here: `millhouse stop` asks it to shut down
+# (its tunnels close with it). Then a TERM, and a KILL after 10 s, to whatever still listens.
+stopper=
+for b in "${bins[@]+"${bins[@]}"}" "$(command -v millhouse 2>/dev/null)"; do
+    [ -n "$b" ] && [ -x "$b" ] && { stopper=$b; break; }
+done
+[ -n "$stopper" ] && [ -e "$home" ] && limit 30 "$stopper" stop </dev/null >/dev/null 2>&1
+if [ "${#server_pids[@]}" -gt 0 ]; then
+    for pid in "${server_pids[@]}"; do
+        kill -0 "$pid" 2>/dev/null || continue
+        kill -TERM "$pid" 2>/dev/null
+        for _ in $(seq 1 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+        kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null
+        kill -0 "$pid" 2>/dev/null && { echo "failed: server pid $pid is still running" >&2; failed=1; }
+    done
+    echo "stopped the server"
+fi
+
+[ "$claude_reg" = 1 ] && run limit 30 claude mcp remove --scope user millhouse >/dev/null && echo "removed Claude's MCP registration"
+
+for s in "${sandboxes[@]+"${sandboxes[@]}"}"; do
+    run limit 120 osh sandbox delete "$s" </dev/null >/dev/null && echo "deleted osh sandbox $s"
+done
+for s in "${secrets[@]+"${secrets[@]}"}"; do
+    run limit 15 osh mcp secret remove "$s" </dev/null >/dev/null && echo "removed osh secret $s"
+done
+if [ "$have_osh" = 1 ] && [ "$roots" != "$new_roots" ]; then
+    if [ -n "$new_roots" ]; then
+        run limit 15 osh config set mcp.share_roots "$new_roots" </dev/null >/dev/null && echo "updated osh's mcp.share_roots"
+    else
+        run limit 15 osh config unset mcp.share_roots </dev/null >/dev/null && echo "reset osh's mcp.share_roots to its default"
+    fi
+fi
+
+[ "$brew_formula" = 1 ] && run limit 300 brew uninstall millhouse && echo "uninstalled the Homebrew formula"
+[ "$cargo_crate" = 1 ] && run limit 60 cargo uninstall millhouse && echo "uninstalled the cargo install"
+for b in "${bins[@]+"${bins[@]}"}"; do
+    [ -e "$b" ] && run rm -f "$b" && echo "removed $b"
+done
+for d in "${dirs[@]+"${dirs[@]}"}"; do
+    run rm -rf "$d" && echo "removed $d"
+done
+
+if [ "$failed" = 1 ]; then
+    echo "purge finished with failures (above)" >&2
+    exit 1
+fi
+echo "millhouse is gone from this machine. To remove osh too: osh uninstall"
