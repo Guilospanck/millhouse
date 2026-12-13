@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- millhouse: a mill whose four sails carry the board's colours (needs you, waiting, working, done). -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b3754"/>
+      <stop offset="1" stop-color="#151a27"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#tile)"/>
+  <!-- the house: tower, roof, door, window -->
+  <path d="M418 520 L606 520 L652 812 L372 812 Z" fill="#f2f4f8"/>
+  <path d="M396 528 L512 430 L628 528 Z" fill="#f2f4f8"/>
+  <path d="M482 812 L482 726 A30 30 0 0 1 542 726 L542 812 Z" fill="#1d2433"/>
+  <circle cx="512" cy="618" r="24" fill="#1d2433"/>
+  <!-- the sails -->
+  <g transform="rotate(45 512 440)">
+    <rect x="470" y="106" width="84" height="290" rx="16" fill="#ff9e64"/>
+    <rect x="502" y="130" width="20" height="250" rx="10" fill="#151a27" opacity="0.22"/>
+  </g>
+  <g transform="rotate(135 512 440)">
+    <rect x="470" y="106" width="84" height="290" rx="16" fill="#7aa2f7"/>
+    <rect x="502" y="130" width="20" height="250" rx="10" fill="#151a27" opacity="0.22"/>
+  </g>
+  <g transform="rotate(225 512 440)">
+    <rect x="470" y="106" width="84" height="290" rx="16" fill="#7dcfff"/>
+    <rect x="502" y="130" width="20" height="250" rx="10" fill="#151a27" opacity="0.22"/>
+  </g>
+  <g transform="rotate(315 512 440)">
+    <rect x="470" y="106" width="84" height="290" rx="16" fill="#9ece6a"/>
+    <rect x="502" y="130" width="20" height="250" rx="10" fill="#151a27" opacity="0.22"/>
+  </g>
+  <circle cx="512" cy="440" r="44" fill="#f2f4f8"/>
+  <circle cx="512" cy="440" r="16" fill="#1d2433"/>
+</svg>

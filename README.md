@@ -1,4 +1,6 @@
-# millhouse
+<p align="center"><img src="assets/icon.png" alt="millhouse icon" width="128" height="128"></p>
+
+<h1 align="center">millhouse</h1>
 
 An agent-first ticketing system: you talk to your own Claude, which manages tickets through an MCP (Model Context Protocol) server, and a local board page shows the same data live. A runner hands queued tickets to a sandboxed agent (see "Runner" below).
 

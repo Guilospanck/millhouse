@@ -313,6 +313,12 @@ clean:
     cargo clean
     rm -rf web/dist tools/go/target
 
+[doc("Redraw the icon and the GitHub social preview from assets/icon.svg: assets/icon.png, assets/social.png, web/public/favicon.svg (macOS, needs swift)")]
+brand:
+    swift scripts/make-icon.swift assets/icon.svg assets/icon.png
+    swift scripts/make-social.swift assets/icon.png assets/social.png
+    cp assets/icon.svg web/public/favicon.svg
+
 [doc("Remove millhouse from this machine: server, Homebrew/install.sh/cargo copies, Claude's MCP registration, its osh sandboxes, secrets and share roots, the config home and tickets. Asks first; --dry-run only lists, --yes does not ask")]
 [no-exit-message]
 purge *ARGS:
