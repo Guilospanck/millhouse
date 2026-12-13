@@ -3,190 +3,24 @@
 //! that points at it (in place of the ssh tunnel), and a spy server shows exactly what a
 //! remote receives. The add check runs a fake `ssh` script given by absolute path.
 
+mod common;
+
 use axum::Router;
 use axum::http::HeaderMap;
+use common::remote::{
+    Board, Fake, FakeConnector, LOCAL, REMOTE, WAIT, board, listen, ticket, until,
+};
 use futures_util::{SinkExt, StreamExt};
-use millhouse::computers::remotes::{BoxFut, Connector, Link, Remotes};
-use millhouse::computers::{self, Computer};
-use millhouse::http::{guard_host, router_with_remotes};
-use millhouse::runner::HandBackError;
-use millhouse::runner_state::RunnerStatus;
-use millhouse::store::{NewTicket, Store};
-use millhouse::terminal::Terminals;
+use millhouse::computers;
+use millhouse::computers::remotes::Remotes;
 use serde_json::Value;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use tokio::sync::broadcast;
+use std::time::Duration;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
-
-const LOCAL: &str = "local-token-0123456789abcdef";
-const REMOTE: &str = "remote-token-fedcba9876543210";
-const WAIT: Duration = Duration::from_secs(10);
-
-/// A millhouse server on a free port: its store, port and token.
-struct Board {
-    port: u16,
-    store: Store,
-    changes: broadcast::Sender<()>,
-    _dir: tempfile::TempDir,
-}
-
-fn ticket(store: &Store, title: &str) -> String {
-    store
-        .create(
-            NewTicket {
-                title: title.into(),
-                project: "web".into(),
-                tags: vec![],
-                description: String::new(),
-                priority: None,
-            },
-            "test",
-        )
-        .unwrap()
-        .id
-}
-
-async fn listen() -> (tokio::net::TcpListener, u16) {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let p = l.local_addr().unwrap().port();
-    (l, p)
-}
-
-/// A board server with `token`; `remotes` makes it the local one.
-async fn board(token: &str, remotes: Option<Remotes>) -> Board {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(
-        dir.path().join("tickets"),
-        dir.path().join("ticket-numbers.toml"),
-        1 << 20,
-    )
-    .unwrap();
-    let web = dir.path().join("web");
-    std::fs::create_dir_all(&web).unwrap();
-    std::fs::write(web.join("index.html"), "board").unwrap();
-    let (changes, _) = broadcast::channel(16);
-    let status = RunnerStatus::default();
-    status.set_running();
-    status.set_sessioner(Some(Arc::new(|_id: String, _start: bool| {
-        Box::pin(async { Ok::<_, HandBackError>(("sb".to_string(), "web-T-0001".to_string())) })
-    })));
-    let terminals = Terminals::new(Arc::new(|_, _| {
-        ["sh", "-c", "stty raw -echo; cat"]
-            .map(String::from)
-            .to_vec()
-    }));
-    let (l, port) = listen().await;
-    let app = guard_host(
-        router_with_remotes(
-            store.clone(),
-            token.to_string(),
-            web,
-            changes.clone(),
-            millhouse::mcp::HostPaths::default(),
-            status,
-            None,
-            None,
-            None,
-            None,
-            2,
-            Default::default(),
-            terminals,
-            remotes,
-        ),
-        port,
-    );
-    tokio::spawn(async move {
-        let _ = axum::serve(l, app).await;
-    });
-    Board {
-        port,
-        store,
-        changes,
-        _dir: dir,
-    }
-}
-
-/// Set when the link it rides with is dropped (the tunnel closed).
-struct Closed(Arc<AtomicBool>);
-
-impl Drop for Closed {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-}
-
-/// Points every computer at `port`; counts its connects; hands out `token` first and
-/// `renewed` when asked again.
-struct Fake {
-    port: Mutex<u16>,
-    token: Mutex<String>,
-    renewed: Mutex<String>,
-    connects: AtomicUsize,
-    closed: Mutex<Vec<Arc<AtomicBool>>>,
-    fail: Mutex<Option<String>>,
-    /// How many times the token was fetched again.
-    renews: AtomicUsize,
-}
-
-impl Fake {
-    fn new(port: u16) -> Arc<Fake> {
-        Arc::new(Fake {
-            port: Mutex::new(port),
-            token: Mutex::new(REMOTE.into()),
-            renewed: Mutex::new(REMOTE.into()),
-            connects: AtomicUsize::new(0),
-            closed: Mutex::new(vec![]),
-            fail: Mutex::new(None),
-            renews: AtomicUsize::new(0),
-        })
-    }
-
-    fn last_closed(&self) -> bool {
-        self.closed
-            .lock()
-            .unwrap()
-            .last()
-            .is_some_and(|c| c.load(Ordering::SeqCst))
-    }
-}
-
-struct FakeConnector(Arc<Fake>);
-
-impl Connector for FakeConnector {
-    fn connect(&self, _c: &Computer) -> BoxFut<Result<Link, String>> {
-        let f = self.0.clone();
-        Box::pin(async move {
-            f.connects.fetch_add(1, Ordering::SeqCst);
-            if let Some(e) = f.fail.lock().unwrap().clone() {
-                return Err(e);
-            }
-            let flag = Arc::new(AtomicBool::new(false));
-            f.closed.lock().unwrap().push(flag.clone());
-            let port = *f.port.lock().unwrap();
-            Ok(Link {
-                port,
-                host: format!("127.0.0.1:{port}"),
-                token: f.token.lock().unwrap().clone(),
-                keep: Some(Box::new(Closed(flag))),
-            })
-        })
-    }
-
-    fn token(&self, _c: &Computer) -> BoxFut<Result<String, String>> {
-        self.0.renews.fetch_add(1, Ordering::SeqCst);
-        let t = self.0.renewed.lock().unwrap().clone();
-        Box::pin(async move {
-            // ssh takes a moment: concurrent requests overlap here.
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            Ok(t)
-        })
-    }
-}
 
 /// The local server: `computers.toml` names `mini`; `idle` closes its link.
 struct Local {
@@ -249,17 +83,6 @@ impl Local {
         let s = r.status().as_u16();
         (s, r.json().await.unwrap_or(Value::Null))
     }
-}
-
-async fn until(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + limit;
-    while Instant::now() < end {
-        if f() {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    f()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

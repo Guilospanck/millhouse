@@ -14,8 +14,13 @@
 //!   gets its own token and the `Host` it expects.
 //!
 //! The remote token is never sent back, never logged and never put in an error text.
+//!
+//! The overview ([`super::overview`]) reads the same links with [`Remotes::fetch_json`] and
+//! [`Remotes::follow_events`], under the same rules.
 
+use super::overview::{FETCH_LIMIT, REBUILD_EVERY, REPLY_MAX, RESCAN_EVERY};
 use super::{Computer, THIS_MAC, fetch_token, load, open_remote};
+use crate::backoff::Backoff;
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -190,10 +195,38 @@ struct Inner {
     home: PathBuf,
     connector: Arc<dyn Connector>,
     entries: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Entry>>>>,
-    idle: Duration,
+    times: Times,
     client: reqwest::Client,
     /// The `ssh` program the check runs (a test points it at a fake).
     ssh_program: Mutex<String>,
+}
+
+/// The waits and limits of the links and of the overview that follows them.
+#[derive(Debug, Clone)]
+pub struct Times {
+    /// How long a link with no request and no stream stays open.
+    pub idle: Duration,
+    /// The overview rebuilds a computer's summary at most once per this.
+    pub rebuild_every: Duration,
+    /// The limit of one request the overview makes (the link is opened before, under its
+    /// own limits).
+    pub fetch_limit: Duration,
+    /// How often the overview reads `computers.toml` again.
+    pub rescan_every: Duration,
+    /// The overview's waits between tries, and how long its event stream may be silent.
+    pub backoff: Backoff,
+}
+
+impl Default for Times {
+    fn default() -> Self {
+        Times {
+            idle: IDLE,
+            rebuild_every: REBUILD_EVERY,
+            fetch_limit: FETCH_LIMIT,
+            rescan_every: RESCAN_EVERY,
+            backoff: Backoff::default(),
+        }
+    }
 }
 
 /// Why a link could not be had.
@@ -208,6 +241,13 @@ pub enum Fail {
 }
 
 impl Fail {
+    fn text(self) -> String {
+        match self {
+            Fail::Config(t) | Fail::Down(t) => t,
+            Fail::Unknown(n) => format!("no computer named `{n}`"),
+        }
+    }
+
     fn response(&self) -> Response {
         let (code, text) = match self {
             Fail::Unknown(n) => (StatusCode::NOT_FOUND, format!("no computer named `{n}`")),
@@ -248,6 +288,19 @@ impl Remotes {
     /// Links made by `connector`, closed after `idle` without use. Starts the task that
     /// closes them when called inside a tokio runtime.
     pub fn with_connector(home: PathBuf, connector: Arc<dyn Connector>, idle: Duration) -> Remotes {
+        Remotes::with_times(
+            home,
+            connector,
+            Times {
+                idle,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Links made by `connector`, with these waits and limits. Starts the task that closes
+    /// idle links when called inside a tokio runtime.
+    pub fn with_times(home: PathBuf, connector: Arc<dyn Connector>, times: Times) -> Remotes {
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -260,7 +313,7 @@ impl Remotes {
             home,
             connector,
             entries: Mutex::new(HashMap::new()),
-            idle,
+            times,
             client,
             ssh_program: Mutex::new("ssh".into()),
         });
@@ -275,6 +328,16 @@ impl Remotes {
         let mut v = load(&self.inner.home).map_err(Fail::Config)?;
         v.retain(|c| c.ssh.is_some());
         Ok(v)
+    }
+
+    /// The computers of the file, this Mac left out; the error is a text.
+    pub fn listed(&self) -> Result<Vec<Computer>, String> {
+        self.computers().map_err(Fail::text)
+    }
+
+    /// The waits and limits these links were made with.
+    pub fn times(&self) -> Times {
+        self.inner.times.clone()
     }
 
     /// Run the check of [`super::check`] with `program` in place of `ssh`.
@@ -411,9 +474,7 @@ impl Remotes {
 
     /// The computers of the file and their links.
     pub fn states(&self) -> Result<Vec<State>, String> {
-        let list = self.computers().map_err(|f| match f {
-            Fail::Config(t) | Fail::Down(t) | Fail::Unknown(t) => t,
-        })?;
+        let list = self.listed()?;
         Ok(list
             .into_iter()
             .map(|c| {
@@ -564,6 +625,73 @@ impl Remotes {
         if e.live.as_ref().is_some_and(|x| Arc::ptr_eq(x, l)) {
             e.retire();
         }
+    }
+
+    /// `GET /api/<rest>` of `name` as JSON, for the overview. The link is opened first
+    /// (under its own limits); the request and its answer then get `limit`. Any answer but
+    /// a 200 is its `error` text. The token stays in the link: no text here holds it.
+    pub async fn fetch_json(
+        &self,
+        name: &str,
+        rest: &str,
+        limit: Duration,
+    ) -> Result<serde_json::Value, String> {
+        self.get(name).await.map_err(Fail::text)?;
+        let late = || format!("{name}: no answer in time");
+        let call = async {
+            let res = self
+                .forward(
+                    name,
+                    Method::GET,
+                    rest,
+                    None,
+                    &HeaderMap::new(),
+                    Body::empty(),
+                )
+                .await;
+            let status = res.status();
+            let body = axum::body::to_bytes(res.into_body(), REPLY_MAX)
+                .await
+                .map_err(|_| format!("{name}: the answer was cut off or too long"))?;
+            if status != StatusCode::OK {
+                let said = serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v["error"].as_str().map(String::from));
+                return Err(said.unwrap_or_else(|| format!("{name}: answered {status}")));
+            }
+            serde_json::from_slice(&body).map_err(|_| format!("{name}: the answer is not JSON"))
+        };
+        tokio::time::timeout(limit, call)
+            .await
+            .unwrap_or_else(|_| Err(late()))
+    }
+
+    /// `name`'s `/api/events` stream, for the overview. It ends when the link is closed and
+    /// keeps the link from idling while it is read. Opening the link has its own limits;
+    /// the answer then has to come within the fetch limit.
+    pub async fn follow_events(&self, name: &str) -> Result<axum::body::BodyDataStream, String> {
+        self.get(name).await.map_err(Fail::text)?;
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        let res = tokio::time::timeout(
+            self.inner.times.fetch_limit,
+            self.forward(name, Method::GET, "events", None, &h, Body::empty()),
+        )
+        .await
+        .map_err(|_| format!("{name}: no answer in time"))?;
+        if res.status() != StatusCode::OK {
+            let body = axum::body::to_bytes(res.into_body(), 64 << 10)
+                .await
+                .unwrap_or_default();
+            let said = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(String::from));
+            return Err(said.unwrap_or_else(|| format!("{name}: its event stream was refused")));
+        }
+        Ok(res.into_body().into_data_stream())
     }
 
     /// The link to `name` when one is open now; never opens one.
@@ -730,7 +858,7 @@ impl RemoteSocket {
 async fn janitor(inner: Weak<Inner>) {
     let every = {
         let Some(i) = inner.upgrade() else { return };
-        (i.idle / 4).clamp(Duration::from_millis(10), Duration::from_secs(30))
+        (i.times.idle / 4).clamp(Duration::from_millis(10), Duration::from_secs(30))
     };
     loop {
         tokio::time::sleep(every).await;
@@ -744,8 +872,8 @@ async fn janitor(inner: Weak<Inner>) {
                 continue;
             };
             let stale = e.live.as_ref().is_some_and(|l| {
-                let idle =
-                    l.streams.load(Ordering::SeqCst) == 0 && lock(&l.used).elapsed() >= i.idle;
+                let idle = l.streams.load(Ordering::SeqCst) == 0
+                    && lock(&l.used).elapsed() >= i.times.idle;
                 let gone = listed
                     .as_ref()
                     .is_some_and(|v| !v.iter().any(|c| *c == l.computer));

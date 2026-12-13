@@ -1,5 +1,7 @@
 //! Shared by the integration tests that run the built binary.
 
+pub mod remote;
+
 use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
