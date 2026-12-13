@@ -522,6 +522,7 @@ async fn supervise(inner: Arc<Inner>, cancel: CancellationToken) {
                     followers.insert(c.name.clone(), (c, token));
                 }
             }
+            inner.remotes.note_scan();
         }
         tokio::select! {
             () = cancel.cancelled() => break,

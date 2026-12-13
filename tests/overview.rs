@@ -352,6 +352,7 @@ use serde_json::{Value, json};
 struct Local {
     board: Board,
     fake: Option<Arc<Fake>>,
+    remotes: Option<Remotes>,
     _home: tempfile::TempDir,
     http: reqwest::Client,
 }
@@ -375,10 +376,12 @@ async fn local_with(file: Option<&str>, port: u16, t: Times) -> Local {
         }
         None => (None, None),
     };
+    let remotes_kept = remotes.clone();
     let board = board(LOCAL, remotes).await;
     Local {
         board,
         fake,
+        remotes: remotes_kept,
         _home: home,
         http: reqwest::Client::new(),
     }
@@ -426,14 +429,6 @@ struct Events {
 }
 
 impl Events {
-    /// Read and drop everything that arrives until nothing has for `quiet`.
-    async fn drain(&mut self, quiet: Duration) {
-        self.seen.clear();
-        while let Ok(Some(Ok(b))) = tokio::time::timeout(quiet, self.body.next()).await {
-            let _ = self.parser.push(&b);
-        }
-    }
-
     /// Whether a `computer` event for `name` arrives within the wait.
     async fn until(&mut self, name: &str) -> bool {
         let want = json!({ "computer": name }).to_string();
@@ -568,8 +563,7 @@ async fn deleting_a_watched_computer_tells_the_watchers() {
         assert!(std::time::Instant::now() < end, "never connected");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // Earlier events (connecting, connected) must not count as the delete's.
-    ev.drain(Duration::from_millis(500)).await;
+    let scans = l.remotes.as_ref().unwrap().scans();
     let r = l
         .http
         .delete(l.url("/api/computers/mini"))
@@ -582,7 +576,11 @@ async fn deleting_a_watched_computer_tells_the_watchers() {
     // Closing the link alone makes the follower announce "mini", so the event does not
     // prove the rescan. The rescan drops the summary: with `computers.toml` unreadable the
     // overview falls back on the summaries it holds, and `mini` must not be among them.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let remotes = l.remotes.clone().unwrap();
+    assert!(
+        until(WAIT, || remotes.scans() > scans).await,
+        "the supervisor never rescanned"
+    );
     std::fs::write(l._home.path().join("computers.toml"), "not [valid").unwrap();
     let (_, v) = l.get("/api/overview").await;
     assert_eq!(

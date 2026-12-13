@@ -199,6 +199,8 @@ struct Inner {
     client: reqwest::Client,
     /// The `ssh` program the check runs (a test points it at a fake).
     ssh_program: Mutex<String>,
+    /// How many times the overview's supervisor finished reading `computers.toml`.
+    scans: std::sync::atomic::AtomicUsize,
 }
 
 /// The waits and limits of the links and of the overview that follows them.
@@ -316,6 +318,7 @@ impl Remotes {
             times,
             client,
             ssh_program: Mutex::new("ssh".into()),
+            scans: std::sync::atomic::AtomicUsize::new(0),
         });
         if tokio::runtime::Handle::try_current().is_ok() {
             tokio::spawn(janitor(Arc::downgrade(&inner)));
@@ -333,6 +336,19 @@ impl Remotes {
     /// The computers of the file, this Mac left out; the error is a text.
     pub fn listed(&self) -> Result<Vec<Computer>, String> {
         self.computers().map_err(Fail::text)
+    }
+
+    /// How many times the overview's supervisor has finished a pass over `computers.toml`
+    /// (a test waits on it to know a rescan ran).
+    pub fn scans(&self) -> usize {
+        self.inner.scans.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The overview's supervisor finished a pass.
+    pub(crate) fn note_scan(&self) {
+        self.inner
+            .scans
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The waits and limits these links were made with.
