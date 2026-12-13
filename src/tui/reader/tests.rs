@@ -28,7 +28,7 @@ fn output(seq: u64, text: &str) -> Event {
     }
 }
 
-fn app() -> App {
+pub(crate) fn app() -> App {
     let mut a = App::new();
     a.runs.insert(
         "W-1".into(),
@@ -53,7 +53,7 @@ fn app() -> App {
     a
 }
 
-fn saved(a: &App) -> Reader {
+pub(crate) fn saved(a: &App) -> Reader {
     Reader::open(a, "W-1", &row(StepState::Done, true, false), Part::Details)
 }
 

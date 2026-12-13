@@ -199,7 +199,7 @@ pub(crate) fn enter() -> io::Result<(TermGuard, bool)> {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             restore();
-            // `exit` runs no destructors, so the ssh tunnels are stopped here.
+            // `exit` runs no destructors, so any ssh tunnel left is stopped here.
             crate::computers::tunnel::kill_all();
             previous(info);
             // A panic in a background task must not leave the loop running on a restored screen.
@@ -487,6 +487,15 @@ fn stop_board(events: &JoinHandle<()>, streams: &mut Streams) {
         h.abort();
     }
     streams.clear();
+}
+
+/// The board's computer went off: its events and live streams stop, and the reader closes,
+/// so nothing of the off computer stays on screen and none of its pages are asked for.
+fn board_went_off(ui: &mut Ui, events: &JoinHandle<()>, streams: &mut Streams) {
+    stop_board(events, streams);
+    if matches!(ui.overlay, Some(Overlay::Reader(_))) {
+        ui.overlay = None;
+    }
 }
 
 /// Show board `c`: the old board's events and live streams stop, the app forgets the old
@@ -1038,7 +1047,7 @@ async fn event_loop(
         }
         // The board's computer went off (nothing of it is followed) or came back.
         if app.off && board_live {
-            stop_board(&events, &mut streams);
+            board_went_off(&mut ui, &events, &mut streams);
             board_live = false;
             reload_inflight = false;
             keep_results(&mut rx, &mut app, &mut ui);
@@ -1558,6 +1567,42 @@ mod tests {
         start_overview(&base, &tx, &mut fetch, &mut dirty);
         assert!(!dirty, "the one more fetch started");
         fetch.unwrap().abort();
+    }
+
+    #[tokio::test]
+    async fn going_off_closes_the_reader_and_stops_the_board() {
+        let a = crate::tui::reader::tests::app();
+        let mut ui = Ui {
+            overlay: Some(Overlay::Reader(Box::new(crate::tui::reader::tests::saved(
+                &a,
+            )))),
+            ..Ui::default()
+        };
+        let events = tokio::spawn(std::future::pending::<()>());
+        let mut streams: Streams = BTreeMap::new();
+        let live = tokio::spawn(std::future::pending::<()>());
+        let live_abort = live.abort_handle();
+        streams.insert("p/T-1".into(), (Status::Working, live));
+        board_went_off(&mut ui, &events, &mut streams);
+        assert!(
+            ui.overlay.is_none(),
+            "the off computer's transcript is not shown"
+        );
+        assert!(streams.is_empty());
+        let gone = tokio::time::timeout(Duration::from_secs(5), async {
+            while !(events.is_finished() && live_abort.is_finished()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(gone.is_ok(), "the board's streams were stopped");
+        // another overlay (not the board's data) stays
+        let mut ui = Ui {
+            overlay: Some(Overlay::Keys),
+            ..Ui::default()
+        };
+        board_went_off(&mut ui, &events, &mut streams);
+        assert!(matches!(ui.overlay, Some(Overlay::Keys)));
     }
 
     #[tokio::test]
