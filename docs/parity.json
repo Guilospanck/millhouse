@@ -405,9 +405,9 @@
       "web": "web/src/lib/layout.ts"
     },
     {
-      "rule": "computer switch (computer <name> in the jump box)",
-      "rust": "src/tui/forms.rs",
-      "web": "web/src/lib/jump.ts"
+      "rule": "computer <name> in the jump box selects its first project",
+      "rust": "src/tui/actions/overlays.rs",
+      "web": "web/src/App.svelte"
     },
     {
       "rule": "add computer form and its check",
@@ -415,7 +415,7 @@
       "web": "web/src/lib/computer.ts"
     },
     {
-      "rule": "left part (computer row, projects, their agents, token rows)",
+      "rule": "left part (a group per computer with its state, projects, their agents, token rows)",
       "rust": "src/tui/view/left.rs",
       "web": "web/src/lib/left.ts"
     },
@@ -423,6 +423,21 @@
       "rule": "bottom line (counts, computer, the selected part's keys)",
       "rust": "src/tui/view/bottom.rs",
       "web": "web/src/lib/status-line.ts"
+    },
+    {
+      "rule": "bottom line counts across computers",
+      "rust": "src/tui/view/bottom.rs",
+      "web": "web/src/lib/status-line.ts"
+    },
+    {
+      "rule": "next needs you across computers",
+      "rust": "src/tui/state.rs",
+      "web": "web/src/lib/needs-you.ts"
+    },
+    {
+      "rule": "group header words",
+      "rust": "src/computers/overview.rs",
+      "web": "web/src/lib/left.ts"
     },
     {
       "rule": "board lanes (needs you with blocked, working, queued, in review, backlog, done)",
