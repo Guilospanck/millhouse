@@ -322,7 +322,8 @@ impl Api {
     /// server. This Mac is a plain copy.
     pub fn for_computer(&self, name: &str) -> Api {
         let mut api = self.clone();
-        api.relay = (name != THIS_MAC).then(|| (name.to_string(), encode_name(name)));
+        api.relay =
+            (name != THIS_MAC).then(|| (name.to_string(), crate::computers::remotes::encode(name)));
         api
     }
 
@@ -823,19 +824,6 @@ impl SseParser {
     }
 }
 
-/// A computer's name as one path segment: every byte but the unreserved ones as `%XX`.
-fn encode_name(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 /// What the live stream of one ticket resumes from.
 #[derive(Default)]
 struct Resume {
@@ -875,13 +863,7 @@ fn with_query(path: &str, query: &[(String, String)]) -> String {
         out.push(if i == 0 { '?' } else { '&' });
         out.push_str(k);
         out.push('=');
-        for b in v.bytes() {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                out.push(char::from(b));
-            } else {
-                out.push_str(&format!("%{b:02X}"));
-            }
-        }
+        out.push_str(&crate::computers::remotes::encode(v));
     }
     out
 }
