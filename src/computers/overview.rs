@@ -32,6 +32,10 @@ use tokio_util::sync::CancellationToken;
 pub const REBUILD_EVERY: Duration = Duration::from_millis(500);
 /// The limit of one request to another computer's server.
 pub const FETCH_LIMIT: Duration = Duration::from_secs(5);
+/// How long a computer's event stream may send nothing before its link counts as broken:
+/// about 2.5 times the server's 15 s keep-alive, so a computer that dropped off the network
+/// stops showing as up well before the reconnect waits' 60 s.
+pub const SILENCE: Duration = Duration::from_secs(40);
 /// How often `computers.toml` is read again while watched.
 pub const RESCAN_EVERY: Duration = Duration::from_secs(1);
 /// The largest answer read from another computer's server.

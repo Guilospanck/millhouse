@@ -18,7 +18,7 @@
 //! The overview ([`super::overview`]) reads the same links with [`Remotes::fetch_json`] and
 //! [`Remotes::follow_events`], under the same rules.
 
-use super::overview::{FETCH_LIMIT, REBUILD_EVERY, REPLY_MAX, RESCAN_EVERY};
+use super::overview::{FETCH_LIMIT, REBUILD_EVERY, REPLY_MAX, RESCAN_EVERY, SILENCE};
 use super::{Computer, THIS_MAC, fetch_token, load, open_remote};
 use crate::backoff::Backoff;
 use axum::body::Body;
@@ -221,12 +221,14 @@ pub struct Times {
 
 impl Default for Times {
     fn default() -> Self {
+        let mut backoff = Backoff::default();
+        backoff.idle = SILENCE;
         Times {
             idle: IDLE,
             rebuild_every: REBUILD_EVERY,
             fetch_limit: FETCH_LIMIT,
             rescan_every: RESCAN_EVERY,
-            backoff: Backoff::default(),
+            backoff,
         }
     }
 }
@@ -1056,6 +1058,17 @@ pub fn upstream_path(method: &Method, rest: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_silent_overview_stream_is_dropped_within_three_keep_alives() {
+        // a remote's event stream sends a keep-alive every 15 s (axum's default)
+        let keep_alive = Duration::from_secs(15);
+        let silence = Times::default().backoff.idle;
+        assert!(
+            silence > 2 * keep_alive && silence < 3 * keep_alive,
+            "{silence:?}"
+        );
+    }
 
     #[test]
     fn paths_are_checked_and_encoded_again() {
