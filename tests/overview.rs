@@ -341,3 +341,240 @@ async fn no_summary_or_error_holds_the_remote_token() {
     assert!(!text.contains(REMOTE), "{text}");
     assert!(!text.contains("wrong"), "{text}");
 }
+
+// ---- the routes of this Mac's server ----
+
+use common::remote::{Board, LOCAL};
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+
+/// This Mac's server over `file`'s computers (`None`: no computers at all).
+struct Local {
+    board: Board,
+    fake: Option<Arc<Fake>>,
+    _home: tempfile::TempDir,
+    http: reqwest::Client,
+}
+
+async fn local(file: Option<&str>, port: u16, fetch_limit: Duration) -> Local {
+    let home = tempfile::tempdir().unwrap();
+    let (remotes, fake) = match file {
+        Some(file) => {
+            std::fs::write(home.path().join("computers.toml"), file).unwrap();
+            let fake = Fake::new(port);
+            let r = Remotes::with_times(
+                home.path().to_path_buf(),
+                Arc::new(FakeConnector(fake.clone())),
+                times(fetch_limit),
+            );
+            (Some(r), Some(fake))
+        }
+        None => (None, None),
+    };
+    let board = board(LOCAL, remotes).await;
+    Local {
+        board,
+        fake,
+        _home: home,
+        http: reqwest::Client::new(),
+    }
+}
+
+impl Local {
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.board.port)
+    }
+
+    async fn get(&self, path: &str) -> (u16, Value) {
+        let r = self
+            .http
+            .get(self.url(path))
+            .bearer_auth(LOCAL)
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn stream(&self) -> Events {
+        let r = self
+            .http
+            .get(self.url("/api/overview/events"))
+            .bearer_auth(LOCAL)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        Events {
+            body: Box::pin(r.bytes_stream()),
+            parser: millhouse::tui::client::SseParser::default(),
+            seen: vec![],
+        }
+    }
+}
+
+struct Events {
+    body: std::pin::Pin<
+        Box<dyn futures_util::Stream<Item = reqwest::Result<axum::body::Bytes>> + Send>,
+    >,
+    parser: millhouse::tui::client::SseParser,
+    seen: Vec<String>,
+}
+
+impl Events {
+    /// Whether a `computer` event for `name` arrives within the wait.
+    async fn until(&mut self, name: &str) -> bool {
+        let want = json!({ "computer": name }).to_string();
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if self.seen.contains(&want) {
+                    self.seen.retain(|d| d != &want);
+                    return true;
+                }
+                let Some(Ok(b)) = self.body.next().await else {
+                    return false;
+                };
+                for e in self.parser.push(&b).unwrap() {
+                    if e.event.as_deref() == Some("computer") {
+                        self.seen.push(e.data);
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
+    }
+}
+
+fn names(v: &Value) -> Vec<String> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+const BA: &str =
+    "[[computers]]\nname = \"b\"\nssh = \"me@b\"\n\n[[computers]]\nname = \"a\"\nssh = \"me@a\"\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overview_lists_this_mac_first_then_the_file_order() {
+    let l = local(Some(BA), 1, Duration::from_millis(300)).await;
+    let (s, v) = l.get("/api/overview").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(names(&v), ["this Mac", "b", "a"]);
+    assert_eq!(v[0]["state"], "local");
+    assert_eq!(v[0]["projects"][0]["name"], "web");
+    assert!(v[0]["seen"].is_string());
+    assert_eq!(v[1]["state"], "idle");
+    // Listing opens no link.
+    assert_eq!(l.fake.as_ref().unwrap().connects.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overview_routes_need_the_token_and_our_origin() {
+    let l = local(Some(MINI), 1, Duration::from_millis(300)).await;
+    for path in ["/api/overview", "/api/overview/events"] {
+        let r = l.http.get(l.url(path)).send().await.unwrap();
+        assert_eq!(r.status(), 401, "{path}");
+        let r = l
+            .http
+            .get(l.url(path))
+            .bearer_auth(LOCAL)
+            .header("origin", "http://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "{path} origin");
+        let r = l
+            .http
+            .get(l.url(path))
+            .bearer_auth(LOCAL)
+            .header("host", "evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "{path} host");
+        let r = l
+            .http
+            .get(l.url(path))
+            .bearer_auth(LOCAL)
+            .header("origin", format!("http://127.0.0.1:{}", l.board.port))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{path} ours");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_overview_stream_starts_the_links_and_names_changes() {
+    let remote = board(REMOTE, None).await;
+    let l = local(Some(MINI), remote.port, Duration::from_millis(300)).await;
+    let fake = l.fake.clone().unwrap();
+    assert_eq!(fake.connects.load(Ordering::SeqCst), 0);
+    let mut ev = l.stream().await;
+    assert!(ev.until("mini").await);
+    assert!(fake.connects.load(Ordering::SeqCst) > 0);
+    ticket(&l.board.store, "Here");
+    let _ = l.board.changes.send(());
+    assert!(ev.until("this Mac").await);
+    let (_, v) = l.get("/api/overview").await;
+    assert_eq!(v[1]["state"], "connected", "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overview_answers_at_once_while_a_computer_hangs() {
+    let slow = "[[computers]]\nname = \"slow\"\nssh = \"me@slow\"\n";
+    let l = local(Some(slow), hung_server().await, Duration::from_secs(30)).await;
+    let _ev = l.stream().await;
+    let (s, v) = tokio::time::timeout(Duration::from_secs(1), l.get("/api/overview"))
+        .await
+        .expect("the overview waited for a hung computer");
+    assert_eq!(s, 200);
+    assert_eq!(names(&v), ["this Mac", "slow"]);
+    assert!(
+        ["connecting", "idle"].contains(&v[1]["state"].as_str().unwrap()),
+        "{v}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_watched_computer_tells_the_watchers() {
+    let remote = board(REMOTE, None).await;
+    let l = local(Some(MINI), remote.port, Duration::from_millis(300)).await;
+    let mut ev = l.stream().await;
+    assert!(ev.until("mini").await);
+    let end = std::time::Instant::now() + WAIT;
+    while get_state(&l).await != "connected" {
+        assert!(std::time::Instant::now() < end, "never connected");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let r = l
+        .http
+        .delete(l.url("/api/computers/mini"))
+        .bearer_auth(LOCAL)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(ev.until("mini").await);
+    let (_, v) = l.get("/api/overview").await;
+    assert_eq!(names(&v), ["this Mac"]);
+}
+
+async fn get_state(l: &Local) -> String {
+    let (_, v) = l.get("/api/overview").await;
+    v[1]["state"].as_str().unwrap_or("").to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_remotes_the_overview_is_this_mac_only() {
+    let l = local(None, 1, Duration::from_millis(300)).await;
+    let (s, v) = l.get("/api/overview").await;
+    assert_eq!(s, 200);
+    assert_eq!(names(&v), ["this Mac"]);
+    let mut ev = l.stream().await;
+    let _ = l.board.changes.send(());
+    assert!(ev.until("this Mac").await);
+}

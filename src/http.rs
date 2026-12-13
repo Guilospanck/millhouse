@@ -2,7 +2,9 @@
 //! client (no token). Every error body is JSON `{"error": "..."}`.
 
 use crate::board::Board;
+use crate::computers::THIS_MAC;
 use crate::computers::file::NewComputer;
+use crate::computers::overview::{LinkState, Overview, Summary, summarize};
 use crate::computers::remotes::Remotes;
 use crate::follow::seq_of;
 use crate::live::Event as LiveEvent;
@@ -231,6 +233,8 @@ struct AppState {
     /// The other computers of `computers.toml` and the links to them; none when the
     /// server does not offer them.
     remotes: Option<Remotes>,
+    /// The overview of the other computers, built from `remotes`.
+    overview: Option<Overview>,
 }
 
 /// Run blocking store work off the async threads.
@@ -461,8 +465,10 @@ pub fn router_with_terminals(
 /// [`router_with_terminals`] that can also show other computers' boards (`remotes`):
 /// `GET /api/computers` lists them, `POST /api/computers` adds one (after a check over
 /// ssh), `DELETE /api/computers/{name}` removes one, `/api/computers/{name}/proxy/...`
-/// forwards the web page's requests to that computer's server, and
-/// `GET /ws/computers/{name}/terminal/{nonce}` its terminal websocket.
+/// forwards the web page's requests to that computer's server,
+/// `GET /ws/computers/{name}/terminal/{nonce}` its terminal websocket,
+/// `GET /api/overview` a summary of this Mac and of every other computer, and
+/// `GET /api/overview/events` the stream that names the computers whose summary changed.
 #[allow(clippy::too_many_arguments)]
 pub fn router_with_remotes(
     store: Store,
@@ -578,6 +584,8 @@ pub fn router_with_remotes(
             "/computers/{name}/proxy/{*rest}",
             axum::routing::any(proxy_computer),
         )
+        .route("/overview", get(overview_list))
+        .route("/overview/events", get(overview_events))
         .route("/mcp/calls", get(mcp_calls_list))
         .route("/cost/today", get(cost_today))
         .fallback(api_not_found)
@@ -594,6 +602,7 @@ pub fn router_with_remotes(
             max_concurrent,
             mcp_calls: calls,
             terminals: terminals.clone(),
+            overview: remotes.clone().map(Overview::new),
             remotes: remotes.clone(),
         });
     // Stateless: a fresh handler per request, no sessions kept.
@@ -744,12 +753,29 @@ async fn list_tickets(
     State(s): State<AppState>,
     ApiQuery(f): ApiQuery<Filter>,
 ) -> Result<Response, ApiError> {
-    let entries = blocking(move || Ok(s.store.list(&f))).await?;
-    Ok(Json(entries).into_response())
+    Ok(Json(tickets_json(&s, f).await?).into_response())
+}
+
+/// The tickets of the board that match `f`, as `GET /api/tickets` lists them.
+async fn tickets_json(s: &AppState, f: Filter) -> Result<serde_json::Value, ApiError> {
+    let store = s.store.clone();
+    let entries = blocking(move || Ok(store.list(&f))).await?;
+    serde_json::to_value(entries).map_err(|_| ApiError::internal())
 }
 
 async fn list_projects(State(s): State<AppState>) -> Result<Response, ApiError> {
-    Ok(Json(projects_of(&s)?.list().await).into_response())
+    // The route still answers 503 without a store of projects.
+    projects_of(&s)?;
+    Ok(Json(projects_json(&s).await?).into_response())
+}
+
+/// The projects as `GET /api/projects` lists them; none when the server has no store of
+/// projects.
+async fn projects_json(s: &AppState) -> Result<serde_json::Value, ApiError> {
+    match &s.projects {
+        Some(p) => serde_json::to_value(p.list().await).map_err(|_| ApiError::internal()),
+        None => Ok(serde_json::json!([])),
+    }
 }
 
 async fn create_project(
@@ -1768,6 +1794,10 @@ async fn remove_computer(
             }
         })?;
     r.close(&name).await;
+    // Watchers of the overview hear of it now, not at the next scan.
+    if let Some(o) = &s.overview {
+        o.rescan();
+    }
     Ok(Json(serde_json::json!({ "removed": name })))
 }
 
@@ -1829,6 +1859,10 @@ async fn remote_terminal_ws(
 /// Dollars per UTC hour today: saved steps by their run's start, plus what the running
 /// steps have used so far, in the current hour.
 async fn cost_today(State(s): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    Ok(Json(cost_json(&s).await?))
+}
+
+async fn cost_json(s: &AppState) -> Result<serde_json::Value, ApiError> {
     let now = time::OffsetDateTime::now_utc();
     let day = format!(
         "{:04}{:02}{:02}",
@@ -1847,12 +1881,16 @@ async fn cost_today(State(s): State<AppState>) -> Result<Json<serde_json::Value>
         .iter()
         .map(|(_, p)| p.spent_usd)
         .sum::<f64>();
-    Ok(Json(serde_json::json!({
+    Ok(serde_json::json!({
         "total_usd": hours.iter().sum::<f64>(), "hours": hours
-    })))
+    }))
 }
 
 async fn runner_status(State(s): State<AppState>) -> Json<serde_json::Value> {
+    Json(runner_json(&s))
+}
+
+fn runner_json(s: &AppState) -> serde_json::Value {
     let (running, reason) = s.runner.snapshot();
     let steps = s.runner.steps();
     // A run waiting before its first step has no step progress: only its id and why.
@@ -1895,10 +1933,10 @@ async fn runner_status(State(s): State<AppState>) -> Json<serde_json::Value> {
         .into_iter()
         .map(|(id, c)| (id, serde_json::to_value(c).unwrap_or_default()))
         .collect();
-    Json(serde_json::json!({
+    serde_json::json!({
         "running": running, "reason": reason, "tickets": tickets, "paused": paused,
         "chat": chat
-    }))
+    })
 }
 
 /// Server-sent events: one `changed` event per message on the change channel (a
@@ -1922,6 +1960,127 @@ async fn events(State(s): State<AppState>) -> Sse<impl Stream<Item = Result<Even
         .merge(moves)
         .map(|data| Ok(Event::default().event("changed").data(data)));
     Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+/// This Mac's summary, from the same bodies the routes answer with.
+async fn local_summary(s: &AppState) -> Summary {
+    let null = serde_json::Value::Null;
+    let projects = projects_json(s).await.unwrap_or_else(|_| null.clone());
+    let tickets = tickets_json(s, Filter::default())
+        .await
+        .unwrap_or_else(|_| null.clone());
+    let cost = cost_json(s).await.ok();
+    let mut sum = summarize(
+        THIS_MAC,
+        &projects,
+        &tickets,
+        &runner_json(s),
+        cost.as_ref(),
+    );
+    sum.state = LinkState::Local;
+    sum.seen = rfc3339(time::OffsetDateTime::now_utc());
+    sum
+}
+
+/// This Mac, then every other computer of `computers.toml` in the file's order.
+async fn overview_list(
+    State(s): State<AppState>,
+    allowed: Option<Extension<AllowedHosts>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<Summary>>, ApiError> {
+    check_origin(&headers, allowed.as_ref())?;
+    let mut all = vec![local_summary(&s).await];
+    if let Some(o) = &s.overview {
+        all.extend(o.summaries());
+    }
+    Ok(Json(all))
+}
+
+fn computer_event(name: &str) -> Event {
+    Event::default()
+        .event("computer")
+        .data(serde_json::json!({ "computer": name }).to_string())
+}
+
+/// Server-sent events that keep the overview live while they are open: one `computer`
+/// event, with data `{"computer":"<name>"}`, for each computer whose summary changed. This
+/// Mac's changes (the sources of `events`) are sent at most once per rebuild interval, the
+/// last change of a burst at the end of its window. A receiver that lagged gets one event
+/// for every computer of the list now.
+async fn overview_events(
+    State(s): State<AppState>,
+    allowed: Option<Extension<AllowedHosts>>,
+    headers: HeaderMap,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    check_origin(&headers, allowed.as_ref())?;
+    let every = match &s.remotes {
+        Some(r) => r.times().rebuild_every,
+        None => crate::computers::overview::REBUILD_EVERY,
+    };
+    let overview = s.overview.clone();
+    // Subscribed before the stream is returned: nothing between is missed.
+    let mut theirs = overview.as_ref().map(Overview::changes);
+    let watch = overview.as_ref().map(Overview::watch);
+    let steps = WatchStream::from_changes(s.runner.step_changes()).map(|()| ());
+    let moves = BroadcastStream::new(s.store.moves()).map(|_| ());
+    let mut mine = Box::pin(
+        BroadcastStream::new(s.changes.subscribe())
+            .map(|_| ())
+            .merge(steps)
+            .merge(moves),
+    );
+    let (tx, rx) = mpsc::channel::<String>(64);
+    // The task holds the watch; it ends, and the watch with it, when the client leaves.
+    tokio::spawn(async move {
+        let _watch = watch;
+        let mut next_allowed = tokio::time::Instant::now();
+        let mut pending = false;
+        loop {
+            let names: Vec<String> = tokio::select! {
+                () = tx.closed() => return,
+                () = tokio::time::sleep_until(next_allowed), if pending => {
+                    pending = false;
+                    next_allowed = tokio::time::Instant::now() + every;
+                    vec![THIS_MAC.to_string()]
+                }
+                c = mine.next() => {
+                    if c.is_none() {
+                        return;
+                    }
+                    if tokio::time::Instant::now() >= next_allowed {
+                        next_allowed = tokio::time::Instant::now() + every;
+                        vec![THIS_MAC.to_string()]
+                    } else {
+                        pending = true;
+                        vec![]
+                    }
+                }
+                r = async {
+                    match theirs.as_mut() {
+                        Some(t) => Some(t.recv().await),
+                        None => std::future::pending().await,
+                    }
+                } => match r {
+                    Some(Ok(name)) => vec![name],
+                    Some(Err(RecvError::Lagged(_))) => {
+                        let mut all = vec![THIS_MAC.to_string()];
+                        if let Some(o) = &overview {
+                            all.extend(o.summaries().into_iter().map(|s| s.name));
+                        }
+                        all
+                    }
+                    Some(Err(RecvError::Closed)) | None => return,
+                },
+            };
+            for n in names {
+                if tx.send(n).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    let stream = ReceiverStream::new(rx).map(|n| Ok(computer_event(&n)));
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 #[cfg(test)]
@@ -1958,6 +2117,16 @@ mod tests {
     }
 
     const TOKEN: &str = "test-token";
+
+    #[test]
+    fn overview_routes_are_not_forwarded() {
+        use crate::computers::remotes::upstream_path;
+        assert_eq!(upstream_path(&axum::http::Method::GET, "overview"), None);
+        assert_eq!(
+            upstream_path(&axum::http::Method::GET, "overview/events"),
+            None
+        );
+    }
 
     /// A router over a store whose only registered project is `bob`.
     fn bob_app() -> (tempfile::TempDir, Router) {
