@@ -28,12 +28,14 @@ impl<A: ApiLike> Actor<A> {
             // any key closes the list
             Overlay::Keys => {}
             Overlay::PlaybookError {
+                computer,
                 project,
                 text,
                 error,
                 confirm_discard,
             } => {
                 let again = |confirm_discard| Overlay::PlaybookError {
+                    computer: computer.clone(),
                     project: project.clone(),
                     text: text.clone(),
                     error: error.clone(),
@@ -48,8 +50,9 @@ impl<A: ApiLike> Actor<A> {
                 }
                 match k.code {
                     KeyCode::Enter | KeyCode::Char('r') => ui.jobs.push(Job::EditPlaybook {
+                        computer,
                         project,
-                        text: Some(text),
+                        text,
                     }),
                     KeyCode::Char('d') => {}
                     KeyCode::Esc => ui.overlay = Some(again(true)),
@@ -230,16 +233,20 @@ impl<A: ApiLike> Actor<A> {
                 FormOut::None => ui.overlay = Some(Overlay::Ticket(f)),
                 FormOut::Cancel => {}
                 FormOut::Submit => {
+                    let form = ui.form_sends + 1;
                     let call = match &f.id {
                         Some(id) => f.to_patch().map(|patch| Call::Patch {
                             id: id.clone(),
                             patch,
+                            form,
                         }),
-                        None => f.to_new().map(|new| Call::Create { new }),
+                        None => f.to_new().map(|new| Call::Create { new, form }),
                     };
                     match call {
                         Ok(call) => {
                             ask(app, ui, call);
+                            ui.form_sends = form;
+                            f.sent = form;
                             f.sending = true;
                             f.error = None;
                         }

@@ -796,6 +796,7 @@ mod tests {
     #[test]
     fn the_failed_save_box_names_the_error_and_the_keys() {
         let o = Overlay::PlaybookError {
+            computer: "mini".into(),
             project: "x".into(),
             text: "t".into(),
             error: "line 3: bad key\nmore detail".into(),
@@ -807,6 +808,7 @@ mod tests {
         assert!(s.contains("more detail"), "{s}");
         assert!(s.contains("enter/r reopen the editor  d discard"), "{s}");
         let o = Overlay::PlaybookError {
+            computer: "mini".into(),
             project: "x".into(),
             text: "t".into(),
             error: "e".into(),
@@ -823,6 +825,7 @@ mod tests {
         ] {
             let error = crate::playbooks::parse("p.toml", text).expect_err("must not parse");
             let o = Overlay::PlaybookError {
+                computer: "mini".into(),
                 project: "x".into(),
                 text: text.into(),
                 error: error.clone(),

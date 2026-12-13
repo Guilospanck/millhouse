@@ -787,6 +787,75 @@ async fn a_refused_move_keeps_the_form_open_with_the_reason() {
     assert_eq!(f.app.ticket.as_deref(), Some("T-6"));
 }
 
+/// Take the queued calls out of the jobs, without running them.
+fn take_calls(f: &mut Fix) -> Vec<(u64, Call)> {
+    let (calls, rest): (Vec<Job>, Vec<Job>) = std::mem::take(&mut f.ui.jobs)
+        .into_iter()
+        .partition(|j| matches!(j, Job::Call { .. }));
+    f.ui.jobs = rest;
+    calls
+        .into_iter()
+        .filter_map(|j| match j {
+            Job::Call { r#gen, call } => Some((r#gen, call)),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn apply_calls(f: &mut Fix, calls: Vec<(u64, Call)>) {
+    for (r#gen, call) in calls {
+        let result = run_call(&&f.fake, &call).await;
+        called(&mut f.app, &mut f.ui, call, result, r#gen, f.now);
+    }
+}
+
+/// Send ticket A, close its form with `esc`, then open and send ticket B.
+async fn two_forms_in_flight(f: &mut Fix) -> (Vec<(u64, Call)>, Vec<(u64, Call)>) {
+    f.key(KeyCode::Char('N')).await;
+    f.type_str("A").await;
+    f.key(KeyCode::Enter).await;
+    let a = take_calls(f);
+    f.key(KeyCode::Esc).await;
+    assert!(f.ui.overlay.is_none());
+    f.key(KeyCode::Char('N')).await;
+    f.type_str("B").await;
+    f.key(KeyCode::Enter).await;
+    let b = take_calls(f);
+    assert_eq!((a.len(), b.len()), (1, 1));
+    (a, b)
+}
+
+fn form_b(f: &Fix) -> &crate::tui::forms::TicketForm {
+    match &f.ui.overlay {
+        Some(Overlay::Ticket(form)) => form,
+        _ => panic!("form B is gone"),
+    }
+}
+
+#[tokio::test]
+async fn a_refused_earlier_form_leaves_the_open_form_sending() {
+    let mut f = fix();
+    let (a, _b) = two_forms_in_flight(&mut f).await;
+    f.fake.fail_with(Some(400), "A refused");
+    apply_calls(&mut f, a).await;
+    let form = form_b(&f);
+    assert!(form.sending, "B's create is still out");
+    assert_eq!(form.error, None);
+    assert_eq!(form.title, "B");
+    assert_eq!(f.flash().as_deref(), Some("A refused"));
+}
+
+#[tokio::test]
+async fn an_earlier_form_that_succeeds_does_not_close_the_open_form() {
+    let mut f = fix();
+    let (a, b) = two_forms_in_flight(&mut f).await;
+    apply_calls(&mut f, a).await;
+    assert_eq!(form_b(&f).title, "B");
+    assert!(form_b(&f).sending);
+    apply_calls(&mut f, b).await;
+    assert!(f.ui.overlay.is_none(), "B's own answer closes B");
+}
+
 #[tokio::test]
 async fn new_project_form_creates_or_adds() {
     let mut f = fix();
@@ -3136,8 +3205,9 @@ async fn e_on_a_project_edits_its_playbook() {
     assert_eq!(
         f.ui.jobs,
         vec![Job::EditPlaybook {
+            computer: f.app.computer.clone(),
             project: "x".into(),
-            text: Some("steps of x".into())
+            text: "steps of x".into()
         }]
     );
     assert!(f.ui.overlay.is_none());
@@ -3165,6 +3235,7 @@ async fn e_on_the_board_still_opens_the_ticket_form() {
 
 fn playbook_error(text: &str) -> Overlay {
     Overlay::PlaybookError {
+        computer: "mini".into(),
         project: "x".into(),
         text: text.into(),
         error: "line 3: bad".into(),
@@ -3182,8 +3253,9 @@ async fn failed_save_reopens_with_the_edited_text() {
         assert_eq!(
             f.ui.jobs,
             vec![Job::EditPlaybook {
+                computer: "mini".into(),
                 project: "x".into(),
-                text: Some("T2".into())
+                text: "T2".into()
             }]
         );
     }
@@ -4041,16 +4113,82 @@ async fn playbook_edit_fetches_the_text_in_a_task() {
     assert_eq!(
         f.ui.jobs,
         [Job::EditPlaybook {
+            computer: f.app.computer.clone(),
             project: "x".into(),
-            text: Some("steps".into())
+            text: "steps".into()
         }]
     );
+}
+
+fn save_of(computer: &str) -> Call {
+    Call::SavePlaybook {
+        computer: computer.into(),
+        project: "x".into(),
+        text: "T2".into(),
+    }
+}
+
+#[tokio::test]
+async fn a_refused_playbook_save_waits_for_the_open_box_to_close() {
+    let mut f = fix();
+    f.select("T-2");
+    f.key(KeyCode::Enter).await;
+    f.type_str("half").await;
+    f.fake.fail_with(Some(422), "line 3: bad");
+    let save = save_of(&f.app.computer.clone());
+    let refused = run_call(&&f.fake, &save).await;
+    let r#gen = f.app.board_gen;
+    called(&mut f.app, &mut f.ui, save, refused, r#gen, f.now);
+    match &f.ui.overlay {
+        Some(Overlay::Answer(b)) => assert_eq!(b.editor.lines(), ["half"]),
+        _ => panic!("the answer box was replaced"),
+    }
+    assert!(f.flash().is_some_and(|m| m.contains("playbook not saved")));
+    // `esc` twice closes the answer box; the refused playbook then opens
+    f.key(KeyCode::Esc).await;
+    f.key(KeyCode::Esc).await;
+    assert!(matches!(
+        &f.ui.overlay,
+        Some(Overlay::PlaybookError { text, error, .. }) if text == "T2" && error == "line 3: bad"
+    ));
+    assert!(f.ui.pending_playbook.is_none());
+}
+
+#[tokio::test]
+async fn a_playbook_save_that_returns_after_the_board_changed_keeps_the_text() {
+    let mut f = fix();
+    f.app.computer = "mini".into();
+    let old = f.app.board_gen;
+    f.app.go_off();
+    f.fake.fail_with(None, "mini: no answer in time");
+    let save = save_of("mini");
+    let failed = run_call(&&f.fake, &save).await;
+    called(&mut f.app, &mut f.ui, save, failed, old, f.now);
+    assert!(matches!(
+        &f.ui.overlay,
+        Some(Overlay::PlaybookError { computer, text, error, .. })
+            if computer == "mini" && text == "T2" && error == "mini: no answer in time"
+    ));
+    assert_eq!(
+        f.flash().as_deref(),
+        Some("playbook not saved: mini changed while it was saving")
+    );
+    // a save that did go through on its computer says so, and stores nothing on this board
+    let mut f = fix();
+    let old = f.app.board_gen;
+    f.app.go_off();
+    let save = save_of(&f.app.computer.clone());
+    let saved = run_call(&&f.fake, &save).await;
+    called(&mut f.app, &mut f.ui, save, saved, old, f.now);
+    assert_eq!(f.flash().as_deref(), Some("playbook saved"));
+    assert!(f.app.playbooks.is_empty() && f.ui.overlay.is_none());
 }
 
 #[tokio::test]
 async fn a_playbook_save_is_stored_or_reopened_from_called() {
     let mut f = fix();
     let save = Call::SavePlaybook {
+        computer: f.app.computer.clone(),
         project: "x".into(),
         text: "T2".into(),
     };
@@ -4063,7 +4201,7 @@ async fn a_playbook_save_is_stored_or_reopened_from_called() {
     called(&mut f.app, &mut f.ui, save, refused, 0, f.now);
     assert!(matches!(
         &f.ui.overlay,
-        Some(Overlay::PlaybookError { project, text, error, confirm_discard: false })
+        Some(Overlay::PlaybookError { project, text, error, confirm_discard: false, .. })
             if project == "x" && text == "T2" && error == "line 3: bad"
     ));
 }

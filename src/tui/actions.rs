@@ -193,7 +193,9 @@ pub enum Overlay {
     Reader(Box<super::reader::Reader>),
     /// A playbook save the server refused (or could not take): the edited text is kept here
     /// for a reopen.
+    /// A refused save of `computer`'s playbook of `project`, with the edited text.
     PlaybookError {
+        computer: String,
         project: String,
         text: String,
         error: String,
@@ -223,6 +225,21 @@ pub struct Ui {
     pub mcp_running: std::collections::BTreeSet<String>,
     /// Tickets whose token dialog opened on its own already: it opens once for each.
     pub token_seen: std::collections::BTreeSet<String>,
+    /// The last token given to a sent ticket form ([`TicketForm::sent`]).
+    pub form_sends: u64,
+    /// A refused playbook save that came back while another box was open: it opens when
+    /// that box closes, so neither the typing in the box nor the edited playbook is lost.
+    pub pending_playbook: Option<Overlay>,
+}
+
+impl Ui {
+    /// Open the refused playbook save that waited ([`Ui::pending_playbook`]) once no box
+    /// is open.
+    pub fn open_pending(&mut self) {
+        if self.overlay.is_none() {
+            self.overlay = self.pending_playbook.take();
+        }
+    }
 }
 
 /// A slow action that runs in the background so the screen and the keys stay alive. The UI
@@ -271,11 +288,13 @@ pub enum Job {
     /// `o` in the token dialog: open GitHub's token page in the browser.
     OpenLink { url: String },
     /// `e` on a project: its playbook in the owner's editor, with the text a
-    /// [`Call::PlaybookText`] fetched or the text of a refused save. `None` fetches the text
-    /// first. The UI loop runs it inline (it owns the terminal while the editor runs).
+    /// [`Call::PlaybookText`] fetched or the text of a refused save. The UI loop runs it
+    /// inline (it owns the terminal while the editor runs). The save goes to `computer`,
+    /// the playbook's own computer, whatever board is shown by then.
     EditPlaybook {
+        computer: String,
         project: String,
-        text: Option<String>,
+        text: String,
     },
     /// A request to the board's server that a key asked for. The UI loop runs it in a task
     /// and sends back a [`Msg::Called`]; `gen` is the board's generation when it was asked.
@@ -291,12 +310,15 @@ pub enum Call {
         id: String,
         text: String,
     },
+    /// `form` is the sending form's token ([`TicketForm::sent`]).
     Patch {
         id: String,
         patch: TicketPatch,
+        form: u64,
     },
     Create {
         new: NewTicket,
+        form: u64,
     },
     /// A card move: queue, unqueue, or a status (see [`run_call`]).
     Move {
@@ -317,7 +339,9 @@ pub enum Call {
     PlaybookText {
         project: String,
     },
+    /// Sent to `computer` (the playbook's own), not to the board's: see [`api_for`].
     SavePlaybook {
+        computer: String,
         project: String,
         text: String,
     },
@@ -346,14 +370,14 @@ pub async fn run_call<A: ApiLike>(api: &A, call: &Call) -> Result<CallOk, ApiErr
     };
     match call {
         Call::Answer { id, text } => api.answer(id, text).await.map(CallOk::Ticket),
-        Call::Patch { id, patch } => api.patch(id, patch).await.map(CallOk::Ticket),
-        Call::Create { new } => api.create(new).await.map(CallOk::Ticket),
+        Call::Patch { id, patch, .. } => api.patch(id, patch).await.map(CallOk::Ticket),
+        Call::Create { new, .. } => api.create(new).await.map(CallOk::Ticket),
         Call::Move { ticket, to } => run_move(api, ticket, *to).await.map(CallOk::Ticket),
         Call::HandBack { id } => api.hand_back(id).await.map(CallOk::Text),
         Call::AskBefore { id, on } => api.ask_before(id, *on).await.map(|()| CallOk::Unit),
         Call::RemovalPreview { project } => api.removal_preview(project).await.map(CallOk::Value),
         Call::PlaybookText { project } => api.playbook(project).await.and_then(as_value),
-        Call::SavePlaybook { project, text } => {
+        Call::SavePlaybook { project, text, .. } => {
             api.save_playbook(project, text).await.and_then(as_value)
         }
     }
@@ -390,6 +414,22 @@ pub fn called(
     r#gen: u64,
     now: Instant,
 ) {
+    // a playbook's save went to its own computer: its outcome holds for any board
+    if let Call::SavePlaybook {
+        computer,
+        project,
+        text,
+    } = call
+    {
+        return playbook_saved(
+            app,
+            ui,
+            (computer, project, text),
+            result,
+            r#gen == app.board_gen,
+            now,
+        );
+    }
     if r#gen != app.board_gen {
         if let Err(e) = result {
             app.set_flash(clean(&e.message), now);
@@ -416,8 +456,10 @@ pub fn called(
                 },
             }
         }
-        (Call::Patch { .. } | Call::Create { .. }, r) => {
-            let sending = matches!(&ui.overlay, Some(Overlay::Ticket(f)) if f.sending);
+        (Call::Patch { form, .. } | Call::Create { form, .. }, r) => {
+            // only the form that sent this call: one closed with `esc` is gone
+            let mine = |f: &TicketForm| f.sending && f.sent == form;
+            let sending = matches!(&ui.overlay, Some(Overlay::Ticket(f)) if mine(f));
             match r {
                 Ok(CallOk::Ticket(t)) => {
                     if sending {
@@ -429,7 +471,7 @@ pub fn called(
                 }
                 Ok(_) => {}
                 Err(e) => match &mut ui.overlay {
-                    Some(Overlay::Ticket(f)) if f.sending => {
+                    Some(Overlay::Ticket(f)) if mine(f) => {
                         f.sending = false;
                         f.error = Some(e.message);
                     }
@@ -490,35 +532,66 @@ pub fn called(
         (Call::PlaybookText { project }, r) => match r {
             Ok(CallOk::Value(v)) => match v.get("text").and_then(Value::as_str) {
                 Some(text) => ui.jobs.push(Job::EditPlaybook {
+                    computer: app.computer.clone(),
                     project,
-                    text: Some(text.to_string()),
+                    text: text.to_string(),
                 }),
                 None => app.set_flash("the playbook could not be read", now),
             },
             Ok(_) => app.set_flash("the playbook could not be read", now),
             Err(e) => app.set_flash(clean(&e.message), now),
         },
-        (Call::SavePlaybook { project, text }, r) => match r {
-            Ok(CallOk::Value(v)) => {
-                if let Ok(view) = serde_json::from_value::<PlaybookView>(v) {
-                    app.playbooks.insert(project, view);
-                }
-                app.set_flash("playbook saved", now);
+        // answered above
+        (Call::SavePlaybook { .. }, _) => {}
+    }
+}
+
+/// A playbook's save came back. `current` is false when the board changed meanwhile (another
+/// board, or its computer went off). A refused save keeps the edited text in the
+/// failed-save box, which waits for an open box to close instead of replacing it.
+fn playbook_saved(
+    app: &mut App,
+    ui: &mut Ui,
+    (computer, project, text): (String, String, String),
+    result: Result<CallOk, ApiErr>,
+    current: bool,
+    now: Instant,
+) {
+    let e = match result {
+        Ok(r) => {
+            if let (true, CallOk::Value(v)) = (current, r)
+                && let Ok(view) = serde_json::from_value::<PlaybookView>(v)
+            {
+                app.playbooks.insert(project, view);
             }
-            Ok(_) => app.set_flash("playbook saved", now),
-            Err(e) => {
-                // 422 is the parser's reason; any other failure also keeps the text.
-                if e.status != Some(422) {
-                    app.set_flash(clean(&e.message), now);
-                }
-                ui.overlay = Some(Overlay::PlaybookError {
-                    project,
-                    text,
-                    error: e.message,
-                    confirm_discard: false,
-                });
-            }
-        },
+            return app.set_flash("playbook saved", now);
+        }
+        Err(e) => e,
+    };
+    let name = clean(&computer);
+    if !current {
+        app.set_flash(
+            format!("playbook not saved: {name} changed while it was saving"),
+            now,
+        );
+    } else if e.status != Some(422) {
+        // 422 is the parser's reason, shown in the box; any other failure also keeps the text
+        app.set_flash(clean(&e.message), now);
+    }
+    let refused = Overlay::PlaybookError {
+        computer,
+        project,
+        text,
+        error: e.message,
+        confirm_discard: false,
+    };
+    if ui.overlay.is_none() {
+        ui.overlay = Some(refused);
+    } else {
+        if current {
+            app.set_flash("playbook not saved: it opens when this box closes", now);
+        }
+        ui.pending_playbook = Some(refused);
     }
 }
 
@@ -1038,7 +1111,8 @@ impl<A: ApiLike> Actor<A> {
             return;
         }
         if ui.overlay.is_some() {
-            return self.overlay_key(app, layout, ui, k, now).await;
+            self.overlay_key(app, layout, ui, k, now).await;
+            return ui.open_pending();
         }
         // `esc` during a card drag cancels the drag: the release then moves nothing
         if k.code == KeyCode::Esc && app.drag.is_some() && !app.in_session {

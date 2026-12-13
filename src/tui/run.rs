@@ -499,7 +499,7 @@ fn board_went_off(ui: &mut Ui, events: &JoinHandle<()>, streams: &mut Streams) {
 }
 
 /// Show board `c`: the old board's events and live streams stop, the app forgets the old
-/// board, and the open overlay closes. While `c`'s computer is on, its events are followed.
+/// board, and the open overlay closes (a refused playbook save stays). While `c`'s computer is on, its events are followed.
 /// Returns the board's `Api` (reaching `c`'s computer through this Mac's server, `base`),
 /// which the keys and the jobs use from then on.
 pub fn switch_board(
@@ -513,12 +513,26 @@ pub fn switch_board(
 ) -> Api {
     stop_board(events, streams);
     app.reset_board(&c);
-    ui.overlay = None;
+    // a refused playbook save is kept: its text is the owner's, and it is saved to its own
+    // computer (see `api_for`)
+    if !matches!(ui.overlay, Some(Overlay::PlaybookError { .. })) {
+        ui.overlay = None;
+    }
     let api = base.for_computer(&c.computer);
     if !app.off {
         *events = spawn_events(api.clone(), tx.clone());
     }
     api
+}
+
+/// The server `call` goes to: the board's (`board`), except a playbook's save, which goes
+/// to the playbook's own computer through this Mac's server (`base`), even when the board
+/// moved to another computer while the editor was open.
+fn api_for(call: &Call, board: &Api, base: &Api) -> Api {
+    match call {
+        Call::SavePlaybook { computer, .. } => base.for_computer(computer),
+        _ => board.clone(),
+    }
 }
 
 /// Start a fetch of the overview from this Mac's server (`base`) when one is wanted
@@ -851,8 +865,7 @@ fn start_over<B: ratatui::backend::Backend>(terminal: &mut Terminal<B>, backend:
 /// job; it waits on the editor, never on a server. Every decision before and after the
 /// suspend is in `exted` and the overlay, which have tests.
 async fn run_edit_playbook(
-    project: String,
-    text: String,
+    (computer, project, text): (String, String, String),
     app: &mut App,
     ui: &mut Ui,
     keys: &mut Option<EventStream>,
@@ -909,7 +922,11 @@ async fn run_edit_playbook(
         EditOutcome::Changed(text) => {
             ui.jobs.push(Job::Call {
                 r#gen: app.board_gen,
-                call: Call::SavePlaybook { project, text },
+                call: Call::SavePlaybook {
+                    computer,
+                    project,
+                    text,
+                },
             });
         }
     }
@@ -1062,9 +1079,11 @@ async fn event_loop(
         }
         start_overview(&base, &tx, &mut overview_fetch, &mut overview_dirty);
         mcp_tick(&mut ui, Instant::now());
+        // a box closed by a call's answer or a click: a refused playbook save may wait on it
+        ui.open_pending();
         for job in std::mem::take(&mut ui.jobs) {
             if let Job::Call { r#gen, call } = job {
-                let (api, tx) = (api.clone(), tx.clone());
+                let (api, tx) = (api_for(&call, &api, &base), tx.clone());
                 tokio::spawn(async move {
                     let result = run_call(&api, &call).await;
                     let _ = tx
@@ -1078,25 +1097,13 @@ async fn event_loop(
                 continue;
             }
             if let Job::EditPlaybook {
+                computer,
                 project,
-                text: None,
-            } = job
-            {
-                // the text is fetched first; its result starts the editor
-                ui.jobs.push(Job::Call {
-                    r#gen: app.board_gen,
-                    call: Call::PlaybookText { project },
-                });
-                continue;
-            }
-            if let Job::EditPlaybook {
-                project,
-                text: Some(text),
+                text,
             } = job
             {
                 run_edit_playbook(
-                    project,
-                    text,
+                    (computer, project, text),
                     &mut app,
                     &mut ui,
                     &mut keys,
@@ -1330,6 +1337,7 @@ pub async fn run(computer: Option<String>) -> io::Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::computers::THIS_MAC;
 
     #[test]
     fn after_the_editor_the_whole_frame_is_drawn_again() {
@@ -1543,6 +1551,60 @@ mod tests {
         assert!(gone.is_ok(), "the old board's streams were stopped");
         assert!(!events.is_finished(), "mini's events follow");
         events.abort();
+    }
+
+    #[test]
+    fn a_playbook_save_goes_to_its_own_computer() {
+        let base = Api::new(1, "t".into());
+        let board = base.for_computer(THIS_MAC);
+        let save = |computer: &str| Call::SavePlaybook {
+            computer: computer.into(),
+            project: "x".into(),
+            text: "t".into(),
+        };
+        assert_eq!(
+            api_for(&save("mini"), &board, &base).computer(),
+            Some("mini")
+        );
+        assert_eq!(api_for(&save(THIS_MAC), &board, &base).computer(), None);
+        let other = Call::PlaybookText {
+            project: "x".into(),
+        };
+        let on_mini = base.for_computer("mini");
+        assert_eq!(api_for(&other, &on_mini, &base).computer(), Some("mini"));
+    }
+
+    #[tokio::test]
+    async fn a_switch_keeps_a_refused_playbook_open() {
+        let base = Api::new(hung_server().await, "t".into());
+        let (tx, _rx) = mpsc::channel::<Msg>(16);
+        let mut app = App::new();
+        let mut ui = Ui {
+            overlay: Some(Overlay::PlaybookError {
+                computer: THIS_MAC.into(),
+                project: "x".into(),
+                text: "T2".into(),
+                error: "line 3: bad".into(),
+                confirm_discard: false,
+            }),
+            ..Ui::default()
+        };
+        let mut events = spawn_events(base.clone(), tx.clone());
+        let mut streams: Streams = BTreeMap::new();
+        switch_board(
+            mini_choice(),
+            &base,
+            &mut app,
+            &mut ui,
+            &mut events,
+            &mut streams,
+            &tx,
+        );
+        events.abort();
+        assert!(
+            matches!(&ui.overlay, Some(Overlay::PlaybookError { text, .. }) if text == "T2"),
+            "the edited playbook is kept"
+        );
     }
 
     #[tokio::test]
