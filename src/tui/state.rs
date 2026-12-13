@@ -2,7 +2,7 @@
 
 use super::agents::{AgentKey, Agents};
 use super::client::Msg;
-use super::toasts::{self, Toast, Toasts};
+use super::toasts::{self, Kind, Target, Toast, Toasts};
 use crate::computers::THIS_MAC;
 use crate::computers::overview::{LinkState, Summary};
 use crate::live::Event;
@@ -146,6 +146,9 @@ pub struct App {
     pub touched: HashMap<String, Instant>,
     /// Projects whose token expiry was already announced in this run.
     pub token_warned: HashSet<String>,
+    /// (computer, ticket) of the questions a board already toasted: the overview does not
+    /// toast them again after a switch. Dropped once the overview has them not asking.
+    pub asked_toasted: HashSet<(String, String)>,
     /// Whether the terminal window is in front, from focus events; `None` until one comes.
     pub focused: Option<bool>,
     /// The card being dragged on the board, copied from the mouse after each mouse event.
@@ -211,6 +214,7 @@ impl Default for App {
             toasts: Toasts::default(),
             touched: HashMap::new(),
             token_warned: HashSet::new(),
+            asked_toasted: HashSet::new(),
             focused: None,
             drag: None,
         }
@@ -250,6 +254,10 @@ impl App {
             &mut self.token_warned,
         ));
         for t in &new {
+            if let (Kind::NeedsYou, Target::Ticket(id)) = (&t.kind, &t.target) {
+                self.asked_toasted
+                    .insert((self.computer.clone(), id.clone()));
+            }
             self.toasts.push(t.clone(), now);
         }
         new
@@ -769,7 +777,25 @@ impl App {
     pub fn note_overview(&mut self, v: Vec<Summary>, now: Instant) -> Vec<Toast> {
         let old = std::mem::take(&mut self.overview);
         self.set_overview(v);
-        let new = toasts::overview_changes(&old, &self.overview, &self.computer);
+        let mut new = toasts::overview_changes(&old, &self.overview, &self.computer);
+        // a question a board toasted already (before a switch) is not news
+        new.retain(|t| match &t.target {
+            Target::Remote { computer, ticket } => !self
+                .asked_toasted
+                .contains(&(computer.clone(), ticket.clone())),
+            _ => true,
+        });
+        let overview = &self.overview;
+        let board = &self.computer;
+        self.asked_toasted.retain(|(computer, ticket)| {
+            computer == board
+                || overview.iter().any(|s| {
+                    &s.name == computer
+                        && s.agents
+                            .iter()
+                            .any(|a| &a.ticket == ticket && a.status == Status::NeedsYou)
+                })
+        });
         for t in &new {
             self.toasts.push(t.clone(), now);
         }
@@ -1367,6 +1393,53 @@ mod overview_tests {
         );
         assert_eq!(got.len(), 1);
         assert_eq!(a.toasts.shown(now).len(), 1);
+    }
+
+    #[test]
+    fn a_question_the_board_toasted_is_not_toasted_again_after_a_switch() {
+        use crate::computers::overview::AgentSummary;
+        use crate::tui::forms::tests::ticket;
+        let agent = |status| AgentSummary {
+            ticket: "api/T-1".into(),
+            project: "api".into(),
+            title: "t".into(),
+            status,
+            since: "2026-01-01T00:00:00Z".into(),
+            step: None,
+            index: None,
+            total: None,
+            attempt: None,
+            claude: false,
+            has_session: true,
+        };
+        let all = |status| {
+            vec![
+                summary(THIS_MAC, LinkState::Local, &["web"]),
+                Summary {
+                    agents: vec![agent(status)],
+                    ..summary("mini", LinkState::Connected, &["api"])
+                },
+            ]
+        };
+        let mut a = App::new();
+        a.chosen = true;
+        a.set_overview(all(Status::Working));
+        a.reset_board(&choice("mini", Some("api")));
+        let now = Instant::now();
+        let old = vec![ticket("api/T-1", "t", Status::Working)];
+        a.set_tickets(vec![ticket("api/T-1", "t", Status::NeedsYou)]);
+        assert_eq!(
+            a.note_changes(&old, false, now).len(),
+            1,
+            "the board toasts it"
+        );
+        // the board moves to this Mac before the overview has the question
+        a.reset_board(&choice(THIS_MAC, Some("web")));
+        let got = a.note_overview(all(Status::NeedsYou), now);
+        assert!(got.is_empty(), "{got:?}");
+        // asked again later: a toast again
+        a.note_overview(all(Status::Working), now);
+        assert_eq!(a.note_overview(all(Status::NeedsYou), now).len(), 1);
     }
 }
 

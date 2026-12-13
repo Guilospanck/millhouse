@@ -74,6 +74,30 @@ export function overviewChanges(old: Summary[], next: Summary[], board: string):
     })
 }
 
+const askedKey = (computer: string, ticket: string) => JSON.stringify([computer, ticket])
+
+/** Keeps the questions board `computer` toasted (`asked_toasted`), so the overview does not toast them again after a switch. */
+export function noteBoardAsked(asked: Set<string>, computer: string, toasts: Toast[]): void {
+  for (const t of toasts) {
+    if (t.kind === 'needs_you' && 'ticket' in t.target && !('computer' in t.target)) asked.add(askedKey(computer, t.target.ticket))
+  }
+}
+
+/**
+ * The overview's toasts without the questions a board toasted already (`note_overview`).
+ * A question is forgotten once `next` has it not asking (and its computer is not the board's),
+ * so a later ask toasts again.
+ */
+export function notToastedAgain(toasts: Toast[], asked: Set<string>, next: Summary[], board: string): Toast[] {
+  const out = toasts.filter((t) => !('computer' in t.target && asked.has(askedKey(t.target.computer, t.target.ticket))))
+  for (const k of [...asked]) {
+    const [computer, ticket] = JSON.parse(k) as [string, string]
+    const asking = next.some((s) => s.name === computer && s.agents.some((a) => a.ticket === ticket && a.status === 'needs_you'))
+    if (computer !== board && !asking) asked.delete(k)
+  }
+  return out
+}
+
 /** How a token with `days` days left is worded. */
 export function expiryPhrase(days: number): string {
   if (days <= 0) return 'expired'

@@ -21,7 +21,7 @@
   import { filterBySearch } from './lib/jump'
   import type { JumpAct, JumpItem } from './lib/jump'
   import { tokenForProject, tokenForTicket } from './lib/token-box'
-  import { announce, FLASH_LIFE, overviewChanges, removedToast, ToastQueue, tokenWarnings, unownedChanges } from './lib/toasts'
+  import { announce, FLASH_LIFE, noteBoardAsked, notToastedAgain, overviewChanges, removedToast, ToastQueue, tokenWarnings, unownedChanges } from './lib/toasts'
   import type { Toast } from './lib/toasts'
   import { touched } from './lib/own'
   import Toasts from './lib/Toasts.svelte'
@@ -1047,7 +1047,11 @@
       listed = true
       entries = list
       error = null
-      if (!first) pushToasts(unownedChanges(old, okOf(list), touched, Date.now()))
+      if (!first) {
+        const news = unownedChanges(old, okOf(list), touched, Date.now())
+        noteBoardAsked(boardAsked, shown, news)
+        pushToasts(news)
+      }
       if (pendingTicket !== null) {
         const t = okOf(list).find((x) => x.id === pendingTicket)
         pendingTicket = null
@@ -1064,10 +1068,12 @@
     showBoard(THIS_MAC, firstProjectOf(THIS_MAC), null)
   }
 
+  /** The questions a board toasted already (`noteBoardAsked`): the overview does not toast them again. */
+  const boardAsked = new Set<string>()
   /** Takes a new overview: toasts for questions on other computers, the board follows its computer. */
   function applyOverview(next: Summary[]) {
     const old = overview
-    pushToasts(overviewChanges(old, next, shown))
+    pushToasts(notToastedAgain(overviewChanges(old, next, shown), boardAsked, next, shown))
     overview = next
     // The computer shown left the list: back to this Mac (the first overview may name none).
     if (next.length > 0 && !next.some((s) => s.name === shown)) goHome()

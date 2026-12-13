@@ -5,6 +5,8 @@ import {
   ToastQueue,
   announce,
   expiryPhrase,
+  noteBoardAsked,
+  notToastedAgain,
   overviewChanges,
   shouldNotify,
   tokenWarnings,
@@ -135,5 +137,18 @@ describe('overviewChanges', () => {
     expect(overviewChanges(old, next, 'mini')).toEqual([])
     expect(overviewChanges([comp('mini', 'off', 'working')], next, 'this Mac')).toEqual([])
     expect(overviewChanges([], next, 'this Mac')).toEqual([])
+  })
+
+  it('a question the board toasted is not toasted again after a switch, and is once it is asked again', () => {
+    const asked = new Set<string>()
+    const board: Toast = { kind: 'needs_you', text: 'api/T-1 needs you: the title', target: { ticket: 'api/T-1' } }
+    noteBoardAsked(asked, 'mini', [board])
+    // the board moved to this Mac before the overview had the question
+    const all = (status: Status) => [comp('this Mac', 'local', 'working'), comp('mini', 'connected', status)]
+    const again = overviewChanges(all('working'), all('needs_you'), 'this Mac')
+    expect(again).toHaveLength(1)
+    expect(notToastedAgain(again, asked, all('needs_you'), 'this Mac')).toEqual([])
+    notToastedAgain([], asked, all('working'), 'this Mac')
+    expect(notToastedAgain(again, asked, all('needs_you'), 'this Mac')).toEqual(again)
   })
 })
