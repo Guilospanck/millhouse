@@ -2493,8 +2493,14 @@ mod playbooks {
                 }
                 return self.fake.call(tool, args).await;
             }
-            // Recorded only.
-            let _ = self.fake.call(tool, args.clone()).await;
+            // Recorded only, but for the image flow's calls: the fake's scripts answer
+            // those (a `sandbox_list` only once one is scripted).
+            let reply = self.fake.call(tool, args.clone()).await;
+            if matches!(tool, "sandbox_options" | "image_build" | "sandbox_delete")
+                || (tool == "sandbox_list" && reply.is_ok())
+            {
+                return reply;
+            }
             // The screenshot listing: no files (the fake already left it unrecorded).
             if tool == "sandbox_exec"
                 && args["argv"][4]
@@ -4200,6 +4206,49 @@ mod playbooks {
         // Nothing was installed and the agent never ran.
         assert!(!tc_calls(&env).iter().any(|c| matches!(c, Tc::Install(..))));
         assert_eq!(cmds(&env), [Cmd::Prepare]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_real_image_block_leaves_no_run_record_so_delete_and_recreate_goes_through() {
+        let (env, id) = tc_env(RUST_OWNER, "", &[], |_, _, _| 1, |_, _| (1, "".into()));
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.blocked_kind.as_deref(), Some("toolchain_image"));
+        assert!(
+            env.state.all().is_empty(),
+            "a block keeps no run record: {:?}",
+            env.state.all()
+        );
+        // The image box offers delete and recreate, not refused, and it goes through.
+        let sandbox = "mh-p-app";
+        env.fake.script(
+            "sandbox_list",
+            vec![Ok(json!([{"name": sandbox, "phase": "Ready"}]))],
+        );
+        env.fake
+            .script("sandbox_options", vec![Ok(json!({"images": []}))]);
+        env.fake.script(
+            "image_build",
+            vec![
+                Ok(json!({"image": "x", "built": false})),
+                Ok(json!({"image": "x", "built": true})),
+            ],
+        );
+        let p = env.runner.image_preview("app").await.unwrap();
+        assert_eq!(p.sandbox, sandbox);
+        assert_eq!(p.waiting, std::slice::from_ref(&id));
+        let d = &p.choices[0];
+        assert_eq!(d.answer, "delete and recreate");
+        assert_eq!(d.refused, None);
+        env.runner
+            .image_confirm("app", &p.confirm_code, "delete and recreate")
+            .await
+            .unwrap();
+        eventually(|| env.status.image_work(sandbox).is_some_and(|w| !w.running)).await;
+        let w = env.status.image_work(sandbox).unwrap();
+        assert_eq!(w.error, None, "{w:?}");
+        assert_eq!(env.fake.sim().deleted(), [sandbox]);
+        assert_eq!(ticket(&env, &id).status, Status::Queued);
     }
 
     #[tokio::test(start_paused = true)]
@@ -12138,7 +12187,7 @@ mod image_flow {
         env.status.image_work(sandbox).unwrap()
     }
 
-    fn image_of(env: &Env, name: &str) -> Option<String> {
+    fn image_of<T: OshTransport>(env: &Env<T>, name: &str) -> Option<String> {
         millhouse::projects::read_project(&env.dir.path().join("projects"), name)
             .unwrap()
             .unwrap()
@@ -12259,14 +12308,14 @@ mod image_flow {
                 .await,
         );
         assert!(m.contains("confirm code"), "the wrong try spent it: {m}");
-        // No sandbox: delete and recreate is not an answer.
+        // No sandbox: delete and recreate was not offered.
         let p = preview(&env, "imgd").await;
         let m = refused(
             env.runner
                 .image_confirm("imgd", &p.confirm_code, "delete and recreate")
                 .await,
         );
-        assert!(m.contains("not an answer"), "{m}");
+        assert!(m.contains("was not offered"), "{m}");
         // The sandbox came meanwhile: the preview no longer holds.
         let p = preview(&env, "imgd").await;
         env.fake
@@ -12586,6 +12635,200 @@ mod image_flow {
             }
             self.fake.call(tool, args).await
         }
+    }
+
+    fn keep_session<T: OshTransport>(env: &Env<T>, id: &str) {
+        env.state
+            .update_ticket(id, |t: &mut TicketState| {
+                t.session = Some(KeptSession {
+                    id: "u-1".into(),
+                    step: "work".into(),
+                    cost_usd: 0.0,
+                    transcript: None,
+                    started: true,
+                })
+            })
+            .unwrap();
+    }
+
+    /// The gated env (a real build waits for `open`) with `existing` sandboxes.
+    fn gated(existing: &[&str]) -> (Env<Gate>, Arc<tokio::sync::Notify>) {
+        let open = Arc::new(tokio::sync::Notify::new());
+        let o = open.clone();
+        let env = setup_transport(1, PERSONAL, move |fake, _| Gate { fake, open: o });
+        env.fake.script("sandbox_list", vec![sandboxes(existing)]);
+        env.fake.script("sandbox_options", vec![images(&[])]);
+        env.fake.script("image_build", vec![dry(), built_ok()]);
+        (env, open)
+    }
+
+    #[tokio::test]
+    async fn the_check_under_the_lock_refuses_the_delete_when_a_run_began_during_the_build() {
+        let (env, open) = gated(&["mh-p-imgp"]);
+        rust_project(&env, "imgp", "");
+        let id = blocked(&env, "imgp");
+        keep_session(&env, &id);
+        let p = env.runner.image_preview("imgp").await.unwrap();
+        env.runner
+            .image_confirm("imgp", &p.confirm_code, "delete and recreate")
+            .await
+            .unwrap();
+        // The confirm's check passed; a run of the sandbox begins while osh builds.
+        env.state
+            .put(RunRecord {
+                ticket: id.clone(),
+                sandbox: "mh-p-imgp".into(),
+                stage: "work".into(),
+                job: None,
+                plan: None,
+                asked: None,
+                session: None,
+            })
+            .unwrap();
+        open.notify_one();
+        eventually(|| {
+            env.status
+                .image_work("mh-p-imgp")
+                .is_some_and(|w| !w.running)
+        })
+        .await;
+        let w = env.status.image_work("mh-p-imgp").unwrap();
+        assert_eq!(w.step, ImageStep::Delete, "{w:?}");
+        assert!(w.error.as_deref().unwrap().contains(&id), "{w:?}");
+        assert!(env.fake.sim().deleted().is_empty());
+        assert_eq!(image_of(&env, "imgp"), None);
+        assert!(
+            env.state.ticket(&id).session.is_some(),
+            "nothing was deleted: the session is kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_refuses_when_a_run_created_the_sandbox_during_the_build() {
+        let (env, open) = gated(&[]);
+        rust_project(&env, "imgr", "");
+        let p = env.runner.image_preview("imgr").await.unwrap();
+        env.runner
+            .image_confirm("imgr", &p.confirm_code, "build")
+            .await
+            .unwrap();
+        env.fake
+            .script("sandbox_list", vec![sandboxes(&["mh-p-imgr"])]);
+        open.notify_one();
+        eventually(|| {
+            env.status
+                .image_work("mh-p-imgr")
+                .is_some_and(|w| !w.running)
+        })
+        .await;
+        let w = env.status.image_work("mh-p-imgr").unwrap();
+        assert_eq!(w.step, ImageStep::Write, "{w:?}");
+        assert!(
+            w.error.as_deref().unwrap().contains("created meanwhile"),
+            "{w:?}"
+        );
+        assert_eq!(image_of(&env, "imgr"), None);
+        assert!(env.fake.sim().deleted().is_empty());
+    }
+
+    /// `sandbox_delete` times out (osh may still finish it).
+    struct DeleteTimesOut {
+        fake: Arc<FakeTransport>,
+    }
+
+    impl OshTransport for DeleteTimesOut {
+        async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+            if tool == "sandbox_delete" {
+                let _ = self.fake.call("sandbox_delete_timed_out", args).await;
+                return Err(OshError::TimedOut("call timed out".into()));
+            }
+            self.fake.call(tool, args).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delete_that_times_out_leaves_no_kept_session_and_writes_no_image() {
+        let env = setup_transport(1, PERSONAL, |fake, _| DeleteTimesOut { fake });
+        rust_project(&env, "imgs", "");
+        let id = blocked(&env, "imgs");
+        keep_session(&env, &id);
+        env.fake
+            .script("sandbox_list", vec![sandboxes(&["mh-p-imgs"])]);
+        env.fake.script("sandbox_options", vec![images(&[])]);
+        env.fake.script("image_build", vec![dry(), built_ok()]);
+        env.fake
+            .script("sandbox_delete_timed_out", vec![Ok(json!({}))]);
+        let p = env.runner.image_preview("imgs").await.unwrap();
+        env.runner
+            .image_confirm("imgs", &p.confirm_code, "delete and recreate")
+            .await
+            .unwrap();
+        eventually(|| {
+            env.status
+                .image_work("mh-p-imgs")
+                .is_some_and(|w| !w.running)
+        })
+        .await;
+        let w = env.status.image_work("mh-p-imgs").unwrap();
+        assert_eq!(w.step, ImageStep::Delete, "{w:?}");
+        assert_eq!(calls_of(&env.fake, "sandbox_delete_timed_out").len(), 1);
+        assert_eq!(
+            env.state.ticket(&id).session,
+            None,
+            "osh may have deleted it: the conversation cannot be resumed"
+        );
+        assert_eq!(image_of(&env, "imgs"), None);
+    }
+
+    #[tokio::test]
+    async fn the_code_is_tied_to_the_sandbox_its_projects_its_kept_sessions_and_the_offered_answers()
+     {
+        let env = setup(1);
+        let refused = |r: Result<Value, ImageFail>| match r {
+            Err(ImageFail::Invalid(m)) => m,
+            other => panic!("{other:?}"),
+        };
+        // osh refused the Dockerfile: only run without it was offered.
+        rust_project(&env, "imgt", "");
+        osh(
+            &env,
+            &[],
+            &[],
+            vec![Err(OshError::Refused("bad dockerfile".into()))],
+        );
+        let p = preview(&env, "imgt").await;
+        assert_eq!(p.answers, ["run without it"]);
+        let m = refused(
+            env.runner
+                .image_confirm("imgt", &p.confirm_code, "build")
+                .await,
+        );
+        assert!(m.contains("was not offered"), "{m}");
+        // A project of the same sandbox came after the preview.
+        rust_project(&env, "img.u", "");
+        osh(&env, &[], &[], vec![dry()]);
+        let p = preview(&env, "img.u").await;
+        rust_project(&env, "img_u", "");
+        let m = refused(
+            env.runner
+                .image_confirm("img.u", &p.confirm_code, "build")
+                .await,
+        );
+        assert!(m.contains("changed since the preview"), "{m}");
+        // A session was kept after the preview: the delete would lose it unnamed.
+        rust_project(&env, "imgv", "");
+        let id = blocked(&env, "imgv");
+        osh(&env, &["mh-p-imgv"], &[], vec![dry()]);
+        let p = preview(&env, "imgv").await;
+        keep_session(&env, &id);
+        let m = refused(
+            env.runner
+                .image_confirm("imgv", &p.confirm_code, "delete and recreate")
+                .await,
+        );
+        assert!(m.contains("changed since the preview"), "{m}");
+        assert_eq!(real_builds(&env), 0);
+        assert!(env.fake.sim().deleted().is_empty());
     }
 
     #[tokio::test]

@@ -37,14 +37,18 @@ pub const CODE_LIFE: Duration = Duration::from_secs(5 * 60);
 /// The refusal of a confirm whose code is missing, wrong, spent or expired.
 pub const CODE_REFUSED: &str = "preview again: the confirm code is missing, wrong or expired";
 /// The refusal of a confirm whose preview no longer holds.
-pub const CHANGED: &str = "preview again: the image or the sandbox changed since the preview";
+pub const CHANGED: &str = "preview again: the image, the sandbox, its projects or its kept \
+                           sessions changed since the preview";
 
 /// A confirm code: random, one use, [`CODE_LIFE`], tied to what its preview showed.
 pub(crate) struct Code {
     code: String,
     issued: Instant,
-    /// The image and whether the sandbox existed, as the preview showed them.
+    /// What the preview showed: the project, the sandbox and its projects, the image,
+    /// whether the sandbox existed and the kept sessions a delete loses.
     shown: String,
+    /// The answers the preview offered; any other is refused.
+    offered: Vec<ImageAnswer>,
 }
 
 /// The owner's answer in the image box.
@@ -174,8 +178,16 @@ struct Facts {
 }
 
 impl Facts {
-    fn shown(&self, exists: bool) -> String {
-        format!("{}|{exists}", self.tag)
+    /// What a preview shows that its confirm must still find (`kept`: the kept sessions).
+    fn shown(&self, exists: bool, kept: &[String]) -> String {
+        format!(
+            "{}|{}|{}|{}|{exists}|{}",
+            self.project,
+            self.sandbox,
+            self.projects.join(","),
+            self.tag,
+            kept.join(",")
+        )
     }
 
     fn ids(set: &[&Entry]) -> String {
@@ -582,7 +594,8 @@ impl<T: OshTransport> Runner<T> {
             Code {
                 code: code.clone(),
                 issued: Instant::now(),
-                shown: f.shown(exists),
+                shown: f.shown(exists, &kept),
+                offered: answers.clone(),
             },
         );
         Ok(ImagePreview {
@@ -634,13 +647,19 @@ impl<T: OshTransport> Runner<T> {
                     if bool::from(c.code.as_bytes().ct_eq(code.as_bytes()))
                         && Instant::now().saturating_duration_since(c.issued) < CODE_LIFE =>
                 {
-                    Some(c.shown)
+                    Some((c.shown, c.offered))
                 }
                 _ => None,
             }
         };
-        let shown = shown.ok_or_else(|| ImageFail::Invalid(CODE_REFUSED.into()))?;
+        let (shown, offered) = shown.ok_or_else(|| ImageFail::Invalid(CODE_REFUSED.into()))?;
         let answer = ImageAnswer::parse(answer).map_err(ImageFail::Invalid)?;
+        if !offered.contains(&answer) {
+            return Err(ImageFail::Invalid(format!(
+                "{} was not offered by the preview: preview again",
+                answer.text()
+            )));
+        }
         if let Some(p) = &f.removing {
             return Err(ImageFail::Busy(format!(
                 "project {p} is being removed: {} gets no new image",
@@ -657,7 +676,7 @@ impl<T: OshTransport> Runner<T> {
             .sandbox_exists(&f.sandbox)
             .await
             .map_err(ImageFail::Osh)?;
-        if shown != f.shown(exists) {
+        if shown != f.shown(exists, &self.kept_sessions(&f)) {
             return Err(ImageFail::Invalid(CHANGED.into()));
         }
         match (answer, exists) {
@@ -852,6 +871,15 @@ impl<T: OshTransport> Runner<T> {
                 if !users.is_empty() {
                     return Err((ImageStep::Delete, Self::users_refusal(&f.sandbox, &users)));
                 }
+                // The owner confirmed losing them. Dropped before the delete call, so a
+                // restart or a call that times out while osh still deletes never leaves a
+                // kept session whose conversation is gone: the next run starts anew.
+                tcs::ready::forget(&f.sandbox);
+                for id in self.kept_sessions(f) {
+                    if let Err(e) = self.keep(&id, |t| t.session = None).await {
+                        eprintln!("millhouse: runner: {id}: cannot drop the kept session: {e}");
+                    }
+                }
                 if exists {
                     match self.inner.osh.sandbox_delete(&f.sandbox).await {
                         Ok(SandboxDeleted::Deleted | SandboxDeleted::AlreadyGone) => {}
@@ -864,14 +892,6 @@ impl<T: OshTransport> Runner<T> {
                                 )),
                             ));
                         }
-                    }
-                }
-                tcs::ready::forget(&f.sandbox);
-                // Their conversations went with the sandbox: the next run starts anew
-                // rather than resuming a session that is gone.
-                for id in self.kept_sessions(f) {
-                    if let Err(e) = self.keep(&id, |t| t.session = None).await {
-                        eprintln!("millhouse: runner: {id}: cannot drop the kept session: {e}");
                     }
                 }
             }
