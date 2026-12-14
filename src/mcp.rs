@@ -729,7 +729,7 @@ impl TicketTools {
     }
 
     #[tool(
-        description = "List the registered projects, each with its context (where its tickets run), repository URL, description, ticket counts per status, its toolchains (each with its state) and its image."
+        description = "List the registered projects, each with its context (where its tickets run), repository URL, description, ticket counts per status, its toolchains (each with its state), its image and, while or after its sandbox's image is made, image_work (step, running, error)."
     )]
     async fn list_projects(&self) -> CallToolResult {
         let fut = async {

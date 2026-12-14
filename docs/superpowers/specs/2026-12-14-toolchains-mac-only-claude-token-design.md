@@ -488,6 +488,32 @@ The confirm code works as in the removal design: random, 5 minutes, one use, mem
 
 **Confirm** `POST /api/projects/{name}/image {code, answer}`.
 
+**Changed when piece 10 was built:**
+
+- The preview has `choices` (per answer: `answer`, `key`, `steps`, `keeps`, `loses`,
+  `refused`) in place of one flat `steps`/`keeps`/`loses`/`space`, so `delete and recreate`
+  names what it loses beside `build and move`; also `tag`, `base`, `projects`,
+  `current_image`, `up_to_date`, `notes`, `problem` (osh refused the Dockerfile: only
+  `run without it`), `waiting` and `work`. With no sandbox the build answer is `build`.
+- `build and move` is not offered until piece 11; `ImageAnswer::parse` names it and refuses it.
+- `delete and recreate` refuses (never parks) while `runs_of` of any project of the sandbox
+  or any run record of the sandbox is non-empty, at confirm and again under the apply lock
+  just before the delete; kept Claude sessions of its tickets are dropped after the delete.
+- No marker file: the work is in memory (`imaging` set and `ImageWork` in `RunnerStatus`).
+  While it runs the tick admits no ticket of the sandbox and `clean_done` skips it; a run
+  reads its sandbox spec only once it holds the apply lock, under which the delete and the
+  image write happen. A restart mid-work loses only the progress line: a deleted sandbox is
+  created again at the next run, from the old image when the write did not happen (the
+  ticket blocks again and the box offers `build`).
+- `needs` lists the set's toolchains the last check did not find working (`ready`);
+  `run without it` ignores those (or the whole set when all were found working).
+- The `rust` entry's packages gain Debian's `cargo`, so the image passes the run-time check
+  (`cargo --version && cc --version`) by itself; millhouse installs no rustup.
+- `up_to_date` (the projects already name this built image) says building again changes
+  nothing, so a broken image does not loop through the box (review-9 M12).
+- Two projects of one sandbox naming different images get the context's image
+  (`Needs::images_differ`), and the flow writes one image on both.
+
 #### The migration (`build and move`)
 
 The unit is the **sandbox**, not the project. A marker `migrations/<sandbox>.toml` in
