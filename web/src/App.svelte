@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from 'svelte'
-  import { addComment, ApiError, getCostToday, getOverview, getRunnerStatus, getUsage, handBack, listComputers, listProjects, listTickets, queue, refreshAgentSetup, removalPreview, removeProject, setAskBefore, setStatus, unqueue } from './lib/api'
+  import { addComment, ApiError, getCostToday, getOverview, getRunnerStatus, getToolchains, getUsage, handBack, listComputers, listProjects, listTickets, putToolchains, queue, refreshAgentSetup, removalPreview, removeProject, setAskBefore, setStatus, unqueue } from './lib/api'
   import { askBeforeText, handBackText, NO_PR, NO_TOKEN_HERE, NO_TICKET_IN_LIVE, prOpening, runMove } from './lib/actions'
   import { agentRows, keptSession, nextTab, overviewAgentRows, selectAgent, staleSelection } from './lib/agents'
   import type { AgentRow } from './lib/agents'
@@ -47,6 +47,9 @@
   import type { ProjectAction } from './lib/ProjectList.svelte'
   import PlaybookEditor from './lib/PlaybookEditor.svelte'
   import RemoveProject from './lib/RemoveProject.svelte'
+  import Toolchains from './lib/Toolchains.svelte'
+  import { NO_TOOLCHAINS_ANSWER, savedLines, toolchainsBox } from './lib/toolchains'
+  import type { ToolchainsBox } from './lib/toolchains'
   import TokenBox from './lib/TokenBox.svelte'
   import Usage from './lib/Usage.svelte'
   import Pane from './lib/Pane.svelte'
@@ -115,6 +118,7 @@
     | { kind: 'keys' }
     | { kind: 'jump' }
     | { kind: 'remove'; box: RemoveBox }
+    | { kind: 'toolchains'; box: ToolchainsBox }
     | { kind: 'playbook'; project: string }
     | { kind: 'token'; project: string }
 
@@ -679,6 +683,44 @@
     }
   }
 
+  /** `T`: asks the server for the project's toolchains and the catalog, then the box opens. */
+  async function openToolchains(name: string | null): Promise<boolean> {
+    if (!name) {
+      flash(NO_PROJECT)
+      return true
+    }
+    try {
+      const box = toolchainsBox(await getToolchains(name))
+      if (!box) {
+        flash(NO_TOOLCHAINS_ANSWER)
+        return true
+      }
+      return openOverlay({ kind: 'toolchains', box })
+    } catch (e) {
+      flash(errText(e))
+      return true
+    }
+  }
+
+  /** `enter` in the box: the list goes to the server; the box then says what happens and when. */
+  async function saveToolchains(ids: string[]) {
+    if (overlay?.kind !== 'toolchains') return
+    const box = overlay.box
+    const showing = () => overlay?.kind === 'toolchains' && overlay.box.project === box.project && overlay.box.phase.kind === 'saving'
+    overlay = { kind: 'toolchains', box: { ...box, error: null, phase: { kind: 'saving' } } }
+    try {
+      const done = await putToolchains(box.project, ids)
+      const lines = savedLines(done)
+      if (showing() && overlay?.kind === 'toolchains') overlay = { kind: 'toolchains', box: { ...overlay.box, phase: { kind: 'saved', lines } } }
+      else flash(`toolchains of ${box.project} saved: ${lines.join('; ')}`)
+      void load()
+    } catch (e) {
+      const message = errText(e)
+      if (showing() && overlay?.kind === 'toolchains') overlay = { kind: 'toolchains', box: { ...overlay.box, phase: { kind: 'editing' }, error: message } }
+      else flash(message)
+    }
+  }
+
   /** The typed name matched: the removal runs on whether or not the dialog stays open. */
   async function confirmRemoval() {
     if (overlay?.kind !== 'remove') return
@@ -737,6 +779,7 @@
   function projectAction(name: string, a: ProjectAction) {
     // The filter changes only once the action went ahead: answering no to the discard prompt keeps it.
     if (a === 'remove') void startRemove(name).then((ok) => ok && changeProject(name, 'row'))
+    else if (a === 'toolchains') void openToolchains(name).then((ok) => ok && changeProject(name, 'row'))
     else if (a === 'refresh') {
       changeProject(name, 'row')
       void refreshSetup(name, null)
@@ -745,7 +788,7 @@
 
   /** The actions that act on the board's computer: they say it is off instead (`acts_on_board`). */
   const BOARD_ACTIONS = new Set<WebAction['name']>([
-    'Open', 'NewTicket', 'NewProject', 'RefreshAgents', 'RemoveProject', 'MoveCard', 'Edit', 'EditPlaybook', 'Queue', 'Unqueue', 'EnterSession', 'HandBack', 'ToggleAskBefore', 'OpenPr', 'TokenDialog', 'Search',
+    'Open', 'NewTicket', 'NewProject', 'RefreshAgents', 'RemoveProject', 'Toolchains', 'MoveCard', 'Edit', 'EditPlaybook', 'Queue', 'Unqueue', 'EnterSession', 'HandBack', 'ToggleAskBefore', 'OpenPr', 'TokenDialog', 'Search',
   ])
 
   async function perform(a: WebAction) {
@@ -898,6 +941,9 @@
       case 'RemoveProject':
         await startRemove(projectFilter)
         break
+      case 'Toolchains':
+        await openToolchains(projectFilter)
+        break
       case 'EditPlaybook':
         editPlaybook(projectFilter)
         break
@@ -927,6 +973,7 @@
     Open: { name: 'Open' },
     Edit: { name: 'Edit' },
     EditPlaybook: { name: 'EditPlaybook' },
+    Toolchains: { name: 'Toolchains' },
     Queue: { name: 'Queue' },
     Unqueue: { name: 'Unqueue' },
     MoveLeft: { name: 'MoveCard', dir: 'left' },
@@ -1439,6 +1486,15 @@
     box={overlay.box}
     entry={projects.find((p) => p.name === name)}
     onconfirm={() => void confirmRemoval()}
+    onclose={() => (overlay = null)}
+  />
+{/if}
+
+{#if overlay?.kind === 'toolchains'}
+  <Toolchains
+    box={overlay.box}
+    onchange={(b) => (overlay = { kind: 'toolchains', box: b })}
+    onsave={(ids) => void saveToolchains(ids)}
     onclose={() => (overlay = null)}
   />
 {/if}

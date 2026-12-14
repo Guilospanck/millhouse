@@ -1,5 +1,5 @@
 <script module lang="ts">
-  export type ProjectAction = 'remove' | 'refresh' | 'playbook' | 'token'
+  export type ProjectAction = 'remove' | 'refresh' | 'playbook' | 'token' | 'toolchains'
 </script>
 
 <script lang="ts">
@@ -167,6 +167,10 @@
             <button type="button" role="menuitem" onclick={() => choose(r.name, 'playbook')}>
               <span class="icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"></path><path d="M14 3v5h5"></path></svg></span>
               <span class="label">Edit playbook</span><kbd>e</kbd>
+            </button>
+            <button type="button" role="menuitem" onclick={() => choose(r.name, 'toolchains')}>
+              <span class="icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a4 4 0 0 0-5 5L3 18l3 3 6.7-6.7a4 4 0 0 0 5-5l-2.4 2.4-2.6-.6-.6-2.6z"></path></svg></span>
+              <span class="label">Toolchains</span><kbd>T</kbd>
             </button>
             <button type="button" role="menuitem" onclick={() => choose(r.name, 'refresh')}>
               <span class="icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.9-3M4 4v4h4"></path><path d="M4 13a8 8 0 0 0 14.9 3M20 20v-4h-4"></path></svg></span>

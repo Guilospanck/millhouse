@@ -38,7 +38,10 @@ function partKeys(s: HintScreen, p: Part): StatusHint[] {
         h('C', 'add computer', { name: 'AddComputer' }, 'C'),
         h('e', 'playbook', { name: 'EditPlaybook' }, 'e'),
       ]
-      if (s.project) keys.splice(2, 0, h('D', 'remove project', { name: 'RemoveProject' }, 'D'))
+      if (s.project) {
+        keys.splice(2, 0, h('D', 'remove project', { name: 'RemoveProject' }, 'D'))
+        keys.splice(3, 0, h('T', 'toolchains', { name: 'Toolchains' }, 'T'))
+      }
       if (s.tokenProject) keys.push(h('t', 'github token', { name: 'TokenDialog' }, 't'))
       return keys
     }

@@ -2,7 +2,7 @@ import { apiPath } from './computer'
 import { ticketPath } from './ids'
 import { touch } from './own'
 import { getToken } from './token'
-import type { AddedComputer, AddedProject, ComputerEntry, NewComputer, Attachment, CostToday, CreatedProject, ExistingProject, ImageIn, MessageReply, Mode, NewProject, NewTicket, PlaybookView, ProjectEntry, RemovalPreview, Removed, RunnerStatus, SandboxSync, SavedEvents, SavedRun, Status, Summary, TokenStored, Ticket, TicketEntry, TicketPatch, TicketPlan, UsageReading } from './types'
+import type { AddedComputer, AddedProject, ComputerEntry, NewComputer, Attachment, CostToday, CreatedProject, ExistingProject, ImageIn, MessageReply, Mode, NewProject, NewTicket, PlaybookView, ProjectEntry, RemovalPreview, Removed, RunnerStatus, SandboxSync, SavedEvents, SavedRun, Status, Summary, TokenStored, Ticket, TicketEntry, TicketPatch, TicketPlan, ToolchainsInfo, ToolchainsSet, UsageReading } from './types'
 
 /** An API failure; `status` is the HTTP status. */
 export class ApiError extends Error {
@@ -60,6 +60,15 @@ export const removeProject = (name: string, code: string) =>
     method: 'DELETE',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ confirm: name, code }),
+  })
+/** A project's toolchains with their states, and the catalog. */
+export const getToolchains = (name: string) => json<ToolchainsInfo>(`/api/projects/${enc(name)}/toolchains`)
+/** Set a project's toolchains; the answer says what changes and when. */
+export const putToolchains = (name: string, toolchains: string[]) =>
+  json<ToolchainsSet>(`/api/projects/${enc(name)}/toolchains`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ toolchains }),
   })
 export const refreshAgentSetup = (name: string) =>
   post<SandboxSync[]>(`/api/projects/${enc(name)}/agent-setup`)

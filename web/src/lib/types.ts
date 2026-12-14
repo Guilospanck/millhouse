@@ -177,6 +177,45 @@ export interface ProjectEntry {
   github_token?: { link: string; days_left: number | null }
   /** Set while a removal of the project runs or did not finish. */
   removing?: { step: RemovalStepName; error?: string; started_at: string }
+  /** The project's toolchains with their state. */
+  toolchains?: ToolchainView[]
+  /** The project's own image, set by the image flow. */
+  image?: string
+  /** The context's image, which a project `image` hides. */
+  context_image?: string
+}
+
+export type ToolchainState = 'ready' | 'home' | 'needs_image' | 'suggested' | 'unknown'
+
+export interface ToolchainView {
+  id: string
+  source: 'detected' | 'owner'
+  found_in?: string[]
+  state: ToolchainState
+}
+
+export interface CatalogRow {
+  id: string
+  label: string
+  install: 'home' | 'image'
+  markers: string[]
+}
+
+/** `GET /api/projects/{name}/toolchains`. */
+export interface ToolchainsInfo {
+  project: string
+  toolchains: ToolchainView[]
+  catalog: CatalogRow[]
+  image?: string
+  context_image?: string
+}
+
+/** `PUT /api/projects/{name}/toolchains`: what the change does and when. */
+export interface ToolchainsSet extends ToolchainsInfo {
+  added: string[]
+  removed: string[]
+  next_run: string[]
+  needs_image: string[]
 }
 
 export type RemovalStepName = 'stop_runs' | 'sandbox' | 'secret' | 'files'
@@ -186,6 +225,7 @@ export interface NewProject {
   context: Context
   description: string
   visibility?: 'private' | 'public'
+  toolchains?: string[]
 }
 
 export interface ExistingProject {
@@ -193,6 +233,7 @@ export interface ExistingProject {
   context: Context
   repo_url?: string
   description?: string
+  toolchains?: string[]
 }
 
 export interface CreatedProject {

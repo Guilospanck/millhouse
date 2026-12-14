@@ -6,6 +6,7 @@
   import { addProject, createProject } from './api'
   import { confirmDiscard } from './board'
   import { existingProjectBody, newProjectBody } from './projects'
+  import { parseIds } from './toolchains'
   import type { Context } from './types'
 
   let {
@@ -24,11 +25,12 @@
   let description = $state('')
   let isPublic = $state(false)
   let repoUrl = $state('')
+  let toolchains = $state('')
   let busy = $state(false)
   let error = $state<string | null>(null)
   let reply = $state<{ lines: string[]; ticketId: string | null } | null>(null)
 
-  const dirty = $derived(name !== '' || context !== '' || description !== '' || repoUrl !== '' || isPublic)
+  const dirty = $derived(name !== '' || context !== '' || description !== '' || repoUrl !== '' || toolchains !== '' || isPublic)
   const cancel = () => {
     if (reply) oncreated(reply.ticketId)
     else if (confirmDiscard(dirty)) oncancel()
@@ -40,17 +42,22 @@
   async function submit(e: SubmitEvent) {
     e.preventDefault()
     if (!ready || busy || context === '') return
+    const got = parseIds(toolchains)
+    if ('error' in got) {
+      error = got.error
+      return
+    }
     busy = true
     error = null
     try {
       if (!existing) {
-        const r = await createProject(newProjectBody({ name, context, description, isPublic }))
+        const r = await createProject(newProjectBody({ name, context, description, isPublic, toolchains: got.ids }))
         reply = {
           lines: [`Created ${r.repo_url}.`, `Ticket ${r.ticket_id} was added. Clone it with:`, r.clone_command],
           ticketId: r.ticket_id,
         }
       } else {
-        const r = await addProject(existingProjectBody({ name, context, repoUrl, description }))
+        const r = await addProject(existingProjectBody({ name, context, repoUrl, description, toolchains: got.ids }))
         reply = { lines: [r.note ?? `Added ${r.project.name}.`], ticketId: null }
       }
     } catch (err) {
@@ -82,6 +89,8 @@
         <label class="row"><span class="lab">description</span><input class="fld sans" bind:value={description} required={!existing} /></label>
         <label class="row"><span class="lab">repository</span><input class="fld" placeholder="an existing repository's URL, or empty" bind:value={repoUrl} /></label>
         <div class="row"><span class="lab">visibility</span><Cycle values={['private', 'public']} value={isPublic ? 'public' : 'private'} label="Visibility" onchange={(v) => (isPublic = v === 'public')} /></div>
+        <label class="row"><span class="lab">toolchains</span><input class="fld" placeholder="go zig node python rust c" bind:value={toolchains} /></label>
+        <p class="faint">toolchains: go zig node python rust c; empty detects them for an existing repository</p>
         <p class="faint">{existing ? 'adds the existing repository' : 'creates a new repository (leave repository empty)'}</p>
         {#if error}<p class="err" role="alert">{error}</p>{/if}
         <div class="dfoot">

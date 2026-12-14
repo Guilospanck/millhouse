@@ -15,6 +15,7 @@ export type ActionName =
   | 'NewProject'
   | 'RefreshAgents'
   | 'RemoveProject'
+  | 'Toolchains'
   | 'AddComputer'
   | 'MoveCard'
   | 'Edit'
@@ -81,6 +82,7 @@ export const BINDINGS: Binding[] = [
   { key: 'R', action: { name: 'RefreshAgents' } },
   { key: 'D', action: { name: 'RemoveProject' }, parts: ['projects'] },
   { key: 'C', action: { name: 'AddComputer' }, parts: ['projects'] },
+  { key: 'T', action: { name: 'Toolchains' }, parts: ['projects'] },
   { key: 'H', action: { name: 'MoveCard', dir: 'left' }, parts: ALL_CARD_PARTS },
   { key: 'L', action: { name: 'MoveCard', dir: 'right' }, parts: ALL_CARD_PARTS },
   { key: 'e', action: { name: 'EditPlaybook' }, parts: ['projects'] },
@@ -218,6 +220,11 @@ export const KEY_HELP: HelpRow[] = [
   { label: 'J / K', keys: ['J', 'K'], text: 'next / previous project' },
   { label: 'D', keys: ['D'], text: 'on the projects part: remove the project (asks first)' },
   { label: 'C', keys: ['C'], text: 'on the projects part: add a computer (checks it over ssh, then saves it)' },
+  {
+    label: 'T',
+    keys: ['T'],
+    text: "on the projects part: the project's toolchains (space toggles, enter saves)",
+  },
   { label: 'tab', keys: ['Tab'], text: 'next agent' },
   {
     label: 'ctrl-h/j/k/l',

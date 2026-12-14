@@ -28,9 +28,11 @@ export function newProjectBody(f: {
   context: Context
   description: string
   isPublic: boolean
+  toolchains?: string[]
 }): NewProject {
   const body: NewProject = { name: f.name.trim(), context: f.context, description: f.description }
   if (f.isPublic) body.visibility = 'public'
+  if (f.toolchains && f.toolchains.length > 0) body.toolchains = f.toolchains
   return body
 }
 
@@ -39,11 +41,13 @@ export function existingProjectBody(f: {
   context: Context
   repoUrl: string
   description: string
+  toolchains?: string[]
 }): ExistingProject {
   const body: ExistingProject = { name: f.name.trim(), context: f.context }
   const url = f.repoUrl.trim()
   if (url) body.repo_url = url
   if (f.description.trim()) body.description = f.description
+  if (f.toolchains && f.toolchains.length > 0) body.toolchains = f.toolchains
   return body
 }
 

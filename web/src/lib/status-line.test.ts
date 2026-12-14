@@ -15,8 +15,8 @@ const line = (s: Partial<HintScreen> & { focus: Part }) =>
 describe('statusHints: the bottom line follows the selected part, as in the terminal app', () => {
   it('the projects part', () => {
     expect(line({ focus: 'projects' })).toBe('n next needs you ⌘K jump J/K project N new project C add computer e playbook z zoom ? keys')
-    expect(keys({ focus: 'projects', project: true })).toEqual(['n', '⌘K', 'J/K', 'N', 'D', 'C', 'e', 'z', '?'])
-    expect(keys({ focus: 'projects', project: true, tokenProject: true })).toEqual(['n', '⌘K', 'J/K', 'N', 'D', 'C', 'e', 't', 'z', '?'])
+    expect(keys({ focus: 'projects', project: true })).toEqual(['n', '⌘K', 'J/K', 'N', 'D', 'T', 'C', 'e', 'z', '?'])
+    expect(keys({ focus: 'projects', project: true, tokenProject: true })).toEqual(['n', '⌘K', 'J/K', 'N', 'D', 'T', 'C', 'e', 't', 'z', '?'])
   })
   it('the board', () => {
     expect(line({ focus: 'board' })).toBe('n next needs you ⌘K jump H/L move card Q queue N new ticket enter open z zoom ? keys')
@@ -31,7 +31,7 @@ describe('statusHints: the bottom line follows the selected part, as in the term
   })
   it('zoomed: the part keys, then the way back', () => {
     expect(line({ focus: 'board', zoom: 'board' })).toBe('H/L move card Q queue N new ticket enter open z/esc unzoom ? keys')
-    expect(keys({ focus: 'projects', zoom: 'projects', project: true })).toEqual(['J/K', 'N', 'D', 'C', 'e', 'z/esc', '?'])
+    expect(keys({ focus: 'projects', zoom: 'projects', project: true })).toEqual(['J/K', 'N', 'D', 'T', 'C', 'e', 'z/esc', '?'])
   })
   it('add computer only on the projects part', () => {
     for (const focus of ['board', 'agents', 'drawer'] as Part[]) expect(keys({ focus })).not.toContain('C')

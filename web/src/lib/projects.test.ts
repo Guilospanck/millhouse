@@ -53,6 +53,13 @@ describe('projects', () => {
     expect(newProjectBody(f)).toEqual({ name: 'a', context: 'work', description: 'd' })
     expect(newProjectBody({ ...f, isPublic: true }).visibility).toBe('public')
   })
+  it('both bodies carry the toolchains only when some were given', () => {
+    const f = { name: 'a', context: 'work' as const, description: 'd', isPublic: false, repoUrl: '' }
+    expect(newProjectBody({ ...f, toolchains: [] })).not.toHaveProperty('toolchains')
+    expect(newProjectBody({ ...f, toolchains: ['go', 'zig'] }).toolchains).toEqual(['go', 'zig'])
+    expect(existingProjectBody({ ...f, toolchains: ['go'] }).toolchains).toEqual(['go'])
+    expect(existingProjectBody(f)).not.toHaveProperty('toolchains')
+  })
   it('existingProjectBody leaves blank repo_url and description out', () => {
     const f = { name: 'a', context: 'work' as const, repoUrl: '  ', description: '' }
     expect(existingProjectBody(f)).toEqual({ name: 'a', context: 'work' })

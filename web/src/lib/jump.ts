@@ -49,6 +49,7 @@ export type JumpAct =
   | 'AskBefore'
   | 'TokenDialog'
   | 'ProjectToken'
+  | 'Toolchains'
   | 'RefreshAgents'
   | 'Search'
   | 'Keys'
@@ -105,6 +106,7 @@ export function commands(ctx: JumpCtx): JumpCommand[] {
   add(project, 'new project', 'NewProject')
   if (ctx.project) {
     add(project, 'edit playbook', 'EditPlaybook')
+    add(project, `toolchains for ${ctx.project}`, 'Toolchains')
     if (tokenForProject(ctx.projects.find((p) => p.name === ctx.project))) {
       add(project, `github token for ${ctx.project}`, 'ProjectToken')
     }
