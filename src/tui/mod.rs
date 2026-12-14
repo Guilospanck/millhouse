@@ -26,4 +26,5 @@ pub mod theme;
 pub mod tmux;
 pub mod toasts;
 pub mod token_box;
+pub mod toolchains_box;
 pub mod view;

@@ -590,3 +590,41 @@ fn add_and_remove_computer_are_in_the_jump_box() {
         crate::tui::input::Action::AddComputer
     );
 }
+
+#[test]
+fn project_form_sends_the_toolchains_it_was_given() {
+    let mut f = ProjectForm::new();
+    f.name = "app".into();
+    f.context = Some(Context::Personal);
+    f.description = "d".into();
+    f.toolchains = "zig, go  go".into();
+    let (existing, v) = f.payload().unwrap();
+    assert!(!existing);
+    assert_eq!(v["toolchains"], json!(["go", "zig"]));
+    f.repo_url = "git@x:y/z.git".into();
+    let (existing, v) = f.payload().unwrap();
+    assert!(existing);
+    assert_eq!(v["toolchains"], json!(["go", "zig"]));
+    // none given: the key is left out (detected for an existing repository)
+    f.toolchains = " ".into();
+    assert!(f.payload().unwrap().1.get("toolchains").is_none());
+    f.toolchains = "cobol".into();
+    assert!(f.payload().unwrap_err().contains("cobol"));
+    // the toolchains line is the last field of the form
+    f.focus = crate::tui::forms::ProjectField::Visibility;
+    f.key(code(KeyCode::Tab));
+    f.toolchains.clear();
+    f.key(k('g'));
+    assert_eq!(f.toolchains, "g");
+}
+
+#[test]
+fn jump_offers_the_selected_projects_toolchains() {
+    let mut a = app();
+    a.project = None;
+    let n = names(&a, &Layout::default());
+    assert!(!n.iter().any(|x| x.starts_with("toolchains for")), "{n:?}");
+    a.project = Some("proj".into());
+    let n = names(&a, &Layout::default());
+    assert!(n.iter().any(|x| x == "toolchains for proj"), "{n:?}");
+}

@@ -15,6 +15,7 @@ use crate::tui::remove_box::{RemoveBox, RemoveState};
 use crate::tui::state::App;
 use crate::tui::theme;
 use crate::tui::token_box::{TokenBox, TokenState};
+use crate::tui::toolchains_box::{self, Phase as ToolchainsPhase, ToolchainsBox};
 use crate::tui::view::HitMap;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -143,6 +144,10 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
             remove_computer_lines(b, text_w(f.area())),
         ),
         Overlay::Token(b) => (b.title(), token_lines(b, text_w(f.area()))),
+        Overlay::Toolchains(b) => (
+            format!("toolchains of {}", b.project),
+            toolchains_lines(b, text_w(f.area())),
+        ),
         Overlay::Remove(b) => (
             format!("remove {}", b.project),
             remove_lines(
@@ -423,6 +428,64 @@ fn token_lines(b: &TokenBox, w: usize) -> Vec<Line<'static>> {
     v
 }
 
+/// The toolchains box: a row per catalog entry, the images, then what the keys do (or what
+/// a save does, once it is saved).
+fn toolchains_lines(b: &ToolchainsBox, w: usize) -> Vec<Line<'static>> {
+    let mut v = Vec::new();
+    for (i, r) in b.rows.iter().enumerate() {
+        let at = i == b.cursor && matches!(b.phase, ToolchainsPhase::Editing);
+        let text = format!(
+            "{} {}",
+            if at { ">" } else { " " },
+            toolchains_box::row_text(r)
+        );
+        let style = if at {
+            theme::bold(theme::BRIGHT)
+        } else {
+            theme::text()
+        };
+        for l in wrap_hard(&text, w, "    ") {
+            v.push(Line::styled(l, style));
+        }
+    }
+    v.push(Line::raw(""));
+    let image = b.image.as_deref().unwrap_or("the context's");
+    v.push(Line::styled(format!("image: {image}"), theme::faint()));
+    if let (Some(own), Some(ctx)) = (&b.image, &b.context_image) {
+        v.push(Line::styled(
+            format!("context image: {ctx} (hidden by the project's: {own})"),
+            theme::faint(),
+        ));
+    } else if let Some(ctx) = &b.context_image {
+        v.push(Line::styled(
+            format!("context image: {ctx}"),
+            theme::faint(),
+        ));
+    }
+    if let Some(e) = &b.error {
+        for l in wrap_hard(e, w, "") {
+            v.push(Line::styled(l, theme::fg(theme::FAILED)));
+        }
+    }
+    match &b.phase {
+        ToolchainsPhase::Editing => v.push(Line::styled(
+            "j/k move · space toggles · enter saves · esc cancels",
+            theme::faint(),
+        )),
+        ToolchainsPhase::Saving => v.push(Line::styled("saving…", theme::faint())),
+        ToolchainsPhase::Saved(lines) => {
+            v.push(Line::styled("saved:", theme::text()));
+            for l in lines {
+                for row in wrap_hard(&format!("- {l}"), w.saturating_sub(2).max(1), "  ") {
+                    v.push(Line::styled(format!("  {row}"), theme::text()));
+                }
+            }
+            v.push(Line::styled("any key closes", theme::faint()));
+        }
+    }
+    v
+}
+
 fn box_w(area: Rect) -> u16 {
     area.width.saturating_sub(4).clamp(1, 72)
 }
@@ -580,12 +643,21 @@ fn project_lines(p: &ProjectForm) -> Vec<Line<'static>> {
             format!("< {} >", if p.public { "public" } else { "private" }),
             at(ProjectField::Visibility),
         ),
+        field(
+            "toolchains",
+            p.toolchains.clone(),
+            at(ProjectField::Toolchains),
+        ),
         Line::styled(
             if p.adds_existing() {
                 "adds the existing repository"
             } else {
                 "creates a new repository (leave repository empty)"
             },
+            theme::faint(),
+        ),
+        Line::styled(
+            "toolchains: go zig node python rust c; empty detects them for an existing repository",
             theme::faint(),
         ),
     ];
@@ -1023,6 +1095,34 @@ mod tests {
         assert!(s.contains("12 tickets and their attachments"), "{s}");
         assert!(s.contains("the GitHub repository"), "{s}");
         assert!(s.contains("type bob to remove it:"), "{s}");
+    }
+
+    #[test]
+    fn toolchains_box_shows_rows_images_and_the_keys() {
+        use crate::tui::toolchains_box::{Phase, ToolchainsBox};
+        let mut b = ToolchainsBox::from_info(&serde_json::json!({
+            "project": "bob",
+            "toolchains": [{"id": "zig", "source": "detected", "found_in": ["build.zig.zon"], "state": "home"}],
+            "catalog": [
+                {"id": "go", "label": "Go", "install": "home"},
+                {"id": "zig", "label": "Zig", "install": "home"},
+            ],
+            "context_image": "claude-code:latest",
+        }))
+        .unwrap();
+        let s = screen(&Overlay::Toolchains(b.clone()), 100, 30);
+        assert!(s.contains("toolchains of bob"), "{s}");
+        assert!(s.contains("> [ ] Go"), "{s}");
+        assert!(
+            s.contains("[x] Zig installs at the next run · found in build.zig.zon"),
+            "{s}"
+        );
+        assert!(s.contains("context image: claude-code:latest"), "{s}");
+        assert!(s.contains("space toggles"), "{s}");
+        b.phase = Phase::Saved(vec!["installs go at the next run".into()]);
+        let s = screen(&Overlay::Toolchains(b), 100, 30);
+        assert!(s.contains("installs go at the next run"), "{s}");
+        assert!(s.contains("any key closes"), "{s}");
     }
 
     #[test]

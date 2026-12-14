@@ -72,6 +72,9 @@ pub enum Action {
     TokenDialog,
     /// The jump box's `github token for <project>`: the selected project's box.
     ProjectToken,
+    /// `T` on the projects part (or the jump box's `toolchains for <project>`): the
+    /// selected project's toolchains box.
+    Toolchains,
     Search,
     Keys,
     Jump,
@@ -124,6 +127,10 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "C",
         "on the projects part: add a computer (checks it over ssh, then saves it)",
+    ),
+    (
+        "T",
+        "on the projects part: the project's toolchains (space toggles, enter saves)",
     ),
     ("tab", "next agent"),
     (
@@ -263,6 +270,7 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
             'R' => RefreshAgents,
             'D' if ctx.focus == Part::Left => RemoveProject,
             'C' if ctx.focus == Part::Left => AddComputer,
+            'T' if ctx.focus == Part::Left => Toolchains,
             // the agents view's keys are its own: `H`/`L` move cards from the other parts only
             'H' | 'L' if on_live => return None,
             'H' => MoveCard(Dir::Left),

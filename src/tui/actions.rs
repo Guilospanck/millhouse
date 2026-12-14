@@ -18,6 +18,7 @@ use super::state::{App, BoardChoice};
 use super::tmux;
 use super::toasts::{Kind, Target, Toast};
 use super::token_box::{Secret, TokenBox, TokenState};
+use super::toolchains_box::{Phase as ToolchainsPhase, ToolchainsBox};
 use super::view::{Hit, HitMap, project_names};
 use crate::computers::Computer;
 use crate::playbooks::PlaybookView;
@@ -61,6 +62,7 @@ pub fn acts_on_board(a: &Action) -> bool {
             | Action::Shell
             | Action::TokenDialog
             | Action::ProjectToken
+            | Action::Toolchains
             | Action::Search
             | Action::Drag(..)
     )
@@ -82,6 +84,10 @@ pub trait ApiLike {
     async fn store_github_token(&self, project: &str, token: &str) -> Result<Value, ApiErr>;
     async fn removal_preview(&self, project: &str) -> Result<Value, ApiErr>;
     async fn remove_project(&self, project: &str, code: &str) -> Result<Value, ApiErr>;
+    /// The project's toolchains with their states and the catalog.
+    async fn toolchains(&self, project: &str) -> Result<Value, ApiErr>;
+    /// Set the project's toolchains; the answer says what changes and when.
+    async fn set_toolchains(&self, project: &str, ids: &[String]) -> Result<Value, ApiErr>;
     /// `typed` or `cleared`.
     async fn hand_back(&self, id: &str) -> Result<String, ApiErr>;
     async fn ask_before(&self, id: &str, on: bool) -> Result<(), ApiErr>;
@@ -130,6 +136,12 @@ impl ApiLike for Api {
     }
     async fn remove_project(&self, project: &str, code: &str) -> Result<Value, ApiErr> {
         Api::remove_project(self, project, code).await
+    }
+    async fn toolchains(&self, project: &str) -> Result<Value, ApiErr> {
+        Api::toolchains(self, project).await
+    }
+    async fn set_toolchains(&self, project: &str, ids: &[String]) -> Result<Value, ApiErr> {
+        Api::set_toolchains(self, project, ids).await
     }
     async fn hand_back(&self, id: &str) -> Result<String, ApiErr> {
         Api::hand_back(self, id).await
@@ -183,6 +195,8 @@ pub enum Overlay {
     Token(TokenBox),
     /// The remove-project popup.
     Remove(RemoveBox),
+    /// The project's toolchains box.
+    Toolchains(ToolchainsBox),
     /// The MCP panel.
     Mcp(McpPanel),
     /// The add computer form.
@@ -335,6 +349,15 @@ pub enum Call {
     RemovalPreview {
         project: String,
     },
+    /// The project's toolchains, for the box.
+    Toolchains {
+        project: String,
+    },
+    /// Save the box's list.
+    SetToolchains {
+        project: String,
+        ids: Vec<String>,
+    },
     /// The playbook's text, for the editor.
     PlaybookText {
         project: String,
@@ -376,6 +399,10 @@ pub async fn run_call<A: ApiLike>(api: &A, call: &Call) -> Result<CallOk, ApiErr
         Call::HandBack { id } => api.hand_back(id).await.map(CallOk::Text),
         Call::AskBefore { id, on } => api.ask_before(id, *on).await.map(|()| CallOk::Unit),
         Call::RemovalPreview { project } => api.removal_preview(project).await.map(CallOk::Value),
+        Call::Toolchains { project } => api.toolchains(project).await.map(CallOk::Value),
+        Call::SetToolchains { project, ids } => {
+            api.set_toolchains(project, ids).await.map(CallOk::Value)
+        }
         Call::PlaybookText { project } => api.playbook(project).await.and_then(as_value),
         Call::SavePlaybook { project, text, .. } => {
             api.save_playbook(project, text).await.and_then(as_value)
@@ -529,6 +556,48 @@ pub fn called(
             Ok(_) => app.set_flash("the server's preview was incomplete", now),
             Err(e) => app.set_flash(clean(&e.message), now),
         },
+        (Call::Toolchains { .. }, r) => match r {
+            Ok(CallOk::Value(v)) => match ToolchainsBox::from_info(&v) {
+                Some(b) if ui.overlay.is_none() => ui.overlay = Some(Overlay::Toolchains(b)),
+                Some(_) => {}
+                None => app.set_flash("the server's toolchains answer was incomplete", now),
+            },
+            Ok(_) => app.set_flash("the server's toolchains answer was incomplete", now),
+            Err(e) => app.set_flash(clean(&e.message), now),
+        },
+        (Call::SetToolchains { project, .. }, r) => {
+            let lines = r.as_ref().ok().and_then(|ok| match ok {
+                CallOk::Value(v) => Some(super::toolchains_box::saved_lines(v)),
+                _ => None,
+            });
+            let mine = matches!(
+                &ui.overlay,
+                Some(Overlay::Toolchains(b)) if b.project == project && b.phase == ToolchainsPhase::Saving
+            );
+            match (r, lines) {
+                (Ok(_), Some(lines)) => {
+                    if let (true, Some(Overlay::Toolchains(b))) = (mine, ui.overlay.as_mut()) {
+                        b.phase = ToolchainsPhase::Saved(lines);
+                    } else {
+                        app.set_flash(
+                            format!("toolchains of {project} saved: {}", lines.join("; ")),
+                            now,
+                        );
+                    }
+                    app.needs_reload = true;
+                }
+                (Ok(_), None) => {
+                    app.set_flash("the server's toolchains answer was incomplete", now)
+                }
+                (Err(e), _) => match (mine, ui.overlay.as_mut()) {
+                    (true, Some(Overlay::Toolchains(b))) => {
+                        b.phase = ToolchainsPhase::Editing;
+                        b.error = Some(clean(&e.message));
+                    }
+                    _ => app.set_flash(clean(&e.message), now),
+                },
+            }
+        }
         (Call::PlaybookText { project }, r) => match r {
             Ok(CallOk::Value(v)) => match v.get("text").and_then(Value::as_str) {
                 Some(text) => ui.jobs.push(Job::EditPlaybook {
@@ -1321,6 +1390,12 @@ impl<A: ApiLike> Actor<A> {
                     return app.set_flash("no project selected", now);
                 };
                 ask(app, ui, Call::RemovalPreview { project: p });
+            }
+            Action::Toolchains => {
+                let Some(p) = app.project.clone() else {
+                    return app.set_flash("no project selected", now);
+                };
+                ask(app, ui, Call::Toolchains { project: p });
             }
             Action::RefreshAgents => {
                 let ticket = selected_id(app);

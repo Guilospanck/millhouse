@@ -690,6 +690,30 @@ impl Api {
         self.get(&format!("/api/projects/{project}/removal")).await
     }
 
+    /// The project's toolchains with their states, and the catalog.
+    pub async fn toolchains(&self, project: &str) -> Result<Value, ApiErr> {
+        if !file_name_ok(project) {
+            return Err(ApiErr::local(format!("not a project name: {project}")));
+        }
+        self.get(&format!("/api/projects/{project}/toolchains"))
+            .await
+    }
+
+    /// Set the project's toolchains to `ids`.
+    pub async fn set_toolchains(&self, project: &str, ids: &[String]) -> Result<Value, ApiErr> {
+        if !file_name_ok(project) {
+            return Err(ApiErr::local(format!("not a project name: {project}")));
+        }
+        let body = serde_json::json!({ "toolchains": ids });
+        self.call(
+            reqwest::Method::PUT,
+            &format!("/api/projects/{project}/toolchains"),
+            Some(&body),
+            PROJECT_WAIT,
+        )
+        .await
+    }
+
     /// Remove the project (the typed name and the preview's code confirm it).
     pub async fn remove_project(&self, project: &str, code: &str) -> Result<Value, ApiErr> {
         if !file_name_ok(project) {

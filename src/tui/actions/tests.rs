@@ -116,6 +116,23 @@ impl ApiLike for &Fake {
         self.log(format!("remove_project {project} {code}"))?;
         Ok(json!({"project": project}))
     }
+    async fn toolchains(&self, project: &str) -> Result<Value, ApiErr> {
+        self.log(format!("toolchains {project}"))?;
+        Ok(json!({
+            "project": project,
+            "toolchains": [{"id": "zig", "source": "detected", "found_in": ["build.zig"], "state": "home"}],
+            "catalog": [
+                {"id": "go", "label": "Go", "install": "home"},
+                {"id": "zig", "label": "Zig", "install": "home"},
+                {"id": "rust", "label": "Rust", "install": "image"},
+            ],
+            "context_image": "claude-code:latest",
+        }))
+    }
+    async fn set_toolchains(&self, project: &str, ids: &[String]) -> Result<Value, ApiErr> {
+        self.log(format!("set_toolchains {project} {}", ids.join(",")))?;
+        Ok(json!({"next_run": ["go"], "needs_image": ["rust"], "removed": ["zig"]}))
+    }
     async fn hand_back(&self, id: &str) -> Result<String, ApiErr> {
         self.log(format!("hand_back {id}"))?;
         Ok(self
@@ -4236,4 +4253,106 @@ async fn a_playbook_save_is_stored_or_reopened_from_called() {
         Some(Overlay::PlaybookError { project, text, error, confirm_discard: false, .. })
             if project == "x" && text == "T2" && error == "line 3: bad"
     ));
+}
+
+#[tokio::test]
+async fn capital_t_on_a_project_opens_the_toolchains_box_and_a_save_says_what_happens() {
+    use crate::tui::toolchains_box::Phase;
+    let mut f = remove_fix();
+    f.key(KeyCode::Char('T')).await;
+    settle(&mut f).await;
+    assert!(f.fake.calls().contains(&"toolchains bob".to_string()));
+    let Some(Overlay::Toolchains(b)) = &f.ui.overlay else {
+        panic!("no toolchains box")
+    };
+    assert_eq!(b.project, "bob");
+    assert_eq!(b.selected(), ["zig"]);
+    // go (row 0) on, zig (row 1) off, then save
+    f.key(KeyCode::Char(' ')).await;
+    f.key(KeyCode::Char('j')).await;
+    f.key(KeyCode::Char(' ')).await;
+    f.key(KeyCode::Enter).await;
+    let Some(Overlay::Toolchains(b)) = &f.ui.overlay else {
+        panic!("closed")
+    };
+    assert_eq!(b.phase, Phase::Saving);
+    settle(&mut f).await;
+    assert!(
+        f.fake
+            .calls()
+            .contains(&"set_toolchains bob go".to_string()),
+        "{:?}",
+        f.fake.calls()
+    );
+    let Some(Overlay::Toolchains(b)) = &f.ui.overlay else {
+        panic!("closed")
+    };
+    let Phase::Saved(lines) = &b.phase else {
+        panic!("{:?}", b.phase)
+    };
+    assert_eq!(lines[0], "installs go at the next run");
+    assert!(lines.contains(&"rust needs a new image".to_string()));
+    f.key(KeyCode::Char('x')).await;
+    assert!(f.ui.overlay.is_none());
+}
+
+#[tokio::test]
+async fn esc_closes_the_toolchains_box_and_saves_nothing() {
+    let mut f = remove_fix();
+    f.key(KeyCode::Char('T')).await;
+    settle(&mut f).await;
+    f.key(KeyCode::Char(' ')).await;
+    f.key(KeyCode::Esc).await;
+    assert!(f.ui.overlay.is_none());
+    assert!(
+        !f.fake
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("set_toolchains"))
+    );
+}
+
+#[tokio::test]
+async fn capital_t_off_the_projects_part_does_nothing() {
+    let mut f = remove_fix();
+    f.layout.focus = Part::Board;
+    f.key(KeyCode::Char('T')).await;
+    settle(&mut f).await;
+    assert!(f.ui.overlay.is_none());
+    assert!(!f.fake.calls().iter().any(|c| c.starts_with("toolchains")));
+}
+
+#[test]
+fn a_refused_save_keeps_the_edits_and_shows_the_reason() {
+    use crate::tui::toolchains_box::{Phase, ToolchainsBox};
+    let mut f = remove_fix();
+    let mut b = ToolchainsBox::from_info(&json!({
+        "project": "bob", "toolchains": [],
+        "catalog": [{"id": "go", "label": "Go", "install": "home"}],
+    }))
+    .unwrap();
+    b.rows[0].selected = true;
+    b.phase = Phase::Saving;
+    f.ui.overlay = Some(Overlay::Toolchains(b));
+    let g = f.app.board_gen;
+    called(
+        &mut f.app,
+        &mut f.ui,
+        Call::SetToolchains {
+            project: "bob".into(),
+            ids: vec!["go".into()],
+        },
+        Err(ApiErr {
+            status: Some(409),
+            message: "project bob is being removed".into(),
+        }),
+        g,
+        f.now,
+    );
+    let Some(Overlay::Toolchains(b)) = &f.ui.overlay else {
+        panic!("closed")
+    };
+    assert_eq!(b.phase, Phase::Editing);
+    assert!(b.rows[0].selected);
+    assert_eq!(b.error.as_deref(), Some("project bob is being removed"));
 }

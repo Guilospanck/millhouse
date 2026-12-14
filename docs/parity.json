@@ -103,6 +103,14 @@
       "where": "web/src/lib/keymap.ts"
     },
     {
+      "action": "Toolchains",
+      "web": "key",
+      "keys": [
+        "T"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
       "action": "MoveCard",
       "web": "key",
       "keys": [

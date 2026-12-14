@@ -11,6 +11,7 @@ use crate::tui::reader::Out;
 use crate::tui::remove_box::{RemoveOut, RemoveState};
 use crate::tui::state::App;
 use crate::tui::token_box::TokenState;
+use crate::tui::toolchains_box::{Out as ToolchainsOut, Phase as ToolchainsPhase};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::time::Instant;
 
@@ -134,6 +135,22 @@ impl<A: ApiLike> Actor<A> {
                     });
                     b.state = RemoveState::Removing;
                     ui.overlay = Some(Overlay::Remove(b));
+                }
+            },
+            Overlay::Toolchains(mut b) => match b.key(k) {
+                ToolchainsOut::None => ui.overlay = Some(Overlay::Toolchains(b)),
+                ToolchainsOut::Close => {}
+                ToolchainsOut::Save(ids) => {
+                    ask(
+                        app,
+                        ui,
+                        Call::SetToolchains {
+                            project: b.project.clone(),
+                            ids,
+                        },
+                    );
+                    b.phase = ToolchainsPhase::Saving;
+                    ui.overlay = Some(Overlay::Toolchains(b));
                 }
             },
             Overlay::Computer(mut f) => match f.key(k) {

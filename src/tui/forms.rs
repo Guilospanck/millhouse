@@ -330,14 +330,16 @@ pub enum ProjectField {
     Description,
     RepoUrl,
     Visibility,
+    Toolchains,
 }
 
-const PROJECT_FIELDS: [ProjectField; 5] = [
+const PROJECT_FIELDS: [ProjectField; 6] = [
     ProjectField::Name,
     ProjectField::Context,
     ProjectField::Description,
     ProjectField::RepoUrl,
     ProjectField::Visibility,
+    ProjectField::Toolchains,
 ];
 
 /// New project: with a repository address it adds an existing repository, without one it
@@ -350,6 +352,9 @@ pub struct ProjectForm {
     pub description: String,
     pub repo_url: String,
     pub public: bool,
+    /// Toolchain ids, separated by commas or spaces; empty detects them (an existing
+    /// repository) or leaves them out (a new, empty one).
+    pub toolchains: String,
     pub focus: ProjectField,
 }
 
@@ -368,6 +373,7 @@ impl ProjectForm {
             description: String::new(),
             repo_url: String::new(),
             public: false,
+            toolchains: String::new(),
             focus: ProjectField::Name,
         }
     }
@@ -397,6 +403,9 @@ impl ProjectForm {
                 }
                 ProjectField::RepoUrl => {
                     type_text(&mut self.repo_url, k);
+                }
+                ProjectField::Toolchains => {
+                    type_text(&mut self.toolchains, k);
                 }
                 ProjectField::Context => {
                     if let Some(fw) = is_cycle_key(k) {
@@ -428,18 +437,30 @@ impl ProjectForm {
             .ok_or_else(|| "pick a context (left/right on the context line)".to_string())?;
         let context = context_name(Some(context));
         let desc = self.description.trim();
+        let ids: Vec<String> = self
+            .toolchains
+            .split([',', ' '])
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let ids = crate::toolchains::check_ids(&ids)?;
         if self.adds_existing() {
             let mut v = json!({"name": name, "context": context, "repo_url": self.repo_url.trim()});
             if !desc.is_empty() {
                 v["description"] = json!(desc);
             }
+            if !ids.is_empty() {
+                v["toolchains"] = json!(ids);
+            }
             Ok((true, v))
         } else {
             let vis = if self.public { "public" } else { "private" };
-            Ok((
-                false,
-                json!({"name": name, "context": context, "description": desc, "visibility": vis}),
-            ))
+            let mut v =
+                json!({"name": name, "context": context, "description": desc, "visibility": vis});
+            if !ids.is_empty() {
+                v["toolchains"] = json!(ids);
+            }
+            Ok((false, v))
         }
     }
 }
@@ -479,6 +500,7 @@ pub enum JumpAct {
     Shell,
     TokenDialog,
     ProjectToken,
+    Toolchains,
     RefreshAgents,
     Search,
     Keys,
@@ -506,6 +528,7 @@ impl JumpAct {
             JumpAct::Shell => Action::Shell,
             JumpAct::TokenDialog => Action::TokenDialog,
             JumpAct::ProjectToken => Action::ProjectToken,
+            JumpAct::Toolchains => Action::Toolchains,
             JumpAct::RefreshAgents => Action::RefreshAgents,
             JumpAct::Search => Action::Search,
             JumpAct::Keys => Action::Keys,
@@ -670,6 +693,14 @@ pub fn commands(app: &App, layout: &Layout) -> Vec<(Section, String, JumpCmd)> {
             Section::Project,
             "edit playbook".into(),
             JumpAct::EditPlaybook,
+        );
+    }
+    if let Some(p) = app.project.as_deref() {
+        act(
+            &mut v,
+            Section::Project,
+            format!("toolchains for {p}"),
+            JumpAct::Toolchains,
         );
     }
     if let Some(p) = app.project.as_deref()

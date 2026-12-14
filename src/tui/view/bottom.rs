@@ -87,6 +87,7 @@ fn part_keys(p: Part, app: &App) -> Vec<(&'static str, &'static str)> {
             .position(|(k, _)| *k == "N")
             .map_or(0, |i| i + 1);
         keys.insert(at, ("D", "remove project"));
+        keys.insert(at + 1, ("T", "toolchains"));
     }
     // `t` opens the token box on a GitHub project row (no ticket selected)
     if p == Part::Left
@@ -216,6 +217,17 @@ mod tests {
         assert!(!hint_for(Screen::Focus(Part::Board), &a).contains(&d));
         a.project = None;
         assert!(!hint_for(Screen::Focus(Part::Left), &a).contains(&d));
+    }
+
+    #[test]
+    fn left_part_hints_toolchains_when_a_project_is_selected() {
+        let t = ("T", "toolchains");
+        let mut a = app("https://github.com/acme/widgets.git");
+        assert!(hint_for(Screen::Focus(Part::Left), &a).contains(&t));
+        assert!(hint_for(Screen::Zoom(Part::Left), &a).contains(&t));
+        assert!(!hint_for(Screen::Focus(Part::Board), &a).contains(&t));
+        a.project = None;
+        assert!(!hint_for(Screen::Focus(Part::Left), &a).contains(&t));
     }
 
     #[test]

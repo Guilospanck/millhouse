@@ -668,6 +668,18 @@ fn capital_c_adds_a_computer_on_the_projects_part_only() {
     assert!(KEYS.iter().any(|(key, _)| *key == "C"));
 }
 
+#[test]
+fn capital_t_opens_the_toolchains_box_on_the_projects_part_only() {
+    assert_eq!(
+        key_action(k('T'), ctx(Part::Left)),
+        Some(Action::Toolchains)
+    );
+    for p in [Part::Board, Part::Details, Part::Live] {
+        assert_eq!(key_action(k('T'), ctx(p)), None, "{p:?}");
+    }
+    assert!(KEYS.iter().any(|(key, _)| *key == "T"));
+}
+
 /// `docs/parity.json` names every `Action` variant once, with its web side.
 #[test]
 fn parity_list_names_every_action() {
