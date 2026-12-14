@@ -495,7 +495,8 @@ The confirm code works as in the removal design: random, 5 minutes, one use, mem
   names what it loses beside `build and move`; also `tag`, `base`, `projects`,
   `current_image`, `up_to_date`, `notes`, `problem` (osh refused the Dockerfile: only
   `run without it`), `waiting` and `work`. With no sandbox the build answer is `build`.
-- `build and move` is not offered until piece 11; `ImageAnswer::parse` names it and refuses it.
+- ~~`build and move` is not offered until piece 11~~: piece 11 offers it first (`y`) when
+  the sandbox exists.
 - `delete and recreate` refuses (never parks) while `runs_of` of any project of the sandbox
   or any run record of the sandbox is non-empty, at confirm and again under the apply lock
   just before the delete; kept Claude sessions of its tickets are dropped after the delete.
@@ -582,6 +583,51 @@ transfer while the first runs).
 
 **Shared sandbox** (slug collision): the needs are the union, the image is one, the marker
 names both projects, and the project file of every project of the sandbox gets `image`.
+
+**Changed when piece 11 was built** (the safest reading where the text above was open):
+
+- The marker records the last step **done** (`begun`, `built`, `parked`, `exported`,
+  `deleted`, `recreated`, `imported`), with the image, the Dockerfile and its checks, the
+  parked tickets, the archive's path and manifest (written, file and folder synced,
+  before the delete call) and the last error. A marker that cannot be read is never taken
+  as "no move": the sandbox stays held and the box says to fix or remove it by hand.
+- A failure **before the delete** (image, quiesce, export) ends the move: nothing was
+  deleted, so the marker goes and the parked runs resume in the old sandbox. Keeping the
+  marker there would only hold the agents. From the delete on, every failure keeps the
+  marker, its reason and the archive; the parked tickets get a comment, and the box offers
+  only `build and move`, which goes on from the step reached (never `delete and recreate`
+  or `run without it`, and never a second delete). A restart goes on by itself.
+- Parking: a run parks itself between steps (and while it waits for a slot or a usage
+  pause) when its sandbox is being moved, as a shutdown would stop it (`End::Parked`: the
+  record kept, the status unchanged). A run in an interactive prompt step or waiting for an
+  answer, with no command job to follow, is aborted on purpose (its record is the one a
+  shutdown leaves; its end is no crash). A run in a command step is waited for and never
+  cut short. A run that has not reached its first step (no record) goes back to `queued`
+  at the apply lock, at a create wait or before its first step. After the import the move
+  resumes the sandbox's records with the restart's per-record path; a parked record never
+  follows a job, so its step is simply run again from its saved index.
+- At a restart, a record of a sandbox with a marker is left to the move when it follows no
+  job; one that follows a job (a command step under way when millhouse stopped) is resumed
+  as usual and parks after that job.
+- Sessions are closed with `tmux kill-server` once no run is left. While the marker exists
+  the runner also refuses to start a session, a message, a pasted image or a hand-back of
+  the sandbox's tickets (an answer is still saved on the record and typed after the move).
+- Removal and migration: each writes its first marker under one lock after checking for
+  the other's; the removal preview and the image preview answer 409 with the reason.
+- A delete that timed out (or lost osh) counts once osh no longer lists the sandbox,
+  looked at every 5 s for up to 10 minutes; past that the step fails (`osh may still be
+  deleting`) and nothing is created. A create that timed out waits the same way for the
+  sandbox to be `Ready`.
+- The client gives `sandbox_export` and `sandbox_import` `exec_secs: 3600` and a call limit
+  of the create limit plus twice that (pack and download, upload and unpack).
+  `workspace_in_home: false` is only logged: millhouse keeps nothing outside `/sandbox`.
+- No `space` field: the preview's `notes` say both sides need room for one more copy.
+  No server toast: the resumed tickets get a comment and `image_work` ends at `done`.
+- Not done: an archive osh finishes after millhouse gave up on a timed-out export stays in
+  osh's `transfers/` folder (osh has no tool to remove one; `sandbox_import` removes only a
+  matched one). A follow-up run sent back to `queued` before its first step starts again
+  as an ordinary run (its message stays queued). The piece 10 flows (`build`, `delete and
+  recreate`) still do not keep the agent setup refresh or a removal out (piece 10 M3).
 
 **TUI and web:** the box opens by itself once when a ticket is blocked with
 `toolchain_image` (as the GitHub token box does), and from `b` in the toolchains box. It
