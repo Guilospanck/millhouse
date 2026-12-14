@@ -4056,8 +4056,8 @@ impl<T: OshTransport> Runner<T> {
             if self.left_working(id).await {
                 return Err(End::Cancelled);
             }
+            // The mark stays: osh may still be creating it, and the next run waits on it.
             if self.moving(name) {
-                clear();
                 return Err(End::MoveRequeue);
             }
             // Read before the clock: a mark that another run clears at its limit is then
