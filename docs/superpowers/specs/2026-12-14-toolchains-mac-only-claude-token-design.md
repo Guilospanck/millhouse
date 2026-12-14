@@ -597,12 +597,12 @@ names both projects, and the project file of every project of the sandbox gets `
   marker, its reason and the archive; the parked tickets get a comment, and the box offers
   only `build and move`, which goes on from the step reached (never `delete and recreate`
   or `run without it`, and never a second delete). A restart goes on by itself.
-- Parking: a run parks itself between steps (and while it waits for a slot or a usage
-  pause) when its sandbox is being moved, as a shutdown would stop it (`End::Parked`: the
-  record kept, the status unchanged). A run in an interactive prompt step or waiting for an
-  answer, with no command job to follow, is aborted on purpose (its record is the one a
-  shutdown leaves; its end is no crash). A run in a command step is waited for and never
-  cut short. A run that has not reached its first step (no record) goes back to `queued`
+- Parking: a run parks itself when its sandbox is being moved (`End::Parked`: the record
+  kept, the status unchanged): between steps, while it waits for a slot or a usage pause,
+  and in an interactive prompt step (or while it waits for an answer) at the poll after a
+  look at its session, when every write of that look (record and ticket status, a
+  question asked, an answer taken) is done. No run is aborted (review-11 I2). A run in a
+  command step is waited for and never cut short. A run that has not reached its first step (no record) goes back to `queued`
   at the apply lock, at a create wait or before its first step. After the import the move
   resumes the sandbox's records with the restart's per-record path; a parked record never
   follows a job, so its step is simply run again from its saved index.
@@ -620,7 +620,19 @@ names both projects, and the project file of every project of the sandbox gets `
   sandbox to be `Ready`.
 - The client gives `sandbox_export` and `sandbox_import` `exec_secs: 3600` and a call limit
   of the create limit plus twice that (pack and download, upload and unpack).
-  `workspace_in_home: false` is only logged: millhouse keeps nothing outside `/sandbox`.
+  `workspace_in_home: false` (or left out) stops the move before the delete: the
+  workspace would be lost (review-11 I5).
+- review-11 fixes: the import keeps the archive (`remove_archive: false`); once `imported`
+  is on record a second import (it proves the match again) removes it, then the agent
+  setup goes in; a restart after `imported` does both again (I1). The `imaging` slot is
+  taken before the marker is written, so no marker is left by a move that does not run
+  (I3). Session starts, hand-backs, messages and pasted images count as users of the
+  sandbox under the `moving` lock; the move waits for them before `tmux kill-server` (I4).
+  `tmux kill-server` exit 1 counts only with `no server running`/`error connecting`; a
+  create answered `unchanged` counts only when this move sent a create before
+  (`create_sent` in the marker); a retry from `recreated` creates the sandbox again when
+  osh no longer lists it; osh's `an earlier transfer is still running` reads as "may still
+  be working".
 - No `space` field: the preview's `notes` say both sides need room for one more copy.
   No server toast: the resumed tickets get a comment and `image_work` ends at `done`.
 - Not done: an archive osh finishes after millhouse gave up on a timed-out export stays in
