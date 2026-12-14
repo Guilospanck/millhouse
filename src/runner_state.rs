@@ -70,6 +70,10 @@ pub struct SessionRun {
     /// `tail_from + n`.
     #[serde(default)]
     pub tail_from: u64,
+    /// The Mac-only scan of each session file read into `tally` (see `mac_only`): path to
+    /// its recent `Bash` uses. Reset with `tally_offsets`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mac_scan: BTreeMap<String, crate::mac_only::Scan>,
 }
 
 /// A question a Claude step asked, and the owner's answer once given.
@@ -93,6 +97,10 @@ pub struct Asked {
     /// session's total, so only what it adds to this is counted.
     #[serde(default)]
     pub session_cost_usd: f64,
+    /// Set when millhouse asked this itself, after the step ran this Mac-only command
+    /// (see `mac_only`); `None` for the agent's own `ask_owner`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_only: Option<String>,
 }
 
 /// Shared, cheaply cloneable state file.
@@ -588,6 +596,7 @@ mod tests {
             choices: vec!["sqlite".into()],
             answer: Some("sqlite".into()),
             session_cost_usd: 0.4,
+            mac_only: Some("xcodebuild".into()),
         });
         RunnerState::open(p.clone())
             .unwrap()
@@ -621,6 +630,7 @@ mod tests {
             tally_offsets: BTreeMap::from([("/p/s.jsonl".to_string(), 77)]),
             counted_step: Some(3),
             tail_from: 100,
+            mac_scan: BTreeMap::new(),
         });
         let state = RunnerState::open(p.clone()).unwrap();
         state.put(r.clone()).unwrap();

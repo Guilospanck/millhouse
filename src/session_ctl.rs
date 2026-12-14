@@ -268,6 +268,9 @@ case "$2" in
   release) rm -f -- "$s/hold";;
   steer) put steering "";;
   unsteer) rm -f -- "$s/steering";;
+  ask) case "${3-}" in [1-9]|[1-9][0-9]|[1-9][0-9][0-9]|[1-9][0-9][0-9][0-9]|[1-9][0-9][0-9][0-9][0-9]|[1-9][0-9][0-9][0-9][0-9][0-9]) ;; *) echo "bad step" >&2; exit 2;; esac
+    put asked "$3"; rm -f -- "$s/reported";;
+  unask) rm -f -- "$s/asked";;
   reset) rm -f -- "$s/next.json" "$s/hold" "$s/steering" "$s/step" "$s/kind" "$s/reported" "$s/nudged" "$s/asked" "$s/typed.txt" "$s"/.tmp-* "$s"/*.tmp.*;;
   *) echo "bad control" >&2; exit 2;;
 esac
@@ -417,6 +420,13 @@ pub enum Control<'a> {
     /// The empty `steering` marker, as if the owner had typed.
     SetSteering,
     ClearSteering,
+    /// The `asked` marker for this step, and no `reported`: the runner asked the owner
+    /// itself (a Mac-only command, see `mac_only`). The Stop hook then lets the turn end
+    /// without a hand-over or a nudge, and the prompt hook takes the next prompt as the
+    /// answer, as after the agent's own `ask_owner`.
+    Asked(&'a str),
+    /// Removes the `asked` marker: the runner's question is withdrawn.
+    Unasked,
     /// Removes every control file; used at the start of a run.
     Reset,
 }
@@ -434,6 +444,8 @@ pub fn control_argv(f: &TicketFiles, c: Control) -> Vec<String> {
         Control::Hold(false) => vec!["release"],
         Control::SetSteering => vec!["steer"],
         Control::ClearSteering => vec!["unsteer"],
+        Control::Asked(step) => vec!["ask", step],
+        Control::Unasked => vec!["unask"],
         Control::Reset => vec!["reset"],
     };
     let mut all = vec![f.dir.as_str()];
@@ -1199,6 +1211,26 @@ mod tests {
         }
         let a = sh_argv(CONTROL_SCRIPT, &["/sandbox/tickets/p-T-0007", "rm"]);
         assert_eq!(sh.run(&a, 0).status.code(), Some(2));
+    }
+
+    #[test]
+    fn asked_writes_the_marker_and_removes_reported_then_unasked_removes_it() {
+        let sh = ShFixture::new();
+        let f = tf();
+        let s = format!("{}/tickets/p-T-0007/session", sh.root());
+        let read = |n: &str| std::fs::read_to_string(format!("{s}/{n}")).ok();
+        let run = |c: Control| sh.run(&control_argv(&f, c), 0);
+        std::fs::create_dir_all(&s).unwrap();
+        std::fs::write(format!("{s}/reported"), "12").unwrap();
+        assert!(run(Control::Asked("12")).status.success());
+        assert_eq!((read("asked"), read("reported")), (Some("12".into()), None));
+        assert!(run(Control::Unasked).status.success());
+        assert_eq!(read("asked"), None);
+        // Only a step ID is written.
+        for bad in ["", "0", "012", "1234567", "1;id", "-1", "a"] {
+            assert_eq!(run(Control::Asked(bad)).status.code(), Some(2), "{bad:?}");
+        }
+        assert_eq!(read("asked"), None);
     }
 
     #[test]

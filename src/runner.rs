@@ -186,6 +186,8 @@ const FOLLOW_UP_DROPPED: &str = "runner: follow-up dropped: no agent session";
 pub const ANSWER_MAX_CHARS: usize = 4000;
 /// Characters of a question quoted in a history line.
 const QUOTE_CHARS: usize = 200;
+/// The note when millhouse's Mac-only question is withdrawn by the step's `step_done`.
+const MAC_WITHDRAWN: &str = "millhouse: question withdrawn, the agent finished the step";
 /// The actor of an answer.
 const OWNER: &str = "owner";
 /// The history note of a ticket sent back to `queued` for a follow-up run.
@@ -4367,6 +4369,7 @@ impl<T: OshTransport> Runner<T> {
             tally_offsets: Default::default(),
             counted_step: None,
             tail_from: from,
+            mac_scan: Default::default(),
         })
     }
 
@@ -4525,6 +4528,7 @@ impl<T: OshTransport> Runner<T> {
             sess.step_secs = 0;
             sess.tally = Default::default();
             sess.tally_offsets.clear();
+            sess.mac_scan.clear();
             sess.step_start = 0;
             if let Some(t) = kept.session.as_ref().and_then(|k| k.transcript.clone()) {
                 let mut sizes = Vec::new();
@@ -4974,10 +4978,43 @@ impl<T: OshTransport> Runner<T> {
                 }
             }
             if let Some(r) = sess.view.reported(sid).cloned() {
-                if let Some(a) = pending.take() {
-                    self.drop_question(id, sandbox, plan, sess, &a).await?;
+                // The report's tally first: a Mac-only hit it shows is dealt with before
+                // the report is (no question after a `step_done`: the agent found a way).
+                let hit = self.tally_now(id, sandbox, sess, &mut api_line).await;
+                if let Some(cmd) = hit {
+                    let ask = matches!(r, Report::Stuck { .. });
+                    self.mac_hit(id, sandbox, plan, sess, sid, cmd, ask, pending)
+                        .await?;
                 }
-                self.tally_now(id, sandbox, sess, &mut api_line).await;
+                if pending.as_ref().is_some_and(|a| a.mac_only.is_some()) {
+                    if let Report::Stuck { reason, .. } = &r {
+                        // Not a roadblock: millhouse's question stays, and the answer goes
+                        // to this step.
+                        self.stuck_on_mac(id, sandbox, plan, sess, sid, reason, pending)
+                            .await?;
+                        continue;
+                    }
+                    // `step_done`: the agent found a way; the question is withdrawn.
+                    let f = plan.files();
+                    if let Err(e) = self
+                        .osh_retried(|| ctl.control(sandbox, &f, Control::Unasked))
+                        .await
+                    {
+                        eprintln!("millhouse: runner: {id}: cannot withdraw the question: {e}");
+                    }
+                    sess.view.asked = None;
+                    if pending.take().is_some() {
+                        self.drop_question(id, sandbox, plan, sess, MAC_WITHDRAWN)
+                            .await?;
+                    }
+                }
+                if let Some(a) = pending.take() {
+                    let quote: String = a.text.chars().take(QUOTE_CHARS).collect();
+                    let note = format!(
+                        "runner: {name} reported with a question pending; question dropped: {quote}"
+                    );
+                    self.drop_question(id, sandbox, plan, sess, &note).await?;
+                }
                 plan.spent_usd += sess.tally.usd;
                 let note = format!(
                     "runner: {name}: {} turns, ~${:.2} (estimate, with sub-agents)",
@@ -4997,7 +5034,7 @@ impl<T: OshTransport> Runner<T> {
                 && noted_error.as_ref() != Some(&error)
             {
                 noted_error = Some(error.clone());
-                self.tally_now(id, sandbox, sess, &mut api_line).await;
+                let hit = self.tally_now(id, sandbox, sess, &mut api_line).await;
                 if is_usage_limit(Some(&error), api_line.take().as_ref()) {
                     return Err(self
                         .limit_hit(
@@ -5011,6 +5048,10 @@ impl<T: OshTransport> Runner<T> {
                             Some(sess),
                         )
                         .await);
+                }
+                if let Some(cmd) = hit {
+                    self.mac_hit(id, sandbox, plan, sess, sid, cmd, true, pending)
+                        .await?;
                 }
                 let note =
                     format!("runner: {name}: Claude API error, the step waits for the owner");
@@ -5143,9 +5184,13 @@ impl<T: OshTransport> Runner<T> {
             if now - tallied >= TALLY_EVERY {
                 tallied = now;
                 probe = true;
-                self.tally_now(id, sandbox, sess, &mut api_line).await;
+                let hit = self.tally_now(id, sandbox, sess, &mut api_line).await;
                 if let Some(end) = over_budget(name, sess, watch) {
                     return Err(end);
+                }
+                if let Some(cmd) = hit {
+                    self.mac_hit(id, sandbox, plan, sess, sid, cmd, true, pending)
+                        .await?;
                 }
                 // The clock and the offsets reached are kept for a restart.
                 if let Err(end) = self
@@ -5257,6 +5302,14 @@ impl<T: OshTransport> Runner<T> {
                         match e {
                             Ok(e) => {
                                 let start = matches!(e.event, SessionEvent::SessionStart { .. });
+                                if let SessionEvent::AskOwner { step, question } = &e.event
+                                    && step == sid
+                                    && pending.as_ref().is_some_and(|a| a.mac_only.is_some())
+                                {
+                                    let note =
+                                        format!("runner: {name}: the agent asks too: {question}");
+                                    self.comment(id, &note).await;
+                                }
                                 self.apply_event(id, sess, e).await;
                                 if start && std::mem::take(&mut bare) {
                                     sess.view.idle = true;
@@ -5372,14 +5425,15 @@ impl<T: OshTransport> Runner<T> {
 
     /// The new lines of the session's files (the main one and the sub-agents') counted
     /// into the step's tally. A failure is only logged: the next read goes on from the
-    /// offsets that were reached. `api_line`: the last line flagged as an API error.
+    /// offsets that were reached. `api_line`: the last line flagged as an API error. The
+    /// first Mac-only command (see `mac_only`) the new lines show was not found, if any.
     async fn tally_now(
         &self,
         id: &str,
         sandbox: &str,
         sess: &mut SessionRun,
         api_line: &mut Option<Value>,
-    ) {
+    ) -> Option<&'static str> {
         let main = match sess.view.transcript.clone() {
             Some(t) => Some(t),
             None => self
@@ -5389,10 +5443,15 @@ impl<T: OshTransport> Runner<T> {
                 .session
                 .and_then(|k| k.transcript),
         };
-        let Some(main) = main else { return };
-        if let Err(e) = self.read_tally(sandbox, &main, sess, api_line).await {
+        let main = main?;
+        let mut hit = None;
+        if let Err(e) = self
+            .read_tally(sandbox, &main, sess, api_line, &mut hit)
+            .await
+        {
             eprintln!("millhouse: runner: {id}: cannot read the session's usage: {e}");
         }
+        hit
     }
 
     async fn read_tally(
@@ -5401,6 +5460,7 @@ impl<T: OshTransport> Runner<T> {
         main: &str,
         sess: &mut SessionRun,
         api_line: &mut Option<Value>,
+        hit: &mut Option<&'static str>,
     ) -> Result<(), OshError> {
         let ctl = &self.inner.ctl;
         // Owner steering is not counted; a window still open ends now.
@@ -5433,6 +5493,10 @@ impl<T: OshTransport> Runner<T> {
                         *api_line = Some(v);
                     }
                     sess.tally.add_line(l, &windows);
+                    let scan = sess.mac_scan.entry(path.clone()).or_default();
+                    if let Some(name) = scan.line(l, &windows) {
+                        hit.get_or_insert(name);
+                    }
                 }
                 let progressed = next > at;
                 at = next;
@@ -5471,6 +5535,7 @@ impl<T: OshTransport> Runner<T> {
                 choices: vec![],
                 answer: None,
                 session_cost_usd: 0.0,
+                mac_only: None,
             };
             self.save(record(id, sandbox, plan, None, Some(&a), Some(sess)))
                 .await
@@ -5518,15 +5583,16 @@ impl<T: OshTransport> Runner<T> {
         Ok(())
     }
 
-    /// A step that reported with question `a` still pending: the question goes (from the
-    /// record, and from the ticket, which is `working` again), with a history note.
+    /// A step that reported with a question still pending: the question goes (from the
+    /// record, and from the ticket, which is `working` again), with the history note
+    /// `note`.
     async fn drop_question(
         &self,
         id: &str,
         sandbox: &str,
         plan: &SavedPlan,
         sess: &SessionRun,
-        a: &Asked,
+        note: &str,
     ) -> Result<(), StepFail> {
         lock(&self.inner.waiting).remove(id);
         {
@@ -5539,14 +5605,123 @@ impl<T: OshTransport> Runner<T> {
             })
             .await;
         }
-        let name = &plan.steps[plan.index].name;
-        let quote: String = a.text.chars().take(QUOTE_CHARS).collect();
-        let note =
-            format!("runner: {name} reported with a question pending; question dropped: {quote}");
-        self.comment(id, &note).await;
+        self.comment(id, note).await;
         // As for an answer (`question_event`): Claude is at work, so no wait here.
         lock(&self.inner.admitted).insert(id.to_string());
         Ok(())
+    }
+
+    /// Step `sid` ran Mac-only command `cmd` and it was not found (see `mac_only`). Once
+    /// per step of the run (recorded in the plan): with no question pending and `ask`,
+    /// millhouse asks the owner itself. `Control::Asked` writes the `asked` marker (and
+    /// clears `reported`), so the Stop hook lets the turn end and the next prompt is
+    /// taken as the answer; then the question goes on the record and the ticket, as an
+    /// `ask_owner` does in `question_event`. If the marker cannot be written, nothing is
+    /// asked: a comment says so.
+    #[allow(clippy::too_many_arguments)]
+    async fn mac_hit(
+        &self,
+        id: &str,
+        sandbox: &str,
+        plan: &mut SavedPlan,
+        sess: &mut SessionRun,
+        sid: &str,
+        cmd: &'static str,
+        ask: bool,
+        pending: &mut Option<Asked>,
+    ) -> Result<(), StepFail> {
+        let step = &mut plan.steps[plan.index];
+        if step.mac_only.is_some() {
+            return Ok(());
+        }
+        step.mac_only = Some(cmd.to_string());
+        let name = step.name.clone();
+        let f = plan.files();
+        let ctl = &self.inner.ctl;
+        let asked = if pending.is_some() || !ask {
+            false
+        } else {
+            match self
+                .osh_retried(|| ctl.control(sandbox, &f, Control::Asked(sid)))
+                .await
+            {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("millhouse: runner: {id}: cannot ask about {cmd}: {e}");
+                    let note = format!(
+                        "runner: {name}: the agent ran {cmd}, which cannot run in the Linux sandbox; millhouse could not ask you about it"
+                    );
+                    self.comment(id, &note).await;
+                    false
+                }
+            }
+        };
+        if !asked {
+            return self
+                .save_asking(id, sandbox, plan, sess, pending.as_ref())
+                .await
+                .map_err(StepFail::Fatal);
+        }
+        let a = Asked {
+            job: sid.to_string(),
+            session_id: sess.uuid.clone(),
+            text: crate::mac_only::question(cmd, &name),
+            choices: vec![],
+            answer: None,
+            session_cost_usd: 0.0,
+            mac_only: Some(cmd.to_string()),
+        };
+        // The view as the sandbox is now: the step asks.
+        sess.view.asked = Some((sid.to_string(), a.text.clone()));
+        self.save(record(id, sandbox, plan, None, Some(&a), Some(sess)))
+            .await
+            .map_err(StepFail::Fatal)?;
+        match self.ask(id, &name, &a).await {
+            Wrote::Done => {}
+            Wrote::Moved(_) => return Err(StepFail::Fatal(End::Cancelled)),
+            Wrote::Failed => {
+                return Err(StepFail::Fatal(End::Blocked(
+                    "cannot save the question on the ticket".into(),
+                )));
+            }
+        }
+        lock(&self.inner.admitted).remove(id);
+        lock(&self.inner.waiting).insert(id.to_string());
+        self.show_step(id, plan, None, Some(a.text.clone()), FirstLine::Owner);
+        *pending = Some(a);
+        Ok(())
+    }
+
+    /// `step_stuck` while millhouse's Mac-only question is pending: no roadblock and no
+    /// attempt used. The reason is a comment, the report is put aside so the step takes
+    /// the next one, and `Control::Asked` clears `reported` again (else the Stop hook
+    /// would hand over the next step after the answer).
+    #[allow(clippy::too_many_arguments)]
+    async fn stuck_on_mac(
+        &self,
+        id: &str,
+        sandbox: &str,
+        plan: &SavedPlan,
+        sess: &mut SessionRun,
+        sid: &str,
+        reason: &str,
+        pending: &Option<Asked>,
+    ) -> Result<(), StepFail> {
+        let name = &plan.steps[plan.index].name;
+        let note = format!("runner: {name}: the agent is stuck: {reason}");
+        self.comment(id, &note).await;
+        let f = plan.files();
+        let ctl = &self.inner.ctl;
+        if let Err(e) = self
+            .osh_retried(|| ctl.control(sandbox, &f, Control::Asked(sid)))
+            .await
+        {
+            eprintln!("millhouse: runner: {id}: cannot clear the step's report: {e}");
+        }
+        sess.view.report = None;
+        self.save_asking(id, sandbox, plan, sess, pending.as_ref())
+            .await
+            .map_err(StepFail::Fatal)
     }
 
     /// The answer `Runner::answer` saved for the pending question of step `sid`.

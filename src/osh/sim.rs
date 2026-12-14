@@ -506,7 +506,8 @@ impl SessionSim {
     }
 
     /// Every control change, in order: `{"op": "next", "step", "kind", "prompt"}`,
-    /// `{"op": "hold" | "release" | "steer" | "unsteer" | "reset"}`.
+    /// `{"op": "ask", "step"}`, `{"op": "hold" | "release" | "steer" | "unsteer" | "unask" |
+    /// "reset"}`.
     pub fn controls(&self, ticket: &str) -> Vec<Value> {
         self.with(ticket, |t| t.controls.clone())
     }
@@ -877,6 +878,12 @@ impl SessionSim {
                         "release" => t.hold = false,
                         "steer" => t.steering = true,
                         "unsteer" => t.steering = false,
+                        "ask" => {
+                            rec["step"] = json!(data.first());
+                            t.asked = data.first().map(|s| s.to_string());
+                            t.reported = None;
+                        }
+                        "unask" => t.asked = None,
                         "reset" => {
                             (t.next, t.step, t.kind) = (None, None, None);
                             (t.reported, t.nudged, t.asked) = (None, None, None);

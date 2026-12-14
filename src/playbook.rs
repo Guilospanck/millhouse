@@ -360,6 +360,10 @@ pub struct PlanStep {
     /// the resume path blocks.
     #[serde(default)]
     pub claude: bool,
+    /// The Mac-only command (see `mac_only`) this step of this run ran and was not found:
+    /// millhouse asks about it once per step, so a restart does not ask again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_only: Option<String>,
 }
 
 /// The whole run, resolved at the claim and saved, so a restart resumes it unchanged.
@@ -467,6 +471,7 @@ fn prompt_agent_steps(
             action: Action::CheckResult,
             max_secs,
             claude: false,
+            mac_only: None,
         },
     ]
 }
@@ -494,6 +499,7 @@ impl Resolver<'_> {
                     },
                     max_secs: d.max_secs.or(self.default_max_secs),
                     claude: false,
+                    mac_only: None,
                 };
             }
             StepKind::Instruction(text) => text.clone(),
@@ -571,6 +577,7 @@ pub fn build_plan(
         },
         max_secs: default_max_secs,
         claude: false,
+        mac_only: None,
     }];
     steps.extend(r.steps(&sel.before, Phase::Before));
     let prompt = agent_prompt(t, &project_dir, attachments);
@@ -932,6 +939,7 @@ pub fn prompt_step(
         },
         max_secs,
         claude: true,
+        mac_only: None,
     }
 }
 

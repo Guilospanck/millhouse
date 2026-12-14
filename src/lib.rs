@@ -10,6 +10,7 @@ pub mod github_token;
 pub mod http;
 pub mod images;
 pub mod live;
+pub mod mac_only;
 pub mod mcp;
 pub mod mcp_admin;
 pub mod mcp_calls;

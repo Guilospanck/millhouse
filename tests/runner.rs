@@ -10640,3 +10640,269 @@ mod teardown {
         h.abort();
     }
 }
+
+// ---- Mac-only work: a command only macOS has, run in the Linux sandbox ----
+
+mod mac_only {
+    use super::*;
+    use millhouse::mac_only::question;
+
+    const NOT_FOUND: &str = "/bin/bash: line 1: xcodebuild: command not found";
+
+    fn line(kind: &str, fields: Value) -> Value {
+        let mut l = json!({"v": 1, "at": "2026-11-26T10:00:00Z", "kind": kind});
+        l.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        l
+    }
+
+    /// A `Bash` tool use and its result, as transcript lines.
+    fn bash_run(id: &str, command: &str, out: &str) -> [String; 2] {
+        [
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use",
+                "id": id, "name": "Bash", "input": {"command": command}}]}})
+            .to_string(),
+            json!({"type": "user", "message": {"content": [{"type": "tool_result",
+                "tool_use_id": id, "content": out, "is_error": true}]}})
+            .to_string(),
+        ]
+    }
+
+    fn controls(env: &Env, id: &str, op: &str) -> Vec<Value> {
+        env.fake
+            .sim()
+            .controls(id)
+            .into_iter()
+            .filter(|c| c["op"] == op)
+            .collect()
+    }
+
+    fn nexts(env: &Env, id: &str) -> usize {
+        controls(env, id, "next").len()
+    }
+
+    fn given_is(env: &Env, id: &str, step: &str) -> bool {
+        env.state
+            .get(id)
+            .and_then(|r| r.session)
+            .is_some_and(|s| s.view.given.as_deref() == Some(step))
+    }
+
+    fn has(t: &Ticket, text: &str) -> bool {
+        t.history.iter().any(|h| h.text.contains(text))
+    }
+
+    fn asks(t: &Ticket) -> usize {
+        t.history
+            .iter()
+            .filter(|h| h.text.starts_with("agent asks: "))
+            .count()
+    }
+
+    fn stop(env: &Env, id: &str) {
+        env.fake.sim().emit(
+            id,
+            line(
+                "stop",
+                json!({"reported": false, "nudged": false, "blocked": false}),
+            ),
+        );
+    }
+
+    /// The agent step works on (its turn does not end) and runs `xcodebuild`, which is not
+    /// found; within a tally the ticket is `needs_you` with millhouse's question.
+    async fn hit() -> (Env, String) {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake.sim().replies(&id, vec![AutoReply::Hang]);
+        env.runner.tick().await;
+        eventually(|| given_is(&env, &id, "2")).await;
+        let [a, b] = bash_run("t1", "xcodebuild -version", NOT_FOUND);
+        env.fake.sim().session_file(&id, &[&a, &b]);
+        eventually(|| ticket(&env, &id).status == Status::NeedsYou).await;
+        (env, id)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hit_asks_the_owner_and_the_answer_goes_on_with_the_step() {
+        let (env, id) = hit().await;
+        let t = ticket(&env, &id);
+        let q = t.question.as_ref().expect("question");
+        assert_eq!(q.text, question("xcodebuild", "agent"));
+        assert_eq!(q.step, "agent");
+        assert_eq!(
+            controls(&env, &id, "ask"),
+            [json!({"op": "ask", "step": "2"})]
+        );
+        let rec = env.state.get(&id).unwrap();
+        assert_eq!(rec.asked.unwrap().mac_only.as_deref(), Some("xcodebuild"));
+        let plan = rec.plan.unwrap();
+        assert_eq!(
+            plan.steps[plan.index].mac_only.as_deref(),
+            Some("xcodebuild")
+        );
+        // The agent's turn ends by itself; the answer is typed at that stop.
+        stop(&env, &id);
+        env.runner
+            .answer(&id, "built it on my Mac: ok")
+            .await
+            .unwrap();
+        env.runner.wait_idle().await;
+        assert_eq!(env.fake.sim().typed(&id), ["built it on my Mac: ok"]);
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert!(has(&t, "answered: built it on my Mac: ok"));
+        assert_eq!(asks(&t), 1);
+        // No retry was spent: one agent step, one pull request step.
+        assert_eq!(nexts(&env, &id), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hit_in_a_sub_agent_and_the_main_session_gives_one_question() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake.sim().replies(&id, vec![AutoReply::Hang]);
+        env.runner.tick().await;
+        eventually(|| given_is(&env, &id, "2")).await;
+        let [a, b] = bash_run("s1", "xcrun simctl list", "bash: xcrun: command not found");
+        env.fake
+            .sim()
+            .subagent_file(&id, "agent-a1.jsonl", &[&a, &b]);
+        eventually(|| ticket(&env, &id).status == Status::NeedsYou).await;
+        assert_eq!(
+            ticket(&env, &id).question.unwrap().text,
+            question("xcrun", "agent")
+        );
+        let [c, d] = bash_run("t1", "codesign -v app", "sh: 1: codesign: not found");
+        env.fake.sim().session_file(&id, &[&c, &d]);
+        tokio::time::sleep(Duration::from_secs(70)).await;
+        let t = ticket(&env, &id);
+        assert_eq!(asks(&t), 1, "{:#?}", t.history);
+        assert_eq!(controls(&env, &id, "ask").len(), 1);
+        stop(&env, &id);
+        env.runner.answer(&id, "done on the Mac").await.unwrap();
+        env.runner.wait_idle().await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_question_of_millhouse_while_the_agent_asked_already() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake.sim().replies(
+            &id,
+            vec![AutoReply::Ask("I need a Mac for xcodebuild".into())],
+        );
+        let [a, b] = bash_run("t1", "xcodebuild", NOT_FOUND);
+        env.fake.sim().session_file(&id, &[&a, &b]);
+        env.runner.tick().await;
+        eventually(|| ticket(&env, &id).status == Status::NeedsYou).await;
+        tokio::time::sleep(Duration::from_secs(70)).await;
+        let t = ticket(&env, &id);
+        assert_eq!(
+            t.question.as_ref().unwrap().text,
+            "I need a Mac for xcodebuild"
+        );
+        assert!(controls(&env, &id, "ask").is_empty());
+        // The hit was seen (and recorded, so it is not asked about later in the step).
+        let plan = env.state.get(&id).unwrap().plan.unwrap();
+        assert_eq!(
+            plan.steps[plan.index].mac_only.as_deref(),
+            Some("xcodebuild")
+        );
+        env.runner.answer(&id, "done").await.unwrap();
+        env.runner.wait_idle().await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn step_stuck_after_a_hit_is_no_roadblock_and_clears_reported() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        // The hit is read at the report: the tally runs then too.
+        let [a, b] = bash_run("t1", "xcodebuild build", NOT_FOUND);
+        env.fake.sim().session_file(&id, &[&a, &b]);
+        env.fake
+            .sim()
+            .replies(&id, vec![AutoReply::Stuck("there is no Xcode here".into())]);
+        env.runner.tick().await;
+        eventually(|| ticket(&env, &id).status == Status::NeedsYou).await;
+        let t = ticket(&env, &id);
+        assert_eq!(
+            t.question.as_ref().unwrap().text,
+            question("xcodebuild", "agent")
+        );
+        assert!(has(&t, "there is no Xcode here"), "{:#?}", t.history);
+        // `reported` cleared again after the report.
+        assert_eq!(controls(&env, &id, "ask").len(), 2);
+        env.runner.answer(&id, "I built it, go on").await.unwrap();
+        env.runner.wait_idle().await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert!(
+            !has(&t, "roadblock") && !has(&t, "gave up"),
+            "{:#?}",
+            t.history
+        );
+        assert_eq!(nexts(&env, &id), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn step_done_after_a_hit_withdraws_the_question() {
+        let (env, id) = hit().await;
+        env.fake.sim().emit(
+            &id,
+            line(
+                "step_done",
+                json!({"step": "2", "result": "pass", "summary": "used a Linux check"}),
+            ),
+        );
+        stop(&env, &id);
+        env.runner.wait_idle().await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert!(t.question.is_none());
+        assert!(has(
+            &t,
+            "millhouse: question withdrawn, the agent finished the step"
+        ));
+        assert!(!has(&t, "question dropped"));
+        assert_eq!(controls(&env, &id, "unask").len(), 1);
+        assert_eq!(nexts(&env, &id), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ask_owner_after_a_hit_is_a_comment_and_the_question_stays() {
+        let (env, id) = hit().await;
+        env.fake.sim().asks(&id, "may I skip the iOS build?");
+        eventually(|| has(&ticket(&env, &id), "may I skip the iOS build?")).await;
+        let t = ticket(&env, &id);
+        assert_eq!(
+            t.question.as_ref().unwrap().text,
+            question("xcodebuild", "agent")
+        );
+        assert_eq!(asks(&t), 1);
+        env.runner.answer(&id, "skip it").await.unwrap();
+        env.runner.wait_idle().await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_report_that_handled_the_missing_command_asks_nothing() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        let [a, b] = bash_run("t1", "xcodebuild -version", NOT_FOUND);
+        env.fake.sim().session_file(&id, &[&a, &b]);
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert_eq!(asks(&t), 0);
+        assert!(controls(&env, &id, "ask").is_empty());
+    }
+}
