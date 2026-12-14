@@ -774,13 +774,19 @@ and the fixtures recorded before piece 6 (see "Build order") go under
   An error from steps 2-3 is redacted with the trimmed token before it is shown or logged.
 - `POST /api/claude-token/check {provider}`: runs the smoke test and answers `{state,
   reason}`.
-- **Remote computers:** both routes are added to the proxy's list
-  (`src/computers/remotes.rs:980-995`), as the GitHub token route is, with tests; the same
-  for the toolchains and image routes.
+- **Remote computers:** only the check route is added to the proxy's list
+  (`src/computers/remotes.rs:980-995`), with tests; the same for the toolchains and image
+  routes. **Changed when piece 7 was built:** `POST /api/claude-token` is never proxied: a
+  remote computer's token is pasted on that computer (its terminal app or web page), so a
+  token never crosses the tunnel or a second server. For another computer's board the box
+  shows its state and `check again`, and says where to paste.
 - **MCP (owner's Claude):** only `claude_token_status {recheck?}` (state, reason, and the
   line `ask the owner to paste a new token from claude setup-token into the TUI (A) or the web page; never ask for the token in this chat`).
 - **Guided setup** keeps `provider add` for a first install; when the provider exists, its
-  "paste a token" step now calls the same route instead of only re-checking.
+  "paste a token" step now runs `osh mcp provider update claude-code` (stdin) instead of
+  only re-checking. **Changed when piece 7 was built:** it runs the osh command itself, not
+  the route: the guided setup's Claude step comes before the millhouse server step, so the
+  server is often not running yet.
 
 ### Running Claude processes and resume
 
