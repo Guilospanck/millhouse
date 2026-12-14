@@ -20,6 +20,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use time::OffsetDateTime;
 use tokio::sync::broadcast;
 
@@ -136,15 +137,27 @@ pub fn read_project(dir: &Path, name: &str) -> Result<Option<ProjectFile>, Strin
     })
 }
 
+/// Held by everything that reads a project file to change it and writes it back, in this
+/// process: a registry write (owner) and a run's detection (`add_detected`) must not
+/// interleave, or the later write would lose the earlier one. Never held across `.await`.
+static PROJECT_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn project_file_lock() -> std::sync::MutexGuard<'static, ()> {
+    PROJECT_FILE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Adds the toolchains of `found` that project `name` lacks and has not ignored, as
 /// `detected` (a run's detection). Returns what was added; nothing is written when nothing
-/// was. Read and written without the registry's lock: a write by the owner in between is
-/// lost at worst, and the next run finds the toolchain again.
+/// was. Blocking (it syncs the file): call it from `spawn_blocking`. Read, merged and
+/// written under [`project_file_lock`].
 pub fn add_detected(
     dir: &Path,
     name: &str,
     found: &[toolchains::Found],
 ) -> Result<Vec<toolchains::Added>, String> {
+    let _lock = project_file_lock();
     let mut f = read_project(dir, name)?.ok_or_else(|| format!("no project named {name}"))?;
     let added = toolchains::merge_detected(&mut f.toolchains, &f.ignored, found);
     if !added.is_empty() {
@@ -165,12 +178,12 @@ pub fn write_project(dir: &Path, name: &str, p: &ProjectFile) -> io::Result<()> 
         .mode(0o700)
         .create(dir)?;
     let text = toml::to_string(p).map_err(io::Error::other)?;
-    let tmp = dir.join(format!("{name}.toml.tmp"));
-    match fs::remove_file(&tmp) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp = dir.join(format!(
+        "{name}.toml.tmp.{}.{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let result = (|| {
         let mut f = fs::OpenOptions::new()
             .write(true)
@@ -1033,15 +1046,18 @@ impl Projects {
             toolchains: owner_toolchains(&chosen),
         };
         let (i, name, f) = (self.inner.clone(), n.name.clone(), file.clone());
-        blocking(move || write_project(&i.dir, &name, &f))
-            .await?
-            .map_err(|e| {
-                ProjectError::Partial(format!(
-                    "repository {slug} was created but the project was not registered: {}; \
+        blocking(move || {
+            let _lock = project_file_lock();
+            write_project(&i.dir, &name, &f)
+        })
+        .await?
+        .map_err(|e| {
+            ProjectError::Partial(format!(
+                "repository {slug} was created but the project was not registered: {}; \
                      add it as an existing project",
-                    e.kind()
-                ))
-            })?;
+                e.kind()
+            ))
+        })?;
         self.changed();
 
         let i = self.inner.clone();
@@ -1160,6 +1176,7 @@ impl Projects {
         };
         let (i, name, f) = (self.inner.clone(), a.name.clone(), file.clone());
         let tickets = blocking(move || {
+            let _lock = project_file_lock();
             write_project(&i.dir, &name, &f).map(|()| i.store.list(&Filter::default()))
         })
         .await?
@@ -1286,6 +1303,7 @@ impl Projects {
         let this = self.clone();
         let name = name.to_string();
         blocking(move || {
+            let _lock = project_file_lock();
             let (spelling, mut f) = this.read_registered(&name)?;
             if is_removing(&this.inner.dir, &spelling) {
                 return Err(ProjectError::Removing(being_removed(&spelling)));
@@ -1442,6 +1460,45 @@ mod tests {
         );
         assert!(add_detected(d.path(), "bob", &found).unwrap().is_empty());
         assert!(add_detected(d.path(), "nobody", &found).is_err());
+    }
+
+    #[test]
+    fn concurrent_detections_lose_no_update_and_never_fail() {
+        let d = tempfile::tempdir().unwrap();
+        write_project(d.path(), "bob", &pf()).unwrap();
+        let ids = ["go", "zig", "node", "python", "rust", "c"];
+        for _ in 0..20 {
+            write_project(d.path(), "bob", &pf()).unwrap();
+            let handles: Vec<_> = ids
+                .iter()
+                .map(|id| {
+                    let dir = d.path().to_path_buf();
+                    let found = vec![toolchains::Found {
+                        id,
+                        strong: true,
+                        found_in: vec![],
+                    }];
+                    std::thread::spawn(move || add_detected(&dir, "bob", &found))
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap().unwrap();
+            }
+            let back = read_project(d.path(), "bob").unwrap().unwrap();
+            assert_eq!(back.toolchains.len(), ids.len(), "{:?}", back.toolchains);
+        }
+    }
+
+    #[test]
+    fn temp_files_have_unique_names() {
+        let d = tempfile::tempdir().unwrap();
+        // A stale temp of the old fixed name is not touched or needed.
+        std::fs::write(d.path().join("bob.toml.tmp"), "stale").unwrap();
+        write_project(d.path(), "bob", &pf()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("bob.toml.tmp")).unwrap(),
+            "stale"
+        );
     }
 
     #[test]

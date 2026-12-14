@@ -4317,7 +4317,12 @@ impl<T: OshTransport> Runner<T> {
         };
         let found = tcs::detect(&paths);
         if !found.is_empty() {
-            match crate::projects::add_detected(dir, &name, &found) {
+            let (d, n, f) = (dir.to_path_buf(), name.clone(), found.clone());
+            let res =
+                tokio::task::spawn_blocking(move || crate::projects::add_detected(&d, &n, &f))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("internal error: {e}")));
+            match res {
                 Ok(added) => {
                     for a in added {
                         self.comment(id, &found_note(&name, &a)).await;

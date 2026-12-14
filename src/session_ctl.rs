@@ -230,8 +230,8 @@ esac
 if tmux has-session -t "=$1" 2>/dev/null; then echo alive; exit 0; fi
 t=$(printenv GITHUB_TOKEN || true); if [ -n "$t" ]; then tmux set-environment -g GITHUB_TOKEN "$t" 2>/dev/null || true; fi
 f="$HOME/.millhouse/toolchains.env"
-if [ -f "$f" ]; then
-  . "$f" || true
+if [ -f "$f" ] && ( . "$f" ) >/dev/null 2>&1; then
+  . "$f"
   for v in $(sed -n 's/^export \([A-Z_][A-Z0-9_]*\)=.*/\1/p' "$f" | sort -u); do
     [ "$v" = PATH ] && continue
     w=$(printenv "$v" || true); if [ -n "$w" ]; then tmux set-environment -g "$v" "$w" 2>/dev/null || true; fi
@@ -1179,6 +1179,31 @@ mod tests {
             "{set:?}"
         );
         assert!(!set.iter().any(|c| c[2] == "PATH"), "{set:?}");
+    }
+
+    #[test]
+    fn start_script_survives_a_toolchains_file_with_a_syntax_error() {
+        let sh = ShFixture::new();
+        std::fs::create_dir(sh.tmp.path().join("sandbox/.millhouse")).unwrap();
+        std::fs::write(
+            sh.tmp.path().join("sandbox/.millhouse/toolchains.env"),
+            "if then\nexport CGO_ENABLED=0\n",
+        )
+        .unwrap();
+        let a = start_argv("p-T-0007", &tf(), UUID, Start::New, &budget(), None);
+        let out = sh.run(&a, 1);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let calls = sh.tmux_calls();
+        assert!(calls.iter().any(|c| c[0] == "new-session"));
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c[0] == "set-environment" && c[2] == "CGO_ENABLED")
+        );
     }
 
     #[test]

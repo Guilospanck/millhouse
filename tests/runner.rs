@@ -4254,6 +4254,10 @@ mod playbooks {
 
     #[tokio::test(start_paused = true)]
     async fn a_pin_file_gives_the_version_to_verify_and_install() {
+        let done = Arc::new(Mutex::new(
+            std::collections::HashSet::<(String, String)>::new(),
+        ));
+        let done2 = done.clone();
         let (env, id) = tc_env(
             "",
             "build.zig.zon\n.nvmrc\npackage.json\n",
@@ -4264,8 +4268,21 @@ mod playbooks {
                 ),
                 (".nvmrc", "v22\n"),
             ],
-            |_, _, n| if n == 1 { 1 } else { 0 },
-            |_, _| (0, String::new()),
+            // A tool with another version is already there: verify fails until that
+            // version is installed.
+            move |i, v, _| {
+                i32::from(
+                    !done2
+                        .lock()
+                        .unwrap()
+                        .contains(&(i.to_string(), v.to_string())),
+                )
+                .into()
+            },
+            move |i, v| {
+                done.lock().unwrap().insert((i.to_string(), v.to_string()));
+                (0, String::new())
+            },
         );
         run_once(&env).await;
         assert_eq!(ticket(&env, &id).status, Status::InReview);

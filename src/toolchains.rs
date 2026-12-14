@@ -201,9 +201,11 @@ pub fn from_detected(found: &[Found], ignored: &[String]) -> Vec<ProjectToolchai
         .collect()
 }
 
-/// Whether a version text from the repository may be used: `^[0-9A-Za-z.+_-]{1,32}$`.
+/// Whether a version text from the repository may be used: `^[0-9A-Za-z.+_][0-9A-Za-z.+_-]{0,31}$`
+/// (no leading `-`, so it is never read as an option).
 pub fn valid_version(v: &str) -> bool {
     (1..=32).contains(&v.len())
+        && !v.starts_with('-')
         && v.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'_' | b'-'))
 }
@@ -476,7 +478,8 @@ pub const IMAGE_KIND: &str = "toolchain_image";
 /// Positional arguments: $1 the folder to list, then the file names to look for (from the
 /// catalog, never from the repository). Prints each match as a path relative to the
 /// folder, up to three levels deep, skipping [`SKIPPED`] folders and `.git`.
-pub const LIST_SCRIPT: &str = r#"cd "$1" || exit 2
+pub const LIST_SCRIPT: &str = r#"set -f
+cd "$1" || exit 2
 shift
 args=""
 for n in "$@"; do args="$args -o -name $n"; done
@@ -490,14 +493,16 @@ pub const PIN_SCRIPT: &str = r#"cd "$1" && head -c 4096 -- "$2""#;
 /// Positional arguments: $1 the verify command (from the catalog), $2 the pinned version
 /// or empty, $3 the toolchain id. Exit 0 when the command works with the toolchains file
 /// sourced and, when a version is pinned, the tool is that version.
-pub const VERIFY_SCRIPT: &str = r#"{ [ -f "$HOME/.millhouse/toolchains.env" ] && . "$HOME/.millhouse/toolchains.env"; true; } && sh -c "$1" >/dev/null 2>&1 || exit 1
+pub const VERIFY_SCRIPT: &str = r#"{ f="$HOME/.millhouse/toolchains.env"; [ -f "$f" ] && ( . "$f" ) >/dev/null 2>&1 && . "$f"; true; } && sh -c "$1" >/dev/null 2>&1 || exit 1
 [ -n "$2" ] || exit 0
 case "$3" in
   node) v=$(node --version 2>/dev/null) || exit 1
     case "$v" in "v$2"|"v$2".*) exit 0;; esac; exit 1;;
+  zig) v=$(zig version 2>/dev/null) || exit 1
+    [ "$v" = "$2" ]; exit $?;;
   python) v=$(python3 --version 2>&1) || exit 1
     case "$v" in "Python $2"|"Python $2".*) exit 0;; esac
-    uv python find "$2" >/dev/null 2>&1; exit $?;;
+    uv python find -- "$2" >/dev/null 2>&1; exit $?;;
 esac
 exit 0
 "#;
@@ -523,6 +528,7 @@ fetch() { curl -fsSL --proto '=https' --tlsv1.2 --max-time 900 --retry 2 -o "$2"
 sumcheck() { echo "$1  $2" | sha256sum -c - >/dev/null || { echo "checksum mismatch for $2" >&2; exit 5; }; }
 envset() {
   f="$H/.millhouse/toolchains.env"; touch "$f"
+  if ! sh -n "$f" 2>/dev/null; then mv -f "$f" "$f.bad"; : > "$f"; fi
   { sed "/^# mh:$1 begin\$/,/^# mh:$1 end\$/d" "$f"; echo "# mh:$1 begin"; cat; echo "# mh:$1 end"; } > "$f.tmp.$$"
   mv -f "$f.tmp.$$" "$f"
 }
@@ -539,6 +545,7 @@ have() { [ "$(cat "$H/.local/$1/.mh-version" 2>/dev/null || true)" = "$2" ]; }
 
 /// Go: the current stable release from go.dev, its `sha256`, into `~/.local/go`. $1 unused.
 const GO_INSTALL: &str = r#"
+command -v python3 >/dev/null 2>&1 || { echo "python3 is needed to read the release index (install python3 in the sandbox image)" >&2; exit 3; }
 fetch "https://go.dev/dl/?mode=json" "$T/idx.json"
 out=$(python3 -I - "$T/idx.json" "$A" <<'PY'
 import json, re, sys
@@ -575,6 +582,7 @@ E
 /// Zig: $1 the pinned version or empty (the latest release). The index is ziglang.org's;
 /// its `shasum` is checked.
 const ZIG_INSTALL: &str = r#"
+command -v python3 >/dev/null 2>&1 || { echo "python3 is needed to read the release index (install python3 in the sandbox image)" >&2; exit 3; }
 fetch "https://ziglang.org/download/index.json" "$T/idx.json"
 want=${1-}
 out=$(python3 -I - "$T/idx.json" "$AZ" "$want" <<'PY'
@@ -616,6 +624,7 @@ E
 /// Node: $1 the pinned version (`22` or `22.1.0`) or empty (the latest LTS), from nodejs.org
 /// with the release's `SHASUMS256.txt`.
 const NODE_INSTALL: &str = r#"
+command -v python3 >/dev/null 2>&1 || { echo "python3 is needed to read the release index (install python3 in the sandbox image)" >&2; exit 3; }
 fetch "https://nodejs.org/dist/index.json" "$T/idx.json"
 want=${1-}
 v=$(python3 -I - "$T/idx.json" "$want" <<'PY'
@@ -653,7 +662,7 @@ E
 /// the image.
 const PYTHON_INSTALL: &str = r#"
 command -v uv >/dev/null 2>&1 || { echo "uv is not installed in this sandbox (it comes with the image)" >&2; exit 3; }
-uv python install ${1:+"$1"}
+if [ -n "${1-}" ]; then uv python install -- "$1"; else uv python install; fi
 "#;
 
 /// The argv that lists the marker and pin files of the folder `dir`.
@@ -1463,6 +1472,123 @@ mod tests {
         ] {
             assert_eq!(b.run(&verify_argv(e, pin)).status.success(), ok, "{pin:?}");
         }
+    }
+
+    #[test]
+    fn verify_checks_a_pinned_zig_version() {
+        let b = Box::new();
+        let home = b.home();
+        std::fs::create_dir_all(home.join(".millhouse")).unwrap();
+        std::fs::write(
+            home.join(".millhouse/toolchains.env"),
+            "PATH=\"$HOME/zbin:$PATH\"\nexport PATH\n",
+        )
+        .unwrap();
+        std::fs::create_dir(home.join("zbin")).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let f = home.join("zbin/zig");
+            std::fs::write(&f, "#!/bin/sh\necho 0.14.0\n").unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let e = entry("zig").unwrap();
+        for (pin, ok) in [
+            (None, true),
+            (Some("0.14.0"), true),
+            (Some("0.13.0"), false),
+            (Some("0.14"), false),
+        ] {
+            assert_eq!(b.run(&verify_argv(e, pin)).status.success(), ok, "{pin:?}");
+        }
+    }
+
+    #[test]
+    fn a_broken_env_file_does_not_stop_verify() {
+        let b = Box::new();
+        let home = b.home();
+        std::fs::create_dir_all(home.join(".millhouse")).unwrap();
+        std::fs::write(home.join(".millhouse/toolchains.env"), "if then\n").unwrap();
+        let argv: Vec<String> = ["sh", "-c", VERIFY_SCRIPT, "sh", "true", "", "go"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(b.run(&argv).status.success());
+        if std::path::Path::new("/bin/dash").exists() {
+            let mut d = argv.clone();
+            d[0] = "/bin/dash".into();
+            assert!(b.run(&d).status.success(), "dash");
+        }
+    }
+
+    #[test]
+    fn a_broken_env_file_is_repaired_by_an_install() {
+        let b = Box::new();
+        let home = b.home();
+        std::fs::create_dir_all(home.join(".millhouse")).unwrap();
+        std::fs::write(home.join(".millhouse/toolchains.env"), "if then\n").unwrap();
+        let script = format!("{INSTALL_PRELUDE}envset t <<'E'\nFOO=1\nE\n");
+        let out = b.run(&["sh".into(), "-c".into(), script, "sh".into()]);
+        assert!(out.status.success(), "{out:?}");
+        let text = std::fs::read_to_string(home.join(".millhouse/toolchains.env")).unwrap();
+        assert!(!text.contains("if then"), "{text}");
+        assert!(text.contains("# mh:t begin\nFOO=1\n# mh:t end"), "{text}");
+        assert!(home.join(".millhouse/toolchains.env.bad").exists());
+    }
+
+    #[test]
+    fn a_version_starting_with_a_dash_is_refused() {
+        assert!(!valid_version("--reinstall"));
+        assert!(!valid_version("-1"));
+        assert!(valid_version("1.2-rc1"));
+        assert!(PYTHON_INSTALL.contains("uv python install -- \"$1\""));
+        assert!(VERIFY_SCRIPT.contains("uv python find -- "));
+    }
+
+    #[test]
+    fn list_script_does_not_expand_globs() {
+        assert!(LIST_SCRIPT.contains("set -f"));
+        assert!(
+            CATALOG
+                .iter()
+                .flat_map(|e| e.markers.iter().chain(e.pin_file.iter()))
+                .all(|n| !n.contains(['*', '?', '[']))
+        );
+    }
+
+    #[test]
+    fn go_zig_and_node_installs_check_for_python3() {
+        for id in ["go", "zig", "node"] {
+            let argv = install_argv(id, None).unwrap();
+            assert!(argv[2].contains("python3 is needed"), "{id}");
+        }
+        // Without python3 on PATH the install says so (exit 3).
+        let b = Box::new();
+        let mut argv = install_argv("go", None).unwrap();
+        argv[0] = "/bin/sh".into();
+        let tools = b.dir.path().join("bare");
+        std::fs::create_dir(&tools).unwrap();
+        for t in [
+            "uname", "mkdir", "mktemp", "rm", "cat", "sed", "touch", "dirname",
+        ] {
+            let found = ["/bin", "/usr/bin"]
+                .iter()
+                .map(|d| std::path::Path::new(d).join(t))
+                .find(|p| p.exists())
+                .unwrap();
+            std::os::unix::fs::symlink(found, tools.join(t)).unwrap();
+        }
+        for t in ["flock", "curl", "sha256sum"] {
+            std::os::unix::fs::symlink(b.dir.path().join("bin").join(t), tools.join(t)).unwrap();
+        }
+        let out = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .env("HOME", b.home())
+            .env("PATH", &tools)
+            .env("SERVE", b.dir.path().join("serve"))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("python3 is needed"));
     }
 
     #[test]

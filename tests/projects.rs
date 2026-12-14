@@ -342,7 +342,11 @@ async fn a_hanging_gh_is_bounded_by_the_limit_and_frees_the_lock() {
 #[tokio::test]
 async fn failure_after_repo_exists_says_what_exists() {
     let t = setup_with(BOTH, |h| {
-        format!("mkdir -p '{}/{PROJECTS_DIR}/foo.toml.tmp'", h.display())
+        // A projects folder that cannot be written to.
+        format!(
+            "mkdir -p '{0}/{PROJECTS_DIR}' && chmod 500 '{0}/{PROJECTS_DIR}'",
+            h.display()
+        )
     });
     let m = match t.p.create(new("foo", Context::Personal, "d"), "o").await {
         Err(ProjectError::Partial(m)) => m,
@@ -352,7 +356,7 @@ async fn failure_after_repo_exists_says_what_exists() {
     assert!(m.contains("add it as an existing project"), "{m}");
     assert!(!m.contains(&t.path().display().to_string()), "{m}");
     assert_eq!(t.tickets(), 0);
-    std::fs::remove_dir(t.dir.join("foo.toml.tmp")).unwrap();
+    std::fs::set_permissions(&t.dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     t.gh(&record(t.path()));
     t.p.add(existing("foo", Context::Personal, None))
         .await

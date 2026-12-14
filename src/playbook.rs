@@ -283,8 +283,8 @@ unlock
 /// A shell step's script. Positional arguments: $1 the folder to start in, then the command
 /// and its arguments. No value is ever part of this text. The sandbox's toolchains file
 /// (`toolchains.env`, written by the run's toolchain installs) is sourced first when there
-/// is one, so the step sees the toolchains; a failing file does not stop the command.
-pub const STEP_SCRIPT: &str = r#"cd "$1" && shift && { [ -f "$HOME/.millhouse/toolchains.env" ] && . "$HOME/.millhouse/toolchains.env"; true; } && exec "$@""#;
+/// is one, so the step sees the toolchains; a failing file, or one with a syntax error, is not sourced and does not stop the command.
+pub const STEP_SCRIPT: &str = r#"cd "$1" && shift && { f="$HOME/.millhouse/toolchains.env"; [ -f "$f" ] && ( . "$f" ) >/dev/null 2>&1 && . "$f"; true; } && exec "$@""#;
 
 /// Which part of the list a step belongs to.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -2231,6 +2231,29 @@ mod tests {
         // A file that fails does not stop the command.
         std::fs::write(home.path().join(".millhouse/toolchains.env"), "false\n").unwrap();
         assert!(run().status.success());
+    }
+
+    #[test]
+    fn step_script_survives_a_toolchains_file_with_a_syntax_error() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".millhouse")).unwrap();
+        std::fs::write(home.path().join(".millhouse/toolchains.env"), "if then\n").unwrap();
+        let mut shells = vec!["sh"];
+        if std::path::Path::new("/bin/dash").exists() {
+            shells.push("/bin/dash");
+        }
+        for shell in shells {
+            let out = std::process::Command::new(shell)
+                .args(["-c", STEP_SCRIPT, "sh"])
+                .arg(dir.path())
+                .args(["sh", "-c", "echo ran"])
+                .env("HOME", home.path())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{shell}: {out:?}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "ran\n", "{shell}");
+        }
     }
 
     #[test]
