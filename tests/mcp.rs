@@ -160,6 +160,7 @@ async fn lists_all_tools() {
         "add_project",
         "refresh_agent_setup",
         "remove_project",
+        "set_toolchains",
     ];
     want.sort();
     assert_eq!(names, want);
@@ -854,6 +855,49 @@ async fn create_and_list_projects_over_mcp() {
         .await,
     );
     assert_eq!(a["project"]["name"], "bar");
+}
+
+#[tokio::test]
+async fn toolchains_are_given_at_add_shown_in_the_list_and_set_by_a_tool() {
+    let s = start_with_projects("exit 0").await;
+    let c = connect(&s).await;
+    json_of(
+        &call(
+            &c,
+            "add_project",
+            json!({"name": "bar", "context": "personal", "toolchains": ["zig"]}),
+        )
+        .await,
+    );
+    let l = json_of(&call(&c, "list_projects", json!({})).await);
+    assert_eq!(l[0]["toolchains"][0]["id"], "zig");
+    assert_eq!(l[0]["toolchains"][0]["state"], "home");
+    let v = json_of(
+        &call(
+            &c,
+            "set_toolchains",
+            json!({"project": "bar", "toolchains": ["go", "c"]}),
+        )
+        .await,
+    );
+    assert_eq!(v["added"], json!(["go", "c"]));
+    assert_eq!(v["removed"], json!(["zig"]));
+    assert_eq!(v["next_run"], json!(["go"]));
+    assert_eq!(v["needs_image"], json!(["c"]));
+    let r = call(
+        &c,
+        "set_toolchains",
+        json!({"project": "bar", "toolchains": ["cobol"]}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+    let r = call(
+        &c,
+        "set_toolchains",
+        json!({"project": "nope", "toolchains": []}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
 }
 
 #[tokio::test]

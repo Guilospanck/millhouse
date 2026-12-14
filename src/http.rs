@@ -554,6 +554,12 @@ pub fn router_with_remotes(
             delete(remove_project).layer(DefaultBodyLimit::max(4096)),
         )
         .route("/projects/{name}/removal", get(removal_preview))
+        .route(
+            "/projects/{name}/toolchains",
+            get(get_toolchains)
+                .put(put_toolchains)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/projects/{name}/agent-setup", post(refresh_agent_setup))
         .route(
             "/projects/{name}/github-token",
@@ -800,6 +806,31 @@ async fn refresh_agent_setup(
 ) -> Result<Response, ApiError> {
     let rows = projects_of(&s)?.refresh_agent_setup_listed(&name).await?;
     Ok(Json(rows).into_response())
+}
+
+async fn get_toolchains(
+    State(s): State<AppState>,
+    ApiPath(name): ApiPath<String>,
+) -> Result<Response, ApiError> {
+    let info = projects_of(&s)?.toolchains(&name).await?;
+    Ok(Json(info).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolchainsBody {
+    toolchains: Vec<String>,
+}
+
+async fn put_toolchains(
+    State(s): State<AppState>,
+    ApiPath(name): ApiPath<String>,
+    ApiJson(b): ApiJson<ToolchainsBody>,
+) -> Result<Response, ApiError> {
+    let done = projects_of(&s)?
+        .set_toolchains(&name, &b.toolchains)
+        .await?;
+    Ok(Json(done).into_response())
 }
 
 async fn removal_preview(

@@ -3379,17 +3379,48 @@ impl<T: OshTransport> Runner<T> {
 
     /// osh's sandbox spec. `toolchains` is left out when empty: osh reads an empty list as
     /// "no groups", while a missing one opens its default groups.
-    fn sandbox_spec(sandbox: &str, ctx: &ContextConfig, repo_url: &str) -> Value {
+    ///
+    /// The image is the project's own when it has one, else the context's. A context that
+    /// lists its own `toolchains` (which replaces osh's defaults) gets the groups of the
+    /// toolchains the sandbox's projects need added to its list.
+    fn sandbox_spec(
+        sandbox: &str,
+        ctx: &ContextConfig,
+        repo_url: &str,
+        needs: &crate::toolchains::Needs,
+    ) -> Value {
         let mut spec = json!({
             "name": sandbox,
-            "image": ctx.image,
+            "image": needs.image.as_deref().unwrap_or(&ctx.image),
             "providers": ctx.providers,
             "repo": { "url": repo_url, "env_var": crate::gh::url_secret(repo_url) },
         });
-        if !ctx.toolchains.is_empty() {
-            spec["toolchains"] = json!(ctx.toolchains);
+        if let Some(groups) = crate::toolchains::spec_groups(&ctx.toolchains, needs) {
+            spec["toolchains"] = json!(groups);
         }
         spec
+    }
+
+    /// What the registered projects of `sandbox` need: their toolchains (the union) and the
+    /// image of the first of them that has one. A project file that cannot be read adds
+    /// nothing.
+    fn sandbox_needs(&self, sandbox: &str) -> crate::toolchains::Needs {
+        let Some(dir) = self.inner.projects_dir.as_deref() else {
+            return Default::default();
+        };
+        let mut names = crate::projects::project_names(dir).unwrap_or_default();
+        names.sort();
+        let files: Vec<ProjectFile> = names
+            .iter()
+            .filter_map(|n| read_project(dir, n).ok().flatten().map(|f| (n, f)))
+            .filter(|(n, f)| sandbox_name(f.context, n) == sandbox)
+            .map(|(_, f)| f)
+            .collect();
+        crate::toolchains::needs(
+            files
+                .iter()
+                .map(|f| (f.toolchains.as_slice(), f.image.as_deref())),
+        )
     }
 
     /// Where ticket `id`'s message images are kept; `None` without a shares folder.
@@ -3679,7 +3710,7 @@ impl<T: OshTransport> Runner<T> {
                 p
             }
         };
-        let mut spec = Self::sandbox_spec(&sandbox, ctx, repo_url);
+        let mut spec = Self::sandbox_spec(&sandbox, ctx, repo_url, &self.sandbox_needs(&sandbox));
         if let Some(share) = &share {
             spec["share"] = json!({ "path": share.to_string_lossy(), "rw": false });
         }

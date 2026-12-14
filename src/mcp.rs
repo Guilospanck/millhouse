@@ -130,6 +130,16 @@ pub struct RemoveProjectParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetToolchainsParams {
+    /// The project's name.
+    pub project: String,
+    /// The toolchain ids the project needs: go, zig, node, python, rust, c. Replaces the
+    /// list; an id left out is removed.
+    pub toolchains: Vec<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct ProjectParams {
     /// The project's name.
     pub project: String,
@@ -695,7 +705,7 @@ impl TicketTools {
     }
 
     #[tool(
-        description = "List the registered projects, each with its context (where its tickets run), repository URL, description and ticket counts per status."
+        description = "List the registered projects, each with its context (where its tickets run), repository URL, description, ticket counts per status, its toolchains (each with its state) and its image."
     )]
     async fn list_projects(&self) -> CallToolResult {
         let fut = async {
@@ -708,7 +718,7 @@ impl TicketTools {
     }
 
     #[tool(
-        description = "Create a project: creates a GitHub repository with the owner's `gh`, registers the project and queues a setup ticket. Returns the project, repo_url, the setup ticket_id and the clone_command."
+        description = "Create a project: creates a GitHub repository with the owner's `gh`, registers the project and queues a setup ticket. Optional toolchains (go, zig, node, python, rust, c) say what the project needs. Returns the project, repo_url, the setup ticket_id and the clone_command."
     )]
     async fn create_project(&self, Parameters(p): Parameters<NewProject>) -> CallToolResult {
         let fut = async {
@@ -724,7 +734,7 @@ impl TicketTools {
     }
 
     #[tool(
-        description = "Register a project whose repository already exists (checked with `gh` when it is on GitHub). Returns the project and an optional note."
+        description = "Register a project whose repository already exists (checked with `gh` when it is on GitHub). Toolchains are detected from the repository's files unless the optional toolchains list (go, zig, node, python, rust, c) is given. Returns the project and an optional note."
     )]
     async fn add_project(&self, Parameters(p): Parameters<ExistingProject>) -> CallToolResult {
         let fut = async {
@@ -737,6 +747,25 @@ impl TicketTools {
             }
         };
         self.tracked("add_project", None, fut).await
+    }
+
+    #[tool(
+        description = "Set the toolchains a project needs (go, zig, node, python, rust, c); the current list is in list_projects. The list is replaced. A toolchain that lives in $HOME is installed at the project's next run; rust and c need a new image. Nothing running is touched and nothing is uninstalled."
+    )]
+    async fn set_toolchains(
+        &self,
+        Parameters(p): Parameters<SetToolchainsParams>,
+    ) -> CallToolResult {
+        let fut = async {
+            match self.projects() {
+                Ok(s) => match s.set_toolchains(&p.project, &p.toolchains).await {
+                    Ok(r) => ok_json(&r),
+                    Err(e) => project_fail(e),
+                },
+                Err(e) => e,
+            }
+        };
+        self.tracked("set_toolchains", None, fut).await
     }
 
     #[tool(

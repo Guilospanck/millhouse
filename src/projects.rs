@@ -8,6 +8,7 @@ use crate::github_token::{self, GithubTokens, StoredToken};
 use crate::runner_state::RunnerStatus;
 use crate::store::{Filter, NewTicket, Store, TicketEntry};
 use crate::ticket::{Context, Status, Ticket};
+use crate::toolchains::{self, ProjectToolchain, ToolchainView};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -44,6 +45,15 @@ pub struct ProjectFile {
     pub description: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+    /// The image of this project's sandbox, set by the image flow; else the context's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Detected toolchains the owner removed: never added again. Before the tables, since
+    /// TOML would read it as a key of the last `[[toolchains]]` table.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub toolchains: Vec<ProjectToolchain>,
 }
 
 /// 1 to 100 characters of `[A-Za-z0-9._-]`, not starting with `.` or `-`.
@@ -346,6 +356,14 @@ pub struct ProjectEntry {
     /// The removal marker, while the project is being removed (or its removal failed).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub removing: Option<RemovingMark>,
+    /// The project's toolchains with their state.
+    pub toolchains: Vec<ToolchainView>,
+    /// The project's own image, set by the image flow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// The context's image, which a project `image` hides.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_image: Option<String>,
 }
 
 /// What storing a token did to the project's blocked tickets.
@@ -402,6 +420,11 @@ fn file_entry(
         .or_else(|| template_url(contexts, f.context, &name));
     ProjectEntry {
         context: Some(f.context),
+        toolchains: toolchains::views(&f.toolchains, f.image.is_some()),
+        context_image: contexts
+            .get(context_key(f.context))
+            .map(|c| c.image.clone()),
+        image: f.image,
         github_token: token_info(repo_url.as_deref()),
         repo_url,
         description: f.description,
@@ -446,6 +469,9 @@ pub fn list(
                 problem: Some(problem),
                 github_token: None,
                 removing: None,
+                toolchains: vec![],
+                image: None,
+                context_image: None,
                 name,
             },
         };
@@ -478,6 +504,9 @@ pub struct NewProject {
     pub description: String,
     #[serde(default)]
     pub visibility: Visibility,
+    /// Toolchain ids the project needs; none are detected (the repository is empty).
+    #[serde(default)]
+    pub toolchains: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -489,6 +518,9 @@ pub struct ExistingProject {
     pub repo_url: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+    /// Toolchain ids the project needs; when given, detection is skipped.
+    #[serde(default)]
+    pub toolchains: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -939,6 +971,7 @@ impl Projects {
             ));
         }
         check_description(&n.description)?;
+        let chosen = check_toolchain_ids(n.toolchains.as_deref())?;
         let cfg = self.context(n.context)?;
 
         let _guard = self.inner.lock.lock().await;
@@ -974,6 +1007,9 @@ impl Projects {
             repo_url: None,
             description: Some(n.description.clone()),
             created_at: OffsetDateTime::now_utc(),
+            image: None,
+            ignored: vec![],
+            toolchains: owner_toolchains(&chosen),
         };
         let (i, name, f) = (self.inner.clone(), n.name.clone(), file.clone());
         blocking(move || write_project(&i.dir, &name, &f))
@@ -1039,6 +1075,7 @@ impl Projects {
         if let Some(u) = &a.repo_url {
             check_repo_url(u).map_err(ProjectError::Invalid)?;
         }
+        let chosen = check_toolchain_ids(a.toolchains.as_deref())?;
         let cfg = self.context(a.context)?;
         let url = a.repo_url.clone().unwrap_or_else(|| cfg.repo_url(&a.name));
         let view = match github_slug(&url) {
@@ -1061,7 +1098,7 @@ impl Projects {
         if let Some(s) = taken {
             return Err(exists(&s));
         }
-        let note = match &view {
+        let mut note = match &view {
             Some(args) => {
                 self.inner
                     .gh
@@ -1074,12 +1111,31 @@ impl Projects {
                 "{url} is not on github.com, so it was registered without checking that it exists"
             )),
         };
+        // Toolchains: the owner's list wins; else the default branch's files are read. A
+        // failure is not an error: detection waits for the first run.
+        let toolchains = match (&a.toolchains, github_slug(&url)) {
+            (Some(_), _) => owner_toolchains(&chosen),
+            (None, Some((owner, repo))) => match self.inner.gh.tree_paths(&owner, &repo).await {
+                Ok(paths) => toolchains::from_detected(&toolchains::detect(&paths), &[]),
+                Err(_) => {
+                    note = Some(join_notes(note, TOOLCHAINS_LATER));
+                    vec![]
+                }
+            },
+            (None, None) => {
+                note = Some(join_notes(note, TOOLCHAINS_LATER));
+                vec![]
+            }
+        };
 
         let file = ProjectFile {
             context: a.context,
             repo_url: a.repo_url,
             description,
             created_at: OffsetDateTime::now_utc(),
+            image: None,
+            ignored: vec![],
+            toolchains,
         };
         let (i, name, f) = (self.inner.clone(), a.name.clone(), file.clone());
         let tickets = blocking(move || {
@@ -1099,6 +1155,131 @@ impl Projects {
             project: file_entry(a.name, file, counts, &self.inner.contexts),
             note,
         })
+    }
+}
+
+/// What the answer says when detection could not run at add.
+const TOOLCHAINS_LATER: &str = "toolchains are found at the first run";
+
+fn join_notes(note: Option<String>, more: &str) -> String {
+    match note {
+        Some(n) => format!("{n}; {more}"),
+        None => more.to_string(),
+    }
+}
+
+/// The ids of a request, checked against the catalog (none when not given).
+fn check_toolchain_ids(ids: Option<&[String]>) -> Result<Vec<&'static str>, ProjectError> {
+    toolchains::check_ids(ids.unwrap_or_default()).map_err(ProjectError::Invalid)
+}
+
+fn owner_toolchains(ids: &[&'static str]) -> Vec<ProjectToolchain> {
+    ids.iter()
+        .map(|id| ProjectToolchain {
+            id: (*id).into(),
+            source: toolchains::Source::Owner,
+            found_in: vec![],
+        })
+        .collect()
+}
+
+/// A project's toolchains, with the catalog and the images, for the box.
+#[derive(Serialize, Debug, Clone)]
+pub struct ToolchainsInfo {
+    pub project: String,
+    pub toolchains: Vec<ToolchainView>,
+    pub catalog: Vec<toolchains::CatalogRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_image: Option<String>,
+}
+
+/// What a change of a project's toolchains does and when.
+#[derive(Serialize, Debug, Clone)]
+pub struct ToolchainsSet {
+    #[serde(flatten)]
+    pub info: ToolchainsInfo,
+    #[serde(flatten)]
+    pub change: toolchains::Change,
+}
+
+impl Projects {
+    fn project_info(&self, name: &str, f: &ProjectFile) -> ToolchainsInfo {
+        ToolchainsInfo {
+            project: name.to_string(),
+            toolchains: toolchains::views(&f.toolchains, f.image.is_some()),
+            catalog: toolchains::catalog_rows(),
+            image: f.image.clone(),
+            context_image: self
+                .inner
+                .contexts
+                .get(context_key(f.context))
+                .map(|c| c.image.clone()),
+        }
+    }
+
+    /// The registered spelling of `name` and its file; the error says why not.
+    fn read_registered(&self, name: &str) -> Result<(String, ProjectFile), ProjectError> {
+        let found = name_taken(&self.inner.dir, name).map_err(ProjectError::Io)?;
+        let Some(spelling) = found.filter(|_| valid_name(name)) else {
+            return Err(ProjectError::NotFound(format!(
+                "no project named \"{}\"",
+                name.chars().take(100).collect::<String>()
+            )));
+        };
+        match read_project_typed(&self.inner.dir, &spelling) {
+            Ok(Some(f)) => Ok((spelling, f)),
+            Ok(None) => Err(ProjectError::NotFound(format!(
+                "no project named \"{spelling}\""
+            ))),
+            Err(ReadFail::Io(m)) => Err(ProjectError::Io(m)),
+            Err(ReadFail::Parse(m)) => Err(ProjectError::Unreadable(m)),
+        }
+    }
+
+    /// The toolchains of project `name` with their state and the catalog.
+    pub async fn toolchains(&self, name: &str) -> Result<ToolchainsInfo, ProjectError> {
+        let this = self.clone();
+        let name = name.to_string();
+        blocking(move || {
+            let (spelling, f) = this.read_registered(&name)?;
+            Ok(this.project_info(&spelling, &f))
+        })
+        .await?
+    }
+
+    /// Sets the toolchains of project `name` to `ids`. A change takes effect at the next
+    /// run of a ticket of its sandbox; nothing running is touched.
+    pub async fn set_toolchains(
+        &self,
+        name: &str,
+        ids: &[String],
+    ) -> Result<ToolchainsSet, ProjectError> {
+        let ids = toolchains::check_ids(ids).map_err(ProjectError::Invalid)?;
+        let _guard = self.inner.lock.lock().await;
+        let this = self.clone();
+        let name = name.to_string();
+        blocking(move || {
+            let (spelling, mut f) = this.read_registered(&name)?;
+            if is_removing(&this.inner.dir, &spelling) {
+                return Err(ProjectError::Removing(being_removed(&spelling)));
+            }
+            let change =
+                toolchains::apply_ids(&mut f.toolchains, &mut f.ignored, &ids, f.image.is_some());
+            write_project(&this.inner.dir, &spelling, &f).map_err(|e| {
+                ProjectError::Io(format!(
+                    "the toolchains of {spelling} were not saved: {}",
+                    e.kind()
+                ))
+            })?;
+            this.changed();
+            Ok(ToolchainsSet {
+                info: this.project_info(&spelling, &f),
+                change,
+            })
+        })
+        .await?
     }
 }
 
@@ -1171,6 +1352,9 @@ mod tests {
             repo_url: Some("https://example.com/x.git".into()),
             description: Some("d".into()),
             created_at: datetime!(2026-11-21 10:00:00 UTC),
+            image: None,
+            ignored: vec![],
+            toolchains: vec![],
         }
     }
 
@@ -1209,6 +1393,52 @@ mod tests {
             toml::from_str("repo_url_template = \"https://github.com/Guilospanck/{project}.git\"")
                 .unwrap(),
         )])
+    }
+
+    #[test]
+    fn the_project_file_round_trips_with_and_without_toolchains() {
+        let plain = pf();
+        let text = toml::to_string(&plain).unwrap();
+        assert!(
+            !text.contains("toolchains") && !text.contains("ignored"),
+            "{text}"
+        );
+        assert!(!text.contains("image"), "{text}");
+        assert_eq!(toml::from_str::<ProjectFile>(&text).unwrap(), plain);
+
+        let mut full = pf();
+        full.image = Some("mh-tc-3f9c1a7e:latest".into());
+        full.ignored = vec!["node".into()];
+        full.toolchains = vec![
+            ProjectToolchain {
+                id: "zig".into(),
+                source: toolchains::Source::Detected,
+                found_in: vec!["build.zig.zon".into()],
+            },
+            ProjectToolchain {
+                id: "go".into(),
+                source: toolchains::Source::Owner,
+                found_in: vec![],
+            },
+        ];
+        let text = toml::to_string(&full).unwrap();
+        assert!(
+            text.find("ignored").unwrap() < text.find("[[toolchains]]").unwrap(),
+            "{text}"
+        );
+        assert!(
+            text.find("image").unwrap() < text.find("[[toolchains]]").unwrap(),
+            "{text}"
+        );
+        assert_eq!(toml::from_str::<ProjectFile>(&text).unwrap(), full);
+        // a file from before these fields still reads
+        let old = "context = \"work\"\ncreated_at = \"2026-11-21T10:00:00Z\"\n";
+        assert!(
+            toml::from_str::<ProjectFile>(old)
+                .unwrap()
+                .toolchains
+                .is_empty()
+        );
     }
 
     #[test]

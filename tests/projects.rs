@@ -134,6 +134,7 @@ fn new(name: &str, context: Context, description: &str) -> NewProject {
         context,
         description: description.into(),
         visibility: Visibility::default(),
+        toolchains: None,
     }
 }
 
@@ -143,6 +144,7 @@ fn existing(name: &str, context: Context, repo_url: Option<&str>) -> ExistingPro
         context,
         repo_url: repo_url.map(str::to_string),
         description: None,
+        toolchains: None,
     }
 }
 
@@ -156,6 +158,9 @@ fn register(t: &T, name: &str, context: Context) {
             repo_url: None,
             description: None,
             created_at: time::OffsetDateTime::now_utc(),
+            image: None,
+            ignored: vec![],
+            toolchains: vec![],
         },
     )
     .unwrap();
@@ -272,6 +277,9 @@ async fn name_collision_in_any_case_is_refused_before_gh() {
             repo_url: None,
             description: None,
             created_at: time::OffsetDateTime::now_utc(),
+            image: None,
+            ignored: vec![],
+            toolchains: vec![],
         },
     )
     .unwrap();
@@ -396,8 +404,15 @@ async fn add_checks_github_with_gh_repo_view() {
         t.p.add(existing("bar", Context::Personal, None))
             .await
             .unwrap();
-    assert_eq!(t.args(), ["repo", "view", "acme/bar", "--json", "name"]);
-    assert!(a.note.is_none());
+    assert_eq!(
+        &t.args()[..5],
+        ["repo", "view", "acme/bar", "--json", "name"]
+    );
+    // the fake `gh api` prints nothing: detection waits for the first run
+    assert_eq!(
+        a.note.as_deref(),
+        Some("toolchains are found at the first run")
+    );
     assert_eq!(
         a.project.repo_url.as_deref(),
         Some("https://github.com/acme/bar.git")
@@ -410,7 +425,7 @@ async fn add_checks_github_with_gh_repo_view() {
     ))
     .await
     .unwrap();
-    assert_eq!(t.args(), ["repo", "view", "x/y", "--json", "name"]);
+    assert_eq!(&t.args()[..5], ["repo", "view", "x/y", "--json", "name"]);
     let f = read_project(&t.dir, "baz").unwrap().unwrap();
     assert_eq!(f.repo_url.as_deref(), Some("https://github.com/x/y.git"));
 }
@@ -1183,6 +1198,9 @@ async fn shared_sandbox_and_secret_are_kept() {
                 repo_url: Some("https://github.com/acme/shared.git".into()),
                 description: None,
                 created_at: time::OffsetDateTime::now_utc(),
+                image: None,
+                ignored: vec![],
+                toolchains: vec![],
             },
         )
         .unwrap();
@@ -1510,4 +1528,192 @@ async fn an_unparsable_project_file_is_named_in_the_removal_error() {
         "{m}"
     );
     assert!(!m.contains(t.path().to_str().unwrap()), "{m}");
+}
+
+/// Fake `gh` that records its argv and answers `gh api` with `tree`.
+fn tree_gh(dir: &Path, tree: &str) -> String {
+    format!(
+        "{}\nif [ \"$1\" = api ]; then echo '{tree}'; fi",
+        record(dir)
+    )
+}
+
+#[tokio::test]
+async fn add_detects_toolchains_from_the_default_branchs_files() {
+    let t = setup_with(BOTH, |h| {
+        tree_gh(
+            h,
+            r#"{"truncated":false,"paths":["build.zig","build.zig.zon","web/package.json","Makefile"]}"#,
+        )
+    });
+    let a =
+        t.p.add(existing("bar", Context::Personal, None))
+            .await
+            .unwrap();
+    let args = t.args();
+    assert_eq!(&args[..5], ["repo", "view", "acme/bar", "--json", "name"]);
+    assert_eq!(args[5], "api");
+    assert_eq!(args[6], "repos/acme/bar/git/trees/HEAD?recursive=1");
+    assert!(a.note.is_none(), "{:?}", a.note);
+    let f = read_project(&t.dir, "bar").unwrap().unwrap();
+    let ids: Vec<_> = f.toolchains.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, ["zig", "node"]);
+    assert_eq!(f.toolchains[0].found_in, ["build.zig", "build.zig.zon"]);
+    assert_eq!(f.toolchains[1].found_in, ["web/package.json"]);
+    let shown: Vec<_> = a.project.toolchains.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(shown, ["zig", "node"]);
+}
+
+#[tokio::test]
+async fn a_failed_or_truncated_tree_adds_the_project_and_says_detection_waits() {
+    for body in [
+        "if [ \"$1\" = api ]; then exit 1; fi",
+        "if [ \"$1\" = api ]; then echo '{\"truncated\":true,\"paths\":[\"go.mod\"]}'; fi",
+        "if [ \"$1\" = api ]; then echo 'not json'; fi",
+    ] {
+        let t = setup_with(BOTH, |_| body.to_string());
+        let a =
+            t.p.add(existing("bar", Context::Personal, None))
+                .await
+                .unwrap();
+        assert_eq!(
+            a.note.as_deref(),
+            Some("toolchains are found at the first run")
+        );
+        assert!(
+            read_project(&t.dir, "bar")
+                .unwrap()
+                .unwrap()
+                .toolchains
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_repository_off_github_is_detected_at_the_first_run() {
+    let t = setup();
+    let a = t.p.add(existing("bar", Context::Work, None)).await.unwrap();
+    let note = a.note.unwrap();
+    assert!(note.contains("without checking"), "{note}");
+    assert!(
+        note.ends_with("toolchains are found at the first run"),
+        "{note}"
+    );
+    assert!(!t.gh_called());
+}
+
+#[tokio::test]
+async fn given_toolchains_skip_detection_and_are_the_owners() {
+    let t = setup();
+    let mut e = existing("bar", Context::Personal, None);
+    e.toolchains = Some(vec!["rust".into(), "go".into()]);
+    let a = t.p.add(e).await.unwrap();
+    assert!(a.note.is_none());
+    assert_eq!(t.args(), ["repo", "view", "acme/bar", "--json", "name"]);
+    let f = read_project(&t.dir, "bar").unwrap().unwrap();
+    let got: Vec<_> = f
+        .toolchains
+        .iter()
+        .map(|t| (t.id.as_str(), t.source))
+        .collect();
+    use millhouse::toolchains::Source::Owner;
+    assert_eq!(got, [("go", Owner), ("rust", Owner)]);
+}
+
+#[tokio::test]
+async fn an_unknown_toolchain_refuses_add_and_create_before_gh() {
+    let t = setup();
+    let mut e = existing("bar", Context::Personal, None);
+    e.toolchains = Some(vec!["cobol".into()]);
+    assert!(matches!(t.p.add(e).await, Err(ProjectError::Invalid(m)) if m.contains("cobol")));
+    let mut n = new("baz", Context::Personal, "d");
+    n.toolchains = Some(vec!["cobol".into()]);
+    assert!(matches!(
+        t.p.create(n, "o").await,
+        Err(ProjectError::Invalid(_))
+    ));
+    assert!(!t.gh_called());
+}
+
+#[tokio::test]
+async fn create_records_the_chosen_toolchains() {
+    let t = setup();
+    let mut n = new("baz", Context::Personal, "d");
+    n.toolchains = Some(vec!["zig".into()]);
+    t.p.create(n, "o").await.unwrap();
+    let f = read_project(&t.dir, "baz").unwrap().unwrap();
+    assert_eq!(f.toolchains.len(), 1);
+    assert_eq!(f.toolchains[0].id, "zig");
+}
+
+#[tokio::test]
+async fn set_toolchains_edits_the_list_and_remembers_what_was_removed() {
+    let t = setup_with(BOTH, |h| {
+        tree_gh(
+            h,
+            r#"{"truncated":false,"paths":["go.mod","package.json"]}"#,
+        )
+    });
+    t.p.add(existing("bar", Context::Personal, None))
+        .await
+        .unwrap();
+    let r =
+        t.p.set_toolchains("bar", &["go".into(), "rust".into()])
+            .await
+            .unwrap();
+    assert_eq!(r.change.removed, ["node"]);
+    assert_eq!(r.change.added, ["rust"]);
+    assert_eq!(r.change.needs_image, ["rust"]);
+    let f = read_project(&t.dir, "bar").unwrap().unwrap();
+    assert_eq!(f.ignored, ["node"]);
+    assert_eq!(
+        f.toolchains[0].source,
+        millhouse::toolchains::Source::Detected
+    );
+    // the file reads back with `ignored` before the tables
+    let text = std::fs::read_to_string(t.dir.join("bar.toml")).unwrap();
+    assert!(
+        text.find("ignored").unwrap() < text.find("[[toolchains]]").unwrap(),
+        "{text}"
+    );
+    let info = t.p.toolchains("bar").await.unwrap();
+    assert_eq!(info.toolchains.len(), 2);
+    assert_eq!(info.catalog.len(), 6);
+    assert_eq!(info.context_image.as_deref(), Some("claude-code:latest"));
+    // list shows them too
+    let e =
+        t.p.list()
+            .await
+            .into_iter()
+            .find(|e| e.name == "bar")
+            .unwrap();
+    assert_eq!(e.toolchains.len(), 2);
+}
+
+#[tokio::test]
+async fn set_toolchains_refuses_unknown_ids_unknown_projects_and_removal() {
+    let t = setup();
+    register(&t, "foo", Context::Personal);
+    assert!(matches!(
+        t.p.set_toolchains("foo", &["cobol".into()]).await,
+        Err(ProjectError::Invalid(_))
+    ));
+    assert!(matches!(
+        t.p.set_toolchains("nope", &[]).await,
+        Err(ProjectError::NotFound(_))
+    ));
+    assert!(matches!(
+        t.p.toolchains("../x").await,
+        Err(ProjectError::NotFound(_))
+    ));
+    std::fs::write(
+        t.dir.join("foo.removing"),
+        "step = \"sandbox\"\nstarted_at = \"2026-01-01T00:00:00Z\"\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        t.p.set_toolchains("foo", &["go".into()]).await,
+        Err(ProjectError::Removing(_))
+    ));
 }

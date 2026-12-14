@@ -10906,3 +10906,50 @@ mod mac_only {
         assert!(controls(&env, &id, "ask").is_empty());
     }
 }
+
+#[tokio::test]
+async fn the_spec_uses_the_projects_image_and_leaves_groups_to_osh_by_default() {
+    let env = setup(1);
+    project_file(
+        &env,
+        "foo",
+        &format!(
+            "context = \"personal\"\nimage = \"mh-tc-3f9c1a7e:latest\"\n{CREATED}\n[[toolchains]]\nid = \"zig\"\nsource = \"owner\"\n"
+        ),
+    );
+    let id = queued_project(&env, "foo", &[]);
+    script_run(&env.fake, done());
+    run_once(&env).await;
+    assert_eq!(ticket(&env, &id).status, Status::InReview);
+    let spec = &calls_of(&env.fake, "sandbox_apply")[0]["spec"];
+    assert_eq!(spec["image"], json!("mh-tc-3f9c1a7e:latest"));
+    assert!(spec.get("toolchains").is_none(), "{spec}");
+}
+
+#[tokio::test]
+async fn a_context_with_its_own_groups_gets_the_groups_its_projects_need() {
+    let cfg = format!("{PERSONAL}toolchains = [\"github\"]\n");
+    let env = setup_with(1, &cfg);
+    project_file(
+        &env,
+        "my.app",
+        &format!(
+            "context = \"personal\"\n{CREATED}\n[[toolchains]]\nid = \"zig\"\nsource = \"owner\"\n"
+        ),
+    );
+    // another project of the same sandbox (`.` and `_` give one slug)
+    project_file(
+        &env,
+        "my_app",
+        &format!(
+            "context = \"personal\"\n{CREATED}\n[[toolchains]]\nid = \"go\"\nsource = \"owner\"\n"
+        ),
+    );
+    let id = queued_project(&env, "my.app", &[]);
+    script_run(&env.fake, done());
+    run_once(&env).await;
+    assert_eq!(ticket(&env, &id).status, Status::InReview);
+    let spec = &calls_of(&env.fake, "sandbox_apply")[0]["spec"];
+    assert_eq!(spec["image"], json!("claude-code:latest"));
+    assert_eq!(spec["toolchains"], json!(["github", "go", "zig"]));
+}

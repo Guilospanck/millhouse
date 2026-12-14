@@ -2945,6 +2945,61 @@ repo_url_template = "https://github.com/acme/{project}.git"
     }
 
     #[tokio::test]
+    async fn toolchains_routes_read_and_set_a_projects_list() {
+        let a = app_with_projects("exit 0");
+        let body = json!({"name": "bar", "context": "personal", "toolchains": ["go"]});
+        let (s, v) = send_json(&a.app, json_req("POST", "/api/projects/existing", body)).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        assert_eq!(v["project"]["toolchains"][0]["id"], "go");
+        assert_eq!(v["project"]["toolchains"][0]["state"], "home");
+        let (s, v) = send_json(
+            &a.app,
+            req("GET", "/api/projects/bar/toolchains", Body::empty()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["toolchains"][0]["source"], "owner");
+        assert_eq!(v["catalog"].as_array().unwrap().len(), 6);
+        assert_eq!(v["context_image"], "claude-code:latest");
+        let put = json_req(
+            "PUT",
+            "/api/projects/bar/toolchains",
+            json!({"toolchains": ["go", "rust"]}),
+        );
+        let (s, v) = send_json(&a.app, put).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["added"], json!(["rust"]));
+        assert_eq!(v["needs_image"], json!(["rust"]));
+        assert_eq!(v["next_run"], json!([]));
+        assert_eq!(v["toolchains"].as_array().unwrap().len(), 2);
+        // errors
+        let bad = json_req(
+            "PUT",
+            "/api/projects/bar/toolchains",
+            json!({"toolchains": ["cobol"]}),
+        );
+        assert_eq!(send_json(&a.app, bad).await.0, StatusCode::BAD_REQUEST);
+        let extra = json_req(
+            "PUT",
+            "/api/projects/bar/toolchains",
+            json!({"toolchains": [], "x": 1}),
+        );
+        assert_eq!(send_json(&a.app, extra).await.0, StatusCode::BAD_REQUEST);
+        let none = json_req(
+            "PUT",
+            "/api/projects/nope/toolchains",
+            json!({"toolchains": []}),
+        );
+        assert_eq!(send_json(&a.app, none).await.0, StatusCode::NOT_FOUND);
+        let (s, _) = send_json(
+            &a.app,
+            req("GET", "/api/projects/nope/toolchains", Body::empty()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn projects_off_answers_503() {
         let a = app();
         let (s, v) = send_json(&a.app, req("GET", "/api/projects", Body::empty())).await;

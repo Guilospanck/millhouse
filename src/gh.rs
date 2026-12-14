@@ -87,6 +87,68 @@ impl Gh {
     }
 }
 
+/// The most `gh api` output read for a file list.
+const TREE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+impl Gh {
+    /// The repository-relative paths of the files on the default branch of `owner/repo`
+    /// (one `gh api` call). `Err` says why there are none, including a truncated tree.
+    pub async fn tree_paths(&self, owner: &str, repo: &str) -> Result<Vec<String>, String> {
+        let out = tokio::process::Command::new(&self.program)
+            .args(tree_args(owner, repo))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        let out = match tokio::time::timeout(self.view_limit, out).await {
+            Err(_) => {
+                return Err(format!(
+                    "gh did not finish in {} seconds",
+                    self.view_limit.as_secs()
+                ));
+            }
+            Ok(Err(e)) => return Err(format!("cannot run gh: {e}")),
+            Ok(Ok(o)) => o,
+        };
+        if !out.status.success() {
+            return Err("gh could not list the repository's files".into());
+        }
+        parse_tree(&out.stdout)
+    }
+}
+
+/// `gh api` for the default branch's whole file tree, cut to what is needed.
+pub fn tree_args(owner: &str, repo: &str) -> Vec<String> {
+    [
+        "api",
+        &format!("repos/{owner}/{repo}/git/trees/HEAD?recursive=1"),
+        "--jq",
+        "{truncated: .truncated, paths: [.tree[] | select(.type == \"blob\") | .path]}",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// The paths in `tree_args`' answer; a truncated listing is an error (it may miss files).
+pub fn parse_tree(out: &[u8]) -> Result<Vec<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct Tree {
+        truncated: bool,
+        paths: Vec<String>,
+    }
+    if out.len() > TREE_MAX_BYTES {
+        return Err("the repository's file list is too long".into());
+    }
+    let t: Tree = serde_json::from_slice(out)
+        .map_err(|_| "gh gave no readable file list for the repository".to_string())?;
+    if t.truncated {
+        return Err("the repository's file list is too long to read in one call".into());
+    }
+    Ok(t.paths)
+}
+
 /// The first non-blank line of `description`, trimmed, cut to `SUMMARY_MAX_CHARS`.
 pub fn summary(description: &str) -> Option<String> {
     let line = description.lines().map(str::trim).find(|l| !l.is_empty())?;
@@ -188,6 +250,30 @@ pub fn last_stderr_line(stderr: &[u8]) -> String {
         .find(|l| !l.trim().is_empty())
         .map(|l| l.chars().take(GH_ERROR_MAX_CHARS).collect())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tree_tests {
+    use super::*;
+
+    #[test]
+    fn the_tree_answer_is_read_and_a_truncated_one_refused() {
+        let ok = br#"{"truncated":false,"paths":["go.mod","a/b.go"]}"#;
+        assert_eq!(parse_tree(ok).unwrap(), ["go.mod", "a/b.go"]);
+        let cut = br#"{"truncated":true,"paths":["go.mod"]}"#;
+        assert!(parse_tree(cut).unwrap_err().contains("too long"));
+        assert!(parse_tree(b"").is_err());
+        assert!(parse_tree(b"{}").is_err());
+    }
+
+    #[test]
+    fn the_tree_call_names_the_repository_and_filters_files() {
+        let a = tree_args("acme", "foo");
+        assert_eq!(a[0], "api");
+        assert_eq!(a[1], "repos/acme/foo/git/trees/HEAD?recursive=1");
+        assert_eq!(a[2], "--jq");
+        assert!(a[3].contains(".path"));
+    }
 }
 
 #[cfg(test)]

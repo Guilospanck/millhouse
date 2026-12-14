@@ -1001,6 +1001,9 @@ mod tests {
             repo_url: Some(repo_url.into()),
             description: None,
             created_at: time::OffsetDateTime::UNIX_EPOCH,
+            image: None,
+            ignored: vec![],
+            toolchains: vec![],
         };
         crate::projects::write_project(&dir, name, &f).unwrap();
     }

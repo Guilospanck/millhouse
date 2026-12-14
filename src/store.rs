@@ -3259,6 +3259,9 @@ mod tests {
                     repo_url: None,
                     description: None,
                     created_at: OffsetDateTime::UNIX_EPOCH,
+                    image: None,
+                    ignored: vec![],
+                    toolchains: vec![],
                 };
                 write_project(&projects, name, &f).unwrap();
             }
@@ -3535,6 +3538,9 @@ mod tests {
                     repo_url: None,
                     description: None,
                     created_at: OffsetDateTime::UNIX_EPOCH,
+                    image: None,
+                    ignored: vec![],
+                    toolchains: vec![],
                 };
                 write_project(&projects, name, &f).unwrap();
             }
@@ -3899,6 +3905,9 @@ mod tests {
                     repo_url: None,
                     description: None,
                     created_at: OffsetDateTime::UNIX_EPOCH,
+                    image: None,
+                    ignored: vec![],
+                    toolchains: vec![],
                 };
                 write_project(&projects, name, &f).unwrap();
             }
@@ -3991,6 +4000,9 @@ mod tests {
                     repo_url: None,
                     description: None,
                     created_at: OffsetDateTime::UNIX_EPOCH,
+                    image: None,
+                    ignored: vec![],
+                    toolchains: vec![],
                 },
             )
             .unwrap();

@@ -987,6 +987,7 @@ pub fn allowed(method: &Method, segs: &[String]) -> bool {
         (&["projects", "*", "agent-setup"], "POST"),
         (&["projects", "*", "github-token"], "POST"),
         (&["projects", "*", "playbook"], "GET PUT"),
+        (&["projects", "*", "toolchains"], "GET PUT"),
         (&["events"], "GET"),
         (&["runner"], "GET"),
         (&["usage"], "GET"),
@@ -1118,6 +1119,10 @@ mod tests {
         assert!(upstream_path(&Method::GET, "tickets/a/T-1/queue").is_none());
         assert!(upstream_path(&Method::DELETE, "tickets").is_none());
         assert!(upstream_path(&Method::PUT, "projects/a/playbook").is_some());
+        assert!(upstream_path(&Method::GET, "projects/a/toolchains").is_some());
+        assert!(upstream_path(&Method::PUT, "projects/a/toolchains").is_some());
+        assert!(upstream_path(&Method::POST, "projects/a/toolchains").is_none());
+        assert!(upstream_path(&Method::DELETE, "projects/a/toolchains").is_none());
         assert!(upstream_path(&Method::OPTIONS, "tickets").is_none());
         assert!(upstream_path(&Method::POST, "events").is_none());
     }
