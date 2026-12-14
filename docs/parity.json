@@ -491,6 +491,11 @@
       "web": "web/src/lib/image-box.ts"
     },
     {
+      "rule": "image box delete: d only arms delete and recreate; the sandbox's name is typed and enter sends it, another name says so and sends nothing, esc goes back to the answers; a refused delete or a preview without a sandbox name does not arm",
+      "rust": "src/tui/image_box.rs",
+      "web": "web/src/lib/image-box.ts"
+    },
+    {
       "rule": "project line under a project: 🧰 and the image work's step while it runs, ⚠ image and why when it stopped, else ⚠ needs an image",
       "rust": "src/tui/image_box.rs",
       "web": "web/src/lib/image-box.ts"

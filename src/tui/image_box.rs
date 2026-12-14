@@ -4,9 +4,12 @@
 //!
 //! Keys: each answer's own (`y` build, `d` delete and recreate, `n` run without it), `j/k`
 //! scroll, `esc` closes. An answer the server marks `refused` (runs use the sandbox) says
-//! why instead of being sent.
+//! why instead of being sent. `d` only arms the delete (the box opens by itself, so a key
+//! meant for the board can land here): the sandbox's name is typed and enter sends it; esc
+//! goes back to the answers.
 
 use super::actions::clean;
+use super::input::typable;
 use crate::ticket::{Status, Ticket};
 use crate::toolchains::IMAGE_KIND;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -23,9 +26,21 @@ pub struct Choice {
     pub refused: Option<String>,
 }
 
+/// The answer that deletes the sandbox: armed first, then confirmed by its typed name.
+pub const DELETE_ANSWER: &str = "delete and recreate";
+
+/// The most characters the typed sandbox name holds.
+const MAX_TYPED: usize = 100;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Phase {
     Choosing,
+    /// `d` armed the delete: the sandbox's name is being typed (`wrong`: enter was pressed
+    /// on another name).
+    Armed {
+        typed: String,
+        wrong: bool,
+    },
     /// The answer is on its way.
     Sending(String),
     /// The server took it: what happens now; any key closes.
@@ -224,6 +239,9 @@ impl ImageBox {
 
     /// The key line: each answer's key, then scrolling and closing.
     pub fn hint(&self) -> String {
+        if matches!(self.phase, Phase::Armed { .. }) {
+            return "enter deletes and recreates · esc goes back".into();
+        }
         let mut parts: Vec<String> = self
             .choices
             .iter()
@@ -244,6 +262,7 @@ impl ImageBox {
                 };
             }
             Phase::Sent(_) => return Out::Close,
+            Phase::Armed { .. } => return self.armed_key(k),
             Phase::Choosing => {}
         }
         if k.modifiers.contains(KeyModifiers::CONTROL) {
@@ -265,6 +284,19 @@ impl ImageBox {
                         self.error = Some(why.clone());
                         Out::None
                     }
+                    None if ch.answer == DELETE_ANSWER => {
+                        if self.sandbox.is_empty() {
+                            self.error =
+                                Some("the preview names no sandbox; esc and b again".into());
+                        } else {
+                            self.error = None;
+                            self.phase = Phase::Armed {
+                                typed: String::new(),
+                                wrong: false,
+                            };
+                        }
+                        Out::None
+                    }
                     None => {
                         self.error = None;
                         Out::Confirm(ch.answer.clone())
@@ -274,6 +306,53 @@ impl ImageBox {
             },
             _ => Out::None,
         }
+    }
+
+    /// A key while the delete is armed: typing, backspace, enter (the exact sandbox name
+    /// sends the delete), esc (back to the answers).
+    fn armed_key(&mut self, k: KeyEvent) -> Out {
+        let Phase::Armed { typed, wrong } = &mut self.phase else {
+            return Out::None;
+        };
+        match k.code {
+            KeyCode::Esc => self.phase = Phase::Choosing,
+            KeyCode::Enter => {
+                if !self.sandbox.is_empty() && *typed == self.sandbox {
+                    return Out::Confirm(DELETE_ANSWER.into());
+                }
+                *wrong = true;
+            }
+            KeyCode::Backspace => {
+                typed.pop();
+                *wrong = false;
+            }
+            KeyCode::Char(c)
+                if !k.modifiers.contains(KeyModifiers::CONTROL)
+                    && typable(c)
+                    && typed.chars().count() < MAX_TYPED =>
+            {
+                typed.push(c);
+                *wrong = false;
+            }
+            _ => {}
+        }
+        Out::None
+    }
+
+    /// The lines under the box while the delete is armed: the ask, what is typed, and
+    /// whether enter was pressed on another name. Empty otherwise.
+    pub fn armed_lines(&self) -> Vec<String> {
+        let Phase::Armed { typed, wrong } = &self.phase else {
+            return vec![];
+        };
+        let mut v = vec![
+            format!("type {} and enter to delete it:", self.sandbox),
+            format!("> {typed}"),
+        ];
+        if *wrong {
+            v.push(format!("that is not {}", self.sandbox));
+        }
+        v
     }
 
     /// Every line of the box's text, top to bottom (the drawing scrolls and styles them).
@@ -414,10 +493,6 @@ mod tests {
         b.key(key(KeyCode::Char('k')));
         assert_eq!(b.scroll, 1);
         assert_eq!(
-            b.key(key(KeyCode::Char('d'))),
-            Out::Confirm("delete and recreate".into())
-        );
-        assert_eq!(
             b.key(key(KeyCode::Char('n'))),
             Out::Confirm("run without it".into())
         );
@@ -429,12 +504,74 @@ mod tests {
         assert_eq!(b.key(key(KeyCode::Char('x'))), Out::Close);
     }
 
+    fn typed(b: &mut ImageBox, s: &str) -> Out {
+        let mut out = Out::None;
+        for c in s.chars() {
+            out = b.key(key(KeyCode::Char(c)));
+        }
+        out
+    }
+
+    #[test]
+    fn d_only_arms_the_delete_and_the_typed_sandbox_name_confirms_it() {
+        let mut b = ImageBox::from_preview(&preview(true)).unwrap();
+        // A stray `d` (the box opens by itself) sends nothing.
+        assert_eq!(b.key(key(KeyCode::Char('d'))), Out::None);
+        assert_eq!(
+            b.phase,
+            Phase::Armed {
+                typed: String::new(),
+                wrong: false
+            }
+        );
+        assert_eq!(b.hint(), "enter deletes and recreates · esc goes back");
+        assert!(
+            b.armed_lines()
+                .contains(&"type mh-p-bob and enter to delete it:".to_string()),
+            "{:?}",
+            b.armed_lines()
+        );
+        // While armed, the answers' keys are only typed.
+        assert_eq!(typed(&mut b, "n"), Out::None);
+        assert_eq!(b.key(key(KeyCode::Enter)), Out::None, "wrong name");
+        assert!(matches!(&b.phase, Phase::Armed { wrong: true, typed } if typed == "n"));
+        assert!(
+            b.armed_lines()
+                .contains(&"that is not mh-p-bob".to_string())
+        );
+        b.key(key(KeyCode::Backspace));
+        assert!(matches!(&b.phase, Phase::Armed { wrong: false, typed } if typed.is_empty()));
+        // esc goes back to the answers, and does not close.
+        typed(&mut b, "mh-p");
+        assert_eq!(b.key(key(KeyCode::Esc)), Out::None);
+        assert_eq!(b.phase, Phase::Choosing);
+        // Armed again, the typed name starts empty; the exact name and enter send it.
+        b.key(key(KeyCode::Char('d')));
+        typed(&mut b, "mh-p-bob");
+        assert_eq!(
+            b.key(key(KeyCode::Enter)),
+            Out::Confirm("delete and recreate".into())
+        );
+    }
+
+    #[test]
+    fn d_does_not_arm_without_a_sandbox_name() {
+        let mut v = preview(true);
+        v["sandbox"] = json!("");
+        let mut b = ImageBox::from_preview(&v).unwrap();
+        assert_eq!(b.key(key(KeyCode::Char('d'))), Out::None);
+        assert_eq!(b.phase, Phase::Choosing);
+        assert!(b.error.is_some());
+        assert_eq!(b.key(key(KeyCode::Enter)), Out::None);
+    }
+
     #[test]
     fn a_refused_answer_says_why_and_is_not_sent() {
         let mut v = preview(true);
         v["choices"][0]["refused"] = json!("not now: bob/T-0002 uses mh-p-bob");
         let mut b = ImageBox::from_preview(&v).unwrap();
         assert_eq!(b.key(key(KeyCode::Char('d'))), Out::None);
+        assert_eq!(b.phase, Phase::Choosing, "a refused delete does not arm");
         assert_eq!(
             b.error.as_deref(),
             Some("not now: bob/T-0002 uses mh-p-bob")

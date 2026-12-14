@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { autoOpenTarget, imageBox, imageKey, imageLines, imageHint, projectLine, sentLines, waitsForImage, workLine } from './image-box'
+import { armedLines, autoOpenTarget, imageBox, imageKey, imageLines, imageHint, imageTyped, projectLine, sentLines, waitsForImage, workLine } from './image-box'
 import type { ImagePreview, Ticket } from './types'
 
 // The cases of src/tui/image_box.rs tests.
@@ -72,7 +72,6 @@ describe('image box', () => {
     press('j')
     press('k')
     expect(b.scroll).toBe(1)
-    expect(press('d')).toEqual({ kind: 'confirm', answer: 'delete and recreate' })
     expect(press('n')).toEqual({ kind: 'confirm', answer: 'run without it' })
     expect(press('Escape')).toEqual({ kind: 'close' })
     b = { ...b, phase: { kind: 'sending', answer: 'run without it' } }
@@ -82,6 +81,54 @@ describe('image box', () => {
     expect(press('x')).toEqual({ kind: 'close' })
   })
 
+  it('d only arms the delete and the typed sandbox name confirms it', () => {
+    let b = imageBox(preview(true))!
+    const press = (k: string) => {
+      const r = imageKey(b, k)
+      b = r.box
+      return r.out
+    }
+    const type = (s: string) => {
+      for (const c of s) press(c)
+    }
+    // A stray d (the box opens by itself) sends nothing.
+    expect(press('d')).toEqual({ kind: 'none' })
+    expect(b.phase).toEqual({ kind: 'armed', typed: '', wrong: false })
+    expect(imageHint(b)).toBe('enter deletes and recreates · esc goes back')
+    expect(armedLines(b)).toContain('type mh-p-bob and enter to delete it:')
+    // While armed, the answers' keys are only typed.
+    type('n')
+    expect(press('Enter')).toEqual({ kind: 'none' })
+    expect(b.phase).toEqual({ kind: 'armed', typed: 'n', wrong: true })
+    expect(armedLines(b)).toContain('that is not mh-p-bob')
+    press('Backspace')
+    expect(b.phase).toEqual({ kind: 'armed', typed: '', wrong: false })
+    // esc goes back to the answers and does not close.
+    type('mh-p')
+    expect(press('Escape')).toEqual({ kind: 'none' })
+    expect(b.phase).toEqual({ kind: 'choosing' })
+    press('d')
+    type('mh-p-bob')
+    expect(armedLines(b)).toContain('> mh-p-bob')
+    expect(press('Enter')).toEqual({ kind: 'confirm', answer: 'delete and recreate' })
+    // The web page's text field sets the whole name at once.
+    b = imageTyped({ ...b, phase: { kind: 'armed', typed: '', wrong: true } }, 'mh-p-bob')
+    expect(b.phase).toEqual({ kind: 'armed', typed: 'mh-p-bob', wrong: false })
+    expect(imageTyped(imageBox(preview(true))!, 'x').phase).toEqual({ kind: 'choosing' })
+  })
+
+  it('d does not arm without a sandbox name', () => {
+    const p = preview(true)
+    p.sandbox = ''
+    let b = imageBox(p)!
+    const r = imageKey(b, 'd')
+    b = r.box
+    expect(r.out).toEqual({ kind: 'none' })
+    expect(b.phase).toEqual({ kind: 'choosing' })
+    expect(b.error).not.toBeNull()
+    expect(imageKey(b, 'Enter').out).toEqual({ kind: 'none' })
+  })
+
   it('a refused answer says why and is not sent', () => {
     const p = preview(true)
     p.choices[0].refused = 'not now: bob/T-0002 uses mh-p-bob'
@@ -89,6 +136,7 @@ describe('image box', () => {
     const r = imageKey(b, 'd')
     b = r.box
     expect(r.out).toEqual({ kind: 'none' })
+    expect(b.phase).toEqual({ kind: 'choosing' })
     expect(b.error).toBe('not now: bob/T-0002 uses mh-p-bob')
     expect(imageLines(b).join('\n')).toContain('  not now: bob/T-0002 uses mh-p-bob')
   })

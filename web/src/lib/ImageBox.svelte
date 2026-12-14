@@ -2,7 +2,7 @@
   import { onMount } from 'svelte'
   import Pane from './Pane.svelte'
   import { dialogFocus } from './dialog-focus'
-  import { imageHint, imageKey, imageLines, label } from './image-box'
+  import { MAX_TYPED, armedLines, imageHint, imageKey, imageLines, imageTyped, label } from './image-box'
   import type { ImageBox, Out } from './image-box'
 
   let { box, onchange, onconfirm, onclose }: {
@@ -15,7 +15,16 @@
 
   let root = $state<HTMLElement>()
   let body = $state<HTMLElement>()
+  let field = $state<HTMLInputElement>()
   onMount(() => root?.focus())
+  // Armed: the sandbox name's field takes the focus; back to the answers, the box has it.
+  let wasArmed = false
+  $effect(() => {
+    const armed = box.phase.kind === 'armed'
+    if (armed) field?.focus()
+    else if (wasArmed) root?.focus()
+    wasArmed = armed
+  })
 
   function act(out: Out) {
     if (out.kind === 'close') onclose()
@@ -32,6 +41,8 @@
   function keydown(e: KeyboardEvent) {
     if (e.ctrlKey || e.metaKey || e.altKey) return
     if ((e.key === 'Enter' || e.key === ' ') && (e.target as HTMLElement).closest('button')) return
+    // The name field types by itself; only enter and escape are the box's.
+    if (box.phase.kind === 'armed' && e.target === field && e.key !== 'Enter' && e.key !== 'Escape') return
     e.preventDefault()
     e.stopPropagation()
     const r = imageKey(box, e.key)
@@ -64,7 +75,33 @@
         {#each lines as l, i (i)}<div class="line {tone(l)}">{l || ' '}</div>{/each}
       </div>
       {#if box.error}<p class="err" role="alert">{box.error}</p>{/if}
-      {#if box.phase.kind === 'sent'}
+      {#if box.phase.kind === 'armed'}
+        {@const armed = armedLines(box)}
+        <label class="ask err">
+          {armed[0]}
+          <input
+            class="fld"
+            bind:this={field}
+            value={box.phase.typed}
+            oninput={(e) => onchange(imageTyped(box, (e.target as HTMLInputElement).value))}
+            maxlength={MAX_TYPED}
+            class:wrong={box.phase.wrong}
+            aria-invalid={box.phase.wrong}
+            autocomplete="off"
+            spellcheck="false"
+          />
+        </label>
+        {#each armed.slice(2) as l, i (i)}<p class="err" role="alert">{l}</p>{/each}
+        <div class="dfoot">
+          <span class="hintline">{imageHint(box)}</span>
+          <span class="btns">
+            <button type="button" class="btn" onclick={() => pick('Escape')}>back <span class="k">esc</span></button>
+            <button type="button" class="btn go danger" onclick={() => pick('Enter')}
+              >{label('delete and recreate')} <span class="k">enter</span></button
+            >
+          </span>
+        </div>
+      {:else if box.phase.kind === 'sent'}
         {#each box.phase.lines as l, i (i)}<p class="line">{l}</p>{/each}
         <div class="dfoot">
           <span>any key closes</span>

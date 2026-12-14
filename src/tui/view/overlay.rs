@@ -520,6 +520,19 @@ fn image_lines(b: &ImageBox, w: usize, room: usize) -> Vec<Line<'static>> {
     }
     match &b.phase {
         ImagePhase::Choosing => foot.push(Line::styled(b.hint(), theme::faint())),
+        ImagePhase::Armed { .. } => {
+            for l in b.armed_lines() {
+                let style = if l.starts_with("> ") {
+                    theme::text()
+                } else {
+                    theme::fg(theme::FAILED)
+                };
+                for row in wrap_hard(&l, w, "  ") {
+                    foot.push(Line::styled(row, style));
+                }
+            }
+            foot.push(Line::styled(b.hint(), theme::faint()));
+        }
         ImagePhase::Sending(a) => foot.push(Line::styled(format!("sending {a}…"), theme::faint())),
         ImagePhase::Sent(lines) => {
             for l in lines {
@@ -1301,6 +1314,20 @@ mod tests {
         );
         assert!(
             s.contains("d delete and recreate · j/k scroll · esc closes"),
+            "{s}"
+        );
+        // Armed, the foot asks for the sandbox's name and shows what is typed.
+        let mut armed = b.clone();
+        armed.phase = crate::tui::image_box::Phase::Armed {
+            typed: "mh-p".into(),
+            wrong: true,
+        };
+        let s = screen(&Overlay::Image(armed), 100, 40);
+        assert!(s.contains("type mh-p-bob and enter to delete it:"), "{s}");
+        assert!(s.contains("> mh-p"), "{s}");
+        assert!(s.contains("that is not mh-p-bob"), "{s}");
+        assert!(
+            s.contains("enter deletes and recreates · esc goes back"),
             "{s}"
         );
         // A short screen keeps the key line and scrolls the rest.

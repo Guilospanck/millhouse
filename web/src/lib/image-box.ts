@@ -1,6 +1,8 @@
 // The image box's rules: what building a project's new sandbox image does, from the server's
 // preview, and the owner's answer. Mirrors src/tui/image_box.rs: the same lines, keys (each
-// answer's own, j/k scroll, escape closes), work lines and project line.
+// answer's own, j/k scroll, escape closes), work lines and project line. `d` only arms the
+// delete (the box opens by itself, so a key meant for the board can land here): the
+// sandbox's name is typed and enter sends it; escape goes back to the answers.
 import { clean } from './project-actions'
 import type { ImageConfirmed, ImagePreview, ImageWork, ProjectEntry, Ticket } from './types'
 
@@ -16,7 +18,17 @@ export interface Choice {
   refused: string | null
 }
 
-export type Phase = { kind: 'choosing' } | { kind: 'sending'; answer: string } | { kind: 'sent'; lines: string[] }
+/** The answer that deletes the sandbox: armed first, then confirmed by its typed name. */
+export const DELETE_ANSWER = 'delete and recreate'
+
+/** The most characters the typed sandbox name holds. */
+export const MAX_TYPED = 100
+
+export type Phase =
+  | { kind: 'choosing' }
+  | { kind: 'armed'; typed: string; wrong: boolean }
+  | { kind: 'sending'; answer: string }
+  | { kind: 'sent'; lines: string[] }
 
 export interface ImageBox {
   project: string
@@ -155,6 +167,7 @@ export function imageBox(v: ImagePreview): ImageBox | null {
 
 /** The key line: each answer's key, then scrolling and closing. */
 export function imageHint(b: ImageBox): string {
+  if (b.phase.kind === 'armed') return 'enter deletes and recreates · esc goes back'
   return [...b.choices.map((c) => `${c.key} ${label(c.answer).toLowerCase()}`), 'j/k scroll', 'esc closes'].join(' · ')
 }
 
@@ -163,6 +176,7 @@ export function imageKey(b: ImageBox, key: string): { box: ImageBox; out: Out } 
   const none: Out = { kind: 'none' }
   if (b.phase.kind === 'sending') return { box: b, out: key === 'Escape' ? { kind: 'close' } : none }
   if (b.phase.kind === 'sent') return { box: b, out: { kind: 'close' } }
+  if (b.phase.kind === 'armed') return armedKey(b, b.phase, key)
   switch (key) {
     case 'Escape':
       return { box: b, out: { kind: 'close' } }
@@ -176,7 +190,44 @@ export function imageKey(b: ImageBox, key: string): { box: ImageBox; out: Out } 
   const c = b.choices.find((ch) => ch.key === key)
   if (!c) return { box: b, out: none }
   if (c.refused !== null) return { box: { ...b, error: c.refused }, out: none }
+  if (c.answer === DELETE_ANSWER) {
+    if (b.sandbox === '') return { box: { ...b, error: 'the preview names no sandbox; esc and b again' }, out: none }
+    return { box: { ...b, error: null, phase: { kind: 'armed', typed: '', wrong: false } }, out: none }
+  }
   return { box: { ...b, error: null }, out: { kind: 'confirm', answer: c.answer } }
+}
+
+/** A key while the delete is armed: typing, backspace, enter (the exact sandbox name sends the
+ * delete), escape (back to the answers). */
+function armedKey(b: ImageBox, p: { typed: string; wrong: boolean }, key: string): { box: ImageBox; out: Out } {
+  const none: Out = { kind: 'none' }
+  const armed = (typed: string, wrong: boolean): ImageBox => ({ ...b, phase: { kind: 'armed', typed, wrong } })
+  switch (key) {
+    case 'Escape':
+      return { box: { ...b, phase: { kind: 'choosing' } }, out: none }
+    case 'Enter':
+      if (b.sandbox !== '' && p.typed === b.sandbox) return { box: b, out: { kind: 'confirm', answer: DELETE_ANSWER } }
+      return { box: armed(p.typed, true), out: none }
+    case 'Backspace':
+      return { box: armed([...p.typed].slice(0, -1).join(''), false), out: none }
+  }
+  if ([...key].length === 1 && [...p.typed].length < MAX_TYPED) return { box: armed(p.typed + key, false), out: none }
+  return { box: b, out: none }
+}
+
+/** The web page's text field: the whole typed name at once (only while the delete is armed). */
+export function imageTyped(b: ImageBox, typed: string): ImageBox {
+  if (b.phase.kind !== 'armed') return b
+  return { ...b, phase: { kind: 'armed', typed: [...typed].slice(0, MAX_TYPED).join(''), wrong: false } }
+}
+
+/** The lines under the box while the delete is armed: the ask, what is typed, and whether enter
+ * was pressed on another name. Empty otherwise. */
+export function armedLines(b: ImageBox): string[] {
+  if (b.phase.kind !== 'armed') return []
+  const v = [`type ${b.sandbox} and enter to delete it:`, `> ${b.phase.typed}`]
+  if (b.phase.wrong) v.push(`that is not ${b.sandbox}`)
+  return v
 }
 
 /** Every line of the box's text, top to bottom. */

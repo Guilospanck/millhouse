@@ -4343,6 +4343,18 @@ async fn b_in_the_toolchains_box_opens_the_image_box_and_an_answer_is_confirmed_
     };
     assert_eq!(b.project, "bob");
     f.key(KeyCode::Char('d')).await;
+    settle(&mut f).await;
+    assert!(
+        !f.fake
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("image_confirm")),
+        "d alone sends nothing"
+    );
+    for c in "mh-p-bob".chars() {
+        f.key(KeyCode::Char(c)).await;
+    }
+    f.key(KeyCode::Enter).await;
     let Some(Overlay::Image(b)) = &f.ui.overlay else {
         panic!("closed")
     };
