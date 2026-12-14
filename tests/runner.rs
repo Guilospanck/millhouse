@@ -13029,6 +13029,13 @@ mod migration {
                 }
                 return r;
             }
+            if tool == "transfer_remove" {
+                let r = self.fake.call(tool, args).await;
+                if r.as_ref().is_ok_and(|v| v["removed"] == true) {
+                    self.osh.archive_gone.store(true, Ordering::SeqCst);
+                }
+                return r;
+            }
             self.fake.call(tool, args).await
         }
     }
@@ -13126,6 +13133,10 @@ mod migration {
         env.fake.script("sandbox_export", vec![exported(sandbox)]);
         env.fake.script("sandbox_import", vec![imported(sandbox)]);
         env.fake.script("sandbox_apply", vec![created()]);
+        env.fake.script(
+            "transfer_remove",
+            vec![Ok(json!({"name": sandbox, "removed": true}))],
+        );
     }
 
     fn created() -> Result<Value, OshError> {
@@ -13246,14 +13257,18 @@ mod migration {
         let last = applies.last().unwrap();
         assert_eq!(last["spec"]["name"], "mh-p-mva");
         assert_eq!(last["spec"]["image"], rust_tag());
-        // The import keeps the archive; once `imported` is on record, a second import
-        // (which proves the match again) removes it.
+        // The import keeps the archive; once `imported` is on record, osh removes it on
+        // this computer (no second transfer).
         let imports = calls_of(&env.fake, "sandbox_import");
-        assert_eq!(imports.len(), 2);
+        assert_eq!(imports.len(), 1);
         assert_eq!(imports[0]["archive"], "/osh/transfers/mh-p-mva-1.tar");
         assert_eq!(imports[0]["manifest"], SUM);
         assert_eq!(imports[0]["remove_archive"], false);
-        assert_eq!(imports[1]["remove_archive"], true);
+        assert_eq!(
+            calls_of(&env.fake, "transfer_remove"),
+            [json!({"name": "mh-p-mva", "archive": "mh-p-mva-1.tar", "manifest": SUM})]
+        );
+        assert!(at(&m, "transfer_remove") > at(&m, "sandbox_import"));
         assert!(m.osh.archive_gone.load(Ordering::SeqCst));
         assert!(!has_marker(&home(env), "mh-p-mva"));
         assert_eq!(image_of(env, "mva"), Some(rust_tag()));
@@ -13505,8 +13520,18 @@ mod migration {
             if name == "mvi" {
                 assert!(e.contains("osh may still be working"), "{e}");
             }
+            // An archive osh made is removed on this computer when the move ends here: a
+            // new confirm makes a new one, so none piles up.
+            let removals = calls_of(&env.fake, "transfer_remove");
             if name == "mvy" {
                 assert!(e.contains("outside its home"), "{e}");
+                assert_eq!(
+                    removals,
+                    [json!({"name": "mh-p-mvy", "archive": "mh-p-mvy-1.tar", "manifest": SUM})]
+                );
+                assert!(m.osh.archive_gone.load(Ordering::SeqCst));
+            } else {
+                assert!(removals.is_empty(), "{name}: {removals:?}");
             }
             if name == "mvz" {
                 assert!(e.contains("lost server"), "{e}");
@@ -13799,14 +13824,8 @@ mod migration {
     /// The move of `name` is cut short (the process gone) at the first call `freeze`; a
     /// restarted runner goes on from the marker: each step once in all, the run resumed.
     async fn restart_at(name: &str, freeze: &'static str, step: MoveStep) {
-        // The run's own create comes first; the import that removes the archive comes
-        // after the one that unpacks it.
-        let skip = usize::from(freeze == "sandbox_apply" || freeze == "removal");
-        let freeze = if freeze == "removal" {
-            "sandbox_import"
-        } else {
-            freeze
-        };
+        // The run's own create comes first.
+        let skip = usize::from(freeze == "sandbox_apply");
         let m = mk(Some((freeze, skip)), None, 1);
         let env = &m.env;
         let id = working(&m, name).await;
@@ -13825,8 +13844,9 @@ mod migration {
             assert_eq!(count(&m, tool), 1, "{name}: {tool}: {:?}", log(&m));
         }
         let imports = calls_of(&env.fake, "sandbox_import");
-        assert_eq!(imports.len(), 2, "{name}: {imports:?}");
+        assert_eq!(imports.len(), 1, "{name}: {imports:?}");
         assert_eq!(imports[0]["remove_archive"], false);
+        assert_eq!(calls_of(&env.fake, "transfer_remove").len(), 1, "{name}");
         assert!(m.osh.archive_gone.load(Ordering::SeqCst), "{name}");
         assert_eq!(
             env.fake.sim().deleted(),
@@ -13872,7 +13892,7 @@ mod migration {
 
     #[tokio::test]
     async fn a_restart_after_the_import_removes_the_leftover_archive() {
-        restart_at("mwf", "removal", MoveStep::Imported).await;
+        restart_at("mwf", "transfer_remove", MoveStep::Imported).await;
     }
 
     #[tokio::test]
@@ -13979,6 +13999,146 @@ mod migration {
         assert!(m.osh.archive_gone.load(Ordering::SeqCst));
         env.runner.wait_idle().await;
         assert_eq!(ticket(env, &id).status, Status::InReview);
+    }
+
+    #[tokio::test]
+    async fn a_removal_osh_did_not_answer_keeps_the_move_at_imported_and_resumes_nothing() {
+        for (name, e) in [
+            ("mwg", OshError::Unreachable("connection dropped".into())),
+            ("mwh", OshError::TimedOut("no answer in 1200 s".into())),
+            (
+                "mwi",
+                OshError::Refused("a transfer of mh-p-mwi is running".into()),
+            ),
+        ] {
+            let m = mk(None, None, 1);
+            let env = &m.env;
+            let id = working(&m, name).await;
+            let sandbox = format!("mh-p-{name}");
+            env.fake.sim().transfers_on();
+            env.fake.sim().fail_transfer("transfer_remove", e);
+            env.fake.sim().auto(&id, done());
+            confirm(env, name).await;
+            let e = failed_at(&m, &sandbox, ImageStep::Import).await;
+            assert!(e.contains("osh may still"), "{name}: {e}");
+            let mk_ = read_marker(&home(env), &sandbox).unwrap().unwrap();
+            assert_eq!(mk_.step, MoveStep::Imported, "{name}: {mk_:?}");
+            // Nothing goes on: the run stays parked, the image is not written.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(starts(env, &id).len(), 1, "{name}");
+            assert_eq!(ticket(env, &id).status, Status::Working, "{name}");
+            assert_eq!(image_of(env, name), None, "{name}");
+            assert_eq!(env.fake.sim().archives().len(), 1, "{name}");
+            // Once osh answers, the retry removes it without importing again.
+            confirm(env, name).await;
+            let w = ended(env, &sandbox).await;
+            assert_eq!(w.step, ImageStep::Done, "{name}: {w:?}");
+            assert!(env.fake.sim().archives().is_empty(), "{name}");
+            let tools: Vec<String> = env
+                .fake
+                .sim()
+                .transfer_calls()
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect();
+            assert_eq!(
+                tools,
+                [
+                    "sandbox_export",
+                    "sandbox_import",
+                    "transfer_remove",
+                    "transfer_remove"
+                ],
+                "{name}"
+            );
+            env.runner.wait_idle().await;
+            assert_eq!(ticket(env, &id).status, Status::InReview, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_removal_osh_refuses_for_good_is_logged_and_the_move_goes_on() {
+        let m = mk(None, None, 1);
+        let env = &m.env;
+        let id = working(&m, "mwj").await;
+        env.fake.sim().transfers_on();
+        env.fake.sim().fail_transfer(
+            "transfer_remove",
+            OshError::Refused("manifest differs: x is not the archive exported; it is kept".into()),
+        );
+        env.fake.sim().auto(&id, done());
+        confirm(env, "mwj").await;
+        let w = ended(env, "mh-p-mwj").await;
+        assert_eq!(w.step, ImageStep::Done, "{w:?}");
+        env.runner.wait_idle().await;
+        assert_eq!(ticket(env, &id).status, Status::InReview);
+    }
+
+    #[tokio::test]
+    async fn the_claude_token_check_never_runs_in_a_sandbox_being_moved() {
+        let m = mk(None, Some("sandbox_export"), 1);
+        let env = &m.env;
+        let id = working(&m, "mwk").await;
+        env.fake.sim().auto(&id, done());
+        confirm(env, "mwk").await;
+        eventually(|| {
+            read_marker(&home(env), "mh-p-mwk")
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.step == MoveStep::Parked)
+        })
+        .await;
+        env.fake.script(
+            "claude_smoke",
+            vec![Ok(json!({"exit_code": 0, "stdout": "{\"type\":\"result\",\"is_error\":false,\"result\":\"OK\"}", "stderr": ""}))],
+        );
+        env.fake
+            .script("sandbox_list", vec![sandboxes(&["mh-p-mwk"])]);
+        // Aimed at the sandbox (a failure's trigger), or any ready one (the start, `r`).
+        let h = env
+            .runner
+            .check_claude_token("claude-code", Some("mh-p-mwk"))
+            .await;
+        assert_eq!(
+            h.state,
+            millhouse::claude_login::TokenState::Unknown,
+            "{h:?}"
+        );
+        let h = env.runner.recheck_claude_token("claude-code").await;
+        assert_eq!(
+            h.state,
+            millhouse::claude_login::TokenState::Unknown,
+            "{h:?}"
+        );
+        assert!(h.reason.contains("no sandbox"), "{h:?}");
+        assert!(env.fake.smokes().is_empty(), "{:?}", env.fake.smokes());
+        m.open.notify_one();
+        let w = ended(env, "mh-p-mwk").await;
+        assert_eq!(w.step, ImageStep::Done, "{w:?}");
+        // Back: the check runs there again.
+        env.fake
+            .script("sandbox_list", vec![sandboxes(&["mh-p-mwk"])]);
+        env.runner.recheck_claude_token("claude-code").await;
+        assert_eq!(env.fake.smokes(), ["mh-p-mwk"]);
+    }
+
+    #[tokio::test]
+    async fn an_agent_setup_refresh_under_way_holds_the_move_before_the_sessions_close() {
+        let m = mk(None, None, 1);
+        let env = &m.env;
+        let id = working(&m, "mwl").await;
+        let op = millhouse::runner::migration::setup_op(&home(env), "mh-p-mwl").unwrap();
+        env.fake.sim().auto(&id, done());
+        confirm(env, "mwl").await;
+        eventually(|| has_marker(&home(env), "mh-p-mwl")).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(count(&m, "kill-server"), 0, "{:?}", log(&m));
+        // A refresh that begins now is refused.
+        assert!(millhouse::runner::migration::setup_op(&home(env), "mh-p-mwl").is_err());
+        drop(op);
+        let w = ended(env, "mh-p-mwl").await;
+        assert_eq!(w.step, ImageStep::Done, "{w:?}");
+        assert!(millhouse::runner::migration::setup_op(&home(env), "mh-p-mwl").is_ok());
     }
 
     #[tokio::test]

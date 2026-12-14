@@ -320,7 +320,7 @@ impl SimTicket {
 /// `mh.py slice` (of a session file, a sub-agent file, the event file or
 /// `session/reporter`, which a start writes as the reporter server does), `mh.py files` and the event tail job (`events-<ticket>`); those calls are not recorded in
 /// [`super::FakeTransport::calls`]. A new run's `prepare` removes the event file, as the
-/// real one does.
+/// real one does. After [`SessionSim::transfers_on`] it also plays osh's transfer tools.
 ///
 /// Events follow mh.py: a start emits `session_start`; a typed text (or a start's first
 /// prompt) emits `prompt` with mh.py's steering and answer rules; `NEXT_COMMAND` gives the
@@ -346,6 +346,97 @@ pub struct SessionSim {
     deleted: Mutex<Vec<String>>,
     /// The sandboxes whose tmux server was killed (`tmux kill-server`), in order.
     server_kills: Mutex<Vec<String>>,
+    /// osh's transfers folder, while [`SessionSim::transfers_on`].
+    transfers: Mutex<Transfers>,
+}
+
+/// osh's `sandbox_export`, `sandbox_import` and `transfer_remove` as the sim plays them:
+/// the archives in osh's transfers folder, failures before the work and replies lost after it.
+#[derive(Default)]
+struct Transfers {
+    on: bool,
+    /// Archive path to (sandbox, manifest).
+    archives: std::collections::BTreeMap<String, (String, String)>,
+    made: usize,
+    /// One-shot failures of a tool, used in order before it does anything.
+    fail: HashMap<String, std::collections::VecDeque<OshError>>,
+    /// How many replies of a tool are lost (osh unreachable) after it did its work.
+    lose: HashMap<String, usize>,
+    calls: Vec<(String, Value)>,
+}
+
+const TRANSFERS: &str = "/osh/transfers";
+
+impl Transfers {
+    fn call(&mut self, tool: &str, args: &Value) -> Result<Value, OshError> {
+        self.calls.push((tool.to_string(), args.clone()));
+        if let Some(e) = self.fail.get_mut(tool).and_then(|q| q.pop_front()) {
+            return Err(e);
+        }
+        let name = args["name"].as_str().unwrap_or_default().to_string();
+        let manifest = args["manifest"].as_str().unwrap_or_default().to_string();
+        let r = match tool {
+            "sandbox_export" => {
+                self.made += 1;
+                let archive = format!("{TRANSFERS}/{name}-{}.tar", self.made);
+                let m = format!("{:064x}", self.made);
+                self.archives
+                    .insert(archive.clone(), (name.clone(), m.clone()));
+                json!({"name": name, "archive": archive, "manifest": m, "files": 3,
+                       "bytes": 1024, "workspace_in_home": true})
+            }
+            "sandbox_import" => {
+                let archive = args["archive"].as_str().unwrap_or_default().to_string();
+                let Some((_, m)) = self.archives.get(&archive) else {
+                    return Err(OshError::Refused(format!(
+                        "`archive` must be the path sandbox_export gave: a file directly in \
+                         {TRANSFERS}"
+                    )));
+                };
+                if *m != manifest {
+                    return Err(OshError::Refused(format!(
+                        "import into {name} failed: manifest differs: the archive on this \
+                         computer is not the one exported; the archive is kept at {archive}"
+                    )));
+                }
+                let remove = args["remove_archive"] == true;
+                if remove {
+                    self.archives.remove(&archive);
+                }
+                json!({"name": name, "manifest": manifest, "matched": true, "files": 3,
+                       "archive_removed": remove})
+            }
+            "transfer_remove" => {
+                let file = args["archive"].as_str().unwrap_or_default().to_string();
+                if file.contains('/') || !file.starts_with(&format!("{name}-")) {
+                    return Err(OshError::Refused(format!(
+                        "`archive` must be the file name of an archive sandbox_export gave \
+                         for {name}"
+                    )));
+                }
+                let archive = format!("{TRANSFERS}/{file}");
+                match self.archives.get(&archive) {
+                    None => json!({"name": name, "archive": file, "removed": false,
+                                   "note": "the archive is already gone"}),
+                    Some((_, m)) if *m != manifest => {
+                        return Err(OshError::Refused(format!(
+                            "manifest differs: {archive} is not the archive exported; it is kept"
+                        )));
+                    }
+                    Some(_) => {
+                        self.archives.remove(&archive);
+                        json!({"name": name, "archive": file, "removed": true})
+                    }
+                }
+            }
+            _ => unreachable!("not a transfer tool: {tool}"),
+        };
+        if let Some(n) = self.lose.get_mut(tool).filter(|n| **n > 0) {
+            *n -= 1;
+            return Err(OshError::Unreachable("connection dropped".into()));
+        }
+        Ok(r)
+    }
 }
 
 fn exec_reply(code: i64, stdout: &str, stderr: &str) -> Result<Value, OshError> {
@@ -553,6 +644,52 @@ impl SessionSim {
         self.server_kills.lock().unwrap().clone()
     }
 
+    /// From now on the sim plays osh's transfer tools (`sandbox_export`, `sandbox_import`,
+    /// `transfer_remove`) with its own transfers folder, in place of scripts: an export makes
+    /// an archive `/osh/transfers/<name>-<n>.tar` (workspace in the home), an import checks
+    /// it is there with its manifest (removing it with `remove_archive`), a removal checks
+    /// the manifest and answers `removed: false` once it is gone.
+    pub fn transfers_on(&self) {
+        self.transfers.lock().unwrap().on = true;
+    }
+
+    /// The next call of transfer tool `tool` fails with `e` before it does anything (queued).
+    pub fn fail_transfer(&self, tool: &str, e: OshError) {
+        self.transfers
+            .lock()
+            .unwrap()
+            .fail
+            .entry(tool.to_string())
+            .or_default()
+            .push_back(e);
+    }
+
+    /// The next `n` replies of transfer tool `tool` are lost (osh unreachable) after it did
+    /// its work.
+    pub fn lose_transfer(&self, tool: &str, n: usize) {
+        self.transfers
+            .lock()
+            .unwrap()
+            .lose
+            .insert(tool.to_string(), n);
+    }
+
+    /// The archives in the sim's transfers folder.
+    pub fn archives(&self) -> Vec<String> {
+        self.transfers
+            .lock()
+            .unwrap()
+            .archives
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// The transfer tool calls the sim answered, in order.
+    pub fn transfer_calls(&self) -> Vec<(String, Value)> {
+        self.transfers.lock().unwrap().calls.clone()
+    }
+
     /// The flat names of the tickets the sim knows in sandbox `name` (either context).
     fn tickets_in(&self, name: &str) -> Vec<String> {
         let keys: Vec<String> = self.tickets.lock().unwrap().keys().cloned().collect();
@@ -679,6 +816,10 @@ impl SessionSim {
                 let ticket = events_job()?;
                 self.with(&ticket, |t| t.tail = None);
                 return Some(Ok(json!({})));
+            }
+            "sandbox_export" | "sandbox_import" | "transfer_remove" => {
+                let mut t = self.transfers.lock().unwrap();
+                return t.on.then(|| t.call(tool, args));
             }
             "sandbox_delete" => {
                 if let Some(m) = self.refuse_delete.lock().unwrap().clone() {

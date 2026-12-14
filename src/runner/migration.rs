@@ -14,12 +14,16 @@
 //! Steps (each marked when done): build the image; under the apply lock, park every run
 //! and close every tmux session; export the home (osh proves the archive); delete the
 //! sandbox (a delete that timed out waits until osh no longer lists it); create it from
-//! the new image; import the archive (osh proves the manifest and removes the archive);
-//! then, without the lock, the agent setup, the image written into the project files, the
-//! marker removed, the parked runs resumed and the waiting tickets queued again.
+//! the new image; import the archive (osh proves the manifest; the archive is kept);
+//! once `imported` is on record, osh removes the archive on this computer
+//! (`transfer_remove`) and the agent setup goes in; then, without the lock, the image
+//! written into the project files, the marker removed, the parked runs resumed and the
+//! waiting tickets queued again. An import or removal osh may still be working on (no
+//! answer in time, osh gone, a transfer under way) keeps the marker at its step and
+//! resumes nothing.
 //!
-//! A failure before the delete ends the move: nothing was deleted, so the marker goes and
-//! the parked runs go on in the old sandbox. A failure from the delete on keeps the
+//! A failure before the delete ends the move: nothing was deleted, so the marker goes, an
+//! archive osh made is removed, and the parked runs go on in the old sandbox. A failure from the delete on keeps the
 //! marker (with the reason) and the archive; the box says so and confirming `build and
 //! move` again goes on from the step reached. Nothing in here deletes a sandbox once the
 //! marker says it was deleted.
@@ -133,6 +137,53 @@ pub(crate) fn move_lock() -> std::sync::MutexGuard<'static, ()> {
     MOVE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Agent setup refreshes (`Projects::refresh_agent_setup`) running now, by sandbox.
+static SETUP_OPS: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn setup_ops() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, usize>> {
+    SETUP_OPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// An agent setup refresh under way in a sandbox, counted until it drops.
+pub struct SetupOp {
+    sandbox: String,
+}
+
+impl Drop for SetupOp {
+    fn drop(&mut self) {
+        let mut ops = setup_ops();
+        if let Some(n) = ops.get_mut(&self.sandbox) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                ops.remove(&self.sandbox);
+            }
+        }
+    }
+}
+
+/// Counts an agent setup refresh of `sandbox` until the guard drops; `Err` (the refusal)
+/// when the sandbox has a move marker. The check and the count are under [`move_lock`],
+/// which a move holds while it writes its first marker, and a move waits for the count to
+/// reach zero before it closes the sessions: no refresh writes into a home being archived.
+pub fn setup_op(home: &Path, sandbox: &str) -> Result<SetupOp, String> {
+    let _g = move_lock();
+    if has_marker(home, sandbox) {
+        return Err(being_moved(sandbox));
+    }
+    *setup_ops().entry(sandbox.to_string()).or_default() += 1;
+    Ok(SetupOp {
+        sandbox: sandbox.to_string(),
+    })
+}
+
+/// How many agent setup refreshes run in `sandbox` now.
+fn setup_ops_in(sandbox: &str) -> usize {
+    setup_ops().get(sandbox).copied().unwrap_or(0)
 }
 
 fn valid_sandbox(name: &str) -> bool {
@@ -260,6 +311,12 @@ impl Drop for SandboxOp {
             }
         }
     }
+}
+
+/// osh may still be working on a call that failed this way: it did not answer in time,
+/// went away, or a transfer of the sandbox (maybe that call's own) is under way.
+fn may_still_work(e: &OshError) -> bool {
+    matches!(e, OshError::TimedOut(_) | OshError::Unreachable(_)) || transfer_running(e)
 }
 
 /// How a move's try stopped.
@@ -517,7 +574,11 @@ impl<T: OshTransport> Runner<T> {
                     step.label()
                 );
                 // Nothing was deleted: the sandbox is as it was, so the move ends and its
-                // runs go on there.
+                // runs go on there. An archive osh made for it is not needed: removed, so
+                // a new confirm (which makes its own) leaves none behind.
+                if let (Some(a), Some(s)) = (m.archive.take(), m.manifest.take()) {
+                    let _ = self.drop_archive(sandbox, &a, &s).await;
+                }
                 let gone = match self.home() {
                     Some(h) => {
                         let s = sandbox.to_string();
@@ -606,10 +667,10 @@ impl<T: OshTransport> Runner<T> {
             .or_default()
             .clone();
         let guard = applying.lock().await;
-        let r = self.move_under_lock(m).await;
-        if r.is_ok() {
-            self.after_import(m).await;
-        }
+        let r = match self.move_under_lock(m).await {
+            Ok(()) => self.after_import(m).await,
+            e => e,
+        };
         drop(guard);
         self.drop_apply_lock(&sandbox, applying);
         r?;
@@ -686,12 +747,14 @@ impl<T: OshTransport> Runner<T> {
                 }
             };
             if !e.workspace_in_home {
+                // Named for the end of the move, which removes it.
+                m.archive = Some(e.archive);
+                m.manifest = Some(e.manifest);
                 return Err(Stop::Before(
                     ImageStep::Export,
                     format!(
                         "the workspace of {sandbox} is outside its home and is not in the \
-                         archive: it would be lost with the sandbox, so the move stops here; the \
-                         archive stays in osh's transfers folder"
+                         archive: it would be lost with the sandbox, so the move stops here"
                     ),
                 ));
             }
@@ -704,10 +767,7 @@ impl<T: OshTransport> Runner<T> {
             self.save_marker(m).await.map_err(|err| {
                 Stop::Before(
                     ImageStep::Export,
-                    format!(
-                        "cannot write its marker ({err}); nothing was deleted; the archive \
-                         stays in osh's transfers folder"
-                    ),
+                    format!("cannot write its marker ({err})"),
                 )
             })?;
         }
@@ -763,7 +823,7 @@ impl<T: OshTransport> Runner<T> {
             {
                 Ok(_) => {}
                 Err(e) => {
-                    let why = if matches!(e, OshError::TimedOut(_)) || transfer_running(&e) {
+                    let why = if may_still_work(&e) {
                         format!("osh may still be unpacking the archive ({e})")
                     } else {
                         format!("the import failed: {e}")
@@ -779,28 +839,27 @@ impl<T: OshTransport> Runner<T> {
         Ok(())
     }
 
-    /// After `imported` is on record: osh removes the archive (a second import, which
-    /// proves the match again before it removes anything; nothing runs in the sandbox yet),
-    /// then the owner's agent setup goes in (after the home, so the old home does not
-    /// overwrite it). Both are repeated by a restart; neither fails the move.
-    async fn after_import(&self, m: &MoveMarker) {
+    /// After `imported` is on record: osh removes the archive on this computer
+    /// (`transfer_remove`: its SHA-256 checked, no sandbox work), then the owner's agent
+    /// setup goes in (after the home, so the old home does not overwrite it). Both are
+    /// repeated by a restart. A removal osh may still be working on (no answer in time,
+    /// osh gone, a transfer of the sandbox under way, which may be an earlier import still
+    /// unpacking) stops the move here: the marker stays at `imported` and no agent resumes
+    /// until osh answers. Any other refusal is logged and the move goes on.
+    async fn after_import(&self, m: &MoveMarker) -> Result<(), Stop> {
         let sandbox = &m.sandbox;
         if let (Some(archive), Some(manifest)) = (&m.archive, &m.manifest) {
-            match self
-                .inner
-                .osh
-                .sandbox_import(sandbox, archive, manifest, true)
-                .await
-            {
-                Ok(i) if i.archive_removed => {}
-                Ok(i) => eprintln!(
-                    "millhouse: runner: {sandbox}: osh kept the archive: {}",
-                    self.scrub_paths(i.note.as_deref().unwrap_or("no reason given"))
-                ),
-                Err(e) => eprintln!(
-                    "millhouse: runner: {sandbox}: the archive was not removed: {}",
-                    self.scrub_paths(&e.to_string())
-                ),
+            match self.drop_archive(sandbox, archive, manifest).await {
+                Err(e) if may_still_work(&e) => {
+                    return Err(Stop::Kept(
+                        ImageStep::Import,
+                        format!(
+                            "osh may still be working in {sandbox} ({e}): the agents stay \
+                             stopped until osh answers; confirm build and move again later"
+                        ),
+                    ));
+                }
+                _ => {}
             }
         }
         if let Some(setup) = &self.inner.agent_setup {
@@ -811,6 +870,36 @@ impl<T: OshTransport> Runner<T> {
                 && let Some(id) = m.parked.first()
             {
                 self.comment(id, &text).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// osh removes the archive `archive` of `sandbox` (see `after_import`); every
+    /// outcome but a removal is logged.
+    async fn drop_archive(
+        &self,
+        sandbox: &str,
+        archive: &str,
+        manifest: &str,
+    ) -> Result<(), OshError> {
+        match self
+            .inner
+            .osh
+            .transfer_remove(sandbox, archive, manifest)
+            .await
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                eprintln!("millhouse: runner: {sandbox}: the archive was gone already");
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!(
+                    "millhouse: runner: {sandbox}: the archive was not removed: {}",
+                    self.scrub_paths(&e.to_string())
+                );
+                Err(e)
             }
         }
     }
@@ -827,6 +916,10 @@ impl<T: OshTransport> Runner<T> {
             let ops = self.ops_in(&m.sandbox);
             if ops > 0 {
                 left.push(format!("{ops} session start(s) or message(s)"));
+            }
+            let setups = setup_ops_in(&m.sandbox);
+            if setups > 0 {
+                left.push(format!("{setups} agent setup refresh(es)"));
             }
             if left.is_empty() {
                 break;

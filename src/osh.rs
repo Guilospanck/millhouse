@@ -145,7 +145,8 @@ impl HttpTransport {
     /// How long a call of `tool` may wait for its answer.
     fn call_timeout(&self, tool: &str) -> Duration {
         // Both may build an image first, which takes minutes.
-        if tool == "sandbox_apply" || tool == "image_build" {
+        // `transfer_remove` reads the whole archive (its SHA-256) before it removes it.
+        if tool == "sandbox_apply" || tool == "image_build" || tool == "transfer_remove" {
             self.create_timeout
         } else if tool == "sandbox_export" || tool == "sandbox_import" {
             // Each runs two steps in the sandbox (pack and download, or upload and
@@ -530,6 +531,28 @@ impl<T: OshTransport> OshClient<T> {
             files: v["files"].as_u64().unwrap_or(0),
             archive_removed: v["archive_removed"].as_bool() == Some(true),
             note: v["note"].as_str().map(String::from),
+        })
+    }
+
+    /// `transfer_remove`: osh removes the archive `archive` (the path
+    /// [`Self::sandbox_export`] gave; osh takes its file name) of sandbox `name` on this
+    /// computer, when its SHA-256 is `manifest`; no sandbox is touched. `Ok(false)`: it was
+    /// gone already. A different SHA-256 is refused with `manifest differs` (kept), and a
+    /// transfer of the sandbox under way with [`transfer_running`].
+    pub async fn transfer_remove(
+        &self,
+        name: &str,
+        archive: &str,
+        manifest: &str,
+    ) -> Result<bool, OshError> {
+        let file = std::path::Path::new(archive)
+            .file_name()
+            .and_then(|f| f.to_str())
+            .ok_or_else(|| OshError::Bad(format!("transfer_remove: no file name in {archive}")))?;
+        let args = json!({"name": name, "archive": file, "manifest": manifest});
+        let v = self.transport.call("transfer_remove", args).await?;
+        v["removed"].as_bool().ok_or_else(|| {
+            OshError::Bad("transfer_remove: the reply does not say whether it removed it".into())
         })
     }
 
@@ -1175,6 +1198,57 @@ mod tests {
         assert!(!transfer_running(&OshError::Refused(
             "manifest differs".into()
         )));
+    }
+
+    #[tokio::test]
+    async fn transfer_remove_sends_the_archive_file_name_and_reads_removed() {
+        let t = FakeTransport::new();
+        t.script(
+            "transfer_remove",
+            vec![
+                Ok(json!({"name": "s", "archive": "s-1.tar", "removed": true})),
+                Ok(json!({"name": "s", "archive": "s-1.tar", "removed": false,
+                          "note": "the archive is already gone"})),
+            ],
+        );
+        let c = client(t);
+        assert!(
+            c.transfer_remove("s", "/osh/transfers/s-1.tar", SUM)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !c.transfer_remove("s", "/osh/transfers/s-1.tar", SUM)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            c.transport.calls()[0],
+            (
+                "transfer_remove".into(),
+                json!({"name": "s", "archive": "s-1.tar", "manifest": SUM})
+            )
+        );
+        for reply in [json!({"name": "s"}), json!({"removed": "yes"})] {
+            let t = FakeTransport::new();
+            t.script("transfer_remove", vec![Ok(reply.clone())]);
+            let r = client(t).transfer_remove("s", "/a/s-1.tar", SUM).await;
+            assert!(matches!(r, Err(OshError::Bad(_))), "{reply}: {r:?}");
+        }
+        // No file name: nothing is sent.
+        let c = client(FakeTransport::new());
+        let r = c.transfer_remove("s", "/", SUM).await;
+        assert!(matches!(r, Err(OshError::Bad(_))), "{r:?}");
+        assert!(c.transport.calls().is_empty());
+    }
+
+    #[test]
+    fn transfer_remove_gets_the_create_limit_for_hashing_a_large_archive() {
+        let t = HttpTransport::connect("http://127.0.0.1:1/mcp", "tok").unwrap();
+        assert_eq!(
+            t.call_timeout("transfer_remove"),
+            Duration::from_secs(20 * 60)
+        );
     }
 
     #[test]

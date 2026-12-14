@@ -987,13 +987,11 @@ impl Projects {
             .ok_or_else(|| ProjectError::NotFound(format!("no project {project}")))?;
         let sandbox = crate::runner::sandbox_name(file.context, project);
         // The move puts the agent setup in itself, after its import; one now would be
-        // overwritten by the old home, or reach a sandbox about to go.
-        if crate::runner::migration::has_marker(&self.inner.home, &sandbox) {
-            return Err(ProjectError::Busy(format!(
-                "the sandbox is being moved: {}",
-                crate::runner::migration::being_moved(&sandbox)
-            )));
-        }
+        // overwritten by the old home, or reach a sandbox about to go. The check and the
+        // count a move waits for are taken together: a move that begins after this check
+        // waits for this sync before it closes the sessions and archives the home.
+        let _op = crate::runner::migration::setup_op(&self.inner.home, &sandbox)
+            .map_err(|e| ProjectError::Busy(format!("the sandbox is being moved: {e}")))?;
         if !existing.contains(&sandbox) {
             return Ok(vec![]);
         }

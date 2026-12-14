@@ -633,11 +633,24 @@ names both projects, and the project file of every project of the sandbox gets `
   (`create_sent` in the marker); a retry from `recreated` creates the sandbox again when
   osh no longer lists it; osh's `an earlier transfer is still running` reads as "may still
   be working".
+- Final review fixes: the second import is gone. Once `imported` is on record, osh's new
+  host-only `transfer_remove {name, archive, manifest}` (archive = the file name; SHA-256
+  checked; the per-sandbox lock; already gone answers `removed: false`) removes the
+  archive (I2). A removal that timed out, lost osh or met a transfer under way stops the
+  move Kept with the marker at `imported`; no parked run resumes until a retry gets osh's
+  answer. Any import error was already Kept. A failure before the delete removes an
+  archive the move knows (`workspace_in_home: false`, a marker write after the export)
+  (M1). The Claude token check skips sandboxes that are `moving` or `imaging`, both
+  when aimed at a ticket's sandbox and when it picks one (I1). An agent setup refresh
+  checks the marker and registers itself under `move_lock` (`migration::setup_op`); the
+  move waits for running refreshes before `tmux kill-server` (M2). The simulator plays
+  the three transfer tools on request (`SessionSim::transfers_on`, `fail_transfer`,
+  `lose_transfer`) (M6).
 - No `space` field: the preview's `notes` say both sides need room for one more copy.
   No server toast: the resumed tickets get a comment and `image_work` ends at `done`.
 - Not done: an archive osh finishes after millhouse gave up on a timed-out export stays in
-  osh's `transfers/` folder (osh has no tool to remove one; `sandbox_import` removes only a
-  matched one). A follow-up run sent back to `queued` before its first step starts again
+  osh's `transfers/` folder (millhouse never learnt its name, so `transfer_remove` cannot
+  be asked). A follow-up run sent back to `queued` before its first step starts again
   as an ordinary run (its message stays queued). The piece 10 flows (`build`, `delete and
   recreate`) still do not keep the agent setup refresh or a removal out (piece 10 M3).
 
@@ -915,18 +928,26 @@ on the host and are **blocking** calls (not osh jobs, which live inside a sandbo
 accept the optional `gateway` argument like the other tools.
 
 - `sandbox_export {name, exec_secs?}`: packs `$HOME` **strictly** (any tar exit other than 0
-  fails), computes the manifest in the same exec (`cd "$HOME" && find . -type f -printf
-  '%P %s\n' | sort | sha256sum`, leaving out the staged archive), downloads the archive into
-  `<osh data>/transfers/` (folder mode 0700, file mode 0600), removes the staged archive from
-  the sandbox on every path (as `cli.rs:1690` already does). `exec_secs` replaces the fixed
-  600 of `run_in` (`cli.rs:1612-1625`); millhouse passes 3600. Output:
-  `{name, archive, manifest, files, bytes}`. A failure removes the host archive.
-- `sandbox_import {name, archive, manifest, exec_secs?, remove_archive?}`: uploads and
-  unpacks over `$HOME`, computes the same manifest limited to the archive's paths, and fails
-  with `manifest differs` when it is not equal. Only when it matches and `remove_archive` is
-  true is the host archive removed. Output: `{name, manifest, matched: true}`. `archive` must
-  be a file under `<osh data>/transfers/`.
-- A per-sandbox lock refuses a second export or import of the same sandbox while one runs
+  fails), proves the archive against the home in the same exec (GNU `tar --compare` over
+  every member, plus the count of regular files on both sides), downloads it into
+  `<osh data>/transfers/` (folder mode 0700, file mode 0600) and checks its size and
+  SHA-256 there; that SHA-256 is the manifest. The staged archive is removed from the
+  sandbox on every path. `exec_secs` replaces the fixed 600 of `run_in`; millhouse passes
+  3600. Output: `{name, archive, manifest, files, bytes, workspace_in_home, note?}`. A
+  failure leaves no host archive.
+- `sandbox_import {name, archive, manifest, exec_secs?, remove_archive?}`: checks the host
+  archive's SHA-256, uploads it, checks it again in the sandbox, unpacks over `$HOME` and
+  runs `tar --compare` (every member must be in the home with the same content), else
+  `manifest differs` and the archive is kept. Only when it matches and `remove_archive` is
+  true is the host archive removed (millhouse sends false). Output: `{name, manifest,
+  matched: true, files, archive_removed, note?}`. `archive` must be a file directly in
+  `<osh data>/transfers/`.
+- `transfer_remove {name, archive, manifest}` (added after the final review): host only, no
+  sandbox work. `archive` is the file name alone (`NAME-...tar`; a path, a hidden entry or
+  another sandbox's archive is refused); its SHA-256 must equal `manifest` (else `manifest
+  differs`, kept); the per-sandbox lock; the folder is synced after the unlink. An archive
+  already gone answers `removed: false`. Output: `{name, archive, removed, note?}`.
+- A per-sandbox lock refuses a second export, import or removal of the same sandbox while one runs
   (`a transfer of NAME is running`), so a millhouse retry after its own timeout cannot race
   osh's first call.
 - The dashboard's `T` keeps its own behaviour; the host temp folder it makes is created with
@@ -943,7 +964,7 @@ accept the optional `gateway` argument like the other tools.
 
 ### millhouse's osh client
 
-`src/osh.rs` gains `sandbox_export`, `sandbox_import`, `image_build` and a parsed
+`src/osh.rs` gains `sandbox_export`, `sandbox_import`, `transfer_remove`, `image_build` and a parsed
 `sandbox_options` (the call exists, `src/osh.rs:398`). `call_timeout` (`src/osh.rs:143-149`)
 gives `image_build`, `sandbox_export` and `sandbox_import` the long timeout that
 `sandbox_apply` has (`CREATE_TIMEOUT`, 20 minutes, `src/osh.rs:24`) plus, for the transfers,
@@ -1051,7 +1072,8 @@ a refusal by the locks, a manifest mismatch, a half-built image).
 - `sandbox_export` / `sandbox_import`: argument checks (unknown fields, wrong types, an
   archive outside `transfers/`); tar exit 1 fails the export; the manifest script; mismatch
   fails the import and keeps the archive; the archive is removed only on a match with
-  `remove_archive`; folder and file modes; the per-sandbox lock.
+  `remove_archive`; folder and file modes; the per-sandbox lock; `transfer_remove`'s name
+  checks, SHA-256 check, lock and repeat.
 - `image_build`: same name and text with no image builds; a different text is refused; the
   per-name lock.
 

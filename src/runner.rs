@@ -6902,6 +6902,8 @@ impl<T: OshTransport> Runner<T> {
     }
 
     async fn smoke_test(&self, provider: &str, prefer: Option<&str>) -> TokenHealth {
+        // Never in a sandbox being moved or rebuilt: `claude -p` writes into its home.
+        let prefer = prefer.filter(|s| !self.moving(s) && !self.imaging(s));
         let sandbox = match prefer {
             Some(s) => s.to_string(),
             None => match self.token_sandbox(provider).await {
@@ -6946,12 +6948,13 @@ impl<T: OshTransport> Runner<T> {
     }
 
     /// The first `Ready` sandbox of millhouse (`mh-p-*` or `mh-w-*`) whose context lists
-    /// `provider`.
+    /// `provider`, leaving out those being moved or rebuilt (`build and move`, an image
+    /// flow): nothing else may write into their homes then.
     async fn token_sandbox(&self, provider: &str) -> Result<Option<String>, OshError> {
         let list = self.inner.osh.sandboxes().await?;
         Ok(list
             .into_iter()
-            .filter(|s| s.ready())
+            .filter(|s| s.ready() && !self.moving(&s.name) && !self.imaging(&s.name))
             .map(|s| s.name)
             .find(|n| {
                 let c = if n.starts_with("mh-p-") {
