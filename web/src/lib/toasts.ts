@@ -1,5 +1,5 @@
 import { blockedText } from './token-box'
-import type { ProjectEntry, RunnerStatus, Summary, Ticket } from './types'
+import type { ProjectEntry, RunnerStatus, Summary, Ticket, TokenHealth } from './types'
 
 /** Most toasts shown at once; the rest wait in the queue. */
 export const SHOW = 3
@@ -117,14 +117,20 @@ export function tokenWarnings(projects: ProjectEntry[], warned: Set<string>): To
   return out
 }
 
+/** Whether a provider's token health is warned of: bad, or `warn` (from bad until ok; a server without the field warns of bad only) (`claude_token_warns`). */
+export function claudeTokenWarns(h: TokenHealth | undefined): boolean {
+  return h?.state === 'bad' || h?.warn === true
+}
+
 /**
  * A toast for each Claude provider of the runner's status whose token the last check found
- * not accepted, once each time it turns bad (`warned` keeps the providers bad and told).
+ * not accepted, once each time its warning starts (`warned` keeps the providers warned of
+ * and told), not again for an unknown result between.
  */
 export function claudeTokenWarnings(status: RunnerStatus | null, warned: Set<string>): Toast[] {
   const tokens = status?.claude_tokens
   if (!tokens) return []
-  for (const p of [...warned]) if (tokens[p]?.state !== 'bad') warned.delete(p)
+  for (const p of [...warned]) if (!claudeTokenWarns(tokens[p])) warned.delete(p)
   const out: Toast[] = []
   for (const [name, h] of Object.entries(tokens)) {
     if (h.state !== 'bad' || warned.has(name)) continue

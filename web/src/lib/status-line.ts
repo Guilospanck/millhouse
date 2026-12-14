@@ -1,6 +1,7 @@
 import type { Part } from './board-nav'
 import { asking } from './needs-you'
 import type { WebAction } from './keymap'
+import { claudeTokenWarns } from './toasts'
 import type { RunnerStatus, Summary, Ticket } from './types'
 
 export interface StatusHint {
@@ -103,9 +104,9 @@ export function overviewCounts(overview: Summary[]): { needs: number; working: n
   }
 }
 
-/** The warning while the runner's last check found an agents' Claude token not accepted (`claude_token_warning`); null for ok or unknown. */
+/** The warning from a check that found an agents' Claude token not accepted until one finds it ok (`claude_token_warning`); null for ok or a plain unknown. */
 export function claudeTokenWarning(status: RunnerStatus | null): string | null {
   const tokens = status?.claude_tokens
   if (!tokens) return null
-  return Object.values(tokens).some((h) => h.state === 'bad') ? '⚠ Claude token · A' : null
+  return Object.values(tokens).some(claudeTokenWarns) ? '⚠ Claude token · A' : null
 }

@@ -197,6 +197,8 @@ struct Inner {
     entries: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Entry>>>>,
     times: Times,
     client: reqwest::Client,
+    /// The client of the routes that answer late ([`read_timeout`]).
+    slow_client: reqwest::Client,
     /// The `ssh` program the check runs (a test points it at a fake).
     ssh_program: Mutex<String>,
     /// How many times the overview's supervisor finished reading `computers.toml`.
@@ -305,20 +307,23 @@ impl Remotes {
     /// Links made by `connector`, with these waits and limits. Starts the task that closes
     /// idle links when called inside a tokio runtime.
     pub fn with_times(home: PathBuf, connector: Arc<dyn Connector>, times: Times) -> Remotes {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            // Event streams send a keep-alive every 15 s.
-            .read_timeout(Duration::from_secs(120))
-            .build()
-            .unwrap_or_default();
+        let build = |read: Duration| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(5))
+                .read_timeout(read)
+                .build()
+                .unwrap_or_default()
+        };
+        let (client, slow_client) = (build(READ_TIMEOUT), build(SLOW_READ_TIMEOUT));
         let inner = Arc::new(Inner {
             home,
             connector,
             entries: Mutex::new(HashMap::new()),
             times,
             client,
+            slow_client,
             ssh_program: Mutex::new("ssh".into()),
             scans: std::sync::atomic::AtomicUsize::new(0),
         });
@@ -568,7 +573,12 @@ impl Remotes {
             let mut h = pass.clone();
             h.insert(header::HOST, l.host.clone());
             h.insert(header::AUTHORIZATION, l.bearer());
-            let mut r = self.inner.client.request(method.clone(), &url).headers(h);
+            let client = if read_timeout(&method, &path) == READ_TIMEOUT {
+                &self.inner.client
+            } else {
+                &self.inner.slow_client
+            };
+            let mut r = client.request(method.clone(), &url).headers(h);
             if let Some(b) = body {
                 r = r.body(reqwest::Body::wrap_stream(b.into_data_stream()));
             }
@@ -1045,6 +1055,24 @@ fn harden(h: &mut HeaderMap, method: &Method, path: &str) {
     }
 }
 
+/// How long a proxied answer may be silent. Event streams send a keep-alive every 15 s.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The silence allowed on the Claude token check: an owner's recheck waits for a check
+/// under way, then runs its own, each a sandbox list and the smoke test (osh calls of
+/// `CALL_TIMEOUT` at most).
+const SLOW_READ_TIMEOUT: Duration =
+    Duration::from_secs(4 * crate::osh::CALL_TIMEOUT.as_secs() + 60);
+
+/// How long the answer to `method path` (the upstream `/api/...` path) may be silent.
+pub fn read_timeout(method: &Method, path: &str) -> Duration {
+    if *method == Method::POST && path == "/api/claude-token/check" {
+        SLOW_READ_TIMEOUT
+    } else {
+        READ_TIMEOUT
+    }
+}
+
 /// `/api/<rest>` with each segment checked and encoded again, when the route is allowed.
 pub fn upstream_path(method: &Method, rest: &str) -> Option<String> {
     let segs = segments(rest)?;
@@ -1128,6 +1156,19 @@ mod tests {
         assert!(upstream_path(&Method::GET, "claude-token/check").is_none());
         assert!(upstream_path(&Method::OPTIONS, "tickets").is_none());
         assert!(upstream_path(&Method::POST, "events").is_none());
+    }
+
+    #[test]
+    fn the_token_check_route_waits_longer_than_a_check_can_take() {
+        // A recheck waits for a check under way (a sandbox list, then the smoke test),
+        // then runs its own: four osh calls at most.
+        let worst = 4 * crate::osh::CALL_TIMEOUT;
+        assert!(read_timeout(&Method::POST, "/api/claude-token/check") > worst);
+        assert_eq!(read_timeout(&Method::GET, "/api/tickets"), READ_TIMEOUT);
+        assert_eq!(
+            read_timeout(&Method::GET, "/api/claude-token/check"),
+            READ_TIMEOUT
+        );
     }
 
     #[test]

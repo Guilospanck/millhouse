@@ -458,12 +458,12 @@
       "web": "web/src/lib/toolchains.ts"
     },
     {
-      "rule": "Claude token toast (once each time a provider's token turns bad)",
+      "rule": "Claude token toast (once each time a provider's warning starts, not again for an unknown result between)",
       "rust": "src/tui/toasts.rs",
       "web": "web/src/lib/toasts.ts"
     },
     {
-      "rule": "bottom line warning ⚠ Claude token · A (only while a token is bad)",
+      "rule": "bottom line warning ⚠ Claude token · A (from a bad check until an ok one: bad or warn)",
       "rust": "src/tui/view/bottom.rs",
       "web": "web/src/lib/status-line.ts"
     },

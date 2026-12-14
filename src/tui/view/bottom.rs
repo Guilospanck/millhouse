@@ -165,13 +165,13 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect, screen: Screen) {
     }
 }
 
-/// The warning while the runner's last check found an agents' Claude token not accepted
-/// (`A` opens the Claude token box); nothing for `ok` or `unknown`.
+/// The warning from a check that found an agents' Claude token not accepted until one
+/// finds it `ok` (`A` opens the Claude token box); nothing for `ok` or a plain `unknown`.
 pub(crate) fn claude_token_warning(app: &App) -> Option<&'static str> {
     let tokens = app.runner.as_ref()?.get("claude_tokens")?.as_object()?;
     tokens
         .values()
-        .any(|h| h.get("state").and_then(serde_json::Value::as_str) == Some("bad"))
+        .any(crate::tui::toasts::claude_token_warns)
         .then_some("⚠ Claude token · A")
 }
 
@@ -280,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn the_bottom_line_warns_of_a_bad_claude_token_only() {
+    fn the_bottom_line_warns_of_a_bad_claude_token_until_ok() {
         let line = |a: &App| {
             let mut term =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 1)).unwrap();
@@ -301,6 +301,11 @@ mod tests {
         a.set_runner(json!({"claude_tokens": {"claude-code": {"state": "bad", "reason": "r"}}}));
         assert_eq!(claude_token_warning(&a), Some("⚠ Claude token · A"));
         assert!(line(&a).contains("⚠ Claude token · A"), "{}", line(&a));
+        // From bad until ok: an unknown recheck keeps it (`warn`).
+        a.set_runner(json!({"claude_tokens": {"claude-code": {"state": "unknown", "reason": "r", "warn": true}}}));
+        assert_eq!(claude_token_warning(&a), Some("⚠ Claude token · A"));
+        a.set_runner(json!({"claude_tokens": {"claude-code": {"state": "bad", "reason": "r", "warn": false}}}));
+        assert_eq!(claude_token_warning(&a), Some("⚠ Claude token · A"));
     }
 
     #[test]

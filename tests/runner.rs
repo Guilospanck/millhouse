@@ -11430,6 +11430,7 @@ mod claude_token {
             state: TokenState::Bad,
             checked_at: None,
             reason: "401".into(),
+            warn: false,
         }
     }
 
@@ -11635,15 +11636,20 @@ mod claude_token {
         let env = setup(1);
         env.status.set_claude_token(P, bad());
         env.fake.script("sandbox_list", vec![listed(&[])]);
+        // A background check that could not run says nothing about the token: `bad` stays.
         let h = env.runner.check_claude_token(P, None).await;
+        assert_eq!((h.state, h.reason.as_str()), (TokenState::Bad, "401"));
+        assert!(env.fake.smokes().is_empty());
+        // The owner's recheck replaces it (while bad, often no sandbox is ready; the first
+        // agent start is then the check), and the warning stays until `ok`.
+        env.fake.script("sandbox_list", vec![listed(&[])]);
+        let h = env.runner.recheck_claude_token(P).await;
         assert_eq!(
             (h.state, h.reason.as_str()),
             (TokenState::Unknown, "not checked: no sandbox running")
         );
-        assert!(env.fake.smokes().is_empty());
-        // An unknown result lifts nothing it did not set: it replaces `bad` (a check that
-        // could not run says nothing about the token).
         assert_eq!(state(&env), TokenState::Unknown);
+        assert!(env.status.claude_token(P).unwrap().warn);
         env.fake.script(
             "claude_smoke",
             vec![
@@ -11673,6 +11679,45 @@ mod claude_token {
             }
             self.fake.call(tool, args).await
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_background_osh_error_keeps_bad_and_the_queued_ticket_queued() {
+        let env = setup(1);
+        env.status.set_claude_token(P, bad());
+        env.fake.script(
+            "claude_smoke",
+            vec![Err(OshError::TimedOut("120 s".into()))],
+        );
+        let h = env.runner.check_claude_token(P, Some("mh-p-app")).await;
+        assert_eq!(h.state, TokenState::Bad, "{}", h.reason);
+        assert_eq!(state(&env), TokenState::Bad);
+        assert_eq!(env.status.claude_token(P).unwrap().reason, "401");
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.runner.tick().await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(ticket(&env, &id).status, Status::Queued);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_owner_recheck_never_answers_with_a_check_from_before_it() {
+        let env = setup_transport(1, PERSONAL, |f, _| SlowSmoke { fake: f });
+        env.fake.script(
+            "claude_smoke",
+            vec![smoke(1, BAD_JSON, ""), smoke(0, OK_JSON, "")],
+        );
+        env.fake
+            .script("sandbox_list", vec![listed(&[("mh-p-a", "Ready")])]);
+        let r = env.runner.clone();
+        let background = tokio::spawn(async move { r.check_claude_token(P, Some("mh-p-a")).await });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // The owner fixed the token while that check ran: theirs runs after it.
+        let h = env.runner.recheck_claude_token(P).await;
+        assert_eq!(background.await.unwrap().state, TokenState::Bad);
+        assert_eq!(h.state, TokenState::Ok, "{}", h.reason);
+        assert_eq!(env.fake.smokes().len(), 2, "{:?}", env.fake.smokes());
+        assert_eq!(state(&env), TokenState::Ok);
     }
 
     #[tokio::test(start_paused = true)]

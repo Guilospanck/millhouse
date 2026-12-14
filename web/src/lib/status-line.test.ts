@@ -80,7 +80,7 @@ describe('overviewCounts', () => {
   })
 })
 
-describe('claudeTokenWarning: the bottom line warns of a bad Claude token only (claude_token_warning)', () => {
+describe('claudeTokenWarning: the bottom line warns of a bad Claude token until it is ok (claude_token_warning)', () => {
   const st = (state: 'ok' | 'bad' | 'unknown') => ({
     running: true,
     reason: null,
@@ -92,6 +92,10 @@ describe('claudeTokenWarning: the bottom line warns of a bad Claude token only (
     expect(claudeTokenWarning(st('ok'))).toBeNull()
     expect(claudeTokenWarning(st('unknown'))).toBeNull()
     expect(claudeTokenWarning(st('bad'))).toBe('⚠ Claude token · A')
+  })
+  it('from bad until ok: an unknown recheck keeps it (warn)', () => {
+    expect(claudeTokenWarning({ ...st('unknown'), claude_tokens: { 'claude-code': { state: 'unknown', checked_at: null, reason: 'r', warn: true } } })).toBe('⚠ Claude token · A')
+    expect(claudeTokenWarning({ ...st('ok'), claude_tokens: { 'claude-code': { state: 'ok', checked_at: null, reason: 'r', warn: false } } })).toBeNull()
   })
   it('the same words as the terminal app', () => {
     expect(rust).toContain('"⚠ Claude token · A"')

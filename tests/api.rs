@@ -917,12 +917,13 @@ async fn runner_status_lists_claude_tokens_and_the_owner_can_check_again() {
             state: TokenState::Bad,
             checked_at: Some(time::OffsetDateTime::UNIX_EPOCH),
             reason: "401".into(),
+            warn: false,
         },
     );
     let (_, v) = send_json(&app, req("GET", "/api/runner", Body::empty())).await;
     assert_eq!(
         v["claude_tokens"],
-        json!({"claude-code": {"state": "bad", "checked_at": "1970-01-01T00:00:00Z", "reason": "401"}})
+        json!({"claude-code": {"state": "bad", "checked_at": "1970-01-01T00:00:00Z", "reason": "401", "warn": true}})
     );
     let check = |body: &str| {
         let mut r = req(
@@ -948,6 +949,7 @@ async fn runner_status_lists_claude_tokens_and_the_owner_can_check_again() {
                 state: TokenState::Ok,
                 checked_at: Some(time::OffsetDateTime::UNIX_EPOCH),
                 reason: "OK".into(),
+                warn: false,
             };
             st.set_claude_token(&p, h.clone());
             h
@@ -957,7 +959,7 @@ async fn runner_status_lists_claude_tokens_and_the_owner_can_check_again() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(
         v,
-        json!({"state": "ok", "checked_at": "1970-01-01T00:00:00Z", "reason": "OK"})
+        json!({"state": "ok", "checked_at": "1970-01-01T00:00:00Z", "reason": "OK", "warn": false})
     );
     // The provider may be left out: the Claude one.
     let (s, _) = send_json(&app, check("{}")).await;

@@ -116,6 +116,32 @@ async fn a_proxied_request_reaches_the_remote_board_with_the_remote_token() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_claude_token_check_goes_through_and_a_token_never_does() {
+    let remote = board(REMOTE, None).await;
+    let l = local(remote.port, Duration::from_secs(300)).await;
+    // The remote has no runner: its own answer comes back, so the POST went through.
+    let (s, v) = l
+        .send(
+            "POST",
+            "/api/computers/mini/proxy/claude-token/check",
+            Some(serde_json::json!({"provider": "claude-code"})),
+        )
+        .await;
+    assert_eq!(s, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("runner"), "{v}");
+    assert_eq!(l.fake.connects.load(Ordering::SeqCst), 1);
+    // A Claude token is pasted on its own computer: the store route is never proxied.
+    let (s, v) = l
+        .send(
+            "POST",
+            "/api/computers/mini/proxy/claude-token",
+            Some(serde_json::json!({"provider": "claude-code", "token": "x"})),
+        )
+        .await;
+    assert_eq!(s, 404, "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_local_token_is_needed_and_the_remote_one_is_not_enough() {
     let remote = board(REMOTE, None).await;
     let l = local(remote.port, Duration::from_secs(300)).await;

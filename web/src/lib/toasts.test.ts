@@ -108,8 +108,12 @@ describe('toasts', () => {
     expect(out[0].kind).toBe('claude_token')
     expect(out[0].target).toEqual({ claudeToken: 'claude-code' })
     expect(claudeTokenWarnings(bad, warned)).toEqual([])
-    const unknown = { running: true, reason: null, claude_tokens: { 'claude-code': { state: 'unknown' as const, checked_at: null, reason: 'x' } } }
-    expect(claudeTokenWarnings(unknown, warned)).toEqual([])
+    // An unknown result that keeps the warning (`warn`) is no new spell.
+    const still = { running: true, reason: null, claude_tokens: { 'claude-code': { state: 'unknown' as const, checked_at: null, reason: 'x', warn: true } } }
+    expect(claudeTokenWarnings(still, warned)).toEqual([])
+    expect(claudeTokenWarnings(bad, warned)).toEqual([])
+    const ok = { running: true, reason: null, claude_tokens: { 'claude-code': { state: 'ok' as const, checked_at: null, reason: 'OK', warn: false } } }
+    expect(claudeTokenWarnings(ok, warned)).toEqual([])
     expect(claudeTokenWarnings(bad, warned)).toHaveLength(1)
   })
 

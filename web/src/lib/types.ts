@@ -125,6 +125,8 @@ export interface TokenHealth {
   state: 'ok' | 'bad' | 'unknown'
   checked_at: string | null
   reason: string
+  /** Warned of: from a bad result until an ok one (missing from an older server). */
+  warn?: boolean
 }
 
 export interface RunnerStatus {

@@ -1269,12 +1269,18 @@ impl RunnerStatus {
             .collect()
     }
 
-    /// Record what the last check of provider `name`'s Claude token found.
-    pub fn set_claude_token(&self, name: &str, h: TokenHealth) {
-        self.16
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(name.to_string(), h);
+    /// Record what the last check of provider `name`'s Claude token found. Its warning
+    /// (`warn`) is set by a `bad` result and kept by an `unknown` one, until an `ok` one.
+    pub fn set_claude_token(&self, name: &str, mut h: TokenHealth) {
+        let mut all = self.16.write().unwrap_or_else(|e| e.into_inner());
+        let before = all.get(name).is_some_and(|b| b.warn);
+        h.warn = match h.state {
+            TokenState::Bad => true,
+            TokenState::Ok => false,
+            TokenState::Unknown => before,
+        };
+        all.insert(name.to_string(), h);
+        drop(all);
         self.5.send_replace(());
     }
 
@@ -1672,6 +1678,7 @@ mod status_tests {
             state: TokenState::Bad,
             checked_at: None,
             reason: "401".into(),
+            warn: false,
         };
         s.set_claude_token("zeta", TokenHealth::default());
         s.set_claude_token("claude-code", bad.clone());
@@ -1679,11 +1686,46 @@ mod status_tests {
         assert!(rx.has_changed().unwrap());
         assert!(s.claude_token_bad("claude-code"));
         assert!(!s.claude_token_bad("zeta"));
-        assert_eq!(s.claude_token("claude-code"), Some(bad));
+        assert_eq!(
+            s.claude_token("claude-code"),
+            Some(TokenHealth {
+                warn: true,
+                ..bad.clone()
+            })
+        );
         let names: Vec<_> = s.claude_tokens().into_iter().map(|(n, _)| n).collect();
         assert_eq!(names, ["claude-code", "zeta"]);
         s.set_claude_token("claude-code", TokenHealth::unknown("x"));
         assert!(!s.claude_token_bad("claude-code"));
+    }
+
+    #[test]
+    fn the_warning_stays_from_bad_until_ok() {
+        use crate::claude_login::{TokenHealth, TokenState};
+        let s = RunnerStatus::default();
+        let warn = |s: &RunnerStatus| s.claude_token("p").unwrap().warn;
+        s.set_claude_token("p", TokenHealth::unknown("x"));
+        assert!(!warn(&s), "unknown alone warns of nothing");
+        let bad = TokenHealth {
+            state: TokenState::Bad,
+            ..TokenHealth::unknown("401")
+        };
+        s.set_claude_token("p", bad.clone());
+        assert!(warn(&s));
+        // An unknown result after it (an owner's recheck that could not run) keeps it.
+        s.set_claude_token("p", TokenHealth::unknown("no sandbox"));
+        assert!(warn(&s));
+        assert!(!s.claude_token_bad("p"));
+        s.set_claude_token("p", bad);
+        assert!(warn(&s));
+        let ok = TokenHealth {
+            state: TokenState::Ok,
+            ..TokenHealth::unknown("OK")
+        };
+        s.set_claude_token("p", ok);
+        assert!(!warn(&s));
+        s.set_claude_token("p", TokenHealth::unknown("x"));
+        assert!(!warn(&s));
     }
 
     #[test]

@@ -30,6 +30,10 @@ pub struct TokenHealth {
     #[serde(with = "time::serde::rfc3339::option")]
     pub checked_at: Option<OffsetDateTime>,
     pub reason: String,
+    /// Whether the clients warn of it (the bottom line and the toast): set from `bad` until
+    /// the state is `ok` again, so an `unknown` result after a `bad` one still warns.
+    /// `RunnerStatus::set_claude_token` keeps it; what a check builds leaves it false.
+    pub warn: bool,
 }
 
 impl TokenHealth {
@@ -38,6 +42,7 @@ impl TokenHealth {
             state: TokenState::Unknown,
             checked_at: Some(OffsetDateTime::now_utc()),
             reason: reason.to_string(),
+            warn: false,
         }
     }
 }
@@ -68,7 +73,12 @@ pub const SMOKE_WAIT_SECS: u64 = 90;
 pub const SMOKE_MAX_SECS: u64 = 110;
 
 /// Error types (an `error` / `type` field, or claude's `api_error_type`) of a login error.
-const LOGIN_TYPES: &[&str] = &["authentication_error", "oauth_token_expired"];
+/// `authentication_failed` is the `error` of Claude Code's `StopFailure` hook.
+const LOGIN_TYPES: &[&str] = &[
+    "authentication_error",
+    "authentication_failed",
+    "oauth_token_expired",
+];
 
 /// Words of a login error, lower case. Recorded with a fake token (Claude Code 2.1.346):
 /// `Failed to authenticate. API Error: 401 OAuth access token is invalid.` The text of an
@@ -267,6 +277,13 @@ mod tests {
     }
 
     #[test]
+    fn the_stop_failure_hook_type_authentication_failed_is_one() {
+        // The hook's own shape: no `last_assistant_message` (dropped when too long).
+        let hook = json!({"hook_event_name": "StopFailure", "error": "authentication_failed"});
+        assert!(is_login_error(Some(&hook), None, None));
+    }
+
+    #[test]
     fn usage_limits_network_errors_and_403_are_not_login_errors() {
         let failure: Value = serde_json::from_str(&fixture("hook-stop-failure.json")).unwrap();
         assert!(!is_login_error(Some(&failure), None, None));
@@ -390,10 +407,11 @@ mod tests {
             state: TokenState::Bad,
             checked_at: Some(OffsetDateTime::UNIX_EPOCH),
             reason: "r".into(),
+            warn: false,
         };
         assert_eq!(
             serde_json::to_value(&h).unwrap(),
-            json!({"state":"bad","checked_at":"1970-01-01T00:00:00Z","reason":"r"})
+            json!({"state":"bad","checked_at":"1970-01-01T00:00:00Z","reason":"r","warn":false})
         );
         assert_eq!(
             serde_json::to_value(TokenHealth::default()).unwrap()["checked_at"],

@@ -947,7 +947,7 @@ a refusal by the locks, a manifest mismatch, a half-built image).
   fake records stdin and argv: argv never holds the token), redaction of errors that echo it.
 - Remote proxy: the new routes are on the list (`src/computers/remotes.rs`).
 - TUI: `claude_token_box` and `toolchains_box` state tests like `token_box.rs`'s; bottom
-  line shows `⚠ Claude token · A` only for `bad`; `T` hint on project rows.
+  line shows `⚠ Claude token · A` from `bad` until `ok` (not for a plain `unknown`); `T` hint on project rows.
 - Web: `claude-token-box.test.ts`, `toolchains.test.ts`, `status-line.test.ts` additions;
   `parity.test.ts` passes with the new `docs/parity.json` entries (actions `ClaudeToken` key
   `A`, `ClaudeTokenCheck` key `r` in the box, and `Toolchains` key `T`; rules

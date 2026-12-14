@@ -4106,11 +4106,25 @@ impl<T: OshTransport> Runner<T> {
         question: Option<String>,
         first_line: FirstLine,
     ) {
+        self.show_step_waiting(id, plan, waiting_until, question, first_line, None);
+    }
+
+    /// [`Self::show_step`] with the wait reason `why` when it names none itself: one
+    /// update, so no client reads the step without its reason in between.
+    fn show_step_waiting(
+        &self,
+        id: &str,
+        plan: &SavedPlan,
+        waiting_until: Option<OffsetDateTime>,
+        question: Option<String>,
+        first_line: FirstLine,
+        why: Option<WaitReason>,
+    ) {
         if let Some(s) = plan.steps.get(plan.index) {
             let waiting = if question.is_some() {
                 Some(WaitReason::Question)
             } else {
-                waiting_until.map(|_| WaitReason::UsageLimit)
+                waiting_until.map(|_| WaitReason::UsageLimit).or(why)
             };
             let before = self.inner.status.step_of(id);
             let steering = before.as_ref().is_some_and(|p| p.steering);
@@ -6584,9 +6598,23 @@ impl<T: OshTransport> Runner<T> {
 
     /// Check provider `provider`'s Claude token now with the smoke test (`claude -p` in a
     /// sandbox: `prefer`, else the first ready sandbox of a context that lists it), record
-    /// what it found, and return it. A check of the provider already under way is waited
-    /// for and its result returned, never run twice at once.
+    /// what it found, and return what is on record. A check of the provider already under
+    /// way is waited for and its result returned, never run twice at once. A background
+    /// check (a failure's trigger, the start) never lifts `bad` with an `unknown` result: a
+    /// check that could not run says nothing about the token.
     pub async fn check_claude_token(&self, provider: &str, prefer: Option<&str>) -> TokenHealth {
+        self.token_check(provider, prefer, false).await
+    }
+
+    /// The owner's check (`r` in the box, the web's button, MCP `recheck`, the HTTP route,
+    /// a new token stored): it waits for a check under way, then runs its own (so it never
+    /// answers with what a check from before the request found), and its result replaces
+    /// whatever is on record, `bad` included.
+    pub async fn recheck_claude_token(&self, provider: &str) -> TokenHealth {
+        self.token_check(provider, None, true).await
+    }
+
+    async fn token_check(&self, provider: &str, prefer: Option<&str>, owner: bool) -> TokenHealth {
         use std::sync::atomic::Ordering;
         let gate = lock(&self.inner.token_checks)
             .entry(provider.to_string())
@@ -6594,15 +6622,26 @@ impl<T: OshTransport> Runner<T> {
             .clone();
         let seen = gate.finished.load(Ordering::SeqCst);
         let _held = gate.lock.lock().await;
-        if gate.finished.load(Ordering::SeqCst) != seen
+        if !owner
+            && gate.finished.load(Ordering::SeqCst) != seen
             && let Some(h) = self.inner.status.claude_token(provider)
         {
             return h;
         }
         let h = self.smoke_test(provider, prefer).await;
-        self.inner.status.set_claude_token(provider, h.clone());
+        let keep_bad = !owner
+            && h.state == TokenState::Unknown
+            && self.inner.status.claude_token_bad(provider);
+        if keep_bad {
+            eprintln!(
+                "millhouse: runner: Claude token of {provider} stays bad: the check could not tell ({})",
+                h.reason
+            );
+        } else {
+            self.inner.status.set_claude_token(provider, h);
+        }
         gate.finished.fetch_add(1, Ordering::SeqCst);
-        h
+        self.inner.status.claude_token(provider).unwrap_or_default()
     }
 
     async fn smoke_test(&self, provider: &str, prefer: Option<&str>) -> TokenHealth {
@@ -6642,6 +6681,7 @@ impl<T: OshTransport> Runner<T> {
                     state,
                     checked_at: Some(OffsetDateTime::now_utc()),
                     reason,
+                    warn: false,
                 }
             }
             Err(e) => TokenHealth::unknown(&claude_login::reason_of(&format!("not checked: {e}"))),
@@ -6708,10 +6748,8 @@ impl<T: OshTransport> Runner<T> {
                 lock(&self.inner.admitted).remove(id);
                 lock(&self.inner.waiting).insert(id.to_string());
             }
-            self.show_step(id, plan, until, None, first_line_of(plan, asked));
-            if until.is_none() {
-                self.inner.status.set_waiting(id, WaitReason::ClaudeToken);
-            }
+            let why = until.is_none().then_some(WaitReason::ClaudeToken);
+            self.show_step_waiting(id, plan, until, None, first_line_of(plan, asked), why);
             if self.left_working(id).await {
                 lock(&self.inner.waiting).remove(id);
                 return Err(End::Cancelled);
@@ -7649,7 +7687,7 @@ pub async fn start_with<T: OshTransport, F: OshTransport>(
     let checking = runner.clone();
     status.set_token_checker(Some(Arc::new(move |p| {
         let r = checking.clone();
-        Box::pin(async move { r.check_claude_token(&p, None).await })
+        Box::pin(async move { r.recheck_claude_token(&p).await })
     })));
     let followers = Followers::new(follow_osh, FOLLOW_EVERY);
     status.set_live(Some(Arc::new(move |job| followers.subscribe(&job))));

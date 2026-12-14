@@ -655,6 +655,7 @@ async fn mcp_claude_token_status_reads_and_checks_again() {
             state: TokenState::Bad,
             checked_at: None,
             reason: "401".into(),
+            warn: false,
         },
     );
     let v = json_of(&call(&c, "claude_token_status", json!({})).await);
@@ -667,6 +668,7 @@ async fn mcp_claude_token_status_reads_and_checks_again() {
                 state: TokenState::Ok,
                 checked_at: None,
                 reason: "OK".into(),
+                warn: false,
             };
             st.set_claude_token(&p, h.clone());
             h

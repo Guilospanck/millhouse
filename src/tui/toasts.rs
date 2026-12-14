@@ -161,9 +161,17 @@ pub fn token_warnings(projects: &[Value], warned: &mut HashSet<String>) -> Vec<T
     out
 }
 
+/// Whether a provider's token health (an entry of `claude_tokens`) is warned of: `bad`,
+/// or `warn` (from a `bad` result until an `ok` one; a server without the field warns of
+/// `bad` only).
+pub fn claude_token_warns(h: &Value) -> bool {
+    h.get("state").and_then(Value::as_str) == Some("bad")
+        || h.get("warn").and_then(Value::as_bool) == Some(true)
+}
+
 /// A toast for each Claude provider of the runner's status (`/api/runner`) whose token
-/// the last check found not accepted, once each time it turns bad (`warned` remembers the
-/// providers that are bad and told).
+/// the last check found not accepted, once each time its warning starts (`warned`
+/// remembers the providers warned of and told), not again for an `unknown` result between.
 pub fn claude_token_warnings(runner: Option<&Value>, warned: &mut HashSet<String>) -> Vec<Toast> {
     let Some(tokens) = runner
         .and_then(|r| r.get("claude_tokens"))
@@ -171,8 +179,8 @@ pub fn claude_token_warnings(runner: Option<&Value>, warned: &mut HashSet<String
     else {
         return vec![];
     };
+    warned.retain(|p| tokens.get(p).is_some_and(claude_token_warns));
     let bad = |h: &Value| h.get("state").and_then(Value::as_str) == Some("bad");
-    warned.retain(|p| tokens.get(p).is_some_and(bad));
     let mut out = vec![];
     for (name, h) in tokens.iter().filter(|(_, h)| bad(h)) {
         if warned.insert(name.clone()) {
@@ -434,10 +442,13 @@ mod tests {
         assert_eq!(got[0].kind, Kind::ClaudeToken);
         assert_eq!(got[0].target, Target::ClaudeToken("claude-code".into()));
         assert!(claude_token_warnings(Some(&bad), &mut warned).is_empty());
-        // Out of bad and back: told again.
-        let unknown =
-            json!({"claude_tokens": {"claude-code": {"state": "unknown", "reason": "x"}}});
-        assert!(claude_token_warnings(Some(&unknown), &mut warned).is_empty());
+        // An unknown result that keeps the warning (`warn`) is no new spell.
+        let still = json!({"claude_tokens": {"claude-code": {"state": "unknown", "reason": "x", "warn": true}}});
+        assert!(claude_token_warnings(Some(&still), &mut warned).is_empty());
+        assert!(claude_token_warnings(Some(&bad), &mut warned).is_empty());
+        // Out of the warning (ok) and bad again: told again.
+        let ok = json!({"claude_tokens": {"claude-code": {"state": "ok", "reason": "OK", "warn": false}}});
+        assert!(claude_token_warnings(Some(&ok), &mut warned).is_empty());
         assert_eq!(claude_token_warnings(Some(&bad), &mut warned).len(), 1);
     }
 
