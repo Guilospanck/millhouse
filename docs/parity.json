@@ -484,6 +484,21 @@
       "rule": "claude token box (c copies claude setup-token, r checks again, paste only, enter stores, esc closes; no field on another computer's board)",
       "rust": "src/tui/claude_token_box.rs",
       "web": "web/src/lib/claude-token-box.ts"
+    },
+    {
+      "rule": "image box (y build when no sandbox exists, d delete and recreate, n run without it, a refused answer says why, j/k scroll, esc closes; b in the toolchains box opens it; it opens by itself once for a shown ticket waiting for an image)",
+      "rust": "src/tui/image_box.rs",
+      "web": "web/src/lib/image-box.ts"
+    },
+    {
+      "rule": "project line under a project: 🧰 and the image work's step while it runs, ⚠ image and why when it stopped, else ⚠ needs an image",
+      "rust": "src/tui/image_box.rs",
+      "web": "web/src/lib/image-box.ts"
+    },
+    {
+      "rule": "card of a ticket waiting for an image: 🧰 image before the reason",
+      "rust": "src/tui/view/board.rs",
+      "web": "web/src/lib/lanes.ts"
     }
   ]
 }

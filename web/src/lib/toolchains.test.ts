@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { savedLines, rowText, toolchainsBox, toolchainsKey, selectedIds, parseIds, stateText } from './toolchains'
+import { savedLines, rowText, toolchainsBox, toolchainsKey, selectedIds, parseIds, stateText, TOOLCHAINS_HINT } from './toolchains'
 import type { ToolchainsInfo } from './types'
 
 const info = (): ToolchainsInfo => ({
@@ -73,10 +73,20 @@ describe('toolchains box', () => {
     expect(toolchainsKey(b, 'x').out).toEqual({ kind: 'close' })
   })
 
+  it('b opens the image box while editing and once saved', () => {
+    let b = toolchainsBox(info())!
+    expect(toolchainsKey(b, 'b').out).toEqual({ kind: 'image' })
+    b = { ...b, phase: { kind: 'saved', lines: [] } }
+    expect(toolchainsKey(b, 'b').out).toEqual({ kind: 'image' })
+    b = { ...b, phase: { kind: 'saving' } }
+    expect(toolchainsKey(b, 'b').out).toEqual({ kind: 'none' })
+    expect(TOOLCHAINS_HINT).toBe('j/k move · space toggles · enter saves · b new image · esc cancels')
+  })
+
   it('a save says what happens and when', () => {
     expect(savedLines({ next_run: ['go', 'zig'], needs_image: ['rust'], removed: ['node'] })).toEqual([
       'installs go, zig at the next run',
-      'rust needs a new image',
+      'rust needs a new image: b to build it',
       'removed node (nothing is uninstalled)',
     ])
     expect(savedLines({})).toEqual(['nothing changed'])

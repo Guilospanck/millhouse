@@ -5,6 +5,7 @@
  * src/tui/actions/select.rs).
  */
 import { groupByStatus } from './board'
+import { projectLine, waitsForImage } from './image-box'
 import { THIS_MAC } from './computer'
 import { projectMarks, type ProjectMark } from './projects'
 import { expiryPhrase } from './toasts'
@@ -68,6 +69,8 @@ export interface ProjectRow {
   hint: string | null
   /** `⚠ token expires in N days` when 7 days or fewer are left. */
   warn: string | null
+  /** `⚠ needs an image`, or what the image work of the project's sandbox is doing (`project_line`). */
+  image: { warn: boolean; text: string } | null
   agents: AgentLine[]
   problem?: string
 }
@@ -101,6 +104,7 @@ export function leftRows(
       token: mine.some((t) => t.status === 'blocked' && t.blocked_kind === 'github_token'),
       hint: sel.project === p.name && sel.ticket === null ? projectHint(p) : null,
       warn: d !== null && d !== undefined && d <= 7 ? `⚠ token ${expiryPhrase(d)}` : null,
+      image: projectLine(p, mine.some(waitsForImage)),
       agents,
       problem: p.problem,
     }
@@ -136,6 +140,7 @@ function summaryRows(s: Summary): ProjectRow[] {
     token: !!p.token_blocked,
     hint: null,
     warn: null,
+    image: null,
     agents: s.agents
       .filter((a) => a.project === p.name && (a.status === 'working' || a.status === 'needs_you'))
       .map((a) => ({ ticket: a.ticket, asking: a.status === 'needs_you', runs: a.status === 'working' })),

@@ -2,7 +2,7 @@ import { apiPath, currentComputer } from './computer'
 import { ticketPath } from './ids'
 import { touch } from './own'
 import { getToken } from './token'
-import type { AddedComputer, AddedProject, ComputerEntry, NewComputer, Attachment, CostToday, CreatedProject, ExistingProject, ImageIn, MessageReply, Mode, NewProject, NewTicket, PlaybookView, ProjectEntry, RemovalPreview, Removed, RunnerStatus, SandboxSync, SavedEvents, SavedRun, Status, Summary, TokenStored, Ticket, TicketEntry, TicketPatch, TicketPlan, TokenHealth, ToolchainsInfo, ToolchainsSet, UsageReading } from './types'
+import type { AddedComputer, AddedProject, ComputerEntry, NewComputer, Attachment, CostToday, CreatedProject, ExistingProject, ImageConfirmed, ImageIn, ImagePreview, MessageReply, Mode, NewProject, NewTicket, PlaybookView, ProjectEntry, RemovalPreview, Removed, RunnerStatus, SandboxSync, SavedEvents, SavedRun, Status, Summary, TokenStored, Ticket, TicketEntry, TicketPatch, TicketPlan, TokenHealth, ToolchainsInfo, ToolchainsSet, UsageReading } from './types'
 
 /** An API failure; `status` is the HTTP status. */
 export class ApiError extends Error {
@@ -79,6 +79,15 @@ export const putToolchains = (name: string, toolchains: string[]) =>
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ toolchains }),
+  })
+/** What building a project's new sandbox image does, with a confirm code (osh checks the Dockerfile first). */
+export const getImagePreview = (name: string) => json<ImagePreview>(`/api/projects/${enc(name)}/image`)
+/** The owner's answer in the image box, confirmed with the preview's code. */
+export const confirmImage = (name: string, code: string, answer: string) =>
+  json<ImageConfirmed>(`/api/projects/${enc(name)}/image`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code, answer }),
   })
 export const refreshAgentSetup = (name: string) =>
   post<SandboxSync[]>(`/api/projects/${enc(name)}/agent-setup`)

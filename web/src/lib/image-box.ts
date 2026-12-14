@@ -1,0 +1,229 @@
+// The image box's rules: what building a project's new sandbox image does, from the server's
+// preview, and the owner's answer. Mirrors src/tui/image_box.rs: the same lines, keys (each
+// answer's own, j/k scroll, escape closes), work lines and project line.
+import { clean } from './project-actions'
+import type { ImageConfirmed, ImagePreview, ImageWork, ProjectEntry, Ticket } from './types'
+
+/** The `kind` of a ticket block for a toolchain that needs a new image. */
+export const IMAGE_KIND = 'toolchain_image'
+
+export interface Choice {
+  answer: string
+  key: string
+  steps: string[]
+  keeps: string[]
+  loses: string[]
+  refused: string | null
+}
+
+export type Phase = { kind: 'choosing' } | { kind: 'sending'; answer: string } | { kind: 'sent'; lines: string[] }
+
+export interface ImageBox {
+  project: string
+  sandbox: string
+  sandboxExists: boolean
+  needs: string[]
+  tag: string
+  base: string
+  built: boolean
+  dockerfile: string[]
+  verify: string[]
+  notes: string[]
+  problem: string | null
+  choices: Choice[]
+  code: string
+  work: string | null
+  scroll: number
+  phase: Phase
+  error: string | null
+}
+
+export type Out = { kind: 'none' } | { kind: 'close' } | { kind: 'confirm'; answer: string }
+
+const strs = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x) => typeof x === 'string').map(clean) : [])
+
+/** The answer's label on a button or a key line. */
+export function label(answer: string): string {
+  switch (answer) {
+    case 'build':
+      return 'Build'
+    case 'build and move':
+      return 'Build and move'
+    case 'delete and recreate':
+      return 'Delete and recreate'
+    case 'run without it':
+      return 'Run without it'
+    default:
+      return '?'
+  }
+}
+
+/** The sandbox's image work as one line. */
+export function workLine(w: ImageWork): string | null {
+  const image = clean(w.image ?? '')
+  let what: string
+  switch (w.step) {
+    case 'build':
+      what = `building the image ${image}`
+      break
+    case 'delete':
+      what = 'deleting the sandbox'
+      break
+    case 'write':
+      what = `writing ${image} into the project files`
+      break
+    case 'requeue':
+      what = 'queuing the tickets that waited for it'
+      break
+    case 'done':
+      what = `done: the sandbox's projects have the image ${image}`
+      break
+    default:
+      return null
+  }
+  if (typeof w.error === 'string') return `stopped while ${what}: ${clean(w.error)}`
+  return w.running ? `${what}…` : what
+}
+
+/** What the server's answer to a confirm says happens now. */
+export function sentLines(v: ImageConfirmed): string[] {
+  if (v.done) {
+    const out: string[] = []
+    for (const g of v.ignored ?? []) out.push(`${strs(g.ids).join(', ')} left out of ${clean(g.project ?? '')} (T adds it back)`)
+    const q = strs(v.queued)
+    if (q.length > 0) out.push(`queued again: ${q.join(', ')}`)
+    if (out.length === 0) out.push('nothing to change')
+    return out
+  }
+  const image = clean(v.image ?? '')
+  return [
+    `started: ${clean(v.answer ?? '')}`,
+    `${image} is being made; the project shows each step, and the waiting tickets are queued once it is written`,
+  ]
+}
+
+/** Whether `t` waits for a new image. */
+export const waitsForImage = (t: Ticket): boolean => t.status === 'blocked' && t.blocked_kind === IMAGE_KIND
+
+/** The line under a project about its image: while it is made, the step; when it stopped, why;
+ * else, when a toolchain needs an image (or `waits`: a ticket of it waits for one), `⚠ needs an image`. */
+export function projectLine(p: ProjectEntry, waits: boolean): { warn: boolean; text: string } | null {
+  const w = p.image_work
+  if (w) {
+    const line = workLine(w)
+    if (line === null) return null
+    if (w.running) return { warn: false, text: `🧰 ${line}` }
+    if (typeof w.error === 'string') return { warn: true, text: `⚠ image ${line}` }
+  }
+  const needs = (p.toolchains ?? []).some((t) => t.state === 'needs_image')
+  return needs || waits ? { warn: true, text: '⚠ needs an image' } : null
+}
+
+/** The box for a preview; null when it lacks the project, the code or the Dockerfile. */
+export function imageBox(v: ImagePreview): ImageBox | null {
+  if (typeof v.project !== 'string' || typeof v.confirm_code !== 'string' || typeof v.dockerfile !== 'string') return null
+  const choices: Choice[] = (Array.isArray(v.choices) ? v.choices : [])
+    .filter((c) => typeof c.answer === 'string' && typeof c.key === 'string' && c.key.length > 0)
+    .map((c) => ({
+      answer: clean(c.answer),
+      key: c.key[0],
+      steps: strs(c.steps),
+      keeps: strs(c.keeps),
+      loses: strs(c.loses),
+      refused: typeof c.refused === 'string' ? clean(c.refused) : null,
+    }))
+  return {
+    project: clean(v.project),
+    sandbox: clean(v.sandbox ?? ''),
+    sandboxExists: v.sandbox_exists === true,
+    needs: (Array.isArray(v.needs) ? v.needs : []).map((n) => `${clean(n.id)}: ${clean(n.why ?? '')}`),
+    tag: clean(v.tag ?? ''),
+    base: clean(v.base ?? ''),
+    built: v.built === true,
+    dockerfile: v.dockerfile.replace(/\n$/, '').split('\n').map(clean),
+    verify: strs(v.verify),
+    notes: strs(v.notes),
+    problem: typeof v.problem === 'string' ? clean(v.problem) : null,
+    choices,
+    code: clean(v.confirm_code),
+    work: v.work ? workLine(v.work) : null,
+    scroll: 0,
+    phase: { kind: 'choosing' },
+    error: null,
+  }
+}
+
+/** The key line: each answer's key, then scrolling and closing. */
+export function imageHint(b: ImageBox): string {
+  return [...b.choices.map((c) => `${c.key} ${label(c.answer).toLowerCase()}`), 'j/k scroll', 'esc closes'].join(' · ')
+}
+
+/** A key in the box. */
+export function imageKey(b: ImageBox, key: string): { box: ImageBox; out: Out } {
+  const none: Out = { kind: 'none' }
+  if (b.phase.kind === 'sending') return { box: b, out: key === 'Escape' ? { kind: 'close' } : none }
+  if (b.phase.kind === 'sent') return { box: b, out: { kind: 'close' } }
+  switch (key) {
+    case 'Escape':
+      return { box: b, out: { kind: 'close' } }
+    case 'ArrowDown':
+    case 'j':
+      return { box: { ...b, scroll: b.scroll + 1 }, out: none }
+    case 'ArrowUp':
+    case 'k':
+      return { box: { ...b, scroll: Math.max(b.scroll - 1, 0) }, out: none }
+  }
+  const c = b.choices.find((ch) => ch.key === key)
+  if (!c) return { box: b, out: none }
+  if (c.refused !== null) return { box: { ...b, error: c.refused }, out: none }
+  return { box: { ...b, error: null }, out: { kind: 'confirm', answer: c.answer } }
+}
+
+/** Every line of the box's text, top to bottom. */
+export function imageLines(b: ImageBox): string[] {
+  const v: string[] = []
+  for (const n of b.needs) v.push(`needs ${n}`)
+  v.push(`image: ${b.tag} (${b.built ? 'built' : 'not built yet'}), from ${b.base}`)
+  v.push(b.sandboxExists ? `sandbox: ${b.sandbox} exists` : `sandbox: ${b.sandbox} does not exist yet`)
+  for (const n of b.notes) v.push(`note: ${n}`)
+  if (b.problem !== null) v.push(`osh refused the Dockerfile: ${b.problem}`)
+  v.push('')
+  v.push('Dockerfile:')
+  for (const l of b.dockerfile) v.push(`  ${l}`)
+  if (b.verify.length > 0) v.push(`checked in the new image: ${b.verify.join(' ; ')}`)
+  for (const c of b.choices) {
+    v.push('')
+    v.push(`${c.key} ${label(c.answer)}`)
+    c.steps.forEach((s, i) => v.push(`  ${i + 1}. ${s}`))
+    for (const l of c.loses) v.push(`  loses: ${l}`)
+    for (const k of c.keeps) v.push(`  keeps: ${k}`)
+    if (c.refused !== null) v.push(`  ${c.refused}`)
+  }
+  if (b.choices.length === 0 && b.work === null) {
+    v.push('')
+    v.push('no answer is open now')
+  }
+  if (b.work !== null) {
+    v.push('')
+    v.push(b.work)
+  }
+  return v
+}
+
+/** The ticket (of `shown`: the drawer's, then the cursor's) whose image box opens by itself:
+ * once for each ticket that waits for an image, never over another box or in a session. */
+export function autoOpenTarget(
+  shown: (string | null)[],
+  tickets: Ticket[],
+  seen: Set<string>,
+  boxOpen: boolean,
+  inSession: boolean,
+): { ticket: string; project: string } | null {
+  if (boxOpen || inSession) return null
+  for (const id of shown) {
+    if (id === null || seen.has(id)) continue
+    const t = tickets.find((x) => x.id === id)
+    if (t && waitsForImage(t) && t.project) return { ticket: id, project: t.project }
+  }
+  return null
+}

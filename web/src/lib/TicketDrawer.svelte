@@ -10,6 +10,7 @@
   import { latestWins } from './latest'
   import TokenBox from './TokenBox.svelte'
   import { GITHUB_TOKEN_KIND, blockedText } from './token-box'
+  import { IMAGE_KIND } from './image-box'
   import {
     addComment,
     deleteAttachment,
@@ -59,6 +60,7 @@
     spent = null,
     entry = null,
     onsent = () => {},
+    onimage,
     focused = false,
   }: {
     /** The details part is the selected part: its frame lights up like the other panes'. */
@@ -91,6 +93,8 @@
     entry?: RunnerStep | null
     /** A message went in, was queued or started a run: refresh the runner status. */
     onsent?: () => void
+    /** Open the image box of the ticket's project (a ticket waiting for a new image). */
+    onimage?: (project: string) => void
   } = $props()
 
   // Formats a browser renders safely in an <img>. SVG is deliberately absent.
@@ -423,6 +427,14 @@
     {#key `${current.id}/${current.project}`}
       <TokenBox project={current.project} reason={blockedText(current.history)} ondone={onchange} />
     {/key}
+  {/if}
+
+  {#if current.status === 'blocked' && current.blocked_kind === IMAGE_KIND && current.project}
+    {@const project = current.project}
+    <p class="warn" role="status">
+      needs a new image: the image box opens by itself; or T on the project, then b
+      {#if onimage}<button type="button" class="btn" onclick={() => onimage(project)}>image box</button>{/if}
+    </p>
   {/if}
 
   <Pane title="ticket">

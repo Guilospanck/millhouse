@@ -60,7 +60,8 @@ export function cardState(t: Ticket, entry: RunnerStep | null): CardState {
       return s('◉', (t.question && firstLine(t.question.text)) || 'needs you', 'needs')
     case 'blocked': {
       const why = firstLine(blockedText(t.history))
-      return s('✕', t.blocked_kind === 'github_token' ? `🔑 token ${why}` : why, 'fail')
+      const mark = t.blocked_kind === 'github_token' ? '🔑 token ' : t.blocked_kind === 'toolchain_image' ? '🧰 image ' : ''
+      return s('✕', `${mark}${why}`, 'fail')
     }
     case 'working': {
       const wait = entry?.waiting_until || entry?.waiting

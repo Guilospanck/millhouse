@@ -23,6 +23,21 @@ describe('the left part, as the terminal app draws it', () => {
     expect(rows[1].agents).toEqual([{ ticket: 'b/1', asking: false, runs: false }])
   })
 
+  it('says under a project that it needs an image, or what its image work is doing', () => {
+    const rust = [{ id: 'rust', source: 'owner', state: 'needs_image' }] as never
+    const waiting = [t('a/1', 'a', 'blocked', { blocked_kind: 'toolchain_image' })]
+    const [a, b, c] = leftRows(
+      [proj('a'), proj('b', { toolchains: rust }), proj('c', { image_work: { sandbox: 'mh-p-c', answer: 'build', image: 'i', step: 'build', running: true } })],
+      waiting,
+      null,
+      none,
+    )
+    expect(a.image).toEqual({ warn: true, text: '⚠ needs an image' })
+    expect(b.image).toEqual({ warn: true, text: '⚠ needs an image' })
+    expect(c.image).toEqual({ warn: false, text: '🧰 building the image i…' })
+    expect(list).toContain('r.image')
+  })
+
   it('marks a project whose ticket waits on the GitHub token, and one being removed', () => {
     const tickets = [t('a/1', 'a', 'blocked', { blocked_kind: 'github_token' })]
     const [a, b] = leftRows([proj('a'), proj('b', { removing: { step: 'files', started_at: '' } as never })], tickets, null, none)

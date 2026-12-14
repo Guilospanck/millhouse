@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from 'svelte'
-  import { addComment, ApiError, getCostToday, getOverview, getRunnerStatus, getToolchains, getUsage, handBack, listComputers, listProjects, listTickets, putToolchains, queue, refreshAgentSetup, removalPreview, removeProject, setAskBefore, setStatus, unqueue } from './lib/api'
+  import { addComment, ApiError, getCostToday, getOverview, getRunnerStatus, getImagePreview, confirmImage, getToolchains, getUsage, handBack, listComputers, listProjects, listTickets, putToolchains, queue, refreshAgentSetup, removalPreview, removeProject, setAskBefore, setStatus, unqueue } from './lib/api'
   import { askBeforeText, handBackText, NO_PR, NO_TOKEN_HERE, NO_TICKET_IN_LIVE, prOpening, runMove } from './lib/actions'
   import { agentRows, keptSession, nextTab, overviewAgentRows, selectAgent, staleSelection } from './lib/agents'
   import type { AgentRow } from './lib/agents'
@@ -48,6 +48,9 @@
   import PlaybookEditor from './lib/PlaybookEditor.svelte'
   import RemoveProject from './lib/RemoveProject.svelte'
   import Toolchains from './lib/Toolchains.svelte'
+  import ImageBox from './lib/ImageBox.svelte'
+  import { autoOpenTarget, imageBox, sentLines as imageSentLines, waitsForImage } from './lib/image-box'
+  import type { ImageBox as ImageBoxState } from './lib/image-box'
   import { NO_TOOLCHAINS_ANSWER, savedLines, toolchainsBox } from './lib/toolchains'
   import type { ToolchainsBox } from './lib/toolchains'
   import TokenBox from './lib/TokenBox.svelte'
@@ -120,6 +123,7 @@
     | { kind: 'jump' }
     | { kind: 'remove'; box: RemoveBox }
     | { kind: 'toolchains'; box: ToolchainsBox }
+    | { kind: 'image'; box: ImageBoxState }
     | { kind: 'playbook'; project: string }
     | { kind: 'token'; project: string }
     | { kind: 'claude-token' }
@@ -707,6 +711,53 @@
       return true
     }
   }
+
+  /** The image box of a project: the server's preview first (osh checks the Dockerfile). */
+  async function openImage(name: string): Promise<boolean> {
+    try {
+      const box = imageBox(await getImagePreview(name))
+      if (!box) {
+        flash("the server's image preview was incomplete")
+        return true
+      }
+      return openOverlay({ kind: 'image', box })
+    } catch (e) {
+      flash(errText(e))
+      return true
+    }
+  }
+
+  /** An answer in the image box, with its code: the box then says what happens now. */
+  async function confirmImageAnswer(answer: string) {
+    if (overlay?.kind !== 'image') return
+    const box = overlay.box
+    const showing = () => overlay?.kind === 'image' && overlay.box.project === box.project && overlay.box.phase.kind === 'sending'
+    overlay = { kind: 'image', box: { ...box, error: null, phase: { kind: 'sending', answer } } }
+    try {
+      const lines = imageSentLines(await confirmImage(box.project, box.code, answer))
+      if (showing() && overlay?.kind === 'image') overlay = { kind: 'image', box: { ...overlay.box, phase: { kind: 'sent', lines } } }
+      else flash(`image of ${box.project}: ${lines.join('; ')}`)
+    } catch (e) {
+      const message = errText(e)
+      if (showing() && overlay?.kind === 'image') overlay = { kind: 'image', box: { ...overlay.box, phase: { kind: 'choosing' }, error: message } }
+      else flash(message)
+    }
+    void load()
+  }
+
+  /** Tickets waiting for a new image whose box opened on its own already: once for each. */
+  const imageSeen = new Set<string>()
+  $effect(() => {
+    for (const id of [...imageSeen]) {
+      const t = ticketById(id)
+      if (!t || !waitsForImage(t)) imageSeen.delete(id)
+    }
+    const target = autoOpenTarget([selectedId, cursorId], okTickets, imageSeen, overlay !== null, inSession)
+    if (target) {
+      imageSeen.add(target.ticket)
+      void openImage(target.project)
+    }
+  })
 
   /** `enter` in the box: the list goes to the server; the box then says what happens and when. */
   async function saveToolchains(ids: string[]) {
@@ -1441,6 +1492,7 @@
     spent={runner?.tickets?.find((t) => t.id === selected.ticket.id)?.spent_usd ?? null}
     entry={runner?.tickets?.find((t) => t.id === selected.ticket.id) ?? null}
     onsent={() => void fetchRunner()}
+    onimage={(p) => void openImage(p)}
     bind:dirty={drawerDirty}
     escapeEnabled={zoom === null && !dialogOpen && (overlay === null || overlay.kind === 'playbook')}
     keysOn={answerKeysOn({
@@ -1510,6 +1562,16 @@
     box={overlay.box}
     onchange={(b) => (overlay = { kind: 'toolchains', box: b })}
     onsave={(ids) => void saveToolchains(ids)}
+    onimage={() => overlay?.kind === 'toolchains' && void openImage(overlay.box.project)}
+    onclose={() => (overlay = null)}
+  />
+{/if}
+
+{#if overlay?.kind === 'image'}
+  <ImageBox
+    box={overlay.box}
+    onchange={(b) => (overlay = { kind: 'image', box: b })}
+    onconfirm={(answer) => void confirmImageAnswer(answer)}
     onclose={() => (overlay = null)}
   />
 {/if}

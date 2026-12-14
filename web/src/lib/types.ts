@@ -194,6 +194,62 @@ export interface ProjectEntry {
   image?: string
   /** The context's image, which a project `image` hides. */
   context_image?: string
+  /** The image flow's work on the project's sandbox: running, or how it ended. */
+  image_work?: ImageWork | null
+}
+
+export type ImageStep = 'build' | 'delete' | 'write' | 'requeue' | 'done'
+
+export interface ImageWork {
+  sandbox: string
+  answer: string
+  image: string
+  step: ImageStep
+  running: boolean
+  error?: string
+}
+
+export interface ImageChoice {
+  answer: string
+  key: string
+  steps: string[]
+  keeps: string[]
+  loses: string[]
+  refused?: string
+}
+
+/** `GET /api/projects/{name}/image`: what building the project's sandbox image does. */
+export interface ImagePreview {
+  project: string
+  sandbox: string
+  sandbox_exists: boolean
+  projects?: string[]
+  needs: { id: string; why: string }[]
+  image: string
+  tag: string
+  base: string
+  built: boolean
+  dockerfile: string
+  verify: string[]
+  current_image?: string
+  up_to_date?: boolean
+  notes: string[]
+  problem?: string
+  answers: string[]
+  choices: ImageChoice[]
+  waiting: string[]
+  confirm_code: string
+  work?: ImageWork
+}
+
+/** `POST /api/projects/{name}/image`: started (build, delete and recreate) or done (run without it). */
+export interface ImageConfirmed {
+  answer?: string
+  image?: string
+  started?: boolean
+  done?: boolean
+  ignored?: { project: string; ids: string[] }[]
+  queued?: string[]
 }
 
 export type ToolchainState = 'ready' | 'home' | 'needs_image' | 'suggested' | 'unknown'

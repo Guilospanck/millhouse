@@ -96,6 +96,11 @@ describe('cardState', () => {
     expect(cardState(t, null).text.startsWith('🔑 token ')).toBe(true)
     expect(cardState(t, null).tone).toBe('fail')
   })
+  it('blocked waiting for a new image', () => {
+    const t = ticket({ status: 'blocked', blocked_kind: 'toolchain_image' })
+    expect(cardState(t, null).text.startsWith('🧰 image ')).toBe(true)
+    expect(cardState(t, null).tone).toBe('fail')
+  })
   it('backlog and done', () => {
     expect(cardState(ticket(), null)).toMatchObject({ glyph: '·', text: 'backlog', tone: 'faint' })
     expect(cardState(ticket({ status: 'done' }), null)).toMatchObject({ glyph: '✓', tone: 'done' })

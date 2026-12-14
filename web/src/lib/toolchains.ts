@@ -25,7 +25,7 @@ export interface ToolchainsBox {
   error: string | null
 }
 
-export type Out = { kind: 'none' } | { kind: 'close' } | { kind: 'save'; ids: string[] }
+export type Out = { kind: 'none' } | { kind: 'close' } | { kind: 'save'; ids: string[] } | { kind: 'image' }
 
 /** What a state means for the owner. */
 export function stateText(state: string): string {
@@ -84,15 +84,17 @@ export function rowText(r: Row): string {
   return s.trimEnd()
 }
 
-/** A key in the box: j/k and the arrows move, space toggles, enter saves, escape cancels. */
+/** A key in the box: j/k and the arrows move, space toggles, enter saves, b opens the image box, escape cancels. */
 export function toolchainsKey(b: ToolchainsBox, key: string): { box: ToolchainsBox; out: Out } {
   const none: Out = { kind: 'none' }
   if (b.phase.kind === 'saving') return { box: b, out: key === 'Escape' ? { kind: 'close' } : none }
-  if (b.phase.kind === 'saved') return { box: b, out: { kind: 'close' } }
+  if (b.phase.kind === 'saved') return { box: b, out: { kind: key === 'b' ? 'image' : 'close' } }
   const last = b.rows.length - 1
   switch (key) {
     case 'Escape':
       return { box: b, out: { kind: 'close' } }
+    case 'b':
+      return { box: b, out: { kind: 'image' } }
     case 'Enter':
       return { box: { ...b, error: null }, out: { kind: 'save', ids: selectedIds(b) } }
     case 'ArrowDown':
@@ -118,14 +120,14 @@ export function savedLines(v: Partial<Record<'next_run' | 'needs_image' | 'remov
   const out: string[] = []
   const next = ids('next_run')
   if (next.length > 0) out.push(`installs ${next.join(', ')} at the next run`)
-  for (const id of ids('needs_image')) out.push(`${id} needs a new image`)
+  for (const id of ids('needs_image')) out.push(`${id} needs a new image: b to build it`)
   const removed = ids('removed')
   if (removed.length > 0) out.push(`removed ${removed.join(', ')} (nothing is uninstalled)`)
   if (out.length === 0) out.push('nothing changed')
   return out
 }
 
-export const TOOLCHAINS_HINT = 'j/k move · space toggles · enter saves · esc cancels'
+export const TOOLCHAINS_HINT = 'j/k move · space toggles · enter saves · b new image · esc cancels'
 export const NO_TOOLCHAINS_ANSWER = "the server's toolchains answer was incomplete"
 
 /** The catalog's ids, in order: the ones the new project form accepts. */

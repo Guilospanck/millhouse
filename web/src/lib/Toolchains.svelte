@@ -5,11 +5,13 @@
   import { TOOLCHAINS_HINT, rowText, toggle, toolchainsKey } from './toolchains'
   import type { Out, ToolchainsBox } from './toolchains'
 
-  let { box, onchange, onsave, onclose }: {
+  let { box, onchange, onsave, onimage, onclose }: {
     box: ToolchainsBox
     /** The box after an edit of its own (cursor, checkboxes). */
     onchange: (b: ToolchainsBox) => void
     onsave: (ids: string[]) => void
+    /** `b`: the project's image box. */
+    onimage: () => void
     onclose: () => void
   } = $props()
 
@@ -19,13 +21,14 @@
   function act(out: Out) {
     if (out.kind === 'close') onclose()
     else if (out.kind === 'save') onsave(out.ids)
+    else if (out.kind === 'image') onimage()
   }
 
   function keydown(e: KeyboardEvent) {
     if (e.ctrlKey || e.metaKey || e.altKey) return
     // A button keeps its own enter and space.
     if ((e.key === 'Enter' || e.key === ' ') && (e.target as HTMLElement).closest('button')) return
-    if (!['Escape', 'Enter', 'ArrowDown', 'ArrowUp', 'j', 'k', ' '].includes(e.key) && box.phase.kind === 'editing') return
+    if (!['Escape', 'Enter', 'ArrowDown', 'ArrowUp', 'j', 'k', ' ', 'b'].includes(e.key) && box.phase.kind === 'editing') return
     e.preventDefault()
     e.stopPropagation()
     const r = toolchainsKey(box, e.key)
@@ -73,8 +76,11 @@
         <p>saved:</p>
         {#each box.phase.lines as line, i (i)}<p class="line">- {line}</p>{/each}
         <div class="dfoot">
-          <span>any key closes</span>
-          <span class="btns"><button type="button" class="btn" onclick={onclose}>close</button></span>
+          <span>b new image · any other key closes</span>
+          <span class="btns">
+            <button type="button" class="btn" onclick={onimage}>new image <span class="k">b</span></button>
+            <button type="button" class="btn" onclick={onclose}>close</button>
+          </span>
         </div>
       {:else}
         <div class="dfoot">

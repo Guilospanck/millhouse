@@ -191,6 +191,7 @@
           {/if}
         </div>
         {#if r.hint}<div class="sub faint">{r.hint}</div>{/if}
+        {#if r.image}<div class="sub" class:warn={r.image.warn} class:faint={!r.image.warn}>{r.image.text}</div>{/if}
         {#if r.warn}<div class="sub warn">{r.warn}</div>{/if}
         {#each r.agents as a (a.ticket)}
           {@const sel = here && ticket === a.ticket}
