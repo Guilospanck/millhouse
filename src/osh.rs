@@ -23,6 +23,9 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// sandbox and set up git, so it gets far longer than other calls.
 const CREATE_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const EXEC_WAIT_SECS: u64 = 30;
+/// `exec_secs` of `sandbox_export` and `sandbox_import`: each of their steps in the
+/// sandbox may take this long (osh's default is 600).
+pub const TRANSFER_EXEC_SECS: u64 = 3600;
 /// The largest offset osh's `job_output` takes (osh `jobs::MAX_OFFSET`). Asked from here,
 /// osh answers with no text and the stream's size as the offset.
 pub const PROBE_OFFSET: u64 = 1 << 62;
@@ -144,6 +147,10 @@ impl HttpTransport {
         // Both may build an image first, which takes minutes.
         if tool == "sandbox_apply" || tool == "image_build" {
             self.create_timeout
+        } else if tool == "sandbox_export" || tool == "sandbox_import" {
+            // Each runs two steps in the sandbox (pack and download, or upload and
+            // unpack), each up to `exec_secs`: never cut short while osh still works.
+            self.create_timeout + Duration::from_secs(2 * TRANSFER_EXEC_SECS)
         } else {
             self.call_timeout
         }
@@ -317,6 +324,43 @@ pub struct OshClient<T: OshTransport> {
     transport: T,
 }
 
+/// What `sandbox_export` made: the archive on this computer and its proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exported {
+    /// The archive's absolute path (a file in osh's `transfers/` folder).
+    pub archive: String,
+    /// The archive's SHA-256 (64 lowercase hex), which `sandbox_import` checks.
+    pub manifest: String,
+    /// The regular files of the home.
+    pub files: u64,
+    /// The archive's size.
+    pub bytes: u64,
+    /// False when osh's workspace is outside the home (and so not in the archive).
+    pub workspace_in_home: bool,
+    /// osh's note (the stage in the sandbox could not be removed).
+    pub note: Option<String>,
+}
+
+/// What `sandbox_import` proved: the manifest matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Imported {
+    pub files: u64,
+    pub archive_removed: bool,
+    pub note: Option<String>,
+}
+
+/// osh's per-sandbox lock refused a transfer: another export or import of it runs (a
+/// first call millhouse gave up on may still be going).
+pub fn transfer_running(e: &OshError) -> bool {
+    matches!(e, OshError::Refused(m) if m.contains("a transfer of ") && m.contains(" is running"))
+}
+
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn str_field(v: &Value, key: &str) -> Result<String, OshError> {
     v[key]
         .as_str()
@@ -425,6 +469,65 @@ impl<T: OshTransport> OshClient<T> {
         let args = json!({"name": name, "dockerfile": dockerfile, "verify": verify,
                           "dry_run": dry_run});
         self.transport.call("image_build", args).await
+    }
+
+    /// `sandbox_export`: osh packs the home of sandbox `name` strictly into an archive on
+    /// this computer (under osh's `transfers/` folder) and proves it (tar `--compare` in the
+    /// sandbox, then size and SHA-256 after the download). Blocks for as long as it takes;
+    /// each step in the sandbox may take [`TRANSFER_EXEC_SECS`]. A reply without an absolute
+    /// archive path and a 64 hex manifest is `Bad`, never an export: nothing may be deleted
+    /// on it. osh refuses a second transfer of the sandbox while one runs
+    /// ([`transfer_running`]).
+    pub async fn sandbox_export(&self, name: &str) -> Result<Exported, OshError> {
+        let v = self
+            .transport
+            .call(
+                "sandbox_export",
+                json!({"name": name, "exec_secs": TRANSFER_EXEC_SECS}),
+            )
+            .await?;
+        let archive = str_field(&v, "archive")?;
+        let manifest = str_field(&v, "manifest")?;
+        if !archive.starts_with('/') || !is_sha256(&manifest) {
+            return Err(OshError::Bad(
+                "sandbox_export: the reply has no archive path or manifest".into(),
+            ));
+        }
+        Ok(Exported {
+            archive,
+            manifest,
+            files: v["files"].as_u64().unwrap_or(0),
+            bytes: v["bytes"].as_u64().unwrap_or(0),
+            workspace_in_home: v["workspace_in_home"].as_bool().unwrap_or(true),
+            note: v["note"].as_str().map(String::from),
+        })
+    }
+
+    /// `sandbox_import`: osh unpacks `archive` (from [`Self::sandbox_export`]) over the
+    /// home of sandbox `name` and proves every file it holds is there with the same
+    /// content; it fails with `manifest differs` (the archive kept) otherwise. With
+    /// `remove_archive` osh removes the archive after a match, never before. A reply that
+    /// does not say `matched: true` for this manifest is `Bad`.
+    pub async fn sandbox_import(
+        &self,
+        name: &str,
+        archive: &str,
+        manifest: &str,
+        remove_archive: bool,
+    ) -> Result<Imported, OshError> {
+        let args = json!({"name": name, "archive": archive, "manifest": manifest,
+                          "exec_secs": TRANSFER_EXEC_SECS, "remove_archive": remove_archive});
+        let v = self.transport.call("sandbox_import", args).await?;
+        if v["matched"].as_bool() != Some(true) || v["manifest"].as_str() != Some(manifest) {
+            return Err(OshError::Bad(
+                "sandbox_import: the reply does not say the manifest matched".into(),
+            ));
+        }
+        Ok(Imported {
+            files: v["files"].as_u64().unwrap_or(0),
+            archive_removed: v["archive_removed"].as_bool() == Some(true),
+            note: v["note"].as_str().map(String::from),
+        })
     }
 
     /// `sandbox_apply`: osh's reply, whose `action` is `created`, or `unchanged` for an
@@ -953,6 +1056,116 @@ mod tests {
                        "verify": ["cc --version"], "dry_run": false})
             )]
         );
+    }
+
+    const SUM: &str = "3f9c1a7e3f9c1a7e3f9c1a7e3f9c1a7e3f9c1a7e3f9c1a7e3f9c1a7e3f9c1a7e";
+
+    #[tokio::test]
+    async fn sandbox_export_sends_the_long_exec_limit_and_reads_the_archive_and_manifest() {
+        let t = FakeTransport::new();
+        t.script(
+            "sandbox_export",
+            vec![Ok(
+                json!({"name": "mh-p-bob", "archive": "/osh/transfers/mh-p-bob-1.tar",
+                           "manifest": SUM, "files": 12, "bytes": 4096,
+                           "workspace_in_home": true}),
+            )],
+        );
+        let c = client(t);
+        let e = c.sandbox_export("mh-p-bob").await.unwrap();
+        assert_eq!(e.archive, "/osh/transfers/mh-p-bob-1.tar");
+        assert_eq!(e.manifest, SUM);
+        assert_eq!((e.files, e.bytes, e.workspace_in_home), (12, 4096, true));
+        assert_eq!(e.note, None);
+        assert_eq!(
+            c.transport.calls(),
+            vec![(
+                "sandbox_export".into(),
+                json!({"name": "mh-p-bob", "exec_secs": TRANSFER_EXEC_SECS})
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_export_without_a_proof_is_bad_never_ok() {
+        for reply in [
+            json!({"name": "s", "archive": "/a.tar", "manifest": ""}),
+            json!({"name": "s", "archive": "/a.tar", "manifest": "abc"}),
+            json!({"name": "s", "archive": "", "manifest": SUM}),
+            json!({"name": "s", "manifest": SUM}),
+            json!({"name": "s", "archive": "relative.tar", "manifest": SUM}),
+        ] {
+            let t = FakeTransport::new();
+            t.script("sandbox_export", vec![Ok(reply.clone())]);
+            let r = client(t).sandbox_export("s").await;
+            assert!(matches!(r, Err(OshError::Bad(_))), "{reply}: {r:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sandbox_import_sends_the_archive_and_manifest_and_needs_matched() {
+        let t = FakeTransport::new();
+        t.script(
+            "sandbox_import",
+            vec![Ok(json!({"name": "s", "manifest": SUM, "matched": true,
+                           "files": 12, "archive_removed": true}))],
+        );
+        let c = client(t);
+        let i = c.sandbox_import("s", "/a.tar", SUM, true).await.unwrap();
+        assert!(i.archive_removed);
+        assert_eq!(i.files, 12);
+        assert_eq!(
+            c.transport.calls(),
+            vec![(
+                "sandbox_import".into(),
+                json!({"name": "s", "archive": "/a.tar", "manifest": SUM,
+                       "exec_secs": TRANSFER_EXEC_SECS, "remove_archive": true})
+            )]
+        );
+        for reply in [
+            json!({"name": "s", "manifest": SUM, "matched": false}),
+            json!({"name": "s", "manifest": SUM}),
+            json!({"name": "s", "manifest": "other", "matched": true}),
+        ] {
+            let t = FakeTransport::new();
+            t.script("sandbox_import", vec![Ok(reply.clone())]);
+            let r = client(t).sandbox_import("s", "/a.tar", SUM, true).await;
+            assert!(matches!(r, Err(OshError::Bad(_))), "{reply}: {r:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn transfer_refusals_keep_osh_text() {
+        let t = FakeTransport::new();
+        t.script(
+            "sandbox_import",
+            vec![Err(OshError::Refused(
+                "import into s failed: manifest differs: x; the archive is kept at /a.tar".into(),
+            ))],
+        );
+        let r = client(t).sandbox_import("s", "/a.tar", SUM, true).await;
+        assert!(
+            matches!(&r, Err(OshError::Refused(m)) if m.contains("manifest differs")),
+            "{r:?}"
+        );
+        assert!(transfer_running(&OshError::Refused(
+            "a transfer of mh-p-bob is running".into()
+        )));
+        assert!(!transfer_running(&OshError::Refused(
+            "manifest differs".into()
+        )));
+    }
+
+    #[test]
+    fn transfers_get_the_create_limit_plus_two_exec_limits() {
+        let t = HttpTransport::connect("http://127.0.0.1:1/mcp", "tok").unwrap();
+        for tool in ["sandbox_export", "sandbox_import"] {
+            assert_eq!(
+                t.call_timeout(tool),
+                Duration::from_secs(20 * 60 + 2 * TRANSFER_EXEC_SECS),
+                "{tool}"
+            );
+        }
     }
 
     #[tokio::test]
