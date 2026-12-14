@@ -881,6 +881,9 @@ pub struct RunnerStatus(
     Arc<RwLock<BTreeMap<String, TokenHealth>>>,
     /// How to check a provider's token now; unset while the runner is not running.
     Arc<RwLock<Option<TokenChecker>>>,
+    /// How to store a pasted token as a provider's credential, then check it; unset while
+    /// the runner is not running.
+    Arc<RwLock<Option<TokenStorer>>>,
 );
 
 /// A ticket's chat, as the board shows it.
@@ -950,6 +953,12 @@ pub type ProjectTeardown = Arc<dyn Fn(Teardown) -> TeardownFuture + Send + Sync>
 /// test): the health it found.
 pub type TokenCheckFuture = Pin<Box<dyn Future<Output = TokenHealth> + Send>>;
 pub type TokenChecker = Arc<dyn Fn(String) -> TokenCheckFuture + Send + Sync>;
+/// What a running runner does with a token pasted for provider `name`: stored with
+/// `osh mcp provider update`, then checked (`Runner::store_claude_token`).
+pub type TokenStoreFuture =
+    Pin<Box<dyn Future<Output = Result<TokenHealth, crate::claude_login::TokenStoreError>> + Send>>;
+pub type TokenStorer =
+    Arc<dyn Fn(String, crate::claude_login::Pasted) -> TokenStoreFuture + Send + Sync>;
 /// Follow a job's events: `(job id, whether it is a Claude step's job)`.
 pub type LiveSource = Arc<dyn Fn(String) -> Subscription + Send + Sync>;
 
@@ -964,6 +973,7 @@ impl Default for RunnerStatus {
             Arc::new(watch::Sender::new(())),
             Arc::default(),
             Arc::new(RwLock::new(NO_RUN_LIMIT)),
+            Arc::default(),
             Arc::default(),
             Arc::default(),
             Arc::default(),
@@ -1317,6 +1327,15 @@ impl RunnerStatus {
         self.17.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Set (or clear) the function that stores a pasted Claude token.
+    pub fn set_token_storer(&self, c: Option<TokenStorer>) {
+        *self.18.write().unwrap_or_else(|e| e.into_inner()) = c;
+    }
+
+    pub fn token_storer(&self) -> Option<TokenStorer> {
+        self.18.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub fn set_running(&self) {
         *self.0.write().unwrap_or_else(|e| e.into_inner()) = (true, None);
     }
@@ -1332,6 +1351,7 @@ impl RunnerStatus {
         self.set_pane_imager(None);
         self.set_project_teardown(None);
         self.set_token_checker(None);
+        self.set_token_storer(None);
         self.set_live(None);
         *self.0.write().unwrap_or_else(|e| e.into_inner()) = (false, Some(reason.into()));
     }

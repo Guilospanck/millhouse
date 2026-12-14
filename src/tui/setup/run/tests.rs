@@ -46,6 +46,10 @@ impl ProviderAdd for Provider {
         self.0.store(true, Ordering::SeqCst);
         Ok(())
     }
+    fn update(&self, _: &str, _: &str) -> Result<(), String> {
+        self.0.store(true, Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 /// Running once started. With a gate, `start` says it began, then waits for the gate.

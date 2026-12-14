@@ -27,25 +27,27 @@ use std::time::{Duration, SystemTime};
 /// What every Claude subscription token (`claude setup-token`) starts with.
 pub const CLAUDE_TOKEN_PREFIX: &str = "sk-ant-oat01-";
 
-/// Hands a provider's credential to osh.
+/// Hands a provider's credential to osh: a new provider (`add`) or a new credential for
+/// one that exists (`update`).
 pub trait ProviderAdd: Send + Sync {
     fn add(&self, name: &str, credential: &str) -> Result<(), String>;
+    fn update(&self, name: &str, credential: &str) -> Result<(), String>;
 }
 
-/// `osh mcp provider add <name>`, with the credential on stdin (never an argument).
+/// `osh mcp provider add|update <name>`, with the credential on stdin (never an argument).
 pub struct OshProviderAdd {
     pub program: String,
     pub limit: Duration,
 }
 
-impl ProviderAdd for OshProviderAdd {
-    fn add(&self, name: &str, credential: &str) -> Result<(), String> {
-        let args: Vec<String> = ["mcp", "provider", "add", name].map(String::from).to_vec();
+impl OshProviderAdd {
+    fn run(&self, verb: &str, name: &str, credential: &str) -> Result<(), String> {
+        let args: Vec<String> = ["mcp", "provider", verb, name].map(String::from).to_vec();
         let c = run_limited_stdin(&self.program, &args, credential.as_bytes(), self.limit)
-            .map_err(|e| redact(&could_not_run_osh(&e), credential))?;
+            .map_err(|e| redact_line(&could_not_run_osh(&e), credential))?;
         if c.timed_out {
             return Err(format!(
-                "osh mcp provider add did not finish in {}",
+                "osh mcp provider {verb} did not finish in {}",
                 limit_text(self.limit)
             ));
         }
@@ -60,7 +62,16 @@ impl ProviderAdd for OshProviderAdd {
             .rfind(|l| !l.is_empty())
             .map(|l| format!(": {}", redact_line(l, credential)))
             .unwrap_or_default();
-        Err(format!("osh mcp provider add exited with {code}{last}"))
+        Err(format!("osh mcp provider {verb} exited with {code}{last}"))
+    }
+}
+
+impl ProviderAdd for OshProviderAdd {
+    fn add(&self, name: &str, credential: &str) -> Result<(), String> {
+        self.run("add", name, credential)
+    }
+    fn update(&self, name: &str, credential: &str) -> Result<(), String> {
+        self.run("update", name, credential)
     }
 }
 
@@ -75,7 +86,7 @@ fn limit_text(d: Duration) -> String {
 
 /// [`redact`], and also a token cut off at the end of the line (stderr is kept only up to
 /// a length, so its last line can end in the token's first part).
-fn redact_line(line: &str, token: &str) -> String {
+pub(crate) fn redact_line(line: &str, token: &str) -> String {
     let r = redact(line, token);
     if token.is_empty() {
         return r;
@@ -422,30 +433,60 @@ pub async fn act<O: OptionsSource>(env: &GuidedEnv<O>, step: StepId) -> Report {
     }
 }
 
-/// Sends the pasted Claude token to osh (stdin only), then checks the step again.
+/// Sends the pasted Claude token to osh (stdin only), then checks the step again. A
+/// provider that exists already gets the token as its new credential (`provider update`).
 pub async fn store_claude_token<O: OptionsSource>(env: &GuidedEnv<O>, token: &str) -> Report {
     // osh trims what it reads, so osh's errors hold the trimmed token: redact that one.
     let token = token.trim();
-    let cmd = "osh mcp provider add claude-code".to_string();
-    let (note, failure) = match env.provider.add("claude-code", token) {
-        Ok(()) => ("token sent on stdin".to_string(), None),
+    let mut ran = vec![];
+    let failure = match env.provider.add("claude-code", token) {
+        Ok(()) => {
+            ran.push(sent("add"));
+            None
+        }
         Err(e) => {
             let e = redact_line(&e, token);
-            // Already there: the re-check below says whether that is enough.
-            let failure = (!e.contains("already exists")).then(|| e.clone());
-            (e, failure)
+            let exists = e.contains("already exists");
+            ran.push(Ran {
+                cmd: "osh mcp provider add claude-code".into(),
+                note: e.clone(),
+            });
+            if exists {
+                match env.provider.update("claude-code", token) {
+                    Ok(()) => {
+                        ran.push(sent("update"));
+                        None
+                    }
+                    Err(e) => {
+                        let e = redact_line(&e, token);
+                        ran.push(Ran {
+                            cmd: "osh mcp provider update claude-code".into(),
+                            note: e.clone(),
+                        });
+                        Some(e)
+                    }
+                }
+            } else {
+                Some(e)
+            }
         }
     };
-    let ran = Ran { cmd, note };
     if let Some(why) = failure {
         return Report {
             outcome: Outcome::Failed(why),
-            ran: vec![ran],
+            ran,
         };
     }
     let mut r = verify(env, StepId::ClaudeAgents).await;
-    r.ran.insert(0, ran);
+    r.ran.splice(0..0, ran);
     r
+}
+
+fn sent(verb: &str) -> Ran {
+    Ran {
+        cmd: format!("osh mcp provider {verb} claude-code"),
+        note: "token sent on stdin".into(),
+    }
 }
 
 fn osh_sandboxes<O>(env: &GuidedEnv<O>) -> Report {

@@ -18,6 +18,7 @@ impl Shell for Shared {
 #[derive(Default)]
 struct FakeProvider {
     reply: Mutex<Option<String>>,
+    update_reply: Mutex<Option<String>>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -25,6 +26,13 @@ impl ProviderAdd for Arc<FakeProvider> {
     fn add(&self, name: &str, _credential: &str) -> Result<(), String> {
         self.calls.lock().unwrap().push(name.to_string());
         match self.reply.lock().unwrap().clone() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+    fn update(&self, name: &str, _credential: &str) -> Result<(), String> {
+        self.calls.lock().unwrap().push(format!("update {name}"));
+        match self.update_reply.lock().unwrap().clone() {
             Some(e) => Err(e),
             None => Ok(()),
         }
@@ -408,8 +416,66 @@ async fn provider_already_there_passes_on_reverify() {
         Some("osh mcp provider add exited with 1: provider claude-code already exists".into());
     let rep = store_claude_token(&r.env, "sk-ant-oat01-test").await;
     assert_eq!(rep.outcome, Outcome::Passed { note: None });
-    assert_eq!(*r.provider.calls.lock().unwrap(), ["claude-code"]);
+    // Already there: the pasted token replaces its credential.
+    assert_eq!(
+        *r.provider.calls.lock().unwrap(),
+        ["claude-code", "update claude-code"]
+    );
     assert_eq!(rep.ran[0].cmd, "osh mcp provider add claude-code");
+    assert_eq!(
+        (rep.ran[1].cmd.as_str(), rep.ran[1].note.as_str()),
+        ("osh mcp provider update claude-code", "token sent on stdin")
+    );
+}
+
+#[tokio::test]
+async fn a_failed_update_of_an_existing_provider_is_a_failure_without_the_token() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rig(d.path(), good_options());
+    *r.provider.reply.lock().unwrap() =
+        Some("osh mcp provider add exited with 1: provider claude-code already exists".into());
+    *r.provider.update_reply.lock().unwrap() =
+        Some("osh mcp provider update exited with 1: refused".into());
+    let rep = store_claude_token(&r.env, "tok-test-value").await;
+    let Outcome::Failed(why) = &rep.outcome else {
+        panic!("{:?}", rep.outcome)
+    };
+    assert_eq!(why, "osh mcp provider update exited with 1: refused");
+}
+
+#[test]
+fn provider_update_sends_the_token_on_stdin_only_and_redacts_errors() {
+    let d = tempfile::tempdir().unwrap();
+    let argv = d.path().join("argv");
+    let stdin = d.path().join("stdin");
+    let program = script(
+        d.path(),
+        &format!(
+            "echo \"$@\" > '{}'; cat > '{}'; echo 'Updated credentials for claude-code'",
+            argv.display(),
+            stdin.display()
+        ),
+    );
+    let p = OshProviderAdd {
+        program,
+        limit: Duration::from_secs(10),
+    };
+    assert_eq!(p.update("claude-code", "tok-test-value"), Ok(()));
+    assert_eq!(
+        std::fs::read_to_string(&argv).unwrap().trim(),
+        "mcp provider update claude-code"
+    );
+    assert_eq!(std::fs::read_to_string(&stdin).unwrap(), "tok-test-value");
+    let program = script(d.path(), "read t; echo \"osh: mcp: bad $t\" >&2; exit 2");
+    let p = OshProviderAdd {
+        program,
+        limit: Duration::from_secs(10),
+    };
+    let e = p.update("claude-code", "tok-test-value").unwrap_err();
+    assert_eq!(
+        e,
+        "osh mcp provider update exited with 2: osh: mcp: bad [token]"
+    );
 }
 
 #[tokio::test]

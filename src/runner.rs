@@ -20,7 +20,7 @@ use crate::osh::{
 use crate::playbook::{
     Action, AttachmentNote, CLEANUP_SCRIPT, FOLLOW_UP, Phase, PlanStep, PromptKind,
     REMOVE_CLONE_SCRIPT, SavedPlan, TicketFiles, build_plan, continue_prompt, follow_up_plan,
-    prompt_of, step_id,
+    prompt_of, renewed_prompt, step_id,
 };
 use crate::playbooks::{self, PlaybookFile};
 use crate::pricing::is_usage_limit;
@@ -951,6 +951,8 @@ struct Inner<T: OshTransport> {
     typers: Mutex<HashSet<String>>,
     /// One gate per Claude provider: at most one token check of it at a time.
     token_checks: Mutex<HashMap<String, Arc<TokenGate>>>,
+    /// Hands a pasted Claude token to osh (`osh mcp provider update`); none stores nothing.
+    provider_update: Mutex<Option<Arc<dyn crate::setup::guided::ProviderAdd>>>,
 }
 
 /// A provider's token check in progress is waited for, not repeated: `finished` counts
@@ -1316,6 +1318,7 @@ impl<T: OshTransport> Runner<T> {
                 images: Default::default(),
                 typers: Default::default(),
                 token_checks: Default::default(),
+                provider_update: Default::default(),
                 create_wait: extras.create_wait,
             }),
         }
@@ -4996,6 +4999,7 @@ impl<T: OshTransport> Runner<T> {
         kind: PromptKind,
         prompt: &str,
         handed: bool,
+        note: &str,
     ) -> Result<Option<bool>, StepFail> {
         let name = plan.steps[plan.index].name.as_str();
         let f = plan.files();
@@ -5058,9 +5062,7 @@ impl<T: OshTransport> Runner<T> {
             .map_err(|e| cut("cannot start the agent's session", e))?;
         self.note_later(
             id,
-            format!(
-                "runner: {name}: the agent's session was resumed to load millhouse's new reporter"
-            ),
+            format!("runner: {name}: the agent's session was {note}"),
         );
         if !started {
             return Ok(None);
@@ -5250,9 +5252,37 @@ impl<T: OshTransport> Runner<T> {
         // no step waiting, so the resumed session is given the step even when "ask before
         // each step" is on.
         let mut handed = false;
+        let mut renew_note = "resumed to load millhouse's new reporter";
+        // A login error of the step, when it came: a token check that passes after it
+        // resumes the session in a new process (which reads the new value). Once per
+        // step unless a check found the token bad between, so a session that keeps failing
+        // with a token osh accepts waits for the owner instead of restarting for ever.
+        let mut login_since: Option<OffsetDateTime> = None;
+        let (mut login_renewed, mut login_bad) = (false, false);
         loop {
-            // A session with an old reporter is resumed at its first idle, unsteered stop
-            // (where `NEXT_COMMAND_PLUGIN` would be typed), then given the step.
+            if let (Some(since), Some(c)) = (login_since, watch.context)
+                && renew.is_none()
+            {
+                if self.token_bad(c) {
+                    login_bad = true;
+                } else if self.token_ok_since(c, since) {
+                    login_since = None;
+                    if login_renewed && !login_bad {
+                        let note = format!(
+                            "runner: {name}: Claude login error again with a token that passes its check; the step waits for the owner"
+                        );
+                        self.comment(id, &note).await;
+                    } else {
+                        (login_renewed, login_bad) = (true, false);
+                        noted_error = None;
+                        renew_note = "resumed with the renewed Claude login";
+                        renew = Some(renewed_prompt(sid));
+                    }
+                }
+            }
+            // A session with an old reporter (or a renewed Claude login) is resumed at its
+            // first idle, unsteered stop (where `NEXT_COMMAND_PLUGIN` would be typed), then
+            // given the step.
             if caught_up && pending.is_none() && renew.is_some() {
                 let mut l = live.lock().await;
                 if std::mem::take(&mut l.typed) {
@@ -5263,7 +5293,9 @@ impl<T: OshTransport> Runner<T> {
                 {
                     handed |= std::mem::take(&mut l.release);
                     let first = self
-                        .renew_session(id, sandbox, plan, sess, &mut l, sid, kind, &prompt, handed)
+                        .renew_session(
+                            id, sandbox, plan, sess, &mut l, sid, kind, &prompt, handed, renew_note,
+                        )
                         .await?;
                     if let Some(first) = first {
                         started_at = Some(Instant::now());
@@ -5388,7 +5420,9 @@ impl<T: OshTransport> Runner<T> {
                 }
                 let note = if is_login_error(Some(&error), line.as_ref(), None) {
                     // The step stays at its stop (no roadblock): the token is checked in
-                    // this sandbox, and a bad one pauses the context's Claude steps.
+                    // this sandbox, and a bad one pauses the context's Claude steps; once a
+                    // check passes, the session is resumed (above).
+                    login_since = Some(OffsetDateTime::now_utc());
                     self.spawn_token_check(watch.context, sandbox);
                     format!(
                         "runner: {name}: Claude login error, the step waits; the agents' Claude token is checked"
@@ -6562,6 +6596,78 @@ impl<T: OshTransport> Runner<T> {
             .any(|p| self.inner.status.claude_token_bad(p))
     }
 
+    /// Set what hands a pasted Claude token to osh.
+    pub fn set_provider_update(&self, p: Arc<dyn crate::setup::guided::ProviderAdd>) {
+        *lock(&self.inner.provider_update) = Some(p);
+    }
+
+    /// Store a pasted token as provider `provider`'s credential, then check it (the
+    /// owner's check: its result replaces what is on record; `ok` lifts the pause and
+    /// resumes the sessions that failed with a login error). The provider must be the
+    /// Claude one, named by a context, and on osh (`sandbox_options`). The token goes only
+    /// to `osh mcp provider update`'s stdin; every error is redacted with it.
+    pub async fn store_claude_token(
+        &self,
+        provider: &str,
+        token: &claude_login::Pasted,
+    ) -> Result<TokenHealth, claude_login::TokenStoreError> {
+        use claude_login::TokenStoreError as E;
+        let t = claude_login::check_pasted(token.expose())?;
+        let named = [Context::Personal, Context::Work]
+            .into_iter()
+            .any(|c| self.claude_providers(c).iter().any(|p| p == provider));
+        if provider != CLAUDE_PROVIDER || !named {
+            return Err(E::Unknown(format!(
+                "no context lists the provider {provider} as its Claude login"
+            )));
+        }
+        let options = self.inner.osh.sandbox_options().await.map_err(|e| {
+            E::Failed(crate::setup::guided::redact_line(
+                &format!("cannot ask osh for its providers: {e}"),
+                t,
+            ))
+        })?;
+        let on_osh = options["providers_existing"]
+            .as_array()
+            .is_some_and(|ps| ps.iter().any(|p| p["provider"].as_str() == Some(provider)));
+        if !on_osh {
+            return Err(E::Unknown(format!(
+                "osh has no provider {provider}; add it with the guided setup (millhouse setup)"
+            )));
+        }
+        let Some(up) = lock(&self.inner.provider_update).clone() else {
+            return Err(E::Failed(
+                "this server cannot update osh's credentials".into(),
+            ));
+        };
+        let (name, sent) = (
+            provider.to_string(),
+            claude_login::Pasted::new(t.to_string()),
+        );
+        let done = tokio::task::spawn_blocking(move || up.update(&name, sent.expose()))
+            .await
+            .unwrap_or_else(|e| Err(format!("the update task failed: {e}")));
+        if let Err(e) = done {
+            let e = crate::setup::guided::redact_line(&e, t);
+            eprintln!("millhouse: runner: Claude token of {provider} not stored: {e}");
+            return Err(E::Failed(e));
+        }
+        eprintln!("millhouse: runner: a new Claude token for {provider} was stored; checking it");
+        Ok(self.recheck_claude_token(provider).await)
+    }
+
+    /// Whether every Claude provider of context `c` has a check that found its token `ok`
+    /// at or after `since` (none listed: never).
+    fn token_ok_since(&self, c: Context, since: OffsetDateTime) -> bool {
+        let ps = self.claude_providers(c);
+        !ps.is_empty()
+            && ps.iter().all(|p| {
+                self.inner.status.claude_token(p).is_some_and(|h| {
+                    h.state == TokenState::Ok && h.checked_at.is_some_and(|t| t >= since)
+                })
+            })
+    }
+
     /// Check the token of each of context `context`'s Claude providers in `sandbox`, in the
     /// background (after an agent failure that looks like a login problem).
     fn spawn_token_check(&self, context: Option<Context>, sandbox: &str) {
@@ -7591,6 +7697,11 @@ pub async fn start(
         poll,
         extras,
     );
+    // A pasted Claude token goes to `osh mcp provider update` on stdin.
+    runner.set_provider_update(Arc::new(crate::setup::guided::OshProviderAdd {
+        program: cfg.osh.program.display().to_string(),
+        limit: Duration::from_secs(60),
+    }));
     // A ticket moved to another project takes its saved runs, kept state and message
     // images with it.
     runner.hook_moves();
@@ -7688,6 +7799,11 @@ pub async fn start_with<T: OshTransport, F: OshTransport>(
     status.set_token_checker(Some(Arc::new(move |p| {
         let r = checking.clone();
         Box::pin(async move { r.recheck_claude_token(&p).await })
+    })));
+    let storing = runner.clone();
+    status.set_token_storer(Some(Arc::new(move |p, token| {
+        let r = storing.clone();
+        Box::pin(async move { r.store_claude_token(&p, &token).await })
     })));
     let followers = Followers::new(follow_osh, FOLLOW_EVERY);
     status.set_live(Some(Arc::new(move |job| followers.subscribe(&job))));

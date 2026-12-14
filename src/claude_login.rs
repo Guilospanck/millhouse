@@ -47,6 +47,82 @@ impl TokenHealth {
     }
 }
 
+/// A pasted Claude token on its way to osh: shown as `Pasted(..)` in `Debug`, zeroed when
+/// dropped. Only `osh mcp provider update`'s stdin ever gets its text.
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub struct Pasted(String);
+
+impl Pasted {
+    pub fn new(s: String) -> Pasted {
+        Pasted(s)
+    }
+    /// The text, for the one call that sends it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Clone for Pasted {
+    fn clone(&self) -> Pasted {
+        Pasted(self.0.clone())
+    }
+}
+
+impl std::fmt::Debug for Pasted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Pasted(..)")
+    }
+}
+
+impl Drop for Pasted {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        bytes.fill(0);
+        std::hint::black_box(&bytes);
+    }
+}
+
+/// The most bytes a pasted token may have.
+pub const MAX_PASTED: usize = 512;
+
+/// The pasted token, trimmed, when it can be one: not empty, no whitespace inside, at
+/// most [`MAX_PASTED`] bytes. The refusal never holds the text.
+pub fn check_pasted(t: &str) -> Result<&str, TokenStoreError> {
+    let t = t.trim();
+    let why = if t.is_empty() {
+        "paste the token first"
+    } else if t.len() > MAX_PASTED {
+        "that is too long for a token"
+    } else if t.chars().any(char::is_whitespace) {
+        "a token has no spaces or line breaks inside"
+    } else {
+        return Ok(t);
+    };
+    Err(TokenStoreError::Invalid(why.into()))
+}
+
+/// Why a pasted token was not stored. No text here holds the token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenStoreError {
+    /// The text cannot be a token.
+    Invalid(String),
+    /// The provider is not one a context names, or osh does not have it.
+    Unknown(String),
+    /// osh could not be asked, or refused it (redacted).
+    Failed(String),
+}
+
+impl std::fmt::Display for TokenStoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TokenStoreError::Invalid(s)
+            | TokenStoreError::Unknown(s)
+            | TokenStoreError::Failed(s) => f.write_str(s),
+        }
+    }
+}
+
 /// The most chars of output kept as a check's reason.
 pub const REASON_CHARS: usize = 300;
 
@@ -399,6 +475,19 @@ mod tests {
         assert!(!SMOKE_SCRIPT.contains("--bare"));
         const { assert!(SMOKE_WAIT_SECS < SMOKE_MAX_SECS) };
         assert!(SMOKE_MAX_SECS < crate::osh::CALL_TIMEOUT.as_secs());
+    }
+
+    #[test]
+    fn a_pasted_token_is_checked_and_never_shown() {
+        assert_eq!(check_pasted("  tok-test \n"), Ok("tok-test"));
+        for bad in ["", " \n", "tok a", "tok\tb", &"a".repeat(MAX_PASTED + 1)] {
+            let e = check_pasted(bad).unwrap_err();
+            assert!(matches!(e, TokenStoreError::Invalid(_)), "{bad:?}");
+            assert!(bad.trim().is_empty() || !e.to_string().contains(bad.trim()));
+        }
+        let p: Pasted = serde_json::from_str("\"tok-test\"").unwrap();
+        assert_eq!(p.expose(), "tok-test");
+        assert_eq!(format!("{p:?}"), "Pasted(..)");
     }
 
     #[test]

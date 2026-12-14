@@ -11489,6 +11489,232 @@ mod claude_token {
         assert!(env.fake.sim().starts(&id2).is_empty());
     }
 
+    /// The `next` controls of ticket `id` that carry the renewed-login prompt.
+    fn renewals(env: &Env, id: &str) -> usize {
+        env.fake
+            .sim()
+            .controls(id)
+            .iter()
+            .filter(|c| {
+                c["op"] == "next"
+                    && c["prompt"].as_str() == Some(&millhouse::playbook::renewed_prompt("2"))
+            })
+            .count()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_step_that_failed_with_a_login_error_is_resumed_once_the_token_is_ok() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake.script(
+            "claude_smoke",
+            vec![smoke(1, BAD_JSON, ""), smoke(0, OK_JSON, "")],
+        );
+        env.fake.sim().replies(
+            &id,
+            vec![AutoReply::ApiError(
+                json!({"error": "authentication_failed"}),
+            )],
+        );
+        env.runner.tick().await;
+        eventually(|| state(&env) == TokenState::Bad).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(env.fake.sim().starts(&id).len(), 1);
+        assert_eq!(ticket(&env, &id).status, Status::Working);
+        // The owner fixed the token: the owner's check says ok.
+        env.fake
+            .script("sandbox_list", vec![listed(&[("mh-p-app", "Ready")])]);
+        let h = env.runner.recheck_claude_token(P).await;
+        assert_eq!(h.state, TokenState::Ok, "{}", h.reason);
+        tokio::time::timeout(Duration::from_secs(900), env.runner.wait_idle())
+            .await
+            .expect("the run ends");
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        // A new process on the same conversation (it reads the new token), told to go on.
+        let starts = env.fake.sim().starts(&id);
+        assert_eq!(starts.len(), 2, "{starts:?}");
+        assert_eq!(
+            (&starts[1][3], starts[1][4].as_str()),
+            (&starts[0][3], "resume")
+        );
+        assert_eq!(renewals(&env, &id), 1);
+        assert!(
+            t.history
+                .iter()
+                .any(|h| h.text.contains("resumed with the renewed Claude login")),
+            "{:#?}",
+            t.history
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_login_error_with_a_token_that_passes_its_check_resumes_the_step() {
+        // The session held an old value: nothing pauses, the step goes on in a new process.
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake.script("claude_smoke", vec![smoke(0, OK_JSON, "")]);
+        env.fake.sim().replies(
+            &id,
+            vec![AutoReply::ApiError(
+                json!({"error": "authentication_error"}),
+            )],
+        );
+        env.runner.tick().await;
+        tokio::time::timeout(Duration::from_secs(900), env.runner.wait_idle())
+            .await
+            .expect("the run ends");
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert_eq!(env.fake.sim().starts(&id).len(), 2);
+        assert_eq!(renewals(&env, &id), 1);
+        assert_eq!(state(&env), TokenState::Ok);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_login_error_after_a_renewal_with_no_bad_check_between_waits() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake.script(
+            "claude_smoke",
+            vec![smoke(0, OK_JSON, ""), smoke(0, OK_JSON, "")],
+        );
+        let login = || AutoReply::ApiError(json!({"error": "authentication_error"}));
+        env.fake.sim().replies(&id, vec![login(), login()]);
+        env.runner.tick().await;
+        eventually(|| env.fake.smokes().len() == 2).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        // Renewed once; the second time it waits for the owner (no loop of restarts).
+        assert_eq!(env.fake.sim().starts(&id).len(), 2);
+        assert_eq!(renewals(&env, &id), 1);
+        assert_eq!(ticket(&env, &id).status, Status::Working);
+    }
+
+    /// Records what `osh mcp provider update` would be given.
+    #[derive(Default)]
+    struct Updates {
+        seen: std::sync::Mutex<Vec<(String, String)>>,
+        reply: std::sync::Mutex<Option<String>>,
+    }
+
+    struct UpdatesRef(Arc<Updates>);
+
+    impl millhouse::setup::guided::ProviderAdd for UpdatesRef {
+        fn add(&self, _: &str, _: &str) -> Result<(), String> {
+            Err("not used".into())
+        }
+        fn update(&self, name: &str, credential: &str) -> Result<(), String> {
+            self.0
+                .seen
+                .lock()
+                .unwrap()
+                .push((name.into(), credential.into()));
+            match self.0.reply.lock().unwrap().clone() {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        }
+    }
+
+    fn pasted(s: &str) -> millhouse::claude_login::Pasted {
+        millhouse::claude_login::Pasted::new(s.to_string())
+    }
+
+    fn on_osh() -> Result<Value, OshError> {
+        Ok(json!({"providers_existing": [{"provider": "claude-code", "type": "claude"}]}))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pasted_token_is_stored_then_checked_and_lifts_the_pause() {
+        use millhouse::claude_login::TokenStoreError;
+        let env = setup(1);
+        let up = Arc::new(Updates::default());
+        env.runner
+            .set_provider_update(Arc::new(UpdatesRef(up.clone())));
+        env.status.set_claude_token(P, bad());
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        // Refused before osh is asked: empty, a space inside, too long, another provider.
+        for (t, p) in [
+            ("  \n", P),
+            ("tok a", P),
+            (&*"a".repeat(513), P),
+            ("tok-test-value", "other"),
+        ] {
+            let e = env.runner.store_claude_token(p, &pasted(t)).await;
+            assert!(
+                matches!(
+                    e,
+                    Err(TokenStoreError::Invalid(_) | TokenStoreError::Unknown(_))
+                ),
+                "{t:?} {p}: {e:?}"
+            );
+        }
+        // osh does not have it.
+        env.fake.script(
+            "sandbox_options",
+            vec![Ok(json!({"providers_existing": []})), on_osh(), on_osh()],
+        );
+        let e = env
+            .runner
+            .store_claude_token(P, &pasted("tok-test-value"))
+            .await;
+        assert!(matches!(e, Err(TokenStoreError::Unknown(_))), "{e:?}");
+        assert!(up.seen.lock().unwrap().is_empty());
+        // osh refuses it: the error never holds the token, nothing changes.
+        *up.reply.lock().unwrap() = Some("osh: mcp: bad tok-test-value".into());
+        let e = env
+            .runner
+            .store_claude_token(P, &pasted(" tok-test-value\n"))
+            .await;
+        let Err(TokenStoreError::Failed(why)) = e else {
+            panic!("{e:?}")
+        };
+        assert!(!why.contains("tok-test-value"), "{why}");
+        assert_eq!(state(&env), TokenState::Bad);
+        // Stored (trimmed), then checked in a ready sandbox: ok lifts the pause.
+        *up.reply.lock().unwrap() = None;
+        env.fake
+            .script("sandbox_list", vec![listed(&[("mh-p-app", "Ready")])]);
+        env.fake.script("claude_smoke", vec![smoke(0, OK_JSON, "")]);
+        let h = env
+            .runner
+            .store_claude_token(P, &pasted("tok-test-value\n"))
+            .await
+            .unwrap();
+        assert_eq!(h.state, TokenState::Ok, "{}", h.reason);
+        assert_eq!(
+            up.seen.lock().unwrap().last().unwrap(),
+            &(P.to_string(), "tok-test-value".to_string())
+        );
+        assert_eq!(env.fake.smokes(), ["mh-p-app"]);
+        // The token never went to osh's MCP server (only to the CLI's stdin).
+        assert!(
+            !format!("{:?}", env.fake.calls()).contains("tok-test-value"),
+            "{:?}",
+            env.fake.calls()
+        );
+        tokio::time::timeout(Duration::from_secs(900), run_once(&env))
+            .await
+            .unwrap();
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_way_to_reach_osh_nothing_is_stored() {
+        use millhouse::claude_login::TokenStoreError;
+        let env = setup(1);
+        env.fake.script("sandbox_options", vec![on_osh()]);
+        let e = env
+            .runner
+            .store_claude_token(P, &pasted("tok-test-value"))
+            .await;
+        assert!(matches!(e, Err(TokenStoreError::Failed(_))), "{e:?}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_api_error_that_is_no_login_error_checks_nothing() {
         let env = setup(1);

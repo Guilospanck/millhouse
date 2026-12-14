@@ -576,6 +576,10 @@ pub fn router_with_remotes(
         .route("/events", get(events))
         .route("/runner", get(runner_status))
         .route(
+            "/claude-token",
+            post(store_claude_token).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/claude-token/check",
             post(check_claude_token).layer(DefaultBodyLimit::max(4096)),
         )
@@ -1985,6 +1989,37 @@ fn runner_json(s: &AppState) -> serde_json::Value {
 struct TokenCheckBody {
     #[serde(default)]
     provider: Option<String>,
+}
+
+/// A pasted Claude token: only in this body, zeroed when dropped, never logged or echoed.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaudeTokenBody {
+    #[serde(default)]
+    provider: Option<String>,
+    token: crate::claude_login::Pasted,
+}
+
+/// `POST /api/claude-token`: store a pasted token as the Claude provider's credential
+/// (`osh mcp provider update` on stdin), then check it; answers what the check found.
+/// This Mac's own: the board proxy never forwards it (a remote computer's token is
+/// pasted on that computer).
+async fn store_claude_token(
+    State(s): State<AppState>,
+    ApiJson(b): ApiJson<ClaudeTokenBody>,
+) -> Result<Json<crate::claude_login::TokenHealth>, ApiError> {
+    use crate::claude_login::{CLAUDE_PROVIDER, TokenStoreError as E};
+    let store = s
+        .runner
+        .token_storer()
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "the runner is not running"))?;
+    let provider = b.provider.unwrap_or_else(|| CLAUDE_PROVIDER.to_string());
+    match store(provider, b.token).await {
+        Ok(h) => Ok(Json(h)),
+        Err(E::Invalid(e)) => Err(ApiError::new(StatusCode::BAD_REQUEST, e)),
+        Err(E::Unknown(e)) => Err(ApiError::new(StatusCode::CONFLICT, e)),
+        Err(E::Failed(e)) => Err(ApiError::new(StatusCode::BAD_GATEWAY, e)),
+    }
 }
 
 /// `POST /api/claude-token/check`: the smoke test of the agents' Claude token now (the

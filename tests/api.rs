@@ -981,6 +981,103 @@ async fn runner_status_lists_claude_tokens_and_the_owner_can_check_again() {
 }
 
 #[tokio::test]
+async fn a_pasted_claude_token_goes_to_the_runner_and_never_comes_back() {
+    use millhouse::claude_login::{TokenHealth, TokenState, TokenStoreError};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(
+        dir.path().join("tickets"),
+        dir.path().join("ticket-numbers.toml"),
+        1024,
+    )
+    .unwrap();
+    let web = dir.path().join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    std::fs::write(web.join("index.html"), "x").unwrap();
+    let (changes, _) = broadcast::channel(16);
+    let status = RunnerStatus::default();
+    let app = router_with_status(
+        store,
+        TOKEN.to_string(),
+        web,
+        changes,
+        millhouse::mcp::HostPaths::default(),
+        status.clone(),
+    );
+    let paste = |body: &str| {
+        let mut r = req("POST", "/api/claude-token", Body::from(body.to_string()));
+        r.headers_mut()
+            .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        r
+    };
+    let body = r#"{"provider":"claude-code","token":"tok-test-value"}"#;
+    // No runner, nothing stored.
+    let (s, v) = send_json(&app, paste(body)).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let sn = seen.clone();
+    status.set_token_storer(Some(Arc::new(move |p, t| {
+        sn.lock().unwrap().push((p.clone(), t.expose().to_string()));
+        Box::pin(async move {
+            match t.expose() {
+                "tok-refused" => Err(TokenStoreError::Failed("osh refused it".into())),
+                "tok a" => Err(TokenStoreError::Invalid("no spaces".into())),
+                _ => Ok(TokenHealth {
+                    state: TokenState::Ok,
+                    checked_at: None,
+                    reason: "OK".into(),
+                    warn: false,
+                }),
+            }
+        })
+    })));
+    let (s, v) = send_json(&app, paste(body)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (v["state"].as_str(), v["reason"].as_str()),
+        (Some("ok"), Some("OK"))
+    );
+    assert!(!v.to_string().contains("tok-test-value"));
+    // The provider may be left out: the Claude one.
+    let (s, _) = send_json(&app, paste(r#"{"token":"tok-test-value"}"#)).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = send_json(&app, paste(r#"{"token":"tok a"}"#)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let (s, v) = send_json(&app, paste(r#"{"token":"tok-refused"}"#)).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{v}");
+    assert_eq!(v["error"], "osh refused it");
+    // Unknown fields, a missing token, and a body over 4096 bytes are refused.
+    let (s, _) = send_json(&app, paste(r#"{"token":"tok-x","x":1}"#)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = send_json(&app, paste(r#"{"provider":"claude-code"}"#)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    // A refused body never echoes the token.
+    for bad in [
+        r#"{"token":"tok-test-value","x":1}"#,
+        r#"{"token":["tok-test-value"]}"#,
+        r#"{"token":"tok-test-value""#,
+    ] {
+        let (s, v) = send_json(&app, paste(bad)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+        assert!(!v.to_string().contains("tok-test-value"), "{v}");
+    }
+    let (s, _) = send_json(
+        &app,
+        paste(&format!(r#"{{"token":"{}"}}"#, "a".repeat(5000))),
+    )
+    .await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(seen.lock().unwrap().len(), 4);
+    assert_eq!(
+        seen.lock().unwrap()[0],
+        ("claude-code".into(), "tok-test-value".into())
+    );
+    // The token route needs the server token like all of `/api`.
+    let mut r = paste(body);
+    r.headers_mut().remove(header::AUTHORIZATION);
+    assert_eq!(send(&app, r).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn runner_status_lists_chat() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(
