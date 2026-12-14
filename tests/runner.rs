@@ -13287,11 +13287,34 @@ mod migration {
         assert_eq!(count(&m, "kill-server"), 1);
         assert_eq!(marker.parked, std::slice::from_ref(&id));
         let other = queued_project(env, "mvd", &[]);
+        // A done ticket the runner worked on, due for its cleanup in the sandbox.
+        let finished = queued_project(env, "mvd", &[]);
+        env.store
+            .set_status(
+                &finished,
+                Status::Working,
+                Some("runner: started"),
+                "runner",
+            )
+            .unwrap();
+        env.store
+            .set_status(&finished, Status::Done, None, "owner")
+            .unwrap();
+        env.fake.script(
+            "sandbox_exec",
+            vec![Ok(json!({"exit_code": 0, "stdout": "", "stderr": ""}))],
+        );
         let applies = count(&m, "sandbox_apply");
+        let execs = count(&m, "sandbox_exec");
         env.runner.tick().await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(ticket(env, &other).status, Status::Queued);
         assert_eq!(count(&m, "sandbox_apply"), applies);
+        assert_eq!(count(&m, "sandbox_exec"), execs, "{:?}", log(&m));
+        assert!(
+            !comments(&ticket(env, &finished)).contains("cleaned up"),
+            "the cleanup waits for the move"
+        );
         // Nothing reaches into the sandbox meanwhile.
         assert!(matches!(
             env.runner.ensure_session(&id).await,
@@ -13302,6 +13325,7 @@ mod migration {
         assert_eq!(w.step, ImageStep::Done, "{w:?}");
         env.runner.tick().await;
         eventually(|| ticket(env, &other).status != Status::Queued).await;
+        eventually(|| comments(&ticket(env, &finished)).contains("cleaned up")).await;
     }
 
     #[tokio::test]
@@ -13467,6 +13491,29 @@ mod migration {
         assert_eq!(t.status, Status::Working);
         assert!(env.state.get(&id).is_some());
         assert_eq!(image_of(env, name), None);
+        // A stopped move still holds the sandbox: no ticket starts, no cleanup runs.
+        let other = queued_project(env, name, &[]);
+        let finished = queued_project(env, name, &[]);
+        env.store
+            .set_status(
+                &finished,
+                Status::Working,
+                Some("runner: started"),
+                "runner",
+            )
+            .unwrap();
+        env.store
+            .set_status(&finished, Status::Done, None, "owner")
+            .unwrap();
+        env.fake.script(
+            "sandbox_exec",
+            vec![Ok(json!({"exit_code": 0, "stdout": "", "stderr": ""}))],
+        );
+        env.runner.tick().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(ticket(env, &other).status, Status::Queued);
+        assert!(!comments(&ticket(env, &finished)).contains("cleaned up"));
+        env.store.unqueue(&other, "owner").unwrap();
         // The box offers only to go on.
         env.fake.sim().refuse_delete(None);
         let p = preview(env, name).await;
