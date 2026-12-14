@@ -4,6 +4,10 @@
 
 An agent-first ticketing system: you talk to your own Claude, which manages tickets through an MCP (Model Context Protocol) server, and a local board page shows the same data live. A runner hands queued tickets to a sandboxed agent (see "Runner" below).
 
+![The millhouse terminal app: projects and agents of every computer on the left and bottom, the selected project's board, an agent's live session and the ticket details](assets/tui.png)
+
+The terminal app with made-up data: this Mac and three other computers (one reached over ssh, one whose server is not running, one off), the board of the selected project, an agent's session and the ticket details.
+
 ## Install
 
 With Homebrew (macOS or Linux):
