@@ -151,6 +151,31 @@ describe('image box', () => {
     expect(w('done', false)).toBe("done: the sandbox's projects have the image mh-tc-1:latest")
     expect(w('delete', true)).toBe('deleting the sandbox…')
     expect(workLine({ step: 'x' } as never)).toBeNull()
+    // The steps of build and move.
+    expect(w('park', true)).toBe("stopping the sandbox's agents and closing its sessions…")
+    expect(w('export', true)).toBe("archiving the sandbox's home on this computer…")
+    expect(w('recreate', true)).toBe('creating the sandbox from mh-tc-1:latest…')
+    expect(w('import', false, 'the import failed: manifest differs')).toBe(
+      'stopped while unpacking the archive into the new sandbox: the import failed: manifest differs',
+    )
+    expect(w('resume', true)).toBe('starting the stopped agents again…')
+  })
+
+  it('y moves at once when the sandbox exists', () => {
+    const v = preview(true)
+    v.choices.unshift({
+      answer: 'build and move',
+      key: 'y',
+      steps: ['stop every agent of mh-p-bob (bob/T-0002); its open sessions close', 'archive /sandbox of mh-p-bob on this computer and check it'],
+      keeps: ['questions waiting for you'],
+      loses: ['anything installed outside /sandbox in mh-p-bob (system packages, /tmp)'],
+    })
+    const b = imageBox(v)!
+    const text = imageLines(b).join('\n')
+    expect(text).toContain('y Build and move')
+    expect(text).toContain('  2. archive /sandbox of mh-p-bob')
+    expect(imageHint(b).startsWith('y build and move · d delete and recreate')).toBe(true)
+    expect(imageKey(b, 'y').out).toEqual({ kind: 'confirm', answer: 'build and move' })
   })
 
   it('the project line says what the image is doing', () => {
@@ -174,6 +199,10 @@ describe('image box', () => {
     const l = sentLines({ started: true, answer: 'build', image: 'mh-tc-1:latest' })
     expect(l[0]).toBe('started: build')
     expect(l[1]).toContain('mh-tc-1:latest is being made')
+    expect(sentLines({ started: true, answer: 'build and move', sandbox: 'mh-p-bob', image: 'mh-tc-1:latest' })).toEqual([
+      'started: build and move',
+      "mh-p-bob's agents stop, its home moves into mh-p-bob made again from mh-tc-1:latest, then they go on where they were; the project shows each step",
+    ])
   })
 
   it('opens by itself once for a shown ticket that waits for an image, never in a session or over a box', () => {

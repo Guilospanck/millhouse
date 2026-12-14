@@ -78,8 +78,23 @@ export function workLine(w: ImageWork): string | null {
     case 'build':
       what = `building the image ${image}`
       break
+    case 'park':
+      what = "stopping the sandbox's agents and closing its sessions"
+      break
+    case 'export':
+      what = "archiving the sandbox's home on this computer"
+      break
     case 'delete':
       what = 'deleting the sandbox'
+      break
+    case 'recreate':
+      what = `creating the sandbox from ${image}`
+      break
+    case 'import':
+      what = 'unpacking the archive into the new sandbox'
+      break
+    case 'resume':
+      what = 'starting the stopped agents again'
       break
     case 'write':
       what = `writing ${image} into the project files`
@@ -108,8 +123,16 @@ export function sentLines(v: ImageConfirmed): string[] {
     return out
   }
   const image = clean(v.image ?? '')
+  const answer = clean(v.answer ?? '')
+  if (answer === 'build and move') {
+    const sandbox = clean(v.sandbox ?? '')
+    return [
+      `started: ${answer}`,
+      `${sandbox}'s agents stop, its home moves into ${sandbox} made again from ${image}, then they go on where they were; the project shows each step`,
+    ]
+  }
   return [
-    `started: ${clean(v.answer ?? '')}`,
+    `started: ${answer}`,
     `${image} is being made; the project shows each step, and the waiting tickets are queued once it is written`,
   ]
 }

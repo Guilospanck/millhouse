@@ -65,6 +65,21 @@ pub enum MoveStep {
     Imported,
 }
 
+impl MoveStep {
+    /// What is done once this step is.
+    pub fn label(self) -> &'static str {
+        match self {
+            MoveStep::Begun => "it began",
+            MoveStep::Built => "the image was built",
+            MoveStep::Parked => "the agents were stopped",
+            MoveStep::Exported => "the home was archived on this computer",
+            MoveStep::Deleted => "the old sandbox was deleted",
+            MoveStep::Recreated => "the new sandbox was created",
+            MoveStep::Imported => "the home was unpacked and checked",
+        }
+    }
+}
+
 /// A move's marker, `migrations/<sandbox>.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -996,14 +1011,9 @@ impl<T: OshTransport> Runner<T> {
     /// being removed or it is being moved already), then the work on a task of its own.
     pub(super) async fn start_move(&self, m: MoveMarker) -> Result<(), String> {
         let sandbox = m.sandbox.clone();
-        // Marked before the marker is written: a run that reads it at its next step sees it.
-        lock(&self.inner.moving).insert(sandbox.clone());
-        if let Err(e) = self.begin_marker(&m).await {
-            if !self.home().is_some_and(|h| has_marker(&h, &sandbox)) {
-                lock(&self.inner.moving).remove(&sandbox);
-            }
-            return Err(e);
-        }
+        // Marked moving only once the marker is written: a run admitted meanwhile is
+        // parked by the move like any other.
+        self.begin_marker(&m).await?;
         self.work(&sandbox, &m.tag, ImageStep::Build, true, None);
         if !self.spawn_move(sandbox.clone()) {
             return Err(format!("the image of {sandbox} is being made now"));

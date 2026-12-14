@@ -683,21 +683,21 @@ impl<T: OshTransport> Runner<T> {
         }
         let work = self.inner.status.image_work(&f.sandbox);
         let mut answers = vec![];
-        if let Some(m) = &f.marker {
+        if let Some(m) = f.marker.as_ref().filter(|_| !self.imaging(&f.sandbox)) {
             notes.push(format!(
                 "a move of {} to {} stopped after {}{}: confirm build and move to go on \
                  (nothing done is done again; the sandbox is never deleted twice)",
                 f.sandbox,
                 f.tag,
-                format!("{:?}", m.step).to_lowercase(),
+                m.step.label(),
                 m.error
                     .as_deref()
                     .map(|e| format!(" ({})", self.scrub_paths(e)))
                     .unwrap_or_default()
             ));
-            if !self.imaging(&f.sandbox) {
-                answers.push(ImageAnswer::BuildAndMove);
-            }
+            answers.push(ImageAnswer::BuildAndMove);
+        } else if f.marker.is_some() {
+            // The move runs now: its step is the work line.
         } else if !self.imaging(&f.sandbox) {
             if problem.is_none() {
                 if exists {

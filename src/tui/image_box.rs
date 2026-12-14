@@ -102,7 +102,12 @@ pub fn work_line(w: &Value) -> Option<String> {
     let image = clean(w.get("image").and_then(Value::as_str).unwrap_or(""));
     let what = match step {
         "build" => format!("building the image {image}"),
+        "park" => "stopping the sandbox's agents and closing its sessions".to_string(),
+        "export" => "archiving the sandbox's home on this computer".to_string(),
         "delete" => "deleting the sandbox".to_string(),
+        "recreate" => format!("creating the sandbox from {image}"),
+        "import" => "unpacking the archive into the new sandbox".to_string(),
+        "resume" => "starting the stopped agents again".to_string(),
         "write" => format!("writing {image} into the project files"),
         "requeue" => "queuing the tickets that waited for it".to_string(),
         "done" => format!("done: the sandbox's projects have the image {image}"),
@@ -139,8 +144,19 @@ pub fn sent_lines(v: &Value) -> Vec<String> {
         return out;
     }
     let image = clean(v["image"].as_str().unwrap_or(""));
+    let answer = clean(v["answer"].as_str().unwrap_or(""));
+    if answer == "build and move" {
+        let sandbox = clean(v["sandbox"].as_str().unwrap_or(""));
+        return vec![
+            format!("started: {answer}"),
+            format!(
+                "{sandbox}'s agents stop, its home moves into {sandbox} made again from \
+                 {image}, then they go on where they were; the project shows each step"
+            ),
+        ];
+    }
     vec![
-        format!("started: {}", clean(v["answer"].as_str().unwrap_or(""))),
+        format!("started: {answer}"),
         format!(
             "{image} is being made; the project shows each step, and the waiting tickets \
              are queued once it is written"
@@ -603,6 +619,55 @@ mod tests {
         );
         assert_eq!(w("delete", true, None), "deleting the sandbox…");
         assert!(work_line(&json!({"step": "x"})).is_none());
+        // The steps of build and move.
+        assert_eq!(
+            w("park", true, None),
+            "stopping the sandbox's agents and closing its sessions…"
+        );
+        assert_eq!(
+            w("export", true, None),
+            "archiving the sandbox's home on this computer…"
+        );
+        assert_eq!(
+            w("recreate", true, None),
+            "creating the sandbox from mh-tc-1:latest…"
+        );
+        assert_eq!(
+            w("import", false, Some("the import failed: manifest differs")),
+            "stopped while unpacking the archive into the new sandbox: the import failed: \
+             manifest differs"
+        );
+        assert_eq!(
+            w("resume", true, None),
+            "starting the stopped agents again…"
+        );
+    }
+
+    #[test]
+    fn y_moves_at_once_when_the_sandbox_exists() {
+        let mut v = preview(true);
+        v["choices"].as_array_mut().unwrap().insert(
+            0,
+            json!({"answer": "build and move", "key": "y",
+                "steps": ["stop every agent of mh-p-bob (bob/T-0002); its open sessions close",
+                          "archive /sandbox of mh-p-bob on this computer and check it"],
+                "keeps": ["questions waiting for you"],
+                "loses": ["anything installed outside /sandbox in mh-p-bob (system packages, /tmp)"]}),
+        );
+        let mut b = ImageBox::from_preview(&v).unwrap();
+        let text = b.lines().join("\n");
+        assert!(text.contains("y Build and move"), "{text}");
+        assert!(text.contains("  2. archive /sandbox of mh-p-bob"), "{text}");
+        assert!(
+            b.hint()
+                .starts_with("y build and move · d delete and recreate"),
+            "{}",
+            b.hint()
+        );
+        assert_eq!(
+            b.key(key(KeyCode::Char('y'))),
+            Out::Confirm("build and move".into())
+        );
     }
 
     #[test]
@@ -648,5 +713,13 @@ mod tests {
         let l = sent_lines(&json!({"started": true, "answer": "build", "image": "mh-tc-1:latest"}));
         assert_eq!(l[0], "started: build");
         assert!(l[1].contains("mh-tc-1:latest is being made"), "{l:?}");
+        let l = sent_lines(&json!({"started": true, "answer": "build and move",
+            "sandbox": "mh-p-bob", "image": "mh-tc-1:latest"}));
+        assert_eq!(l[0], "started: build and move");
+        assert_eq!(
+            l[1],
+            "mh-p-bob's agents stop, its home moves into mh-p-bob made again from \
+             mh-tc-1:latest, then they go on where they were; the project shows each step"
+        );
     }
 }

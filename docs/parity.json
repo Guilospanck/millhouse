@@ -486,12 +486,17 @@
       "web": "web/src/lib/claude-token-box.ts"
     },
     {
-      "rule": "image box (y build when no sandbox exists, d delete and recreate, n run without it, a refused answer says why, j/k scroll, esc closes; b in the toolchains box opens it; it opens by itself once for a shown ticket waiting for an image)",
+      "rule": "image box (y build when no sandbox exists, y build and move when it exists, d delete and recreate, n run without it, a refused answer says why, j/k scroll, esc closes; b in the toolchains box opens it; it opens by itself once for a shown ticket waiting for an image)",
       "rust": "src/tui/image_box.rs",
       "web": "web/src/lib/image-box.ts"
     },
     {
       "rule": "image box delete: d only arms delete and recreate; the sandbox's name is typed and enter sends it, another name says so and sends nothing, esc goes back to the answers; a refused delete or a preview without a sandbox name does not arm",
+      "rust": "src/tui/image_box.rs",
+      "web": "web/src/lib/image-box.ts"
+    },
+    {
+      "rule": "image box build and move: y sends it at once (the home moves along, nothing of /sandbox is lost); the sent lines say the agents stop and go on where they were; the work line names each step of the move (stopping the agents and closing the sessions, archiving the home, deleting, creating from the image, unpacking the archive, starting the agents again); a move that stopped offers only build and move, which goes on from the step reached",
       "rust": "src/tui/image_box.rs",
       "web": "web/src/lib/image-box.ts"
     },

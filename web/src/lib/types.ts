@@ -198,7 +198,7 @@ export interface ProjectEntry {
   image_work?: ImageWork | null
 }
 
-export type ImageStep = 'build' | 'delete' | 'write' | 'requeue' | 'done'
+export type ImageStep = 'build' | 'park' | 'export' | 'delete' | 'recreate' | 'import' | 'write' | 'resume' | 'requeue' | 'done'
 
 export interface ImageWork {
   sandbox: string
@@ -245,6 +245,7 @@ export interface ImagePreview {
 /** `POST /api/projects/{name}/image`: started (build, delete and recreate) or done (run without it). */
 export interface ImageConfirmed {
   answer?: string
+  sandbox?: string
   image?: string
   started?: boolean
   done?: boolean
