@@ -884,7 +884,88 @@ pub struct RunnerStatus(
     /// How to store a pasted token as a provider's credential, then check it; unset while
     /// the runner is not running.
     Arc<RwLock<Option<TokenStorer>>>,
+    /// The image flow's work per sandbox: running, or how the last one ended.
+    Arc<RwLock<BTreeMap<String, ImageWork>>>,
+    /// How to preview and confirm a project's image flow; unset while the runner is not
+    /// running.
+    Arc<RwLock<Option<ImageFlow>>>,
 );
+
+/// The step an image flow's work is at (or ended at).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageStep {
+    Build,
+    Delete,
+    Write,
+    Requeue,
+    Done,
+}
+
+impl ImageStep {
+    pub fn label(self) -> &'static str {
+        match self {
+            ImageStep::Build => "building the image",
+            ImageStep::Delete => "deleting the sandbox",
+            ImageStep::Write => "writing the image into the project files",
+            ImageStep::Requeue => "queuing the tickets that waited for it",
+            ImageStep::Done => "done",
+        }
+    }
+}
+
+/// An image flow's work on one sandbox, as `list_projects` shows it on each of its projects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ImageWork {
+    pub sandbox: String,
+    /// The owner's answer (`build`, `delete and recreate`).
+    pub answer: String,
+    /// The image's tag.
+    pub image: String,
+    pub step: ImageStep,
+    /// Whether it is still going: while it is, no ticket of the sandbox starts.
+    pub running: bool,
+    /// Why it stopped, when it failed; nothing past the step it names was done.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// What the image flow is asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageCall {
+    Preview {
+        project: String,
+    },
+    Confirm {
+        project: String,
+        code: String,
+        answer: String,
+    },
+}
+
+/// Why the image flow refused or failed a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageFail {
+    NotFound(String),
+    Invalid(String),
+    /// Something else is going on (a build, a removal, runs in the sandbox).
+    Busy(String),
+    Osh(String),
+}
+
+impl std::fmt::Display for ImageFail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ImageFail::NotFound(m)
+            | ImageFail::Invalid(m)
+            | ImageFail::Busy(m)
+            | ImageFail::Osh(m) => f.write_str(m),
+        }
+    }
+}
+
+pub type ImageFuture = Pin<Box<dyn Future<Output = Result<serde_json::Value, ImageFail>> + Send>>;
+pub type ImageFlow = Arc<dyn Fn(ImageCall) -> ImageFuture + Send + Sync>;
 
 /// A ticket's chat, as the board shows it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -973,6 +1054,8 @@ impl Default for RunnerStatus {
             Arc::new(watch::Sender::new(())),
             Arc::default(),
             Arc::new(RwLock::new(NO_RUN_LIMIT)),
+            Arc::default(),
+            Arc::default(),
             Arc::default(),
             Arc::default(),
             Arc::default(),
@@ -1336,6 +1419,35 @@ impl RunnerStatus {
         self.18.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Set (or, with `None`, drop) the image work of `sandbox`, and tell the watchers.
+    pub fn set_image_work(&self, sandbox: &str, w: Option<ImageWork>) {
+        let mut all = self.19.write().unwrap_or_else(|e| e.into_inner());
+        match w {
+            Some(w) => all.insert(sandbox.to_string(), w),
+            None => all.remove(sandbox),
+        };
+        drop(all);
+        self.5.send_replace(());
+    }
+
+    /// The image work of `sandbox`, running or ended.
+    pub fn image_work(&self, sandbox: &str) -> Option<ImageWork> {
+        self.19
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sandbox)
+            .cloned()
+    }
+
+    /// Set (or clear) the function that previews and confirms a project's image flow.
+    pub fn set_image_flow(&self, f: Option<ImageFlow>) {
+        *self.20.write().unwrap_or_else(|e| e.into_inner()) = f;
+    }
+
+    pub fn image_flow(&self) -> Option<ImageFlow> {
+        self.20.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub fn set_running(&self) {
         *self.0.write().unwrap_or_else(|e| e.into_inner()) = (true, None);
     }
@@ -1352,6 +1464,7 @@ impl RunnerStatus {
         self.set_project_teardown(None);
         self.set_token_checker(None);
         self.set_token_storer(None);
+        self.set_image_flow(None);
         self.set_live(None);
         *self.0.write().unwrap_or_else(|e| e.into_inner()) = (false, Some(reason.into()));
     }

@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod image;
+
 /// Where a toolchain lives once installed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,7 +93,9 @@ pub const CATALOG: &[Entry] = &[
         pin_file: &["rust-toolchain.toml"],
         group: Some("rust"),
         verify: &["cargo --version && cc --version"],
-        apt: &["build-essential", "pkg-config"],
+        // Debian's cargo (with rustc) so the image passes the run-time check by itself;
+        // a pinned `rust-toolchain.toml` is the agent's to install with rustup.
+        apt: &["build-essential", "cargo", "pkg-config"],
         why: "cargo needs a C linker (cc), which needs root",
     },
     Entry {
@@ -346,11 +350,16 @@ pub fn catalog_rows() -> Vec<CatalogRow> {
 }
 
 /// What a sandbox needs from its projects' files: the union of their toolchain ids in
-/// catalog order, and the image of the first project (by name) that has one.
+/// catalog order, and the image its projects agree on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Needs {
+    /// The one image the projects that have one name; `None` (the context's image) when
+    /// none has one or when they name different ones (`images_differ`).
     pub image: Option<String>,
     pub ids: Vec<&'static str>,
+    /// Two projects of the sandbox (a slug collision) name different images: neither is
+    /// taken, the context's image is used, and the image flow says so.
+    pub images_differ: bool,
 }
 
 /// `files` are the project files of one sandbox, in name order.
@@ -360,8 +369,13 @@ pub fn needs<'a>(
     let mut n = Needs::default();
     let mut ids: Vec<&str> = vec![];
     for (list, image) in files {
-        if n.image.is_none() {
-            n.image = image.map(str::to_string);
+        match (&n.image, image) {
+            (None, Some(i)) if !n.images_differ => n.image = Some(i.to_string()),
+            (Some(have), Some(i)) if have != i => {
+                n.image = None;
+                n.images_differ = true;
+            }
+            _ => {}
         }
         ids.extend(list.iter().map(|t| t.id.as_str()));
     }
@@ -810,6 +824,12 @@ pub mod ready {
         }
     }
 
+    /// Forget what was found in `sandbox` (it was deleted).
+    pub fn forget(sandbox: &str) {
+        let mut m = map().lock().unwrap_or_else(|e| e.into_inner());
+        m.remove(sandbox);
+    }
+
     pub fn of(sandbox: &str) -> BTreeSet<String> {
         let m = map().lock().unwrap_or_else(|e| e.into_inner());
         m.get(sandbox).cloned().unwrap_or_default()
@@ -995,8 +1015,15 @@ mod tests {
         let n = needs([(&a[..], None), (&b[..], Some("mh-tc-1:latest"))]);
         assert_eq!(n.ids, ["go", "zig", "node"]);
         assert_eq!(n.image.as_deref(), Some("mh-tc-1:latest"));
+        assert!(!n.images_differ);
+        // Two different images: neither is the sandbox's, so the context's image is used
+        // and the clash is told.
         let n = needs([(&a[..], Some("one")), (&b[..], Some("two"))]);
+        assert_eq!(n.image, None);
+        assert!(n.images_differ);
+        let n = needs([(&a[..], Some("one")), (&b[..], Some("one"))]);
         assert_eq!(n.image.as_deref(), Some("one"));
+        assert!(!n.images_differ);
     }
 
     #[test]

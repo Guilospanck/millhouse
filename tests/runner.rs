@@ -11984,3 +11984,583 @@ mod claude_token {
         assert!(env.status.claude_tokens().is_empty());
     }
 }
+
+mod image_flow {
+    //! The image flow without a copy: preview, confirm code, `build` with no sandbox,
+    //! `delete and recreate`, `run without it`. Every test has its own project name: the
+    //! `ready` registry is shared by the whole test process.
+    use super::*;
+    use millhouse::runner::ImagePreview;
+    use millhouse::runner_state::{ImageFail, ImageStep, KeptSession, TicketState};
+    use millhouse::toolchains::image as img;
+
+    const RUST: &str = "[[toolchains]]\nid = \"rust\"\nsource = \"owner\"\n";
+
+    fn rust_project<T: OshTransport>(env: &Env<T>, name: &str, extra: &str) {
+        project_file(
+            env,
+            name,
+            &format!("context = \"personal\"\n{CREATED}{extra}{RUST}"),
+        );
+    }
+
+    fn sandboxes(names: &[&str]) -> Result<Value, OshError> {
+        Ok(json!(
+            names
+                .iter()
+                .map(|n| json!({"name": n, "phase": "Ready"}))
+                .collect::<Vec<_>>()
+        ))
+    }
+
+    fn images(built: &[&str]) -> Result<Value, OshError> {
+        Ok(
+            json!({"images": built.iter().map(|t| json!({"image": t, "built": true})).collect::<Vec<_>>()}),
+        )
+    }
+
+    /// osh with `existing` sandboxes and `built` images; `image_build` answers each call
+    /// from `builds` (the last repeats).
+    fn osh(env: &Env, existing: &[&str], built: &[&str], builds: Vec<Result<Value, OshError>>) {
+        env.fake.script("sandbox_list", vec![sandboxes(existing)]);
+        env.fake.script("sandbox_options", vec![images(built)]);
+        env.fake.script("image_build", builds);
+    }
+
+    fn dry() -> Result<Value, OshError> {
+        Ok(json!({"image": "x", "built": false, "dockerfile": "x"}))
+    }
+
+    fn built_ok() -> Result<Value, OshError> {
+        Ok(json!({"image": "x", "built": true}))
+    }
+
+    /// The image the flow names for rust on the default context image.
+    fn rust_tag() -> String {
+        let d = img::dockerfile("claude-code:latest", &img::image_set(&["rust"])).unwrap();
+        img::tag(&img::image_name(&d))
+    }
+
+    /// A ticket of `project` blocked with `toolchain_image`.
+    fn blocked<T: OshTransport>(env: &Env<T>, project: &str) -> String {
+        let t = env
+            .store
+            .create(
+                NewTicket {
+                    title: "Build it".into(),
+                    project: project.into(),
+                    tags: vec![],
+                    description: "x".into(),
+                    priority: None,
+                },
+                "owner",
+            )
+            .unwrap();
+        env.store
+            .set_blocked_if(
+                &t.id,
+                t.status,
+                Some("needs a new image for rust"),
+                Some("toolchain_image"),
+                "runner",
+            )
+            .unwrap();
+        t.id
+    }
+
+    fn builds(env: &Env) -> Vec<Value> {
+        calls_of(&env.fake, "image_build")
+    }
+
+    fn real_builds(env: &Env) -> usize {
+        builds(env).iter().filter(|a| a["dry_run"] == false).count()
+    }
+
+    async fn finished(env: &Env, sandbox: &str) -> millhouse::runner_state::ImageWork {
+        eventually(|| env.status.image_work(sandbox).is_some_and(|w| !w.running)).await;
+        env.status.image_work(sandbox).unwrap()
+    }
+
+    fn image_of(env: &Env, name: &str) -> Option<String> {
+        millhouse::projects::read_project(&env.dir.path().join("projects"), name)
+            .unwrap()
+            .unwrap()
+            .image
+    }
+
+    async fn preview(env: &Env, p: &str) -> ImagePreview {
+        env.runner.image_preview(p).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_preview_with_no_sandbox_shows_the_whole_dockerfile_and_build_or_run_without() {
+        let env = setup(1);
+        rust_project(&env, "imga", "");
+        osh(&env, &[], &[], vec![dry()]);
+        let p = preview(&env, "imga").await;
+        assert_eq!(p.sandbox, "mh-p-imga");
+        assert!(!p.sandbox_exists);
+        assert_eq!(p.answers, ["build", "run without it"]);
+        assert_eq!(p.tag, rust_tag());
+        assert!(p.image.starts_with("mh-tc-"), "{}", p.image);
+        assert!(
+            p.dockerfile.contains("FROM claude-code:latest\n"),
+            "{}",
+            p.dockerfile
+        );
+        assert!(p.dockerfile.contains("build-essential cargo pkg-config"));
+        assert_eq!(p.verify, ["cargo --version && cc --version"]);
+        assert_eq!(p.needs.len(), 1);
+        assert_eq!(p.needs[0].id, "rust");
+        assert_eq!(p.confirm_code.len(), 8);
+        assert!(!p.built && !p.up_to_date);
+        // osh checked the text first, and built nothing.
+        let b = builds(&env);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0]["dry_run"], true);
+        assert_eq!(b[0]["dockerfile"], p.dockerfile);
+        assert_eq!(b[0]["name"], p.image);
+        let y = &p.choices[0];
+        assert_eq!((y.answer, y.key), ("build", "y"));
+        assert!(y.loses.is_empty(), "{:?}", y.loses);
+    }
+
+    #[tokio::test]
+    async fn build_with_no_sandbox_builds_writes_the_image_and_queues_the_blocked_tickets() {
+        let env = setup(1);
+        rust_project(&env, "imgb", "");
+        let id = blocked(&env, "imgb");
+        osh(&env, &[], &[], vec![dry(), built_ok()]);
+        let p = preview(&env, "imgb").await;
+        assert_eq!(p.waiting, std::slice::from_ref(&id));
+        let r = env
+            .runner
+            .image_confirm("imgb", &p.confirm_code, "build")
+            .await
+            .unwrap();
+        assert_eq!(r["started"], true);
+        let w = finished(&env, "mh-p-imgb").await;
+        assert_eq!(w.step, ImageStep::Done, "{w:?}");
+        assert_eq!(w.error, None);
+        assert_eq!(real_builds(&env), 1);
+        let b = builds(&env);
+        assert_eq!(b[1]["verify"], json!(["cargo --version && cc --version"]));
+        assert_eq!(image_of(&env, "imgb"), Some(rust_tag()));
+        assert_eq!(ticket(&env, &id).status, Status::Queued);
+        assert!(env.fake.sim().deleted().is_empty());
+        // The first run creates the sandbox from the new image.
+        script_run(&env.fake, done());
+        run_once(&env).await;
+        let applied = calls_of(&env.fake, "sandbox_apply");
+        assert_eq!(applied[0]["spec"]["image"], rust_tag());
+    }
+
+    #[tokio::test]
+    async fn an_image_already_built_is_not_built_or_checked_again() {
+        let env = setup(1);
+        rust_project(&env, "imgc", "");
+        osh(
+            &env,
+            &[],
+            &[&rust_tag()],
+            vec![Err(OshError::Bad("no build".into()))],
+        );
+        let p = preview(&env, "imgc").await;
+        assert!(p.built);
+        assert!(
+            p.choices[0].steps[0].contains("built already"),
+            "{:?}",
+            p.choices[0].steps
+        );
+        env.runner
+            .image_confirm("imgc", &p.confirm_code, "build")
+            .await
+            .unwrap();
+        let w = finished(&env, "mh-p-imgc").await;
+        assert_eq!(w.step, ImageStep::Done, "{w:?}");
+        assert!(builds(&env).is_empty());
+        assert_eq!(image_of(&env, "imgc"), Some(rust_tag()));
+    }
+
+    #[tokio::test]
+    async fn the_code_is_one_use_tied_to_the_preview_and_the_answer_must_be_offered() {
+        let env = setup(1);
+        rust_project(&env, "imgd", "");
+        osh(&env, &[], &[], vec![dry()]);
+        let refused = |r: Result<Value, ImageFail>| match r {
+            Err(ImageFail::Invalid(m)) => m,
+            other => panic!("{other:?}"),
+        };
+        let m = refused(env.runner.image_confirm("imgd", "nope", "build").await);
+        assert!(m.contains("confirm code"), "{m}");
+        let p = preview(&env, "imgd").await;
+        let m = refused(env.runner.image_confirm("imgd", "wrong", "build").await);
+        assert!(m.contains("confirm code"), "{m}");
+        let m = refused(
+            env.runner
+                .image_confirm("imgd", &p.confirm_code, "build")
+                .await,
+        );
+        assert!(m.contains("confirm code"), "the wrong try spent it: {m}");
+        // No sandbox: delete and recreate is not an answer.
+        let p = preview(&env, "imgd").await;
+        let m = refused(
+            env.runner
+                .image_confirm("imgd", &p.confirm_code, "delete and recreate")
+                .await,
+        );
+        assert!(m.contains("not an answer"), "{m}");
+        // The sandbox came meanwhile: the preview no longer holds.
+        let p = preview(&env, "imgd").await;
+        env.fake
+            .script("sandbox_list", vec![sandboxes(&["mh-p-imgd"])]);
+        let m = refused(
+            env.runner
+                .image_confirm("imgd", &p.confirm_code, "build")
+                .await,
+        );
+        assert!(m.contains("changed since the preview"), "{m}");
+        let p = preview(&env, "imgd").await;
+        let m = refused(
+            env.runner
+                .image_confirm("imgd", &p.confirm_code, "build and move")
+                .await,
+        );
+        assert!(m.contains("not available yet"), "{m}");
+        assert_eq!(real_builds(&env), 0);
+        assert!(env.fake.sim().deleted().is_empty());
+        assert_eq!(image_of(&env, "imgd"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_code_expires_after_five_minutes() {
+        let env = setup(1);
+        rust_project(&env, "imge", "");
+        osh(&env, &[], &[], vec![dry()]);
+        let p = preview(&env, "imge").await;
+        tokio::time::advance(Duration::from_secs(5 * 60)).await;
+        let r = env
+            .runner
+            .image_confirm("imge", &p.confirm_code, "build")
+            .await;
+        assert!(matches!(r, Err(ImageFail::Invalid(_))), "{r:?}");
+        assert_eq!(real_builds(&env), 0);
+    }
+
+    #[tokio::test]
+    async fn delete_and_recreate_names_what_is_lost_deletes_writes_and_queues() {
+        let env = setup(1);
+        rust_project(&env, "imgf", "");
+        let id = blocked(&env, "imgf");
+        env.state
+            .update_ticket(&id, |t: &mut TicketState| {
+                t.session = Some(KeptSession {
+                    id: "u-1".into(),
+                    step: "work".into(),
+                    cost_usd: 0.0,
+                    transcript: None,
+                    started: true,
+                })
+            })
+            .unwrap();
+        osh(&env, &["mh-p-imgf"], &[], vec![dry(), built_ok()]);
+        let p = preview(&env, "imgf").await;
+        assert!(p.sandbox_exists);
+        assert_eq!(p.answers, ["delete and recreate", "run without it"]);
+        let d = &p.choices[0];
+        assert_eq!((d.answer, d.key), ("delete and recreate", "d"));
+        assert!(d.refused.is_none());
+        let loses = d.loses.join("\n");
+        assert!(
+            loses.contains("everything in /sandbox of mh-p-imgf"),
+            "{loses}"
+        );
+        assert!(loses.contains("unpushed branch"), "{loses}");
+        assert!(loses.contains("Claude conversations"), "{loses}");
+        assert!(
+            loses.contains(&format!("1 kept session cannot be resumed: {id}")),
+            "{loses}"
+        );
+        env.runner
+            .image_confirm("imgf", &p.confirm_code, "delete and recreate")
+            .await
+            .unwrap();
+        let w = finished(&env, "mh-p-imgf").await;
+        assert_eq!(w.step, ImageStep::Done, "{w:?}");
+        assert_eq!(env.fake.sim().deleted(), ["mh-p-imgf"]);
+        assert_eq!(image_of(&env, "imgf"), Some(rust_tag()));
+        assert_eq!(ticket(&env, &id).status, Status::Queued);
+        assert_eq!(
+            env.state.ticket(&id).session,
+            None,
+            "its conversation is gone"
+        );
+        // No copy of any kind.
+        assert!(calls_of(&env.fake, "sandbox_export").is_empty());
+        assert!(calls_of(&env.fake, "sandbox_import").is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_and_recreate_is_refused_while_a_run_of_the_sandbox_lives() {
+        let env = setup(1);
+        rust_project(&env, "imgg", "");
+        let id = blocked(&env, "imgg");
+        env.state
+            .put(RunRecord {
+                ticket: id.clone(),
+                sandbox: "mh-p-imgg".into(),
+                stage: "work".into(),
+                job: None,
+                plan: None,
+                asked: None,
+                session: None,
+            })
+            .unwrap();
+        osh(&env, &["mh-p-imgg"], &[], vec![dry(), built_ok()]);
+        let p = preview(&env, "imgg").await;
+        let refused = p.choices[0].refused.clone().unwrap();
+        assert!(refused.contains(&id), "{refused}");
+        let r = env
+            .runner
+            .image_confirm("imgg", &p.confirm_code, "delete and recreate")
+            .await;
+        match r {
+            Err(ImageFail::Busy(m)) => assert!(m.contains(&id), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(env.fake.sim().deleted().is_empty());
+        assert_eq!(real_builds(&env), 0);
+        assert_eq!(image_of(&env, "imgg"), None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_build_deletes_nothing_and_writes_nothing() {
+        let env = setup(1);
+        rust_project(&env, "imgh", "");
+        osh(
+            &env,
+            &["mh-p-imgh"],
+            &[],
+            vec![
+                dry(),
+                Err(OshError::Refused("verify failed: cc --version".into())),
+            ],
+        );
+        let p = preview(&env, "imgh").await;
+        env.runner
+            .image_confirm("imgh", &p.confirm_code, "delete and recreate")
+            .await
+            .unwrap();
+        let w = finished(&env, "mh-p-imgh").await;
+        assert_eq!(w.step, ImageStep::Build);
+        assert!(
+            w.error.as_deref().unwrap().contains("verify failed"),
+            "{w:?}"
+        );
+        assert!(env.fake.sim().deleted().is_empty());
+        assert_eq!(image_of(&env, "imgh"), None);
+    }
+
+    #[tokio::test]
+    async fn a_build_that_times_out_says_osh_may_still_be_working() {
+        let env = setup(1);
+        rust_project(&env, "imgi", "");
+        osh(
+            &env,
+            &[],
+            &[],
+            vec![dry(), Err(OshError::TimedOut("call timed out".into()))],
+        );
+        let p = preview(&env, "imgi").await;
+        env.runner
+            .image_confirm("imgi", &p.confirm_code, "build")
+            .await
+            .unwrap();
+        let w = finished(&env, "mh-p-imgi").await;
+        assert!(
+            w.error
+                .as_deref()
+                .unwrap()
+                .contains("osh may still be working"),
+            "{w:?}"
+        );
+        assert_eq!(image_of(&env, "imgi"), None);
+        // Confirming again (a new code) repeats the build: osh resumes it.
+        env.fake.script("image_build", vec![dry(), built_ok()]);
+        let p = preview(&env, "imgi").await;
+        env.runner
+            .image_confirm("imgi", &p.confirm_code, "build")
+            .await
+            .unwrap();
+        eventually(|| {
+            env.status
+                .image_work("mh-p-imgi")
+                .is_some_and(|w| w.step == ImageStep::Done)
+        })
+        .await;
+        assert_eq!(image_of(&env, "imgi"), Some(rust_tag()));
+    }
+
+    #[tokio::test]
+    async fn run_without_it_ignores_the_toolchain_and_queues_the_tickets() {
+        let env = setup(1);
+        rust_project(&env, "imgj", "");
+        let id = blocked(&env, "imgj");
+        osh(&env, &["mh-p-imgj"], &[], vec![dry()]);
+        let p = preview(&env, "imgj").await;
+        let r = env
+            .runner
+            .image_confirm("imgj", &p.confirm_code, "run without it")
+            .await
+            .unwrap();
+        assert_eq!(r["done"], true);
+        assert_eq!(r["queued"], json!([id.clone()]));
+        let f = millhouse::projects::read_project(&env.dir.path().join("projects"), "imgj")
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.ignored, ["rust"]);
+        assert!(f.toolchains.is_empty());
+        assert_eq!(f.image, None);
+        assert_eq!(ticket(&env, &id).status, Status::Queued);
+        assert_eq!(real_builds(&env), 0);
+        assert!(env.fake.sim().deleted().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_image_already_written_and_built_says_building_again_changes_nothing() {
+        let env = setup(1);
+        rust_project(&env, "imgk", &format!("image = \"{}\"\n", rust_tag()));
+        osh(
+            &env,
+            &["mh-p-imgk"],
+            &[&rust_tag()],
+            vec![Err(OshError::Bad("x".into()))],
+        );
+        let p = preview(&env, "imgk").await;
+        assert!(p.up_to_date);
+        let notes = p.notes.join("\n");
+        assert!(notes.contains("building again changes nothing"), "{notes}");
+        assert_eq!(p.current_image.as_deref(), Some(rust_tag().as_str()));
+        assert!(builds(&env).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_dockerfile_offers_only_run_without_it() {
+        let env = setup(1);
+        rust_project(&env, "imgl", "");
+        osh(
+            &env,
+            &[],
+            &[],
+            vec![Err(OshError::Refused(
+                "an image named x already exists".into(),
+            ))],
+        );
+        let p = preview(&env, "imgl").await;
+        assert_eq!(p.answers, ["run without it"]);
+        assert!(p.problem.unwrap().contains("already exists"));
+    }
+
+    #[tokio::test]
+    async fn a_project_with_no_image_toolchain_has_nothing_to_build() {
+        let env = setup(1);
+        project_file(
+            &env,
+            "imgm",
+            &format!(
+                "context = \"personal\"\n{CREATED}[[toolchains]]\nid = \"go\"\nsource = \"owner\"\n"
+            ),
+        );
+        let r = env.runner.image_preview("imgm").await;
+        assert!(
+            matches!(r, Err(ImageFail::Invalid(ref m)) if m.contains("nothing to build")),
+            "{r:?}"
+        );
+        assert!(matches!(
+            env.runner.image_preview("nobody").await,
+            Err(ImageFail::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_shared_sandbox_with_two_images_uses_the_context_image_and_the_flow_writes_both() {
+        let env = setup(1);
+        // `img.n` and `img_n` share the sandbox mh-p-img-n.
+        rust_project(&env, "img.n", "image = \"mh-tc-aaaaaaaa:latest\"\n");
+        rust_project(&env, "img_n", "image = \"mh-tc-bbbbbbbb:latest\"\n");
+        let id = queued_project(&env, "img_n", &[]);
+        script_run(&env.fake, done());
+        env.fake.script("sandbox_list", vec![sandboxes(&[])]);
+        run_once(&env).await;
+        let applied = calls_of(&env.fake, "sandbox_apply");
+        assert_eq!(applied[0]["spec"]["name"], "mh-p-img-n");
+        assert_eq!(
+            applied[0]["spec"]["image"], "claude-code:latest",
+            "neither project's image"
+        );
+        let _ = ticket(&env, &id);
+        osh(&env, &[], &[], vec![dry(), built_ok()]);
+        let p = preview(&env, "img.n").await;
+        assert_eq!(p.projects, ["img.n", "img_n"]);
+        assert!(
+            p.notes.join("\n").contains("name different images"),
+            "{:?}",
+            p.notes
+        );
+        env.runner
+            .image_confirm("img.n", &p.confirm_code, "build")
+            .await
+            .unwrap();
+        finished(&env, "mh-p-img-n").await;
+        assert_eq!(image_of(&env, "img.n"), Some(rust_tag()));
+        assert_eq!(image_of(&env, "img_n"), Some(rust_tag()));
+    }
+
+    /// Holds `image_build` (a real build) until `open` is notified.
+    struct Gate {
+        fake: Arc<FakeTransport>,
+        open: Arc<tokio::sync::Notify>,
+    }
+
+    impl OshTransport for Gate {
+        async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+            if tool == "image_build" && args["dry_run"] == false {
+                self.open.notified().await;
+            }
+            self.fake.call(tool, args).await
+        }
+    }
+
+    #[tokio::test]
+    async fn while_the_image_is_made_no_ticket_of_the_sandbox_starts() {
+        let open = Arc::new(tokio::sync::Notify::new());
+        let o = open.clone();
+        let env = setup_transport(2, PERSONAL, move |fake, _| Gate { fake, open: o });
+        rust_project(&env, "imgo", "");
+        env.fake.script("sandbox_list", vec![sandboxes(&[])]);
+        env.fake.script("sandbox_options", vec![images(&[])]);
+        env.fake.script("image_build", vec![dry(), built_ok()]);
+        let p = env.runner.image_preview("imgo").await.unwrap();
+        env.runner
+            .image_confirm("imgo", &p.confirm_code, "build")
+            .await
+            .unwrap();
+        let id = queued_project(&env, "imgo", &[]);
+        script_run(&env.fake, done());
+        env.fake.script("sandbox_list", vec![sandboxes(&[])]);
+        env.runner.tick().await;
+        env.runner.wait_idle().await;
+        assert_eq!(ticket(&env, &id).status, Status::Queued);
+        assert!(calls_of(&env.fake, "sandbox_apply").is_empty());
+        open.notify_one();
+        eventually(|| {
+            env.status
+                .image_work("mh-p-imgo")
+                .is_some_and(|w| !w.running)
+        })
+        .await;
+        run_once(&env).await;
+        let applied = calls_of(&env.fake, "sandbox_apply");
+        assert_eq!(applied[0]["spec"]["image"], rust_tag());
+    }
+}

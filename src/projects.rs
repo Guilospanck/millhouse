@@ -166,6 +166,45 @@ pub fn add_detected(
     Ok(added)
 }
 
+/// Sets project `name`'s image to `tag` (the image flow). Blocking; read, changed and
+/// written under [`project_file_lock`], so a run's detection is never lost.
+pub fn set_image(dir: &Path, name: &str, tag: &str) -> Result<(), String> {
+    let _lock = project_file_lock();
+    let mut f = read_project(dir, name)?.ok_or_else(|| format!("no project named {name}"))?;
+    if f.image.as_deref() == Some(tag) {
+        return Ok(());
+    }
+    f.image = Some(tag.to_string());
+    write_project(dir, name, &f).map_err(|e| format!("project {name}: {}", e.kind()))
+}
+
+/// Takes `ids` off project `name`'s toolchains and puts them on its `ignored` list, so a
+/// detection never adds them again (the image flow's `run without it`). Returns the ids
+/// that were on the list; nothing is written when none was. Blocking; under
+/// [`project_file_lock`].
+pub fn ignore_toolchains(dir: &Path, name: &str, ids: &[&str]) -> Result<Vec<String>, String> {
+    let _lock = project_file_lock();
+    let mut f = read_project(dir, name)?.ok_or_else(|| format!("no project named {name}"))?;
+    let gone: Vec<String> = f
+        .toolchains
+        .iter()
+        .filter(|t| ids.contains(&t.id.as_str()))
+        .map(|t| t.id.clone())
+        .collect();
+    if gone.is_empty() {
+        return Ok(gone);
+    }
+    f.toolchains.retain(|t| !gone.contains(&t.id));
+    for id in &gone {
+        if !f.ignored.contains(id) {
+            f.ignored.push(id.clone());
+        }
+    }
+    f.ignored.sort();
+    write_project(dir, name, &f).map_err(|e| format!("project {name}: {}", e.kind()))?;
+    Ok(gone)
+}
+
 pub fn write_project(dir: &Path, name: &str, p: &ProjectFile) -> io::Result<()> {
     if !valid_name(name) {
         return Err(io::Error::new(
@@ -1487,6 +1526,79 @@ mod tests {
             let back = read_project(d.path(), "bob").unwrap().unwrap();
             assert_eq!(back.toolchains.len(), ids.len(), "{:?}", back.toolchains);
         }
+    }
+
+    #[test]
+    fn set_image_writes_only_the_image_and_races_no_detection() {
+        let d = tempfile::tempdir().unwrap();
+        let mut f = pf();
+        f.toolchains = vec![ProjectToolchain {
+            id: "rust".into(),
+            source: toolchains::Source::Owner,
+            found_in: vec![],
+        }];
+        write_project(d.path(), "bob", &f).unwrap();
+        let dir = d.path().to_path_buf();
+        let detect = std::thread::spawn(move || {
+            let found = vec![toolchains::Found {
+                id: "go",
+                strong: true,
+                found_in: vec![],
+            }];
+            add_detected(&dir, "bob", &found)
+        });
+        set_image(d.path(), "bob", "mh-tc-1a2b3c4d:latest").unwrap();
+        detect.join().unwrap().unwrap();
+        let back = read_project(d.path(), "bob").unwrap().unwrap();
+        assert_eq!(back.image.as_deref(), Some("mh-tc-1a2b3c4d:latest"));
+        assert_eq!(back.toolchains.len(), 2, "{:?}", back.toolchains);
+        assert!(set_image(d.path(), "nobody", "x:latest").is_err());
+    }
+
+    #[test]
+    fn ignore_toolchains_drops_them_and_keeps_them_from_coming_back() {
+        let d = tempfile::tempdir().unwrap();
+        let mut f = pf();
+        f.toolchains = vec![
+            ProjectToolchain {
+                id: "rust".into(),
+                source: toolchains::Source::Detected,
+                found_in: vec!["Cargo.toml".into()],
+            },
+            ProjectToolchain {
+                id: "c".into(),
+                source: toolchains::Source::Owner,
+                found_in: vec![],
+            },
+            ProjectToolchain {
+                id: "go".into(),
+                source: toolchains::Source::Owner,
+                found_in: vec![],
+            },
+        ];
+        write_project(d.path(), "bob", &f).unwrap();
+        let gone = ignore_toolchains(d.path(), "bob", &["rust", "c", "zig"]).unwrap();
+        assert_eq!(gone, ["rust", "c"]);
+        let back = read_project(d.path(), "bob").unwrap().unwrap();
+        assert_eq!(back.ignored, ["c", "rust"]);
+        let ids: Vec<&str> = back.toolchains.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["go"]);
+        // A detection afterwards adds neither again.
+        let found: Vec<toolchains::Found> = ["rust", "c"]
+            .iter()
+            .map(|id| toolchains::Found {
+                id,
+                strong: true,
+                found_in: vec![],
+            })
+            .collect();
+        assert!(add_detected(d.path(), "bob", &found).unwrap().is_empty());
+        // Nothing to drop writes nothing new.
+        assert!(
+            ignore_toolchains(d.path(), "bob", &["zig"])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

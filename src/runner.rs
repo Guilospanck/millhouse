@@ -26,8 +26,9 @@ use crate::playbooks::{self, PlaybookFile};
 use crate::pricing::is_usage_limit;
 use crate::projects::{PROJECTS_DIR, ProjectFile, check_repo_url, read_project};
 use crate::runner_state::{
-    Asked, Chat, ImageRef, KeptSession, Message, Mode, Queued, RunRecord, RunnerState,
-    RunnerStatus, SessionRun, StepProgress, StepTime, Teardown, TicketState, WaitReason,
+    Asked, Chat, ImageCall, ImageFail, ImageRef, KeptSession, Message, Mode, Queued, RunRecord,
+    RunnerState, RunnerStatus, SessionRun, StepProgress, StepTime, Teardown, TicketState,
+    WaitReason,
 };
 use crate::session_ctl::{
     Control, NEXT_COMMAND, NEXT_COMMAND_PLUGIN, REPORTER_VERSION, SessionCtl, Start, events_path,
@@ -84,6 +85,9 @@ const PAUSE_MAX: Duration = Duration::from_secs(60 * 60);
 const PANIC_TEXT_CHARS: usize = 200;
 /// The tag of a project's first ticket: its failed `prepare` step gets `setup_hint`.
 pub use crate::projects::SETUP_TAG;
+
+mod image_flow;
+pub use image_flow::{ImageAnswer, ImageChoice, ImagePreview};
 
 /// What the reason of a `setup` ticket's failed `prepare` step ends with: a clone failure
 /// cannot be told apart from others, and a token limited to selected repositories is the
@@ -953,6 +957,10 @@ struct Inner<T: OshTransport> {
     token_checks: Mutex<HashMap<String, Arc<TokenGate>>>,
     /// Hands a pasted Claude token to osh (`osh mcp provider update`); none stores nothing.
     provider_update: Mutex<Option<Arc<dyn crate::setup::guided::ProviderAdd>>>,
+    /// Sandboxes whose image flow work runs now: no ticket of theirs is admitted.
+    imaging: Mutex<HashSet<String>>,
+    /// The confirm code of each project's latest image preview, in memory only.
+    image_codes: Mutex<HashMap<String, image_flow::Code>>,
 }
 
 /// A provider's token check in progress is waited for, not repeated: `finished` counts
@@ -1319,6 +1327,8 @@ impl<T: OshTransport> Runner<T> {
                 typers: Default::default(),
                 token_checks: Default::default(),
                 provider_update: Default::default(),
+                imaging: Default::default(),
+                image_codes: Default::default(),
                 create_wait: extras.create_wait,
             }),
         }
@@ -1714,6 +1724,8 @@ impl<T: OshTransport> Runner<T> {
         let mut queued = self.tickets_in(Status::Queued).await;
         // A project being removed gets no run: its tickets stay queued until they are deleted.
         queued.retain(|t| !self.removing_ticket(t));
+        // Nor does one whose sandbox's image is being made: they start once it is written.
+        queued.retain(|t| !self.imaging_ticket(t));
         // A context paused by Claude's usage limit, or whose agents' Claude token is not
         // accepted, gets no new tickets.
         queued.retain(|t| {
@@ -1800,6 +1812,10 @@ impl<T: OshTransport> Runner<T> {
                     }
                     v
                 });
+            // A sandbox whose image is being made may be deleted any moment: later.
+            if candidates.iter().any(|n| self.imaging(n)) {
+                continue;
+            }
             let found = candidates.iter().find(|n| sandboxes.contains(*n)).cloned();
             let sandbox = found.clone().unwrap_or_else(|| candidates[0].clone());
             // The owner may have reopened the ticket, or a run may have claimed it, since
@@ -3753,10 +3769,6 @@ impl<T: OshTransport> Runner<T> {
                 p
             }
         };
-        let mut spec = Self::sandbox_spec(&sandbox, ctx, repo_url, &self.sandbox_needs(&sandbox));
-        if let Some(share) = &share {
-            spec["share"] = json!({ "path": share.to_string_lossy(), "rw": false });
-        }
         let created = loop {
             if let Err(end) = self.wait_created(&t.id, &sandbox).await {
                 return end;
@@ -3771,6 +3783,12 @@ impl<T: OshTransport> Runner<T> {
                 drop(one);
                 self.drop_apply_lock(&sandbox, applying);
                 continue;
+            }
+            // Read under the lock: the image flow writes a new image under it.
+            let mut spec =
+                Self::sandbox_spec(&sandbox, ctx, repo_url, &self.sandbox_needs(&sandbox));
+            if let Some(share) = &share {
+                spec["share"] = json!({ "path": share.to_string_lossy(), "rw": false });
             }
             let r = self.inner.osh.create_sandbox(spec.clone()).await;
             if matches!(r, Err(OshError::TimedOut(_))) {
@@ -7792,6 +7810,22 @@ pub async fn start_with<T: OshTransport, F: OshTransport>(
                     sandbox,
                     shared,
                 } => r.forget_project(&project, &sandbox, shared).await,
+            }
+        })
+    })));
+    let imaging = runner.clone();
+    status.set_image_flow(Some(Arc::new(move |call| {
+        let r = imaging.clone();
+        Box::pin(async move {
+            match call {
+                ImageCall::Preview { project } => r.image_preview(&project).await.and_then(|p| {
+                    serde_json::to_value(p).map_err(|e| ImageFail::Invalid(e.to_string()))
+                }),
+                ImageCall::Confirm {
+                    project,
+                    code,
+                    answer,
+                } => r.image_confirm(&project, &code, &answer).await,
             }
         })
     })));

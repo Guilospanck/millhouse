@@ -141,7 +141,8 @@ impl HttpTransport {
 
     /// How long a call of `tool` may wait for its answer.
     fn call_timeout(&self, tool: &str) -> Duration {
-        if tool == "sandbox_apply" {
+        // Both may build an image first, which takes minutes.
+        if tool == "sandbox_apply" || tool == "image_build" {
             self.create_timeout
         } else {
             self.call_timeout
@@ -397,6 +398,33 @@ impl<T: OshTransport> OshClient<T> {
     /// `sandbox_options`: the images, providers and toolchains a sandbox spec may name.
     pub async fn sandbox_options(&self) -> Result<Value, OshError> {
         self.transport.call("sandbox_options", json!({})).await
+    }
+
+    /// Whether osh's image `tag` is built (`sandbox_options`' `images[]{image, built}`);
+    /// `None` when osh lists no such image (no Dockerfile of it yet).
+    pub async fn image_built(&self, tag: &str) -> Result<Option<bool>, OshError> {
+        let v = self.sandbox_options().await?;
+        Ok(v["images"].as_array().and_then(|list| {
+            list.iter()
+                .find(|i| i["image"].as_str() == Some(tag))
+                .map(|i| i["built"].as_bool() == Some(true))
+        }))
+    }
+
+    /// `image_build`: builds osh's image `name` from `dockerfile` and runs `verify` in it,
+    /// or with `dry_run` only checks the text. A build blocks for as long as it takes (the
+    /// long call limit); a repeat of the same name and text resumes one cut short, and
+    /// osh refuses a second build of a name while one runs.
+    pub async fn image_build(
+        &self,
+        name: &str,
+        dockerfile: &str,
+        verify: &[String],
+        dry_run: bool,
+    ) -> Result<Value, OshError> {
+        let args = json!({"name": name, "dockerfile": dockerfile, "verify": verify,
+                          "dry_run": dry_run});
+        self.transport.call("image_build", args).await
     }
 
     /// `sandbox_apply`: osh's reply, whose `action` is `created`, or `unchanged` for an
@@ -883,6 +911,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn image_built_reads_the_images_of_sandbox_options() {
+        let t = FakeTransport::new();
+        t.script(
+            "sandbox_options",
+            vec![Ok(json!({"images": [
+                {"image": "claude-code:latest", "built": true},
+                {"image": "mh-tc-1a2b3c4d:latest", "built": false},
+            ]}))],
+        );
+        let c = client(t);
+        assert_eq!(
+            c.image_built("claude-code:latest").await.unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            c.image_built("mh-tc-1a2b3c4d:latest").await.unwrap(),
+            Some(false)
+        );
+        assert_eq!(c.image_built("mh-tc-ffffffff:latest").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn image_build_sends_name_text_verify_and_dry_run() {
+        let t = FakeTransport::new();
+        t.script(
+            "image_build",
+            vec![Ok(json!({"image": "mh-tc-1:latest", "built": true}))],
+        );
+        let c = client(t);
+        let v = c
+            .image_build("mh-tc-1", "FROM x\n", &["cc --version".into()], false)
+            .await
+            .unwrap();
+        assert_eq!(v["built"], true);
+        assert_eq!(
+            c.transport.calls(),
+            vec![(
+                "image_build".into(),
+                json!({"name": "mh-tc-1", "dockerfile": "FROM x\n",
+                       "verify": ["cc --version"], "dry_run": false})
+            )]
+        );
+    }
+
+    #[tokio::test]
     async fn create_sandbox_calls_sandbox_apply_with_spec() {
         let t = FakeTransport::new();
         t.script("sandbox_apply", vec![Ok(json!({"ok": true}))]);
@@ -977,10 +1050,9 @@ mod tests {
     #[test]
     fn sandbox_creation_gets_twenty_minutes_other_calls_two() {
         let t = HttpTransport::connect("http://127.0.0.1:1/mcp", "tok").unwrap();
-        assert_eq!(
-            t.call_timeout("sandbox_apply"),
-            Duration::from_secs(20 * 60)
-        );
+        for tool in ["sandbox_apply", "image_build"] {
+            assert_eq!(t.call_timeout(tool), Duration::from_secs(20 * 60), "{tool}");
+        }
         for tool in [
             "sandbox_exec",
             "job_status",
