@@ -1721,3 +1721,62 @@ async fn set_toolchains_refuses_unknown_ids_unknown_projects_and_removal() {
         Err(ProjectError::Removing(_))
     ));
 }
+
+/// A move marker (`build and move`) for sandbox `sandbox` of `project` in `t`'s home.
+fn moving(t: &T, project: &str, sandbox: &str) {
+    use millhouse::runner::migration::{MoveMarker, MoveStep, write_marker};
+    write_marker(
+        t.path(),
+        &MoveMarker {
+            sandbox: sandbox.into(),
+            project: project.into(),
+            projects: vec![project.into()],
+            context: Context::Personal,
+            image: "mh-tc-1".into(),
+            tag: "mh-tc-1:latest".into(),
+            dockerfile: "FROM a\n".into(),
+            verify: vec![],
+            ids: vec!["rust".into()],
+            step: MoveStep::Exported,
+            parked: vec![],
+            archive: Some("/osh/transfers/a.tar".into()),
+            manifest: Some("a".repeat(64)),
+            files: None,
+            bytes: None,
+            error: None,
+            started_at: time::OffsetDateTime::UNIX_EPOCH,
+        },
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_project_whose_sandbox_is_being_moved_cannot_be_removed() {
+    let (t, hooks) = removal_setup(true);
+    bob(&t);
+    let code = code(&t, "bob").await;
+    moving(&t, "bob", "mh-p-bob");
+    match t.p.removal_preview("bob").await {
+        Err(ProjectError::Busy(m)) => assert!(m.contains("being moved"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    match t.p.remove("bob", "bob", &code).await {
+        Err(ProjectError::Busy(m)) => assert!(m.contains("mh-p-bob"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    // Nothing began: no marker, no teardown, the files stay.
+    assert!(!removing_path(&t.dir, "bob").exists());
+    assert!(hooks.calls().is_empty());
+    assert!(t.dir.join("bob.toml").exists());
+}
+
+#[tokio::test]
+async fn the_agent_setup_refresh_skips_a_sandbox_being_moved() {
+    let (t, _a, _d) = refresh_setup();
+    register(&t, "foo", Context::Personal);
+    moving(&t, "foo", "mh-p-foo");
+    match t.p.refresh_agent_setup("foo", &names(&["mh-p-foo"])).await {
+        Err(ProjectError::Busy(m)) => assert!(m.contains("the sandbox is being moved"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+}

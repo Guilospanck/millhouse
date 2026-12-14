@@ -344,6 +344,8 @@ pub struct SessionSim {
     exec_failed: Mutex<usize>,
     /// The sandbox names deleted so far, in order.
     deleted: Mutex<Vec<String>>,
+    /// The sandboxes whose tmux server was killed (`tmux kill-server`), in order.
+    server_kills: Mutex<Vec<String>>,
 }
 
 fn exec_reply(code: i64, stdout: &str, stderr: &str) -> Result<Value, OshError> {
@@ -546,6 +548,28 @@ impl SessionSim {
         self.deleted.lock().unwrap().clone()
     }
 
+    /// The sandboxes whose tmux server was killed (every session in them ended), in order.
+    pub fn server_kills(&self) -> Vec<String> {
+        self.server_kills.lock().unwrap().clone()
+    }
+
+    /// The flat names of the tickets the sim knows in sandbox `name` (either context).
+    fn tickets_in(&self, name: &str) -> Vec<String> {
+        let keys: Vec<String> = self.tickets.lock().unwrap().keys().cloned().collect();
+        keys.into_iter()
+            .filter(|key| {
+                crate::ticket_id::TicketId::from_flat(key).is_some_and(|id| {
+                    [
+                        crate::ticket::Context::Personal,
+                        crate::ticket::Context::Work,
+                    ]
+                    .into_iter()
+                    .any(|c| crate::runner::sandbox_name(c, &id.project) == name)
+                })
+            })
+            .collect()
+    }
+
     /// How many times `tmux kill-session` ended the ticket's session.
     pub fn kills(&self, ticket: &str) -> usize {
         self.with(ticket, |t| t.kills)
@@ -661,24 +685,12 @@ impl SessionSim {
                     return Some(Err(OshError::Refused(m)));
                 }
                 let name = args["name"].as_str().unwrap_or("").to_string();
-                let keys: Vec<String> = self.tickets.lock().unwrap().keys().cloned().collect();
-                for key in keys {
-                    let Some(id) = crate::ticket_id::TicketId::from_flat(&key) else {
-                        continue;
-                    };
-                    let ours = [
-                        crate::ticket::Context::Personal,
-                        crate::ticket::Context::Work,
-                    ]
-                    .into_iter()
-                    .any(|c| crate::runner::sandbox_name(c, &id.project) == name);
-                    if ours {
-                        self.with(&key, |t| {
-                            t.alive = false;
-                            t.tail = None;
-                            t.stop_due = false;
-                        });
-                    }
+                for key in self.tickets_in(&name) {
+                    self.with(&key, |t| {
+                        t.alive = false;
+                        t.tail = None;
+                        t.stop_due = false;
+                    });
                 }
                 let mut deleted = self.deleted.lock().unwrap();
                 let first = !deleted.contains(&name);
@@ -724,6 +736,17 @@ impl SessionSim {
                 }
                 let alive = self.with(ticket, |t| t.alive);
                 Some(exec_reply(if alive { 0 } else { 1 }, "", ""))
+            }
+            ["tmux", "kill-server"] => {
+                let name = args["name"].as_str().unwrap_or("").to_string();
+                for key in self.tickets_in(&name) {
+                    self.with(&key, |t| {
+                        t.alive = false;
+                        t.stop_due = false;
+                    });
+                }
+                self.server_kills.lock().unwrap().push(name);
+                Some(exec_reply(0, "", ""))
             }
             ["tmux", "kill-session", "-t", target] => {
                 let ticket = target.strip_prefix('=')?;

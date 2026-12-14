@@ -4276,7 +4276,7 @@ mod playbooks {
         let p = env.runner.image_preview("app").await.unwrap();
         assert_eq!(p.sandbox, sandbox);
         assert_eq!(p.waiting, std::slice::from_ref(&id));
-        let d = &p.choices[0];
+        let d = &p.choices[1];
         assert_eq!(d.answer, "delete and recreate");
         assert_eq!(d.refused, None);
         env.runner
@@ -12367,13 +12367,15 @@ mod image_flow {
                 .await,
         );
         assert!(m.contains("changed since the preview"), "{m}");
+        // No sandbox: build and move was not offered either.
+        env.fake.script("sandbox_list", vec![sandboxes(&[])]);
         let p = preview(&env, "imgd").await;
         let m = refused(
             env.runner
                 .image_confirm("imgd", &p.confirm_code, "build and move")
                 .await,
         );
-        assert!(m.contains("not available yet"), "{m}");
+        assert!(m.contains("was not offered"), "{m}");
         assert_eq!(real_builds(&env), 0);
         assert!(env.fake.sim().deleted().is_empty());
         assert_eq!(image_of(&env, "imgd"), None);
@@ -12413,8 +12415,11 @@ mod image_flow {
         osh(&env, &["mh-p-imgf"], &[], vec![dry(), built_ok()]);
         let p = preview(&env, "imgf").await;
         assert!(p.sandbox_exists);
-        assert_eq!(p.answers, ["delete and recreate", "run without it"]);
-        let d = &p.choices[0];
+        assert_eq!(
+            p.answers,
+            ["build and move", "delete and recreate", "run without it"]
+        );
+        let d = &p.choices[1];
         assert_eq!((d.answer, d.key), ("delete and recreate", "d"));
         assert!(d.refused.is_none());
         let loses = d.loses.join("\n");
@@ -12465,7 +12470,7 @@ mod image_flow {
             .unwrap();
         osh(&env, &["mh-p-imgg"], &[], vec![dry(), built_ok()]);
         let p = preview(&env, "imgg").await;
-        let refused = p.choices[0].refused.clone().unwrap();
+        let refused = p.choices[1].refused.clone().unwrap();
         assert!(refused.contains(&id), "{refused}");
         let r = env
             .runner
@@ -12903,5 +12908,913 @@ mod image_flow {
         run_once(&env).await;
         let applied = calls_of(&env.fake, "sandbox_apply");
         assert_eq!(applied[0]["spec"]["image"], rust_tag());
+    }
+}
+
+mod migration {
+    //! The migration with a copy (`build and move`): the marker per sandbox, parking runs
+    //! and closing sessions, export, delete, recreate, import, resume, and a failure or a
+    //! restart at each step. Every test has its own project name: the `ready` registry is
+    //! shared by the whole test process.
+    use super::*;
+    use millhouse::runner::ImagePreview;
+    use millhouse::runner::migration::{
+        MoveMarker, MoveStep, has_marker, marker_path, read_marker, write_marker,
+    };
+    use millhouse::runner_state::{ImageFail, ImageStep, ImageWork};
+    use millhouse::toolchains::image as img;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+
+    const SUM: &str = "5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e";
+
+    /// The fake's calls as one ordered log (the session sim's included, which `calls()`
+    /// leaves out), and a freeze: from the first call named `freeze` on, every call hangs
+    /// (the process is gone, its last saves on disk). A call `gate` names waits for `open`.
+    struct Moves {
+        fake: Arc<FakeTransport>,
+        log: Arc<Mutex<Vec<String>>>,
+        /// The call that freezes the process, and how many of it go through first.
+        freeze: Option<(&'static str, usize)>,
+        gone: Arc<AtomicBool>,
+        /// Only the first call of this name waits for the gate.
+        gate: Option<(&'static str, Arc<tokio::sync::Notify>)>,
+        seen: Arc<Mutex<std::collections::HashMap<String, usize>>>,
+    }
+
+    fn name_of(tool: &str, args: &Value) -> String {
+        let a = &args["argv"];
+        if tool == "sandbox_exec" && a[0] == "tmux" && a[1] == "kill-server" {
+            return "kill-server".into();
+        }
+        if tool == "image_build" && args["dry_run"] == true {
+            return "image_build dry".into();
+        }
+        tool.to_string()
+    }
+
+    impl OshTransport for Moves {
+        async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+            let name = name_of(tool, &args);
+            let n = {
+                let mut seen = self.seen.lock().unwrap();
+                let n = seen.entry(name.clone()).or_default();
+                *n += 1;
+                *n
+            };
+            let frozen = self
+                .freeze
+                .is_some_and(|(f, skip)| f == name.as_str() && n > skip);
+            if frozen || self.gone.load(Ordering::SeqCst) {
+                self.gone.store(true, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            }
+            if let Some((g, open)) = &self.gate
+                && *g == name
+                && n == 1
+            {
+                open.notified().await;
+            }
+            self.log.lock().unwrap().push(name);
+            self.fake.call(tool, args).await
+        }
+    }
+
+    struct M {
+        env: Env<Moves>,
+        log: Arc<Mutex<Vec<String>>>,
+        gone: Arc<AtomicBool>,
+        open: Arc<tokio::sync::Notify>,
+    }
+
+    fn mk(freeze: Option<(&'static str, usize)>, gate: Option<&'static str>, max: usize) -> M {
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
+        let gone = Arc::new(AtomicBool::new(false));
+        let open = Arc::new(tokio::sync::Notify::new());
+        let (l, g, o) = (log.clone(), gone.clone(), open.clone());
+        let env = setup_transport(max, PERSONAL, move |fake, _| Moves {
+            fake,
+            log: l,
+            freeze,
+            gone: g,
+            gate: gate.map(|t| (t, o)),
+            seen: Arc::default(),
+        });
+        env.runner.set_move_wait(Duration::from_secs(2));
+        env.runner
+            .set_gone_wait(Duration::from_millis(300), Duration::from_millis(10));
+        M {
+            env,
+            log,
+            gone,
+            open,
+        }
+    }
+
+    const RUST: &str = "[[toolchains]]\nid = \"rust\"\nsource = \"owner\"\n";
+
+    fn plain<T: OshTransport>(env: &Env<T>, name: &str) {
+        project_file(env, name, &format!("context = \"personal\"\n{CREATED}"));
+    }
+
+    fn with_rust<T: OshTransport>(env: &Env<T>, name: &str) {
+        project_file(
+            env,
+            name,
+            &format!("context = \"personal\"\n{CREATED}{RUST}"),
+        );
+    }
+
+    fn sandboxes(names: &[&str]) -> Result<Value, OshError> {
+        Ok(json!(
+            names
+                .iter()
+                .map(|n| json!({"name": n, "phase": "Ready"}))
+                .collect::<Vec<_>>()
+        ))
+    }
+
+    fn rust_tag() -> String {
+        let d = img::dockerfile("claude-code:latest", &img::image_set(&["rust"])).unwrap();
+        img::tag(&img::image_name(&d))
+    }
+
+    fn exported(sandbox: &str) -> Result<Value, OshError> {
+        Ok(
+            json!({"name": sandbox, "archive": format!("/osh/transfers/{sandbox}-1.tar"),
+                  "manifest": SUM, "files": 3, "bytes": 1024, "workspace_in_home": true}),
+        )
+    }
+
+    fn imported(sandbox: &str) -> Result<Value, OshError> {
+        Ok(
+            json!({"name": sandbox, "manifest": SUM, "matched": true, "files": 3,
+                  "archive_removed": true}),
+        )
+    }
+
+    /// osh for a move of `sandbox` that goes through: it exists, the image builds, the
+    /// archive is made and matches.
+    fn osh_ok<T: OshTransport>(env: &Env<T>, sandbox: &str) {
+        env.fake.script("sandbox_list", vec![sandboxes(&[sandbox])]);
+        env.fake
+            .script("sandbox_options", vec![Ok(json!({"images": []}))]);
+        env.fake.script(
+            "image_build",
+            vec![
+                Ok(json!({"image": "x", "built": false, "dockerfile": "x"})),
+                Ok(json!({"image": "x", "built": true})),
+            ],
+        );
+        env.fake.script("sandbox_export", vec![exported(sandbox)]);
+        env.fake.script("sandbox_import", vec![imported(sandbox)]);
+    }
+
+    /// A ticket of a new project `name` in its first prompt step, whose turn never ends;
+    /// the project then gets rust (an image toolchain) and osh is set for its move.
+    async fn working(m: &M, name: &str) -> String {
+        let env = &m.env;
+        plain(env, name);
+        let id = queued_project(env, name, &[]);
+        script_run(&env.fake, AutoReply::Hang);
+        env.runner.tick().await;
+        eventually(|| {
+            env.state
+                .get(&id)
+                .and_then(|r| r.session)
+                .is_some_and(|s| s.view.given.is_some())
+        })
+        .await;
+        with_rust(env, name);
+        osh_ok(env, &format!("mh-p-{name}"));
+        id
+    }
+
+    async fn preview<T: OshTransport>(env: &Env<T>, p: &str) -> ImagePreview {
+        env.runner.image_preview(p).await.unwrap()
+    }
+
+    async fn confirm<T: OshTransport>(env: &Env<T>, p: &str) -> Value {
+        let code = preview(env, p).await.confirm_code;
+        env.runner
+            .image_confirm(p, &code, "build and move")
+            .await
+            .unwrap()
+    }
+
+    async fn ended<T: OshTransport>(env: &Env<T>, sandbox: &str) -> ImageWork {
+        eventually(|| {
+            env.status
+                .image_work(sandbox)
+                .is_some_and(|w| !w.running && w.answer == "build and move")
+        })
+        .await;
+        env.status.image_work(sandbox).unwrap()
+    }
+
+    fn log(m: &M) -> Vec<String> {
+        m.log.lock().unwrap().clone()
+    }
+
+    fn count(m: &M, name: &str) -> usize {
+        log(m).iter().filter(|n| *n == name).count()
+    }
+
+    fn at(m: &M, name: &str) -> usize {
+        log(m)
+            .iter()
+            .rposition(|n| n == name)
+            .unwrap_or_else(|| panic!("no {name} in {:?}", log(m)))
+    }
+
+    fn home<T: OshTransport>(env: &Env<T>) -> std::path::PathBuf {
+        env.dir.path().to_path_buf()
+    }
+
+    fn image_of<T: OshTransport>(env: &Env<T>, name: &str) -> Option<String> {
+        millhouse::projects::read_project(&env.dir.path().join("projects"), name)
+            .unwrap()
+            .unwrap()
+            .image
+    }
+
+    fn starts<T: OshTransport>(env: &Env<T>, id: &str) -> Vec<Vec<String>> {
+        env.fake.sim().starts(id)
+    }
+
+    #[tokio::test]
+    async fn build_and_move_parks_the_run_moves_the_home_and_resumes_it_where_it_was() {
+        let m = mk(None, None, 1);
+        let env = &m.env;
+        let id = working(&m, "mva").await;
+        let p = preview(env, "mva").await;
+        assert_eq!(
+            p.answers,
+            ["build and move", "delete and recreate", "run without it"]
+        );
+        let y = &p.choices[0];
+        assert_eq!((y.answer, y.key), ("build and move", "y"));
+        let steps = y.steps.join("\n");
+        assert!(
+            steps.contains(&format!("stop every agent of mh-p-mva ({id})")),
+            "{steps}"
+        );
+        assert!(steps.contains("archive /sandbox of mh-p-mva"), "{steps}");
+        assert!(y.keeps.join("\n").contains("Claude conversations"));
+        assert!(p.notes.join("\n").contains("free space"), "{:?}", p.notes);
+        env.fake.sim().auto(&id, done());
+        let r = confirm(env, "mva").await;
+        assert_eq!(r["started"], true);
+        let w = ended(env, "mh-p-mva").await;
+        assert_eq!(w.step, ImageStep::Done, "{w:?}");
+        // Built, then sessions closed, archived and proved, deleted, created, imported.
+        let order = [
+            "image_build",
+            "kill-server",
+            "sandbox_export",
+            "sandbox_delete",
+            "sandbox_apply",
+            "sandbox_import",
+        ];
+        let pos: Vec<usize> = order.iter().map(|n| at(&m, n)).collect();
+        assert!(pos.windows(2).all(|w| w[0] < w[1]), "{:?}", log(&m));
+        assert_eq!(env.fake.sim().deleted(), ["mh-p-mva"]);
+        assert_eq!(env.fake.sim().server_kills(), ["mh-p-mva"]);
+        let applies = calls_of(&env.fake, "sandbox_apply");
+        let last = applies.last().unwrap();
+        assert_eq!(last["spec"]["name"], "mh-p-mva");
+        assert_eq!(last["spec"]["image"], rust_tag());
+        let imports = calls_of(&env.fake, "sandbox_import");
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0]["archive"], "/osh/transfers/mh-p-mva-1.tar");
+        assert_eq!(imports[0]["manifest"], SUM);
+        assert_eq!(imports[0]["remove_archive"], true);
+        assert!(!has_marker(&home(env), "mh-p-mva"));
+        assert_eq!(image_of(env, "mva"), Some(rust_tag()));
+        // The parked run goes on in the new sandbox, on the same conversation.
+        env.runner.wait_idle().await;
+        let t = ticket(env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        let s = starts(env, &id);
+        assert_eq!(s.len(), 2, "{s:?}");
+        assert_eq!((&s[1][3], s[1][4].as_str()), (&s[0][3], "resume"));
+        assert!(
+            comments(&t).contains("moved to the image"),
+            "{}",
+            comments(&t)
+        );
+        assert!(!comments(&t).contains("runner crashed"), "{}", comments(&t));
+    }
+
+    #[tokio::test]
+    async fn a_needs_you_run_is_parked_not_refused_and_keeps_its_question() {
+        let m = mk(None, None, 1);
+        let env = &m.env;
+        plain(env, "mvb");
+        let id = queued_project(env, "mvb", &[]);
+        script_run(&env.fake, AutoReply::Ask("which db?".into()));
+        env.runner.tick().await;
+        eventually(|| {
+            env.store.get(&id).unwrap().status == Status::NeedsYou
+                && env.state.get(&id).is_some_and(|r| r.asked.is_some())
+        })
+        .await;
+        with_rust(env, "mvb");
+        osh_ok(env, "mh-p-mvb");
+        let p = preview(env, "mvb").await;
+        assert!(p.choices[0].refused.is_none(), "{:?}", p.choices[0]);
+        env.fake.sim().auto(&id, done());
+        confirm(env, "mvb").await;
+        let w = ended(env, "mh-p-mvb").await;
+        assert_eq!(w.step, ImageStep::Done, "{w:?}");
+        assert_eq!(env.fake.sim().deleted(), ["mh-p-mvb"]);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let t = ticket(env, &id);
+        assert_eq!(t.status, Status::NeedsYou, "{:#?}", t.history);
+        assert!(env.state.get(&id).unwrap().asked.is_some());
+        env.runner.answer(&id, "postgres").await.unwrap();
+        env.runner.wait_idle().await;
+        let t = ticket(env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert_eq!(env.fake.sim().typed(&id)[0], "postgres");
+    }
+
+    #[tokio::test]
+    async fn a_run_in_a_command_step_is_waited_for_and_past_the_limit_nothing_is_deleted() {
+        let m = mk(None, None, 1);
+        let env = &m.env;
+        plain(env, "mvc");
+        let id = queued_project(env, "mvc", &[]);
+        script_run(&env.fake, AutoReply::Hang);
+        // `prepare`'s job never ends.
+        env.fake.script("job_status", vec![running()]);
+        env.runner.tick().await;
+        eventually(|| env.state.get(&id).is_some_and(|r| r.job.is_some())).await;
+        with_rust(env, "mvc");
+        osh_ok(env, "mh-p-mvc");
+        env.runner.set_move_wait(Duration::from_millis(300));
+        confirm(env, "mvc").await;
+        let w = ended(env, "mh-p-mvc").await;
+        assert_eq!(w.step, ImageStep::Park, "{w:?}");
+        let e = w.error.unwrap();
+        assert!(e.contains(&id), "{e}");
+        assert!(e.contains("nothing was deleted"), "{e}");
+        assert_eq!(count(&m, "sandbox_export"), 0);
+        assert!(env.fake.sim().deleted().is_empty());
+        assert!(!has_marker(&home(env), "mh-p-mvc"), "the move ended");
+        // The run was never cut short: it still follows its job.
+        assert_eq!(ticket(env, &id).status, Status::Working);
+        assert!(env.state.get(&id).unwrap().job.is_some());
+        assert_eq!(image_of(env, "mvc"), None);
+    }
+
+    #[tokio::test]
+    async fn the_tick_admits_no_ticket_and_the_cleanup_skips_the_sandbox_while_it_moves() {
+        let m = mk(None, Some("sandbox_export"), 2);
+        let env = &m.env;
+        let id = working(&m, "mvd").await;
+        env.fake.sim().auto(&id, done());
+        confirm(env, "mvd").await;
+        // Held at the export: the marker is written, the run parked.
+        eventually(|| {
+            read_marker(&home(env), "mh-p-mvd")
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.step == MoveStep::Parked)
+        })
+        .await;
+        let marker = read_marker(&home(env), "mh-p-mvd").unwrap().unwrap();
+        assert_eq!(count(&m, "kill-server"), 1);
+        assert_eq!(marker.parked, std::slice::from_ref(&id));
+        let other = queued_project(env, "mvd", &[]);
+        let applies = count(&m, "sandbox_apply");
+        env.runner.tick().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(ticket(env, &other).status, Status::Queued);
+        assert_eq!(count(&m, "sandbox_apply"), applies);
+        // Nothing reaches into the sandbox meanwhile.
+        assert!(matches!(
+            env.runner.ensure_session(&id).await,
+            Err(millhouse::runner::HandBackError::Moving(_))
+        ));
+        m.open.notify_one();
+        let w = ended(env, "mh-p-mvd").await;
+        assert_eq!(w.step, ImageStep::Done, "{w:?}");
+        env.runner.tick().await;
+        eventually(|| ticket(env, &other).status != Status::Queued).await;
+    }
+
+    #[tokio::test]
+    async fn a_run_waiting_on_the_apply_lock_goes_back_to_queued() {
+        // Ticket A holds the apply lock (its create waits); B, admitted before the move,
+        // waits on it. The move begins: B goes back to queued, untouched.
+        let m = mk(None, Some("sandbox_apply"), 2);
+        let env = &m.env;
+        plain(env, "mve");
+        let a = queued_project(env, "mve", &[]);
+        let b = queued_project(env, "mve", &[]);
+        script_run(&env.fake, AutoReply::Hang);
+        env.runner.tick().await;
+        eventually(|| {
+            ticket(env, &a).status == Status::Working && ticket(env, &b).status == Status::Working
+        })
+        .await;
+        with_rust(env, "mve");
+        osh_ok(env, "mh-p-mve");
+        confirm(env, "mve").await;
+        eventually(|| ticket(env, &b).status == Status::Queued).await;
+        let t = ticket(env, &b);
+        assert!(
+            t.history
+                .iter()
+                .any(|h| h.text.contains(millhouse::runner::MOVE_REQUEUE_NOTE)),
+            "{:#?}",
+            t.history
+        );
+        // A's create goes on; its run reaches its first step and goes back to queued too.
+        m.open.notify_one();
+        eventually(|| ticket(env, &a).status == Status::Queued).await;
+        let w = ended(env, "mh-p-mve").await;
+        assert_eq!(w.step, ImageStep::Done, "{w:?}");
+    }
+
+    async fn failed_at(m: &M, sandbox: &str, step: ImageStep) -> String {
+        let w = ended(&m.env, sandbox).await;
+        assert_eq!(w.step, step, "{w:?}");
+        w.error.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_failed_build_or_export_deletes_nothing_ends_the_move_and_the_run_goes_on() {
+        for (name, tool, reply) in [
+            (
+                "mvf",
+                "image_build",
+                Err(OshError::Refused("verify failed: cc --version".into())),
+            ),
+            (
+                "mvg",
+                "sandbox_export",
+                Err(OshError::Refused(
+                    "export of mh-p-mvg failed: a file in the home could not be read".into(),
+                )),
+            ),
+            (
+                "mvh",
+                "sandbox_export",
+                // No proof in the reply: never an export.
+                Ok(json!({"name": "mh-p-mvh", "archive": "/osh/transfers/a.tar"})),
+            ),
+            (
+                "mvi",
+                "sandbox_export",
+                Err(OshError::TimedOut("no answer in 1 s".into())),
+            ),
+        ] {
+            let m = mk(None, None, 1);
+            let env = &m.env;
+            let id = working(&m, name).await;
+            let sandbox = format!("mh-p-{name}");
+            if tool == "image_build" {
+                env.fake.script(
+                    "image_build",
+                    vec![
+                        Ok(json!({"image": "x", "built": false, "dockerfile": "x"})),
+                        reply,
+                    ],
+                );
+            } else {
+                env.fake.script(tool, vec![reply]);
+            }
+            env.fake.sim().auto(&id, done());
+            confirm(env, name).await;
+            let step = if tool == "image_build" {
+                ImageStep::Build
+            } else {
+                ImageStep::Export
+            };
+            let e = failed_at(&m, &sandbox, step).await;
+            assert!(e.contains("nothing was deleted"), "{name}: {e}");
+            if name == "mvi" {
+                assert!(e.contains("osh may still be working"), "{e}");
+            }
+            assert!(env.fake.sim().deleted().is_empty(), "{name}");
+            assert_eq!(count(&m, "sandbox_import"), 0, "{name}");
+            assert!(!has_marker(&home(env), &sandbox), "{name}");
+            assert_eq!(image_of(env, name), None, "{name}");
+            if name == "mvf" {
+                // Never parked: its turn goes on as it was.
+                assert_eq!(ticket(env, &id).status, Status::Working);
+                assert!(env.fake.sim().server_kills().is_empty());
+                continue;
+            }
+            // The parked run goes on in the old sandbox, its session started again.
+            env.runner.wait_idle().await;
+            let t = ticket(env, &id);
+            assert_eq!(t.status, Status::InReview, "{name}: {:#?}", t.history);
+        }
+    }
+
+    /// The move of `name` stops at `tool` (osh refuses it once); the marker keeps the step
+    /// and the archive, the ticket is told, nothing is deleted again on the retry, and the
+    /// retry finishes.
+    async fn kept_then_retried(name: &str, tool: &str, step: ImageStep, kept: MoveStep) {
+        let m = mk(None, None, 1);
+        let env = &m.env;
+        let id = working(&m, name).await;
+        let sandbox = format!("mh-p-{name}");
+        let refusal = format!("{tool} refused by the test");
+        match tool {
+            "sandbox_delete" => env.fake.sim().refuse_delete(Some(&refusal)),
+            "sandbox_apply" => env.fake.script(
+                "sandbox_apply",
+                vec![
+                    Err(OshError::Refused(refusal.clone())),
+                    Ok(json!({"name": "x"})),
+                ],
+            ),
+            "sandbox_import" => env.fake.script(
+                "sandbox_import",
+                vec![
+                    Err(OshError::Refused(format!(
+                        "import into {sandbox} failed: manifest differs: the archive that \
+                         reached the sandbox is not the one exported; the archive is kept at \
+                         /osh/transfers/{sandbox}-1.tar"
+                    ))),
+                    imported(&sandbox),
+                ],
+            ),
+            _ => unreachable!(),
+        }
+        // Only the move's own create is scripted to fail: the run's create came before.
+        env.fake.sim().auto(&id, done());
+        confirm(env, name).await;
+        let e = failed_at(&m, &sandbox, step).await;
+        assert!(!e.is_empty());
+        let mk_ = read_marker(&home(env), &sandbox).unwrap().unwrap();
+        assert_eq!(mk_.step, kept, "{mk_:?}");
+        assert_eq!(
+            mk_.archive.as_deref(),
+            Some(format!("/osh/transfers/{sandbox}-1.tar").as_str())
+        );
+        assert_eq!(mk_.manifest.as_deref(), Some(SUM));
+        assert!(mk_.error.is_some());
+        let t = ticket(env, &id);
+        let c = comments(&t);
+        assert!(c.contains("Its home is kept in an archive"), "{c}");
+        assert!(c.contains("confirm build"), "{c}");
+        // Still parked: no run goes on, the image is not written.
+        assert_eq!(t.status, Status::Working);
+        assert!(env.state.get(&id).is_some());
+        assert_eq!(image_of(env, name), None);
+        // The box offers only to go on.
+        env.fake.sim().refuse_delete(None);
+        let p = preview(env, name).await;
+        assert_eq!(p.answers, ["build and move"], "{:?}", p.notes);
+        assert!(
+            p.notes.join("\n").contains("stopped after"),
+            "{:?}",
+            p.notes
+        );
+        let refused = env
+            .runner
+            .image_confirm(name, &p.confirm_code, "delete and recreate")
+            .await;
+        assert!(matches!(refused, Err(ImageFail::Invalid(_))), "{refused:?}");
+        confirm(env, name).await;
+        let w = ended(env, &sandbox).await;
+        assert_eq!(w.step, ImageStep::Done, "{w:?}");
+        // Deleted once in all: a retry past the delete never deletes again (a refused
+        // delete is asked once more).
+        let asked = if kept >= MoveStep::Deleted { 1 } else { 2 };
+        assert_eq!(count(&m, "sandbox_delete"), asked, "{:?}", log(&m));
+        assert_eq!(env.fake.sim().deleted(), std::slice::from_ref(&sandbox));
+        assert!(!has_marker(&home(env), &sandbox));
+        assert_eq!(image_of(env, name), Some(rust_tag()));
+        env.runner.wait_idle().await;
+        assert_eq!(ticket(env, &id).status, Status::InReview);
+    }
+
+    #[tokio::test]
+    async fn a_refused_delete_keeps_the_marker_and_the_archive_and_a_retry_deletes_once() {
+        kept_then_retried(
+            "mvj",
+            "sandbox_delete",
+            ImageStep::Delete,
+            MoveStep::Exported,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_create_keeps_the_marker_and_a_retry_never_deletes_again() {
+        kept_then_retried(
+            "mvk",
+            "sandbox_apply",
+            ImageStep::Recreate,
+            MoveStep::Deleted,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_manifest_mismatch_keeps_the_archive_and_the_marker_and_a_retry_imports_again() {
+        kept_then_retried(
+            "mvl",
+            "sandbox_import",
+            ImageStep::Import,
+            MoveStep::Recreated,
+        )
+        .await;
+    }
+
+    /// `sandbox_delete` times out; osh lists the sandbox `listed` more times.
+    struct SlowDelete {
+        fake: Arc<FakeTransport>,
+        listed: Arc<AtomicUsize>,
+        deleting: Arc<AtomicBool>,
+    }
+
+    impl OshTransport for SlowDelete {
+        async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+            if tool == "sandbox_delete" {
+                self.deleting.store(true, Ordering::SeqCst);
+                let _ = self.fake.call("sandbox_delete_timed_out", args).await;
+                return Err(OshError::TimedOut("call timed out".into()));
+            }
+            if tool == "sandbox_list" && self.deleting.load(Ordering::SeqCst) {
+                let n = self.listed.load(Ordering::SeqCst);
+                let _ = self.fake.call("sandbox_list_after", json!({})).await;
+                if n > 0 {
+                    self.listed.store(n - 1, Ordering::SeqCst);
+                    return sandboxes(&["mh-p-mvm", "mh-p-mvn"]);
+                }
+                return sandboxes(&[]);
+            }
+            self.fake.call(tool, args).await
+        }
+    }
+
+    async fn slow_delete(name: &str, listed: usize) -> (Env<SlowDelete>, String) {
+        let l = Arc::new(AtomicUsize::new(listed));
+        let env = setup_transport(1, PERSONAL, move |fake, _| SlowDelete {
+            fake,
+            listed: l,
+            deleting: Arc::default(),
+        });
+        env.runner.set_move_wait(Duration::from_secs(2));
+        env.runner
+            .set_gone_wait(Duration::from_millis(300), Duration::from_millis(10));
+        plain(&env, name);
+        let id = queued_project(&env, name, &[]);
+        script_run(&env.fake, AutoReply::Hang);
+        env.runner.tick().await;
+        eventually(|| {
+            env.state
+                .get(&id)
+                .and_then(|r| r.session)
+                .is_some_and(|s| s.view.given.is_some())
+        })
+        .await;
+        with_rust(&env, name);
+        osh_ok(&env, &format!("mh-p-{name}"));
+        env.fake
+            .script("sandbox_delete_timed_out", vec![Ok(json!({}))]);
+        env.fake.script("sandbox_list_after", vec![Ok(json!({}))]);
+        env.fake.sim().auto(&id, done());
+        confirm(&env, name).await;
+        (env, id)
+    }
+
+    #[tokio::test]
+    async fn a_delete_that_times_out_waits_until_osh_no_longer_lists_the_sandbox() {
+        let (env, id) = slow_delete("mvm", 3).await;
+        let w = ended(&env, "mh-p-mvm").await;
+        assert_eq!(w.step, ImageStep::Done, "{w:?}");
+        assert!(calls_of(&env.fake, "sandbox_list_after").len() >= 4);
+        assert_eq!(calls_of(&env.fake, "sandbox_delete_timed_out").len(), 1);
+        env.runner.wait_idle().await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+    }
+
+    #[tokio::test]
+    async fn a_delete_osh_may_still_finish_creates_nothing_while_it_is_listed() {
+        let (env, id) = slow_delete("mvn", 10_000).await;
+        let w = ended(&env, "mh-p-mvn").await;
+        assert_eq!(w.step, ImageStep::Delete, "{w:?}");
+        assert!(
+            w.error
+                .as_deref()
+                .unwrap()
+                .contains("osh may still be deleting"),
+            "{w:?}"
+        );
+        // Only the run's own create before the move.
+        assert_eq!(calls_of(&env.fake, "sandbox_apply").len(), 1);
+        assert!(calls_of(&env.fake, "sandbox_import").is_empty());
+        let mk_ = read_marker(&home(&env), "mh-p-mvn").unwrap().unwrap();
+        assert_eq!(mk_.step, MoveStep::Exported);
+        assert_eq!(ticket(&env, &id).status, Status::Working);
+    }
+
+    /// A second runner over the same files and osh: the restarted process.
+    fn restarted(m: &M) -> Runner<Moves> {
+        let env = &m.env;
+        let state = RunnerState::open(env.dir.path().join("runner-state.json")).unwrap();
+        let runner = Runner::new_with(
+            env.store.clone(),
+            OshClient::new(Moves {
+                fake: env.fake.clone(),
+                log: m.log.clone(),
+                freeze: None,
+                gone: Arc::default(),
+                gate: None,
+                seen: Arc::default(),
+            }),
+            env.cfg.clone(),
+            state,
+            POLL,
+            RunnerExtras {
+                status: env.status.clone(),
+                projects_dir: Some(env.dir.path().join("projects")),
+                shares_dir: Some(env.dir.path().join("shares")),
+                ..Default::default()
+            },
+        );
+        runner.set_gone_wait(Duration::from_millis(300), Duration::from_millis(10));
+        runner
+    }
+
+    /// The move of `name` is cut short (the process gone) at the first call `freeze`; a
+    /// restarted runner goes on from the marker: each step once in all, the run resumed.
+    async fn restart_at(name: &str, freeze: &'static str, step: MoveStep) {
+        // The run's own create comes first.
+        let skip = usize::from(freeze == "sandbox_apply");
+        let m = mk(Some((freeze, skip)), None, 1);
+        let env = &m.env;
+        let id = working(&m, name).await;
+        let sandbox = format!("mh-p-{name}");
+        env.fake.sim().auto(&id, done());
+        confirm(env, name).await;
+        eventually(|| m.gone.load(Ordering::SeqCst)).await;
+        let mk_ = read_marker(&home(env), &sandbox).unwrap().unwrap();
+        assert_eq!(mk_.step, step, "{mk_:?}");
+        let runner = restarted(&m);
+        runner.resume().await;
+        let w = ended(env, &sandbox).await;
+        assert_eq!(w.step, ImageStep::Done, "{name}: {w:?}");
+        runner.wait_idle().await;
+        for tool in ["sandbox_export", "sandbox_delete", "sandbox_import"] {
+            assert_eq!(count(&m, tool), 1, "{name}: {tool}: {:?}", log(&m));
+        }
+        assert_eq!(
+            env.fake.sim().deleted(),
+            std::slice::from_ref(&sandbox),
+            "{name}"
+        );
+        assert!(!has_marker(&home(env), &sandbox));
+        assert_eq!(image_of(env, name), Some(rust_tag()));
+        let t = ticket(env, &id);
+        assert_eq!(t.status, Status::InReview, "{name}: {:#?}", t.history);
+        assert!(!comments(&t).contains("lost the run"), "{}", comments(&t));
+    }
+
+    #[tokio::test]
+    async fn a_restart_during_the_build_goes_on_from_the_marker() {
+        restart_at("mvo", "image_build", MoveStep::Begun).await;
+    }
+
+    #[tokio::test]
+    async fn a_restart_while_the_sessions_close_goes_on_from_the_marker() {
+        restart_at("mvp", "kill-server", MoveStep::Built).await;
+    }
+
+    #[tokio::test]
+    async fn a_restart_during_the_export_archives_again_and_deletes_once() {
+        restart_at("mvq", "sandbox_export", MoveStep::Parked).await;
+    }
+
+    #[tokio::test]
+    async fn a_restart_at_the_delete_deletes_once() {
+        restart_at("mvr", "sandbox_delete", MoveStep::Exported).await;
+    }
+
+    #[tokio::test]
+    async fn a_restart_after_the_delete_never_deletes_again_and_creates_from_the_archive() {
+        restart_at("mvs", "sandbox_apply", MoveStep::Deleted).await;
+    }
+
+    #[tokio::test]
+    async fn a_restart_during_the_import_imports_from_the_kept_archive() {
+        restart_at("mvt", "sandbox_import", MoveStep::Recreated).await;
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_marker_at_a_start_deletes_nothing_and_says_so() {
+        let m = mk(None, None, 1);
+        let env = &m.env;
+        plain(env, "mvu");
+        let path = marker_path(&home(env), "mh-p-mvu");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "step = \"deleted\"\n").unwrap();
+        osh_ok(env, "mh-p-mvu");
+        let runner = restarted(&m);
+        runner.resume().await;
+        eventually(|| env.status.image_work("mh-p-mvu").is_some()).await;
+        let w = env.status.image_work("mh-p-mvu").unwrap();
+        assert!(w.error.unwrap().contains("cannot be read"));
+        assert!(log(&m).is_empty(), "{:?}", log(&m));
+        assert!(path.exists());
+        // No ticket of the sandbox starts.
+        let id = queued_project(env, "mvu", &[]);
+        runner.tick().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(ticket(env, &id).status, Status::Queued);
+    }
+
+    #[tokio::test]
+    async fn build_and_move_is_only_offered_for_a_sandbox_that_exists_and_needs_its_code() {
+        let m = mk(None, None, 1);
+        let env = &m.env;
+        with_rust(env, "mvv");
+        osh_ok(env, "mh-p-other");
+        let p = preview(env, "mvv").await;
+        assert_eq!(p.answers, ["build", "run without it"]);
+        let r = env
+            .runner
+            .image_confirm("mvv", &p.confirm_code, "build and move")
+            .await;
+        assert!(
+            matches!(&r, Err(ImageFail::Invalid(e)) if e.contains("was not offered")),
+            "{r:?}"
+        );
+        env.fake
+            .script("sandbox_list", vec![sandboxes(&["mh-p-mvv"])]);
+        let r = env
+            .runner
+            .image_confirm("mvv", "nope", "build and move")
+            .await;
+        assert!(matches!(r, Err(ImageFail::Invalid(_))), "{r:?}");
+        assert!(!has_marker(&home(env), "mh-p-mvv"));
+        assert_eq!(count(&m, "sandbox_export"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_move_and_a_removal_refuse_each_other() {
+        let m = mk(None, None, 1);
+        let env = &m.env;
+        with_rust(env, "mvw");
+        osh_ok(env, "mh-p-mvw");
+        // Being removed: no move.
+        let dir = env.dir.path().join("projects");
+        std::fs::write(
+            dir.join("mvw.removing"),
+            "step = \"stop_runs\"\nstarted_at = \"2026-11-21T10:00:00Z\"\n",
+        )
+        .unwrap();
+        let r = env.runner.image_preview("mvw").await;
+        assert!(matches!(r, Err(ImageFail::Busy(_))), "{r:?}");
+        std::fs::remove_file(dir.join("mvw.removing")).unwrap();
+        // A move's marker written after the preview's check still sees a removal begun in
+        // between: the move does not start.
+        let p = preview(env, "mvw").await;
+        std::fs::write(
+            dir.join("mvw.removing"),
+            "step = \"stop_runs\"\nstarted_at = \"2026-11-21T10:00:00Z\"\n",
+        )
+        .unwrap();
+        let r = env
+            .runner
+            .image_confirm("mvw", &p.confirm_code, "build and move")
+            .await;
+        assert!(matches!(r, Err(ImageFail::Busy(_))), "{r:?}");
+        assert!(!has_marker(&home(env), "mh-p-mvw"));
+        assert_eq!(count(&m, "image_build"), 0);
+    }
+
+    #[test]
+    fn a_marker_written_by_hand_is_read_back() {
+        let d = tempfile::tempdir().unwrap();
+        let m = MoveMarker {
+            sandbox: "mh-p-x".into(),
+            project: "x".into(),
+            projects: vec!["x".into()],
+            context: Context::Personal,
+            image: "mh-tc-1".into(),
+            tag: "mh-tc-1:latest".into(),
+            dockerfile: "FROM a\n".into(),
+            verify: vec![],
+            ids: vec!["rust".into()],
+            step: MoveStep::Deleted,
+            parked: vec![],
+            archive: Some("/a.tar".into()),
+            manifest: Some(SUM.into()),
+            files: None,
+            bytes: None,
+            error: None,
+            started_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        write_marker(d.path(), &m).unwrap();
+        assert_eq!(read_marker(d.path(), "mh-p-x").unwrap(), Some(m));
     }
 }

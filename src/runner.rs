@@ -67,6 +67,9 @@ const MAX_BACKOFF_STEPS: u32 = 4;
 const MAX_BAD_IN_A_ROW: u32 = 10;
 /// How often a run waiting on a sandbox's apply lock looks whether a Claude setup sync holds it.
 const APPLY_WAIT_POLL: Duration = Duration::from_millis(100);
+/// The history note of a run sent back to `queued` because its sandbox is being moved.
+pub const MOVE_REQUEUE_NOTE: &str =
+    "runner: the sandbox is being moved to a new image; the ticket starts once it is back";
 /// The longest `Runner::message` takes: one osh call and the wait for the session to take
 /// what it is typed. A client waits longer than this.
 pub const MESSAGE_MAX_WAIT: Duration = Duration::from_secs(crate::osh::CALL_TIMEOUT.as_secs() + 30);
@@ -87,6 +90,7 @@ const PANIC_TEXT_CHARS: usize = 200;
 pub use crate::projects::SETUP_TAG;
 
 mod image_flow;
+pub mod migration;
 pub use image_flow::{ImageAnswer, ImageChoice, ImagePreview};
 
 /// What the reason of a `setup` ticket's failed `prepare` step ends with: a clone failure
@@ -543,6 +547,8 @@ pub enum HandBackError {
     Store(String),
     /// The ticket's project (named) is being removed.
     Removing(String),
+    /// The ticket's sandbox (named) is being moved to a new image.
+    Moving(String),
 }
 
 impl std::fmt::Display for HandBackError {
@@ -553,6 +559,7 @@ impl std::fmt::Display for HandBackError {
             HandBackError::Closed => write!(f, "the agent's session is closed"),
             HandBackError::Store(e) => write!(f, "{e}"),
             HandBackError::Removing(p) => write!(f, "{}", crate::projects::being_removed(p)),
+            HandBackError::Moving(s) => write!(f, "{}", migration::being_moved(s)),
         }
     }
 }
@@ -627,6 +634,13 @@ enum End {
     Requeue,
     /// The owner moved the ticket out of `working`; its job was cancelled.
     Cancelled,
+    /// The ticket's sandbox is being moved to a new image (`build and move`) and the run
+    /// stopped between steps, as a server shutdown would stop it: its record is kept and
+    /// its ticket's status left as it is; the move resumes it once the sandbox is back.
+    Parked,
+    /// The sandbox is being moved and the run had not reached its first step: back to
+    /// `queued`, started once the move ends.
+    MoveRequeue,
 }
 
 /// How following a job ended. `seen`: a `running` reply came first.
@@ -962,6 +976,20 @@ struct Inner<T: OshTransport> {
     imaging: Mutex<HashSet<String>>,
     /// The confirm code of each project's latest image preview, in memory only.
     image_codes: Mutex<HashMap<String, image_flow::Code>>,
+    /// Sandboxes with a move marker (`build and move`, see [`migration`]): no ticket of
+    /// theirs is admitted, a run stops between steps (parked) or goes back to `queued`
+    /// at the apply lock, nothing else touches the sandbox.
+    moving: Mutex<HashSet<String>>,
+    /// The abort handle of each run's task, so a move can park a run that waits in a
+    /// prompt step or for an answer as a server shutdown would.
+    aborts: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    /// Runs a move aborted on purpose: their end is no crash.
+    parking: Mutex<HashSet<String>>,
+    /// How long a move waits for the sandbox's runs to stop (the removal's wait).
+    move_wait: Mutex<Duration>,
+    /// How long a move waits for osh to stop listing a sandbox whose delete timed out,
+    /// and between looks.
+    gone_wait: Mutex<(Duration, Duration)>,
 }
 
 /// A provider's token check in progress is waited for, not repeated: `finished` counts
@@ -1331,6 +1359,11 @@ impl<T: OshTransport> Runner<T> {
                 provider_update: Default::default(),
                 imaging: Default::default(),
                 image_codes: Default::default(),
+                moving: Default::default(),
+                aborts: Default::default(),
+                parking: Default::default(),
+                move_wait: Mutex::new(crate::projects::removal_wait()),
+                gone_wait: Mutex::new((migration::GONE_WAIT, migration::GONE_POLL)),
                 create_wait: extras.create_wait,
             }),
         }
@@ -1728,6 +1761,8 @@ impl<T: OshTransport> Runner<T> {
         queued.retain(|t| !self.removing_ticket(t));
         // Nor does one whose sandbox's image is being made: they start once it is written.
         queued.retain(|t| !self.imaging_ticket(t));
+        // Nor one whose sandbox is being moved (`build and move`).
+        queued.retain(|t| !self.moving_ticket(t));
         // A context paused by Claude's usage limit, or whose agents' Claude token is not
         // accepted, gets no new tickets.
         queued.retain(|t| {
@@ -1815,7 +1850,7 @@ impl<T: OshTransport> Runner<T> {
                     v
                 });
             // A sandbox whose image is being made may be deleted any moment: later.
-            if candidates.iter().any(|n| self.imaging(n)) {
+            if candidates.iter().any(|n| self.imaging(n) || self.moving(n)) {
                 continue;
             }
             let found = candidates.iter().find(|n| sandboxes.contains(*n)).cloned();
@@ -1952,14 +1987,20 @@ impl<T: OshTransport> Runner<T> {
         for (id, t) in self.inner.state.tickets() {
             self.publish_chat(&id, &t);
         }
+        // A move cut short by the stop: its sandbox's runs stay parked, and the move goes
+        // on from the step it reached once the rest is resumed.
+        let moves = self.load_moves();
         // Before any run is resumed, so none moves meanwhile.
         self.prune_kept_images().await;
         self.drop_stale_starts().await;
         let mut live = Vec::new();
         for rec in self.inner.state.all() {
-            // A project being removed runs nothing: its records go with its files.
+            // A project being removed runs nothing: its records go with its files. A run
+            // of a sandbox being moved with no job to follow is parked: the move resumes
+            // it; one that follows a job goes on and parks after it.
             if lock(&self.inner.running).contains(&rec.ticket)
                 || self.removing_project_of(&rec.ticket).is_some()
+                || (self.moving(&rec.sandbox) && rec.job.is_none())
             {
                 continue;
             }
@@ -2052,9 +2093,13 @@ impl<T: OshTransport> Runner<T> {
                 && t.session.as_ref().is_some_and(|k| k.started)
                 && !lock(&self.inner.running).contains(&id)
                 && self.removing_project_of(&id).is_none()
+                && !self.moving_id(&id)
             {
                 self.spawn_held_typer(&id);
             }
+        }
+        for sandbox in moves {
+            self.spawn_move(sandbox);
         }
     }
 
@@ -2107,8 +2152,15 @@ impl<T: OshTransport> Runner<T> {
             // Dropped last, so the slot frees only after a crash is written down.
             let _guard = guard;
             let run = tokio::spawn(work(me.clone(), id.clone()));
-            if let Err(e) = run.await {
-                me.crashed(&id, e).await;
+            lock(&me.inner.aborts).insert(id.clone(), run.abort_handle());
+            let r = run.await;
+            lock(&me.inner.aborts).remove(&id);
+            let parked = lock(&me.inner.parking).remove(&id);
+            match r {
+                // A move parked it: its record stays as it was, as after a shutdown.
+                Err(e) if e.is_cancelled() && parked => {}
+                Err(e) => me.crashed(&id, e).await,
+                Ok(()) => {}
             }
         });
         let mut tasks = lock(&self.inner.tasks);
@@ -2212,6 +2264,9 @@ impl<T: OshTransport> Runner<T> {
         if let Some(p) = self.removing_project_of(id) {
             return Err(HandBackError::Removing(p));
         }
+        if let Some(s) = self.moving_sandbox_of(id) {
+            return Err(HandBackError::Moving(s));
+        }
         let id2 = id.to_string();
         let t = self
             .with_store(move |s| s.get(&id2))
@@ -2268,6 +2323,9 @@ impl<T: OshTransport> Runner<T> {
     /// `<share>/<flat>/pane/`, and give its path as the sandbox sees it. Refused for a `done`
     /// ticket and for one tagged `no-attachments`.
     pub async fn pane_image(&self, id: &str, image: NewImage) -> Result<String, MessageError> {
+        if let Some(s) = self.moving_sandbox_of(id) {
+            return Err(MessageError::Unsent(migration::being_moved(&s)));
+        }
         let id2 = id.to_string();
         let t = self
             .with_store(move |s| s.get(&id2))
@@ -2323,6 +2381,10 @@ impl<T: OshTransport> Runner<T> {
         // A session started now would outlive the removal's stop and race its sandbox delete.
         if let Some(p) = self.removing_project_of(id) {
             return Err(HandBackError::Removing(p));
+        }
+        // Or write into a home the move has already copied.
+        if let Some(s) = self.moving_sandbox_of(id) {
+            return Err(HandBackError::Moving(s));
         }
         let store = |e: String| HandBackError::Store(e);
         let id2 = id.to_string();
@@ -2456,6 +2518,9 @@ impl<T: OshTransport> Runner<T> {
     pub async fn message(&self, id: &str, m: Message) -> Result<Sent, MessageError> {
         if let Some(p) = self.removing_project_of(id) {
             return Err(MessageError::Removing(p));
+        }
+        if let Some(s) = self.moving_sandbox_of(id) {
+            return Err(MessageError::Unsent(migration::being_moved(&s)));
         }
         let (r, id) = (self.clone(), id.to_string());
         tokio::spawn(async move { r.deliver(&id, m).await })
@@ -2842,6 +2907,7 @@ impl<T: OshTransport> Runner<T> {
                 t.status,
                 Status::Working | Status::Queued | Status::NeedsYou | Status::Done
             ) || self.removing_ticket(&t)
+                || self.moving_ticket(&t)
             {
                 return;
             }
@@ -3135,6 +3201,10 @@ impl<T: OshTransport> Runner<T> {
             self.finish(id, end.clone()).await;
             self.after_run(id, &end, own.as_ref()).await;
         }
+        // A parked run keeps its record (and its images): the move resumes it.
+        if end == End::Parked {
+            return;
+        }
         self.forget(id).await;
         self.prune_images(id).await;
     }
@@ -3273,6 +3343,9 @@ impl<T: OshTransport> Runner<T> {
                 .and_then(|p| p.resumed.as_ref())
                 .and_then(|r| r.message.clone());
             self.after_run(&id, &end, own.as_ref()).await;
+        }
+        if end == End::Parked {
+            return;
         }
         self.forget(&id).await;
         self.prune_images(&id).await;
@@ -3779,7 +3852,10 @@ impl<T: OshTransport> Runner<T> {
                 .entry(sandbox.clone())
                 .or_default()
                 .clone();
-            let one = self.lock_apply(&t.id, &sandbox, &applying).await;
+            let Some(one) = self.lock_apply(&t.id, &sandbox, &applying).await else {
+                self.drop_apply_lock(&sandbox, applying);
+                return End::MoveRequeue;
+            };
             // A create that timed out while this run waited for the lock marked the name.
             if lock(&self.inner.creating).contains_key(&sandbox) {
                 drop(one);
@@ -3855,9 +3931,24 @@ impl<T: OshTransport> Runner<T> {
         id: &str,
         name: &str,
         applying: &'a tokio::sync::Mutex<()>,
-    ) -> tokio::sync::MutexGuard<'a, ()> {
+    ) -> Option<tokio::sync::MutexGuard<'a, ()>> {
+        let g = self.lock_apply_inner(id, name, applying).await?;
+        // A move marked the sandbox before this run got the lock: it goes back to `queued`
+        // without touching the sandbox.
+        if self.moving(name) {
+            return None;
+        }
+        Some(g)
+    }
+
+    async fn lock_apply_inner<'a>(
+        &self,
+        id: &str,
+        name: &str,
+        applying: &'a tokio::sync::Mutex<()>,
+    ) -> Option<tokio::sync::MutexGuard<'a, ()>> {
         if let Ok(g) = applying.try_lock() {
-            return g;
+            return Some(g);
         }
         let take = applying.lock();
         tokio::pin!(take);
@@ -3868,6 +3959,13 @@ impl<T: OshTransport> Runner<T> {
                 biased;
                 g = &mut take => break g,
                 _ = tick.tick() => {
+                    // A move holds the lock until the sandbox is back: go back to `queued`.
+                    if self.moving(name) {
+                        if shown {
+                            self.inner.status.clear_pre_wait(id);
+                        }
+                        return None;
+                    }
                     let syncing = lock(&self.inner.syncing).contains(name);
                     if syncing && !shown {
                         let why = format!("waiting for Claude setup in {name}");
@@ -3882,7 +3980,7 @@ impl<T: OshTransport> Runner<T> {
         if shown {
             self.inner.status.clear_pre_wait(id);
         }
-        g
+        Some(g)
     }
 
     /// Install the owner's Claude setup into the sandbox just created, and tell the ticket
@@ -3942,7 +4040,7 @@ impl<T: OshTransport> Runner<T> {
         self.inner.status.clear_pre_wait(id);
         lock(&self.inner.waiting).remove(id);
         r?;
-        self.wait_slot(id).await
+        self.wait_slot(id, name).await
     }
 
     async fn wait_created_inner(&self, id: &str, name: &str, since: Instant) -> Result<(), End> {
@@ -3957,6 +4055,10 @@ impl<T: OshTransport> Runner<T> {
         loop {
             if self.left_working(id).await {
                 return Err(End::Cancelled);
+            }
+            if self.moving(name) {
+                clear();
+                return Err(End::MoveRequeue);
             }
             // Read before the clock: a mark that another run clears at its limit is then
             // always seen past the limit here too.
@@ -4037,6 +4139,11 @@ impl<T: OshTransport> Runner<T> {
         seed: &Seed,
     ) -> End {
         while plan.index < plan.steps.len() {
+            // Between steps nothing of this one has started: a move of the sandbox parks
+            // the run here (see `migration`).
+            if self.moving(sandbox) {
+                return self.park_end(id);
+            }
             // A prompt step resumed after a restart while its question waits for the
             // owner: it goes on waiting, without a slot, and its record stays as it is.
             let asking =
@@ -4047,10 +4154,13 @@ impl<T: OshTransport> Runner<T> {
                 }
             } else {
                 loop {
-                    if let Err(end) = self.wait_slot(id).await {
+                    if let Err(end) = self.wait_slot(id, sandbox).await {
                         return end;
                     }
-                    match self.wait_pause(id, context, plan, asked.as_ref()).await {
+                    match self
+                        .wait_pause(id, sandbox, context, plan, asked.as_ref())
+                        .await
+                    {
                         Err(end) => return end,
                         // It gave up its slot while it waited: take one again, and look
                         // again.
@@ -6874,6 +6984,7 @@ impl<T: OshTransport> Runner<T> {
     async fn wait_pause(
         &self,
         id: &str,
+        sandbox: &str,
         context: Option<Context>,
         plan: &SavedPlan,
         asked: Option<&Asked>,
@@ -6900,6 +7011,10 @@ impl<T: OshTransport> Runner<T> {
             if self.left_working(id).await {
                 lock(&self.inner.waiting).remove(id);
                 return Err(End::Cancelled);
+            }
+            if self.moving(sandbox) {
+                lock(&self.inner.waiting).remove(id);
+                return Err(self.park_end(id));
             }
             tokio::time::sleep(self.inner.poll).await;
         }
@@ -7147,7 +7262,10 @@ impl<T: OshTransport> Runner<T> {
             return;
         }
         let t = self.inner.state.ticket(id);
-        if t.queue.is_empty() || t.start.is_some() || matches!(end, End::Requeue) {
+        if t.queue.is_empty()
+            || t.start.is_some()
+            || matches!(end, End::Requeue | End::MoveRequeue | End::Parked)
+        {
             return;
         }
         if !matches!(end, End::Review(_)) {
@@ -7189,7 +7307,7 @@ impl<T: OshTransport> Runner<T> {
     /// none (a resumed run past the limit lacks one; one let in past the limit gives its
     /// slot up here, so the limit holds again from its next step). While it waits, the owner moving
     /// the ticket out of `working` ends the run as cancelled; there is no job to cancel.
-    async fn wait_slot(&self, id: &str) -> Result<(), End> {
+    async fn wait_slot(&self, id: &str, sandbox: &str) -> Result<(), End> {
         {
             // Let in past the limit (an answer Claude took at once, `question_event`): a
             // new step waits for a slot like any other.
@@ -7205,6 +7323,10 @@ impl<T: OshTransport> Runner<T> {
             self.inner.status.set_waiting(id, WaitReason::Slot);
             if self.left_working(id).await {
                 return Err(End::Cancelled);
+            }
+            // No step of it has started: a move parks it here too.
+            if self.moving(sandbox) {
+                return Err(self.park_end(id));
             }
             tokio::time::sleep(self.inner.poll).await;
         }
@@ -7233,7 +7355,10 @@ impl<T: OshTransport> Runner<T> {
     /// Save the sandbox's screenshots, unless no step ran there (`Requeue`) or the owner
     /// cancelled the run.
     async fn collect_for(&self, id: &str, sandbox: &str, plan: &SavedPlan, end: &End) {
-        if !matches!(end, End::Cancelled | End::Requeue) {
+        if !matches!(
+            end,
+            End::Cancelled | End::Requeue | End::Parked | End::MoveRequeue
+        ) {
             self.collect_screenshots(id, sandbox, &plan.started, &plan.files().screenshots())
                 .await;
         }
@@ -7464,6 +7589,16 @@ impl<T: OshTransport> Runner<T> {
                     })
                     .await;
                 (wrote, outcome)
+            }
+            // Kept as it is: the move resumes it.
+            End::Parked => return,
+            End::MoveRequeue => {
+                let wrote = self
+                    .guarded(id, Status::Working, |s, id, expect| {
+                        s.set_status_if(id, expect, Status::Queued, Some(MOVE_REQUEUE_NOTE), ACTOR)
+                    })
+                    .await;
+                (wrote, "the sandbox is being moved".to_string())
             }
             End::Requeue => {
                 let wrote = self

@@ -10,15 +10,16 @@
 //!   removal's quiesce rule, `Runner::runs_of`, plus every run record of the sandbox).
 //! - `run without it`: the toolchains go to `ignored`, the tickets are queued again.
 //!
-//! `build and move` (the migration, which copies the data) is not here: an answer of its own
-//! that [`ImageAnswer::parse`] names and refuses, so its preview choice and confirm path
-//! can be added beside these.
+//! `build and move` (the migration, which copies the data) is offered here when the sandbox
+//! exists, with its own choice; its work is in [`super::migration`]. While its marker
+//! exists, it is the only answer (confirming it again goes on from the step reached).
 //!
 //! While the work of a sandbox runs, the tick admits no ticket of its projects and the
 //! done cleanup leaves it alone; the delete, the image write and the check that nothing
 //! uses the sandbox happen under its apply lock, which every run takes before it creates
 //! the sandbox (and reads the image only once it holds it).
 
+use super::migration::{MoveMarker, MoveStep};
 use super::{Runner, lock, sandbox_name};
 use crate::osh::{OshError, OshTransport, SandboxDeleted};
 use crate::projects::{ignore_toolchains, is_removing, project_names, read_project, set_image};
@@ -56,6 +57,9 @@ pub(crate) struct Code {
 pub enum ImageAnswer {
     /// No sandbox yet: build the image and write it.
     Build,
+    /// The sandbox exists: build, move its home into a new sandbox from the image, and
+    /// resume its runs (the migration).
+    BuildAndMove,
     /// Build, delete the sandbox (its data is lost), write the image.
     DeleteAndRecreate,
     /// Put the toolchains on the ignored list; the run goes on without them.
@@ -66,6 +70,7 @@ impl ImageAnswer {
     pub fn text(self) -> &'static str {
         match self {
             ImageAnswer::Build => "build",
+            ImageAnswer::BuildAndMove => super::migration::ANSWER,
             ImageAnswer::DeleteAndRecreate => "delete and recreate",
             ImageAnswer::RunWithoutIt => "run without it",
         }
@@ -74,7 +79,7 @@ impl ImageAnswer {
     /// The key of the answer in the image box.
     pub fn key(self) -> &'static str {
         match self {
-            ImageAnswer::Build => "y",
+            ImageAnswer::Build | ImageAnswer::BuildAndMove => "y",
             ImageAnswer::DeleteAndRecreate => "d",
             ImageAnswer::RunWithoutIt => "n",
         }
@@ -86,15 +91,11 @@ impl ImageAnswer {
             "build" => ImageAnswer::Build,
             "delete and recreate" => ImageAnswer::DeleteAndRecreate,
             "run without it" => ImageAnswer::RunWithoutIt,
-            "build and move" => {
-                return Err("build and move (which copies the sandbox's data) is not \
-                            available yet: answer delete and recreate or run without it"
-                    .into());
-            }
+            "build and move" => ImageAnswer::BuildAndMove,
             other => {
                 return Err(format!(
-                    "unknown answer \"{}\": the answers are build, delete and recreate, \
-                     run without it",
+                    "unknown answer \"{}\": the answers are build, build and move, delete \
+                     and recreate, run without it",
                     other.chars().take(40).collect::<String>()
                 ));
             }
@@ -175,18 +176,22 @@ struct Facts {
     dockerfile: String,
     name: String,
     tag: String,
+    /// The move of the sandbox that stopped (its marker kept): the image is the marker's,
+    /// and going on with it is the only answer.
+    marker: Option<MoveMarker>,
 }
 
 impl Facts {
     /// What a preview shows that its confirm must still find (`kept`: the kept sessions).
     fn shown(&self, exists: bool, kept: &[String]) -> String {
         format!(
-            "{}|{}|{}|{}|{exists}|{}",
+            "{}|{}|{}|{}|{exists}|{}|{:?}",
             self.project,
             self.sandbox,
             self.projects.join(","),
             self.tag,
-            kept.join(",")
+            kept.join(","),
+            self.marker.as_ref().map(|m| m.step)
         )
     }
 
@@ -251,6 +256,33 @@ impl<T: OshTransport> Runner<T> {
                 .iter()
                 .map(|f| (f.toolchains.as_slice(), f.image.as_deref())),
         );
+        let marker = self.move_marker(&sandbox).map_err(|e| {
+            ImageFail::Invalid(format!(
+                "the move of {sandbox} stopped and its marker migrations/{sandbox}.toml \
+                 cannot be read ({}): fix or remove it by hand; its archive may be the only \
+                 copy of the home",
+                e.kind()
+            ))
+        })?;
+        if let Some(m) = marker {
+            // The move goes on with what it began with, whatever the files say now.
+            let ids: Vec<&str> = m.ids.iter().map(String::as_str).collect();
+            let set = img::image_set(&ids);
+            return Ok(Facts {
+                project: name,
+                sandbox,
+                base: ctx.image.clone(),
+                projects: m.projects.clone(),
+                removing,
+                needs,
+                missing: set.clone(),
+                set,
+                dockerfile: m.dockerfile.clone(),
+                name: m.image.clone(),
+                tag: m.tag.clone(),
+                marker: Some(m),
+            });
+        }
         let set = img::image_set(&needs.ids);
         if set.is_empty() {
             return Err(ImageFail::Invalid(format!(
@@ -277,6 +309,7 @@ impl<T: OshTransport> Runner<T> {
             tag: img::tag(&image),
             name: image,
             dockerfile,
+            marker: None,
         })
     }
 
@@ -363,7 +396,12 @@ impl<T: OshTransport> Runner<T> {
 
     /// The tickets of `f`'s projects blocked with `toolchain_image`, by id.
     async fn waiting_for_image(&self, f: &Facts) -> Vec<String> {
-        let projects = f.projects.clone();
+        self.waiting_in(&f.projects).await
+    }
+
+    /// The tickets of `projects` blocked with `toolchain_image`, by id.
+    pub(super) async fn waiting_in(&self, projects: &[String]) -> Vec<String> {
+        let projects = projects.to_vec();
         self.with_store(move |s| Ok(s.list(&Filter::default())))
             .await
             .unwrap_or_default()
@@ -387,8 +425,13 @@ impl<T: OshTransport> Runner<T> {
     /// Queue again the tickets of `f`'s projects blocked with `toolchain_image`; the ids
     /// queued. A ticket that cannot be queued is logged and left as it is.
     async fn requeue_waiting(&self, f: &Facts) -> Vec<String> {
+        self.requeue_in(&f.projects).await
+    }
+
+    /// Queue again the tickets of `projects` blocked with `toolchain_image`; the ids queued.
+    pub(super) async fn requeue_in(&self, projects: &[String]) -> Vec<String> {
         let mut queued = vec![];
-        for id in self.waiting_for_image(f).await {
+        for id in self.waiting_in(projects).await {
             let i = id.clone();
             match self.with_store(move |s| s.queue(&i, "owner")).await {
                 Ok(_) => queued.push(id),
@@ -434,6 +477,71 @@ impl<T: OshTransport> Runner<T> {
                     loses: vec![],
                     refused: None,
                 },
+                ImageAnswer::BuildAndMove => {
+                    let at = f.marker.as_ref().map(|m| m.step);
+                    let after = |s: MoveStep| at.is_none_or(|a| a < s);
+                    let mut steps = vec![];
+                    if let Some(m) = &f.marker {
+                        steps.push(format!(
+                            "go on with the move begun {}: what is done is not done again",
+                            m.started_at.date()
+                        ));
+                    }
+                    if after(MoveStep::Built) {
+                        steps.push(build.clone());
+                    }
+                    if after(MoveStep::Parked) {
+                        steps.push(if users.is_empty() {
+                            format!(
+                                "stop every agent of {sandbox} (none runs now); its open \
+                                 sessions close"
+                            )
+                        } else {
+                            format!(
+                                "stop every agent of {sandbox} ({}); its open sessions close",
+                                users.join(", ")
+                            )
+                        });
+                    }
+                    if after(MoveStep::Exported) {
+                        steps.push(format!(
+                            "archive /sandbox of {sandbox} on this computer and check it"
+                        ));
+                    }
+                    if after(MoveStep::Deleted) {
+                        steps.push(format!("delete {sandbox}"));
+                    }
+                    if after(MoveStep::Recreated) {
+                        steps.push(format!("create {sandbox} from {tag}"));
+                    }
+                    if after(MoveStep::Imported) {
+                        steps.push(format!(
+                            "unpack the archive into {sandbox} and check it (the archive \
+                             goes once it matches)"
+                        ));
+                    }
+                    steps.push(write.clone());
+                    steps.push(format!(
+                        "start the stopped agents again where they were; {requeue}"
+                    ));
+                    ImageChoice {
+                        answer: a.text(),
+                        key: a.key(),
+                        steps,
+                        keeps: vec![
+                            "the tickets, their worktrees, branches and Claude conversations \
+                             (all in /sandbox)"
+                                .into(),
+                            "questions waiting for you".into(),
+                            old.clone(),
+                        ],
+                        loses: vec![format!(
+                            "anything installed outside /sandbox in {sandbox} (system \
+                             packages, /tmp)"
+                        )],
+                        refused: None,
+                    }
+                }
                 ImageAnswer::DeleteAndRecreate => {
                     let mut loses = vec![
                         format!(
@@ -575,15 +683,38 @@ impl<T: OshTransport> Runner<T> {
         }
         let work = self.inner.status.image_work(&f.sandbox);
         let mut answers = vec![];
-        if !self.imaging(&f.sandbox) {
+        if let Some(m) = &f.marker {
+            notes.push(format!(
+                "a move of {} to {} stopped after {}{}: confirm build and move to go on \
+                 (nothing done is done again; the sandbox is never deleted twice)",
+                f.sandbox,
+                f.tag,
+                format!("{:?}", m.step).to_lowercase(),
+                m.error
+                    .as_deref()
+                    .map(|e| format!(" ({})", self.scrub_paths(e)))
+                    .unwrap_or_default()
+            ));
+            if !self.imaging(&f.sandbox) {
+                answers.push(ImageAnswer::BuildAndMove);
+            }
+        } else if !self.imaging(&f.sandbox) {
             if problem.is_none() {
-                answers.push(if exists {
-                    ImageAnswer::DeleteAndRecreate
+                if exists {
+                    answers.push(ImageAnswer::BuildAndMove);
+                    answers.push(ImageAnswer::DeleteAndRecreate);
                 } else {
-                    ImageAnswer::Build
-                });
+                    answers.push(ImageAnswer::Build);
+                }
             }
             answers.push(ImageAnswer::RunWithoutIt);
+        }
+        if answers.contains(&ImageAnswer::BuildAndMove) && f.marker.is_none() {
+            notes.push(format!(
+                "build and move: {} and this computer each need free space for one more copy \
+                 of /sandbox",
+                f.sandbox
+            ));
         }
         let (kept, users) = (self.kept_sessions(&f), self.sandbox_users(&f));
         let choices = self.choices(&f, &answers, built, &kept, &users);
@@ -679,6 +810,33 @@ impl<T: OshTransport> Runner<T> {
         if shown != f.shown(exists, &self.kept_sessions(&f)) {
             return Err(ImageFail::Invalid(CHANGED.into()));
         }
+        if let Some(m) = &f.marker {
+            if answer != ImageAnswer::BuildAndMove {
+                return Err(ImageFail::Busy(format!(
+                    "a move of {} stopped and is kept: only build and move goes on with it",
+                    f.sandbox
+                )));
+            }
+            if !self.retry_move(m) {
+                return Err(ImageFail::Busy(format!(
+                    "the image of {} is being made now",
+                    f.sandbox
+                )));
+            }
+            return Ok(json!({"project": f.project, "sandbox": f.sandbox,
+                             "answer": answer.text(), "image": f.tag, "started": true,
+                             "resumed": true}));
+        }
+        if answer == ImageAnswer::BuildAndMove {
+            if !exists {
+                return Err(ImageFail::Invalid(format!(
+                    "{} is not an answer for {} now: preview again",
+                    answer.text(),
+                    f.project
+                )));
+            }
+            return self.begin_move(&f).await;
+        }
         match (answer, exists) {
             (ImageAnswer::RunWithoutIt, _) => return self.run_without(&f).await,
             (ImageAnswer::Build, true) | (ImageAnswer::DeleteAndRecreate, false) => {
@@ -695,6 +853,7 @@ impl<T: OshTransport> Runner<T> {
                 }
             }
             (ImageAnswer::Build, false) => {}
+            (ImageAnswer::BuildAndMove, _) => unreachable!("handled above"),
         }
         let built = self.image_is_built(&f.tag).await.map_err(ImageFail::Osh)?;
         if !lock(&self.inner.imaging).insert(f.sandbox.clone()) {
@@ -728,6 +887,36 @@ impl<T: OshTransport> Runner<T> {
             }
         });
         Ok(reply)
+    }
+
+    /// `build and move`: the marker, then the move on a task of its own (see
+    /// [`super::migration`]); returns at once.
+    async fn begin_move(&self, f: &Facts) -> Result<Value, ImageFail> {
+        let file = self.project_file(&f.project).map_err(ImageFail::Invalid)?.1;
+        let m = MoveMarker {
+            sandbox: f.sandbox.clone(),
+            project: f.project.clone(),
+            projects: f.projects.clone(),
+            context: file.context,
+            image: f.name.clone(),
+            tag: f.tag.clone(),
+            dockerfile: f.dockerfile.clone(),
+            verify: img::verify(&f.set),
+            ids: f.set.iter().map(|e| e.id.to_string()).collect(),
+            step: MoveStep::Begun,
+            parked: vec![],
+            archive: None,
+            manifest: None,
+            files: None,
+            bytes: None,
+            error: None,
+            started_at: time::OffsetDateTime::now_utc(),
+        };
+        self.start_move(m).await.map_err(ImageFail::Busy)?;
+        Ok(
+            json!({"project": f.project, "sandbox": f.sandbox, "answer": ImageAnswer::BuildAndMove.text(),
+                   "image": f.tag, "started": true}),
+        )
     }
 
     fn publish_work(
@@ -945,19 +1134,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn answers_parse_and_build_and_move_is_named_but_not_yet_offered() {
+    fn answers_parse_with_their_keys() {
         for a in [
             ImageAnswer::Build,
+            ImageAnswer::BuildAndMove,
             ImageAnswer::DeleteAndRecreate,
             ImageAnswer::RunWithoutIt,
         ] {
             assert_eq!(ImageAnswer::parse(a.text()), Ok(a));
         }
-        assert!(
-            ImageAnswer::parse("build and move")
-                .unwrap_err()
-                .contains("not available yet")
-        );
+        assert_eq!(ImageAnswer::BuildAndMove.key(), "y");
         assert!(
             ImageAnswer::parse("rm -rf")
                 .unwrap_err()

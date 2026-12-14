@@ -134,8 +134,8 @@ pub struct RemoveProjectParams {
 pub struct RebuildImageParams {
     /// The project's name.
     pub project: String,
-    /// The owner's answer, one of the preview's `answers` (build, delete and recreate,
-    /// run without it). Leave out for a preview.
+    /// The owner's answer, one of the preview's `answers` (build, build and move, delete
+    /// and recreate, run without it). Leave out for a preview.
     #[serde(default)]
     pub answer: Option<String>,
     /// The confirm_code from the preview. Leave out for a preview.
@@ -793,7 +793,7 @@ impl TicketTools {
     }
 
     #[tool(
-        description = "Build the new sandbox image a project's toolchains need (rust, c): the Dockerfile comes from millhouse's catalog. First call it with only project: that changes nothing and returns the preview (the whole Dockerfile, what each answer does and loses, and a confirm_code). Show the whole Dockerfile and the answers to the owner; only with the owner's answer call it again with answer and code (valid 5 minutes, once). build (no sandbox yet) and delete and recreate (the sandbox's data is lost) start the work and return at once: its progress is image_work in list_projects. run without it leaves the toolchain out and queues the waiting tickets."
+        description = "Build the new sandbox image a project's toolchains need (rust, c): the Dockerfile comes from millhouse's catalog. First call it with only project: that changes nothing and returns the preview (the whole Dockerfile, what each answer does and loses, and a confirm_code). Show the whole Dockerfile and the answers to the owner; only with the owner's answer call it again with answer and code (valid 5 minutes, once). build (no sandbox yet), build and move (the sandbox exists: its agents are stopped, its home is archived on this computer, the sandbox is made again from the new image, the home is unpacked and checked, and the agents go on where they were) and delete and recreate (the sandbox's data is lost) start the work and return at once: its progress is image_work in list_projects. A build and move that stopped after the sandbox was deleted keeps its archive and offers only build and move, which goes on from the step it reached. run without it leaves the toolchain out and queues the waiting tickets."
     )]
     async fn rebuild_project_image(
         &self,

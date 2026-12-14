@@ -986,6 +986,14 @@ impl Projects {
             .map_err(ProjectError::Io)?
             .ok_or_else(|| ProjectError::NotFound(format!("no project {project}")))?;
         let sandbox = crate::runner::sandbox_name(file.context, project);
+        // The move puts the agent setup in itself, after its import; one now would be
+        // overwritten by the old home, or reach a sandbox about to go.
+        if crate::runner::migration::has_marker(&self.inner.home, &sandbox) {
+            return Err(ProjectError::Busy(format!(
+                "the sandbox is being moved: {}",
+                crate::runner::migration::being_moved(&sandbox)
+            )));
+        }
         if !existing.contains(&sandbox) {
             return Ok(vec![]);
         }

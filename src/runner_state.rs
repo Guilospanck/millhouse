@@ -896,8 +896,18 @@ pub struct RunnerStatus(
 #[serde(rename_all = "snake_case")]
 pub enum ImageStep {
     Build,
+    /// `build and move`: stopping the sandbox's agents and closing its sessions.
+    Park,
+    /// `build and move`: archiving the sandbox's home on this computer.
+    Export,
     Delete,
+    /// `build and move`: creating the sandbox from the new image.
+    Recreate,
+    /// `build and move`: unpacking the archive into the new sandbox and checking it.
+    Import,
     Write,
+    /// `build and move`: starting the stopped agents again.
+    Resume,
     Requeue,
     Done,
 }
@@ -906,6 +916,11 @@ impl ImageStep {
     pub fn label(self) -> &'static str {
         match self {
             ImageStep::Build => "building the image",
+            ImageStep::Park => "stopping the sandbox's agents",
+            ImageStep::Export => "archiving the sandbox's home on this computer",
+            ImageStep::Recreate => "creating the sandbox from the new image",
+            ImageStep::Import => "unpacking the archive into the new sandbox",
+            ImageStep::Resume => "starting the stopped agents again",
             ImageStep::Delete => "deleting the sandbox",
             ImageStep::Write => "writing the image into the project files",
             ImageStep::Requeue => "queuing the tickets that waited for it",

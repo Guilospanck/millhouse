@@ -219,6 +219,15 @@ const SANDBOX_CALLS_COVERED: u32 = 8;
 /// Time for the files step and for network and scheduling slack.
 const REMOVAL_SLACK: Duration = Duration::from_secs(60);
 
+/// The refusal of a removal while the project's sandbox is being moved.
+fn moving_refusal(name: &str, sandbox: &str) -> String {
+    format!(
+        "{name} cannot be removed now: its sandbox {sandbox} is being moved to a new image \
+         (build and move); let the move finish (or go on with it in the image box), then \
+         remove it"
+    )
+}
+
 /// How long a client waits for a removal: the runs-stop wait, `SANDBOX_CALLS_COVERED` osh
 /// calls (each up to the osh call limit), the secret call and the files step, plus slack.
 /// That covers the fixed steps; a shared sandbox's cleanup grows with the ticket count and
@@ -260,6 +269,9 @@ impl Projects {
     /// code stops working). Changes nothing else.
     pub async fn removal_preview(&self, name: &str) -> Result<RemovalPreview, ProjectError> {
         let f = self.facts(name).await?;
+        if crate::runner::migration::has_marker(&self.inner.home, &f.sandbox) {
+            return Err(ProjectError::Busy(moving_refusal(name, &f.sandbox)));
+        }
         let code = self
             .inner
             .codes
@@ -422,7 +434,7 @@ impl Projects {
     ) -> Result<Removed, ProjectError> {
         let (dir, n) = (self.inner.dir.clone(), name.to_string());
         let (file, taken, marked) = blocking(move || {
-            let file = read_for_removal(&dir, &n)?.is_some();
+            let file = read_for_removal(&dir, &n)?;
             let taken = name_taken(&dir, &n).map_err(ProjectError::Io)?;
             Ok::<_, ProjectError>((file, taken, is_removing(&dir, &n)))
         })
@@ -431,13 +443,14 @@ impl Projects {
             ProjectError::Unreadable(m) => ProjectError::Unreadable(self.scrub(&m)),
             e => e,
         })?;
-        if !file {
+        let Some(file) = file else {
             // Only when no project of the name is registered in any case.
             if taken.is_none() && marked {
                 return self.clear_leftover(name, confirm).await;
             }
             return Err(ProjectError::NotFound(format!("no project {name}")));
-        }
+        };
+        let sandbox = crate::runner::sandbox_name(file.context, name);
         let ok = self
             .inner
             .codes
@@ -483,8 +496,44 @@ impl Projects {
         };
 
         // The marker comes first: from here the store and the runner refuse new tickets of
-        // the project, so the ticket ids read next are all of them.
+        // the project, so the ticket ids read next are all of them. It is written under the
+        // move lock after the check that the sandbox is not being moved, so a move and a
+        // removal never both begin.
         let s = step(RemovalStep::StopRuns);
+        {
+            let (dir, home, n) = (
+                self.inner.dir.clone(),
+                self.inner.home.clone(),
+                name.to_string(),
+            );
+            let m = RemovingMark {
+                step: RemovalStep::StopRuns,
+                error: None,
+                started_at,
+            };
+            let sb = sandbox.clone();
+            let r = blocking(move || {
+                let _g = crate::runner::migration::move_lock();
+                if crate::runner::migration::has_marker(&home, &sb) {
+                    return Ok(false);
+                }
+                write_removing(&dir, &n, &m).map(|()| true)
+            })
+            .await?;
+            match r {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(ProjectError::Busy(moving_refusal(name, &sandbox)));
+                }
+                Err(e) => {
+                    eprintln!("millhouse: removing {name}: marker: {e}");
+                    return Err(ProjectError::RemoveFailed {
+                        step: RemovalStep::StopRuns,
+                        reason: format!("could not write projects/{name}.removing"),
+                    });
+                }
+            }
+        }
         s.begin().await?;
         let f = match self.facts(name).await {
             Ok(f) => f,
