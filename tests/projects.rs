@@ -1743,6 +1743,7 @@ fn moving(t: &T, project: &str, sandbox: &str) {
             manifest: Some("a".repeat(64)),
             files: None,
             bytes: None,
+            create_sent: false,
             error: None,
             started_at: time::OffsetDateTime::UNIX_EPOCH,
         },

@@ -972,6 +972,9 @@ struct Inner<T: OshTransport> {
     token_store: tokio::sync::Mutex<()>,
     /// Hands a pasted Claude token to osh (`osh mcp provider update`); none stores nothing.
     provider_update: Mutex<Option<Arc<dyn crate::setup::guided::ProviderAdd>>>,
+    /// Session starts, hand-backs, messages and pasted images under way, per sandbox: a
+    /// move closes the sandbox's sessions only once none is (see `Runner::sandbox_op`).
+    sandbox_ops: Arc<Mutex<HashMap<String, usize>>>,
     /// Sandboxes whose image flow work runs now: no ticket of theirs is admitted.
     imaging: Mutex<HashSet<String>>,
     /// The confirm code of each project's latest image preview, in memory only.
@@ -980,11 +983,6 @@ struct Inner<T: OshTransport> {
     /// theirs is admitted, a run stops between steps (parked) or goes back to `queued`
     /// at the apply lock, nothing else touches the sandbox.
     moving: Mutex<HashSet<String>>,
-    /// The abort handle of each run's task, so a move can park a run that waits in a
-    /// prompt step or for an answer as a server shutdown would.
-    aborts: Mutex<HashMap<String, tokio::task::AbortHandle>>,
-    /// Runs a move aborted on purpose: their end is no crash.
-    parking: Mutex<HashSet<String>>,
     /// How long a move waits for the sandbox's runs to stop (the removal's wait).
     move_wait: Mutex<Duration>,
     /// How long a move waits for osh to stop listing a sandbox whose delete timed out,
@@ -1360,8 +1358,7 @@ impl<T: OshTransport> Runner<T> {
                 imaging: Default::default(),
                 image_codes: Default::default(),
                 moving: Default::default(),
-                aborts: Default::default(),
-                parking: Default::default(),
+                sandbox_ops: Default::default(),
                 move_wait: Mutex::new(crate::projects::removal_wait()),
                 gone_wait: Mutex::new((migration::GONE_WAIT, migration::GONE_POLL)),
                 create_wait: extras.create_wait,
@@ -2152,15 +2149,8 @@ impl<T: OshTransport> Runner<T> {
             // Dropped last, so the slot frees only after a crash is written down.
             let _guard = guard;
             let run = tokio::spawn(work(me.clone(), id.clone()));
-            lock(&me.inner.aborts).insert(id.clone(), run.abort_handle());
-            let r = run.await;
-            lock(&me.inner.aborts).remove(&id);
-            let parked = lock(&me.inner.parking).remove(&id);
-            match r {
-                // A move parked it: its record stays as it was, as after a shutdown.
-                Err(e) if e.is_cancelled() && parked => {}
-                Err(e) => me.crashed(&id, e).await,
-                Ok(()) => {}
+            if let Err(e) = run.await {
+                me.crashed(&id, e).await;
             }
         });
         let mut tasks = lock(&self.inner.tasks);
@@ -2264,9 +2254,7 @@ impl<T: OshTransport> Runner<T> {
         if let Some(p) = self.removing_project_of(id) {
             return Err(HandBackError::Removing(p));
         }
-        if let Some(s) = self.moving_sandbox_of(id) {
-            return Err(HandBackError::Moving(s));
-        }
+        let _op = self.sandbox_op(id).map_err(HandBackError::Moving)?;
         let id2 = id.to_string();
         let t = self
             .with_store(move |s| s.get(&id2))
@@ -2323,9 +2311,9 @@ impl<T: OshTransport> Runner<T> {
     /// `<share>/<flat>/pane/`, and give its path as the sandbox sees it. Refused for a `done`
     /// ticket and for one tagged `no-attachments`.
     pub async fn pane_image(&self, id: &str, image: NewImage) -> Result<String, MessageError> {
-        if let Some(s) = self.moving_sandbox_of(id) {
-            return Err(MessageError::Unsent(migration::being_moved(&s)));
-        }
+        let _op = self
+            .sandbox_op(id)
+            .map_err(|s| MessageError::Unsent(migration::being_moved(&s)))?;
         let id2 = id.to_string();
         let t = self
             .with_store(move |s| s.get(&id2))
@@ -2383,9 +2371,7 @@ impl<T: OshTransport> Runner<T> {
             return Err(HandBackError::Removing(p));
         }
         // Or write into a home the move has already copied.
-        if let Some(s) = self.moving_sandbox_of(id) {
-            return Err(HandBackError::Moving(s));
-        }
+        let _op = self.sandbox_op(id).map_err(HandBackError::Moving)?;
         let store = |e: String| HandBackError::Store(e);
         let id2 = id.to_string();
         let t = self
@@ -2519,13 +2505,17 @@ impl<T: OshTransport> Runner<T> {
         if let Some(p) = self.removing_project_of(id) {
             return Err(MessageError::Removing(p));
         }
-        if let Some(s) = self.moving_sandbox_of(id) {
-            return Err(MessageError::Unsent(migration::being_moved(&s)));
-        }
+        // Held until it is delivered: a move closes the sessions only once it is done.
+        let op = self
+            .sandbox_op(id)
+            .map_err(|s| MessageError::Unsent(migration::being_moved(&s)))?;
         let (r, id) = (self.clone(), id.to_string());
-        tokio::spawn(async move { r.deliver(&id, m).await })
-            .await
-            .unwrap_or_else(|e| Err(MessageError::Store(format!("the message task failed: {e}"))))
+        tokio::spawn(async move {
+            let _op = op;
+            r.deliver(&id, m).await
+        })
+        .await
+        .unwrap_or_else(|e| Err(MessageError::Store(format!("the message task failed: {e}"))))
     }
 
     async fn deliver(&self, id: &str, mut m: Message) -> Result<Sent, MessageError> {
@@ -5254,7 +5244,10 @@ impl<T: OshTransport> Runner<T> {
         if pending.is_some() {
             lock(&self.inner.waiting).remove(id);
         }
-        if !matches!(&r, Err(StepFail::Fatal(End::Cancelled) | StepFail::Gone(_))) {
+        if !matches!(
+            &r,
+            Err(StepFail::Fatal(End::Cancelled | End::Parked) | StepFail::Gone(_))
+        ) {
             self.save_step_history(id, sandbox, plan, sess, step, sid, &r)
                 .await;
         }
@@ -5680,6 +5673,13 @@ impl<T: OshTransport> Runner<T> {
             };
             if left {
                 return Err(StepFail::Fatal(End::Cancelled));
+            }
+            // A safe point: every write of the last look (the record and the ticket's
+            // status, a question asked or an answer taken) is done. A move of the sandbox
+            // parks the run here, as a shutdown between two looks would stop it; the
+            // resumed run follows the events again from the saved offset.
+            if self.moving(sandbox) {
+                return Err(StepFail::Fatal(End::Parked));
             }
             let now = Instant::now();
             // The clock runs while the step is the given one and the owner neither steers

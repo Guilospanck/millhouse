@@ -352,7 +352,9 @@ pub struct Imported {
 /// osh's per-sandbox lock refused a transfer: another export or import of it runs (a
 /// first call millhouse gave up on may still be going).
 pub fn transfer_running(e: &OshError) -> bool {
-    matches!(e, OshError::Refused(m) if m.contains("a transfer of ") && m.contains(" is running"))
+    matches!(e, OshError::Refused(m)
+        if (m.contains("a transfer of ") && m.contains(" is running"))
+            || m.contains("an earlier transfer is still running"))
 }
 
 fn is_sha256(s: &str) -> bool {
@@ -498,7 +500,8 @@ impl<T: OshTransport> OshClient<T> {
             manifest,
             files: v["files"].as_u64().unwrap_or(0),
             bytes: v["bytes"].as_u64().unwrap_or(0),
-            workspace_in_home: v["workspace_in_home"].as_bool().unwrap_or(true),
+            // Not said: not known to be in the archive.
+            workspace_in_home: v["workspace_in_home"].as_bool().unwrap_or(false),
             note: v["note"].as_str().map(String::from),
         })
     }
@@ -1083,6 +1086,24 @@ mod tests {
                 "sandbox_export".into(),
                 json!({"name": "mh-p-bob", "exec_secs": TRANSFER_EXEC_SECS})
             )]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_export_that_does_not_say_where_the_workspace_is_is_not_taken_as_whole() {
+        let t = FakeTransport::new();
+        t.script(
+            "sandbox_export",
+            vec![Ok(
+                json!({"name": "s", "archive": "/a.tar", "manifest": SUM}),
+            )],
+        );
+        assert!(
+            !client(t)
+                .sandbox_export("s")
+                .await
+                .unwrap()
+                .workspace_in_home
         );
     }
 

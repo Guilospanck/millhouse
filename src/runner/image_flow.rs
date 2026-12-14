@@ -909,6 +909,7 @@ impl<T: OshTransport> Runner<T> {
             manifest: None,
             files: None,
             bytes: None,
+            create_sent: false,
             error: None,
             started_at: time::OffsetDateTime::now_utc(),
         };

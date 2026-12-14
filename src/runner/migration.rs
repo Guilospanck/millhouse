@@ -26,7 +26,6 @@
 
 use super::{End, Runner, lock, waits_for_answer};
 use crate::osh::{OshError, OshTransport, SandboxDeleted, transfer_running};
-use crate::playbook::Action;
 use crate::runner_state::{ImageStep, ImageWork};
 use crate::store::StoreError;
 use crate::ticket::{Context, Status, Ticket};
@@ -110,6 +109,9 @@ pub struct MoveMarker {
     pub files: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
+    /// Whether this move has sent its create (a sandbox osh then lists may be its own).
+    #[serde(default)]
+    pub create_sent: bool,
     /// Why the last try stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -242,6 +244,24 @@ fn next_step(done: MoveStep) -> ImageStep {
     }
 }
 
+/// A session start, hand-back, message or pasted image under way in a sandbox.
+pub(super) struct SandboxOp {
+    ops: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    sandbox: String,
+}
+
+impl Drop for SandboxOp {
+    fn drop(&mut self) {
+        let mut ops = lock(&self.ops);
+        if let Some(n) = ops.get_mut(&self.sandbox) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                ops.remove(&self.sandbox);
+            }
+        }
+    }
+}
+
 /// How a move's try stopped.
 enum Stop {
     /// Before anything was deleted: the move ends, the runs go on in the old sandbox.
@@ -293,6 +313,46 @@ impl<T: OshTransport> Runner<T> {
         let (n, f) = self.project_file(&t.project).ok()?;
         let s = super::sandbox_name(f.context, &n);
         self.moving(&s).then_some(s)
+    }
+
+    /// The sandbox of ticket `id`: its record's, else its project's.
+    fn sandbox_of_ticket(&self, id: &str) -> Option<String> {
+        if let Some(r) = self.inner.state.get(id) {
+            return Some(r.sandbox);
+        }
+        let t = id.parse::<TicketId>().ok()?;
+        let (n, f) = self.project_file(&t.project).ok()?;
+        Some(super::sandbox_name(f.context, &n))
+    }
+
+    /// Counts a session start, hand-back, message or pasted image of ticket `id` as a
+    /// user of its sandbox until the guard drops; `Err(sandbox)` when it is being moved.
+    /// The check and the count are under the `moving` lock a move takes to mark the
+    /// sandbox, and the move waits for the count to reach zero before it closes the
+    /// sessions: no session started here outlives `tmux kill-server`.
+    pub(super) fn sandbox_op(&self, id: &str) -> Result<Option<SandboxOp>, String> {
+        let Some(sandbox) = self.sandbox_of_ticket(id) else {
+            return Ok(None);
+        };
+        let moving = lock(&self.inner.moving);
+        if moving.contains(&sandbox) {
+            return Err(sandbox);
+        }
+        *lock(&self.inner.sandbox_ops)
+            .entry(sandbox.clone())
+            .or_default() += 1;
+        drop(moving);
+        Ok(Some(SandboxOp {
+            ops: self.inner.sandbox_ops.clone(),
+            sandbox,
+        }))
+    }
+
+    fn ops_in(&self, sandbox: &str) -> usize {
+        lock(&self.inner.sandbox_ops)
+            .get(sandbox)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub(super) fn moving_id(&self, id: &str) -> bool {
@@ -410,6 +470,12 @@ impl<T: OshTransport> Runner<T> {
         if !lock(&self.inner.imaging).insert(sandbox.clone()) {
             return false;
         }
+        self.spawn_move_task(sandbox);
+        true
+    }
+
+    /// [`Self::spawn_move`] once the `imaging` slot is held.
+    fn spawn_move_task(&self, sandbox: String) {
         lock(&self.inner.moving).insert(sandbox.clone());
         let me = self.clone();
         let h = tokio::spawn(async move {
@@ -419,7 +485,6 @@ impl<T: OshTransport> Runner<T> {
         let mut tasks = lock(&self.inner.tasks);
         tasks.retain(|h| !h.is_finished());
         tasks.push(h);
-        true
     }
 
     async fn run_move(&self, sandbox: &str) {
@@ -542,6 +607,9 @@ impl<T: OshTransport> Runner<T> {
             .clone();
         let guard = applying.lock().await;
         let r = self.move_under_lock(m).await;
+        if r.is_ok() {
+            self.after_import(m).await;
+        }
         drop(guard);
         self.drop_apply_lock(&sandbox, applying);
         r?;
@@ -618,10 +686,14 @@ impl<T: OshTransport> Runner<T> {
                 }
             };
             if !e.workspace_in_home {
-                eprintln!(
-                    "millhouse: runner: {sandbox}: osh's workspace is outside the home and \
-                     not in the archive (millhouse keeps nothing there)"
-                );
+                return Err(Stop::Before(
+                    ImageStep::Export,
+                    format!(
+                        "the workspace of {sandbox} is outside its home and is not in the \
+                         archive: it would be lost with the sandbox, so the move stops here; the \
+                         archive stays in osh's transfers folder"
+                    ),
+                ));
             }
             m.archive = Some(e.archive);
             m.manifest = Some(e.manifest);
@@ -671,21 +743,25 @@ impl<T: OshTransport> Runner<T> {
         }
         if m.step < MoveStep::Imported {
             self.work(&sandbox, &m.tag, ImageStep::Import, true, None);
+            // A retry after the create: the new sandbox may have gone meanwhile.
+            if m.step == MoveStep::Recreated
+                && let Ok(names) = self.inner.osh.sandbox_names().await
+                && !names.iter().any(|n| n == &sandbox)
+            {
+                eprintln!("millhouse: runner: {sandbox} is gone before the import: created again");
+                self.move_create(m)
+                    .await
+                    .map_err(|e| Stop::Kept(ImageStep::Recreate, e))?;
+            }
+            // The archive is kept by this import: it goes only once `imported` is on
+            // record, so a lost reply or a stop here can always import again.
             match self
                 .inner
                 .osh
-                .sandbox_import(&sandbox, &archive, &manifest, true)
+                .sandbox_import(&sandbox, &archive, &manifest, false)
                 .await
             {
-                Ok(i) => {
-                    if !i.archive_removed {
-                        eprintln!(
-                            "millhouse: runner: {sandbox}: the import matched but osh kept the \
-                             archive: {}",
-                            self.scrub_paths(i.note.as_deref().unwrap_or("no reason given"))
-                        );
-                    }
-                }
+                Ok(_) => {}
                 Err(e) => {
                     let why = if matches!(e, OshError::TimedOut(_)) || transfer_running(&e) {
                         format!("osh may still be unpacking the archive ({e})")
@@ -699,41 +775,44 @@ impl<T: OshTransport> Runner<T> {
             self.save_marker(m).await.map_err(|e| {
                 Stop::Kept(ImageStep::Import, format!("cannot write its marker: {e}"))
             })?;
-            // After the import, so the old home does not overwrite the owner's setup.
-            if let Some(setup) = &self.inner.agent_setup {
-                lock(&self.inner.syncing).insert(sandbox.clone());
-                let report = setup.sync(&sandbox).await;
-                lock(&self.inner.syncing).remove(&sandbox);
-                if let Some(text) = crate::agent_setup::notice(&report)
-                    && let Some(id) = m.parked.first()
-                {
-                    self.comment(id, &text).await;
-                }
-            }
         }
         Ok(())
     }
 
-    /// Whether run `id` can be stopped now as a shutdown would stop it: it waits in an
-    /// interactive prompt step (its session and events outlive it) or for an answer, with
-    /// no job of a command step to follow. Every other run stops by itself at its next
-    /// step (see `run_steps`), so a command step's job is never cut short.
-    fn parkable(&self, id: &str) -> bool {
-        let Some(r) = self.inner.state.get(id) else {
-            return false;
-        };
-        if r.job.is_some() {
-            return false;
+    /// After `imported` is on record: osh removes the archive (a second import, which
+    /// proves the match again before it removes anything; nothing runs in the sandbox yet),
+    /// then the owner's agent setup goes in (after the home, so the old home does not
+    /// overwrite it). Both are repeated by a restart; neither fails the move.
+    async fn after_import(&self, m: &MoveMarker) {
+        let sandbox = &m.sandbox;
+        if let (Some(archive), Some(manifest)) = (&m.archive, &m.manifest) {
+            match self
+                .inner
+                .osh
+                .sandbox_import(sandbox, archive, manifest, true)
+                .await
+            {
+                Ok(i) if i.archive_removed => {}
+                Ok(i) => eprintln!(
+                    "millhouse: runner: {sandbox}: osh kept the archive: {}",
+                    self.scrub_paths(i.note.as_deref().unwrap_or("no reason given"))
+                ),
+                Err(e) => eprintln!(
+                    "millhouse: runner: {sandbox}: the archive was not removed: {}",
+                    self.scrub_paths(&e.to_string())
+                ),
+            }
         }
-        if waits_for_answer(&r) {
-            return true;
+        if let Some(setup) = &self.inner.agent_setup {
+            lock(&self.inner.syncing).insert(sandbox.clone());
+            let report = setup.sync(sandbox).await;
+            lock(&self.inner.syncing).remove(sandbox);
+            if let Some(text) = crate::agent_setup::notice(&report)
+                && let Some(id) = m.parked.first()
+            {
+                self.comment(id, &text).await;
+            }
         }
-        r.plan.as_ref().is_some_and(|p| {
-            p.interactive
-                && p.steps
-                    .get(p.index)
-                    .is_some_and(|s| matches!(s.action, Action::Prompt { .. }))
-        })
     }
 
     /// Parks every run of `m`'s projects (and stops their held-message typers, which see
@@ -744,22 +823,13 @@ impl<T: OshTransport> Runner<T> {
         let limit = *lock(&self.inner.move_wait);
         let every = self.inner.poll.min(Duration::from_millis(200));
         loop {
-            let left: Vec<String> = m.projects.iter().flat_map(|p| self.runs_of(p)).collect();
+            let mut left: Vec<String> = m.projects.iter().flat_map(|p| self.runs_of(p)).collect();
+            let ops = self.ops_in(&m.sandbox);
+            if ops > 0 {
+                left.push(format!("{ops} session start(s) or message(s)"));
+            }
             if left.is_empty() {
                 break;
-            }
-            let running: Vec<String> = {
-                let r = lock(&self.inner.running);
-                left.iter().filter(|id| r.contains(*id)).cloned().collect()
-            };
-            for id in running {
-                if !self.parkable(&id) {
-                    continue;
-                }
-                if let Some(h) = lock(&self.inner.aborts).get(&id) {
-                    lock(&self.inner.parking).insert(id.clone());
-                    h.abort();
-                }
             }
             if since.elapsed() >= limit {
                 return Err(format!(
@@ -778,8 +848,15 @@ impl<T: OshTransport> Runner<T> {
         // it is archived.
         let argv: Vec<String> = ["tmux", "kill-server"].map(String::from).into();
         match self.inner.osh.exec_wait(&m.sandbox, &argv).await {
-            // 1: no tmux server ran.
-            Ok(r) if r.exit_code == 0 || r.exit_code == 1 => Ok(()),
+            Ok(r) if r.exit_code == 0 => Ok(()),
+            // No tmux server ran: nothing to close.
+            Ok(r)
+                if r.exit_code == 1
+                    && (r.stderr.contains("no server running")
+                        || r.stderr.contains("error connecting")) =>
+            {
+                Ok(())
+            }
             Ok(r) => Err(self.scrub_paths(&format!(
                 "the sessions of {} could not be closed (tmux exit {}): {}",
                 m.sandbox,
@@ -828,7 +905,7 @@ impl<T: OshTransport> Runner<T> {
 
     /// Creates the sandbox as a run does (providers, groups, the repo grant and the share),
     /// from the new image. One that exists already (created by an earlier try) is kept.
-    async fn move_create(&self, m: &MoveMarker) -> Result<(), String> {
+    async fn move_create(&self, m: &mut MoveMarker) -> Result<(), String> {
         let ctx = self
             .inner
             .cfg
@@ -843,8 +920,28 @@ impl<T: OshTransport> Runner<T> {
         if let Some(share) = self.share_dir(&m.sandbox) {
             spec["share"] = serde_json::json!({ "path": share.to_string_lossy(), "rw": false });
         }
+        // On record before the call: a sandbox osh lists after it may be this move's own.
+        let sent_before = m.create_sent;
+        if !sent_before {
+            m.create_sent = true;
+            self.save_marker(m)
+                .await
+                .map_err(|e| format!("cannot write its marker: {e}"))?;
+        }
         match self.inner.osh.create_sandbox(spec).await {
-            Ok(_) => Ok(()),
+            Ok(v) if v["action"] == "created" => Ok(()),
+            Ok(v) if v["action"] == "unchanged" && sent_before => Ok(()),
+            Ok(v) if v["action"] == "unchanged" => Err(format!(
+                "osh says {} exists already, but this move has not created it: it may be the \
+                 old sandbox, from the old image; check osh's sandbox list (delete it there if \
+                 it is the old one: its home is in the archive), then confirm build and move \
+                 again",
+                m.sandbox
+            )),
+            Ok(_) => Err(format!(
+                "osh's answer does not say {} was created",
+                m.sandbox
+            )),
             Err(e @ (OshError::TimedOut(_) | OshError::Unreachable(_))) => {
                 // osh may still be creating it: wait until it is ready.
                 let (wait, poll) = *lock(&self.inner.gone_wait);
@@ -1011,13 +1108,16 @@ impl<T: OshTransport> Runner<T> {
     /// being removed or it is being moved already), then the work on a task of its own.
     pub(super) async fn start_move(&self, m: MoveMarker) -> Result<(), String> {
         let sandbox = m.sandbox.clone();
-        // Marked moving only once the marker is written: a run admitted meanwhile is
-        // parked by the move like any other.
-        self.begin_marker(&m).await?;
-        self.work(&sandbox, &m.tag, ImageStep::Build, true, None);
-        if !self.spawn_move(sandbox.clone()) {
+        // The slot first: no marker is ever written for a move that does not run.
+        if !lock(&self.inner.imaging).insert(sandbox.clone()) {
             return Err(format!("the image of {sandbox} is being made now"));
         }
+        if let Err(e) = self.begin_marker(&m).await {
+            lock(&self.inner.imaging).remove(&sandbox);
+            return Err(e);
+        }
+        self.work(&sandbox, &m.tag, ImageStep::Build, true, None);
+        self.spawn_move_task(sandbox);
         Ok(())
     }
 
@@ -1052,6 +1152,7 @@ mod tests {
             manifest: None,
             files: None,
             bytes: None,
+            create_sent: false,
             error: None,
             started_at: OffsetDateTime::UNIX_EPOCH,
         }

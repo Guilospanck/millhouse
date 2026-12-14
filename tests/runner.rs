@@ -12940,12 +12940,30 @@ mod migration {
         /// Only the first call of this name waits for the gate.
         gate: Option<(&'static str, Arc<tokio::sync::Notify>)>,
         seen: Arc<Mutex<std::collections::HashMap<String, usize>>>,
+        /// osh as the test drives it (shared with a restarted runner's transport).
+        osh: Arc<Osh>,
+    }
+
+    /// What the test makes osh do: a one-shot gate armed later (its call waits for `open`),
+    /// the reply to `tmux kill-server`, and osh's archive: an import with `remove_archive`
+    /// removes it, a later import of it is refused, and `lose_imports` replies are lost
+    /// after osh did the import.
+    #[derive(Default)]
+    struct Osh {
+        armed: Mutex<Option<&'static str>>,
+        open: tokio::sync::Notify,
+        kill_reply: Mutex<Option<Value>>,
+        archive_gone: AtomicBool,
+        lose_imports: AtomicUsize,
     }
 
     fn name_of(tool: &str, args: &Value) -> String {
         let a = &args["argv"];
         if tool == "sandbox_exec" && a[0] == "tmux" && a[1] == "kill-server" {
             return "kill-server".into();
+        }
+        if tool == "sandbox_exec" && a[0] == "tmux" && a[1] == "has-session" {
+            return "has-session".into();
         }
         if tool == "image_build" && args["dry_run"] == true {
             return "image_build dry".into();
@@ -12975,7 +12993,42 @@ mod migration {
             {
                 open.notified().await;
             }
-            self.log.lock().unwrap().push(name);
+            let armed = {
+                let mut a = self.osh.armed.lock().unwrap();
+                if *a == Some(name.as_str()) {
+                    a.take()
+                } else {
+                    None
+                }
+            };
+            if armed.is_some() {
+                self.osh.open.notified().await;
+            }
+            self.log.lock().unwrap().push(name.clone());
+            if name == "kill-server"
+                && let Some(r) = self.osh.kill_reply.lock().unwrap().clone()
+            {
+                return Ok(r);
+            }
+            if tool == "sandbox_import" {
+                if self.osh.archive_gone.load(Ordering::SeqCst) {
+                    return Err(OshError::Refused(
+                        "`archive` must be the path sandbox_export gave: a file directly in \
+                         /osh/transfers"
+                            .into(),
+                    ));
+                }
+                let remove = args["remove_archive"] == true;
+                let r = self.fake.call(tool, args).await;
+                if r.is_ok() && remove {
+                    self.osh.archive_gone.store(true, Ordering::SeqCst);
+                }
+                if r.is_ok() && self.osh.lose_imports.load(Ordering::SeqCst) > 0 {
+                    self.osh.lose_imports.fetch_sub(1, Ordering::SeqCst);
+                    return Err(OshError::Unreachable("connection dropped".into()));
+                }
+                return r;
+            }
             self.fake.call(tool, args).await
         }
     }
@@ -12985,13 +13038,15 @@ mod migration {
         log: Arc<Mutex<Vec<String>>>,
         gone: Arc<AtomicBool>,
         open: Arc<tokio::sync::Notify>,
+        osh: Arc<Osh>,
     }
 
     fn mk(freeze: Option<(&'static str, usize)>, gate: Option<&'static str>, max: usize) -> M {
         let log: Arc<Mutex<Vec<String>>> = Arc::default();
         let gone = Arc::new(AtomicBool::new(false));
         let open = Arc::new(tokio::sync::Notify::new());
-        let (l, g, o) = (log.clone(), gone.clone(), open.clone());
+        let osh: Arc<Osh> = Arc::default();
+        let (l, g, o, h) = (log.clone(), gone.clone(), open.clone(), osh.clone());
         let env = setup_transport(max, PERSONAL, move |fake, _| Moves {
             fake,
             log: l,
@@ -12999,6 +13054,7 @@ mod migration {
             gone: g,
             gate: gate.map(|t| (t, o)),
             seen: Arc::default(),
+            osh: h,
         });
         env.runner.set_move_wait(Duration::from_secs(2));
         env.runner
@@ -13008,6 +13064,7 @@ mod migration {
             log,
             gone,
             open,
+            osh,
         }
     }
 
@@ -13068,6 +13125,11 @@ mod migration {
         );
         env.fake.script("sandbox_export", vec![exported(sandbox)]);
         env.fake.script("sandbox_import", vec![imported(sandbox)]);
+        env.fake.script("sandbox_apply", vec![created()]);
+    }
+
+    fn created() -> Result<Value, OshError> {
+        Ok(json!({"action": "created", "name": "x"}))
     }
 
     /// A ticket of a new project `name` in its first prompt step, whose turn never ends;
@@ -13174,9 +13236,9 @@ mod migration {
             "sandbox_export",
             "sandbox_delete",
             "sandbox_apply",
-            "sandbox_import",
         ];
-        let pos: Vec<usize> = order.iter().map(|n| at(&m, n)).collect();
+        let mut pos: Vec<usize> = order.iter().map(|n| at(&m, n)).collect();
+        pos.push(log(&m).iter().position(|n| n == "sandbox_import").unwrap());
         assert!(pos.windows(2).all(|w| w[0] < w[1]), "{:?}", log(&m));
         assert_eq!(env.fake.sim().deleted(), ["mh-p-mva"]);
         assert_eq!(env.fake.sim().server_kills(), ["mh-p-mva"]);
@@ -13184,11 +13246,15 @@ mod migration {
         let last = applies.last().unwrap();
         assert_eq!(last["spec"]["name"], "mh-p-mva");
         assert_eq!(last["spec"]["image"], rust_tag());
+        // The import keeps the archive; once `imported` is on record, a second import
+        // (which proves the match again) removes it.
         let imports = calls_of(&env.fake, "sandbox_import");
-        assert_eq!(imports.len(), 1);
+        assert_eq!(imports.len(), 2);
         assert_eq!(imports[0]["archive"], "/osh/transfers/mh-p-mva-1.tar");
         assert_eq!(imports[0]["manifest"], SUM);
-        assert_eq!(imports[0]["remove_archive"], true);
+        assert_eq!(imports[0]["remove_archive"], false);
+        assert_eq!(imports[1]["remove_archive"], true);
+        assert!(m.osh.archive_gone.load(Ordering::SeqCst));
         assert!(!has_marker(&home(env), "mh-p-mva"));
         assert_eq!(image_of(env, "mva"), Some(rust_tag()));
         // The parked run goes on in the new sandbox, on the same conversation.
@@ -13394,6 +13460,21 @@ mod migration {
                 "sandbox_export",
                 Err(OshError::TimedOut("no answer in 1 s".into())),
             ),
+            (
+                // osh's workspace is outside the home: not in the archive.
+                "mvy",
+                "sandbox_export",
+                Ok(
+                    json!({"name": "mh-p-mvy", "archive": "/osh/transfers/mh-p-mvy-1.tar",
+                          "manifest": SUM, "files": 3, "bytes": 1024,
+                          "workspace_in_home": false}),
+                ),
+            ),
+            (
+                "mvz",
+                "kill-server",
+                Ok(json!({"exit_code": 1, "stdout": "", "stderr": "lost server"})),
+            ),
         ] {
             let m = mk(None, None, 1);
             let env = &m.env;
@@ -13407,20 +13488,37 @@ mod migration {
                         reply,
                     ],
                 );
+            } else if tool == "kill-server" {
+                *m.osh.kill_reply.lock().unwrap() = Some(reply.unwrap());
             } else {
                 env.fake.script(tool, vec![reply]);
             }
             env.fake.sim().auto(&id, done());
             confirm(env, name).await;
-            let step = if tool == "image_build" {
-                ImageStep::Build
-            } else {
-                ImageStep::Export
+            let step = match tool {
+                "image_build" => ImageStep::Build,
+                "kill-server" => ImageStep::Park,
+                _ => ImageStep::Export,
             };
             let e = failed_at(&m, &sandbox, step).await;
             assert!(e.contains("nothing was deleted"), "{name}: {e}");
             if name == "mvi" {
                 assert!(e.contains("osh may still be working"), "{e}");
+            }
+            if name == "mvy" {
+                assert!(e.contains("outside its home"), "{e}");
+            }
+            if name == "mvz" {
+                assert!(e.contains("lost server"), "{e}");
+                assert_eq!(count(&m, "sandbox_export"), 0);
+                // Its session was never closed: the run goes on in the turn it was in.
+                eventually(|| {
+                    env.state.get(&id).is_some() && ticket(env, &id).status == Status::Working
+                })
+                .await;
+                assert!(env.fake.sim().deleted().is_empty());
+                assert!(!has_marker(&home(env), &sandbox));
+                continue;
             }
             assert!(env.fake.sim().deleted().is_empty(), "{name}");
             assert_eq!(count(&m, "sandbox_import"), 0, "{name}");
@@ -13452,10 +13550,7 @@ mod migration {
             "sandbox_delete" => env.fake.sim().refuse_delete(Some(&refusal)),
             "sandbox_apply" => env.fake.script(
                 "sandbox_apply",
-                vec![
-                    Err(OshError::Refused(refusal.clone())),
-                    Ok(json!({"name": "x"})),
-                ],
+                vec![Err(OshError::Refused(refusal.clone())), created()],
             ),
             "sandbox_import" => env.fake.script(
                 "sandbox_import",
@@ -13516,6 +13611,11 @@ mod migration {
         env.store.unqueue(&other, "owner").unwrap();
         // The box offers only to go on.
         env.fake.sim().refuse_delete(None);
+        let applies = calls_of(&env.fake, "sandbox_apply").len();
+        if tool == "sandbox_import" {
+            // The new sandbox went away meanwhile: the retry makes it again.
+            env.fake.script("sandbox_list", vec![sandboxes(&[])]);
+        }
         let p = preview(env, name).await;
         assert_eq!(p.answers, ["build and move"], "{:?}", p.notes);
         assert!(
@@ -13538,6 +13638,9 @@ mod migration {
         assert_eq!(env.fake.sim().deleted(), std::slice::from_ref(&sandbox));
         assert!(!has_marker(&home(env), &sandbox));
         assert_eq!(image_of(env, name), Some(rust_tag()));
+        if tool == "sandbox_import" {
+            assert_eq!(calls_of(&env.fake, "sandbox_apply").len(), applies + 1);
+        }
         env.runner.wait_idle().await;
         assert_eq!(ticket(env, &id).status, Status::InReview);
     }
@@ -13677,6 +13780,7 @@ mod migration {
                 gone: Arc::default(),
                 gate: None,
                 seen: Arc::default(),
+                osh: m.osh.clone(),
             }),
             env.cfg.clone(),
             state,
@@ -13695,8 +13799,14 @@ mod migration {
     /// The move of `name` is cut short (the process gone) at the first call `freeze`; a
     /// restarted runner goes on from the marker: each step once in all, the run resumed.
     async fn restart_at(name: &str, freeze: &'static str, step: MoveStep) {
-        // The run's own create comes first.
-        let skip = usize::from(freeze == "sandbox_apply");
+        // The run's own create comes first; the import that removes the archive comes
+        // after the one that unpacks it.
+        let skip = usize::from(freeze == "sandbox_apply" || freeze == "removal");
+        let freeze = if freeze == "removal" {
+            "sandbox_import"
+        } else {
+            freeze
+        };
         let m = mk(Some((freeze, skip)), None, 1);
         let env = &m.env;
         let id = working(&m, name).await;
@@ -13711,9 +13821,13 @@ mod migration {
         let w = ended(env, &sandbox).await;
         assert_eq!(w.step, ImageStep::Done, "{name}: {w:?}");
         runner.wait_idle().await;
-        for tool in ["sandbox_export", "sandbox_delete", "sandbox_import"] {
+        for tool in ["sandbox_export", "sandbox_delete"] {
             assert_eq!(count(&m, tool), 1, "{name}: {tool}: {:?}", log(&m));
         }
+        let imports = calls_of(&env.fake, "sandbox_import");
+        assert_eq!(imports.len(), 2, "{name}: {imports:?}");
+        assert_eq!(imports[0]["remove_archive"], false);
+        assert!(m.osh.archive_gone.load(Ordering::SeqCst), "{name}");
         assert_eq!(
             env.fake.sim().deleted(),
             std::slice::from_ref(&sandbox),
@@ -13754,6 +13868,11 @@ mod migration {
     #[tokio::test]
     async fn a_restart_during_the_import_imports_from_the_kept_archive() {
         restart_at("mvt", "sandbox_import", MoveStep::Recreated).await;
+    }
+
+    #[tokio::test]
+    async fn a_restart_after_the_import_removes_the_leftover_archive() {
+        restart_at("mwf", "removal", MoveStep::Imported).await;
     }
 
     #[tokio::test]
@@ -13839,6 +13958,147 @@ mod migration {
         assert_eq!(count(&m, "image_build"), 0);
     }
 
+    #[tokio::test]
+    async fn an_import_osh_finished_whose_reply_was_lost_is_imported_again_from_the_kept_archive() {
+        let m = mk(None, None, 1);
+        let env = &m.env;
+        let id = working(&m, "mwa").await;
+        // osh unpacks and proves the archive, then the reply is lost (osh restarted).
+        m.osh.lose_imports.store(1, Ordering::SeqCst);
+        env.fake.sim().auto(&id, done());
+        confirm(env, "mwa").await;
+        let e = failed_at(&m, "mh-p-mwa", ImageStep::Import).await;
+        assert!(!e.is_empty());
+        assert!(
+            !m.osh.archive_gone.load(Ordering::SeqCst),
+            "the archive stays until the import is on record"
+        );
+        confirm(env, "mwa").await;
+        let w = ended(env, "mh-p-mwa").await;
+        assert_eq!(w.step, ImageStep::Done, "{w:?}");
+        assert!(m.osh.archive_gone.load(Ordering::SeqCst));
+        env.runner.wait_idle().await;
+        assert_eq!(ticket(env, &id).status, Status::InReview);
+    }
+
+    #[tokio::test]
+    async fn an_answer_given_while_the_run_is_parked_is_typed_once_after_the_move() {
+        let m = mk(None, Some("sandbox_export"), 1);
+        let env = &m.env;
+        plain(env, "mwb");
+        let id = queued_project(env, "mwb", &[]);
+        script_run(&env.fake, AutoReply::Ask("which db?".into()));
+        env.runner.tick().await;
+        eventually(|| {
+            env.store.get(&id).unwrap().status == Status::NeedsYou
+                && env.state.get(&id).is_some_and(|r| r.asked.is_some())
+        })
+        .await;
+        with_rust(env, "mwb");
+        osh_ok(env, "mh-p-mwb");
+        env.fake.sim().auto(&id, done());
+        confirm(env, "mwb").await;
+        // Held at the export: the run is parked, its question still waits.
+        eventually(|| count(&m, "kill-server") == 1).await;
+        let t = ticket(env, &id);
+        assert_eq!(t.status, Status::NeedsYou, "{:#?}", t.history);
+        assert!(!comments(&t).contains("runner crashed"));
+        env.runner.answer(&id, "postgres").await.unwrap();
+        m.open.notify_one();
+        let w = ended(env, "mh-p-mwb").await;
+        assert_eq!(w.step, ImageStep::Done, "{w:?}");
+        env.runner.wait_idle().await;
+        let t = ticket(env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        assert_eq!(env.fake.sim().typed(&id), ["postgres"]);
+    }
+
+    #[tokio::test]
+    async fn a_move_refused_because_the_image_is_being_made_leaves_no_marker() {
+        // `mwc.a` and `mwc_a` share mh-p-mwc-a: a delete and recreate of one holds the
+        // sandbox when the other's build and move is confirmed.
+        let m = mk(None, Some("image_build"), 1);
+        let env = &m.env;
+        with_rust(env, "mwc.a");
+        with_rust(env, "mwc_a");
+        osh_ok(env, "mh-p-mwc-a");
+        let first = preview(env, "mwc.a").await;
+        let second = preview(env, "mwc_a").await;
+        // The move's confirm passes its checks and waits on osh's sandbox list; the delete
+        // and recreate takes the sandbox meanwhile.
+        *m.osh.armed.lock().unwrap() = Some("sandbox_list");
+        let r = env.runner.clone();
+        let code = first.confirm_code.clone();
+        let moving =
+            tokio::spawn(async move { r.image_confirm("mwc.a", &code, "build and move").await });
+        eventually(|| m.osh.armed.lock().unwrap().is_none()).await;
+        env.runner
+            .image_confirm("mwc_a", &second.confirm_code, "delete and recreate")
+            .await
+            .unwrap();
+        m.osh.open.notify_one();
+        let r = moving.await.unwrap();
+        assert!(matches!(r, Err(ImageFail::Busy(_))), "{r:?}");
+        assert!(!has_marker(&home(env), "mh-p-mwc-a"), "no stray marker");
+        m.open.notify_one();
+        eventually(|| {
+            env.status
+                .image_work("mh-p-mwc-a")
+                .is_some_and(|w| !w.running)
+        })
+        .await;
+        assert!(!has_marker(&home(env), "mh-p-mwc-a"));
+        assert_eq!(count(&m, "sandbox_export"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_session_start_under_way_is_waited_for_before_the_sessions_close() {
+        let m = mk(None, None, 1);
+        let env = &m.env;
+        plain(env, "mwd");
+        let id = queued_project(env, "mwd", &[]);
+        script_run(&env.fake, done());
+        run_once(env).await;
+        assert_eq!(ticket(env, &id).status, Status::InReview);
+        with_rust(env, "mwd");
+        osh_ok(env, "mh-p-mwd");
+        // The owner opens the ticket's session; its first look waits.
+        *m.osh.armed.lock().unwrap() = Some("has-session");
+        let r = env.runner.clone();
+        let i = id.clone();
+        let opened = tokio::spawn(async move { r.ensure_session(&i).await });
+        eventually(|| m.osh.armed.lock().unwrap().is_none()).await;
+        confirm(env, "mwd").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(count(&m, "kill-server"), 0, "{:?}", log(&m));
+        m.osh.open.notify_one();
+        let _ = opened.await.unwrap();
+        let w = ended(env, "mh-p-mwd").await;
+        assert_eq!(w.step, ImageStep::Done, "{w:?}");
+        let l = log(&m);
+        let opened_at = l.iter().position(|n| n == "has-session").unwrap();
+        assert!(at(&m, "kill-server") > opened_at, "{l:?}");
+    }
+
+    #[tokio::test]
+    async fn an_existing_sandbox_the_move_did_not_create_is_not_taken_as_recreated() {
+        let m = mk(None, None, 1);
+        let env = &m.env;
+        let id = working(&m, "mwe").await;
+        env.fake.script(
+            "sandbox_apply",
+            vec![Ok(json!({"action": "unchanged", "name": "mh-p-mwe"}))],
+        );
+        env.fake.sim().auto(&id, done());
+        confirm(env, "mwe").await;
+        let e = failed_at(&m, "mh-p-mwe", ImageStep::Recreate).await;
+        assert!(e.contains("exists already"), "{e}");
+        assert_eq!(count(&m, "sandbox_import"), 0);
+        let mk_ = read_marker(&home(env), "mh-p-mwe").unwrap().unwrap();
+        assert_eq!(mk_.step, MoveStep::Deleted);
+        assert_eq!(image_of(env, "mwe"), None);
+    }
+
     #[test]
     fn a_marker_written_by_hand_is_read_back() {
         let d = tempfile::tempdir().unwrap();
@@ -13858,6 +14118,7 @@ mod migration {
             manifest: Some(SUM.into()),
             files: None,
             bytes: None,
+            create_sent: false,
             error: None,
             started_at: time::OffsetDateTime::UNIX_EPOCH,
         };
