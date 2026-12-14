@@ -451,6 +451,11 @@
       "rule": "board lanes (needs you with blocked, working, queued, in review, backlog, done)",
       "rust": "src/tui/actions/moves.rs",
       "web": "web/src/lib/board.ts"
+    },
+    {
+      "rule": "toolchains box",
+      "rust": "src/tui/toolchains_box.rs",
+      "web": "web/src/lib/toolchains.ts"
     }
   ]
 }
