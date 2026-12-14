@@ -168,6 +168,7 @@ async fn lists_all_tools() {
         "refresh_agent_setup",
         "remove_project",
         "set_toolchains",
+        "rebuild_project_image",
         "claude_token_status",
     ];
     want.sort();
@@ -861,6 +862,21 @@ async fn start_with_sync(
     let status = RunnerStatus::default();
     status.set_running();
     status.set_project_teardown(Some(std::sync::Arc::new(|_| Box::pin(async { Ok(()) }))));
+    // An image flow that previews with code c0de and starts any confirmed answer.
+    status.set_image_flow(Some(std::sync::Arc::new(|c| {
+        Box::pin(async move {
+            use millhouse::runner_state::{ImageCall, ImageFail};
+            match c {
+                ImageCall::Preview { project } => {
+                    Ok(json!({"project": project, "confirm_code": "c0de"}))
+                }
+                ImageCall::Confirm { code, answer, .. } if code == "c0de" => {
+                    Ok(json!({"started": true, "answer": answer}))
+                }
+                ImageCall::Confirm { .. } => Err(ImageFail::Invalid("preview again".into())),
+            }
+        })
+    })));
     let mut projects =
         Projects::new(&home, store.clone(), &cfg, gh, changes.clone()).with_runner(status.clone());
     if let Some((setup, existing)) = sync {
@@ -962,6 +978,43 @@ async fn toolchains_are_given_at_add_shown_in_the_list_and_set_by_a_tool() {
         &c,
         "set_toolchains",
         json!({"project": "nope", "toolchains": []}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+}
+
+#[tokio::test]
+async fn rebuild_project_image_previews_then_confirms_with_the_owners_answer() {
+    let s = start_with_projects("exit 0").await;
+    let c = connect(&s).await;
+    let v = json_of(&call(&c, "rebuild_project_image", json!({"project": "bar"})).await);
+    assert_eq!(v["confirm_code"], "c0de");
+    let next = v["next"].as_str().unwrap();
+    assert!(
+        next.contains("show the whole Dockerfile and the answers to the owner"),
+        "{next}"
+    );
+    let v = json_of(
+        &call(
+            &c,
+            "rebuild_project_image",
+            json!({"project": "bar", "answer": "build", "code": "c0de"}),
+        )
+        .await,
+    );
+    assert_eq!(v["started"], true);
+    assert_eq!(v["answer"], "build");
+    let r = call(
+        &c,
+        "rebuild_project_image",
+        json!({"project": "bar", "code": "c0de"}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+    let r = call(
+        &c,
+        "rebuild_project_image",
+        json!({"project": "bar", "answer": "build", "code": "bad"}),
     )
     .await;
     assert_eq!(r.is_error, Some(true));

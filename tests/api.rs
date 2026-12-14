@@ -3197,6 +3197,97 @@ repo_url_template = "https://github.com/acme/{project}.git"
         assert_eq!(v["error"], "projects are not available on this server");
     }
 
+    #[tokio::test]
+    async fn image_routes_hand_the_preview_and_the_confirm_to_the_runner() {
+        use millhouse::runner_state::{ImageCall, ImageFail, ImageStep, ImageWork};
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<ImageCall>::new()));
+        let status = RunnerStatus::default();
+        status.set_running();
+        let seen = calls.clone();
+        status.set_image_flow(Some(Arc::new(move |c: ImageCall| {
+            seen.lock().unwrap().push(c.clone());
+            Box::pin(async move {
+                match c {
+                    ImageCall::Preview { project } if project == "bob" => {
+                        Ok(json!({"project": "bob", "confirm_code": "abcd1234"}))
+                    }
+                    ImageCall::Preview { project } if project == "busy" => {
+                        Err(ImageFail::Busy("a build runs".into()))
+                    }
+                    ImageCall::Preview { project } if project == "osh" => {
+                        Err(ImageFail::Osh("osh unreachable".into()))
+                    }
+                    ImageCall::Preview { .. } => Err(ImageFail::NotFound("no project".into())),
+                    ImageCall::Confirm { code, .. } if code == "abcd1234" => {
+                        Ok(json!({"started": true}))
+                    }
+                    ImageCall::Confirm { .. } => Err(ImageFail::Invalid("preview again".into())),
+                }
+            })
+        })));
+        let a = removal_app(&status);
+        let get = |p: &str| req("GET", &format!("/api/projects/{p}/image"), Body::empty());
+        let (s, v) = send_json(&a.app, get("bob")).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["confirm_code"], "abcd1234");
+        assert_eq!(send_json(&a.app, get("busy")).await.0, StatusCode::CONFLICT);
+        assert_eq!(
+            send_json(&a.app, get("osh")).await.0,
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(
+            send_json(&a.app, get("nope")).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let post = |body: Value| json_req("POST", "/api/projects/bob/image", body);
+        let (s, v) = send_json(&a.app, post(json!({"code": "abcd1234", "answer": "build"}))).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["started"], true);
+        let (s, _) = send_json(&a.app, post(json!({"code": "x", "answer": "build"}))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _) = send_json(
+            &a.app,
+            post(json!({"code": "x", "answer": "build", "y": 1})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let big = "x".repeat(8000);
+        let (s, _) = send_json(&a.app, post(json!({"code": big, "answer": "build"}))).await;
+        assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(calls.lock().unwrap().contains(&ImageCall::Confirm {
+            project: "bob".into(),
+            code: "abcd1234".into(),
+            answer: "build".into(),
+        }));
+        // The list shows the sandbox's image work on the project.
+        status.set_image_work(
+            "mh-p-bob",
+            Some(ImageWork {
+                sandbox: "mh-p-bob".into(),
+                answer: "build".into(),
+                image: "mh-tc-1:latest".into(),
+                step: ImageStep::Build,
+                running: true,
+                error: None,
+            }),
+        );
+        let (_, v) = send_json(&a.app, req("GET", "/api/projects", Body::empty())).await;
+        let bob = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "bob")
+            .unwrap();
+        assert_eq!(bob["image_work"]["step"], "build", "{bob}");
+        assert_eq!(bob["image_work"]["running"], true);
+        // With the runner off the routes say so.
+        status.set_stopped("off");
+        assert_eq!(
+            send_json(&a.app, get("bob")).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
     /// An app with Projects wired to `status` (whose teardown the caller sets) and one
     /// registered project `bob` with one ticket.
     fn removal_app(status: &RunnerStatus) -> App {

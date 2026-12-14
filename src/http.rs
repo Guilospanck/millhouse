@@ -114,7 +114,8 @@ impl From<ProjectError> for ApiError {
             ProjectError::Partial(m) | ProjectError::Unreadable(m) => {
                 Self::new(StatusCode::INTERNAL_SERVER_ERROR, m)
             }
-            ProjectError::Removing(m) => Self::new(StatusCode::CONFLICT, m),
+            ProjectError::Removing(m) | ProjectError::Busy(m) => Self::new(StatusCode::CONFLICT, m),
+            ProjectError::Off(m) => Self::new(StatusCode::SERVICE_UNAVAILABLE, m),
             e @ ProjectError::RemoveFailed { step, .. } => {
                 let code = match step {
                     RemovalStep::Sandbox | RemovalStep::Secret => StatusCode::BAD_GATEWAY,
@@ -560,6 +561,12 @@ pub fn router_with_remotes(
                 .put(put_toolchains)
                 .layer(DefaultBodyLimit::max(4096)),
         )
+        .route(
+            "/projects/{name}/image",
+            get(image_preview)
+                .post(image_confirm)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/projects/{name}/agent-setup", post(refresh_agent_setup))
         .route(
             "/projects/{name}/github-token",
@@ -837,6 +844,32 @@ async fn put_toolchains(
 ) -> Result<Response, ApiError> {
     let done = projects_of(&s)?
         .set_toolchains(&name, &b.toolchains)
+        .await?;
+    Ok(Json(done).into_response())
+}
+
+async fn image_preview(
+    State(s): State<AppState>,
+    ApiPath(name): ApiPath<String>,
+) -> Result<Response, ApiError> {
+    let p = projects_of(&s)?.image_preview(&name).await?;
+    Ok(Json(p).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImageBody {
+    code: String,
+    answer: String,
+}
+
+async fn image_confirm(
+    State(s): State<AppState>,
+    ApiPath(name): ApiPath<String>,
+    ApiJson(b): ApiJson<ImageBody>,
+) -> Result<Response, ApiError> {
+    let done = projects_of(&s)?
+        .image_confirm(&name, &b.code, &b.answer)
         .await?;
     Ok(Json(done).into_response())
 }

@@ -998,6 +998,7 @@ pub fn allowed(method: &Method, segs: &[String]) -> bool {
         (&["projects", "*", "github-token"], "POST"),
         (&["projects", "*", "playbook"], "GET PUT"),
         (&["projects", "*", "toolchains"], "GET PUT"),
+        (&["projects", "*", "image"], "GET POST"),
         (&["events"], "GET"),
         (&["runner"], "GET"),
         (&["claude-token", "check"], "POST"),
@@ -1152,6 +1153,10 @@ mod tests {
         assert!(upstream_path(&Method::PUT, "projects/a/toolchains").is_some());
         assert!(upstream_path(&Method::POST, "projects/a/toolchains").is_none());
         assert!(upstream_path(&Method::DELETE, "projects/a/toolchains").is_none());
+        assert!(upstream_path(&Method::GET, "projects/a/image").is_some());
+        assert!(upstream_path(&Method::POST, "projects/a/image").is_some());
+        assert!(upstream_path(&Method::PUT, "projects/a/image").is_none());
+        assert!(upstream_path(&Method::DELETE, "projects/a/image").is_none());
         assert!(upstream_path(&Method::POST, "claude-token/check").is_some());
         assert!(upstream_path(&Method::GET, "claude-token/check").is_none());
         assert!(upstream_path(&Method::OPTIONS, "tickets").is_none());

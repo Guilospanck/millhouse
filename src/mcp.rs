@@ -131,6 +131,20 @@ pub struct RemoveProjectParams {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct RebuildImageParams {
+    /// The project's name.
+    pub project: String,
+    /// The owner's answer, one of the preview's `answers` (build, delete and recreate,
+    /// run without it). Leave out for a preview.
+    #[serde(default)]
+    pub answer: Option<String>,
+    /// The confirm_code from the preview. Leave out for a preview.
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetToolchainsParams {
     /// The project's name.
     pub project: String,
@@ -776,6 +790,41 @@ impl TicketTools {
             }
         };
         self.tracked("set_toolchains", None, fut).await
+    }
+
+    #[tool(
+        description = "Build the new sandbox image a project's toolchains need (rust, c): the Dockerfile comes from millhouse's catalog. First call it with only project: that changes nothing and returns the preview (the whole Dockerfile, what each answer does and loses, and a confirm_code). Show the whole Dockerfile and the answers to the owner; only with the owner's answer call it again with answer and code (valid 5 minutes, once). build (no sandbox yet) and delete and recreate (the sandbox's data is lost) start the work and return at once: its progress is image_work in list_projects. run without it leaves the toolchain out and queues the waiting tickets."
+    )]
+    async fn rebuild_project_image(
+        &self,
+        Parameters(p): Parameters<RebuildImageParams>,
+    ) -> CallToolResult {
+        let fut = async {
+            let s = match self.projects() {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            match (p.answer, p.code) {
+                (None, None) => match s.image_preview(&p.project).await {
+                    Ok(mut v) => {
+                        v["next"] = serde_json::Value::String(
+                            "show the whole Dockerfile and the answers to the owner; to go on, call again with the owner's answer and the code"
+                                .into(),
+                        );
+                        ok_json(&v)
+                    }
+                    Err(e) => project_fail(e),
+                },
+                (Some(answer), Some(code)) => {
+                    match s.image_confirm(&p.project, &code, &answer).await {
+                        Ok(v) => ok_json(&v),
+                        Err(e) => project_fail(e),
+                    }
+                }
+                _ => fail("give both answer and code from a preview, or neither; nothing changed"),
+            }
+        };
+        self.tracked("rebuild_project_image", None, fut).await
     }
 
     #[tool(

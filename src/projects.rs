@@ -433,6 +433,9 @@ pub struct ProjectEntry {
     /// The context's image, which a project `image` hides.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_image: Option<String>,
+    /// The image flow's work on the project's sandbox: running, or how it ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_work: Option<crate::runner_state::ImageWork>,
 }
 
 /// What storing a token did to the project's blocked tickets.
@@ -498,6 +501,7 @@ fn file_entry(
             .get(context_key(f.context))
             .map(|c| c.image.clone()),
         image: f.image,
+        image_work: None,
         github_token: token_info(repo_url.as_deref()),
         repo_url,
         description: f.description,
@@ -545,6 +549,7 @@ pub fn list(
                 toolchains: vec![],
                 image: None,
                 context_image: None,
+                image_work: None,
                 name,
             },
         };
@@ -632,6 +637,11 @@ pub enum ProjectError {
     Osh(String),
     /// A removal of this project is already running.
     Removing(String),
+    /// Something else is going on that the request must wait for (an image being made,
+    /// runs in the sandbox).
+    Busy(String),
+    /// The runner is not running, and the request needs it.
+    Off(String),
     /// A removal stopped at `step`; the project stays marked as being removed.
     RemoveFailed { step: RemovalStep, reason: String },
 }
@@ -647,7 +657,9 @@ impl fmt::Display for ProjectError {
             | ProjectError::Unreadable(m)
             | ProjectError::NotFound(m)
             | ProjectError::Osh(m)
-            | ProjectError::Removing(m) => f.write_str(m),
+            | ProjectError::Removing(m)
+            | ProjectError::Busy(m)
+            | ProjectError::Off(m) => f.write_str(m),
             ProjectError::RemoveFailed { step, reason } => write!(
                 f,
                 "{} failed: {reason}; the project stays marked as being removed; \
@@ -989,7 +1001,7 @@ impl Projects {
 
     pub async fn list(&self) -> Vec<ProjectEntry> {
         let i = self.inner.clone();
-        blocking(move || {
+        let mut out = blocking(move || {
             let mut out = list(&i.dir, &i.store.list(&Filter::default()), &i.contexts);
             let stored = github_token::read_stored(&i.home);
             let now = OffsetDateTime::now_utc();
@@ -1002,7 +1014,70 @@ impl Projects {
             out
         })
         .await
-        .unwrap_or_default()
+        .unwrap_or_default();
+        if let Some(r) = &self.inner.runner {
+            for e in &mut out {
+                if let Some(c) = e.context {
+                    e.image_work = r.image_work(&crate::runner::sandbox_name(c, &e.name));
+                }
+            }
+        }
+        out
+    }
+
+    /// The image flow's preview for project `name` (see `Runner::image_preview`): what
+    /// building its sandbox's image would do, with a confirm code. Needs the runner.
+    pub async fn image_preview(&self, name: &str) -> Result<serde_json::Value, ProjectError> {
+        self.image_call(crate::runner_state::ImageCall::Preview {
+            project: name.to_string(),
+        })
+        .await
+    }
+
+    /// Carries out the owner's `answer` in the image box of project `name`, confirmed with
+    /// the preview's `code` (see `Runner::image_confirm`). Needs the runner.
+    pub async fn image_confirm(
+        &self,
+        name: &str,
+        code: &str,
+        answer: &str,
+    ) -> Result<serde_json::Value, ProjectError> {
+        self.image_call(crate::runner_state::ImageCall::Confirm {
+            project: name.to_string(),
+            code: code.to_string(),
+            answer: answer.to_string(),
+        })
+        .await
+    }
+
+    async fn image_call(
+        &self,
+        call: crate::runner_state::ImageCall,
+    ) -> Result<serde_json::Value, ProjectError> {
+        use crate::runner_state::{ImageCall, ImageFail};
+        let (ImageCall::Preview { project } | ImageCall::Confirm { project, .. }) = &call;
+        check_name(project)?;
+        let confirm = matches!(call, ImageCall::Confirm { .. });
+        let flow = self
+            .inner
+            .runner
+            .as_ref()
+            .and_then(|r| r.image_flow())
+            .ok_or_else(|| {
+                ProjectError::Off(
+                    "the runner is not running; start the server's runner and try again".into(),
+                )
+            })?;
+        let r = flow(call).await.map_err(|e| match e {
+            ImageFail::NotFound(m) => ProjectError::NotFound(m),
+            ImageFail::Invalid(m) => ProjectError::Invalid(m),
+            ImageFail::Busy(m) => ProjectError::Busy(m),
+            ImageFail::Osh(m) => ProjectError::Osh(m),
+        });
+        if confirm {
+            self.changed();
+        }
+        r
     }
 
     /// Creates the repository with `gh`, registers the project and queues its first
