@@ -67,6 +67,7 @@ pub const RULE_NO_MERGE: &str = "Never merge the pull request.";
 pub const RULE_REPORT_AGENT: &str = "When finished, call `step_done` with this step's ID, result `pass` and a one-paragraph summary; if you cannot complete the ticket, call `step_stuck` with the reason.";
 pub const RULE_REPORT_PR: &str = "When finished, call `step_done` with this step's ID, result `pass`, a one-paragraph summary and the pull request's URL as `pr_url`; if you cannot open or update it, call `step_stuck` with the reason.";
 pub const RULE_REPORT_VERDICT: &str = "When finished, call `step_done` with this step's ID and result `pass` if the step succeeded or `fail` (with the reason in the summary) if it did not.";
+pub const RULE_LINUX: &str = "You run in a Linux sandbox, not on a Mac. Xcode, the iOS or macOS simulator, `xcodebuild`, `xcrun`, `simctl`, `codesign`, `notarytool`, Swift builds for Apple platforms and anything else that needs macOS cannot run here. When the work needs any of them, do not try, install or imitate them: call `ask_owner` at once with this step's ID, saying exactly which command or check needs a Mac and what you have done so far; then stop. A sub-agent does not ask: it reports this back to the main agent.";
 pub const RULE_ASK: &str = "If you cannot go on without the owner's decision, call `ask_owner` with this step's ID and your question, then stop; the answer comes as your next prompt. Ask only what you cannot find out yourself. Only the main agent asks; a sub-agent reports back to it.";
 /// The prompt that resumes a step after a usage limit; `{id}` is the step's ID.
 pub const CONTINUE_PROMPT: &str = "Millhouse: the usage limit is over. Go on with step {id} where you left off, and report it as before.";
@@ -821,6 +822,7 @@ pub fn agent_prompt(ticket: &Ticket, project_dir: &str, attachments: &Attachment
             RULE_NO_PR.into(),
             RULE_NO_MERGE.into(),
             RULE_REPORT_AGENT.into(),
+            RULE_LINUX.into(),
             RULE_ASK.into(),
             RULE_UNTRUSTED.into(),
         ],
@@ -842,6 +844,7 @@ pub fn pr_prompt(ticket: &Ticket, project_dir: &str, attachments: &AttachmentNot
             RULE_PR.into(),
             RULE_NO_MERGE.into(),
             RULE_REPORT_PR.into(),
+            RULE_LINUX.into(),
             RULE_ASK.into(),
             RULE_UNTRUSTED.into(),
         ],
@@ -871,6 +874,7 @@ pub fn step_prompt(
             RULE_WORK_DIR.into(),
             RULE_NO_MERGE.into(),
             RULE_REPORT_VERDICT.into(),
+            RULE_LINUX.into(),
             RULE_ASK.into(),
             RULE_UNTRUSTED.into(),
         ],
@@ -2078,9 +2082,17 @@ mod tests {
             RULE_NO_PR,
             RULE_NO_MERGE,
             RULE_REPORT_AGENT,
+            RULE_LINUX,
             RULE_ASK,
         ] {
             assert!(p.contains(c), "{c}");
+        }
+        // The Linux rule comes right before the ask rule, in every agent prompt.
+        let pr = pr_prompt(&ticket(), "/sandbox/app", &AttachmentNote::None);
+        let step = step_prompt(&ticket(), "/sandbox/app", &AttachmentNote::None, "Review.");
+        for prompt in [&p, &pr, &step] {
+            let (linux, ask) = (prompt.find(RULE_LINUX), prompt.find(RULE_ASK));
+            assert!(linux.is_some() && linux < ask, "{prompt}");
         }
         for c in [
             "/sandbox/app",
