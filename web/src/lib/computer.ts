@@ -111,3 +111,29 @@ export function leaveShown(list: ComputerEntry[], shown: string): boolean {
   if (shown === THIS_MAC || list.length === 0 || list[0].computers_error) return false
   return !list.some((c) => c.name === shown)
 }
+
+/**
+ * The ssh setup guide the add form shows on `ctrl-g`: the terminal app's lines
+ * (`SSH_GUIDE` in src/computers/guide.rs; a test holds them equal). `## ` starts a heading.
+ */
+export const SSH_GUIDE: string[] = [
+  '## On the other computer (the one you add)',
+  '1. Turn on Remote Login: System Settings > General > Sharing > Remote Login. On Linux: install and start openssh-server.',
+  '2. Note its user and address: `whoami` and `hostname` (for example me and mini.local).',
+  '3. Install millhouse there, then run `millhouse serve --detach` once: it makes the server token and starts the server.',
+  '4. Install claude and osh there too, so its agents can run.',
+  '## On this computer',
+  '5. Make a key if you have none: `ssh-keygen -t ed25519`',
+  "6. Copy it over (asks the other computer's password once): `ssh-copy-id me@mini.local`",
+  '7. Keep it in the ssh agent: `ssh-add --apple-use-keychain ~/.ssh/id_ed25519`',
+  '8. Test: `ssh me@mini.local true` must finish without asking anything.',
+  '## Then, in this form',
+  '9. name: any short name (mini). ssh: me@mini.local, or a Host of ~/.ssh/config.',
+  '10. A program ssh cannot find there: give the path that `command -v <program>` prints on that computer.',
+  'Not on the same network? Use an address both computers reach, for example a Tailscale name.',
+]
+
+/** Whether `e` is the guide's key: `ctrl-g` alone (not ⌘, not alt). */
+export function isGuideKey(e: { key: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean }): boolean {
+  return e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'g'
+}

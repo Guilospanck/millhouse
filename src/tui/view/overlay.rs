@@ -126,7 +126,18 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
             ticket_lines(t),
         ),
         Overlay::Project(p) => ("new project".into(), project_lines(p)),
-        Overlay::Computer(c) => ("add computer".into(), computer_lines(c, text_w(f.area()))),
+        Overlay::Computer(c) => (
+            if c.guide.is_some() {
+                "add computer · ssh setup".into()
+            } else {
+                "add computer".into()
+            },
+            computer_lines(
+                c,
+                text_w(f.area()),
+                f.area().height.saturating_sub(4) as usize,
+            ),
+        ),
         Overlay::RemoveComputer(b) => (
             format!("remove {}", b.name),
             remove_computer_lines(b, text_w(f.area())),
@@ -589,8 +600,12 @@ fn project_lines(p: &ProjectForm) -> Vec<Line<'static>> {
 }
 
 /// The add computer form: its fields, then while it checks a note, and after the check
-/// each step, what to do on that computer, and the keys that go on.
-fn computer_lines(c: &ComputerForm, w: usize) -> Vec<Line<'static>> {
+/// each step, what to do on that computer, and the keys that go on. With the ssh guide
+/// open, the guide instead, scrolled to fit `room` lines.
+fn computer_lines(c: &ComputerForm, w: usize, room: usize) -> Vec<Line<'static>> {
+    if let Some(at) = c.guide {
+        return guide_lines(at, w, room);
+    }
     let editing = c.state == CompState::Editing;
     let at = |f| editing && c.focus == f;
     let mut v = vec![
@@ -620,6 +635,7 @@ fn computer_lines(c: &ComputerForm, w: usize) -> Vec<Line<'static>> {
                 "tab next field · enter checks and adds · esc cancels",
                 theme::faint(),
             ));
+            v.push(Line::styled(GUIDE_HINT, theme::faint()));
         }
         CompState::Checking => {
             v.push(Line::raw(""));
@@ -667,8 +683,44 @@ fn computer_lines(c: &ComputerForm, w: usize) -> Vec<Line<'static>> {
                     theme::faint(),
                 ));
             }
+            v.push(Line::styled(GUIDE_HINT, theme::faint()));
         }
     }
+    v
+}
+
+const GUIDE_HINT: &str = "ctrl-g shows how to set up ssh";
+
+/// The ssh setup guide from its line `at` on, wrapped to `w`, in `room` lines with its
+/// key hint last.
+fn guide_lines(at: usize, w: usize, room: usize) -> Vec<Line<'static>> {
+    let mut all = vec![];
+    for (i, l) in crate::computers::guide::SSH_GUIDE.iter().enumerate() {
+        let (text, heading) = crate::computers::guide::line(l);
+        if heading && i > 0 {
+            all.push((i, Line::raw("")));
+        }
+        let style = if heading {
+            theme::bold(theme::BRIGHT)
+        } else {
+            theme::text()
+        };
+        for part in wrap_hard(text, w, "   ") {
+            all.push((i, Line::styled(part, style)));
+        }
+    }
+    let start = all.iter().position(|(i, _)| *i >= at).unwrap_or(0);
+    let room = room.saturating_sub(1).max(1);
+    let mut v: Vec<Line<'static>> = all
+        .into_iter()
+        .skip(start)
+        .take(room)
+        .map(|(_, l)| l)
+        .collect();
+    v.push(Line::styled(
+        "j/k scroll · esc or ctrl-g back to the form",
+        theme::faint(),
+    ));
     v
 }
 
@@ -1080,6 +1132,27 @@ mod tests {
         assert!(s.contains("· find `millhouse` there"), "{s}");
         assert!(s.contains("Set up key login"), "{s}");
         assert!(s.contains("a saves anyway"), "{s}");
+        assert!(s.contains("ctrl-g shows how to set up ssh"), "{s}");
+    }
+
+    #[test]
+    fn the_ssh_guide_shows_both_computers_steps_and_scrolls() {
+        use crate::tui::computer_box::ComputerForm;
+        let mut f = ComputerForm::new();
+        f.guide = Some(0);
+        let s = screen(&Overlay::Computer(Box::new(f.clone())), 100, 40);
+        assert!(s.contains("add computer · ssh setup"), "{s}");
+        assert!(s.contains("On the other computer"), "{s}");
+        assert!(s.contains("On this computer"), "{s}");
+        assert!(s.contains("ssh-copy-id"), "{s}");
+        assert!(s.contains("esc or ctrl-g back to the form"), "{s}");
+        // on a short screen the hint stays and scrolling shows the rest
+        let s = screen(&Overlay::Computer(Box::new(f.clone())), 100, 12);
+        assert!(!s.contains("Tailscale"), "{s}");
+        assert!(s.contains("back to the form"), "{s}");
+        f.guide = Some(crate::computers::guide::SSH_GUIDE.len() - 1);
+        let s = screen(&Overlay::Computer(Box::new(f)), 100, 12);
+        assert!(s.contains("Tailscale"), "{s}");
     }
 
     #[test]

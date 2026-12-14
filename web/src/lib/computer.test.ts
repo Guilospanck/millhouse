@@ -1,11 +1,12 @@
 import rust from '../../../src/tui/view/overlay.rs?raw'
+import guideRs from '../../../src/computers/guide.rs?raw'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('./token', () => ({ getToken: () => 'tok' }))
 
 import { addComputer, listComputers, listTickets, openTerminal, removeComputer } from './api'
 import {
-  THIS_MAC, addBody, leaveShown, apiPath, checkSummary, chooseComputer, currentComputer, nameOk, sshOk, stepLine, wsPath,
+  SSH_GUIDE, THIS_MAC, addBody, isGuideKey, leaveShown, apiPath, checkSummary, chooseComputer, currentComputer, nameOk, sshOk, stepLine, wsPath,
 } from './computer'
 import { subscribe } from './events'
 import { followLive } from './live'
@@ -186,5 +187,22 @@ describe('the computer shown is gone', () => {
     expect(leaveShown([], 'mini')).toBe(false)
     // A file that cannot be read keeps the choice.
     expect(leaveShown([{ ...mac, computers_error: 'computers.toml: bad' }], 'mini')).toBe(false)
+  })
+})
+
+describe('the ssh setup guide', () => {
+  it("has the terminal app's lines, in its order", () => {
+    const rs = [...guideRs.matchAll(/^ {4}"(.*)",$/gm)].map((m) => m[1])
+    expect(rs).toEqual(SSH_GUIDE)
+  })
+
+  it('opens on ctrl-g only', () => {
+    const k = (key: string, m: Partial<{ ctrlKey: boolean; metaKey: boolean; altKey: boolean }> = {}) =>
+      isGuideKey({ key, ctrlKey: false, metaKey: false, altKey: false, ...m })
+    expect(k('g', { ctrlKey: true })).toBe(true)
+    expect(k('G', { ctrlKey: true })).toBe(true)
+    expect(k('g')).toBe(false)
+    expect(k('g', { metaKey: true })).toBe(false)
+    expect(k('g', { ctrlKey: true, altKey: true })).toBe(false)
   })
 })

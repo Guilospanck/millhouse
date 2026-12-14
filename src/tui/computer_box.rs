@@ -45,6 +45,9 @@ pub struct ComputerForm {
     pub focus: CompField,
     pub error: Option<String>,
     pub state: CompState,
+    /// The ssh setup guide (`ctrl-g`) is shown over the form, scrolled by this many lines;
+    /// `esc` or `ctrl-g` goes back to the form as it was.
+    pub guide: Option<usize>,
 }
 
 /// What a key in the form asks for.
@@ -77,6 +80,7 @@ impl ComputerForm {
             focus: CompField::Name,
             error: None,
             state: CompState::Editing,
+            guide: None,
         }
     }
 
@@ -104,6 +108,22 @@ impl ComputerForm {
 
     pub fn key(&mut self, k: KeyEvent) -> CompOut {
         if k.kind == KeyEventKind::Release {
+            return CompOut::None;
+        }
+        let ctrl_g = k.modifiers == KeyModifiers::CONTROL && k.code == KeyCode::Char('g');
+        if let Some(at) = self.guide {
+            let last = crate::computers::guide::SSH_GUIDE.len().saturating_sub(1);
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('q') => self.guide = None,
+                _ if ctrl_g => self.guide = None,
+                KeyCode::Char('j') | KeyCode::Down => self.guide = Some((at + 1).min(last)),
+                KeyCode::Char('k') | KeyCode::Up => self.guide = Some(at.saturating_sub(1)),
+                _ => {}
+            }
+            return CompOut::None;
+        }
+        if ctrl_g {
+            self.guide = Some(0);
             return CompOut::None;
         }
         match &self.state {
@@ -285,6 +305,34 @@ mod tests {
         assert_eq!(f.name, "");
         assert_eq!(f.key(key(KeyCode::Enter)), CompOut::None);
         assert_eq!(f.key(key(KeyCode::Esc)), CompOut::Cancel);
+    }
+
+    #[test]
+    fn ctrl_g_shows_the_guide_and_esc_goes_back_to_the_form() {
+        let ctrl_g = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL);
+        let mut f = ComputerForm::new();
+        typed(&mut f, "mini");
+        assert_eq!(f.key(ctrl_g), CompOut::None);
+        assert_eq!(f.guide, Some(0));
+        // in the guide, keys scroll and type nothing
+        f.key(key(KeyCode::Char('j')));
+        f.key(key(KeyCode::Char('j')));
+        f.key(key(KeyCode::Char('k')));
+        assert_eq!(f.guide, Some(1));
+        assert_eq!(f.name, "mini");
+        // esc leaves the guide, not the form
+        assert_eq!(f.key(key(KeyCode::Esc)), CompOut::None);
+        assert_eq!(f.guide, None);
+        typed(&mut f, "2");
+        assert_eq!(f.name, "mini2");
+        // ctrl-g closes it too, and works after a failed check
+        let mut f = checked(false);
+        f.key(ctrl_g);
+        assert_eq!(f.guide, Some(0));
+        f.key(ctrl_g);
+        assert_eq!(f.guide, None);
+        assert_eq!(f.key(key(KeyCode::Char('e'))), CompOut::None);
+        assert_eq!(f.state, CompState::Editing);
     }
 
     #[test]

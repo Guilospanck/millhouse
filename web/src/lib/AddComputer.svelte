@@ -3,7 +3,7 @@
   import { dialogFocus } from './dialog-focus'
   import { addComputer } from './api'
   import { confirmDiscard } from './board'
-  import { addBody, checkSummary, nameOk, sshOk, stepLine } from './computer'
+  import { SSH_GUIDE, addBody, checkSummary, isGuideKey, nameOk, sshOk, stepLine } from './computer'
   import type { AddedComputer } from './types'
 
   let {
@@ -22,6 +22,8 @@
   let busy = $state(false)
   let error = $state<string | null>(null)
   let reply = $state<AddedComputer | null>(null)
+  /** The ssh setup guide is shown over the form; leaving it keeps the form as it was. */
+  let guide = $state(false)
 
   const dirty = $derived(Object.values(f).some((v) => v !== ''))
   const ready = $derived(nameOk(f.name) && sshOk(f.ssh))
@@ -67,19 +69,50 @@
     act()
   }
 
+  function onkey(e: KeyboardEvent) {
+    if (isGuideKey(e)) {
+      e.preventDefault()
+      guide = !guide
+    } else if (e.key === 'Escape') {
+      if (guide) guide = false
+      else if (!busy) cancel()
+    } else if (!guide) checkKey(e)
+  }
+
+  /** A guide line's text cut at its backticks: the odd pieces are commands. */
+  const pieces = (l: string) => l.split('`')
+
   function submit(e: SubmitEvent) {
     e.preventDefault()
     void run(false)
   }
 </script>
 
-<svelte:window onkeydown={(e) => (e.key === 'Escape' ? !busy && cancel() : checkKey(e))} />
+<svelte:window onkeydown={onkey} />
 
-<div class="scrim" role="presentation" onclick={() => !busy && cancel()}></div>
+<div class="scrim" role="presentation" onclick={() => (guide ? (guide = false) : !busy && cancel())}></div>
 <div class="dlg narrow">
-  <Pane title="add computer" class="dlgp">
+  <Pane title={guide ? 'add computer · ssh setup' : 'add computer'} class="dlgp">
     {#snippet right()}esc{/snippet}
-    {#if reply}
+    {#if guide}
+      <div class="dlg-body" role="dialog" aria-modal="true" aria-label="Add computer: how to set up ssh" use:dialogFocus>
+        <div class="guide">
+          {#each SSH_GUIDE as l, i (i)}
+            {#if l.startsWith('## ')}
+              <h3>{l.slice(3)}</h3>
+            {:else}
+              <p>{#each pieces(l) as p, j (j)}{#if j % 2}<code>{p}</code>{:else}{p}{/if}{/each}</p>
+            {/if}
+          {/each}
+        </div>
+        <div class="dfoot">
+          <span><kbd>esc</kbd> or <kbd>ctrl-g</kbd> back to the form</span>
+          <span class="btns">
+            <button type="button" class="btn go" onclick={() => (guide = false)}>back to the form <span class="k">esc</span></button>
+          </span>
+        </div>
+      </div>
+    {:else if reply}
       <div class="dlg-body" role="dialog" aria-modal="true" aria-label="Add computer: check" use:dialogFocus>
         <p>Check of <b>{reply.name}</b> ({f.ssh.trim()}):</p>
         <ul class="steps">
@@ -90,9 +123,11 @@
         {#if reply.check.advice}<p class="advice">{reply.check.advice}</p>{/if}
         <p role="status" class:err={!reply.saved} class:saved={reply.saved}>{checkSummary(reply.check, reply.saved)}</p>
         {#if error}<p class="err" role="alert">{error}</p>{/if}
+        <p class="faint"><kbd>ctrl-g</kbd> shows how to set up ssh</p>
         <div class="dfoot">
           <span class="faint">{reply.saved ? 'enter shows its board · esc closes' : 'a saves anyway · r checks again · e edits · esc closes'}</span>
           <span class="btns">
+            <button type="button" class="btn" onclick={() => (guide = true)}>ssh setup <span class="k">ctrl-g</span></button>
             {#if reply.saved}
               <button type="button" class="btn" onclick={onclose}>close <span class="k">esc</span></button>
               <button type="button" class="btn go" onclick={() => reply && onshow(reply.name)}>show its board <span class="k">⏎</span></button>
@@ -115,8 +150,9 @@
         {#if hint}<p class="faint" role="status">{hint}</p>{/if}
         {#if error}<p class="err" role="alert">{error}</p>{/if}
         <div class="dfoot">
-          <span><kbd>tab</kbd> next field · <kbd>enter</kbd> checks and adds · <kbd>esc</kbd> cancels</span>
+          <span><kbd>tab</kbd> next field · <kbd>enter</kbd> checks and adds · <kbd>ctrl-g</kbd> ssh setup · <kbd>esc</kbd> cancels</span>
           <span class="btns">
+            <button type="button" class="btn" onclick={() => (guide = true)}>ssh setup <span class="k">ctrl-g</span></button>
             <button type="button" class="btn" disabled={busy} onclick={cancel}>cancel <span class="k">esc</span></button>
             <button type="submit" class="btn go" disabled={!ready || busy}>{busy ? 'checking over ssh...' : 'check and add'} <span class="k">⏎</span></button>
           </span>
@@ -140,6 +176,25 @@
   }
   .faint {
     color: var(--faint);
+  }
+  .guide {
+    max-height: 60vh;
+    overflow-y: auto;
+  }
+  .guide h3 {
+    margin: 10px 0 4px;
+    font-size: inherit;
+    color: var(--bright);
+  }
+  .guide h3:first-child {
+    margin-top: 0;
+  }
+  .guide p {
+    margin: 2px 0 2px 1.5em;
+    text-indent: -1.5em;
+  }
+  .guide code {
+    color: var(--bright);
   }
   .advice {
     color: var(--bright);
