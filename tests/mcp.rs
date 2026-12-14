@@ -25,6 +25,8 @@ struct Server {
     dir: TempDir,
     store: Store,
     addr: std::net::SocketAddr,
+    /// The runner status of `start_with_answerer`'s server; a fresh one elsewhere.
+    status: RunnerStatus,
 }
 
 async fn start() -> Server {
@@ -84,7 +86,12 @@ async fn serve_store(dir: TempDir, store: Store) -> Server {
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    Server { dir, store, addr }
+    Server {
+        dir,
+        store,
+        addr,
+        status: RunnerStatus::default(),
+    }
 }
 
 async fn connect_with(s: &Server, token: Option<&str>) -> Result<Client, String> {
@@ -161,6 +168,7 @@ async fn lists_all_tools() {
         "refresh_agent_setup",
         "remove_project",
         "set_toolchains",
+        "claude_token_status",
     ];
     want.sort();
     assert_eq!(names, want);
@@ -606,14 +614,66 @@ async fn start_with_answerer() -> Server {
             dir.path().to_path_buf(),
             changes,
             HostPaths::default(),
-            status,
+            status.clone(),
         ),
         addr.port(),
     );
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    Server { dir, store, addr }
+    Server {
+        dir,
+        store,
+        addr,
+        status,
+    }
+}
+
+#[tokio::test]
+async fn mcp_claude_token_status_reads_and_checks_again() {
+    use millhouse::claude_login::{TokenHealth, TokenState};
+    let s = start_with_answerer().await;
+    let c = connect(&s).await;
+    // Not checked yet: unknown, with the line for the owner.
+    let v = json_of(&call(&c, "claude_token_status", json!({})).await);
+    assert_eq!(v["providers"]["claude-code"]["state"], "unknown");
+    assert_eq!(v["providers"]["claude-code"]["reason"], "not checked yet");
+    let hint = v["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("never ask for the token in this chat"),
+        "{hint}"
+    );
+    assert!(hint.contains("claude setup-token"), "{hint}");
+    // Without a running runner, no recheck.
+    let r = call(&c, "claude_token_status", json!({"recheck": true})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("not running"), "{}", text(&r));
+    let status = s.status.clone();
+    status.set_claude_token(
+        "claude-code",
+        TokenHealth {
+            state: TokenState::Bad,
+            checked_at: None,
+            reason: "401".into(),
+        },
+    );
+    let v = json_of(&call(&c, "claude_token_status", json!({})).await);
+    assert_eq!(v["providers"]["claude-code"]["state"], "bad");
+    let st = status.clone();
+    status.set_token_checker(Some(std::sync::Arc::new(move |p: String| {
+        let st = st.clone();
+        Box::pin(async move {
+            let h = TokenHealth {
+                state: TokenState::Ok,
+                checked_at: None,
+                reason: "OK".into(),
+            };
+            st.set_claude_token(&p, h.clone());
+            h
+        })
+    })));
+    let v = json_of(&call(&c, "claude_token_status", json!({"recheck": true})).await);
+    assert_eq!(v["providers"]["claude-code"]["state"], "ok");
 }
 
 #[tokio::test]
@@ -827,7 +887,12 @@ async fn start_with_sync(
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    Server { dir, store, addr }
+    Server {
+        dir,
+        store,
+        addr,
+        status: RunnerStatus::default(),
+    }
 }
 
 #[tokio::test]
@@ -1028,7 +1093,15 @@ async fn start_with_calls() -> (Server, millhouse::mcp_calls::McpCalls) {
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    (Server { dir, store, addr }, calls)
+    (
+        Server {
+            dir,
+            store,
+            addr,
+            status: RunnerStatus::default(),
+        },
+        calls,
+    )
 }
 
 #[tokio::test]

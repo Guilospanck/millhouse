@@ -575,6 +575,10 @@ pub fn router_with_remotes(
         )
         .route("/events", get(events))
         .route("/runner", get(runner_status))
+        .route(
+            "/claude-token/check",
+            post(check_claude_token).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/usage", get(usage_readings))
         .route(
             "/computers",
@@ -1964,10 +1968,44 @@ fn runner_json(s: &AppState) -> serde_json::Value {
         .into_iter()
         .map(|(id, c)| (id, serde_json::to_value(c).unwrap_or_default()))
         .collect();
+    let claude_tokens: serde_json::Map<String, serde_json::Value> = s
+        .runner
+        .claude_tokens()
+        .into_iter()
+        .map(|(name, h)| (name, serde_json::to_value(h).unwrap_or_default()))
+        .collect();
     serde_json::json!({
         "running": running, "reason": reason, "tickets": tickets, "paused": paused,
-        "chat": chat
+        "chat": chat, "claude_tokens": claude_tokens
     })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenCheckBody {
+    #[serde(default)]
+    provider: Option<String>,
+}
+
+/// `POST /api/claude-token/check`: the smoke test of the agents' Claude token now (the
+/// owner's "check again"); answers what it found. Only the Claude provider is checked.
+async fn check_claude_token(
+    State(s): State<AppState>,
+    ApiJson(b): ApiJson<TokenCheckBody>,
+) -> Result<Json<crate::claude_login::TokenHealth>, ApiError> {
+    use crate::claude_login::CLAUDE_PROVIDER;
+    let provider = b.provider.unwrap_or_else(|| CLAUDE_PROVIDER.to_string());
+    if provider != CLAUDE_PROVIDER {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("only the provider {CLAUDE_PROVIDER} holds the agents' Claude token"),
+        ));
+    }
+    let check = s
+        .runner
+        .token_checker()
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "the runner is not running"))?;
+    Ok(Json(check(provider).await))
 }
 
 /// Server-sent events: one `changed` event per message on the change channel (a

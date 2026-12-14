@@ -7,6 +7,7 @@ use millhouse::runner_state::{Chat, RunnerStatus};
 use millhouse::store::Store;
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::Arc;
 use tempfile::TempDir;
 use tokio::sync::broadcast;
 use tower::ServiceExt;
@@ -828,13 +829,13 @@ async fn runner_status_requires_token_and_reports_reason() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
         v,
-        json!({"running": false, "reason": "not started", "tickets": [], "paused": [], "chat": {}})
+        json!({"running": false, "reason": "not started", "tickets": [], "paused": [], "chat": {}, "claude_tokens": {}})
     );
     status.set_running();
     let (_, v) = send_json(&app, req("GET", "/api/runner", Body::empty())).await;
     assert_eq!(
         v,
-        json!({"running": true, "reason": null, "tickets": [], "paused": [], "chat": {}})
+        json!({"running": true, "reason": null, "tickets": [], "paused": [], "chat": {}, "claude_tokens": {}})
     );
 }
 
@@ -877,7 +878,7 @@ async fn runner_status_lists_ticket_steps() {
     let (_, v) = send_json(&app, req("GET", "/api/runner", Body::empty())).await;
     assert_eq!(
         v,
-        json!({"running": true, "reason": null, "paused": [], "chat": {}, "tickets": [
+        json!({"running": true, "reason": null, "paused": [], "chat": {}, "claude_tokens": {}, "tickets": [
             {"id": "b-2", "step": "cargo test", "index": 6, "total": 7, "attempt": 2,
              "spent_usd": 0.0, "waiting_until": null,
              "job": null, "claude": false, "waiting": null,
@@ -885,6 +886,96 @@ async fn runner_status_lists_ticket_steps() {
              "run_start": "", "steps": []}
         ]})
     );
+}
+
+#[tokio::test]
+async fn runner_status_lists_claude_tokens_and_the_owner_can_check_again() {
+    use millhouse::claude_login::{TokenHealth, TokenState};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(
+        dir.path().join("tickets"),
+        dir.path().join("ticket-numbers.toml"),
+        1024,
+    )
+    .unwrap();
+    let web = dir.path().join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    std::fs::write(web.join("index.html"), "x").unwrap();
+    let (changes, _) = broadcast::channel(16);
+    let status = RunnerStatus::default();
+    let app = router_with_status(
+        store,
+        TOKEN.to_string(),
+        web,
+        changes,
+        millhouse::mcp::HostPaths::default(),
+        status.clone(),
+    );
+    status.set_claude_token(
+        "claude-code",
+        TokenHealth {
+            state: TokenState::Bad,
+            checked_at: Some(time::OffsetDateTime::UNIX_EPOCH),
+            reason: "401".into(),
+        },
+    );
+    let (_, v) = send_json(&app, req("GET", "/api/runner", Body::empty())).await;
+    assert_eq!(
+        v["claude_tokens"],
+        json!({"claude-code": {"state": "bad", "checked_at": "1970-01-01T00:00:00Z", "reason": "401"}})
+    );
+    let check = |body: &str| {
+        let mut r = req(
+            "POST",
+            "/api/claude-token/check",
+            Body::from(body.to_string()),
+        );
+        r.headers_mut()
+            .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        r
+    };
+    // No runner, no check.
+    let (s, v) = send_json(&app, check(r#"{"provider":"claude-code"}"#)).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let a = asked.clone();
+    let st = status.clone();
+    status.set_token_checker(Some(Arc::new(move |p| {
+        a.lock().unwrap().push(p.clone());
+        let st = st.clone();
+        Box::pin(async move {
+            let h = TokenHealth {
+                state: TokenState::Ok,
+                checked_at: Some(time::OffsetDateTime::UNIX_EPOCH),
+                reason: "OK".into(),
+            };
+            st.set_claude_token(&p, h.clone());
+            h
+        })
+    })));
+    let (s, v) = send_json(&app, check(r#"{"provider":"claude-code"}"#)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v,
+        json!({"state": "ok", "checked_at": "1970-01-01T00:00:00Z", "reason": "OK"})
+    );
+    // The provider may be left out: the Claude one.
+    let (s, _) = send_json(&app, check("{}")).await;
+    assert_eq!(s, StatusCode::OK);
+    // Only the Claude provider is checked.
+    let (s, v) = send_json(&app, check(r#"{"provider":"npm"}"#)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let (s, _) = send_json(&app, check(r#"{"provider":"claude-code","x":1}"#)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = send_json(
+        &app,
+        check(&format!(r#"{{"provider":"{}"}}"#, "a".repeat(5000))),
+    )
+    .await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(*asked.lock().unwrap(), ["claude-code", "claude-code"]);
+    let (_, v) = send_json(&app, req("GET", "/api/runner", Body::empty())).await;
+    assert_eq!(v["claude_tokens"]["claude-code"]["state"], "ok");
 }
 
 #[tokio::test]
@@ -967,7 +1058,7 @@ async fn runner_status_lists_pauses_and_spend() {
     assert_eq!(
         v,
         json!({"running": true, "reason": null,
-            "chat": {}, "paused": [{"context": "ctx-a", "until": "2099-11-20T15:30:00Z"}],
+            "chat": {}, "claude_tokens": {}, "paused": [{"context": "ctx-a", "until": "2099-11-20T15:30:00Z"}],
             "tickets": [{"id": "b-3", "step": "agent", "index": 1, "total": 3, "attempt": 1,
                 "spent_usd": 1.5, "waiting_until": "2099-11-20T15:30:00Z",
                 "job": null, "claude": false, "waiting": null,

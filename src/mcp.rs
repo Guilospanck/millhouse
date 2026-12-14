@@ -146,6 +146,16 @@ pub struct ProjectParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct TokenStatusParams {
+    /// Run the check again now (one cheap `claude -p` request in a sandbox) before answering.
+    #[serde(default)]
+    pub recheck: bool,
+}
+
+/// What `claude_token_status` tells the owner's Claude to do about a bad token.
+pub const CLAUDE_TOKEN_HINT: &str = "ask the owner to paste a new token from claude setup-token into the TUI (A) or the web page; never ask for the token in this chat";
+
+#[derive(Deserialize, JsonSchema)]
 pub struct IdParams {
     /// the ticket's full name, <project>/T-<n>, e.g. bob/T-0001
     pub id: String,
@@ -824,6 +834,40 @@ impl TicketTools {
             }
         };
         self.tracked("refresh_agent_setup", None, fut).await
+    }
+
+    #[tool(
+        description = "The health of the agents' Claude token (osh provider claude-code): state ok, bad or unknown, when it was checked and why. A bad token pauses new Claude steps. recheck: run the check again now. Never ask for or accept a token in the chat."
+    )]
+    async fn claude_token_status(
+        &self,
+        Parameters(p): Parameters<TokenStatusParams>,
+    ) -> CallToolResult {
+        let fut = async {
+            if p.recheck {
+                let Some(check) = self.runner.token_checker() else {
+                    return fail("the runner is not running");
+                };
+                check(crate::claude_login::CLAUDE_PROVIDER.to_string()).await;
+            }
+            let mut providers: serde_json::Map<String, serde_json::Value> = self
+                .runner
+                .claude_tokens()
+                .into_iter()
+                .map(|(n, h)| (n, serde_json::to_value(h).unwrap_or_default()))
+                .collect();
+            providers
+                .entry(crate::claude_login::CLAUDE_PROVIDER)
+                .or_insert_with(|| {
+                    serde_json::to_value(crate::claude_login::TokenHealth {
+                        reason: "not checked yet".into(),
+                        ..Default::default()
+                    })
+                    .unwrap_or_default()
+                });
+            ok_json(&serde_json::json!({ "providers": providers, "hint": CLAUDE_TOKEN_HINT }))
+        };
+        self.tracked("claude_token_status", None, fut).await
     }
 
     #[tool(description = "Tickets an agent is working on (status working).")]

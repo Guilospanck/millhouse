@@ -73,6 +73,9 @@ pub struct Summary {
     pub agents: Vec<AgentSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_today_usd: Option<f64>,
+    /// The Claude providers whose token its runner found not accepted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claude_token_bad: Vec<String>,
 }
 
 impl Summary {
@@ -86,6 +89,7 @@ impl Summary {
             projects: vec![],
             agents: vec![],
             cost_today_usd: None,
+            claude_token_bad: vec![],
         }
     }
 
@@ -96,6 +100,7 @@ impl Summary {
             || self.projects != other.projects
             || self.agents != other.agents
             || self.cost_today_usd != other.cost_today_usd
+            || self.claude_token_bad != other.claude_token_bad
     }
 
     /// Off (or not running) for `err`: nothing of before is shown.
@@ -259,6 +264,15 @@ pub fn summarize(
         projects: out,
         agents: agents.into_iter().map(|(_, _, a)| a).collect(),
         cost_today_usd: cost.and_then(|c| c["total_usd"].as_f64()),
+        claude_token_bad: runner["claude_tokens"]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .filter(|(_, h)| h["state"] == "bad")
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -776,6 +790,30 @@ mod tests {
         // A ticket's project that is not listed comes after the listed ones.
         let names: Vec<&str> = s.projects.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["b", "a", "c"]);
+    }
+
+    #[test]
+    fn summarize_names_the_claude_providers_whose_token_is_bad() {
+        let runner = json!({"claude_tokens": {
+            "claude-code": {"state": "bad", "checked_at": null, "reason": "401"},
+            "other": {"state": "ok", "checked_at": null, "reason": "OK"}
+        }});
+        let s = summarize("mini", &json!([]), &json!([]), &runner, None);
+        assert_eq!(s.claude_token_bad, ["claude-code"]);
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["claude_token_bad"], json!(["claude-code"]));
+        let s = summarize("mini", &json!([]), &json!([]), &json!({}), None);
+        assert!(s.claude_token_bad.is_empty());
+        assert!(
+            serde_json::to_value(&s)
+                .unwrap()
+                .get("claude_token_bad")
+                .is_none()
+        );
+        assert!(of(LinkState::Connected).differs(&Summary {
+            claude_token_bad: vec!["claude-code".into()],
+            ..of(LinkState::Connected)
+        }));
     }
 
     #[test]
