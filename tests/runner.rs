@@ -13411,8 +13411,10 @@ mod migration {
 
     #[tokio::test]
     async fn a_run_waiting_on_the_apply_lock_goes_back_to_queued() {
-        // Ticket A holds the apply lock (its create waits); B, admitted before the move,
-        // waits on it. The move begins: B goes back to queued, untouched.
+        // Two tickets of one project: whichever run takes the apply lock first holds it (its
+        // create waits); the other, admitted before the move, waits on it. Both runs start in
+        // the same tick, so either may win. The move begins: the waiter goes back to queued,
+        // untouched, while the holder's create goes on.
         let m = mk(None, Some("sandbox_apply"), 2);
         let env = &m.env;
         plain(env, "mve");
@@ -13427,8 +13429,19 @@ mod migration {
         with_rust(env, "mve");
         osh_ok(env, "mh-p-mve");
         confirm(env, "mve").await;
-        eventually(|| ticket(env, &b).status == Status::Queued).await;
-        let t = ticket(env, &b);
+        eventually(|| {
+            ticket(env, &a).status == Status::Queued || ticket(env, &b).status == Status::Queued
+        })
+        .await;
+        let (waiter, holder) = if ticket(env, &a).status == Status::Queued {
+            (&a, &b)
+        } else {
+            (&b, &a)
+        };
+        // The holder is still in its create: only the waiter went back.
+        assert_eq!(ticket(env, holder).status, Status::Working);
+        assert_eq!(count(&m, "sandbox_apply"), 0, "{:?}", log(&m));
+        let t = ticket(env, waiter);
         assert!(
             t.history
                 .iter()
@@ -13436,9 +13449,10 @@ mod migration {
             "{:#?}",
             t.history
         );
-        // A's create goes on; its run reaches its first step and goes back to queued too.
+        // The holder's create goes on; its run reaches its first step and goes back to
+        // queued too.
         m.open.notify_one();
-        eventually(|| ticket(env, &a).status == Status::Queued).await;
+        eventually(|| ticket(env, holder).status == Status::Queued).await;
         let w = ended(env, "mh-p-mve").await;
         assert_eq!(w.step, ImageStep::Done, "{w:?}");
     }
