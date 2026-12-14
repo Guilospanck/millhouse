@@ -23,3 +23,5 @@ hook-stop-failure.json           StopFailure input, error "model_not_found", fro
 session-2.1.332.jsonl            session file, only user/assistant/system lines kept, prompt texts replaced by <PROMPT>: /millhouse:next, a Stop-hook block with a tool call, a plain tool turn (real, Claude Code 2.1.332)
 session-api-error-2.1.332.jsonl  user + API-error assistant line (real, model_not_found)
 subagent-2.1.332.jsonl           sub-agent transcript, user/assistant lines only (real)
+claude-p-bad-token.json          stdout of `claude -p ... --output-format json` with a fake setup token, exit 1, stderr empty (real, Claude Code 2.1.346 on the Mac, 2026-12-14; session_id and uuid dropped). Not recorded in a sandbox, where osh's proxy swaps a placeholder; an expired (not fake) token is not recorded either.
+claude-p-bad-token.txt           the same with text output (real)

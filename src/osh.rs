@@ -457,6 +457,25 @@ impl<T: OshTransport> OshClient<T> {
 
     pub async fn exec_wait(&self, sandbox: &str, argv: &[String]) -> Result<ExecResult, OshError> {
         let args = json!({ "name": sandbox, "argv": argv, "wait_secs": EXEC_WAIT_SECS });
+        self.exec_reply(args).await
+    }
+
+    /// [`Self::exec_wait`] with osh waiting up to `wait_secs` and stopping the command after
+    /// `max_secs`. A reply with no exit code (still running) is `Bad`.
+    pub async fn exec_wait_for(
+        &self,
+        sandbox: &str,
+        argv: &[String],
+        wait_secs: u64,
+        max_secs: u64,
+    ) -> Result<ExecResult, OshError> {
+        let args = json!({
+            "name": sandbox, "argv": argv, "wait_secs": wait_secs, "max_secs": max_secs
+        });
+        self.exec_reply(args).await
+    }
+
+    async fn exec_reply(&self, args: Value) -> Result<ExecResult, OshError> {
         let r = self.transport.call("sandbox_exec", args).await?;
         let exit_code = r["exit_code"]
             .as_i64()
@@ -609,6 +628,8 @@ pub struct FakeTransport {
     outputs: Mutex<HashMap<String, Arc<[u8]>>>,
     no_screenshots: std::sync::atomic::AtomicBool,
     sim: SessionSim,
+    /// The sandboxes the Claude token check ran in, in order.
+    smokes: Mutex<Vec<String>>,
 }
 
 #[doc(hidden)]
@@ -641,6 +662,14 @@ impl FakeTransport {
         self.calls.lock().unwrap().clone()
     }
 
+    /// The sandboxes the Claude token check (`sandbox_exec` of
+    /// [`crate::claude_login::SMOKE_SCRIPT`]) ran in. Those calls stay out of `calls()` and
+    /// are answered from the script of the pseudo tool `claude_smoke`; with none, osh
+    /// "refuses" (the check's result is `unknown`).
+    pub fn smokes(&self) -> Vec<String> {
+        self.smokes.lock().unwrap().clone()
+    }
+
     /// Answer `job_output` for `job` from its whole stdout `text` the way osh does (see
     /// [`osh_output_reply`]), offsets past the end included, in place of a script.
     pub fn output(&self, job: &str, text: &str) {
@@ -653,6 +682,20 @@ impl FakeTransport {
 
 impl OshTransport for FakeTransport {
     async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+        if tool == "sandbox_exec"
+            && args["argv"][2].as_str() == Some(crate::claude_login::SMOKE_SCRIPT)
+        {
+            self.smokes
+                .lock()
+                .unwrap()
+                .push(args["name"].as_str().unwrap_or_default().to_string());
+            let mut scripts = self.scripts.lock().unwrap();
+            return match scripts.get_mut("claude_smoke") {
+                Some(q) if q.len() > 1 => q.remove(0),
+                Some(q) if !q.is_empty() => q[0].clone(),
+                _ => Err(OshError::Refused("no script for claude_smoke".into())),
+            };
+        }
         if let Some(r) = self.sim.answer(tool, &args) {
             return r;
         }
@@ -995,6 +1038,23 @@ mod tests {
             }
         );
         assert_eq!(c.transport.calls()[0].1["wait_secs"], 30);
+    }
+
+    #[tokio::test]
+    async fn exec_wait_for_sends_its_wait_and_limit() {
+        let t = FakeTransport::new();
+        t.script(
+            "sandbox_exec",
+            vec![Ok(json!({"exit_code": 0, "stdout": "o", "stderr": ""}))],
+        );
+        let c = client(t);
+        let r = c.exec_wait_for("s1", &argv(&["x"]), 90, 110).await.unwrap();
+        assert_eq!(r.stdout, "o");
+        let args = &c.transport.calls()[0].1;
+        assert_eq!(
+            (args["wait_secs"].clone(), args["max_secs"].clone()),
+            (json!(90), json!(110))
+        );
     }
 
     #[tokio::test]

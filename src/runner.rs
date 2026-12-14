@@ -6,6 +6,7 @@
 //! environment variable only, and osh's bearer token lives inside the transport.
 
 use crate::agent_setup::AgentSetup;
+use crate::claude_login::{self, CLAUDE_PROVIDER, TokenHealth, TokenState, is_login_error};
 use crate::config::{Config, ContextConfig, read_osh_token};
 use crate::follow::{FOLLOW_EVERY, Followers};
 use crate::gh::github_slug;
@@ -948,6 +949,16 @@ struct Inner<T: OshTransport> {
     /// Tickets with a task typing their held messages at the session's next idle stop
     /// while no run follows it (see `spawn_held_typer`).
     typers: Mutex<HashSet<String>>,
+    /// One gate per Claude provider: at most one token check of it at a time.
+    token_checks: Mutex<HashMap<String, Arc<TokenGate>>>,
+}
+
+/// A provider's token check in progress is waited for, not repeated: `finished` counts
+/// the checks done, so one who waited on `lock` sees that a check ended meanwhile.
+#[derive(Default)]
+struct TokenGate {
+    lock: tokio::sync::Mutex<()>,
+    finished: std::sync::atomic::AtomicU64,
 }
 
 pub struct Runner<T: OshTransport> {
@@ -1304,6 +1315,7 @@ impl<T: OshTransport> Runner<T> {
                 before_follow_up_move: Default::default(),
                 images: Default::default(),
                 typers: Default::default(),
+                token_checks: Default::default(),
                 create_wait: extras.create_wait,
             }),
         }
@@ -1699,10 +1711,11 @@ impl<T: OshTransport> Runner<T> {
         let mut queued = self.tickets_in(Status::Queued).await;
         // A project being removed gets no run: its tickets stay queued until they are deleted.
         queued.retain(|t| !self.removing_ticket(t));
-        // A context paused by Claude's usage limit gets no new tickets.
+        // A context paused by Claude's usage limit, or whose agents' Claude token is not
+        // accepted, gets no new tickets.
         queued.retain(|t| {
             self.ticket_context(t)
-                .is_none_or(|c| self.pause_until(c).is_none())
+                .is_none_or(|c| self.pause_until(c).is_none() && !self.token_bad(c))
         });
         // `list` is in id order and the sort is stable, so equal priorities stay oldest first.
         queued.sort_by_key(|t| rank(t.priority));
@@ -4197,10 +4210,11 @@ impl<T: OshTransport> Runner<T> {
             Action::Prompt { .. } => {
                 // The question this step asked before a restart, still pending.
                 let pending = asked.take().filter(|a| a.job == step_id(plan.index));
-                // A hit by another ticket since `wait_pause` looked: do not give it.
+                // A hit by another ticket since `wait_pause` looked (or a token found
+                // bad): do not give it.
                 if pending.is_none()
                     && let Some(c) = context
-                    && self.pause_until(c).is_some()
+                    && (self.pause_until(c).is_some() || self.token_bad(c))
                 {
                     return Err(StepFail::Paused);
                 }
@@ -5334,7 +5348,8 @@ impl<T: OshTransport> Runner<T> {
             {
                 noted_error = Some(error.clone());
                 let hit = self.tally_now(id, sandbox, sess, &mut api_line).await;
-                if is_usage_limit(Some(&error), api_line.take().as_ref()) {
+                let line = api_line.take();
+                if is_usage_limit(Some(&error), line.as_ref()) {
                     return Err(self
                         .limit_hit(
                             id,
@@ -5352,8 +5367,16 @@ impl<T: OshTransport> Runner<T> {
                     self.mac_hit(id, sandbox, plan, sess, sid, cmd, true, pending)
                         .await?;
                 }
-                let note =
-                    format!("runner: {name}: Claude API error, the step waits for the owner");
+                let note = if is_login_error(Some(&error), line.as_ref(), None) {
+                    // The step stays at its stop (no roadblock): the token is checked in
+                    // this sandbox, and a bad one pauses the context's Claude steps.
+                    self.spawn_token_check(watch.context, sandbox);
+                    format!(
+                        "runner: {name}: Claude login error, the step waits; the agents' Claude token is checked"
+                    )
+                } else {
+                    format!("runner: {name}: Claude API error, the step waits for the owner")
+                };
                 self.comment(id, &note).await;
             }
             if sess.view.given.as_deref() == Some(sid) && sess.view.nudged_stop {
@@ -5409,6 +5432,8 @@ impl<T: OshTransport> Runner<T> {
                 }
                 if let Some(at) = offered {
                     if at.elapsed() >= RETYPE_AFTER + UNTAKEN_AFTER_RETYPE {
+                        // A bad token can show a login screen and send no event.
+                        self.spawn_token_check(watch.context, sandbox);
                         return Err(StepFail::Fatal(End::Blocked(format!(
                             "stage {name}: the session did not take step {sid}"
                         ))));
@@ -5508,6 +5533,8 @@ impl<T: OshTransport> Runner<T> {
                     if began {
                         return Err(StepFail::Gone(pending.take().map(Box::new)));
                     }
+                    // A session that exits at start may have met a bad token.
+                    self.spawn_token_check(watch.context, sandbox);
                     return Err(StepFail::SessionLost {
                         why: SESSION_START_LOST,
                         detail: format!(
@@ -6492,6 +6519,150 @@ impl<T: OshTransport> Runner<T> {
         }
     }
 
+    /// The Claude providers context `c` lists: those named [`CLAUDE_PROVIDER`].
+    fn claude_providers(&self, c: Context) -> Vec<String> {
+        self.inner
+            .cfg
+            .contexts
+            .get(context_name(c))
+            .map(|cc| {
+                cc.providers
+                    .iter()
+                    .filter(|p| p.as_str() == CLAUDE_PROVIDER)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether the last check found the token of one of context `c`'s Claude providers not
+    /// accepted: its Claude steps wait and its queued tickets stay queued.
+    fn token_bad(&self, c: Context) -> bool {
+        self.claude_providers(c)
+            .iter()
+            .any(|p| self.inner.status.claude_token_bad(p))
+    }
+
+    /// Check the token of each of context `context`'s Claude providers in `sandbox`, in the
+    /// background (after an agent failure that looks like a login problem).
+    fn spawn_token_check(&self, context: Option<Context>, sandbox: &str) {
+        let Some(c) = context else {
+            return;
+        };
+        for p in self.claude_providers(c) {
+            let (r, sandbox) = (self.clone(), sandbox.to_string());
+            tokio::spawn(async move {
+                r.check_claude_token(&p, Some(&sandbox)).await;
+            });
+        }
+    }
+
+    /// At server start: once osh answers a ping (tried every poll interval, until the
+    /// runner closes), check every Claude provider a context lists.
+    pub async fn check_tokens_at_start(&self) {
+        while self.inner.osh.ping().await.is_err() {
+            if self.inner.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(self.inner.poll).await;
+        }
+        let mut providers: Vec<String> = [Context::Personal, Context::Work]
+            .into_iter()
+            .flat_map(|c| self.claude_providers(c))
+            .collect();
+        providers.sort();
+        providers.dedup();
+        for p in providers {
+            self.check_claude_token(&p, None).await;
+        }
+    }
+
+    /// Check provider `provider`'s Claude token now with the smoke test (`claude -p` in a
+    /// sandbox: `prefer`, else the first ready sandbox of a context that lists it), record
+    /// what it found, and return it. A check of the provider already under way is waited
+    /// for and its result returned, never run twice at once.
+    pub async fn check_claude_token(&self, provider: &str, prefer: Option<&str>) -> TokenHealth {
+        use std::sync::atomic::Ordering;
+        let gate = lock(&self.inner.token_checks)
+            .entry(provider.to_string())
+            .or_default()
+            .clone();
+        let seen = gate.finished.load(Ordering::SeqCst);
+        let _held = gate.lock.lock().await;
+        if gate.finished.load(Ordering::SeqCst) != seen
+            && let Some(h) = self.inner.status.claude_token(provider)
+        {
+            return h;
+        }
+        let h = self.smoke_test(provider, prefer).await;
+        self.inner.status.set_claude_token(provider, h.clone());
+        gate.finished.fetch_add(1, Ordering::SeqCst);
+        h
+    }
+
+    async fn smoke_test(&self, provider: &str, prefer: Option<&str>) -> TokenHealth {
+        let sandbox = match prefer {
+            Some(s) => s.to_string(),
+            None => match self.token_sandbox(provider).await {
+                Ok(Some(s)) => s,
+                Ok(None) => return TokenHealth::unknown("not checked: no sandbox running"),
+                Err(e) => {
+                    return TokenHealth::unknown(&claude_login::reason_of(&format!(
+                        "not checked: {e}"
+                    )));
+                }
+            },
+        };
+        let argv = claude_login::smoke_argv();
+        let r = self
+            .inner
+            .osh
+            .exec_wait_for(
+                &sandbox,
+                &argv,
+                claude_login::SMOKE_WAIT_SECS,
+                claude_login::SMOKE_MAX_SECS,
+            )
+            .await;
+        match r {
+            Ok(out) => {
+                let (state, reason) =
+                    claude_login::classify(out.exit_code, &out.stdout, &out.stderr);
+                if state != TokenState::Ok {
+                    eprintln!(
+                        "millhouse: runner: Claude token check of {provider} in {sandbox}: {reason}"
+                    );
+                }
+                TokenHealth {
+                    state,
+                    checked_at: Some(OffsetDateTime::now_utc()),
+                    reason,
+                }
+            }
+            Err(e) => TokenHealth::unknown(&claude_login::reason_of(&format!("not checked: {e}"))),
+        }
+    }
+
+    /// The first `Ready` sandbox of millhouse (`mh-p-*` or `mh-w-*`) whose context lists
+    /// `provider`.
+    async fn token_sandbox(&self, provider: &str) -> Result<Option<String>, OshError> {
+        let list = self.inner.osh.sandboxes().await?;
+        Ok(list
+            .into_iter()
+            .filter(|s| s.ready())
+            .map(|s| s.name)
+            .find(|n| {
+                let c = if n.starts_with("mh-p-") {
+                    Context::Personal
+                } else if n.starts_with("mh-w-") {
+                    Context::Work
+                } else {
+                    return false;
+                };
+                self.claude_providers(c).iter().any(|p| p == provider)
+            }))
+    }
+
     /// The wall-clock end of context `c`'s pause while one is on; once it is over, the
     /// status stops showing it.
     fn pause_until(&self, c: Context) -> Option<OffsetDateTime> {
@@ -6504,8 +6675,8 @@ impl<T: OshTransport> Runner<T> {
         None
     }
 
-    /// Before a Claude step: wait while `context` is paused, checking the ticket every poll
-    /// interval; the owner moving it out of `working` ends the run as cancelled. While it
+    /// Before a Claude step: wait while `context` is paused (its usage limit, or its
+    /// agents' Claude token found bad), checking the ticket every poll interval; the owner moving it out of `working` ends the run as cancelled. While it
     /// waits, the run gives up its `max_concurrent` slot; `Ok(true)`: it waited, so the
     /// caller takes a slot again.
     async fn wait_pause(
@@ -6522,13 +6693,20 @@ impl<T: OshTransport> Runner<T> {
             return Ok(false);
         }
         let mut waited = false;
-        while let Some(until) = self.pause_until(c) {
+        loop {
+            let until = self.pause_until(c);
+            if until.is_none() && !self.token_bad(c) {
+                break;
+            }
             if !waited {
                 waited = true;
                 lock(&self.inner.admitted).remove(id);
                 lock(&self.inner.waiting).insert(id.to_string());
             }
-            self.show_step(id, plan, Some(until), None, first_line_of(plan, asked));
+            self.show_step(id, plan, until, None, first_line_of(plan, asked));
+            if until.is_none() {
+                self.inner.status.set_waiting(id, WaitReason::ClaudeToken);
+            }
             if self.left_working(id).await {
                 lock(&self.inner.waiting).remove(id);
                 return Err(End::Cancelled);
@@ -7380,6 +7558,9 @@ pub async fn start(
         shutdown.cancelled().await;
         closing.stop_admitting();
     });
+    // The agents' Claude token is checked once osh answers; the runner does not wait.
+    let checking = runner.clone();
+    tokio::spawn(async move { checking.check_tokens_at_start().await });
     Ok(start_with(runner, poll, changes, status, follow_osh).await)
 }
 
@@ -7459,6 +7640,11 @@ pub async fn start_with<T: OshTransport, F: OshTransport>(
                 } => r.forget_project(&project, &sandbox, shared).await,
             }
         })
+    })));
+    let checking = runner.clone();
+    status.set_token_checker(Some(Arc::new(move |p| {
+        let r = checking.clone();
+        Box::pin(async move { r.check_claude_token(&p, None).await })
     })));
     let followers = Followers::new(follow_osh, FOLLOW_EVERY);
     status.set_live(Some(Arc::new(move |job| followers.subscribe(&job))));

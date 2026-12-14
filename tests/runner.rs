@@ -11392,3 +11392,307 @@ async fn a_context_with_its_own_groups_gets_the_groups_its_projects_need() {
     assert_eq!(spec["image"], json!("claude-code:latest"));
     assert_eq!(spec["toolchains"], json!(["github", "go", "zig"]));
 }
+
+// ---- Claude token health ----
+
+mod claude_token {
+    use super::*;
+    use millhouse::claude_login::{NO_PROVIDER, NO_PROVIDER_MARK, TokenHealth, TokenState};
+    use millhouse::runner_state::WaitReason;
+
+    const BAD_JSON: &str = include_str!("fixtures/session/claude-p-bad-token.json");
+    const OK_JSON: &str = r#"{"type":"result","is_error":false,"result":"OK"}"#;
+    const P: &str = "claude-code";
+
+    fn smoke(code: i64, out: &str, err: &str) -> Result<Value, OshError> {
+        Ok(json!({"exit_code": code, "stdout": out, "stderr": err}))
+    }
+
+    fn bad() -> TokenHealth {
+        TokenHealth {
+            state: TokenState::Bad,
+            checked_at: None,
+            reason: "401".into(),
+        }
+    }
+
+    fn state<T: OshTransport>(env: &Env<T>) -> TokenState {
+        env.status
+            .claude_token(P)
+            .map(|h| h.state)
+            .unwrap_or_default()
+    }
+
+    fn listed(names: &[(&str, &str)]) -> Result<Value, OshError> {
+        Ok(json!(
+            names
+                .iter()
+                .map(|(n, p)| json!({"name": n, "phase": p}))
+                .collect::<Vec<_>>()
+        ))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_login_error_checks_the_token_in_the_tickets_sandbox_and_the_step_waits() {
+        let env = setup(2);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake
+            .script("claude_smoke", vec![smoke(1, BAD_JSON, "")]);
+        env.fake.sim().replies(
+            &id,
+            vec![AutoReply::ApiError(
+                json!({"error": "authentication_error"}),
+            )],
+        );
+        env.runner.tick().await;
+        eventually(|| state(&env) == TokenState::Bad).await;
+        assert_eq!(env.fake.smokes(), ["mh-p-app"]);
+        let h = env.status.claude_token(P).unwrap();
+        assert!(h.reason.contains("401"), "{}", h.reason);
+        assert!(h.checked_at.is_some());
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        // The step waits at its stop: no roadblock, no retry.
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::Working);
+        assert!(
+            t.history
+                .iter()
+                .all(|h| !h.text.contains("hit a roadblock")),
+            "{:#?}",
+            t.history
+        );
+        assert_eq!(env.fake.smokes().len(), 1);
+        // Another ticket of the context stays queued while the token is bad.
+        let id2 = queued(&env, Priority::Normal, Context::Personal);
+        env.runner.tick().await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(ticket(&env, &id2).status, Status::Queued);
+        assert!(env.fake.sim().starts(&id2).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_api_error_that_is_no_login_error_checks_nothing() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake.sim().replies(
+            &id,
+            vec![AutoReply::ApiError(json!({"error": "model_not_found"}))],
+        );
+        env.runner.tick().await;
+        eventually(|| {
+            !ticket(&env, &id)
+                .history
+                .iter()
+                .all(|h| !h.text.contains("API error"))
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(env.fake.smokes().is_empty());
+        assert!(env.status.claude_tokens().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bad_token_keeps_queued_tickets_queued_until_it_leaves_bad() {
+        let env = setup(1);
+        env.status.set_claude_token(P, bad());
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.runner.tick().await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(ticket(&env, &id).status, Status::Queued);
+        assert!(env.fake.calls().iter().all(|(t, _)| t != "sandbox_apply"));
+        env.status.set_claude_token(P, TokenHealth::unknown("x"));
+        run_once(&env).await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+    }
+
+    /// Marks the token bad at the run's `sandbox_apply`: the run is admitted, then meets
+    /// the bad token before its Claude step.
+    struct BadOnApply {
+        fake: Arc<FakeTransport>,
+        status: RunnerStatus,
+    }
+
+    impl OshTransport for BadOnApply {
+        async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+            if tool == "sandbox_apply" {
+                self.status.set_claude_token(P, bad());
+            }
+            self.fake.call(tool, args).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_claude_step_waits_for_a_new_token_without_its_slot() {
+        let status = RunnerStatus::default();
+        let s = status.clone();
+        let env = setup_full(1, PERSONAL, false, status, POLL, move |f, _| BadOnApply {
+            fake: f,
+            status: s,
+        });
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.runner.tick().await;
+        eventually(|| {
+            env.status.step_of(&id).and_then(|p| p.waiting) == Some(WaitReason::ClaudeToken)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(env.fake.sim().starts(&id).is_empty());
+        assert_eq!(ticket(&env, &id).status, Status::Working);
+        env.status.set_claude_token(P, TokenHealth::unknown("x"));
+        env.runner.wait_idle().await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        assert_eq!(env.fake.sim().starts(&id).len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_step_the_session_never_takes_checks_the_token() {
+        let env = setup_full(
+            1,
+            PERSONAL,
+            false,
+            RunnerStatus::default(),
+            Duration::from_secs(1),
+            |f, _| f,
+        );
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        run_once(&env).await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        assert!(env.fake.smokes().is_empty());
+        env.fake.sim().finish(&id);
+        env.store
+            .set_status(&id, Status::Backlog, None, "owner")
+            .unwrap();
+        env.store.queue(&id, "owner").unwrap();
+        env.fake.sim().defer_typing(&id);
+        env.runner.tick().await;
+        tokio::time::sleep(Duration::from_secs(320)).await;
+        eventually(|| ticket(&env, &id).status == Status::Blocked).await;
+        eventually(|| env.fake.smokes() == ["mh-p-app"]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_dies_at_start_checks_the_token() {
+        let env = setup(1);
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        script_run(&env.fake, done());
+        env.fake.sim().die_at_start(&id);
+        run_once(&env).await;
+        eventually(|| env.fake.smokes() == ["mh-p-app"]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_check_runs_in_the_first_ready_sandbox_of_a_context_with_the_provider() {
+        let env = setup_with(
+            1,
+            &format!(
+                "{PERSONAL}[contexts.work]\nrepo_url_template = \"https://example.com/{{project}}.git\"\nproviders = []\n"
+            ),
+        );
+        env.fake.script(
+            "sandbox_list",
+            vec![listed(&[
+                ("mh-w-a", "Ready"),
+                ("mh-p-b", "Provisioning"),
+                ("other", "Ready"),
+                ("mh-p-c", "Ready"),
+            ])],
+        );
+        env.fake.script("claude_smoke", vec![smoke(0, OK_JSON, "")]);
+        let h = env.runner.check_claude_token(P, None).await;
+        assert_eq!(h.state, TokenState::Ok);
+        assert_eq!(env.fake.smokes(), ["mh-p-c"]);
+        assert_eq!(state(&env), TokenState::Ok);
+        // The ticket's own sandbox is preferred.
+        let h = env.runner.check_claude_token(P, Some("mh-p-z")).await;
+        assert_eq!(h.state, TokenState::Ok);
+        assert_eq!(env.fake.smokes(), ["mh-p-c", "mh-p-z"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_ready_sandbox_no_placeholder_and_osh_errors_are_unknown() {
+        let env = setup(1);
+        env.status.set_claude_token(P, bad());
+        env.fake.script("sandbox_list", vec![listed(&[])]);
+        let h = env.runner.check_claude_token(P, None).await;
+        assert_eq!(
+            (h.state, h.reason.as_str()),
+            (TokenState::Unknown, "not checked: no sandbox running")
+        );
+        assert!(env.fake.smokes().is_empty());
+        // An unknown result lifts nothing it did not set: it replaces `bad` (a check that
+        // could not run says nothing about the token).
+        assert_eq!(state(&env), TokenState::Unknown);
+        env.fake.script(
+            "claude_smoke",
+            vec![
+                smoke(3, "", NO_PROVIDER_MARK),
+                Err(OshError::TimedOut("120 s".into())),
+            ],
+        );
+        let h = env.runner.check_claude_token(P, Some("mh-p-a")).await;
+        assert_eq!(
+            (h.state, h.reason.as_str()),
+            (TokenState::Unknown, NO_PROVIDER)
+        );
+        let h = env.runner.check_claude_token(P, Some("mh-p-a")).await;
+        assert_eq!(h.state, TokenState::Unknown);
+        assert!(h.reason.contains("120 s"), "{}", h.reason);
+    }
+
+    /// Holds each token check for 30 s.
+    struct SlowSmoke {
+        fake: Arc<FakeTransport>,
+    }
+
+    impl OshTransport for SlowSmoke {
+        async fn call(&self, tool: &str, args: Value) -> Result<Value, OshError> {
+            if args["argv"][2].as_str() == Some(millhouse::claude_login::SMOKE_SCRIPT) {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+            self.fake.call(tool, args).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_check_at_a_time_per_provider() {
+        let env = setup_transport(1, PERSONAL, |f, _| SlowSmoke { fake: f });
+        env.fake
+            .script("claude_smoke", vec![smoke(1, BAD_JSON, "")]);
+        let (a, b) = tokio::join!(
+            env.runner.check_claude_token(P, Some("mh-p-a")),
+            env.runner.check_claude_token(P, Some("mh-p-b")),
+        );
+        assert_eq!(env.fake.smokes().len(), 1, "{:?}", env.fake.smokes());
+        assert_eq!((a.state, b.state), (TokenState::Bad, TokenState::Bad));
+        // Once it is over, a new ask checks again.
+        env.runner.check_claude_token(P, Some("mh-p-a")).await;
+        assert_eq!(env.fake.smokes().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_start_check_waits_for_osh_and_checks_each_claude_provider() {
+        let env = setup(1);
+        env.fake.script(
+            "sandbox_list",
+            vec![Err(OshError::Unreachable("down".into())), listed(&[])],
+        );
+        env.runner.check_tokens_at_start().await;
+        assert_eq!(
+            env.status.claude_token(P).map(|h| h.reason),
+            Some("not checked: no sandbox running".into())
+        );
+        // A context without the `claude-code` provider has nothing to check.
+        let env = setup_with(
+            1,
+            "[contexts.personal]\nrepo_url_template = \"https://example.com/{project}.git\"\nproviders = [\"other\"]\n",
+        );
+        env.fake.script("sandbox_list", vec![listed(&[])]);
+        env.runner.check_tokens_at_start().await;
+        assert!(env.status.claude_tokens().is_empty());
+    }
+}

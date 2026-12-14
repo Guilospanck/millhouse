@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::sync::watch;
 
+use crate::claude_login::{TokenHealth, TokenState};
 use crate::follow::Subscription;
 use crate::images::Sent;
 use crate::playbook::SavedPlan;
@@ -876,6 +877,10 @@ pub struct RunnerStatus(
     /// How to stop, clean or forget a project being removed; unset while the runner is not
     /// running.
     Arc<RwLock<Option<ProjectTeardown>>>,
+    /// The health of each Claude provider's token (the agents' login), by provider name.
+    Arc<RwLock<BTreeMap<String, TokenHealth>>>,
+    /// How to check a provider's token now; unset while the runner is not running.
+    Arc<RwLock<Option<TokenChecker>>>,
 );
 
 /// A ticket's chat, as the board shows it.
@@ -941,6 +946,10 @@ pub enum Teardown {
 }
 pub type TeardownFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 pub type ProjectTeardown = Arc<dyn Fn(Teardown) -> TeardownFuture + Send + Sync>;
+/// What a running runner does to check provider `name`'s Claude token now (the smoke
+/// test): the health it found.
+pub type TokenCheckFuture = Pin<Box<dyn Future<Output = TokenHealth> + Send>>;
+pub type TokenChecker = Arc<dyn Fn(String) -> TokenCheckFuture + Send + Sync>;
 /// Follow a job's events: `(job id, whether it is a Claude step's job)`.
 pub type LiveSource = Arc<dyn Fn(String) -> Subscription + Send + Sync>;
 
@@ -963,6 +972,8 @@ impl Default for RunnerStatus {
             Arc::default(),
             Arc::default(),
             Arc::default(),
+            Arc::default(),
+            Arc::default(),
         )
     }
 }
@@ -977,6 +988,8 @@ pub enum WaitReason {
     UsageLimit,
     /// For a free `max_concurrent` slot.
     Slot,
+    /// For a new Claude token: the context's agents' token is not accepted.
+    ClaudeToken,
 }
 
 impl WaitReason {
@@ -985,6 +998,7 @@ impl WaitReason {
             WaitReason::Question => "question",
             WaitReason::UsageLimit => "usage_limit",
             WaitReason::Slot => "slot",
+            WaitReason::ClaudeToken => "claude_token",
         }
     }
 }
@@ -1255,6 +1269,48 @@ impl RunnerStatus {
             .collect()
     }
 
+    /// Record what the last check of provider `name`'s Claude token found.
+    pub fn set_claude_token(&self, name: &str, h: TokenHealth) {
+        self.16
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_string(), h);
+        self.5.send_replace(());
+    }
+
+    pub fn claude_token(&self, name: &str) -> Option<TokenHealth> {
+        self.16
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
+    }
+
+    /// Whether the last check found provider `name`'s token not accepted.
+    pub fn claude_token_bad(&self, name: &str) -> bool {
+        self.claude_token(name)
+            .is_some_and(|h| h.state == TokenState::Bad)
+    }
+
+    /// Every checked provider and its token's health, sorted by name.
+    pub fn claude_tokens(&self) -> Vec<(String, TokenHealth)> {
+        self.16
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Set (or clear) the function that checks a provider's Claude token.
+    pub fn set_token_checker(&self, c: Option<TokenChecker>) {
+        *self.17.write().unwrap_or_else(|e| e.into_inner()) = c;
+    }
+
+    pub fn token_checker(&self) -> Option<TokenChecker> {
+        self.17.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub fn set_running(&self) {
         *self.0.write().unwrap_or_else(|e| e.into_inner()) = (true, None);
     }
@@ -1269,6 +1325,7 @@ impl RunnerStatus {
         self.set_sessioner(None);
         self.set_pane_imager(None);
         self.set_project_teardown(None);
+        self.set_token_checker(None);
         self.set_live(None);
         *self.0.write().unwrap_or_else(|e| e.into_inner()) = (false, Some(reason.into()));
     }
@@ -1601,6 +1658,43 @@ mod status_tests {
             let s = RunnerState::open(p).unwrap();
             assert!(s.ticket("T-1").ask_before);
         }
+    }
+
+    #[test]
+    fn claude_tokens_set_read_and_sort() {
+        use crate::claude_login::{TokenHealth, TokenState};
+        let s = RunnerStatus::default();
+        let mut rx = s.step_changes();
+        rx.mark_unchanged();
+        assert!(s.claude_tokens().is_empty());
+        assert!(!s.claude_token_bad("claude-code"));
+        let bad = TokenHealth {
+            state: TokenState::Bad,
+            checked_at: None,
+            reason: "401".into(),
+        };
+        s.set_claude_token("zeta", TokenHealth::default());
+        s.set_claude_token("claude-code", bad.clone());
+        // Clients look again (the events stream tells them).
+        assert!(rx.has_changed().unwrap());
+        assert!(s.claude_token_bad("claude-code"));
+        assert!(!s.claude_token_bad("zeta"));
+        assert_eq!(s.claude_token("claude-code"), Some(bad));
+        let names: Vec<_> = s.claude_tokens().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["claude-code", "zeta"]);
+        s.set_claude_token("claude-code", TokenHealth::unknown("x"));
+        assert!(!s.claude_token_bad("claude-code"));
+    }
+
+    #[test]
+    fn a_stopped_runner_checks_no_token() {
+        let s = RunnerStatus::default();
+        s.set_token_checker(Some(Arc::new(|_p| {
+            Box::pin(async { crate::claude_login::TokenHealth::default() })
+        })));
+        assert!(s.token_checker().is_some());
+        s.set_stopped("x");
+        assert!(s.token_checker().is_none());
     }
 
     #[test]
