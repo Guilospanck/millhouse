@@ -15,6 +15,16 @@ use std::time::Instant;
 mod board;
 mod bottom;
 pub(crate) use bottom::fit_hint;
+
+/// `HH:MM` (local time) of an RFC 3339 timestamp.
+pub(crate) fn feed_hhmm(s: &str) -> Option<String> {
+    feed::hhmm(s, None)
+}
+
+/// Whether the bottom line warns of an agents' Claude token (`⚠ Claude token · A`).
+pub(crate) fn bottom_claude_token_warning(app: &App) -> bool {
+    bottom::claude_token_warning(app).is_some()
+}
 mod details;
 mod left;
 pub use left::project_names;

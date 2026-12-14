@@ -1,6 +1,7 @@
 //! Keys while an overlay is open.
 
 use super::{Actor, ApiLike, Call, Job, Overlay, Ui, ask, open_link, select};
+use crate::tui::claude_token_box::BoxOut;
 use crate::tui::computer_box::{CompOut, CompState, RemoveCompState, RemoveComputerBox};
 use crate::tui::editor::EditorOut;
 use crate::tui::forms::{FormOut, JumpCmd, JumpItem, JumpOut};
@@ -124,6 +125,30 @@ impl<A: ApiLike> Actor<A> {
                     }
                 }
                 ui.overlay = Some(Overlay::Token(b));
+            }
+            Overlay::ClaudeToken(mut b) => {
+                match b.key(k) {
+                    BoxOut::Close => return,
+                    BoxOut::Stay => {}
+                    BoxOut::Copy => {
+                        ui.jobs.push(Job::CopySetupCommand);
+                        app.set_flash(
+                            format!("copied {}", crate::tui::claude_token_box::SETUP_COMMAND),
+                            now,
+                        );
+                    }
+                    BoxOut::Check => ui.jobs.push(Job::CheckClaudeToken {
+                        provider: b.provider.clone(),
+                    }),
+                    BoxOut::Send(token) => ui.jobs.push(Job::StoreClaudeToken {
+                        provider: b.provider.clone(),
+                        token,
+                    }),
+                }
+                if b.field.take_refused() {
+                    app.set_flash("that is too long for a token", now);
+                }
+                ui.overlay = Some(Overlay::ClaudeToken(b));
             }
             Overlay::Remove(mut b) => match b.key(k) {
                 RemoveOut::None => ui.overlay = Some(Overlay::Remove(b)),

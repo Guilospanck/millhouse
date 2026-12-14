@@ -3,9 +3,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 vi.mock('./token', () => ({ getToken: () => 'tok' }))
 
 import {
-  answerTicket, getCostToday, getPlan, getPlaybook, getUsage, handBack, paneImage, putPlaybook,
+  answerTicket, checkClaudeToken, getCostToday, storeClaudeToken, getPlan, getPlaybook, getUsage, handBack, paneImage, putPlaybook,
   queue, refreshAgentSetup, removalPreview, removeProject, setAskBefore, setStatus, unqueue,
 } from './api'
+import { chooseComputer } from './computer'
 import { ticketPath } from './ids'
 import { touch, touched } from './own'
 
@@ -89,5 +90,24 @@ describe('api client', () => {
     touch('b', 60_001)
     expect(touched.has('a')).toBe(false)
     expect(touched.has('b')).toBe(true)
+  })
+
+  it('a Claude token goes only to this Mac; its check follows the board shown', async () => {
+    await storeClaudeToken('claude-code', ' tok-test\n')
+    let c = lastCall()
+    expect(c.url).toBe('/api/claude-token')
+    expect(JSON.parse(c.init.body as string)).toEqual({ provider: 'claude-code', token: 'tok-test' })
+    chooseComputer('mini')
+    try {
+      fetchMock.mockClear()
+      await expect(storeClaudeToken('claude-code', 'tok-test')).rejects.toThrow('a Claude token is pasted on its own computer')
+      expect(fetchMock).not.toHaveBeenCalled()
+      await checkClaudeToken('claude-code')
+      c = lastCall()
+      expect(c.url).toBe('/api/computers/mini/proxy/claude-token/check')
+      expect(JSON.parse(c.init.body as string)).toEqual({ provider: 'claude-code' })
+    } finally {
+      chooseComputer(null)
+    }
   })
 })

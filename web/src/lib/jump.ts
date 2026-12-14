@@ -59,6 +59,7 @@ export type JumpAct =
   | 'Unzoom'
   | 'LayoutReset'
   | 'AddComputer'
+  | 'ClaudeToken'
 
 export interface JumpCtx {
   tickets: Ticket[]
@@ -144,6 +145,7 @@ export function commands(ctx: JumpCtx): JumpCommand[] {
   if (ctx.project || t?.project) add(project, 'refresh the claude setup in the sandboxes', 'RefreshAgents')
   add({ kind: 'goto' }, 'search', 'Search')
   add({ kind: 'millhouse' }, 'keys', 'Keys')
+  add({ kind: 'millhouse' }, 'claude token', 'ClaudeToken')
   add({ kind: 'millhouse' }, 'add computer', 'AddComputer')
   return v
 }

@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod agents;
 pub mod agents_view;
+pub mod claude_token_box;
 pub mod client;
 pub mod clipboard;
 pub mod computer_box;
@@ -19,6 +20,7 @@ pub mod pane;
 pub mod reader;
 pub mod remove_box;
 pub mod run;
+pub mod secret_field;
 pub mod setup;
 pub mod state;
 pub mod steps;

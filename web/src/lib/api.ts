@@ -1,8 +1,8 @@
-import { apiPath } from './computer'
+import { apiPath, currentComputer } from './computer'
 import { ticketPath } from './ids'
 import { touch } from './own'
 import { getToken } from './token'
-import type { AddedComputer, AddedProject, ComputerEntry, NewComputer, Attachment, CostToday, CreatedProject, ExistingProject, ImageIn, MessageReply, Mode, NewProject, NewTicket, PlaybookView, ProjectEntry, RemovalPreview, Removed, RunnerStatus, SandboxSync, SavedEvents, SavedRun, Status, Summary, TokenStored, Ticket, TicketEntry, TicketPatch, TicketPlan, ToolchainsInfo, ToolchainsSet, UsageReading } from './types'
+import type { AddedComputer, AddedProject, ComputerEntry, NewComputer, Attachment, CostToday, CreatedProject, ExistingProject, ImageIn, MessageReply, Mode, NewProject, NewTicket, PlaybookView, ProjectEntry, RemovalPreview, Removed, RunnerStatus, SandboxSync, SavedEvents, SavedRun, Status, Summary, TokenStored, Ticket, TicketEntry, TicketPatch, TicketPlan, TokenHealth, ToolchainsInfo, ToolchainsSet, UsageReading } from './types'
 
 /** An API failure; `status` is the HTTP status. */
 export class ApiError extends Error {
@@ -52,6 +52,16 @@ export const addProject = (p: ExistingProject) => post<AddedProject>('/api/proje
 /** Store a project's GitHub token (trimmed); the answer lists the tickets queued. */
 export const storeGithubToken = (project: string, token: string) =>
   post<TokenStored>(`/api/projects/${enc(project)}/github-token`, { token: token.trim() })
+/**
+ * Store a pasted Claude token on this Mac's server, which hands it to osh and checks it.
+ * Never through the board proxy: another computer's token is pasted on that computer.
+ */
+export async function storeClaudeToken(provider: string, token: string): Promise<TokenHealth> {
+  if (currentComputer() !== null) throw new ApiError('a Claude token is pasted on its own computer', 0)
+  return post<TokenHealth>('/api/claude-token', { provider, token: token.trim() })
+}
+/** Check the agents' Claude token now, on the computer shown. */
+export const checkClaudeToken = (provider: string) => post<TokenHealth>('/api/claude-token/check', { provider })
 export const removalPreview = (name: string) =>
   json<RemovalPreview>(`/api/projects/${enc(name)}/removal`)
 /** Remove a project; `code` is the preview's `confirm_code`. */

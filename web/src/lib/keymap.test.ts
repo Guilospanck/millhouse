@@ -37,6 +37,7 @@ describe('KEY_HELP texts match the terminal app', () => {
     ['[ / - / = / ]', 'hide or show the left part / board / agents / details'],
     ['z', 'zoom the focused part (z or esc goes back)'],
     ['C', 'on the projects part: add a computer (checks it over ssh, then saves it)'],
+    ['A', "the agents' Claude token: check it again (r) or paste a new one"],
   ])('%s', (label, text) => {
     expect(KEY_HELP.some((r) => r.label === label && r.text === text)).toBe(true)
     expect(rust.includes(`"${label}",\n        "${text}"`) || rust.includes(`("${label}", "${text}")`)).toBe(true)

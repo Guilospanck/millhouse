@@ -55,7 +55,7 @@ type Spans = BTreeMap<u64, (usize, usize)>;
 
 /// `HH:MM` of an RFC 3339 timestamp in the offset `off` (seconds east of UTC), else this
 /// machine's local time.
-fn hhmm(s: &str, off: Option<i32>) -> Option<String> {
+pub(super) fn hhmm(s: &str, off: Option<i32>) -> Option<String> {
     let t = OffsetDateTime::parse(s, &Rfc3339).ok()?;
     Some(hm(t, off))
 }

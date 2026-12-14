@@ -2,6 +2,7 @@
 
 use crate::projects::RemovalStep;
 use crate::tui::actions::{AnswerBox, Overlay};
+use crate::tui::claude_token_box::{self, ClaudeTokenBox, ClaudeTokenState};
 use crate::tui::computer_box::{
     CompField, CompState, ComputerForm, RemoveCompState, RemoveComputerBox,
 };
@@ -144,6 +145,10 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
             remove_computer_lines(b, text_w(f.area())),
         ),
         Overlay::Token(b) => (b.title(), token_lines(b, text_w(f.area()))),
+        Overlay::ClaudeToken(b) => (
+            "Claude token for agents".into(),
+            claude_token_lines(b, app, text_w(f.area())),
+        ),
         Overlay::Toolchains(b) => (
             format!("toolchains of {}", b.project),
             toolchains_lines(b, text_w(f.area())),
@@ -425,6 +430,73 @@ fn token_lines(b: &TokenBox, w: usize) -> Vec<Line<'static>> {
         "o opens the page · paste only (typing is off) · backspace clears · enter stores · esc cancels",
         theme::faint(),
     ));
+    v
+}
+
+/// The Claude token box: the provider, its state, reason and time of the last check, how
+/// to get a token, the masked field (this Mac's board only) and the box's state.
+fn claude_token_lines(b: &ClaudeTokenBox, app: &App, w: usize) -> Vec<Line<'static>> {
+    let state = b.state_word(app);
+    let style = match state.as_str() {
+        "ok" => theme::fg(theme::DONE),
+        "bad" => theme::fg(theme::FAILED),
+        _ => theme::faint(),
+    };
+    let mut head = vec![
+        Span::styled(format!("{}  ", b.provider), theme::text()),
+        Span::styled(state, style),
+    ];
+    if let Some(t) = b
+        .checked_at(app)
+        .and_then(|t| crate::tui::view::feed_hhmm(&t))
+    {
+        head.push(Span::styled(format!(" · checked {t}"), theme::faint()));
+    }
+    let mut v = vec![Line::from(head)];
+    if let Some(r) = b.reason(app) {
+        for l in wrap(&r, w, "") {
+            v.push(Line::styled(l, theme::faint()));
+        }
+    }
+    v.push(Line::raw(""));
+    let how = if b.local() {
+        claude_token_box::HOW.to_string()
+    } else {
+        b.elsewhere()
+    };
+    for l in wrap(&how, w, "") {
+        v.push(Line::styled(l, theme::text()));
+    }
+    if b.local() {
+        v.push(Line::raw(""));
+        let dots = b.field.dots(w.saturating_sub(9));
+        v.push(Line::from(vec![
+            Span::styled("token  ", theme::faint()),
+            Span::styled(format!("{dots}{CURSOR}"), theme::text()),
+        ]));
+    }
+    match &b.state {
+        ClaudeTokenState::Idle => {}
+        ClaudeTokenState::Checking => {
+            v.push(Line::styled(claude_token_box::CHECKING, theme::faint()))
+        }
+        ClaudeTokenState::Done(t) => {
+            for l in wrap(t, w, "") {
+                v.push(Line::styled(l, theme::fg(theme::DONE)));
+            }
+        }
+        ClaudeTokenState::Failed(e) => {
+            for l in wrap(e, w, "") {
+                v.push(Line::styled(l, theme::fg(theme::FAILED)));
+            }
+        }
+    }
+    let keys = if b.local() {
+        "c copies claude setup-token · r checks again · paste only (typing is off) · backspace clears · enter stores · esc closes"
+    } else {
+        "r checks again · esc closes"
+    };
+    v.push(Line::styled(keys, theme::faint()));
     v
 }
 
@@ -891,6 +963,34 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn the_claude_token_box_shows_the_check_and_never_the_token() {
+        let mut a = App::new();
+        a.set_runner(
+            serde_json::json!({"claude_tokens": {"claude-code": {"state": "bad",
+            "checked_at": "2026-12-14T10:00:00Z", "reason": "401 OAuth access token is invalid",
+            "warn": true}}}),
+        );
+        let mut b = ClaudeTokenBox::open(&a);
+        b.paste("tok-test-zq");
+        let s = screen_app(&a, &Overlay::ClaudeToken(b), 120, 30);
+        assert!(s.contains("Claude token for agents"), "{s}");
+        assert!(s.contains("claude-code  bad · checked"), "{s}");
+        assert!(s.contains("401 OAuth access token is invalid"), "{s}");
+        assert!(s.contains(claude_token_box::HOW), "{s}");
+        assert!(s.contains("r checks again"), "{s}");
+        let row = s.lines().find(|l| l.contains('•')).unwrap();
+        assert!(row.contains(&"•".repeat(11)), "{row}");
+        for c in ['z', 'q', '-'] {
+            assert!(!row.contains(c), "{row}");
+        }
+        // Another computer's board: no field, where to paste instead.
+        a.computer = "mini".into();
+        let s = screen_app(&a, &Overlay::ClaudeToken(ClaudeTokenBox::open(&a)), 120, 30);
+        assert!(s.contains("paste its token on mini"), "{s}");
+        assert!(!s.contains("token  "), "{s}");
     }
 
     #[test]

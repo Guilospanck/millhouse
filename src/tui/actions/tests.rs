@@ -103,6 +103,14 @@ impl ApiLike for &Fake {
         self.log(format!("store_github_token {project} {token}"))?;
         Ok(self.stored.borrow().clone())
     }
+    async fn store_claude_token(&self, provider: &str, token: &str) -> Result<Value, ApiErr> {
+        self.log(format!("store_claude_token {provider} {token}"))?;
+        Ok(json!({"state": "ok", "reason": "OK"}))
+    }
+    async fn check_claude_token(&self, provider: &str) -> Result<Value, ApiErr> {
+        self.log(format!("check_claude_token {provider}"))?;
+        Ok(json!({"state": "bad", "reason": "401"}))
+    }
     async fn removal_preview(&self, project: &str) -> Result<Value, ApiErr> {
         self.log(format!("removal_preview {project}"))?;
         Ok(json!({
@@ -277,6 +285,8 @@ impl Fix {
                 Job::Project { .. }
                 | Job::RefreshAgents { .. }
                 | Job::StoreToken { .. }
+                | Job::StoreClaudeToken { .. }
+                | Job::CheckClaudeToken { .. }
                 | Job::RemoveProject { .. } => run_api_job(&&self.fake, &job).await,
                 _ => run_tmux_job(&&self.tmux, &job),
             };
@@ -4355,4 +4365,87 @@ fn a_refused_save_keeps_the_edits_and_shows_the_reason() {
     assert_eq!(b.phase, Phase::Editing);
     assert!(b.rows[0].selected);
     assert_eq!(b.error.as_deref(), Some("project bob is being removed"));
+}
+
+// The Claude token box (`A`).
+
+use crate::tui::claude_token_box::{CHECKING, ClaudeTokenBox, ClaudeTokenState, STORED};
+
+fn claude_box(f: &Fix) -> &ClaudeTokenBox {
+    match &f.ui.overlay {
+        Some(Overlay::ClaudeToken(b)) => b,
+        _ => panic!("no Claude token box"),
+    }
+}
+
+#[tokio::test]
+async fn a_opens_the_claude_token_box_anywhere_and_enter_stores_the_paste() {
+    let mut f = fix();
+    f.key(KeyCode::Char('A')).await;
+    assert_eq!(claude_box(&f).provider, "claude-code");
+    f.paste("tok-test\n").await;
+    f.key(KeyCode::Enter).await;
+    assert_eq!(claude_box(&f).state, ClaudeTokenState::Checking);
+    assert!(claude_box(&f).field.is_empty());
+    assert!(!format!("{:?}", f.ui.jobs).contains("tok-test"));
+    f.run_jobs().await;
+    assert_eq!(
+        f.fake.calls(),
+        vec!["store_claude_token claude-code tok-test"]
+    );
+    assert_eq!(claude_box(&f).state, ClaudeTokenState::Done(STORED.into()));
+    assert!(f.app.needs_reload);
+    // `r` checks again; `c` copies the setup command.
+    f.key(KeyCode::Char('r')).await;
+    assert_eq!(claude_box(&f).state, ClaudeTokenState::Checking);
+    f.run_jobs().await;
+    assert_eq!(
+        claude_box(&f).state,
+        ClaudeTokenState::Done("bad: 401".into())
+    );
+    f.key(KeyCode::Char('c')).await;
+    assert!(matches!(f.ui.jobs.last(), Some(Job::CopySetupCommand)));
+    f.key(KeyCode::Esc).await;
+    assert!(f.ui.overlay.is_none());
+    let _ = CHECKING;
+}
+
+#[tokio::test]
+async fn a_failed_store_keeps_the_box_with_the_error_and_an_empty_field() {
+    let mut f = fix();
+    f.key(KeyCode::Char('A')).await;
+    f.paste("tok-test").await;
+    f.fake
+        .fail_with(Some(502), "osh mcp provider update exited with 1: refused");
+    f.key(KeyCode::Enter).await;
+    f.run_jobs().await;
+    let b = claude_box(&f);
+    assert_eq!(
+        b.state,
+        ClaudeTokenState::Failed("osh mcp provider update exited with 1: refused".into())
+    );
+    assert!(b.field.is_empty());
+}
+
+#[tokio::test]
+async fn a_bad_claude_token_opens_the_box_once() {
+    let mut f = fix();
+    f.app.set_runner(json!({"claude_tokens": {"claude-code":
+        {"state": "bad", "checked_at": null, "reason": "401", "warn": true}}}));
+    auto_open_claude_token(&f.app, &mut f.ui);
+    assert!(matches!(f.ui.overlay, Some(Overlay::ClaudeToken(_))));
+    f.ui.overlay = None;
+    auto_open_claude_token(&f.app, &mut f.ui);
+    assert!(f.ui.overlay.is_none(), "once per warning");
+    // Over another box, or in the agent's session, it waits.
+    f.app.set_runner(json!({"claude_tokens": {}}));
+    auto_open_claude_token(&f.app, &mut f.ui);
+    f.app.set_runner(json!({"claude_tokens": {"claude-code":
+        {"state": "bad", "checked_at": null, "reason": "401", "warn": true}}}));
+    f.app.in_session = true;
+    auto_open_claude_token(&f.app, &mut f.ui);
+    assert!(f.ui.overlay.is_none());
+    f.app.in_session = false;
+    auto_open_claude_token(&f.app, &mut f.ui);
+    assert!(matches!(f.ui.overlay, Some(Overlay::ClaudeToken(_))));
 }

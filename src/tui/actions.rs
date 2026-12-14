@@ -3,6 +3,7 @@
 //! The server is reached through [`ApiLike`] so tests use a fake; tmux through [`Tmux`].
 //! Only `ApiErr::message` is ever shown: the client has already kept the token out of it.
 
+use super::claude_token_box::ClaudeTokenBox;
 use super::client::{Api, ApiErr, DoneKind, Msg};
 use super::clipboard::Clipboard;
 use super::computer_box::{ComputerForm, RemoveCompState, RemoveComputerBox};
@@ -62,6 +63,7 @@ pub fn acts_on_board(a: &Action) -> bool {
             | Action::Shell
             | Action::TokenDialog
             | Action::ProjectToken
+            | Action::ClaudeToken
             | Action::Toolchains
             | Action::Search
             | Action::Drag(..)
@@ -82,6 +84,10 @@ pub trait ApiLike {
     async fn add_comment(&self, id: &str, text: &str) -> Result<(), ApiErr>;
     /// Store the project's GitHub token; the answer lists the tickets queued.
     async fn store_github_token(&self, project: &str, token: &str) -> Result<Value, ApiErr>;
+    /// Store a pasted Claude token, then check it; the answer is `{state, reason}`.
+    async fn store_claude_token(&self, provider: &str, token: &str) -> Result<Value, ApiErr>;
+    /// Check the Claude token now; the answer is `{state, reason}`.
+    async fn check_claude_token(&self, provider: &str) -> Result<Value, ApiErr>;
     async fn removal_preview(&self, project: &str) -> Result<Value, ApiErr>;
     async fn remove_project(&self, project: &str, code: &str) -> Result<Value, ApiErr>;
     /// The project's toolchains with their states and the catalog.
@@ -130,6 +136,12 @@ impl ApiLike for Api {
     }
     async fn store_github_token(&self, project: &str, token: &str) -> Result<Value, ApiErr> {
         Api::store_github_token(self, project, token).await
+    }
+    async fn store_claude_token(&self, provider: &str, token: &str) -> Result<Value, ApiErr> {
+        Api::store_claude_token(self, provider, token).await
+    }
+    async fn check_claude_token(&self, provider: &str) -> Result<Value, ApiErr> {
+        Api::check_claude_token(self, provider).await
     }
     async fn removal_preview(&self, project: &str) -> Result<Value, ApiErr> {
         Api::removal_preview(self, project).await
@@ -193,6 +205,8 @@ pub enum Overlay {
     Keys,
     /// The GitHub token dialog.
     Token(TokenBox),
+    /// The Claude token box (`A`).
+    ClaudeToken(ClaudeTokenBox),
     /// The remove-project popup.
     Remove(RemoveBox),
     /// The project's toolchains box.
@@ -239,6 +253,9 @@ pub struct Ui {
     pub mcp_running: std::collections::BTreeSet<String>,
     /// Tickets whose token dialog opened on its own already: it opens once for each.
     pub token_seen: std::collections::BTreeSet<String>,
+    /// The Claude token box opened on its own for the warning that is on: once per
+    /// warning.
+    pub claude_token_seen: bool,
     /// The last token given to a sent ticket form ([`TicketForm::sent`]).
     pub form_sends: u64,
     /// A refused playbook save that came back while another box was open: it opens when
@@ -289,6 +306,13 @@ pub enum Job {
     /// Send the project's GitHub token to the server (which checks and stores it). The
     /// token shows nothing in `Debug` and is zeroed when the job is dropped.
     StoreToken { project: String, token: Secret },
+    /// Send a pasted Claude token to this Mac's server (which stores it with osh and
+    /// checks it). Zeroed when the job is dropped; `Debug` shows nothing of it.
+    StoreClaudeToken { provider: String, token: Secret },
+    /// `r` in the Claude token box: check the token again.
+    CheckClaudeToken { provider: String },
+    /// `c` in the Claude token box: `claude setup-token` onto the clipboard.
+    CopySetupCommand,
     /// Remove a project on the server (after the typed confirmation).
     RemoveProject { project: String, code: String },
     /// Check a computer over ssh, then add it to `computers.toml` when the check passed
@@ -767,6 +791,28 @@ pub async fn run_api_job<A: ApiLike>(api: &A, job: &Job) -> Msg {
             result,
         };
     }
+    if let Job::StoreClaudeToken { provider, token } = job {
+        let result = api
+            .store_claude_token(provider, token.expose())
+            .await
+            .map(|v| v.to_string())
+            .map_err(|e| clean(&e.message));
+        return Msg::Done {
+            kind: DoneKind::ClaudeTokenStored,
+            result,
+        };
+    }
+    if let Job::CheckClaudeToken { provider } = job {
+        let result = api
+            .check_claude_token(provider)
+            .await
+            .map(|v| v.to_string())
+            .map_err(|e| clean(&e.message));
+        return Msg::Done {
+            kind: DoneKind::ClaudeTokenChecked,
+            result,
+        };
+    }
     if let Job::RemoveProject { project, code } = job {
         let result = api
             .remove_project(project, code)
@@ -819,6 +865,7 @@ fn token_summary(r: &Value) -> String {
 /// own pages only.
 pub fn run_open_job(job: &Job) -> Msg {
     let result = match job {
+        Job::CopySetupCommand => copy_to_clipboard(crate::tui::claude_token_box::SETUP_COMMAND),
         Job::OpenLink { url } if url.starts_with("https://github.com/") => {
             std::process::Command::new("open")
                 .arg(url)
@@ -841,6 +888,28 @@ pub fn run_open_job(job: &Job) -> Msg {
     }
 }
 
+/// Put `text` on the Mac's clipboard (`pbcopy`); elsewhere it says so.
+fn copy_to_clipboard(text: &str) -> Result<String, String> {
+    use std::io::Write;
+    if !cfg!(target_os = "macos") {
+        return Err(format!("no clipboard here: run {text}"));
+    }
+    let mut child = std::process::Command::new("pbcopy")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("could not copy: {e}"))?;
+    if let Some(mut i) = child.stdin.take() {
+        i.write_all(text.as_bytes())
+            .map_err(|e| format!("could not copy: {e}"))?;
+    }
+    let st = child.wait().map_err(|e| format!("could not copy: {e}"))?;
+    st.success()
+        .then(String::new)
+        .ok_or_else(|| "could not copy".to_string())
+}
+
 /// Run a [`Job::Shell`] (blocking: call it off the UI loop).
 pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
     let result = match job {
@@ -856,6 +925,9 @@ pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
         | Job::StartServer { .. }
         | Job::PanePaste { .. }
         | Job::StoreToken { .. }
+        | Job::StoreClaudeToken { .. }
+        | Job::CheckClaudeToken { .. }
+        | Job::CopySetupCommand
         | Job::RemoveProject { .. }
         | Job::OpenLink { .. }
         | Job::EditPlaybook { .. }
@@ -931,6 +1003,27 @@ pub fn finish(
                 app.set_flash(r.unwrap_or_else(|m| m), now);
             }
         },
+        (DoneKind::ClaudeTokenStored | DoneKind::ClaudeTokenChecked, r) => {
+            app.needs_reload = true;
+            let stored = kind == DoneKind::ClaudeTokenStored;
+            let r = r.map(|t| serde_json::from_str::<Value>(&t).unwrap_or_default());
+            match &mut ui.overlay {
+                Some(Overlay::ClaudeToken(b))
+                    if b.state == crate::tui::claude_token_box::ClaudeTokenState::Checking =>
+                {
+                    b.done(stored, r)
+                }
+                // The box was closed meanwhile: flash what it found.
+                _ => {
+                    let mut b = ClaudeTokenBox::open(app);
+                    b.done(stored, r);
+                    use crate::tui::claude_token_box::ClaudeTokenState as S;
+                    if let S::Done(t) | S::Failed(t) = b.state {
+                        app.set_flash(format!("Claude token: {t}"), now);
+                    }
+                }
+            }
+        }
         (DoneKind::Remove, Ok(name)) => finish_remove(app, ui, &name, now),
         (DoneKind::Remove, Err(m)) => match &mut ui.overlay {
             Some(Overlay::Remove(b)) if b.state == RemoveState::Removing => {
@@ -1155,6 +1248,22 @@ pub fn auto_open_token(app: &App, ui: &mut Ui) {
     }
 }
 
+/// Open the Claude token box on its own once each time a warning starts (a check found
+/// the token not accepted), never over another box or while the owner is in an agent's
+/// session (it waits until then).
+pub fn auto_open_claude_token(app: &App, ui: &mut Ui) {
+    let warned = crate::tui::view::bottom_claude_token_warning(app);
+    if !warned {
+        ui.claude_token_seen = false;
+        return;
+    }
+    if ui.claude_token_seen || ui.overlay.is_some() || app.in_session {
+        return;
+    }
+    ui.claude_token_seen = true;
+    ui.overlay = Some(Overlay::ClaudeToken(ClaudeTokenBox::open(app)));
+}
+
 /// Open a GitHub link on a Mac (off the UI loop), saying `opening`; elsewhere flash the
 /// link. `o` in the token dialog and `o` on a ticket with a pull request.
 fn open_link(app: &mut App, ui: &mut Ui, link: &str, opening: &str, mac: bool, now: Instant) {
@@ -1224,6 +1333,12 @@ impl<A: ApiLike> Actor<A> {
     ) {
         // the reader takes no paste (and the pane below it none either)
         if matches!(ui.overlay, Some(Overlay::Reader(_))) {
+            return;
+        }
+        if let Some(Overlay::ClaudeToken(b)) = ui.overlay.as_mut() {
+            if b.paste(text) {
+                app.set_flash("that is too long for a token", now);
+            }
             return;
         }
         if let Some(Overlay::Token(b)) = ui.overlay.as_mut() {
@@ -1565,6 +1680,9 @@ impl<A: ApiLike> Actor<A> {
                     Some(b) => ui.overlay = Some(Overlay::Token(b)),
                     None => app.set_flash("nothing here needs a GitHub token", now),
                 }
+            }
+            Action::ClaudeToken => {
+                ui.overlay = Some(Overlay::ClaudeToken(ClaudeTokenBox::open(app)));
             }
             // the jump box's `github token for <project>`: whatever is selected
             Action::ProjectToken => {
@@ -1957,8 +2075,11 @@ fn click(app: &mut App, layout: &mut Layout, ui: &mut Ui, h: Hit, now: Instant) 
                         select::choose_ticket(app, &computer, &ticket);
                         focus_if_shown(layout, Part::Board);
                     }
-                    // Nothing to select: the bottom line keeps the warning.
-                    Target::ClaudeToken(_) => {}
+                    Target::ClaudeToken(_) => {
+                        if ui.overlay.is_none() {
+                            ui.overlay = Some(Overlay::ClaudeToken(ClaudeTokenBox::open(app)));
+                        }
+                    }
                 }
             }
         }

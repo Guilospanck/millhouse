@@ -9,6 +9,7 @@
     cost,
     flash,
     warning = null,
+    onwarning = () => {},
     search = '',
     hints,
     notify,
@@ -22,6 +23,8 @@
     flash: string | null
     /** A bad Claude token's warning (`claudeTokenWarning`), after the computer as in the terminal app. */
     warning?: string | null
+    /** A click on the warning: the Claude token box. */
+    onwarning?: () => void
     /** The board's search, shown as `/ text` while it has text. */
     search?: string
     hints: StatusHint[]
@@ -62,7 +65,7 @@
     <span class="work">{counts.working} working</span>
     <span class="cost">{cost} today</span>
     <span class="computer" title="the computer whose board is shown">{computer}</span>
-    {#if warning}<span class="warning" title="the agents' Claude token is not accepted">{warning}</span>{/if}
+    {#if warning}<button type="button" class="warning" title="the agents' Claude token is not accepted: open the Claude token box" onclick={onwarning}>{warning}</button>{/if}
     {#if search}<span class="search">/ {search}</span>{/if}
   </span>
   <span class="flash-slot" role="status">
@@ -93,6 +96,11 @@
   .warning {
     color: var(--needs);
     font-weight: bold;
+    background: none;
+    border: 0;
+    padding: 0;
+    font: inherit;
+    cursor: pointer;
   }
   .status {
     grid-column: 1 / -1;

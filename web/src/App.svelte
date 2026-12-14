@@ -51,6 +51,7 @@
   import { NO_TOOLCHAINS_ANSWER, savedLines, toolchainsBox } from './lib/toolchains'
   import type { ToolchainsBox } from './lib/toolchains'
   import TokenBox from './lib/TokenBox.svelte'
+  import ClaudeTokenBox from './lib/ClaudeTokenBox.svelte'
   import Usage from './lib/Usage.svelte'
   import Pane from './lib/Pane.svelte'
   import { today, usd } from './lib/usage'
@@ -121,6 +122,7 @@
     | { kind: 'toolchains'; box: ToolchainsBox }
     | { kind: 'playbook'; project: string }
     | { kind: 'token'; project: string }
+    | { kind: 'claude-token' }
 
   let focus = $state<Part>('board')
   let cursorId = $state<string | null>(null)
@@ -282,8 +284,9 @@
       focus = 'board'
     } else if ('project' in t.target) {
       changeProject(t.target.project, 'row')
+    } else if ('claudeToken' in t.target) {
+      openOverlay({ kind: 'claude-token' })
     }
-    // A Claude token toast selects nothing: the bottom line keeps the warning.
   }
 
   /** Queues toasts and posts them as system notifications when the page is not in front. */
@@ -791,7 +794,7 @@
 
   /** The actions that act on the board's computer: they say it is off instead (`acts_on_board`). */
   const BOARD_ACTIONS = new Set<WebAction['name']>([
-    'Open', 'NewTicket', 'NewProject', 'RefreshAgents', 'RemoveProject', 'Toolchains', 'MoveCard', 'Edit', 'EditPlaybook', 'Queue', 'Unqueue', 'EnterSession', 'HandBack', 'ToggleAskBefore', 'OpenPr', 'TokenDialog', 'Search',
+    'Open', 'NewTicket', 'NewProject', 'RefreshAgents', 'RemoveProject', 'Toolchains', 'MoveCard', 'Edit', 'EditPlaybook', 'Queue', 'Unqueue', 'EnterSession', 'HandBack', 'ToggleAskBefore', 'OpenPr', 'TokenDialog', 'ClaudeToken', 'Search',
   ])
 
   async function perform(a: WebAction) {
@@ -933,6 +936,9 @@
         await tick()
         searchEl?.focus()
         break
+      case 'ClaudeToken':
+        openOverlay({ kind: 'claude-token' })
+        break
       case 'TokenDialog':
         // A blocked ticket's box is in its drawer; otherwise the project's own.
         if (keyed && tokenForTicket(keyed, projects)) select(keyed.id)
@@ -987,6 +993,7 @@
     HandBack: { name: 'HandBack' },
     AskBefore: { name: 'ToggleAskBefore' },
     TokenDialog: { name: 'TokenDialog' },
+    ClaudeToken: { name: 'ClaudeToken' },
     RefreshAgents: { name: 'RefreshAgents' },
     Search: { name: 'Search' },
     Keys: { name: 'Keys' },
@@ -1407,6 +1414,7 @@
       cost={statusLine.cost}
       flash={flashText}
       warning={claudeTokenWarning(runner)}
+      onwarning={() => openOverlay({ kind: 'claude-token' })}
       {search}
       hints={statusHints({ mac, focus, zoom, inSession, project: projectFilter !== null, tokenProject: tokenOnLeft })}
       notify={permission === 'default'}
@@ -1513,6 +1521,22 @@
       {#snippet right()}esc{/snippet}
       <div class="dlg-body" role="dialog" aria-modal="true" aria-label="GitHub token" use:dialogFocus>
         <TokenBox project={overlay.project} forProject ondone={() => void load()} />
+        <div class="dfoot">
+          <span></span>
+          <span class="btns"><button type="button" class="btn" onclick={() => (overlay = null)}>close <span class="k">esc</span></button></span>
+        </div>
+      </div>
+    </Pane>
+  </div>
+{/if}
+
+{#if overlay?.kind === 'claude-token'}
+  <div class="scrim" role="presentation" onclick={() => (overlay = null)}></div>
+  <div class="dlg narrow">
+    <Pane title="claude token" class="dlgp">
+      {#snippet right()}esc{/snippet}
+      <div class="dlg-body" role="dialog" aria-modal="true" aria-label="Claude token for agents" use:dialogFocus>
+        <ClaudeTokenBox status={runner} computer={shown === THIS_MAC ? null : shown} ondone={() => void fetchRunner()} />
         <div class="dfoot">
           <span></span>
           <span class="btns"><button type="button" class="btn" onclick={() => (overlay = null)}>close <span class="k">esc</span></button></span>

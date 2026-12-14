@@ -33,6 +33,7 @@ describe('commands', () => {
       'refresh the claude setup in the sandboxes',
       'search',
       'keys',
+      'claude token',
       'add computer',
     ])
   })
@@ -149,5 +150,8 @@ describe('computers in the jump box', () => {
     expect(r.map((x) => x.line)).toEqual(['add computer', 'remove computer mini', 'remove computer Office Mac'])
     expect(r[1].item).toEqual({ kind: 'removeComputer', name: 'mini' })
     expect(results('add computer', ctx()).map((x) => x.item)).toEqual([{ kind: 'command', act: 'AddComputer' }])
+  })
+  it('claude token opens the Claude token box, as in the terminal app', () => {
+    expect(results('claude token', ctx())[0]).toMatchObject({ section: { kind: 'millhouse' }, item: { kind: 'command', act: 'ClaudeToken' } })
   })
 })

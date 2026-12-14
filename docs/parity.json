@@ -251,6 +251,14 @@
       "where": "web/src/lib/JumpBox.svelte"
     },
     {
+      "action": "ClaudeToken",
+      "web": "key",
+      "keys": [
+        "A"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
       "action": "Click",
       "web": "other",
       "how": "every part is clickable",
@@ -471,6 +479,11 @@
       "rule": "wait reason claude_token (waiting for a new Claude token)",
       "rust": "src/tui/view.rs",
       "web": "web/src/lib/live.ts"
+    },
+    {
+      "rule": "claude token box (c copies claude setup-token, r checks again, paste only, enter stores, esc closes; no field on another computer's board)",
+      "rust": "src/tui/claude_token_box.rs",
+      "web": "web/src/lib/claude-token-box.ts"
     }
   ]
 }

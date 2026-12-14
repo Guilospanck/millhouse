@@ -34,6 +34,10 @@ const PROJECT_WAIT: Duration = Duration::from_secs(90);
 /// The server allows 1200 s (`agent_sync_secs`) to sync the project's sandbox; 3600 s leaves
 /// a margin so the real row message is not lost to a client timeout.
 const AGENT_SETUP_WAIT: Duration = Duration::from_secs(3600);
+/// A Claude token check (or a store, then a check): the server waits for a check under way,
+/// then runs its own, each a sandbox list and the smoke test (osh calls of 120 s at most);
+/// the same limit as the board proxy's for it.
+const CLAUDE_TOKEN_WAIT: Duration = Duration::from_secs(4 * 120 + 60);
 /// A project removal on the server (stopping agents, deleting the sandbox and files).
 /// The most a plain reply may hold.
 const REPLY_MAX: usize = 32 << 20;
@@ -249,6 +253,11 @@ pub enum DoneKind {
     Mcp,
     /// Storing the GitHub token; its text is what to flash.
     Token,
+    /// Storing a pasted Claude token, then its check; its text is the server's answer
+    /// (JSON).
+    ClaudeTokenStored,
+    /// A Claude token check (`r`); its text is the server's answer (JSON).
+    ClaudeTokenChecked,
     /// A project removal; its text is the project's name.
     Remove,
     /// A computer taken off `computers.toml`; its text is the computer's name.
@@ -680,6 +689,29 @@ impl Api {
         let body = serde_json::json!({ "token": token });
         let path = format!("/api/projects/{project}/github-token");
         self.post(&path, Some(&body), PROJECT_WAIT).await
+    }
+
+    /// Store a token pasted for the Claude provider `provider` (osh's credential, set by
+    /// the server), then check it; the answer is `{state, reason, ...}`. This Mac's
+    /// server only: the board proxy never carries a token. The token is only in the
+    /// request body; no error text of this client carries it.
+    pub async fn store_claude_token(&self, provider: &str, token: &str) -> Result<Value, ApiErr> {
+        if self.relay.is_some() {
+            return Err(ApiErr::local(
+                "a Claude token is pasted on its own computer".to_string(),
+            ));
+        }
+        let body = serde_json::json!({ "provider": provider, "token": token });
+        self.post("/api/claude-token", Some(&body), CLAUDE_TOKEN_WAIT)
+            .await
+    }
+
+    /// Check the Claude provider `provider`'s token now; the answer is `{state, reason,
+    /// ...}`.
+    pub async fn check_claude_token(&self, provider: &str) -> Result<Value, ApiErr> {
+        let body = serde_json::json!({ "provider": provider });
+        self.post("/api/claude-token/check", Some(&body), CLAUDE_TOKEN_WAIT)
+            .await
     }
 
     /// What removing the project would delete and keep, with the confirm code.

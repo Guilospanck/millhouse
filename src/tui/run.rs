@@ -5,9 +5,9 @@
 //! reloads) are separate functions with tests.
 
 use super::actions::{
-    Actor, Call, Job, Overlay, RealTmux, Ui, after_reload, apply_mcp, auto_open_token, called,
-    clean, finish, initial_selection, mcp_tick, paste_step, run_api_job, run_call, run_open_job,
-    run_pane_paste, run_tmux_job, sync_panes,
+    Actor, Call, Job, Overlay, RealTmux, Ui, after_reload, apply_mcp, auto_open_claude_token,
+    auto_open_token, called, clean, finish, initial_selection, mcp_tick, paste_step, run_api_job,
+    run_call, run_open_job, run_pane_paste, run_tmux_job, sync_panes,
 };
 use super::client::{
     Api, ApiErr, DoneKind, Msg, server_port, server_token, spawn_events, spawn_live,
@@ -720,13 +720,17 @@ fn spawn_job(api: Api, job: Job, tx: mpsc::Sender<Msg>) {
             Job::Project { .. }
             | Job::RefreshAgents { .. }
             | Job::StoreToken { .. }
+            | Job::StoreClaudeToken { .. }
+            | Job::CheckClaudeToken { .. }
             | Job::RemoveProject { .. } => run_api_job(&api, &job).await,
-            Job::OpenLink { .. } => tokio::task::spawn_blocking(move || run_open_job(&job))
-                .await
-                .unwrap_or_else(|_| Msg::Done {
-                    kind: DoneKind::Tmux,
-                    result: Err("the open task failed".into()),
-                }),
+            Job::OpenLink { .. } | Job::CopySetupCommand => {
+                tokio::task::spawn_blocking(move || run_open_job(&job))
+                    .await
+                    .unwrap_or_else(|_| Msg::Done {
+                        kind: DoneKind::Tmux,
+                        result: Err("the open task failed".into()),
+                    })
+            }
             _ => tokio::task::spawn_blocking(move || run_tmux_job(&RealTmux, &job))
                 .await
                 .unwrap_or_else(|_| Msg::Done {
@@ -1243,6 +1247,7 @@ async fn event_loop(
             start_fetches(&api, app.board_gen, wanted, &tx);
         }
         auto_open_token(&app, &mut ui);
+        auto_open_claude_token(&app, &mut ui);
         fetch_reader(&api, &mut ui, &tx);
         if let Err(e) = terminal.size() {
             break Err(e);

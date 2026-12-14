@@ -558,6 +558,27 @@ fn the_wheel_moves_three() {
 }
 
 #[test]
+fn the_claude_token_box_is_in_the_jump_box() {
+    let a = app();
+    let j = JumpBox {
+        query: "claude token".into(),
+        ..JumpBox::default()
+    };
+    assert_eq!(
+        j.results(&a)[0],
+        (
+            Section::Millhouse,
+            JumpItem::Command(JumpCmd::Act(JumpAct::ClaudeToken)),
+            "claude token".to_string()
+        )
+    );
+    assert_eq!(
+        JumpAct::ClaudeToken.action(),
+        crate::tui::input::Action::ClaudeToken
+    );
+}
+
+#[test]
 fn add_and_remove_computer_are_in_the_jump_box() {
     let mut a = app();
     a.computer_names = vec!["this Mac".into(), "mini".into()];

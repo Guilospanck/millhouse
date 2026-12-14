@@ -26,6 +26,7 @@ export type ActionName =
   | 'ToggleAskBefore'
   | 'OpenPr'
   | 'TokenDialog'
+  | 'ClaudeToken'
   | 'Search'
   | 'Keys'
   | 'Jump'
@@ -93,6 +94,7 @@ export const BINDINGS: Binding[] = [
   { key: 'a', action: { name: 'ToggleAskBefore' } },
   { key: 'o', action: { name: 'OpenPr' } },
   { key: 't', action: { name: 'TokenDialog' }, token: true },
+  { key: 'A', action: { name: 'ClaudeToken' } },
   { key: '/', action: { name: 'Search' } },
   { key: '?', action: { name: 'Keys' } },
   { key: ':', action: { name: 'Jump' } },
@@ -293,7 +295,7 @@ export const KEY_HELP: HelpRow[] = [
     keys: [':', 'Cmd-K', 'Ctrl-K'],
     text: "jump box: a ticket, a project or a command (ctrl-k takes the browser's search-bar shortcut; : does not)",
     mac: false,
-  },
+  },  { label: 'A', keys: ['A'], text: "the agents' Claude token: check it again (r) or paste a new one" },
 ]
 
 export function helpFor(mac: boolean): HelpRow[] {

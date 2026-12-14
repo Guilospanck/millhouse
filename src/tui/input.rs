@@ -72,6 +72,8 @@ pub enum Action {
     TokenDialog,
     /// The jump box's `github token for <project>`: the selected project's box.
     ProjectToken,
+    /// `A` anywhere: the Claude token box (the agents' Claude login).
+    ClaudeToken,
     /// `T` on the projects part (or the jump box's `toolchains for <project>`): the
     /// selected project's toolchains box.
     Toolchains,
@@ -180,6 +182,10 @@ pub const KEYS: &[(&str, &str)] = &[
     ("?", "this list"),
     (": or cmd-k", "jump box: a ticket, a project or a command"),
     ("S", "start the board's server (when it is not running)"),
+    (
+        "A",
+        "the agents' Claude token: check it again (r) or paste a new one",
+    ),
     ("M", "the MCP panel: status, register, osh start and stop"),
     ("q", "quit"),
 ];
@@ -295,6 +301,7 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
             ':' | CMD_K => Jump,
             'q' => Quit,
             'S' => StartServer,
+            'A' => ClaudeToken,
             'M' => Mcp,
             _ => return None,
         }),

@@ -505,6 +505,7 @@ pub enum JumpAct {
     Search,
     Keys,
     AddComputer,
+    ClaudeToken,
 }
 
 impl JumpAct {
@@ -533,6 +534,7 @@ impl JumpAct {
             JumpAct::Search => Action::Search,
             JumpAct::Keys => Action::Keys,
             JumpAct::AddComputer => Action::AddComputer,
+            JumpAct::ClaudeToken => Action::ClaudeToken,
         }
     }
 }
@@ -835,6 +837,12 @@ pub fn commands(app: &App, layout: &Layout) -> Vec<(Section, String, JumpCmd)> {
         JumpCmd::StartServer,
     ));
     v.push((Section::Millhouse, "mcp".into(), JumpCmd::Mcp));
+    act(
+        &mut v,
+        Section::Millhouse,
+        "claude token".into(),
+        JumpAct::ClaudeToken,
+    );
     act(
         &mut v,
         Section::Millhouse,
