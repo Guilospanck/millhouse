@@ -7,6 +7,11 @@
 //! or `<name>: not found` for a listed name. So `command -v xcodebuild && ...`, a heredoc or
 //! a commit message that mentions `codesign`, or a `Read` of a log holding the text are no
 //! hits. Transcript lines are untrusted: only a listed name ever leaves this module.
+//!
+//! Known misses: a command run without a shell (`make`, `env`, a Node `spawn` say `ENOENT`
+//! or `No such file or directory`), a `run_in_background` Bash (its output comes through
+//! another tool), a result too large to show whose not-found line is past the saved
+//! preview, and zsh's `command not found: NAME` form (the sandbox image has bash only).
 
 use std::collections::VecDeque;
 
@@ -32,6 +37,9 @@ pub const NAMES: [&str; 12] = [
     "xctrace",
 ];
 
+/// What bash prints before the name when a probe built-in did not find it.
+const PROBES: [&str; 3] = ["type: ", "hash: ", "command: "];
+
 /// How many recent `Bash` tool uses a transcript's scan keeps waiting for their result.
 pub const RECENT: usize = 64;
 
@@ -56,6 +64,15 @@ impl Scan {
             return None;
         }
         let v: Value = serde_json::from_str(line).ok()?;
+        // Only the session's own lines, as `pricing::Tally::add_line` does: an
+        // `api-request-blob` line repeats their blocks with no timestamp, so it would get
+        // past the steering windows and pair a result again.
+        if !matches!(
+            v.get("type").and_then(Value::as_str),
+            Some("assistant" | "user")
+        ) {
+            return None;
+        }
         if let Some(at) = v
             .get("timestamp")
             .and_then(Value::as_str)
@@ -113,7 +130,9 @@ fn result_text(block: &Value) -> String {
 
 /// The first listed name `text` says was not found: `<name>: command not found` (bash)
 /// or `<name>: not found` (sh), the name standing alone (at the start of a line or after
-/// a space, `:`, `/` or a quote) so `myxcrun` is not `xcrun`.
+/// a space, `:`, `/` or a quote) so `myxcrun` is not `xcrun`. A lookup by a probe
+/// built-in (`type X`, `command -V X`, `hash X`: `bash: type: X: not found`) ran nothing,
+/// so it is no hit.
 pub fn not_found(text: &str) -> Option<&'static str> {
     for line in text.lines() {
         for name in NAMES {
@@ -122,11 +141,13 @@ pub fn not_found(text: &str) -> Option<&'static str> {
                 let mut from = 0;
                 while let Some(i) = line[from..].find(&needle) {
                     let at = from + i;
-                    let alone = line[..at]
+                    let before = &line[..at];
+                    let alone = before
                         .chars()
                         .next_back()
                         .is_none_or(|c| matches!(c, ' ' | ':' | '/' | '\'' | '"' | '\t'));
-                    if alone {
+                    let probe = PROBES.iter().any(|p| before.ends_with(p));
+                    if alone && !probe {
                         return Some(name);
                     }
                     from = at + needle.len();
@@ -234,6 +255,17 @@ mod tests {
                 "grep -rn codesign .",
                 "./ci.sh:3: codesign --sign - app\n./README.md:9: run codesign first",
             ),
+            // Probe built-ins only look the name up.
+            ("type xcrun", "bash: type: xcrun: not found"),
+            (
+                "command -V xcodebuild",
+                "bash: line 1: command: xcodebuild: not found",
+            ),
+            ("hash codesign", "bash: hash: codesign: not found"),
+            (
+                "type -a notarytool",
+                "bash: line 1: type: notarytool: not found",
+            ),
         ] {
             assert_eq!(
                 scan(&[bash("t1", command), result("t1", out)]),
@@ -266,6 +298,39 @@ mod tests {
             s.line(&result("t2", text), &[(later, later)]),
             Some("xcodebuild")
         );
+    }
+
+    /// A line of `type: api-request-blob`: no timestamp, and its content repeats the
+    /// blocks of real lines.
+    fn blob(of: &str) -> String {
+        let v: Value = serde_json::from_str(of).unwrap();
+        json!({"type": "api-request-blob", "hash": "h", "sessionId": "s",
+            "message": v["message"].clone()})
+        .to_string()
+    }
+
+    #[test]
+    fn only_assistant_and_user_lines_are_read() {
+        let text = "/bin/bash: line 1: xcodebuild: command not found";
+        let (u, r) = (bash("t1", "xcodebuild"), result("t1", text));
+        // Outside a window, blobs alone are no hit.
+        assert_eq!(scan(&[blob(&u), blob(&r)]), None);
+        // The real lines in a steering window, their blobs after it: no hit.
+        let from = OffsetDateTime::parse("2026-12-14T09:59:00Z", &Rfc3339).unwrap();
+        let to = OffsetDateTime::parse("2026-12-14T10:05:00Z", &Rfc3339).unwrap();
+        let mut s = Scan::default();
+        for l in [&u, &r, &blob(&u), &blob(&r)] {
+            assert_eq!(s.line(l, &[(from, to)]), None);
+        }
+        assert!(s.bash.is_empty());
+        // Blobs before or after the real lines do not fill the scan or pair twice.
+        let mut s = Scan::default();
+        assert_eq!(s.line(&blob(&u), &[]), None);
+        assert_eq!(s.line(&u, &[]), None);
+        assert_eq!(s.line(&blob(&u), &[]), None);
+        assert_eq!(s.line(&r, &[]), Some("xcodebuild"));
+        assert_eq!(s.line(&blob(&r), &[]), None);
+        assert!(s.bash.is_empty());
     }
 
     #[test]

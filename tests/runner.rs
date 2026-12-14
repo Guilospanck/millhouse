@@ -10838,8 +10838,8 @@ mod mac_only {
             question("xcodebuild", "agent")
         );
         assert!(has(&t, "there is no Xcode here"), "{:#?}", t.history);
-        // `reported` cleared again after the report.
-        assert_eq!(controls(&env, &id, "ask").len(), 2);
+        // `mac_hit` asked at the report, which cleared `reported`: no second `ask`.
+        assert_eq!(controls(&env, &id, "ask").len(), 1);
         env.runner.answer(&id, "I built it, go on").await.unwrap();
         env.runner.wait_idle().await;
         let t = ticket(&env, &id);
@@ -10850,6 +10850,39 @@ mod mac_only {
             t.history
         );
         assert_eq!(nexts(&env, &id), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn step_stuck_when_the_ask_control_fails_drops_the_question_and_is_a_roadblock() {
+        let (env, id) = hit().await;
+        env.fake.sim().fail_control(&id, "ask");
+        env.fake.sim().emit(
+            &id,
+            line(
+                "step_stuck",
+                json!({"step": "2", "reason": "there is no Xcode here"}),
+            ),
+        );
+        stop(&env, &id);
+        // Before the fix the step sat idle here, reported and asking nothing.
+        bounded(env.runner.wait_idle()).await;
+        // Judged as a roadblock: the agent step of this plan has no retry.
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::Blocked, "{:#?}", t.history);
+        assert!(
+            has(&t, "agent stuck: there is no Xcode here"),
+            "{:#?}",
+            t.history
+        );
+        assert!(
+            has(&t, "millhouse: question withdrawn, it could not be kept"),
+            "{:#?}",
+            t.history
+        );
+        assert!(t.question.is_none());
+        assert!(!has(&t, "the agent is stuck:"), "{:#?}", t.history);
+        assert_eq!(controls(&env, &id, "unask").len(), 1);
+        assert_eq!(nexts(&env, &id), 1);
     }
 
     #[tokio::test(start_paused = true)]

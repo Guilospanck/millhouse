@@ -89,6 +89,8 @@ struct SimTicket {
     reporter: Option<String>,
     /// How many times `tmux kill-session` ended the session.
     kills: usize,
+    /// Control ops that fail (exit 1, nothing changed) ([`SessionSim::fail_control`]).
+    fail_controls: Vec<String>,
 }
 
 fn now() -> String {
@@ -518,6 +520,12 @@ impl SessionSim {
         self.with(ticket, |t| t.reporter = version.map(|v| format!("{v}\n")));
     }
 
+    /// From now on, the control op `op` (`ask`, `unask`...) of the ticket fails with exit 1
+    /// and changes nothing.
+    pub fn fail_control(&self, ticket: &str, op: &str) {
+        self.with(ticket, |t| t.fail_controls.push(op.to_string()));
+    }
+
     /// While `msg` is `Some`, every `sandbox_delete` answers `OshError::Refused(msg)`.
     pub fn refuse_delete(&self, msg: Option<&str>) {
         *self.refuse_delete.lock().unwrap() = msg.map(String::from);
@@ -861,6 +869,9 @@ impl SessionSim {
                     // A run starts well after the last report: Claude has stopped by then.
                     if *op == "reset" {
                         t.fire();
+                    }
+                    if t.fail_controls.iter().any(|o| o == op) {
+                        return exec_reply(1, "", &format!("control {op} failed"));
                     }
                     let mut rec = json!({"op": op});
                     match *op {

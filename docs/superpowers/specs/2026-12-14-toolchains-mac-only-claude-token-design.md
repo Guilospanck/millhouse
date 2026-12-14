@@ -598,7 +598,10 @@ constant in a new module `src/mac_only.rs`:
 No shell parsing. So these are not hits: `command -v xcodebuild && xcodebuild -version`
 (the second part never runs), `xcodebuild -version 2>/dev/null || echo "no xcode"` (the
 agent handles it), a heredoc or a commit message that mentions `codesign`, `grep codesign`.
-A result of any other tool (a `Read` of a log that holds the text) is not a hit either.
+A result of any other tool (a `Read` of a log that holds the text) is not a hit either, nor
+a lookup by a probe built-in (`type xcrun`, `command -V xcodebuild`, `hash codesign`: bash
+prints `type: xcrun: not found`). Only transcript lines of `type` `assistant` or `user` are
+read, as the tally does: an `api-request-blob` line repeats their blocks with no timestamp.
 Lines inside the owner's steering windows are skipped, as the tally does
 (`src/runner.rs:5406-5409`): a command the owner asked for is not the agent's mistake.
 `swift build` is not checked: Swift exists on Linux, and `RULE_LINUX` covers it
@@ -637,10 +640,15 @@ What the agent does in the rest of its turn:
 
 - **`ask_owner`** for the same step: its question text is added to the ticket as a comment;
   the millhouse question stays the pending one.
-- **`step_stuck`**: not a roadblock. Its reason is added to the question, the report is kept
-  out of `SavedPlan::roadblock` (`src/runner.rs:6096-6125`), no attempt is used, and the
-  runner sends `Control::Asked(step)` again so `reported` is cleared (else the `Stop` hook
-  would hand over the next step after the answer, `sandbox/mh.py:387-392`).
+- **`step_stuck`**: not a roadblock. Its reason is a ticket comment (cut to `QUOTE_CHARS`;
+  the question holds no agent text), the report is kept out of `SavedPlan::roadblock`
+  (`src/runner.rs:6096-6125`), no attempt is used, and the runner sends
+  `Control::Asked(step)` again so `reported` is cleared (else the `Stop` hook would hand
+  over the next step after the answer, `sandbox/mh.py:387-392`), unless millhouse asked at
+  this very report. If that control fails, the question cannot be kept (the step would sit
+  idle, reported): it is withdrawn with `Control::Unasked` and the comment
+  `millhouse: question withdrawn, it could not be kept; the agent's report is judged`, and
+  the report is judged as a roadblock.
 - **`step_done`**: the agent found a way. The runner withdraws its question: `asked` is
   removed, the ticket is `working` again with the comment
   `millhouse: question withdrawn, the agent finished the step`, the slot is taken back as

@@ -188,6 +188,10 @@ pub const ANSWER_MAX_CHARS: usize = 4000;
 const QUOTE_CHARS: usize = 200;
 /// The note when millhouse's Mac-only question is withdrawn by the step's `step_done`.
 const MAC_WITHDRAWN: &str = "millhouse: question withdrawn, the agent finished the step";
+/// The note of a Mac-only question dropped at a `step_stuck` whose report could not be put
+/// aside (`Runner::stuck_on_mac`).
+const MAC_UNKEPT: &str =
+    "millhouse: question withdrawn, it could not be kept; the agent's report is judged";
 /// The actor of an answer.
 const OWNER: &str = "owner";
 /// The history note of a ticket sent back to `queued` for a follow-up run.
@@ -5012,20 +5016,27 @@ impl<T: OshTransport> Runner<T> {
                 // The report's tally first: a Mac-only hit it shows is dealt with before
                 // the report is (no question after a `step_done`: the agent found a way).
                 let hit = self.tally_now(id, sandbox, sess, &mut api_line).await;
+                let stuck = matches!(r, Report::Stuck { .. });
+                let mut just_asked = false;
                 if let Some(cmd) = hit {
-                    let ask = matches!(r, Report::Stuck { .. });
-                    self.mac_hit(id, sandbox, plan, sess, sid, cmd, ask, pending)
+                    just_asked = self
+                        .mac_hit(id, sandbox, plan, sess, sid, cmd, stuck, pending)
                         .await?;
                 }
                 if pending.as_ref().is_some_and(|a| a.mac_only.is_some()) {
-                    if let Report::Stuck { reason, .. } = &r {
+                    if let Report::Stuck { reason, .. } = &r
+                        && self
+                            .stuck_on_mac(id, sandbox, plan, sess, sid, reason, just_asked, pending)
+                            .await?
+                    {
                         // Not a roadblock: millhouse's question stays, and the answer goes
                         // to this step.
-                        self.stuck_on_mac(id, sandbox, plan, sess, sid, reason, pending)
-                            .await?;
                         continue;
                     }
-                    // `step_done`: the agent found a way; the question is withdrawn.
+                    // `step_done`: the agent found a way; the question is withdrawn. Or a
+                    // `step_stuck` whose `reported` marker could not be cleared: kept, the
+                    // question would leave the step idle (the Stop hook sees it reported),
+                    // so it goes and the report is judged as a roadblock.
                     let f = plan.files();
                     if let Err(e) = self
                         .osh_retried(|| ctl.control(sandbox, &f, Control::Unasked))
@@ -5035,8 +5046,8 @@ impl<T: OshTransport> Runner<T> {
                     }
                     sess.view.asked = None;
                     if pending.take().is_some() {
-                        self.drop_question(id, sandbox, plan, sess, MAC_WITHDRAWN)
-                            .await?;
+                        let note = if stuck { MAC_UNKEPT } else { MAC_WITHDRAWN };
+                        self.drop_question(id, sandbox, plan, sess, note).await?;
                     }
                 }
                 if let Some(a) = pending.take() {
@@ -5337,8 +5348,10 @@ impl<T: OshTransport> Runner<T> {
                                     && step == sid
                                     && pending.as_ref().is_some_and(|a| a.mac_only.is_some())
                                 {
+                                    let quote: String =
+                                        question.chars().take(QUOTE_CHARS).collect();
                                     let note =
-                                        format!("runner: {name}: the agent asks too: {question}");
+                                        format!("runner: {name}: the agent asks too: {quote}");
                                     self.comment(id, &note).await;
                                 }
                                 self.apply_event(id, sess, e).await;
@@ -5648,7 +5661,7 @@ impl<T: OshTransport> Runner<T> {
     /// clears `reported`), so the Stop hook lets the turn end and the next prompt is
     /// taken as the answer; then the question goes on the record and the ticket, as an
     /// `ask_owner` does in `question_event`. If the marker cannot be written, nothing is
-    /// asked: a comment says so.
+    /// asked: a comment says so. `true` when millhouse asked now.
     #[allow(clippy::too_many_arguments)]
     async fn mac_hit(
         &self,
@@ -5660,10 +5673,10 @@ impl<T: OshTransport> Runner<T> {
         cmd: &'static str,
         ask: bool,
         pending: &mut Option<Asked>,
-    ) -> Result<(), StepFail> {
+    ) -> Result<bool, StepFail> {
         let step = &mut plan.steps[plan.index];
         if step.mac_only.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         step.mac_only = Some(cmd.to_string());
         let name = step.name.clone();
@@ -5691,6 +5704,7 @@ impl<T: OshTransport> Runner<T> {
             return self
                 .save_asking(id, sandbox, plan, sess, pending.as_ref())
                 .await
+                .map(|()| false)
                 .map_err(StepFail::Fatal);
         }
         let a = Asked {
@@ -5720,13 +5734,15 @@ impl<T: OshTransport> Runner<T> {
         lock(&self.inner.waiting).insert(id.to_string());
         self.show_step(id, plan, None, Some(a.text.clone()), FirstLine::Owner);
         *pending = Some(a);
-        Ok(())
+        Ok(true)
     }
 
     /// `step_stuck` while millhouse's Mac-only question is pending: no roadblock and no
-    /// attempt used. The reason is a comment, the report is put aside so the step takes
-    /// the next one, and `Control::Asked` clears `reported` again (else the Stop hook
-    /// would hand over the next step after the answer).
+    /// attempt used. `Control::Asked` clears `reported` again (else the Stop hook would
+    /// let the answer's turn end with no nudge, the step reported); `just_asked`: `mac_hit`
+    /// did that already. Then the reason is a comment and the report is put aside so the
+    /// step takes the next one: `true`. `false` when `reported` could not be cleared: the
+    /// question cannot be kept and the caller judges the report.
     #[allow(clippy::too_many_arguments)]
     async fn stuck_on_mac(
         &self,
@@ -5736,22 +5752,27 @@ impl<T: OshTransport> Runner<T> {
         sess: &mut SessionRun,
         sid: &str,
         reason: &str,
+        just_asked: bool,
         pending: &Option<Asked>,
-    ) -> Result<(), StepFail> {
-        let name = &plan.steps[plan.index].name;
-        let note = format!("runner: {name}: the agent is stuck: {reason}");
-        self.comment(id, &note).await;
+    ) -> Result<bool, StepFail> {
         let f = plan.files();
         let ctl = &self.inner.ctl;
-        if let Err(e) = self
-            .osh_retried(|| ctl.control(sandbox, &f, Control::Asked(sid)))
-            .await
+        if !just_asked
+            && let Err(e) = self
+                .osh_retried(|| ctl.control(sandbox, &f, Control::Asked(sid)))
+                .await
         {
             eprintln!("millhouse: runner: {id}: cannot clear the step's report: {e}");
+            return Ok(false);
         }
+        let name = &plan.steps[plan.index].name;
+        let quote: String = reason.chars().take(QUOTE_CHARS).collect();
+        self.comment(id, &format!("runner: {name}: the agent is stuck: {quote}"))
+            .await;
         sess.view.report = None;
         self.save_asking(id, sandbox, plan, sess, pending.as_ref())
             .await
+            .map(|()| true)
             .map_err(StepFail::Fatal)
     }
 
