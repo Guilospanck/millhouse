@@ -34,8 +34,19 @@ pub struct Entry {
     pub verify: &'static [&'static str],
     /// The apt packages of an image entry.
     pub apt: &'static [&'static str],
-    /// Why an image entry needs a new image, for the block's reason.
+    /// The image entry a `$HOME` entry needs as well (its packages go in the image): rust
+    /// needs `c`'s C compiler and linker.
+    pub image_part: Option<&'static str>,
+    /// Why an entry needs a new image, for the block's reason.
     pub why: &'static str,
+}
+
+impl Entry {
+    /// Whether the toolchain needs something only root can install: an image entry, or a
+    /// `$HOME` entry with an image part.
+    pub fn needs_root(&self) -> bool {
+        self.install == Install::Image || self.image_part.is_some()
+    }
 }
 
 /// A bare `Makefile` is not a marker: too many repositories have one. `swift` is never an
@@ -50,6 +61,7 @@ pub const CATALOG: &[Entry] = &[
         group: Some("go"),
         verify: &["go version"],
         apt: &[],
+        image_part: None,
         why: "",
     },
     Entry {
@@ -61,6 +73,7 @@ pub const CATALOG: &[Entry] = &[
         group: Some("zig"),
         verify: &["zig version"],
         apt: &[],
+        image_part: None,
         why: "",
     },
     Entry {
@@ -72,6 +85,7 @@ pub const CATALOG: &[Entry] = &[
         group: Some("node"),
         verify: &["node --version"],
         apt: &[],
+        image_part: None,
         why: "",
     },
     Entry {
@@ -83,19 +97,22 @@ pub const CATALOG: &[Entry] = &[
         group: Some("python"),
         verify: &["python3 --version"],
         apt: &[],
+        image_part: None,
         why: "",
     },
     Entry {
         id: "rust",
         label: "Rust",
         markers: &["Cargo.toml", "rust-toolchain.toml"],
-        install: Install::Image,
-        pin_file: &["rust-toolchain.toml"],
+        // rustup into `~/.cargo` at the run, so a `rust-toolchain(.toml)` pin is honoured;
+        // the image only adds the `c` entry's C compiler and linker.
+        install: Install::Home,
+        // rustup reads `rust-toolchain` first when both are there.
+        pin_file: &["rust-toolchain", "rust-toolchain.toml"],
         group: Some("rust"),
         verify: &["cargo --version && cc --version"],
-        // Debian's cargo (with rustc) so the image passes the run-time check by itself;
-        // a pinned `rust-toolchain.toml` is the agent's to install with rustup.
-        apt: &["build-essential", "cargo", "pkg-config"],
+        apt: &[],
+        image_part: Some("c"),
         why: "cargo needs a C linker (cc), which needs root",
     },
     Entry {
@@ -107,6 +124,7 @@ pub const CATALOG: &[Entry] = &[
         group: None,
         verify: &["cc --version", "cmake --version"],
         apt: &["build-essential", "cmake", "pkg-config"],
+        image_part: None,
         why: "a C compiler and cmake need root to install",
     },
 ];
@@ -214,16 +232,48 @@ pub fn valid_version(v: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'_' | b'-'))
 }
 
-/// The version a pin file names, if it names one that [`valid_version`] accepts. `None` for
-/// "no pin": the latest stable release is installed.
-pub fn parse_pin(id: &str, file: &str, text: &str) -> Option<String> {
-    raw_pin(id, file, text).filter(|v| valid_version(v))
+/// Whether `v` is a rust channel name rustup takes: `stable`, `beta` or `nightly`, each
+/// with an optional `-YYYY-MM-DD`, or a release `1.83` / `1.83.0`. Nothing else (no host
+/// triple, no custom toolchain name, no leading `-`).
+pub fn valid_rust_channel(v: &str) -> bool {
+    let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    let num = |s: &str| (1..=4).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    for ch in ["stable", "beta", "nightly"] {
+        if let Some(rest) = v.strip_prefix(ch) {
+            if rest.is_empty() {
+                return true;
+            }
+            let Some(date) = rest.strip_prefix('-') else {
+                return false;
+            };
+            let p: Vec<&str> = date.split('-').collect();
+            return p.len() == 3 && digits(p[0], 4) && digits(p[1], 2) && digits(p[2], 2);
+        }
+    }
+    let p: Vec<&str> = v.split('.').collect();
+    (2..=3).contains(&p.len()) && p.iter().all(|x| num(x))
 }
 
-/// Whether a pin file names a version that [`valid_version`] refuses (it is then ignored,
-/// with a comment on the ticket).
+/// Whether a version text may be used for toolchain `id`: rust's [`valid_rust_channel`],
+/// every other one's [`valid_version`].
+fn pin_ok(id: &str, v: &str) -> bool {
+    if id == "rust" {
+        valid_rust_channel(v)
+    } else {
+        valid_version(v)
+    }
+}
+
+/// The version a pin file names, if it names one that [`pin_ok`] accepts. `None` for
+/// "no pin": the latest stable release is installed.
+pub fn parse_pin(id: &str, file: &str, text: &str) -> Option<String> {
+    raw_pin(id, file, text).filter(|v| pin_ok(id, v))
+}
+
+/// Whether a pin file names a version that [`pin_ok`] refuses (it is then ignored, with a
+/// comment on the ticket).
 pub fn pin_refused(id: &str, file: &str, text: &str) -> bool {
-    raw_pin(id, file, text).is_some_and(|v| !valid_version(&v))
+    raw_pin(id, file, text).is_some_and(|v| !pin_ok(id, &v))
 }
 
 fn raw_pin(id: &str, file: &str, text: &str) -> Option<String> {
@@ -241,6 +291,16 @@ fn raw_pin(id: &str, file: &str, text: &str) -> Option<String> {
             .to_string(),
         ("zig", "build.zig.zon") => quoted_after(text, ".minimum_zig_version")?,
         ("rust", "rust-toolchain.toml") => quoted_after(text, "channel")?,
+        // The older file: the same TOML, or a bare channel on its first line.
+        ("rust", "rust-toolchain") => match quoted_after(text, "channel") {
+            Some(c) => c,
+            None if text.contains('[') || text.contains('=') => return None,
+            None => text
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with('#'))?
+                .to_string(),
+        },
         _ => return None,
     };
     Some(raw)
@@ -278,9 +338,9 @@ pub fn state_of(t: &ProjectToolchain, has_image: bool) -> State {
         return State::Unknown;
     };
     match e.install {
-        Install::Home => State::Home,
+        Install::Home if e.image_part.is_none() || has_image => State::Home,
         Install::Image if has_image => State::Unknown,
-        Install::Image => {
+        Install::Home | Install::Image => {
             let weak_only = t.source == Source::Detected
                 && !t.found_in.is_empty()
                 && t.found_in.iter().all(|p| p.contains('/'));
@@ -469,9 +529,9 @@ pub fn apply_ids(
                     found_in: vec![],
                 });
                 c.added.push((*id).into());
-                match entry(id).map(|e| e.install) {
-                    Some(Install::Home) => c.next_run.push((*id).into()),
-                    _ if !has_image => c.needs_image.push((*id).into()),
+                match entry(id) {
+                    Some(e) if e.needs_root() && !has_image => c.needs_image.push((*id).into()),
+                    Some(e) if e.install == Install::Home => c.next_run.push((*id).into()),
                     _ => {}
                 }
             }
@@ -517,6 +577,7 @@ case "$3" in
   python) v=$(python3 --version 2>&1) || exit 1
     case "$v" in "Python $2"|"Python $2".*) exit 0;; esac
     uv python find -- "$2" >/dev/null 2>&1; exit $?;;
+  rust) RUSTUP_AUTO_INSTALL=0 rustup run -- "$2" rustc --version >/dev/null 2>&1; exit $?;;
 esac
 exit 0
 "#;
@@ -679,6 +740,36 @@ command -v uv >/dev/null 2>&1 || { echo "uv is not installed in this sandbox (it
 if [ -n "${1-}" ]; then uv python install -- "$1"; else uv python install; fi
 "#;
 
+/// Rust: rustup-init from static.rust-lang.org, checked against its published `.sha256`,
+/// run as the sandbox's user into `~/.cargo` and `~/.rustup` (`--no-modify-path`: the
+/// toolchains file sets PATH), then the toolchain $1 (a channel name, or empty: stable).
+/// rustup checks what it downloads itself. The C linker comes from the image (`c`).
+const RUST_INSTALL: &str = r#"
+command -v cc >/dev/null 2>&1 || { echo "no C linker (cc) in this sandbox: rust needs the image with the c toolchain" >&2; exit 3; }
+want=${1:-stable}
+export RUSTUP_HOME="$H/.rustup" CARGO_HOME="$H/.cargo"
+R="$CARGO_HOME/bin/rustup"
+if [ ! -x "$R" ]; then
+  u="https://static.rust-lang.org/rustup/dist/$AZ-unknown-linux-gnu"
+  fetch "$u/rustup-init" "$T/rustup-init"
+  fetch "$u/rustup-init.sha256" "$T/sum"
+  sum=$(head -n 1 "$T/sum" | cut -d ' ' -f 1)
+  case "$sum" in *[!0-9a-f]*|"") echo "no checksum for rustup-init" >&2; exit 3;; esac
+  [ ${#sum} -eq 64 ] || { echo "no checksum for rustup-init" >&2; exit 3; }
+  sumcheck "$sum" "$T/rustup-init"
+  chmod +x "$T/rustup-init"
+  "$T/rustup-init" -y --no-modify-path --profile default --default-toolchain none
+fi
+"$R" toolchain install --profile default -- "$want"
+"$R" default -- "$want"
+envset rust <<'E'
+case ":$PATH:" in *":$HOME/.cargo/bin:"*) ;; *) PATH="$HOME/.cargo/bin:$PATH";; esac
+export PATH
+export RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo"
+E
+echo "installed rust $want"
+"#;
+
 /// The argv that lists the marker and pin files of the folder `dir`.
 pub fn list_argv(dir: &str) -> Vec<String> {
     let mut names: Vec<&str> = CATALOG
@@ -720,10 +811,10 @@ pub fn pin_argv(dir: &str, file: &str) -> Vec<String> {
         .collect()
 }
 
-/// The argv that verifies toolchain `e` in the sandbox. `pin` has passed [`valid_version`]
-/// or is `None`.
+/// The argv that verifies toolchain `e` in the sandbox. `pin` has passed [`pin_ok`] or is
+/// `None`.
 pub fn verify_argv(e: &Entry, pin: Option<&str>) -> Vec<String> {
-    let pin = pin.filter(|p| valid_version(p)).unwrap_or("");
+    let pin = pin.filter(|p| pin_ok(e.id, p)).unwrap_or("");
     [
         "sh",
         "-c",
@@ -740,7 +831,7 @@ pub fn verify_argv(e: &Entry, pin: Option<&str>) -> Vec<String> {
 
 /// The argv that installs toolchain `id` in `$HOME`; `None` for an unknown id or one that
 /// needs an image. `version` is passed as an argument, never as script text; one that
-/// fails [`valid_version`] is left out (the latest release is installed).
+/// fails [`pin_ok`] is left out (the latest release is installed).
 pub fn install_argv(id: &str, version: Option<&str>) -> Option<Vec<String>> {
     let body = match (entry(id)?, id) {
         (e, _) if e.install != Install::Home => return None,
@@ -748,10 +839,11 @@ pub fn install_argv(id: &str, version: Option<&str>) -> Option<Vec<String>> {
         (_, "zig") => ZIG_INSTALL,
         (_, "node") => NODE_INSTALL,
         (_, "python") => PYTHON_INSTALL,
+        (_, "rust") => RUST_INSTALL,
         _ => return None,
     };
     let script = format!("{INSTALL_PRELUDE}{body}");
-    let version = version.filter(|v| valid_version(v)).unwrap_or("");
+    let version = version.filter(|v| pin_ok(id, v)).unwrap_or("");
     Some(
         ["sh", "-c", script.as_str(), "sh", version]
             .iter()
@@ -965,10 +1057,7 @@ mod tests {
             state_of(&tc("rust", Source::Detected, &["svc/Cargo.toml"]), false),
             State::Suggested
         );
-        assert_eq!(
-            state_of(&tc("rust", Source::Owner, &[]), true),
-            State::Unknown
-        );
+        assert_eq!(state_of(&tc("c", Source::Owner, &[]), true), State::Unknown);
         assert_eq!(
             state_of(&tc("nope", Source::Owner, &[]), false),
             State::Unknown
@@ -1176,7 +1265,7 @@ mod tests {
 
     #[test]
     fn install_scripts_are_valid_sh_and_hold_no_version() {
-        for id in ["go", "zig", "node", "python"] {
+        for id in ["go", "zig", "node", "python", "rust"] {
             let a = install_argv(id, Some("1.2.3")).unwrap();
             assert_eq!(&a[..2], ["sh", "-c"]);
             assert_eq!(a[3], "sh");
@@ -1188,7 +1277,7 @@ mod tests {
                 .unwrap();
             assert!(out.status.success(), "{id}: {out:?}");
         }
-        for id in ["rust", "c", "swift"] {
+        for id in ["c", "swift"] {
             assert!(install_argv(id, None).is_none(), "{id}");
         }
     }
@@ -1202,11 +1291,102 @@ mod tests {
         let e = entry("node").unwrap();
         assert_eq!(verify_argv(e, Some("`id`"))[5], "");
         assert_eq!(verify_argv(e, Some("22"))[5], "22");
+        // rust takes channel names only, never an option.
+        for bad in ["-y", "--default-toolchain", "1.83.0; id", "my-toolchain"] {
+            assert_eq!(install_argv("rust", Some(bad)).unwrap()[4], "", "{bad}");
+            assert_eq!(
+                verify_argv(entry("rust").unwrap(), Some(bad))[5],
+                "",
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            install_argv("rust", Some("nightly-2024-01-01")).unwrap()[4],
+            "nightly-2024-01-01"
+        );
+    }
+
+    #[test]
+    fn rust_is_a_home_toolchain_whose_linker_comes_from_the_c_image_part() {
+        let r = entry("rust").unwrap();
+        assert_eq!(r.install, Install::Home);
+        assert_eq!(r.image_part, Some("c"));
+        assert!(r.apt.is_empty(), "no Debian cargo: rustup installs it");
+        assert!(r.needs_root());
+        assert!(!entry("go").unwrap().needs_root());
+        assert!(entry("c").unwrap().needs_root());
+        assert_eq!(r.pin_file, ["rust-toolchain", "rust-toolchain.toml"]);
+        // Without an image of its own it needs one; with one it installs at the next run.
+        assert_eq!(state_of(&tc("rust", Source::Owner, &[]), true), State::Home);
+        let (mut l, mut ig) = (vec![], vec![]);
+        assert_eq!(
+            apply_ids(&mut l, &mut ig, &["rust"], false).needs_image,
+            ["rust"]
+        );
+        let (mut l, mut ig) = (vec![], vec![]);
+        let c = apply_ids(&mut l, &mut ig, &["rust"], true);
+        assert_eq!(c.next_run, ["rust"]);
+        assert!(c.needs_image.is_empty());
+    }
+
+    #[test]
+    fn rust_pins_are_channel_names_only() {
+        let toml = |c: &str| format!("[toolchain]\nchannel = \"{c}\"\ncomponents = [\"clippy\"]\n");
+        for ok in [
+            "stable",
+            "beta",
+            "nightly",
+            "1.83.0",
+            "1.83",
+            "nightly-2024-01-01",
+            "beta-2025-12-31",
+        ] {
+            assert_eq!(
+                parse_pin("rust", "rust-toolchain.toml", &toml(ok)).as_deref(),
+                Some(ok)
+            );
+            assert!(
+                !pin_refused("rust", "rust-toolchain.toml", &toml(ok)),
+                "{ok}"
+            );
+        }
+        for bad in [
+            "-y",
+            "--help",
+            "1.83.0; id",
+            "nightly-2024-1-1",
+            "stable-x86_64-unknown-linux-gnu",
+            "1.83.0.1",
+            "my-toolchain",
+            "$(id)",
+            "1.",
+        ] {
+            assert_eq!(
+                parse_pin("rust", "rust-toolchain.toml", &toml(bad)),
+                None,
+                "{bad}"
+            );
+            assert!(
+                pin_refused("rust", "rust-toolchain.toml", &toml(bad)),
+                "{bad}"
+            );
+        }
+        // The older `rust-toolchain`: a bare channel, or the same TOML.
+        assert_eq!(
+            parse_pin("rust", "rust-toolchain", "# pinned\n1.80.0\n").as_deref(),
+            Some("1.80.0")
+        );
+        assert_eq!(
+            parse_pin("rust", "rust-toolchain", &toml("nightly-2024-01-01")).as_deref(),
+            Some("nightly-2024-01-01")
+        );
+        assert!(pin_refused("rust", "rust-toolchain", "-x\n"));
+        assert!(!pin_refused("rust", "rust-toolchain.toml", "[toolchain]\n"));
     }
 
     #[test]
     fn install_urls_are_fixed_hosts_of_the_catalog() {
-        for body in [GO_INSTALL, ZIG_INSTALL, NODE_INSTALL] {
+        for body in [GO_INSTALL, ZIG_INSTALL, NODE_INSTALL, RUST_INSTALL] {
             for url in body
                 .lines()
                 .filter(|l| l.contains("fetch "))
@@ -1214,7 +1394,13 @@ mod tests {
             {
                 let host = url.split(['/', '"']).next().unwrap();
                 assert!(
-                    ["go.dev", "ziglang.org", "nodejs.org"].contains(&host),
+                    [
+                        "go.dev",
+                        "ziglang.org",
+                        "nodejs.org",
+                        "static.rust-lang.org"
+                    ]
+                    .contains(&host),
                     "{host}"
                 );
             }
@@ -1496,6 +1682,145 @@ mod tests {
             (Some("22.4.1"), true),
             (Some("2"), false),
             (Some("20"), false),
+        ] {
+            assert_eq!(b.run(&verify_argv(e, pin)).status.success(), ok, "{pin:?}");
+        }
+    }
+
+    /// Puts an executable `name` printing `text` (a shell body) in `home/<dir>`.
+    fn stand_in(home: &std::path::Path, dir: &str, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(home.join(dir)).unwrap();
+        let f = home.join(dir).join(name);
+        std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// `rustup-init` as served: it makes `~/.cargo/bin/rustup`, which records its arguments
+    /// and, for `toolchain install -- <x>`, makes the toolchain (a `cargo` that works).
+    fn rustup_init() -> Vec<u8> {
+        let rustup = r#"#!/bin/sh
+echo "$*" >> "$HOME/rustup.log"
+case "$1 $2 $3 $4 $5" in
+  "toolchain install --profile default --") mkdir -p "$HOME/.rustup/toolchains/$6";;
+  "run -- "*) [ -d "$HOME/.rustup/toolchains/$3" ] || exit 1;;
+esac
+exit 0
+"#;
+        format!(
+            "#!/bin/sh\necho \"init $*\" >> \"$HOME/rustup.log\"\nmkdir -p \"$CARGO_HOME/bin\"\ncat > \"$CARGO_HOME/bin/rustup\" <<'R'\n{rustup}R\nchmod +x \"$CARGO_HOME/bin/rustup\"\nprintf '#!/bin/sh\\necho cargo 1.0\\n' > \"$CARGO_HOME/bin/cargo\"\nchmod +x \"$CARGO_HOME/bin/cargo\"\n"
+        )
+        .into_bytes()
+    }
+
+    fn rust_target() -> &'static str {
+        if std::env::consts::ARCH == "x86_64" {
+            "x86_64-unknown-linux-gnu"
+        } else {
+            "aarch64-unknown-linux-gnu"
+        }
+    }
+
+    #[test]
+    fn rust_installs_rustup_with_a_checked_sum_and_the_pinned_toolchain() {
+        let b = Box::new();
+        let init = rustup_init();
+        let base = format!("https://static.rust-lang.org/rustup/dist/{}", rust_target());
+        b.serve(&format!("{base}/rustup-init"), &init);
+        b.serve(
+            &format!("{base}/rustup-init.sha256"),
+            format!(
+                "{}  target/{}/release/rustup-init\n",
+                sha(&init),
+                rust_target()
+            )
+            .as_bytes(),
+        );
+        let out = b.run(&install_argv("rust", Some("1.83.0")).unwrap());
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let home = b.home();
+        let log = std::fs::read_to_string(home.join("rustup.log")).unwrap();
+        assert!(
+            log.contains("init -y --no-modify-path --profile default --default-toolchain none"),
+            "{log}"
+        );
+        assert!(
+            log.contains("toolchain install --profile default -- 1.83.0"),
+            "{log}"
+        );
+        assert!(log.contains("default -- 1.83.0"), "{log}");
+        assert!(
+            b.requests().iter().all(|r| r.starts_with(&base)),
+            "{:?}",
+            b.requests()
+        );
+        let env = std::fs::read_to_string(home.join(".millhouse/toolchains.env")).unwrap();
+        assert!(env.contains("$HOME/.cargo/bin"), "{env}");
+        // The verify command finds the pinned toolchain through the file, and not another.
+        let r = entry("rust").unwrap();
+        assert!(b.run(&verify_argv(r, Some("1.83.0"))).status.success());
+        assert!(!b.run(&verify_argv(r, Some("1.80.0"))).status.success());
+        // A second run downloads nothing: rustup is there.
+        let n = b.requests().len();
+        let out = b.run(&install_argv("rust", None).unwrap());
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(b.requests().len(), n);
+        let log = std::fs::read_to_string(home.join("rustup.log")).unwrap();
+        assert!(
+            log.contains("toolchain install --profile default -- stable"),
+            "{log}"
+        );
+        assert_eq!(log.matches("init ").count(), 1);
+        let env = std::fs::read_to_string(home.join(".millhouse/toolchains.env")).unwrap();
+        assert_eq!(env.matches("# mh:rust begin").count(), 1);
+    }
+
+    #[test]
+    fn a_rustup_init_whose_sum_does_not_match_is_not_run() {
+        let b = Box::new();
+        let base = format!("https://static.rust-lang.org/rustup/dist/{}", rust_target());
+        b.serve(&format!("{base}/rustup-init"), &rustup_init());
+        b.serve(
+            &format!("{base}/rustup-init.sha256"),
+            format!("{}  rustup-init\n", "0".repeat(64)).as_bytes(),
+        );
+        let out = b.run(&install_argv("rust", None).unwrap());
+        assert_eq!(out.status.code(), Some(5), "{out:?}");
+        assert!(!b.home().join("rustup.log").exists());
+        assert!(!b.home().join(".cargo").exists());
+        // A checksum file without a sum is refused too.
+        b.serve(&format!("{base}/rustup-init.sha256"), b"not found\n");
+        let out = b.run(&install_argv("rust", None).unwrap());
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert!(!b.home().join("rustup.log").exists());
+    }
+
+    #[test]
+    fn verify_checks_a_pinned_rust_toolchain() {
+        let b = Box::new();
+        let home = b.home();
+        std::fs::create_dir_all(home.join(".millhouse")).unwrap();
+        std::fs::write(
+            home.join(".millhouse/toolchains.env"),
+            "PATH=\"$HOME/rbin:$PATH\"\nexport PATH\n",
+        )
+        .unwrap();
+        stand_in(&home, "rbin", "cargo", "echo cargo 1.83.0");
+        stand_in(
+            &home,
+            "rbin",
+            "rustup",
+            "[ \"$RUSTUP_AUTO_INSTALL\" = 0 ] || exit 9\n[ \"$1 $2 $3 $4 $5\" = \"run -- 1.83.0 rustc --version\" ]",
+        );
+        let e = entry("rust").unwrap();
+        for (pin, ok) in [
+            (None, true),
+            (Some("1.83.0"), true),
+            (Some("1.80.0"), false),
         ] {
             assert_eq!(b.run(&verify_argv(e, pin)).status.success(), ok, "{pin:?}");
         }

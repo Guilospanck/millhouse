@@ -2448,7 +2448,7 @@ mod playbooks {
         if argv[2] == tcs::VERIFY_SCRIPT {
             return Cmd::Tc(Tc::Verify(argv[6].clone(), argv[5].clone()));
         }
-        if let Some(id) = ["go", "zig", "node", "python"]
+        if let Some(id) = ["go", "zig", "node", "python", "rust"]
             .into_iter()
             .find(|id| tcs::install_argv(id, None).unwrap()[2] == argv[2])
         {
@@ -4203,9 +4203,48 @@ mod playbooks {
             "app needs a new image for rust: cargo needs a C linker (cc), which needs root"
         );
         assert!(notes(&t, ROADBLOCK).is_empty());
+        // The image part (c's C compiler and linker) was checked: it is missing.
+        assert!(
+            tc_calls(&env).contains(&Tc::Verify("c".into(), String::new())),
+            "{:?}",
+            tc_calls(&env)
+        );
         // Nothing was installed and the agent never ran.
         assert!(!tc_calls(&env).iter().any(|c| matches!(c, Tc::Install(..))));
         assert_eq!(cmds(&env), [Cmd::Prepare]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rust_with_the_linker_in_the_image_installs_the_pinned_toolchain_with_rustup() {
+        let done = Arc::new(Mutex::new(false));
+        let done2 = done.clone();
+        let (env, id) = tc_env(
+            RUST_OWNER,
+            "Cargo.toml\nrust-toolchain.toml\n",
+            &[("rust-toolchain.toml", "[toolchain]\nchannel = \"1.83.0\"\n")],
+            // cc is in the image; cargo only once rustup put it there.
+            move |i, _, _| i64::from(i != "c" && !*done2.lock().unwrap()),
+            move |_, _| {
+                *done.lock().unwrap() = true;
+                (0, "installed rust 1.83.0".into())
+            },
+        );
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        let calls = tc_calls(&env);
+        assert!(
+            calls.contains(&Tc::Verify("rust".into(), "1.83.0".into())),
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&Tc::Verify("c".into(), String::new())),
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&Tc::Install("rust".into(), "1.83.0".into())),
+            "{calls:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -12214,8 +12253,10 @@ mod image_flow {
             "{}",
             p.dockerfile
         );
-        assert!(p.dockerfile.contains("build-essential cargo pkg-config"));
-        assert_eq!(p.verify, ["cargo --version && cc --version"]);
+        // Only c's compiler and linker: rustup installs cargo at the run.
+        assert!(p.dockerfile.contains("build-essential cmake pkg-config"));
+        assert!(!p.dockerfile.contains("cargo"));
+        assert_eq!(p.verify, ["cc --version", "cmake --version"]);
         assert_eq!(p.needs.len(), 1);
         assert_eq!(p.needs[0].id, "rust");
         assert_eq!(p.confirm_code.len(), 8);
@@ -12250,7 +12291,7 @@ mod image_flow {
         assert_eq!(w.error, None);
         assert_eq!(real_builds(&env), 1);
         let b = builds(&env);
-        assert_eq!(b[1]["verify"], json!(["cargo --version && cc --version"]));
+        assert_eq!(b[1]["verify"], json!(["cc --version", "cmake --version"]));
         assert_eq!(image_of(&env, "imgb"), Some(rust_tag()));
         assert_eq!(ticket(&env, &id).status, Status::Queued);
         assert!(env.fake.sim().deleted().is_empty());

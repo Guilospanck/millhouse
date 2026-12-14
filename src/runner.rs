@@ -418,8 +418,7 @@ pub const SANDBOX_NAME_MAX: usize = 19;
 /// The comment for a toolchain a run's detection added to `project`.
 fn found_note(project: &str, a: &crate::toolchains::Added) -> String {
     let places = a.found_in.join(", ");
-    let image = crate::toolchains::entry(a.id)
-        .is_some_and(|e| e.install == crate::toolchains::Install::Image);
+    let image = crate::toolchains::entry(a.id).is_some_and(|e| e.needs_root());
     match (a.strong, image) {
         (true, _) => format!(
             "runner: found {} ({places}); added to {project}'s toolchains",
@@ -4390,12 +4389,24 @@ impl<T: OshTransport> Runner<T> {
             if ok {
                 continue;
             }
+            // A `$HOME` toolchain with an image part (rust needs `c`'s linker) installs
+            // only when the part works; else it is an image toolchain here.
+            let part_ok = match e.image_part.and_then(tcs::entry) {
+                None => true,
+                Some(part) => match osh.exec_wait(sandbox, &tcs::verify_argv(part, None)).await {
+                    Ok(r) => r.exit_code == 0,
+                    Err(err) => {
+                        eprintln!("millhouse: runner: {id}: cannot check {}: {err}", part.id);
+                        continue;
+                    }
+                },
+            };
             match e.install {
-                tcs::Install::Home => {
+                tcs::Install::Home if part_ok => {
                     self.install_toolchain(id, sandbox, e, pin.as_deref())
                         .await?;
                 }
-                tcs::Install::Image => {
+                tcs::Install::Home | tcs::Install::Image => {
                     // A match found only in a subfolder (or by another project of a
                     // shared sandbox) is a suggestion: it never blocks.
                     if file

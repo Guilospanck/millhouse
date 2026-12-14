@@ -288,7 +288,7 @@ toolchain, so later entries are one row each:
 | `zig` | `build.zig`, `build.zig.zon` | `$HOME`: release tarball from `ziglang.org/download/index.json` (its `shasum`) into `~/.local/zig` | `build.zig.zon` `minimum_zig_version`, else latest |
 | `node` | `package.json` | in the image (node 24); another major: `$HOME` tarball from `nodejs.org` (checksum file) | `.nvmrc`, `.node-version` |
 | `python` | `pyproject.toml`, `requirements.txt`, `uv.lock` | in the image (python3, uv); another version: `uv python install` | `.python-version` |
-| `rust` | `Cargo.toml`, `rust-toolchain.toml` | **image**: needs `cc` (`image_guide`); rustup into `~/.cargo` once the image has a linker | `rust-toolchain.toml` `channel`, else stable |
+| `rust` | `Cargo.toml`, `rust-toolchain.toml` | `$HOME` with an **image part**: the image adds only `c`'s packages (the C compiler and linker, `image_guide`); rustup-init from `static.rust-lang.org` (its `.sha256`) into `~/.cargo`, then the pinned toolchain | `rust-toolchain`, else `rust-toolchain.toml`, `channel` (a channel name only), else stable |
 | `c` | `CMakeLists.txt`, `meson.build`, `configure.ac` | **image**: `build-essential`, `cmake`, `pkg-config` | none |
 
 Each entry also has a `verify` list (commands that must work, for example `go version`,
@@ -507,8 +507,8 @@ The confirm code works as in the removal design: random, 5 minutes, one use, mem
   ticket blocks again and the box offers `build`).
 - `needs` lists the set's toolchains the last check did not find working (`ready`);
   `run without it` ignores those (or the whole set when all were found working).
-- The `rust` entry's packages gain Debian's `cargo`, so the image passes the run-time check
-  (`cargo --version && cc --version`) by itself; millhouse installs no rustup.
+- ~~The `rust` entry's packages gain Debian's `cargo`~~: replaced in the piece 10 fix round
+  (review notes below): rust is a `$HOME` toolchain with `c` as its image part.
 - `up_to_date` (the projects already name this built image) says building again changes
   nothing, so a broken image does not loop through the box (review-9 M12).
 - Two projects of one sandbox naming different images get the context's image
@@ -1151,3 +1151,43 @@ held. Changes made, by finding:
   `src/playbook.rs:815`) are applied.
 - Old open questions 4 (interrupt), 6 (two copies), 7 (`image_build` as a job) and 8
   (versions) are settled by the changes above.
+
+### Piece 10 review (fix round)
+
+The review of piece 10 (0 Critical, 3 Important, 8 Minor) was checked against the code.
+Changes made:
+
+- I1: `d` in the image box (terminal app and web page) only arms `delete and recreate`;
+  the sandbox's name is typed and enter sends it, another name says so, esc goes back to
+  the answers. The box opens by itself, so one key meant for the board never deletes.
+  Parity rule added.
+- I2 (the owner's decision): `rust` is a `$HOME` toolchain with an image part. The image
+  adds only the `c` entry's packages (`build-essential`, `cmake`, `pkg-config`), so a Rust
+  project and a C project share one image; Debian's `cargo` is gone. At the run, when the
+  image part's check (`cc --version && cmake --version`) passes and rust's does not,
+  rustup-init is fetched over HTTPS from `static.rust-lang.org/rustup/dist/<arch>-unknown-linux-gnu/`,
+  checked against its published `.sha256`, run as the sandbox's user with
+  `--no-modify-path --profile default --default-toolchain none`, and the pinned toolchain
+  (else `stable`) is installed and made the default (`--` before each value); PATH comes
+  from `toolchains.env`. When the part fails, rust blocks with `toolchain_image` as before.
+  A pin is read from `rust-toolchain` (rustup reads it first) or `rust-toolchain.toml`
+  `channel` and must be a channel name (`stable`/`beta`/`nightly` with an optional
+  `-YYYY-MM-DD`, or `1.83`/`1.83.0`); anything else, a host triple or a leading `-` is
+  refused with a comment. The check runs `rustup run -- <pin> rustc --version` with
+  `RUSTUP_AUTO_INSTALL=0`. A failed install is a comment and the run goes on. osh's
+  default-on `rust` group already opens `static.rust-lang.org`, `index.crates.io`,
+  `static.crates.io` and `crates.io`.
+- I3: the kept Claude sessions of the sandbox's tickets are dropped (and the `ready` record
+  forgotten) after the check under the lock and before `sandbox_delete`, so a restart or a
+  delete that times out never leaves a session whose conversation is gone. A delete osh
+  refuses then also starts those tickets anew (the owner had confirmed losing them).
+- M1: the confirm code is also tied to the project, the sandbox, its projects and the kept
+  sessions, and only an answer the preview offered is taken.
+- M7: tests added for the check under the lock (a run that began during the build), a
+  `build` whose sandbox a run created meanwhile, a delete that times out, and a real
+  `toolchain_image` block that leaves no run record (so `delete and recreate` goes
+  through).
+- Not done (left for piece 11 or later): M2 (attached tmux clients), M3 (agent-setup
+  refresh and removal kept out while imaging), M4 (facts read again under the lock), M5
+  (a short limit for the dry run; keeping `imaging` after a build that timed out), M6
+  (`run without it` taking the `imaging` slot). M8 needed no change.

@@ -2,8 +2,8 @@
 //! catalog's own lines (never from repository text), and its name, taken from the text.
 //!
 //! The Dockerfile starts `FROM` the context's image (the base, never a sandbox's current
-//! `mh-tc-*` image) and installs the packages of the **sorted full set** of image toolchains
-//! in one `apt-get`, so the name does not depend on the order things were added and no
+//! `mh-tc-*` image) and installs the packages of the **sorted full set** of image parts
+//! (an image entry, or the image part of a `$HOME` entry: rust's is `c`) in one `apt-get`, so the name does not depend on the order things were added and no
 //! image is built on top of an older one.
 
 use super::{CATALOG, Entry, Install};
@@ -12,14 +12,31 @@ use sha2::{Digest, Sha256};
 /// Every image the image flow builds is named `mh-tc-<8 hex>`.
 pub const PREFIX: &str = "mh-tc-";
 
-/// The image entries among `ids`, sorted by id, each once.
+/// The entries among `ids` that need something in the image ([`Entry::needs_root`]),
+/// sorted by id, each once.
 pub fn image_set(ids: &[&str]) -> Vec<&'static Entry> {
     let mut set: Vec<&'static Entry> = CATALOG
         .iter()
-        .filter(|e| e.install == Install::Image && ids.contains(&e.id))
+        .filter(|e| e.needs_root() && ids.contains(&e.id))
         .collect();
     set.sort_by_key(|e| e.id);
     set
+}
+
+/// The image entries whose packages `set` puts in the image: an image entry itself, a
+/// `$HOME` entry its image part. Sorted by id, each once.
+fn parts(set: &[&Entry]) -> Vec<&'static Entry> {
+    let mut out: Vec<&'static Entry> = CATALOG
+        .iter()
+        .filter(|c| {
+            c.install == Install::Image
+                && set
+                    .iter()
+                    .any(|e| e.id == c.id || e.image_part == Some(c.id))
+        })
+        .collect();
+    out.sort_by_key(|e| e.id);
+    out
 }
 
 /// Whether `base` can stand on a `FROM` line: an image reference of the usual characters,
@@ -39,6 +56,7 @@ pub fn dockerfile(base: &str, set: &[&Entry]) -> Result<String, String> {
             base.chars().take(60).collect::<String>()
         ));
     }
+    let set = parts(set);
     if set.is_empty() {
         return Err("no toolchain needs an image".into());
     }
@@ -71,11 +89,11 @@ pub fn tag(name: &str) -> String {
     format!("{name}:latest")
 }
 
-/// The commands osh runs in the new image before it keeps it: each entry's `verify`, each
-/// once, in the set's order.
+/// The commands osh runs in the new image before it keeps it: each image part's `verify`,
+/// each once, in id order (a `$HOME` part is installed and checked at the run).
 pub fn verify(set: &[&Entry]) -> Vec<String> {
     let mut out: Vec<String> = vec![];
-    for e in set {
+    for e in parts(set) {
         for v in e.verify {
             if !out.iter().any(|o| o == v) {
                 out.push((*v).to_string());
@@ -101,15 +119,28 @@ mod tests {
     }
 
     #[test]
+    fn rust_adds_only_the_c_part_to_the_image_so_it_is_the_c_image() {
+        let r = dockerfile("claude-code:latest", &image_set(&["rust"])).unwrap();
+        let c = dockerfile("claude-code:latest", &image_set(&["c"])).unwrap();
+        assert_eq!(r, c);
+        assert!(r.starts_with("# millhouse: the toolchains c\n"), "{r}");
+        assert!(!r.contains("cargo"), "{r}");
+        assert_eq!(
+            verify(&image_set(&["rust"])),
+            ["cc --version", "cmake --version"]
+        );
+    }
+
+    #[test]
     fn the_dockerfile_installs_the_sorted_packages_once_and_ends_as_node() {
         let d = dockerfile("claude-code:latest", &image_set(&["rust", "c"])).unwrap();
         assert_eq!(
             d,
-            "# millhouse: the toolchains c, rust\n\
+            "# millhouse: the toolchains c\n\
              FROM claude-code:latest\n\
              USER root\n\
              RUN apt-get update \\\n \
-             && apt-get install --yes --no-install-recommends build-essential cargo cmake pkg-config \\\n \
+             && apt-get install --yes --no-install-recommends build-essential cmake pkg-config \\\n \
              && rm -rf /var/lib/apt/lists/*\n\
              USER node\n"
         );
@@ -132,9 +163,7 @@ mod tests {
         );
         // Another base or another set is another image.
         let c = dockerfile("other:1", &image_set(&["rust", "c"])).unwrap();
-        let r = dockerfile("claude-code:latest", &image_set(&["rust"])).unwrap();
         assert_ne!(image_name(&a), image_name(&c));
-        assert_ne!(image_name(&a), image_name(&r));
         assert_eq!(tag(&n), format!("{n}:latest"));
     }
 
@@ -152,11 +181,7 @@ mod tests {
     fn verify_lists_each_command_once() {
         assert_eq!(
             verify(&image_set(&["rust", "c"])),
-            [
-                "cc --version",
-                "cmake --version",
-                "cargo --version && cc --version"
-            ]
+            ["cc --version", "cmake --version"]
         );
     }
 }
