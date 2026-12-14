@@ -295,11 +295,23 @@ fn session_call(tool: &str, args: &Value) -> bool {
     }
 }
 
+/// The calls of `tool`, in order. The `sandbox_exec` calls leave out the toolchain check
+/// `prepare` makes after the clone (its own tests look at those).
 fn calls_of(fake: &FakeTransport, tool: &str) -> Vec<Value> {
     fake.calls()
         .into_iter()
         .filter(|(t, _)| t == tool)
         .map(|(_, a)| a)
+        .filter(|a| {
+            let script = &a["argv"][2];
+            ![
+                millhouse::toolchains::LIST_SCRIPT,
+                millhouse::toolchains::PIN_SCRIPT,
+                millhouse::toolchains::VERIFY_SCRIPT,
+            ]
+            .iter()
+            .any(|t| script == t)
+        })
         .collect()
 }
 
@@ -2403,6 +2415,18 @@ mod playbooks {
         Claude(String),
         /// The last step, the session's pull request: its prompt.
         PullRequest(String),
+        /// What `prepare`'s toolchain check asks of the sandbox.
+        Tc(Tc),
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum Tc {
+        List,
+        Pin(String),
+        /// The toolchain id and the pinned version (empty: none).
+        Verify(String, String),
+        /// The toolchain id and the version passed.
+        Install(String, String),
     }
 
     fn strs(v: &Value) -> Vec<String> {
@@ -2414,6 +2438,22 @@ mod playbooks {
     }
 
     fn cmd(argv: &[String]) -> Cmd {
+        use millhouse::toolchains as tcs;
+        if argv[2] == tcs::LIST_SCRIPT {
+            return Cmd::Tc(Tc::List);
+        }
+        if argv[2] == tcs::PIN_SCRIPT {
+            return Cmd::Tc(Tc::Pin(argv[5].clone()));
+        }
+        if argv[2] == tcs::VERIFY_SCRIPT {
+            return Cmd::Tc(Tc::Verify(argv[6].clone(), argv[5].clone()));
+        }
+        if let Some(id) = ["go", "zig", "node", "python"]
+            .into_iter()
+            .find(|id| tcs::install_argv(id, None).unwrap()[2] == argv[2])
+        {
+            return Cmd::Tc(Tc::Install(id.into(), argv[4].clone()));
+        }
         if argv[2] != STEP_SCRIPT {
             assert!(argv[2].contains("git clone"), "{argv:?}");
             return Cmd::Prepare;
@@ -2609,7 +2649,7 @@ mod playbooks {
             .calls()
             .into_iter()
             .filter_map(|(tool, a)| match tool.as_str() {
-                "sandbox_exec" => Some(cmd(&strs(&a["argv"]))),
+                "sandbox_exec" => Some(cmd(&strs(&a["argv"]))).filter(|c| !matches!(c, Cmd::Tc(_))),
                 "session_next" => {
                     let n: Value = serde_json::from_str(a["next"].as_str().unwrap()).unwrap();
                     let prompt = n["prompt"].as_str().unwrap().to_string();
@@ -3020,6 +3060,7 @@ mod playbooks {
                 Cmd::Agent(_) => "agent",
                 Cmd::Claude(_) => "claude",
                 Cmd::PullRequest(_) => "pr",
+                Cmd::Tc(_) => "toolchains",
             })
             .collect();
         assert_eq!(
@@ -3813,11 +3854,10 @@ mod playbooks {
                     && gives.n() == 2
                 {
                     owner_moves_working(&sim.store, Status::Backlog);
-                    let n = sim
-                        .fake
-                        .calls()
-                        .into_iter()
-                        .filter(|(t, _)| t == "sandbox_exec" || t == "session_next");
+                    let n = sim.fake.calls().into_iter().filter(|(t, a)| {
+                        (t == "sandbox_exec" && !matches!(cmd(&strs(&a["argv"])), Cmd::Tc(_)))
+                            || t == "session_next"
+                    });
                     *m.lock().unwrap() = Some(n.count());
                 }
                 false
@@ -3968,6 +4008,362 @@ mod playbooks {
         let given = agents(&cmds(&env));
         assert!(given.last().unwrap().contains("fix the typo"));
     }
+
+    // ---- toolchains at run time ----
+
+    fn tc_calls<T: OshTransport>(env: &Env<T>) -> Vec<Tc> {
+        env.fake
+            .calls()
+            .into_iter()
+            .filter(|(t, _)| t == "sandbox_exec")
+            .filter_map(|(_, a)| match cmd(&strs(&a["argv"])) {
+                Cmd::Tc(t) => Some(t),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn file_of(env: &Env<Sim>) -> millhouse::projects::ProjectFile {
+        millhouse::projects::read_project(&env.dir.path().join("projects"), "app")
+            .unwrap()
+            .unwrap()
+    }
+
+    /// `files` is what the listing prints; `verify` answers the checks (id, pin), `install`
+    /// the installs (id, version); the rest passes.
+    fn tc_env(
+        project: &str,
+        files: &'static str,
+        pins: &'static [(&'static str, &'static str)],
+        verify: impl Fn(&str, &str, usize) -> i64 + Send + Sync + 'static,
+        install: impl Fn(&str, &str) -> (i64, String) + Send + Sync + 'static,
+    ) -> (Env<Sim>, String) {
+        let seen = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+        let env = sim(&[], move |c| match c {
+            Cmd::Tc(Tc::List) => (0, files.into()),
+            Cmd::Tc(Tc::Pin(f)) => match pins.iter().find(|(n, _)| *n == f) {
+                Some((_, text)) => (0, (*text).into()),
+                None => (1, "no such file".into()),
+            },
+            Cmd::Tc(Tc::Verify(id, pin)) => {
+                let n = {
+                    let mut s = seen.lock().unwrap();
+                    let e = s.entry(id.clone()).or_default();
+                    *e += 1;
+                    *e
+                };
+                (verify(id, pin, n), String::new())
+            }
+            Cmd::Tc(Tc::Install(id, v)) => install(id, v),
+            _ => (0, String::new()),
+        });
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        project_file(
+            &env,
+            "app",
+            &format!("context = \"personal\"\n{CREATED}{project}"),
+        );
+        (env, id)
+    }
+
+    const GO_OWNER: &str = "[[toolchains]]\nid = \"go\"\nsource = \"owner\"\n";
+    const RUST_OWNER: &str = "[[toolchains]]\nid = \"rust\"\nsource = \"owner\"\n";
+
+    #[tokio::test(start_paused = true)]
+    async fn a_toolchain_that_verifies_is_ready_and_nothing_is_installed() {
+        let (env, id) = tc_env(GO_OWNER, "", &[], |_, _, _| 0, |_, _| (1, "no".into()));
+        run_once(&env).await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        assert_eq!(
+            tc_calls(&env),
+            [Tc::List, Tc::Verify("go".into(), String::new())]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_home_toolchain_is_installed_then_verified_again() {
+        let (env, id) = tc_env(
+            GO_OWNER,
+            "",
+            &[],
+            |_, _, n| if n == 1 { 1 } else { 0 },
+            |_, _| (0, "installed go 1.99".into()),
+        );
+        run_once(&env).await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        let g = String::new();
+        assert_eq!(
+            tc_calls(&env),
+            [
+                Tc::List,
+                Tc::Verify("go".into(), g.clone()),
+                Tc::Install("go".into(), g.clone()),
+                Tc::Verify("go".into(), g)
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_install_leaves_a_comment_and_the_run_goes_on() {
+        let (env, id) = tc_env(
+            GO_OWNER,
+            "",
+            &[],
+            |_, _, _| 1,
+            |_, _| (5, "downloading\nchecksum mismatch for go.tgz".into()),
+        );
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        let n = notes(&t, "installing go failed");
+        assert_eq!(n.len(), 1, "{:#?}", t.history);
+        assert!(n[0].contains("checksum mismatch for go.tgz"), "{}", n[0]);
+        assert!(
+            n[0].contains("osh group go may be closed in this sandbox"),
+            "{}",
+            n[0]
+        );
+        assert!(n[0].contains("Ctrl-]"), "{}", n[0]);
+        // The agent still ran.
+        assert!(cmds(&env).iter().any(|c| matches!(c, Cmd::Agent(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_install_that_does_not_verify_afterwards_says_so() {
+        let (env, id) = tc_env(GO_OWNER, "", &[], |_, _, _| 1, |_, _| (0, String::new()));
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview);
+        assert_eq!(notes(&t, "go does not run after its install").len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_marker_adds_the_toolchain_with_a_comment() {
+        let (env, id) = tc_env(
+            "",
+            "go.mod\nbuild.zig.zon\n",
+            &[],
+            |_, _, _| 0,
+            |_, _| (1, "".into()),
+        );
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        let f = file_of(&env);
+        let ids: Vec<&str> = f.toolchains.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["go", "zig"]);
+        assert!(
+            f.toolchains
+                .iter()
+                .all(|t| t.source == millhouse::toolchains::Source::Detected)
+        );
+        assert_eq!(
+            notes(&t, "found zig")[0],
+            "comment: runner: found zig (build.zig.zon); added to app's toolchains"
+        );
+        assert_eq!(notes(&t, "found go").len(), 1);
+        // Both are checked in the same run.
+        let calls = tc_calls(&env);
+        assert!(calls.contains(&Tc::Verify("go".into(), String::new())));
+        assert!(calls.contains(&Tc::Verify("zig".into(), String::new())));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ignored_toolchain_is_not_added_back() {
+        let (env, id) = tc_env(
+            "ignored = [\"go\"]\n",
+            "go.mod\n",
+            &[],
+            |_, _, _| 0,
+            |_, _| (1, "".into()),
+        );
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview);
+        assert!(file_of(&env).toolchains.is_empty());
+        assert!(notes(&t, "found").is_empty());
+        assert_eq!(tc_calls(&env), [Tc::List]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_strong_image_toolchain_that_fails_blocks_the_ticket_with_no_try_spent() {
+        let (env, id) = tc_env(RUST_OWNER, "", &[], |_, _, _| 1, |_, _| (1, "".into()));
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::Blocked, "{:#?}", t.history);
+        assert_eq!(t.blocked_kind.as_deref(), Some("toolchain_image"));
+        assert_eq!(
+            blocked_reason(&t),
+            "app needs a new image for rust: cargo needs a C linker (cc), which needs root"
+        );
+        assert!(notes(&t, ROADBLOCK).is_empty());
+        // Nothing was installed and the agent never ran.
+        assert!(!tc_calls(&env).iter().any(|c| matches!(c, Tc::Install(..))));
+        assert_eq!(cmds(&env), [Cmd::Prepare]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_detected_top_folder_image_toolchain_blocks_too() {
+        let (env, id) = tc_env("", "Cargo.toml\n", &[], |_, _, _| 1, |_, _| (1, "".into()));
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.blocked_kind.as_deref(), Some("toolchain_image"));
+        assert!(notes(&t, "found rust").len() == 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_weak_image_toolchain_never_blocks() {
+        let (env, id) = tc_env(
+            "",
+            "svc/Cargo.toml\n",
+            &[],
+            |_, _, _| 1,
+            |_, _| (1, "".into()),
+        );
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview, "{:#?}", t.history);
+        let f = file_of(&env);
+        assert_eq!(f.toolchains[0].found_in, ["svc/Cargo.toml"]);
+        let n = notes(&t, "found rust");
+        assert_eq!(n.len(), 1);
+        assert!(
+            n[0].contains("below the top folder") && n[0].contains("suggest"),
+            "{}",
+            n[0]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_weak_home_toolchain_is_installed_as_usual() {
+        let (env, id) = tc_env(
+            "",
+            "svc/go.mod\n",
+            &[],
+            |_, _, n| if n == 1 { 1 } else { 0 },
+            |_, _| (0, String::new()),
+        );
+        run_once(&env).await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        assert!(
+            tc_calls(&env)
+                .iter()
+                .any(|c| matches!(c, Tc::Install(i, _) if i == "go"))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pin_file_gives_the_version_to_verify_and_install() {
+        let (env, id) = tc_env(
+            "",
+            "build.zig.zon\n.nvmrc\npackage.json\n",
+            &[
+                (
+                    "build.zig.zon",
+                    ".{\n    .name = \"x\",\n    .minimum_zig_version = \"0.14.0\",\n}",
+                ),
+                (".nvmrc", "v22\n"),
+            ],
+            |_, _, n| if n == 1 { 1 } else { 0 },
+            |_, _| (0, String::new()),
+        );
+        run_once(&env).await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        let calls = tc_calls(&env);
+        for (i, v) in [("zig", "0.14.0"), ("node", "22")] {
+            assert!(calls.contains(&Tc::Verify(i.into(), v.into())), "{calls:?}");
+            assert!(
+                calls.contains(&Tc::Install(i.into(), v.into())),
+                "{calls:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pin_that_fails_the_pattern_is_ignored_with_a_comment() {
+        let (env, id) = tc_env(
+            "",
+            ".nvmrc\npackage.json\n",
+            &[(".nvmrc", "lts/*\n")],
+            |_, _, _| 0,
+            |_, _| (0, String::new()),
+        );
+        run_once(&env).await;
+        let t = ticket(&env, &id);
+        assert_eq!(t.status, Status::InReview);
+        assert_eq!(
+            notes(&t, "ignoring the version in .nvmrc").len(),
+            1,
+            "{:#?}",
+            t.history
+        );
+        assert!(tc_calls(&env).contains(&Tc::Verify("node".into(), String::new())));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_listing_that_fails_leaves_the_stored_list_and_the_run_goes_on() {
+        let seen = Arc::new(Mutex::new(vec![]));
+        let s2 = seen.clone();
+        let env = sim(&[], move |c| match c {
+            Cmd::Tc(Tc::List) => (2, "cd: no such directory".into()),
+            Cmd::Tc(t) => {
+                s2.lock().unwrap().push(t.clone());
+                (0, String::new())
+            }
+            _ => (0, String::new()),
+        });
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        project_file(
+            &env,
+            "app",
+            &format!("context = \"personal\"\n{CREATED}{GO_OWNER}"),
+        );
+        run_once(&env).await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [Tc::Verify("go".into(), String::new())]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_projects_list_shows_ready_once_the_sandbox_verified_it() {
+        // Its own project name: the ready map is process-wide.
+        let env = sim(&[], passing());
+        let t = env
+            .store
+            .create(
+                NewTicket {
+                    title: "Fix".into(),
+                    project: "rdy".into(),
+                    tags: vec![],
+                    description: "x".into(),
+                    priority: Some(Priority::Normal),
+                },
+                "owner",
+            )
+            .unwrap();
+        env.store.queue(&t.id, "owner").unwrap();
+        project_file(
+            &env,
+            "rdy",
+            &format!("context = \"personal\"\n{CREATED}{GO_OWNER}"),
+        );
+        let sandbox = millhouse::runner::sandbox_name(Context::Personal, "rdy");
+        assert!(!millhouse::toolchains::ready::of(&sandbox).contains("go"));
+        run_once(&env).await;
+        assert_eq!(ticket(&env, &t.id).status, Status::InReview);
+        assert!(millhouse::toolchains::ready::of(&sandbox).contains("go"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_project_with_nothing_found_and_nothing_listed_asks_one_question() {
+        let env = sim(&[], passing());
+        let id = queued(&env, Priority::Normal, Context::Personal);
+        run_once(&env).await;
+        assert_eq!(ticket(&env, &id).status, Status::InReview);
+        assert_eq!(tc_calls(&env), [Tc::List]);
+    }
 }
 
 // ---- Task 5: screenshots into attachments ----
@@ -3983,7 +4379,12 @@ fn script_screenshots(fake: &FakeTransport, lines: &str, content: &[u8]) {
     fake.script("sandbox_apply", vec![Ok(json!({"name": "x"}))]);
     fake.script(
         "sandbox_exec",
-        vec![job("j-prepare"), Ok(listing(lines)), job("j-shot")],
+        vec![
+            job("j-prepare"),
+            result_file(""),
+            Ok(listing(lines)),
+            job("j-shot"),
+        ],
     );
     fake.script("job_status", vec![running(), exited(0)]);
     fake.sim().auto_all(done());
@@ -4130,7 +4531,12 @@ async fn requeued_run_does_not_collide_with_earlier_screenshots() {
     env.store.queue(&id, "owner").unwrap();
     env.fake.script(
         "sandbox_exec",
-        vec![job("j-prepare"), Ok(listing("9\ta.png\n")), job("j-shot")],
+        vec![
+            job("j-prepare"),
+            result_file(""),
+            Ok(listing("9\ta.png\n")),
+            job("j-shot"),
+        ],
     );
     run_once(&env).await;
 

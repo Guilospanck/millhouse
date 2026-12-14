@@ -56,6 +56,8 @@ pub const REASON_MAX_CHARS: usize = 500;
 pub const REFUSAL_MAX_CHARS: usize = 2000;
 /// Job output fetched for a failure reason; at least `REASON_MAX_CHARS` chars of UTF-8.
 const TAIL_BYTES: usize = REASON_MAX_CHARS * 4;
+/// How long one toolchain install may run in the sandbox (downloads included).
+const TOOLCHAIN_INSTALL_SECS: u64 = 1200;
 /// Consecutive transient errors double the wait between polls up to `2^MAX_BACKOFF_STEPS`
 /// poll intervals.
 const MAX_BACKOFF_STEPS: u32 = 4;
@@ -407,6 +409,27 @@ fn slug(project: &str) -> String {
 
 /// The longest sandbox name the OpenShell gateway accepts.
 pub const SANDBOX_NAME_MAX: usize = 19;
+
+/// The comment for a toolchain a run's detection added to `project`.
+fn found_note(project: &str, a: &crate::toolchains::Added) -> String {
+    let places = a.found_in.join(", ");
+    let image = crate::toolchains::entry(a.id)
+        .is_some_and(|e| e.install == crate::toolchains::Install::Image);
+    match (a.strong, image) {
+        (true, _) => format!(
+            "runner: found {} ({places}); added to {project}'s toolchains",
+            a.id
+        ),
+        (false, true) => format!(
+            "runner: found {} ({places}) below the top folder; added as a suggestion (it needs a new image): the run goes on without it",
+            a.id
+        ),
+        (false, false) => format!(
+            "runner: found {} ({places}) below the top folder; added to {project}'s toolchains",
+            a.id
+        ),
+    }
+}
 
 /// `prefix` followed by the start of `detail`, at most `REFUSAL_MAX_CHARS` chars in all:
 /// for osh's messages, whose steps come first. The prefix is kept whole when it fits.
@@ -4227,9 +4250,243 @@ impl<T: OshTransport> Runner<T> {
                         sess.as_ref(),
                     )
                     .await?;
-                self.end_exec(id, plan, &job, Some(started)).await
+                self.end_exec(id, plan, &job, Some(started)).await?;
+                // The clone is there: find what the project needs and make it work.
+                if step.phase == Phase::Prepare {
+                    self.toolchains_step(id, sandbox, plan, argv.get(4)).await?;
+                }
+                Ok(())
             }
         }
+    }
+
+    /// `prepare`'s toolchain check, after the clone (see "When toolchains are detected"
+    /// and "What happens when a sandbox opens" of the design). Lists the marker files of
+    /// the ticket's worktree and adds the toolchains the project lacks (a comment says so);
+    /// then, for each toolchain of the sandbox, verifies it, installs a `$HOME` one that
+    /// fails, and blocks the ticket (`toolchain_image`, no try spent) when an image
+    /// toolchain the owner chose, or found in the top folder, does not work. A failed
+    /// listing or install is a comment, never a stop. Without a readable project file the
+    /// step does nothing.
+    async fn toolchains_step(
+        &self,
+        id: &str,
+        sandbox: &str,
+        plan: &SavedPlan,
+        project: Option<&String>,
+    ) -> Result<(), StepFail> {
+        use crate::toolchains as tcs;
+        let (Some(project), Some(dir)) = (project, self.inner.projects_dir.as_deref()) else {
+            return Ok(());
+        };
+        let Ok((name, _)) = self.project_file(project) else {
+            return Ok(());
+        };
+        let osh = &self.inner.osh;
+        let paths = match osh
+            .exec_wait(sandbox, &tcs::list_argv(&plan.project_dir))
+            .await
+        {
+            Ok(r) if r.exit_code == 0 => tcs::parse_list(&r.stdout),
+            Ok(r) => {
+                eprintln!(
+                    "millhouse: runner: {id}: cannot list the marker files (exit {}): {}",
+                    r.exit_code,
+                    reason("", r.stderr.trim())
+                );
+                vec![]
+            }
+            Err(e) => {
+                eprintln!("millhouse: runner: {id}: cannot list the marker files: {e}");
+                vec![]
+            }
+        };
+        let found = tcs::detect(&paths);
+        if !found.is_empty() {
+            match crate::projects::add_detected(dir, &name, &found) {
+                Ok(added) => {
+                    for a in added {
+                        self.comment(id, &found_note(&name, &a)).await;
+                    }
+                }
+                Err(e) => eprintln!("millhouse: runner: {id}: cannot add toolchains: {e}"),
+            }
+        }
+        // The project as it is now: its own list says which matches are strong.
+        let Ok((_, file)) = self.project_file(project) else {
+            return Ok(());
+        };
+        let mut blockers: Vec<&'static tcs::Entry> = vec![];
+        for tid in self.sandbox_needs(sandbox).ids {
+            let Some(e) = tcs::entry(tid) else { continue };
+            let pin = self.pin_of(id, sandbox, plan, e, &paths).await;
+            let verify = tcs::verify_argv(e, pin.as_deref());
+            let ok = match osh.exec_wait(sandbox, &verify).await {
+                Ok(r) => r.exit_code == 0,
+                Err(err) => {
+                    // Not known: leave the state as it was and go on.
+                    eprintln!("millhouse: runner: {id}: cannot check {tid}: {err}");
+                    continue;
+                }
+            };
+            tcs::ready::set(sandbox, tid, ok);
+            if ok {
+                continue;
+            }
+            match e.install {
+                tcs::Install::Home => {
+                    self.install_toolchain(id, sandbox, e, pin.as_deref())
+                        .await?;
+                }
+                tcs::Install::Image => {
+                    // A match found only in a subfolder (or by another project of a
+                    // shared sandbox) is a suggestion: it never blocks.
+                    if file
+                        .toolchains
+                        .iter()
+                        .any(|t| t.id == tid && tcs::is_strong(t))
+                    {
+                        blockers.push(e);
+                    }
+                }
+            }
+        }
+        if blockers.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<&str> = blockers.iter().map(|e| e.id).collect();
+        let whys: Vec<&str> = blockers.iter().map(|e| e.why).collect();
+        Err(StepFail::Fatal(End::Tagged(
+            format!(
+                "{name} needs a new image for {}: {}",
+                ids.join(", "),
+                whys.join("; ")
+            ),
+            tcs::IMAGE_KIND,
+        )))
+    }
+
+    /// The version `e`'s pin file names in the worktree's top folder, when `e` is installed
+    /// in `$HOME` and the file is there. A version that fails the strict pattern is
+    /// ignored with a comment.
+    async fn pin_of(
+        &self,
+        id: &str,
+        sandbox: &str,
+        plan: &SavedPlan,
+        e: &crate::toolchains::Entry,
+        paths: &[String],
+    ) -> Option<String> {
+        use crate::toolchains as tcs;
+        if e.install != tcs::Install::Home {
+            return None;
+        }
+        let file = e.pin_file.iter().find(|f| paths.iter().any(|p| p == *f))?;
+        let r = self
+            .inner
+            .osh
+            .exec_wait(sandbox, &tcs::pin_argv(&plan.project_dir, file))
+            .await
+            .ok()
+            .filter(|r| r.exit_code == 0)?;
+        if tcs::pin_refused(e.id, file, &r.stdout) {
+            self.comment(
+                id,
+                &format!(
+                    "runner: ignoring the version in {file}: it is not a plain version number; {} is installed at its latest release",
+                    e.label
+                ),
+            )
+            .await;
+        }
+        tcs::parse_pin(e.id, file, &r.stdout)
+    }
+
+    /// Installs `$HOME` toolchain `e` (its script runs as the sandbox's own user, the
+    /// version is an argument) and verifies it again. A failure is a comment; only the
+    /// owner moving the ticket stops the run.
+    async fn install_toolchain(
+        &self,
+        id: &str,
+        sandbox: &str,
+        e: &crate::toolchains::Entry,
+        pin: Option<&str>,
+    ) -> Result<(), StepFail> {
+        use crate::toolchains as tcs;
+        let Some(argv) = tcs::install_argv(e.id, pin) else {
+            return Ok(());
+        };
+        let hint = match e.group {
+            Some(g) => format!(
+                "the osh group {g} may be closed in this sandbox (osh dashboard, Ctrl-]), or the release has moved"
+            ),
+            None => "the release may have moved".to_string(),
+        };
+        let fail = |what: String, tail: String| {
+            let tail = tail.trim();
+            reason_with_hint(
+                &format!("runner: installing {} failed ({what}): {tail}", e.id),
+                &hint,
+            )
+        };
+        let job = match self
+            .inner
+            .osh
+            .exec_start(sandbox, &argv, Some(TOOLCHAIN_INSTALL_SECS))
+            .await
+        {
+            Ok(j) => j,
+            Err(err) => {
+                self.comment(id, &fail("could not start".into(), err.to_string()))
+                    .await;
+                return Ok(());
+            }
+        };
+        let info = match self.wait_job(id, &job).await {
+            Followed::Moved => {
+                self.cancel(&job).await;
+                return Err(StepFail::Fatal(End::Cancelled));
+            }
+            Followed::Failed(err, _) => {
+                self.comment(id, &fail("cannot follow it".into(), err.to_string()))
+                    .await;
+                return Ok(());
+            }
+            Followed::Ended(info, _) => info,
+        };
+        if !(info.state == JobState::Exited && info.exit_code == Some(0)) {
+            let what = match (info.state, info.exit_code) {
+                (JobState::Exited, Some(c)) => format!("exit code {c}"),
+                (JobState::Cancelled, _) => "cancelled".into(),
+                _ => "lost".into(),
+            };
+            let tail = match self.inner.osh.job_tail(&job, TAIL_BYTES).await {
+                Ok(t) => t,
+                Err(err) => format!("(no output: {err})"),
+            };
+            self.comment(id, &fail(what, tail)).await;
+            return Ok(());
+        }
+        let again = self
+            .inner
+            .osh
+            .exec_wait(sandbox, &tcs::verify_argv(e, pin))
+            .await;
+        match again {
+            Ok(r) if r.exit_code == 0 => tcs::ready::set(sandbox, e.id, true),
+            _ => {
+                self.comment(
+                    id,
+                    &format!(
+                        "runner: {} does not run after its install ({}): the agent may have to set it up itself",
+                        e.id,
+                        e.verify.join(" && ")
+                    ),
+                )
+                .await;
+            }
+        }
+        Ok(())
     }
 
     /// At an interactive run's start, before `prepare` (which removes a new run's event

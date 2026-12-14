@@ -214,6 +214,9 @@ if [ ""#,
 /// The tmux server keeps the environment it started with, and osh swaps a renewed GitHub
 /// token into new programs only, so the script (a new program) first gives the server its
 /// own `GITHUB_TOKEN`. The value is osh's stand-in, never the token itself.
+/// The sandbox's toolchains file (`~/.millhouse/toolchains.env`) is sourced when there is
+/// one: the session gets its `PATH` (`-e`), and the other variables it exports are given to
+/// the tmux server's environment like the token (names only from the `export NAME=` lines).
 pub const START_SCRIPT: &str = concat!(
     "set -eu\n",
     check_ticket!("$3"),
@@ -226,9 +229,17 @@ case "$5" in
 esac
 if tmux has-session -t "=$1" 2>/dev/null; then echo alive; exit 0; fi
 t=$(printenv GITHUB_TOKEN || true); if [ -n "$t" ]; then tmux set-environment -g GITHUB_TOKEN "$t" 2>/dev/null || true; fi
+f="$HOME/.millhouse/toolchains.env"
+if [ -f "$f" ]; then
+  . "$f" || true
+  for v in $(sed -n 's/^export \([A-Z_][A-Z0-9_]*\)=.*/\1/p' "$f" | sort -u); do
+    [ "$v" = PATH ] && continue
+    w=$(printenv "$v" || true); if [ -n "$w" ]; then tmux set-environment -g "$v" "$w" 2>/dev/null || true; fi
+  done
+fi
 id=$1 wt=$2 dir=$3 uuid=$4
 shift 5
-tmux new-session -d -s "$id" -x 200 -y 50 -c "$wt" -e MILLHOUSE_TICKET_DIR="$dir" -- claude "$how" "$uuid" --dangerously-skip-permissions --settings /sandbox/.millhouse/session-settings.json --mcp-config /sandbox/.millhouse/mcp.json --plugin-dir /sandbox/.millhouse/plugin "$@"
+tmux new-session -d -s "$id" -x 200 -y 50 -c "$wt" -e MILLHOUSE_TICKET_DIR="$dir" -e PATH="$PATH" -- claude "$how" "$uuid" --dangerously-skip-permissions --settings /sandbox/.millhouse/session-settings.json --mcp-config /sandbox/.millhouse/mcp.json --plugin-dir /sandbox/.millhouse/plugin "$@"
 tmux set-option -t "=$id:" window-size latest
 echo started
 "#
@@ -995,17 +1006,23 @@ mod tests {
                 .to_string()
         }
 
-        /// Runs `argv` (an `sh -c SCRIPT sh …` argv) with `/sandbox` moved to the root.
-        fn run(&self, argv: &[String], has: i32) -> std::process::Output {
-            let root = self.root();
-            let path = format!(
+        /// The `PATH` the scripts run with.
+        fn path(&self) -> String {
+            format!(
                 "{}:{}",
                 self.tmp.path().join("bin").display(),
                 std::env::var("PATH").unwrap_or_default()
-            );
+            )
+        }
+
+        /// Runs `argv` (an `sh -c SCRIPT sh …` argv) with `/sandbox` moved to the root,
+        /// which is also `$HOME`.
+        fn run(&self, argv: &[String], has: i32) -> std::process::Output {
+            let root = self.root();
             std::process::Command::new(&argv[0])
                 .args(argv[1..].iter().map(|a| a.replace("/sandbox", &root)))
-                .env("PATH", path)
+                .env("PATH", self.path())
+                .env("HOME", &root)
                 .env("LOG", self.tmp.path().join("tmux.log"))
                 .env("STUB_HAS", has.to_string())
                 .output()
@@ -1064,6 +1081,8 @@ mod tests {
                 "/sandbox/tickets/p-T-0007/repo",
                 "-e",
                 "MILLHOUSE_TICKET_DIR=/sandbox/tickets/p-T-0007",
+                "-e",
+                &format!("PATH={}", sh.path()),
                 "--",
                 "claude",
                 "--session-id",
@@ -1095,7 +1114,7 @@ mod tests {
             None,
         );
         assert!(sh.run(&r, 1).status.success());
-        assert_eq!(sh.tmux_calls()[5][14..16], ["--resume", UUID]);
+        assert_eq!(sh.tmux_calls()[5][16..18], ["--resume", UUID]);
         // Bad values never reach tmux.
         let n = sh.tmux_calls().len();
         for (ticket, dir, uuid, how) in [
@@ -1123,6 +1142,43 @@ mod tests {
 
     fn sh_argv(script: &str, args: &[&str]) -> Vec<String> {
         sh(script, args)
+    }
+
+    #[test]
+    fn start_script_sources_the_toolchains_file() {
+        let sh = ShFixture::new();
+        std::fs::create_dir(sh.tmp.path().join("sandbox/.millhouse")).unwrap();
+        std::fs::write(
+            sh.tmp.path().join("sandbox/.millhouse/toolchains.env"),
+            "PATH=\"/sandbox/.local/go/bin:$PATH\"\nexport PATH\nexport CGO_ENABLED=0\nexport GOTOOLCHAIN=auto\n",
+        )
+        .unwrap();
+        let a = start_argv("p-T-0007", &tf(), UUID, Start::New, &budget(), None);
+        let out = sh.run(&a, 1);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let calls = sh.tmux_calls();
+        let new = calls.iter().find(|c| c[0] == "new-session").unwrap();
+        let at = new.iter().position(|a| a.starts_with("PATH=")).unwrap();
+        assert_eq!(new[at - 1], "-e");
+        assert_eq!(
+            new[at],
+            format!("PATH=/sandbox/.local/go/bin:{}", sh.path())
+        );
+        // The other variables go to the tmux server, PATH does not.
+        let set: Vec<&Vec<String>> = calls.iter().filter(|c| c[0] == "set-environment").collect();
+        assert!(
+            set.iter().any(|c| c[2..] == ["CGO_ENABLED", "0"]),
+            "{set:?}"
+        );
+        assert!(
+            set.iter().any(|c| c[2..] == ["GOTOOLCHAIN", "auto"]),
+            "{set:?}"
+        );
+        assert!(!set.iter().any(|c| c[2] == "PATH"), "{set:?}");
     }
 
     #[test]

@@ -1,0 +1,18 @@
+# Toolchains: manual checks
+
+Run these by hand against a real sandbox and a real GitHub repository. Automated tests use fakes (an osh simulator, install scripts run against a stand-in `curl`), so these checks are the only proof that the downloads, the checksums and the sandbox's own shells work end to end.
+
+Before you start: `millhouse serve` is running, osh's MCP server is on, `millhouse tui` runs in a terminal. The checks for the image flow (a new image, `build and move`, `delete and recreate`) come with the pieces that build it.
+
+- [ ] 1. Add an existing Zig repository (a `build.zig.zon` in the top folder). Expected: `zig` is found from `build.zig.zon`, shown in the project list and in the `T` box with the state `home`.
+- [ ] 2. Queue a ticket of that project. Expected: the ticket's history has no install failure; Zig is installed under `/sandbox/.local/zig` (`/sandbox/.local/zig/.mh-version` holds the version), `zig version` works in the agent's session and in a playbook command step (`run = "zig version"`), the `T` box shows `ready`, and the sandbox's image did not change. Queue a second ticket: its history has no install comment and `/sandbox/.local/zig/.mh-version` does not change (the run only verifies).
+- [ ] 3. On that project, merge a ticket that adds a `go.mod` (top folder), then queue another ticket. Expected: the new ticket's history has `runner: found go (go.mod); added to <project>'s toolchains`; Go is installed under `/sandbox/.local/go`; `go env GOTOOLCHAIN CGO_ENABLED` prints `auto` and `0` in the agent's session; a `go.mod` naming an older release builds with that release (`go version` inside the module after a `go build`).
+- [ ] 4. A `go.mod` only in a subfolder (for example `svc/go.mod`) of a project without Go. Expected: Go is added and installed as usual, with the comment `found go (svc/go.mod) below the top folder; added to <project>'s toolchains`.
+- [ ] 5. A `Cargo.toml` only in a subfolder of a project without Rust (and no image with a linker). Expected: `rust` is added as a suggestion (the `T` box shows `suggested`), the ticket's history says the run goes on without it, and the ticket runs (never blocks).
+- [ ] 6. A `Cargo.toml` in the top folder of a project whose sandbox has no `cc` or `cargo`. Expected: the ticket blocks with kind `toolchain_image` (the board marks it, no try spent) and the reason `<project> needs a new image for rust: cargo needs a C linker (cc), which needs root`; the agent never starts. (The answer, a new image, comes with the image flow.)
+- [ ] 7. Break an install on purpose: close the `go` group in the osh dashboard (Ctrl-]) for that sandbox, or run with the network off, and queue a ticket of a Go project. Expected: the ticket's history gets `runner: installing go failed (...)` with the script's last lines and the hint about the osh group, and the run goes on to the agent.
+- [ ] 8. A `.nvmrc` with `lts/*` (not a plain version) in a Node project whose image has another Node. Expected: the history says the version in `.nvmrc` is ignored and the latest release is used; nothing from the file reached a shell. A `.nvmrc` with `20` on a Node 24 image: Node 20 is installed under `/sandbox/.local/node` and `node --version` prints `v20.…` in the session.
+- [ ] 9. Restart check: a session started before a toolchain was added keeps its old `PATH`; after `renew_session` (or the next step's session) `echo $PATH` shows `/sandbox/.local/...`.
+- [ ] 10. Search a ticket's history and the server log for a download URL or version text taken from the repository: none appears except the marker file names in the `found ...` comments.
+
+Record the result of each check here, with the date and the osh version.

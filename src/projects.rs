@@ -136,6 +136,23 @@ pub fn read_project(dir: &Path, name: &str) -> Result<Option<ProjectFile>, Strin
     })
 }
 
+/// Adds the toolchains of `found` that project `name` lacks and has not ignored, as
+/// `detected` (a run's detection). Returns what was added; nothing is written when nothing
+/// was. Read and written without the registry's lock: a write by the owner in between is
+/// lost at worst, and the next run finds the toolchain again.
+pub fn add_detected(
+    dir: &Path,
+    name: &str,
+    found: &[toolchains::Found],
+) -> Result<Vec<toolchains::Added>, String> {
+    let mut f = read_project(dir, name)?.ok_or_else(|| format!("no project named {name}"))?;
+    let added = toolchains::merge_detected(&mut f.toolchains, &f.ignored, found);
+    if !added.is_empty() {
+        write_project(dir, name, &f).map_err(|e| e.to_string())?;
+    }
+    Ok(added)
+}
+
 pub fn write_project(dir: &Path, name: &str, p: &ProjectFile) -> io::Result<()> {
     if !valid_name(name) {
         return Err(io::Error::new(
@@ -420,7 +437,11 @@ fn file_entry(
         .or_else(|| template_url(contexts, f.context, &name));
     ProjectEntry {
         context: Some(f.context),
-        toolchains: toolchains::views(&f.toolchains, f.image.is_some()),
+        toolchains: toolchains::views_ready(
+            &f.toolchains,
+            f.image.is_some(),
+            &toolchains::ready::of(&crate::runner::sandbox_name(f.context, &name)),
+        ),
         context_image: contexts
             .get(context_key(f.context))
             .map(|c| c.image.clone()),
@@ -1208,7 +1229,11 @@ impl Projects {
     fn project_info(&self, name: &str, f: &ProjectFile) -> ToolchainsInfo {
         ToolchainsInfo {
             project: name.to_string(),
-            toolchains: toolchains::views(&f.toolchains, f.image.is_some()),
+            toolchains: toolchains::views_ready(
+                &f.toolchains,
+                f.image.is_some(),
+                &toolchains::ready::of(&crate::runner::sandbox_name(f.context, name)),
+            ),
             catalog: toolchains::catalog_rows(),
             image: f.image.clone(),
             context_image: self
@@ -1393,6 +1418,30 @@ mod tests {
             toml::from_str("repo_url_template = \"https://github.com/Guilospanck/{project}.git\"")
                 .unwrap(),
         )])
+    }
+
+    #[test]
+    fn a_runs_detection_is_written_to_the_project_file_once() {
+        let d = tempfile::tempdir().unwrap();
+        let mut f = pf();
+        f.ignored = vec!["node".into()];
+        write_project(d.path(), "bob", &f).unwrap();
+        let found = toolchains::detect(&["build.zig.zon", "package.json", "svc/go.mod"]);
+        let added = add_detected(d.path(), "bob", &found).unwrap();
+        assert_eq!(
+            added.iter().map(|a| a.id).collect::<Vec<_>>(),
+            ["go", "zig"]
+        );
+        let back = read_project(d.path(), "bob").unwrap().unwrap();
+        assert_eq!(back.ignored, ["node"]);
+        assert_eq!(back.toolchains.len(), 2);
+        assert!(
+            back.toolchains
+                .iter()
+                .all(|t| t.source == toolchains::Source::Detected)
+        );
+        assert!(add_detected(d.path(), "bob", &found).unwrap().is_empty());
+        assert!(add_detected(d.path(), "nobody", &found).is_err());
     }
 
     #[test]

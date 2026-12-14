@@ -32,6 +32,8 @@ pub struct Entry {
     pub verify: &'static [&'static str],
     /// The apt packages of an image entry.
     pub apt: &'static [&'static str],
+    /// Why an image entry needs a new image, for the block's reason.
+    pub why: &'static str,
 }
 
 /// A bare `Makefile` is not a marker: too many repositories have one. `swift` is never an
@@ -46,6 +48,7 @@ pub const CATALOG: &[Entry] = &[
         group: Some("go"),
         verify: &["go version"],
         apt: &[],
+        why: "",
     },
     Entry {
         id: "zig",
@@ -56,6 +59,7 @@ pub const CATALOG: &[Entry] = &[
         group: Some("zig"),
         verify: &["zig version"],
         apt: &[],
+        why: "",
     },
     Entry {
         id: "node",
@@ -66,6 +70,7 @@ pub const CATALOG: &[Entry] = &[
         group: Some("node"),
         verify: &["node --version"],
         apt: &[],
+        why: "",
     },
     Entry {
         id: "python",
@@ -76,6 +81,7 @@ pub const CATALOG: &[Entry] = &[
         group: Some("python"),
         verify: &["python3 --version"],
         apt: &[],
+        why: "",
     },
     Entry {
         id: "rust",
@@ -86,6 +92,7 @@ pub const CATALOG: &[Entry] = &[
         group: Some("rust"),
         verify: &["cargo --version && cc --version"],
         apt: &["build-essential", "pkg-config"],
+        why: "cargo needs a C linker (cc), which needs root",
     },
     Entry {
         id: "c",
@@ -96,6 +103,7 @@ pub const CATALOG: &[Entry] = &[
         group: None,
         verify: &["cc --version", "cmake --version"],
         apt: &["build-essential", "cmake", "pkg-config"],
+        why: "a C compiler and cmake need root to install",
     },
 ];
 
@@ -203,6 +211,16 @@ pub fn valid_version(v: &str) -> bool {
 /// The version a pin file names, if it names one that [`valid_version`] accepts. `None` for
 /// "no pin": the latest stable release is installed.
 pub fn parse_pin(id: &str, file: &str, text: &str) -> Option<String> {
+    raw_pin(id, file, text).filter(|v| valid_version(v))
+}
+
+/// Whether a pin file names a version that [`valid_version`] refuses (it is then ignored,
+/// with a comment on the ticket).
+pub fn pin_refused(id: &str, file: &str, text: &str) -> bool {
+    raw_pin(id, file, text).is_some_and(|v| !valid_version(&v))
+}
+
+fn raw_pin(id: &str, file: &str, text: &str) -> Option<String> {
     let raw = match (id, file) {
         ("node", _) => text
             .lines()
@@ -219,7 +237,7 @@ pub fn parse_pin(id: &str, file: &str, text: &str) -> Option<String> {
         ("rust", "rust-toolchain.toml") => quoted_after(text, "channel")?,
         _ => return None,
     };
-    valid_version(&raw).then_some(raw)
+    Some(raw)
 }
 
 /// The first `"..."` after `key =` or `key  =` on a line of `text`.
@@ -280,12 +298,26 @@ pub struct ToolchainView {
 }
 
 pub fn views(list: &[ProjectToolchain], has_image: bool) -> Vec<ToolchainView> {
+    views_ready(list, has_image, &Default::default())
+}
+
+/// As [`views`], with `ready` the ids a run's check found working in the sandbox
+/// (see [`ready`]): those show `ready`.
+pub fn views_ready(
+    list: &[ProjectToolchain],
+    has_image: bool,
+    ready: &std::collections::BTreeSet<String>,
+) -> Vec<ToolchainView> {
     list.iter()
         .map(|t| ToolchainView {
             id: t.id.clone(),
             source: t.source,
             found_in: t.found_in.clone(),
-            state: state_of(t, has_image),
+            state: if ready.contains(&t.id) {
+                State::Ready
+            } else {
+                state_of(t, has_image)
+            },
         })
         .collect()
 }
@@ -433,6 +465,348 @@ pub fn apply_ids(
     c
 }
 
+// ---- At run time: what `prepare` asks the sandbox ----
+
+/// Where the sandbox keeps the lines every command and session sources.
+pub const ENV_FILE: &str = "$HOME/.millhouse/toolchains.env";
+
+/// The `kind` of the ticket block for a toolchain that needs a new image.
+pub const IMAGE_KIND: &str = "toolchain_image";
+
+/// Positional arguments: $1 the folder to list, then the file names to look for (from the
+/// catalog, never from the repository). Prints each match as a path relative to the
+/// folder, up to three levels deep, skipping [`SKIPPED`] folders and `.git`.
+pub const LIST_SCRIPT: &str = r#"cd "$1" || exit 2
+shift
+args=""
+for n in "$@"; do args="$args -o -name $n"; done
+find . -maxdepth 3 \( -name node_modules -o -name vendor -o -name third_party -o -name .git \) -prune -o -type f \( -name .mh-none$args \) -print
+"#;
+
+/// Positional arguments: $1 the folder, $2 the pin file's name (from the catalog). Prints
+/// the file's first 4 KiB.
+pub const PIN_SCRIPT: &str = r#"cd "$1" && head -c 4096 -- "$2""#;
+
+/// Positional arguments: $1 the verify command (from the catalog), $2 the pinned version
+/// or empty, $3 the toolchain id. Exit 0 when the command works with the toolchains file
+/// sourced and, when a version is pinned, the tool is that version.
+pub const VERIFY_SCRIPT: &str = r#"{ [ -f "$HOME/.millhouse/toolchains.env" ] && . "$HOME/.millhouse/toolchains.env"; true; } && sh -c "$1" >/dev/null 2>&1 || exit 1
+[ -n "$2" ] || exit 0
+case "$3" in
+  node) v=$(node --version 2>/dev/null) || exit 1
+    case "$v" in "v$2"|"v$2".*) exit 0;; esac; exit 1;;
+  python) v=$(python3 --version 2>&1) || exit 1
+    case "$v" in "Python $2"|"Python $2".*) exit 0;; esac
+    uv python find "$2" >/dev/null 2>&1; exit $?;;
+esac
+exit 0
+"#;
+
+/// What every install script starts with: strict mode, the lock, the architecture names, a
+/// temp folder, `fetch` (https only), `envset` (rewrites one toolchain's section of the
+/// toolchains file) and `install_dir` (moves a folder to `~/.local/<id>` and records the
+/// version in `.mh-version`).
+const INSTALL_PRELUDE: &str = r##"set -eu
+umask 022
+H=${HOME:?}
+mkdir -p "$H/.millhouse" "$H/.local"
+exec 9>"$H/.millhouse/toolchains.lock"
+flock -w 900 9 || { echo "another install holds ~/.millhouse/toolchains.lock" >&2; exit 4; }
+case "$(uname -m)" in
+  x86_64|amd64) A=amd64; AZ=x86_64; AN=x64;;
+  aarch64|arm64) A=arm64; AZ=aarch64; AN=arm64;;
+  *) echo "unsupported processor $(uname -m)" >&2; exit 2;;
+esac
+T=$(mktemp -d "$H/.local/.tc.XXXXXX")
+trap 'rm -rf "$T"' EXIT
+fetch() { curl -fsSL --proto '=https' --tlsv1.2 --max-time 900 --retry 2 -o "$2" "$1"; }
+sumcheck() { echo "$1  $2" | sha256sum -c - >/dev/null || { echo "checksum mismatch for $2" >&2; exit 5; }; }
+envset() {
+  f="$H/.millhouse/toolchains.env"; touch "$f"
+  { sed "/^# mh:$1 begin\$/,/^# mh:$1 end\$/d" "$f"; echo "# mh:$1 begin"; cat; echo "# mh:$1 end"; } > "$f.tmp.$$"
+  mv -f "$f.tmp.$$" "$f"
+}
+install_dir() {
+  rm -rf "$H/.local/$1.new" "$H/.local/$1.old"
+  mv "$2" "$H/.local/$1.new"
+  if [ -e "$H/.local/$1" ]; then mv "$H/.local/$1" "$H/.local/$1.old"; fi
+  mv "$H/.local/$1.new" "$H/.local/$1"
+  rm -rf "$H/.local/$1.old"
+  printf '%s\n' "$3" > "$H/.local/$1/.mh-version"
+}
+have() { [ "$(cat "$H/.local/$1/.mh-version" 2>/dev/null || true)" = "$2" ]; }
+"##;
+
+/// Go: the current stable release from go.dev, its `sha256`, into `~/.local/go`. $1 unused.
+const GO_INSTALL: &str = r#"
+fetch "https://go.dev/dl/?mode=json" "$T/idx.json"
+out=$(python3 -I - "$T/idx.json" "$A" <<'PY'
+import json, re, sys
+for r in json.load(open(sys.argv[1])):
+    if not r.get("stable"):
+        continue
+    for f in r["files"]:
+        if f["os"] == "linux" and f["arch"] == sys.argv[2] and f["kind"] == "archive":
+            n = f["filename"]
+            if (re.fullmatch(r"go[0-9A-Za-z.]+\.linux-(amd64|arm64)\.tar\.gz", n)
+                    and re.fullmatch(r"[0-9a-f]{64}", f["sha256"])
+                    and re.fullmatch(r"go[0-9A-Za-z.]+", r["version"])):
+                print(r["version"], f["sha256"], n)
+                sys.exit(0)
+sys.exit(1)
+PY
+) || { echo "go.dev's list has no stable Linux release for this processor" >&2; exit 3; }
+set -- $out
+if have go "$1"; then echo "go $1 is already installed"; else
+  fetch "https://go.dev/dl/$3" "$T/$3"
+  sumcheck "$2" "$T/$3"
+  mkdir "$T/x"; tar -xzf "$T/$3" -C "$T/x"
+  install_dir go "$T/x/go" "$1"
+  echo "installed go $1"
+fi
+envset go <<'E'
+case ":$PATH:" in *":$HOME/.local/go/bin:"*) ;; *) PATH="$HOME/.local/go/bin:$PATH";; esac
+export PATH
+export CGO_ENABLED=0
+export GOTOOLCHAIN=auto
+E
+"#;
+
+/// Zig: $1 the pinned version or empty (the latest release). The index is ziglang.org's;
+/// its `shasum` is checked.
+const ZIG_INSTALL: &str = r#"
+fetch "https://ziglang.org/download/index.json" "$T/idx.json"
+want=${1-}
+out=$(python3 -I - "$T/idx.json" "$AZ" "$want" <<'PY'
+import json, re, sys
+d = json.load(open(sys.argv[1]))
+want = sys.argv[3]
+if want:
+    key = want
+else:
+    keys = [k for k in d if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", k)]
+    if not keys:
+        sys.exit(1)
+    key = max(keys, key=lambda k: tuple(int(x) for x in k.split(".")))
+e = d.get(key, {}).get(sys.argv[2] + "-linux")
+if not isinstance(e, dict):
+    sys.exit(1)
+url, sha = e.get("tarball", ""), e.get("shasum", "")
+if re.fullmatch(r"https://ziglang\.org/download/[0-9A-Za-z./_+-]+\.tar\.xz", url) and re.fullmatch(r"[0-9a-f]{64}", sha):
+    print(key, sha, url)
+    sys.exit(0)
+sys.exit(1)
+PY
+) || { echo "zig ${want:-latest} is not in ziglang.org's download index for this processor (a dev build, or the release has moved)" >&2; exit 3; }
+set -- $out
+if have zig "$1"; then echo "zig $1 is already installed"; else
+  fetch "$3" "$T/zig.tar.xz"
+  sumcheck "$2" "$T/zig.tar.xz"
+  mkdir "$T/x"; tar -xJf "$T/zig.tar.xz" -C "$T/x"
+  set -- "$1" "$T"/x/*
+  install_dir zig "$2" "$1"
+  echo "installed zig $1"
+fi
+envset zig <<'E'
+case ":$PATH:" in *":$HOME/.local/zig:"*) ;; *) PATH="$HOME/.local/zig:$PATH";; esac
+export PATH
+E
+"#;
+
+/// Node: $1 the pinned version (`22` or `22.1.0`) or empty (the latest LTS), from nodejs.org
+/// with the release's `SHASUMS256.txt`.
+const NODE_INSTALL: &str = r#"
+fetch "https://nodejs.org/dist/index.json" "$T/idx.json"
+want=${1-}
+v=$(python3 -I - "$T/idx.json" "$want" <<'PY'
+import json, re, sys
+want = sys.argv[2]
+for r in json.load(open(sys.argv[1])):
+    v = r["version"]
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", v):
+        continue
+    if (want and (v == "v" + want or v.startswith("v" + want + "."))) or (not want and r.get("lts")):
+        print(v)
+        sys.exit(0)
+sys.exit(1)
+PY
+) || { echo "nodejs.org's list has no release ${want:-for the latest LTS}" >&2; exit 3; }
+f="node-$v-linux-$AN.tar.xz"
+if have node "$v"; then echo "node $v is already installed"; else
+  fetch "https://nodejs.org/dist/$v/SHASUMS256.txt" "$T/sums"
+  sum=$(grep -F "  $f" "$T/sums" | head -n 1 | cut -d ' ' -f 1)
+  case "$sum" in ????????????????????????????????????????????????????????????????) ;; *) echo "no checksum for $f" >&2; exit 3;; esac
+  fetch "https://nodejs.org/dist/$v/$f" "$T/$f"
+  sumcheck "$sum" "$T/$f"
+  mkdir "$T/x"; tar -xJf "$T/$f" -C "$T/x"
+  set -- "$T"/x/*
+  install_dir node "$1" "$v"
+  echo "installed node $v"
+fi
+envset node <<'E'
+case ":$PATH:" in *":$HOME/.local/node/bin:"*) ;; *) PATH="$HOME/.local/node/bin:$PATH";; esac
+export PATH
+E
+"#;
+
+/// Python: `uv python install`, $1 the pinned version or empty (the latest). uv is part of
+/// the image.
+const PYTHON_INSTALL: &str = r#"
+command -v uv >/dev/null 2>&1 || { echo "uv is not installed in this sandbox (it comes with the image)" >&2; exit 3; }
+uv python install ${1:+"$1"}
+"#;
+
+/// The argv that lists the marker and pin files of the folder `dir`.
+pub fn list_argv(dir: &str) -> Vec<String> {
+    let mut names: Vec<&str> = CATALOG
+        .iter()
+        .flat_map(|e| e.markers.iter().chain(e.pin_file.iter()).copied())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    ["sh", "-c", LIST_SCRIPT, "sh", dir]
+        .iter()
+        .map(|s| s.to_string())
+        .chain(names.iter().map(|n| n.to_string()))
+        .collect()
+}
+
+/// The paths a listing printed, relative to the folder, `./` removed. A line that is not a
+/// plain path (control characters, too long, `..`) is dropped.
+pub fn parse_list(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .map(|l| l.strip_prefix("./").unwrap_or(l))
+        .filter(|l| {
+            !l.is_empty()
+                && l.len() <= 200
+                && !l.starts_with('/')
+                && !l.contains(char::is_control)
+                && !l.split('/').any(|p| p == "..")
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// The argv that reads the pin file `file` (a catalog name) of the folder `dir`.
+pub fn pin_argv(dir: &str, file: &str) -> Vec<String> {
+    ["sh", "-c", PIN_SCRIPT, "sh", dir, file]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// The argv that verifies toolchain `e` in the sandbox. `pin` has passed [`valid_version`]
+/// or is `None`.
+pub fn verify_argv(e: &Entry, pin: Option<&str>) -> Vec<String> {
+    let pin = pin.filter(|p| valid_version(p)).unwrap_or("");
+    [
+        "sh",
+        "-c",
+        VERIFY_SCRIPT,
+        "sh",
+        e.verify.join(" && ").as_str(),
+        pin,
+        e.id,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// The argv that installs toolchain `id` in `$HOME`; `None` for an unknown id or one that
+/// needs an image. `version` is passed as an argument, never as script text; one that
+/// fails [`valid_version`] is left out (the latest release is installed).
+pub fn install_argv(id: &str, version: Option<&str>) -> Option<Vec<String>> {
+    let body = match (entry(id)?, id) {
+        (e, _) if e.install != Install::Home => return None,
+        (_, "go") => GO_INSTALL,
+        (_, "zig") => ZIG_INSTALL,
+        (_, "node") => NODE_INSTALL,
+        (_, "python") => PYTHON_INSTALL,
+        _ => return None,
+    };
+    let script = format!("{INSTALL_PRELUDE}{body}");
+    let version = version.filter(|v| valid_version(v)).unwrap_or("");
+    Some(
+        ["sh", "-c", script.as_str(), "sh", version]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+    )
+}
+
+/// What a run's detection added to the project's list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Added {
+    pub id: &'static str,
+    pub strong: bool,
+    pub found_in: Vec<String>,
+}
+
+/// Adds the toolchains of `found` that the project does not have yet and the owner has not
+/// ignored, as `detected`. Returns what was added.
+pub fn merge_detected(
+    list: &mut Vec<ProjectToolchain>,
+    ignored: &[String],
+    found: &[Found],
+) -> Vec<Added> {
+    let mut added = vec![];
+    for f in found {
+        if ignored.iter().any(|i| i == f.id) || list.iter().any(|t| t.id == f.id) {
+            continue;
+        }
+        list.push(ProjectToolchain {
+            id: f.id.into(),
+            source: Source::Detected,
+            found_in: f.found_in.clone(),
+        });
+        added.push(Added {
+            id: f.id,
+            strong: f.strong,
+            found_in: f.found_in.clone(),
+        });
+    }
+    list.sort_by_key(|t| CATALOG.iter().position(|e| e.id == t.id));
+    added
+}
+
+/// Whether toolchain `t` of a project counts as asked for: the owner chose it, or it was
+/// found in the top folder. A detected one found only in subfolders is a weak match.
+pub fn is_strong(t: &ProjectToolchain) -> bool {
+    t.source == Source::Owner
+        || t.found_in.is_empty()
+        || t.found_in.iter().any(|p| !p.contains('/'))
+}
+
+/// The toolchains a run's check found working in each sandbox (`ready`). Kept in memory:
+/// the sandbox is the truth, and the next run checks again.
+pub mod ready {
+    use std::collections::{BTreeSet, HashMap};
+    use std::sync::{Mutex, OnceLock};
+
+    fn map() -> &'static Mutex<HashMap<String, BTreeSet<String>>> {
+        static M: OnceLock<Mutex<HashMap<String, BTreeSet<String>>>> = OnceLock::new();
+        M.get_or_init(Default::default)
+    }
+
+    pub fn set(sandbox: &str, id: &str, ok: bool) {
+        let mut m = map().lock().unwrap_or_else(|e| e.into_inner());
+        let s = m.entry(sandbox.to_string()).or_default();
+        if ok {
+            s.insert(id.to_string());
+        } else {
+            s.remove(id);
+        }
+    }
+
+    pub fn of(sandbox: &str) -> BTreeSet<String> {
+        let m = map().lock().unwrap_or_else(|e| e.into_inner());
+        m.get(sandbox).cloned().unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,6 +947,18 @@ mod tests {
     }
 
     #[test]
+    fn a_toolchain_the_sandbox_verified_shows_ready() {
+        let l = [tc("go", Source::Owner, &[]), tc("rust", Source::Owner, &[])];
+        ready::set("mh-p-views-test", "go", true);
+        let v = views_ready(&l, false, &ready::of("mh-p-views-test"));
+        assert_eq!(v[0].state, State::Ready);
+        assert_eq!(v[1].state, State::NeedsImage);
+        ready::set("mh-p-views-test", "go", false);
+        let v = views_ready(&l, false, &ready::of("mh-p-views-test"));
+        assert_eq!(v[0].state, State::Home);
+    }
+
+    #[test]
     fn spec_groups_leave_the_key_out_unless_the_context_lists_its_own() {
         let n = needs([(&[tc("zig", Source::Owner, &[])][..], None)]);
         assert_eq!(spec_groups(&[], &n), None);
@@ -647,5 +1033,442 @@ mod tests {
         let mut ig = vec![];
         let c = apply_ids(&mut l, &mut ig, &["c"], true);
         assert!(c.needs_image.is_empty());
+    }
+
+    // ---- run time ----
+
+    #[test]
+    fn the_listing_asks_for_every_marker_and_pin_file_and_nothing_else() {
+        let a = list_argv("/sandbox/tickets/t/repo");
+        assert_eq!(
+            &a[..5],
+            ["sh", "-c", LIST_SCRIPT, "sh", "/sandbox/tickets/t/repo"]
+        );
+        let names = &a[5..];
+        for n in [
+            "go.mod",
+            "build.zig.zon",
+            ".nvmrc",
+            ".python-version",
+            "Cargo.toml",
+        ] {
+            assert!(names.iter().any(|x| x == n), "{n}");
+        }
+        assert!(!names.iter().any(|n| n == "Makefile"));
+        assert!(!LIST_SCRIPT.contains("Makefile"));
+    }
+
+    #[test]
+    fn the_listing_script_finds_files_to_three_levels_and_skips_folders() {
+        let d = tempfile::tempdir().unwrap();
+        let w = |p: &str| {
+            let f = d.path().join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "").unwrap();
+        };
+        for p in [
+            "go.mod",
+            ".nvmrc",
+            "svc/Cargo.toml",
+            "a/b/package.json",
+            "a/b/c/go.mod",
+            "node_modules/x/package.json",
+            "vendor/go.mod",
+            "src/main.rs",
+            "Makefile",
+        ] {
+            w(p);
+        }
+        let out = std::process::Command::new(&list_argv(d.path().to_str().unwrap())[0])
+            .args(&list_argv(d.path().to_str().unwrap())[1..])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let mut got = parse_list(&String::from_utf8(out.stdout).unwrap());
+        got.sort();
+        assert_eq!(
+            got,
+            [".nvmrc", "a/b/package.json", "go.mod", "svc/Cargo.toml"]
+        );
+        let f = detect(&got);
+        assert_eq!(ids(&f), ["go", "node", "rust"]);
+    }
+
+    #[test]
+    fn a_listing_with_odd_lines_is_cleaned() {
+        let got = parse_list("./go.mod\n\n/etc/passwd\n../x/go.mod\nok/go.mod\n./a\u{7}b\n");
+        assert_eq!(got, ["go.mod", "ok/go.mod"]);
+    }
+
+    #[test]
+    fn a_detected_toolchain_is_added_once_unless_ignored() {
+        let mut l = vec![tc("go", Source::Owner, &[])];
+        let f = detect(&["go.mod", "build.zig.zon", "svc/Cargo.toml", "package.json"]);
+        let added = merge_detected(&mut l, &["node".to_string()], &f);
+        assert_eq!(
+            added.iter().map(|a| (a.id, a.strong)).collect::<Vec<_>>(),
+            [("zig", true), ("rust", false)]
+        );
+        assert_eq!(added[0].found_in, ["build.zig.zon"]);
+        assert_eq!(
+            l.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["go", "zig", "rust"]
+        );
+        assert!(merge_detected(&mut l, &["node".to_string()], &f).is_empty());
+    }
+
+    #[test]
+    fn strong_means_the_owner_chose_it_or_it_is_in_the_top_folder() {
+        assert!(is_strong(&tc("rust", Source::Owner, &[])));
+        assert!(is_strong(&tc("rust", Source::Detected, &["Cargo.toml"])));
+        assert!(is_strong(&tc(
+            "rust",
+            Source::Detected,
+            &["a/Cargo.toml", "Cargo.toml"]
+        )));
+        assert!(!is_strong(&tc("rust", Source::Detected, &["a/Cargo.toml"])));
+    }
+
+    #[test]
+    fn a_refused_pin_is_told_apart_from_no_pin() {
+        assert!(pin_refused("node", ".nvmrc", "lts/*\n"));
+        assert!(pin_refused("python", ".python-version", "3.12; rm\n"));
+        assert!(!pin_refused("node", ".nvmrc", "22\n"));
+        assert!(!pin_refused("node", ".nvmrc", "\n"));
+        assert!(!pin_refused("go", "go.mod", "go 1.22\n"));
+    }
+
+    #[test]
+    fn install_scripts_are_valid_sh_and_hold_no_version() {
+        for id in ["go", "zig", "node", "python"] {
+            let a = install_argv(id, Some("1.2.3")).unwrap();
+            assert_eq!(&a[..2], ["sh", "-c"]);
+            assert_eq!(a[3], "sh");
+            assert_eq!(a[4], "1.2.3");
+            assert!(!a[2].contains("1.2.3"), "{id}");
+            let out = std::process::Command::new("sh")
+                .args(["-n", "-c", &a[2]])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{id}: {out:?}");
+        }
+        for id in ["rust", "c", "swift"] {
+            assert!(install_argv(id, None).is_none(), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_version_from_the_repository_never_reaches_the_script_unchecked() {
+        let a = install_argv("zig", Some("1; touch /tmp/pwned")).unwrap();
+        assert_eq!(a[4], "");
+        let a = install_argv("node", Some("$(id)")).unwrap();
+        assert_eq!(a[4], "");
+        let e = entry("node").unwrap();
+        assert_eq!(verify_argv(e, Some("`id`"))[5], "");
+        assert_eq!(verify_argv(e, Some("22"))[5], "22");
+    }
+
+    #[test]
+    fn install_urls_are_fixed_hosts_of_the_catalog() {
+        for body in [GO_INSTALL, ZIG_INSTALL, NODE_INSTALL] {
+            for url in body
+                .lines()
+                .filter(|l| l.contains("fetch "))
+                .flat_map(|l| l.split("https://").skip(1))
+            {
+                let host = url.split(['/', '"']).next().unwrap();
+                assert!(
+                    ["go.dev", "ziglang.org", "nodejs.org"].contains(&host),
+                    "{host}"
+                );
+            }
+        }
+        assert!(INSTALL_PRELUDE.contains("--proto '=https'"));
+    }
+
+    /// A temp `$HOME` and a `bin` with stand-ins for what macOS lacks (`flock`,
+    /// `sha256sum`) and a `curl` that serves files from `serve/` by URL.
+    struct Box {
+        dir: tempfile::TempDir,
+    }
+
+    impl Box {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            for d in ["home", "bin", "serve"] {
+                std::fs::create_dir(dir.path().join(d)).unwrap();
+            }
+            let tool = |name: &str, text: &str| {
+                let f = dir.path().join("bin").join(name);
+                std::fs::write(&f, text).unwrap();
+                std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            };
+            tool("flock", "#!/bin/sh\nexit 0\n");
+            tool("sha256sum", "#!/bin/sh\nexec shasum -a 256 \"$@\"\n");
+            tool(
+                "curl",
+                "#!/bin/sh\nwhile [ $# -gt 1 ]; do case \"$1\" in -o) out=$2; shift;; esac; shift; done\nurl=$1\nkey=$(printf '%s' \"$url\" | tr '/:?=' '____')\necho \"$url\" >> \"$SERVE/requests\"\n[ -f \"$SERVE/$key\" ] || exit 22\ncp \"$SERVE/$key\" \"$out\"\n",
+            );
+            Self { dir }
+        }
+
+        fn home(&self) -> std::path::PathBuf {
+            self.dir.path().join("home")
+        }
+
+        fn serve(&self, url: &str, bytes: &[u8]) {
+            let key = url.replace(['/', ':', '?', '='], "_");
+            std::fs::write(self.dir.path().join("serve").join(key), bytes).unwrap();
+        }
+
+        fn run(&self, argv: &[String]) -> std::process::Output {
+            let path = format!(
+                "{}:{}",
+                self.dir.path().join("bin").display(),
+                std::env::var("PATH").unwrap()
+            );
+            std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .env("HOME", self.home())
+                .env("PATH", path)
+                .env("SERVE", self.dir.path().join("serve"))
+                .output()
+                .unwrap()
+        }
+
+        fn requests(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.path().join("serve/requests"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    fn sha(bytes: &[u8]) -> String {
+        use std::io::Write;
+        let mut c = std::process::Command::new("shasum")
+            .args(["-a", "256"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(bytes).unwrap();
+        let out = c.wait_with_output().unwrap();
+        String::from_utf8(out.stdout).unwrap()[..64].to_string()
+    }
+
+    /// A `.tar.gz` holding `<top>/bin/<tool>`, a script printing `<tool> <version>`.
+    fn archive(top: &str, tool: &str, version: &str, flag: &str) -> Vec<u8> {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join(top).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let f = bin.join(tool);
+        std::fs::write(&f, format!("#!/bin/sh\necho {tool} {version}\n")).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = d.path().join("a.tar.gz");
+        let st = std::process::Command::new("tar")
+            .arg(flag)
+            .arg(&out)
+            .arg("-C")
+            .arg(d.path())
+            .arg(top)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        std::fs::read(out).unwrap()
+    }
+
+    fn go_index(file: &str, sum: &str) -> String {
+        let arch = if std::env::consts::ARCH == "x86_64" {
+            "amd64"
+        } else {
+            "arm64"
+        };
+        let file = file.replace("ARCH", arch);
+        serde_json::json!([{"version": "go1.99.0", "stable": true, "files": [
+            {"filename": file, "os": "linux", "arch": arch, "kind": "archive", "sha256": sum}
+        ]}])
+        .to_string()
+    }
+
+    fn arch_name() -> &'static str {
+        if std::env::consts::ARCH == "x86_64" {
+            "amd64"
+        } else {
+            "arm64"
+        }
+    }
+
+    #[test]
+    fn go_installs_with_a_checked_sum_writes_the_env_lines_and_is_idempotent() {
+        let b = Box::new();
+        let tar = archive("go", "go", "1.99.0", "-czf");
+        let file = format!("go1.99.0.linux-{}.tar.gz", arch_name());
+        b.serve(
+            "https://go.dev/dl/?mode=json",
+            go_index(&file, &sha(&tar)).as_bytes(),
+        );
+        b.serve(&format!("https://go.dev/dl/{file}"), &tar);
+        let out = b.run(&install_argv("go", None).unwrap());
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let home = b.home();
+        assert_eq!(
+            std::fs::read_to_string(home.join(".local/go/.mh-version"))
+                .unwrap()
+                .trim(),
+            "go1.99.0"
+        );
+        assert!(home.join(".local/go/bin/go").exists());
+        let env = std::fs::read_to_string(home.join(".millhouse/toolchains.env")).unwrap();
+        assert!(env.contains("export CGO_ENABLED=0") && env.contains("export GOTOOLCHAIN=auto"));
+        assert!(env.contains(".local/go/bin"));
+        // The verify command works through the file.
+        let v = b.run(&verify_argv(entry("go").unwrap(), None));
+        assert!(v.status.success(), "{v:?}");
+        // A second run downloads no archive and leaves one section.
+        let n = b.requests().len();
+        let out = b.run(&install_argv("go", None).unwrap());
+        assert!(out.status.success());
+        assert_eq!(b.requests().len(), n + 1, "only the list is fetched again");
+        let env = std::fs::read_to_string(home.join(".millhouse/toolchains.env")).unwrap();
+        assert_eq!(env.matches("# mh:go begin").count(), 1);
+        // The scratch folder is gone.
+        let left: Vec<_> = std::fs::read_dir(home.join(".local"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(left, ["go"]);
+    }
+
+    #[test]
+    fn a_checksum_mismatch_installs_nothing() {
+        let b = Box::new();
+        let tar = archive("go", "go", "1.99.0", "-czf");
+        let file = format!("go1.99.0.linux-{}.tar.gz", arch_name());
+        b.serve(
+            "https://go.dev/dl/?mode=json",
+            go_index(&file, &"0".repeat(64)).as_bytes(),
+        );
+        b.serve(&format!("https://go.dev/dl/{file}"), &tar);
+        let out = b.run(&install_argv("go", None).unwrap());
+        assert_eq!(out.status.code(), Some(5));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("checksum mismatch"));
+        assert!(!b.home().join(".local/go").exists());
+        assert!(!b.home().join(".millhouse/toolchains.env").exists());
+    }
+
+    #[test]
+    fn a_filename_from_the_index_that_is_not_a_go_archive_is_refused() {
+        let b = Box::new();
+        b.serve(
+            "https://go.dev/dl/?mode=json",
+            go_index("../../evil.tar.gz", &"0".repeat(64)).as_bytes(),
+        );
+        let out = b.run(&install_argv("go", None).unwrap());
+        assert_eq!(out.status.code(), Some(3));
+        assert!(b.requests().iter().all(|r| r.contains("mode=json")));
+    }
+
+    #[test]
+    fn zig_picks_the_latest_release_or_the_pinned_one_and_refuses_one_not_listed() {
+        let b = Box::new();
+        let arch = if std::env::consts::ARCH == "x86_64" {
+            "x86_64"
+        } else {
+            "aarch64"
+        };
+        let mk = |ver: &str| {
+            let tar = std::process::Command::new("true").output().unwrap();
+            drop(tar);
+            let dirname = format!("zig-{arch}-linux-{ver}");
+            let t = archive(&dirname, "zig", ver, "-cJf");
+            let url = format!("https://ziglang.org/download/{ver}/{dirname}.tar.xz");
+            b.serve(&url, &t);
+            (url, sha(&t))
+        };
+        let (u1, s1) = mk("0.13.0");
+        let (u2, s2) = mk("0.14.1");
+        let idx = serde_json::json!({
+            "master": {"version": "0.15.0-dev.1"},
+            "0.13.0": {format!("{arch}-linux"): {"tarball": u1, "shasum": s1}},
+            "0.14.1": {format!("{arch}-linux"): {"tarball": u2, "shasum": s2}},
+        });
+        b.serve(
+            "https://ziglang.org/download/index.json",
+            idx.to_string().as_bytes(),
+        );
+        let out = b.run(&install_argv("zig", Some("0.13.0")).unwrap());
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(b.home().join(".local/zig/.mh-version"))
+                .unwrap()
+                .trim(),
+            "0.13.0"
+        );
+        let out = b.run(&install_argv("zig", None).unwrap());
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(b.home().join(".local/zig/.mh-version"))
+                .unwrap()
+                .trim(),
+            "0.14.1"
+        );
+        assert!(b.home().join(".local/zig/bin/zig").exists());
+        let out = b.run(&install_argv("zig", Some("0.15.0-dev.1")).unwrap());
+        assert_eq!(out.status.code(), Some(3));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("not in ziglang.org's download index")
+        );
+    }
+
+    #[test]
+    fn verify_checks_a_pinned_node_version() {
+        let b = Box::new();
+        let home = b.home();
+        std::fs::create_dir_all(home.join(".millhouse")).unwrap();
+        std::fs::write(
+            home.join(".millhouse/toolchains.env"),
+            "PATH=\"$HOME/nbin:$PATH\"\nexport PATH\n",
+        )
+        .unwrap();
+        std::fs::create_dir(home.join("nbin")).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let f = home.join("nbin/node");
+            std::fs::write(&f, "#!/bin/sh\necho v22.4.1\n").unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let e = entry("node").unwrap();
+        for (pin, ok) in [
+            (None, true),
+            (Some("22"), true),
+            (Some("22.4.1"), true),
+            (Some("2"), false),
+            (Some("20"), false),
+        ] {
+            assert_eq!(b.run(&verify_argv(e, pin)).status.success(), ok, "{pin:?}");
+        }
+    }
+
+    #[test]
+    fn the_start_and_step_scripts_agree_on_the_env_file_name() {
+        assert_eq!(ENV_FILE, "$HOME/.millhouse/toolchains.env");
+        assert!(crate::playbook::STEP_SCRIPT.contains(ENV_FILE));
+        assert!(crate::session_ctl::START_SCRIPT.contains("toolchains.env"));
     }
 }

@@ -281,8 +281,10 @@ unlock
 );
 
 /// A shell step's script. Positional arguments: $1 the folder to start in, then the command
-/// and its arguments. No value is ever part of this text.
-pub const STEP_SCRIPT: &str = r#"cd "$1" && shift && exec "$@""#;
+/// and its arguments. No value is ever part of this text. The sandbox's toolchains file
+/// (`toolchains.env`, written by the run's toolchain installs) is sourced first when there
+/// is one, so the step sees the toolchains; a failing file does not stop the command.
+pub const STEP_SCRIPT: &str = r#"cd "$1" && shift && { [ -f "$HOME/.millhouse/toolchains.env" ] && . "$HOME/.millhouse/toolchains.env"; true; } && exec "$@""#;
 
 /// Which part of the list a step belongs to.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -2189,6 +2191,46 @@ mod tests {
             .unwrap();
         assert!(!out.status.success());
         assert!(!String::from_utf8_lossy(&out.stdout).contains("ran"));
+    }
+
+    #[test]
+    fn step_script_sources_the_toolchains_file_when_there_is() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let run = || {
+            std::process::Command::new("sh")
+                .args(["-c", STEP_SCRIPT, "sh"])
+                .arg(dir.path())
+                .args([
+                    "sh",
+                    "-c",
+                    "printf '%s|%s' \"$PATH\" \"${GOTOOLCHAIN-unset}\"",
+                ])
+                .env("HOME", home.path())
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap()
+        };
+        // No file: the command runs as before.
+        let out = run();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "/usr/bin:/bin|unset");
+        // With the file: its path and variables are seen.
+        std::fs::create_dir(home.path().join(".millhouse")).unwrap();
+        std::fs::write(
+            home.path().join(".millhouse/toolchains.env"),
+            "PATH=\"$HOME/.local/go/bin:$PATH\"\nexport PATH\nexport GOTOOLCHAIN=auto\n",
+        )
+        .unwrap();
+        let out = run();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("{}/.local/go/bin:/usr/bin:/bin|auto", home.path().display())
+        );
+        // A file that fails does not stop the command.
+        std::fs::write(home.path().join(".millhouse/toolchains.env"), "false\n").unwrap();
+        assert!(run().status.success());
     }
 
     #[test]
