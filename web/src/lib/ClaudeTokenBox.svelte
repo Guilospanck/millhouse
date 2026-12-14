@@ -78,17 +78,23 @@
   {#if local}
     <p>{HOW}</p>
     <button type="button" class="btn" onclick={() => void copy()}>Copy {SETUP_COMMAND}</button>
-    <form onsubmit={(e) => { e.preventDefault(); save() }}>
+    <!-- No <form>: a submitted password field invites a password manager to save the token. -->
+    <div class="row">
       <input
         type="password"
-        autocomplete="off"
+        autocomplete="one-time-code"
+        data-1p-ignore
+        data-lpignore="true"
+        data-bwignore
+        data-form-type="other"
+        onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); save() } }}
         spellcheck="false"
         aria-label="Claude token"
         class="fld"
         bind:value={field}
       />
-      <button type="submit" class="btn go" disabled={busy}>save</button>
-    </form>
+      <button type="button" class="btn go" disabled={busy} onclick={save}>save</button>
+    </div>
   {:else}
     <p>{elsewhere(computer ?? '')}</p>
   {/if}
@@ -124,7 +130,7 @@
   .btn {
     align-self: flex-start;
   }
-  form {
+  .row {
     display: flex;
     gap: 8px;
   }

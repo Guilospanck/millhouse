@@ -955,6 +955,8 @@ struct Inner<T: OshTransport> {
     typers: Mutex<HashSet<String>>,
     /// One gate per Claude provider: at most one token check of it at a time.
     token_checks: Mutex<HashMap<String, Arc<TokenGate>>>,
+    /// Held while a pasted Claude token is stored and rechecked: one store at a time.
+    token_store: tokio::sync::Mutex<()>,
     /// Hands a pasted Claude token to osh (`osh mcp provider update`); none stores nothing.
     provider_update: Mutex<Option<Arc<dyn crate::setup::guided::ProviderAdd>>>,
     /// Sandboxes whose image flow work runs now: no ticket of theirs is admitted.
@@ -1326,6 +1328,7 @@ impl<T: OshTransport> Runner<T> {
                 images: Default::default(),
                 typers: Default::default(),
                 token_checks: Default::default(),
+                token_store: Default::default(),
                 provider_update: Default::default(),
                 imaging: Default::default(),
                 image_codes: Default::default(),
@@ -5293,6 +5296,8 @@ impl<T: OshTransport> Runner<T> {
                     } else {
                         (login_renewed, login_bad) = (true, false);
                         noted_error = None;
+                        // The resumed session's `Given` would clear the error too late.
+                        sess.view.api_error = None;
                         renew_note = "resumed with the renewed Claude login";
                         renew = Some(renewed_prompt(sid));
                     }
@@ -6631,10 +6636,17 @@ impl<T: OshTransport> Runner<T> {
     ) -> Result<TokenHealth, claude_login::TokenStoreError> {
         use claude_login::TokenStoreError as E;
         let t = claude_login::check_pasted(token.expose())?;
+        if provider != CLAUDE_PROVIDER {
+            // A fixed text: the client's string is never echoed back.
+            return Err(E::Unknown(
+                "no context lists that provider as its Claude login".into(),
+            ));
+        }
+        let _one_at_a_time = self.inner.token_store.lock().await;
         let named = [Context::Personal, Context::Work]
             .into_iter()
             .any(|c| self.claude_providers(c).iter().any(|p| p == provider));
-        if provider != CLAUDE_PROVIDER || !named {
+        if !named {
             return Err(E::Unknown(format!(
                 "no context lists the provider {provider} as its Claude login"
             )));

@@ -38,6 +38,10 @@ const AGENT_SETUP_WAIT: Duration = Duration::from_secs(3600);
 /// then runs its own, each a sandbox list and the smoke test (osh calls of 120 s at most);
 /// the same limit as the board proxy's for it.
 const CLAUDE_TOKEN_WAIT: Duration = Duration::from_secs(4 * 120 + 60);
+/// A Claude token store: osh's options (120 s), the update (60 s), the recheck (4 x 120 s)
+/// and a store ahead of it (120 s of that) outlast any check, so a stored token never
+/// reads as a timeout.
+const CLAUDE_TOKEN_STORE_WAIT: Duration = Duration::from_secs(120 + 60 + 4 * 120 + 120);
 /// A project removal on the server (stopping agents, deleting the sandbox and files).
 /// The most a plain reply may hold.
 const REPLY_MAX: usize = 32 << 20;
@@ -702,7 +706,7 @@ impl Api {
             ));
         }
         let body = serde_json::json!({ "provider": provider, "token": token });
-        self.post("/api/claude-token", Some(&body), CLAUDE_TOKEN_WAIT)
+        self.post("/api/claude-token", Some(&body), CLAUDE_TOKEN_STORE_WAIT)
             .await
     }
 

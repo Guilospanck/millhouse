@@ -11571,6 +11571,16 @@ mod claude_token {
         assert_eq!(env.fake.sim().starts(&id).len(), 2);
         assert_eq!(renewals(&env, &id), 1);
         assert_eq!(state(&env), TokenState::Ok);
+        // One error, one smoke test, one comment; no false "waits for the owner".
+        assert_eq!(env.fake.smokes().len(), 1, "{:?}", env.fake.smokes());
+        let said = |w: &str| t.history.iter().filter(|h| h.text.contains(w)).count();
+        assert_eq!(
+            said("Claude login error, the step waits"),
+            1,
+            "{:#?}",
+            t.history
+        );
+        assert_eq!(said("again with a token"), 0, "{:#?}", t.history);
     }
 
     #[tokio::test(start_paused = true)]
@@ -11591,6 +11601,10 @@ mod claude_token {
         assert_eq!(env.fake.sim().starts(&id).len(), 2);
         assert_eq!(renewals(&env, &id), 1);
         assert_eq!(ticket(&env, &id).status, Status::Working);
+        // The second, real failure was handled (checked, said so once), not swallowed.
+        let t = ticket(&env, &id);
+        let said = |w: &str| t.history.iter().filter(|h| h.text.contains(w)).count();
+        assert_eq!(said("again with a token"), 1, "{:#?}", t.history);
     }
 
     /// Records what `osh mcp provider update` would be given.
@@ -11627,6 +11641,45 @@ mod claude_token {
         Ok(json!({"providers_existing": [{"provider": "claude-code", "type": "claude"}]}))
     }
 
+    /// Counts how many updates run at once.
+    #[derive(Default)]
+    struct Overlap {
+        now: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+    }
+
+    impl millhouse::setup::guided::ProviderAdd for Overlap {
+        fn add(&self, _: &str, _: &str) -> Result<(), String> {
+            Err("not used".into())
+        }
+        fn update(&self, _: &str, _: &str) -> Result<(), String> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let n = self.now.fetch_add(1, SeqCst) + 1;
+            self.most.fetch_max(n, SeqCst);
+            std::thread::sleep(Duration::from_millis(100));
+            self.now.fetch_sub(1, SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn two_pasted_tokens_are_stored_one_after_the_other() {
+        let env = setup(1);
+        let o = Arc::new(Overlap::default());
+        env.runner.set_provider_update(o.clone());
+        env.fake.script(
+            "sandbox_options",
+            vec![on_osh(), on_osh(), on_osh(), on_osh()],
+        );
+        let (a, b) = (pasted("tok-test-one"), pasted("tok-test-two"));
+        let _ = tokio::join!(
+            env.runner.store_claude_token(P, &a),
+            env.runner.store_claude_token(P, &b)
+        );
+        let most = o.most.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(most, 1, "two updates ran at once");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_pasted_token_is_stored_then_checked_and_lifts_the_pause() {
         use millhouse::claude_login::TokenStoreError;
@@ -11651,6 +11704,10 @@ mod claude_token {
                     Err(TokenStoreError::Invalid(_) | TokenStoreError::Unknown(_))
                 ),
                 "{t:?} {p}: {e:?}"
+            );
+            assert!(
+                !format!("{e:?}").contains("other"),
+                "echoed the provider: {e:?}"
             );
         }
         // osh does not have it.

@@ -60,17 +60,23 @@
   {#if link}
     <a class="btn" href={link} target="_blank" rel="noopener noreferrer">Open GitHub's token page</a>
   {/if}
-  <form onsubmit={(e) => { e.preventDefault(); save() }}>
+  <!-- No <form>: a submitted password field invites a password manager to save the token. -->
+  <div class="row">
     <input
       type="password"
-      autocomplete="off"
+      autocomplete="one-time-code"
+      data-1p-ignore
+      data-lpignore="true"
+      data-bwignore
+      data-form-type="other"
+      onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); save() } }}
       spellcheck="false"
       aria-label="GitHub token"
       class="fld"
       bind:value={field}
     />
-    <button type="submit" class="btn go" disabled={busy}>save</button>
-  </form>
+    <button type="button" class="btn go" disabled={busy} onclick={save}>save</button>
+  </div>
   {#if result}<p role={failed ? 'alert' : 'status'} class:err={failed}>{result}</p>{/if}
 </section>
 
@@ -97,7 +103,7 @@
   .btn {
     align-self: flex-start;
   }
-  form {
+  .row {
     display: flex;
     gap: 8px;
   }
