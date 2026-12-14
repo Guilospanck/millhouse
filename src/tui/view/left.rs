@@ -218,6 +218,26 @@ fn board_rows(app: &App, computer: &str, rows: &mut Vec<Row>) {
                 Span::styled(h, theme::faint()),
             ])));
         }
+        let waits = lanes[0]
+            .iter()
+            .chain(lanes[1].iter())
+            .any(|t| crate::tui::image_box::waits_for_image(t));
+        if let Some((warn, text)) = app
+            .projects
+            .iter()
+            .find(|p| p.get("name").and_then(Value::as_str) == Some(name.as_str()))
+            .and_then(|p| crate::tui::image_box::project_line(p, waits))
+        {
+            let style = if warn {
+                theme::fg(theme::NEEDS_YOU)
+            } else {
+                theme::faint()
+            };
+            rows.push(Row::new(Line::from(vec![
+                Span::raw("    "),
+                Span::styled(text, style),
+            ])));
+        }
         if let Some(d) = app
             .projects
             .iter()

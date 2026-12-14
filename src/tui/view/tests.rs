@@ -1126,6 +1126,32 @@ fn blocked_hint_falls_back_to_queue_again() {
         blocked_hint(Some("github_token"), "GitHub refused the token"),
         "t: set the GitHub token"
     );
+    assert_eq!(
+        blocked_hint(Some("toolchain_image"), "needs a new image for rust"),
+        "the image box opens by itself; or T on the project, then b"
+    );
+}
+
+#[test]
+fn board_marks_tickets_and_projects_that_need_an_image() {
+    let mut t = ticket("T-1", Status::Blocked);
+    t.blocked_kind = Some("toolchain_image".into());
+    let mut a = app(vec![t]);
+    a.set_projects(vec![json!({"name": "proj",
+        "toolchains": [{"id": "rust", "source": "owner", "state": "needs_image"}]})]);
+    let (b, _) = render(&a, &Layout::default(), 240, 30);
+    let text = body(&b);
+    // the card (a wide glyph leaves a blank cell after it) and the project's line
+    assert!(text.contains("🧰  image"), "{text}");
+    assert!(text.contains("⚠ needs an image"), "{text}");
+    // While the image is made the project says what is going on.
+    a.set_projects(vec![json!({"name": "proj",
+        "toolchains": [{"id": "rust", "source": "owner", "state": "needs_image"}],
+        "image_work": {"step": "build", "running": true, "image": "mh-tc-1:latest"}})]);
+    let (b, _) = render(&a, &Layout::default(), 240, 30);
+    let text = body(&b);
+    assert!(text.contains("🧰  building the image"), "{text}");
+    assert!(!text.contains("⚠ needs an image"), "{text}");
 }
 
 #[test]

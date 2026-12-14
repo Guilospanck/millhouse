@@ -11,6 +11,7 @@ pub mod editor;
 pub mod exted;
 pub mod follow;
 pub mod forms;
+pub mod image_box;
 pub mod input;
 pub mod layout;
 pub mod markdown;

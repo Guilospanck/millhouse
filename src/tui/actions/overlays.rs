@@ -5,6 +5,7 @@ use crate::tui::claude_token_box::BoxOut;
 use crate::tui::computer_box::{CompOut, CompState, RemoveCompState, RemoveComputerBox};
 use crate::tui::editor::EditorOut;
 use crate::tui::forms::{FormOut, JumpCmd, JumpItem, JumpOut};
+use crate::tui::image_box::{Out as ImageOut, Phase as ImagePhase};
 use crate::tui::input::typable;
 use crate::tui::layout::{Layout, Part};
 use crate::tui::mcp_panel::PanelOut;
@@ -165,6 +166,16 @@ impl<A: ApiLike> Actor<A> {
             Overlay::Toolchains(mut b) => match b.key(k) {
                 ToolchainsOut::None => ui.overlay = Some(Overlay::Toolchains(b)),
                 ToolchainsOut::Close => {}
+                ToolchainsOut::Image => {
+                    ask(
+                        app,
+                        ui,
+                        Call::ImagePreview {
+                            project: b.project.clone(),
+                        },
+                    );
+                    ui.overlay = Some(Overlay::Toolchains(b));
+                }
                 ToolchainsOut::Save(ids) => {
                     ask(
                         app,
@@ -176,6 +187,23 @@ impl<A: ApiLike> Actor<A> {
                     );
                     b.phase = ToolchainsPhase::Saving;
                     ui.overlay = Some(Overlay::Toolchains(b));
+                }
+            },
+            Overlay::Image(mut b) => match b.key(k) {
+                ImageOut::None => ui.overlay = Some(Overlay::Image(b)),
+                ImageOut::Close => {}
+                ImageOut::Confirm(answer) => {
+                    ask(
+                        app,
+                        ui,
+                        Call::ImageConfirm {
+                            project: b.project.clone(),
+                            code: b.code.clone(),
+                            answer: answer.clone(),
+                        },
+                    );
+                    b.phase = ImagePhase::Sending(answer);
+                    ui.overlay = Some(Overlay::Image(b));
                 }
             },
             Overlay::Computer(mut f) => match f.key(k) {

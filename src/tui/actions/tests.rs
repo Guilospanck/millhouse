@@ -141,6 +141,29 @@ impl ApiLike for &Fake {
         self.log(format!("set_toolchains {project} {}", ids.join(",")))?;
         Ok(json!({"next_run": ["go"], "needs_image": ["rust"], "removed": ["zig"]}))
     }
+    async fn image_preview(&self, project: &str) -> Result<Value, ApiErr> {
+        self.log(format!("image_preview {project}"))?;
+        Ok(json!({
+            "project": project, "sandbox": format!("mh-p-{project}"), "sandbox_exists": true,
+            "needs": [{"id": "rust", "why": "cargo needs a C linker (cc), which needs root"}],
+            "tag": "mh-tc-1:latest", "base": "claude-code:latest", "built": false,
+            "dockerfile": "FROM claude-code:latest\nUSER node\n", "verify": [], "notes": [],
+            "choices": [
+                {"answer": "delete and recreate", "key": "d", "steps": ["delete it"], "keeps": [], "loses": ["everything"]},
+                {"answer": "run without it", "key": "n", "steps": ["skip"], "keeps": [], "loses": []},
+            ],
+            "confirm_code": "c0de1234",
+        }))
+    }
+    async fn image_confirm(
+        &self,
+        project: &str,
+        code: &str,
+        answer: &str,
+    ) -> Result<Value, ApiErr> {
+        self.log(format!("image_confirm {project} {code} {answer}"))?;
+        Ok(json!({"started": true, "answer": answer, "image": "mh-tc-1:latest"}))
+    }
     async fn hand_back(&self, id: &str) -> Result<String, ApiErr> {
         self.log(format!("hand_back {id}"))?;
         Ok(self
@@ -4301,9 +4324,65 @@ async fn capital_t_on_a_project_opens_the_toolchains_box_and_a_save_says_what_ha
         panic!("{:?}", b.phase)
     };
     assert_eq!(lines[0], "installs go at the next run");
-    assert!(lines.contains(&"rust needs a new image".to_string()));
+    assert!(lines.contains(&"rust needs a new image: b to build it".to_string()));
     f.key(KeyCode::Char('x')).await;
     assert!(f.ui.overlay.is_none());
+}
+
+#[tokio::test]
+async fn b_in_the_toolchains_box_opens_the_image_box_and_an_answer_is_confirmed_with_its_code() {
+    use crate::tui::image_box::Phase;
+    let mut f = remove_fix();
+    f.key(KeyCode::Char('T')).await;
+    settle(&mut f).await;
+    f.key(KeyCode::Char('b')).await;
+    settle(&mut f).await;
+    assert!(f.fake.calls().contains(&"image_preview bob".to_string()));
+    let Some(Overlay::Image(b)) = &f.ui.overlay else {
+        panic!("no image box")
+    };
+    assert_eq!(b.project, "bob");
+    f.key(KeyCode::Char('d')).await;
+    let Some(Overlay::Image(b)) = &f.ui.overlay else {
+        panic!("closed")
+    };
+    assert_eq!(b.phase, Phase::Sending("delete and recreate".into()));
+    settle(&mut f).await;
+    assert!(
+        f.fake
+            .calls()
+            .contains(&"image_confirm bob c0de1234 delete and recreate".to_string()),
+        "{:?}",
+        f.fake.calls()
+    );
+    let Some(Overlay::Image(b)) = &f.ui.overlay else {
+        panic!("closed")
+    };
+    assert!(matches!(&b.phase, Phase::Sent(l) if l[0] == "started: delete and recreate"));
+    f.key(KeyCode::Char('x')).await;
+    assert!(f.ui.overlay.is_none());
+}
+
+#[test]
+fn the_image_box_opens_once_by_itself_for_a_ticket_waiting_for_an_image() {
+    let mut f = remove_fix();
+    let mut t = ticket("bob/T-0003", "build", Status::Blocked);
+    t.project = Some("bob".into());
+    t.blocked_kind = Some("toolchain_image".into());
+    f.app.set_tickets(vec![t]);
+    f.select("bob/T-0003");
+    f.app.in_session = true;
+    auto_open_image(&f.app, &mut f.ui);
+    assert!(f.ui.jobs.is_empty(), "not while in a session");
+    f.app.in_session = false;
+    auto_open_image(&f.app, &mut f.ui);
+    assert!(matches!(
+        &f.ui.jobs[..],
+        [Job::Call { call: Call::ImagePreview { project }, .. }] if project == "bob"
+    ));
+    f.ui.jobs.clear();
+    auto_open_image(&f.app, &mut f.ui);
+    assert!(f.ui.jobs.is_empty(), "once");
 }
 
 #[tokio::test]

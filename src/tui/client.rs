@@ -746,6 +746,41 @@ impl Api {
         .await
     }
 
+    /// What building the project's new sandbox image does, with a confirm code.
+    pub async fn image_preview(&self, project: &str) -> Result<Value, ApiErr> {
+        if !file_name_ok(project) {
+            return Err(ApiErr::local(format!("not a project name: {project}")));
+        }
+        // osh checks the Dockerfile first, which can take up to a minute.
+        self.call(
+            reqwest::Method::GET,
+            &format!("/api/projects/{project}/image"),
+            None,
+            PROJECT_WAIT,
+        )
+        .await
+    }
+
+    /// The owner's answer in the image box, with the preview's code.
+    pub async fn image_confirm(
+        &self,
+        project: &str,
+        code: &str,
+        answer: &str,
+    ) -> Result<Value, ApiErr> {
+        if !file_name_ok(project) {
+            return Err(ApiErr::local(format!("not a project name: {project}")));
+        }
+        let body = serde_json::json!({ "code": code, "answer": answer });
+        self.call(
+            reqwest::Method::POST,
+            &format!("/api/projects/{project}/image"),
+            Some(&body),
+            PROJECT_WAIT,
+        )
+        .await
+    }
+
     /// Remove the project (the typed name and the preview's code confirm it).
     pub async fn remove_project(&self, project: &str, code: &str) -> Result<Value, ApiErr> {
         if !file_name_ok(project) {

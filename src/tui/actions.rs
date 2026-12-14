@@ -9,6 +9,7 @@ use super::clipboard::Clipboard;
 use super::computer_box::{ComputerForm, RemoveCompState, RemoveComputerBox};
 use super::editor::Editor;
 use super::forms::{JumpBox, ProjectForm, TicketForm};
+use super::image_box::{ImageBox, Phase as ImagePhase};
 use super::input::{Action, Dir, KeyCtx, Mouse, key_action};
 use super::layout::{Layout, Part};
 use super::mcp_panel::{self, McpPanel, McpWhat, PanelOut};
@@ -94,6 +95,11 @@ pub trait ApiLike {
     async fn toolchains(&self, project: &str) -> Result<Value, ApiErr>;
     /// Set the project's toolchains; the answer says what changes and when.
     async fn set_toolchains(&self, project: &str, ids: &[String]) -> Result<Value, ApiErr>;
+    /// What building the project's new sandbox image does, with a confirm code.
+    async fn image_preview(&self, project: &str) -> Result<Value, ApiErr>;
+    /// The owner's answer in the image box, confirmed with the preview's code.
+    async fn image_confirm(&self, project: &str, code: &str, answer: &str)
+    -> Result<Value, ApiErr>;
     /// `typed` or `cleared`.
     async fn hand_back(&self, id: &str) -> Result<String, ApiErr>;
     async fn ask_before(&self, id: &str, on: bool) -> Result<(), ApiErr>;
@@ -155,6 +161,17 @@ impl ApiLike for Api {
     async fn set_toolchains(&self, project: &str, ids: &[String]) -> Result<Value, ApiErr> {
         Api::set_toolchains(self, project, ids).await
     }
+    async fn image_preview(&self, project: &str) -> Result<Value, ApiErr> {
+        Api::image_preview(self, project).await
+    }
+    async fn image_confirm(
+        &self,
+        project: &str,
+        code: &str,
+        answer: &str,
+    ) -> Result<Value, ApiErr> {
+        Api::image_confirm(self, project, code, answer).await
+    }
     async fn hand_back(&self, id: &str) -> Result<String, ApiErr> {
         Api::hand_back(self, id).await
     }
@@ -211,6 +228,8 @@ pub enum Overlay {
     Remove(RemoveBox),
     /// The project's toolchains box.
     Toolchains(ToolchainsBox),
+    /// The box of a project's new sandbox image.
+    Image(ImageBox),
     /// The MCP panel.
     Mcp(McpPanel),
     /// The add computer form.
@@ -253,6 +272,8 @@ pub struct Ui {
     pub mcp_running: std::collections::BTreeSet<String>,
     /// Tickets whose token dialog opened on its own already: it opens once for each.
     pub token_seen: std::collections::BTreeSet<String>,
+    /// Tickets waiting for a new image whose image box opened on its own already.
+    pub image_seen: std::collections::BTreeSet<String>,
     /// The Claude token box opened on its own for the warning that is on: once per
     /// warning.
     pub claude_token_seen: bool,
@@ -382,6 +403,16 @@ pub enum Call {
         project: String,
         ids: Vec<String>,
     },
+    /// The image box's preview.
+    ImagePreview {
+        project: String,
+    },
+    /// The owner's answer in the image box.
+    ImageConfirm {
+        project: String,
+        code: String,
+        answer: String,
+    },
     /// The playbook's text, for the editor.
     PlaybookText {
         project: String,
@@ -427,6 +458,15 @@ pub async fn run_call<A: ApiLike>(api: &A, call: &Call) -> Result<CallOk, ApiErr
         Call::SetToolchains { project, ids } => {
             api.set_toolchains(project, ids).await.map(CallOk::Value)
         }
+        Call::ImagePreview { project } => api.image_preview(project).await.map(CallOk::Value),
+        Call::ImageConfirm {
+            project,
+            code,
+            answer,
+        } => api
+            .image_confirm(project, code, answer)
+            .await
+            .map(CallOk::Value),
         Call::PlaybookText { project } => api.playbook(project).await.and_then(as_value),
         Call::SavePlaybook { project, text, .. } => {
             api.save_playbook(project, text).await.and_then(as_value)
@@ -621,6 +661,46 @@ pub fn called(
                     _ => app.set_flash(clean(&e.message), now),
                 },
             }
+        }
+        (Call::ImagePreview { project }, r) => match r {
+            Ok(CallOk::Value(v)) => match ImageBox::from_preview(&v) {
+                // From `b`, the toolchains box of the project gives way to it.
+                Some(b)
+                    if ui.overlay.is_none()
+                        || matches!(&ui.overlay, Some(Overlay::Toolchains(t)) if t.project == project) =>
+                {
+                    ui.overlay = Some(Overlay::Image(b))
+                }
+                Some(_) => {}
+                None => app.set_flash("the server's image preview was incomplete", now),
+            },
+            Ok(_) => app.set_flash("the server's image preview was incomplete", now),
+            Err(e) => app.set_flash(clean(&e.message), now),
+        },
+        (Call::ImageConfirm { project, .. }, r) => {
+            let mine = matches!(
+                &ui.overlay,
+                Some(Overlay::Image(b)) if b.project == project && matches!(b.phase, ImagePhase::Sending(_))
+            );
+            match (r, ui.overlay.as_mut()) {
+                (Ok(CallOk::Value(v)), Some(Overlay::Image(b))) if mine => {
+                    b.phase = ImagePhase::Sent(super::image_box::sent_lines(&v));
+                }
+                (Ok(CallOk::Value(v)), _) => app.set_flash(
+                    format!(
+                        "image of {project}: {}",
+                        super::image_box::sent_lines(&v).join("; ")
+                    ),
+                    now,
+                ),
+                (Ok(_), _) => app.set_flash("the server's image answer was incomplete", now),
+                (Err(e), Some(Overlay::Image(b))) if mine => {
+                    b.phase = ImagePhase::Choosing;
+                    b.error = Some(clean(&e.message));
+                }
+                (Err(e), _) => app.set_flash(clean(&e.message), now),
+            }
+            app.needs_reload = true;
         }
         (Call::PlaybookText { project }, r) => match r {
             Ok(CallOk::Value(v)) => match v.get("text").and_then(Value::as_str) {
@@ -1245,6 +1325,38 @@ pub fn auto_open_token(app: &App, ui: &mut Ui) {
             ui.overlay = Some(Overlay::Token(b));
             return;
         }
+    }
+}
+
+/// Ask for the image box on its own: once for each ticket that waits for a new image and
+/// is followed or selected, never over another box or while the owner is in an agent's
+/// session.
+pub fn auto_open_image(app: &App, ui: &mut Ui) {
+    // a ticket that left the block may open the box again if it is blocked again
+    ui.image_seen
+        .retain(|id| app.find(id).is_some_and(super::image_box::waits_for_image));
+    if ui.overlay.is_some() || app.in_session {
+        return;
+    }
+    for id in [app.followed.clone(), app.ticket.clone()]
+        .into_iter()
+        .flatten()
+    {
+        if ui.image_seen.contains(&id) {
+            continue;
+        }
+        let Some(t) = app
+            .find(&id)
+            .filter(|t| super::image_box::waits_for_image(t))
+        else {
+            continue;
+        };
+        let Some(project) = t.project.clone() else {
+            continue;
+        };
+        ui.image_seen.insert(id);
+        ask(app, ui, Call::ImagePreview { project });
+        return;
     }
 }
 

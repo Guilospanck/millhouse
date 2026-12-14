@@ -21,7 +21,12 @@ pub enum Out {
     Close,
     /// `enter`: save these ids.
     Save(Vec<String>),
+    /// `b`: open the image box of the project.
+    Image,
 }
+
+/// The key line while editing.
+pub const HINT: &str = "j/k move · space toggles · enter saves · b new image · esc cancels";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
@@ -117,6 +122,7 @@ impl ToolchainsBox {
                     Out::None
                 };
             }
+            Phase::Saved(_) if k.code == KeyCode::Char('b') => return Out::Image,
             Phase::Saved(_) => return Out::Close,
             Phase::Editing => {}
         }
@@ -126,6 +132,7 @@ impl ToolchainsBox {
         let last = self.rows.len() - 1;
         match k.code {
             KeyCode::Esc => return Out::Close,
+            KeyCode::Char('b') => return Out::Image,
             KeyCode::Enter => {
                 self.error = None;
                 return Out::Save(self.selected());
@@ -169,7 +176,7 @@ pub fn saved_lines(v: &Value) -> Vec<String> {
         out.push(format!("installs {} at the next run", next.join(", ")));
     }
     for id in ids("needs_image") {
-        out.push(format!("{id} needs a new image"));
+        out.push(format!("{id} needs a new image: b to build it"));
     }
     let removed = ids("removed");
     if !removed.is_empty() {
@@ -270,13 +277,27 @@ mod tests {
     }
 
     #[test]
+    fn b_opens_the_image_box_while_editing_and_once_saved() {
+        let mut b = ToolchainsBox::from_info(&info()).unwrap();
+        assert_eq!(b.key(key(KeyCode::Char('b'))), Out::Image);
+        b.phase = Phase::Saved(vec![]);
+        assert_eq!(b.key(key(KeyCode::Char('b'))), Out::Image);
+        b.phase = Phase::Saving;
+        assert_eq!(b.key(key(KeyCode::Char('b'))), Out::None);
+        assert_eq!(
+            HINT,
+            "j/k move · space toggles · enter saves · b new image · esc cancels"
+        );
+    }
+
+    #[test]
     fn a_save_says_what_happens_and_when() {
         let v = json!({"next_run": ["go", "zig"], "needs_image": ["rust"], "removed": ["node"]});
         assert_eq!(
             saved_lines(&v),
             [
                 "installs go, zig at the next run",
-                "rust needs a new image",
+                "rust needs a new image: b to build it",
                 "removed node (nothing is uninstalled)",
             ]
         );

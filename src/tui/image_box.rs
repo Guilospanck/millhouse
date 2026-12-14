@@ -1,0 +1,515 @@
+//! The image box: what building a project's new sandbox image does, from the server's
+//! preview (`GET /api/projects/{name}/image`), and the owner's answer. No drawing, no I/O.
+//! Mirrored by `web/src/lib/image-box.ts`.
+//!
+//! Keys: each answer's own (`y` build, `d` delete and recreate, `n` run without it), `j/k`
+//! scroll, `esc` closes. An answer the server marks `refused` (runs use the sandbox) says
+//! why instead of being sent.
+
+use super::actions::clean;
+use crate::ticket::{Status, Ticket};
+use crate::toolchains::IMAGE_KIND;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde_json::Value;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    /// The answer's text, as the server takes it (`build`, `delete and recreate`, ...).
+    pub answer: String,
+    pub key: char,
+    pub steps: Vec<String>,
+    pub keeps: Vec<String>,
+    pub loses: Vec<String>,
+    pub refused: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Phase {
+    Choosing,
+    /// The answer is on its way.
+    Sending(String),
+    /// The server took it: what happens now; any key closes.
+    Sent(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Out {
+    None,
+    Close,
+    /// Send this answer with the box's code.
+    Confirm(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageBox {
+    pub project: String,
+    pub sandbox: String,
+    pub sandbox_exists: bool,
+    /// `id: why` of each toolchain the sandbox lacks.
+    pub needs: Vec<String>,
+    pub tag: String,
+    pub base: String,
+    pub built: bool,
+    pub dockerfile: Vec<String>,
+    pub verify: Vec<String>,
+    pub notes: Vec<String>,
+    pub problem: Option<String>,
+    pub choices: Vec<Choice>,
+    pub code: String,
+    /// The sandbox's image work, as one line, when there is one.
+    pub work: Option<String>,
+    /// Lines scrolled off the top.
+    pub scroll: usize,
+    pub phase: Phase,
+    pub error: Option<String>,
+}
+
+fn strs(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).map(clean).collect())
+        .unwrap_or_default()
+}
+
+/// The answer's label on a button or a key line.
+pub fn label(answer: &str) -> &'static str {
+    match answer {
+        "build" => "Build",
+        "build and move" => "Build and move",
+        "delete and recreate" => "Delete and recreate",
+        "run without it" => "Run without it",
+        _ => "?",
+    }
+}
+
+/// The sandbox's image work (`image_work` of a project or a preview) as one line.
+pub fn work_line(w: &Value) -> Option<String> {
+    let step = w.get("step")?.as_str()?;
+    let image = clean(w.get("image").and_then(Value::as_str).unwrap_or(""));
+    let what = match step {
+        "build" => format!("building the image {image}"),
+        "delete" => "deleting the sandbox".to_string(),
+        "write" => format!("writing {image} into the project files"),
+        "requeue" => "queuing the tickets that waited for it".to_string(),
+        "done" => format!("done: the sandbox's projects have the image {image}"),
+        _ => return None,
+    };
+    if let Some(e) = w.get("error").and_then(Value::as_str) {
+        return Some(format!("stopped while {what}: {}", clean(e)));
+    }
+    if w.get("running").and_then(Value::as_bool) == Some(true) {
+        Some(format!("{what}…"))
+    } else {
+        Some(what)
+    }
+}
+
+/// What the server's answer to a confirm says happens now.
+pub fn sent_lines(v: &Value) -> Vec<String> {
+    if v.get("done").and_then(Value::as_bool) == Some(true) {
+        let mut out = vec![];
+        for g in v["ignored"].as_array().into_iter().flatten() {
+            out.push(format!(
+                "{} left out of {} (T adds it back)",
+                strs(&g["ids"]).join(", "),
+                clean(g["project"].as_str().unwrap_or(""))
+            ));
+        }
+        let q = strs(&v["queued"]);
+        if !q.is_empty() {
+            out.push(format!("queued again: {}", q.join(", ")));
+        }
+        if out.is_empty() {
+            out.push("nothing to change".into());
+        }
+        return out;
+    }
+    let image = clean(v["image"].as_str().unwrap_or(""));
+    vec![
+        format!("started: {}", clean(v["answer"].as_str().unwrap_or(""))),
+        format!(
+            "{image} is being made; the project shows each step, and the waiting tickets \
+             are queued once it is written"
+        ),
+    ]
+}
+
+/// The line under a project in the left part about its image, from its list entry:
+/// `(warn, text)`. While the image is made, the step; when it stopped, why; else, when a
+/// toolchain needs an image (or `waits`: a ticket of it waits for one), `⚠ needs an
+/// image`.
+pub fn project_line(entry: &Value, waits: bool) -> Option<(bool, String)> {
+    if let Some(w) = entry.get("image_work").filter(|w| !w.is_null()) {
+        let line = work_line(w)?;
+        if w.get("running").and_then(Value::as_bool) == Some(true) {
+            return Some((false, format!("🧰 {line}")));
+        }
+        if w.get("error").is_some_and(|e| !e.is_null()) {
+            return Some((true, format!("⚠ image {line}")));
+        }
+    }
+    let needs = entry["toolchains"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|t| t["state"].as_str() == Some("needs_image")));
+    (needs || waits).then(|| (true, "⚠ needs an image".to_string()))
+}
+
+/// Whether `t` waits for a new image.
+pub fn waits_for_image(t: &Ticket) -> bool {
+    t.status == Status::Blocked && t.blocked_kind.as_deref() == Some(IMAGE_KIND)
+}
+
+impl ImageBox {
+    /// The box for a preview; `None` when the preview lacks the project, the code or the
+    /// Dockerfile.
+    pub fn from_preview(v: &Value) -> Option<ImageBox> {
+        let project = clean(v["project"].as_str()?);
+        let code = clean(v["confirm_code"].as_str()?);
+        let dockerfile = v["dockerfile"]
+            .as_str()?
+            .lines()
+            .map(clean)
+            .collect::<Vec<_>>();
+        let choices = v["choices"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|c| {
+                        Some(Choice {
+                            answer: clean(c["answer"].as_str()?),
+                            key: c["key"].as_str()?.chars().next()?,
+                            steps: strs(&c["steps"]),
+                            keeps: strs(&c["keeps"]),
+                            loses: strs(&c["loses"]),
+                            refused: c["refused"].as_str().map(clean),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(ImageBox {
+            project,
+            sandbox: clean(v["sandbox"].as_str().unwrap_or("")),
+            sandbox_exists: v["sandbox_exists"].as_bool() == Some(true),
+            needs: v["needs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|n| {
+                    Some(format!(
+                        "{}: {}",
+                        clean(n["id"].as_str()?),
+                        clean(n["why"].as_str().unwrap_or(""))
+                    ))
+                })
+                .collect(),
+            tag: clean(v["tag"].as_str().unwrap_or("")),
+            base: clean(v["base"].as_str().unwrap_or("")),
+            built: v["built"].as_bool() == Some(true),
+            dockerfile,
+            verify: strs(&v["verify"]),
+            notes: strs(&v["notes"]),
+            problem: v["problem"].as_str().map(clean),
+            choices,
+            code,
+            work: v.get("work").and_then(work_line),
+            scroll: 0,
+            phase: Phase::Choosing,
+            error: None,
+        })
+    }
+
+    pub fn title(&self) -> String {
+        format!("new image for {}", self.project)
+    }
+
+    /// The key line: each answer's key, then scrolling and closing.
+    pub fn hint(&self) -> String {
+        let mut parts: Vec<String> = self
+            .choices
+            .iter()
+            .map(|c| format!("{} {}", c.key, label(&c.answer).to_lowercase()))
+            .collect();
+        parts.push("j/k scroll".into());
+        parts.push("esc closes".into());
+        parts.join(" · ")
+    }
+
+    pub fn key(&mut self, k: KeyEvent) -> Out {
+        match &self.phase {
+            Phase::Sending(_) => {
+                return if k.code == KeyCode::Esc {
+                    Out::Close
+                } else {
+                    Out::None
+                };
+            }
+            Phase::Sent(_) => return Out::Close,
+            Phase::Choosing => {}
+        }
+        if k.modifiers.contains(KeyModifiers::CONTROL) {
+            return Out::None;
+        }
+        match k.code {
+            KeyCode::Esc => Out::Close,
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.scroll += 1;
+                Out::None
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.scroll = self.scroll.saturating_sub(1);
+                Out::None
+            }
+            KeyCode::Char(c) => match self.choices.iter().find(|ch| ch.key == c) {
+                Some(ch) => match &ch.refused {
+                    Some(why) => {
+                        self.error = Some(why.clone());
+                        Out::None
+                    }
+                    None => {
+                        self.error = None;
+                        Out::Confirm(ch.answer.clone())
+                    }
+                },
+                None => Out::None,
+            },
+            _ => Out::None,
+        }
+    }
+
+    /// Every line of the box's text, top to bottom (the drawing scrolls and styles them).
+    pub fn lines(&self) -> Vec<String> {
+        let mut v = vec![];
+        for n in &self.needs {
+            v.push(format!("needs {n}"));
+        }
+        v.push(format!(
+            "image: {} ({}), from {}",
+            self.tag,
+            if self.built { "built" } else { "not built yet" },
+            self.base
+        ));
+        v.push(if self.sandbox_exists {
+            format!("sandbox: {} exists", self.sandbox)
+        } else {
+            format!("sandbox: {} does not exist yet", self.sandbox)
+        });
+        for n in &self.notes {
+            v.push(format!("note: {n}"));
+        }
+        if let Some(p) = &self.problem {
+            v.push(format!("osh refused the Dockerfile: {p}"));
+        }
+        v.push(String::new());
+        v.push("Dockerfile:".into());
+        for l in &self.dockerfile {
+            v.push(format!("  {l}"));
+        }
+        if !self.verify.is_empty() {
+            v.push(format!(
+                "checked in the new image: {}",
+                self.verify.join(" ; ")
+            ));
+        }
+        for c in &self.choices {
+            v.push(String::new());
+            v.push(format!("{} {}", c.key, label(&c.answer)));
+            for (i, s) in c.steps.iter().enumerate() {
+                v.push(format!("  {}. {s}", i + 1));
+            }
+            for l in &c.loses {
+                v.push(format!("  loses: {l}"));
+            }
+            for k in &c.keeps {
+                v.push(format!("  keeps: {k}"));
+            }
+            if let Some(r) = &c.refused {
+                v.push(format!("  {r}"));
+            }
+        }
+        if self.choices.is_empty() && self.work.is_none() {
+            v.push(String::new());
+            v.push("no answer is open now".into());
+        }
+        if let Some(w) = &self.work {
+            v.push(String::new());
+            v.push(w.clone());
+        }
+        v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn key(c: KeyCode) -> KeyEvent {
+        KeyEvent::new(c, KeyModifiers::NONE)
+    }
+
+    pub(crate) fn preview(exists: bool) -> Value {
+        let mut choices = vec![];
+        if exists {
+            choices.push(json!({"answer": "delete and recreate", "key": "d",
+                "steps": ["build the image mh-tc-1:latest (downloads a lot)", "delete mh-p-bob"],
+                "keeps": ["branches already pushed"],
+                "loses": ["everything in /sandbox of mh-p-bob"]}));
+        } else {
+            choices.push(json!({"answer": "build", "key": "y",
+                "steps": ["build the image mh-tc-1:latest (downloads a lot)"], "keeps": [], "loses": []}));
+        }
+        choices.push(json!({"answer": "run without it", "key": "n",
+            "steps": ["stop asking for rust"], "keeps": ["mh-p-bob as it is"], "loses": []}));
+        json!({
+            "project": "bob", "sandbox": "mh-p-bob", "sandbox_exists": exists,
+            "needs": [{"id": "rust", "why": "cargo needs a C linker (cc), which needs root"}],
+            "image": "mh-tc-1", "tag": "mh-tc-1:latest", "base": "claude-code:latest",
+            "built": false,
+            "dockerfile": "FROM claude-code:latest\nUSER root\nRUN apt-get update\nUSER node\n",
+            "verify": ["cargo --version && cc --version"], "notes": [],
+            "answers": choices.iter().map(|c| c["answer"].clone()).collect::<Vec<_>>(),
+            "choices": choices, "waiting": ["bob/T-0003"], "confirm_code": "c0de1234",
+        })
+    }
+
+    #[test]
+    fn the_box_shows_the_whole_dockerfile_and_each_answer() {
+        let b = ImageBox::from_preview(&preview(false)).unwrap();
+        assert_eq!(b.title(), "new image for bob");
+        assert_eq!(b.code, "c0de1234");
+        let text = b.lines().join("\n");
+        for want in [
+            "needs rust: cargo needs a C linker (cc), which needs root",
+            "image: mh-tc-1:latest (not built yet), from claude-code:latest",
+            "sandbox: mh-p-bob does not exist yet",
+            "  FROM claude-code:latest",
+            "  USER node",
+            "y Build",
+            "  1. build the image mh-tc-1:latest (downloads a lot)",
+            "n Run without it",
+        ] {
+            assert!(text.contains(want), "{want}\n{text}");
+        }
+        assert_eq!(
+            b.hint(),
+            "y build · n run without it · j/k scroll · esc closes"
+        );
+        let b = ImageBox::from_preview(&preview(true)).unwrap();
+        let text = b.lines().join("\n");
+        assert!(text.contains("d Delete and recreate"), "{text}");
+        assert!(
+            text.contains("  loses: everything in /sandbox of mh-p-bob"),
+            "{text}"
+        );
+        assert!(!text.contains("y Build"), "{text}");
+        assert!(ImageBox::from_preview(&json!({"project": "bob"})).is_none());
+    }
+
+    #[test]
+    fn keys_send_an_offered_answer_and_scroll_and_close() {
+        let mut b = ImageBox::from_preview(&preview(true)).unwrap();
+        assert_eq!(b.key(key(KeyCode::Char('y'))), Out::None, "not offered");
+        b.key(key(KeyCode::Char('j')));
+        b.key(key(KeyCode::Char('j')));
+        b.key(key(KeyCode::Char('k')));
+        assert_eq!(b.scroll, 1);
+        assert_eq!(
+            b.key(key(KeyCode::Char('d'))),
+            Out::Confirm("delete and recreate".into())
+        );
+        assert_eq!(
+            b.key(key(KeyCode::Char('n'))),
+            Out::Confirm("run without it".into())
+        );
+        assert_eq!(b.key(key(KeyCode::Esc)), Out::Close);
+        b.phase = Phase::Sending("run without it".into());
+        assert_eq!(b.key(key(KeyCode::Char('d'))), Out::None);
+        assert_eq!(b.key(key(KeyCode::Esc)), Out::Close);
+        b.phase = Phase::Sent(vec![]);
+        assert_eq!(b.key(key(KeyCode::Char('x'))), Out::Close);
+    }
+
+    #[test]
+    fn a_refused_answer_says_why_and_is_not_sent() {
+        let mut v = preview(true);
+        v["choices"][0]["refused"] = json!("not now: bob/T-0002 uses mh-p-bob");
+        let mut b = ImageBox::from_preview(&v).unwrap();
+        assert_eq!(b.key(key(KeyCode::Char('d'))), Out::None);
+        assert_eq!(
+            b.error.as_deref(),
+            Some("not now: bob/T-0002 uses mh-p-bob")
+        );
+        assert!(
+            b.lines()
+                .join("\n")
+                .contains("  not now: bob/T-0002 uses mh-p-bob")
+        );
+    }
+
+    #[test]
+    fn work_lines_say_the_step_and_how_it_ended() {
+        let w = |step: &str, running: bool, error: Option<&str>| {
+            let mut v = json!({"step": step, "running": running, "image": "mh-tc-1:latest"});
+            if let Some(e) = error {
+                v["error"] = json!(e);
+            }
+            work_line(&v).unwrap()
+        };
+        assert_eq!(w("build", true, None), "building the image mh-tc-1:latest…");
+        assert_eq!(
+            w("build", false, Some("osh may still be working")),
+            "stopped while building the image mh-tc-1:latest: osh may still be working"
+        );
+        assert_eq!(
+            w("done", false, None),
+            "done: the sandbox's projects have the image mh-tc-1:latest"
+        );
+        assert_eq!(w("delete", true, None), "deleting the sandbox…");
+        assert!(work_line(&json!({"step": "x"})).is_none());
+    }
+
+    #[test]
+    fn the_project_line_says_what_the_image_is_doing() {
+        let needs = json!({"toolchains": [{"id": "rust", "state": "needs_image"}]});
+        assert_eq!(
+            project_line(&needs, false),
+            Some((true, "⚠ needs an image".into()))
+        );
+        assert_eq!(project_line(&json!({"toolchains": []}), false), None);
+        assert_eq!(
+            project_line(&json!({}), true),
+            Some((true, "⚠ needs an image".into()))
+        );
+        let mut v = needs.clone();
+        v["image_work"] = json!({"step": "delete", "running": true, "image": "i"});
+        assert_eq!(
+            project_line(&v, false),
+            Some((false, "🧰 deleting the sandbox…".into()))
+        );
+        v["image_work"] = json!({"step": "build", "running": false, "image": "i", "error": "e"});
+        assert_eq!(
+            project_line(&v, false),
+            Some((true, "⚠ image stopped while building the image i: e".into()))
+        );
+        // A finished image: the toolchains say the rest.
+        let done = json!({"toolchains": [], "image_work": {"step": "done", "running": false, "image": "i"}});
+        assert_eq!(project_line(&done, false), None);
+    }
+
+    #[test]
+    fn sent_lines_tell_what_happens_now() {
+        assert_eq!(
+            sent_lines(
+                &json!({"done": true, "ignored": [{"project": "bob", "ids": ["rust"]}],
+                "queued": ["bob/T-0003"]})
+            ),
+            [
+                "rust left out of bob (T adds it back)",
+                "queued again: bob/T-0003"
+            ]
+        );
+        let l = sent_lines(&json!({"started": true, "answer": "build", "image": "mh-tc-1:latest"}));
+        assert_eq!(l[0], "started: build");
+        assert!(l[1].contains("mh-tc-1:latest is being made"), "{l:?}");
+    }
+}

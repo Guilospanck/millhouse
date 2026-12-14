@@ -6,8 +6,8 @@
 
 use super::actions::{
     Actor, Call, Job, Overlay, RealTmux, Ui, after_reload, apply_mcp, auto_open_claude_token,
-    auto_open_token, called, clean, finish, initial_selection, mcp_tick, paste_step, run_api_job,
-    run_call, run_open_job, run_pane_paste, run_tmux_job, sync_panes,
+    auto_open_image, auto_open_token, called, clean, finish, initial_selection, mcp_tick,
+    paste_step, run_api_job, run_call, run_open_job, run_pane_paste, run_tmux_job, sync_panes,
 };
 use super::client::{
     Api, ApiErr, DoneKind, Msg, server_port, server_token, spawn_events, spawn_live,
@@ -1247,6 +1247,7 @@ async fn event_loop(
             start_fetches(&api, app.board_gen, wanted, &tx);
         }
         auto_open_token(&app, &mut ui);
+        auto_open_image(&app, &mut ui);
         auto_open_claude_token(&app, &mut ui);
         fetch_reader(&api, &mut ui, &tx);
         if let Err(e) = terminal.size() {

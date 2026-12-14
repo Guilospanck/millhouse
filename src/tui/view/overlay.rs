@@ -11,6 +11,7 @@ use crate::tui::forms::{
     COMPUTER_NOTE, JumpBox, JumpItem, JumpRow, ProjectField, ProjectForm, SHOWN, TicketField,
     TicketForm, context_name, priority_name,
 };
+use crate::tui::image_box::{ImageBox, Phase as ImagePhase};
 use crate::tui::input::{keys, newline_key};
 use crate::tui::remove_box::{RemoveBox, RemoveState};
 use crate::tui::state::App;
@@ -152,6 +153,14 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
         Overlay::Toolchains(b) => (
             format!("toolchains of {}", b.project),
             toolchains_lines(b, text_w(f.area())),
+        ),
+        Overlay::Image(b) => (
+            b.title(),
+            image_lines(
+                b,
+                text_w(f.area()),
+                f.area().height.saturating_sub(4) as usize,
+            ),
         ),
         Overlay::Remove(b) => (
             format!("remove {}", b.project),
@@ -500,6 +509,49 @@ fn claude_token_lines(b: &ClaudeTokenBox, app: &App, w: usize) -> Vec<Line<'stat
     v
 }
 
+/// The image box: the preview's lines from `b.scroll` on, as many as `room` leaves after
+/// the error, the progress and the key line, which always show.
+fn image_lines(b: &ImageBox, w: usize, room: usize) -> Vec<Line<'static>> {
+    let mut foot: Vec<Line<'static>> = Vec::new();
+    if let Some(e) = &b.error {
+        for l in wrap_hard(e, w, "") {
+            foot.push(Line::styled(l, theme::fg(theme::FAILED)));
+        }
+    }
+    match &b.phase {
+        ImagePhase::Choosing => foot.push(Line::styled(b.hint(), theme::faint())),
+        ImagePhase::Sending(a) => foot.push(Line::styled(format!("sending {a}…"), theme::faint())),
+        ImagePhase::Sent(lines) => {
+            for l in lines {
+                for row in wrap_hard(l, w, "  ") {
+                    foot.push(Line::styled(row, theme::text()));
+                }
+            }
+            foot.push(Line::styled("any key closes", theme::faint()));
+        }
+    }
+    let mut body: Vec<Line<'static>> = Vec::new();
+    for l in b.lines() {
+        let style = if l.starts_with("  loses:") || l.starts_with("osh refused") {
+            theme::fg(theme::FAILED)
+        } else if l.starts_with("  ") {
+            theme::text()
+        } else if l.starts_with("note:") {
+            theme::faint()
+        } else {
+            theme::bold(theme::BRIGHT)
+        };
+        for row in wrap_hard(&l, w, "    ") {
+            body.push(Line::styled(row, style));
+        }
+    }
+    let room = room.saturating_sub(foot.len()).max(1);
+    let top = b.scroll.min(body.len().saturating_sub(room));
+    let mut v: Vec<Line<'static>> = body.into_iter().skip(top).take(room).collect();
+    v.extend(foot);
+    v
+}
+
 /// The toolchains box: a row per catalog entry, the images, then what the keys do (or what
 /// a save does, once it is saved).
 fn toolchains_lines(b: &ToolchainsBox, w: usize) -> Vec<Line<'static>> {
@@ -540,10 +592,7 @@ fn toolchains_lines(b: &ToolchainsBox, w: usize) -> Vec<Line<'static>> {
         }
     }
     match &b.phase {
-        ToolchainsPhase::Editing => v.push(Line::styled(
-            "j/k move · space toggles · enter saves · esc cancels",
-            theme::faint(),
-        )),
+        ToolchainsPhase::Editing => v.push(Line::styled(toolchains_box::HINT, theme::faint())),
         ToolchainsPhase::Saving => v.push(Line::styled("saving…", theme::faint())),
         ToolchainsPhase::Saved(lines) => {
             v.push(Line::styled("saved:", theme::text()));
@@ -552,7 +601,10 @@ fn toolchains_lines(b: &ToolchainsBox, w: usize) -> Vec<Line<'static>> {
                     v.push(Line::styled(format!("  {row}"), theme::text()));
                 }
             }
-            v.push(Line::styled("any key closes", theme::faint()));
+            v.push(Line::styled(
+                "b new image · any other key closes",
+                theme::faint(),
+            ));
         }
     }
     v
@@ -1222,7 +1274,43 @@ mod tests {
         b.phase = Phase::Saved(vec!["installs go at the next run".into()]);
         let s = screen(&Overlay::Toolchains(b), 100, 30);
         assert!(s.contains("installs go at the next run"), "{s}");
-        assert!(s.contains("any key closes"), "{s}");
+        assert!(s.contains("b new image · any other key closes"), "{s}");
+    }
+
+    #[test]
+    fn image_box_shows_the_dockerfile_the_answers_and_the_keys_and_scrolls() {
+        use crate::tui::image_box::ImageBox;
+        let v = serde_json::json!({
+            "project": "bob", "sandbox": "mh-p-bob", "sandbox_exists": true,
+            "needs": [{"id": "rust", "why": "cargo needs a C linker (cc), which needs root"}],
+            "tag": "mh-tc-1:latest", "base": "claude-code:latest", "built": false,
+            "dockerfile": "FROM claude-code:latest\nUSER root\nUSER node\n",
+            "verify": ["cc --version"], "notes": [],
+            "choices": [{"answer": "delete and recreate", "key": "d", "steps": ["delete mh-p-bob"],
+                         "keeps": [], "loses": ["everything in /sandbox of mh-p-bob"]}],
+            "confirm_code": "c0de1234",
+        });
+        let mut b = ImageBox::from_preview(&v).unwrap();
+        let s = screen(&Overlay::Image(b.clone()), 100, 40);
+        assert!(s.contains("new image for bob"), "{s}");
+        assert!(s.contains("FROM claude-code:latest"), "{s}");
+        assert!(s.contains("d Delete and recreate"), "{s}");
+        assert!(
+            s.contains("loses: everything in /sandbox of mh-p-bob"),
+            "{s}"
+        );
+        assert!(
+            s.contains("d delete and recreate · j/k scroll · esc closes"),
+            "{s}"
+        );
+        // A short screen keeps the key line and scrolls the rest.
+        let s = screen(&Overlay::Image(b.clone()), 100, 10);
+        assert!(s.contains("esc closes"), "{s}");
+        assert!(s.contains("needs rust"), "{s}");
+        b.scroll = 3;
+        let s = screen(&Overlay::Image(b), 100, 10);
+        assert!(!s.contains("needs rust"), "{s}");
+        assert!(s.contains("esc closes"), "{s}");
     }
 
     #[test]

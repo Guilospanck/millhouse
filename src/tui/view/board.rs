@@ -455,6 +455,10 @@ fn state_line(app: &App, t: &Ticket, w: usize) -> Line<'static> {
                 // the key is two cells wide
                 spans.push(Span::styled("🔑 token ", theme::fg(theme::NEEDS_YOU)));
                 room = room.saturating_sub(9);
+            } else if t.blocked_kind.as_deref() == Some(crate::toolchains::IMAGE_KIND) {
+                // the toolbox is two cells wide
+                spans.push(Span::styled("🧰 image ", theme::fg(theme::NEEDS_YOU)));
+                room = room.saturating_sub(9);
             }
             spans.push(Span::styled(truncate(r, room), theme::fg(theme::FAILED)));
             Line::from(spans)

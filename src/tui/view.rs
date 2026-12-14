@@ -306,6 +306,8 @@ pub(super) fn blocked_hint(kind: Option<&str>, reason: &str) -> &'static str {
     let r = reason.to_lowercase();
     if kind == Some(crate::github_token::GITHUB_TOKEN_KIND) {
         "t: set the GitHub token"
+    } else if kind == Some(crate::toolchains::IMAGE_KIND) {
+        "the image box opens by itself; or T on the project, then b"
     } else if r.contains("provider already exists") {
         "a provider left from an earlier sandbox: delete it with `openshell provider delete <name>`, then q to queue again"
     } else if r.contains(&crate::runner::LOST_RUN.to_lowercase()) {
