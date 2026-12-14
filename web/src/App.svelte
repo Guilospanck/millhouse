@@ -21,7 +21,7 @@
   import { filterBySearch } from './lib/jump'
   import type { JumpAct, JumpItem } from './lib/jump'
   import { tokenForProject, tokenForTicket } from './lib/token-box'
-  import { announce, FLASH_LIFE, noteBoardAsked, notToastedAgain, overviewChanges, removedToast, ToastQueue, tokenWarnings, unownedChanges } from './lib/toasts'
+  import { announce, claudeTokenWarnings, FLASH_LIFE, noteBoardAsked, notToastedAgain, overviewChanges, removedToast, ToastQueue, tokenWarnings, unownedChanges } from './lib/toasts'
   import type { Toast } from './lib/toasts'
   import { touched } from './lib/own'
   import Toasts from './lib/Toasts.svelte'
@@ -55,7 +55,7 @@
   import Pane from './lib/Pane.svelte'
   import { today, usd } from './lib/usage'
   import StatusLine from './lib/StatusLine.svelte'
-  import { overviewCounts, statusCounts, statusHints } from './lib/status-line'
+  import { claudeTokenWarning, overviewCounts, statusCounts, statusHints } from './lib/status-line'
   import TicketDrawer from './lib/TicketDrawer.svelte'
   import type { EventsStatus } from './lib/events'
   import type { ComputerEntry, CostToday, ProjectEntry, RunnerStatus, Status, Summary, Ticket, TicketEntry, UsageReading } from './lib/types'
@@ -255,6 +255,8 @@
 
   const toastQueue = new ToastQueue()
   const warned = new Set<string>()
+  /** The Claude providers whose bad token was toasted (while it stays bad). */
+  const claudeWarned = new Set<string>()
   let shownToasts = $state<Toast[]>([])
   let permission = $state<NotificationPermission | 'unsupported'>(
     typeof Notification === 'undefined' ? 'unsupported' : Notification.permission,
@@ -278,9 +280,10 @@
       cursorId = id
       projectFilter = filterAfterSelect(projectFilter, tk.project)
       focus = 'board'
-    } else {
+    } else if ('project' in t.target) {
       changeProject(t.target.project, 'row')
     }
+    // A Claude token toast selects nothing: the bottom line keeps the warning.
   }
 
   /** Queues toasts and posts them as system notifications when the page is not in front. */
@@ -1162,7 +1165,10 @@
   // The runner banner is secondary: a failed fetch keeps the last known status.
   const fetchRunner = latestWins(
     forBoard(getRunnerStatus),
-    (s) => (runner = s),
+    (s) => {
+      runner = s
+      pushToasts(claudeTokenWarnings(s, claudeWarned))
+    },
     () => {},
   )
   // The project list is secondary too: a failed fetch keeps the last known list.
@@ -1400,6 +1406,7 @@
       counts={statusLine.counts}
       cost={statusLine.cost}
       flash={flashText}
+      warning={claudeTokenWarning(runner)}
       {search}
       hints={statusHints({ mac, focus, zoom, inSession, project: projectFilter !== null, tokenProject: tokenOnLeft })}
       notify={permission === 'default'}

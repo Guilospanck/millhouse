@@ -1,5 +1,6 @@
 //! Toasts: small boxes in the top-right corner when a ticket needs you, is blocked, reaches
-//! review or is done, or a project's GitHub token is about to expire. The diffing and the
+//! review or is done, a project's GitHub token is about to expire, or the agents' Claude
+//! token is not accepted. The diffing and the
 //! queue are here, with no drawing and no I/O.
 
 use super::theme;
@@ -29,6 +30,8 @@ pub enum Target {
         computer: String,
         ticket: String,
     },
+    /// The token of this Claude provider (the agents' login).
+    ClaudeToken(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +41,8 @@ pub enum Kind {
     InReview,
     Done,
     TokenExpiring,
+    /// The agents' Claude token is not accepted.
+    ClaudeToken,
     /// A project was removed.
     Removed,
 }
@@ -150,6 +155,32 @@ pub fn token_warnings(projects: &[Value], warned: &mut HashSet<String>) -> Vec<T
                 kind: Kind::TokenExpiring,
                 text: format!("GitHub token for {name} {}", expiry_phrase(days)),
                 target: Target::Project(name.to_string()),
+            });
+        }
+    }
+    out
+}
+
+/// A toast for each Claude provider of the runner's status (`/api/runner`) whose token
+/// the last check found not accepted, once each time it turns bad (`warned` remembers the
+/// providers that are bad and told).
+pub fn claude_token_warnings(runner: Option<&Value>, warned: &mut HashSet<String>) -> Vec<Toast> {
+    let Some(tokens) = runner
+        .and_then(|r| r.get("claude_tokens"))
+        .and_then(Value::as_object)
+    else {
+        return vec![];
+    };
+    let bad = |h: &Value| h.get("state").and_then(Value::as_str) == Some("bad");
+    warned.retain(|p| tokens.get(p).is_some_and(bad));
+    let mut out = vec![];
+    for (name, h) in tokens.iter().filter(|(_, h)| bad(h)) {
+        if warned.insert(name.clone()) {
+            let reason = h.get("reason").and_then(Value::as_str).unwrap_or("");
+            out.push(Toast {
+                kind: Kind::ClaudeToken,
+                text: format!("Claude token for agents is not accepted: {reason}"),
+                target: Target::ClaudeToken(name.clone()),
             });
         }
     }
@@ -384,6 +415,30 @@ mod tests {
         assert_eq!(got[0].kind, Kind::TokenExpiring);
         assert_eq!(got[0].target, Target::Project("a".into()));
         assert!(token_warnings(&ps, &mut warned).is_empty());
+    }
+
+    #[test]
+    fn claude_token_warnings_once_per_bad_spell() {
+        let bad = json!({"claude_tokens": {
+            "claude-code": {"state": "bad", "checked_at": null, "reason": "401 OAuth access token is invalid"},
+            "x": {"state": "ok", "checked_at": null, "reason": "OK"}
+        }});
+        let mut warned = HashSet::new();
+        assert!(claude_token_warnings(None, &mut warned).is_empty());
+        let got = claude_token_warnings(Some(&bad), &mut warned);
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            got[0].text,
+            "Claude token for agents is not accepted: 401 OAuth access token is invalid"
+        );
+        assert_eq!(got[0].kind, Kind::ClaudeToken);
+        assert_eq!(got[0].target, Target::ClaudeToken("claude-code".into()));
+        assert!(claude_token_warnings(Some(&bad), &mut warned).is_empty());
+        // Out of bad and back: told again.
+        let unknown =
+            json!({"claude_tokens": {"claude-code": {"state": "unknown", "reason": "x"}}});
+        assert!(claude_token_warnings(Some(&unknown), &mut warned).is_empty());
+        assert_eq!(claude_token_warnings(Some(&bad), &mut warned).len(), 1);
     }
 
     #[test]

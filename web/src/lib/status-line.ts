@@ -1,7 +1,7 @@
 import type { Part } from './board-nav'
 import { asking } from './needs-you'
 import type { WebAction } from './keymap'
-import type { Summary, Ticket } from './types'
+import type { RunnerStatus, Summary, Ticket } from './types'
 
 export interface StatusHint {
   keys: string
@@ -101,4 +101,11 @@ export function overviewCounts(overview: Summary[]): { needs: number; working: n
     working: ps.reduce((n, p) => n + p.working, 0),
     today: overview.filter((s) => s.state === 'local' || s.state === 'connected').reduce((n, s) => n + (s.cost_today_usd ?? 0), 0),
   }
+}
+
+/** The warning while the runner's last check found an agents' Claude token not accepted (`claude_token_warning`); null for ok or unknown. */
+export function claudeTokenWarning(status: RunnerStatus | null): string | null {
+  const tokens = status?.claude_tokens
+  if (!tokens) return null
+  return Object.values(tokens).some((h) => h.state === 'bad') ? '⚠ Claude token · A' : null
 }

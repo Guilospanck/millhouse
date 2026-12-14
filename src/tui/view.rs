@@ -314,6 +314,7 @@ pub(super) fn wait_text(app: &App, id: &str) -> Option<String> {
     Some(match why {
         "slot" => "waiting for a free slot".into(),
         "usage_limit" => "waiting for the usage limit to reset".into(),
+        "claude_token" => "waiting for a new Claude token".into(),
         "question" => "waiting for your answer".into(),
         other => other.to_string(),
     })
@@ -487,7 +488,9 @@ fn draw_toasts(f: &mut Frame, hits: &mut HitMap, app: &App) {
         }
         let r = Rect::new(area.right() - w - 1, y, w, h);
         let color = match t.kind {
-            Kind::NeedsYou | Kind::Blocked | Kind::TokenExpiring => theme::NEEDS_YOU,
+            Kind::NeedsYou | Kind::Blocked | Kind::TokenExpiring | Kind::ClaudeToken => {
+                theme::NEEDS_YOU
+            }
             Kind::InReview => theme::IN_REVIEW,
             Kind::Done | Kind::Removed => theme::DONE,
         };

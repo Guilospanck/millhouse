@@ -1,5 +1,5 @@
 import { blockedText } from './token-box'
-import type { ProjectEntry, Summary, Ticket } from './types'
+import type { ProjectEntry, RunnerStatus, Summary, Ticket } from './types'
 
 /** Most toasts shown at once; the rest wait in the queue. */
 export const SHOW = 3
@@ -12,8 +12,8 @@ export const WARN_DAYS = 7
 /** A flash is under this old (ms). */
 export const FLASH_LIFE = 5000
 
-export type ToastKind = 'needs_you' | 'blocked' | 'in_review' | 'done' | 'token_expiring' | 'removed'
-export type ToastTarget = { ticket: string } | { project: string } | { computer: string; ticket: string }
+export type ToastKind = 'needs_you' | 'blocked' | 'in_review' | 'done' | 'token_expiring' | 'claude_token' | 'removed'
+export type ToastTarget = { ticket: string } | { project: string } | { computer: string; ticket: string } | { claudeToken: string }
 export interface Toast {
   kind: ToastKind
   text: string
@@ -113,6 +113,23 @@ export function tokenWarnings(projects: ProjectEntry[], warned: Set<string>): To
     if (warned.has(p.name)) continue
     warned.add(p.name)
     out.push({ kind: 'token_expiring', text: `GitHub token for ${p.name} ${expiryPhrase(days)}`, target: { project: p.name } })
+  }
+  return out
+}
+
+/**
+ * A toast for each Claude provider of the runner's status whose token the last check found
+ * not accepted, once each time it turns bad (`warned` keeps the providers bad and told).
+ */
+export function claudeTokenWarnings(status: RunnerStatus | null, warned: Set<string>): Toast[] {
+  const tokens = status?.claude_tokens
+  if (!tokens) return []
+  for (const p of [...warned]) if (tokens[p]?.state !== 'bad') warned.delete(p)
+  const out: Toast[] = []
+  for (const [name, h] of Object.entries(tokens)) {
+    if (h.state !== 'bad' || warned.has(name)) continue
+    warned.add(name)
+    out.push({ kind: 'claude_token', text: `Claude token for agents is not accepted: ${h.reason}`, target: { claudeToken: name } })
   }
   return out
 }

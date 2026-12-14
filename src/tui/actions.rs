@@ -1957,6 +1957,8 @@ fn click(app: &mut App, layout: &mut Layout, ui: &mut Ui, h: Hit, now: Instant) 
                         select::choose_ticket(app, &computer, &ticket);
                         focus_if_shown(layout, Part::Board);
                     }
+                    // Nothing to select: the bottom line keeps the warning.
+                    Target::ClaudeToken(_) => {}
                 }
             }
         }

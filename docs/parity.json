@@ -456,6 +456,21 @@
       "rule": "toolchains box",
       "rust": "src/tui/toolchains_box.rs",
       "web": "web/src/lib/toolchains.ts"
+    },
+    {
+      "rule": "Claude token toast (once each time a provider's token turns bad)",
+      "rust": "src/tui/toasts.rs",
+      "web": "web/src/lib/toasts.ts"
+    },
+    {
+      "rule": "bottom line warning ⚠ Claude token · A (only while a token is bad)",
+      "rust": "src/tui/view/bottom.rs",
+      "web": "web/src/lib/status-line.ts"
+    },
+    {
+      "rule": "wait reason claude_token (waiting for a new Claude token)",
+      "rust": "src/tui/view.rs",
+      "web": "web/src/lib/live.ts"
     }
   ]
 }

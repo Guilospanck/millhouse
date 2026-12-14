@@ -219,6 +219,7 @@ describe('followLive', () => {
 describe('waitingText', () => {
   it('words a known reason', () => {
     expect(waitingText('slot')).toBe('Waiting for a free run slot.')
+    expect(waitingText('claude_token')).toBe('Waiting for a new Claude token.')
   })
   it("shows the runner's own reason as a sentence", () => {
     expect(waitingText('waiting for sandbox mh-p-app to finish being created')).toBe(

@@ -57,6 +57,7 @@ export interface LiveState {
 const WAITING: Record<string, string> = {
   question: 'Waiting for your answer.',
   usage_limit: 'Waiting: the Claude usage limit was reached.',
+  claude_token: 'Waiting for a new Claude token.',
   slot: 'Waiting for a free run slot.',
   starting: 'Starting.',
 }

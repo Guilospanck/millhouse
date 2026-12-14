@@ -3442,3 +3442,13 @@ fn no_projects_shows_only_for_a_computer_that_is_on() {
     a.overview.clear();
     assert!(!left_texts(&a).iter().any(|l| l.contains("no projects")));
 }
+
+#[test]
+fn a_run_waiting_for_a_new_claude_token_says_so() {
+    let mut a = App::new();
+    a.set_runner(json!({"tickets": [{"id": "T-1", "waiting": "claude_token"}]}));
+    assert_eq!(
+        wait_text(&a, "T-1").as_deref(),
+        Some("waiting for a new Claude token")
+    );
+}

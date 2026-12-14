@@ -10,6 +10,7 @@ import {
   overviewChanges,
   shouldNotify,
   tokenWarnings,
+  claudeTokenWarnings,
   unownedChanges,
   type Toast,
 } from './toasts'
@@ -89,6 +90,27 @@ describe('toasts', () => {
     expect(out[0].kind).toBe('token_expiring')
     expect(out[0].target).toEqual({ project: 'a' })
     expect(tokenWarnings(ps, warned)).toEqual([])
+  })
+
+  it('a bad Claude token is toasted once each time it turns bad (claude_token_warnings)', () => {
+    const bad = {
+      running: true,
+      reason: null,
+      claude_tokens: {
+        'claude-code': { state: 'bad' as const, checked_at: null, reason: '401 OAuth access token is invalid' },
+        x: { state: 'ok' as const, checked_at: null, reason: 'OK' },
+      },
+    }
+    const warned = new Set<string>()
+    expect(claudeTokenWarnings(null, warned)).toEqual([])
+    const out = claudeTokenWarnings(bad, warned)
+    expect(texts(out)).toEqual(['Claude token for agents is not accepted: 401 OAuth access token is invalid'])
+    expect(out[0].kind).toBe('claude_token')
+    expect(out[0].target).toEqual({ claudeToken: 'claude-code' })
+    expect(claudeTokenWarnings(bad, warned)).toEqual([])
+    const unknown = { running: true, reason: null, claude_tokens: { 'claude-code': { state: 'unknown' as const, checked_at: null, reason: 'x' } } }
+    expect(claudeTokenWarnings(unknown, warned)).toEqual([])
+    expect(claudeTokenWarnings(bad, warned)).toHaveLength(1)
   })
 
   it('the expiry text reads right for every count of days', () => {

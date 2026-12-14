@@ -146,6 +146,8 @@ pub struct App {
     pub touched: HashMap<String, Instant>,
     /// Projects whose token expiry was already announced in this run.
     pub token_warned: HashSet<String>,
+    /// The Claude providers whose bad token was toasted (while it stays bad).
+    pub claude_warned: HashSet<String>,
     /// (computer, ticket) of the questions a board already toasted: the overview does not
     /// toast them again after a switch. Dropped once the overview has them not asking.
     pub asked_toasted: HashSet<(String, String)>,
@@ -214,6 +216,7 @@ impl Default for App {
             toasts: Toasts::default(),
             touched: HashMap::new(),
             token_warned: HashSet::new(),
+            claude_warned: HashSet::new(),
             asked_toasted: HashSet::new(),
             focused: None,
             drag: None,
@@ -239,7 +242,7 @@ impl App {
     }
 
     /// After a reload: queue toasts for what changed from `old` to the tickets now held,
-    /// and for tokens about to expire. Nothing for the first list (`first`). Returns the
+    /// for tokens about to expire, and for a Claude token not accepted. Nothing for the first list (`first`). Returns the
     /// toasts that were pushed, for whoever also announces them elsewhere.
     pub fn note_changes(&mut self, old: &[Ticket], first: bool, now: Instant) -> Vec<Toast> {
         self.touched
@@ -252,6 +255,10 @@ impl App {
         new.extend(toasts::token_warnings(
             &self.projects,
             &mut self.token_warned,
+        ));
+        new.extend(toasts::claude_token_warnings(
+            self.runner.as_ref(),
+            &mut self.claude_warned,
         ));
         for t in &new {
             if let (Kind::NeedsYou, Target::Ticket(id)) = (&t.kind, &t.target) {

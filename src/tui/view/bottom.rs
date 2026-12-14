@@ -1,5 +1,5 @@
-//! The bottom line: counts on the left, the keys of what is on screen on the right. No
-//! background.
+//! The bottom line: counts (and a bad Claude token's warning) on the left, the keys of
+//! what is on screen on the right. No background.
 
 use super::super::layout::Part;
 use super::super::state::App;
@@ -142,6 +142,10 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect, screen: Screen) {
         Span::raw("  "),
         Span::styled(app.computer.clone(), theme::faint()),
     ];
+    if let Some(w) = claude_token_warning(app) {
+        left.push(Span::raw("  "));
+        left.push(Span::styled(w, theme::bold(theme::NEEDS_YOU)));
+    }
     if let Some(t) = app.flash_text(Instant::now()) {
         left.push(Span::raw("  "));
         left.push(Span::styled(t.to_string(), theme::bright()));
@@ -159,6 +163,16 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect, screen: Screen) {
     if !hint.is_empty() {
         f.render_widget(Paragraph::new(Line::from(hint).right_aligned()), area);
     }
+}
+
+/// The warning while the runner's last check found an agents' Claude token not accepted
+/// (`A` opens the Claude token box); nothing for `ok` or `unknown`.
+pub(crate) fn claude_token_warning(app: &App) -> Option<&'static str> {
+    let tokens = app.runner.as_ref()?.get("claude_tokens")?.as_object()?;
+    tokens
+        .values()
+        .any(|h| h.get("state").and_then(serde_json::Value::as_str) == Some("bad"))
+        .then_some("⚠ Claude token · A")
 }
 
 /// The hint pairs that fit in `room` columns: pairs are dropped from the front, so the
@@ -263,6 +277,30 @@ mod tests {
         }
         let h = hint_for(Screen::Focus(Part::Board), &a);
         assert!(h.contains(&("n", "next needs you")) && h.contains(&("⌘K", "jump")));
+    }
+
+    #[test]
+    fn the_bottom_line_warns_of_a_bad_claude_token_only() {
+        let line = |a: &App| {
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 1)).unwrap();
+            term.draw(|f| draw(f, a, f.area(), Screen::Focus(Part::Board)))
+                .unwrap();
+            (0..140)
+                .map(|x| term.backend().buffer()[(x, 0)].symbol().to_string())
+                .collect::<String>()
+        };
+        let mut a = App::new();
+        assert!(!line(&a).contains("Claude token"));
+        for state in ["ok", "unknown"] {
+            a.set_runner(
+                json!({"claude_tokens": {"claude-code": {"state": state, "reason": "r"}}}),
+            );
+            assert!(!line(&a).contains("Claude token"), "{state}");
+        }
+        a.set_runner(json!({"claude_tokens": {"claude-code": {"state": "bad", "reason": "r"}}}));
+        assert_eq!(claude_token_warning(&a), Some("⚠ Claude token · A"));
+        assert!(line(&a).contains("⚠ Claude token · A"), "{}", line(&a));
     }
 
     #[test]

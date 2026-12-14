@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import rust from '../../../src/tui/view/bottom.rs?raw'
 import type { Part } from './board-nav'
 import { BINDINGS } from './keymap'
-import { overviewCounts, statusCounts, statusHints, type HintScreen } from './status-line'
+import { claudeTokenWarning, overviewCounts, statusCounts, statusHints, type HintScreen } from './status-line'
 import type { Status, Summary, Ticket } from './types'
 
 const t = (status: Status) => ({ id: status, status, created_at: '2026-01-01T00:00:00Z' }) as Ticket
@@ -77,5 +77,23 @@ describe('overviewCounts', () => {
     const c = overviewCounts([mk('this Mac', 'local', 1, 2, 1), mk('mini', 'connected', 2, 1, 0.5), mk('box', 'off', 0, 0, 9)])
     expect(c).toEqual({ needs: 3, working: 3, today: 1.5 })
     expect(overviewCounts([])).toEqual({ needs: 0, working: 0, today: 0 })
+  })
+})
+
+describe('claudeTokenWarning: the bottom line warns of a bad Claude token only (claude_token_warning)', () => {
+  const st = (state: 'ok' | 'bad' | 'unknown') => ({
+    running: true,
+    reason: null,
+    claude_tokens: { 'claude-code': { state, checked_at: null, reason: 'r' } },
+  })
+  it('only for bad', () => {
+    expect(claudeTokenWarning(null)).toBeNull()
+    expect(claudeTokenWarning({ running: true, reason: null })).toBeNull()
+    expect(claudeTokenWarning(st('ok'))).toBeNull()
+    expect(claudeTokenWarning(st('unknown'))).toBeNull()
+    expect(claudeTokenWarning(st('bad'))).toBe('⚠ Claude token · A')
+  })
+  it('the same words as the terminal app', () => {
+    expect(rust).toContain('"⚠ Claude token · A"')
   })
 })

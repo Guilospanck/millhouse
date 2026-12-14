@@ -120,12 +120,21 @@ export interface Chat {
 /** The answer to a message: what happened to it. */
 export type MessageReply = { status: 'sent' | 'queued' | 'started' | 'held' }
 
+/** A Claude provider's token health, as the runner's last check found it. */
+export interface TokenHealth {
+  state: 'ok' | 'bad' | 'unknown'
+  checked_at: string | null
+  reason: string
+}
+
 export interface RunnerStatus {
   running: boolean
   reason: string | null
   tickets?: RunnerStep[]
   paused?: { context: string; until: string }[]
   chat?: Record<string, Chat>
+  /** Per Claude provider (the agents' login). */
+  claude_tokens?: Record<string, TokenHealth>
 }
 
 /** One event of a step, as the server sends it (see src/live.rs). All text is untrusted. */
@@ -399,4 +408,6 @@ export interface Summary {
   projects: ProjectSummary[]
   agents: AgentSummary[]
   cost_today_usd?: number
+  /** The Claude providers whose token its runner found not accepted. */
+  claude_token_bad?: string[]
 }

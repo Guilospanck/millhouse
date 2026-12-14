@@ -13,6 +13,7 @@
     in_review: 'In review',
     done: 'Done',
     token_expiring: 'Token expiring',
+    claude_token: 'Claude token',
     removed: 'Removed',
   }
 </script>
@@ -70,6 +71,9 @@
   }
   .toast.token_expiring {
     --tone: var(--code);
+  }
+  .toast.claude_token {
+    --tone: var(--needs);
   }
   .toast.removed {
     --tone: var(--frame);
