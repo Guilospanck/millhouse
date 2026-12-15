@@ -19,6 +19,7 @@ pub mod osh;
 pub mod playbook;
 pub mod playbooks;
 pub mod pricing;
+pub mod programs;
 pub mod projects;
 pub mod reset;
 pub mod runner;

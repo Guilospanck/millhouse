@@ -1,6 +1,7 @@
 //! Config file and bearer token, both kept in the millhouse home folder.
 
 use crate::board::Board;
+use crate::programs::Places;
 use crate::ticket::Context;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -83,7 +84,9 @@ pub struct OshConfig {
     pub url: String,
     /// Empty (the default) means `<home>/osh-token`; `load_or_init` fills it in.
     pub token_file: PathBuf,
-    /// The `osh` program, looked up on `PATH` unless it has a folder part.
+    /// The `osh` program, looked up on `PATH` unless it has a folder part. A bare name that
+    /// is not on `PATH` is looked for where osh's installer and Homebrew put it
+    /// (`~/.local/bin`, Homebrew's `bin`): `load_or_init` gives that file's path.
     pub program: PathBuf,
     /// Install the owner's agent setup into a sandbox when it is created or reused.
     pub agent_sync: bool,
@@ -283,6 +286,7 @@ impl Config {
                 if c.osh.token_file.as_os_str().is_empty() {
                     c.osh.token_file = home.join(OSH_TOKEN_FILE);
                 }
+                c.osh.program = Places::real().locate(&c.osh.program);
                 Ok(c)
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -310,6 +314,9 @@ impl Config {
                     .open(&path)?;
                 f.write_all(text.as_bytes())?;
                 f.sync_all()?;
+                // The file keeps the plain name; this run uses where osh is.
+                let mut c = c;
+                c.osh.program = Places::real().locate(&c.osh.program);
                 Ok(c)
             }
             Err(e) => Err(e),
@@ -715,7 +722,8 @@ mod tests {
         assert_eq!(c.runner.poll_secs, 30);
         assert_eq!(c.runner.keep_transcripts_days, 30);
         assert_eq!(c.osh.url, "http://127.0.0.1:17800/mcp");
-        assert_eq!(c.osh.program, PathBuf::from("osh"));
+        // `osh`, or where it was found when it is not on PATH
+        assert_eq!(c.osh.program.file_name(), Some(std::ffi::OsStr::new("osh")));
         assert_eq!(c.osh.token_file, d.path().join("osh-token"));
         // A file written before contexts existed gets the same `personal` as a new file;
         // `work` must still be configured on purpose.
