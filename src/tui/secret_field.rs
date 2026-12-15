@@ -91,6 +91,22 @@ impl Masked {
         }
         self.text.extend(text.chars().filter(keep));
     }
+    /// [`Masked::paste`] for a text copied off the screen: whitespace (a token copied
+    /// across two rows brings their line break and padding) and box-drawing characters
+    /// (U+2500 to U+257F, a frame's `│`) are left out too. A token has neither.
+    pub fn paste_copied(&mut self, text: &str) {
+        let keep = |c: &char| !c.is_whitespace() && !('\u{2500}'..='\u{257F}').contains(c);
+        let add: usize = text.chars().filter(keep).map(char::len_utf8).sum();
+        if add > MAX_TOKEN {
+            self.clear();
+            self.refused = true;
+            return;
+        }
+        // No String in between: the token is only ever in the field.
+        self.clear();
+        let keep_all = |c: &char| keep(c) && !c.is_control() && typable(*c);
+        self.text.extend(text.chars().filter(keep_all));
+    }
     /// A key. The field takes no typing (only a paste fills it, so a stray key can never end up
     /// in the token): `esc` zeroes it and cancels, `enter` submits, `backspace` clears it.
     pub fn key(&mut self, k: KeyEvent) -> FormOut {

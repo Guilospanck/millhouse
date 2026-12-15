@@ -29,6 +29,28 @@ fn local_offset(read: Option<UtcOffset>, now: impl FnOnce() -> Option<UtcOffset>
     read.or_else(now).unwrap_or(UtcOffset::UTC)
 }
 
+/// What the bottom line calls the computer the setup runs on.
+pub const THIS_COMPUTER: &str = if cfg!(target_os = "macos") {
+    "this Mac"
+} else {
+    "this computer"
+};
+
+/// What a refused token paste says.
+pub const BAD_TOKEN: &str = "that does not look like a token from claude setup-token: it starts with sk-ant-oat01- and has only letters, digits, - and _";
+
+/// `sk-ant-oat01-` and then letters, digits, `-` and `_` only, as `claude setup-token`
+/// prints it. Anything else (a copy that took the screen's frame or other words with it)
+/// is refused before it reaches osh.
+pub fn token_shape_ok(t: &str) -> bool {
+    t.strip_prefix(CLAUDE_TOKEN_PREFIX).is_some_and(|rest| {
+        !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    })
+}
+
 /// A line of the setup list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Row {
@@ -131,7 +153,6 @@ pub struct Guided {
     pub in_pane: bool,
     pub token: Masked,
     pub token_focus: bool,
-    pub token_warned: bool,
     pub flash: Option<String>,
     pub help: bool,
     pub quit_armed: bool,
@@ -191,7 +212,6 @@ impl Guided {
             in_pane: false,
             token: Masked::default(),
             token_focus: false,
-            token_warned: false,
             flash: None,
             help: false,
             quit_armed: false,
@@ -363,8 +383,10 @@ impl Guided {
             PaneJob::OshSetup => Job::AfterPane,
             PaneJob::InstallOsh | PaneJob::InstallClaude => Job::AfterInstall,
             PaneJob::SetupToken => {
-                // The field opens for the token the owner copies from the pane.
-                if self.current == Row::Step(StepId::ClaudeAgents)
+                // The field opens for the token the owner copies from the pane; a failed or
+                // stopped run printed none (the screen says how it ended).
+                if code == Some(0)
+                    && self.current == Row::Step(StepId::ClaudeAgents)
                     && *self.view(StepId::ClaudeAgents) == StepView::NeedsYou(NeedsYou::ClaudeToken)
                 {
                     self.token_focus = true;
@@ -410,8 +432,7 @@ impl Guided {
                 p.send_typed(encode_paste(text, p.modes()), true);
             }
         } else if self.token_focus {
-            self.token.paste(text);
-            self.token_warned = false;
+            self.token.paste_copied(text);
             self.flash = None;
             if self.token.take_refused() {
                 self.flash = Some("that paste is too long for a token".into());
@@ -604,7 +625,6 @@ impl Guided {
             FormOut::None => Vec::new(),
             FormOut::Cancel => {
                 self.token_focus = false;
-                self.token_warned = false;
                 Vec::new()
             }
             FormOut::Submit => {
@@ -615,18 +635,14 @@ impl Guided {
                     self.flash = Some("paste the token first".into());
                     return Vec::new();
                 }
-                let odd = !t.starts_with(CLAUDE_TOKEN_PREFIX);
+                let good = token_shape_ok(t);
                 self.token.paste(t);
                 drop(taken);
-                if odd && !self.token_warned {
-                    self.token_warned = true;
-                    self.flash = Some(format!(
-                        "this does not start with {CLAUDE_TOKEN_PREFIX}: enter again to store it anyway"
-                    ));
+                if !good {
+                    self.flash = Some(BAD_TOKEN.into());
                     return Vec::new();
                 }
                 self.token_focus = false;
-                self.token_warned = false;
                 // The ended `claude setup-token` pane shows the token: forget it too.
                 if self.pane_job == Some(PaneJob::SetupToken) && !self.pane_running {
                     self.pane = None;
@@ -645,7 +661,7 @@ impl Guided {
                 self.required_done(),
                 StepId::REQUIRED.len()
             ),
-            "this Mac".to_string(),
+            THIS_COMPUTER.to_string(),
         ];
         if self.in_pane {
             left.insert(0, format!("keys go to {}", self.running_label()));

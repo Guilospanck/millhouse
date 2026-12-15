@@ -886,7 +886,12 @@ async fn y_runs_claude_setup_token_in_the_pane_and_the_token_is_pasted() {
             "setup-token"
         );
         let all = screens.lock().unwrap().join("");
-        assert!(all.contains("╭ claude setup-token "), "no pane");
+        assert!(all.contains("claude setup-token ended"), "no pane");
+        // the pane had the whole width: the token sits on a row of its own
+        assert!(
+            all.lines().any(|l| l.trim_end() == TOKEN),
+            "the token was not alone on its row"
+        );
         let file = std::fs::read_to_string(r.home.join("setup-state.json")).unwrap();
         assert!(!file.contains("secretsecret"), "{file}");
     })

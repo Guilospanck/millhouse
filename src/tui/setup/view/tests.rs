@@ -2,7 +2,7 @@ use super::*;
 use crate::setup::guided::NeedsYou;
 use crate::setup_state::{Ran, SetupState, StepId, StepResult};
 use crate::tui::pane::Pane;
-use crate::tui::setup::model::{PaneJob, Row, StepView, Then};
+use crate::tui::setup::model::{PaneJob, Row, StepView, THIS_COMPUTER, Then};
 use crate::tui::theme::{self, paint};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -37,6 +37,9 @@ fn row(b: &Buffer, y: u16) -> String {
 fn same_as(letter: char, b: &Buffer, skip: &[(u16, u16)]) {
     for (y, want) in block(letter).iter().enumerate() {
         let got = row(b, y as u16);
+        // The mockups were drawn on a Mac; elsewhere the bottom line names "this computer".
+        let pad = " ".repeat(THIS_COMPUTER.len().saturating_sub("this Mac".len()));
+        let want = &want.replacen(&format!("this Mac{pad}"), THIS_COMPUTER, 1);
         let mut want: Vec<char> = want.chars().collect();
         let mut got: Vec<char> = got.chars().collect();
         for (sx, sy) in skip {
@@ -372,26 +375,55 @@ fn a_step_missing_from_the_views_draws_without_panicking() {
     find(&b, "osh's MCP server is how");
 }
 
-#[test]
-fn the_ended_setup_token_pane_stays_under_the_open_field() {
+fn token_pane(exit: Option<i32>) -> Guided {
     let mut g = guided(&first(4));
     g.views.insert(
         StepId::ClaudeAgents,
         StepView::NeedsYou(NeedsYou::ClaudeToken),
     );
-    let mut p = Pane::new((78, 10));
-    p.parser.process(b"Your token: sk-ant-oat01-PRINTED");
+    let mut p = Pane::new((120, 20));
+    p.parser
+        .process(format!("Your token:\r\nsk-ant-oat01-{}", "A".repeat(95)).as_bytes());
     g.pane = Some(p);
     g.pane_job = Some(PaneJob::SetupToken);
-    g.last_exit = Some((PaneJob::SetupToken, Some(0)));
-    g.token_focus = true;
+    g.last_exit = Some((PaneJob::SetupToken, exit));
+    g.token_focus = exit == Some(0);
+    g
+}
+
+#[test]
+fn the_ended_setup_token_pane_takes_the_whole_width_above_the_field() {
+    let g = token_pane(Some(0));
     let (b, rect) = render(&g, 120, 34);
-    assert!(rect.is_some(), "no pane");
-    find(&b, "╭ claude setup-token ");
-    find(&b, " ended ");
+    let rect = rect.expect("no pane");
+    assert_eq!((rect.x, rect.y, rect.width), (0, 0, 120));
+    // the long token is alone on its row: a drag over it copies only the token
+    let (x, y) = find(&b, "sk-ant-oat01-AAAA");
+    assert_eq!(x, 0);
+    assert_eq!(
+        row(&b, y).trim_end(),
+        format!("sk-ant-oat01-{}", "A".repeat(95))
+    );
+    find(&b, " Claude for agents ");
+    find(&b, "claude setup-token ended");
+    find(&b, "Select the token above with the mouse");
     find(&b, "paste only (typing is off)");
-    // what claude printed is on show to copy, in the pane only
-    find(&b, "Your token: sk-ant-oat01-PRINTED");
+    assert!(!row(&b, 33).contains("exited"));
+}
+
+#[test]
+fn a_failed_setup_token_says_its_exit_code() {
+    let g = token_pane(Some(1));
+    let (b, _) = render(&g, 120, 34);
+    let (x, y) = find(&b, "claude setup-token exited with 1; y runs it again");
+    assert_eq!(b[(x, y)].fg, paint(theme::FAILED));
+    find(&b, "y run claude setup-token");
+}
+
+#[test]
+fn the_bottom_line_names_this_computer() {
+    let (b, _) = render(&guided(&[]), 120, 34);
+    assert!(row(&b, 33).contains(THIS_COMPUTER));
 }
 
 #[test]

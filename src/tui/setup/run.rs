@@ -56,6 +56,10 @@ pub async fn run_guided(
     let env = Arc::new(GuidedEnv::real(home, tickets_dir)?);
     // Dropped on every way out (return, `?`, unwinding), and the panic hook restores too.
     let (_guard, _enhanced) = enter()?;
+    // The screen takes no mouse, and with the mouse free a plain drag selects text, so the
+    // token `claude setup-token` prints can be copied off the pane. The board turns the
+    // mouse on again when it starts.
+    crossterm::execute!(io::stdout(), crossterm::event::DisableMouseCapture)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     terminal.clear()?;
     let (tx, rx) = mpsc::channel::<Event>(64);

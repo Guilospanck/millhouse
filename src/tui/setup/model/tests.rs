@@ -244,23 +244,24 @@ fn the_token_field_takes_only_a_paste() {
 }
 
 #[test]
-fn an_odd_token_is_warned_once_then_stored() {
+fn a_token_of_the_wrong_shape_is_refused() {
     let mut g = on_token_step();
     let fx = g.key(code(KeyCode::Enter), NOW);
     assert!(fx.is_empty());
     assert_eq!(g.flash.as_deref(), Some("paste the token first"));
-    g.paste("not-a-token");
-    assert!(g.key(code(KeyCode::Enter), NOW).is_empty());
-    assert!(g.token_warned);
-    assert!(
-        g.flash
-            .as_deref()
-            .unwrap()
-            .contains("enter again to store it anyway")
-    );
-    let fx = g.key(code(KeyCode::Enter), NOW);
-    assert!(matches!(fx[..], [Effect::StoreToken(_)]));
-    assert_eq!(g.views[&StepId::ClaudeAgents], StepView::Running);
+    for bad in [
+        "not-a-token",
+        "sk-ant-oat01-",
+        "sk-ant-oat01-abc.def",
+        "sk-ant-oat01-abcmillhouse·server",
+    ] {
+        g.paste(bad);
+        assert!(g.key(code(KeyCode::Enter), NOW).is_empty(), "{bad}");
+        assert_eq!(g.flash.as_deref(), Some(BAD_TOKEN), "{bad}");
+        // the field stays open for a better paste
+        assert!(g.token_focus);
+    }
+    assert_ne!(g.views[&StepId::ClaudeAgents], StepView::Running);
     // a good, padded token is trimmed
     let mut g = on_token_step();
     g.paste("  sk-ant-oat01-abc \n");
@@ -274,6 +275,37 @@ fn an_odd_token_is_warned_once_then_stored() {
     g.paste("   ");
     assert!(g.key(code(KeyCode::Enter), NOW).is_empty());
     assert_eq!(g.flash.as_deref(), Some("paste the token first"));
+}
+
+#[test]
+fn a_token_copied_across_two_framed_rows_is_pasted_whole() {
+    let mut g = on_token_step();
+    // what a drag over a wrapped token in a framed pane copies
+    g.paste("sk-ant-oat01-AAAA_bb-12   │ │\n│ │ CCCC-dd_99  ");
+    let fx = g.key(code(KeyCode::Enter), NOW);
+    match &fx[..] {
+        [Effect::StoreToken(s)] => {
+            assert_eq!(s.expose(), "sk-ant-oat01-AAAA_bb-12CCCC-dd_99")
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_failed_setup_token_run_does_not_open_the_field() {
+    let mut g = on_token_step();
+    g.key(code(KeyCode::Esc), NOW);
+    assert!(!g.token_focus);
+    g.key(key('y'), NOW);
+    with_pane(&mut g, 8);
+    assert!(g.pane_event(8, PaneEv::Exit(Some(1))).is_empty());
+    assert!(!g.token_focus);
+    assert_eq!(g.last_exit, Some((PaneJob::SetupToken, Some(1))));
+    // y runs it again
+    assert!(matches!(
+        g.key(key('y'), NOW)[..],
+        [Effect::RunPane(PaneJob::SetupToken)]
+    ));
 }
 
 #[test]
@@ -501,6 +533,7 @@ fn y_installs_osh_in_the_pane_then_osh_setup_follows() {
     assert!(g.pane_running && g.in_pane);
     assert_eq!(g.pane_job, Some(PaneJob::InstallOsh));
     assert!(g.hint().0[0].starts_with("keys go to osh install"));
+    assert!(g.hint().0.contains(&THIS_COMPUTER.to_string()));
     with_pane(&mut g, 9);
     let fx = g.pane_event(9, PaneEv::Exit(Some(0)));
     assert!(matches!(

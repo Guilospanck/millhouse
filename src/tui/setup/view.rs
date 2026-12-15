@@ -2,8 +2,7 @@
 //! right, the hint line at the bottom. Nothing here reads the token: the field is drawn as
 //! bullets by its length only.
 
-use super::model::{Guided, PaneJob, Row, StepView, Then};
-use crate::computers::THIS_MAC;
+use super::model::{Guided, PaneJob, Row, StepView, THIS_COMPUTER, Then};
 use crate::setup::guided::NeedsYou;
 use crate::setup_state::{Ran, StepId};
 use crate::tui::theme::{self, bold, bright, faint, fg, text};
@@ -25,6 +24,8 @@ const MIN_H: u16 = 10;
 const BAR: usize = 3 * StepId::REQUIRED.len();
 /// How many steps are required.
 const REQUIRED: usize = StepId::REQUIRED.len();
+/// The fewest rows for the whole-width `claude setup-token` screen.
+const TOKEN_SCREEN_H: u16 = 18;
 /// The longest run of bullets drawn for the token.
 const DOTS: usize = 60;
 
@@ -64,6 +65,13 @@ pub fn draw(f: &mut Frame, g: &Guided) -> Option<Rect> {
     }
     let main = Rect::new(0, 0, area.width, area.height - 1);
     draw_hint(f, g, Rect::new(0, area.height - 1, area.width, 1));
+    if token_screen(g) && main.height >= TOKEN_SCREEN_H {
+        let pane = draw_token_screen(f, g, main);
+        if g.help {
+            draw_help(f, area);
+        }
+        return pane;
+    }
     let step_area = if area.width >= WIDE {
         draw_list(f, g, Rect::new(0, 0, LIST_W, main.height));
         Rect::new(LIST_W, 0, area.width - LIST_W, main.height)
@@ -95,7 +103,7 @@ fn draw_hint(f: &mut Frame, g: &Guided, area: Rect) {
             left.push(Span::raw("  "));
         }
         let style = match w.as_str() {
-            THIS_MAC => faint(),
+            THIS_COMPUTER => faint(),
             k if k.starts_with("keys go to ") => bright(),
             _ => text(),
         };
@@ -844,6 +852,22 @@ fn token(g: &Guided, w: usize, out: &mut Vec<Line<'static>>) {
     ));
     out.push(numbered("4", "paste it below"));
     out.push(blank());
+    token_field(g, w, out);
+}
+
+/// How the last `claude setup-token` ended when it failed, the field (or its keys), and
+/// where the token goes.
+fn token_field(g: &Guided, w: usize, out: &mut Vec<Line<'static>>) {
+    if let Some((PaneJob::SetupToken, code)) = g.last_exit
+        && code != Some(0)
+    {
+        let how = match code {
+            Some(n) => format!("claude setup-token exited with {n}; y runs it again"),
+            None => "claude setup-token ended without an exit code; y runs it again".into(),
+        };
+        out.push(ind(vec![sp(how, fg(theme::FAILED))]));
+        out.push(blank());
+    }
     if g.token_focus {
         out.push(ind(vec![
             sp("token  ", faint()),
@@ -866,6 +890,78 @@ fn token(g: &Guided, w: usize, out: &mut Vec<Line<'static>>) {
         w,
         out,
     );
+}
+
+/// The `claude setup-token` pane is on show for the token step: it gets the whole width
+/// of the window, with no frame, so the token it prints fits on one line and a drag over
+/// it copies the token alone.
+fn token_screen(g: &Guided) -> bool {
+    g.pane.is_some()
+        && g.pane_kind() == PaneJob::SetupToken
+        && g.shown == Row::Step(StepId::ClaudeAgents)
+        && *g.view(StepId::ClaudeAgents) == StepView::NeedsYou(NeedsYou::ClaudeToken)
+}
+
+/// [`token_screen`]: the pane above, the step's box under it. Gives the pane's rect.
+fn draw_token_screen(f: &mut Frame, g: &Guided, area: Rect) -> Option<Rect> {
+    let w = (area.width as usize).saturating_sub(4).max(1);
+    let mut lines = Vec::new();
+    if g.pane_running {
+        para(
+            "claude setup-token runs above, across the whole window so its token fits on one line. Sign in in the browser page it opens; with no browser here it prints a link to open on any device.",
+            w,
+            &mut lines,
+        );
+        lines.push(blank());
+        let keys = if g.in_pane {
+            keyed("ctrl-]", "leaves it (keys go to it now)")
+        } else {
+            keyed("enter", "goes back to it")
+        };
+        lines.push(ind(keys));
+    } else {
+        para(
+            "Select the token above with the mouse (drag over it; it starts with sk-ant-oat01-), copy it, and paste it here.",
+            w,
+            &mut lines,
+        );
+        lines.push(blank());
+        token_field(g, w, &mut lines);
+    }
+    let panel_h = (lines.len() as u16 + 3).min(area.height.saturating_sub(5));
+    let panel = Rect::new(area.x, area.bottom() - panel_h, area.width, panel_h);
+    let state = if g.pane_running {
+        Line::from(vec![
+            Span::raw(" "),
+            sp(theme::spinner(g.tick).to_string(), fg(theme::WORKING)),
+            sp(" claude setup-token runs ", fg(theme::WORKING)),
+        ])
+    } else {
+        Line::styled(" claude setup-token ended ", faint())
+    };
+    let block = frame(theme::FRAME_FOCUS)
+        .title_top(Line::styled(
+            format!(" {} ", StepId::ClaudeAgents.name()),
+            bold(theme::BRIGHT),
+        ))
+        .title_top(state.right_aligned());
+    let inner = block.inner(panel);
+    f.render_widget(block, panel);
+    let text = Rect::new(
+        inner.x,
+        inner.y + 1,
+        inner.width,
+        inner.height.saturating_sub(1),
+    );
+    f.render_widget(Paragraph::new(lines), text);
+    let term = Rect::new(area.x, area.y, area.width, area.height - panel_h);
+    let pane = g.pane.as_ref()?;
+    let cursor = tui_term::widget::Cursor::default().visibility(g.in_pane);
+    f.render_widget(
+        tui_term::widget::PseudoTerminal::new(pane.parser.screen()).cursor(cursor),
+        term,
+    );
+    Some(term)
 }
 
 #[allow(clippy::too_many_arguments)]
