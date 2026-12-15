@@ -395,7 +395,7 @@ For the board's own requests (the web page's, and the terminal app's through thi
 
 ## Task runner
 
-[`just`](https://just.systems) wraps the commands above (`brew install just`). Run `just` to list the recipes, or `just go` for a terminal menu over them (macOS and Linux; it is a separate developer tool in `tools/go`, not part of the product).
+[`just`](https://just.systems) wraps the commands above (`brew install just`). Run `just` to list the recipes, `just setup` in a fresh clone to build and run millhouse (its guided setup installs what is missing), or `just go` for a terminal menu over them (macOS and Linux; it is a separate developer tool in `tools/go`, not part of the product).
 
 - Run: `serve` builds the board if needed and starts the server (`just serve --tickets-dir <folder>` on the first run picks another tickets folder than `~/.config/millhouse/tickets`); `url`, `open`, `copy-url` and `token-path` find the board and the token.
 - Build: `web-install`, `web-build`, `web-dev`, `build`, `build-rust`.

@@ -56,6 +56,11 @@ web-dev: _web-deps
 [doc("Build the web client, then the release binary")]
 build: web-build build-rust
 
+[doc("From a fresh clone: build, then run millhouse, whose guided setup installs what is missing and opens the board")]
+[no-exit-message]
+setup: build
+    ./target/release/millhouse
+
 [doc("Build the release binary only")]
 build-rust:
     cargo build --release
