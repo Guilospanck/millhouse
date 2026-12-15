@@ -478,3 +478,32 @@ fn an_old_osh_says_its_version_the_command_the_path_and_the_caveat() {
     let (_, y) = find(&b, "upgrade it   r check again");
     assert!(row(&b, y).contains("y upgrade it"), "{}", row(&b, y));
 }
+
+#[test]
+fn an_older_server_and_another_program_on_the_port_are_said_with_their_keys() {
+    let mut g = guided(&[]);
+    g.current = Row::Step(StepId::MillhouseServer);
+    g.shown = g.current;
+    g.views.insert(
+        StepId::MillhouseServer,
+        StepView::NeedsYou(NeedsYou::OldServer {
+            port: 7878,
+            pid: Some(4242),
+        }),
+    );
+    let (b, _) = render(&g, 120, 34);
+    find(
+        &b,
+        "an older millhouse server (pid 4242) is still running on port 7878",
+    );
+    find(&b, "y stop it and start the new one");
+    g.views.insert(
+        StepId::MillhouseServer,
+        StepView::NeedsYou(NeedsYou::PortTaken {
+            text: "port 7878 is held by nginx (pid 900), not by millhouse".into(),
+        }),
+    );
+    let (b, _) = render(&g, 120, 34);
+    find(&b, "port 7878 is held by nginx (pid 900), not by millhouse");
+    find(&b, "then r check again");
+}

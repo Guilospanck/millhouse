@@ -91,6 +91,8 @@ pub enum Job {
     AfterPane,
     /// The check after an install ended in the pane.
     AfterInstall,
+    /// Stop the older server that holds the port, then start the new one.
+    Replace,
 }
 
 /// What the pane runs. One at a time.
@@ -587,6 +589,15 @@ impl Guided {
         if self.shown != self.current || self.running() {
             return Vec::new();
         }
+        // Not a pane: the older server is stopped and the new one started in the background.
+        if let StepView::NeedsYou(NeedsYou::OldServer { pid: Some(_), .. }) = self.view(step) {
+            if self.pane_running {
+                self.flash = Some(self.pane_still_runs());
+                return Vec::new();
+            }
+            self.views.insert(step, StepView::Running);
+            return vec![Effect::Run(step, Job::Replace)];
+        }
         let job = match self.view(step) {
             StepView::NeedsYou(NeedsYou::InstallOsh { .. }) => PaneJob::InstallOsh,
             StepView::NeedsYou(NeedsYou::UpgradeOsh { .. }) => PaneJob::UpgradeOsh,
@@ -714,6 +725,17 @@ impl Guided {
                             ("j/k", "step"),
                             ("q", "quit"),
                         ]
+                    }
+                    StepView::NeedsYou(NeedsYou::OldServer { pid, .. }) if !self.pane_running => {
+                        let mut keys = Vec::new();
+                        if pid.is_some() {
+                            keys.push(("y", "stop it and start the new one"));
+                        }
+                        keys.extend([("r", "check again"), ("j/k", "step"), ("q", "quit")]);
+                        keys
+                    }
+                    StepView::NeedsYou(NeedsYou::PortTaken { .. }) if !self.pane_running => {
+                        vec![("r", "check again"), ("j/k", "step"), ("q", "quit")]
                     }
                     StepView::NeedsYou(NeedsYou::ClaudeToken) if !self.pane_running => vec![
                         ("y", "run claude setup-token"),

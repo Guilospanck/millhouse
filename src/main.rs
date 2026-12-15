@@ -53,6 +53,11 @@ enum Command {
         /// Start the server in the background (log in `<home>/serve.log`) and print JSON.
         #[arg(long, conflicts_with = "detached")]
         detach: bool,
+        /// With `--detach`: first stop an older millhouse server that holds the port
+        /// without its lock file (only a process whose command is a millhouse server is
+        /// stopped; another program on the port is named and left alone).
+        #[arg(long, requires = "detach")]
+        replace: bool,
         /// What `--detach` runs: like `serve`, but the `board:` line has no token.
         #[arg(long, hide = true)]
         detached: bool,
@@ -1028,8 +1033,25 @@ async fn project(command: ProjectCmd) -> std::io::Result<ExitCode> {
 }
 
 /// `serve --detach`: waits at most 10 s, prints one JSON line, exit 1 when it failed.
-fn serve_detach(tickets_dir: Option<&std::path::Path>) -> std::io::Result<ExitCode> {
+fn serve_detach(tickets_dir: Option<&std::path::Path>, replace: bool) -> std::io::Result<ExitCode> {
     let home = config::default_home()?;
+    if replace {
+        let port = millhouse::tui::client::server_port(&home)?;
+        let ports = millhouse::port_holder::RealPorts::new(&home);
+        match millhouse::port_holder::stop_old(
+            &ports,
+            port,
+            Duration::from_secs(10),
+            Duration::from_secs(15),
+            Duration::from_millis(100),
+        ) {
+            Ok(said) => eprintln!("{said}"),
+            Err(e) => {
+                eprintln!("{e}");
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+    }
     let outcome = mcp_admin::detach(&home, tickets_dir, Duration::from_secs(10))?;
     println!("{}", outcome.to_json());
     Ok(match outcome {
@@ -1495,8 +1517,9 @@ async fn run_main() -> ExitCode {
         Command::Serve {
             tickets_dir,
             detach: true,
+            replace,
             ..
-        } => serve_detach(tickets_dir.as_deref()),
+        } => serve_detach(tickets_dir.as_deref(), replace),
         Command::Serve {
             tickets_dir,
             detached,
@@ -1707,8 +1730,16 @@ mod tests {
         Command::Serve {
             tickets_dir: None,
             detach,
+            replace: false,
             detached,
         }
+    }
+
+    #[test]
+    fn replace_goes_with_detach_only() {
+        use clap::Parser;
+        assert!(Cli::try_parse_from(["millhouse", "serve", "--detach", "--replace"]).is_ok());
+        assert!(Cli::try_parse_from(["millhouse", "serve", "--replace"]).is_err());
     }
 
     #[test]

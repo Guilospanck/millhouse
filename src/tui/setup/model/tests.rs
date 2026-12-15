@@ -750,3 +750,57 @@ fn y_upgrades_an_old_osh_in_the_pane_then_checks_again() {
     );
     assert!(matches!(fx[..], [Effect::RunPane(PaneJob::OshSetup)]));
 }
+
+fn on_server_step(n: NeedsYou) -> Guided {
+    let st = state(&[
+        (StepId::OshSandboxes, passed()),
+        (StepId::OshMcp, passed()),
+        (StepId::Attachments, passed()),
+        (StepId::ClaudeCode, passed()),
+        (StepId::ClaudeAgents, passed()),
+    ]);
+    let mut g = Guided::new(&st, None, Then::OpenBoard, 7878).0;
+    g.report(
+        StepId::MillhouseServer,
+        Job::Act,
+        rep(Outcome::NeedsYou(n)),
+        NOW,
+    );
+    assert_eq!(g.current, Row::Step(StepId::MillhouseServer));
+    g
+}
+
+#[test]
+fn y_stops_an_older_server_and_starts_the_new_one_without_a_pane() {
+    let mut g = on_server_step(NeedsYou::OldServer {
+        port: 7878,
+        pid: Some(4242),
+    });
+    let (_, keys) = g.hint();
+    assert_eq!(keys[0], ("y", "stop it and start the new one"));
+    let fx = g.key(key('y'), NOW);
+    assert!(matches!(
+        fx[..],
+        [Effect::Run(StepId::MillhouseServer, Job::Replace)]
+    ));
+    assert!(!g.pane_running);
+    assert_eq!(*g.view(StepId::MillhouseServer), StepView::Running);
+}
+
+#[test]
+fn an_older_server_without_a_pid_and_another_program_get_no_y() {
+    for n in [
+        NeedsYou::OldServer {
+            port: 7878,
+            pid: None,
+        },
+        NeedsYou::PortTaken {
+            text: "port 7878 is held by nginx".into(),
+        },
+    ] {
+        let mut g = on_server_step(n.clone());
+        assert!(g.hint().1.iter().all(|(k, _)| *k != "y"), "{n:?}");
+        assert!(g.key(key('y'), NOW).is_empty());
+        assert_eq!(*g.view(StepId::MillhouseServer), StepView::NeedsYou(n));
+    }
+}

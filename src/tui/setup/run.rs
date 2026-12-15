@@ -4,7 +4,9 @@
 use super::model::{Effect, Guided, Job, PaneJob, Row, Then};
 use super::view;
 use crate::setup::OptionsSource;
-use crate::setup::guided::{GuidedEnv, Outcome, Report, act, store_claude_token, verify};
+use crate::setup::guided::{
+    GuidedEnv, Outcome, Report, act, replace_old_server, store_claude_token, verify,
+};
 use crate::setup::install::PaneCommand;
 use crate::setup_state::{self, SetupState, StepId};
 use crate::tui::pane::local::spawn_local;
@@ -112,6 +114,7 @@ fn spawn_work<O: OptionsSource + Send + Sync + 'static>(
             Ok(rt) => rt.block_on(async {
                 match &work {
                     Work::Run(s, Job::Verify) => verify(&env, *s).await,
+                    Work::Run(_, Job::Replace) => replace_old_server(&env).await,
                     Work::Run(s, _) => act(&env, *s).await,
                     Work::Store(t) => store_claude_token(&env, t.expose()).await,
                 }

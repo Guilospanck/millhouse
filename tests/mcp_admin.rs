@@ -444,6 +444,68 @@ fn detach_starts_a_server_that_answers_and_survives() {
 }
 
 #[test]
+fn detach_on_a_port_another_program_holds_names_it_and_leaves_it_alone() {
+    let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = held.local_addr().unwrap().port();
+    let r = rig_on(port);
+    let mut reaper = Reaper(vec![]);
+    let (v, ok) = detach(&r, &mut reaper);
+    assert!(!ok);
+    assert_eq!(v["started"], false, "{v}");
+    let why = v["reason"].as_str().unwrap();
+    assert!(why.contains("Address already in use"), "{why}");
+    assert!(why.contains(&format!("port {port} is held by")), "{why}");
+    assert!(why.contains("not by millhouse"), "{why}");
+    assert!(why.contains("config.toml"), "{why}");
+    // `--replace` does not touch it either
+    let o = detach_cmd(&r).arg("--replace").output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not by millhouse"));
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+}
+
+#[test]
+fn an_older_server_without_its_lock_is_named_and_replaced_on_request() {
+    let r = rig();
+    let mut reaper = Reaper(vec![]);
+    let (first, _) = detach(&r, &mut reaper);
+    assert_eq!(first["started"], true, "{first}");
+    let old = first["pid"].as_u64().unwrap();
+    // its files are removed: a new lock file and another token, so it cannot be asked
+    std::fs::remove_file(r.home.path().join("serve.lock")).unwrap();
+    let other = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    std::fs::write(r.home.path().join("token"), format!("{other}\n")).unwrap();
+    let (v, ok) = detach(&r, &mut reaper);
+    assert!(!ok);
+    let why = v["reason"].as_str().unwrap();
+    assert!(
+        why.contains(&format!(
+            "an older millhouse server (pid {old}) is still running on port {}",
+            r.port
+        )),
+        "{why}"
+    );
+    assert!(why.contains("serve --detach --replace"), "{why}");
+    // it is still there
+    assert_eq!(unsafe { libc::kill(old as i32, 0) }, 0);
+    let (v, ok) = {
+        let o = detach_cmd(&r).arg("--replace").output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&o.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&o.stderr)));
+        reaper.watch(&v);
+        (v, o.status.success())
+    };
+    assert!(ok, "{v}");
+    assert_eq!(v["started"], true, "{v}");
+    assert_ne!(v["pid"].as_u64().unwrap(), old);
+    assert_ne!(
+        unsafe { libc::kill(old as i32, 0) },
+        0,
+        "the old server is gone"
+    );
+}
+
+#[test]
 fn detached_serve_log_has_no_token() {
     let r = rig();
     let mut reaper = Reaper(vec![]);

@@ -45,6 +45,8 @@ impl ProviderAdd for Arc<FakeProvider> {
 struct FakeServer {
     running: bool,
     starts: Mutex<u32>,
+    /// What `start` fails with.
+    fail: Mutex<Option<String>>,
 }
 
 impl ServerStart for Arc<FakeServer> {
@@ -53,7 +55,10 @@ impl ServerStart for Arc<FakeServer> {
     }
     fn start(&self, _: &Path) -> Result<(), String> {
         *self.starts.lock().unwrap() += 1;
-        Ok(())
+        match self.fail.lock().unwrap().clone() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -136,6 +141,7 @@ fn rig(home: &Path, options: Value) -> Rig {
         },
         osh_install: stand_in("install osh"),
         claude_install: stand_in("install claude"),
+        ports: Box::new(crate::port_holder::FreePorts),
         osh_upgrade: Box::new(|_| crate::setup::install::OshUpgrade {
             command: stand_in("upgrade osh"),
             caveat: None,
@@ -1046,4 +1052,174 @@ async fn after_the_upgrade_the_version_is_read_again_and_the_step_goes_on() {
         after.outcome,
         Outcome::NeedsYou(NeedsYou::RunOshSetup { .. })
     ));
+}
+
+/// A port held by `holder`: a millhouse server (pid 4242) or nginx (pid 900). A SIGTERM to
+/// the millhouse one frees the port.
+struct FakePorts {
+    free: Mutex<bool>,
+    millhouse: bool,
+    signals: Mutex<Vec<(u32, bool)>>,
+}
+
+impl FakePorts {
+    fn held_by_millhouse() -> Arc<Self> {
+        Arc::new(FakePorts {
+            free: Mutex::new(false),
+            millhouse: true,
+            signals: Mutex::new(vec![]),
+        })
+    }
+    fn held_by_nginx() -> Arc<Self> {
+        Arc::new(FakePorts {
+            free: Mutex::new(false),
+            millhouse: false,
+            signals: Mutex::new(vec![]),
+        })
+    }
+}
+
+impl crate::port_holder::PortOps for Arc<FakePorts> {
+    fn free(&self, _: u16) -> bool {
+        *self.free.lock().unwrap()
+    }
+    fn answers_as_millhouse(&self, _: u16) -> bool {
+        self.millhouse
+    }
+    fn lock_pid(&self) -> Option<u32> {
+        None
+    }
+    fn listener(&self, _: u16) -> Option<crate::port_holder::Listener> {
+        let (pid, name) = if self.millhouse {
+            (4242, "millhouse")
+        } else {
+            (900, "nginx")
+        };
+        Some(crate::port_holder::Listener {
+            pid,
+            name: name.into(),
+        })
+    }
+    fn command_of(&self, pid: u32) -> Option<String> {
+        Some(if pid == 4242 {
+            "/usr/bin/millhouse serve --detached".into()
+        } else {
+            "nginx: master process".into()
+        })
+    }
+    fn signal(&self, pid: u32, kill: bool) {
+        self.signals.lock().unwrap().push((pid, kill));
+        *self.free.lock().unwrap() = true;
+    }
+    fn alive(&self, _: u32) -> bool {
+        !*self.free.lock().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn an_older_server_on_the_port_is_named_and_not_touched_until_y() {
+    let d = tempfile::tempdir().unwrap();
+    let mut r = rig(d.path(), good_options());
+    let ports = FakePorts::held_by_millhouse();
+    r.env.ports = Box::new(ports.clone());
+    let port = r.env.cfg.port;
+    let old = Outcome::NeedsYou(NeedsYou::OldServer {
+        port,
+        pid: Some(4242),
+    });
+    assert_eq!(verify(&r.env, StepId::MillhouseServer).await.outcome, old);
+    // `enter` (act) only looks again: nothing is stopped or started
+    assert_eq!(act(&r.env, StepId::MillhouseServer).await.outcome, old);
+    assert_eq!(*r.server.starts.lock().unwrap(), 0);
+    assert!(ports.signals.lock().unwrap().is_empty());
+    // `y`: it stops that pid, then starts the new server
+    let rep = replace_old_server(&r.env).await;
+    assert_eq!(rep.outcome, PASSED);
+    assert_eq!(*ports.signals.lock().unwrap(), [(4242, false)]);
+    assert_eq!(*r.server.starts.lock().unwrap(), 1);
+    assert_eq!(
+        ran(&rep),
+        [
+            (
+                "stop the older millhouse server",
+                "stopped the older millhouse server (pid 4242)"
+            ),
+            ("millhouse serve --detach", "")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn another_program_on_the_port_is_named_and_never_stopped() {
+    let d = tempfile::tempdir().unwrap();
+    let mut r = rig(d.path(), good_options());
+    let ports = FakePorts::held_by_nginx();
+    r.env.ports = Box::new(ports.clone());
+    let Outcome::NeedsYou(NeedsYou::PortTaken { text }) =
+        verify(&r.env, StepId::MillhouseServer).await.outcome
+    else {
+        panic!("not PortTaken")
+    };
+    assert!(text.contains("held by nginx (pid 900)"), "{text}");
+    assert!(text.contains("config.toml"), "{text}");
+    assert!(text.contains("port = <number>"), "{text}");
+    let rep = act(&r.env, StepId::MillhouseServer).await;
+    assert!(matches!(
+        rep.outcome,
+        Outcome::NeedsYou(NeedsYou::PortTaken { .. })
+    ));
+    assert_eq!(*r.server.starts.lock().unwrap(), 0);
+    let rep = replace_old_server(&r.env).await;
+    assert!(matches!(rep.outcome, Outcome::Failed(_)));
+    assert!(ports.signals.lock().unwrap().is_empty());
+    assert_eq!(*r.server.starts.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_start_that_loses_the_port_says_who_holds_it() {
+    let d = tempfile::tempdir().unwrap();
+    let mut r = rig(d.path(), good_options());
+    // free when looked at before the start, taken by the time it fails
+    struct Late(Arc<FakePorts>, Mutex<u32>);
+    impl crate::port_holder::PortOps for Late {
+        fn free(&self, p: u16) -> bool {
+            let mut n = self.1.lock().unwrap();
+            *n += 1;
+            *n == 1 || self.0.free(p)
+        }
+        fn answers_as_millhouse(&self, p: u16) -> bool {
+            self.0.answers_as_millhouse(p)
+        }
+        fn lock_pid(&self) -> Option<u32> {
+            None
+        }
+        fn listener(&self, p: u16) -> Option<crate::port_holder::Listener> {
+            self.0.listener(p)
+        }
+        fn command_of(&self, p: u32) -> Option<String> {
+            self.0.command_of(p)
+        }
+        fn signal(&self, p: u32, k: bool) {
+            self.0.signal(p, k)
+        }
+        fn alive(&self, p: u32) -> bool {
+            self.0.alive(p)
+        }
+    }
+    r.env.ports = Box::new(Late(FakePorts::held_by_millhouse(), Mutex::new(0)));
+    *r.server.fail.lock().unwrap() = Some("Error: Address already in use (os error 98)".into());
+    let rep = act(&r.env, StepId::MillhouseServer).await;
+    assert!(matches!(
+        rep.outcome,
+        Outcome::NeedsYou(NeedsYou::OldServer {
+            pid: Some(4242),
+            ..
+        })
+    ));
+    assert_eq!(*r.server.starts.lock().unwrap(), 1);
+    // any other failure stays a failure
+    *r.server.fail.lock().unwrap() = Some("disk full".into());
+    r.env.ports = Box::new(Late(FakePorts::held_by_millhouse(), Mutex::new(0)));
+    let rep = act(&r.env, StepId::MillhouseServer).await;
+    assert_eq!(rep.outcome, Outcome::Failed("disk full".into()));
 }

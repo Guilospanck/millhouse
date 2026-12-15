@@ -787,6 +787,36 @@ fn not_passed(
         StepView::NeedsYou(NeedsYou::NotConnected { why }) => {
             not_registered(why.as_deref(), w, out);
         }
+        StepView::NeedsYou(NeedsYou::OldServer { port, pid }) => match pid {
+            Some(pid) => {
+                para(
+                    &format!(
+                        "an older millhouse server (pid {pid}) is still running on port {port}"
+                    ),
+                    w,
+                    out,
+                );
+                out.push(blank());
+                let mut keys = keyed("y", "stop it and start the new one");
+                keys.push(Span::raw("   "));
+                keys.extend(keyed("r", "check again"));
+                out.push(ind(keys));
+            }
+            None => {
+                para(
+                    &format!(
+                        "an older millhouse server is still running on port {port}, but its pid could not be found: stop it yourself (millhouse stop, or kill its process), then r check again"
+                    ),
+                    w,
+                    out,
+                );
+            }
+        },
+        StepView::NeedsYou(NeedsYou::PortTaken { text }) => {
+            para(text, w, out);
+            out.push(blank());
+            para("then r check again", w, out);
+        }
         _ => match s {
             StepId::OshSandboxes => out.push(press("run osh setup")),
             StepId::OshMcp | StepId::MillhouseServer => out.push(press("start it")),

@@ -18,6 +18,7 @@ use crate::config::Config;
 use crate::exec::{run_limited, run_limited_stdin};
 use crate::github_token::redact;
 use crate::mcp_admin::{self, Detached};
+use crate::port_holder::{self, Held, PortOps};
 use crate::programs::Places;
 use crate::runner::shares_dir;
 use crate::setup_state::{Ran, StepId};
@@ -255,6 +256,8 @@ pub struct GuidedEnv<O> {
     pub claude_install: PaneCommand,
     /// How an osh that is too old is upgraded (given the osh in use).
     pub osh_upgrade: Box<dyn Fn(&Path) -> OshUpgrade + Send + Sync>,
+    /// Who holds the server's port.
+    pub ports: Box<dyn PortOps>,
 }
 
 impl<O> GuidedEnv<O> {
@@ -304,6 +307,7 @@ impl GuidedEnv<RealOptions> {
             }),
             osh_install: osh_install_here(&places),
             claude_install: claude_install(),
+            ports: Box::new(port_holder::RealPorts::new(home)),
             osh_upgrade: {
                 let places = places.clone();
                 Box::new(move |osh| osh_upgrade_here(&places, osh))
@@ -341,6 +345,16 @@ pub enum NeedsYou {
     },
     NotConnected {
         why: Option<String>,
+    },
+    /// An older millhouse server still holds the port (its lock file may be gone): `y`
+    /// stops it, when its pid is known, and starts the new one.
+    OldServer {
+        port: u16,
+        pid: Option<u32>,
+    },
+    /// Another program holds the port: said as it is, millhouse leaves it alone.
+    PortTaken {
+        text: String,
     },
 }
 
@@ -469,7 +483,10 @@ pub async fn verify<O: OptionsSource>(env: &GuidedEnv<O>, step: StepId) -> Repor
         StepId::MillhouseServer => Report::bare(if env.server.running(&env.home) {
             PASSED
         } else {
-            not_yet()
+            match port_blocked(env) {
+                Some(n) => Outcome::NeedsYou(n),
+                None => not_yet(),
+            }
         }),
         StepId::ConnectClaude => Report::bare(match env.claude.registered(&env.home) {
             Ok(true) => PASSED,
@@ -493,23 +510,84 @@ pub async fn act<O: OptionsSource>(env: &GuidedEnv<O>, step: StepId) -> Report {
         // The screen runs the install in its pane; here it is only checked.
         StepId::ClaudeCode => claude_code(env),
         StepId::ClaudeAgents => claude_agents(env).await,
-        StepId::MillhouseServer => {
-            let (outcome, note) = match env.server.start(&env.home) {
-                Ok(()) => (PASSED, String::new()),
-                Err(r) => (Outcome::Failed(r.clone()), r),
-            };
-            Report {
-                outcome,
-                ran: vec![Ran {
-                    cmd: "millhouse serve --detach".into(),
-                    note,
-                }],
-            }
-        }
+        StepId::MillhouseServer => start_server(env, Vec::new()),
         StepId::ConnectClaude => Report::bare(match env.claude.add(&env.home) {
             Ok(_) => PASSED,
             Err(e) => Outcome::Failed(e),
         }),
+    }
+}
+
+/// What holds the server's port, when something does (a server of ours that holds the
+/// serve lock is not asked about).
+fn port_blocked<O>(env: &GuidedEnv<O>) -> Option<NeedsYou> {
+    let port = env.cfg.port;
+    match port_holder::inspect(&*env.ports, port) {
+        Held::Free => None,
+        Held::Millhouse { pid } => Some(NeedsYou::OldServer { port, pid }),
+        held => Some(NeedsYou::PortTaken {
+            text: port_holder::describe(&held, port, &env.home.join(crate::config::CONFIG_FILE))
+                .unwrap_or_default(),
+        }),
+    }
+}
+
+/// Starts the server in the background, unless its port is held (then that is the
+/// outcome, and nothing is started or stopped). `ran` is what was done before.
+fn start_server<O>(env: &GuidedEnv<O>, mut ran: Vec<Ran>) -> Report {
+    let serving = env.server.running(&env.home);
+    if !serving && let Some(n) = port_blocked(env) {
+        return Report {
+            outcome: Outcome::NeedsYou(n),
+            ran,
+        };
+    }
+    let (outcome, note) = match env.server.start(&env.home) {
+        Ok(()) => (PASSED, String::new()),
+        // The start lost a race for the port: say who holds it.
+        Err(r) => {
+            let held = port_holder::address_in_use(&r)
+                .then(|| port_blocked(env))
+                .flatten();
+            match held {
+                Some(n) => (Outcome::NeedsYou(n), r),
+                None => (Outcome::Failed(r.clone()), r),
+            }
+        }
+    };
+    ran.push(Ran {
+        cmd: "millhouse serve --detach".into(),
+        note,
+    });
+    Report { outcome, ran }
+}
+
+/// The owner's `y` on an older server: stops it (only a verified millhouse server is
+/// signalled) and starts the new one.
+pub async fn replace_old_server<O>(env: &GuidedEnv<O>) -> Report {
+    use std::time::Duration;
+    let stopped = port_holder::stop_old(
+        &*env.ports,
+        env.cfg.port,
+        Duration::from_secs(10),
+        Duration::from_secs(15),
+        Duration::from_millis(100),
+    );
+    match stopped {
+        Err(e) => Report {
+            outcome: Outcome::Failed(e.clone()),
+            ran: vec![Ran {
+                cmd: "stop the older millhouse server".into(),
+                note: e,
+            }],
+        },
+        Ok(said) => start_server(
+            env,
+            vec![Ran {
+                cmd: "stop the older millhouse server".into(),
+                note: said,
+            }],
+        ),
     }
 }
 

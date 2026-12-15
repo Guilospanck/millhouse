@@ -626,7 +626,11 @@ pub fn detach(home: &Path, tickets_dir: Option<&Path>, wait: Duration) -> io::Re
                 .find(|l| !l.trim().is_empty())
                 .unwrap_or("the server exited without a message")
                 .to_string();
-            return Ok(Detached::Failed(last));
+            // A taken port is said with who holds it (never changes anything).
+            let ports = crate::port_holder::RealPorts::new(home);
+            return Ok(Detached::Failed(crate::port_holder::explain_failure(
+                &ports, home, port, &last,
+            )));
         }
         // Started only when the child is alive and has not said it lost the lock. A plain
         // `serve` that wins the lock between our probe and this child's start leaves a
