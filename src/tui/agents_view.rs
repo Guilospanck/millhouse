@@ -483,7 +483,7 @@ mod tests {
         assert_eq!(rows[4].mark, AgentMark::Idle);
         assert_eq!(
             (rows[0].computer.as_str(), rows[0].project.as_str()),
-            ("this Mac", "p")
+            (crate::computers::this_computer(), "p")
         );
         assert_eq!(rows[0].title, "title N1");
         assert_eq!(rows[0].step_line, "agent 2/4 · try 1");
@@ -640,7 +640,7 @@ mod tests {
         let mut boxed = Summary::idle("box");
         boxed.state = LinkState::Off;
         boxed.agents = mini.agents.clone();
-        let mut mac = Summary::idle("this Mac");
+        let mut mac = Summary::idle(crate::computers::this_computer());
         mac.state = LinkState::Local;
         vec![mac, mini, boxed]
     }

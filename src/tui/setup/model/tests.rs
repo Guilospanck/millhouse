@@ -533,7 +533,7 @@ fn y_installs_osh_in_the_pane_then_osh_setup_follows() {
     assert!(g.pane_running && g.in_pane);
     assert_eq!(g.pane_job, Some(PaneJob::InstallOsh));
     assert!(g.hint().0[0].starts_with("keys go to osh install"));
-    assert!(g.hint().0.contains(&THIS_COMPUTER.to_string()));
+    assert!(g.hint().0.contains(&this_computer_label().to_string()));
     with_pane(&mut g, 9);
     let fx = g.pane_event(9, PaneEv::Exit(Some(0)));
     assert!(matches!(

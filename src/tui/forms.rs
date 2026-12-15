@@ -10,7 +10,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde_json::{Value, json};
 
 /// The grey, not-sent computer line of the new ticket form.
-pub const COMPUTER_NOTE: &str = "this Mac / any free";
+pub const COMPUTER_NOTE: &str = "this computer / any free";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FormOut {
@@ -905,7 +905,7 @@ impl JumpBox {
         for n in app
             .computer_names
             .iter()
-            .filter(|n| *n != crate::computers::THIS_MAC)
+            .filter(|n| *n != crate::computers::this_computer())
         {
             let line = format!("remove computer {n}");
             if in_sec(&Section::Millhouse, &line) {

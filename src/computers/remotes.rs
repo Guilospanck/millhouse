@@ -19,7 +19,7 @@
 //! [`Remotes::follow_events`], under the same rules.
 
 use super::overview::{FETCH_LIMIT, REBUILD_EVERY, REPLY_MAX, RESCAN_EVERY, SILENCE};
-use super::{Computer, THIS_MAC, fetch_token, load, open_remote};
+use super::{Computer, fetch_token, load, open_remote, this_computer};
 use crate::backoff::Backoff;
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
@@ -386,7 +386,7 @@ impl Remotes {
 
     /// The link to `name`, opened if needed.
     async fn get(&self, name: &str) -> Result<Arc<Live>, Fail> {
-        if name == THIS_MAC {
+        if name == this_computer() {
             return Err(Fail::Unknown(name.into()));
         }
         let c = self
@@ -727,7 +727,7 @@ impl Remotes {
         let c = self
             .computers()?
             .into_iter()
-            .find(|c| c.name == name && name != THIS_MAC)
+            .find(|c| c.name == name && name != this_computer())
             .ok_or_else(|| Fail::Unknown(name.into()))?;
         let entry = lock(&self.inner.entries).get(name).cloned();
         let Some(entry) = entry else {

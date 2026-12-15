@@ -30,11 +30,9 @@ fn local_offset(read: Option<UtcOffset>, now: impl FnOnce() -> Option<UtcOffset>
 }
 
 /// What the bottom line calls the computer the setup runs on.
-pub const THIS_COMPUTER: &str = if cfg!(target_os = "macos") {
-    "this Mac"
-} else {
-    "this computer"
-};
+pub fn this_computer_label() -> &'static str {
+    crate::computers::this_computer()
+}
 
 /// What a refused token paste says.
 pub const BAD_TOKEN: &str = "that does not look like a token from claude setup-token: it starts with sk-ant-oat01- and has only letters, digits, - and _";
@@ -661,7 +659,7 @@ impl Guided {
                 self.required_done(),
                 StepId::REQUIRED.len()
             ),
-            THIS_COMPUTER.to_string(),
+            this_computer_label().to_string(),
         ];
         if self.in_pane {
             left.insert(0, format!("keys go to {}", self.running_label()));

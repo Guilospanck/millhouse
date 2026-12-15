@@ -2,7 +2,7 @@ use super::*;
 use crate::setup::guided::NeedsYou;
 use crate::setup_state::{Ran, SetupState, StepId, StepResult};
 use crate::tui::pane::Pane;
-use crate::tui::setup::model::{PaneJob, Row, StepView, THIS_COMPUTER, Then};
+use crate::tui::setup::model::{PaneJob, Row, StepView, Then, this_computer_label};
 use crate::tui::theme::{self, paint};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -37,9 +37,15 @@ fn row(b: &Buffer, y: u16) -> String {
 fn same_as(letter: char, b: &Buffer, skip: &[(u16, u16)]) {
     for (y, want) in block(letter).iter().enumerate() {
         let got = row(b, y as u16);
-        // The mockups were drawn on a Mac; elsewhere the bottom line names "this computer".
-        let pad = " ".repeat(THIS_COMPUTER.len().saturating_sub("this Mac".len()));
-        let want = &want.replacen(&format!("this Mac{pad}"), THIS_COMPUTER, 1);
+        // The mockups were drawn with "this Mac"; the bottom line names `this - user/os`, which
+        // takes the gap after it.
+        let pad = " ".repeat(
+            this_computer_label()
+                .chars()
+                .count()
+                .saturating_sub("this Mac".len()),
+        );
+        let want = &want.replacen(&format!("this Mac{pad}"), this_computer_label(), 1);
         let mut want: Vec<char> = want.chars().collect();
         let mut got: Vec<char> = got.chars().collect();
         for (sx, sy) in skip {
@@ -423,7 +429,7 @@ fn a_failed_setup_token_says_its_exit_code() {
 #[test]
 fn the_bottom_line_names_this_computer() {
     let (b, _) = render(&guided(&[]), 120, 34);
-    assert!(row(&b, 33).contains(THIS_COMPUTER));
+    assert!(row(&b, 33).contains(this_computer_label()));
 }
 
 #[test]

@@ -88,7 +88,7 @@ enum Command {
     },
     /// Open the terminal app (asks the running server).
     Tui {
-        /// Show the board of this computer from `computers.toml` (default: this Mac).
+        /// Show the board of this computer from `computers.toml` (default: this computer).
         #[arg(long, value_name = "NAME")]
         computer: Option<String>,
     },
@@ -149,7 +149,7 @@ enum Command {
 
 #[derive(Subcommand)]
 enum ComputersCmd {
-    /// List the computers: this Mac first, then those of computers.toml.
+    /// List the computers: this computer first, then those of computers.toml.
     List,
     /// Check a computer over ssh (key login, `millhouse` there, its token), then add it.
     /// A failed check saves nothing unless `--anyway` is given.

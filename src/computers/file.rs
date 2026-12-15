@@ -10,7 +10,7 @@
 //!
 //! The path is always `<home>/computers.toml`: nothing a caller passes names a file.
 
-use super::{Computer, THIS_MAC, parse, program_ok, ssh_target_ok};
+use super::{Computer, parse, program_ok, ssh_target_ok, this_computer};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
@@ -82,14 +82,17 @@ impl NewComputer {
     /// the file gives now (this Mac first).
     pub fn validate(&self, existing: &[Computer]) -> Result<Computer, String> {
         let name = self.name.trim();
+        if name.eq_ignore_ascii_case(this_computer()) {
+            return Err(format!(
+                "`{}` is the name of this computer",
+                this_computer()
+            ));
+        }
         if !new_name_ok(name) {
             return Err(format!(
                 "the name must be 1 to {NAME_MAX} letters, digits, spaces, . _ or -, \
                  starting with a letter or digit"
             ));
-        }
-        if name.eq_ignore_ascii_case(THIS_MAC) {
-            return Err(format!("`{THIS_MAC}` is the name of this computer"));
         }
         if existing.iter().any(|c| c.name.eq_ignore_ascii_case(name)) {
             return Err(format!("there is already a computer named `{name}`"));
@@ -317,8 +320,8 @@ pub fn add(home: &Path, n: &NewComputer) -> Result<Computer, String> {
 
 /// Remove the computer named `name` from the file of `home`.
 pub fn remove(home: &Path, name: &str) -> Result<(), String> {
-    if name == THIS_MAC {
-        return Err(format!("`{THIS_MAC}` cannot be removed"));
+    if name == this_computer() {
+        return Err(format!("`{}` cannot be removed", this_computer()));
     }
     let _lock = lock(home).map_err(|e| format!("could not lock {FILE}: {}", e.kind()))?;
     let text = read(home)?;
@@ -362,7 +365,9 @@ mod tests {
     #[test]
     fn validate_refuses_odd_fields() {
         let here = [Computer::this_mac()];
-        assert!(new("this mac", "h").validate(&here).is_err());
+        let me = this_computer().to_uppercase();
+        let err = new(&me, "h").validate(&here).unwrap_err();
+        assert!(err.contains("is the name of this computer"), "{err}");
         assert!(new("m", "-oProxyCommand=x").validate(&here).is_err());
         assert!(new("m", "a b").validate(&here).is_err());
         assert!(new("m", "").validate(&here).is_err());
@@ -521,11 +526,11 @@ mod tests {
                 .unwrap_err()
                 .contains("no computer")
         );
-        assert!(remove(d.path(), THIS_MAC).is_err());
+        assert!(remove(d.path(), this_computer()).is_err());
         let v = super::super::load(d.path()).unwrap();
         assert_eq!(
             v.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
-            ["this Mac", "box", "again"]
+            [crate::computers::this_computer(), "box", "again"]
         );
     }
 

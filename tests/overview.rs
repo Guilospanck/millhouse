@@ -478,7 +478,7 @@ async fn overview_lists_this_mac_first_then_the_file_order() {
     let l = local(Some(BA), 1, Duration::from_millis(300)).await;
     let (s, v) = l.get("/api/overview").await;
     assert_eq!(s, 200, "{v}");
-    assert_eq!(names(&v), ["this Mac", "b", "a"]);
+    assert_eq!(names(&v), [millhouse::computers::this_computer(), "b", "a"]);
     assert_eq!(v[0]["state"], "local");
     assert_eq!(v[0]["projects"][0]["name"], "web");
     assert!(v[0]["seen"].is_string());
@@ -534,7 +534,7 @@ async fn the_overview_stream_starts_the_links_and_names_changes() {
     assert!(fake.connects.load(Ordering::SeqCst) > 0);
     ticket(&l.board.store, "Here");
     let _ = l.board.changes.send(());
-    assert!(ev.until("this Mac").await);
+    assert!(ev.until(millhouse::computers::this_computer()).await);
     let (_, v) = l.get("/api/overview").await;
     assert_eq!(v[1]["state"], "connected", "{v}");
 }
@@ -548,7 +548,7 @@ async fn overview_answers_at_once_while_a_computer_hangs() {
         .await
         .expect("the overview waited for a hung computer");
     assert_eq!(s, 200);
-    assert_eq!(names(&v), ["this Mac", "slow"]);
+    assert_eq!(names(&v), [millhouse::computers::this_computer(), "slow"]);
     assert!(
         ["connecting", "idle"].contains(&v[1]["state"].as_str().unwrap()),
         "{v}"
@@ -594,12 +594,12 @@ async fn deleting_a_watched_computer_tells_the_watchers() {
     let (_, v) = l.get("/api/overview").await;
     assert_eq!(
         names(&v),
-        ["this Mac"],
+        [millhouse::computers::this_computer()],
         "the removed computer's summary stayed"
     );
     std::fs::write(l._home.path().join("computers.toml"), "").unwrap();
     let (_, v) = l.get("/api/overview").await;
-    assert_eq!(names(&v), ["this Mac"]);
+    assert_eq!(names(&v), [millhouse::computers::this_computer()]);
 }
 
 async fn get_state(l: &Local) -> String {
@@ -612,8 +612,8 @@ async fn without_remotes_the_overview_is_this_mac_only() {
     let l = local(None, 1, Duration::from_millis(300)).await;
     let (s, v) = l.get("/api/overview").await;
     assert_eq!(s, 200);
-    assert_eq!(names(&v), ["this Mac"]);
+    assert_eq!(names(&v), [millhouse::computers::this_computer()]);
     let mut ev = l.stream().await;
     let _ = l.board.changes.send(());
-    assert!(ev.until("this Mac").await);
+    assert!(ev.until(millhouse::computers::this_computer()).await);
 }

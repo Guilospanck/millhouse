@@ -122,7 +122,7 @@ pub async fn check_with(c: &Computer, runner: &Runner, limit: Duration) -> Check
                 format!("could not reach {target}: {why}"),
                 format!(
                     "Check that {target} is on, that its Remote Login (sshd) is on, and \
-                     that `ssh {target}` works from this Mac."
+                     that `ssh {target}` works from this computer."
                 ),
             );
         }

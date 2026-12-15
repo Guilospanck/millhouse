@@ -10,14 +10,14 @@ use super::forms::FormOut;
 use super::secret_field::{Masked, Secret};
 use super::state::App;
 use crate::claude_login::CLAUDE_PROVIDER;
-use crate::computers::THIS_MAC;
+use crate::computers::this_computer;
 use crossterm::event::{KeyCode, KeyEvent};
 use serde_json::Value;
 
 /// What `c` copies to the clipboard.
 pub const SETUP_COMMAND: &str = "claude setup-token";
 /// How to get a token (exact copy, the web box says the same).
-pub const HOW: &str = "On this Mac run claude setup-token, then paste the token it prints.";
+pub const HOW: &str = "On this computer run claude setup-token, then paste the token it prints.";
 /// The state line while the token is stored or checked.
 pub const CHECKING: &str = "checking the token…";
 /// After a stored token passed its check.
@@ -84,7 +84,7 @@ impl ClaudeTokenBox {
 
     /// Whether a token can be pasted here (this Mac's own board).
     pub fn local(&self) -> bool {
-        self.computer == THIS_MAC
+        self.computer == this_computer()
     }
 
     /// The token's state as the last check found it: `ok`, `bad`, `unknown`, or

@@ -40,7 +40,7 @@ fn ticket(id: &str, status: Status) -> Ticket {
 fn app(tickets: Vec<Ticket>) -> App {
     let mut a = App::new();
     a.set_projects(vec![json!({"name": "proj"})]);
-    a.set_computers(json!([{"name": "this Mac", "local": true, "max_concurrent": 2, "in_use": 1}]));
+    a.set_computers(json!([{"name": crate::computers::this_computer(), "local": true, "max_concurrent": 2, "in_use": 1}]));
     a.set_tickets(tickets);
     a.loaded();
     a.project = Some("proj".into());
@@ -382,7 +382,7 @@ fn hitmap_has_cards_agent_rows_and_hide_keys() {
         Hit::PartTitle(Part::Board),
         Hit::PartTitle(Part::Live),
         Hit::PartTitle(Part::Details),
-        Hit::Project("this Mac".into(), "proj".into()),
+        Hit::Project(crate::computers::this_computer().into(), "proj".into()),
         Hit::Agent("W-1".into(), AgentKey::Main),
         Hit::Lane(0),
         Hit::Lane(1),
@@ -411,7 +411,7 @@ fn details_budget_bar_absent_without_budget() {
     assert!(!t.contains('█') && !t.contains("$1.31 /"), "{t}");
     for want in [
         "proj",
-        "this Mac",
+        crate::computers::this_computer(),
         "millhouse/W-1",
         "1 of 3",
         "prepare",
@@ -526,7 +526,8 @@ fn the_keys_hint_stays_at_80_columns_and_drops_pairs_from_the_front() {
     assert!(!last.contains("⌘K jump"), "{last}");
     // with a flash on the left it still keeps `? keys`
     a.set_flash("opening shell...", std::time::Instant::now());
-    let (b, _) = render(&a, &Layout::default(), 80, 24);
+    // (the bottom line also names `this - user/os`, as long as the user's name)
+    let (b, _) = render(&a, &Layout::default(), 110, 24);
     let last = row(&b, 23);
     assert!(
         last.contains("opening shell...") && last.contains("? keys"),
@@ -703,11 +704,11 @@ fn full(b: &Buffer) -> Rect {
 fn panel_shows_the_three_states_with_the_spec_colours() {
     let mut p = McpPanel::new(
         &[Computer::this_mac(), named("mini"), named("nuc")],
-        "this Mac",
+        crate::computers::this_computer(),
     );
     set(
         &mut p,
-        "this Mac",
+        crate::computers::this_computer(),
         BlockState::Status(status(true, true, true, true)),
     );
     let (b, _) = panel_screen(&p, 90, 40);
@@ -715,7 +716,7 @@ fn panel_shows_the_three_states_with_the_spec_colours() {
     for w in [
         "mcp",
         "esc",
-        "this Mac",
+        crate::computers::this_computer(),
         "serving",
         "registered",
         "on · 0 clients",
@@ -728,7 +729,7 @@ fn panel_shows_the_three_states_with_the_spec_colours() {
     // not running, not registered, off: red
     set(
         &mut p,
-        "this Mac",
+        crate::computers::this_computer(),
         BlockState::Status(status(false, false, false, false)),
     );
     let (b, _) = panel_screen(&p, 90, 40);
@@ -742,7 +743,7 @@ fn panel_shows_the_three_states_with_the_spec_colours() {
     // registered but elsewhere: amber; an error text: amber
     set(
         &mut p,
-        "this Mac",
+        crate::computers::this_computer(),
         BlockState::Status(status(true, true, false, true)),
     );
     set(&mut p, "mini", BlockState::Error("ssh needs a key".into()));
@@ -762,13 +763,16 @@ fn panel_shows_the_three_states_with_the_spec_colours() {
 
 #[test]
 fn panel_shows_recent_calls_for_the_board_computer_only() {
-    let mut p = McpPanel::new(&[Computer::this_mac(), named("mini")], "this Mac");
+    let mut p = McpPanel::new(
+        &[Computer::this_mac(), named("mini")],
+        crate::computers::this_computer(),
+    );
     let call = json!({"at": "2026-11-23T08:35:02Z", "tool": "create_ticket",
         "ticket": "T-0003", "ok": true, "error": null});
     let bad = json!({"at": "2026-11-23T08:36:10Z", "tool": "get_ticket",
         "ticket": null, "ok": false, "error": "no such ticket"});
     p.status_in(
-        "this Mac",
+        crate::computers::this_computer(),
         BlockState::Status(status(true, true, true, false)),
         Some(vec![call.clone(), bad]),
         Instant::now(),
@@ -796,10 +800,14 @@ fn panel_shows_recent_calls_for_the_board_computer_only() {
 
 #[test]
 fn panel_shows_helper_not_found_with_r_re_register() {
-    let mut p = McpPanel::new(&[Computer::this_mac()], "this Mac");
+    let mut p = McpPanel::new(&[Computer::this_mac()], crate::computers::this_computer());
     let mut s = status(true, true, true, true);
     s["claude"]["helper_ok"] = json!(false);
-    set(&mut p, "this Mac", BlockState::Status(s));
+    set(
+        &mut p,
+        crate::computers::this_computer(),
+        BlockState::Status(s),
+    );
     let (b, hits) = panel_screen(&p, 90, 30);
     let t = all(&b);
     assert!(
@@ -814,10 +822,14 @@ fn panel_shows_helper_not_found_with_r_re_register() {
 
 #[test]
 fn panel_shows_the_claude_error_text() {
-    let mut p = McpPanel::new(&[Computer::this_mac()], "this Mac");
+    let mut p = McpPanel::new(&[Computer::this_mac()], crate::computers::this_computer());
     let mut s = status(true, false, false, true);
     s["claude"]["error"] = json!("claude exited with 2\u{1b}[31m");
-    set(&mut p, "this Mac", BlockState::Status(s));
+    set(
+        &mut p,
+        crate::computers::this_computer(),
+        BlockState::Status(s),
+    );
     let (b, _) = panel_screen(&p, 90, 30);
     let t = all(&b);
     assert!(t.contains("claude exited with 2[31m"), "{t}");
@@ -826,7 +838,10 @@ fn panel_shows_the_claude_error_text() {
 
 #[test]
 fn no_millhouse_server_is_neutral_not_red() {
-    let mut p = McpPanel::new(&[Computer::this_mac(), named("vm")], "this Mac");
+    let mut p = McpPanel::new(
+        &[Computer::this_mac(), named("vm")],
+        crate::computers::this_computer(),
+    );
     set(&mut p, "vm", BlockState::NoServer);
     let (b, _) = panel_screen(&p, 90, 30);
     let t = all(&b);
@@ -851,18 +866,18 @@ fn no_millhouse_server_is_neutral_not_red() {
 
 #[test]
 fn panel_fits_80x24_and_keeps_the_selected_block_visible() {
-    let names = ["this Mac", "a", "b", "c", "d", "e"];
+    let names = [crate::computers::this_computer(), "a", "b", "c", "d", "e"];
     let list: Vec<Computer> = names
         .iter()
         .map(|n| {
-            if *n == "this Mac" {
+            if *n == crate::computers::this_computer() {
                 Computer::this_mac()
             } else {
                 named(n)
             }
         })
         .collect();
-    let mut p = McpPanel::new(&list, "this Mac");
+    let mut p = McpPanel::new(&list, crate::computers::this_computer());
     for n in names {
         set(
             &mut p,
@@ -884,10 +899,13 @@ fn panel_fits_80x24_and_keeps_the_selected_block_visible() {
 
 #[test]
 fn panel_hit_map_has_block_and_key_label_hits() {
-    let mut p = McpPanel::new(&[Computer::this_mac(), named("mini")], "this Mac");
+    let mut p = McpPanel::new(
+        &[Computer::this_mac(), named("mini")],
+        crate::computers::this_computer(),
+    );
     set(
         &mut p,
-        "this Mac",
+        crate::computers::this_computer(),
         BlockState::Status(status(true, true, true, true)),
     );
     set(
@@ -920,10 +938,10 @@ fn panel_hit_map_has_block_and_key_label_hits() {
 
 #[test]
 fn panel_asks_before_remove() {
-    let mut p = McpPanel::new(&[Computer::this_mac()], "this Mac");
+    let mut p = McpPanel::new(&[Computer::this_mac()], crate::computers::this_computer());
     set(
         &mut p,
-        "this Mac",
+        crate::computers::this_computer(),
         BlockState::Status(status(true, true, true, true)),
     );
     p.confirm = Some(crate::tui::mcp_panel::Confirm::Remove(0));
@@ -933,10 +951,13 @@ fn panel_asks_before_remove() {
 
 #[test]
 fn panel_tiny_screens_do_not_panic() {
-    let mut p = McpPanel::new(&[Computer::this_mac(), named("mini")], "this Mac");
+    let mut p = McpPanel::new(
+        &[Computer::this_mac(), named("mini")],
+        crate::computers::this_computer(),
+    );
     set(
         &mut p,
-        "this Mac",
+        crate::computers::this_computer(),
         BlockState::Status(status(true, true, true, true)),
     );
     for (w, h) in [(1, 1), (5, 3), (20, 4), (40, 10)] {
@@ -957,7 +978,7 @@ fn panel_calls_belong_to_the_board_computer_even_when_it_is_not_first_in_the_fil
     );
     set(
         &mut p,
-        "this Mac",
+        crate::computers::this_computer(),
         BlockState::Status(status(true, true, true, false)),
     );
     assert_eq!(p.blocks[0].name, "mini");
@@ -968,18 +989,22 @@ fn panel_calls_belong_to_the_board_computer_even_when_it_is_not_first_in_the_fil
 
 #[test]
 fn a_missing_port_is_a_question_mark_not_null() {
-    let mut p = McpPanel::new(&[Computer::this_mac()], "this Mac");
+    let mut p = McpPanel::new(&[Computer::this_mac()], crate::computers::this_computer());
     let mut s = status(true, true, true, false);
     s["server"]["url"] = json!(null);
     s["server"]["port"] = json!(null);
-    set(&mut p, "this Mac", BlockState::Status(s));
+    set(
+        &mut p,
+        crate::computers::this_computer(),
+        BlockState::Status(s),
+    );
     let t = all(&panel_screen(&p, 90, 30).0);
     assert!(t.contains("port ?") && !t.contains("null"), "{t}");
 }
 
 #[test]
 fn panel_takes_over_the_screen_above_the_bottom_line() {
-    let p = McpPanel::new(&[Computer::this_mac()], "this Mac");
+    let p = McpPanel::new(&[Computer::this_mac()], crate::computers::this_computer());
     let (b, _) = panel_screen(&p, 140, 30);
     // The frame starts in the top-left corner and ends in the right column, one row above
     // the bottom line.
@@ -1017,7 +1042,7 @@ fn bottom_hint_follows_what_is_on_screen() {
         "{l}"
     );
 
-    let mut p = McpPanel::new(&[Computer::this_mac()], "this Mac");
+    let mut p = McpPanel::new(&[Computer::this_mac()], crate::computers::this_computer());
     let (b, _) = panel_screen(&p, 200, 24);
     let l = last(&b);
     assert!(l.contains("r register") && l.contains("esc close"), "{l}");
@@ -2213,7 +2238,8 @@ fn draws_rows_with_marks_and_step_lines() {
     let t = body(&b);
     for want in [
         "agents",
-        "this Mac › proj",
+        // the narrow left column cuts a long `this - user/os`
+        "this - ",
         "◆ T-2 title of T-2",
         "● T-1 title of T-1",
         "◌ T-3 title of T-3",
@@ -2276,7 +2302,7 @@ fn thirty_agents_scroll_and_keep_the_selection_visible() {
     }
     let (b, _) = render(&a, &l, 150, 46);
     assert_eq!(a.agents_scroll.get(), 0);
-    assert!(body(&b).contains("this Mac › proj"));
+    assert!(body(&b).contains("this - "));
     // a scrollbar shows while the list overflows
     assert!(body(&b).contains('┃'), "{}", body(&b));
 }
@@ -3316,7 +3342,7 @@ fn group_app() -> App {
         token_blocked: false,
         removing: false,
     };
-    let mut mac = Summary::idle("this Mac");
+    let mut mac = Summary::idle(crate::computers::this_computer());
     mac.state = LinkState::Local;
     mac.projects = vec![project("web", 0, 1)];
     let mut mini = Summary::idle("mini");
@@ -3364,7 +3390,7 @@ fn the_left_part_draws_a_group_per_computer() {
     assert_eq!(
         left_texts(&a),
         [
-            "● this Mac  local",
+            &format!("● {}  local", crate::computers::this_computer()),
             "  W  web ●1",
             "● mini  ssh",
             "  A  api ◉1",
@@ -3419,25 +3445,31 @@ fn the_board_computer_keeps_its_sub_agents() {
             to: None,
             description: Some("explore the parser".into()),
         });
-    let mut s = crate::computers::overview::Summary::idle("this Mac");
+    let mut s = crate::computers::overview::Summary::idle(crate::computers::this_computer());
     s.state = crate::computers::overview::LinkState::Local;
     a.overview = vec![s];
     let t = left_texts(&a);
-    assert_eq!(t[0], "● this Mac  local");
+    assert_eq!(
+        t[0],
+        format!("● {}  local", crate::computers::this_computer())
+    );
     assert!(t.iter().any(|l| l.contains("proj")), "{t:?}");
     assert!(t.iter().any(|l| l.contains("T-1  main")), "{t:?}");
     assert!(t.iter().any(|l| l.contains("explore the parser")), "{t:?}");
-    assert!(
-        super::left::tree_rows(&a)
-            .iter()
-            .any(|r| r.hit == Some(Hit::Project("this Mac".into(), "proj".into())))
-    );
+    assert!(super::left::tree_rows(&a).iter().any(|r| r.hit
+        == Some(Hit::Project(
+            crate::computers::this_computer().into(),
+            "proj".into()
+        ))));
 }
 
 #[test]
 fn before_the_first_overview_it_is_one_group_connecting() {
     let a = app(vec![]);
-    assert_eq!(left_texts(&a)[0], "● this Mac  connecting…");
+    assert_eq!(
+        left_texts(&a)[0],
+        format!("● {}  connecting…", crate::computers::this_computer())
+    );
 }
 
 #[test]

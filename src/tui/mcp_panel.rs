@@ -494,18 +494,18 @@ mod tests {
     fn board_computer_is_first() {
         let p = McpPanel::new(&three(), "mini");
         let names: Vec<&str> = p.blocks.iter().map(|b| b.name.as_str()).collect();
-        assert_eq!(names, ["mini", "this Mac", "nuc"]);
+        assert_eq!(names, ["mini", crate::computers::this_computer(), "nuc"]);
         assert_eq!(p.blocks[0].ssh.as_deref(), Some("me@mini"));
         assert_eq!(p.blocks[1].ssh, None);
         assert!(p.blocks.iter().all(|b| b.state == BlockState::Loading));
-        let p = McpPanel::new(&three(), "this Mac");
-        assert_eq!(p.blocks[0].name, "this Mac");
+        let p = McpPanel::new(&three(), crate::computers::this_computer());
+        assert_eq!(p.blocks[0].name, crate::computers::this_computer());
         assert_eq!(p.blocks[1].name, "mini");
     }
 
     #[test]
     fn j_and_k_move_between_blocks_and_stop_at_the_ends() {
-        let mut p = McpPanel::new(&three(), "this Mac");
+        let mut p = McpPanel::new(&three(), crate::computers::this_computer());
         assert_eq!(p.key(k('k')), PanelOut::None);
         assert_eq!(p.sel, 0);
         p.key(k('j'));
@@ -518,7 +518,7 @@ mod tests {
 
     #[test]
     fn r_runs_register_for_the_selected_block() {
-        let mut p = McpPanel::new(&three(), "this Mac");
+        let mut p = McpPanel::new(&three(), crate::computers::this_computer());
         p.key(k('j'));
         assert_eq!(p.key(k('r')), job("mini", McpWhat::Register));
         assert!(p.blocks[1].busy);
@@ -526,18 +526,21 @@ mod tests {
 
     #[test]
     fn x_asks_first_and_y_runs_remove() {
-        let mut p = McpPanel::new(&three(), "this Mac");
+        let mut p = McpPanel::new(&three(), crate::computers::this_computer());
         assert_eq!(p.key(k('x')), PanelOut::None);
         assert_eq!(p.confirm, Some(Confirm::Remove(0)));
         assert!(!p.blocks[0].busy);
-        assert_eq!(p.key(k('y')), job("this Mac", McpWhat::Remove));
+        assert_eq!(
+            p.key(k('y')),
+            job(crate::computers::this_computer(), McpWhat::Remove)
+        );
         assert_eq!(p.confirm, None);
         assert!(p.blocks[0].busy);
     }
 
     #[test]
     fn x_then_n_runs_nothing() {
-        let mut p = McpPanel::new(&three(), "this Mac");
+        let mut p = McpPanel::new(&three(), crate::computers::this_computer());
         p.key(k('x'));
         assert_eq!(p.key(k('n')), PanelOut::None);
         assert_eq!(p.confirm, None);
@@ -546,22 +549,28 @@ mod tests {
 
     #[test]
     fn o_asks_first_then_stops_osh() {
-        let mut p = McpPanel::new(&three(), "this Mac");
+        let mut p = McpPanel::new(&three(), crate::computers::this_computer());
         assert_eq!(p.key(k('o')), PanelOut::None);
         assert_eq!(p.confirm, Some(Confirm::OshStop(0)));
-        assert_eq!(p.key(k('y')), job("this Mac", McpWhat::OshStop));
+        assert_eq!(
+            p.key(k('y')),
+            job(crate::computers::this_computer(), McpWhat::OshStop)
+        );
     }
 
     #[test]
     fn s_starts_osh_without_asking() {
-        let mut p = McpPanel::new(&three(), "this Mac");
-        assert_eq!(p.key(k('s')), job("this Mac", McpWhat::OshStart));
+        let mut p = McpPanel::new(&three(), crate::computers::this_computer());
+        assert_eq!(
+            p.key(k('s')),
+            job(crate::computers::this_computer(), McpWhat::OshStart)
+        );
         assert_eq!(p.confirm, None);
     }
 
     #[test]
     fn capital_s_starts_that_blocks_server() {
-        let mut p = McpPanel::new(&three(), "this Mac");
+        let mut p = McpPanel::new(&three(), crate::computers::this_computer());
         p.key(k('j'));
         p.key(k('j'));
         assert_eq!(p.key(k('S')), job("nuc", McpWhat::StartServer));
@@ -569,20 +578,20 @@ mod tests {
 
     #[test]
     fn colon_is_not_special() {
-        let mut p = McpPanel::new(&three(), "this Mac");
+        let mut p = McpPanel::new(&three(), crate::computers::this_computer());
         assert_eq!(p.key(k(':')), PanelOut::None);
         assert_eq!(p.key(k('\u{e135}')), PanelOut::None);
     }
 
     #[test]
     fn esc_closes() {
-        let mut p = McpPanel::new(&three(), "this Mac");
+        let mut p = McpPanel::new(&three(), crate::computers::this_computer());
         assert_eq!(p.key(code(KeyCode::Esc)), PanelOut::Close);
     }
 
     #[test]
     fn esc_while_asking_cancels_only_the_question() {
-        let mut p = McpPanel::new(&three(), "this Mac");
+        let mut p = McpPanel::new(&three(), crate::computers::this_computer());
         p.key(k('x'));
         assert_eq!(p.key(code(KeyCode::Esc)), PanelOut::None);
         assert_eq!(p.confirm, None);
@@ -592,7 +601,7 @@ mod tests {
     #[test]
     fn a_busy_block_ignores_keys_and_is_not_refreshed() {
         let t0 = Instant::now();
-        let mut p = McpPanel::new(&three(), "this Mac");
+        let mut p = McpPanel::new(&three(), crate::computers::this_computer());
         p.key(k('r'));
         assert!(p.blocks[0].busy);
         for c in ['r', 'x', 's', 'o', 'S'] {
@@ -611,10 +620,10 @@ mod tests {
     #[test]
     fn due_returns_a_block_every_5_seconds_and_not_before() {
         let t0 = Instant::now();
-        let mut p = McpPanel::new(&three(), "this Mac");
+        let mut p = McpPanel::new(&three(), crate::computers::this_computer());
         // never read: due at once
         assert_eq!(p.due(t0), vec![0, 1, 2]);
-        for n in ["this Mac", "mini", "nuc"] {
+        for n in [crate::computers::this_computer(), "mini", "nuc"] {
             p.status_in(n, BlockState::NoServer, None, t0);
         }
         assert!(p.due(t0 + Duration::from_millis(4900)).is_empty());
@@ -624,7 +633,7 @@ mod tests {
     #[test]
     fn refresh_marks_the_blocks_busy_and_gives_status_jobs() {
         let t0 = Instant::now();
-        let mut p = McpPanel::new(&three(), "this Mac");
+        let mut p = McpPanel::new(&three(), crate::computers::this_computer());
         let jobs = p.refresh(t0);
         assert_eq!(jobs.len(), 3);
         assert_eq!(
@@ -640,15 +649,18 @@ mod tests {
     #[test]
     fn no_refresh_while_a_question_waits_for_its_answer() {
         let t0 = Instant::now();
-        let mut p = McpPanel::new(&three(), "this Mac");
+        let mut p = McpPanel::new(&three(), crate::computers::this_computer());
         p.key(k('x'));
         assert!(p.refresh(t0).is_empty());
-        assert_eq!(p.key(k('y')), job("this Mac", McpWhat::Remove));
+        assert_eq!(
+            p.key(k('y')),
+            job(crate::computers::this_computer(), McpWhat::Remove)
+        );
     }
 
     #[test]
     fn seeded_busy_blocks_are_not_refreshed_or_commanded() {
-        let mut p = McpPanel::new(&three(), "this Mac");
+        let mut p = McpPanel::new(&three(), crate::computers::this_computer());
         p.seed_busy(&["mini".to_string()]);
         assert!(p.blocks[1].busy);
         assert_eq!(p.due(Instant::now()), vec![0, 2]);
@@ -658,20 +670,20 @@ mod tests {
 
     #[test]
     fn after_an_action_the_status_is_read_again() {
-        let mut p = McpPanel::new(&three(), "this Mac");
+        let mut p = McpPanel::new(&three(), crate::computers::this_computer());
         p.key(k('r'));
-        let next = p.action_done("this Mac");
+        let next = p.action_done(crate::computers::this_computer());
         assert_eq!(
             next,
             Some(Job::Mcp {
-                computer: "this Mac".into(),
+                computer: crate::computers::this_computer().into(),
                 what: McpWhat::Status
             })
         );
         // still busy: the status read is running
         assert!(p.blocks[0].busy);
         p.status_in(
-            "this Mac",
+            crate::computers::this_computer(),
             BlockState::Status(json!({})),
             None,
             Instant::now(),
@@ -682,22 +694,27 @@ mod tests {
 
     #[test]
     fn status_replaces_calls_only_when_given() {
-        let mut p = McpPanel::new(&three(), "this Mac");
+        let mut p = McpPanel::new(&three(), crate::computers::this_computer());
         let t = Instant::now();
         p.status_in(
-            "this Mac",
+            crate::computers::this_computer(),
             BlockState::NoServer,
             Some(vec![json!({"tool": "x"})]),
             t,
         );
         assert_eq!(p.blocks[0].calls.len(), 1);
-        p.status_in("this Mac", BlockState::NoServer, None, t);
+        p.status_in(
+            crate::computers::this_computer(),
+            BlockState::NoServer,
+            None,
+            t,
+        );
         assert_eq!(p.blocks[0].calls.len(), 1);
     }
 
     #[test]
     fn clicks_select_and_run_keys() {
-        let mut p = McpPanel::new(&three(), "this Mac");
+        let mut p = McpPanel::new(&three(), crate::computers::this_computer());
         assert_eq!(p.click(&Hit::McpBlock(2)), PanelOut::None);
         assert_eq!(p.sel, 2);
         assert_eq!(

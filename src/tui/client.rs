@@ -5,8 +5,8 @@
 //! (marked sensitive); it is in no URL, no argument list, no error text and no `Debug`
 //! output. Requests go straight to 127.0.0.1: no proxy, no redirect.
 
-use crate::computers::THIS_MAC;
 use crate::computers::overview::Summary;
+use crate::computers::this_computer;
 use crate::live::Event as LiveEvent;
 use crate::store::{NewTicket, TicketPatch};
 use crate::ticket::{Status, Ticket};
@@ -349,8 +349,8 @@ impl Api {
     /// server. This Mac is a plain copy.
     pub fn for_computer(&self, name: &str) -> Api {
         let mut api = self.clone();
-        api.relay =
-            (name != THIS_MAC).then(|| (name.to_string(), crate::computers::remotes::encode(name)));
+        api.relay = (name != this_computer())
+            .then(|| (name.to_string(), crate::computers::remotes::encode(name)));
         api
     }
 
@@ -1143,7 +1143,7 @@ pub fn spawn_overview_events_with(
         computer: String,
     }
     let stream = Stream {
-        api: api.for_computer(THIS_MAC),
+        api: api.for_computer(this_computer()),
         what: "overview".into(),
         request: || ("/api/overview/events".to_string(), Vec::new()),
         handle: |e: SseEvent| match (e.event.as_deref(), serde_json::from_str::<Named>(&e.data)) {
@@ -1428,7 +1428,7 @@ mod tests {
         assert_eq!(a.url("/api/overview"), "http://127.0.0.1:1/api/overview");
         assert_eq!(a.url("/api/computers"), "http://127.0.0.1:1/api/computers");
         assert_eq!(a.computer(), Some("my mini"));
-        let mac = Api::new(1, "t".into()).for_computer("this Mac");
+        let mac = Api::new(1, "t".into()).for_computer(crate::computers::this_computer());
         assert_eq!(mac.url("/api/tickets"), "http://127.0.0.1:1/api/tickets");
         assert_eq!(mac.computer(), None);
     }

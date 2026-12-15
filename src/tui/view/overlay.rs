@@ -1064,7 +1064,7 @@ fn remove_computer_lines(b: &RemoveComputerBox, w: usize) -> Vec<Line<'static>> 
     let mut v = vec![];
     for l in wrap_hard(
         &format!(
-            "Remove {} from this Mac's list of computers (computers.toml)? Its server, \
+            "Remove {} from this computer's list of computers (computers.toml)? Its server, \
              tickets and agents over there are not touched.",
             b.name
         ),
@@ -1171,7 +1171,7 @@ mod tests {
         assert!(s.contains("Claude token for agents"), "{s}");
         assert!(s.contains("claude-code  bad · checked"), "{s}");
         assert!(s.contains("401 OAuth access token is invalid"), "{s}");
-        assert!(s.contains(claude_token_box::HOW), "{s}");
+        assert!(s.contains("On this computer run claude setup-token"), "{s}");
         assert!(s.contains("r checks again"), "{s}");
         let row = s.lines().find(|l| l.contains('•')).unwrap();
         assert!(row.contains(&"•".repeat(11)), "{row}");
@@ -1274,7 +1274,7 @@ mod tests {
             "tags",
             "description",
             "priority",
-            "this Mac",
+            "this computer",
             "any free",
             "the title is empty",
         ] {

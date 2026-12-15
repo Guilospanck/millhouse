@@ -3,8 +3,8 @@
 use super::agents::{AgentKey, Agents};
 use super::client::Msg;
 use super::toasts::{self, Kind, Target, Toast, Toasts};
-use crate::computers::THIS_MAC;
 use crate::computers::overview::{LinkState, Summary};
+use crate::computers::this_computer;
 use crate::live::Event;
 use crate::ticket::{Context, Status, Ticket};
 use crate::transcripts::RunInfo;
@@ -160,7 +160,7 @@ pub struct App {
 impl Default for App {
     fn default() -> App {
         App {
-            computer: THIS_MAC.to_string(),
+            computer: this_computer().to_string(),
             overview: vec![],
             off: false,
             board_request: None,
@@ -539,7 +539,9 @@ impl App {
         self.overview = v;
         let state = self.summary(&self.computer).map(|s| s.state);
         match state {
-            None if self.chosen => self.board_request = Some(self.first_project_of(THIS_MAC)),
+            None if self.chosen => {
+                self.board_request = Some(self.first_project_of(this_computer()))
+            }
             None => {}
             Some(LinkState::Off | LinkState::NotRunning) if !self.off => self.go_off(),
             Some(LinkState::Local | LinkState::Connected) if self.off => {
@@ -549,7 +551,7 @@ impl App {
             Some(_) => {}
         }
         if !self.chosen && self.board_request.is_none() {
-            let start = self.start_computer.as_deref().unwrap_or(THIS_MAC);
+            let start = self.start_computer.as_deref().unwrap_or(this_computer());
             self.board_request = Some(self.first_project_of(start));
             self.chosen = true;
         }
@@ -1161,8 +1163,8 @@ mod tests {
 #[cfg(test)]
 mod overview_tests {
     use super::*;
-    use crate::computers::THIS_MAC;
     use crate::computers::overview::{LinkState, ProjectSummary, Summary};
+    use crate::computers::this_computer;
     use crate::ticket::Status;
 
     fn project(name: &str) -> ProjectSummary {
@@ -1192,7 +1194,7 @@ mod overview_tests {
     fn on_mini() -> App {
         let mut a = App::new();
         a.overview = vec![
-            summary(THIS_MAC, LinkState::Local, &["web"]),
+            summary(this_computer(), LinkState::Local, &["web"]),
             summary("mini", LinkState::Connected, &["api", "ops"]),
         ];
         a.reset_board(&BoardChoice {
@@ -1216,7 +1218,7 @@ mod overview_tests {
         let mut a = App::new();
         a.start_computer = Some("mini".into());
         a.set_overview(vec![
-            summary(THIS_MAC, LinkState::Local, &["web"]),
+            summary(this_computer(), LinkState::Local, &["web"]),
             summary("mini", LinkState::Connected, &["api", "ops"]),
         ]);
         assert_eq!(a.board_request.take(), Some(choice("mini", Some("api"))));
@@ -1225,8 +1227,8 @@ mod overview_tests {
         assert_eq!(a.board_request, None);
         // without a start computer: this Mac's first project
         let mut a = App::new();
-        a.set_overview(vec![summary(THIS_MAC, LinkState::Local, &["web"])]);
-        assert_eq!(a.board_request, Some(choice(THIS_MAC, Some("web"))));
+        a.set_overview(vec![summary(this_computer(), LinkState::Local, &["web"])]);
+        assert_eq!(a.board_request, Some(choice(this_computer(), Some("web"))));
     }
 
     #[test]
@@ -1234,7 +1236,7 @@ mod overview_tests {
         let mut a = on_mini();
         let r#gen = a.board_gen;
         a.set_overview(vec![
-            summary(THIS_MAC, LinkState::Local, &["web"]),
+            summary(this_computer(), LinkState::Local, &["web"]),
             summary("mini", LinkState::Off, &[]),
         ]);
         assert!(a.off);
@@ -1250,7 +1252,7 @@ mod overview_tests {
         // back
         a.needs_reload = false;
         a.set_overview(vec![
-            summary(THIS_MAC, LinkState::Local, &["web"]),
+            summary(this_computer(), LinkState::Local, &["web"]),
             summary("mini", LinkState::Connected, &["api"]),
         ]);
         assert!(!a.off && a.needs_reload);
@@ -1263,7 +1265,7 @@ mod overview_tests {
         let mut a = on_mini();
         let overview = |mini| {
             vec![
-                summary(THIS_MAC, LinkState::Local, &["web"]),
+                summary(this_computer(), LinkState::Local, &["web"]),
                 summary("mini", mini, &[]),
             ]
         };
@@ -1278,8 +1280,12 @@ mod overview_tests {
     #[test]
     fn a_board_computer_that_left_the_overview_goes_to_this_mac() {
         let mut a = on_mini();
-        a.set_overview(vec![summary(THIS_MAC, LinkState::Local, &["web", "x"])]);
-        assert_eq!(a.board_request, Some(choice(THIS_MAC, Some("web"))));
+        a.set_overview(vec![summary(
+            this_computer(),
+            LinkState::Local,
+            &["web", "x"],
+        )]);
+        assert_eq!(a.board_request, Some(choice(this_computer(), Some("web"))));
     }
 
     #[test]
@@ -1301,14 +1307,14 @@ mod overview_tests {
         a.agent_sel = Some("api/T-1".into());
         a.followed = Some("api/T-1".into());
         let r#gen = a.board_gen;
-        a.reset_board(&choice(THIS_MAC, Some("web")));
+        a.reset_board(&choice(this_computer(), Some("web")));
         assert_eq!(a.overview.len(), 2);
         assert_eq!(a.toasts.shown(now).len(), 1);
         assert_eq!(a.focused, Some(true));
         assert!(a.shift_enter && a.touched.contains_key("api/T-1"));
         assert!(a.tickets.is_empty() && a.plans.is_empty() && a.panes.is_empty());
         assert!(!a.in_session && a.agent_sel.is_none() && a.followed.is_none());
-        assert_eq!(a.computer, THIS_MAC);
+        assert_eq!(a.computer, this_computer());
         assert_eq!(
             (a.project.as_deref(), a.ticket.as_deref()),
             (Some("web"), None)
@@ -1341,7 +1347,7 @@ mod overview_tests {
         a.overview = vec![
             Summary {
                 agents: vec![ask("web/T-2", "web", "2026-01-01T10:05:00Z")],
-                ..summary(THIS_MAC, LinkState::Local, &["web"])
+                ..summary(this_computer(), LinkState::Local, &["web"])
             },
             Summary {
                 agents: vec![ask("api/T-1", "api", "2026-01-01T10:00:00Z")],
@@ -1356,8 +1362,8 @@ mod overview_tests {
         assert_eq!(a.next_needs_you_anywhere(), t("mini", "api/T-1"));
         a.computer = "mini".into();
         a.ticket = Some("api/T-1".into());
-        assert_eq!(a.next_needs_you_anywhere(), t(THIS_MAC, "web/T-2"));
-        a.computer = THIS_MAC.into();
+        assert_eq!(a.next_needs_you_anywhere(), t(this_computer(), "web/T-2"));
+        a.computer = this_computer().into();
         a.ticket = Some("web/T-2".into());
         assert_eq!(a.next_needs_you_anywhere(), t("mini", "api/T-1"));
         a.overview.clear();
@@ -1387,13 +1393,13 @@ mod overview_tests {
         let mut a = App::new();
         a.chosen = true;
         a.set_overview(vec![
-            summary(THIS_MAC, LinkState::Local, &["web"]),
+            summary(this_computer(), LinkState::Local, &["web"]),
             mini(Status::Working),
         ]);
         let now = Instant::now();
         let got = a.note_overview(
             vec![
-                summary(THIS_MAC, LinkState::Local, &["web"]),
+                summary(this_computer(), LinkState::Local, &["web"]),
                 mini(Status::NeedsYou),
             ],
             now,
@@ -1421,7 +1427,7 @@ mod overview_tests {
         };
         let all = |status| {
             vec![
-                summary(THIS_MAC, LinkState::Local, &["web"]),
+                summary(this_computer(), LinkState::Local, &["web"]),
                 Summary {
                     agents: vec![agent(status)],
                     ..summary("mini", LinkState::Connected, &["api"])
@@ -1441,7 +1447,7 @@ mod overview_tests {
             "the board toasts it"
         );
         // the board moves to this Mac before the overview has the question
-        a.reset_board(&choice(THIS_MAC, Some("web")));
+        a.reset_board(&choice(this_computer(), Some("web")));
         let got = a.note_overview(all(Status::NeedsYou), now);
         assert!(got.is_empty(), "{got:?}");
         // asked again later: a toast again

@@ -26,8 +26,83 @@ pub mod tunnel;
 
 use tunnel::Tunnel;
 
-/// The name of the computer the app runs on; always first, never in the file.
-pub const THIS_MAC: &str = "this Mac";
+/// The name of the computer the app runs on, `this - <user>/<os>` (for example
+/// `this - ann/Darwin`); always first, never in the file. The file's names allow no `/`,
+/// so no entry there can ever clash with it. Computed once, the same all through the
+/// process.
+pub fn this_computer() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| this_computer_name(&local_user(), &local_os()))
+}
+
+/// The name from a user and an operating system.
+pub fn this_computer_name(user: &str, os: &str) -> String {
+    format!("this - {user}/{os}")
+}
+
+/// The user: `USER`, else `LOGNAME`, else the password database, else `user`.
+fn local_user() -> String {
+    user_from(
+        std::env::var("USER").ok(),
+        std::env::var("LOGNAME").ok(),
+        passwd_user,
+    )
+}
+
+/// The first non-empty of the two names, else the lookup, else `user`.
+fn user_from(
+    user: Option<String>,
+    logname: Option<String>,
+    passwd: impl FnOnce() -> Option<String>,
+) -> String {
+    [user, logname, passwd()]
+        .into_iter()
+        .flatten()
+        .map(|u| u.trim().to_string())
+        .find(|u| !u.is_empty() && !u.chars().any(|c| c.is_control() || c == '/'))
+        .unwrap_or_else(|| "user".into())
+}
+
+/// The name the password database holds for this user.
+fn passwd_user() -> Option<String> {
+    // SAFETY: `getpwuid` returns null or a record that stays valid until the next call;
+    // the name is copied out at once and no other thread here calls into it.
+    unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        if pw.is_null() || (*pw).pw_name.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr((*pw).pw_name)
+            .to_str()
+            .ok()
+            .map(str::to_string)
+    }
+}
+
+/// What `uname -s` prints.
+fn local_os() -> String {
+    // SAFETY: `uname` fills the zeroed struct it is given.
+    let from_uname = unsafe {
+        let mut u: libc::utsname = std::mem::zeroed();
+        (libc::uname(&mut u) == 0).then(|| {
+            std::ffi::CStr::from_ptr(u.sysname.as_ptr())
+                .to_string_lossy()
+                .into_owned()
+        })
+    };
+    from_uname
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| os_from_consts(std::env::consts::OS))
+}
+
+/// The `uname -s` word for a Rust `OS` constant.
+fn os_from_consts(os: &str) -> String {
+    match os {
+        "macos" => "Darwin".into(),
+        "linux" => "Linux".into(),
+        other => other.to_string(),
+    }
+}
 /// How much of a program's output is kept.
 const OUT_MAX: u64 = 1 << 20;
 /// How many characters of an error text are kept.
@@ -48,7 +123,7 @@ pub struct Computer {
 impl Computer {
     pub fn this_mac() -> Computer {
         Computer {
-            name: THIS_MAC.to_string(),
+            name: this_computer().to_string(),
             ssh: None,
             millhouse: "millhouse".into(),
             osh: "osh".into(),
@@ -119,7 +194,7 @@ fn parse(text: &str) -> Result<Vec<Computer>, String> {
         if name.trim().is_empty() || name != name.trim() || name.chars().any(char::is_control) {
             return Err(format!("computers.toml: {shown}: the name is empty or odd"));
         }
-        if name == THIS_MAC {
+        if name == this_computer() {
             return Err(format!("computers.toml: `{name}` is reserved"));
         }
         if out.iter().any(|c| c.name == name) {
@@ -427,6 +502,47 @@ fn parse_token(stdout: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_name_is_this_dash_user_slash_os() {
+        assert_eq!(this_computer_name("ann", "Darwin"), "this - ann/Darwin");
+        assert_eq!(this_computer_name("bob", "Linux"), "this - bob/Linux");
+    }
+
+    #[test]
+    fn this_computer_is_the_same_every_time_and_fits_the_format() {
+        let n = this_computer();
+        assert!(std::ptr::eq(n, this_computer()));
+        assert!(n.starts_with("this - ") && n.contains('/'), "{n}");
+        assert!(!local_os().is_empty() && !n.ends_with('/'));
+    }
+
+    #[test]
+    fn the_user_comes_from_user_then_logname_then_the_database_then_user() {
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(user_from(some("a"), some("b"), || some("c")), "a");
+        assert_eq!(user_from(None, some("b"), || some("c")), "b");
+        assert_eq!(user_from(some(""), None, || some("c")), "c");
+        assert_eq!(user_from(None, None, || some("c")), "c");
+        assert_eq!(user_from(None, None, || None), "user");
+        assert_eq!(user_from(some("a/b"), None, || None), "user");
+    }
+
+    #[test]
+    fn the_os_word_is_what_uname_prints() {
+        assert_eq!(os_from_consts("macos"), "Darwin");
+        assert_eq!(os_from_consts("linux"), "Linux");
+        assert_eq!(os_from_consts("freebsd"), "freebsd");
+    }
+
+    #[test]
+    fn a_file_entry_with_the_name_of_this_computer_is_reserved() {
+        let d = home_with(&format!(
+            "[[computers]]\nname = \"{}\"\nssh = \"h\"\n",
+            this_computer()
+        ));
+        assert!(load(d.path()).unwrap_err().contains("reserved"));
+    }
+
     use super::*;
 
     fn home_with(text: &str) -> tempfile::TempDir {
@@ -440,7 +556,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let v = load(d.path()).unwrap();
         assert_eq!(v, vec![Computer::this_mac()]);
-        assert_eq!(v[0].name, "this Mac");
+        assert_eq!(v[0].name, crate::computers::this_computer());
         assert!(v[0].ssh.is_none());
     }
 
@@ -452,7 +568,7 @@ mod tests {
         );
         let v = load(d.path()).unwrap();
         assert_eq!(v.len(), 3);
-        assert_eq!(v[0].name, "this Mac");
+        assert_eq!(v[0].name, crate::computers::this_computer());
         assert_eq!(v[1].name, "mini");
         assert_eq!(v[1].ssh.as_deref(), Some("me@mini.local"));
         assert_eq!(
@@ -493,8 +609,15 @@ mod tests {
             "[[computers]]\nname = \"a\"\nssh = \"h\"\n[[computers]]\nname = \"a\"\nssh = \"h2\"\n",
         );
         assert!(load(d.path()).unwrap_err().contains("`a`"));
-        let d = home_with("[[computers]]\nname = \"this Mac\"\nssh = \"h\"\n");
-        assert!(load(d.path()).unwrap_err().contains("this Mac"));
+        let d = home_with(&format!(
+            "[[computers]]\nname = \"{}\"\nssh = \"h\"\n",
+            this_computer()
+        ));
+        assert!(
+            load(d.path())
+                .unwrap_err()
+                .contains(crate::computers::this_computer())
+        );
         let d = home_with("[[computers]]\nname = \"\"\nssh = \"h\"\n");
         assert!(load(d.path()).is_err());
         let d = home_with("[[computers]]\nssh = \"h\"\n");

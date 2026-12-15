@@ -530,7 +530,7 @@ mod tests {
     #[test]
     fn a_question_on_another_computer_toasts() {
         let old = vec![
-            comp("this Mac", LinkState::Local, vec![]),
+            comp(crate::computers::this_computer(), LinkState::Local, vec![]),
             comp(
                 "mini",
                 LinkState::Connected,
@@ -538,14 +538,14 @@ mod tests {
             ),
         ];
         let new = vec![
-            comp("this Mac", LinkState::Local, vec![]),
+            comp(crate::computers::this_computer(), LinkState::Local, vec![]),
             comp(
                 "mini",
                 LinkState::Connected,
                 vec![agent("api/T-1", Status::NeedsYou)],
             ),
         ];
-        let got = overview_changes(&old, &new, "this Mac");
+        let got = overview_changes(&old, &new, crate::computers::this_computer());
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].kind, Kind::NeedsYou);
         assert_eq!(got[0].text, "mini › api/T-1 needs you: title api/T-1");
@@ -558,12 +558,12 @@ mod tests {
         );
         // this Mac toasts too when the board shows another computer
         let old = vec![comp(
-            "this Mac",
+            crate::computers::this_computer(),
             LinkState::Local,
             vec![agent("web/T-2", Status::Working)],
         )];
         let new = vec![comp(
-            "this Mac",
+            crate::computers::this_computer(),
             LinkState::Local,
             vec![agent("web/T-2", Status::NeedsYou)],
         )];
@@ -585,12 +585,12 @@ mod tests {
         // the board's own computer is toasted from its board
         assert!(overview_changes(&working, &asking, "mini").is_empty());
         // a first load, a computer that was not on, and an agent never listed before
-        assert!(overview_changes(&[], &asking, "this Mac").is_empty());
+        assert!(overview_changes(&[], &asking, crate::computers::this_computer()).is_empty());
         let off = vec![comp("mini", LinkState::Off, vec![])];
-        assert!(overview_changes(&off, &asking, "this Mac").is_empty());
+        assert!(overview_changes(&off, &asking, crate::computers::this_computer()).is_empty());
         let none = vec![comp("mini", LinkState::Connected, vec![])];
-        assert!(overview_changes(&none, &asking, "this Mac").is_empty());
+        assert!(overview_changes(&none, &asking, crate::computers::this_computer()).is_empty());
         // already asking: no news
-        assert!(overview_changes(&asking, &asking, "this Mac").is_empty());
+        assert!(overview_changes(&asking, &asking, crate::computers::this_computer()).is_empty());
     }
 }

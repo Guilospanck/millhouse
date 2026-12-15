@@ -1540,7 +1540,7 @@ fn hits() -> HitMap {
     h.push(Rect::new(0, 60, 10, 5), Hit::Part(Part::Left));
     h.push(
         Rect::new(0, 60, 10, 1),
-        Hit::Project("this Mac".into(), "other".into()),
+        Hit::Project(crate::computers::this_computer().into(), "other".into()),
     );
     h.push(
         Rect::new(0, 61, 10, 1),
@@ -1736,7 +1736,7 @@ async fn esc_cancels_a_card_drag() {
 async fn other_clicks_select_and_focus() {
     let mut f = fix();
     f.act(Action::Click(Hit::Project(
-        "this Mac".into(),
+        crate::computers::this_computer().into(),
         "other".into(),
     )))
     .await;
@@ -2119,7 +2119,7 @@ fn mcp_fix() -> Fix {
 async fn open_idle(f: &mut Fix) {
     f.key(KeyCode::Char('M')).await;
     f.ui.jobs.clear();
-    for n in ["this Mac", "mini"] {
+    for n in [crate::computers::this_computer(), "mini"] {
         apply_mcp(
             &mut f.ui,
             Msg::McpStatus {
@@ -2151,12 +2151,12 @@ async fn m_opens_the_panel_and_esc_closes_it() {
     let mut f = mcp_fix();
     f.key(KeyCode::Char('M')).await;
     assert_eq!(panel(&f).blocks.len(), 2);
-    assert_eq!(panel(&f).blocks[0].name, "this Mac");
+    assert_eq!(panel(&f).blocks[0].name, crate::computers::this_computer());
     // opening reads every status at once
     assert_eq!(
         f.ui.jobs,
         [
-            mcp_job("this Mac", McpWhat::Status),
+            mcp_job(crate::computers::this_computer(), McpWhat::Status),
             mcp_job("mini", McpWhat::Status)
         ]
     );
@@ -2232,17 +2232,32 @@ async fn a_finished_action_flashes_cleaned_text_and_asks_for_the_status() {
     let mut f = mcp_fix();
     open_idle(&mut f).await;
     f.key(KeyCode::Char('r')).await;
-    assert_eq!(f.ui.jobs, [mcp_job("this Mac", McpWhat::Register)]);
+    assert_eq!(
+        f.ui.jobs,
+        [mcp_job(
+            crate::computers::this_computer(),
+            McpWhat::Register
+        )]
+    );
     f.ui.jobs.clear();
     finish(
         &mut f.app,
         &mut f.ui,
         DoneKind::Mcp,
-        crate::tui::mcp_panel::done_text("this Mac", Err("bad\u{1b}[31m news\n".into())),
+        crate::tui::mcp_panel::done_text(
+            crate::computers::this_computer(),
+            Err("bad\u{1b}[31m news\n".into()),
+        ),
         f.now,
     );
-    assert_eq!(f.flash().as_deref(), Some("this Mac: bad[31m news"));
-    assert_eq!(f.ui.jobs, [mcp_job("this Mac", McpWhat::Status)]);
+    assert_eq!(
+        f.flash().as_deref(),
+        Some(format!("{}: bad[31m news", crate::computers::this_computer()).as_str())
+    );
+    assert_eq!(
+        f.ui.jobs,
+        [mcp_job(crate::computers::this_computer(), McpWhat::Status)]
+    );
 }
 
 #[tokio::test]
@@ -2250,7 +2265,7 @@ async fn status_arrives_in_the_panel_and_the_tick_refreshes_every_5_seconds() {
     let mut f = mcp_fix();
     f.key(KeyCode::Char('M')).await;
     f.ui.jobs.clear();
-    for n in ["this Mac", "mini"] {
+    for n in [crate::computers::this_computer(), "mini"] {
         apply_mcp(
             &mut f.ui,
             Msg::McpStatus {
@@ -2278,7 +2293,13 @@ async fn reopening_the_panel_while_a_command_runs_starts_nothing_on_that_compute
     let mut f = mcp_fix();
     open_idle(&mut f).await;
     f.key(KeyCode::Char('r')).await;
-    assert_eq!(f.ui.jobs, [mcp_job("this Mac", McpWhat::Register)]);
+    assert_eq!(
+        f.ui.jobs,
+        [mcp_job(
+            crate::computers::this_computer(),
+            McpWhat::Register
+        )]
+    );
     f.ui.jobs.clear();
     f.key(KeyCode::Esc).await;
     f.key(KeyCode::Char('M')).await;
@@ -2298,19 +2319,22 @@ async fn a_result_after_the_panel_closed_clears_the_running_state() {
     open_idle(&mut f).await;
     f.key(KeyCode::Char('r')).await;
     f.key(KeyCode::Esc).await;
-    assert!(f.ui.mcp_running.contains("this Mac"));
+    assert!(f.ui.mcp_running.contains(crate::computers::this_computer()));
     finish(
         &mut f.app,
         &mut f.ui,
         DoneKind::Mcp,
-        crate::tui::mcp_panel::done_text("this Mac", Ok("registered".into())),
+        crate::tui::mcp_panel::done_text(
+            crate::computers::this_computer(),
+            Ok("registered".into()),
+        ),
         f.now,
     );
     assert!(f.ui.mcp_running.is_empty());
     assert!(
         f.ui.jobs
             .iter()
-            .all(|j| *j == mcp_job("this Mac", McpWhat::Register))
+            .all(|j| *j == mcp_job(crate::computers::this_computer(), McpWhat::Register))
     );
     f.ui.jobs.clear();
     f.key(KeyCode::Char('M')).await;
@@ -2343,7 +2367,10 @@ async fn the_tick_does_not_eat_a_pending_answer() {
     mcp_tick(&mut f.ui, f.now + Duration::from_secs(60));
     assert!(f.ui.jobs.is_empty());
     f.key(KeyCode::Char('y')).await;
-    assert_eq!(f.ui.jobs, [mcp_job("this Mac", McpWhat::Remove)]);
+    assert_eq!(
+        f.ui.jobs,
+        [mcp_job(crate::computers::this_computer(), McpWhat::Remove)]
+    );
 }
 
 #[tokio::test]
@@ -3745,7 +3772,7 @@ fn removing_the_board_computer_goes_to_this_mac() {
             )
             .unwrap(),
         ],
-        ..crate::computers::overview::Summary::idle("this Mac")
+        ..crate::computers::overview::Summary::idle(crate::computers::this_computer())
     }];
     ui.overlay = Some(Overlay::RemoveComputer(RemoveComputerBox::new("mini")));
     finish(
@@ -3760,7 +3787,7 @@ fn removing_the_board_computer_goes_to_this_mac() {
     assert_eq!(
         app.board_request.take(),
         Some(crate::tui::state::BoardChoice {
-            computer: "this Mac".into(),
+            computer: crate::computers::this_computer().into(),
             project: Some("web".into()),
             ticket: None,
         })
@@ -3808,7 +3835,7 @@ fn on_two() -> Fix {
         Summary {
             state: LinkState::Local,
             projects: vec![pj("proj"), pj("other")],
-            ..Summary::idle("this Mac")
+            ..Summary::idle(crate::computers::this_computer())
         },
         Summary {
             state: LinkState::Connected,
@@ -3816,7 +3843,7 @@ fn on_two() -> Fix {
             ..Summary::idle("mini")
         },
     ];
-    f.app.computer_names = vec!["this Mac".into(), "mini".into()];
+    f.app.computer_names = vec![crate::computers::this_computer().into(), "mini".into()];
     f.layout.focus = Part::Left;
     f
 }
@@ -3843,7 +3870,10 @@ async fn j_walks_from_this_mac_into_the_next_computer() {
     f.app.ticket = None;
     f.app.projects = vec![];
     f.key(KeyCode::Char('k')).await;
-    assert_eq!(f.app.board_request, Some(choice("this Mac", "other", None)));
+    assert_eq!(
+        f.app.board_request,
+        Some(choice(crate::computers::this_computer(), "other", None))
+    );
 }
 
 #[tokio::test]
@@ -3899,7 +3929,7 @@ async fn clicking_a_computer_header_selects_its_first_project() {
         &mut f.app,
         &mut f.layout,
         &mut ui,
-        Hit::Computer("this Mac".into()),
+        Hit::Computer(crate::computers::this_computer().into()),
         f.now,
     );
     assert_eq!(f.app.board_request, None);
@@ -3943,7 +3973,8 @@ async fn the_jump_box_computer_selects_its_first_project() {
     );
     // the shown computer keeps its project
     f.key(KeyCode::Char(':')).await;
-    f.type_str("computer this Mac").await;
+    f.type_str(&format!("computer {}", crate::computers::this_computer()))
+        .await;
     f.key(KeyCode::Enter).await;
     assert_eq!(f.app.board_request, None);
     assert_eq!(f.app.project.as_deref(), Some("proj"));
@@ -3968,7 +3999,11 @@ async fn n_goes_to_the_oldest_question_on_any_computer() {
     f.key(KeyCode::Char('n')).await;
     assert_eq!(
         f.app.board_request.take(),
-        Some(choice("this Mac", "web", Some("web/T-2")))
+        Some(choice(
+            crate::computers::this_computer(),
+            "web",
+            Some("web/T-2")
+        ))
     );
 }
 
@@ -4024,13 +4059,17 @@ async fn board_keys_say_the_computer_is_off() {
     f.key(KeyCode::Char('n')).await;
     assert_eq!(
         f.app.board_request.take(),
-        Some(choice("this Mac", "web", Some("web/T-2")))
+        Some(choice(
+            crate::computers::this_computer(),
+            "web",
+            Some("web/T-2")
+        ))
     );
     f.layout.focus = Part::Left;
     f.key(KeyCode::Char('k')).await;
     assert_eq!(
         f.app.board_request.take(),
-        Some(choice("this Mac", "other", None))
+        Some(choice(crate::computers::this_computer(), "other", None))
     );
 }
 

@@ -353,7 +353,7 @@ async fn an_unreachable_computer_is_a_plain_502_and_is_listed_so() {
     assert_eq!(l.fake.connects.load(Ordering::SeqCst), 1);
     let (s, v) = l.get("/api/computers").await;
     assert_eq!(s, 200);
-    assert_eq!(v[0]["name"], "this Mac");
+    assert_eq!(v[0]["name"], computers::this_computer());
     assert_eq!(v[0]["local"], true);
     assert_eq!(v[1]["name"], "mini");
     assert_eq!(v[1]["local"], false);
@@ -608,14 +608,14 @@ async fn add_checks_then_saves_and_remove_closes_the_link() {
         .into_iter()
         .map(|c| c.name)
         .collect();
-    assert_eq!(names, ["this Mac", "mini", "box", "bad"]);
+    assert_eq!(names, [computers::this_computer(), "mini", "box", "bad"]);
 
     // Bad fields are refused before any ssh runs; no field names a file.
     for body in [
         serde_json::json!({"name": "../../x", "ssh": "h"}),
         serde_json::json!({"name": "ok", "ssh": "-oProxyCommand=touch /tmp/x"}),
         serde_json::json!({"name": "ok", "ssh": "h", "millhouse": "x; rm -rf ~"}),
-        serde_json::json!({"name": "this Mac", "ssh": "h"}),
+        serde_json::json!({"name": computers::this_computer(), "ssh": "h"}),
         serde_json::json!({"name": "box", "ssh": "h"}),
         serde_json::json!({"name": "ok", "ssh": "h", "path": "/etc/passwd"}),
         serde_json::json!({"name": "ok"}),
@@ -635,7 +635,18 @@ async fn add_checks_then_saves_and_remove_closes_the_link() {
     assert_eq!(s, 404);
     let (s, _) = l.send("DELETE", "/api/computers/mini", None).await;
     assert_eq!(s, 404);
-    let (s, _) = l.send("DELETE", "/api/computers/this%20Mac", None).await;
+    let (s, _) = l
+        .send(
+            "DELETE",
+            &format!(
+                "/api/computers/{}",
+                computers::this_computer()
+                    .replace(' ', "%20")
+                    .replace('/', "%2F")
+            ),
+            None,
+        )
+        .await;
     assert_eq!(s, 400);
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(!text.contains("mini"), "{text}");

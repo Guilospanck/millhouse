@@ -3763,7 +3763,7 @@ mod cockpit {
         assert_eq!(s, StatusCode::OK, "{v}");
         let c = v.as_array().unwrap();
         assert_eq!(c.len(), 1);
-        assert_eq!(c[0]["name"], "this Mac");
+        assert_eq!(c[0]["name"], millhouse::computers::this_computer());
         assert_eq!(c[0]["local"], true);
         assert_eq!(c[0]["max_concurrent"], 3);
         assert_eq!(c[0]["in_use"], 1);

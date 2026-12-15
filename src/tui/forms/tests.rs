@@ -260,7 +260,7 @@ fn enter_on_a_quit_word_quits_even_when_a_ticket_matches() {
 #[test]
 fn computer_commands_list_every_configured_name() {
     let mut a = app();
-    a.computer_names = vec!["this Mac".into(), "mini".into()];
+    a.computer_names = vec![crate::computers::this_computer().into(), "mini".into()];
     let mut j = JumpBox {
         query: "computer mini".into(),
         ..JumpBox::default()
@@ -276,7 +276,9 @@ fn computer_commands_list_every_configured_name() {
     );
     j.query = "computer".into();
     let items: Vec<_> = j.results(&a).into_iter().map(|(_, i, _)| i).collect();
-    assert!(items.contains(&JumpItem::Computer("this Mac".into())));
+    assert!(items.contains(&JumpItem::Computer(
+        crate::computers::this_computer().into()
+    )));
     assert!(items.contains(&JumpItem::Computer("mini".into())));
     j.query = "computer mini".into();
     assert_eq!(
@@ -581,7 +583,7 @@ fn the_claude_token_box_is_in_the_jump_box() {
 #[test]
 fn add_and_remove_computer_are_in_the_jump_box() {
     let mut a = app();
-    a.computer_names = vec!["this Mac".into(), "mini".into()];
+    a.computer_names = vec![crate::computers::this_computer().into(), "mini".into()];
     let j = JumpBox {
         query: "computer".into(),
         ..JumpBox::default()

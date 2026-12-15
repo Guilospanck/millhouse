@@ -5,8 +5,8 @@ use super::super::layout::Part;
 use super::super::state::App;
 use super::super::theme;
 use super::{Hit, HitMap, Row, frame, paint_rows, ticket_agent_glyph, title, usage};
-use crate::computers::THIS_MAC;
 use crate::computers::overview::{LinkState, Summary, header_note};
+use crate::computers::this_computer;
 use crate::ticket::Status;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -44,7 +44,7 @@ pub fn project_names(app: &App) -> Vec<String> {
 pub(super) fn tree_rows(app: &App) -> Vec<Row> {
     let now = OffsetDateTime::now_utc();
     if app.overview.is_empty() {
-        return group_rows(app, &Summary::idle(THIS_MAC), now);
+        return group_rows(app, &Summary::idle(this_computer()), now);
     }
     app.overview
         .iter()

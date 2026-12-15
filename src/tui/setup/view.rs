@@ -2,7 +2,7 @@
 //! right, the hint line at the bottom. Nothing here reads the token: the field is drawn as
 //! bullets by its length only.
 
-use super::model::{Guided, PaneJob, Row, StepView, THIS_COMPUTER, Then};
+use super::model::{Guided, PaneJob, Row, StepView, Then, this_computer_label};
 use crate::setup::guided::NeedsYou;
 use crate::setup_state::{Ran, StepId};
 use crate::tui::theme::{self, bold, bright, faint, fg, text};
@@ -103,7 +103,7 @@ fn draw_hint(f: &mut Frame, g: &Guided, area: Rect) {
             left.push(Span::raw("  "));
         }
         let style = match w.as_str() {
-            THIS_COMPUTER => faint(),
+            w if w == this_computer_label() => faint(),
             k if k.starts_with("keys go to ") => bright(),
             _ => text(),
         };

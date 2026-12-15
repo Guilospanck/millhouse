@@ -28,7 +28,7 @@ const STALE_SECS: i64 = 30 * 60;
 
 pub(super) fn lines(app: &App, width: u16, now: i64) -> Vec<Line<'static>> {
     let w = width as usize;
-    let title = if app.computer == crate::computers::THIS_MAC {
+    let title = if app.computer == crate::computers::this_computer() {
         "claude usage".to_string()
     } else {
         format!("claude usage · {}", app.computer)

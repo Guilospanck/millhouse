@@ -2,10 +2,10 @@
 //! client (no token). Every error body is JSON `{"error": "..."}`.
 
 use crate::board::Board;
-use crate::computers::THIS_MAC;
 use crate::computers::file::NewComputer;
 use crate::computers::overview::{LinkState, Overview, Summary, summarize};
 use crate::computers::remotes::Remotes;
+use crate::computers::this_computer;
 use crate::follow::seq_of;
 use crate::live::Event as LiveEvent;
 use crate::mcp::{HostPaths, TicketTools};
@@ -1766,7 +1766,7 @@ async fn computers(State(s): State<AppState>) -> Json<serde_json::Value> {
         .filter(|(_, p)| p.waiting.is_none())
         .count();
     let mut list = vec![serde_json::json!({
-        "name": "this Mac", "local": true, "max_concurrent": s.max_concurrent,
+        "name": this_computer(), "local": true, "max_concurrent": s.max_concurrent,
         "in_use": in_use, "seen": rfc3339(time::OffsetDateTime::now_utc())
     })];
     if let Some(r) = &s.remotes {
@@ -2122,7 +2122,7 @@ async fn local_summary(s: &AppState) -> Summary {
         .unwrap_or_else(|_| null.clone());
     let cost = cost_json(s).await.ok();
     let mut sum = summarize(
-        THIS_MAC,
+        this_computer(),
         &projects,
         &tickets,
         &runner_json(s),
@@ -2192,7 +2192,7 @@ async fn overview_events(
                 () = tokio::time::sleep_until(next_allowed), if pending => {
                     pending = false;
                     next_allowed = tokio::time::Instant::now() + every;
-                    vec![THIS_MAC.to_string()]
+                    vec![this_computer().to_string()]
                 }
                 c = mine.next() => {
                     if c.is_none() {
@@ -2200,7 +2200,7 @@ async fn overview_events(
                     }
                     if tokio::time::Instant::now() >= next_allowed {
                         next_allowed = tokio::time::Instant::now() + every;
-                        vec![THIS_MAC.to_string()]
+                        vec![this_computer().to_string()]
                     } else {
                         pending = true;
                         vec![]
@@ -2214,7 +2214,7 @@ async fn overview_events(
                 } => match r {
                     Some(Ok(name)) => vec![name],
                     Some(Err(RecvError::Lagged(_))) => {
-                        let mut all = vec![THIS_MAC.to_string()];
+                        let mut all = vec![this_computer().to_string()];
                         if let Some(o) = &overview {
                             all.extend(o.summaries().into_iter().map(|s| s.name));
                         }

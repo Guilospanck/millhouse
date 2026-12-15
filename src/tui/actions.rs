@@ -1122,7 +1122,7 @@ pub fn finish(
             ui.reload_computers = true;
             // Its board cannot stay: back to this Mac's first project.
             if app.computer == name {
-                let c = app.first_project_of(crate::computers::THIS_MAC);
+                let c = app.first_project_of(crate::computers::this_computer());
                 select::choose(app, c);
             }
             app.set_flash(format!("removed computer {}", clean(&name)), now);

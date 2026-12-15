@@ -1343,7 +1343,7 @@ pub async fn run(computer: Option<String>) -> io::Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::computers::THIS_MAC;
+    use crate::computers::this_computer;
 
     #[test]
     fn after_the_editor_the_whole_frame_is_drawn_again() {
@@ -1562,7 +1562,7 @@ mod tests {
     #[test]
     fn a_playbook_save_goes_to_its_own_computer() {
         let base = Api::new(1, "t".into());
-        let board = base.for_computer(THIS_MAC);
+        let board = base.for_computer(this_computer());
         let save = |computer: &str| Call::SavePlaybook {
             computer: computer.into(),
             project: "x".into(),
@@ -1572,7 +1572,10 @@ mod tests {
             api_for(&save("mini"), &board, &base).computer(),
             Some("mini")
         );
-        assert_eq!(api_for(&save(THIS_MAC), &board, &base).computer(), None);
+        assert_eq!(
+            api_for(&save(this_computer()), &board, &base).computer(),
+            None
+        );
         let other = Call::PlaybookText {
             project: "x".into(),
         };
@@ -1587,7 +1590,7 @@ mod tests {
         let mut app = App::new();
         let mut ui = Ui {
             overlay: Some(Overlay::PlaybookError {
-                computer: THIS_MAC.into(),
+                computer: this_computer().into(),
                 project: "x".into(),
                 text: "T2".into(),
                 error: "line 3: bad".into(),

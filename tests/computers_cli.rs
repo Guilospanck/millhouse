@@ -54,7 +54,10 @@ fn add_list_remove() {
 
     let o = run(home.path(), bin.path(), &["computers", "list"]);
     assert!(o.status.success(), "{}", text(&o));
-    assert_eq!(text(&o).trim(), "this Mac  (this computer)");
+    assert_eq!(
+        text(&o).trim(),
+        format!("{}  (this computer)", millhouse::computers::this_computer())
+    );
 
     let o = run(
         home.path(),
@@ -96,7 +99,10 @@ fn add_list_remove() {
     let o = run(home.path(), bin.path(), &["computers", "list"]);
     assert_eq!(
         text(&o).trim(),
-        "this Mac  (this computer)\nmini  ssh me@mini  osh=/opt/osh\nbox  ssh denied@box"
+        format!(
+            "{}  (this computer)\nmini  ssh me@mini  osh=/opt/osh\nbox  ssh denied@box",
+            millhouse::computers::this_computer()
+        )
     );
 
     let o = run(home.path(), bin.path(), &["computers", "remove", "mini"]);
@@ -111,6 +117,9 @@ fn add_list_remove() {
     let o = run(home.path(), bin.path(), &["computers", "list"]);
     assert_eq!(
         text(&o).trim(),
-        "this Mac  (this computer)\nbox  ssh denied@box"
+        format!(
+            "{}  (this computer)\nbox  ssh denied@box",
+            millhouse::computers::this_computer()
+        )
     );
 }

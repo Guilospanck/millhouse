@@ -327,7 +327,13 @@ mod tests {
         };
         let mut a = App::new();
         a.overview = vec![
-            mk("this Mac", LinkState::Local, 1, 2, Some(1.0)),
+            mk(
+                crate::computers::this_computer(),
+                LinkState::Local,
+                1,
+                2,
+                Some(1.0),
+            ),
             mk("mini", LinkState::Connected, 2, 1, Some(0.5)),
             mk("box", LinkState::Off, 0, 0, Some(9.0)),
         ];
