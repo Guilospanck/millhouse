@@ -1457,7 +1457,11 @@ async fn bridge_socket(mut ws: ws::Socket, mut bridge: Bridge) {
     // The first view goes out before anything else, so the viewer knows the window's size
     // from the start, and it always precedes an immediate exit (select! picks at random).
     let first = *view.borrow_and_update();
-    if ws.send(Message::Text(size_text(first).into())).await.is_err() {
+    if ws
+        .send(Message::Text(size_text(first).into()))
+        .await
+        .is_err()
+    {
         return;
     }
     let mut view_open = true;
