@@ -24,12 +24,14 @@ fn home_with_token() -> tempfile::TempDir {
     home
 }
 
-/// `bin` holds the fakes; the real `PATH` is replaced so no real claude/osh is found.
+/// `bin` holds the fakes; the real `PATH` is replaced so no real claude/osh is found, and
+/// `HOME` too, so `~/.local/bin` (where millhouse also looks) is the test's own.
 fn run(home: &Path, bin: &Path, args: &[&str]) -> Output {
     let path = format!("{}:/usr/bin:/bin", bin.display());
     Command::new(env!("CARGO_BIN_EXE_millhouse"))
         .args(args)
         .env("MILLHOUSE_HOME", home)
+        .env("HOME", home)
         .env("PATH", path)
         .output()
         .unwrap()
@@ -270,6 +272,7 @@ fn helper_registered_through(link: &Path, bin: &Path, home: &Path) -> serde_json
     let o = Command::new(link)
         .args(["mcp", "add"])
         .env("MILLHOUSE_HOME", home)
+        .env("HOME", home)
         .env("PATH", path)
         .output()
         .unwrap();
@@ -394,6 +397,7 @@ fn detach_cmd(r: &Rig) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_millhouse"));
     c.args(["serve", "--detach"])
         .env("MILLHOUSE_HOME", r.home.path())
+        .env("HOME", r.home.path())
         .env("PATH", format!("{}:/usr/bin:/bin", r.bin.path().display()));
     c
 }
