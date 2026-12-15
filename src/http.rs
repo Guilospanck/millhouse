@@ -1435,6 +1435,18 @@ struct Focus {
     on: bool,
 }
 
+/// `{"type":"size","cols":N,"rows":N,"owner":bool}`: the window's size (its owner's), and
+/// whether this viewer is that owner.
+fn size_text(v: crate::terminal::View) -> String {
+    serde_json::json!({
+        "type": "size",
+        "cols": v.size.cols,
+        "rows": v.size.rows,
+        "owner": v.owner,
+    })
+    .to_string()
+}
+
 /// Pumps bytes both ways until the socket goes or the child exits. Dropping the bridge
 /// kills only the attach client.
 async fn bridge_socket(mut ws: ws::Socket, mut bridge: Bridge) {
@@ -1442,8 +1454,12 @@ async fn bridge_socket(mut ws: ws::Socket, mut bridge: Bridge) {
     let mut exit = std::mem::replace(&mut bridge.exit, tokio::sync::oneshot::channel().1);
     let mut keys = bridge.keys.clone();
     let mut view = bridge.view.clone();
-    // The first view goes out at once, so the viewer knows the window's size from the start.
-    view.mark_changed();
+    // The first view goes out before anything else, so the viewer knows the window's size
+    // from the start, and it always precedes an immediate exit (select! picks at random).
+    let first = *view.borrow_and_update();
+    if ws.send(Message::Text(size_text(first).into())).await.is_err() {
+        return;
+    }
     let mut view_open = true;
     let bridge = Arc::new(bridge);
     // A pty write blocks while the child is not reading; meanwhile output keeps flowing
@@ -1504,14 +1520,7 @@ async fn bridge_socket(mut ws: ws::Socket, mut bridge: Bridge) {
             // owner's), and whether this viewer is that owner.
             changed = view.changed(), if view_open => match changed {
                 Ok(()) => {
-                    let v = *view.borrow_and_update();
-                    let text = serde_json::json!({
-                        "type": "size",
-                        "cols": v.size.cols,
-                        "rows": v.size.rows,
-                        "owner": v.owner,
-                    })
-                    .to_string();
+                    let text = size_text(*view.borrow_and_update());
                     if ws.send(Message::Text(text.into())).await.is_err() {
                         return;
                     }
