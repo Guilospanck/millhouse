@@ -143,10 +143,11 @@
       <form class="dlg-body" onsubmit={submit} aria-label="Add computer" use:dialogFocus>
         <label class="row"><span class="lab">name</span><input class="fld" bind:value={f.name} placeholder="mini" autocomplete="off" spellcheck="false" required /></label>
         <label class="row"><span class="lab">ssh</span><input class="fld" bind:value={f.ssh} placeholder="me@mini.local" autocomplete="off" spellcheck="false" required /></label>
-        <label class="row"><span class="lab">millhouse</span><input class="fld" bind:value={f.millhouse} placeholder="millhouse" autocomplete="off" spellcheck="false" /></label>
-        <label class="row"><span class="lab">osh</span><input class="fld" bind:value={f.osh} placeholder="osh" autocomplete="off" spellcheck="false" /></label>
-        <label class="row"><span class="lab">claude</span><input class="fld" bind:value={f.claude} placeholder="claude" autocomplete="off" spellcheck="false" /></label>
-        <p class="faint">ssh: user@host or a Host of ~/.ssh/config, with a key. The programs: only when they are not on that computer's PATH.</p>
+        <p class="faint">optional: where each program is on that computer. Leave empty when ssh finds it there by itself; else give the path that <code>command -v &lt;program&gt;</code> prints there.</p>
+        <label class="row"><span class="lab">millhouse</span><input class="fld" bind:value={f.millhouse} placeholder="empty: ssh finds it" autocomplete="off" spellcheck="false" /></label>
+        <label class="row"><span class="lab">osh</span><input class="fld" bind:value={f.osh} placeholder="empty: ssh finds it" autocomplete="off" spellcheck="false" /></label>
+        <label class="row"><span class="lab">claude</span><input class="fld" bind:value={f.claude} placeholder="empty: ssh finds it" autocomplete="off" spellcheck="false" /></label>
+        <p class="faint">ssh: user@host or a Host of ~/.ssh/config, with a key.</p>
         {#if hint}<p class="faint" role="status">{hint}</p>{/if}
         {#if error}<p class="err" role="alert">{error}</p>{/if}
         <div class="dfoot">

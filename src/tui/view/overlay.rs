@@ -22,7 +22,9 @@ use crate::tui::view::HitMap;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use ratatui::widgets::{
+    Block, BorderType, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+};
 use serde_json::Value;
 
 const CURSOR: &str = "▏";
@@ -137,7 +139,11 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
             },
             computer_lines(
                 c,
-                text_w(f.area()),
+                if c.guide.is_some() {
+                    guide_w(f.area())
+                } else {
+                    text_w(f.area())
+                },
                 f.area().height.saturating_sub(4) as usize,
             ),
         ),
@@ -212,6 +218,27 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
     let inner = block.inner(r);
     f.render_widget(block, r);
     f.render_widget(Paragraph::new(lines), inner);
+    if let Overlay::Computer(c) = o
+        && let Some(at) = c.guide
+    {
+        let room = area.height.saturating_sub(4) as usize;
+        let (_, s) = guide_lines(at, guide_w(area), room);
+        if s.total > s.window {
+            // beside the guide's rows, not its key hint
+            let bar_area = Rect::new(inner.x, inner.y, inner.width, s.window as u16);
+            let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .track_style(theme::fg(theme::FRAME))
+                .thumb_symbol("┃")
+                .thumb_style(theme::fg(theme::TEXT));
+            let mut state = ScrollbarState::new(s.max)
+                .viewport_content_length(s.window)
+                .position(s.start);
+            f.render_stateful_widget(bar, bar_area, &mut state);
+        }
+    }
 }
 
 /// The reader's hint row.
@@ -813,17 +840,29 @@ fn project_lines(p: &ProjectForm) -> Vec<Line<'static>> {
 /// open, the guide instead, scrolled to fit `room` lines.
 fn computer_lines(c: &ComputerForm, w: usize, room: usize) -> Vec<Line<'static>> {
     if let Some(at) = c.guide {
-        return guide_lines(at, w, room);
+        let (v, scroll) = guide_lines(at, w, room);
+        c.guide_max.set(scroll.max);
+        return v;
     }
     let editing = c.state == CompState::Editing;
     let at = |f| editing && c.focus == f;
+    // Each field is an input box (a shaded row with a hint in it while empty, the same
+    // hints as the web page's), set apart from the help text below by a rule.
     let mut v = vec![
-        field("name", c.name.clone(), at(CompField::Name)),
-        field("ssh", c.ssh.clone(), at(CompField::Ssh)),
-        field("millhouse", c.millhouse.clone(), at(CompField::Millhouse)),
-        field("osh", c.osh.clone(), at(CompField::Osh)),
-        field("claude", c.claude.clone(), at(CompField::Claude)),
+        input("name", &c.name, "mini", at(CompField::Name), w),
+        input("ssh", &c.ssh, "me@mini.local", at(CompField::Ssh), w),
     ];
+    for l in wrap_hard(&format!("  {PROGRAMS_NOTE}"), w, "  ") {
+        v.push(Line::styled(l, theme::faint()));
+    }
+    for (label, value, field) in [
+        ("millhouse", &c.millhouse, CompField::Millhouse),
+        ("osh", &c.osh, CompField::Osh),
+        ("claude", &c.claude, CompField::Claude),
+    ] {
+        v.push(input(label, value, PROGRAM_HINT, at(field), w));
+    }
+    v.push(Line::styled("─".repeat(w), theme::fg(theme::FRAME)));
     let wrapped = |v: &mut Vec<Line<'static>>, text: &str, style| {
         for l in wrap_hard(text, w, "") {
             v.push(Line::styled(l, style));
@@ -833,8 +872,7 @@ fn computer_lines(c: &ComputerForm, w: usize, room: usize) -> Vec<Line<'static>>
         CompState::Editing => {
             wrapped(
                 &mut v,
-                "ssh: user@host or a Host of ~/.ssh/config, with a key. The programs: only when \
-                 they are not on that computer's PATH.",
+                "ssh: user@host or a Host of ~/.ssh/config, with a key.",
                 theme::faint(),
             );
             if let Some(e) = &c.error {
@@ -900,14 +938,58 @@ fn computer_lines(c: &ComputerForm, w: usize, room: usize) -> Vec<Line<'static>>
 
 const GUIDE_HINT: &str = "ctrl-g shows how to set up ssh";
 
-/// The ssh setup guide from its line `at` on, wrapped to `w`, in `room` lines with its
-/// key hint last.
-fn guide_lines(at: usize, w: usize, room: usize) -> Vec<Line<'static>> {
+/// What the millhouse, osh and claude fields are for (the web page says the same).
+const PROGRAMS_NOTE: &str = "optional: where each program is on that computer. Leave empty \
+                             when ssh finds it there by itself; else give the path that \
+                             `command -v <program>` prints there.";
+/// The hint inside an empty program field.
+const PROGRAM_HINT: &str = "empty: ssh finds it";
+
+/// A form field drawn as an input box: the label, then a shaded row `w` wide holding the
+/// value (with the cursor while focused) or, while empty, `hint` in faint text.
+fn input(label: &str, value: &str, hint: &str, focused: bool, w: usize) -> Line<'static> {
+    let mark = if focused { "> " } else { "  " };
+    let label = format!("{label:<11}");
+    let room = w.saturating_sub(mark.chars().count() + label.chars().count() + 1);
+    let bg = theme::paint(theme::SELECTION);
+    let (text, style) = if value.is_empty() && !focused {
+        (hint.to_string(), theme::faint())
+    } else if focused {
+        (format!("{value}{CURSOR}"), theme::bright())
+    } else {
+        (value.to_string(), theme::text())
+    };
+    // the end of a long value stays in sight
+    let n = text.chars().count();
+    let shown: String = if n > room.saturating_sub(1) {
+        text.chars().skip(n + 1 - room.max(1)).collect()
+    } else {
+        text
+    };
+    let pad = room.saturating_sub(shown.chars().count());
+    Line::from(vec![
+        Span::styled(mark, theme::bold(theme::BRIGHT)),
+        Span::styled(
+            label,
+            if focused {
+                theme::bright()
+            } else {
+                theme::text()
+            },
+        ),
+        Span::styled(format!(" {shown}{}", " ".repeat(pad)), style.bg(bg)),
+    ])
+}
+
+/// The ssh setup guide from row `at` on, wrapped to `w`, in `room` lines with its key
+/// hint last. The window is always as tall as it can be (a scroll past the end shows the
+/// last rows), so the box keeps its height; the drawing puts a scrollbar beside it.
+fn guide_lines(at: usize, w: usize, room: usize) -> (Vec<Line<'static>>, GuideScroll) {
     let mut all = vec![];
     for (i, l) in crate::computers::guide::SSH_GUIDE.iter().enumerate() {
         let (text, heading) = crate::computers::guide::line(l);
         if heading && i > 0 {
-            all.push((i, Line::raw("")));
+            all.push(Line::raw(""));
         }
         let style = if heading {
             theme::bold(theme::BRIGHT)
@@ -915,22 +997,40 @@ fn guide_lines(at: usize, w: usize, room: usize) -> Vec<Line<'static>> {
             theme::text()
         };
         for part in wrap_hard(text, w, "   ") {
-            all.push((i, Line::styled(part, style)));
+            all.push(Line::styled(part, style));
         }
     }
-    let start = all.iter().position(|(i, _)| *i >= at).unwrap_or(0);
-    let room = room.saturating_sub(1).max(1);
-    let mut v: Vec<Line<'static>> = all
-        .into_iter()
-        .skip(start)
-        .take(room)
-        .map(|(_, l)| l)
-        .collect();
+    let total = all.len();
+    let window = room.saturating_sub(1).max(1).min(total);
+    let max = total - window;
+    let start = at.min(max);
+    let mut v: Vec<Line<'static>> = all.into_iter().skip(start).take(window).collect();
     v.push(Line::styled(
         "j/k scroll · esc or ctrl-g back to the form",
         theme::faint(),
     ));
-    v
+    (
+        v,
+        GuideScroll {
+            total,
+            window,
+            start,
+            max,
+        },
+    )
+}
+
+/// Where the guide's window is: for its scrollbar and for the keys' stop.
+struct GuideScroll {
+    total: usize,
+    window: usize,
+    start: usize,
+    max: usize,
+}
+
+/// The guide's text width: one column less than the box's, for the scrollbar.
+fn guide_w(area: Rect) -> usize {
+    text_w(area).saturating_sub(1).max(1)
 }
 
 fn remove_computer_lines(b: &RemoveComputerBox, w: usize) -> Vec<Line<'static>> {
@@ -1465,9 +1565,62 @@ mod tests {
         let s = screen(&Overlay::Computer(Box::new(f.clone())), 100, 12);
         assert!(!s.contains("Tailscale"), "{s}");
         assert!(s.contains("back to the form"), "{s}");
-        f.guide = Some(crate::computers::guide::SSH_GUIDE.len() - 1);
+        f.guide = Some(999);
         let s = screen(&Overlay::Computer(Box::new(f)), 100, 12);
         assert!(s.contains("Tailscale"), "{s}");
+    }
+
+    /// The row of the box's bottom border.
+    fn bottom_row(s: &str) -> usize {
+        s.lines()
+            .position(|l| l.contains('╰'))
+            .expect("a bottom border")
+    }
+
+    #[test]
+    fn the_ssh_guide_keeps_its_height_and_shows_a_scrollbar_while_it_scrolls() {
+        use crate::tui::computer_box::ComputerForm;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut f = ComputerForm::new();
+        f.guide = Some(0);
+        let top = screen(&Overlay::Computer(Box::new(f.clone())), 100, 16);
+        assert!(top.contains('┃'), "a scrollbar thumb: {top}");
+        // scrolled to the end, the box is as tall as at the top
+        f.guide = Some(999);
+        let o = Overlay::Computer(Box::new(f));
+        let end = screen(&o, 100, 16);
+        assert_eq!(bottom_row(&top), bottom_row(&end), "{top}\n{end}");
+        assert!(end.contains("Tailscale"), "{end}");
+        // drawing sets where the keys stop: j at the end does not run on, so one k moves
+        let Overlay::Computer(mut f) = o else {
+            unreachable!()
+        };
+        let max = f.guide_max.get();
+        assert!(max > 0 && max < 999, "{max}");
+        f.guide = Some(max);
+        f.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(f.guide, Some(max));
+        f.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        assert_eq!(f.guide, Some(max - 1));
+    }
+
+    #[test]
+    fn the_add_computer_form_tells_its_fields_from_its_help() {
+        let f = crate::tui::computer_box::ComputerForm::new();
+        let s = screen(&Overlay::Computer(Box::new(f)), 100, 30);
+        // empty fields carry a hint, and the program fields say what they are for
+        assert!(s.contains("me@mini.local"), "{s}");
+        assert!(
+            s.contains("optional: where each program is on that computer"),
+            "{s}"
+        );
+        assert_eq!(s.matches("empty: ssh finds it").count(), 3, "{s}");
+        // a rule sets the help apart from the fields
+        assert!(s.contains("────────"), "{s}");
+        assert!(
+            s.contains("ssh: user@host or a Host of ~/.ssh/config"),
+            "{s}"
+        );
     }
 
     #[test]

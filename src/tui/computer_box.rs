@@ -5,6 +5,7 @@ use super::forms::{FormOut, type_text};
 use crate::computers::check::Check;
 use crate::computers::file::NewComputer;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::cell::Cell;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompField {
@@ -45,9 +46,12 @@ pub struct ComputerForm {
     pub focus: CompField,
     pub error: Option<String>,
     pub state: CompState,
-    /// The ssh setup guide (`ctrl-g`) is shown over the form, scrolled by this many lines;
+    /// The ssh setup guide (`ctrl-g`) is shown over the form, scrolled by this many rows;
     /// `esc` or `ctrl-g` goes back to the form as it was.
     pub guide: Option<usize>,
+    /// The last scroll that still fills the guide's box: the drawing knows the width and
+    /// height, so it sets this and the keys stop there.
+    pub guide_max: Cell<usize>,
 }
 
 /// What a key in the form asks for.
@@ -81,6 +85,7 @@ impl ComputerForm {
             error: None,
             state: CompState::Editing,
             guide: None,
+            guide_max: Cell::new(usize::MAX),
         }
     }
 
@@ -112,11 +117,13 @@ impl ComputerForm {
         }
         let ctrl_g = k.modifiers == KeyModifiers::CONTROL && k.code == KeyCode::Char('g');
         if let Some(at) = self.guide {
-            let last = crate::computers::guide::SSH_GUIDE.len().saturating_sub(1);
+            let at = at.min(self.guide_max.get());
             match k.code {
                 KeyCode::Esc | KeyCode::Char('q') => self.guide = None,
                 _ if ctrl_g => self.guide = None,
-                KeyCode::Char('j') | KeyCode::Down => self.guide = Some((at + 1).min(last)),
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.guide = Some((at + 1).min(self.guide_max.get()))
+                }
                 KeyCode::Char('k') | KeyCode::Up => self.guide = Some(at.saturating_sub(1)),
                 _ => {}
             }
