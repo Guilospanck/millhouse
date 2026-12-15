@@ -144,6 +144,14 @@ enum Command {
         #[command(subcommand)]
         command: PlaybookCmd,
     },
+    /// Show what is active and where (read-only): version, folders, server, osh, claude and
+    /// the other computers. Each outside call has a short limit and a failure is that
+    /// line's state. Tokens are never shown, only where their files are.
+    Info {
+        /// Print one JSON object instead of lines.
+        #[arg(long)]
+        json: bool,
+    },
     /// List, add or remove the other computers whose board can be shown
     /// (`<home>/computers.toml`).
     Computers {
@@ -294,6 +302,7 @@ fn need_of(c: Option<&Command>) -> Option<Need> {
             | Command::Stop
             | Command::Reset { .. }
             | Command::Playbook { .. }
+            | Command::Info { .. }
             | Command::Mcp {
                 command: McpCmd::Status { .. } | McpCmd::Remove | McpCmd::Headers { .. },
                 ..
@@ -1064,6 +1073,21 @@ fn serve_detach(tickets_dir: Option<&std::path::Path>, replace: bool) -> std::io
     })
 }
 
+/// `millhouse info`: read-only, never fails because a program or the server does not answer.
+fn info(json: bool) -> std::io::Result<ExitCode> {
+    let home = config::default_home()?;
+    let facts = millhouse::info::collect(&home, &millhouse::programs::Places::real());
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&facts).map_err(std::io::Error::other)?
+        );
+    } else {
+        print!("{}", millhouse::info::render(&facts));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 /// How long a shutdown waits for open requests before it ends the process.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
@@ -1571,6 +1595,7 @@ async fn run_main() -> ExitCode {
                 },
         } => playbook_show(ticket_id.as_deref(), project.as_deref(), tickets_dir),
         Command::Computers { command } => computers(command).await,
+        Command::Info { json } => info(json),
     };
     match r {
         Ok(code) => code,
@@ -2231,6 +2256,8 @@ mod tests {
             (&["mcp", "status"], None),
             (&["mcp", "remove"], None),
             (&["mcp", "headers"], None),
+            (&["info"], None),
+            (&["info", "--json"], None),
         ];
         for (args, want) in cases {
             assert_eq!(need(args), *want, "{args:?}");
