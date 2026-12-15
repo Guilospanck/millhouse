@@ -282,6 +282,10 @@ pub struct SetupOpts {
     pub interactive: bool,
     /// Where setup learns how old the running osh MCP server is.
     pub probe: Box<dyn ServerProbe>,
+    /// Where `osh` and `claude` are looked for.
+    pub places: Places,
+    /// Runs the osh and Claude Code installs, with the terminal.
+    pub installer: Box<dyn install::Installer>,
 }
 
 /// The two times that tell whether osh's MCP server runs older code than the installed osh.
@@ -693,13 +697,14 @@ fn missing_providers(options: &Value, cfg: &Config) -> (Vec<String>, Vec<String>
     (need, unknown)
 }
 
-fn provider_fix(need: &[String], unknown: &[String]) -> String {
+/// What the owner does about the providers; `claude` is the `claude` program to name.
+fn provider_fix(need: &[String], unknown: &[String], claude: &str) -> String {
     let mut steps = Vec::new();
     for p in need {
         let get = if p == "claude-code" {
-            "run `claude setup-token` in a terminal, then "
+            format!("run `{claude} setup-token` in a terminal, then ")
         } else {
-            ""
+            String::new()
         };
         steps.push(format!("{get}run: osh mcp provider add {p}"));
     }
@@ -716,6 +721,7 @@ async fn check_providers<O: OptionsSource>(
     shell: &dyn Shell,
     opts: &SetupOpts,
     options: &O,
+    claude: &str,
 ) -> Check {
     const N: &str = "provider";
     let v = match options.sandbox_options().await {
@@ -733,17 +739,17 @@ async fn check_providers<O: OptionsSource>(
             need.join(", ")
         ))
     {
-        return Check::needs_you(N, provider_fix(&need, &unknown));
+        return Check::needs_you(N, provider_fix(&need, &unknown, claude));
     }
     for p in &need {
         if p == "claude-code" {
             eprintln!(
-                "osh will ask for the claude-code credential: run `claude setup-token` in another terminal and paste the token it prints."
+                "osh will ask for the claude-code credential: run `{claude} setup-token` in another terminal and paste the token it prints."
             );
         }
         match shell.run(&cfg.osh.program, &["mcp", "provider", "add", p], true) {
             Ok(o) if o.code == 0 => {}
-            Ok(_) => return Check::needs_you(N, provider_fix(&need, &unknown)),
+            Ok(_) => return Check::needs_you(N, provider_fix(&need, &unknown, claude)),
             Err(e) => return Check::failed(N, could_not_run_osh(&e)),
         }
     }
@@ -754,7 +760,7 @@ async fn check_providers<O: OptionsSource>(
             if need.is_empty() && unknown.is_empty() {
                 Check::fixed(N)
             } else {
-                Check::needs_you(N, provider_fix(&need, &unknown))
+                Check::needs_you(N, provider_fix(&need, &unknown, claude))
             }
         }
         Err(e) => Check::failed(N, e.to_string()),
@@ -889,6 +895,67 @@ fn check_shares(cfg: &Config, home: &Path, shell: &dyn Shell, opts: &SetupOpts) 
     Check::fixed(N)
 }
 
+/// Install `what` (`name` is what the owner reads) with the owner's yes (`--yes`, or a
+/// `y` from a terminal); `found` says whether it is there afterwards. Without a yes it says
+/// the exact command.
+fn install(
+    n: &'static str,
+    name: &str,
+    what: &install::PaneCommand,
+    found: impl Fn() -> bool,
+    opts: &SetupOpts,
+) -> Check {
+    if !opts.allowed(&format!(
+        "{name} is not installed. Install it now (`{}`)?",
+        what.shown
+    )) {
+        return Check::needs_you(
+            n,
+            format!(
+                "{name} is not installed; install it with `{}`, then run `millhouse setup` again",
+                what.shown
+            ),
+        );
+    }
+    eprintln!("installing {name}: {}", what.shown);
+    match opts.installer.run(what) {
+        Err(e) => Check::failed(n, format!("could not run the {name} install: {e}")),
+        Ok(_) if found() => Check::fixed(n),
+        Ok(Some(0)) => Check::failed(
+            n,
+            format!("the {name} install ended, but it is not found on PATH or in ~/.local/bin"),
+        ),
+        Ok(Some(code)) => Check::failed(n, format!("the {name} install exited with {code}")),
+        Ok(None) => Check::failed(n, format!("the {name} install was ended by a signal")),
+    }
+}
+
+/// osh is there (PATH, `~/.local/bin`, Homebrew's `bin`); `None` when it is. Missing, it
+/// is installed as the guided setup does it: with Homebrew when `brew` is on PATH, else
+/// with osh's script, which then leaves `osh setup` to the check after this one.
+fn check_osh_install(cfg: &Config, opts: &SetupOpts) -> Option<Check> {
+    let found = || opts.places.find(&cfg.osh.program).is_some();
+    if found() {
+        return None;
+    }
+    let what = install::osh_install_here(&opts.places);
+    Some(install("osh_install", "osh", &what, found, opts))
+}
+
+/// Claude Code (`claude`, which makes the agents' token with `claude setup-token`) is
+/// there; missing, it is installed with its own script. Gives the `claude` to name.
+fn check_claude_code(opts: &SetupOpts) -> (Check, String) {
+    const N: &str = "claude_code";
+    let claude = Path::new("claude");
+    let found = || opts.places.find(claude).is_some();
+    let c = if found() {
+        Check::ok(N)
+    } else {
+        install(N, "Claude Code", &install::claude_install(), found, opts)
+    };
+    (c, opts.places.locate(claude).display().to_string())
+}
+
 /// Run every check in order and stop at the first `Failed`. A server that is off and not
 /// allowed to start does not stop the checks that work without it (token, secrets), so the
 /// owner sees everything to fix in one run; only `provider` (needs MCP) is skipped.
@@ -901,7 +968,18 @@ pub async fn run_setup<O: OptionsSource>(
 ) -> Vec<Check> {
     let failed = |c: &Check| matches!(c.state, CheckState::Failed(_));
     let mut out = Vec::new();
-    // Everything below runs osh: without a set-up osh each of it would fail too.
+    // Everything below runs osh: without osh each of it would fail too.
+    if let Some(c) = check_osh_install(cfg, opts) {
+        let stop = c.state != CheckState::Fixed;
+        out.push(c);
+        if stop {
+            return out;
+        }
+    }
+    // The osh just installed may be in ~/.local/bin, off PATH.
+    let mut found = cfg.clone();
+    found.osh.program = opts.places.locate(&cfg.osh.program);
+    let cfg = &found;
     let c = check_osh_setup(cfg, shell, opts);
     let stop = !matches!(c.state, CheckState::Ok | CheckState::Fixed);
     out.push(c);
@@ -940,8 +1018,11 @@ pub async fn run_setup<O: OptionsSource>(
     if stop {
         return out;
     }
+    // Before the providers: their fix names `claude setup-token`.
+    let (c, claude) = check_claude_code(opts);
+    out.push(c);
     let c = if server_up {
-        check_providers(cfg, shell, opts, options).await
+        check_providers(cfg, shell, opts, options, &claude).await
     } else {
         Check::needs_you("provider", "start the server first")
     };
@@ -969,6 +1050,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
+    use std::rc::Rc;
 
     #[test]
     fn a_missing_osh_says_how_to_install_it() {
@@ -1195,12 +1277,31 @@ mod tests {
         assert_eq!(image_tag("claude-code:v2"), "claude-code:v2");
         assert_eq!(image_tag("localhost:5000/img"), "localhost:5000/img:latest");
     }
+    /// A folder with stand-in `osh` and `claude` programs, for the tests' PATH.
+    fn programs_dir() -> &'static Path {
+        static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        DIR.get_or_init(|| {
+            let d = tempfile::tempdir().unwrap();
+            for name in ["osh", "claude"] {
+                let p = d.path().join(name);
+                std::fs::write(&p, "#!/bin/sh\n").unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            d
+        })
+        .path()
+    }
     fn opts(yes: bool, answer: bool) -> SetupOpts {
         SetupOpts {
             yes,
             confirm: Box::new(move |_| answer),
             interactive: true,
             probe: Box::new(FakeProbe::default()),
+            places: Places {
+                path: Some(programs_dir().as_os_str().to_owned()),
+                fallbacks: vec![],
+            },
+            installer: Box::new(install::NoInstaller),
         }
     }
     fn with_probe(mut o: SetupOpts, binary: Option<u64>, started: Option<u64>) -> SetupOpts {
@@ -1513,6 +1614,7 @@ mod tests {
                 "osh_server",
                 "osh_token",
                 "repo_secret",
+                "claude_code",
                 "provider",
                 "image",
                 "shares"
@@ -1876,5 +1978,205 @@ mod tests {
         assert_eq!(render(&ok), "a: ok\n");
         assert_eq!(render(&fixed), "a: fixed\n");
         assert_eq!(render(&failed), "a: failed: boom\n");
+    }
+
+    /// `opts` with an empty PATH and `fallback` as the one other folder (where the
+    /// stand-in installs put their program), and `installer`.
+    fn opts_without(
+        yes: bool,
+        answer: bool,
+        interactive: bool,
+        fallback: &Path,
+        installer: Rc<install::FakeInstaller>,
+    ) -> SetupOpts {
+        let empty = fallback.join("empty-path");
+        std::fs::create_dir_all(&empty).unwrap();
+        SetupOpts {
+            yes,
+            confirm: Box::new(move |_| interactive && answer),
+            interactive,
+            probe: Box::new(FakeProbe::default()),
+            places: Places {
+                path: Some(empty.into_os_string()),
+                fallbacks: vec![fallback.join("local-bin")],
+            },
+            installer: Box::new(installer),
+        }
+    }
+
+    /// An install that puts `name` into `<dir>/local-bin`, as osh's and Claude Code's
+    /// scripts put theirs into `~/.local/bin`.
+    fn installs(dir: &Path, code: Option<i32>) -> Rc<install::FakeInstaller> {
+        let bin = dir.join("local-bin");
+        Rc::new(install::FakeInstaller::new(code, move |cmd| {
+            if code != Some(0) {
+                return;
+            }
+            let name = if cmd.shown.contains("claude.ai") {
+                "claude"
+            } else {
+                "osh"
+            };
+            std::fs::create_dir_all(&bin).unwrap();
+            let p = bin.join(name);
+            std::fs::write(&p, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }))
+    }
+
+    /// Consent: `--yes` (with or without a terminal), or a `y` from the terminal.
+    #[tokio::test]
+    async fn missing_osh_and_claude_are_installed_with_a_yes_then_the_checks_go_on() {
+        for (yes, answer, interactive) in [
+            (true, false, false),
+            (true, false, true),
+            (false, true, true),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let c = cfg(d.path());
+            let sh = healthy_in(d.path());
+            let inst = installs(d.path(), Some(0));
+            let o = opts_without(yes, answer, interactive, d.path(), inst.clone());
+            let cs = run_setup(&c, d.path(), &sh, &o, &good_options()).await;
+            let case = format!(
+                "yes={yes} answer={answer} tty={interactive}: {}",
+                render(&cs)
+            );
+            assert_eq!(state(&cs, "osh_install"), &CheckState::Fixed, "{case}");
+            assert_eq!(state(&cs, "claude_code"), &CheckState::Fixed, "{case}");
+            assert_eq!(state(&cs, "osh_setup"), &CheckState::Ok, "{case}");
+            assert_eq!(
+                inst.shown(),
+                [
+                    "curl -fsSL https://raw.githubusercontent.com/Guilospanck/oh-my-openshell/main/install.sh | sh",
+                    "curl -fsSL https://claude.ai/install.sh | bash",
+                ],
+                "{case}"
+            );
+            // osh's script was told to leave `osh setup` to millhouse
+            assert_eq!(inst.ran.borrow()[0].env(), [("OSH_NO_SETUP", "1")]);
+            // the checks after it ran the osh in ~/.local/bin
+            assert!(sh.calls().iter().any(|(a, _)| a == "doctor"), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_yes_the_exact_install_command_is_said_and_nothing_runs() {
+        // a terminal that answers no, and no terminal at all
+        for interactive in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let c = cfg(d.path());
+            let sh = healthy_in(d.path());
+            let inst = installs(d.path(), Some(0));
+            let o = opts_without(false, false, interactive, d.path(), inst.clone());
+            let cs = run_setup(&c, d.path(), &sh, &o, &good_options()).await;
+            assert!(inst.shown().is_empty());
+            assert_eq!(cs.len(), 1, "{}", render(&cs));
+            assert_eq!(
+                render(&cs),
+                "osh_install: you: osh is not installed; install it with `curl -fsSL https://raw.githubusercontent.com/Guilospanck/oh-my-openshell/main/install.sh | sh`, then run `millhouse setup` again\n"
+            );
+            assert!(sh.calls().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_yes_claude_code_is_named_and_the_rest_goes_on() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let sh = healthy_in(d.path());
+        let inst = installs(d.path(), Some(0));
+        let mut o = opts_without(false, false, false, d.path(), inst.clone());
+        // osh is there; only claude is missing
+        o.places.path = Some(d.path().join("osh-only").into_os_string());
+        std::fs::create_dir_all(d.path().join("osh-only")).unwrap();
+        std::fs::write(d.path().join("osh-only/osh"), "").unwrap();
+        let cs = run_setup(&c, d.path(), &sh, &o, &good_options()).await;
+        let r = render(&cs);
+        assert!(
+            r.contains("claude_code: you: Claude Code is not installed; install it with `curl -fsSL https://claude.ai/install.sh | bash`, then run `millhouse setup` again\n"),
+            "{r}"
+        );
+        assert!(r.contains("shares:"), "the checks after it ran: {r}");
+        assert!(inst.shown().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_install_says_its_exit_code_and_stops() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let sh = healthy_in(d.path());
+        let o = opts_without(true, false, false, d.path(), installs(d.path(), Some(6)));
+        let cs = run_setup(&c, d.path(), &sh, &o, &good_options()).await;
+        assert_eq!(
+            render(&cs),
+            "osh_install: failed: the osh install exited with 6\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn brew_on_path_installs_osh_with_brew() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let sh = healthy_in(d.path());
+        let inst = installs(d.path(), Some(0));
+        let mut o = opts_without(true, false, false, d.path(), inst.clone());
+        let brew_dir = d.path().join("brew-bin");
+        std::fs::create_dir_all(&brew_dir).unwrap();
+        std::fs::write(brew_dir.join("brew"), "").unwrap();
+        o.places.path = Some(brew_dir.into_os_string());
+        run_setup(&c, d.path(), &sh, &o, &good_options()).await;
+        assert_eq!(
+            inst.shown()[0],
+            "brew install Guilospanck/tap/oh-my-openshell"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_provider_fix_names_the_claude_that_was_found() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let sh = healthy_in(d.path());
+        let inst = installs(d.path(), Some(0));
+        // osh on PATH, claude only in ~/.local/bin
+        let mut o = opts_without(false, false, false, d.path(), inst);
+        let on = d.path().join("osh-only");
+        std::fs::create_dir_all(&on).unwrap();
+        std::fs::write(on.join("osh"), "").unwrap();
+        o.places.path = Some(on.into_os_string());
+        let local = d.path().join("local-bin");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("claude"), "").unwrap();
+        let options = FakeOptions(Ok(json!({
+            "providers_to_name": [{"provider": "claude-code", "needs_credential": true}],
+            "providers_existing": [],
+            "images": [{"image": "claude-code:latest", "built": true}],
+        })));
+        let cs = run_setup(&c, d.path(), &sh, &o, &options).await;
+        assert_eq!(state(&cs, "claude_code"), &CheckState::Ok);
+        let p = cs.iter().find(|x| x.name == "provider").unwrap();
+        assert!(
+            p.fix.contains(&format!(
+                "run `{} setup-token`",
+                local.join("claude").display()
+            )),
+            "{}",
+            p.fix
+        );
+    }
+
+    #[test]
+    fn the_claude_code_check_records_its_step() {
+        let d = tempfile::tempdir().unwrap();
+        let checks = [
+            Check::fixed("osh_install"),
+            Check::ok("osh_setup"),
+            Check::ok("claude_code"),
+        ];
+        crate::setup_state::record_checks(d.path(), &checks, time::OffsetDateTime::UNIX_EPOCH)
+            .unwrap();
+        let st = crate::setup_state::SetupState::load(d.path());
+        assert!(st.passed(crate::setup_state::StepId::ClaudeCode));
+        assert!(st.passed(crate::setup_state::StepId::OshSandboxes));
     }
 }

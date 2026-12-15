@@ -39,6 +39,16 @@ fn rig_with(extra: &str) -> Rig {
     let tickets = tempfile::tempdir().unwrap();
     let web = tempfile::tempdir().unwrap();
     std::fs::write(web.path().join("index.html"), "<html></html>").unwrap();
+    // `setup` installs a missing osh or claude with `curl ... | sh`: a `curl` first on
+    // PATH that only refuses keeps every real installer out of these tests.
+    fake(
+        bin.path(),
+        "curl",
+        &format!(
+            "echo \"$@\" >> '{}'; echo 'curl is not run in tests' >&2; exit 97",
+            bin.path().join("curl-calls").display()
+        ),
+    );
     let port = free_port();
     assert_ne!(port, 7878);
     let osh = if extra.contains("[osh]") {
@@ -390,6 +400,8 @@ exit 0"#,
             calls.display()
         ),
     );
+    // Claude Code is there: nothing is installed
+    fake(r.bin.path(), "claude", "exit 0");
     assert!(!r.home.path().join("setup-state.json").exists());
     let o = run(&r, &["setup", "--yes"]);
     assert_eq!(o.status.code(), Some(1), "{}{}", out(&o), err(&o));
@@ -397,6 +409,8 @@ exit 0"#,
     assert_eq!(s["steps"]["osh_sandboxes"]["result"], "passed", "{s}");
     assert_eq!(s["steps"]["osh_mcp"]["result"], "passed", "{s}");
     assert_eq!(s["steps"]["claude_agents"]["result"], "failed", "{s}");
+    assert_eq!(s["steps"]["claude_code"]["result"], "passed", "{s}");
+    assert!(!r.bin.path().join("curl-calls").exists());
     assert!(s["steps"].get("attachments").is_none(), "{s}");
     let text = std::fs::read_to_string(r.home.path().join("setup-state.json")).unwrap();
     assert!(!text.contains(FAKE_OSH_TOKEN), "{text}");
@@ -486,4 +500,34 @@ fn web_without_a_working_osascript_points_to_print() {
     );
     assert!(!err(&o).contains(SERVE_TOKEN));
     assert!(!out(&o).contains(SERVE_TOKEN));
+}
+
+#[test]
+fn setup_yes_without_claude_runs_its_installer_and_says_how_it_ended() {
+    let r = rig();
+    fake(r.bin.path(), "ps", "exit 1");
+    fake(
+        r.bin.path(),
+        "osh",
+        r#"case "$1 $2" in
+  "mcp status") echo 'MCP server: on, listening on 127.0.0.1:17800, 1 client';;
+  "mcp token") echo 'tok';;
+  "config get") echo '[]';;
+esac
+exit 0"#,
+    );
+    let o = run(&r, &["setup", "--yes"]);
+    // the stand-in curl refused (the pipe into bash still ends 0): the setup says claude
+    // is not there after the install, and the checks after it still ran
+    let text = out(&o);
+    assert!(
+        text.contains("claude_code: failed: the Claude Code install ended, but it is not found on PATH or in ~/.local/bin"),
+        "{text}{}",
+        err(&o)
+    );
+    assert!(text.contains("provider:"), "{text}");
+    let calls = std::fs::read_to_string(r.bin.path().join("curl-calls")).unwrap();
+    assert_eq!(calls.trim(), "-fsSL https://claude.ai/install.sh");
+    let s = state(r.home.path());
+    assert_eq!(s["steps"]["claude_code"]["result"], "failed", "{s}");
 }

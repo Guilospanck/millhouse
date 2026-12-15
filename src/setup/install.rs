@@ -72,6 +72,75 @@ pub fn claude_install() -> PaneCommand {
     }
 }
 
+/// Runs an install for the plain `millhouse setup`, with the terminal: its output goes
+/// straight to the owner's screen and nothing of it is kept.
+pub trait Installer {
+    /// The install's exit code (`None`: ended by a signal).
+    fn run(&self, cmd: &PaneCommand) -> std::io::Result<Option<i32>>;
+}
+
+/// The real program, with stdin, stdout and stderr inherited.
+pub struct RealInstaller;
+
+impl Installer for RealInstaller {
+    fn run(&self, cmd: &PaneCommand) -> std::io::Result<Option<i32>> {
+        let status = std::process::Command::new(&cmd.program)
+            .args(&cmd.args)
+            .envs(cmd.env.iter().map(|(k, v)| (k, v)))
+            .status()?;
+        Ok(status.code())
+    }
+}
+
+/// For setups that must never install (the guided setup installs in its pane).
+pub struct NoInstaller;
+
+impl Installer for NoInstaller {
+    fn run(&self, cmd: &PaneCommand) -> std::io::Result<Option<i32>> {
+        Err(std::io::Error::other(format!(
+            "this setup does not run installs ({})",
+            cmd.shown
+        )))
+    }
+}
+
+/// Tests: records what it was asked to run; each run calls `then` (to put a stand-in
+/// program in place, say) and answers `code`.
+#[doc(hidden)]
+pub struct FakeInstaller {
+    pub code: Option<i32>,
+    pub then: Box<dyn Fn(&PaneCommand)>,
+    pub ran: std::cell::RefCell<Vec<PaneCommand>>,
+}
+
+#[doc(hidden)]
+impl FakeInstaller {
+    pub fn new(code: Option<i32>, then: impl Fn(&PaneCommand) + 'static) -> Self {
+        FakeInstaller {
+            code,
+            then: Box::new(then),
+            ran: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+    pub fn shown(&self) -> Vec<String> {
+        self.ran.borrow().iter().map(|c| c.shown.clone()).collect()
+    }
+}
+
+impl Installer for FakeInstaller {
+    fn run(&self, cmd: &PaneCommand) -> std::io::Result<Option<i32>> {
+        self.ran.borrow_mut().push(cmd.clone());
+        (self.then)(cmd);
+        Ok(self.code)
+    }
+}
+
+impl<T: Installer + ?Sized> Installer for std::rc::Rc<T> {
+    fn run(&self, cmd: &PaneCommand) -> std::io::Result<Option<i32>> {
+        (**self).run(cmd)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,5 +201,28 @@ mod tests {
             ["-c", "curl -fsSL https://claude.ai/install.sh | bash"]
         );
         assert!(c.env.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod installer_tests {
+    use super::*;
+
+    #[test]
+    fn the_real_installer_passes_env_and_gives_the_exit_code() {
+        let d = tempfile::tempdir().unwrap();
+        let out = d.path().join("seen");
+        let cmd = PaneCommand {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                format!("echo \"$OSH_NO_SETUP\" > '{}'; exit 4", out.display()),
+            ],
+            env: vec![("OSH_NO_SETUP".into(), "1".into())],
+            shown: "stand-in".into(),
+        };
+        assert_eq!(RealInstaller.run(&cmd).unwrap(), Some(4));
+        assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "1");
+        assert!(NoInstaller.run(&cmd).is_err());
     }
 }

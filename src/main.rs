@@ -659,6 +659,8 @@ async fn setup(yes: bool, tickets_dir: Option<PathBuf>) -> std::io::Result<ExitC
         confirm: Box::new(ask),
         interactive: std::io::stdin().is_terminal(),
         probe: Box::new(RealProbe),
+        places: millhouse::programs::Places::real(),
+        installer: Box::new(millhouse::setup::install::RealInstaller),
     };
     let options = RealOptions {
         url: cfg.osh.url.clone(),

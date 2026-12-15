@@ -427,6 +427,9 @@ fn consented<O>(env: &GuidedEnv<O>) -> SetupOpts {
         interactive: false,
         confirm: Box::new(|_| true),
         probe: Box::new(SharedProbe(env.probe.clone())),
+        places: env.places.clone(),
+        // The guided setup installs in its own pane, never through the checks.
+        installer: Box::new(super::install::NoInstaller),
     }
 }
 
@@ -657,7 +660,11 @@ async fn claude_agents<O: OptionsSource>(env: &GuidedEnv<O>) -> Report {
     }
     if !need.is_empty() || !unknown.is_empty() {
         return Report::bare(Outcome::NeedsYou(NeedsYou::OtherProviders {
-            fix: provider_fix(&need, &unknown),
+            fix: provider_fix(
+                &need,
+                &unknown,
+                &env.places.locate(Path::new("claude")).display().to_string(),
+            ),
         }));
     }
     let (_, unbuilt) = image_problems(&v, &env.cfg);
