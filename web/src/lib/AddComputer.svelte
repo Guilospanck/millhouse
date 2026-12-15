@@ -101,7 +101,7 @@
             {#if l.startsWith('## ')}
               <h3>{l.slice(3)}</h3>
             {:else}
-              <p>{#each pieces(l) as p, j (j)}{#if j % 2}<code>{p}</code>{:else}{p}{/if}{/each}</p>
+              <p style:margin-left={l.startsWith(' ') ? `${1.5 + (l.length - l.trimStart().length) * 0.5}em` : undefined}>{#each pieces(l.trimStart()) as p, j (j)}{#if j % 2}<code>{p}</code>{:else}{p}{/if}{/each}</p>
             {/if}
           {/each}
         </div>

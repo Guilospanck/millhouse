@@ -118,7 +118,14 @@ export function leaveShown(list: ComputerEntry[], shown: string): boolean {
  */
 export const SSH_GUIDE: string[] = [
   '## On the other computer (the one you add)',
-  '1. Make sure Remote Login is on (it is off by default on a Mac): System Settings > General > Sharing > Remote Login. Check with `sudo systemsetup -getremotelogin`. On Linux: install and start openssh-server.',
+  '1. Make sure Remote Login is on (it is off by default on a Mac): System Settings > General > Sharing > Remote Login. Check with `sudo systemsetup -getremotelogin`.',
+  '   On Linux, install and start the ssh server instead:',
+  '   Debian or Ubuntu: `sudo apt install -y openssh-server`',
+  '      then `sudo systemctl enable --now ssh`',
+  '   Fedora: `sudo dnf install -y openssh-server`',
+  '      then `sudo systemctl enable --now sshd`',
+  '   Arch: `sudo pacman -S --needed openssh`',
+  '      then `sudo systemctl enable --now sshd`',
   '2. Note its user and address: `whoami` and `hostname` (for example me and mini.local).',
   '3. Install millhouse there, then run `millhouse serve --detach` once: it makes the server token and starts the server.',
   '4. Install claude and osh there too, so its agents can run.',

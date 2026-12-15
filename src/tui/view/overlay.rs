@@ -1023,8 +1023,11 @@ fn guide_lines(at: usize, w: usize, room: usize) -> (Vec<Line<'static>>, GuideSc
         } else {
             theme::text()
         };
-        for part in wrap_hard(text, w, "   ") {
-            all.push(Line::styled(part, style));
+        // a line's own leading spaces indent all its rows (a command under its step)
+        let body = text.trim_start();
+        let lead = &text[..text.len() - body.len()];
+        for part in wrap_hard(body, w.saturating_sub(lead.len()).max(1), "   ") {
+            all.push(Line::styled(format!("{lead}{part}"), style));
         }
     }
     let total = all.len();
@@ -1585,6 +1588,15 @@ mod tests {
         assert!(s.contains("On this computer"), "{s}");
         assert!(s.contains("ssh-copy-id"), "{s}");
         assert!(s.contains("esc or ctrl-g back to the form"), "{s}");
+        // the Linux commands sit indented under step 1, each whole on its own row
+        assert!(
+            s.contains("   Debian or Ubuntu: `sudo apt install -y openssh-server`"),
+            "{s}"
+        );
+        assert!(
+            s.contains("      then `sudo systemctl enable --now ssh`"),
+            "{s}"
+        );
         // on a short screen the hint stays and scrolling shows the rest
         let s = screen(&Overlay::Computer(Box::new(f.clone())), 100, 12);
         assert!(!s.contains("Tailscale"), "{s}");
