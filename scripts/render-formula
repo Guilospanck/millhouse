@@ -65,7 +65,9 @@ $macos$linux
     <<~EOS
       millhouse runs ticket work in oh-my-openshell (osh) sandboxes; Homebrew
       installed the osh program. Run \`millhouse\`: it walks you through setup
-      (osh setup, osh's MCP server, the Claude token, the server), then opens the board.
+      (osh setup, osh's MCP server, Claude Code (installed when missing), the Claude
+      token from \`claude setup-token\`, run in its own pane, the server), then opens
+      the board.
     EOS
   end
 
