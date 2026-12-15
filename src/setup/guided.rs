@@ -6,6 +6,7 @@
 //! `osh mcp token` prints never reaches a note. The Claude token goes to osh on stdin only,
 //! and any osh error after it is redacted before it is kept.
 
+use super::install::{PaneCommand, claude_install, osh_install_here};
 use super::{
     Check, CheckState, OptionsSource, Output, RealOptions, RealProbe, ServerProbe, SetupOpts,
     Shell, check_server, check_server_age, check_shares, check_token, could_not_run_osh,
@@ -16,6 +17,7 @@ use crate::config::Config;
 use crate::exec::{run_limited, run_limited_stdin};
 use crate::github_token::redact;
 use crate::mcp_admin::{self, Detached};
+use crate::programs::Places;
 use crate::runner::shares_dir;
 use crate::setup_state::{Ran, StepId};
 use std::cell::RefCell;
@@ -35,6 +37,8 @@ pub trait ProviderAdd: Send + Sync {
 }
 
 /// `osh mcp provider add|update <name>`, with the credential on stdin (never an argument).
+/// A bare `program` not on `PATH` is run from where osh's installer put it (osh may have
+/// been installed after this was made).
 pub struct OshProviderAdd {
     pub program: String,
     pub limit: Duration,
@@ -43,7 +47,9 @@ pub struct OshProviderAdd {
 impl OshProviderAdd {
     fn run(&self, verb: &str, name: &str, credential: &str) -> Result<(), String> {
         let args: Vec<String> = ["mcp", "provider", verb, name].map(String::from).to_vec();
-        let c = run_limited_stdin(&self.program, &args, credential.as_bytes(), self.limit)
+        let program = Places::real().locate(Path::new(&self.program));
+        let program = program.display().to_string();
+        let c = run_limited_stdin(&program, &args, credential.as_bytes(), self.limit)
             .map_err(|e| redact_line(&could_not_run_osh(&e), credential))?;
         if c.timed_out {
             return Err(format!(
@@ -197,16 +203,27 @@ pub trait ClaudeLink: Send + Sync {
     fn add(&self, home: &Path) -> Result<String, String>;
 }
 
-/// The `claude` program.
+/// The `claude` program, found in `places` at each call (the setup may just have
+/// installed it into `~/.local/bin`).
 pub struct RealClaude {
-    pub program: String,
+    pub places: Places,
+}
+
+impl RealClaude {
+    fn program(&self) -> String {
+        self.places
+            .locate(Path::new("claude"))
+            .display()
+            .to_string()
+    }
 }
 
 impl ClaudeLink for RealClaude {
     fn registered(&self, home: &Path) -> Result<bool, String> {
         let args: Vec<String> = ["mcp", "get", "millhouse"].map(String::from).to_vec();
-        let out = run_limited(&self.program, &args, Duration::from_secs(8))
-            .map_err(|e| format!("could not run {}: {e}", self.program))?;
+        let program = self.program();
+        let out = run_limited(&program, &args, Duration::from_secs(8))
+            .map_err(|e| format!("could not run {program}: {e}"))?;
         let port =
             crate::tui::client::server_port(home).unwrap_or(crate::tui::client::DEFAULT_PORT);
         let s = mcp_admin::claude_state(&out, &format!("http://127.0.0.1:{port}/mcp"));
@@ -216,7 +233,7 @@ impl ClaudeLink for RealClaude {
         }
     }
     fn add(&self, home: &Path) -> Result<String, String> {
-        mcp_admin::add(home, &self.program).map_err(|e| e.to_string())
+        mcp_admin::add(home, &self.program()).map_err(|e| e.to_string())
     }
 }
 
@@ -230,6 +247,31 @@ pub struct GuidedEnv<O> {
     pub provider: Box<dyn ProviderAdd>,
     pub server: Box<dyn ServerStart>,
     pub claude: Box<dyn ClaudeLink>,
+    /// Where `osh` and `claude` are looked for (a configured osh path is used as it is).
+    pub places: Places,
+    /// What the pane runs to install osh, and Claude Code.
+    pub osh_install: PaneCommand,
+    pub claude_install: PaneCommand,
+}
+
+impl<O> GuidedEnv<O> {
+    /// The osh program to run now: osh may have been installed (into `~/.local/bin`, say)
+    /// since the config was read.
+    pub fn osh_program(&self) -> PathBuf {
+        self.places.locate(&self.cfg.osh.program)
+    }
+
+    /// The config with [`Self::osh_program`] in it, for the checks that run osh.
+    pub fn osh_cfg(&self) -> Config {
+        let mut c = self.cfg.clone();
+        c.osh.program = self.osh_program();
+        c
+    }
+
+    /// The `claude` program, when there is one.
+    pub fn claude_program(&self) -> Option<PathBuf> {
+        self.places.find(Path::new("claude"))
+    }
 }
 
 impl GuidedEnv<RealOptions> {
@@ -245,6 +287,7 @@ impl GuidedEnv<RealOptions> {
             limit: Duration::from_secs(60),
         };
         let shell = GuidedShell::new(home.join(&cfg.osh.token_file));
+        let places = Places::real();
         Ok(GuidedEnv {
             cfg,
             home: home.to_path_buf(),
@@ -254,8 +297,11 @@ impl GuidedEnv<RealOptions> {
             provider: Box::new(provider),
             server: Box::new(RealServer),
             claude: Box::new(RealClaude {
-                program: "claude".into(),
+                places: places.clone(),
             }),
+            osh_install: osh_install_here(&places),
+            claude_install: claude_install(),
+            places,
         })
     }
 }
@@ -263,11 +309,23 @@ impl GuidedEnv<RealOptions> {
 /// What the owner has to do before a step can pass.
 #[derive(Debug, Clone, PartialEq)]
 pub enum NeedsYou {
-    InstallOsh,
-    RunOshSetup { missing: String },
+    /// `with` is what the setup runs to install it.
+    InstallOsh {
+        with: String,
+    },
+    RunOshSetup {
+        missing: String,
+    },
+    InstallClaude {
+        with: String,
+    },
     ClaudeToken,
-    OtherProviders { fix: String },
-    NotConnected { why: Option<String> },
+    OtherProviders {
+        fix: String,
+    },
+    NotConnected {
+        why: Option<String>,
+    },
 }
 
 /// How a step stands. From `verify`, `Failed("")` means "not done yet".
@@ -387,6 +445,7 @@ pub async fn verify<O: OptionsSource>(env: &GuidedEnv<O>, step: StepId) -> Repor
         StepId::OshSandboxes => osh_sandboxes(env),
         StepId::OshMcp => verify_osh_mcp(env),
         StepId::Attachments => verify_attachments(env),
+        StepId::ClaudeCode => claude_code(env),
         StepId::ClaudeAgents => claude_agents(env).await,
         StepId::MillhouseServer => Report::bare(if env.server.running(&env.home) {
             PASSED
@@ -409,9 +468,11 @@ pub async fn act<O: OptionsSource>(env: &GuidedEnv<O>, step: StepId) -> Report {
         StepId::OshMcp => act_osh_mcp(env),
         StepId::Attachments => {
             let rec = Recorder::new(&*env.shell);
-            let c = check_shares(&env.cfg, &env.home, &rec, &consented(env));
+            let c = check_shares(&env.osh_cfg(), &env.home, &rec, &consented(env));
             rec.report(outcome_of(&c))
         }
+        // The screen runs the install in its pane; here it is only checked.
+        StepId::ClaudeCode => claude_code(env),
         StepId::ClaudeAgents => claude_agents(env).await,
         StepId::MillhouseServer => {
             let (outcome, note) = match env.server.start(&env.home) {
@@ -489,20 +550,35 @@ fn sent(verb: &str) -> Ran {
     }
 }
 
+fn install_osh<O>(env: &GuidedEnv<O>) -> Outcome {
+    Outcome::NeedsYou(NeedsYou::InstallOsh {
+        with: env.osh_install.shown.clone(),
+    })
+}
+
 fn osh_sandboxes<O>(env: &GuidedEnv<O>) -> Report {
-    let path = std::env::var_os("PATH");
-    if resolve_program(&env.cfg.osh.program, path.as_deref()).is_none() {
-        return Report::bare(Outcome::NeedsYou(NeedsYou::InstallOsh));
+    if resolve_program(&env.cfg.osh.program, &env.places).is_none() {
+        return Report::bare(install_osh(env));
     }
     let rec = Recorder::new(&*env.shell);
-    let outcome = match osh_doctor(&env.cfg, &rec) {
+    let outcome = match osh_doctor(&env.osh_cfg(), &rec) {
         Ok(None) => PASSED,
         Ok(Some(missing)) => Outcome::NeedsYou(NeedsYou::RunOshSetup { missing }),
         // Gone between the lookup and the call.
-        Err(e) if e.starts_with("osh is not installed") => Outcome::NeedsYou(NeedsYou::InstallOsh),
+        Err(e) if e.starts_with("osh is not installed") => install_osh(env),
         Err(e) => Outcome::Failed(e),
     };
     rec.report(outcome)
+}
+
+/// `claude` is on `PATH` or where its installer puts it (`~/.local/bin`).
+fn claude_code<O>(env: &GuidedEnv<O>) -> Report {
+    Report::bare(match env.claude_program() {
+        Some(_) => PASSED,
+        None => Outcome::NeedsYou(NeedsYou::InstallClaude {
+            with: env.claude_install.shown.clone(),
+        }),
+    })
 }
 
 /// On, not older than the installed osh, and its token saved in a good file. Off, older
@@ -510,7 +586,7 @@ fn osh_sandboxes<O>(env: &GuidedEnv<O>) -> Report {
 /// or restarts it and saves the token. An osh error is the failure, shown as it is.
 fn verify_osh_mcp<O>(env: &GuidedEnv<O>) -> Report {
     let rec = Recorder::new(&*env.shell);
-    let outcome = match server_state(&env.cfg, &rec) {
+    let outcome = match server_state(&env.osh_cfg(), &rec) {
         Err(e) => Outcome::Failed(e),
         Ok(true) if server_older_than_osh(env) => not_yet(),
         Ok(true) if token_file_good(&env.home.join(&env.cfg.osh.token_file)) => PASSED,
@@ -523,7 +599,7 @@ fn verify_osh_mcp<O>(env: &GuidedEnv<O>) -> Report {
 /// test `check_server_age` makes, without restarting anything). Unknown is not older.
 fn server_older_than_osh<O>(env: &GuidedEnv<O>) -> bool {
     match (
-        env.probe.binary_modified(&env.cfg.osh.program),
+        env.probe.binary_modified(&env.osh_program()),
         env.probe.server_started(),
     ) {
         (Some(binary), Some(started)) => started < binary,
@@ -536,26 +612,28 @@ fn server_older_than_osh<O>(env: &GuidedEnv<O>) -> bool {
 fn act_osh_mcp<O>(env: &GuidedEnv<O>) -> Report {
     let rec = Recorder::new(&*env.shell);
     let opts = consented(env);
-    let server = check_server(&env.cfg, &rec, &opts);
+    let cfg = env.osh_cfg();
+    let server = check_server(&cfg, &rec, &opts);
     if outcome_of(&server) != PASSED {
         return rec.report(outcome_of(&server));
     }
     // A server just started runs the installed osh: only one already on can be old.
     if server.state == CheckState::Ok
-        && let Some(age) = check_server_age(&env.cfg, &rec, &opts)
+        && let Some(age) = check_server_age(&cfg, &rec, &opts)
         && outcome_of(&age) != PASSED
     {
         return rec.report(outcome_of(&age));
     }
-    let token = check_token(&env.cfg, &env.home, &rec);
+    let token = check_token(&cfg, &env.home, &rec);
     rec.report(outcome_of(&token))
 }
 
 /// osh may share, and the shares folder is one of its roots.
 fn verify_attachments<O>(env: &GuidedEnv<O>) -> Report {
     let rec = Recorder::new(&*env.shell);
+    let osh = env.osh_program();
     let get = |key: &str| -> Option<String> {
-        rec.run(&env.cfg.osh.program, &["config", "get", key], false)
+        rec.run(&osh, &["config", "get", key], false)
             .ok()
             .filter(|o| o.code == 0)
             .map(|o| o.stdout)

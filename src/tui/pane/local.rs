@@ -22,7 +22,7 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
-/// Run `program` in a pty. Sends `(conn, Connected)`, then `(conn, Output)` per
+/// Run `program` in a pty, with `env` set on top of this process's environment. Sends `(conn, Connected)`, then `(conn, Output)` per
 /// read, then `(conn, Exit(code))`. Dropping the returned sender kills the child.
 /// Must be called inside a tokio runtime.
 ///
@@ -32,6 +32,7 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
 pub fn spawn_local(
     program: &Path,
     args: &[&str],
+    env: &[(&str, &str)],
     size: (u16, u16),
     conn: u64,
     tx: mpsc::Sender<(u64, PaneEv)>,
@@ -42,6 +43,9 @@ pub fn spawn_local(
     let mut cmd = CommandBuilder::new(program);
     cmd.args(args);
     cmd.env("TERM", "xterm-256color");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
     let mut child = pair.slave.spawn_command(cmd).map_err(io_err)?;
     drop(pair.slave);
     let ends = pair
@@ -175,6 +179,7 @@ mod tests {
             let _in = spawn_local(
                 Path::new("/bin/sh"),
                 &["-c", "printf hi; exit 3"],
+                &[],
                 (80, 24),
                 7,
                 tx,
@@ -196,6 +201,7 @@ mod tests {
             let input = spawn_local(
                 Path::new("/bin/sh"),
                 &["-c", "read x; echo got:$x"],
+                &[],
                 (80, 24),
                 7,
                 tx,
@@ -217,6 +223,7 @@ mod tests {
             let input = spawn_local(
                 Path::new("/bin/sh"),
                 &["-c", "read x; stty size"],
+                &[],
                 (80, 24),
                 7,
                 tx,
@@ -235,8 +242,15 @@ mod tests {
     async fn dropping_the_input_kills_the_child() {
         timeout(Duration::from_secs(10), async {
             let (tx, mut rx) = mpsc::channel(64);
-            let input =
-                spawn_local(Path::new("/bin/sh"), &["-c", "sleep 30"], (80, 24), 7, tx).unwrap();
+            let input = spawn_local(
+                Path::new("/bin/sh"),
+                &["-c", "sleep 30"],
+                &[],
+                (80, 24),
+                7,
+                tx,
+            )
+            .unwrap();
             assert_eq!(rx.recv().await, Some((7, PaneEv::Connected)));
             drop(input);
             let (_, code) = timeout(Duration::from_secs(5), collect(&mut rx))
@@ -255,6 +269,7 @@ mod tests {
             let input = spawn_local(
                 Path::new("/bin/sh"),
                 &["-c", "trap '' HUP; echo trapped; sleep 30"],
+                &[],
                 (80, 24),
                 7,
                 tx,
@@ -294,8 +309,15 @@ mod tests {
             let (tx, mut rx) = mpsc::channel(1);
             // the channel is full before the pane starts
             tx.send((99, PaneEv::Exit(None))).await.unwrap();
-            let _in =
-                spawn_local(Path::new("/bin/sh"), &["-c", "printf hi"], (80, 24), 7, tx).unwrap();
+            let _in = spawn_local(
+                Path::new("/bin/sh"),
+                &["-c", "printf hi"],
+                &[],
+                (80, 24),
+                7,
+                tx,
+            )
+            .unwrap();
             assert_eq!(rx.recv().await, Some((99, PaneEv::Exit(None))));
             assert_eq!(rx.recv().await, Some((7, PaneEv::Connected)));
             let (out, code) = collect(&mut rx).await;
@@ -306,11 +328,31 @@ mod tests {
         .unwrap();
     }
 
+    #[tokio::test]
+    async fn env_reaches_the_child() {
+        timeout(Duration::from_secs(10), async {
+            let (tx, mut rx) = mpsc::channel(64);
+            let _in = spawn_local(
+                Path::new("/bin/sh"),
+                &["-c", "printf \"v=$OSH_NO_SETUP\""],
+                &[("OSH_NO_SETUP", "1")],
+                (80, 24),
+                7,
+                tx,
+            )
+            .unwrap();
+            let (out, _) = collect(&mut rx).await;
+            assert!(String::from_utf8_lossy(&out).contains("v=1"));
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn a_missing_program_is_an_error() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _g = rt.enter();
         let (tx, _rx) = mpsc::channel(4);
-        assert!(spawn_local(Path::new("/no/such/program"), &[], (80, 24), 1, tx).is_err());
+        assert!(spawn_local(Path::new("/no/such/program"), &[], &[], (80, 24), 1, tx).is_err());
     }
 }

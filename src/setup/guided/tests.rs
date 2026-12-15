@@ -1,5 +1,7 @@
 use super::*;
 use crate::osh::OshError;
+use crate::programs::Places;
+use crate::setup::install::PaneCommand;
 use crate::setup::{FakeOptions, FakeProbe, FakeShell, Output};
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
@@ -127,6 +129,13 @@ fn rig(home: &Path, options: Value) -> Rig {
         provider: Box::new(provider.clone()),
         server: Box::new(server.clone()),
         claude: Box::new(claude.clone()),
+        // nothing found anywhere but where a test puts it
+        places: Places {
+            path: Some(home.join("path").into_os_string()),
+            fallbacks: vec![home.join("local-bin")],
+        },
+        osh_install: stand_in("install osh"),
+        claude_install: stand_in("install claude"),
     };
     Rig {
         env,
@@ -135,6 +144,25 @@ fn rig(home: &Path, options: Value) -> Rig {
         server,
         claude,
     }
+}
+
+/// A pane command that is never run here.
+fn stand_in(shown: &str) -> PaneCommand {
+    PaneCommand {
+        program: "/bin/true".into(),
+        args: vec![],
+        env: vec![],
+        shown: shown.into(),
+    }
+}
+
+/// An executable `name` in `dir`.
+fn program_in(dir: &Path, name: &str) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let p = dir.join(name);
+    std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
 }
 
 fn ran(r: &Report) -> Vec<(&str, &str)> {
@@ -150,10 +178,63 @@ async fn missing_osh_needs_install() {
     let mut r = rig(d.path(), good_options());
     r.env.cfg.osh.program = d.path().join("nope");
     let rep = verify(&r.env, StepId::OshSandboxes).await;
-    assert_eq!(rep.outcome, Outcome::NeedsYou(NeedsYou::InstallOsh));
+    let install = Outcome::NeedsYou(NeedsYou::InstallOsh {
+        with: "install osh".into(),
+    });
+    assert_eq!(rep.outcome, install);
     assert!(r.shell.calls().is_empty(), "{:?}", r.shell.calls());
     let rep = act(&r.env, StepId::OshSandboxes).await;
-    assert_eq!(rep.outcome, Outcome::NeedsYou(NeedsYou::InstallOsh));
+    assert_eq!(rep.outcome, install);
+}
+
+#[tokio::test]
+async fn osh_installed_into_local_bin_is_found_and_run_from_there() {
+    let d = tempfile::tempdir().unwrap();
+    let mut r = rig(d.path(), good_options());
+    // the config's plain name, not on PATH: the installer put it in ~/.local/bin
+    r.env.cfg.osh.program = "osh".into();
+    let rep = verify(&r.env, StepId::OshSandboxes).await;
+    assert!(matches!(
+        rep.outcome,
+        Outcome::NeedsYou(NeedsYou::InstallOsh { .. })
+    ));
+    let osh = program_in(&d.path().join("local-bin"), "osh");
+    assert_eq!(r.env.osh_program(), osh);
+    assert_eq!(r.env.osh_cfg().osh.program, osh);
+    r.shell.script("doctor", vec![out(0, "ok\n")]);
+    let rep = verify(&r.env, StepId::OshSandboxes).await;
+    assert_eq!(rep.outcome, PASSED);
+    // on PATH, the plain name is what runs
+    program_in(&d.path().join("path"), "osh");
+    assert_eq!(r.env.osh_program(), PathBuf::from("osh"));
+}
+
+#[tokio::test]
+async fn a_configured_osh_path_wins_over_path_and_local_bin() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rig(d.path(), good_options());
+    program_in(&d.path().join("path"), "osh");
+    program_in(&d.path().join("local-bin"), "osh");
+    assert_eq!(r.env.osh_program(), d.path().join("bin/osh"));
+}
+
+#[tokio::test]
+async fn claude_code_is_checked_on_path_then_local_bin() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rig(d.path(), good_options());
+    let install = Outcome::NeedsYou(NeedsYou::InstallClaude {
+        with: "install claude".into(),
+    });
+    assert_eq!(verify(&r.env, StepId::ClaudeCode).await.outcome, install);
+    // act only checks: the screen runs the install in its pane
+    assert_eq!(act(&r.env, StepId::ClaudeCode).await.outcome, install);
+    assert!(r.shell.calls().is_empty());
+    let claude = program_in(&d.path().join("local-bin"), "claude");
+    assert_eq!(r.env.claude_program(), Some(claude));
+    assert_eq!(verify(&r.env, StepId::ClaudeCode).await.outcome, PASSED);
+    let on_path = program_in(&d.path().join("path"), "claude");
+    assert_eq!(r.env.claude_program(), Some(on_path));
+    assert_eq!(act(&r.env, StepId::ClaudeCode).await.outcome, PASSED);
 }
 
 #[tokio::test]

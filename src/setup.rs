@@ -5,9 +5,11 @@
 //! hidden prompt.
 
 pub mod guided;
+pub mod install;
 
 use crate::config::{self, Config};
 use crate::osh::{HttpTransport, OshClient, OshError};
+use crate::programs::Places;
 use crate::runner::{create_private_dir, shares_dir};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -296,8 +298,7 @@ pub struct RealProbe;
 
 impl ServerProbe for RealProbe {
     fn binary_modified(&self, program: &Path) -> Option<SystemTime> {
-        let path = std::env::var_os("PATH");
-        fs::metadata(resolve_program(program, path.as_deref())?)
+        fs::metadata(resolve_program(program, &Places::real())?)
             .ok()?
             .modified()
             .ok()
@@ -340,16 +341,10 @@ impl ServerProbe for FakeProbe {
     }
 }
 
-/// The real file of the `osh` program: looked up on `path` unless it has a folder part,
-/// with symlinks followed (`/opt/homebrew/bin/osh` points into the Cellar).
-pub(crate) fn resolve_program(program: &Path, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
-    if program.components().count() > 1 || program.is_absolute() {
-        return fs::canonicalize(program).ok();
-    }
-    std::env::split_paths(path?)
-        .map(|d| d.join(program))
-        .find(|p| p.is_file())
-        .and_then(|p| fs::canonicalize(p).ok())
+/// The real file of the `osh` program: found in `places` (a path with a folder part is
+/// only itself), with symlinks followed (`/opt/homebrew/bin/osh` points into the Cellar).
+pub(crate) fn resolve_program(program: &Path, places: &Places) -> Option<PathBuf> {
+    places.find(program).and_then(|p| fs::canonicalize(p).ok())
 }
 
 /// The pid of the process whose command is `<...>/osh mcp serve`, from `ps -o pid=,command=`.
@@ -1352,13 +1347,26 @@ mod tests {
         let bin = d.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::os::unix::fs::symlink(&real, bin.join("osh")).unwrap();
-        let found = resolve_program(Path::new("osh"), Some(bin.as_os_str())).unwrap();
+        let on = |path: &Path| Places {
+            path: Some(path.as_os_str().to_owned()),
+            fallbacks: vec![],
+        };
+        let found = resolve_program(Path::new("osh"), &on(&bin)).unwrap();
         assert_eq!(found, real.canonicalize().unwrap());
         assert_eq!(
-            resolve_program(&real, None).unwrap(),
+            resolve_program(&real, &Places::default()).unwrap(),
             real.canonicalize().unwrap()
         );
-        assert_eq!(resolve_program(Path::new("osh"), Some("".as_ref())), None);
+        assert_eq!(resolve_program(Path::new("osh"), &on(Path::new(""))), None);
+        // not on PATH, but in a fallback folder (osh's installer's ~/.local/bin)
+        let local = Places {
+            path: Some(d.path().join("cellar-not").into_os_string()),
+            fallbacks: vec![bin.clone()],
+        };
+        assert_eq!(
+            resolve_program(Path::new("osh"), &local).unwrap(),
+            real.canonicalize().unwrap()
+        );
     }
 
     #[tokio::test]

@@ -2,12 +2,10 @@
 //! `<home>/setup-state.json` (mode 0600), and the quick check that reads it.
 
 use crate::config::{CONFIG_FILE, Config, OSH_TOKEN_FILE, OshConfig};
-use crate::setup::{
-    Check, CheckState, render, resolve_program, token_file_good, write_secret_file,
-};
+use crate::programs::Places;
+use crate::setup::{Check, CheckState, render, token_file_good, write_secret_file};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use time::OffsetDateTime;
@@ -22,23 +20,27 @@ pub enum StepId {
     OshSandboxes,
     OshMcp,
     Attachments,
+    /// The `claude` program on this computer (`claude setup-token` makes the agents' token).
+    ClaudeCode,
     ClaudeAgents,
     MillhouseServer,
     ConnectClaude,
 }
 
 impl StepId {
-    pub const REQUIRED: [StepId; 5] = [
+    pub const REQUIRED: [StepId; 6] = [
         StepId::OshSandboxes,
         StepId::OshMcp,
         StepId::Attachments,
+        StepId::ClaudeCode,
         StepId::ClaudeAgents,
         StepId::MillhouseServer,
     ];
-    pub const ALL: [StepId; 6] = [
+    pub const ALL: [StepId; 7] = [
         StepId::OshSandboxes,
         StepId::OshMcp,
         StepId::Attachments,
+        StepId::ClaudeCode,
         StepId::ClaudeAgents,
         StepId::MillhouseServer,
         StepId::ConnectClaude,
@@ -49,6 +51,7 @@ impl StepId {
             StepId::OshSandboxes => "osh sandboxes",
             StepId::OshMcp => "osh MCP server",
             StepId::Attachments => "attachments folder",
+            StepId::ClaudeCode => "Claude Code",
             StepId::ClaudeAgents => "Claude for agents",
             StepId::MillhouseServer => "millhouse server",
             StepId::ConnectClaude => "connect your Claude",
@@ -59,7 +62,7 @@ impl StepId {
         self != StepId::ConnectClaude
     }
 
-    /// 1 to 5 for the required steps, `None` for the optional one.
+    /// 1 to 6 for the required steps, `None` for the optional one.
     pub fn number(self) -> Option<usize> {
         Self::REQUIRED
             .iter()
@@ -208,7 +211,7 @@ pub fn record(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Need {
-    /// Steps 1 to 4.
+    /// The steps before the millhouse server.
     BeforeServer,
     All,
 }
@@ -220,8 +223,11 @@ pub struct Missing {
 }
 
 /// The first required step that is not done, from the state file alone. Runs no program:
-/// it only looks `osh` up on `path` and reads the files named here.
-pub fn quick_check(home: &Path, need: Need, path: Option<&OsStr>) -> Option<Missing> {
+/// it only looks `osh` up in `places` and reads the files named here.
+///
+/// The Claude Code step is not checked: only the setup needs `claude` (for
+/// `claude setup-token`), and a home set up before that step existed has no record of it.
+pub fn quick_check(home: &Path, need: Need, places: &Places) -> Option<Missing> {
     let osh = if home.join(CONFIG_FILE).exists() {
         Config::load(home).map(|c| c.osh).unwrap_or_default()
     } else {
@@ -232,7 +238,7 @@ pub fn quick_check(home: &Path, need: Need, path: Option<&OsStr>) -> Option<Miss
     } else {
         home.join(&osh.token_file)
     };
-    if resolve_program(&osh.program, path).is_none() {
+    if places.find(&osh.program).is_none() {
         return Some(Missing {
             step: StepId::OshSandboxes,
             why: "osh is not installed".into(),
@@ -240,10 +246,13 @@ pub fn quick_check(home: &Path, need: Need, path: Option<&OsStr>) -> Option<Miss
     }
     let state = SetupState::load(home);
     let count = match need {
-        Need::BeforeServer => 4,
-        Need::All => 5,
+        Need::BeforeServer => StepId::MillhouseServer.number().unwrap_or(1) - 1,
+        Need::All => StepId::REQUIRED.len(),
     };
     for step in &StepId::REQUIRED[..count] {
+        if *step == StepId::ClaudeCode {
+            continue;
+        }
         if !state.passed(*step) {
             let why = match state.steps.get(step) {
                 Some(StepResult::Failed { error, .. }) => {
@@ -265,7 +274,7 @@ pub fn quick_check(home: &Path, need: Need, path: Option<&OsStr>) -> Option<Miss
 
 pub fn not_finished_text(m: &Missing) -> String {
     format!(
-        "setup isn't finished: {} ({})\nrun: millhouse setup (in a terminal)",
+        "setup isn't finished: {} ({})\nrun: millhouse setup (in a terminal: it installs what is missing and asks first)",
         m.step.name(),
         m.why
     )
@@ -360,6 +369,14 @@ mod tests {
         std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         bin
+    }
+
+    /// `dir` as the whole PATH, no fallback folders.
+    fn on(dir: &Path) -> Places {
+        Places {
+            path: Some(dir.as_os_str().to_owned()),
+            fallbacks: vec![],
+        }
     }
 
     fn state_with(steps: &[StepId]) -> SetupState {
@@ -496,7 +513,7 @@ mod tests {
         let empty = d.path().join("empty");
         std::fs::create_dir_all(&empty).unwrap();
         assert_eq!(
-            quick_check(h, Need::All, Some(empty.as_os_str())),
+            quick_check(h, Need::All, &on(&empty)),
             Some(Missing {
                 step: StepId::OshSandboxes,
                 why: "osh is not installed".into()
@@ -514,7 +531,7 @@ mod tests {
             .unwrap();
         good_token(h);
         assert_eq!(
-            quick_check(h, Need::All, Some(bin.as_os_str())),
+            quick_check(h, Need::All, &on(&bin)),
             Some(Missing {
                 step: StepId::Attachments,
                 why: "not done yet".into()
@@ -538,7 +555,7 @@ mod tests {
         );
         s.save(h).unwrap();
         assert_eq!(
-            quick_check(h, Need::All, Some(bin.as_os_str())),
+            quick_check(h, Need::All, &on(&bin)),
             Some(Missing {
                 step: StepId::OshMcp,
                 why: "failed last time: a".into()
@@ -547,7 +564,7 @@ mod tests {
     }
 
     #[test]
-    fn quick_check_before_server_ignores_step_five() {
+    fn quick_check_before_server_ignores_the_server_step() {
         let d = tempfile::tempdir().unwrap();
         let h = d.path();
         let bin = path_with_osh(h, "exit 0");
@@ -560,10 +577,10 @@ mod tests {
         .save(h)
         .unwrap();
         good_token(h);
-        let p = Some(bin.as_os_str());
-        assert_eq!(quick_check(h, Need::BeforeServer, p), None);
+        let p = on(&bin);
+        assert_eq!(quick_check(h, Need::BeforeServer, &p), None);
         assert_eq!(
-            quick_check(h, Need::All, p).map(|m| m.step),
+            quick_check(h, Need::All, &p).map(|m| m.step),
             Some(StepId::MillhouseServer)
         );
     }
@@ -578,12 +595,43 @@ mod tests {
         std::fs::write(&t, "tok\n").unwrap();
         std::fs::set_permissions(&t, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(
-            quick_check(h, Need::All, Some(bin.as_os_str())),
+            quick_check(h, Need::All, &on(&bin)),
             Some(Missing {
                 step: StepId::OshMcp,
                 why: "osh-token is missing or not mode 600".into()
             })
         );
+    }
+
+    #[test]
+    fn quick_check_finds_osh_in_a_fallback_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let h = d.path();
+        let bin = path_with_osh(h, "exit 0");
+        state_with(&StepId::REQUIRED).save(h).unwrap();
+        good_token(h);
+        let empty = h.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let places = Places {
+            path: Some(empty.into_os_string()),
+            fallbacks: vec![bin],
+        };
+        assert_eq!(quick_check(h, Need::All, &places), None);
+    }
+
+    #[test]
+    fn quick_check_does_not_need_the_claude_code_step() {
+        // a home set up before the step existed has no record of it
+        let d = tempfile::tempdir().unwrap();
+        let h = d.path();
+        let bin = path_with_osh(h, "exit 0");
+        let steps: Vec<StepId> = StepId::REQUIRED
+            .into_iter()
+            .filter(|s| *s != StepId::ClaudeCode)
+            .collect();
+        state_with(&steps).save(h).unwrap();
+        good_token(h);
+        assert_eq!(quick_check(h, Need::All, &on(&bin)), None);
     }
 
     #[test]
@@ -594,7 +642,7 @@ mod tests {
         let bin = path_with_osh(h, &format!("touch {}", marker.display()));
         state_with(&StepId::REQUIRED).save(h).unwrap();
         good_token(h);
-        assert_eq!(quick_check(h, Need::All, Some(bin.as_os_str())), None);
+        assert_eq!(quick_check(h, Need::All, &on(&bin)), None);
         assert!(!marker.exists());
     }
 
@@ -606,7 +654,7 @@ mod tests {
         };
         assert_eq!(
             not_finished_text(&m),
-            "setup isn't finished: osh MCP server (not done yet)\nrun: millhouse setup (in a terminal)"
+            "setup isn't finished: osh MCP server (not done yet)\nrun: millhouse setup (in a terminal: it installs what is missing and asks first)"
         );
         assert_eq!(
             finish_question(&m),

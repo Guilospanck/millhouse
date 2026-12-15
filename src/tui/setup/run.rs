@@ -1,10 +1,11 @@
 //! The guided setup screen loop: keys and pane output in, the model's effects out. One step
 //! job runs at a time on its own thread; the owner's `osh setup` runs in a local pane.
 
-use super::model::{Effect, Guided, Job, Row, Then};
+use super::model::{Effect, Guided, Job, PaneJob, Row, Then};
 use super::view;
 use crate::setup::OptionsSource;
 use crate::setup::guided::{GuidedEnv, Outcome, Report, act, store_claude_token, verify};
+use crate::setup::install::PaneCommand;
 use crate::setup_state::{self, SetupState, StepId};
 use crate::tui::pane::local::spawn_local;
 use crate::tui::pane::{Pane, PaneEv, next_conn};
@@ -133,7 +134,7 @@ impl<O: OptionsSource + Send + Sync + 'static> Loop<O> {
             match e {
                 Effect::Run(s, j) => self.queue.push_back(Work::Run(s, j)),
                 Effect::StoreToken(t) => self.queue.push_back(Work::Store(t)),
-                Effect::RunPane(_) => self.run_pane(g),
+                Effect::RunPane(job) => self.run_pane(g, job),
                 // A small file, replaced with a rename under its lock: kept on this thread
                 // so records land in order (each reads the file, changes one step, writes).
                 Effect::Record(step, result) => {
@@ -151,17 +152,43 @@ impl<O: OptionsSource + Send + Sync + 'static> Loop<O> {
         None
     }
 
-    fn run_pane(&mut self, g: &mut Guided) {
+    /// What the pane runs for `job`: osh and `claude` as found now (an install just put
+    /// them in `~/.local/bin`, say).
+    fn pane_command(&self, job: PaneJob) -> Result<PaneCommand, String> {
+        let plain = |program: PathBuf, arg: &str| PaneCommand {
+            program,
+            args: vec![arg.to_string()],
+            env: vec![],
+            shown: String::new(),
+        };
+        match job {
+            PaneJob::InstallOsh => Ok(self.env.osh_install.clone()),
+            PaneJob::OshSetup => Ok(plain(self.env.osh_program(), "setup")),
+            PaneJob::InstallClaude => Ok(self.env.claude_install.clone()),
+            PaneJob::SetupToken => self
+                .env
+                .claude_program()
+                .map(|c| plain(c, "setup-token"))
+                .ok_or_else(|| "claude is not installed".to_string()),
+        }
+    }
+
+    fn run_pane(&mut self, g: &mut Guided, job: PaneJob) {
         let conn = next_conn();
         let size = self.pane_size;
         let mut pane = Pane::new(size);
-        match spawn_local(
-            &self.env.cfg.osh.program,
-            &["setup"],
-            size,
-            conn,
-            self.pane_tx.clone(),
-        ) {
+        let spawned = self.pane_command(job).and_then(|c| {
+            spawn_local(
+                &c.program,
+                &c.args(),
+                &c.env(),
+                size,
+                conn,
+                self.pane_tx.clone(),
+            )
+            .map_err(|e| e.to_string())
+        });
+        match spawned {
             Ok(input) => {
                 pane.set_input(input);
                 pane.begin(conn);
@@ -172,7 +199,7 @@ impl<O: OptionsSource + Send + Sync + 'static> Loop<O> {
             Err(e) => {
                 g.pane_running = false;
                 g.in_pane = false;
-                g.flash = Some(format!("could not run osh setup: {e}"));
+                g.flash = Some(format!("could not run {}: {e}", job.label()));
             }
         }
     }

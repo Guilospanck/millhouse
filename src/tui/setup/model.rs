@@ -67,7 +67,42 @@ pub enum Job {
     Verify,
     Act,
     Store,
+    /// The check after `osh setup` ended in the pane.
     AfterPane,
+    /// The check after an install ended in the pane.
+    AfterInstall,
+}
+
+/// What the pane runs. One at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneJob {
+    InstallOsh,
+    OshSetup,
+    InstallClaude,
+    /// `claude setup-token`: the owner signs in and copies the token it prints. millhouse
+    /// never reads the token from the pane; the owner pastes it into the field.
+    SetupToken,
+}
+
+impl PaneJob {
+    /// The step the pane is drawn under.
+    pub fn step(self) -> StepId {
+        match self {
+            PaneJob::InstallOsh | PaneJob::OshSetup => StepId::OshSandboxes,
+            PaneJob::InstallClaude => StepId::ClaudeCode,
+            PaneJob::SetupToken => StepId::ClaudeAgents,
+        }
+    }
+
+    /// The pane's title.
+    pub fn label(self) -> &'static str {
+        match self {
+            PaneJob::InstallOsh => "osh install",
+            PaneJob::OshSetup => "osh setup",
+            PaneJob::InstallClaude => "Claude Code install",
+            PaneJob::SetupToken => "claude setup-token",
+        }
+    }
 }
 
 /// Work for the runner.
@@ -75,7 +110,7 @@ pub enum Job {
 pub enum Effect {
     Run(StepId, Job),
     StoreToken(Secret),
-    RunPane(StepId),
+    RunPane(PaneJob),
     Record(StepId, Option<StepResult>),
     Finish,
     Quit,
@@ -88,6 +123,10 @@ pub struct Guided {
     /// The row the work is at.
     pub current: Row,
     pub pane: Option<Pane>,
+    /// What the pane runs, or ran last.
+    pub pane_job: Option<PaneJob>,
+    /// How the last pane ended: its job and exit code.
+    pub last_exit: Option<(PaneJob, Option<i32>)>,
     pub pane_running: bool,
     pub in_pane: bool,
     pub token: Masked,
@@ -101,9 +140,6 @@ pub struct Guided {
     pub tz: UtcOffset,
     pub tick: usize,
 }
-
-/// What `r` and `s` say while `osh setup` still runs in the pane.
-const PANE_STILL_RUNS: &str = "osh setup is still running: enter goes back to it";
 
 fn position(r: Row) -> usize {
     match r {
@@ -149,6 +185,8 @@ impl Guided {
             shown: Row::Welcome,
             current: Row::Welcome,
             pane: None,
+            pane_job: None,
+            last_exit: None,
             pane_running: false,
             in_pane: false,
             token: Masked::default(),
@@ -232,18 +270,16 @@ impl Guided {
                 }
             }
             Outcome::NeedsYou(n) => {
-                if job == Job::Act && matches!(n, NeedsYou::RunOshSetup { .. }) {
+                // After an install, osh setup follows in the same pane: one step for the owner.
+                if matches!(job, Job::Act | Job::AfterInstall)
+                    && matches!(n, NeedsYou::RunOshSetup { .. })
+                {
                     self.views.insert(step, StepView::NeedsYou(n));
-                    // One `osh setup` at a time: a second pane would kill the first.
+                    // One pane at a time: a second would kill the first.
                     if !self.pane_running {
-                        self.pane_running = true;
-                        self.in_pane = true;
-                        fx.push(Effect::RunPane(StepId::OshSandboxes));
+                        fx.extend(self.start_pane(PaneJob::OshSetup));
                     }
                     return fx;
-                }
-                if job != Job::Verify && n == NeedsYou::ClaudeToken {
-                    self.token_focus = true;
                 }
                 // The optional step's check itself failing (`claude` timed out, say) does
                 // not say it is undone: its record stays.
@@ -311,16 +347,61 @@ impl Guided {
         if p.conn() != conn {
             return Vec::new();
         }
-        let exit = matches!(ev, PaneEv::Exit(_));
+        let code = match ev {
+            PaneEv::Exit(c) => Some(c),
+            _ => None,
+        };
         p.apply(ev);
-        if !exit {
+        let Some(code) = code else {
             return Vec::new();
-        }
+        };
         self.pane_running = false;
         self.in_pane = false;
-        // Running until osh doctor answers, so `enter` cannot start a second pane meanwhile.
-        self.views.insert(StepId::OshSandboxes, StepView::Running);
-        vec![Effect::Run(StepId::OshSandboxes, Job::AfterPane)]
+        let job = self.pane_kind();
+        self.last_exit = Some((job, code));
+        let check = match job {
+            PaneJob::OshSetup => Job::AfterPane,
+            PaneJob::InstallOsh | PaneJob::InstallClaude => Job::AfterInstall,
+            PaneJob::SetupToken => {
+                // The field opens for the token the owner copies from the pane.
+                if self.current == Row::Step(StepId::ClaudeAgents)
+                    && *self.view(StepId::ClaudeAgents) == StepView::NeedsYou(NeedsYou::ClaudeToken)
+                {
+                    self.token_focus = true;
+                }
+                return Vec::new();
+            }
+        };
+        // Running until the check answers, so `enter` cannot start a second pane meanwhile.
+        self.views.insert(job.step(), StepView::Running);
+        vec![Effect::Run(job.step(), check)]
+    }
+
+    /// Run `job` in the pane, and put the keys there.
+    fn start_pane(&mut self, job: PaneJob) -> Vec<Effect> {
+        self.pane_running = true;
+        self.in_pane = true;
+        self.pane_job = Some(job);
+        self.last_exit = None;
+        vec![Effect::RunPane(job)]
+    }
+
+    /// What the pane runs, or ran last (`osh setup` when nothing says).
+    pub fn pane_kind(&self) -> PaneJob {
+        self.pane_job.unwrap_or(PaneJob::OshSetup)
+    }
+
+    /// What the pane runs now, when it runs.
+    fn running_label(&self) -> &'static str {
+        self.pane_kind().label()
+    }
+
+    /// What `r`, `s` and `y` say while the pane still runs.
+    fn pane_still_runs(&self) -> String {
+        format!(
+            "{} is still running: enter goes back to it",
+            self.running_label()
+        )
     }
 
     pub fn paste(&mut self, text: &str) -> Vec<Effect> {
@@ -380,8 +461,10 @@ impl Guided {
             KeyCode::Char('q') => {
                 if self.pane_running && !self.quit_armed {
                     self.quit_armed = true;
-                    self.flash =
-                        Some("osh setup is still running: q again stops it and quits".into());
+                    self.flash = Some(format!(
+                        "{} is still running: q again stops it and quits",
+                        self.running_label()
+                    ));
                 } else {
                     return vec![Effect::Quit];
                 }
@@ -392,6 +475,7 @@ impl Guided {
             KeyCode::Enter => return self.enter(),
             KeyCode::Char('r') => return self.retry(),
             KeyCode::Char('s') => return self.skip(now),
+            KeyCode::Char('y') => return self.yes(),
             _ => {}
         }
         Vec::new()
@@ -427,18 +511,18 @@ impl Guided {
         if self.running() {
             return Vec::new();
         }
+        if self.pane_running {
+            // Back into the pane of this step; never a second pane.
+            if self.pane_kind().step() == step {
+                self.in_pane = true;
+            } else {
+                self.flash = Some(self.pane_still_runs());
+            }
+            return Vec::new();
+        }
         match self.view(step).clone() {
             StepView::NotYet => self.act(step),
-            StepView::NeedsYou(NeedsYou::RunOshSetup { .. }) => {
-                if self.pane_running {
-                    self.in_pane = true;
-                    Vec::new()
-                } else {
-                    self.pane_running = true;
-                    self.in_pane = true;
-                    vec![Effect::RunPane(StepId::OshSandboxes)]
-                }
-            }
+            StepView::NeedsYou(NeedsYou::RunOshSetup { .. }) => self.start_pane(PaneJob::OshSetup),
             StepView::NeedsYou(NeedsYou::ClaudeToken) => {
                 self.token_focus = true;
                 Vec::new()
@@ -462,9 +546,9 @@ impl Guided {
         if self.shown != self.current || self.running() {
             return Vec::new();
         }
-        // `osh setup` still runs in the pane: as `enter`, never a second one.
+        // The pane still runs: as `enter`, never a second one.
         if self.pane_running {
-            self.flash = Some(PANE_STILL_RUNS.into());
+            self.flash = Some(self.pane_still_runs());
             return Vec::new();
         }
         match self.view(step) {
@@ -473,10 +557,31 @@ impl Guided {
         }
     }
 
+    /// `y`: install what is missing, or run `claude setup-token`, in the pane.
+    fn yes(&mut self) -> Vec<Effect> {
+        let Some(step) = self.current_step() else {
+            return Vec::new();
+        };
+        if self.shown != self.current || self.running() {
+            return Vec::new();
+        }
+        let job = match self.view(step) {
+            StepView::NeedsYou(NeedsYou::InstallOsh { .. }) => PaneJob::InstallOsh,
+            StepView::NeedsYou(NeedsYou::InstallClaude { .. }) => PaneJob::InstallClaude,
+            StepView::NeedsYou(NeedsYou::ClaudeToken) => PaneJob::SetupToken,
+            _ => return Vec::new(),
+        };
+        if self.pane_running {
+            self.flash = Some(self.pane_still_runs());
+            return Vec::new();
+        }
+        self.start_pane(job)
+    }
+
     fn skip(&mut self, now: OffsetDateTime) -> Vec<Effect> {
         // As in `retry`: only on the step the work is at.
         if self.pane_running {
-            self.flash = Some(PANE_STILL_RUNS.into());
+            self.flash = Some(self.pane_still_runs());
             return Vec::new();
         }
         if self.current != Row::Step(StepId::ConnectClaude)
@@ -522,6 +627,10 @@ impl Guided {
                 }
                 self.token_focus = false;
                 self.token_warned = false;
+                // The ended `claude setup-token` pane shows the token: forget it too.
+                if self.pane_job == Some(PaneJob::SetupToken) && !self.pane_running {
+                    self.pane = None;
+                }
                 self.views.insert(StepId::ClaudeAgents, StepView::Running);
                 vec![Effect::StoreToken(self.token.take())]
             }
@@ -531,11 +640,15 @@ impl Guided {
     /// The bottom line: its left words and its key pairs.
     pub fn hint(&self) -> (Vec<String>, Vec<(&'static str, &'static str)>) {
         let mut left = vec![
-            format!("{} of 5 required done", self.required_done()),
+            format!(
+                "{} of {} required done",
+                self.required_done(),
+                StepId::REQUIRED.len()
+            ),
             "this Mac".to_string(),
         ];
         if self.in_pane {
-            left.insert(0, "keys go to osh setup".into());
+            left.insert(0, format!("keys go to {}", self.running_label()));
             return (left, vec![("ctrl-]", "leave the pane")]);
         }
         let keys = if self.token_focus {
@@ -568,6 +681,22 @@ impl Guided {
                     StepView::Running | StepView::Passed { .. } | StepView::Skipped => {
                         vec![("j/k", "step"), ("q", "quit"), ("?", "keys")]
                     }
+                    StepView::NeedsYou(
+                        NeedsYou::InstallOsh { .. } | NeedsYou::InstallClaude { .. },
+                    ) if !self.pane_running => {
+                        vec![
+                            ("y", "install it"),
+                            ("r", "check again"),
+                            ("j/k", "step"),
+                            ("q", "quit"),
+                        ]
+                    }
+                    StepView::NeedsYou(NeedsYou::ClaudeToken) if !self.pane_running => vec![
+                        ("y", "run claude setup-token"),
+                        ("enter", "paste the token"),
+                        ("j/k", "step"),
+                        ("q", "quit"),
+                    ],
                     _ if s == StepId::ConnectClaude => vec![
                         ("enter", "connect"),
                         ("s", "skip, do it later"),

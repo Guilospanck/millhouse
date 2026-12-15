@@ -262,8 +262,8 @@ fn ask(question: &str) -> bool {
 }
 
 /// Which setup steps a command needs done before it runs; `None`: it runs regardless.
-/// `serve` needs only steps 1 to 4 (step 5 is starting it), so the guided setup's own
-/// `serve --detach` never loops.
+/// `serve` needs only the steps before the server step (that step is starting it), so
+/// the guided setup's own `serve --detach` never loops.
 fn need_of(c: Option<&Command>) -> Option<Need> {
     match c {
         None
@@ -322,10 +322,6 @@ fn ask_yes(question: &str) -> bool {
     matches!(line.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes")
 }
 
-fn path_var() -> Option<std::ffi::OsString> {
-    std::env::var_os("PATH")
-}
-
 /// What the gate needs from the world; tests script it.
 trait GateIo {
     /// The quick check, now.
@@ -347,7 +343,7 @@ struct RealGate<'a> {
 
 impl GateIo for RealGate<'_> {
     fn check(&self, need: Need) -> Option<Missing> {
-        quick_check(self.home, need, path_var().as_deref())
+        quick_check(self.home, need, &millhouse::programs::Places::real())
     }
     fn interactive(&self) -> bool {
         interactive()
@@ -649,7 +645,7 @@ async fn setup(yes: bool, tickets_dir: Option<PathBuf>) -> std::io::Result<ExitC
             GuidedEnd::Done => open_board(&home).await,
             GuidedEnd::Signalled(sig) => Ok(signal_exit(sig)),
             GuidedEnd::Quit => Ok(
-                if quick_check(&home, Need::All, path_var().as_deref()).is_none() {
+                if quick_check(&home, Need::All, &millhouse::programs::Places::real()).is_none() {
                     ExitCode::SUCCESS
                 } else {
                     ExitCode::FAILURE

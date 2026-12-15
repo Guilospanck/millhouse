@@ -2,7 +2,7 @@ use super::*;
 use crate::setup::guided::NeedsYou;
 use crate::setup_state::{Ran, SetupState, StepId, StepResult};
 use crate::tui::pane::Pane;
-use crate::tui::setup::model::{Row, StepView, Then};
+use crate::tui::setup::model::{PaneJob, Row, StepView, Then};
 use crate::tui::theme::{self, paint};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -123,7 +123,7 @@ fn osh_setup_pane_matches_the_mockup() {
 
 #[test]
 fn claude_token_matches_the_mockup() {
-    let mut g = guided(&first(3));
+    let mut g = guided(&first(4));
     g.views.insert(
         StepId::ClaudeAgents,
         StepView::NeedsYou(NeedsYou::ClaudeToken),
@@ -136,7 +136,7 @@ fn claude_token_matches_the_mockup() {
 
 #[test]
 fn connect_your_claude_matches_the_mockup() {
-    let mut g = guided(&first(5));
+    let mut g = guided(&first(6));
     g.views.insert(
         StepId::ConnectClaude,
         StepView::NeedsYou(NeedsYou::NotConnected { why: None }),
@@ -223,7 +223,7 @@ fn glyph_and_frame_colours() {
     assert_eq!(fg(3, 2), paint(theme::DONE), "done glyph");
     assert_eq!(fg(3, 3), paint(theme::NEEDS_YOU), "needs you glyph");
     assert_eq!(fg(3, 4), paint(theme::FAILED), "failed glyph");
-    assert_eq!(fg(3, 6), paint(theme::WORKING), "working glyph");
+    assert_eq!(fg(3, 7), paint(theme::WORKING), "working glyph");
     // the selected row's background
     assert_eq!(b[(10, 3)].bg, paint(theme::SELECTION));
     assert_ne!(b[(10, 2)].bg, paint(theme::SELECTION));
@@ -249,7 +249,7 @@ fn glyph_and_frame_colours() {
 
 #[test]
 fn the_token_is_never_drawn() {
-    let mut g = guided(&first(3));
+    let mut g = guided(&first(4));
     g.views.insert(
         StepId::ClaudeAgents,
         StepView::NeedsYou(NeedsYou::ClaudeToken),
@@ -298,26 +298,44 @@ fn the_help_box_lists_the_keys() {
 }
 
 #[test]
-fn install_osh_draws_its_commands_in_the_code_colour() {
+fn install_osh_offers_y_and_draws_its_command_in_the_code_colour() {
     let mut g = guided(&[]);
     g.current = Row::Step(StepId::OshSandboxes);
     g.shown = g.current;
     g.views.insert(
         StepId::OshSandboxes,
-        StepView::NeedsYou(NeedsYou::InstallOsh),
+        StepView::NeedsYou(NeedsYou::InstallOsh {
+            with: "brew install Guilospanck/tap/oh-my-openshell".into(),
+        }),
     );
     let (b, _) = render(&g, 120, 34);
-    for y in 0..34 {
-        assert!(!row(&b, y).contains('`'), "row {y}: {}", row(&b, y));
-    }
-    let (x, y) = find(&b, "brew install");
+    find(&b, "osh is not installed. Setup can install it here:");
+    let (x, y) = find(&b, "brew install Guilospanck/tap/oh-my-openshell");
     assert_eq!(b[(x, y)].fg, paint(theme::CODE));
-    let (x, y) = find(&b, "install it with");
-    assert_ne!(b[(x, y)].fg, paint(theme::CODE));
-    let (x, y) = find(&b, "millhouse setup");
-    assert_eq!(b[(x, y)].fg, paint(theme::CODE));
-    // the comma after the closing backtick stays on its word, without a space
-    find(&b, "sh, then run");
+    let (_, y) = find(&b, "install it   r check again");
+    assert!(row(&b, y).contains("y install it"), "{}", row(&b, y));
+    // the bottom line has the same keys
+    let (_, y) = find(&b, "y install it r check again");
+    assert_eq!(y, 33);
+}
+
+#[test]
+fn a_failed_install_says_its_exit_code_and_offers_y_again() {
+    let mut g = guided(&[]);
+    g.current = Row::Step(StepId::ClaudeCode);
+    g.shown = g.current;
+    g.views.insert(
+        StepId::ClaudeCode,
+        StepView::NeedsYou(NeedsYou::InstallClaude {
+            with: "curl -fsSL https://claude.ai/install.sh | bash".into(),
+        }),
+    );
+    g.last_exit = Some((PaneJob::InstallClaude, Some(7)));
+    let (b, _) = render(&g, 120, 34);
+    find(&b, "Claude Code is not installed");
+    let (x, y) = find(&b, "the install exited with 7");
+    assert_eq!(b[(x, y)].fg, paint(theme::FAILED));
+    find(&b, "y try again   r check again");
 }
 
 #[test]
@@ -352,4 +370,48 @@ fn a_step_missing_from_the_views_draws_without_panicking() {
     g.views.clear();
     let (b, _) = render(&g, 120, 34);
     find(&b, "osh's MCP server is how");
+}
+
+#[test]
+fn the_ended_setup_token_pane_stays_under_the_open_field() {
+    let mut g = guided(&first(4));
+    g.views.insert(
+        StepId::ClaudeAgents,
+        StepView::NeedsYou(NeedsYou::ClaudeToken),
+    );
+    let mut p = Pane::new((78, 10));
+    p.parser.process(b"Your token: sk-ant-oat01-PRINTED");
+    g.pane = Some(p);
+    g.pane_job = Some(PaneJob::SetupToken);
+    g.last_exit = Some((PaneJob::SetupToken, Some(0)));
+    g.token_focus = true;
+    let (b, rect) = render(&g, 120, 34);
+    assert!(rect.is_some(), "no pane");
+    find(&b, "╭ claude setup-token ");
+    find(&b, " ended ");
+    find(&b, "paste only (typing is off)");
+    // what claude printed is on show to copy, in the pane only
+    find(&b, "Your token: sk-ant-oat01-PRINTED");
+}
+
+#[test]
+fn while_an_install_runs_the_step_says_what_it_runs() {
+    let mut g = guided(&first(3));
+    g.views.insert(
+        StepId::ClaudeCode,
+        StepView::NeedsYou(NeedsYou::InstallClaude {
+            with: "curl -fsSL https://claude.ai/install.sh | bash".into(),
+        }),
+    );
+    g.pane = Some(Pane::new((78, 10)));
+    g.pane_job = Some(PaneJob::InstallClaude);
+    g.pane_running = true;
+    g.in_pane = true;
+    let (b, rect) = render(&g, 120, 34);
+    assert!(rect.is_some());
+    find(&b, "Installing Claude Code in the pane below:");
+    let (x, y) = find(&b, "curl -fsSL https://claude.ai/install.sh | bash");
+    assert_eq!(b[(x, y)].fg, paint(theme::CODE));
+    find(&b, "╭ Claude Code install ");
+    find(&b, "keys go to Claude Code install");
 }

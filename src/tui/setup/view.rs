@@ -2,9 +2,8 @@
 //! right, the hint line at the bottom. Nothing here reads the token: the field is drawn as
 //! bullets by its length only.
 
-use super::model::{Guided, Row, StepView, Then};
+use super::model::{Guided, PaneJob, Row, StepView, Then};
 use crate::computers::THIS_MAC;
-use crate::setup::INSTALL_OSH;
 use crate::setup::guided::NeedsYou;
 use crate::setup_state::{Ran, StepId};
 use crate::tui::theme::{self, bold, bright, faint, fg, text};
@@ -23,7 +22,9 @@ const WIDE: u16 = 70;
 const MIN_W: u16 = 40;
 const MIN_H: u16 = 10;
 /// Cells of the "required" bar: three for each passed step.
-const BAR: usize = 15;
+const BAR: usize = 3 * StepId::REQUIRED.len();
+/// How many steps are required.
+const REQUIRED: usize = StepId::REQUIRED.len();
 /// The longest run of bullets drawn for the token.
 const DOTS: usize = 60;
 
@@ -43,6 +44,7 @@ const CODE_WORDS: &[&str] = &[
 const KEYS_HELP: &[(&str, &str)] = &[
     ("j/k", "look at another step"),
     ("enter", "start, continue, store, connect"),
+    ("y", "install, or run claude setup-token"),
     ("s", "skip (optional step)"),
     ("r", "try again"),
     ("esc", "back"),
@@ -94,7 +96,7 @@ fn draw_hint(f: &mut Frame, g: &Guided, area: Rect) {
         }
         let style = match w.as_str() {
             THIS_MAC => faint(),
-            "keys go to osh setup" => bright(),
+            k if k.starts_with("keys go to ") => bright(),
             _ => text(),
         };
         left.push(sp(w.clone(), style));
@@ -115,7 +117,12 @@ fn draw_hint(f: &mut Frame, g: &Guided, area: Rect) {
 // ---- the list ----
 
 fn spinning(g: &Guided, s: StepId) -> bool {
-    *g.view(s) == StepView::Running || (s == StepId::OshSandboxes && g.pane_running)
+    *g.view(s) == StepView::Running || (g.pane_running && pane_step(g) == Some(s))
+}
+
+/// The step the pane belongs to.
+fn pane_step(g: &Guided) -> Option<StepId> {
+    g.pane.as_ref().map(|_| g.pane_kind().step())
 }
 
 fn glyph(g: &Guided, s: StepId) -> Span<'static> {
@@ -176,7 +183,7 @@ fn draw_list(f: &mut Frame, g: &Guided, area: Rect) {
             sp("required ", faint()),
             sp("█".repeat(filled), fg(theme::DONE)),
             sp("░".repeat(BAR - filled), faint()),
-            sp(format!(" {done}/5"), faint()),
+            sp(format!(" {done}/{REQUIRED}"), faint()),
         ]);
         let foot = vec![
             bar,
@@ -195,7 +202,7 @@ fn titles(g: &Guided) -> (String, Option<Span<'static>>) {
         Row::Welcome => ("welcome to millhouse".into(), None),
         Row::Done => (
             "setup is done".into(),
-            Some(sp("✓ 5 of 5", fg(theme::DONE))),
+            Some(sp(format!("✓ {REQUIRED} of {REQUIRED}"), fg(theme::DONE))),
         ),
         Row::Step(s) => {
             let right = match g.view(s) {
@@ -204,7 +211,7 @@ fn titles(g: &Guided) -> (String, Option<Span<'static>>) {
                 }
                 StepView::Failed { .. } => sp("✕ failed", fg(theme::FAILED)),
                 _ => match s.number() {
-                    Some(n) => sp(format!("{n} of 5"), faint()),
+                    Some(n) => sp(format!("{n} of {REQUIRED}"), faint()),
                     None => sp("optional", faint()),
                 },
             };
@@ -270,7 +277,10 @@ fn draw_pane(f: &mut Frame, g: &Guided, area: Rect) -> Option<Rect> {
     } else {
         theme::FRAME
     })
-    .title_top(Line::styled(" osh setup ", bold(theme::BRIGHT)))
+    .title_top(Line::styled(
+        format!(" {} ", g.pane_kind().label()),
+        bold(theme::BRIGHT),
+    ))
     .title_top(state.right_aligned());
     if g.pane_running {
         let help = if g.in_pane {
@@ -330,48 +340,6 @@ fn coded(s: &str, base: Style) -> Vec<Span<'static>> {
         out.push(sp(rest, base));
     }
     out
-}
-
-/// A paragraph whose `backticked` parts are code: wrapped to `w` by words, indented, the
-/// code in the code colour and without its backticks.
-fn ticked(s: &str, w: usize, out: &mut Vec<Line<'static>>) {
-    // (word, code, glued): a glued word follows the one before it with no space between
-    // (the `,` after a closing backtick), so it stays on that word's line.
-    let mut words: Vec<(&str, bool, bool)> = Vec::new();
-    let mut prev = "";
-    for (i, part) in s.split('`').enumerate() {
-        let tight = !prev.ends_with(char::is_whitespace) && !part.starts_with(char::is_whitespace);
-        prev = part;
-        for (j, x) in part.split_whitespace().enumerate() {
-            words.push((x, i % 2 == 1, j == 0 && tight && !words.is_empty()));
-        }
-    }
-    let mut lines: Vec<Vec<(&str, bool, bool)>> = vec![Vec::new()];
-    let mut used = 0;
-    for (word, code, glued) in words {
-        let n = word.chars().count() + usize::from(!glued);
-        if used > 0 && !glued && used + n > w {
-            lines.push(Vec::new());
-            used = 0;
-        }
-        let cur = lines.last_mut().expect("one line");
-        used += if cur.is_empty() {
-            n - usize::from(!glued)
-        } else {
-            n
-        };
-        cur.push((word, code, glued));
-    }
-    for l in lines.into_iter().filter(|l| !l.is_empty()) {
-        let mut spans = Vec::new();
-        for (i, (word, code, glued)) in l.into_iter().enumerate() {
-            if i > 0 && !glued {
-                spans.push(Span::raw(" "));
-            }
-            spans.push(sp(word, if code { fg(theme::CODE) } else { bright() }));
-        }
-        out.push(ind(spans));
-    }
 }
 
 /// A paragraph: wrapped to `w`, indented, commands coloured.
@@ -463,6 +431,10 @@ fn intro(g: &Guided, s: StepId) -> Vec<String> {
             "asks before each of its own steps. Answer it in the pane below.",
             "when it ends, millhouse runs osh doctor to check",
         ]),
+        StepId::ClaudeCode => v(&[
+            "The agents' token comes from claude setup-token, which is part of Claude Code.",
+            "Setup installs Claude Code when this computer has none.",
+        ]),
         // Broken by hand like the mockup's bodies, within the 80 columns the 120-column
         // screen gives, and never inside a command (its colour is per line).
         StepId::OshMcp => v(&[
@@ -515,7 +487,7 @@ fn welcome(g: &Guided, w: usize, out: &mut Vec<Line<'static>>) {
     paras(
         &[
             "millhouse hands each ticket to a Claude agent inside an osh sandbox.",
-            "Before the board opens, five things must be ready. Setup does each one in turn",
+            "Before the board opens, six things must be ready. Setup does each one in turn",
             "and asks before it changes anything; one more step is optional.",
             "",
         ],
@@ -523,10 +495,11 @@ fn welcome(g: &Guided, w: usize, out: &mut Vec<Line<'static>>) {
         out,
     );
     let desc = |s: StepId| match s {
-        StepId::OshSandboxes => "osh setup: OpenShell, a container runtime, ssh".to_string(),
+        StepId::OshSandboxes => "install osh if missing, then osh setup".to_string(),
         StepId::OshMcp => "osh mcp start, then save its token".into(),
         StepId::Attachments => format!("let osh share {}", shares_label()),
-        StepId::ClaudeAgents => "paste a token from claude setup-token".into(),
+        StepId::ClaudeCode => "install it if missing".into(),
+        StepId::ClaudeAgents => "run claude setup-token, paste its token".into(),
         StepId::MillhouseServer => format!("millhouse serve --detach (port {})", g.port),
         StepId::ConnectClaude => "optional: millhouse mcp add".into(),
     };
@@ -603,20 +576,18 @@ fn done(g: &Guided, w: usize, out: &mut Vec<Line<'static>>) {
     }));
 }
 
-/// The lines of a step; true when the osh setup pane goes under them.
+/// The lines of a step; true when the pane goes under them.
 fn step_body(g: &Guided, s: StepId, w: usize, out: &mut Vec<Line<'static>>) -> bool {
     let view = g.view(s).clone();
     let here = g.shown == g.current;
-    let with_pane = s == StepId::OshSandboxes
-        && g.pane.is_some()
-        && (g.pane_running
-            || matches!(
-                view,
-                StepView::NeedsYou(NeedsYou::RunOshSetup { .. }) | StepView::Running
-            ));
+    let with_pane = g.pane.is_some()
+        && pane_step(g) == Some(s)
+        && (g.pane_running || matches!(view, StepView::NeedsYou(_) | StepView::Running));
     if with_pane {
+        let job = g.pane_kind();
         match &view {
-            StepView::NeedsYou(NeedsYou::RunOshSetup { missing }) if !g.pane_running => {
+            _ if g.pane_running => pane_runs(g, job, &view, w, out),
+            StepView::NeedsYou(NeedsYou::RunOshSetup { missing }) if job == PaneJob::OshSetup => {
                 para(
                     &format!("osh setup ended; osh doctor still reports: {missing}"),
                     w,
@@ -625,20 +596,18 @@ fn step_body(g: &Guided, s: StepId, w: usize, out: &mut Vec<Line<'static>>) -> b
                 out.push(blank());
                 out.push(press("run osh setup again"));
             }
-            StepView::Running if !g.pane_running => {
-                paras(
-                    &["osh setup ended; millhouse is checking with osh doctor"],
-                    w,
-                    out,
-                );
+            StepView::Running => {
+                let what = match job {
+                    PaneJob::OshSetup => "osh setup ended; millhouse is checking with osh doctor",
+                    PaneJob::InstallOsh => "the install ended; millhouse is looking for osh",
+                    PaneJob::InstallClaude => "the install ended; millhouse is looking for claude",
+                    PaneJob::SetupToken => "claude setup-token ended",
+                };
+                para(what, w, out);
                 out.push(blank());
                 out.push(working(g));
             }
-            _ => paras(
-                &intro(g, s).iter().map(String::as_str).collect::<Vec<_>>(),
-                w,
-                out,
-            ),
+            view => not_passed(g, s, view, here, w, out),
         }
         return true;
     }
@@ -672,6 +641,55 @@ fn step_body(g: &Guided, s: StepId, w: usize, out: &mut Vec<Line<'static>>) -> b
         }
     }
     false
+}
+
+/// What the step says while its pane runs `job`.
+fn pane_runs(g: &Guided, job: PaneJob, view: &StepView, w: usize, out: &mut Vec<Line<'static>>) {
+    let with = match view {
+        StepView::NeedsYou(NeedsYou::InstallOsh { with } | NeedsYou::InstallClaude { with }) => {
+            with.clone()
+        }
+        _ => String::new(),
+    };
+    match job {
+        PaneJob::OshSetup => paras(
+            &intro(g, StepId::OshSandboxes)
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            w,
+            out,
+        ),
+        PaneJob::InstallOsh => {
+            para("Installing osh in the pane below:", w, out);
+            runs(&with, out);
+            para(
+                "Answer it there if it asks (for your password, say). When it ends, millhouse runs osh setup.",
+                w,
+                out,
+            );
+        }
+        PaneJob::InstallClaude => {
+            para("Installing Claude Code in the pane below:", w, out);
+            runs(&with, out);
+            para("When it ends, millhouse checks for claude.", w, out);
+        }
+        PaneJob::SetupToken => paras(
+            &[
+                "claude setup-token runs in the pane below. Sign in in the browser page it opens;",
+                "on a computer with no browser it prints a link to open on any device.",
+                "When it ends, copy the token it prints (it starts with sk-ant-oat01-): the field",
+                "to paste it in opens then.",
+            ],
+            w,
+            out,
+        ),
+    }
+}
+
+/// `runs  <command>`, the command in the code colour.
+fn runs(cmd: &str, out: &mut Vec<Line<'static>>) {
+    out.push(ind(vec![sp("runs  ", faint()), sp(cmd, fg(theme::CODE))]));
 }
 
 fn working(g: &Guided) -> Line<'static> {
@@ -717,11 +735,11 @@ fn not_passed(
         return;
     }
     match view {
-        StepView::NeedsYou(NeedsYou::InstallOsh) => {
-            para("osh is not installed.", w, out);
-            ticked(INSTALL_OSH, w, out);
-            out.push(blank());
-            out.push(ind(keyed("r", "check again")));
+        StepView::NeedsYou(NeedsYou::InstallOsh { with }) => {
+            install(g, "osh", PaneJob::InstallOsh, with, w, out);
+        }
+        StepView::NeedsYou(NeedsYou::InstallClaude { with }) => {
+            install(g, "Claude Code", PaneJob::InstallClaude, with, w, out);
         }
         StepView::NeedsYou(NeedsYou::RunOshSetup { missing }) => {
             para(&format!("osh doctor reports: {missing}"), w, out);
@@ -741,10 +759,46 @@ fn not_passed(
             StepId::OshSandboxes => out.push(press("run osh setup")),
             StepId::OshMcp | StepId::MillhouseServer => out.push(press("start it")),
             StepId::Attachments => out.push(press("allow it")),
+            StepId::ClaudeCode => out.push(press("check for it")),
             StepId::ClaudeAgents => out.push(press("begin")),
             StepId::ConnectClaude => not_registered(None, w, out),
         },
     }
+}
+
+/// A program is missing: what setup runs to install it, how the last install ended, and
+/// the keys.
+fn install(
+    g: &Guided,
+    name: &str,
+    job: PaneJob,
+    with: &str,
+    w: usize,
+    out: &mut Vec<Line<'static>>,
+) {
+    para(
+        &format!("{name} is not installed. Setup can install it here:"),
+        w,
+        out,
+    );
+    runs(with, out);
+    if let Some((j, code)) = g.last_exit
+        && j == job
+    {
+        let how = match code {
+            Some(0) => format!("the install ended, but millhouse cannot find {name}"),
+            Some(n) => format!("the install exited with {n}"),
+            None => "the install ended without an exit code".into(),
+        };
+        out.push(blank());
+        out.push(ind(vec![sp(how, fg(theme::FAILED))]));
+    }
+    out.push(blank());
+    let again = g.last_exit.is_some_and(|(j, _)| j == job);
+    let mut keys = keyed("y", if again { "try again" } else { "install it" });
+    keys.push(Span::raw("   "));
+    keys.extend(keyed("r", "check again"));
+    out.push(ind(keys));
 }
 
 /// The connect-your-Claude step not done: its state (with why, when known) and its keys.
@@ -776,10 +830,13 @@ fn token(g: &Guided, w: usize, out: &mut Vec<Line<'static>>) {
         spans.extend(coded(rest, bright()));
         ind(spans)
     };
-    out.push(numbered("1", "open another terminal"));
+    out.push(numbered(
+        "1",
+        "press y: claude setup-token runs in a pane here",
+    ));
     out.push(numbered(
         "2",
-        "run claude setup-token and sign in in the browser page it opens",
+        "sign in in the browser page it opens (no browser: it prints a link)",
     ));
     out.push(numbered(
         "3",
@@ -798,11 +855,14 @@ fn token(g: &Guided, w: usize, out: &mut Vec<Line<'static>>) {
             faint(),
         )]));
     } else {
-        out.push(press("paste the token"));
+        let mut keys = keyed("y", "run claude setup-token");
+        keys.push(Span::raw("   "));
+        keys.extend(keyed("enter", "paste a token you have"));
+        out.push(ind(keys));
     }
     out.push(blank());
     para(
-        "The token goes straight to osh (osh mcp provider add claude-code). millhouse never writes it to its files, never shows it, and forgets it once osh has it.",
+        "The token goes straight to osh (osh mcp provider add claude-code). millhouse never reads it from the pane, never writes it to its files, never shows it, and forgets it once osh has it.",
         w,
         out,
     );

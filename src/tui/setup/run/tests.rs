@@ -1,6 +1,7 @@
 use super::*;
 use crate::config::Config;
 use crate::osh::OshError;
+use crate::programs::Places;
 use crate::setup::guided::{ClaudeLink, ProviderAdd, ServerStart};
 use crate::setup::{FakeProbe, FakeShell, Output, Shell};
 use crate::setup_state::StepResult;
@@ -119,12 +120,39 @@ fn rig(home: &Path, body: &str) -> Rig {
             gate: None,
         }),
         claude: Box::new(Claude(AtomicBool::new(false))),
+        // `claude` is in the home's bin; `osh` is the configured path above
+        places: Places {
+            path: Some(home.join("bin").into_os_string()),
+            fallbacks: vec![home.join("local-bin")],
+        },
+        osh_install: shell_cmd("echo installing osh; exit 0"),
+        claude_install: shell_cmd("echo installing claude; exit 0"),
     });
+    program_in(&home.join("bin"), "claude", "exit 0");
     Rig {
         env,
         shell,
         home: home.to_path_buf(),
     }
+}
+
+/// `/bin/sh -c <script>`, a stand-in for an install.
+fn shell_cmd(script: &str) -> PaneCommand {
+    PaneCommand {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), script.into()],
+        env: vec![],
+        shown: format!("sh -c {script}"),
+    }
+}
+
+/// An executable `name` in `dir` running `body`.
+fn program_in(dir: &Path, name: &str, body: &str) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let p = dir.join(name);
+    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
 }
 
 fn press(c: KeyCode) -> Event {
@@ -238,13 +266,15 @@ async fn drive_walks_a_fresh_mac_to_done() {
         );
         let script = async {
             tx.send(press(KeyCode::Enter)).await.unwrap(); // welcome
-            for _ in 0..3 {
+            // osh sandboxes, osh MCP server, attachments, Claude Code (claude is there)
+            for _ in 0..4 {
                 tx.send(press(KeyCode::Enter)).await.unwrap();
                 idle(&mut irx).await;
             }
-            // Claude for agents: asks for the token
+            // Claude for agents: asks for the token; enter opens the field
             tx.send(press(KeyCode::Enter)).await.unwrap();
             assert_eq!(idle(&mut irx).await, Row::Step(StepId::ClaudeAgents));
+            tx.send(press(KeyCode::Enter)).await.unwrap();
             tx.send(Event::Paste(TOKEN.into())).await.unwrap();
             tx.send(press(KeyCode::Enter)).await.unwrap();
             assert_eq!(idle(&mut irx).await, Row::Step(StepId::MillhouseServer));
@@ -649,6 +679,216 @@ async fn quit_waits_for_a_running_step_and_saves_it() {
             "{:?}",
             st.steps
         );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn y_installs_osh_into_local_bin_then_runs_its_setup_in_the_same_pane() {
+    timeout(LIMIT, async {
+        let d = tempfile::tempdir().unwrap();
+        let mut r = rig(d.path(), "exit 0");
+        let local = d.path().join("local-bin");
+        let seen = d.path().join("seen");
+        let ran_setup = d.path().join("ran-setup");
+        {
+            let env = Arc::get_mut(&mut r.env).unwrap();
+            // the config's plain name, on PATH nowhere
+            env.cfg.osh.program = "osh".into();
+            let mut install = shell_cmd(&format!(
+                "echo \"$OSH_NO_SETUP\" > '{seen}'; mkdir -p '{local}'; \
+                 printf '#!/bin/sh\\necho \"$1\" > {ran}\\n' > '{local}/osh'; \
+                 chmod 755 '{local}/osh'; echo installed",
+                seen = seen.display(),
+                local = local.display(),
+                ran = ran_setup.display(),
+            ));
+            install.env = vec![("OSH_NO_SETUP".into(), "1".into())];
+            env.osh_install = install;
+        }
+        r.shell.script(
+            "doctor",
+            vec![out(1, "MISSING  openshell\n"), out(0, "ok\n")],
+        );
+        let screens = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut term = Terminal::new(Recording {
+            inner: TestBackend::new(120, 34),
+            screens: screens.clone(),
+        })
+        .unwrap();
+        let (tx, rx) = mpsc::channel(64);
+        let (itx, mut irx) = mpsc::unbounded_channel();
+        let run = drive(
+            &mut term,
+            rx,
+            r.env.clone(),
+            None,
+            Then::Continue,
+            std::future::pending(),
+            Some(itx),
+        );
+        let script = async {
+            tx.send(press(KeyCode::Enter)).await.unwrap(); // welcome
+            tx.send(press(KeyCode::Enter)).await.unwrap();
+            assert_eq!(idle(&mut irx).await, Row::Step(StepId::OshSandboxes));
+            drawn(&screens, "osh is not installed").await;
+            tx.send(press(KeyCode::Char('y'))).await.unwrap();
+            // install, check (doctor: missing), osh setup in the pane, check (doctor: ok)
+            assert_eq!(idle(&mut irx).await, Row::Step(StepId::OshSandboxes));
+            assert_eq!(idle(&mut irx).await, Row::Step(StepId::OshMcp));
+            tx.send(press(KeyCode::Char('q'))).await.unwrap();
+        };
+        let (end, ()) = tokio::join!(run, script);
+        assert_eq!(end.unwrap(), GuidedEnd::Quit);
+        assert_eq!(std::fs::read_to_string(&seen).unwrap().trim(), "1");
+        // the pane ran the osh the install put in ~/.local/bin
+        assert_eq!(std::fs::read_to_string(&ran_setup).unwrap().trim(), "setup");
+        let all = screens.lock().unwrap().join("");
+        assert!(all.contains("╭ osh install "), "no install pane");
+        assert!(all.contains("╭ osh setup "), "no osh setup pane");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_install_shows_its_exit_code() {
+    timeout(LIMIT, async {
+        let d = tempfile::tempdir().unwrap();
+        let mut r = rig(d.path(), "exit 0");
+        {
+            let env = Arc::get_mut(&mut r.env).unwrap();
+            env.cfg.osh.program = "osh".into();
+            env.osh_install = shell_cmd("echo no network; exit 6");
+        }
+        let screens = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut term = Terminal::new(Recording {
+            inner: TestBackend::new(120, 34),
+            screens: screens.clone(),
+        })
+        .unwrap();
+        let (tx, rx) = mpsc::channel(64);
+        let (itx, mut irx) = mpsc::unbounded_channel();
+        let run = drive(
+            &mut term,
+            rx,
+            r.env.clone(),
+            Some(StepId::OshSandboxes),
+            Then::Continue,
+            std::future::pending(),
+            Some(itx),
+        );
+        let script = async {
+            tx.send(press(KeyCode::Enter)).await.unwrap();
+            idle(&mut irx).await;
+            tx.send(press(KeyCode::Char('y'))).await.unwrap();
+            assert_eq!(idle(&mut irx).await, Row::Step(StepId::OshSandboxes));
+            drawn(&screens, "the install exited with 6").await;
+            drawn(&screens, "y try again   r check again").await;
+            tx.send(press(KeyCode::Char('q'))).await.unwrap();
+        };
+        let (end, ()) = tokio::join!(run, script);
+        assert_eq!(end.unwrap(), GuidedEnd::Quit);
+        // the pane's output is on the screen, never in the state file
+        let file = std::fs::read_to_string(r.home.join("setup-state.json")).unwrap_or_default();
+        assert!(!file.contains("no network"), "{file}");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn y_installs_claude_code_when_it_is_missing() {
+    timeout(LIMIT, async {
+        let d = tempfile::tempdir().unwrap();
+        let mut r = rig(d.path(), "exit 0");
+        std::fs::remove_file(d.path().join("bin/claude")).unwrap();
+        let local = d.path().join("local-bin");
+        Arc::get_mut(&mut r.env).unwrap().claude_install = shell_cmd(&format!(
+            "mkdir -p '{l}'; printf '#!/bin/sh\\n' > '{l}/claude'; chmod 755 '{l}/claude'",
+            l = local.display()
+        ));
+        let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        let (tx, rx) = mpsc::channel(64);
+        let (itx, mut irx) = mpsc::unbounded_channel();
+        let run = drive(
+            &mut term,
+            rx,
+            r.env.clone(),
+            Some(StepId::ClaudeCode),
+            Then::Continue,
+            std::future::pending(),
+            Some(itx),
+        );
+        let script = async {
+            tx.send(press(KeyCode::Enter)).await.unwrap();
+            assert_eq!(idle(&mut irx).await, Row::Step(StepId::ClaudeCode));
+            tx.send(press(KeyCode::Char('y'))).await.unwrap();
+            // passed: on to the first step not passed (none before it was done here)
+            assert_eq!(idle(&mut irx).await, Row::Step(StepId::OshSandboxes));
+            tx.send(press(KeyCode::Char('q'))).await.unwrap();
+        };
+        let (end, ()) = tokio::join!(run, script);
+        assert_eq!(end.unwrap(), GuidedEnd::Quit);
+        assert!(SetupState::load(&r.home).passed(StepId::ClaudeCode));
+        assert_eq!(r.env.claude_program(), Some(local.join("claude")));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn y_runs_claude_setup_token_in_the_pane_and_the_token_is_pasted() {
+    timeout(LIMIT, async {
+        let d = tempfile::tempdir().unwrap();
+        let r = rig(d.path(), "exit 0");
+        let args = d.path().join("claude-args");
+        // a stand-in that prints a token, as the real one does
+        program_in(
+            &d.path().join("bin"),
+            "claude",
+            &format!("echo \"$@\" > '{}'; echo {TOKEN}", args.display()),
+        );
+        let screens = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut term = Terminal::new(Recording {
+            inner: TestBackend::new(120, 34),
+            screens: screens.clone(),
+        })
+        .unwrap();
+        let (tx, rx) = mpsc::channel(64);
+        let (itx, mut irx) = mpsc::unbounded_channel();
+        let run = drive(
+            &mut term,
+            rx,
+            r.env.clone(),
+            Some(StepId::ClaudeAgents),
+            Then::Continue,
+            std::future::pending(),
+            Some(itx),
+        );
+        let script = async {
+            tx.send(press(KeyCode::Enter)).await.unwrap();
+            assert_eq!(idle(&mut irx).await, Row::Step(StepId::ClaudeAgents));
+            tx.send(press(KeyCode::Char('y'))).await.unwrap();
+            // it ended: the field is open under the text, the pane still on show
+            drawn(&screens, "paste only (typing is off)").await;
+            tx.send(Event::Paste(TOKEN.into())).await.unwrap();
+            tx.send(press(KeyCode::Enter)).await.unwrap();
+            assert_eq!(idle(&mut irx).await, Row::Step(StepId::OshSandboxes));
+            tx.send(press(KeyCode::Char('q'))).await.unwrap();
+        };
+        let (end, ()) = tokio::join!(run, script);
+        assert_eq!(end.unwrap(), GuidedEnd::Quit);
+        assert!(SetupState::load(&r.home).passed(StepId::ClaudeAgents));
+        assert_eq!(
+            std::fs::read_to_string(&args).unwrap().trim(),
+            "setup-token"
+        );
+        let all = screens.lock().unwrap().join("");
+        assert!(all.contains("╭ claude setup-token "), "no pane");
+        let file = std::fs::read_to_string(r.home.join("setup-state.json")).unwrap();
+        assert!(!file.contains("secretsecret"), "{file}");
     })
     .await
     .unwrap();

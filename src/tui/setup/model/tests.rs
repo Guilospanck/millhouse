@@ -50,6 +50,7 @@ fn on_token_step() -> Guided {
         (StepId::OshSandboxes, passed()),
         (StepId::OshMcp, passed()),
         (StepId::Attachments, passed()),
+        (StepId::ClaudeCode, passed()),
     ]);
     let mut g = Guided::new(&st, None, Then::OpenBoard, 7878).0;
     g.report(
@@ -58,6 +59,9 @@ fn on_token_step() -> Guided {
         rep(Outcome::NeedsYou(NeedsYou::ClaudeToken)),
         NOW,
     );
+    // the field waits for `y` (claude setup-token) or `enter` (a token the owner has)
+    assert!(!g.token_focus);
+    assert!(g.key(code(KeyCode::Enter), NOW).is_empty());
     assert!(g.token_focus);
     g
 }
@@ -170,7 +174,7 @@ fn act_wanting_osh_setup_starts_the_pane() {
         [Effect::Run(StepId::OshSandboxes, Job::Act)]
     ));
     let fx = g.report(StepId::OshSandboxes, Job::Act, rep(needs_setup()), NOW);
-    assert!(matches!(fx[..], [Effect::RunPane(StepId::OshSandboxes)]));
+    assert!(matches!(fx[..], [Effect::RunPane(PaneJob::OshSetup)]));
     assert!(g.pane_running);
 }
 
@@ -389,7 +393,7 @@ fn r_and_s_while_osh_setup_runs_start_nothing() {
     g.key(code(KeyCode::Enter), NOW);
     g.key(code(KeyCode::Enter), NOW);
     let fx = g.report(StepId::OshSandboxes, Job::Act, rep(needs_setup()), NOW);
-    assert!(matches!(fx[..], [Effect::RunPane(StepId::OshSandboxes)]));
+    assert!(matches!(fx[..], [Effect::RunPane(PaneJob::OshSetup)]));
     // The owner leaves the pane; osh setup still runs.
     g.key(
         KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL),
@@ -467,4 +471,204 @@ fn the_offset_read_at_start_wins() {
     assert_eq!(local_offset(Some(two), || Some(three)), two);
     assert_eq!(local_offset(None, || Some(three)), three);
     assert_eq!(local_offset(None, || None), UtcOffset::UTC);
+}
+
+fn install_osh() -> Outcome {
+    Outcome::NeedsYou(NeedsYou::InstallOsh {
+        with: "brew install x".into(),
+    })
+}
+
+/// Step one, after its check found no osh.
+fn on_install_osh() -> Guided {
+    let mut g = fresh();
+    g.key(code(KeyCode::Enter), NOW);
+    g.key(code(KeyCode::Enter), NOW);
+    let fx = g.report(StepId::OshSandboxes, Job::Act, rep(install_osh()), NOW);
+    // nothing runs before the owner's `y`
+    assert!(fx.is_empty());
+    assert!(!g.pane_running);
+    g
+}
+
+#[test]
+fn y_installs_osh_in_the_pane_then_osh_setup_follows() {
+    let mut g = on_install_osh();
+    let (_, keys) = g.hint();
+    assert_eq!(keys[..2], [("y", "install it"), ("r", "check again")]);
+    let fx = g.key(key('y'), NOW);
+    assert!(matches!(fx[..], [Effect::RunPane(PaneJob::InstallOsh)]));
+    assert!(g.pane_running && g.in_pane);
+    assert_eq!(g.pane_job, Some(PaneJob::InstallOsh));
+    assert!(g.hint().0[0].starts_with("keys go to osh install"));
+    with_pane(&mut g, 9);
+    let fx = g.pane_event(9, PaneEv::Exit(Some(0)));
+    assert!(matches!(
+        fx[..],
+        [Effect::Run(StepId::OshSandboxes, Job::AfterInstall)]
+    ));
+    assert_eq!(g.last_exit, Some((PaneJob::InstallOsh, Some(0))));
+    assert_eq!(*g.view(StepId::OshSandboxes), StepView::Running);
+    // osh is there now and wants its setup: it starts at once, in the same pane
+    let fx = g.report(
+        StepId::OshSandboxes,
+        Job::AfterInstall,
+        rep(needs_setup()),
+        NOW,
+    );
+    assert!(matches!(fx[..], [Effect::RunPane(PaneJob::OshSetup)]));
+    assert_eq!(g.pane_job, Some(PaneJob::OshSetup));
+    with_pane(&mut g, 10);
+    let fx = g.pane_event(10, PaneEv::Exit(Some(0)));
+    assert!(matches!(
+        fx[..],
+        [Effect::Run(StepId::OshSandboxes, Job::AfterPane)]
+    ));
+}
+
+#[test]
+fn a_failed_install_keeps_y_and_r() {
+    let mut g = on_install_osh();
+    g.key(key('y'), NOW);
+    with_pane(&mut g, 4);
+    g.pane_event(4, PaneEv::Exit(Some(3)));
+    assert_eq!(g.last_exit, Some((PaneJob::InstallOsh, Some(3))));
+    let fx = g.report(
+        StepId::OshSandboxes,
+        Job::AfterInstall,
+        rep(install_osh()),
+        NOW,
+    );
+    assert!(fx.is_empty(), "nothing recorded: {fx:?}");
+    assert!(matches!(
+        g.view(StepId::OshSandboxes),
+        StepView::NeedsYou(NeedsYou::InstallOsh { .. })
+    ));
+    let fx = g.key(key('r'), NOW);
+    assert!(matches!(
+        fx[..],
+        [Effect::Run(StepId::OshSandboxes, Job::Act)]
+    ));
+    g.report(StepId::OshSandboxes, Job::Act, rep(install_osh()), NOW);
+    let fx = g.key(key('y'), NOW);
+    assert!(matches!(fx[..], [Effect::RunPane(PaneJob::InstallOsh)]));
+    assert_eq!(g.last_exit, None);
+}
+
+#[test]
+fn y_while_the_pane_runs_starts_nothing() {
+    let mut g = on_install_osh();
+    g.key(key('y'), NOW);
+    g.key(
+        KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL),
+        NOW,
+    );
+    assert!(!g.in_pane && g.pane_running);
+    assert!(g.key(key('y'), NOW).is_empty());
+    assert_eq!(
+        g.flash.as_deref(),
+        Some("osh install is still running: enter goes back to it")
+    );
+    // enter goes back into it
+    assert!(g.key(code(KeyCode::Enter), NOW).is_empty());
+    assert!(g.in_pane);
+}
+
+#[test]
+fn y_on_a_step_with_nothing_to_install_does_nothing() {
+    let mut g = fresh();
+    assert!(g.key(key('y'), NOW).is_empty());
+    g.key(code(KeyCode::Enter), NOW);
+    assert!(g.key(key('y'), NOW).is_empty());
+    assert!(!g.pane_running);
+}
+
+#[test]
+fn y_installs_claude_code_and_its_check_passes_the_step() {
+    let st = state(&[
+        (StepId::OshSandboxes, passed()),
+        (StepId::OshMcp, passed()),
+        (StepId::Attachments, passed()),
+    ]);
+    let mut g = Guided::new(&st, None, Then::OpenBoard, 7878).0;
+    assert_eq!(g.current, Row::Step(StepId::ClaudeCode));
+    let fx = g.key(code(KeyCode::Enter), NOW);
+    assert!(matches!(
+        fx[..],
+        [Effect::Run(StepId::ClaudeCode, Job::Act)]
+    ));
+    g.report(
+        StepId::ClaudeCode,
+        Job::Act,
+        rep(Outcome::NeedsYou(NeedsYou::InstallClaude {
+            with: "curl x | bash".into(),
+        })),
+        NOW,
+    );
+    let fx = g.key(key('y'), NOW);
+    assert!(matches!(fx[..], [Effect::RunPane(PaneJob::InstallClaude)]));
+    with_pane(&mut g, 2);
+    let fx = g.pane_event(2, PaneEv::Exit(Some(0)));
+    assert!(matches!(
+        fx[..],
+        [Effect::Run(StepId::ClaudeCode, Job::AfterInstall)]
+    ));
+    let fx = g.report(
+        StepId::ClaudeCode,
+        Job::AfterInstall,
+        rep(Outcome::Passed { note: None }),
+        NOW,
+    );
+    assert!(matches!(
+        fx[..],
+        [Effect::Record(
+            StepId::ClaudeCode,
+            Some(StepResult::Passed { .. })
+        )]
+    ));
+    assert_eq!(g.current, Row::Step(StepId::ClaudeAgents));
+}
+
+#[test]
+fn y_runs_claude_setup_token_and_its_end_opens_the_field() {
+    let st = state(&[
+        (StepId::OshSandboxes, passed()),
+        (StepId::OshMcp, passed()),
+        (StepId::Attachments, passed()),
+        (StepId::ClaudeCode, passed()),
+    ]);
+    let mut g = Guided::new(&st, None, Then::OpenBoard, 7878).0;
+    g.report(
+        StepId::ClaudeAgents,
+        Job::Act,
+        rep(Outcome::NeedsYou(NeedsYou::ClaudeToken)),
+        NOW,
+    );
+    let (_, keys) = g.hint();
+    assert_eq!(
+        keys[..2],
+        [
+            ("y", "run claude setup-token"),
+            ("enter", "paste the token")
+        ]
+    );
+    let fx = g.key(key('y'), NOW);
+    assert!(matches!(fx[..], [Effect::RunPane(PaneJob::SetupToken)]));
+    assert!(g.in_pane && !g.token_focus);
+    with_pane(&mut g, 3);
+    // the pane's output is only drawn; its end runs no check, it opens the field
+    let fx = g.pane_event(3, PaneEv::Exit(Some(0)));
+    assert!(fx.is_empty(), "{fx:?}");
+    assert!(g.token_focus && !g.in_pane);
+    assert!(
+        g.pane.is_some(),
+        "the ended pane stays on show to copy from"
+    );
+    g.paste("sk-ant-oat01-abc");
+    let fx = g.key(code(KeyCode::Enter), NOW);
+    assert!(matches!(fx[..], [Effect::StoreToken(_)]));
+    assert!(
+        g.pane.is_none(),
+        "the pane that showed the token is dropped"
+    );
 }
