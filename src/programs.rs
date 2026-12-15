@@ -5,13 +5,6 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// Homebrew's `bin` folders: Apple silicon, Intel macOS, Linux.
-pub const BREW_BINS: [&str; 3] = [
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-    "/home/linuxbrew/.linuxbrew/bin",
-];
-
 /// The folders a program is looked for in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Places {
@@ -28,14 +21,24 @@ impl Places {
     }
 
     /// `path`, then `<home>/.local/bin` (osh's and Claude Code's installers put their
-    /// program there), then Homebrew's folders.
+    /// program there), then the folder of the real `brew` file when `brew` is on `path`
+    /// (Homebrew links what it installs there; the `brew` on `path` may be a link to it).
     pub fn from_env(path: Option<OsString>, home: Option<OsString>) -> Places {
-        let mut fallbacks = Vec::new();
+        let mut places = Places {
+            path,
+            fallbacks: Vec::new(),
+        };
         if let Some(h) = home.filter(|h| !h.is_empty()) {
-            fallbacks.push(PathBuf::from(h).join(".local/bin"));
+            places.fallbacks.push(PathBuf::from(h).join(".local/bin"));
         }
-        fallbacks.extend(BREW_BINS.iter().map(PathBuf::from));
-        Places { path, fallbacks }
+        if let Some(dir) = places
+            .on_path(Path::new("brew"))
+            .and_then(|b| std::fs::canonicalize(b).ok())
+            .and_then(|b| b.parent().map(Path::to_path_buf))
+        {
+            places.fallbacks.push(dir);
+        }
+        places
     }
 
     /// `PATH` alone, no fallbacks.
@@ -149,12 +152,22 @@ mod tests {
     }
 
     #[test]
-    fn from_env_lists_local_bin_then_homebrew() {
+    fn from_env_lists_local_bin_then_the_real_folder_of_brew() {
+        let d = tempfile::tempdir().unwrap();
         let p = Places::from_env(Some("/x".into()), Some("/home/me".into()));
-        assert_eq!(p.fallbacks[0], PathBuf::from("/home/me/.local/bin"));
-        assert_eq!(&p.fallbacks[1..], BREW_BINS.map(PathBuf::from).as_slice());
-        assert!(Places::from_env(None, Some("".into())).fallbacks.len() == BREW_BINS.len());
+        assert_eq!(p.fallbacks, [PathBuf::from("/home/me/.local/bin")]);
+        assert!(Places::from_env(None, Some("".into())).fallbacks.is_empty());
         assert_eq!(p.path_only().fallbacks, Vec::<PathBuf>::new());
+        // `brew` on PATH is a link into Homebrew's own bin folder, which is not on PATH
+        let real = program(&d.path().join("homebrew/bin"), "brew");
+        let links = d.path().join("links");
+        std::fs::create_dir_all(&links).unwrap();
+        std::os::unix::fs::symlink(&real, links.join("brew")).unwrap();
+        let p = Places::from_env(Some(links.into_os_string()), None);
+        assert_eq!(
+            p.fallbacks,
+            [real.parent().unwrap().canonicalize().unwrap()]
+        );
     }
 
     #[test]

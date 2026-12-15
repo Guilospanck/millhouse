@@ -86,7 +86,8 @@ pub struct OshConfig {
     pub token_file: PathBuf,
     /// The `osh` program, looked up on `PATH` unless it has a folder part. A bare name that
     /// is not on `PATH` is looked for where osh's installer and Homebrew put it
-    /// (`~/.local/bin`, Homebrew's `bin`): `load_or_init` gives that file's path.
+    /// (`~/.local/bin`, the folder of the real `brew`): `load_or_init` gives that file's
+    /// path.
     pub program: PathBuf,
     /// Install the owner's agent setup into a sandbox when it is created or reused.
     pub agent_sync: bool,

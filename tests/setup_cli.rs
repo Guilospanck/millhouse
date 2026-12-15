@@ -72,6 +72,8 @@ fn cmd(r: &Rig, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_millhouse"));
     c.args(args)
         .env("MILLHOUSE_HOME", r.home.path())
+        // so `~/.local/bin`, where millhouse also looks for osh, is the rig's own
+        .env("HOME", r.home.path())
         .env("PATH", format!("{}:/usr/bin:/bin", r.bin.path().display()))
         .stdin(Stdio::null());
     c
@@ -122,7 +124,7 @@ fn plain_millhouse_without_a_terminal_says_what_is_missing() {
     assert_eq!(o.status.code(), Some(1), "{}", err(&o));
     assert_eq!(
         err(&o),
-        "setup isn't finished: osh sandboxes (osh is not installed)\nrun: millhouse setup (in a terminal)\n"
+        "setup isn't finished: osh sandboxes (osh is not installed)\nrun: millhouse setup (in a terminal: it installs what is missing and asks first)\n"
     );
 }
 
@@ -156,7 +158,7 @@ fn gated_commands_refuse_without_setup() {
         assert_eq!(o.status.code(), Some(1), "{args:?}: {}", err(&o));
         assert_eq!(
             err(&o),
-            "setup isn't finished: osh sandboxes (not done yet)\nrun: millhouse setup (in a terminal)\n",
+            "setup isn't finished: osh sandboxes (not done yet)\nrun: millhouse setup (in a terminal: it installs what is missing and asks first)\n",
             "{args:?}"
         );
         assert!(out(&o).is_empty(), "{args:?}: {}", out(&o));
@@ -356,7 +358,7 @@ fn tui_for_another_computer_checks_this_macs_setup() {
     assert_eq!(o.status.code(), Some(1), "{}", err(&o));
     assert_eq!(
         err(&o),
-        "setup isn't finished: osh sandboxes (osh is not installed)\nrun: millhouse setup (in a terminal)\n"
+        "setup isn't finished: osh sandboxes (osh is not installed)\nrun: millhouse setup (in a terminal: it installs what is missing and asks first)\n"
     );
     assert!(out(&o).is_empty(), "{}", out(&o));
     assert!(!r.home.path().join("serve.log").exists());
