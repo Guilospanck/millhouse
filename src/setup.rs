@@ -580,11 +580,45 @@ fn check_server(cfg: &Config, shell: &dyn Shell, opts: &SetupOpts) -> Check {
         }
         Ok(_) => {}
     }
-    match server_state(cfg, shell) {
+    match server_on_soon(cfg, shell) {
         Ok(true) => Check::fixed(N),
-        Ok(false) => Check::failed(N, "osh's MCP server is still off after `osh mcp start`"),
+        Ok(false) => Check::failed(N, still_off()),
         Err(e) => Check::failed(N, e),
     }
+}
+
+/// How often, and how long apart, `osh mcp status` is asked after `osh mcp start`: the
+/// service is up a moment before the server has written the state file `status` reads.
+const START_TRIES: u32 = 30;
+const PAUSE_MS: u64 = 500;
+const START_PAUSE: std::time::Duration = if cfg!(test) {
+    std::time::Duration::ZERO
+} else {
+    std::time::Duration::from_millis(PAUSE_MS)
+};
+
+/// Whether the server says it is on within `START_TRIES` asks.
+fn server_on_soon(cfg: &Config, shell: &dyn Shell) -> Result<bool, String> {
+    for i in 0..START_TRIES {
+        if i > 0 {
+            std::thread::sleep(START_PAUSE);
+        }
+        if server_state(cfg, shell)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The failure after the wait, with where the service's log is.
+fn still_off() -> String {
+    let secs = u64::from(START_TRIES - 1) * PAUSE_MS / 1000;
+    let log = if cfg!(target_os = "linux") {
+        "; its log: journalctl --user -u osh-mcp.service -n 30 --no-pager"
+    } else {
+        ""
+    };
+    format!("osh's MCP server is still off {secs} s after `osh mcp start`{log}")
 }
 
 /// The server is up; is it older than the installed osh? After a `brew upgrade` the old

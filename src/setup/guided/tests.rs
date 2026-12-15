@@ -297,24 +297,47 @@ async fn osh_mcp_act_starts_and_saves_the_token() {
 }
 
 #[tokio::test]
-async fn osh_mcp_still_off_fails_with_todays_text() {
+async fn osh_mcp_still_off_fails_after_the_wait() {
     let d = tempfile::tempdir().unwrap();
     let r = rig(d.path(), good_options());
     r.shell.script("mcp status", vec![off(), off()]);
     r.shell.script("mcp start --yes", vec![out(0, "")]);
     let rep = act(&r.env, StepId::OshMcp).await;
-    assert_eq!(
-        rep.outcome,
-        Outcome::Failed("osh's MCP server is still off after `osh mcp start`".into())
+    let Outcome::Failed(why) = &rep.outcome else {
+        panic!("not failed: {:?}", rep.outcome)
+    };
+    assert!(
+        why.starts_with("osh's MCP server is still off 14 s after `osh mcp start`"),
+        "{why}"
     );
+    if cfg!(target_os = "linux") {
+        assert!(
+            why.contains("journalctl --user -u osh-mcp.service"),
+            "{why}"
+        );
+    }
+    // The 30 asks after the start are one entry with a count.
     assert_eq!(
         ran(&rep),
         [
             ("osh mcp status", "MCP server: off"),
             ("osh mcp start --yes", ""),
-            ("osh mcp status", "MCP server: off"),
+            ("osh mcp status", "MCP server: off (asked 30 times)"),
         ]
     );
+}
+
+#[tokio::test]
+async fn osh_mcp_off_twice_then_on_passes() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rig(d.path(), good_options());
+    // The first ask (before the start) and two after it say off; then it is on.
+    r.shell
+        .script("mcp status", vec![off(), off(), off(), on()]);
+    r.shell.script("mcp start --yes", vec![out(0, "")]);
+    r.shell.script("mcp token", vec![out(0, "s3cr3t\n")]);
+    let rep = act(&r.env, StepId::OshMcp).await;
+    assert_eq!(rep.outcome, Outcome::Passed { note: None });
 }
 
 #[tokio::test]

@@ -75,7 +75,7 @@ The MCP tool `add_attachment` takes the file either as `content_base64`, which w
   - It refuses a `tickets_dir` that is `/`, your home folder or not a folder. When `tickets_dir` is under `/tmp` it warns that macOS empties that folder and suggests a persistent one (it does not change the config).
 - Both print the note: agents running in osh keep running (their sandboxes and tmux sessions were not stopped).
 - `just purge [--dry-run] [--yes]` (`scripts/purge`, runs from a checkout) removes millhouse from the machine, however it was installed. It lists what it found, asks `[y/N]` (no terminal: refuses with exit 2 unless `--yes`), then:
-  - stops the server (`millhouse stop`, then SIGTERM and SIGKILL to a `millhouse serve` still on the configured port);
+  - stops every `millhouse serve` of your user (`millhouse stop`, then SIGTERM and, after 10 s, SIGKILL to the pid in `serve.lock`, the listener on the configured port and any other process whose command line is `millhouse ... serve`), millhouse's ssh tunnels to other computers (`ssh -N ... -L <tmp>/mh-XXXXXX/s:127.0.0.1:<port>`, nothing else), and osh's MCP server (`osh mcp stop --yes`; osh's gateways and sandboxes other than millhouse's are left alone; skipped when osh is missing or the server is off);
   - removes the program: `brew uninstall millhouse`, `cargo uninstall millhouse`, and the copy in `~/.local/bin` or `$MILLHOUSE_BIN_DIR` (install.sh);
   - runs `claude mcp remove --scope user millhouse`;
   - in osh: deletes the `mh-*` sandboxes, removes the GitHub token secrets millhouse stored (those in `github-tokens.toml`, and `MILLHOUSE_GITHUB_TOKEN`), and takes millhouse's shares folders out of `mcp.share_roots`;

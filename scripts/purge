@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Remove everything millhouse put on this machine, however it was installed:
-#   - the running server (and the ssh tunnels it holds),
+#   - every running `millhouse serve` of this user (the pid in serve.lock, the one on the
+#     configured port, any other verified one), millhouse's ssh tunnels to other computers,
+#     and osh's MCP server (`osh mcp stop`: millhouse setup started it; osh's gateways and
+#     sandboxes other than millhouse's are left alone),
 #   - the program: Homebrew's formula, install.sh's copy (~/.local/bin or $MILLHOUSE_BIN_DIR),
 #     `cargo install`'s copy (~/.cargo/bin),
 #   - Claude's MCP registration (`claude mcp remove --scope user millhouse`),
@@ -74,19 +77,47 @@ command -v brew >/dev/null && brew list --formula millhouse >/dev/null 2>&1 && b
 cargo_crate=0
 command -v cargo >/dev/null && cargo install --list 2>/dev/null | grep -q '^millhouse v' && cargo_crate=1
 
+# This user's processes, "pid command" per line (Linux and macOS).
+procs=$(ps -U "$(id -un)" -o pid= -o command= 2>/dev/null || true)
+me=$$
+
+# Every `millhouse ... serve` process of this user: the pid in serve.lock, the listener on the
+# port and any other one (left from an earlier install, say), each checked by its command line.
+# A process is only taken when its program is a file named `millhouse` and it has the word
+# `serve`; this script and its parents never are.
 server_pids=()
-for pid in $(lsof -nP -t -iTCP:"$port" -sTCP:LISTEN 2>/dev/null || true); do
-    case "$(ps -o command= -p "$pid" 2>/dev/null)" in
-        *millhouse*serve*) server_pids+=("$pid") ;;
-        *) ;;
-    esac
-done
+is_serve() { printf '%s\n' "$1" | grep -qE '(^|/)millhouse( [^ ]+)* serve( |$)'; }
+add_server() {
+    local pid=$1 cmd
+    [ -n "$pid" ] && [ "$pid" != "$me" ] && [ "$pid" != "$PPID" ] || return 0
+    case " ${server_pids[*]+"${server_pids[*]}"} " in *" $pid "*) return 0 ;; esac
+    cmd=$(printf '%s\n' "$procs" | awk -v p="$pid" '$1 == p { sub(/^[ \t]*[0-9]+[ \t]+/, ""); print; exit }')
+    is_serve "$cmd" && server_pids+=("$pid")
+    return 0
+}
+lock_pid=
+[ -r "$home/serve.lock" ] && lock_pid=$(tr -dc '0-9' <"$home/serve.lock" | head -c 10)
+add_server "$lock_pid"
+for pid in $(lsof -nP -t -iTCP:"$port" -sTCP:LISTEN 2>/dev/null || true); do add_server "$pid"; done
+for pid in $(printf '%s\n' "$procs" | awk '{print $1}'); do add_server "$pid"; done
+
+# millhouse's ssh tunnels (src/computers/tunnel.rs): `ssh -N ... -o StreamLocalBindUnlink=yes
+# -L <tmp>/mh-XXXXXX/s:127.0.0.1:<port> <target>`. Nothing else is taken.
+tunnel_pids=()
+tunnel_re='(^|/)ssh -N .*StreamLocalBindUnlink=yes .*-L [^ ]*/mh-[^ /]+/s:127\.0\.0\.1:[0-9]+ '
+while read -r pid cmd; do
+    [ -n "$pid" ] || continue
+    printf '%s\n' "$cmd" | grep -qE "$tunnel_re" && tunnel_pids+=("$pid")
+done <<<"$procs"
 
 claude_reg=0
 command -v claude >/dev/null && limit 20 claude mcp get millhouse >/dev/null 2>&1 && claude_reg=1
 
 have_osh=0
 command -v osh >/dev/null && have_osh=1
+# osh's MCP server is on: millhouse setup started it (`osh mcp start`); osh stops it itself.
+osh_mcp_on=0
+[ "$have_osh" = 1 ] && limit 15 osh mcp status </dev/null 2>/dev/null | grep -q 'MCP server: on' && osh_mcp_on=1
 sandboxes=()
 secrets=()
 roots=
@@ -113,7 +144,9 @@ dirs=()
 n=0
 item() { echo "  - $*"; n=$((n + 1)); }
 echo "millhouse purge will remove:"
-for p in "${server_pids[@]+"${server_pids[@]}"}"; do item "the server on port $port (pid $p)"; done
+for p in "${server_pids[@]+"${server_pids[@]}"}"; do item "the millhouse server (pid $p; port $port)"; done
+for p in "${tunnel_pids[@]+"${tunnel_pids[@]}"}"; do item "millhouse's ssh tunnel to another computer (pid $p)"; done
+[ "$osh_mcp_on" = 1 ] && item "osh's MCP server (osh mcp stop --yes; osh's gateways and sandboxes other than millhouse's are left alone)"
 [ "$brew_formula" = 1 ] && item "the Homebrew formula (brew uninstall millhouse)"
 [ "$cargo_crate" = 1 ] && item "the cargo install (cargo uninstall millhouse)"
 for b in "${bins[@]+"${bins[@]}"}"; do item "$b"; done
@@ -124,6 +157,7 @@ for s in "${secrets[@]+"${secrets[@]}"}"; do item "osh secret $s"; done
 [ -e "$home" ] && item "$home (config, tokens, playbooks: everything in it)"
 [ -e "$legacy" ] && item "$legacy (an old millhouse folder)"
 [ -n "$outside_tickets" ] && item "$outside_tickets (the tickets folder from config.toml)"
+[ "$have_osh" = 0 ] && echo "  (osh is not installed: its MCP server is not stopped)"
 if [ "$n" = 0 ]; then
     echo "  nothing: millhouse is not on this machine."
     exit 0
@@ -159,16 +193,25 @@ for b in "${bins[@]+"${bins[@]}"}" "$(command -v millhouse 2>/dev/null)"; do
     [ -n "$b" ] && [ -x "$b" ] && { stopper=$b; break; }
 done
 [ -n "$stopper" ] && [ -e "$home" ] && limit 30 "$stopper" stop </dev/null >/dev/null 2>&1
+# TERM, then KILL after 10 s, to a pid we verified above.
+stop_pid() {
+    local pid=$1
+    kill -0 "$pid" 2>/dev/null || return 0
+    kill -TERM "$pid" 2>/dev/null
+    for _ in $(seq 1 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null
+    kill -0 "$pid" 2>/dev/null && { echo "failed: pid $pid is still running" >&2; failed=1; }
+    return 0
+}
 if [ "${#server_pids[@]}" -gt 0 ]; then
-    for pid in "${server_pids[@]}"; do
-        kill -0 "$pid" 2>/dev/null || continue
-        kill -TERM "$pid" 2>/dev/null
-        for _ in $(seq 1 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
-        kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null
-        kill -0 "$pid" 2>/dev/null && { echo "failed: server pid $pid is still running" >&2; failed=1; }
-    done
+    for pid in "${server_pids[@]}"; do stop_pid "$pid"; done
     echo "stopped the server"
 fi
+if [ "${#tunnel_pids[@]}" -gt 0 ]; then
+    for pid in "${tunnel_pids[@]}"; do stop_pid "$pid"; done
+    echo "stopped millhouse's ssh tunnels"
+fi
+[ "$osh_mcp_on" = 1 ] && run limit 60 osh mcp stop --yes </dev/null >/dev/null && echo "stopped osh's MCP server"
 
 [ "$claude_reg" = 1 ] && run limit 30 claude mcp remove --scope user millhouse >/dev/null && echo "removed Claude's MCP registration"
 

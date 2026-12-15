@@ -390,7 +390,7 @@ fn not_yet() -> Outcome {
 /// A `Shell` that keeps a `Ran` for every call.
 struct Recorder<'a> {
     inner: &'a dyn Shell,
-    ran: RefCell<Vec<Ran>>,
+    ran: RefCell<Vec<(Ran, u32)>>,
 }
 
 impl<'a> Recorder<'a> {
@@ -403,7 +403,17 @@ impl<'a> Recorder<'a> {
     fn report(self, outcome: Outcome) -> Report {
         Report {
             outcome,
-            ran: self.ran.into_inner(),
+            ran: self
+                .ran
+                .into_inner()
+                .into_iter()
+                .map(|(mut r, n)| {
+                    if n > 1 {
+                        r.note = format!("{} (asked {n} times)", r.note).trim().to_string();
+                    }
+                    r
+                })
+                .collect(),
         }
     }
 }
@@ -430,10 +440,17 @@ impl Shell for Recorder<'_> {
                 }
             }
         };
-        self.ran.borrow_mut().push(Ran {
+        let ran = Ran {
             cmd: format!("osh {}", args.join(" ")),
             note,
-        });
+        };
+        // The same ask with the same answer, again and again (the wait for the MCP server),
+        // is one entry with a count.
+        let mut all = self.ran.borrow_mut();
+        match all.last_mut() {
+            Some((last, n)) if *last == ran => *n += 1,
+            _ => all.push((ran, 1)),
+        }
         r
     }
 }
