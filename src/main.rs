@@ -1267,7 +1267,7 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
     let status = RunnerStatus::default();
     // Claude's rate limit windows: read every 5 minutes with `claude -p /usage`, served by the board.
     let usage = millhouse::usage::Usage::open(&home);
-    millhouse::usage::spawn_poller(usage.clone(), "claude".to_string(), home.clone());
+    millhouse::usage::spawn_poller(usage.clone(), home.clone());
     let usage = Some(usage);
     // The owner's agent setup, installed into each sandbox; off when `agent_sync` is false.
     // Kept whole so `Projects` can take a clone too.
@@ -1530,7 +1530,13 @@ async fn run_main() -> ExitCode {
             claude,
             osh,
             command,
-        } => mcp(&claude, &osh, command),
+        } => {
+            // A bare name not on PATH runs from where its installer put it (`~/.local/bin`).
+            let places = millhouse::programs::Places::real();
+            let claude = places.locate(Path::new(&claude)).display().to_string();
+            let osh = places.locate(Path::new(&osh)).display().to_string();
+            mcp(&claude, &osh, command)
+        }
         Command::Playbook {
             command:
                 PlaybookCmd::Show {

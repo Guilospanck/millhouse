@@ -181,13 +181,19 @@ async fn read(program: &str, home: &Path) -> Result<Vec<Window>, String> {
 
 /// Read now and then every [`POLL`], for the life of the process. A failure is logged once
 /// (until the message changes) and leaves the previous reading.
-pub fn spawn_poller(usage: Usage, program: String, home: PathBuf) {
+pub fn spawn_poller(usage: Usage, home: PathBuf) {
     tokio::spawn(async move {
         let mut last_error = None;
         let mut tick = tokio::time::interval(POLL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
+            // Found again each time: the setup may install `claude` into `~/.local/bin`
+            // after the server started, and that folder may not be on its PATH.
+            let program = crate::programs::Places::real()
+                .locate(std::path::Path::new("claude"))
+                .display()
+                .to_string();
             let r = read(&program, &home).await.and_then(|windows| {
                 usage
                     .store(Reading {

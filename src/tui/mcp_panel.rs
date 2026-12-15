@@ -312,6 +312,18 @@ fn read_status(o: Outcome) -> BlockState {
     }
 }
 
+/// `c`'s osh program: on this computer a bare name not on PATH is run from where osh's
+/// installer put it (`~/.local/bin`); another computer's is left to that computer's shell.
+fn local_osh(c: &Computer) -> String {
+    match c.ssh {
+        None => crate::programs::Places::real()
+            .locate(std::path::Path::new(&c.osh))
+            .display()
+            .to_string(),
+        Some(_) => c.osh.clone(),
+    }
+}
+
 /// Run one job of the panel on `c`. A status gives `Msg::McpStatus` (without calls: the
 /// loop adds them for the board's computer); an action gives `Msg::Done`.
 pub async fn run_job(c: &Computer, what: McpWhat, limits: &Limits) -> Msg {
@@ -363,13 +375,13 @@ pub async fn run_job(c: &Computer, what: McpWhat, limits: &Limits) -> Msg {
         }
         McpWhat::OshStart => {
             let o = r
-                .run(&c.osh, &["mcp", "start", "--yes"], limits.action)
+                .run(&local_osh(c), &["mcp", "start", "--yes"], limits.action)
                 .await;
             done(note(o, "osh", "osh mcp started"))
         }
         McpWhat::OshStop => {
             let o = r
-                .run(&c.osh, &["mcp", "stop", "--yes"], limits.action)
+                .run(&local_osh(c), &["mcp", "stop", "--yes"], limits.action)
                 .await;
             done(note(o, "osh", "osh mcp stopped"))
         }

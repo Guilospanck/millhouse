@@ -21,8 +21,8 @@ impl Places {
     }
 
     /// `path`, then `<home>/.local/bin` (osh's and Claude Code's installers put their
-    /// program there), then the folder of the real `brew` file when `brew` is on `path`
-    /// (Homebrew links what it installs there; the `brew` on `path` may be a link to it).
+    /// program there), then Homebrew's `bin` when `brew` is on `path` (the `brew` on `path`
+    /// may be a link from elsewhere; see [`brew_bin`]).
     pub fn from_env(path: Option<OsString>, home: Option<OsString>) -> Places {
         let mut places = Places {
             path,
@@ -34,7 +34,7 @@ impl Places {
         if let Some(dir) = places
             .on_path(Path::new("brew"))
             .and_then(|b| std::fs::canonicalize(b).ok())
-            .and_then(|b| b.parent().map(Path::to_path_buf))
+            .and_then(|b| brew_bin(&b))
         {
             places.fallbacks.push(dir);
         }
@@ -79,6 +79,20 @@ impl Places {
             .map(|d| d.join(program))
             .find(|p| p.is_file())
     }
+}
+
+/// The `bin` folder Homebrew links what it installs into, from the real `brew` file:
+/// `<prefix>/bin/brew` (Apple silicon: `/opt/homebrew/bin/brew`) gives `<prefix>/bin`;
+/// `<prefix>/Homebrew/bin/brew` (Intel macOS: `/usr/local/Homebrew`, Linux:
+/// `/home/linuxbrew/.linuxbrew/Homebrew`) gives `<prefix>/bin` too.
+pub fn brew_bin(real_brew: &Path) -> Option<PathBuf> {
+    let repo = real_brew.parent()?.parent()?;
+    let prefix = if repo.file_name().is_some_and(|n| n == "Homebrew") {
+        repo.parent()?
+    } else {
+        repo
+    };
+    Some(prefix.join("bin"))
 }
 
 fn has_folder(program: &Path) -> bool {
@@ -167,6 +181,23 @@ mod tests {
         assert_eq!(
             p.fallbacks,
             [real.parent().unwrap().canonicalize().unwrap()]
+        );
+    }
+
+    #[test]
+    fn brew_bin_is_the_prefix_bin_on_every_layout() {
+        let b = |p: &str| brew_bin(Path::new(p)).unwrap();
+        assert_eq!(
+            b("/opt/homebrew/bin/brew"),
+            PathBuf::from("/opt/homebrew/bin")
+        );
+        assert_eq!(
+            b("/usr/local/Homebrew/bin/brew"),
+            PathBuf::from("/usr/local/bin")
+        );
+        assert_eq!(
+            b("/home/linuxbrew/.linuxbrew/Homebrew/bin/brew"),
+            PathBuf::from("/home/linuxbrew/.linuxbrew/bin")
         );
     }
 
