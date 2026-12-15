@@ -600,7 +600,13 @@ fn port_in_use_by_another_program_reports_the_log_reason() {
     let reason = v["reason"].as_str().unwrap();
     assert!(!reason.is_empty());
     let log = std::fs::read_to_string(r.home.path().join("serve.log")).unwrap();
-    assert!(log.contains(reason), "{reason} not in {log}");
+    // the log's last line, then who holds the port
+    let last = log.lines().rev().find(|l| !l.trim().is_empty()).unwrap();
+    assert!(
+        reason.starts_with(last),
+        "{reason} does not start with {last}"
+    );
+    assert!(reason.contains("not by millhouse"), "{reason}");
     assert!(!reason.contains(SERVE_TOKEN));
     let ps = Command::new("ps")
         .args(["-axo", "command"])
