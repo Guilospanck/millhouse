@@ -5,7 +5,7 @@
 
 pub const SSH_GUIDE: &[&str] = &[
     "## On the other computer (the one you add)",
-    "1. Turn on Remote Login: System Settings > General > Sharing > Remote Login. On Linux: install and start openssh-server.",
+    "1. Make sure Remote Login is on (it is off by default on a Mac): System Settings > General > Sharing > Remote Login. Check with `sudo systemsetup -getremotelogin`. On Linux: install and start openssh-server.",
     "2. Note its user and address: `whoami` and `hostname` (for example me and mini.local).",
     "3. Install millhouse there, then run `millhouse serve --detach` once: it makes the server token and starts the server.",
     "4. Install claude and osh there too, so its agents can run.",
