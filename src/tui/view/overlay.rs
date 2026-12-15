@@ -70,14 +70,11 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
                 .map(|l| Line::styled(l, theme::fg(theme::FAILED)))
                 .collect();
             v.push(Line::raw(""));
-            v.push(Line::styled(
-                if *confirm_discard {
-                    "discard your edits? y/n"
-                } else {
-                    "enter/r reopen the editor  d discard  esc discard…"
-                },
-                theme::faint(),
-            ));
+            v.push(keys_line(if *confirm_discard {
+                "discard your edits? y/n"
+            } else {
+                "enter/r reopen the editor  d discard  esc discard…"
+            }));
             (format!("playbook not saved ({project})"), v)
         }
         Overlay::Keys => (
@@ -90,7 +87,7 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
                         Span::styled((*d).to_string(), theme::text()),
                     ])
                 })
-                .chain([Line::styled("any key closes", theme::faint())])
+                .chain([keys_line("any key closes")])
                 .collect(),
         ),
         Overlay::Search(s) => (
@@ -110,13 +107,10 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
             if b.sending {
                 rest.push(Line::styled("sending…", theme::faint()));
             }
-            rest.push(Line::styled(
-                format!(
-                    "enter sends · {} new line · esc normal mode · esc again closes",
-                    newline_key(app.shift_enter)
-                ),
-                theme::faint(),
-            ));
+            rest.push(keys_line(&format!(
+                "enter sends · {} new line · esc normal mode · esc again closes",
+                newline_key(app.shift_enter)
+            )));
             // The question and choices wrap to the box and get what room the rest leaves.
             let room = (f.area().height.saturating_sub(2) as usize).saturating_sub(rest.len());
             let mut v = question_lines(b, text_w(f.area()), room.max(1));
@@ -395,7 +389,7 @@ fn remove_tail(b: &RemoveBox, app: &App, w: usize) -> Vec<Line<'static>> {
             for l in wrap_hard(&prompt, w, "") {
                 v.push(Line::styled(l, style));
             }
-            v.push(Line::styled("enter removes · esc cancels", theme::faint()));
+            v.push(keys_line("enter removes · esc cancels"));
         }
         RemoveState::Removing => {
             let steps = [
@@ -420,16 +414,13 @@ fn remove_tail(b: &RemoveBox, app: &App, w: usize) -> Vec<Line<'static>> {
                 };
                 v.push(Line::styled(format!("{mark} {}", s.label()), style));
             }
-            v.push(Line::styled(
-                "esc closes; the removal goes on",
-                theme::faint(),
-            ));
+            v.push(keys_line("esc closes; the removal goes on"));
         }
         RemoveState::Failed(m) => {
             for l in wrap_hard(m, w, "") {
                 v.push(Line::styled(l, theme::fg(theme::FAILED)));
             }
-            v.push(Line::styled("any key closes", theme::faint()));
+            v.push(keys_line("any key closes"));
         }
     }
     v
@@ -462,10 +453,7 @@ fn token_lines(b: &TokenBox, w: usize) -> Vec<Line<'static>> {
             }
         }
     }
-    v.push(Line::styled(
-        "o opens the page · paste only (typing is off) · backspace clears · enter stores · esc cancels",
-        theme::faint(),
-    ));
+    v.push(keys_line("o opens the page · paste only (typing is off) · backspace clears · enter stores · esc cancels"));
     v
 }
 
@@ -532,7 +520,7 @@ fn claude_token_lines(b: &ClaudeTokenBox, app: &App, w: usize) -> Vec<Line<'stat
     } else {
         "r checks again · esc closes"
     };
-    v.push(Line::styled(keys, theme::faint()));
+    v.push(keys_line(keys));
     v
 }
 
@@ -546,7 +534,7 @@ fn image_lines(b: &ImageBox, w: usize, room: usize) -> Vec<Line<'static>> {
         }
     }
     match &b.phase {
-        ImagePhase::Choosing => foot.push(Line::styled(b.hint(), theme::faint())),
+        ImagePhase::Choosing => foot.push(keys_line(&b.hint())),
         ImagePhase::Armed { .. } => {
             for l in b.armed_lines() {
                 let style = if l.starts_with("> ") {
@@ -558,7 +546,7 @@ fn image_lines(b: &ImageBox, w: usize, room: usize) -> Vec<Line<'static>> {
                     foot.push(Line::styled(row, style));
                 }
             }
-            foot.push(Line::styled(b.hint(), theme::faint()));
+            foot.push(keys_line(&b.hint()));
         }
         ImagePhase::Sending(a) => foot.push(Line::styled(format!("sending {a}…"), theme::faint())),
         ImagePhase::Sent(lines) => {
@@ -567,7 +555,7 @@ fn image_lines(b: &ImageBox, w: usize, room: usize) -> Vec<Line<'static>> {
                     foot.push(Line::styled(row, theme::text()));
                 }
             }
-            foot.push(Line::styled("any key closes", theme::faint()));
+            foot.push(keys_line("any key closes"));
         }
     }
     let mut body: Vec<Line<'static>> = Vec::new();
@@ -632,7 +620,7 @@ fn toolchains_lines(b: &ToolchainsBox, w: usize) -> Vec<Line<'static>> {
         }
     }
     match &b.phase {
-        ToolchainsPhase::Editing => v.push(Line::styled(toolchains_box::HINT, theme::faint())),
+        ToolchainsPhase::Editing => v.push(keys_line(toolchains_box::HINT)),
         ToolchainsPhase::Saving => v.push(Line::styled("saving…", theme::faint())),
         ToolchainsPhase::Saved(lines) => {
             v.push(Line::styled("saved:", theme::text()));
@@ -641,10 +629,7 @@ fn toolchains_lines(b: &ToolchainsBox, w: usize) -> Vec<Line<'static>> {
                     v.push(Line::styled(format!("  {row}"), theme::text()));
                 }
             }
-            v.push(Line::styled(
-                "b new image · any other key closes",
-                theme::faint(),
-            ));
+            v.push(keys_line("b new image · any other key closes"));
         }
     }
     v
@@ -780,9 +765,8 @@ fn ticket_lines(t: &TicketForm) -> Vec<Line<'static>> {
     if t.sending {
         v.push(Line::styled("sending…", theme::faint()));
     }
-    v.push(Line::styled(
+    v.push(keys_line(
         "tab next field · enter saves · ctrl-s saves · esc cancels",
-        theme::faint(),
     ));
     v
 }
@@ -828,10 +812,7 @@ fn project_lines(p: &ProjectForm) -> Vec<Line<'static>> {
     if let Some(e) = &p.error {
         v.push(Line::styled(e.clone(), theme::fg(theme::FAILED)));
     }
-    v.push(Line::styled(
-        "tab next field · enter saves · esc cancels",
-        theme::faint(),
-    ));
+    v.push(keys_line("tab next field · enter saves · esc cancels"));
     v
 }
 
@@ -878,19 +859,15 @@ fn computer_lines(c: &ComputerForm, w: usize, room: usize) -> Vec<Line<'static>>
             if let Some(e) = &c.error {
                 wrapped(&mut v, e, theme::fg(theme::FAILED));
             }
-            v.push(Line::styled(
+            v.push(keys_line(
                 "tab next field · enter checks and adds · esc cancels",
-                theme::faint(),
             ));
-            v.push(Line::styled(GUIDE_HINT, theme::faint()));
+            v.push(keys_line(GUIDE_HINT));
         }
         CompState::Checking => {
             v.push(Line::raw(""));
             v.push(Line::styled("checking over ssh...", theme::text()));
-            v.push(Line::styled(
-                "esc closes (the answer is flashed)",
-                theme::faint(),
-            ));
+            v.push(keys_line("esc closes (the answer is flashed)"));
         }
         CompState::Checked { check, saved } => {
             v.push(Line::raw(""));
@@ -916,27 +893,77 @@ fn computer_lines(c: &ComputerForm, w: usize, room: usize) -> Vec<Line<'static>>
                     },
                     theme::bold(theme::BRIGHT),
                 ));
-                v.push(Line::styled(
-                    "enter shows its board · esc closes",
-                    theme::faint(),
-                ));
+                v.push(keys_line("enter shows its board · esc closes"));
             } else {
                 v.push(Line::styled(
                     "not saved: the check failed",
                     theme::fg(theme::FAILED),
                 ));
-                v.push(Line::styled(
+                v.push(keys_line(
                     "a saves anyway · r checks again · e edits · esc closes",
-                    theme::faint(),
                 ));
             }
-            v.push(Line::styled(GUIDE_HINT, theme::faint()));
+            v.push(keys_line(GUIDE_HINT));
         }
     }
     v
 }
 
 const GUIDE_HINT: &str = "ctrl-g shows how to set up ssh";
+
+/// A line of key hints (`tab next field · enter saves · esc cancels`) drawn like the
+/// bottom line: each part's key in bold white, the rest faint. A part that does not
+/// start with a key (`paste only (typing is off)`) stays faint.
+fn keys_line(text: &str) -> Line<'static> {
+    let mut spans = vec![];
+    for (i, part) in text.split(" · ").enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" · ", theme::faint()));
+        }
+        // the old discard line parts its keys with two spaces
+        for (j, chunk) in part.split("  ").enumerate() {
+            if j > 0 {
+                spans.push(Span::styled("  ", theme::faint()));
+            }
+            let (key, rest) = split_key(chunk);
+            if !key.is_empty() {
+                spans.push(Span::styled(key.to_string(), theme::bold(theme::BRIGHT)));
+            }
+            if !rest.is_empty() {
+                spans.push(Span::styled(rest.to_string(), theme::faint()));
+            }
+        }
+    }
+    Line::from(spans)
+}
+
+/// A hint part's leading key (`esc`, `ctrl-g`, `j/k`, `esc or ctrl-g`, `any key`) and
+/// the rest; no key gives an empty key.
+fn split_key(part: &str) -> (&str, &str) {
+    for phrase in ["any other key", "any key"] {
+        if part.starts_with(phrase) {
+            return part.split_at(phrase.len());
+        }
+    }
+    let words: Vec<&str> = part.split(' ').collect();
+    if words.is_empty() || !is_key(words[0]) {
+        return ("", part);
+    }
+    // `esc or ctrl-g`: keys joined by `or`
+    let mut n = 1;
+    while n + 1 < words.len() && words[n] == "or" && is_key(words[n + 1]) {
+        n += 2;
+    }
+    let end: usize = words[..n].iter().map(|w| w.len()).sum::<usize>() + n - 1;
+    part.split_at(end)
+}
+
+fn is_key(w: &str) -> bool {
+    let n = w.chars().count();
+    n == 1
+        || matches!(w, "enter" | "esc" | "tab" | "backspace" | "space")
+        || (n <= 12 && (w.contains('-') || w.contains('/') || w.contains('⌘')))
+}
 
 /// What the millhouse, osh and claude fields are for (the web page says the same).
 const PROGRAMS_NOTE: &str = "optional: where each program is on that computer. Leave empty \
@@ -1005,10 +1032,7 @@ fn guide_lines(at: usize, w: usize, room: usize) -> (Vec<Line<'static>>, GuideSc
     let max = total - window;
     let start = at.min(max);
     let mut v: Vec<Line<'static>> = all.into_iter().skip(start).take(window).collect();
-    v.push(Line::styled(
-        "j/k scroll · esc or ctrl-g back to the form",
-        theme::faint(),
-    ));
+    v.push(keys_line("j/k scroll · esc or ctrl-g back to the form"));
     (
         v,
         GuideScroll {
@@ -1048,13 +1072,13 @@ fn remove_computer_lines(b: &RemoveComputerBox, w: usize) -> Vec<Line<'static>> 
     }
     v.push(Line::raw(""));
     match &b.state {
-        RemoveCompState::Asking => v.push(Line::styled("y removes · esc cancels", theme::faint())),
+        RemoveCompState::Asking => v.push(keys_line("y removes · esc cancels")),
         RemoveCompState::Removing => v.push(Line::styled("removing...", theme::text())),
         RemoveCompState::Failed(m) => {
             for l in wrap_hard(m, w, "") {
                 v.push(Line::styled(l, theme::fg(theme::FAILED)));
             }
-            v.push(Line::styled("esc closes", theme::faint()));
+            v.push(keys_line("esc closes"));
         }
     }
     v
@@ -1629,5 +1653,50 @@ mod tests {
         let s = screen(&Overlay::RemoveComputer(b), 100, 30);
         assert!(s.contains("remove mini"), "{s}");
         assert!(s.contains("y removes"), "{s}");
+    }
+
+    #[test]
+    fn hint_lines_light_up_their_keys_like_the_bottom_line() {
+        let parts = |t: &str| -> Vec<(String, bool)> {
+            keys_line(t)
+                .spans
+                .iter()
+                .map(|sp| {
+                    let bright = sp.style == theme::bold(theme::BRIGHT);
+                    (sp.content.to_string(), bright)
+                })
+                .collect()
+        };
+        let keys = |t: &str| -> Vec<String> {
+            parts(t)
+                .into_iter()
+                .filter(|(_, b)| *b)
+                .map(|(s, _)| s)
+                .collect()
+        };
+        assert_eq!(
+            keys("tab next field · enter checks and adds · esc cancels"),
+            ["tab", "enter", "esc"]
+        );
+        assert_eq!(
+            keys("j/k scroll · esc or ctrl-g back to the form"),
+            ["j/k", "esc or ctrl-g"]
+        );
+        assert_eq!(keys("ctrl-g shows how to set up ssh"), ["ctrl-g"]);
+        assert_eq!(
+            keys("b new image · any other key closes"),
+            ["b", "any other key"]
+        );
+        assert_eq!(keys("esc closes; the removal goes on"), ["esc"]);
+        // a part with no key stays faint
+        assert_eq!(
+            keys("o opens the page · paste only (typing is off) · enter stores"),
+            ["o", "enter"]
+        );
+        assert_eq!(keys("discard your edits? y/n"), Vec::<String>::new());
+        // the text itself is unchanged
+        let t = "a saves anyway · r checks again · e edits · esc closes";
+        let joined: String = parts(t).into_iter().map(|(s, _)| s).collect();
+        assert_eq!(joined, t);
     }
 }
