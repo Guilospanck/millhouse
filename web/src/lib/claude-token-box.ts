@@ -3,7 +3,7 @@ import type { RunnerStatus } from './types'
 
 /** The texts of the terminal app's Claude token box (src/tui/claude_token_box.rs). */
 export const SETUP_COMMAND = 'claude setup-token'
-export const HOW = 'On this Mac run claude setup-token, then paste the token it prints.'
+export const HOW = 'On this computer run claude setup-token, then paste the token it prints.'
 export const CHECKING = 'checking the token…'
 export const STORED = 'token stored · agents go on'
 export const CLAUDE_PROVIDER = 'claude-code'

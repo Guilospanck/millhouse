@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { age, meterLevel, NO_READING, today, usageRows, usd, usdShort, USAGE_TITLE, usageTitle } from './usage'
+import { setThisComputer } from './computer'
+
+/** This computer's name, as the server builds it. */
+const HERE = 'this - ann/Darwin'
+setThisComputer(HERE)
 
 const NOW = Date.parse('2026-12-09T12:00:00Z')
 const ago = (min: number) => new Date(NOW - min * 60_000).toISOString()
@@ -72,7 +77,7 @@ describe('usage', () => {
 
 describe('usageTitle', () => {
   it('names another computer', () => {
-    expect(usageTitle('this Mac')).toBe('claude usage')
+    expect(usageTitle(HERE)).toBe('claude usage')
     expect(usageTitle('mini')).toBe('claude usage · mini')
   })
 })

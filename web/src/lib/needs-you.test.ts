@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { asking, nextNeedsYou, nextNeedsYouAnywhere } from './needs-you'
 import type { Status, Summary, Ticket } from './types'
+import { setThisComputer } from './computer'
+
+/** This computer's name, as the server builds it. */
+const HERE = 'this - ann/Darwin'
+setThisComputer(HERE)
 
 const t = (id: string, status: Status, secs: number) =>
   ({
@@ -43,15 +48,15 @@ describe('nextNeedsYouAnywhere', () => {
   const sum = (name: string, state: Summary['state'], agents: ReturnType<typeof ag>[]): Summary => ({ name, state, projects: [], agents })
   it('picks the oldest question on any computer and cycles', () => {
     const overview = [
-      sum('this Mac', 'local', [ag('p/3', '2026-01-03T00:00:00Z'), ag('p/w', '2026-01-01T00:00:00Z', 'working')]),
+      sum(HERE, 'local', [ag('p/3', '2026-01-03T00:00:00Z'), ag('p/w', '2026-01-01T00:00:00Z', 'working')]),
       sum('mini', 'connected', [ag('p/1', '2026-01-01T00:00:00Z'), ag('p/2', '2026-01-02T00:00:00Z')]),
       sum('box', 'off', [ag('p/0', '2025-01-01T00:00:00Z')]),
     ]
     expect(nextNeedsYouAnywhere(overview, null)).toEqual({ computer: 'mini', ticket: 'p/1' })
     expect(nextNeedsYouAnywhere(overview, { computer: 'mini', ticket: 'p/1' })).toEqual({ computer: 'mini', ticket: 'p/2' })
-    expect(nextNeedsYouAnywhere(overview, { computer: 'mini', ticket: 'p/2' })).toEqual({ computer: 'this Mac', ticket: 'p/3' })
-    expect(nextNeedsYouAnywhere(overview, { computer: 'this Mac', ticket: 'p/3' })).toEqual({ computer: 'mini', ticket: 'p/1' })
-    expect(nextNeedsYouAnywhere(overview, { computer: 'this Mac', ticket: 'nope' })).toEqual({ computer: 'mini', ticket: 'p/1' })
+    expect(nextNeedsYouAnywhere(overview, { computer: 'mini', ticket: 'p/2' })).toEqual({ computer: HERE, ticket: 'p/3' })
+    expect(nextNeedsYouAnywhere(overview, { computer: HERE, ticket: 'p/3' })).toEqual({ computer: 'mini', ticket: 'p/1' })
+    expect(nextNeedsYouAnywhere(overview, { computer: HERE, ticket: 'nope' })).toEqual({ computer: 'mini', ticket: 'p/1' })
     expect(nextNeedsYouAnywhere([], null)).toBeNull()
   })
 })

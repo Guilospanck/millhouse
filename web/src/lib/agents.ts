@@ -1,4 +1,4 @@
-import { THIS_MAC } from './computer'
+import { thisComputer } from './computer'
 import { isOff } from './left'
 import type { AgentSummary, ProjectEntry, RunnerStatus, Summary, Ticket } from './types'
 
@@ -38,7 +38,7 @@ function markOf(status: string, hasSession: boolean): AgentMark | null {
  * tickets name), within a project: needs you, working, preparing, in review; ties keep
  * the ticket list's order.
  */
-export function agentRows(tickets: Ticket[], runner: RunnerStatus | null, projects: ProjectEntry[], computer: string = THIS_MAC): AgentRow[] {
+export function agentRows(tickets: Ticket[], runner: RunnerStatus | null, projects: ProjectEntry[], computer: string = thisComputer()): AgentRow[] {
   const names = projects.map((p) => p.name)
   for (const t of tickets) {
     const p = t.project ?? ''

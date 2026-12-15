@@ -1,5 +1,5 @@
 /**
- * Which computer's board the page shows. This Mac is the server the page came from;
+ * Which computer's board the page shows. This computer is the server the page came from;
  * another computer of `computers.toml` is reached through this server's proxy:
  * `/api/x` becomes `/api/computers/<name>/proxy/x` and the terminal websocket
  * `/ws/terminal/<nonce>` becomes `/ws/computers/<name>/terminal/<nonce>`. The server
@@ -10,28 +10,49 @@
  */
 import type { Check, CheckStep, ComputerEntry, NewComputer } from './types'
 
-export const THIS_MAC = 'this Mac'
+/**
+ * What the page calls this computer until the server says its name. The ellipsis cannot be
+ * in a name of `computers.toml`, so no entry of the list can be taken for it.
+ */
+export const THIS_PLACEHOLDER = 'this - …'
+let here = THIS_PLACEHOLDER
+
+/**
+ * The name of the computer the server runs on (`this - <user>/<os>`, as the server builds
+ * it), or the placeholder before the first answer.
+ */
+export function thisComputer(): string {
+  return here
+}
+
+/** Takes the name the server gave this computer; true when it changed what the page knew. */
+export function setThisComputer(name: string): boolean {
+  if (name === '' || name === here) return false
+  here = name
+  return true
+}
+
 const KEY = 'millhouse-computer'
 
 function stored(): string | null {
   try {
     const v = globalThis.localStorage?.getItem(KEY)
-    return v && v !== THIS_MAC ? v : null
+    return v && v !== here ? v : null
   } catch {
     return null
   }
 }
 
-/** The computer shown: null is this Mac. */
+/** The computer shown: null is this computer. */
 let current: string | null = stored()
 
 export function currentComputer(): string | null {
   return current
 }
 
-/** Show `name`'s board from now on (null or `this Mac`: this computer's) and remember it. */
+/** Show `name`'s board from now on (null or this computer's name: this computer's) and remember it. */
 export function chooseComputer(name: string | null): void {
-  current = name === THIS_MAC ? null : name
+  current = name === here ? null : name
   try {
     if (current === null) globalThis.localStorage?.removeItem(KEY)
     else globalThis.localStorage?.setItem(KEY, current)
@@ -83,7 +104,7 @@ export function checkSummary(c: Check, saved: boolean): string {
 /** A new computer's name as the server takes it (see `new_name_ok` in src/computers/file.rs). */
 export function nameOk(name: string): boolean {
   const n = name.trim()
-  return /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/.test(n) && n.toLowerCase() !== THIS_MAC.toLowerCase()
+  return /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/.test(n) && n.toLowerCase() !== here.toLowerCase()
 }
 
 /** An ssh target as the server takes it (`new_ssh_ok`): letters, digits and `. _ - @ : % [ ]`, not starting with `-`. */
@@ -103,12 +124,12 @@ export function addBody(f: { name: string; ssh: string; millhouse: string; osh: 
 }
 
 /**
- * Whether the page goes back to this Mac after the list came: only when the file was read
+ * Whether the page goes back to this computer after the list came: only when the file was read
  * and the computer shown is really gone from it. A file that cannot be read now (a
  * half-saved hand edit) keeps the choice; the list shows its error.
  */
 export function leaveShown(list: ComputerEntry[], shown: string): boolean {
-  if (shown === THIS_MAC || list.length === 0 || list[0].computers_error) return false
+  if (shown === here || list.length === 0 || list[0].computers_error) return false
   return !list.some((c) => c.name === shown)
 }
 

@@ -6,10 +6,15 @@ vi.mock('./token', () => ({ getToken: () => 'tok' }))
 
 import { addComputer, listComputers, listTickets, openTerminal, removeComputer } from './api'
 import {
-  SSH_GUIDE, THIS_MAC, addBody, isGuideKey, leaveShown, apiPath, checkSummary, chooseComputer, currentComputer, nameOk, sshOk, stepLine, wsPath,
+  SSH_GUIDE, addBody, isGuideKey, leaveShown, apiPath, checkSummary, chooseComputer, currentComputer, nameOk, sshOk, stepLine, wsPath,
 } from './computer'
 import { subscribe } from './events'
 import { followLive } from './live'
+import { setThisComputer } from './computer'
+
+/** This computer's name, as the server builds it. */
+const HERE = 'this - ann/Darwin'
+setThisComputer(HERE)
 
 const fetchMock = vi.fn()
 
@@ -97,7 +102,7 @@ describe('base path', () => {
     chooseComputer('mini')
     expect(currentComputer()).toBe('mini')
     expect(localStorage.getItem('millhouse-computer')).toBe('mini')
-    chooseComputer(THIS_MAC)
+    chooseComputer(HERE)
     expect(currentComputer()).toBeNull()
     expect(localStorage.getItem('millhouse-computer')).toBeNull()
   })
@@ -154,7 +159,7 @@ describe('every request follows the chosen computer', () => {
 describe('the add form', () => {
   it('names and ssh targets as the server takes them', () => {
     for (const ok of ['mini', 'Office Mac', 'box-2', 'a.b_c']) expect(nameOk(ok), ok).toBe(true)
-    for (const bad of ['', ' ', '-x', '.x', 'a/b', 'this mac', 'x'.repeat(65), 'ü']) expect(nameOk(bad), bad).toBe(false)
+    for (const bad of ['', ' ', '-x', '.x', 'a/b', 'x'.repeat(65), 'ü']) expect(nameOk(bad), bad).toBe(false)
     for (const ok of ['me@mini.local', 'mini', 'h:22']) expect(sshOk(ok), ok).toBe(true)
     for (const bad of ['', '-oProxyCommand=x', 'a b', 'a\tb', 'x'.repeat(256), 'a;id', '$(x)', 'a|b']) expect(sshOk(bad), bad).toBe(false)
   })
@@ -179,11 +184,11 @@ describe('the add form', () => {
 })
 
 describe('the computer shown is gone', () => {
-  const mac = { name: 'this Mac', local: true }
+  const mac = { name: HERE, local: true }
   it('goes back to this Mac only when the file was read and lacks it', () => {
     expect(leaveShown([mac, { name: 'mini', local: false }], 'mini')).toBe(false)
     expect(leaveShown([mac], 'mini')).toBe(true)
-    expect(leaveShown([mac], 'this Mac')).toBe(false)
+    expect(leaveShown([mac], HERE)).toBe(false)
     expect(leaveShown([], 'mini')).toBe(false)
     // A file that cannot be read keeps the choice.
     expect(leaveShown([{ ...mac, computers_error: 'computers.toml: bad' }], 'mini')).toBe(false)
@@ -204,5 +209,43 @@ describe('the ssh setup guide', () => {
     expect(k('g')).toBe(false)
     expect(k('g', { metaKey: true })).toBe(false)
     expect(k('g', { ctrlKey: true, altKey: true })).toBe(false)
+  })
+})
+
+describe('the name of this computer comes from the server', () => {
+  afterEach(() => {
+    setThisComputer(HERE)
+    chooseComputer(null)
+  })
+
+  it('starts as a placeholder that no entry of computers.toml can be', async () => {
+    const { THIS_PLACEHOLDER } = await import('./computer')
+    expect(nameOk(THIS_PLACEHOLDER)).toBe(false)
+  })
+
+  it('the setter changes what everything that names this computer uses', async () => {
+    const { thisComputer } = await import('./computer')
+    const { usageTitle } = await import('./usage')
+    const { agentRows } = await import('./agents')
+    const { groupRows } = await import('./left')
+    expect(setThisComputer('this - bob/Linux')).toBe(true)
+    expect(setThisComputer('this - bob/Linux')).toBe(false)
+    expect(setThisComputer('')).toBe(false)
+    expect(thisComputer()).toBe('this - bob/Linux')
+    // the usage title does not name this computer, but another one
+    expect(usageTitle('this - bob/Linux')).not.toContain('·')
+    expect(usageTitle(HERE)).toContain('·')
+    // leaving: the computer shown is this one, so the page does not go back
+    expect(leaveShown([{ name: 'this - bob/Linux', local: true }], 'this - bob/Linux')).toBe(false)
+    expect(leaveShown([{ name: 'this - bob/Linux', local: true }], HERE)).toBe(true)
+    // choosing this computer clears the stored choice
+    chooseComputer('this - bob/Linux')
+    expect(currentComputer()).toBeNull()
+    // the default of the agent rows and the empty overview's group
+    expect(agentRows([], null, [])).toEqual([])
+    const g = groupRows([], { computer: 'this - bob/Linux', projects: [], tickets: [], runner: null, loaded: false, off: false }, { computer: 'this - bob/Linux', project: null, ticket: null }, 0)
+    expect(JSON.stringify(g)).toContain('this - bob/Linux')
+    // a name of the file may be anything but this one
+    expect(nameOk('this - bob/Linux')).toBe(false)
   })
 })

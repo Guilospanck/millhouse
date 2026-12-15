@@ -15,6 +15,11 @@ import {
   type Toast,
 } from './toasts'
 import type { ProjectEntry, Status, Summary, Ticket } from './types'
+import { setThisComputer } from './computer'
+
+/** This computer's name, as the server builds it. */
+const HERE = 'this - ann/Darwin'
+setThisComputer(HERE)
 
 function tk(id: string, status: Status): Ticket {
   return {
@@ -155,14 +160,14 @@ describe('overviewChanges', () => {
   const ag = (status: Status) => ({ ticket: 'api/T-1', project: 'api', title: 'the title', status, since: '' })
   const comp = (name: string, state: Summary['state'], status: Status): Summary => ({ name, state, projects: [], agents: [ag(status)] })
   it('a question on another computer toasts, the board computer and a first load do not', () => {
-    const old = [comp('this Mac', 'local', 'working'), comp('mini', 'connected', 'working')]
-    const next = [comp('this Mac', 'local', 'working'), comp('mini', 'connected', 'needs_you')]
-    expect(overviewChanges(old, next, 'this Mac')).toEqual([
+    const old = [comp(HERE, 'local', 'working'), comp('mini', 'connected', 'working')]
+    const next = [comp(HERE, 'local', 'working'), comp('mini', 'connected', 'needs_you')]
+    expect(overviewChanges(old, next, HERE)).toEqual([
       { kind: 'needs_you', text: 'mini › api/T-1 needs you: the title', target: { computer: 'mini', ticket: 'api/T-1' } },
     ])
     expect(overviewChanges(old, next, 'mini')).toEqual([])
-    expect(overviewChanges([comp('mini', 'off', 'working')], next, 'this Mac')).toEqual([])
-    expect(overviewChanges([], next, 'this Mac')).toEqual([])
+    expect(overviewChanges([comp('mini', 'off', 'working')], next, HERE)).toEqual([])
+    expect(overviewChanges([], next, HERE)).toEqual([])
   })
 
   it('a question the board toasted is not toasted again after a switch, and is once it is asked again', () => {
@@ -170,11 +175,11 @@ describe('overviewChanges', () => {
     const board: Toast = { kind: 'needs_you', text: 'api/T-1 needs you: the title', target: { ticket: 'api/T-1' } }
     noteBoardAsked(asked, 'mini', [board])
     // the board moved to this Mac before the overview had the question
-    const all = (status: Status) => [comp('this Mac', 'local', 'working'), comp('mini', 'connected', status)]
-    const again = overviewChanges(all('working'), all('needs_you'), 'this Mac')
+    const all = (status: Status) => [comp(HERE, 'local', 'working'), comp('mini', 'connected', status)]
+    const again = overviewChanges(all('working'), all('needs_you'), HERE)
     expect(again).toHaveLength(1)
-    expect(notToastedAgain(again, asked, all('needs_you'), 'this Mac')).toEqual([])
-    notToastedAgain([], asked, all('working'), 'this Mac')
-    expect(notToastedAgain(again, asked, all('needs_you'), 'this Mac')).toEqual(again)
+    expect(notToastedAgain(again, asked, all('needs_you'), HERE)).toEqual([])
+    notToastedAgain([], asked, all('working'), HERE)
+    expect(notToastedAgain(again, asked, all('needs_you'), HERE)).toEqual(again)
   })
 })

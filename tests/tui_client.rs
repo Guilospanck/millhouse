@@ -928,7 +928,7 @@ mod relay {
         assert_eq!(far[0].id, id);
         assert!(api.tickets().await.unwrap().is_empty());
         assert!(
-            api.for_computer("this Mac")
+            api.for_computer(millhouse::computers::this_computer())
                 .tickets()
                 .await
                 .unwrap()
@@ -989,7 +989,7 @@ mod relay {
         let list = api.overview().await.unwrap();
         assert_eq!(
             list.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-            ["this Mac", "mini"]
+            [millhouse::computers::this_computer(), "mini"]
         );
         h.abort();
     }

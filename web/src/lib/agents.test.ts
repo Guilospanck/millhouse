@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { agentRows, groupStarts, keptSession, nextTab, overviewAgentRows, selectAgent, staleSelection, stepName, type AgentRow } from './agents'
 import type { ProjectEntry, RunnerStatus, Status, Summary, Ticket } from './types'
+import { setThisComputer } from './computer'
+
+/** This computer's name, as the server builds it. */
+const HERE = 'this - ann/Darwin'
+setThisComputer(HERE)
 
 function t(id: string, project: string, status: Status): Ticket {
   return { id, title: `title ${id}`, project, tags: [], priority: 'normal', status, created_at: '', attachments: [], history: [], description: '' } as unknown as Ticket
@@ -20,7 +25,7 @@ function runner(entries: [string, string, boolean, boolean][]): RunnerStatus {
 const projects = [{ name: 'p' }] as unknown as ProjectEntry[]
 
 function row(ticket: string, project: string): AgentRow {
-  return { computer: 'this Mac', project, ticket, title: '', mark: 'working', stepLine: '', hasSession: true, onClaudeStep: true }
+  return { computer: HERE, project, ticket, title: '', mark: 'working', stepLine: '', hasSession: true, onClaudeStep: true }
 }
 
 describe('agent rows', () => {
@@ -124,7 +129,7 @@ describe('overviewAgentRows', () => {
   it('groups agents of every computer, the board one from the board', () => {
     const ag = (ticket: string, status: Status, over = {}) => ({ ticket, project: 'api', title: `title ${ticket}`, status, since: '', has_session: true, ...over })
     const overview: Summary[] = [
-      { name: 'this Mac', state: 'local', projects: [], agents: [ag('stale/1', 'working')] },
+      { name: HERE, state: 'local', projects: [], agents: [ag('stale/1', 'working')] },
       {
         name: 'mini',
         state: 'connected',
@@ -139,10 +144,10 @@ describe('overviewAgentRows', () => {
       },
       { name: 'box', state: 'off', projects: [], agents: [ag('api/T-9', 'working')] },
     ]
-    const boardRows = [{ ...row('B1', 'p'), computer: 'this Mac' }]
-    const got = overviewAgentRows(overview, 'this Mac', boardRows)
+    const boardRows = [{ ...row('B1', 'p'), computer: HERE }]
+    const got = overviewAgentRows(overview, HERE, boardRows)
     expect(got.map((r) => [r.computer, r.ticket, r.mark, r.stepLine])).toEqual([
-      ['this Mac', 'B1', 'working', ''],
+      [HERE, 'B1', 'working', ''],
       ['mini', 'api/T-1', 'needs_you', ''],
       ['mini', 'api/T-2', 'working', 'build 2/5 · try 2'],
       ['mini', 'api/T-3', 'preparing', 'preparing'],
@@ -150,6 +155,6 @@ describe('overviewAgentRows', () => {
     ])
     expect(got[2].onClaudeStep).toBe(true)
     expect(groupStarts(got)).toEqual(new Set([0, 1]))
-    expect(overviewAgentRows([], 'this Mac', boardRows)).toEqual(boardRows)
+    expect(overviewAgentRows([], HERE, boardRows)).toEqual(boardRows)
   })
 })

@@ -52,7 +52,7 @@
   <Pane title={`remove ${name}`} class="dlgp">
     {#snippet right()}esc{/snippet}
     <form class="dlg-body" onsubmit={submit} aria-label={`Remove computer ${name}`} use:dialogFocus>
-      <p>Remove <b>{name}</b> from this Mac's list of computers (computers.toml)? Its server, tickets and agents over there are not touched.</p>
+      <p>Remove <b>{name}</b> from this computer's list of computers (computers.toml)? Its server, tickets and agents over there are not touched.</p>
       {#if error}<p class="err" role="alert">{error}</p>{/if}
       <div class="dfoot">
         <span class="faint">{busy ? 'removing...' : error ? 'esc closes' : 'y removes · esc cancels'}</span>

@@ -1,6 +1,6 @@
 import { keptSession } from './agents'
 import type { Part } from './board-nav'
-import { THIS_MAC } from './computer'
+import { thisComputer } from './computer'
 import { stepTarget } from './moves'
 import { tokenForProject, tokenForTicket } from './token-box'
 import type { ProjectEntry, RunnerStatus, Ticket, TicketEntry } from './types'
@@ -154,7 +154,7 @@ export type JumpItem =
   | { kind: 'command'; act: JumpAct; part?: Part }
   | { kind: 'project'; name: string }
   | { kind: 'ticket'; id: string }
-  /** Show this computer's board (this Mac: `this Mac`). */
+  /** Show this computer's board (this computer: its own name). */
   | { kind: 'computer'; name: string }
   /** Remove this computer from the list (asks first). */
   | { kind: 'removeComputer'; name: string }
@@ -177,7 +177,7 @@ export function results(query: string, ctx: JumpCtx): { section: Section; item: 
     if (ok(`${sectionName(goto)} ${line}`)) out.push({ section: goto, item: { kind: 'computer', name: n }, line })
   }
   const mh: Section = { kind: 'millhouse' }
-  for (const n of (ctx.computers ?? []).filter((n) => n !== THIS_MAC)) {
+  for (const n of (ctx.computers ?? []).filter((n) => n !== thisComputer())) {
     const line = `remove computer ${n}`
     if (ok(`${sectionName(mh)} ${line}`)) out.push({ section: mh, item: { kind: 'removeComputer', name: n }, line })
   }

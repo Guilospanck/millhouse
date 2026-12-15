@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { commands, filterBySearch, jumpSel, matchesSearch, results, sectionName, type JumpCtx } from './jump'
 import type { ProjectEntry, RunnerStatus, Status, Ticket, TicketEntry } from './types'
+import { setThisComputer } from './computer'
+
+/** This computer's name, as the server builds it. */
+const HERE = 'this - ann/Darwin'
+setThisComputer(HERE)
 
 const tk = (id: string, status: Status, o: Partial<Ticket> = {}): Ticket =>
   ({ id, title: 'title one', project: 'p', status, tags: [], history: [], ...o }) as unknown as Ticket
@@ -138,10 +143,10 @@ describe('jumpSel and search', () => {
 })
 
 describe('computers in the jump box', () => {
-  const c = ctx({ computers: ['this Mac', 'mini', 'Office Mac'], computer: 'mini' })
+  const c = ctx({ computers: [HERE, 'mini', 'Office Mac'], computer: 'mini' })
   it('`computer <name>` for each, this Mac first, as in the terminal app', () => {
     const r = results('computer', c).filter((x) => x.item.kind === 'computer')
-    expect(r.map((x) => x.line)).toEqual(['computer this Mac', 'computer mini', 'computer Office Mac'])
+    expect(r.map((x) => x.line)).toEqual([`computer ${HERE}`, 'computer mini', 'computer Office Mac'])
     expect(r[1]).toMatchObject({ section: { kind: 'goto' }, item: { kind: 'computer', name: 'mini' } })
     expect(results('office', c).map((x) => x.line)).toEqual(['computer Office Mac', 'remove computer Office Mac'])
   })

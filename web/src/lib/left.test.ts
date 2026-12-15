@@ -3,6 +3,11 @@ import app from '../App.svelte?raw'
 import list from './ProjectList.svelte?raw'
 import { dotTone, groupNote, groupRows, leftRows, projectHint, rowKey, stepLeft, walkGroups, type BoardData } from './left'
 import type { ProjectEntry, RunnerStatus, Status, Summary, Ticket } from './types'
+import { setThisComputer } from './computer'
+
+/** This computer's name, as the server builds it. */
+const HERE = 'this - ann/Darwin'
+setThisComputer(HERE)
 
 const proj = (name: string, over: Partial<ProjectEntry> = {}) =>
   ({ name, counts: { needs_you: 0, working: 0, blocked: 0 }, ...over }) as unknown as ProjectEntry
@@ -58,24 +63,24 @@ describe('the left part, as the terminal app draws it', () => {
   })
 
   it('j/k walk the project and agent rows, without wrapping', () => {
-    const none = { computer: 'this Mac', project: null, ticket: null }
-    const groups = groupRows([sum('this Mac', 'local')], board([proj('a'), proj('b')], [t('a/1', 'a', 'working')]), none)
+    const none = { computer: HERE, project: null, ticket: null }
+    const groups = groupRows([sum(HERE, 'local')], board([proj('a'), proj('b')], [t('a/1', 'a', 'working')]), none)
     const rows = walkGroups(groups)
-    expect(rows.map(rowKey)).toEqual(['this Mac|a', 'this Mac|@a/1', 'this Mac|b'])
-    const at = (project: string | null, ticket: string | null) => ({ computer: 'this Mac', project, ticket })
-    expect(stepLeft(rows, none, true)).toEqual({ computer: 'this Mac', project: 'a' })
-    expect(stepLeft(rows, none, false)).toEqual({ computer: 'this Mac', project: 'b' })
-    expect(stepLeft(rows, at('a', null), true)).toEqual({ computer: 'this Mac', ticket: 'a/1', project: 'a' })
-    expect(stepLeft(rows, at('a', 'a/1'), true)).toEqual({ computer: 'this Mac', project: 'b' })
-    expect(stepLeft(rows, at('b', null), true)).toEqual({ computer: 'this Mac', project: 'b' })
-    expect(stepLeft(rows, at('a', null), false)).toEqual({ computer: 'this Mac', project: 'a' })
+    expect(rows.map(rowKey)).toEqual([`${HERE}|a`, `${HERE}|@a/1`, `${HERE}|b`])
+    const at = (project: string | null, ticket: string | null) => ({ computer: HERE, project, ticket })
+    expect(stepLeft(rows, none, true)).toEqual({ computer: HERE, project: 'a' })
+    expect(stepLeft(rows, none, false)).toEqual({ computer: HERE, project: 'b' })
+    expect(stepLeft(rows, at('a', null), true)).toEqual({ computer: HERE, ticket: 'a/1', project: 'a' })
+    expect(stepLeft(rows, at('a', 'a/1'), true)).toEqual({ computer: HERE, project: 'b' })
+    expect(stepLeft(rows, at('b', null), true)).toEqual({ computer: HERE, project: 'b' })
+    expect(stepLeft(rows, at('a', null), false)).toEqual({ computer: HERE, project: 'a' })
     expect(stepLeft([], none, true)).toBeNull()
   })
 })
 
 const sum = (name: string, state: Summary['state'], over: Partial<Summary> = {}): Summary => ({ name, state, projects: [], agents: [], ...over })
 const board = (projects: ProjectEntry[], tickets: Ticket[], over: Partial<BoardData> = {}): BoardData => ({
-  computer: 'this Mac',
+  computer: HERE,
   projects,
   tickets,
   runner: null,
@@ -111,12 +116,12 @@ describe('the groups of every computer', () => {
         { ticket: 'api/T-3', project: 'api', title: 't', status: 'in_review', since: '2026-01-01T00:00:00Z', has_session: true },
       ],
     })
-    const here = sum('this Mac', 'local', { projects: [{ name: 'stale', needs_you: 0, working: 0, blocked: 0 }] })
+    const here = sum(HERE, 'local', { projects: [{ name: 'stale', needs_you: 0, working: 0, blocked: 0 }] })
     const box = sum('box', 'off', { projects: [{ name: 'old', needs_you: 9, working: 0, blocked: 0 }] })
-    const sel = { computer: 'this Mac', project: null, ticket: null }
+    const sel = { computer: HERE, project: null, ticket: null }
     const g = groupRows([here, mini, box], board([proj('a')], []), sel, now)
     expect(g.map((x) => [x.name, x.note, x.on])).toEqual([
-      ['this Mac', 'local', true],
+      [HERE, 'local', true],
       ['mini', 'ssh', true],
       ['box', 'off', false],
     ])
@@ -131,12 +136,12 @@ describe('the groups of every computer', () => {
   })
 
   it('groupRows draws the board computer from its summary until its board is in, and one connecting group before any overview', () => {
-    const here = sum('this Mac', 'local', { projects: [{ name: 'p', needs_you: 0, working: 1, blocked: 0 }] })
-    const sel = { computer: 'this Mac', project: null, ticket: null }
+    const here = sum(HERE, 'local', { projects: [{ name: 'p', needs_you: 0, working: 1, blocked: 0 }] })
+    const sel = { computer: HERE, project: null, ticket: null }
     expect(groupRows([here], board([], [], { loaded: false }), sel, now)[0].rows.map((r) => r.name)).toEqual(['p'])
     expect(groupRows([here], board([proj('q')], [], { off: true }), sel, now)[0].rows.map((r) => r.name)).toEqual(['p'])
     const first = groupRows([], board([], []), sel, now)
-    expect(first.map((x) => [x.name, x.note])).toEqual([['this Mac', 'connecting…']])
+    expect(first.map((x) => [x.name, x.note])).toEqual([[HERE, 'connecting…']])
   })
 
   it('walkGroups walks into the next computer', () => {
@@ -145,10 +150,10 @@ describe('the groups of every computer', () => {
       agents: [{ ticket: 'api/T-1', project: 'api', title: 't', status: 'working', since: '', has_session: true }],
     })
     const box = sum('box', 'off')
-    const sel = { computer: 'this Mac', project: 'a', ticket: null }
-    const groups = groupRows([sum('this Mac', 'local'), mini, box], board([proj('a')], []), sel, now)
+    const sel = { computer: HERE, project: 'a', ticket: null }
+    const groups = groupRows([sum(HERE, 'local'), mini, box], board([proj('a')], []), sel, now)
     const rows = walkGroups(groups)
-    expect(rows.map(rowKey)).toEqual(['this Mac|a', 'mini|api', 'mini|@api/T-1'])
+    expect(rows.map(rowKey)).toEqual([`${HERE}|a`, 'mini|api', 'mini|@api/T-1'])
     expect(stepLeft(rows, sel, true)).toEqual({ computer: 'mini', project: 'api' })
     expect(stepLeft(rows, { computer: 'mini', project: 'api', ticket: 'api/T-1' }, false)).toEqual({ computer: 'mini', project: 'api' })
   })

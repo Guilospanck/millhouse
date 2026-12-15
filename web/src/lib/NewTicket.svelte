@@ -2,7 +2,7 @@
   import Cycle from './Cycle.svelte'
   const PRIORITIES = ['urgent', 'high', 'normal', 'low'] as const
   /** Where the ticket runs, as the terminal app's form says (`COMPUTER_NOTE`). */
-  const COMPUTER_NOTE = 'this Mac / any free'
+  const COMPUTER_NOTE = 'this computer / any free'
   import { dialogFocus } from './dialog-focus'
   import { createTicket } from './api'
   import { confirmDiscard, parseTags } from './board'

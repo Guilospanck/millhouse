@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { thisComputer } from './computer'
   import { NO_READING, today, usageRows, usageTitle } from './usage'
   import type { Level } from './usage'
   import type { CostToday, UsageReading } from './types'
@@ -8,7 +9,7 @@
     cost,
     now,
     compact = false,
-    computer = 'this Mac',
+    computer = thisComputer(),
   }: { reading: Partial<UsageReading> | null; cost: CostToday | null; now: number; compact?: boolean; computer?: string } = $props()
 
   const title = $derived(usageTitle(computer))

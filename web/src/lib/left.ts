@@ -6,7 +6,7 @@
  */
 import { groupByStatus } from './board'
 import { projectLine, waitsForImage } from './image-box'
-import { THIS_MAC } from './computer'
+import { thisComputer } from './computer'
 import { projectMarks, type ProjectMark } from './projects'
 import { expiryPhrase } from './toasts'
 import { tokenForProject } from './token-box'
@@ -159,7 +159,7 @@ export function groupRows(
   sel: { computer: string; project: string | null; ticket: string | null },
   nowMs: number = Date.now(),
 ): Group[] {
-  const list: Summary[] = overview.length > 0 ? overview : [{ name: THIS_MAC, state: 'idle', projects: [], agents: [] }]
+  const list: Summary[] = overview.length > 0 ? overview : [{ name: thisComputer(), state: 'idle', projects: [], agents: [] }]
   return list.map((s) => {
     const off = isOff(s)
     let rows: ProjectRow[] = []

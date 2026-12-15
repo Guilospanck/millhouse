@@ -32,7 +32,7 @@
   import Board from './lib/Board.svelte'
   import AddComputer from './lib/AddComputer.svelte'
   import RemoveComputer from './lib/RemoveComputer.svelte'
-  import { chooseComputer, currentComputer, leaveShown, THIS_MAC } from './lib/computer'
+  import { chooseComputer, currentComputer, leaveShown, setThisComputer, thisComputer } from './lib/computer'
   import { groupRows, rowKey, stepLeft, walkGroups } from './lib/left'
   import Agents from './lib/Agents.svelte'
   import { confirmDiscard, groupByStatus, safePrUrl } from './lib/board'
@@ -79,10 +79,12 @@
   let newProjectName = $state('')
   let drawerDirty = $state(false)
   /** The computers of the list (this Mac first) and the one whose board is shown. */
-  let computers = $state<ComputerEntry[]>([{ name: THIS_MAC, local: true }])
+  let computers = $state<ComputerEntry[]>([{ name: thisComputer(), local: true }])
+  /** This computer's name: the page learns it from the server (`learnThis`). */
+  let here = $state(thisComputer())
   /** The computer whose board is shown; it changes with the selection (`selectBoard`). */
-  let shown = $state(currentComputer() ?? THIS_MAC)
-  const remote = $derived(shown !== THIS_MAC)
+  let shown = $state(currentComputer() ?? thisComputer())
+  const remote = $derived(shown !== here)
   /** What `/api/overview` says of every computer, this Mac first. */
   let overview = $state<Summary[]>([])
   /** The board's projects are in (and its computer is on): the group of `shown` is drawn from the board. */
@@ -1173,13 +1175,28 @@
   )
   /** The computer shown is gone: this Mac's first project. */
   function goHome() {
-    showBoard(THIS_MAC, firstProjectOf(THIS_MAC), null)
+    showBoard(here, firstProjectOf(here), null)
+  }
+
+  /**
+   * Takes this computer's name from the server (the local entry of the list or of the
+   * overview, whichever comes first). What held the placeholder holds the name from now on.
+   */
+  function learnThis(name: string | undefined) {
+    if (name === undefined) return
+    const old = thisComputer()
+    if (!setThisComputer(name)) return
+    here = name
+    if (shown === old) shown = name
+    computers = computers.map((c) => (c.name === old ? { ...c, name } : c))
+    overview = overview.map((s) => (s.name === old ? { ...s, name } : s))
   }
 
   /** The questions a board toasted already (`noteBoardAsked`): the overview does not toast them again. */
   const boardAsked = new Set<string>()
   /** Takes a new overview: toasts for questions on other computers, the board follows its computer. */
   function applyOverview(next: Summary[]) {
+    learnThis(next.find((s) => s.state === 'local')?.name)
     const old = overview
     pushToasts(notToastedAgain(overviewChanges(old, next, shown), boardAsked, next, shown))
     overview = next
@@ -1214,6 +1231,7 @@
   const fetchComputers = latestWins(
     listComputers,
     (list) => {
+      learnThis(list.find((c) => c.local)?.name)
       computers = list
       // The computer shown was taken off the list: back to this Mac's first project.
       if (leaveShown(list, shown)) goHome()
@@ -1392,7 +1410,7 @@
       <div class="body">
         {#if remote && error}
           <p class="error" role="status">
-            {error} Retrying; type <b>computer this Mac</b> in the jump box to go back.
+            {error} Retrying; type <b>computer {here}</b> in the jump box to go back.
           </p>
         {:else if stream === 'unauthorized'}
           <p class="error" role="status">
@@ -1598,7 +1616,7 @@
     <Pane title="claude token" class="dlgp">
       {#snippet right()}esc{/snippet}
       <div class="dlg-body" role="dialog" aria-modal="true" aria-label="Claude token for agents" use:dialogFocus>
-        <ClaudeTokenBox status={runner} computer={shown === THIS_MAC ? null : shown} ondone={() => void fetchRunner()} />
+        <ClaudeTokenBox status={runner} computer={remote ? shown : null} ondone={() => void fetchRunner()} />
         <div class="dfoot">
           <span></span>
           <span class="btns"><button type="button" class="btn" onclick={() => (overlay = null)}>close <span class="k">esc</span></button></span>
