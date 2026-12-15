@@ -6,6 +6,7 @@
 
 pub mod guided;
 pub mod install;
+pub mod osh_version;
 
 use crate::config::{self, Config};
 use crate::osh::{HttpTransport, OshClient, OshError};
@@ -109,7 +110,8 @@ impl Shell for RealShell {
 }
 
 /// Scripted shell for tests. Scripts are keyed by the arguments joined with spaces; the
-/// replies are consumed in order and the last one repeats.
+/// replies are consumed in order and the last one repeats. `--version` unscripted answers
+/// `osh 0.9.0`, the oldest osh millhouse works with.
 #[doc(hidden)]
 #[derive(Default)]
 pub struct FakeShell {
@@ -141,9 +143,15 @@ impl Shell for FakeShell {
         let key = args.join(" ");
         self.calls.lock().unwrap().push((key.clone(), interactive));
         let mut scripts = self.scripts.lock().unwrap();
-        let q = scripts
-            .get_mut(&key)
-            .ok_or_else(|| io::Error::other(format!("no script for {key}")))?;
+        let Some(q) = scripts.get_mut(&key) else {
+            if key == "--version" {
+                return Ok(Output {
+                    stdout: format!("osh {}\n", osh_version::MIN_OSH),
+                    ..Output::default()
+                });
+            }
+            return Err(io::Error::other(format!("no script for {key}")));
+        };
         Ok(if q.len() > 1 {
             q.remove(0)
         } else {
@@ -153,7 +161,7 @@ impl Shell for FakeShell {
 }
 
 /// How to install osh, for the owner who has none.
-pub const INSTALL_OSH: &str = "install it with `brew install Guilospanck/tap/oh-my-openshell` or `curl -fsSL https://raw.githubusercontent.com/Guilospanck/oh-my-openshell/main/install.sh | sh`, then run `millhouse setup` again";
+pub const INSTALL_OSH: &str = "install it with `brew update && brew install Guilospanck/tap/oh-my-openshell` or `curl -fsSL https://raw.githubusercontent.com/Guilospanck/oh-my-openshell/main/install.sh | sh`, then run `millhouse setup` again";
 
 /// Why osh could not be run: a missing program says how to install osh.
 fn could_not_run_osh(e: &io::Error) -> String {
@@ -459,6 +467,69 @@ fn osh_doctor(cfg: &Config, shell: &dyn Shell) -> Result<Option<String>, String>
     } else {
         missing.join("; ")
     }))
+}
+
+/// osh is at least [`osh_version::MIN_OSH`] (`osh --version`). Older: upgraded the way the
+/// guided setup does it, with the owner's yes (`--yes`, or a `y` from a terminal); without
+/// one the exact command is said. An osh whose version cannot be read does not block: the
+/// note says so.
+fn check_osh_version(cfg: &Config, shell: &dyn Shell, opts: &SetupOpts) -> Option<Check> {
+    use osh_version::{OshAge, osh_age, unknown_note};
+    const N: &str = "osh_version";
+    let found = opts
+        .places
+        .find(&cfg.osh.program)
+        .unwrap_or_else(|| cfg.osh.program.clone());
+    let version = match osh_age(&cfg.osh.program, shell) {
+        OshAge::Current(_) => return None,
+        OshAge::Unknown(why) => return Some(Check::ok_note(N, unknown_note(&why))),
+        OshAge::Older(v) => v,
+    };
+    Some(upgrade_osh(cfg, shell, opts, &found, version))
+}
+
+/// The upgrade of an osh older than needed (`found` is where it is, `version` its version).
+fn upgrade_osh(
+    cfg: &Config,
+    shell: &dyn Shell,
+    opts: &SetupOpts,
+    found: &Path,
+    version: osh_version::OshVersion,
+) -> Check {
+    use osh_version::{OshAge, older_text, osh_age};
+    const N: &str = "osh_version";
+    let up = install::osh_upgrade_here(&opts.places, found);
+    let caveat = up
+        .caveat
+        .as_deref()
+        .map(|c| format!("; {c}"))
+        .unwrap_or_default();
+    let older = older_text(version);
+    if !opts.allowed(&format!(
+        "{older}. Upgrade it now (`{}`)?",
+        up.command.shown
+    )) {
+        return Check::needs_you(
+            N,
+            format!(
+                "{older}; upgrade it with `{}`{caveat}, then run `millhouse setup` again",
+                up.command.shown
+            ),
+        );
+    }
+    eprintln!("upgrading osh: {}", up.command.shown);
+    match opts.installer.run(&up.command) {
+        Err(e) => return Check::failed(N, format!("could not run the osh upgrade: {e}")),
+        Ok(Some(0)) => {}
+        Ok(Some(code)) => return Check::failed(N, format!("the osh upgrade exited with {code}")),
+        Ok(None) => return Check::failed(N, "the osh upgrade was ended by a signal"),
+    }
+    match osh_age(&opts.places.locate(&cfg.osh.program), shell) {
+        OshAge::Older(v) => {
+            Check::failed(N, format!("{} after the upgrade{caveat}", older_text(v)))
+        }
+        _ => Check::fixed(N),
+    }
 }
 
 /// osh itself is set up (`osh doctor`); when not, offers to run `osh setup`, which asks
@@ -977,6 +1048,17 @@ pub async fn run_setup<O: OptionsSource>(
         }
     }
     // The osh just installed may be in ~/.local/bin, off PATH.
+    let mut found = cfg.clone();
+    found.osh.program = opts.places.locate(&cfg.osh.program);
+    let cfg = &found;
+    if let Some(c) = check_osh_version(cfg, shell, opts) {
+        let stop = !matches!(c.state, CheckState::Ok | CheckState::Fixed);
+        out.push(c);
+        if stop {
+            return out;
+        }
+    }
+    // An upgrade may have put osh somewhere else too.
     let mut found = cfg.clone();
     found.osh.program = opts.places.locate(&cfg.osh.program);
     let cfg = &found;
@@ -2128,7 +2210,7 @@ mod tests {
         run_setup(&c, d.path(), &sh, &o, &good_options()).await;
         assert_eq!(
             inst.shown()[0],
-            "brew install Guilospanck/tap/oh-my-openshell"
+            "brew update && brew install Guilospanck/tap/oh-my-openshell"
         );
     }
 
@@ -2178,5 +2260,108 @@ mod tests {
         let st = crate::setup_state::SetupState::load(d.path());
         assert!(st.passed(crate::setup_state::StepId::ClaudeCode));
         assert!(st.passed(crate::setup_state::StepId::OshSandboxes));
+    }
+
+    fn version_shell(versions: Vec<&str>) -> FakeShell {
+        let sh = healthy();
+        sh.script(
+            "--version",
+            versions
+                .iter()
+                .map(|v| out(&format!("osh {v}\n")))
+                .collect(),
+        );
+        sh
+    }
+
+    #[tokio::test]
+    async fn an_old_osh_without_a_yes_says_the_command_and_stops() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let sh = version_shell(vec!["0.6.0"]);
+        let cs = run_setup(&c, d.path(), &sh, &opts(false, false), &good_options()).await;
+        assert_eq!(cs.len(), 1);
+        assert_eq!(cs[0].state, CheckState::NeedsYou);
+        let text = render(&cs);
+        assert!(
+            text.starts_with(
+                "osh_version: you: osh 0.6.0 is older than millhouse needs (0.9.0); upgrade it with `curl -fsSL "
+            ),
+            "{text}"
+        );
+        assert!(text.contains("then run `millhouse setup` again"), "{text}");
+        assert!(!sh.calls().iter().any(|(a, _)| a == "doctor"));
+    }
+
+    #[tokio::test]
+    async fn an_old_osh_is_upgraded_with_a_yes_and_the_checks_go_on() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let sh = healthy_in(d.path());
+        sh.script("--version", vec![out("osh 0.6.0\n"), out("osh 0.9.0\n")]);
+        let inst = Rc::new(install::FakeInstaller::new(Some(0), |_| {}));
+        let mut o = opts(true, false);
+        o.installer = Box::new(inst.clone());
+        let cs = run_setup(&c, d.path(), &sh, &o, &good_options()).await;
+        assert_eq!(state(&cs, "osh_version"), &CheckState::Fixed);
+        assert_eq!(inst.shown().len(), 1);
+        assert!(inst.shown()[0].contains("install.sh"), "{:?}", inst.shown());
+        assert_eq!(inst.ran.borrow()[0].env(), [("OSH_NO_SETUP", "1")]);
+        assert!(sh.calls().iter().any(|(a, _)| a == "doctor"));
+    }
+
+    #[tokio::test]
+    async fn an_osh_still_old_after_the_upgrade_fails_and_names_the_path() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let sh = version_shell(vec!["0.6.0", "0.6.0"]);
+        let inst = Rc::new(install::FakeInstaller::new(Some(0), |_| {}));
+        let mut o = opts(true, false);
+        o.installer = Box::new(inst.clone());
+        let cs = run_setup(&c, d.path(), &sh, &o, &good_options()).await;
+        assert_eq!(cs.len(), 1);
+        let CheckState::Failed(why) = &cs[0].state else {
+            panic!("{cs:?}")
+        };
+        assert!(
+            why.starts_with("osh 0.6.0 is older than millhouse needs (0.9.0) after the upgrade"),
+            "{why}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_osh_upgrade_says_its_exit_code() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let sh = version_shell(vec!["0.6.0"]);
+        let mut o = opts(true, false);
+        o.installer = Box::new(Rc::new(install::FakeInstaller::new(Some(3), |_| {})));
+        let cs = run_setup(&c, d.path(), &sh, &o, &good_options()).await;
+        assert_eq!(
+            render(&cs),
+            "osh_version: failed: the osh upgrade exited with 3\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_osh_version_is_a_note_and_the_checks_go_on() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let sh = healthy_in(d.path());
+        sh.script("--version", vec![out("what is this\n")]);
+        let cs = run_setup(&c, d.path(), &sh, &opts(true, false), &good_options()).await;
+        assert_eq!(state(&cs, "osh_version"), &CheckState::Ok);
+        assert!(cs[0].fix.contains("version is unknown"), "{}", cs[0].fix);
+        assert!(cs.len() > 3);
+    }
+
+    #[test]
+    fn osh_version_belongs_to_the_osh_step() {
+        let d = tempfile::tempdir().unwrap();
+        let checks = [Check::needs_you("osh_version", "x")];
+        crate::setup_state::record_checks(d.path(), &checks, time::OffsetDateTime::UNIX_EPOCH)
+            .unwrap();
+        let st = crate::setup_state::SetupState::load(d.path());
+        assert!(!st.passed(crate::setup_state::StepId::OshSandboxes));
     }
 }

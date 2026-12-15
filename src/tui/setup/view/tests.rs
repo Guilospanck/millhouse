@@ -453,3 +453,28 @@ fn while_an_install_runs_the_step_says_what_it_runs() {
     find(&b, "╭ Claude Code install ");
     find(&b, "keys go to Claude Code install");
 }
+
+#[test]
+fn an_old_osh_says_its_version_the_command_the_path_and_the_caveat() {
+    let mut g = guided(&[]);
+    g.current = Row::Step(StepId::OshSandboxes);
+    g.shown = g.current;
+    g.views.insert(
+        StepId::OshSandboxes,
+        StepView::NeedsYou(NeedsYou::UpgradeOsh {
+            found: "0.6.0".into(),
+            needed: "0.9.0".into(),
+            path: "/home/a/.cargo/bin/osh".into(),
+            with: "curl -fsSL https://example.test/install.sh | sh".into(),
+            caveat: Some("the install script writes /home/a/.local/bin/osh".into()),
+        }),
+    );
+    let (b, _) = render(&g, 120, 34);
+    find(&b, "osh 0.6.0 is older than millhouse needs (0.9.0)");
+    let (x, y) = find(&b, "curl -fsSL https://example.test/install.sh | sh");
+    assert_eq!(b[(x, y)].fg, paint(theme::CODE));
+    find(&b, "/home/a/.cargo/bin/osh");
+    find(&b, "the install script writes /home/a/.local/bin/osh");
+    let (_, y) = find(&b, "upgrade it   r check again");
+    assert!(row(&b, y).contains("y upgrade it"), "{}", row(&b, y));
+}

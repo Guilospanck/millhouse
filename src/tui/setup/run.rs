@@ -167,6 +167,14 @@ impl<O: OptionsSource + Send + Sync + 'static> Loop<O> {
         };
         match job {
             PaneJob::InstallOsh => Ok(self.env.osh_install.clone()),
+            PaneJob::UpgradeOsh => {
+                let osh = self
+                    .env
+                    .places
+                    .find(&self.env.cfg.osh.program)
+                    .unwrap_or_else(|| self.env.osh_program());
+                Ok((self.env.osh_upgrade)(&osh).command)
+            }
             PaneJob::OshSetup => Ok(plain(self.env.osh_program(), "setup")),
             PaneJob::InstallClaude => Ok(self.env.claude_install.clone()),
             PaneJob::SetupToken => self

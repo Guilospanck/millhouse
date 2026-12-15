@@ -608,6 +608,7 @@ fn step_body(g: &Guided, s: StepId, w: usize, out: &mut Vec<Line<'static>>) -> b
                 let what = match job {
                     PaneJob::OshSetup => "osh setup ended; millhouse is checking with osh doctor",
                     PaneJob::InstallOsh => "the install ended; millhouse is looking for osh",
+                    PaneJob::UpgradeOsh => "the upgrade ended; millhouse is reading osh's version",
                     PaneJob::InstallClaude => "the install ended; millhouse is looking for claude",
                     PaneJob::SetupToken => "claude setup-token ended",
                 };
@@ -629,7 +630,12 @@ fn step_body(g: &Guided, s: StepId, w: usize, out: &mut Vec<Line<'static>>) -> b
         StepView::Passed { note } => {
             out.push(ind(vec![sp("✓ ", fg(theme::DONE)), sp("done", bright())]));
             if let Some(n) = note {
-                labelled("image   ", &n, bright(), w, out);
+                let label = if s == StepId::OshSandboxes {
+                    "osh     "
+                } else {
+                    "image   "
+                };
+                labelled(label, &n, bright(), w, out);
             }
         }
         StepView::Skipped => {
@@ -654,9 +660,11 @@ fn step_body(g: &Guided, s: StepId, w: usize, out: &mut Vec<Line<'static>>) -> b
 /// What the step says while its pane runs `job`.
 fn pane_runs(g: &Guided, job: PaneJob, view: &StepView, w: usize, out: &mut Vec<Line<'static>>) {
     let with = match view {
-        StepView::NeedsYou(NeedsYou::InstallOsh { with } | NeedsYou::InstallClaude { with }) => {
-            with.clone()
-        }
+        StepView::NeedsYou(
+            NeedsYou::InstallOsh { with }
+            | NeedsYou::UpgradeOsh { with, .. }
+            | NeedsYou::InstallClaude { with },
+        ) => with.clone(),
         _ => String::new(),
     };
     match job {
@@ -673,6 +681,15 @@ fn pane_runs(g: &Guided, job: PaneJob, view: &StepView, w: usize, out: &mut Vec<
             runs(&with, out);
             para(
                 "Answer it there if it asks (for your password, say). When it ends, millhouse runs osh setup.",
+                w,
+                out,
+            );
+        }
+        PaneJob::UpgradeOsh => {
+            para("Upgrading osh in the pane below:", w, out);
+            runs(&with, out);
+            para(
+                "Answer it there if it asks. When it ends, millhouse reads osh's version again.",
                 w,
                 out,
             );
@@ -749,6 +766,13 @@ fn not_passed(
         StepView::NeedsYou(NeedsYou::InstallClaude { with }) => {
             install(g, "Claude Code", PaneJob::InstallClaude, with, w, out);
         }
+        StepView::NeedsYou(NeedsYou::UpgradeOsh {
+            found,
+            needed,
+            path,
+            with,
+            caveat,
+        }) => upgrade(g, found, needed, path, with, caveat.as_deref(), w, out),
         StepView::NeedsYou(NeedsYou::RunOshSetup { missing }) => {
             para(&format!("osh doctor reports: {missing}"), w, out);
             out.push(blank());
@@ -772,6 +796,49 @@ fn not_passed(
             StepId::ConnectClaude => not_registered(None, w, out),
         },
     }
+}
+
+/// The osh in use is too old: its version and path, what setup runs to upgrade it, how the
+/// last upgrade ended, a caveat when the upgrade will not replace the osh in use, and the keys.
+#[allow(clippy::too_many_arguments)]
+fn upgrade(
+    g: &Guided,
+    found: &str,
+    needed: &str,
+    path: &str,
+    with: &str,
+    caveat: Option<&str>,
+    w: usize,
+    out: &mut Vec<Line<'static>>,
+) {
+    para(
+        &format!(
+            "osh {found} is older than millhouse needs ({needed}). Setup can upgrade it here:"
+        ),
+        w,
+        out,
+    );
+    runs(with, out);
+    labelled("osh path", path, bright(), w, out);
+    if let Some(c) = caveat {
+        out.push(blank());
+        para(c, w, out);
+    }
+    if let Some((PaneJob::UpgradeOsh, code)) = g.last_exit {
+        let how = match code {
+            Some(0) => "the upgrade ended, but osh is still older than millhouse needs".to_string(),
+            Some(n) => format!("the upgrade exited with {n}"),
+            None => "the upgrade ended without an exit code".into(),
+        };
+        out.push(blank());
+        out.push(ind(vec![sp(how, fg(theme::FAILED))]));
+    }
+    out.push(blank());
+    let again = matches!(g.last_exit, Some((PaneJob::UpgradeOsh, _)));
+    let mut keys = keyed("y", if again { "try again" } else { "upgrade it" });
+    keys.push(Span::raw("   "));
+    keys.extend(keyed("r", "check again"));
+    out.push(ind(keys));
 }
 
 /// A program is missing: what setup runs to install it, how the last install ended, and

@@ -37,29 +37,109 @@ impl PaneCommand {
     }
 }
 
-/// How osh is installed: `brew install` with the `brew` that is on `PATH` (`brew` found
-/// there by the caller), else osh's install script, told not to run `osh setup` itself
-/// (`OSH_NO_SETUP=1`): millhouse runs it next, in the same pane.
+/// `sh -c '"$0" update && "$0" <verb> <formula>' <brew>`: Homebrew first refreshes its
+/// copy of the taps (a stale one installs an old osh), then installs or upgrades.
+fn brew_osh(brew: PathBuf, verb: &str) -> PaneCommand {
+    PaneCommand {
+        program: PathBuf::from("/bin/sh"),
+        args: vec![
+            "-c".into(),
+            format!("\"$0\" update && \"$0\" {verb} {OSH_FORMULA}"),
+            brew.display().to_string(),
+        ],
+        env: vec![],
+        shown: format!("brew update && brew {verb} {OSH_FORMULA}"),
+    }
+}
+
+/// osh's install script, told not to run `osh setup` itself (`OSH_NO_SETUP=1`): millhouse
+/// runs it next, in the same pane.
+fn script_osh() -> PaneCommand {
+    PaneCommand {
+        program: PathBuf::from("/bin/sh"),
+        args: vec!["-c".into(), OSH_SCRIPT.into()],
+        env: vec![("OSH_NO_SETUP".into(), "1".into())],
+        shown: OSH_SCRIPT.into(),
+    }
+}
+
+/// How osh is installed: `brew update && brew install` with the `brew` that is on `PATH`
+/// (`brew` found there by the caller), else osh's install script.
 pub fn osh_install(brew: Option<PathBuf>) -> PaneCommand {
     match brew {
-        Some(brew) => PaneCommand {
-            program: brew,
-            args: vec!["install".into(), OSH_FORMULA.into()],
-            env: vec![],
-            shown: format!("brew install {OSH_FORMULA}"),
-        },
-        None => PaneCommand {
-            program: PathBuf::from("/bin/sh"),
-            args: vec!["-c".into(), OSH_SCRIPT.into()],
-            env: vec![("OSH_NO_SETUP".into(), "1".into())],
-            shown: OSH_SCRIPT.into(),
-        },
+        Some(brew) => brew_osh(brew, "install"),
+        None => script_osh(),
     }
 }
 
 /// [`osh_install`] for this computer: Homebrew only when `brew` is on `PATH`.
 pub fn osh_install_here(places: &Places) -> PaneCommand {
     osh_install(places.path_only().find(Path::new("brew")))
+}
+
+/// How an osh that is too old is upgraded, and what the owner must know first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OshUpgrade {
+    pub command: PaneCommand,
+    /// Set when the upgrade will not replace the osh millhouse runs (the script writes
+    /// `~/.local/bin/osh`, the old one is elsewhere): what to do about it.
+    pub caveat: Option<String>,
+}
+
+/// Where osh's install script puts osh.
+pub fn script_target(home: Option<&Path>) -> Option<PathBuf> {
+    home.filter(|h| !h.as_os_str().is_empty())
+        .map(|h| h.join(".local/bin/osh"))
+}
+
+/// How the osh at `osh` (as found; `real` is it with symlinks followed) is upgraded:
+/// `brew update && brew upgrade` when it lies under Homebrew's `prefix` (and `brew` is
+/// there), else osh's install script. The script writes `target`; when that is not the
+/// osh in use, the caveat says to remove the old one or change the configured path.
+pub fn osh_upgrade(
+    brew: Option<(PathBuf, PathBuf)>,
+    osh: &Path,
+    real: &Path,
+    target: Option<&Path>,
+) -> OshUpgrade {
+    if let Some((brew, prefix)) = brew
+        && (osh.starts_with(&prefix) || real.starts_with(&prefix))
+    {
+        return OshUpgrade {
+            command: brew_osh(brew, "upgrade"),
+            caveat: None,
+        };
+    }
+    let same = target.is_some_and(|t| {
+        t == osh || t == real || std::fs::canonicalize(t).is_ok_and(|c| c == real || c == osh)
+    });
+    let caveat = (!same).then(|| {
+        let writes = target.map_or("~/.local/bin/osh".to_string(), |t| t.display().to_string());
+        format!(
+            "the install script writes {writes}, but millhouse runs {}: remove that one, or set `program` under `[osh]` in config.toml to {writes}",
+            osh.display()
+        )
+    });
+    OshUpgrade {
+        command: script_osh(),
+        caveat,
+    }
+}
+
+/// [`osh_upgrade`] for this computer: Homebrew's prefix is the one of the `brew` on
+/// `PATH` (read from its real file, as [`Places::from_env`] does), the script's target
+/// is under `HOME`.
+pub fn osh_upgrade_here(places: &Places, osh: &Path) -> OshUpgrade {
+    let brew = places.path_only().find(Path::new("brew")).and_then(|b| {
+        let prefix = std::fs::canonicalize(&b)
+            .ok()
+            .and_then(|r| crate::programs::brew_bin(&r))
+            .and_then(|bin| bin.parent().map(Path::to_path_buf))?;
+        Some((b, prefix))
+    });
+    let real = std::fs::canonicalize(osh).unwrap_or_else(|_| osh.to_path_buf());
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    osh_upgrade(brew, osh, &real, script_target(home.as_deref()).as_deref())
 }
 
 /// How Claude Code is installed: its install script.
@@ -149,10 +229,20 @@ mod tests {
     #[test]
     fn brew_on_path_installs_osh_with_brew() {
         let c = osh_install(Some(PathBuf::from("/opt/homebrew/bin/brew")));
-        assert_eq!(c.program, PathBuf::from("/opt/homebrew/bin/brew"));
-        assert_eq!(c.args(), ["install", "Guilospanck/tap/oh-my-openshell"]);
+        assert_eq!(c.program, PathBuf::from("/bin/sh"));
+        assert_eq!(
+            c.args(),
+            [
+                "-c",
+                "\"$0\" update && \"$0\" install Guilospanck/tap/oh-my-openshell",
+                "/opt/homebrew/bin/brew"
+            ]
+        );
         assert!(c.env.is_empty());
-        assert_eq!(c.shown, "brew install Guilospanck/tap/oh-my-openshell");
+        assert_eq!(
+            c.shown,
+            "brew update && brew install Guilospanck/tap/oh-my-openshell"
+        );
     }
 
     #[test]
@@ -184,12 +274,90 @@ mod tests {
             path: Some(empty.into_os_string()),
             fallbacks: vec![bin.clone()],
         };
-        assert_eq!(osh_install_here(&off).program, PathBuf::from("/bin/sh"));
+        assert_eq!(osh_install_here(&off).shown, OSH_SCRIPT);
         let on = Places {
             path: Some(bin.into_os_string()),
             fallbacks: vec![],
         };
-        assert_eq!(osh_install_here(&on).program, brew);
+        assert_eq!(osh_install_here(&on).args()[2], brew.display().to_string());
+    }
+
+    fn brew_at(prefix: &str) -> Option<(PathBuf, PathBuf)> {
+        Some((
+            PathBuf::from(prefix).join("bin/brew"),
+            PathBuf::from(prefix),
+        ))
+    }
+
+    #[test]
+    fn an_osh_under_homebrews_prefix_is_upgraded_with_brew() {
+        let u = osh_upgrade(
+            brew_at("/opt/homebrew"),
+            Path::new("/opt/homebrew/bin/osh"),
+            Path::new("/opt/homebrew/Cellar/oh-my-openshell/0.6.0/bin/osh"),
+            Some(Path::new("/home/a/.local/bin/osh")),
+        );
+        assert_eq!(
+            u.command.shown,
+            "brew update && brew upgrade Guilospanck/tap/oh-my-openshell"
+        );
+        assert_eq!(
+            u.command.args()[1],
+            "\"$0\" update && \"$0\" upgrade Guilospanck/tap/oh-my-openshell"
+        );
+        assert_eq!(u.command.args()[2], "/opt/homebrew/bin/brew");
+        assert_eq!(u.caveat, None);
+        // a link into the Cellar counts through its real file only
+        let u = osh_upgrade(
+            brew_at("/opt/homebrew"),
+            Path::new("/usr/local/bin/osh"),
+            Path::new("/opt/homebrew/Cellar/oh-my-openshell/0.6.0/bin/osh"),
+            None,
+        );
+        assert!(u.command.shown.starts_with("brew update"));
+    }
+
+    #[test]
+    fn an_osh_elsewhere_is_upgraded_with_the_script() {
+        let target = PathBuf::from("/home/a/.local/bin/osh");
+        let u = osh_upgrade(
+            brew_at("/opt/homebrew"),
+            target.as_path(),
+            target.as_path(),
+            Some(&target),
+        );
+        assert_eq!(u.command.shown, OSH_SCRIPT);
+        assert_eq!(u.command.env(), [("OSH_NO_SETUP", "1")]);
+        assert_eq!(u.caveat, None);
+        // no brew at all
+        let u = osh_upgrade(None, &target, &target, Some(&target));
+        assert_eq!(u.command.shown, OSH_SCRIPT);
+    }
+
+    #[test]
+    fn a_script_that_writes_elsewhere_says_which_path_is_used() {
+        let old = PathBuf::from("/home/a/.cargo/bin/osh");
+        let u = osh_upgrade(
+            brew_at("/opt/homebrew"),
+            &old,
+            &old,
+            Some(Path::new("/home/a/.local/bin/osh")),
+        );
+        assert_eq!(u.command.shown, OSH_SCRIPT);
+        let c = u.caveat.unwrap();
+        assert!(c.contains("/home/a/.local/bin/osh"), "{c}");
+        assert!(c.contains("/home/a/.cargo/bin/osh"), "{c}");
+        assert!(c.contains("remove"), "{c}");
+        assert!(c.contains("config.toml"), "{c}");
+    }
+
+    #[test]
+    fn the_install_script_target_is_under_home() {
+        assert_eq!(
+            script_target(Some(Path::new("/home/a"))),
+            Some(PathBuf::from("/home/a/.local/bin/osh"))
+        );
+        assert_eq!(script_target(None), None);
     }
 
     #[test]

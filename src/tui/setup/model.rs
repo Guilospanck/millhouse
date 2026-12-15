@@ -97,6 +97,8 @@ pub enum Job {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneJob {
     InstallOsh,
+    /// Upgrades an osh that is older than millhouse needs.
+    UpgradeOsh,
     OshSetup,
     InstallClaude,
     /// `claude setup-token`: the owner signs in and copies the token it prints. millhouse
@@ -108,7 +110,7 @@ impl PaneJob {
     /// The step the pane is drawn under.
     pub fn step(self) -> StepId {
         match self {
-            PaneJob::InstallOsh | PaneJob::OshSetup => StepId::OshSandboxes,
+            PaneJob::InstallOsh | PaneJob::UpgradeOsh | PaneJob::OshSetup => StepId::OshSandboxes,
             PaneJob::InstallClaude => StepId::ClaudeCode,
             PaneJob::SetupToken => StepId::ClaudeAgents,
         }
@@ -118,6 +120,7 @@ impl PaneJob {
     pub fn label(self) -> &'static str {
         match self {
             PaneJob::InstallOsh => "osh install",
+            PaneJob::UpgradeOsh => "osh upgrade",
             PaneJob::OshSetup => "osh setup",
             PaneJob::InstallClaude => "Claude Code install",
             PaneJob::SetupToken => "claude setup-token",
@@ -379,7 +382,7 @@ impl Guided {
         self.last_exit = Some((job, code));
         let check = match job {
             PaneJob::OshSetup => Job::AfterPane,
-            PaneJob::InstallOsh | PaneJob::InstallClaude => Job::AfterInstall,
+            PaneJob::InstallOsh | PaneJob::UpgradeOsh | PaneJob::InstallClaude => Job::AfterInstall,
             PaneJob::SetupToken => {
                 // The field opens for the token the owner copies from the pane; a failed or
                 // stopped run printed none (the screen says how it ended).
@@ -586,6 +589,7 @@ impl Guided {
         }
         let job = match self.view(step) {
             StepView::NeedsYou(NeedsYou::InstallOsh { .. }) => PaneJob::InstallOsh,
+            StepView::NeedsYou(NeedsYou::UpgradeOsh { .. }) => PaneJob::UpgradeOsh,
             StepView::NeedsYou(NeedsYou::InstallClaude { .. }) => PaneJob::InstallClaude,
             StepView::NeedsYou(NeedsYou::ClaudeToken) => PaneJob::SetupToken,
             _ => return Vec::new(),
@@ -696,10 +700,16 @@ impl Guided {
                         vec![("j/k", "step"), ("q", "quit"), ("?", "keys")]
                     }
                     StepView::NeedsYou(
-                        NeedsYou::InstallOsh { .. } | NeedsYou::InstallClaude { .. },
+                        NeedsYou::InstallOsh { .. }
+                        | NeedsYou::UpgradeOsh { .. }
+                        | NeedsYou::InstallClaude { .. },
                     ) if !self.pane_running => {
+                        let upgrade = matches!(
+                            self.view(s),
+                            StepView::NeedsYou(NeedsYou::UpgradeOsh { .. })
+                        );
                         vec![
-                            ("y", "install it"),
+                            ("y", if upgrade { "upgrade it" } else { "install it" }),
                             ("r", "check again"),
                             ("j/k", "step"),
                             ("q", "quit"),

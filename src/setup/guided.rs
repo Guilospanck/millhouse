@@ -6,7 +6,8 @@
 //! `osh mcp token` prints never reaches a note. The Claude token goes to osh on stdin only,
 //! and any osh error after it is redacted before it is kept.
 
-use super::install::{PaneCommand, claude_install, osh_install_here};
+use super::install::{OshUpgrade, PaneCommand, claude_install, osh_install_here, osh_upgrade_here};
+use super::osh_version::{OshAge, osh_age, unknown_note};
 use super::{
     Check, CheckState, OptionsSource, Output, RealOptions, RealProbe, ServerProbe, SetupOpts,
     Shell, check_server, check_server_age, check_shares, check_token, could_not_run_osh,
@@ -252,6 +253,8 @@ pub struct GuidedEnv<O> {
     /// What the pane runs to install osh, and Claude Code.
     pub osh_install: PaneCommand,
     pub claude_install: PaneCommand,
+    /// How an osh that is too old is upgraded (given the osh in use).
+    pub osh_upgrade: Box<dyn Fn(&Path) -> OshUpgrade + Send + Sync>,
 }
 
 impl<O> GuidedEnv<O> {
@@ -301,6 +304,10 @@ impl GuidedEnv<RealOptions> {
             }),
             osh_install: osh_install_here(&places),
             claude_install: claude_install(),
+            osh_upgrade: {
+                let places = places.clone();
+                Box::new(move |osh| osh_upgrade_here(&places, osh))
+            },
             places,
         })
     }
@@ -312,6 +319,15 @@ pub enum NeedsYou {
     /// `with` is what the setup runs to install it.
     InstallOsh {
         with: String,
+    },
+    /// The osh in use is older than millhouse needs. `with` is what `y` runs; `caveat`
+    /// says when that will not replace the osh in use.
+    UpgradeOsh {
+        found: String,
+        needed: String,
+        path: String,
+        with: String,
+        caveat: Option<String>,
     },
     RunOshSetup {
         missing: String,
@@ -382,7 +398,7 @@ impl Shell for Recorder<'_> {
     fn run(&self, program: &Path, args: &[&str], interactive: bool) -> io::Result<Output> {
         let r = self.inner.run(program, args, interactive);
         // Only these two print nothing secret; `osh mcp token` prints the token.
-        let shows_output = matches!(args, ["mcp", "status"] | ["doctor"]);
+        let shows_output = matches!(args, ["mcp", "status"] | ["doctor"] | ["--version"]);
         let note = match &r {
             Err(_) => "could not run".to_string(),
             Ok(o) => {
@@ -559,13 +575,35 @@ fn install_osh<O>(env: &GuidedEnv<O>) -> Outcome {
     })
 }
 
+/// The osh in use is `found`, older than millhouse needs.
+fn upgrade_osh<O>(env: &GuidedEnv<O>, found: crate::setup::osh_version::OshVersion) -> NeedsYou {
+    let osh = env
+        .places
+        .find(&env.cfg.osh.program)
+        .unwrap_or_else(|| env.osh_program());
+    let up = (env.osh_upgrade)(&osh);
+    NeedsYou::UpgradeOsh {
+        found: found.to_string(),
+        needed: crate::setup::osh_version::MIN_OSH.to_string(),
+        path: osh.display().to_string(),
+        with: up.command.shown,
+        caveat: up.caveat,
+    }
+}
+
 fn osh_sandboxes<O>(env: &GuidedEnv<O>) -> Report {
     if resolve_program(&env.cfg.osh.program, &env.places).is_none() {
         return Report::bare(install_osh(env));
     }
     let rec = Recorder::new(&*env.shell);
+    let mut note = None;
+    match osh_age(&env.osh_program(), &rec) {
+        OshAge::Older(v) => return rec.report(Outcome::NeedsYou(upgrade_osh(env, v))),
+        OshAge::Unknown(why) => note = Some(unknown_note(&why)),
+        OshAge::Current(_) => {}
+    }
     let outcome = match osh_doctor(&env.osh_cfg(), &rec) {
-        Ok(None) => PASSED,
+        Ok(None) => Outcome::Passed { note },
         Ok(Some(missing)) => Outcome::NeedsYou(NeedsYou::RunOshSetup { missing }),
         // Gone between the lookup and the call.
         Err(e) if e.starts_with("osh is not installed") => install_osh(env),

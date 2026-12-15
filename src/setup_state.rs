@@ -300,7 +300,7 @@ pub fn finish_question(m: &Missing) -> String {
 
 fn step_of(check: &str) -> Option<StepId> {
     match check {
-        "osh_install" | "osh_setup" => Some(StepId::OshSandboxes),
+        "osh_install" | "osh_version" | "osh_setup" => Some(StepId::OshSandboxes),
         "claude_code" => Some(StepId::ClaudeCode),
         "osh_server" | "osh_server_age" | "osh_token" => Some(StepId::OshMcp),
         "shares" => Some(StepId::Attachments),

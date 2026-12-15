@@ -127,6 +127,10 @@ fn rig(home: &Path, body: &str) -> Rig {
         },
         osh_install: shell_cmd("echo installing osh; exit 0"),
         claude_install: shell_cmd("echo installing claude; exit 0"),
+        osh_upgrade: Box::new(|_| crate::setup::install::OshUpgrade {
+            command: shell_cmd("echo upgrading osh; exit 0"),
+            caveat: None,
+        }),
     });
     program_in(&home.join("bin"), "claude", "exit 0");
     Rig {

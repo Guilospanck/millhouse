@@ -705,3 +705,48 @@ fn y_runs_claude_setup_token_and_its_end_opens_the_field() {
         "the pane that showed the token is dropped"
     );
 }
+
+fn upgrade_osh_outcome() -> Outcome {
+    Outcome::NeedsYou(NeedsYou::UpgradeOsh {
+        found: "0.6.0".into(),
+        needed: "0.9.0".into(),
+        path: "/opt/homebrew/bin/osh".into(),
+        with: "brew update && brew upgrade x".into(),
+        caveat: None,
+    })
+}
+
+#[test]
+fn y_upgrades_an_old_osh_in_the_pane_then_checks_again() {
+    let mut g = fresh();
+    g.key(code(KeyCode::Enter), NOW);
+    g.key(code(KeyCode::Enter), NOW);
+    let fx = g.report(
+        StepId::OshSandboxes,
+        Job::Act,
+        rep(upgrade_osh_outcome()),
+        NOW,
+    );
+    assert!(fx.is_empty());
+    assert!(!g.pane_running);
+    let (_, keys) = g.hint();
+    assert_eq!(keys[..2], [("y", "upgrade it"), ("r", "check again")]);
+    let fx = g.key(key('y'), NOW);
+    assert!(matches!(fx[..], [Effect::RunPane(PaneJob::UpgradeOsh)]));
+    assert_eq!(g.pane_job, Some(PaneJob::UpgradeOsh));
+    assert!(g.hint().0[0].starts_with("keys go to osh upgrade"));
+    with_pane(&mut g, 9);
+    let fx = g.pane_event(9, PaneEv::Exit(Some(0)));
+    assert!(matches!(
+        fx[..],
+        [Effect::Run(StepId::OshSandboxes, Job::AfterInstall)]
+    ));
+    // the new osh wants its setup: it runs at once, as after an install
+    let fx = g.report(
+        StepId::OshSandboxes,
+        Job::AfterInstall,
+        rep(needs_setup()),
+        NOW,
+    );
+    assert!(matches!(fx[..], [Effect::RunPane(PaneJob::OshSetup)]));
+}

@@ -136,6 +136,10 @@ fn rig(home: &Path, options: Value) -> Rig {
         },
         osh_install: stand_in("install osh"),
         claude_install: stand_in("install claude"),
+        osh_upgrade: Box::new(|_| crate::setup::install::OshUpgrade {
+            command: stand_in("upgrade osh"),
+            caveat: None,
+        }),
     };
     Rig {
         env,
@@ -257,7 +261,10 @@ async fn doctor_missing_asks_for_osh_setup() {
     );
     assert_eq!(
         ran(&rep),
-        [("osh doctor", "MISSING  openshell  (osh setup installs it)")]
+        [
+            ("osh --version", "osh 0.9.0"),
+            ("osh doctor", "MISSING  openshell  (osh setup installs it)")
+        ]
     );
     r.shell
         .script("doctor", vec![out(0, "ok       openshell\n")]);
@@ -941,4 +948,102 @@ async fn an_osh_server_older_than_osh_is_not_yet_and_act_restarts_it() {
     });
     let rep = verify(&r.env, StepId::OshMcp).await;
     assert_eq!(rep.outcome, Outcome::Passed { note: None });
+}
+
+fn older(r: &Rig, version: &str) {
+    r.shell
+        .script("--version", vec![out(0, &format!("osh {version}\n"))]);
+}
+
+fn upgrade_needed(caveat: Option<&str>, path: &Path) -> Outcome {
+    Outcome::NeedsYou(NeedsYou::UpgradeOsh {
+        found: "0.6.0".into(),
+        needed: "0.9.0".into(),
+        path: path.display().to_string(),
+        with: "upgrade osh".into(),
+        caveat: caveat.map(String::from),
+    })
+}
+
+#[tokio::test]
+async fn an_osh_older_than_needed_is_a_needs_you_and_doctor_is_not_run() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rig(d.path(), good_options());
+    older(&r, "0.6.0");
+    for rep in [
+        verify(&r.env, StepId::OshSandboxes).await,
+        act(&r.env, StepId::OshSandboxes).await,
+    ] {
+        assert_eq!(rep.outcome, upgrade_needed(None, &d.path().join("bin/osh")));
+        assert_eq!(ran(&rep), [("osh --version", "osh 0.6.0")]);
+    }
+    assert!(!r.shell.calls().iter().any(|(a, _)| a == "doctor"));
+}
+
+#[tokio::test]
+async fn the_upgrade_caveat_is_part_of_the_state() {
+    let d = tempfile::tempdir().unwrap();
+    let mut r = rig(d.path(), good_options());
+    r.env.osh_upgrade = Box::new(|_| crate::setup::install::OshUpgrade {
+        command: stand_in("upgrade osh"),
+        caveat: Some("remove the old one".into()),
+    });
+    older(&r, "0.6.0");
+    let rep = verify(&r.env, StepId::OshSandboxes).await;
+    assert_eq!(
+        rep.outcome,
+        upgrade_needed(Some("remove the old one"), &d.path().join("bin/osh"))
+    );
+}
+
+#[tokio::test]
+async fn the_minimum_and_newer_osh_go_on_to_doctor() {
+    for v in ["0.9.0", "0.10.1", "1.0.0"] {
+        let d = tempfile::tempdir().unwrap();
+        let r = rig(d.path(), good_options());
+        older(&r, v);
+        r.shell.script("doctor", vec![out(0, "ok\n")]);
+        let rep = verify(&r.env, StepId::OshSandboxes).await;
+        assert_eq!(rep.outcome, PASSED, "{v}");
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_version_does_not_block_but_the_step_says_so() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rig(d.path(), good_options());
+    older(&r, "unknown");
+    r.shell.script("--version", vec![out(0, "hello\n")]);
+    r.shell.script("doctor", vec![out(0, "ok\n")]);
+    let rep = verify(&r.env, StepId::OshSandboxes).await;
+    let Outcome::Passed { note: Some(n) } = rep.outcome else {
+        panic!("{:?}", rep.outcome)
+    };
+    assert!(n.contains("version is unknown"), "{n}");
+    assert!(n.contains("0.9.0"), "{n}");
+}
+
+#[tokio::test]
+async fn after_the_upgrade_the_version_is_read_again_and_the_step_goes_on() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rig(d.path(), good_options());
+    r.shell.script(
+        "--version",
+        vec![out(0, "osh 0.6.0\n"), out(0, "osh 0.9.0\n")],
+    );
+    r.shell.script(
+        "doctor",
+        vec![out(1, "MISSING  openshell  (osh setup installs it)\n")],
+    );
+    let first = verify(&r.env, StepId::OshSandboxes).await;
+    assert!(matches!(
+        first.outcome,
+        Outcome::NeedsYou(NeedsYou::UpgradeOsh { .. })
+    ));
+    // the pane's upgrade ended: the check (`act`) reads the new version and goes on
+    let after = act(&r.env, StepId::OshSandboxes).await;
+    assert!(matches!(
+        after.outcome,
+        Outcome::NeedsYou(NeedsYou::RunOshSetup { .. })
+    ));
 }
