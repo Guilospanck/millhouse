@@ -2085,6 +2085,19 @@ fn lost_pane_keeps_screen_and_says_retrying() {
 }
 
 #[test]
+fn a_pane_message_wraps_in_a_narrow_pane() {
+    use crate::tui::pane::PaneEv;
+    let mut a = claude_app(b"x");
+    a.panes
+        .get_mut("T-1")
+        .unwrap()
+        .apply_at(PaneEv::Exit(Some(0)), std::time::Instant::now());
+    let text = body(&render(&a, &zoom(Part::Live), 36, 20).0);
+    assert!(text.contains("reopen"), "{text}");
+    assert!(text.contains("terminal closed"), "{text}");
+}
+
+#[test]
 fn pane_states_without_a_screen_say_why() {
     use crate::tui::pane::PaneEv;
     let mut a = claude_app(b"x");

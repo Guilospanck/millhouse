@@ -160,16 +160,20 @@ fn draw_list(f: &mut Frame, hits: &mut HitMap, app: &App, rows: &[AgentRow], r: 
     }
 }
 
-/// A line of text in the middle of `area`.
+/// The text in the middle of `area`; it wraps when the area is narrower than it.
 fn centred(f: &mut Frame, area: Rect, text: &str) {
-    if area.height == 0 {
+    if area.height == 0 || area.width == 0 {
         return;
     }
-    let y = area.y + area.height / 2;
-    f.render_widget(
-        Paragraph::new(Line::styled(text.to_string(), theme::faint())).alignment(Alignment::Center),
-        Rect::new(area.x, y, area.width, 1),
-    );
+    let mut lines = theme::wrap(text, area.width as usize);
+    lines.truncate(area.height as usize);
+    let y = area.y + (area.height - lines.len() as u16) / 2;
+    for (i, l) in lines.into_iter().enumerate() {
+        f.render_widget(
+            Paragraph::new(Line::styled(l, theme::faint())).alignment(Alignment::Center),
+            Rect::new(area.x, y + i as u16, area.width, 1),
+        );
+    }
 }
 
 /// The steering banner of the ticket's step, from the runner's entry for it.
