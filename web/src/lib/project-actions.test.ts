@@ -44,3 +44,12 @@ describe('project actions', () => {
     expect(mayReplaceOverlay('playbook', true, yes)).toBe(true)
   })
 })
+
+describe('removeHint', () => {
+  it('offers enter only once the project name is typed', async () => {
+    const { removeHint } = await import('./project-actions')
+    expect(removeHint('bob', '')).toBe("type the project's name · esc cancels")
+    expect(removeHint('bob', 'bo')).not.toContain('enter removes')
+    expect(removeHint('bob', 'bob')).toBe('enter removes · esc cancels')
+  })
+})

@@ -68,7 +68,9 @@ export function afterRemoval(names: string[], removed: string, current: string |
 }
 
 export const removePrompt = (p: string) => `type ${p} to remove it:`
-export const REMOVE_HINT = 'enter removes · esc cancels'
+/** The key line while asking: `enter removes` shows once the name is typed. */
+export const removeHint = (project: string, typed: string) =>
+  typed === project ? 'enter removes · esc cancels' : "type the project's name · esc cancels"
 export const REMOVING_HINT = 'esc closes; the removal goes on'
 export const DELETES = 'deletes:'
 export const KEEPS = 'keeps:'

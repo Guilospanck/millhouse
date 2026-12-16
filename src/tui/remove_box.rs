@@ -65,6 +65,15 @@ impl RemoveBox {
         })
     }
 
+    /// The key line while asking: `enter removes` shows once the name is typed.
+    pub fn hint(&self) -> &'static str {
+        if self.typed == self.project {
+            "enter removes · esc cancels"
+        } else {
+            "type the project's name · esc cancels"
+        }
+    }
+
     pub fn key(&mut self, k: KeyEvent) -> RemoveOut {
         match &self.state {
             RemoveState::Failed(_) => return RemoveOut::Cancel,
@@ -120,9 +129,11 @@ mod tests {
         for c in "bb".chars() {
             b.key(key(KeyCode::Char(c)));
         }
+        assert!(!b.hint().contains("enter removes"));
         b.key(key(KeyCode::Left));
         b.key(key(KeyCode::Char('o')));
         assert_eq!(b.typed, "bob");
+        assert!(b.hint().contains("enter removes"));
         assert_eq!(b.key(key(KeyCode::Enter)), RemoveOut::Confirm);
         b.key(key(KeyCode::Home));
         b.key(key(KeyCode::Delete));

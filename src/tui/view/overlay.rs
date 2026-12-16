@@ -397,7 +397,7 @@ fn remove_tail(b: &RemoveBox, app: &App, w: usize) -> Vec<Line<'static>> {
             for l in wrap_hard(&prompt, w, "") {
                 v.push(Line::styled(l, style));
             }
-            v.push(keys_line("enter removes · esc cancels"));
+            v.push(keys_line(b.hint()));
         }
         RemoveState::Removing => {
             let steps = [
@@ -1671,8 +1671,12 @@ mod tests {
     fn remove_box_keeps_the_prompt_on_a_short_screen() {
         let mut b = remove_box(crate::tui::remove_box::RemoveState::Asking);
         b.deletes = (0..12).map(|i| format!("thing {i}")).collect();
-        let s = screen(&Overlay::Remove(b), 100, 9);
+        let s = screen(&Overlay::Remove(b.clone()), 100, 9);
         assert!(s.contains("type bob to remove it:"), "{s}");
+        assert!(s.contains("type the project's name"), "{s}");
+        assert!(!s.contains("enter removes"), "{s}");
+        b.typed = "bob".into();
+        let s = screen(&Overlay::Remove(b), 100, 9);
         assert!(s.contains("enter removes"), "{s}");
     }
 

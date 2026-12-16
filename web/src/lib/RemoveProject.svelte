@@ -6,10 +6,10 @@
     DELETES,
     KEEPS,
     MAX_TYPED,
-    REMOVE_HINT,
     REMOVING_HINT,
     confirmRemove,
     removalProgress,
+    removeHint,
     removePrompt,
   } from './project-actions'
   import type { RemoveBox } from './project-actions'
@@ -70,10 +70,10 @@
           />
         </label>
         <div class="dfoot">
-          <span class="hintline">{REMOVE_HINT}</span>
+          <span class="hintline">{removeHint(box.project, typed)}</span>
           <span class="btns">
             <button type="button" class="btn" onclick={onclose}>cancel <span class="k">esc</span></button>
-            <button type="submit" class="btn danger">remove</button>
+            <button type="submit" class="btn danger" disabled={typed !== box.project}>remove</button>
           </span>
         </div>
       {:else if box.state.kind === 'removing'}
