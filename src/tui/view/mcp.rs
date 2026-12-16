@@ -391,7 +391,14 @@ mod tests {
         };
         let keys = |v: &Value| {
             let mut out = vec![];
-            status_lines(0, v, &|s| seg(s.to_string(), theme::faint()), false, &[], &mut out);
+            status_lines(
+                0,
+                v,
+                &|s| seg(s.to_string(), theme::faint()),
+                false,
+                &[],
+                &mut out,
+            );
             out.iter()
                 .flat_map(|l| l.right.iter().filter_map(|s| s.key))
                 .collect::<String>()

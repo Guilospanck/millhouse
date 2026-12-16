@@ -573,7 +573,10 @@ fn done(g: &Guided, w: usize, out: &mut Vec<Line<'static>>) {
     para("Next, on the board:", w, out);
     // `  K   what`, the text wrapped under itself
     let next = |k: &str, what: &str, out: &mut Vec<Line<'static>>| {
-        for (i, l) in theme::wrap(what, w.saturating_sub(5).max(1)).iter().enumerate() {
+        for (i, l) in theme::wrap(what, w.saturating_sub(5).max(1))
+            .iter()
+            .enumerate()
+        {
             out.push(ind(if i == 0 {
                 vec![
                     sp(format!("  {k}"), bold(theme::BRIGHT)),
@@ -782,7 +785,9 @@ fn copy(g: &Guided, s: StepId, w: usize, out: &mut Vec<Line<'static>>) {
                 out.push(ind(vec![sp(format!("       {l}"), bright())]));
             }
         } else if plain(p) {
-            let end = (i..all.len()).find(|&j| !plain(&all[j])).unwrap_or(all.len());
+            let end = (i..all.len())
+                .find(|&j| !plain(&all[j]))
+                .unwrap_or(all.len());
             let block = &all[i..end];
             if block.iter().any(|l| l.chars().count() > w) {
                 para(&block.join(" "), w, out);

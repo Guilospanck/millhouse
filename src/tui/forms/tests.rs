@@ -296,13 +296,7 @@ fn jump_lists_what_the_keys_do_only_when_it_can_act() {
     let mut a = app();
     let l = Layout::default();
     let n = names(&a, &l);
-    for w in [
-        "new ticket",
-        "new project",
-        "search",
-        "keys",
-        "mcp",
-    ] {
+    for w in ["new ticket", "new project", "search", "keys", "mcp"] {
         assert!(n.iter().any(|x| x == w), "{w} missing in {n:?}");
     }
     // no ticket selected: no ticket commands

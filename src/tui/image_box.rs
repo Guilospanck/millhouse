@@ -555,7 +555,10 @@ mod tests {
     #[test]
     fn the_hint_offers_enter_only_on_the_full_name_and_skips_refused_answers() {
         let mut b = ImageBox::from_preview(&preview(true)).unwrap();
-        assert_eq!(b.hint(), "d delete and recreate · n run without it · j/k scroll · esc closes");
+        assert_eq!(
+            b.hint(),
+            "d delete and recreate · n run without it · j/k scroll · esc closes"
+        );
         b.choices[1].refused = Some("runs use the sandbox".into());
         assert_eq!(b.hint(), "d delete and recreate · j/k scroll · esc closes");
         b.key(key(KeyCode::Char('d')));
