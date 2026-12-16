@@ -12,6 +12,25 @@ use std::time::{Duration, Instant};
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 
+/// Whether the key `c` can do anything on a computer with this status: `x` needs a
+/// registration to remove, `s` osh off, `o` osh on, `S` the server down. The other keys always
+/// can.
+pub fn key_applies(status: &Value, c: char) -> bool {
+    let registered = status["claude"]["registered"].as_bool().unwrap_or(false);
+    let claude_err = status["claude"]["error"]
+        .as_str()
+        .is_some_and(|e| !e.is_empty());
+    let osh_on = status["osh"]["on"].as_bool().unwrap_or(false);
+    let running = status["server"]["running"].as_bool().unwrap_or(false);
+    match c {
+        'x' => registered || claude_err,
+        's' => !osh_on,
+        'o' => osh_on,
+        'S' => !running,
+        _ => true,
+    }
+}
+
 /// How long a block waits before its status is read again.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(5);
 
@@ -124,6 +143,15 @@ impl McpPanel {
     /// What the key `c` does on block `i`.
     fn act(&mut self, i: usize, c: char) -> PanelOut {
         if !self.idle(i) {
+            return PanelOut::None;
+        }
+        // with the status known, a key that has nothing to do is not run
+        if let Some(Block {
+            state: BlockState::Status(v),
+            ..
+        }) = self.blocks.get(i)
+            && !key_applies(v, c)
+        {
             return PanelOut::None;
         }
         match c {
@@ -536,6 +564,21 @@ mod tests {
         );
         assert_eq!(p.confirm, None);
         assert!(p.blocks[0].busy);
+    }
+
+    #[test]
+    fn a_key_with_nothing_to_do_is_not_run_once_the_status_is_known() {
+        let mut p = McpPanel::new(&three(), crate::computers::this_computer());
+        let on = serde_json::json!({"server": {"running": true},
+            "claude": {"registered": false}, "osh": {"on": true}});
+        p.blocks[0].state = BlockState::Status(on);
+        for c in ['x', 's', 'S'] {
+            assert_eq!(p.key(k(c)), PanelOut::None, "{c}");
+            assert_eq!(p.confirm, None, "{c}");
+            assert!(!p.blocks[0].busy, "{c}");
+        }
+        assert_eq!(p.key(k('o')), PanelOut::None);
+        assert_eq!(p.confirm, Some(Confirm::OshStop(0)));
     }
 
     #[test]

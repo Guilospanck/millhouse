@@ -2,7 +2,9 @@
 
 use super::{Hit, HitMap};
 use crate::tui::actions::clean;
-use crate::tui::mcp_panel::{Block as PanelBlock, BlockState, Confirm, McpPanel, local_hms};
+use crate::tui::mcp_panel::{
+    Block as PanelBlock, BlockState, Confirm, McpPanel, key_applies, local_hms,
+};
 use crate::tui::theme;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -186,7 +188,11 @@ fn status_lines(
         }
     }
     let r = if fix { "r re-register" } else { "r register" };
-    out.push(pl(i, left, keys_right(&[(r, 'r'), ("x remove", 'x')])));
+    let mut keys = vec![(r, 'r')];
+    if key_applies(v, 'x') {
+        keys.push(("x remove", 'x'));
+    }
+    out.push(pl(i, left, keys_right(&keys)));
 
     if board {
         out.push(pl(i, vec![seg("    recent calls", theme::faint())], vec![]));
@@ -224,11 +230,12 @@ fn status_lines(
         right.push(seg(" off", theme::text()));
     }
     out.push(pl(i, left, right));
-    out.push(pl(
-        i,
-        vec![],
-        keys_right(&[("s start", 's'), ("o stop (asks)", 'o')]),
-    ));
+    let key = if key_applies(v, 's') {
+        ("s start", 's')
+    } else {
+        ("o stop (asks)", 'o')
+    };
+    out.push(pl(i, vec![], keys_right(&[key])));
 }
 
 fn call_line(c: &Value) -> Vec<Seg> {
@@ -356,5 +363,23 @@ mod tests {
         assert_eq!(last.text, "boom");
         assert_eq!(last.style, theme::fg(theme::AMBER));
         assert_ne!(theme::AMBER, theme::FAILED);
+    }
+
+    #[test]
+    fn only_the_keys_that_can_act_are_offered() {
+        let status = |registered: bool, osh_on: bool, running: bool| {
+            serde_json::json!({"server": {"running": running, "port": 1},
+                "claude": {"registered": registered, "points_here": true},
+                "osh": {"on": osh_on, "listen": "x"}})
+        };
+        let keys = |v: &Value| {
+            let mut out = vec![];
+            status_lines(0, v, &|s| seg(s.to_string(), theme::faint()), false, &[], &mut out);
+            out.iter()
+                .flat_map(|l| l.right.iter().filter_map(|s| s.key))
+                .collect::<String>()
+        };
+        assert_eq!(keys(&status(false, false, false)), "Srs");
+        assert_eq!(keys(&status(true, true, true)), "rxo");
     }
 }
