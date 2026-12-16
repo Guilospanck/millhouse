@@ -2151,6 +2151,12 @@ async fn lowercase_s_does_nothing_outside_the_panel() {
 async fn start_server_in_the_jump_box_does_the_same() {
     let mut f = fix();
     f.app.computer = "mini".into();
+    // the command is listed while the board's server is off
+    f.app.off = true;
+    f.app.overview = vec![crate::computers::overview::Summary {
+        state: crate::computers::overview::LinkState::NotRunning,
+        ..crate::computers::overview::Summary::idle("mini")
+    }];
     f.key(KeyCode::Char(':')).await;
     f.type_str("start server").await;
     f.key(KeyCode::Enter).await;
