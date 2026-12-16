@@ -154,6 +154,8 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect, screen: Screen) {
         left.push(Span::raw("  "));
         left.push(Span::styled(format!("/ {q}"), theme::fg(theme::AMBER)));
     }
+    // the left side never runs into the width (a long flash ends in a `…`)
+    let left = theme::fit_line(Line::from(left), area.width as usize).spans;
     let left_w: usize = left.iter().map(Span::width).sum();
 
     let room = (area.width as usize).saturating_sub(left_w + 2);

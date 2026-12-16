@@ -136,7 +136,51 @@ pub fn usd_short(v: f64) -> String {
 
 /// `s` cut to at most `n` characters.
 pub fn truncate(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
+    ellipsize(s, n)
+}
+
+/// `line` as it is when it fits `w` columns; else its end is replaced by a `…`, so the cut
+/// shows (the pieces keep their styles).
+pub fn fit_line(line: ratatui::text::Line<'static>, w: usize) -> ratatui::text::Line<'static> {
+    use ratatui::text::{Line, Span};
+    let total: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+    if total <= w || w == 0 {
+        return line;
+    }
+    let mut left = w - 1;
+    let mut spans: Vec<Span<'static>> = vec![];
+    let mut last = ratatui::style::Style::default();
+    for sp in line.spans {
+        if left == 0 {
+            break;
+        }
+        let n = sp.content.chars().count();
+        last = sp.style;
+        if n <= left {
+            left -= n;
+            spans.push(sp);
+        } else {
+            let t: String = sp.content.chars().take(left).collect();
+            spans.push(Span::styled(t, sp.style));
+            left = 0;
+        }
+    }
+    spans.push(Span::styled("…", last));
+    Line { spans, ..line }
+}
+
+/// `s` as it is when it fits `n` characters; else cut to `n - 1` characters and a `…`, so
+/// the cut shows.
+pub fn ellipsize(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        return s.to_string();
+    }
+    let keep = n.saturating_sub(1);
+    let mut t: String = s.chars().take(keep).collect();
+    if n > 0 {
+        t.push('…');
+    }
+    t
 }
 
 /// `s` broken at spaces into lines of at most `width` characters; a word longer than

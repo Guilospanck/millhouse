@@ -3288,9 +3288,10 @@ fn a_wide_card_cuts_a_word_longer_than_the_line() {
     let t = card_text(&b, r);
     let chars: Vec<char> = word.chars().collect();
     let first: String = chars[..34].iter().collect();
-    let second: String = chars[34..68].iter().collect();
+    let second: String = chars[34..67].iter().collect();
     assert_eq!(t[1], format!("┃{first}│"), "{t:?}");
-    assert_eq!(t[2], format!("┃{second}│"), "{t:?}");
+    // the cut shows as a `…`
+    assert_eq!(t[2], format!("┃{second}…│"), "{t:?}");
     assert!(t[4].contains("T-0003"), "{t:?}");
 }
 
@@ -3509,4 +3510,24 @@ fn a_run_waiting_for_a_new_claude_token_says_so() {
         wait_text(&a, "T-1").as_deref(),
         Some("waiting for a new Claude token")
     );
+}
+
+#[test]
+fn a_long_flash_and_a_long_project_name_end_in_an_ellipsis_at_60_columns() {
+    let mut a = app(vec![ticket("A", Status::NeedsYou)]);
+    a.set_flash(
+        "this flash is much too long to fit the bottom line of a narrow terminal ENDWORD",
+        std::time::Instant::now(),
+    );
+    let (b, _) = render(&a, &Layout::default(), 60, 24);
+    let last = row(&b, 23);
+    assert!(last.contains('…') && !last.contains("ENDWORD"), "{last}");
+    // a row cut by its column's edge shows the cut
+    let line = crate::tui::theme::fit_line(
+        ratatui::text::Line::from("a-very-long-project-name-in-a-narrow-column"),
+        20,
+    );
+    assert_eq!(text_of(&line), "a-very-long-project…");
+    let fits = crate::tui::theme::fit_line(ratatui::text::Line::from("short"), 20);
+    assert_eq!(text_of(&fits), "short");
 }

@@ -233,7 +233,8 @@ pub(super) fn paint_rows(
         .enumerate()
     {
         let r = Rect::new(area.x, area.y + i as u16, area.width, 1);
-        let p = Paragraph::new(row.line).style(row.style.unwrap_or_default());
+        let line = theme::fit_line(row.line, area.width as usize);
+        let p = Paragraph::new(line).style(row.style.unwrap_or_default());
         f.render_widget(p, r);
         if let Some(h) = row.hit {
             hits.push(r, h);

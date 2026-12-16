@@ -97,7 +97,7 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
                 Span::styled(format!("{s}{CURSOR}"), theme::text()),
             ])],
         ),
-        Overlay::Jump(j) => ("jump".into(), jump_lines(app, j)),
+        Overlay::Jump(j) => ("jump".into(), jump_lines(app, j, text_w(f.area()))),
         Overlay::Answer(b) => {
             let mut rest = vec![Line::raw("")];
             rest.extend(editor_lines(&b.editor, true));
@@ -112,6 +112,7 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
                 newline_key(app.shift_enter)
             )));
             // The question and choices wrap to the box and get what room the rest leaves.
+            let rest = reflow_all(rest, text_w(f.area()));
             let room = (f.area().height.saturating_sub(2) as usize).saturating_sub(rest.len());
             let mut v = question_lines(b, text_w(f.area()), room.max(1));
             v.extend(rest);
@@ -124,10 +125,7 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
             },
             ticket_lines(t),
         ),
-        Overlay::Project(p) => (
-            "new project".into(),
-            project_lines(p, text_w(f.area())),
-        ),
+        Overlay::Project(p) => ("new project".into(), project_lines(p, text_w(f.area()))),
         Overlay::Computer(c) => (
             if c.guide.is_some() {
                 "add computer · ssh setup".into()
@@ -176,6 +174,13 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
         ),
     };
     let area = f.area();
+    // A line wider than the box is broken into rows, never cut (the key list and the jump
+    // box's rows are shortened with a `…` instead).
+    let lines = if matches!(o, Overlay::Keys | Overlay::Jump(_)) {
+        lines
+    } else {
+        reflow_all(lines, text_w(area))
+    };
     // the key list has long lines
     let w = if matches!(o, Overlay::Keys) {
         area.width.saturating_sub(4).clamp(1, 96)
@@ -779,6 +784,82 @@ fn ticket_lines(t: &TicketForm) -> Vec<Line<'static>> {
     v
 }
 
+/// Every line of `lines` fitted to `w` columns (see `reflow`).
+fn reflow_all(lines: Vec<Line<'static>>, w: usize) -> Vec<Line<'static>> {
+    lines.into_iter().flat_map(|l| reflow(l, w)).collect()
+}
+
+/// `line` broken into rows of at most `w` columns at spaces, keeping each piece's style; a
+/// word wider than a row is cut into pieces, so no character is lost. Later rows start with
+/// the indent the line begins with. A line that fits is returned as it is.
+fn reflow(line: Line<'static>, w: usize) -> Vec<Line<'static>> {
+    let w = w.max(1);
+    let width: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+    if width <= w {
+        return vec![line];
+    }
+    let first: String = line
+        .spans
+        .iter()
+        .flat_map(|s| s.content.chars())
+        .take_while(|c| *c == ' ')
+        .collect();
+    let indent = first.chars().count().min(w / 2);
+    // pieces of one style: a run of spaces or a run of other characters
+    let mut toks: Vec<(String, ratatui::style::Style)> = vec![];
+    for sp in &line.spans {
+        let mut cur = String::new();
+        let mut ws = None;
+        for c in sp.content.chars() {
+            let is = c == ' ';
+            if ws.is_some_and(|x| x != is) {
+                toks.push((std::mem::take(&mut cur), sp.style));
+            }
+            ws = Some(is);
+            cur.push(c);
+        }
+        if !cur.is_empty() {
+            toks.push((cur, sp.style));
+        }
+    }
+    let mut rows: Vec<Vec<Span<'static>>> = vec![vec![]];
+    let mut used = 0usize;
+    let pad = " ".repeat(indent);
+    for (text, style) in toks {
+        let mut text = text;
+        let n = text.chars().count();
+        let space = text.starts_with(' ');
+        if used + n <= w {
+            used += n;
+            rows.last_mut().unwrap().push(Span::styled(text, style));
+            continue;
+        }
+        if space {
+            // spaces at the end of a row are dropped
+            continue;
+        }
+        if used > indent && n <= w - indent.min(w - 1) {
+            rows.push(vec![Span::raw(pad.clone())]);
+            used = indent;
+        }
+        // a word wider than the room is cut into pieces
+        loop {
+            let room = w.saturating_sub(used).max(1);
+            if text.chars().count() <= room {
+                used += text.chars().count();
+                rows.last_mut().unwrap().push(Span::styled(text, style));
+                break;
+            }
+            let head: String = text.chars().take(room).collect();
+            text = text.chars().skip(room).collect();
+            rows.last_mut().unwrap().push(Span::styled(head, style));
+            rows.push(vec![Span::raw(pad.clone())]);
+            used = indent;
+        }
+    }
+    rows.into_iter().map(Line::from).collect()
+}
+
 /// Grey help text wrapped to the box's width, never cut.
 fn faint_wrapped(v: &mut Vec<Line<'static>>, text: &str, w: usize) {
     for l in wrap_hard(text, w, "") {
@@ -802,14 +883,22 @@ fn project_lines(p: &ProjectForm, w: usize) -> Vec<Line<'static>> {
             p.template.clone(),
             at(ProjectField::Template),
         ));
-        faint_wrapped(&mut v, &template_help(context_name(p.context), &k.config_path), w);
+        faint_wrapped(
+            &mut v,
+            &template_help(context_name(p.context), &k.config_path),
+            w,
+        );
     }
     v.push(field(
         "description",
         p.description.clone(),
         at(ProjectField::Description),
     ));
-    v.push(field("repository", p.repo_url.clone(), at(ProjectField::RepoUrl)));
+    v.push(field(
+        "repository",
+        p.repo_url.clone(),
+        at(ProjectField::RepoUrl),
+    ));
     if p.adds_existing() {
         faint_wrapped(&mut v, VISIBILITY_NOTE, w);
     } else {
@@ -1129,7 +1218,7 @@ fn remove_computer_lines(b: &RemoveComputerBox, w: usize) -> Vec<Line<'static>> 
     v
 }
 
-fn jump_lines(app: &App, j: &JumpBox) -> Vec<Line<'static>> {
+fn jump_lines(app: &App, j: &JumpBox, w: usize) -> Vec<Line<'static>> {
     let mut v = vec![Line::from(vec![
         Span::styled(": ", theme::faint()),
         Span::styled(format!("{}{CURSOR}", j.query), theme::bright()),
@@ -1158,7 +1247,10 @@ fn jump_lines(app: &App, j: &JumpBox) -> Vec<Line<'static>> {
                 } else {
                     base
                 };
-                v.push(Line::styled(format!("  {label}"), style));
+                v.push(Line::styled(
+                    theme::ellipsize(&format!("  {label}"), w),
+                    style,
+                ));
             }
         }
     }
@@ -1197,6 +1289,57 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn long_help_and_hint_lines_keep_their_last_word_at_60_columns() {
+        use crate::tui::token_box::{Masked, TokenState, TokenWhy};
+        let mut p = ProjectForm::new();
+        p.error = Some("this is a long error that must wrap and never lose its lastword".into());
+        let s = screen(&Overlay::Project(p), 60, 30);
+        for last in ["repository", "lastword", "cancels"] {
+            assert!(s.contains(last), "{last}: {s}");
+        }
+        p = ProjectForm::new();
+        p.repo_url = "x".into();
+        let s = screen(&Overlay::Project(p), 60, 30);
+        assert!(s.contains("visibility applies only"), "{s}");
+        assert!(!s.contains("< private >"), "{s}");
+        let b = TokenBox {
+            project: "proj".into(),
+            owner_repo: "acme/widgets".into(),
+            link: "https://github.com/x".into(),
+            why: TokenWhy::Refused,
+            field: Masked::default(),
+            state: TokenState::Failed("a long failure ".repeat(8) + "endword"),
+        };
+        let s = screen(&Overlay::Token(b), 60, 40);
+        for last in ["endword", "cancels"] {
+            assert!(s.contains(last), "{last}: {s}");
+        }
+    }
+
+    #[test]
+    fn reflow_keeps_every_character() {
+        let l = Line::from(vec![
+            Span::raw("  ab "),
+            Span::raw("c".repeat(25)),
+            Span::raw(" end"),
+        ]);
+        let rows = reflow(l, 10);
+        let all: String = rows
+            .iter()
+            .flat_map(|r| r.spans.iter().map(|s| s.content.to_string()))
+            .collect();
+        assert!(all.contains(&"c".repeat(25)) || all.matches('c').count() == 25);
+        assert!(all.ends_with("end"));
+        assert!(rows.iter().all(|r| {
+            r.spans
+                .iter()
+                .map(|s| s.content.chars().count())
+                .sum::<usize>()
+                <= 10
+        }));
     }
 
     #[test]
